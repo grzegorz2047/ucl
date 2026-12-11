@@ -2287,7 +2287,8 @@ mod level_retry_clamp_tests {
         let recorded = srv_recorded_mip_range(lv.mips, None, true, 0);
         lv.min_srv_mip = Some(recorded.start);
         assert_eq!(upload_skip_below_mip(&lv, true, false, 0), 0);
-        assert_eq!(trim_cutoff_mip(&lv), 0);
+        assert_eq!(trim_cutoff_mip(&lv, false, 0), 0);
+        assert_eq!(trim_cutoff_mip(&lv, true, 0), 0);
         lv.set_refused_min_mip(0);
     }
 

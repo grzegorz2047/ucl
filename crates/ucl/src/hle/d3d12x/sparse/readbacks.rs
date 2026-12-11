@@ -934,13 +934,14 @@ pub(super) unsafe fn take_or_alloc_rb_job(dev: &ID3D12Device, readbacks: &Shared
     let (found, excess, fences) = {
         let mut rq = readbacks.lock().unwrap();
         let (excess, fences) = rq.reap_retired_rb_jobs();
-        let found = rq
+        let found_idx = rq
             .rb_pool
             .iter()
             .enumerate()
             .filter(|(_, j)| j.cap >= need && j.ty == ty)
             .min_by_key(|(_, j)| j.cap)
-            .map(|(i, _)| rq.rb_pool.swap_remove(i));
+            .map(|(i, _)| i);
+        let found = found_idx.map(|i| rq.rb_pool.swap_remove(i));
         (found, excess, fences)
     };
     drop(fences);
@@ -1760,7 +1761,7 @@ fn recycle_rb_job(readbacks: &SharedReadbacks, mut job: RbJob, excess: &mut Vec<
 
 /// Append all sub-ranges of `[va, va + len)` (inside one 64 KiB tile) that do not overlap a
 /// pending `to_zero` clear, so a bounded conflict fallback never reads back stale pre-clear VRAM.
-fn push_non_zero_pending_subranges(
+pub(super) fn push_non_zero_pending_subranges(
     to_zero: &BTreeSet<(usize, usize)>,
     va: usize,
     len: usize,

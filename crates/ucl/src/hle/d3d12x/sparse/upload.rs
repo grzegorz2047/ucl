@@ -2014,6 +2014,7 @@ mod upload_hash_tests {
                 gen: 0,
                 gpu_written: false,
                 not_before: 0,
+                sent_rev: 0,
             },
         );
         // Page 0: all ZERO_HASH updates on `None` slot -> must remain `None` (no Box allocation).
