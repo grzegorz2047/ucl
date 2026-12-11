@@ -162,7 +162,7 @@ unsafe fn create_d3d11_bridge(luid: Option<LUID>) -> Result<IUnknown, String> {
 
 /// `ID3D12DXVKInteropDevice` (vkd3d-proton's `vkd3d_device_vkd3d_ext.idl`): only a vkd3d-proton
 /// device answers it.
-const IID_D3D12_DXVK_INTEROP_DEVICE: windows::core::GUID = windows::core::GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
+pub(crate) const IID_D3D12_DXVK_INTEROP_DEVICE: windows::core::GUID = windows::core::GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
 
 /// The D3D12 device comes from vkd3d-proton (D3D12 on Vulkan). Its DXGI adapters are not
 /// Windows' own, and Windows' d3d11.dll dereferences null on one (a private interface it

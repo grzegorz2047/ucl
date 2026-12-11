@@ -806,6 +806,7 @@ fn host_ram_pressure_triggers_batch_eviction_wall_clock_age_and_pin_guard() {
         min_resident_secs: 30,
         skip_pinned: true,
         allow_stalled_wall_clock_emergency: false,
+        stall_exclusions: StallExclusionWindow::default(),
     };
     let host_ram = HostRamPressureConfig {
         enabled: true,
@@ -951,6 +952,7 @@ fn stalled_frame_wall_clock_aging_does_not_evict_recently_used_psos() {
         min_resident_secs: 30,
         skip_pinned: true,
         allow_stalled_wall_clock_emergency: false,
+        stall_exclusions: StallExclusionWindow::default(),
     };
     let host_ram = HostRamPressureConfig {
         enabled: true,
@@ -978,13 +980,15 @@ fn stalled_frame_wall_clock_aging_does_not_evict_recently_used_psos() {
     assert_eq!(obs1.evicted, 0);
     assert!(detached1.is_empty());
 
-    // Turn 2 at frame 100, t=140 s (120 s stalled on frame 100, 0 presents elapsed!):
+    // Turns 2-3 at frame 100, t=80 s and t=140 s (120 s stalled on frame 100, 0 presents elapsed):
     // Normal host-RAM pressure (1024 MiB >= 256 MiB critical) must NOT evict ANY of these PSOs.
-    let (obs2, detached2) = observer.evict_exact_batch_on(
-        &queue, 2, 100, 140, Some(pressure_sample(2, 50)), low_phys, &coordinator,
-    );
-    assert_eq!(obs2.evicted, 0, "120 s stalled frame must not evict recently-used PSOs: {obs2:?}");
-    assert!(detached2.is_empty());
+    for (turn, t) in [(2, 80), (3, 140)] {
+        let (obs_stalled, detached_stalled) = observer.evict_exact_batch_on(
+            &queue, turn, 100, t, Some(pressure_sample(turn, 50)), low_phys, &coordinator,
+        );
+        assert_eq!(obs_stalled.evicted, 0, "stalled frame at t={t} s must not evict PSOs: {obs_stalled:?}");
+        assert!(detached_stalled.is_empty());
+    }
     assert!(builds.iter().all(|b| b.real.load(Ordering::Acquire) != 0));
 
     // Even on a fresh observer seeing t=140 s on its first turn at frame 100, PSOs used or
@@ -995,13 +999,31 @@ fn stalled_frame_wall_clock_aging_does_not_evict_recently_used_psos() {
     // even if its `last_use_frame` were older than 8 frames.
     assert!(!candidate_is_old_enough(100, 140, 50, 100, 10, 10, limits, clock));
 
-    // Once frames actually advance past the 8-frame floor (frame 112), wall-clock aging resumes
-    // and evicts idle pipelines cleanly.
-    let (obs3, detached3) = observer.evict_exact_batch_on(
-        &queue, 3, 112, 150, Some(pressure_sample(3, 50)), low_phys, &coordinator,
+    // Turn 4 (first advancing present after the 120 s stall: frame 101 at t=142 s):
+    // Elapsed stall wall time must NOT purge pre-stall pipelines (even build[2], whose per-pipeline
+    // `unused_frames` is 21 >= 8 from before the stall!).
+    let (obs4, detached4) = observer.evict_exact_batch_on(
+        &queue, 4, 101, 142, Some(pressure_sample(4, 50)), low_phys, &coordinator,
     );
-    assert_eq!(obs3.evicted, 3, "advancing >= 8 frames should re-enable wall-clock eviction: {obs3:?}");
-    assert_eq!(detached3.len(), 3);
+    assert_eq!(obs4.evicted, 0, "first advancing present after stall must not purge PSOs: {obs4:?}");
+    assert!(detached4.is_empty());
+
+    // Turn 5 (frame 107 at t=205 s): 63 s elapsed since stall exit, but only 7 advancing presents
+    // since the stalled frame (< STALL_RECOVERY_GRACE_FRAMES = 8), so grace still holds eviction.
+    let (obs5, detached5) = observer.evict_exact_batch_on(
+        &queue, 5, 107, 205, Some(pressure_sample(5, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs5.evicted, 0, "post-stall frame grace (<8 presents) must hold eviction: {obs5:?}");
+    assert!(detached5.is_empty());
+
+    // Turn 6 (frame 112 at t=205 s): once advancing presents clear the 8-frame recovery grace AND
+    // post-stall wall time clears the 60 s idle threshold (205 - 142 = 63 s >= 60 s), wall-clock
+    // eviction resumes normally.
+    let (obs6, detached6) = observer.evict_exact_batch_on(
+        &queue, 6, 112, 205, Some(pressure_sample(6, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs6.evicted, 3, "clearing recovery grace + idle threshold should resume eviction: {obs6:?}");
+    assert_eq!(detached6.len(), 3);
 
     // Critical host-memory emergency (< 256 MiB available physical RAM or >= 95% commit) still
     // permits wall-clock-only fallback during a stalled frame to prevent OOM.
@@ -1016,10 +1038,300 @@ fn stalled_frame_wall_clock_aging_does_not_evict_recently_used_psos() {
         commit_limit: 24_000 << 20,
     })));
     assert!(!is_critical_host_emergency(low_phys));
-    let emergency_clock = effective_clock_for_turn(clock, true, true);
+    let mut stalled_window = StallExclusionWindow::default();
+    stalled_window.record_span(20, 140);
+    let emergency_clock = effective_clock_for_turn(clock, true, stalled_window, true);
     assert!(candidate_is_old_enough(100, 140, 100, 100, 10, 10, limits, emergency_clock));
 
-    for owner in detached3 {
+    for owner in detached6 {
+        owner.retire();
+    }
+    for build in &builds {
+        if let Some(token) = build.eviction_token() {
+            assert!(build.clear_eviction_token(&token));
+            assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+            assert!(coordinator.evicted.retire(&token));
+        }
+        build.candidate_queued.store(false, Ordering::Release);
+        release(build.real.swap(0, Ordering::AcqRel));
+    }
+    drop(builds);
+    drop(recipes);
+    assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+}
+
+#[test]
+fn stall_recovery_does_not_charge_stall_wall_time_on_first_advancing_burst() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = [
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+    ];
+    let queue = CandidateQueue::<Build, 8>::new();
+    let mut builds = Vec::new();
+    let mut recipes = Vec::new();
+    for value in &mut native {
+        let raw = value as *mut RebuildFakePso as usize;
+        let recipe = Recipe::new(move || raw);
+        let build = completed_recipe_build_as(&recipe, PipelineKind::Compute);
+        builds.push(build);
+        recipes.push(recipe);
+    }
+
+    // builds[0]: used 20 frames before frame 100 right as the stall begins (t=20 s).
+    builds[0].completed_frame.store(50, Ordering::Relaxed);
+    builds[0].completed_secs.store(20, Ordering::Relaxed);
+    builds[0].last_use_frame.store(80, Ordering::Relaxed);
+    builds[0].last_use_secs.store(20, Ordering::Relaxed);
+    note_eviction_candidate_identity_on(&builds[0], &queue);
+
+    // builds[1]: completed and used AFTER stall recovery (at frame 115, t=170 s).
+    builds[1].completed_frame.store(115, Ordering::Relaxed);
+    builds[1].completed_secs.store(170, Ordering::Relaxed);
+    builds[1].last_use_frame.store(115, Ordering::Relaxed);
+    builds[1].last_use_secs.store(170, Ordering::Relaxed);
+
+    let config = PressureAdmissionConfig {
+        enabled: true,
+        max_sample_age_turns: 0,
+        max_evictions_per_turn: 4,
+        ..Default::default()
+    };
+    let limits = EvictionSelectionLimits {
+        max_scan: 8,
+        max_select: 8,
+        min_unused_frames: 600,
+        min_resident_frames: 60,
+    };
+    let clock = EvictionClockPolicy {
+        min_unused_secs: 60,
+        min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+        min_resident_secs: 30,
+        skip_pinned: true,
+        allow_stalled_wall_clock_emergency: false,
+        stall_exclusions: StallExclusionWindow::default(),
+    };
+    let host_ram = HostRamPressureConfig {
+        enabled: true,
+        avail_phys_enter_bytes: 2048 << 20,
+        avail_phys_exit_bytes: 3072 << 20,
+        sys_commit_enter_bp: 8_500,
+        sys_commit_exit_bp: 7_500,
+    };
+    let mut observer = PressureObserver::new(config, limits)
+        .unwrap()
+        .with_clock_policy(clock)
+        .with_host_ram(host_ram);
+    let coordinator = RestorationCoordinator::<8, 8>::new(1).unwrap();
+    let low_phys = Some(HostRamSample {
+        avail_phys: 1024 << 20,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    });
+
+    // Turn 1 (frame 100, t=20 s) -> Turn 2 (frame 100, t=140 s): 120 s stall.
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 1, 100, 20, Some(pressure_sample(1, 50)), low_phys, &coordinator).0.evicted,
+        0
+    );
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 2, 100, 140, Some(pressure_sample(2, 50)), low_phys, &coordinator).0.evicted,
+        0
+    );
+
+    // Turn 3 (first advancing turn after stall, jumping straight to frame 112 at t=150 s):
+    // Even though 12 presents occurred in a post-stall burst, the excluded stall span [20, 150]
+    // prevents stalled wall time from being charged against builds[0].
+    let (obs3, detached3) = observer.evict_exact_batch_on(
+        &queue, 3, 112, 150, Some(pressure_sample(3, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs3.evicted, 0, "first advancing burst after stall must not charge stalled wall time: {obs3:?}");
+    assert!(detached3.is_empty());
+
+    // Queue post-stall pipeline builds[1] (used at frame 115, t=170 s).
+    note_eviction_candidate_identity_on(&builds[1], &queue);
+
+    // Turn 4 (frame 130, t=209 s -> 59 s after recovery at 150 s): still below 60 s idle.
+    let (obs4, detached4) = observer.evict_exact_batch_on(
+        &queue, 4, 130, 209, Some(pressure_sample(4, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs4.evicted, 0, "59 s post-stall must remain below 60 s idle threshold: {obs4:?}");
+    assert!(detached4.is_empty());
+
+    // Turn 5 (frame 140, t=210 s -> 60 s after recovery at 150 s): pre-stall builds[0] evicts,
+    // while post-stall builds[1] (only 40 s idle since t=170 s) remains resident.
+    let (obs5, detached5) = observer.evict_exact_batch_on(
+        &queue, 5, 140, 210, Some(pressure_sample(5, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs5.evicted, 1, "only pre-stall pipeline should evict at 60 s post-recovery: {obs5:?}");
+    assert_eq!(detached5.len(), 1);
+    assert_eq!(builds[0].real.load(Ordering::Acquire), 0);
+    assert_ne!(builds[1].real.load(Ordering::Acquire), 0);
+
+    // Turn 6 (frame 150, t=230 s -> 60 s after builds[1] at t=170 s): builds[1] now evicts too.
+    let (obs6, detached6) = observer.evict_exact_batch_on(
+        &queue, 6, 150, 230, Some(pressure_sample(6, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs6.evicted, 1, "post-stall pipeline should age on its own timestamp: {obs6:?}");
+    assert_eq!(detached6.len(), 1);
+    assert_eq!(builds[1].real.load(Ordering::Acquire), 0);
+
+    for owner in detached5.into_iter().chain(detached6) {
+        owner.retire();
+    }
+    for build in &builds {
+        if let Some(token) = build.eviction_token() {
+            assert!(build.clear_eviction_token(&token));
+            assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+            assert!(coordinator.evicted.retire(&token));
+        }
+        build.candidate_queued.store(false, Ordering::Release);
+        release(build.real.swap(0, Ordering::AcqRel));
+    }
+    drop(builds);
+    drop(recipes);
+    assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+}
+
+#[test]
+fn brief_hitch_preserves_pre_stall_idle_age_while_long_stall_protects_recent_psos() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = [
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+    ];
+    let queue = CandidateQueue::<Build, 8>::new();
+    let mut builds = Vec::new();
+    let mut recipes = Vec::new();
+    for value in &mut native {
+        let raw = value as *mut RebuildFakePso as usize;
+        let recipe = Recipe::new(move || raw);
+        let build = completed_recipe_build_as(&recipe, PipelineKind::Compute);
+        builds.push(build);
+        recipes.push(recipe);
+    }
+
+    // builds[0]: used long before a brief 2 s compile hitch (55 s pre-stall idle age by t=65 s).
+    builds[0].completed_frame.store(10, Ordering::Relaxed);
+    builds[0].completed_secs.store(10, Ordering::Relaxed);
+    builds[0].last_use_frame.store(20, Ordering::Relaxed);
+    builds[0].last_use_secs.store(10, Ordering::Relaxed);
+    note_eviction_candidate_identity_on(&builds[0], &queue);
+
+    // builds[1]: active right before a long 120 s shader-compile stall at frame 110, t=74 s.
+    builds[1].completed_frame.store(100, Ordering::Relaxed);
+    builds[1].completed_secs.store(74, Ordering::Relaxed);
+    builds[1].last_use_frame.store(110, Ordering::Relaxed);
+    builds[1].last_use_secs.store(74, Ordering::Relaxed);
+
+    let config = PressureAdmissionConfig {
+        enabled: true,
+        max_sample_age_turns: 0,
+        max_evictions_per_turn: 4,
+        ..Default::default()
+    };
+    let limits = EvictionSelectionLimits {
+        max_scan: 8,
+        max_select: 8,
+        min_unused_frames: 600,
+        min_resident_frames: 60,
+    };
+    let clock = EvictionClockPolicy {
+        min_unused_secs: 60,
+        min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+        min_resident_secs: 30,
+        skip_pinned: true,
+        allow_stalled_wall_clock_emergency: false,
+        stall_exclusions: StallExclusionWindow::default(),
+    };
+    let host_ram = HostRamPressureConfig {
+        enabled: true,
+        avail_phys_enter_bytes: 2048 << 20,
+        avail_phys_exit_bytes: 3072 << 20,
+        sys_commit_enter_bp: 8_500,
+        sys_commit_exit_bp: 7_500,
+    };
+    let mut observer = PressureObserver::new(config, limits)
+        .unwrap()
+        .with_clock_policy(clock)
+        .with_host_ram(host_ram);
+    let coordinator = RestorationCoordinator::<8, 8>::new(1).unwrap();
+    let low_phys = Some(HostRamSample {
+        avail_phys: 1024 << 20,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    });
+
+    // Turn 1 (frame 100, t=65 s): builds[0] has 55 s active idle age (< 60 s).
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 1, 100, 65, Some(pressure_sample(1, 50)), low_phys, &coordinator).0.evicted,
+        0
+    );
+    // Turn 2 (frame 100, t=67 s): brief 2 s compile hitch -> stalled span [65, 67], suppressed.
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 2, 100, 67, Some(pressure_sample(2, 50)), low_phys, &coordinator).0.evicted,
+        0
+    );
+    // Turn 3 (frame 101, t=69 s): stall exit -> span extends to [65, 69] (4 s excluded); grace holds.
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 3, 101, 69, Some(pressure_sample(3, 50)), low_phys, &coordinator).0.evicted,
+        0
+    );
+    // Turn 4 (frame 108, t=73 s): grace cleared; active age = (73 - 10) - 4 = 59 s (< 60 s).
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 4, 108, 73, Some(pressure_sample(4, 50)), low_phys, &coordinator).0.evicted,
+        0,
+        "4 s hitch span must still be excluded from wall-clock age"
+    );
+
+    // Queue builds[1] (active right at frame 110, t=74 s).
+    note_eviction_candidate_identity_on(&builds[1], &queue);
+
+    // Turn 5 (frame 110, t=74 s): builds[0] active age = (74 - 10) - 4 = 60 s -> evicts after
+    // only 5 s post-hitch instead of resetting its 55 s of legitimate pre-stall idle age!
+    let (obs5, detached5) = observer.evict_exact_batch_on(
+        &queue, 5, 110, 74, Some(pressure_sample(5, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs5.evicted, 1, "brief 2 s hitch must preserve 55 s pre-stall idle age: {obs5:?}");
+    assert_eq!(builds[0].real.load(Ordering::Acquire), 0);
+    assert_ne!(builds[1].real.load(Ordering::Acquire), 0);
+
+    // Turn 6 (frame 110, t=194 s): genuine 120 s shader-compile pause on frame 110 -> span [74, 194].
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 6, 110, 194, Some(pressure_sample(6, 50)), low_phys, &coordinator).0.evicted,
+        0
+    );
+    // Turn 7 (frame 122, t=196 s): stall exit with 12-frame burst -> span [74, 196] (122 s excluded).
+    // builds[1] active age = (196 - 74) - 122 = 0 s -> protected!
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 7, 122, 196, Some(pressure_sample(7, 50)), low_phys, &coordinator).0.evicted,
+        0,
+        "120 s compile pause must not evict recently active pipeline on recovery burst"
+    );
+    // Turn 8 (frame 140, t=255 s): 59 s active since recovery -> still protected!
+    assert_eq!(
+        observer.evict_exact_batch_on(&queue, 8, 140, 255, Some(pressure_sample(8, 50)), low_phys, &coordinator).0.evicted,
+        0,
+        "recently active pipeline must remain protected for full min_unused_secs after long stall"
+    );
+    // Turn 9 (frame 150, t=256 s): 60 s active since recovery -> evicts cleanly!
+    let (obs9, detached9) = observer.evict_exact_batch_on(
+        &queue, 9, 150, 256, Some(pressure_sample(9, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs9.evicted, 1, "pipeline should evict once full 60 s active idle elapses: {obs9:?}");
+    assert_eq!(builds[1].real.load(Ordering::Acquire), 0);
+
+    // Verify StallExclusionWindow handles multiple hitches, bounded coalescing, and pruning.
+    let mut window = StallExclusionWindow::default();
+    for i in 0..=(MAX_STALL_SPANS as u64) {
+        let s = 10 + i * 10;
+        window.record_span(s, s + 2);
+    }
+    assert!(window.excluded_secs(0, 200) >= (MAX_STALL_SPANS as u64 + 1) * 2);
+    window.prune(600, MAX_BACKOFF_UNUSED_SECS);
+    assert_eq!(window, StallExclusionWindow::default());
+
+    for owner in detached5.into_iter().chain(detached9) {
         owner.retire();
     }
     for build in &builds {

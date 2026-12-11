@@ -274,6 +274,102 @@ pub(super) struct EvictionSelectionLimits {
 /// pipeline outside a critical host-memory emergency.
 pub(super) const DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES: u64 = 8;
 
+/// Maximum number of disjoint stalled wall-clock spans retained in [`StallExclusionWindow`].
+pub(super) const MAX_STALL_SPANS: usize = 8;
+
+/// Bounded, sorted set of disjoint stalled wall-clock spans `[start_secs, end_secs]` excluded
+/// from pipeline wall-clock idle/resident aging.
+///
+/// Recording stalled spans rather than advancing a global wall-clock anchor ensures a brief
+/// compile hitch excludes only the stalled duration (preserving legitimate pre-stall idle age),
+/// while a long stall still protects pipelines active right before or during the stall for the
+/// full `min_unused_secs` after presents resume.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct StallExclusionWindow {
+    spans: [(u64, u64); MAX_STALL_SPANS],
+    len: usize,
+}
+
+impl StallExclusionWindow {
+    pub(super) fn record_span(&mut self, start_secs: u64, end_secs: u64) {
+        if end_secs <= start_secs {
+            return;
+        }
+        if self.len > 0 {
+            let last = &mut self.spans[self.len - 1];
+            if start_secs <= last.1 {
+                last.0 = last.0.min(start_secs);
+                last.1 = last.1.max(end_secs);
+                while self.len >= 2 && self.spans[self.len - 1].0 <= self.spans[self.len - 2].1 {
+                    let merged_start = self.spans[self.len - 2].0.min(self.spans[self.len - 1].0);
+                    let merged_end = self.spans[self.len - 2].1.max(self.spans[self.len - 1].1);
+                    self.spans[self.len - 2] = (merged_start, merged_end);
+                    self.spans[self.len - 1] = (0, 0);
+                    self.len -= 1;
+                }
+                return;
+            }
+        }
+        if self.len == MAX_STALL_SPANS {
+            // Coalesce the adjacent pair with the smallest active gap so bounded capacity never
+            // wipes pre-stall idle age or under-protects recent stalls.
+            let mut merge_idx = 0;
+            let mut smallest_gap = u64::MAX;
+            for (i, pair) in self.spans[..self.len].windows(2).enumerate() {
+                let gap = pair[1].0.saturating_sub(pair[0].1);
+                if gap < smallest_gap {
+                    smallest_gap = gap;
+                    merge_idx = i;
+                }
+            }
+            self.spans[merge_idx].1 = self.spans[merge_idx + 1].1;
+            self.spans.copy_within((merge_idx + 2)..self.len, merge_idx + 1);
+            self.spans[self.len - 1] = (0, 0);
+            self.len -= 1;
+        }
+        self.spans[self.len] = (start_secs, end_secs);
+        self.len += 1;
+    }
+
+    pub(super) fn excluded_secs(&self, since_secs: u64, now_secs: u64) -> u64 {
+        if now_secs <= since_secs {
+            return 0;
+        }
+        let mut total = 0u64;
+        for &(start, end) in &self.spans[..self.len] {
+            let lo = since_secs.max(start);
+            let hi = now_secs.min(end);
+            total = total.saturating_add(hi.saturating_sub(lo));
+        }
+        total
+    }
+
+    pub(super) fn active_age_secs(&self, now_secs: u64, since_secs: u64) -> u64 {
+        conservative_frame_age(now_secs, since_secs)
+            .saturating_sub(self.excluded_secs(since_secs, now_secs))
+    }
+
+    /// Discard leading spans whose post-span active time already reaches `active_horizon_secs`:
+    /// any timestamp before such a span already has at least `active_horizon_secs` of active age.
+    pub(super) fn prune(&mut self, now_secs: u64, active_horizon_secs: u64) {
+        let mut drop_count = 0;
+        while drop_count < self.len {
+            let end = self.spans[drop_count].1;
+            if self.active_age_secs(now_secs, end) >= active_horizon_secs {
+                drop_count += 1;
+            } else {
+                break;
+            }
+        }
+        if drop_count > 0 {
+            let remaining = self.len - drop_count;
+            self.spans.copy_within(drop_count..self.len, 0);
+            self.spans[remaining..self.len].fill((0, 0));
+            self.len = remaining;
+        }
+    }
+}
+
 /// Optional wall-clock idle/resident gates and pin-skip policy layered over `EvictionSelectionLimits`.
 /// Default is all zeros / `false` (strict frame-only legacy behavior).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -285,6 +381,8 @@ pub(super) struct EvictionClockPolicy {
     /// True only during critical host-RAM (`< 256 MiB` available physical) or hard system-commit
     /// (`>= 95%`) emergencies, allowing wall-clock-only eviction to bypass the frame-advance floor.
     pub(super) allow_stalled_wall_clock_emergency: bool,
+    /// Recent stalled wall-clock spans excluded from wall-clock idle/resident age once frames resume.
+    pub(super) stall_exclusions: StallExclusionWindow,
 }
 
 /// Check whether a resident pipeline is old enough to evict under either frame age or wall-clock
@@ -304,8 +402,17 @@ pub(super) fn candidate_is_old_enough(
 ) -> bool {
     let unused_frames = conservative_frame_age(now_frame, last_use_frame);
     let resident_frames = conservative_frame_age(now_frame, completed_frame);
-    let unused_secs = conservative_frame_age(now_secs, last_use_secs);
-    let resident_secs = conservative_frame_age(now_secs, completed_secs);
+    let (unused_secs, resident_secs) = if clock.allow_stalled_wall_clock_emergency {
+        (
+            conservative_frame_age(now_secs, last_use_secs),
+            conservative_frame_age(now_secs, completed_secs),
+        )
+    } else {
+        (
+            clock.stall_exclusions.active_age_secs(now_secs, last_use_secs),
+            clock.stall_exclusions.active_age_secs(now_secs, completed_secs),
+        )
+    };
 
     let frame_floor = if clock.allow_stalled_wall_clock_emergency {
         0

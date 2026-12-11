@@ -33,7 +33,7 @@ impl Default for PressureAdmissionConfig {
 /// Restoration within this window (seconds) after eviction counts as a quick rehydrate miss
 /// and drives adaptive idle-age backoff so alternating world PSOs cannot thrash.
 pub(super) const REHYDRATE_QUICK_MISS_WINDOW_SECS: u64 = 120;
-const MAX_BACKOFF_UNUSED_SECS: u64 = 300;
+pub(super) const MAX_BACKOFF_UNUSED_SECS: u64 = 300;
 const MAX_BACKOFF_UNUSED_FRAMES: u64 = 2_400;
 const QUICK_MISS_BACKOFF_STEP: u64 = 2;
 
@@ -51,6 +51,9 @@ pub(super) const CRITICAL_HOST_PHYS_BYTES: u64 = 256 << 20;
 /// Critical system-commit ratio (`95%`) above which wall-clock-only eviction may bypass the
 /// frame-advance floor during a stalled frame to avoid imminent commit-wall OOM.
 pub(super) const CRITICAL_SYS_COMMIT_BP: u16 = 9_500;
+/// Number of advancing presents required after a stalled period before wall-clock eviction may
+/// resume (outside a critical host-memory emergency).
+pub(super) const STALL_RECOVERY_GRACE_FRAMES: u64 = DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES;
 
 pub(super) fn is_critical_host_emergency(host_ram: Option<HostRamSample>) -> bool {
     let Some(h) = host_ram else {
@@ -65,20 +68,23 @@ pub(super) fn is_critical_host_emergency(host_ram: Option<HostRamSample>) -> boo
 
 pub(super) fn effective_clock_for_turn(
     mut clock: EvictionClockPolicy,
-    frame_stalled: bool,
+    wall_clock_suppressed: bool,
+    stall_exclusions: StallExclusionWindow,
     critical_emergency: bool,
 ) -> EvictionClockPolicy {
     if critical_emergency {
         clock.allow_stalled_wall_clock_emergency = true;
-    } else if frame_stalled {
-        // Frame counter did not advance since the previous accepted policy turn (loading or
-        // compile stall): suspend wall-clock aging so stalled wall time cannot purge active
-        // scene pipelines.
+        clock.stall_exclusions = StallExclusionWindow::default();
+    } else if wall_clock_suppressed {
+        // Frame counter is stalled or still inside the post-stall advancing-present grace window:
+        // suspend wall-clock aging so stalled wall time cannot purge active scene pipelines.
         clock.min_unused_secs = 0;
         clock.min_resident_secs = 0;
         clock.allow_stalled_wall_clock_emergency = false;
+        clock.stall_exclusions = stall_exclusions;
     } else {
         clock.allow_stalled_wall_clock_emergency = false;
+        clock.stall_exclusions = stall_exclusions;
     }
     clock
 }
@@ -350,7 +356,10 @@ pub(super) struct PressureObserver {
     pub(super) clock: EvictionClockPolicy,
     last_quick_misses: u64,
     last_policy_frame: Option<u64>,
+    last_policy_secs: Option<u64>,
     turn_frame_stalled: bool,
+    stall_recovery_until_frame: Option<u64>,
+    stall_exclusions: StallExclusionWindow,
     pub(super) held: Vec<HeldEvictionCandidate>,
     pub(super) work_budget_turn: Option<u64>,
     pub(super) scans_issued: usize,
@@ -372,7 +381,10 @@ impl PressureObserver {
             clock: EvictionClockPolicy::default(),
             last_quick_misses: 0,
             last_policy_frame: None,
+            last_policy_secs: None,
             turn_frame_stalled: false,
+            stall_recovery_until_frame: None,
+            stall_exclusions: StallExclusionWindow::default(),
             work_budget_turn: None,
             scans_issued: 0,
             attempts_issued: 0,
@@ -524,6 +536,41 @@ impl PressureObserver {
         ).0
     }
 
+    fn note_policy_turn_progress(&mut self, frame: u64, now_secs: u64) {
+        let was_stalled = self.turn_frame_stalled;
+        let frame_stalled = self.last_policy_frame.is_some_and(|prev| frame <= prev);
+        let prev_secs = self.last_policy_secs;
+        self.turn_frame_stalled = frame_stalled;
+        self.last_policy_frame = Some(frame);
+        self.last_policy_secs = Some(prev_secs.map_or(now_secs, |prev| prev.max(now_secs)));
+        if frame_stalled {
+            // Stalled period: exclude only the stalled interval from wall-clock aging (preserving
+            // pre-stall idle age) and arm the post-stall advancing-present grace window.
+            if let Some(prev) = prev_secs {
+                self.stall_exclusions.record_span(prev, now_secs);
+            }
+            self.stall_recovery_until_frame = Some(frame.saturating_add(STALL_RECOVERY_GRACE_FRAMES));
+        } else {
+            if let Some(prev) = prev_secs.filter(|_| was_stalled) {
+                // First advancing present turn after a stall: exclude the stall-exit interval too
+                // so stall duration up through recovery is never charged against pre-stall PSOs.
+                self.stall_exclusions.record_span(prev, now_secs);
+            }
+            if self.stall_recovery_until_frame.is_some_and(|until| frame >= until) {
+                self.stall_recovery_until_frame = None;
+            }
+        }
+        let horizon = MAX_BACKOFF_UNUSED_SECS
+            .max(self.clock.min_unused_secs)
+            .max(self.clock.min_resident_secs);
+        self.stall_exclusions.prune(now_secs, horizon);
+    }
+
+    fn wall_clock_aging_suppressed(&self, frame: u64) -> bool {
+        self.turn_frame_stalled
+            || self.stall_recovery_until_frame.is_some_and(|until| frame < until)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn observe_on_with_attempt<const N: usize>(
         &mut self,
@@ -546,8 +593,7 @@ impl PressureObserver {
             self.work_budget_turn = Some(turn);
             self.scans_issued = 0;
             self.attempts_issued = 0;
-            self.turn_frame_stalled = self.last_policy_frame.is_some_and(|prev| prev == frame);
-            self.last_policy_frame = Some(frame);
+            self.note_policy_turn_progress(frame, now_secs);
         }
 
         // Conserve exact weak identities until this one-scan backlog returns to the journal.
@@ -591,7 +637,8 @@ impl PressureObserver {
         after_drain();
         let effective_clock = effective_clock_for_turn(
             self.clock,
-            self.turn_frame_stalled,
+            self.wall_clock_aging_suppressed(frame),
+            self.stall_exclusions,
             is_critical_host_emergency(host_ram),
         );
         let (selected, deferred) =
@@ -701,6 +748,7 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
             min_resident_secs: 30,
             skip_pinned: true,
             allow_stalled_wall_clock_emergency: false,
+            stall_exclusions: StallExclusionWindow::default(),
         };
         let host_ram = HostRamPressureConfig {
             enabled: true,
