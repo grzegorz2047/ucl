@@ -109,7 +109,7 @@ pub(super) fn build_graphics_in_process(
         "Shader preparation: graphics pipelines done in-process in {:.0} s: {made} made ({verified} previously verified), 0 failed; driver blobs: {from_disk} from disk, {kept} kept",
         t0.elapsed().as_secs_f64(),
     );
-    let (compiled, reused) = graphics_compiled_reused(made, verified, from_disk, kept);
+    let (compiled, reused) = graphics_compiled_reused(made, verified, from_disk as usize, kept as usize);
     Ok(PhaseSummary { compiled, reused, skipped: 0, failed: 0, first_error: None })
 }
 

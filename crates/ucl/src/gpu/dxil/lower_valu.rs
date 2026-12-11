@@ -109,7 +109,7 @@ fn rcp_feeds_round(cfg: &super::cfg::Cfg, start_block: usize, start_pos: usize, 
         }
         pops += 1;
         let blk = &cfg.blocks[blk_idx];
-        let mut cur_v = v;
+        let cur_v = v;
         let mut cur_depth = depth;
         let mut killed = false;
         for idx in pos..blk.insts.len() {

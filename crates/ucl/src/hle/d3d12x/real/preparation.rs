@@ -190,7 +190,6 @@ fn parse_pe_identity_fields(bytes: &[u8]) -> (u32, u32, u32) {
 }
 
 fn probe_pe_module_reader(file_size: u64, reader: &mut impl std::io::Read) -> Option<Vkd3dModuleIdentity> {
-    use std::io::Read;
     if file_size == 0 {
         return None;
     }
