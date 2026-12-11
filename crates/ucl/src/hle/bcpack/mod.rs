@@ -54,15 +54,26 @@ pub fn can_decode(mode: u8) -> bool {
     block_size(mode).is_some()
 }
 
+/// Unpack a stream of `mode` into `dst` (whose length must be a non-zero multiple of the mode's
+/// block size), reusing caller-owned `scratch` for intermediate rANS lane records.
+pub fn decode_into(mode: u8, src: &[u8], dst: &mut [u8], scratch: &mut Vec<u8>) -> Result<(), Error> {
+    let block = block_size(mode).ok_or(Error::Unsupported)?;
+    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+        return Err(Error::OutputSize);
+    }
+    victory::decode_with_scratch(mode, src, dst, victory::Tables::builtin(), scratch)
+        .map_err(|e| Error::Decode(e.0))
+}
+
 /// Unpack a stream of `mode` to its `out_len` bytes of BCn blocks.
 pub fn decode(mode: u8, src: &[u8], out_len: usize) -> Result<Vec<u8>, Error> {
     let block = block_size(mode).ok_or(Error::Unsupported)?;
-    if out_len == 0 || out_len % block != 0 {
+    if out_len == 0 || !out_len.is_multiple_of(block) {
         return Err(Error::OutputSize);
     }
     let mut out = vec![0u8; out_len];
-    victory::decode(mode, src, &mut out, victory::Tables::builtin())
-        .map_err(|e| Error::Decode(e.0))?;
+    let mut scratch = Vec::new();
+    decode_into(mode, src, &mut out, &mut scratch)?;
     Ok(out)
 }
 

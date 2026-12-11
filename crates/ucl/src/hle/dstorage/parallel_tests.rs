@@ -437,11 +437,15 @@ fn budget_retires_ready_error_and_payload_without_worker_notification() {
                 seq: 0,
                 req: request,
                 file: None,
+                dest_pages: None,
+                dest_on_stack: false,
             },
             InFlightTask {
                 seq: 1,
                 req: request,
                 file: None,
+                dest_pages: None,
+                dest_on_stack: false,
             },
         ]);
         pipeline.completed.insert(0, Err(E_FILE_HANDLE));
@@ -846,4 +850,587 @@ fn default_pool_sizing_scales_workers_and_staging_budget_by_ram_and_cpus() {
     assert_eq!(default_pool_sizing(24, 16), (6, 48));
     assert_eq!(default_pool_sizing(32, 24), (8, 64));
     assert_eq!(default_pool_sizing(16, 1), (1, 32));
+}
+
+fn bcpack_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/data/bcpack")
+            .join(name),
+    )
+    .expect("read bcpack test fixture")
+}
+
+impl TestFile {
+    fn from_raw_chunks(chunks: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        static NEXT_RAW_FILE: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ucl-dstorage-raw-{}-{}.bin",
+            std::process::id(),
+            NEXT_RAW_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut test_file = Self {
+            raw: null_mut(),
+            path,
+            chunks: Vec::new(),
+        };
+        let mut file = std::fs::File::create(&test_file.path).unwrap();
+        let mut offset = 0u64;
+        for bytes in chunks {
+            file.write_all(&bytes).unwrap();
+            let len = bytes.len() as u32;
+            test_file.chunks.push((offset, len, len));
+            offset += u64::from(len);
+        }
+        drop(file);
+        let wide: Vec<_> = test_file
+            .path
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        assert_eq!(
+            unsafe { factory_open_file(null_mut(), wide.as_ptr(), &IID_FILE, &mut test_file.raw) },
+            S_OK
+        );
+        test_file
+    }
+
+    fn custom_request(
+        &self,
+        chunk: usize,
+        options: u64,
+        destination: usize,
+        dest_size: u32,
+        intermediate_size: u32,
+        tag: u64,
+    ) -> [u8; REQUEST_BYTES] {
+        let (offset, src_len, _) = self.chunks[chunk];
+        let mut bytes = [0u8; REQUEST_BYTES];
+        bytes[0..8].copy_from_slice(&options.to_le_bytes());
+        bytes[8..16].copy_from_slice(&(destination as u64).to_le_bytes());
+        bytes[0x18..0x1c].copy_from_slice(&dest_size.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&(self.raw as u64).to_le_bytes());
+        bytes[0x28..0x30].copy_from_slice(&offset.to_le_bytes());
+        bytes[0x30..0x34].copy_from_slice(&src_len.to_le_bytes());
+        bytes[0x34..0x38].copy_from_slice(&intermediate_size.to_le_bytes());
+        bytes[0x38..0x40].copy_from_slice(&tag.to_le_bytes());
+        bytes
+    }
+}
+
+#[test]
+fn parallel_bcpack_worker_pool_dispatch_below_normal_priority_and_two_stage_correctness() {
+    with_deadline(|| {
+        // Use BC4 (8-byte blocks) and BC7 (16-byte blocks) so parallel test execution never
+        // perturbs `stats().bcpack_unpacked["BC1"]` asserted by `bcpack_bc1_requests_through_the_queue`.
+        let bc4_src = bcpack_fixture("bc4-16-1.bin");
+        let bc7_src = bcpack_fixture("bc7-8192-3.bin");
+        let bc4_len = 16 * 8;
+        let bc7_len = 8192 * 8;
+        let expected_bc4 = crate::hle::bcpack::decode(4, &bc4_src, bc4_len).unwrap();
+        let expected_bc7 = crate::hle::bcpack::decode(7, &bc7_src, bc7_len).unwrap();
+
+        // Pad BC7 stream with ignored trailing zeroes so zlib compresses strictly smaller than
+        // intermediate_size, exercising exact two-stage (intermediate_size != 0) as well as 0.
+        let mut bc7_padded = bc7_src.clone();
+        bc7_padded.resize(bc7_src.len() + 2048, 0);
+        let bc7_zipped_exact = miniz_oxide::deflate::compress_to_vec_zlib(&bc7_padded, 6);
+        assert!(bc7_zipped_exact.len() < bc7_padded.len());
+        let bc7_zipped_lenient = miniz_oxide::deflate::compress_to_vec_zlib(&bc7_src, 6);
+
+        let file = TestFile::from_raw_chunks([bc4_src, bc7_src, bc7_zipped_exact, bc7_zipped_lenient]);
+        let mut out_bc4 = vec![0u8; bc4_len];
+        let mut out_bc7 = vec![0u8; bc7_len];
+        let mut out_zlib_exact = vec![0u8; bc7_len];
+        let mut out_zlib_lenient = vec![0u8; bc7_len];
+
+        let pool = test_pool(2, TEST_BUDGET);
+        let queue = TestQueue::new(Some(pool.clone()), None);
+        let status = TestStatus::new(1);
+
+        let bc4_opt = 4u64 << BCPACK_SHIFT;
+        let bc7_opt = 7u64 << BCPACK_SHIFT;
+        unsafe {
+            queue.enqueue(&file.custom_request(0, bc4_opt, out_bc4.as_mut_ptr() as usize, bc4_len as u32, 0, 1));
+            queue.enqueue(&file.custom_request(1, bc7_opt, out_bc7.as_mut_ptr() as usize, bc7_len as u32, 0, 2));
+            queue.enqueue(&file.custom_request(
+                2,
+                ZLIB_BIT | bc7_opt,
+                out_zlib_exact.as_mut_ptr() as usize,
+                bc7_len as u32,
+                bc7_padded.len() as u32,
+                3,
+            ));
+            queue.enqueue(&file.custom_request(
+                3,
+                ZLIB_BIT | bc7_opt,
+                out_zlib_lenient.as_mut_ptr() as usize,
+                bc7_len as u32,
+                0,
+                4,
+            ));
+        }
+        queue.status(&status, 0);
+        queue.submit();
+
+        assert_eq!(status.wait(0), S_OK);
+        assert_eq!(out_bc4, expected_bc4);
+        assert_eq!(out_bc7, expected_bc7);
+        assert_eq!(out_zlib_exact, expected_bc7);
+        assert_eq!(out_zlib_lenient, expected_bc7);
+
+        let metrics = pool.metrics();
+        assert_eq!(metrics.bcpack_jobs, 4);
+        assert_eq!(metrics.jobs_completed, 4);
+        assert_eq!(metrics.current_staging_bytes, 0);
+        assert_eq!(
+            metrics.worker_priority,
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            "DirectStorage decompression workers must run at THREAD_PRIORITY_BELOW_NORMAL"
+        );
+
+        // On a 1-worker pool, back-to-back BCPack tasks reuse the worker's scratch allocation.
+        let single_pool = test_pool(1, TEST_BUDGET);
+        let single_queue = TestQueue::new(Some(single_pool.clone()), None);
+        let single_status = TestStatus::new(1);
+        let mut r1 = vec![0u8; bc7_len];
+        let mut r2 = vec![0u8; bc7_len];
+        unsafe {
+            single_queue.enqueue(&file.custom_request(1, bc7_opt, r1.as_mut_ptr() as usize, bc7_len as u32, 0, 10));
+            single_queue.enqueue(&file.custom_request(1, bc7_opt, r2.as_mut_ptr() as usize, bc7_len as u32, 0, 11));
+        }
+        single_queue.status(&single_status, 0);
+        single_queue.submit();
+        assert_eq!(single_status.wait(0), S_OK);
+        assert_eq!(r1, expected_bc7);
+        assert_eq!(r2, expected_bc7);
+        assert_eq!(single_pool.metrics().bcpack_jobs, 2);
+        assert!(
+            single_pool.metrics().scratch_reuses >= 1,
+            "single worker must reuse bcpack scratch across consecutive requests"
+        );
+    });
+}
+
+#[test]
+fn worker_scratch_reuses_below_cap_and_shrinks_above_4mib_cap() {
+    let bc7_src = bcpack_fixture("bc7-8192-3.bin");
+    let out_len = 8192 * 8;
+    let expected = crate::hle::bcpack::decode(7, &bc7_src, out_len).unwrap();
+    let mut dst = vec![0u8; out_len];
+    let mut scratch = WorkerScratch::default();
+
+    // First decode populates scratch below MAX_RETAINED_SCRATCH_BYTES.
+    crate::hle::bcpack::decode_into(7, &bc7_src, &mut dst, &mut scratch.bcpack_records).unwrap();
+    assert_eq!(dst, expected);
+    scratch.trim_to(MAX_RETAINED_SCRATCH_BYTES);
+    assert_eq!(scratch.bcpack_records.len(), 0);
+    let retained_ptr = scratch.bcpack_records.as_ptr();
+    let retained_cap = scratch.bcpack_records.capacity();
+    assert!(retained_cap > 0 && retained_cap <= MAX_RETAINED_SCRATCH_BYTES);
+
+    // Second decode reuses the exact same allocation with zero reallocation.
+    dst.fill(0);
+    crate::hle::bcpack::decode_into(7, &bc7_src, &mut dst, &mut scratch.bcpack_records).unwrap();
+    assert_eq!(dst, expected);
+    assert_eq!(scratch.bcpack_records.as_ptr(), retained_ptr);
+    assert_eq!(scratch.bcpack_records.capacity(), retained_cap);
+
+    // A transient spike above MAX_RETAINED_SCRATCH_BYTES (4 MiB) is shrunk back to the cap.
+    let spike = MAX_RETAINED_SCRATCH_BYTES + 1024 * 1024;
+    WorkerScratch::prepare_zeroed(&mut scratch.stage1, spike);
+    WorkerScratch::prepare_zeroed(&mut scratch.bcpack_records, spike);
+    WorkerScratch::prepare_zeroed(&mut scratch.output, spike);
+    assert!(scratch.stage1.capacity() > MAX_RETAINED_SCRATCH_BYTES);
+    assert!(scratch.bcpack_records.capacity() > MAX_RETAINED_SCRATCH_BYTES);
+    assert!(scratch.output.capacity() > MAX_RETAINED_SCRATCH_BYTES);
+
+    scratch.trim_to(MAX_RETAINED_SCRATCH_BYTES);
+    assert_eq!((scratch.stage1.len(), scratch.bcpack_records.len(), scratch.output.len()), (0, 0, 0));
+    assert!(scratch.stage1.capacity() <= MAX_RETAINED_SCRATCH_BYTES);
+    assert!(scratch.bcpack_records.capacity() <= MAX_RETAINED_SCRATCH_BYTES);
+    assert!(scratch.output.capacity() <= MAX_RETAINED_SCRATCH_BYTES);
+}
+
+#[test]
+fn bounded_hol_bypass_allows_four_disjoint_reads_and_blocks_fifth_and_barriers() {
+    with_deadline(|| {
+        let bc7_src = bcpack_fixture("bc7-8192-3.bin");
+        let bc_len = 8192 * 8;
+        let expected_bc7 = crate::hle::bcpack::decode(7, &bc7_src, bc_len).unwrap();
+        let small_payloads: [Vec<u8>; 5] = std::array::from_fn(|i| vec![0x30 + i as u8; 1024]);
+
+        let mut chunks = Vec::with_capacity(6);
+        chunks.push(bc7_src);
+        chunks.extend(small_payloads.iter().cloned());
+        let file = TestFile::from_raw_chunks(chunks);
+
+        let mut bc_out = vec![0u8; bc_len];
+        let mut small_outs: [Vec<u8>; 5] = std::array::from_fn(|_| vec![0xCC; 1024]);
+
+        let pool = test_pool(2, TEST_BUDGET);
+        let (hook, events, release) = gated_hook(TestEvent::BeforeDecode(1));
+        let queue = TestQueue::with_desc(64, &IID_QUEUE_X1, Some(pool.clone()), Some(hook));
+        let status = TestStatus::new(1);
+        let event = completion_event();
+
+        let bc7_opt = 7u64 << BCPACK_SHIFT;
+        unsafe {
+            queue.enqueue(&file.custom_request(0, bc7_opt, bc_out.as_mut_ptr() as usize, bc_len as u32, 0, 1));
+            for i in 0..5 {
+                queue.enqueue(&file.custom_request(
+                    i + 1,
+                    0,
+                    small_outs[i].as_mut_ptr() as usize,
+                    1024,
+                    0,
+                    (i + 2) as u64,
+                ));
+            }
+        }
+        queue.enqueue_set_event(&event);
+        queue.status(&status, 0);
+        queue.submit();
+
+        // Hold heavy BCPack seq=1 inside the worker: worker emits BeforeDecode(1) concurrently
+        // with the queue thread bypassing the first 4 disjoint direct reads.
+        let mut saw_before_decode = false;
+        let mut bypassed = Vec::with_capacity(MAX_HOL_BYPASS);
+        for _ in 0..(1 + MAX_HOL_BYPASS) {
+            match receive(&events) {
+                TestEvent::BeforeDecode(1) => {
+                    assert!(!saw_before_decode);
+                    saw_before_decode = true;
+                }
+                TestEvent::Bypassed(seq) => bypassed.push(seq),
+                other => panic!("unexpected event before release: {other:?}"),
+            }
+        }
+        assert!(saw_before_decode);
+        assert_eq!(bypassed, (2..=(1 + MAX_HOL_BYPASS as u64)).collect::<Vec<_>>());
+        for i in 0..MAX_HOL_BYPASS {
+            assert_eq!(small_outs[i], small_payloads[i], "bypassed read #{i} must complete ahead of BCPack");
+        }
+        // The 5th read exceeds MAX_HOL_BYPASS (4) and must wait for seq=1 to drain, as must Event/Status.
+        assert!(
+            matches!(events.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)),
+            "5th consecutive read must not bypass past MAX_HOL_BYPASS={MAX_HOL_BYPASS}"
+        );
+        assert!(small_outs[4].iter().all(|&b| b == 0xCC), "5th read must not write before drain");
+        assert_eq!(status.result(0), E_PENDING);
+        assert_eq!(unsafe { WaitForSingleObject(event.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+
+        // Release seq=1: BCPack retires, then 5th read runs, then Event and Status complete.
+        release.send(()).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(event.as_raw_handle(), 2_000) }, WAIT_OBJECT_0);
+        assert_eq!(status.wait(0), S_OK);
+        assert_eq!(bc_out, expected_bc7);
+        assert_eq!(small_outs[4], small_payloads[4]);
+        assert_eq!(pool.metrics().bcpack_jobs, 1);
+    });
+}
+
+#[test]
+fn hol_bypass_respects_overlapping_dest_raw_source_and_fifo_error_order() {
+    // 1. Pure conflict predicate unit checks (WAW, RAW, adjacency, physical pages, zero-len).
+    let make_req = |options: u64, dst: u64, dst_size: u32, src: u64, src_size: u32| Request {
+        options,
+        destination: dst,
+        destination_size: dst_size,
+        source: src,
+        source_size: src_size,
+        ..Default::default()
+    };
+    let flight = make_req(7u64 << BCPACK_SHIFT, 0x10_0000, 4096, 0, 256);
+    assert!(!requests_may_conflict(&make_req(0, 0x10_1000, 1024, 0, 1024), &flight), "adjacent disjoint");
+    assert!(requests_may_conflict(&make_req(0, 0x10_0FFF, 16, 0, 16), &flight), "1-byte tail WAW overlap");
+    assert!(requests_may_conflict(&make_req(0, 0x10_0000, 4096, 0, 4096), &flight), "exact WAW overlap");
+    assert!(
+        requests_may_conflict(&make_req(SOURCE_MEMORY_BIT, 0x20_0000, 64, 0x10_0800, 64), &flight),
+        "memory-source RAW overlap against in-flight destination"
+    );
+    assert!(
+        !requests_may_conflict(&make_req(SOURCE_MEMORY_BIT, 0x20_0000, 64, 0x30_0000, 64), &flight),
+        "disjoint memory source and destination"
+    );
+    assert!(
+        requests_may_conflict(&make_req(DEST_PHYS_PAGES_BIT, 0x20_0000, 64, 0, 64), &flight),
+        "physical-page candidate must not bypass"
+    );
+    assert!(
+        requests_may_conflict(
+            &make_req(0, 0x20_0000, 64, 0, 64),
+            &make_req(DEST_PHYS_PAGES_BIT | (7u64 << BCPACK_SHIFT), 0x10_0000, 4096, 0, 256),
+        ),
+        "physical-page in-flight must not be bypassed"
+    );
+    assert!(!requests_may_conflict(&make_req(0, 0x10_0000, 0, 0, 0), &flight), "zero-len never overlaps");
+
+    // 2. Live overlapping WAW test: small read targeting seq=1's destination MUST drain FIFO.
+    with_deadline(|| {
+        let bc7_src = bcpack_fixture("bc7-8192-3.bin");
+        let bc_len = 8192 * 8;
+        let expected_bc7 = crate::hle::bcpack::decode(7, &bc7_src, bc_len).unwrap();
+        let overwrite = vec![0xA5u8; 1024];
+        let file = TestFile::from_raw_chunks([bc7_src, overwrite.clone()]);
+        let mut shared_buf = vec![0u8; bc_len];
+
+        let pool = test_pool(2, TEST_BUDGET);
+        let (hook, events, release) = gated_hook(TestEvent::BeforeDecode(1));
+        let queue = TestQueue::new(Some(pool), Some(hook));
+        let status = TestStatus::new(1);
+
+        unsafe {
+            queue.enqueue(&file.custom_request(0, 7u64 << BCPACK_SHIFT, shared_buf.as_mut_ptr() as usize, bc_len as u32, 0, 1));
+            queue.enqueue(&file.custom_request(1, 0, shared_buf.as_mut_ptr() as usize, 1024, 0, 2));
+        }
+        queue.status(&status, 0);
+        queue.submit();
+
+        assert_eq!(receive(&events), TestEvent::BeforeDecode(1));
+        assert!(
+            matches!(events.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)),
+            "overlapping destination read must not bypass in-flight BCPack"
+        );
+        assert!(shared_buf.iter().all(|&b| b == 0), "overlapping read must wait until BCPack retires");
+
+        release.send(()).unwrap();
+        assert_eq!(status.wait(0), S_OK);
+        assert_eq!(&shared_buf[..1024], overwrite.as_slice(), "later overlapping read must win FIFO");
+        assert_eq!(&shared_buf[1024..], &expected_bc7[1024..], "earlier BCPack tail must remain intact");
+    });
+
+    // 3. Live FIFO error-order test: bypassed small read failure must not overtake seq=1's error,
+    //    and both failures must be accounted for once FIFO retirement completes.
+    with_deadline(|| {
+        let corrupt_bc7 = vec![0xFFu8; 16];
+        let small = vec![0x11u8; 64];
+        let file = TestFile::from_raw_chunks([corrupt_bc7, small]);
+        let mut bc_out = vec![0u8; 64];
+        let mut small_out = vec![0x55u8; 128];
+
+        let pool = test_pool(2, TEST_BUDGET);
+        let (hook, events, release) = gated_hook(TestEvent::BeforeDecode(1));
+        let queue = TestQueue::new(Some(pool), Some(hook));
+        let status = TestStatus::new(1);
+
+        // Request 2 asks for 128 bytes starting at chunk 1 (which only has 64 bytes -> E_END_OF_FILE).
+        let mut short_read = file.custom_request(1, 0, small_out.as_mut_ptr() as usize, 128, 0, 2);
+        short_read[0x30..0x34].copy_from_slice(&128u32.to_le_bytes());
+
+        unsafe {
+            queue.enqueue(&file.custom_request(0, 7u64 << BCPACK_SHIFT, bc_out.as_mut_ptr() as usize, 64, 0, 1));
+            queue.enqueue(&short_read);
+        }
+        queue.status(&status, 0);
+        queue.submit();
+
+        let first_two = [receive(&events), receive(&events)];
+        assert!(first_two.contains(&TestEvent::BeforeDecode(1)));
+        assert!(first_two.contains(&TestEvent::Bypassed(2)));
+        release.send(()).unwrap();
+        assert_eq!(
+            status.wait(0),
+            E_DECOMPRESSION,
+            "FIFO first error must come from seq=1 (E_DECOMPRESSION), not bypassed seq=2 (E_END_OF_FILE)"
+        );
+        let errors = queue.inner().errors.lock().unwrap();
+        assert_eq!(errors.0, 2, "both seq=1 and deferred bypassed seq=2 failures must be recorded");
+        assert_eq!(errors.1.as_ref().unwrap().hr, E_DECOMPRESSION);
+    });
+}
+
+#[test]
+fn parallel_bcpack_kill_switch_env_and_queue_override_disables_pool_and_hol_bypass() {
+    assert!(parse_parallel_bcpack_env(None));
+    assert!(parse_parallel_bcpack_env(Some("")));
+    assert!(parse_parallel_bcpack_env(Some("1")));
+    assert!(parse_parallel_bcpack_env(Some("true")));
+    assert!(parse_parallel_bcpack_env(Some("auto")));
+    assert!(!parse_parallel_bcpack_env(Some("0")));
+    assert!(!parse_parallel_bcpack_env(Some(" 0 ")));
+    assert!(!parse_parallel_bcpack_env(Some("false")));
+    assert!(!parse_parallel_bcpack_env(Some("FALSE")));
+    assert!(!parse_parallel_bcpack_env(Some("off")));
+    assert!(!parse_parallel_bcpack_env(Some("Off")));
+
+    with_deadline(|| {
+        let bc7_src = bcpack_fixture("bc7-8192-3.bin");
+        let bc_len = 8192 * 8;
+        let expected_bc7 = crate::hle::bcpack::decode(7, &bc7_src, bc_len).unwrap();
+        let small_payload = vec![0x77u8; 512];
+        let file = TestFile::from_raw_chunks([bc7_src, small_payload.clone()]);
+
+        let mut bc_out = vec![0u8; bc_len];
+        let mut small_out = vec![0u8; 512];
+
+        let pool = test_pool(2, TEST_BUDGET);
+        let (hook, events) = event_hook();
+        let queue = TestQueue::new(Some(pool.clone()), Some(hook));
+        assert!(queue.inner().parallel_bcpack_override.set(false).is_ok());
+        let status = TestStatus::new(1);
+
+        unsafe {
+            queue.enqueue(&file.custom_request(0, 7u64 << BCPACK_SHIFT, bc_out.as_mut_ptr() as usize, bc_len as u32, 0, 1));
+            queue.enqueue(&file.custom_request(1, 0, small_out.as_mut_ptr() as usize, 512, 0, 2));
+        }
+        queue.status(&status, 0);
+        queue.submit();
+
+        assert_eq!(status.wait(0), S_OK);
+        assert_eq!(bc_out, expected_bc7);
+        assert_eq!(small_out, small_payload);
+        assert_eq!(pool.metrics().bcpack_jobs, 0, "kill switch must keep BCPack off the worker pool");
+        assert_eq!(pool.metrics().jobs_started, 0);
+        assert!(
+            events.try_iter().all(|e| !matches!(e, TestEvent::Bypassed(_))),
+            "kill switch must disable HoL bypass"
+        );
+    });
+}
+
+#[test]
+fn bcpack_and_two_stage_charge_accounts_for_scratch_and_runs_single_large_request_without_deadlock() {
+    let budget = 512 * 1024;
+    let pool = test_pool(2, budget);
+    let queue = TestQueue::new(Some(pool.clone()), None);
+    let pipeline = Pipeline::new(queue.inner(), pool.clone());
+
+    let req = Request {
+        source_size: 16 * 1024,
+        destination_size: 64 * 1024,
+        ..Default::default()
+    };
+    let zlib_charge = pipeline.charge(&req, DecodeKind::Zlib { target_size: 64 * 1024 }).unwrap();
+    assert_eq!(zlib_charge.scratch, 0);
+    assert_eq!(zlib_charge.total, 16 * 1024 + 64 * 1024 + CODEC_STATE_BYTES);
+
+    let bc_charge = pipeline.charge(&req, DecodeKind::Bcpack { mode: 7 }).unwrap();
+    assert_eq!(bc_charge.scratch, 2 * 64 * 1024);
+    assert_eq!(bc_charge.total, 16 * 1024 + 64 * 1024 + 2 * 64 * 1024);
+
+    let two_stage_charge = pipeline
+        .charge(&req, DecodeKind::ZlibThenBcpack { mode: 7, stage1_limit: 48 * 1024, exact_stage1: true })
+        .unwrap();
+    assert_eq!(two_stage_charge.scratch, 2 * 64 * 1024 + 48 * 1024);
+    assert_eq!(
+        two_stage_charge.total,
+        16 * 1024 + 64 * 1024 + CODEC_STATE_BYTES + 2 * 64 * 1024 + 48 * 1024
+    );
+
+    // Base staging (16 + 256 = 272 KiB) fits inside 512 KiB budget, while base + 512 KiB scratch
+    // exceeds it: charge clamps cleanly to budget.max so a single large request runs exclusively
+    // without deadlocking.
+    let large_req = Request {
+        source_size: 16 * 1024,
+        destination_size: 256 * 1024,
+        ..Default::default()
+    };
+    let clamped = pipeline.charge(&large_req, DecodeKind::Bcpack { mode: 7 }).unwrap();
+    assert_eq!(clamped.total, budget);
+    assert_eq!(clamped.scratch, budget - (16 * 1024 + 256 * 1024));
+
+    // Base staging larger than budget.max still falls back to sequential execution.
+    let oversized_req = Request {
+        source_size: 16 * 1024,
+        destination_size: 512 * 1024,
+        ..Default::default()
+    };
+    assert!(pipeline.charge(&oversized_req, DecodeKind::Bcpack { mode: 7 }).is_none());
+    drop(pipeline);
+    drop(queue);
+    drop(pool);
+
+    // Live execution under a tight budget where `base < budget < base + 2*output`: seq=1 clamps to
+    // the full budget, runs without deadlock, and forces seq=2 to wait until seq=1 finishes.
+    with_deadline(|| {
+        let bc7_src = bcpack_fixture("bc7-8192-3.bin");
+        let bc_len = 8192 * 8;
+        let expected_bc7 = crate::hle::bcpack::decode(7, &bc7_src, bc_len).unwrap();
+        let tight_budget = bc7_src.len() + bc_len + 16 * 1024;
+        assert!(tight_budget < bc7_src.len() + bc_len + 2 * bc_len);
+
+        let file = TestFile::from_raw_chunks([bc7_src]);
+        let mut out1 = vec![0u8; bc_len];
+        let mut out2 = vec![0u8; bc_len];
+        let tight_pool = test_pool(2, tight_budget);
+        let (hook, events, release) = gated_hook(TestEvent::BeforeDecode(1));
+        let tight_queue = TestQueue::new(Some(tight_pool.clone()), Some(hook));
+        assert!(tight_queue.inner().parallel_bcpack_override.set(true).is_ok());
+        let status = TestStatus::new(1);
+
+        let bc7_opt = 7u64 << BCPACK_SHIFT;
+        unsafe {
+            tight_queue.enqueue(&file.custom_request(0, bc7_opt, out1.as_mut_ptr() as usize, bc_len as u32, 0, 1));
+            tight_queue.enqueue(&file.custom_request(0, bc7_opt, out2.as_mut_ptr() as usize, bc_len as u32, 0, 2));
+        }
+        tight_queue.status(&status, 0);
+        tight_queue.submit();
+
+        let first_two = [receive(&events), receive(&events)];
+        assert!(first_two.contains(&TestEvent::BeforeDecode(1)));
+        assert!(first_two.contains(&TestEvent::BudgetWait));
+        release.send(()).unwrap();
+
+        assert_eq!(status.wait(0), S_OK);
+        assert_eq!(out1, expected_bc7);
+        assert_eq!(out2, expected_bc7);
+        let metrics = tight_pool.metrics();
+        assert_eq!(metrics.bcpack_jobs, 2);
+        assert_eq!(metrics.current_staging_bytes, 0);
+        assert!(metrics.budget_waits >= 1);
+    });
+}
+
+#[test]
+fn batch_needs_parallel_decompress_filters_plain_memory_and_bcpack_batches() {
+    let make_entry = |options: u64| Entry::Request {
+        seq: 1,
+        req: Request { options, source_size: 256, destination_size: 1024, ..Default::default() },
+        file: None,
+        dest_pages: None,
+        dest_on_stack: false,
+        src_pages: None,
+    };
+
+    let file_queue = TestQueue::new(None, None);
+    assert!(file_queue.inner().parallel_bcpack_override.set(true).is_ok());
+
+    let mut mem_desc = [0u8; 0x18];
+    mem_desc[0..4].copy_from_slice(&1u32.to_le_bytes()); // memory source
+    mem_desc[8..10].copy_from_slice(&64u16.to_le_bytes());
+    let mut mem_raw = null_mut();
+    assert_eq!(
+        unsafe { factory_create_queue(null_mut(), mem_desc.as_ptr(), &IID_QUEUE, &mut mem_raw) },
+        S_OK
+    );
+    let mem_queue = TestQueue(mem_raw);
+    assert!(mem_queue.inner().pool_override.set(None).is_ok());
+    assert!(mem_queue.inner().parallel_bcpack_override.set(true).is_ok());
+
+    let disabled_queue = TestQueue::new(None, None);
+    assert!(disabled_queue.inner().parallel_bcpack_override.set(false).is_ok());
+
+    // Plain file reads, plain memory copies, memory-source zlib, swizzled, and unsupported BC2 stay inline.
+    assert!(!batch_needs_parallel_decompress(file_queue.inner(), &[]));
+    assert!(!batch_needs_parallel_decompress(file_queue.inner(), &[make_entry(0)]));
+    assert!(!batch_needs_parallel_decompress(file_queue.inner(), &[make_entry(SOURCE_MEMORY_BIT)]));
+    assert!(!batch_needs_parallel_decompress(mem_queue.inner(), &[make_entry(SOURCE_MEMORY_BIT)]));
+    assert!(!batch_needs_parallel_decompress(file_queue.inner(), &[make_entry(SOURCE_MEMORY_BIT | ZLIB_BIT)]));
+    assert!(!batch_needs_parallel_decompress(mem_queue.inner(), &[make_entry(SOURCE_MEMORY_BIT | ZLIB_BIT)]));
+    assert!(!batch_needs_parallel_decompress(
+        file_queue.inner(),
+        &[make_entry((1u64 << SWIZZLE_SHIFT) | (7u64 << BCPACK_SHIFT))],
+    ));
+    assert!(!batch_needs_parallel_decompress(file_queue.inner(), &[make_entry(2u64 << BCPACK_SHIFT)]));
+
+    // Supported BCPack and two-stage Zlib+BCPack batches activate parallel decompression.
+    assert!(batch_needs_parallel_decompress(file_queue.inner(), &[make_entry(7u64 << BCPACK_SHIFT)]));
+    assert!(batch_needs_parallel_decompress(mem_queue.inner(), &[make_entry(7u64 << BCPACK_SHIFT)]));
+    assert!(batch_needs_parallel_decompress(
+        file_queue.inner(),
+        &[make_entry(0), make_entry(ZLIB_BIT | (7u64 << BCPACK_SHIFT))],
+    ));
+    assert!(!batch_needs_parallel_decompress(disabled_queue.inner(), &[make_entry(7u64 << BCPACK_SHIFT)]));
 }

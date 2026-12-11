@@ -94,9 +94,16 @@ impl Tables {
 
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
-/// the block count. The stream carries no size: bytes after the last one the
+/// the block count, reusing caller-owned `records` as the intermediate rANS
+/// lane buffer. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
-pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+pub fn decode_with_scratch(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    records: &mut Vec<u8>,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -108,9 +115,11 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     let blocks = dst.len() / block;
     let (widths, per) = lane_layout(bc);
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    let need = blocks.checked_mul(stride).ok_or(Error("destination size overflow"))?;
+    records.clear();
+    records.resize(need, 0);
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    lanes(tables, widths, per, blocks, |_| next.next(), records.as_mut_slice())?;
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;

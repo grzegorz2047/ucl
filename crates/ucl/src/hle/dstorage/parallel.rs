@@ -1,20 +1,97 @@
-//! Bounded preparation of file-backed zlib requests. The queue thread owns
-//! file reads, cancellation checks, and retirement; decoders own private buffers.
+//! Bounded preparation of file-backed zlib and BCPack requests, with per-worker scratch
+//! reuse and bounded head-of-line (HoL) bypass for small non-overlapping direct reads.
+//! The queue thread owns file/memory reads, cancellation checks, and FIFO retirement;
+//! decoders own private buffers and run at `THREAD_PRIORITY_BELOW_NORMAL`.
 
-use super::{cpu_range, in_sparse_memory, note_request, read_exact_at, writable, Entry, FileInner, QueueInner, Request, E_ABORT, E_ACCESS_VIOLATION, E_FILE_HANDLE, E_ZLIB_DATA};
+use super::{
+    bcpack_unpack_into, cpu_range, deliver_physical_pages, execute_with_scratch, in_sparse_memory,
+    note_request, read_exact_at, read_memory_source, writable, Entry, FileInner, QueueInner,
+    Request, E_ABORT, E_ACCESS_VIOLATION, E_FILE_HANDLE, E_ZLIB_DATA,
+};
 use crate::util::{HRESULT, S_OK};
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicI32, AtomicUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::E_OUTOFMEMORY;
 
+/// Maximum retained capacity per per-worker decompression scratch buffer (4 MiB).
+/// Spike allocations above this cap shrink back down after the request finishes so 16 GiB hosts
+/// do not pin transient peaks permanently.
+pub(super) const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum consecutive small uncompressed/direct reads allowed to bypass an in-flight heavy
+/// `BCPack` chunk before forcing a FIFO drain.
+pub(super) const MAX_HOL_BYPASS: usize = 4;
+
+/// Maximum payload size of a small uncompressed/direct read eligible for bounded HoL bypass.
+pub(super) const MAX_HOL_BYPASS_BYTES: usize = 64 * 1024;
+
+/// Parse `UCL_DSTORAGE_PARALLEL_BCPACK`: enabled by default; `"0"`/`"false"`/`"off"` disables
+/// parallel BCPack worker dispatch and bounded HoL bypass cleanly for bisection.
+pub(super) fn parse_parallel_bcpack_env(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+    )
+}
+
+pub(super) fn parallel_bcpack_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_parallel_bcpack_env(std::env::var("UCL_DSTORAGE_PARALLEL_BCPACK").ok().as_deref());
+        if !enabled {
+            crate::xlog_info!("DirectStorage: parallel BCPack and HoL bypass disabled (UCL_DSTORAGE_PARALLEL_BCPACK=0)");
+        }
+        enabled
+    })
+}
+
+pub(super) fn parallel_zlib_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_parallel_enabled(std::env::var("UCL_DSTORAGE_PARALLEL_DECOMPRESS").ok().as_deref())
+    })
+}
+
+/// Per-worker reusable decompression scratch buffers with a bounded high-water trim cap.
+#[derive(Default)]
+pub(super) struct WorkerScratch {
+    /// Intermediate stage-1 buffer for zlib / two-stage `zlib -> BCPack`.
+    pub(super) stage1: Vec<u8>,
+    /// Intermediate rANS lane-record buffer for `bcpack::decode_into`.
+    pub(super) bcpack_records: Vec<u8>,
+    /// Output buffer for sequential BCPack requests when not using `StagingBuffer`.
+    pub(super) output: Vec<u8>,
+}
+
+impl WorkerScratch {
+    pub(super) fn prepare_zeroed(buf: &mut Vec<u8>, len: usize) {
+        buf.clear();
+        buf.resize(len, 0);
+    }
+
+    pub(super) fn trim_to(&mut self, cap: usize) {
+        Self::trim_vec(&mut self.stage1, cap);
+        Self::trim_vec(&mut self.bcpack_records, cap);
+        Self::trim_vec(&mut self.output, cap);
+    }
+
+    fn trim_vec(buf: &mut Vec<u8>, cap: usize) {
+        buf.clear();
+        if buf.capacity() > cap {
+            buf.shrink_to(cap);
+        }
+    }
+}
+
 /// Decode a zlib stream into a caller-provided contiguous buffer with no output growth.
 /// Miniz validates the zlib checksum and uses an inline DecompressorOxide as its codec state.
-fn decompress_zlib_into(compressed: &[u8], output: &mut [u8]) -> Result<(), HRESULT> {
+/// When `exact` is true, the decoded byte count must match `output.len()`.
+pub(super) fn decompress_zlib_slice(compressed: &[u8], output: &mut [u8], exact: bool) -> Result<usize, HRESULT> {
     match miniz_oxide::inflate::decompress_slice_iter_to_slice(output, std::iter::once(compressed), true, false) {
-        Ok(written) if written == output.len() => Ok(()),
+        Ok(written) if !exact || written == output.len() => Ok(written),
         _ => Err(E_ZLIB_DATA),
     }
 }
@@ -116,18 +193,93 @@ pub(super) enum TestEvent {
     Prepared(u64),
     BeforeRetire(u64),
     Retired(u64),
+    Bypassed(u64),
     BudgetWait,
 }
 
 #[cfg(test)]
 pub(super) type TestHook = Arc<dyn Fn(TestEvent) + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeKind {
+    /// Single-stage zlib (`bcpack == 0`): inflate exact `target_size` bytes into `output[..target_size]`.
+    Zlib { target_size: usize },
+    /// Single-stage BCPack (`!zlib && bcpack != 0`): unpack directly into `output[..n]`.
+    Bcpack { mode: u8 },
+    /// Two-stage `zlib -> BCPack`: inflate into `scratch.stage1[..stage1_limit]` (exact iff
+    /// `exact_stage1`), then unpack into `output[..n]`.
+    ZlibThenBcpack { mode: u8, stage1_limit: usize, exact_stage1: bool },
+}
+
+impl DecodeKind {
+    #[cfg(test)]
+    fn is_bcpack(self) -> bool {
+        matches!(self, Self::Bcpack { .. } | Self::ZlibThenBcpack { .. })
+    }
+
+    fn codec_state_bytes(self) -> usize {
+        match self {
+            Self::Zlib { .. } | Self::ZlibThenBcpack { .. } => CODEC_STATE_BYTES,
+            Self::Bcpack { .. } => 0,
+        }
+    }
+
+    fn output_bytes(self, destination_size: usize) -> usize {
+        match self {
+            Self::Zlib { target_size } => target_size.max(destination_size),
+            Self::Bcpack { .. } | Self::ZlibThenBcpack { .. } => destination_size,
+        }
+    }
+
+    /// Estimate transient per-worker decode scratch (`bcpack_records` ~2x output plus `stage1`
+    /// inflate buffer for two-stage `zlib -> BCPack`) charged against `StagingBudget` while a
+    /// worker decodes the task.
+    fn scratch_bytes(self, output_bytes: usize) -> usize {
+        match self {
+            Self::Zlib { .. } => 0,
+            Self::Bcpack { .. } => output_bytes.saturating_mul(2),
+            Self::ZlibThenBcpack { stage1_limit, .. } => {
+                output_bytes.saturating_mul(2).saturating_add(stage1_limit)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TaskCharge {
+    total: usize,
+    scratch: usize,
+}
+
+fn decode_task(
+    compressed: &[u8],
+    output: &mut [u8],
+    kind: DecodeKind,
+    scratch: &mut WorkerScratch,
+) -> Result<(), HRESULT> {
+    match kind {
+        DecodeKind::Zlib { target_size } => {
+            decompress_zlib_slice(compressed, &mut output[..target_size], true)?;
+            Ok(())
+        }
+        DecodeKind::Bcpack { mode } => {
+            bcpack_unpack_into(mode, compressed, output, &mut scratch.bcpack_records)
+        }
+        DecodeKind::ZlibThenBcpack { mode, stage1_limit, exact_stage1 } => {
+            WorkerScratch::prepare_zeroed(&mut scratch.stage1, stage1_limit);
+            let written = decompress_zlib_slice(compressed, &mut scratch.stage1, exact_stage1)?;
+            bcpack_unpack_into(mode, &scratch.stage1[..written], output, &mut scratch.bcpack_records)
+        }
+    }
+}
+
 struct DecompressTask {
     seq: u64,
     compressed: StagingBuffer,
     output: Reservation,
     codec_state: Reservation,
-    target_size: usize,
+    scratch_charge: Reservation,
+    kind: DecodeKind,
     tx: mpsc::Sender<DecompressResult>,
     #[cfg(test)]
     hook: Option<TestHook>,
@@ -187,7 +339,7 @@ impl DecompressPool {
     }
 
     fn worker_loop(shared: Arc<SharedPool>) {
-        // Keep background zlib decompression below normal priority so streaming bursts never
+        // Keep background decompression below normal priority so streaming bursts never
         // preempt title render/submit or audio threads.
         unsafe {
             use windows_sys::Win32::System::Threading::{
@@ -195,6 +347,16 @@ impl DecompressPool {
             };
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
+        #[cfg(test)]
+        {
+            let prio = unsafe {
+                windows_sys::Win32::System::Threading::GetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                )
+            };
+            shared.budget.metrics.worker_priority.store(prio, Ordering::Relaxed);
+        }
+        let mut scratch = WorkerScratch::default();
         loop {
             let task = {
                 let queue = shared.queue.lock().unwrap();
@@ -204,25 +366,38 @@ impl DecompressPool {
             };
             #[cfg(test)]
             let counters = &shared.budget.metrics;
-            let DecompressTask { seq, compressed, output, codec_state, target_size, tx, #[cfg(test)] hook } = task;
+            let DecompressTask { seq, compressed, output, codec_state, scratch_charge, kind, tx, #[cfg(test)] hook } = task;
             // A worker owns each reservation until the associated allocation goes away.
             // Convert a panicking task into a completion so its queue cannot wait forever.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let compressed = compressed;
+                let _codec_state = codec_state;
                 #[cfg(test)]
                 if let Some(hook) = hook {
                     hook(TestEvent::BeforeDecode(seq));
                 }
                 let mut output = StagingBuffer::new(output)?;
-                let _codec_state = codec_state;
                 #[cfg(test)]
-                counters.started.fetch_add(1, Ordering::Relaxed);
-                let result = decompress_zlib_into(&compressed.bytes, &mut output.bytes[..target_size]);
+                {
+                    counters.started.fetch_add(1, Ordering::Relaxed);
+                    if kind.is_bcpack() && scratch.bcpack_records.capacity() > 0 {
+                        counters.scratch_reuses.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let result = decode_task(&compressed.bytes, &mut output.bytes, kind, &mut scratch);
                 #[cfg(test)]
-                counters.completed.fetch_add(1, Ordering::Relaxed);
+                {
+                    counters.completed.fetch_add(1, Ordering::Relaxed);
+                    if kind.is_bcpack() {
+                        counters.bcpack_jobs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 result?;
                 Ok(output)
             }))
             .unwrap_or(Err(E_ABORT));
+            scratch.trim_to(MAX_RETAINED_SCRATCH_BYTES);
+            drop(scratch_charge);
             let _ = tx.send(DecompressResult { seq, result });
         }
     }
@@ -243,6 +418,9 @@ impl DecompressPool {
             peak_staging_bytes: counters.peak_staged.load(Ordering::Relaxed),
             jobs_started: counters.started.load(Ordering::Relaxed),
             jobs_completed: counters.completed.load(Ordering::Relaxed),
+            bcpack_jobs: counters.bcpack_jobs.load(Ordering::Relaxed),
+            scratch_reuses: counters.scratch_reuses.load(Ordering::Relaxed),
+            worker_priority: counters.worker_priority.load(Ordering::Relaxed),
             budget_waits: counters.budget_waits.load(Ordering::Relaxed),
         }
     }
@@ -318,35 +496,36 @@ fn live_parallel_headroom_ok() -> bool {
 }
 
 pub(super) fn pool_for(queue: &QueueInner) -> Option<Arc<DecompressPool>> {
-    if queue.source_memory {
-        return None;
-    }
     #[cfg(test)]
     if let Some(pool) = queue.pool_override.get() {
         return pool.clone();
     }
-    DECOMPRESS_POOL.get_or_init(|| {
-        if !parse_parallel_enabled(std::env::var("UCL_DSTORAGE_PARALLEL_DECOMPRESS").ok().as_deref()) {
-            return None;
-        }
-        let ram_gib = host_total_ram_gib();
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let (default_workers, default_budget_mib) = default_pool_sizing(ram_gib, cpus);
-        let workers = std::env::var("UCL_DSTORAGE_WORKERS")
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(default_workers)
-            .clamp(1, 16);
-        let budget_mib = std::env::var("UCL_DSTORAGE_MEMORY_BUDGET_MIB")
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(default_budget_mib)
-            .clamp(1, 1024);
-        crate::xlog_info!(
-            "DirectStorage: parallel zlib pool started ({workers} below-normal workers, {budget_mib} MiB staging budget; host {ram_gib} GiB RAM, {cpus} logical CPUs)"
-        );
-        DecompressPool::new(workers, budget_mib * 1024 * 1024)
-    }).clone()
+    let want_bcpack = queue.parallel_bcpack_enabled();
+    let want_zlib = !queue.source_memory && parallel_zlib_enabled();
+    if !want_bcpack && !want_zlib {
+        return None;
+    }
+    DECOMPRESS_POOL
+        .get_or_init(|| {
+            let ram_gib = host_total_ram_gib();
+            let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            let (default_workers, default_budget_mib) = default_pool_sizing(ram_gib, cpus);
+            let workers = std::env::var("UCL_DSTORAGE_WORKERS")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(default_workers)
+                .clamp(1, 16);
+            let budget_mib = std::env::var("UCL_DSTORAGE_MEMORY_BUDGET_MIB")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(default_budget_mib)
+                .clamp(1, 1024);
+            crate::xlog_info!(
+                "DirectStorage: parallel decompression pool started ({workers} below-normal workers, {budget_mib} MiB staging budget; host {ram_gib} GiB RAM, {cpus} logical CPUs)"
+            );
+            DecompressPool::new(workers, budget_mib * 1024 * 1024)
+        })
+        .clone()
 }
 
 pub(super) fn wake_waiters(_queue: &QueueInner) {
@@ -360,13 +539,32 @@ pub(super) fn wake_waiters(_queue: &QueueInner) {
 }
 
 #[cfg(test)]
-#[derive(Default)]
 struct TestCounters {
     staged: AtomicUsize,
     peak_staged: AtomicUsize,
     started: AtomicUsize,
     completed: AtomicUsize,
+    bcpack_jobs: AtomicUsize,
+    scratch_reuses: AtomicUsize,
+    worker_priority: AtomicI32,
     budget_waits: AtomicUsize,
+}
+
+#[cfg(test)]
+impl Default for TestCounters {
+    fn default() -> Self {
+        Self {
+            staged: AtomicUsize::new(0),
+            peak_staged: AtomicUsize::new(0),
+            started: AtomicUsize::new(0),
+            completed: AtomicUsize::new(0),
+            bcpack_jobs: AtomicUsize::new(0),
+            scratch_reuses: AtomicUsize::new(0),
+            // Sentinel so `worker_priority == THREAD_PRIORITY_BELOW_NORMAL (-1)` proves a worker ran.
+            worker_priority: AtomicI32::new(i32::MIN),
+            budget_waits: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -376,13 +574,84 @@ struct TestMetrics {
     peak_staging_bytes: usize,
     jobs_started: usize,
     jobs_completed: usize,
+    bcpack_jobs: usize,
+    scratch_reuses: usize,
+    worker_priority: i32,
     budget_waits: usize,
+}
+
+/// Half-open byte range overlap check `[a_start, a_start + a_len)` vs `[b_start, b_start + b_len)`.
+/// Zero-length ranges never overlap.
+#[inline]
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
+}
+
+/// Conservative overlap check between two virtual ranges (checking both raw addresses and
+/// resolved `cpu_range` addresses so GPU-view aliases are never missed).
+fn virtual_ranges_may_overlap(a_addr: u64, a_len: usize, b_addr: u64, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    if ranges_overlap(a_addr, a_len as u64, b_addr, b_len as u64) {
+        return true;
+    }
+    let (Some(a_cpu), Some(b_cpu)) = (cpu_range(a_addr as usize, a_len), cpu_range(b_addr as usize, b_len)) else {
+        return true;
+    };
+    ranges_overlap(a_cpu as u64, a_len as u64, b_cpu as u64, b_len as u64)
+}
+
+/// Whether candidate request `cand` conflicts in memory with an in-flight request `flight`
+/// (WAW on destinations, or RAW when `cand` reads memory written by `flight`).
+pub(super) fn requests_may_conflict(cand: &Request, flight: &Request) -> bool {
+    if cand.dest_physical_pages() || flight.dest_physical_pages() {
+        return true;
+    }
+    if virtual_ranges_may_overlap(
+        cand.destination,
+        cand.destination_size as usize,
+        flight.destination,
+        flight.destination_size as usize,
+    ) {
+        return true;
+    }
+    if cand.memory_source() {
+        if cand.source_physical_pages() {
+            return true;
+        }
+        if virtual_ranges_may_overlap(
+            cand.source,
+            cand.source_size as usize,
+            flight.destination,
+            flight.destination_size as usize,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a request qualifies as a small uncompressed/direct read for bounded HoL bypass.
+fn is_hol_bypass_candidate(req: &Request) -> bool {
+    !req.zlib()
+        && req.bcpack() == 0
+        && req.swizzle() == 0
+        && !req.dest_physical_pages()
+        && (req.destination_size as usize) <= MAX_HOL_BYPASS_BYTES
 }
 
 struct InFlightTask {
     seq: u64,
     req: Request,
     file: Option<Arc<FileInner>>,
+    dest_pages: Option<Vec<usize>>,
+    dest_on_stack: bool,
 }
 
 struct Pipeline<'a> {
@@ -393,28 +662,109 @@ struct Pipeline<'a> {
     in_flight: VecDeque<InFlightTask>,
     completed: HashMap<u64, Result<StagingBuffer, HRESULT>>,
     outstanding_workers: usize,
+    parallel_zlib: bool,
+    parallel_bcpack: bool,
+    hol_bypasses: usize,
 }
 
 impl<'a> Pipeline<'a> {
     fn new(queue: &'a QueueInner, pool: Arc<DecompressPool>) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { queue, pool, tx, rx, in_flight: VecDeque::new(), completed: HashMap::new(), outstanding_workers: 0 }
+        #[cfg(test)]
+        let parallel_zlib = queue.pool_override.get().is_some() || parallel_zlib_enabled();
+        #[cfg(not(test))]
+        let parallel_zlib = parallel_zlib_enabled();
+        let parallel_bcpack = queue.parallel_bcpack_enabled();
+        Self {
+            queue,
+            pool,
+            tx,
+            rx,
+            in_flight: VecDeque::new(),
+            completed: HashMap::new(),
+            outstanding_workers: 0,
+            parallel_zlib,
+            parallel_bcpack,
+            hol_bypasses: 0,
+        }
     }
 
-    fn charge(&self, req: &Request, stage1_len: usize) -> Option<usize> {
-        let cost = (req.source_size as usize)
-            .checked_add(stage1_len.max(req.destination_size as usize))?
-            .checked_add(CODEC_STATE_BYTES)?;
-        (cost <= self.pool.shared.budget.max).then_some(cost)
+    fn decode_kind(&self, req: &Request) -> Option<DecodeKind> {
+        if req.swizzle() != 0 {
+            return None;
+        }
+        let bc = req.bcpack();
+        if bc != 0 {
+            if !self.parallel_bcpack || !crate::hle::bcpack::can_decode(bc) {
+                return None;
+            }
+            if req.zlib() {
+                let exact_stage1 = req.intermediate_size != 0;
+                let stage1_limit = if exact_stage1 { req.intermediate_size } else { req.destination_size } as usize;
+                return Some(DecodeKind::ZlibThenBcpack { mode: bc, stage1_limit, exact_stage1 });
+            }
+            return Some(DecodeKind::Bcpack { mode: bc });
+        }
+        if self.parallel_zlib && req.zlib() && !req.memory_source() && !req.dest_physical_pages() {
+            let target_size = if req.intermediate_size == 0 { req.destination_size } else { req.intermediate_size } as usize;
+            return Some(DecodeKind::Zlib { target_size });
+        }
+        None
+    }
+
+    fn charge(&self, req: &Request, kind: DecodeKind) -> Option<TaskCharge> {
+        let output_bytes = kind.output_bytes(req.destination_size as usize);
+        let base = (req.source_size as usize)
+            .checked_add(output_bytes)?
+            .checked_add(kind.codec_state_bytes())?;
+        if base > self.pool.shared.budget.max {
+            return None;
+        }
+        // Account for transient worker scratch while clamping total charge to `budget.max` so a
+        // single large chunk whose staging fits still runs alone without deadlocking while
+        // excluding concurrent decodes.
+        let scratch = kind.scratch_bytes(output_bytes).min(self.pool.shared.budget.max - base);
+        Some(TaskCharge { total: base + scratch, scratch })
+    }
+
+    fn memory_source_conflicts(&self, req: &Request) -> bool {
+        if self.in_flight.is_empty() {
+            return false;
+        }
+        if req.source_physical_pages() {
+            return true;
+        }
+        self.in_flight.iter().any(|t| {
+            t.req.dest_physical_pages()
+                || virtual_ranges_may_overlap(
+                    req.source,
+                    req.source_size as usize,
+                    t.req.destination,
+                    t.req.destination_size as usize,
+                )
+        })
+    }
+
+    fn can_hol_bypass(&self, req: &Request) -> bool {
+        self.parallel_bcpack
+            && self.hol_bypasses < MAX_HOL_BYPASS
+            && is_hol_bypass_candidate(req)
+            && self.in_flight.iter().any(|t| t.req.bcpack() != 0)
+            && !self.in_flight.iter().any(|t| requests_may_conflict(req, &t.req))
     }
 
     fn retire_ready(&mut self, since_status: &mut HRESULT) {
+        let mut retired_any = false;
         while let Some(front) = self.in_flight.front() {
             let Some(result) = self.completed.remove(&front.seq) else { break };
             let task = self.in_flight.pop_front().unwrap();
+            retired_any = true;
             if !self.queue.closed.load(Ordering::Acquire) {
                 self.retire_one(task, result, since_status);
             }
+        }
+        if retired_any || self.in_flight.is_empty() {
+            self.hol_bypasses = 0;
         }
     }
 
@@ -476,21 +826,30 @@ impl<'a> Pipeline<'a> {
 
     fn drain(&mut self, since_status: &mut HRESULT) {
         if self.in_flight.is_empty() {
+            self.hol_bypasses = 0;
             return;
         }
         self.collect_ready(since_status);
         while !self.in_flight.is_empty() {
             self.wait_for_result(since_status);
         }
+        self.hol_bypasses = 0;
     }
 
-    fn start(&mut self, task: InFlightTask, stage1_len: usize, cost: usize, since_status: &mut HRESULT) {
+    fn start(
+        &mut self,
+        task: InFlightTask,
+        src_pages: Option<&[usize]>,
+        kind: DecodeKind,
+        charge: TaskCharge,
+        since_status: &mut HRESULT,
+    ) {
         let seq = task.seq;
         let req = task.req;
         if self.queue.is_cancelled(seq, req.tag) {
             return;
         }
-        let Some(mut reservation) = self.reserve(cost, since_status) else { return };
+        let Some(mut reservation) = self.reserve(charge.total, since_status) else { return };
         // A request waiting for budget has not started. Check once more before preparing it,
         // then never reconsider cancellation during decode or retirement.
         if self.queue.closed.load(Ordering::Acquire) || self.queue.is_cancelled(seq, req.tag) {
@@ -499,9 +858,16 @@ impl<'a> Pipeline<'a> {
         note_request(&req);
         let loaded = (|| {
             let n = req.destination_size as usize;
-            let at = cpu_range(req.destination as usize, n).ok_or(E_ACCESS_VIOLATION)?;
-            if !in_sparse_memory(at, n) && !writable(at, n) {
-                return Err(E_ACCESS_VIOLATION);
+            if !req.dest_physical_pages() {
+                let at = cpu_range(req.destination as usize, n).ok_or(E_ACCESS_VIOLATION)?;
+                if !in_sparse_memory(at, n) && !writable(at, n) {
+                    return Err(E_ACCESS_VIOLATION);
+                }
+            }
+            if req.memory_source() {
+                let mut input = StagingBuffer::new(reservation.split(req.source_size as usize))?;
+                unsafe { read_memory_source(&req, src_pages, &mut input.bytes)? };
+                return Ok(input);
             }
             let handle = task.file.as_deref().and_then(FileInner::acquire_reader).ok_or(E_FILE_HANDLE)?;
             let mut input = StagingBuffer::new(reservation.split(req.source_size as usize))?;
@@ -511,14 +877,17 @@ impl<'a> Pipeline<'a> {
         self.in_flight.push_back(task);
         match loaded {
             Ok(compressed) => {
-                let codec_state = reservation.split(CODEC_STATE_BYTES);
+                let codec_state = reservation.split(kind.codec_state_bytes());
+                let scratch_charge = reservation.split(charge.scratch);
+                debug_assert_eq!(reservation.bytes, kind.output_bytes(req.destination_size as usize));
                 self.outstanding_workers += 1;
                 self.pool.dispatch(DecompressTask {
                     seq,
                     compressed,
                     output: reservation,
                     codec_state,
-                    target_size: stage1_len,
+                    scratch_charge,
+                    kind,
                     tx: self.tx.clone(),
                     #[cfg(test)]
                     hook: self.queue.test_hook.get().cloned(),
@@ -531,20 +900,62 @@ impl<'a> Pipeline<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_bypass(
+        &mut self,
+        seq: u64,
+        req: Request,
+        file: Option<Arc<FileInner>>,
+        dest_pages: Option<Vec<usize>>,
+        dest_on_stack: bool,
+        src_pages: Option<Vec<usize>>,
+        since_status: &mut HRESULT,
+        file_input: &mut Vec<u8>,
+        seq_scratch: &mut WorkerScratch,
+    ) {
+        if self.queue.closed.load(Ordering::Acquire) || self.queue.is_cancelled(seq, req.tag) {
+            return;
+        }
+        let res = unsafe {
+            execute_with_scratch(
+                &req,
+                file.as_deref(),
+                dest_pages.as_deref(),
+                dest_on_stack,
+                src_pages.as_deref(),
+                Some(file_input),
+                Some(seq_scratch),
+            )
+        };
+        self.hol_bypasses += 1;
+        #[cfg(test)]
+        notify_test(self.queue, TestEvent::Bypassed(seq));
+        if let Err(hr) = res {
+            // Preserve strict FIFO error ordering (FirstError / StatusArray) behind earlier in-flight tasks.
+            self.in_flight.push_back(InFlightTask { seq, req, file, dest_pages, dest_on_stack });
+            self.completed.insert(seq, Err(hr));
+        }
+        self.collect_ready(since_status);
+    }
+
     fn retire_one(&self, task: InFlightTask, result: Result<StagingBuffer, HRESULT>, since_status: &mut HRESULT) {
         #[cfg(test)]
         notify_test(self.queue, TestEvent::BeforeRetire(task.seq));
         let result = result.and_then(|payload| {
             let n = task.req.destination_size as usize;
-            // (a GPU view's bytes go to its CPU view; the pair may have gone meanwhile)
-            let at = cpu_range(task.req.destination as usize, n).ok_or(E_ACCESS_VIOLATION)?;
-            // The title can unmap the destination while a decoder runs. The late
-            // check resolves lazy pages, and the kernel copy handles a subsequent unmap.
-            if (in_sparse_memory(at, n) || writable(at, n)) && (n == 0 || write_destination(at, &payload.bytes[..n])) {
-                crate::hle::d3d12x::title_textures::note_known_write(at, n);
-                Ok(())
+            if task.req.dest_physical_pages() {
+                unsafe { deliver_physical_pages(&task.req, task.dest_pages.as_deref(), task.dest_on_stack, &payload.bytes[..n]) }
             } else {
-                Err(E_ACCESS_VIOLATION)
+                // (a GPU view's bytes go to its CPU view; the pair may have gone meanwhile)
+                let at = cpu_range(task.req.destination as usize, n).ok_or(E_ACCESS_VIOLATION)?;
+                // The title can unmap the destination while a decoder runs. The late
+                // check resolves lazy pages, and the kernel copy handles a subsequent unmap.
+                if (in_sparse_memory(at, n) || writable(at, n)) && (n == 0 || write_destination(at, &payload.bytes[..n])) {
+                    crate::hle::d3d12x::title_textures::note_known_write(at, n);
+                    Ok(())
+                } else {
+                    Err(E_ACCESS_VIOLATION)
+                }
             }
         });
         if let Err(hr) = result {
@@ -552,6 +963,70 @@ impl<'a> Pipeline<'a> {
         }
         #[cfg(test)]
         notify_test(self.queue, TestEvent::Retired(task.seq));
+    }
+
+    fn run_batch(
+        &mut self,
+        batch: Vec<Entry>,
+        since_status: &mut HRESULT,
+        file_input: &mut Vec<u8>,
+        seq_scratch: &mut WorkerScratch,
+    ) {
+        for entry in batch {
+            match entry {
+                Entry::Request { seq, req, file, dest_pages, dest_on_stack, src_pages } => {
+                    if let Some(kind) = self.decode_kind(&req) {
+                        if live_parallel_headroom_ok() {
+                            if let Some(charge) = self.charge(&req, kind) {
+                                if req.memory_source() && self.memory_source_conflicts(&req) {
+                                    self.drain(since_status);
+                                }
+                                if !self.queue.closed.load(Ordering::Acquire) {
+                                    self.start(
+                                        InFlightTask { seq, req, file, dest_pages, dest_on_stack },
+                                        src_pages.as_deref(),
+                                        kind,
+                                        charge,
+                                        since_status,
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if !self.in_flight.is_empty() {
+                        self.collect_ready(since_status);
+                        if self.can_hol_bypass(&req) {
+                            self.run_bypass(
+                                seq,
+                                req,
+                                file,
+                                dest_pages,
+                                dest_on_stack,
+                                src_pages,
+                                since_status,
+                                file_input,
+                                seq_scratch,
+                            );
+                            continue;
+                        }
+                    }
+                    self.drain(since_status);
+                    self.queue.run_entry(
+                        Entry::Request { seq, req, file, dest_pages, dest_on_stack, src_pages },
+                        since_status,
+                        Some(file_input),
+                        Some(seq_scratch),
+                    );
+                }
+                other => {
+                    // Status, Signal, SetEvent, Refused, Gate: always drain FIFO first.
+                    self.drain(since_status);
+                    self.queue.run_entry(other, since_status, Some(file_input), Some(seq_scratch));
+                }
+            }
+        }
+        self.drain(since_status);
     }
 }
 
@@ -568,31 +1043,30 @@ fn notify_test(queue: &QueueInner, event: TestEvent) {
     }
 }
 
-/// Only file-backed zlib with a virtual destination uses the pool. Drain before
-/// handling any other entry or ending a batch, so retirement, statuses and fences
-/// retain upstream FIFO semantics even if the producer never submits again.
+/// Process a single submitted batch through `pool` (used by `SharedQueuePool` workers so
+/// Wine/pooled queues share bounded queue threads while still fanning BCPack onto `DecompressPool`).
+pub(super) fn run_batch(
+    queue: &QueueInner,
+    pool: Arc<DecompressPool>,
+    batch: Vec<Entry>,
+    since_status: &mut HRESULT,
+    file_input: &mut Vec<u8>,
+    seq_scratch: &mut WorkerScratch,
+) {
+    let mut pipeline = Pipeline::new(queue, pool);
+    pipeline.run_batch(batch, since_status, file_input, seq_scratch);
+}
+
+/// Dedicated queue worker loop using `pool` for parallel zlib and BCPack requests, with bounded
+/// HoL bypass for small disjoint direct reads ahead of in-flight BCPack work. Drains before any
+/// status/fence/event/overlapping barrier or batch boundary so FIFO semantics are preserved.
 pub(super) fn run(queue: &QueueInner, pool: Arc<DecompressPool>, rx: mpsc::Receiver<Vec<Entry>>) {
     let mut pipeline = Pipeline::new(queue, pool);
     let mut since_status = S_OK;
+    let mut file_input = Vec::new();
+    let mut seq_scratch = WorkerScratch::default();
     for batch in rx {
-        for entry in batch {
-            if let Entry::Request { seq, req, ref file, .. } = entry {
-                if req.zlib() && !req.memory_source() && !req.dest_physical_pages() && req.swizzle() == 0 && req.bcpack() == 0 {
-                    let stage1_len = if req.intermediate_size == 0 { req.destination_size } else { req.intermediate_size } as usize;
-                    if live_parallel_headroom_ok() {
-                        if let Some(cost) = pipeline.charge(&req, stage1_len) {
-                            if !queue.closed.load(Ordering::Acquire) {
-                                pipeline.start(InFlightTask { seq, req, file: file.clone() }, stage1_len, cost, &mut since_status);
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-            pipeline.drain(&mut since_status);
-            queue.run_entry(entry, &mut since_status, None);
-        }
-        pipeline.drain(&mut since_status);
+        pipeline.run_batch(batch, &mut since_status, &mut file_input, &mut seq_scratch);
     }
 }
 

@@ -262,17 +262,18 @@ pub struct BcpackUnpackStats {
     pub failed: u64,
 }
 
-/// The BCPack stage of a request: `packed` to the `n` bytes of blocks of its mode.
-fn bcpack_unpack(r: &Request, packed: &[u8], n: usize) -> Result<Vec<u8>, HRESULT> {
-    let bc = r.bcpack();
+/// The BCPack stage of a request: unpack `packed` directly into `dst`, reusing `records`
+/// for intermediate rANS lane storage and updating `UNPACKED` counters.
+fn bcpack_unpack_into(bc: u8, packed: &[u8], dst: &mut [u8], records: &mut Vec<u8>) -> Result<(), HRESULT> {
     let i = bc as usize & 0xF;
-    match super::bcpack::decode(bc, packed, n) {
-        Ok(blocks) => {
+    let n = dst.len();
+    match super::bcpack::decode_into(bc, packed, dst, records) {
+        Ok(()) => {
             if UNPACKED.requests[i].fetch_add(1, Ordering::Relaxed) == 0 {
                 crate::xlog_info!("DirectStorage: BCPack {}: first request unpacked ({} to {n} bytes)", bcpack_name(bc), packed.len());
             }
             UNPACKED.bytes[i].fetch_add(n as u64, Ordering::Relaxed);
-            Ok(blocks)
+            Ok(())
         }
         Err(e) => {
             let k = UNPACKED.failed[i].fetch_add(1, Ordering::Relaxed) + 1;
@@ -1293,10 +1294,98 @@ fn note_request(r: &Request) {
 /// Maximum file input retained by a sequential queue worker between requests.
 const MAX_CACHED_FILE_INPUT: usize = 64 * 1024;
 
-/// Run a request; the destination gets the bytes or nothing.
+/// Copy a memory-backed request's source bytes (physical pages or virtual/GPU-view range) into `out`.
+unsafe fn read_memory_source(r: &Request, src_pages: Option<&[usize]>, out: &mut [u8]) -> Result<(), HRESULT> {
+    if r.source_physical_pages() {
+        let pages = src_pages.ok_or(E_ACCESS_VIOLATION)?;
+        if !crate::hle::kernelx::read_physical_pages(pages, r.source_page_offset as usize, out) {
+            return Err(E_ACCESS_VIOLATION);
+        }
+    } else {
+        let at = cpu_range(r.source as usize, out.len()).ok_or(E_ACCESS_VIOLATION)?;
+        if !crate::gpu::shader::readable(at, out.len()) {
+            return Err(E_ACCESS_VIOLATION);
+        }
+        if !out.is_empty() {
+            std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len());
+        }
+    }
+    Ok(())
+}
+
+/// Deliver decoded `payload` bytes into a physical-page destination, honoring late-filled
+/// and post-enqueue-rewritten page lists just like the console.
+unsafe fn deliver_physical_pages(
+    r: &Request,
+    dest_pages: Option<&[usize]>,
+    dest_on_stack: bool,
+    payload: &[u8],
+) -> Result<(), HRESULT> {
+    let pages = dest_pages.ok_or(E_ACCESS_VIOLATION)?;
+    // The console reads the page list when it runs the request. A retail title keeps its
+    // lists in slots of its own table and writes a slot's pages after EnqueueRequest, so at
+    // enqueue a slot can still name the pages of its previous request: written there, the
+    // data lands in memory the title has since used for something else, or in freed pages.
+    // The list as it is now is taken when all its pages are allocated. A list that was on the
+    // enqueuing thread's stack keeps the snapshot: that memory is reused once the call
+    // returns, and a page ID written there since can belong to another allocation.
+    let mut current = vec![0usize; pages.len()];
+    let pages = if !dest_on_stack
+        && read_own(r.destination as usize, current.as_mut_ptr() as *mut u8, std::mem::size_of_val(pages))
+        && current[..] != pages[..]
+        && crate::hle::kernelx::physical_pages_live(&current)
+    {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let k = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if k == 1 || k.is_power_of_two() {
+            crate::xlog_info!("DirectStorage: {k} page lists written after their request was enqueued: the pages named at execution are used");
+        }
+        &current[..]
+    } else {
+        pages
+    };
+    // A page number of 0 in the snapshot taken at enqueue (no page has it): the entry is
+    // read again now. A retail title keeps its page arrays in its own tables and fills an
+    // entry after EnqueueRequest – its streaming requests were refused by the thousand
+    // with page 0. The title keeps an array with such an entry until the request is done: one
+    // it has freed or reused meanwhile cannot be told from a late fill. Read like the snapshot
+    // (`read_own`): an array unmapped since then fails the request instead of faulting in this
+    // worker (#476).
+    let late: Vec<usize>;
+    let pages = if pages.contains(&0) {
+        let mut now = vec![0usize; pages.len()];
+        if read_own(r.destination as usize, now.as_mut_ptr() as *mut u8, std::mem::size_of_val(pages)) {
+            late = pages.iter().zip(&now).map(|(&then, &now)| if then != 0 { then } else { now }).collect();
+            &late[..]
+        } else {
+            pages
+        }
+    } else {
+        pages
+    };
+    if !crate::hle::kernelx::write_physical_pages(pages, r.destination_page_offset as usize, payload) {
+        return Err(E_ACCESS_VIOLATION);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 unsafe fn execute(
     r: &Request, file: Option<&FileInner>, dest_pages: Option<&[usize]>,
     dest_on_stack: bool, src_pages: Option<&[usize]>, file_input: Option<&mut Vec<u8>>,
+) -> Result<(), HRESULT> {
+    execute_with_scratch(r, file, dest_pages, dest_on_stack, src_pages, file_input, None)
+}
+
+/// Run a request; the destination gets the bytes or nothing.
+unsafe fn execute_with_scratch(
+    r: &Request,
+    file: Option<&FileInner>,
+    dest_pages: Option<&[usize]>,
+    dest_on_stack: bool,
+    src_pages: Option<&[usize]>,
+    file_input: Option<&mut Vec<u8>>,
+    scratch: Option<&mut parallel::WorkerScratch>,
 ) -> Result<(), HRESULT> {
     let n = r.destination_size as usize;
     note_request(r);
@@ -1309,20 +1398,7 @@ unsafe fn execute(
     let source_len = r.source_size as usize;
     let src: Cow<'_, [u8]> = if r.memory_source() {
         let mut b = vec![0u8; source_len];
-        if r.source_physical_pages() {
-            let pages = src_pages.ok_or(E_ACCESS_VIOLATION)?;
-            if !crate::hle::kernelx::read_physical_pages(pages, r.source_page_offset as usize, &mut b) {
-                return Err(E_ACCESS_VIOLATION);
-            }
-        } else {
-            let at = cpu_range(r.source as usize, b.len()).ok_or(E_ACCESS_VIOLATION)?;
-            if !crate::gpu::shader::readable(at, r.source_size as usize) {
-                return Err(E_ACCESS_VIOLATION);
-            }
-            if !b.is_empty() {
-                std::ptr::copy_nonoverlapping(at as *const u8, b.as_mut_ptr(), b.len());
-            }
-        }
+        read_memory_source(r, src_pages, &mut b)?;
         Cow::Owned(b)
     } else {
         let f = file.and_then(FileInner::acquire_reader).ok_or(E_FILE_HANDLE)?;
@@ -1352,86 +1428,59 @@ unsafe fn execute(
         return Err(E_DECOMPRESSION);
     }
 
-    // the stages in the console's order: zlib, then BCPack
-    let stage1 = if r.zlib() {
-        let stage1_len = if r.intermediate_size != 0 { r.intermediate_size as usize } else { n };
-        let mut d = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&src, stage1_len).map_err(|_| E_ZLIB_DATA)?;
-        // zlib yields `intermediate_size` bytes; when the title names none, the destination's
-        // size, or before BCPack a stream of any size up to it. That last case is UCL's
-        // leniency, as is a BCPack stream no smaller than its blocks: the GDK documents
-        // `IntermediateSize` as the size of the stream BCPack reads, and what the console does
-        // with a request that leaves it 0 was not tested.
-        if d.len() != stage1_len && (bc == 0 || r.intermediate_size != 0) {
-            return Err(E_ZLIB_DATA);
-        }
-        if bc == 0 && d.len() < n {
-            d.resize(n, 0);
-        }
-        Cow::Owned(d)
-    } else {
-        src
+    let keep_scratch = scratch.is_some();
+    let mut local_scratch = parallel::WorkerScratch::default();
+    let ws = match scratch {
+        Some(ws) => ws,
+        None => &mut local_scratch,
     };
-    let payload = if bc != 0 { Cow::Owned(bcpack_unpack(r, &stage1, n)?) } else { stage1 };
 
-    if r.dest_physical_pages() {
-        let pages = dest_pages.ok_or(E_ACCESS_VIOLATION)?;
-        // The console reads the page list when it runs the request. A retail title keeps its
-        // lists in slots of its own table and writes a slot's pages after EnqueueRequest, so at
-        // enqueue a slot can still name the pages of its previous request: written there, the
-        // data lands in memory the title has since used for something else, or in freed pages.
-        // The list as it is now is taken when all its pages are allocated. A list that was on the
-        // enqueuing thread's stack keeps the snapshot: that memory is reused once the call
-        // returns, and a page ID written there since can belong to another allocation.
-        let mut current = vec![0usize; pages.len()];
-        let pages = if !dest_on_stack
-            && read_own(r.destination as usize, current.as_mut_ptr() as *mut u8, std::mem::size_of_val(pages))
-            && current[..] != pages[..]
-            && crate::hle::kernelx::physical_pages_live(&current)
-        {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let k = N.fetch_add(1, Ordering::Relaxed) + 1;
-            if k == 1 || k.is_power_of_two() {
-                crate::xlog_info!("DirectStorage: {k} page lists written after their request was enqueued: the pages named at execution are used");
-            }
-            &current[..]
+    // the stages in the console's order: zlib, then BCPack
+    let result = (|| -> Result<(), HRESULT> {
+        let parallel::WorkerScratch { stage1: stage1_buf, bcpack_records, output: out_buf } = &mut *ws;
+        let stage1: &[u8] = if r.zlib() {
+            let stage1_len = if r.intermediate_size != 0 { r.intermediate_size as usize } else { n };
+            // zlib yields `intermediate_size` bytes; when the title names none, the destination's
+            // size, or before BCPack a stream of any size up to it. That last case is UCL's
+            // leniency, as is a BCPack stream no smaller than its blocks: the GDK documents
+            // `IntermediateSize` as the size of the stream BCPack reads, and what the console does
+            // with a request that leaves it 0 was not tested.
+            let exact = bc == 0 || r.intermediate_size != 0;
+            let buf_len = if bc == 0 { stage1_len.max(n) } else { stage1_len };
+            parallel::WorkerScratch::prepare_zeroed(stage1_buf, buf_len);
+            let written = parallel::decompress_zlib_slice(&src, &mut stage1_buf[..stage1_len], exact)?;
+            if bc == 0 { &stage1_buf[..n] } else { &stage1_buf[..written] }
         } else {
-            pages
+            &src
         };
-        // A page number of 0 in the snapshot taken at enqueue (no page has it): the entry is
-        // read again now. A retail title keeps its page arrays in its own tables and fills an
-        // entry after EnqueueRequest – its streaming requests were refused by the thousand
-        // with page 0. The title keeps an array with such an entry until the request is done: one
-        // it has freed or reused meanwhile cannot be told from a late fill. Read like the snapshot
-        // (`read_own`): an array unmapped since then fails the request instead of faulting in this
-        // worker (#476).
-        let late: Vec<usize>;
-        let pages = if pages.contains(&0) {
-            let mut now = vec![0usize; pages.len()];
-            if read_own(r.destination as usize, now.as_mut_ptr() as *mut u8, std::mem::size_of_val(pages)) {
-                late = pages.iter().zip(&now).map(|(&then, &now)| if then != 0 { then } else { now }).collect();
-                &late[..]
+        let payload: &[u8] = if bc != 0 {
+            parallel::WorkerScratch::prepare_zeroed(out_buf, n);
+            bcpack_unpack_into(bc, stage1, &mut out_buf[..n], bcpack_records)?;
+            &out_buf[..n]
+        } else {
+            stage1
+        };
+
+        if r.dest_physical_pages() {
+            unsafe { deliver_physical_pages(r, dest_pages, dest_on_stack, &payload[..n])? };
+        } else if n > 0 {
+            crate::hle::kernelx::pagelog::note("DirectStorage write", dest, 0, n);
+            if sparse_dest {
+                if !unsafe { write_title(dest, &payload[..n]) } {
+                    return Err(E_ACCESS_VIOLATION);
+                }
             } else {
-                pages
+                unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), dest as *mut u8, n) };
             }
-        } else {
-            pages
-        };
-        if !crate::hle::kernelx::write_physical_pages(pages, r.destination_page_offset as usize, &payload[..n]) {
-            return Err(E_ACCESS_VIOLATION);
+            // (where the bytes are: the CPU view's pages are watched and shown, a GPU view's are not)
+            crate::hle::d3d12x::title_textures::note_known_write(dest, n);
         }
-    } else if n > 0 {
-        crate::hle::kernelx::pagelog::note("DirectStorage write", dest, 0, n);
-        if sparse_dest {
-            if !write_title(dest, &payload[..n]) {
-                return Err(E_ACCESS_VIOLATION);
-            }
-        } else {
-            std::ptr::copy_nonoverlapping(payload.as_ptr(), dest as *mut u8, n);
-        }
-        // (where the bytes are: the CPU view's pages are watched and shown, a GPU view's are not)
-        crate::hle::d3d12x::title_textures::note_known_write(dest, n);
+        Ok(())
+    })();
+    if keep_scratch {
+        ws.trim_to(parallel::MAX_RETAINED_SCRATCH_BYTES);
     }
-    Ok(())
+    result
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1614,6 +1663,7 @@ impl SharedQueuePool {
 
     fn worker_loop(self: Arc<Self>) {
         let mut file_input = Vec::new();
+        let mut scratch = parallel::WorkerScratch::default();
         loop {
             let q = {
                 let mut g = self.ready.lock().unwrap();
@@ -1624,7 +1674,7 @@ impl SharedQueuePool {
                     g = self.wake.wait(g).unwrap();
                 }
             };
-            q.drain_pooled(&self, &mut file_input);
+            q.drain_pooled(&self, &mut file_input, &mut scratch);
         }
     }
 }
@@ -1663,12 +1713,42 @@ struct QueueInner {
     #[cfg(test)]
     pool_override: OnceLock<Option<Arc<parallel::DecompressPool>>>,
     #[cfg(test)]
+    parallel_bcpack_override: OnceLock<bool>,
+    #[cfg(test)]
     test_hook: OnceLock<parallel::TestHook>,
     /// a half-full queue submits by itself (not when made with `AutoSubmitDisabled`)
     auto_submit: bool,
     /// signalled when pending entries leave (`Submit`, a cancel, `Close`): a full queue made with
     /// `AutoSubmitDisabled` holds its next enqueue until then
     room: Condvar,
+}
+
+/// Whether `batch` contains any request eligible for parallel decompression offload on `q`.
+/// Keeps plain/uncompressed and memory-copy batches off `DECOMPRESS_POOL` and avoids per-batch
+/// `Pipeline` channel setup when no worker offload can run.
+fn batch_needs_parallel_decompress(q: &QueueInner, batch: &[Entry]) -> bool {
+    let want_bcpack = q.parallel_bcpack_enabled();
+    #[cfg(test)]
+    let want_zlib = !q.source_memory
+        && (q.pool_override.get().is_some_and(Option::is_some) || parallel::parallel_zlib_enabled());
+    #[cfg(not(test))]
+    let want_zlib = !q.source_memory && parallel::parallel_zlib_enabled();
+    if !want_bcpack && !want_zlib {
+        return false;
+    }
+    batch.iter().any(|entry| {
+        let Entry::Request { req, .. } = entry else {
+            return false;
+        };
+        if req.swizzle() != 0 {
+            return false;
+        }
+        let bc = req.bcpack();
+        if bc != 0 {
+            return want_bcpack && super::bcpack::can_decode(bc);
+        }
+        want_zlib && req.zlib() && !req.memory_source() && !req.dest_physical_pages()
+    })
 }
 
 impl QueueInner {
@@ -1691,6 +1771,14 @@ impl QueueInner {
         rules.iter().any(|r| tag & r.mask == r.value)
     }
 
+    fn parallel_bcpack_enabled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(&v) = self.parallel_bcpack_override.get() {
+            return v;
+        }
+        parallel::parallel_bcpack_enabled()
+    }
+
     fn submit(self: &Arc<Self>) {
         // Lock `worker` before `pending` so concurrent `Submit()` calls always enqueue
         // batches to the channel in strict `seq` order.
@@ -1704,7 +1792,11 @@ impl QueueInner {
             return;
         }
         let _stall = crate::stall::span(crate::stall::StallKind::DirectStorage);
-        if w.is_none() && use_shared_queue_pool() && parallel::pool_for(self).is_none() {
+        #[cfg(test)]
+        let has_pool_override = self.pool_override.get().is_some();
+        #[cfg(not(test))]
+        let has_pool_override = false;
+        if w.is_none() && !has_pool_override && use_shared_queue_pool() {
             if let Some(pool) = shared_queue_pool() {
                 self.submit_via_pool(batch, pool);
                 return;
@@ -1748,7 +1840,7 @@ impl QueueInner {
         }
     }
 
-    fn drain_pooled(self: &Arc<Self>, pool: &SharedQueuePool, file_input: &mut Vec<u8>) {
+    fn drain_pooled(self: &Arc<Self>, pool: &SharedQueuePool, file_input: &mut Vec<u8>, scratch: &mut parallel::WorkerScratch) {
         struct PanicGuard<'a>(&'a QueueInner, bool);
         impl Drop for PanicGuard<'_> {
             fn drop(&mut self) {
@@ -1774,8 +1866,15 @@ impl QueueInner {
                 }
             }
         };
-        for entry in batch {
-            self.run_entry(entry, &mut since_status, Some(file_input));
+        let decomp_pool = batch_needs_parallel_decompress(self, &batch)
+            .then(|| parallel::pool_for(self))
+            .flatten();
+        if let Some(decomp_pool) = decomp_pool {
+            parallel::run_batch(self, decomp_pool, batch, &mut since_status, file_input, scratch);
+        } else {
+            for entry in batch {
+                self.run_entry(entry, &mut since_status, Some(file_input), Some(scratch));
+            }
         }
         let requeue = {
             let mut p = self.pooled.lock().unwrap();
@@ -1815,9 +1914,10 @@ impl QueueInner {
         // the first failure of the requests since the last status entry
         let mut since_status = S_OK;
         let mut file_input = Vec::new();
+        let mut scratch = parallel::WorkerScratch::default();
         for batch in rx {
             for entry in batch {
-                self.run_entry(entry, &mut since_status, Some(&mut file_input));
+                self.run_entry(entry, &mut since_status, Some(&mut file_input), Some(&mut scratch));
             }
         }
     }
@@ -1830,7 +1930,13 @@ impl QueueInner {
     }
 
     #[inline]
-    fn run_entry(&self, e: Entry, since_status: &mut HRESULT, file_input: Option<&mut Vec<u8>>) {
+    fn run_entry(
+        &self,
+        e: Entry,
+        since_status: &mut HRESULT,
+        file_input: Option<&mut Vec<u8>>,
+        scratch: Option<&mut parallel::WorkerScratch>,
+    ) {
         if self.closed.load(Ordering::Acquire) {
             if let Entry::Status(s, i) = e {
                 if let Some(slot) = s.slots.get(i as usize) {
@@ -1845,7 +1951,9 @@ impl QueueInner {
                     // Cancelled requests are skipped without affecting status or error record.
                     return;
                 }
-                if let Err(hr) = unsafe { execute(&req, file.as_deref(), dest_pages.as_deref(), dest_on_stack, src_pages.as_deref(), file_input) } {
+                if let Err(hr) = unsafe {
+                    execute_with_scratch(&req, file.as_deref(), dest_pages.as_deref(), dest_on_stack, src_pages.as_deref(), file_input, scratch)
+                } {
                     self.update_error(hr, req, file.as_deref(), since_status);
                 }
             }
@@ -2015,6 +2123,8 @@ unsafe fn create_queue(desc: *const u8, riid: *const GUID, out: *mut *mut c_void
         bcpack_fill: AtomicBool::new(bcpack_fill_from_env()),
         #[cfg(test)]
         pool_override: OnceLock::new(),
+        #[cfg(test)]
+        parallel_bcpack_override: OnceLock::new(),
         #[cfg(test)]
         test_hook: OnceLock::new(),
         auto_submit,
