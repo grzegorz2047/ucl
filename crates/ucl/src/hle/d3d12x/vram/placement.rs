@@ -694,34 +694,46 @@ pub(super) unsafe fn place_on_pages(
 /// Polling completion on the CPU avoids a dependency from the mapping queue back to a title queue,
 /// which may itself already be waiting for later mapping work.
 pub(in crate::hle::d3d12x) unsafe fn unmap_superseded(res: &ID3D12Resource) {
-    unmap_placed(res, true);
+    let released = unmap_placed(res, true);
+    drop(released);
 }
 
 /// `unmap_superseded` for a target superseded by a newer placement over other pages of it
 /// (`placements`): its pages no other texture uses stay for `IDLE` with what they hold, as a
 /// released target's do – the title may use it again, and it then gets them back.
-pub(in crate::hle::d3d12x) unsafe fn unmap_superseded_target(res: &ID3D12Resource) {
-    unmap_placed(res, false);
+///
+/// Returns every `ID3D12Resource` reference to drop (completed `HeldUnmap` entries and any
+/// materialized deferred target) instead of dropping them internally, so callers holding
+/// `placements::REGISTRY` drop them strictly after unlocking `REGISTRY` (a final COM `Release`
+/// re-enters `placements::released` / `placements::gone`).
+#[must_use]
+pub(in crate::hle::d3d12x) unsafe fn unmap_superseded_target(res: &ID3D12Resource) -> Vec<ID3D12Resource> {
+    unmap_placed(res, false)
 }
 
-unsafe fn unmap_placed(res: &ID3D12Resource, immediate_cool: bool) {
+unsafe fn unmap_placed(res: &ID3D12Resource, immediate_cool: bool) -> Vec<ID3D12Resource> {
     let _levels = part(Part::Levels);
     let orig_key = res.as_raw() as usize;
     let deferred_real = if is_deferred(orig_key) {
-        let Some(real_res) = materialized_resource(orig_key) else { return };
+        let Some(real_res) = materialized_resource(orig_key) else { return Vec::new() };
         Some(real_res)
     } else {
         None
     };
+    let mut to_drop = Vec::new();
     let res = deferred_real.as_ref().unwrap_or(res);
     let mut dev: Option<ID3D12Device> = None;
-    if res.GetDevice(&mut dev).is_err() {
-        return;
+    if res.GetDevice(&mut dev).is_ok() {
+        if let Some(dev) = dev {
+            let mut completion = super::super::present::queue_completion_snapshot();
+            completion.active.extend(super::super::title_textures::upload_queues());
+            to_drop = unmap_placed_with(res, &dev, immediate_cool, completion, || {});
+        }
     }
-    let Some(dev) = dev else { return };
-    let mut completion = super::super::present::queue_completion_snapshot();
-    completion.active.extend(super::super::title_textures::upload_queues());
-    unmap_placed_with(res, &dev, immediate_cool, completion, || {});
+    if let Some(real) = deferred_real {
+        to_drop.push(real);
+    }
+    to_drop
 }
 
 pub(super) unsafe fn unmap_placed_with(
@@ -730,7 +742,7 @@ pub(super) unsafe fn unmap_placed_with(
     immediate_cool: bool,
     completion: super::super::present::QueueCompletionSnapshot,
     before_signal: impl FnOnce(),
-) {
+) -> Vec<ID3D12Resource> {
     unmap_placed_with_hooks(
         res,
         dev,
@@ -738,7 +750,7 @@ pub(super) unsafe fn unmap_placed_with(
         completion,
         || dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok(),
         before_signal,
-    );
+    )
 }
 
 pub(super) unsafe fn unmap_placed_with_hooks(
@@ -748,7 +760,7 @@ pub(super) unsafe fn unmap_placed_with_hooks(
     completion: super::super::present::QueueCompletionSnapshot,
     make_fence: impl FnMut() -> Option<ID3D12Fence>,
     before_signal: impl FnOnce(),
-) {
+) -> Vec<ID3D12Resource> {
     let dev_key = dev.as_raw() as usize;
     let active = completion.active;
     let key = res.as_raw() as usize;
@@ -761,14 +773,14 @@ pub(super) unsafe fn unmap_placed_with_hooks(
     };
     if !still_mapped {
         super::super::present::drop_later(active);
-        return;
+        return Vec::new();
     }
     // 2. Allocate per-queue completion fences with `PAGES` unlocked so driver kernel calls
     //    cannot block other threads waiting on `PAGES`.
     let Some((marks, signals)) = Pages::mark_unmap_with(dev, &active, &completion.retiring, completion.blocked, make_fence) else {
         super::super::present::drop_later(active);
         crate::xlog_warn!("D3D12.X: could not guard a superseded texture unmap; keeping its mapping");
-        return;
+        return Vec::new();
     };
     let observed = held_unmap_completions(dev_key);
     // 3. Re-lock `PAGES`, verify the target is still mapped, and record the held unmap. If it
@@ -806,7 +818,7 @@ pub(super) unsafe fn unmap_placed_with_hooks(
         Err((unused_marks, unused_signals)) => {
             drop((unused_marks, unused_signals));
             super::super::present::drop_later(active);
-            return;
+            return Vec::new();
         }
     };
     before_signal();
@@ -823,7 +835,7 @@ pub(super) unsafe fn unmap_placed_with_hooks(
             crate::xlog_warn!("D3D12.X: could not signal a superseded texture unmap marker; keeping its mapping");
         }
     }
-    drop(done);
+    done
 }
 
 /// Result of `remap_if_unmapped`: distinguishes transient `UCL_LOCAL_BUDGET` refusals (which
@@ -841,7 +853,9 @@ pub(in crate::hle::d3d12x) enum RemapOutcome {
 /// and refresh `placements::Registry` physical-home ranges strictly outside `PAGES` when remapping
 /// bound the target onto updated physical homes.
 pub(in crate::hle::d3d12x) unsafe fn remap_if_unmapped(res: &ID3D12Resource) -> RemapOutcome {
-    let (outcome, updated_ranges) = remap_if_unmapped_with_ranges(res);
+    let mut released = Vec::new();
+    let (outcome, updated_ranges) = remap_if_unmapped_with_ranges(res, &mut released);
+    drop(released);
     if let Some((placement_key, ranges)) = updated_ranges {
         super::super::placements::update_physical_ranges(placement_key, ranges);
     }
@@ -883,10 +897,13 @@ pub(in crate::hle::d3d12x) unsafe fn bind_overlapping_lazy_sampled_for_resource(
 }
 
 /// Like [`remap_if_unmapped`], returning any refreshed `(placement_key, physical_ranges)` instead
-/// of locking `placements::REGISTRY`, so callers already holding `REGISTRY` (such as
-/// `placements::map_again`) can update the registry directly without inverting `REGISTRY -> PAGES`.
+/// of locking `placements::REGISTRY`, and appending any `ID3D12Resource` references to drop
+/// (materialized deferred targets and cancelled `HeldUnmap::res`) to `released` so callers
+/// holding `REGISTRY` (such as `placements::map_again`) drop them strictly after unlocking
+/// `REGISTRY`.
 pub(in crate::hle::d3d12x) unsafe fn remap_if_unmapped_with_ranges(
     res: &ID3D12Resource,
+    released: &mut Vec<ID3D12Resource>,
 ) -> (RemapOutcome, Option<(usize, Vec<(usize, usize)>)>) {
     let orig_key = res.as_raw() as usize;
     let deferred_real = if is_deferred(orig_key) {
@@ -897,34 +914,54 @@ pub(in crate::hle::d3d12x) unsafe fn remap_if_unmapped_with_ranges(
     } else {
         None
     };
-    let res = deferred_real.as_ref().unwrap_or(res);
+    let (outcome, updated_ranges, cancelled_res) =
+        remap_if_unmapped_inner(deferred_real.as_ref().unwrap_or(res));
+    if let Some(res) = cancelled_res {
+        released.push(res);
+    }
+    if let Some(real) = deferred_real {
+        released.push(real);
+    }
+    (outcome, updated_ranges)
+}
+
+unsafe fn remap_if_unmapped_inner(
+    res: &ID3D12Resource,
+) -> (RemapOutcome, Option<(usize, Vec<(usize, usize)>)>, Option<ID3D12Resource>) {
     let mut dev: Option<ID3D12Device> = None;
     if res.GetDevice(&mut dev).is_err() {
-        return (RemapOutcome::NotTracked, None);
+        return (RemapOutcome::NotTracked, None, None);
     }
-    let Some(dev) = dev else { return (RemapOutcome::NotTracked, None) };
+    let Some(dev) = dev else { return (RemapOutcome::NotTracked, None, None) };
     let key = res.as_raw() as usize;
     let (outcome, updated_ranges, pending_prio) = {
         let mut g = lock_pages();
         let Some(Some(pages)) = g.get_mut(&(dev.as_raw() as usize)) else {
-            return (RemapOutcome::NotTracked, None);
+            return (RemapOutcome::NotTracked, None, None);
         };
         let Some((va, console_bytes, total, mapped)) = pages.targets.get(&key).map(|t| (t.va, t.console_bytes, t.total, t.mapped)) else {
-            return (RemapOutcome::NotTracked, None);
+            return (RemapOutcome::NotTracked, None, None);
         };
         if mapped {
-            return (RemapOutcome::Mapped, None);
+            return (RemapOutcome::Mapped, None, None);
         }
         // A deferred unmap never changed the resource's tiles. Cancel it and restore their ownership.
         if let Some(index) = pages.held_unmaps.iter().position(|held| held.res.as_raw() as usize == key) {
-            let held = pages.held_unmaps.swap_remove(index);
+            let HeldUnmap {
+                res: held_res,
+                used,
+                used_extra,
+                level_tiles,
+                marks,
+                ..
+            } = pages.held_unmaps.swap_remove(index);
             if let Some(target) = pages.targets.get_mut(&key) {
-                target.used = held.used;
-                target.used_extra = held.used_extra;
-                if let Some(levels) = target.levels.as_mut().filter(|levels| levels.group_tiles.len() == held.level_tiles.len()) {
-                    levels.group_tiles = held.level_tiles;
+                target.used = used;
+                target.used_extra = used_extra;
+                if let Some(levels) = target.levels.as_mut().filter(|levels| levels.group_tiles.len() == level_tiles.len()) {
+                    levels.group_tiles = level_tiles;
                 } else {
-                    for (used, used_extra) in held.level_tiles {
+                    for (used, used_extra) in level_tiles {
                         target.used.extend(used);
                         target.used_extra.extend(used_extra);
                     }
@@ -954,11 +991,11 @@ pub(in crate::hle::d3d12x) unsafe fn remap_if_unmapped_with_ranges(
             };
             let pending_prio = pages.take_pending_priorities();
             drop(g);
-            drop(held.res);
+            drop(marks);
             if !pending_prio.is_empty() {
                 super::super::residency_priority::apply_heaps(&dev, &pending_prio);
             }
-            return (RemapOutcome::Mapped, updated_ranges);
+            return (RemapOutcome::Mapped, updated_ranges, Some(held_res));
         }
         // (lazy levels: they get their pages again with their next texels; on Tier 1 re-bind to the
         // shared zero tile first since the completed held unmap left them NULL)
@@ -983,7 +1020,7 @@ pub(in crate::hle::d3d12x) unsafe fn remap_if_unmapped_with_ranges(
             } else {
                 None
             };
-            return (RemapOutcome::Mapped, updated_ranges);
+            return (RemapOutcome::Mapped, updated_ranges, None);
         }
         let meta = pages.target_meta(key, va);
         // Hot `gpu_owned` (RT/DS/UAV) targets must never be refused back to NULL tiles under soft
@@ -1025,7 +1062,7 @@ pub(in crate::hle::d3d12x) unsafe fn remap_if_unmapped_with_ranges(
     if !pending_prio.is_empty() {
         super::super::residency_priority::apply_heaps(&dev, &pending_prio);
     }
-    (outcome, updated_ranges)
+    (outcome, updated_ranges, None)
 }
 
 /// A resource released: its pages are no longer its.
@@ -1494,4 +1531,213 @@ pub(in crate::hle::d3d12x) unsafe fn place_in_existing_arena(
         desc,
     ));
     Some(hr)
+}
+
+#[cfg(test)]
+mod placement_drop_tests {
+    use std::collections::HashMap;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::super::deferred::{DeferredEntry, DEFERRED, DEFERRED_LIVE_COUNT};
+    use super::super::{sweep_idle_pages_for_test, VRAM_TEST_LOCK};
+    use super::{
+        place_pages, remap_if_unmapped_with_ranges, unmap_placed_with, unmap_superseded_target,
+        RemapOutcome,
+    };
+    use crate::hle::d3d12x::{console_heap, present::QueueCompletionSnapshot, queue_submit, real};
+
+    /// `unmap_placed_with`, `unmap_superseded_target`, and `remap_if_unmapped_with_ranges` must
+    /// return every `ID3D12Resource` to drop (completed `HeldUnmap::res`, cancelled
+    /// `HeldUnmap::res`, and materialized `deferred_real`) rather than dropping them internally
+    /// while a caller holds `placements::REGISTRY`.
+    #[test]
+    fn unmap_placed_and_remap_return_completed_cancelled_and_deferred_resources() {
+        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+            ) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            real::adopt(dev.as_raw(), real::Kind::Device);
+            let queue: ID3D12CommandQueue =
+                dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let qraw = queue.as_raw() as usize;
+
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 512,
+                Height: 512,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let riid =
+                &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+            let mut raw_a = std::ptr::null_mut();
+            let hr_a = place_pages(
+                dev.as_raw(),
+                0x7_6800_0000,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                std::ptr::null(),
+                None,
+                riid,
+                &mut raw_a,
+            );
+            if hr_a.is_none_or(|hr| hr < 0) || raw_a.is_null() {
+                queue_submit::release(qraw, || 0);
+                return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+            }
+            let mut raw_b = std::ptr::null_mut();
+            let hr_b = place_pages(
+                dev.as_raw(),
+                0x7_6900_0000,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                std::ptr::null(),
+                None,
+                riid,
+                &mut raw_b,
+            );
+            if hr_b.is_none_or(|hr| hr < 0) || raw_b.is_null() {
+                drop(ID3D12Resource::from_raw(raw_a));
+                queue_submit::release(qraw, || 0);
+                return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+            }
+            let res_a = ID3D12Resource::from_raw(raw_a);
+            let res_b = ID3D12Resource::from_raw(raw_b);
+            let dev_key = dev.as_raw() as usize;
+
+            // 1. Hold an unmap for `res_a` on `queue`, then drain `queue` so `res_a`'s fence is complete.
+            let first_done = unmap_placed_with(
+                &res_a,
+                &dev,
+                false,
+                QueueCompletionSnapshot {
+                    active: vec![queue.clone()],
+                    retiring: Vec::new(),
+                    blocked: false,
+                },
+                || {},
+            );
+            drop(first_done);
+            let drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&drain, 1).unwrap();
+            drain
+                .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+                .unwrap();
+
+            // 2. Gate `queue`, then unmap `res_b`: `unmap_placed_with` drains the completed
+            //    `HeldUnmap` for `res_a` and MUST return `res_a` instead of dropping it internally,
+            //    while keeping `res_b` pending in `held_unmaps`.
+            let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Wait(&gate, 1).unwrap();
+            struct GateGuard(ID3D12Fence);
+            impl Drop for GateGuard {
+                fn drop(&mut self) {
+                    let _ = unsafe { self.0.Signal(1) };
+                }
+            }
+            let _gate_guard = GateGuard(gate.clone());
+
+            let second_done = unmap_placed_with(
+                &res_b,
+                &dev,
+                false,
+                QueueCompletionSnapshot {
+                    active: vec![queue.clone()],
+                    retiring: Vec::new(),
+                    blocked: false,
+                },
+                || {},
+            );
+            assert!(
+                second_done.iter().any(|r| r.as_raw() == res_a.as_raw()),
+                "unmap_placed_with must return completed HeldUnmap::res instead of dropping it"
+            );
+            drop(second_done);
+
+            // 3. Register a temporary materialized deferred entry mapping `res_a` -> `res_b` to
+            //    verify both `unmap_superseded_target` and `remap_if_unmapped_with_ranges` return
+            //    `deferred_real` (and `remap_if_unmapped_with_ranges` also returns cancelled `held.res`).
+            let placeholder_key = res_a.as_raw() as usize;
+            struct DeferredEntryGuard(usize);
+            impl Drop for DeferredEntryGuard {
+                fn drop(&mut self) {
+                    let removed =
+                        DEFERRED.lock().unwrap().as_mut().and_then(|m| m.remove(&self.0));
+                    if removed.is_some() {
+                        DEFERRED_LIVE_COUNT
+                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    drop(removed);
+                }
+            }
+            {
+                let mut d = DEFERRED.lock().unwrap();
+                d.get_or_insert_with(HashMap::new).insert(
+                    placeholder_key,
+                    DeferredEntry {
+                        dev_key,
+                        va: 0x7_6800_0000,
+                        desc,
+                        initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                        console_bytes: None,
+                        placeholder_array: 1,
+                        prefer_committed: false,
+                        is_castable_alias: false,
+                        deferred_bytes: 0,
+                        committed_bytes: 0,
+                        materialized: Some(res_b.clone()),
+                        materialized_reserved: true,
+                        materialized_l0: false,
+                        texels: None,
+                        touch_mask: 0,
+                        min_srv_mip: None,
+                        whole_upload_due: false,
+                    },
+                );
+                DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let deferred_guard = DeferredEntryGuard(placeholder_key);
+
+            let unmap_released = unmap_superseded_target(&res_a);
+            assert!(
+                unmap_released.iter().any(|r| r.as_raw() == res_b.as_raw()),
+                "unmap_superseded_target must return materialized deferred_real instead of dropping it"
+            );
+            drop(unmap_released);
+
+            let mut remap_released = Vec::new();
+            let (outcome, _) = remap_if_unmapped_with_ranges(&res_a, &mut remap_released);
+            assert_eq!(outcome, RemapOutcome::Mapped);
+            assert_eq!(
+                remap_released.iter().filter(|r| r.as_raw() == res_b.as_raw()).count(),
+                2,
+                "remap_if_unmapped_with_ranges must return both cancelled HeldUnmap::res and deferred_real"
+            );
+            drop(remap_released);
+            drop(deferred_guard);
+
+            // Unblock and drain `queue` cleanly before releasing resources.
+            gate.Signal(1).unwrap();
+            queue.Signal(&drain, 2).unwrap();
+            drain
+                .SetEventOnCompletion(2, windows::Win32::Foundation::HANDLE::default())
+                .unwrap();
+            console_heap::sweep_retained_in_flight_fences();
+
+            drop(res_b);
+            drop(res_a);
+            sweep_idle_pages_for_test(dev_key);
+            queue_submit::release(qraw, || 0);
+        }
+    }
 }

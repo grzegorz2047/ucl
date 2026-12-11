@@ -778,14 +778,35 @@ fn apply_remapped_ranges(r: &mut Registry, updated_ranges: Option<(usize, Vec<(u
 /// The superseded ones of `remap` go back on the shared pages (`vram::remap_if_unmapped_with_ranges`),
 /// under the registry's lock: a deferred unmap (`unmap_if_superseded`) is before or after it. On a
 /// transient `UCL_LOCAL_BUDGET` refusal, restores the placement to pending-remap so the next
-/// `note_use` or post-reclaim edge retries it. Returns the references taken, to drop outside the lock.
-unsafe fn map_again(r: &mut Registry, remap: &[usize]) -> Vec<ID3D12Resource> {
+/// `note_use` or post-reclaim edge retries it. Returns `(held, to_drop)` — the taken resource
+/// references and any extra `ID3D12Resource` references returned by
+/// `vram::remap_if_unmapped_with_ranges` (materialized deferred targets and cancelled
+/// `HeldUnmap::res`) — both to drop strictly outside `REGISTRY`.
+unsafe fn map_again(r: &mut Registry, remap: &[usize]) -> (Vec<ID3D12Resource>, Vec<ID3D12Resource>) {
+    map_again_with(
+        r,
+        remap,
+        |o| resource(o),
+        |res, to_drop| super::vram::remap_if_unmapped_with_ranges(res, to_drop),
+    )
+}
+
+fn map_again_with<R, E>(
+    r: &mut Registry,
+    remap: &[usize],
+    mut acquire: impl FnMut(usize) -> Option<R>,
+    mut remap_one: impl FnMut(
+        &R,
+        &mut Vec<E>,
+    ) -> (super::vram::RemapOutcome, Option<(usize, Vec<(usize, usize)>)>),
+) -> (Vec<R>, Vec<E>) {
     let epoch_before = super::vram::local_budget_reclaim_open_epoch();
     let mut held = Vec::with_capacity(remap.len());
+    let mut to_drop = Vec::new();
     let mut refused = Vec::new();
     for &o in remap {
-        let Some(res) = resource(o) else { continue };
-        let (outcome, updated_ranges) = super::vram::remap_if_unmapped_with_ranges(&res);
+        let Some(res) = acquire(o) else { continue };
+        let (outcome, updated_ranges) = remap_one(&res, &mut to_drop);
         apply_remapped_ranges(r, updated_ranges);
         if outcome == super::vram::RemapOutcome::RefusedBudget {
             #[cfg(test)]
@@ -806,7 +827,7 @@ unsafe fn map_again(r: &mut Registry, remap: &[usize]) -> Vec<ID3D12Resource> {
     if !refused.is_empty() && epoch_now != epoch_before {
         for (o, idx) in refused {
             if r.use_again_checked(o, epoch_now).is_some() {
-                let (outcome, updated_ranges) = super::vram::remap_if_unmapped_with_ranges(&held[idx]);
+                let (outcome, updated_ranges) = remap_one(&held[idx], &mut to_drop);
                 apply_remapped_ranges(r, updated_ranges);
                 if outcome == super::vram::RemapOutcome::RefusedBudget {
                     let _ = r.mark_remap_pending(o, epoch_now);
@@ -815,7 +836,7 @@ unsafe fn map_again(r: &mut Registry, remap: &[usize]) -> Vec<ID3D12Resource> {
         }
         publish_counts(r, false);
     }
-    held
+    (held, to_drop)
 }
 
 fn backing_ranges(raw_first: usize, (start, end): (usize, usize), backing: Backing) -> Vec<(usize, usize)> {
@@ -854,17 +875,18 @@ pub(super) fn placed_with_raw(
     let desc = Desc::of(desc);
     // Resolve physical-home intervals BEFORE locking `REGISTRY` so `REGISTRY` never nests `AWAY`.
     let ranges = backing_ranges(raw_first, pages, backing);
-    let (out, victims, held) = {
+    let (out, victims, held, to_drop) = {
         let mut g = super::texture_cost::within(super::texture_cost::Part::OtherWait, || REGISTRY.lock().unwrap());
         let r = g.get_or_insert_with(Registry::default);
         let out = r.place_with_ranges(res, va, pages, ranges, backing, kind, desc, Instant::now(), look, retire);
         let victims: Vec<ID3D12Resource> = out.victims.iter().filter_map(|&o| unsafe { resource(o) }).collect();
-        let held = unsafe { map_again(r, &out.remap) };
-        (out, victims, held)
+        let (held, to_drop) = unsafe { map_again(r, &out.remap) };
+        (out, victims, held, to_drop)
     };
     for res in &held {
         unsafe { super::vram::bind_overlapping_lazy_sampled_for_resource(res) };
     }
+    drop(to_drop);
     drop(held);
     if look {
         note(res, out.seq, kind, &desc, (va, pages.0, pages.1.max(pages.0)), &out.cases);
@@ -882,16 +904,30 @@ pub(super) fn update_physical_ranges(res: usize, ranges: Vec<(usize, usize)>) {
 
 /// What `f` does to the registry, and the ones it says to map again mapped again.
 fn settle(f: impl FnOnce(&mut Registry) -> Vec<usize>) {
-    let held = {
-        let mut g = REGISTRY.lock().unwrap();
-        let Some(r) = g.as_mut() else { return };
-        let remap = f(r);
-        unsafe { map_again(r, &remap) }
-    };
+    let (held, to_drop) = settle_with(
+        f,
+        |o| unsafe { resource(o) },
+        |res, to_drop| unsafe { super::vram::remap_if_unmapped_with_ranges(res, to_drop) },
+    );
     for res in &held {
         unsafe { super::vram::bind_overlapping_lazy_sampled_for_resource(res) };
     }
+    drop(to_drop);
     drop(held);
+}
+
+fn settle_with<R, E>(
+    f: impl FnOnce(&mut Registry) -> Vec<usize>,
+    acquire: impl FnMut(usize) -> Option<R>,
+    remap_one: impl FnMut(
+        &R,
+        &mut Vec<E>,
+    ) -> (super::vram::RemapOutcome, Option<(usize, Vec<(usize, usize)>)>),
+) -> (Vec<R>, Vec<E>) {
+    let mut g = REGISTRY.lock().unwrap();
+    let Some(r) = g.as_mut() else { return (Vec::new(), Vec::new()) };
+    let remap = f(r);
+    map_again_with(r, &remap, acquire, remap_one)
 }
 
 /// Retry any live targets whose earlier `remap_if_unmapped` was refused by `UCL_LOCAL_BUDGET`.
@@ -919,11 +955,25 @@ pub(super) fn gone(res: usize) {
 /// past the work submitted before) – unless the title used it again in the meantime, released
 /// it, or released the newer ones over it.
 pub(super) unsafe fn unmap_if_superseded(res: &ID3D12Resource) {
-    let g = REGISTRY.lock().unwrap();
-    if g.as_ref().is_some_and(|r| r.superseded(res.as_raw() as usize)) {
-        super::vram::unmap_superseded_target(res);
-        COUNTS[13].fetch_add(1, Ordering::Relaxed);
-    }
+    unmap_if_superseded_with(res.as_raw() as usize, || super::vram::unmap_superseded_target(res));
+}
+
+/// Core lock/drop discipline for [`unmap_if_superseded`]: holds `REGISTRY` across `unmap` so
+/// concurrent `note_use` / `released` calls serialize against it, then unlocks `REGISTRY` before
+/// dropping any returned resources (`Vec<ID3D12Resource>` in production) so a final COM `Release`
+/// re-entering `placements::released` / `placements::gone` cannot self-deadlock.
+fn unmap_if_superseded_with<T>(raw: usize, unmap: impl FnOnce() -> T) {
+    let to_drop = {
+        let g = REGISTRY.lock().unwrap();
+        if g.as_ref().is_some_and(|r| r.superseded(raw)) {
+            let released = unmap();
+            COUNTS[13].fetch_add(1, Ordering::Relaxed);
+            Some(released)
+        } else {
+            None
+        }
+    };
+    drop(to_drop);
 }
 
 /// Whether `res` is a live placement here: for a test.
@@ -973,7 +1023,7 @@ pub(super) fn note_use(res: usize) {
         return;
     }
     static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
-    let held = {
+    let (held, to_drop) = {
         let mut g = REGISTRY.lock().unwrap();
         let Some(r) = g.as_mut() else { return };
         let Some(under) = r.use_again_checked(res, current_epoch) else {
@@ -1000,6 +1050,7 @@ pub(super) fn note_use(res: usize) {
     for res in &held {
         unsafe { super::vram::bind_overlapping_lazy_sampled_for_resource(res) };
     }
+    drop(to_drop);
     drop(held);
 }
 

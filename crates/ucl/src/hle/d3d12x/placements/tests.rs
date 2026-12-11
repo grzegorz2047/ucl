@@ -512,3 +512,223 @@ fn apply_remapped_ranges_refreshes_registry_on_remap_and_detects_new_physical_al
     assert_eq!(overlaps(&p4.cases), [(1, Overlap::Inside)]);
     assert_eq!(p4.victims, [1]);
 }
+
+/// Drop guard that simulates final `ID3D12Resource::Release` -> `vram::forget` ->
+/// `placements::released` / `placements::gone` on the same thread. If dropped while `REGISTRY` is
+/// still locked, `released()` immediately self-deadlocks on the non-reentrant `Mutex`.
+struct DropReentersRegistry {
+    key: usize,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for DropReentersRegistry {
+    fn drop(&mut self) {
+        released(self.key);
+        gone(self.key);
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// RAII cleanup removing synthetic keys from global `REGISTRY` in order so each removal has an
+/// empty `over` list and never calls `resource()` on synthetic pointers.
+struct RegistryCleanup(Vec<usize>);
+
+impl Drop for RegistryCleanup {
+    fn drop(&mut self) {
+        for &k in &self.0 {
+            gone(k);
+        }
+    }
+}
+
+/// `unmap_if_superseded` must unlock `REGISTRY` strictly before dropping resources returned by
+/// `vram::unmap_superseded_target` (completed `HeldUnmap` entries and materialized `deferred_real`),
+/// otherwise a final `ID3D12Resource::Release` re-entering `placements::released` / `gone`
+/// self-deadlocks on `REGISTRY`.
+#[test]
+fn unmap_if_superseded_drops_returned_resources_after_unlocking_registry() {
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let _vram_guard = crate::hle::d3d12x::vram::VRAM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let victim = 0x5EED_0001_0001usize;
+    let cover = 0x5EED_0001_0003usize;
+    let done_res = 0x5EED_0001_0005usize;
+    let va = 0x7D_0000_0000usize;
+    let backing = Backing::Pages(0x5EED_0001);
+    let _cleanup = RegistryCleanup(vec![done_res, victim, cover]);
+
+    {
+        let mut g = REGISTRY.lock().unwrap();
+        let r = g.get_or_insert_with(Registry::default);
+        let now = Instant::now();
+        r.place(victim, va, (va, va + 4 * MIB), backing, Kind::Target, Desc::default(), now, false, true);
+        let out = r.place(
+            cover,
+            va + MIB,
+            (va + MIB, va + 3 * MIB),
+            backing,
+            Kind::Target,
+            Desc::default(),
+            now,
+            false,
+            true,
+        );
+        assert_eq!(out.victims, vec![victim]);
+        r.place(
+            done_res,
+            va + 16 * MIB,
+            (va + 16 * MIB, va + 18 * MIB),
+            backing,
+            Kind::Target,
+            Desc::default(),
+            now,
+            false,
+            true,
+        );
+        publish_counts(r, false);
+    }
+
+    assert!(is_superseded(victim));
+    assert!(is_live(done_res));
+
+    let unmap_ran = Arc::new(AtomicBool::new(false));
+    let drop_ran = Arc::new(AtomicBool::new(false));
+    unmap_if_superseded_with(victim, || {
+        assert!(
+            REGISTRY.try_lock().is_err(),
+            "REGISTRY must stay locked while unmap_superseded_target executes"
+        );
+        unmap_ran.store(true, Ordering::SeqCst);
+        vec![DropReentersRegistry { key: done_res, dropped: drop_ran.clone() }]
+    });
+
+    assert!(unmap_ran.load(Ordering::SeqCst));
+    assert!(drop_ran.load(Ordering::SeqCst), "returned resources must drop after unlocking REGISTRY");
+    assert!(
+        !is_live(done_res),
+        "re-entrant released()+gone() inside Drop must have succeeded cleanly"
+    );
+
+    // Non-superseded target must skip calling the unmap closure altogether.
+    let mut called_for_cover = false;
+    unmap_if_superseded_with(cover, || {
+        called_for_cover = true;
+    });
+    assert!(!called_for_cover);
+}
+
+/// `settle` / `map_again` must collect both the remapped resource references and any extra
+/// resources returned by `vram::remap_if_unmapped_with_ranges` (cancelled `HeldUnmap::res` and
+/// materialized `deferred_real`) and drop all of them strictly after unlocking `REGISTRY`.
+#[test]
+fn map_again_and_settle_drop_returned_resources_after_unlocking_registry() {
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let _vram_guard = crate::hle::d3d12x::vram::VRAM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let target = 0x5EED_0002_0001usize;
+    let cover = 0x5EED_0002_0003usize;
+    let cancelled_res = 0x5EED_0002_0005usize;
+    let deferred_real_res = 0x5EED_0002_0007usize;
+    let va = 0x7E_0000_0000usize;
+    let backing = Backing::Pages(0x5EED_0002);
+    let _cleanup = RegistryCleanup(vec![cancelled_res, deferred_real_res, target, cover]);
+
+    {
+        let mut g = REGISTRY.lock().unwrap();
+        let r = g.get_or_insert_with(Registry::default);
+        let now = Instant::now();
+        r.place(target, va, (va, va + 4 * MIB), backing, Kind::Target, Desc::default(), now, false, true);
+        let out = r.place(
+            cover,
+            va + MIB,
+            (va + MIB, va + 3 * MIB),
+            backing,
+            Kind::Target,
+            Desc::default(),
+            now,
+            false,
+            true,
+        );
+        assert_eq!(out.victims, vec![target]);
+        r.place(
+            cancelled_res,
+            va + 16 * MIB,
+            (va + 16 * MIB, va + 17 * MIB),
+            backing,
+            Kind::Target,
+            Desc::default(),
+            now,
+            false,
+            true,
+        );
+        r.place(
+            deferred_real_res,
+            va + 20 * MIB,
+            (va + 20 * MIB, va + 21 * MIB),
+            backing,
+            Kind::Target,
+            Desc::default(),
+            now,
+            false,
+            true,
+        );
+        publish_counts(r, false);
+    }
+
+    let target_dropped = Arc::new(AtomicBool::new(false));
+    let cancelled_dropped = Arc::new(AtomicBool::new(false));
+    let deferred_dropped = Arc::new(AtomicBool::new(false));
+
+    let (held, to_drop) = settle_with(
+        |r| r.release(cover),
+        |o| {
+            assert_eq!(o, target);
+            assert!(REGISTRY.try_lock().is_err(), "REGISTRY must stay locked during map_again acquire");
+            Some(DropReentersRegistry { key: target, dropped: target_dropped.clone() })
+        },
+        |res, extra_drop| {
+            assert_eq!(res.key, target);
+            assert!(
+                REGISTRY.try_lock().is_err(),
+                "REGISTRY must stay locked during remap_if_unmapped_with_ranges"
+            );
+            extra_drop.push(DropReentersRegistry {
+                key: cancelled_res,
+                dropped: cancelled_dropped.clone(),
+            });
+            extra_drop.push(DropReentersRegistry {
+                key: deferred_real_res,
+                dropped: deferred_dropped.clone(),
+            });
+            (crate::hle::d3d12x::vram::RemapOutcome::Mapped, None)
+        },
+    );
+
+    assert_eq!(held.len(), 1);
+    assert_eq!(to_drop.len(), 2);
+    assert!(!target_dropped.load(Ordering::SeqCst), "held ref must not drop inside REGISTRY");
+    assert!(
+        !cancelled_dropped.load(Ordering::SeqCst),
+        "cancelled HeldUnmap::res must not drop inside REGISTRY"
+    );
+    assert!(
+        !deferred_dropped.load(Ordering::SeqCst),
+        "materialized deferred_real must not drop inside REGISTRY"
+    );
+
+    drop(to_drop);
+    drop(held);
+
+    assert!(cancelled_dropped.load(Ordering::SeqCst));
+    assert!(deferred_dropped.load(Ordering::SeqCst));
+    assert!(target_dropped.load(Ordering::SeqCst));
+    assert!(!is_live(cancelled_res));
+    assert!(!is_live(deferred_real_res));
+    assert!(!is_live(target));
+}
