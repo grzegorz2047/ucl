@@ -59,7 +59,7 @@ pub(super) unsafe fn place_console_texture(this: *mut c_void, desc: usize, state
         u.free(p);
         return None;
     }
-    UMA_BUFFERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (p, size as usize, true));
+    record_uma_buffer(*ppv as usize, p, size as usize, true);
     Some(hr)
 }
 
@@ -156,7 +156,7 @@ pub(super) fn is_cpu_readback_buffer(props: &D3D12_HEAP_PROPERTIES, state: u32, 
 
 pub(in crate::hle::d3d12x) fn insert_uma_buffer(res: usize, p: usize, bytes: usize, owned: bool) {
     forget_pc_buffer_va(res);
-    UMA_BUFFERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(res, (p, bytes, owned));
+    record_uma_buffer(res, p, bytes, owned);
 }
 
 unsafe fn place_console_buffer_sparse(this: *mut c_void, d: &D3D12_RESOURCE_DESC, bytes: usize, state: u32, readback_on_null_map: bool, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
@@ -370,16 +370,9 @@ pub(in crate::hle::d3d12x) fn set_test_buffer_delta(res: usize, delta: Option<u6
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn set_test_console_buffer(res: usize, entry: Option<(usize, usize)>) {
-    let mut g = UMA_BUFFERS.lock().unwrap();
     match entry {
-        Some((p, n)) => {
-            g.get_or_insert_with(HashMap::new).insert(res, (p, n, false));
-        }
-        None => {
-            if let Some(m) = g.as_mut() {
-                m.remove(&res);
-            }
-        }
+        Some((p, n)) => record_uma_buffer(res, p, n, false),
+        None => remove_test_uma_buffer(res),
     }
 }
 

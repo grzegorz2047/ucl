@@ -236,7 +236,7 @@ pub(super) fn indirect_skip_to_log(e: &str) -> Option<u64> {
 /// window, has zero overlapping placed VRAM resources, and has at most one overlapping console
 /// buffer (which is included alongside its window when UAV-capable). Returns `None` to fall back
 /// to global `UAV(NULL)` on any ambiguity, aliasing, or missing UMA window.
-fn plan_scaled_args_barriers(
+pub(super) fn plan_scaled_args_barriers(
     enabled: bool,
     src_win: Option<usize>,
     src_placement_overlap: bool,
@@ -276,6 +276,95 @@ fn plan_scaled_args_barriers(
     Some(out)
 }
 
+/// Scoped input UAV barrier handles returned by [`probe_scaled_args_barriers`]:
+/// - `barriers`: deduplicated UMA window + unique UAV console buffer handles to emit barriers on.
+/// - `retain`: non-UMA-window console buffer handles inside `barriers` that MUST be retained on
+///   the command list until GPU execution completes (`list_x::retain_depth_uav_resources`) so the
+///   GPU never observes a destroyed `ID3D12Resource` if the title releases the buffer early.
+pub(super) struct ScopedArgsBarriers {
+    pub(super) barriers: Vec<ID3D12Resource>,
+    pub(super) retain: Vec<ID3D12Resource>,
+}
+
+/// Probe scoped input UAV barrier resources for one `SCALE_ARGS_HLSL` dispatch reading
+/// `[src, src + src_len)` (and optional 4-byte `count`). Callers are responsible for checking
+/// their own feature switch (`scoped_indirect_barriers_enabled` or
+/// `scoped_batch_indirect_barriers_enabled`). Returns `None` to fall back conservatively to
+/// global `UAV(NULL)` whenever any range lacks a UMA window, overlaps a placed VRAM resource,
+/// overlaps multiple aliased console buffers or a released buffer pending in `late_release`,
+/// hits lock contention, or fails a COM borrow.
+pub(super) unsafe fn probe_scaled_args_barriers(
+    src: usize,
+    src_len: usize,
+    count: Option<usize>,
+) -> Option<ScopedArgsBarriers> {
+    let src_len = src_len.max(4);
+    let probe_buf = |va: usize, len: usize| -> Option<Result<Option<(ID3D12Resource, bool)>, ()>> {
+        use super::super::real::UniqueConsoleBuffer;
+        match super::super::real::try_unique_console_buffer_at_va(va, len)? {
+            UniqueConsoleBuffer::None => Some(Ok(None)),
+            UniqueConsoleBuffer::Ambiguous => Some(Err(())),
+            UniqueConsoleBuffer::Unique(strong) => {
+                // `strong` owns a live COM ref cloned while holding `UMA_BUFFERS`, so `GetDesc()`
+                // runs lock-free after releasing `UMA_BUFFERS` with zero UAF risk.
+                let uav = (strong.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0;
+                Some(Ok(Some((strong, uav))))
+            }
+        }
+    };
+    let src_win = super::super::real::uma_window_buffer_gpu(src, src_len).map(|(r, _)| r);
+    let src_pl = super::super::placements::try_any_placement_overlaps_va(src, src_len).unwrap_or(true);
+    let src_buf = probe_buf(src, src_len);
+    let (cnt_win, cnt_pl, cnt_buf) = match count {
+        Some(c) => (
+            super::super::real::uma_window_buffer_gpu(c, 4).map(|(r, _)| r),
+            super::super::placements::try_any_placement_overlaps_va(c, 4).unwrap_or(true),
+            probe_buf(c, 4),
+        ),
+        None => (None, false, None),
+    };
+    let to_plan = |entry: &Option<Result<Option<(ID3D12Resource, bool)>, ()>>| -> Option<Result<Option<(usize, bool)>, ()>> {
+        entry.as_ref().map(|r| match r {
+            Ok(Some((res, uav))) => Ok(Some((res.as_raw() as usize, *uav))),
+            Ok(None) => Ok(None),
+            Err(()) => Err(()),
+        })
+    };
+    let raws = plan_scaled_args_barriers(
+        true,
+        src_win,
+        src_pl,
+        to_plan(&src_buf),
+        count.is_some(),
+        cnt_win,
+        cnt_pl,
+        to_plan(&cnt_buf),
+    )?;
+    // Move already-owned strong console-buffer handles directly into `barriers` + `retain`, and
+    // clone only process-lifetime UMA window handles (`UMA_BUFFER`). Never borrow an unlocked raw
+    // console-buffer pointer.
+    let mut console_refs: Vec<ID3D12Resource> = Vec::with_capacity(2);
+    if let Some(Ok(Some((res, true)))) = src_buf {
+        console_refs.push(res);
+    }
+    if let Some(Ok(Some((res, true)))) = cnt_buf {
+        console_refs.push(res);
+    }
+    let mut barriers = Vec::with_capacity(raws.len());
+    let mut retain = Vec::with_capacity(console_refs.len());
+    for raw in raws {
+        if let Some(pos) = console_refs.iter().position(|r| r.as_raw() as usize == raw) {
+            let res = console_refs.swap_remove(pos);
+            retain.push(res.clone());
+            barriers.push(res);
+        } else {
+            let p = raw as *mut c_void;
+            barriers.push(ID3D12Resource::from_raw_borrowed(&p).cloned()?);
+        }
+    }
+    (!barriers.is_empty()).then_some(ScopedArgsBarriers { barriers, retain })
+}
+
 /// The arguments of `max` commands at UMA address `src`, rewritten for the two passes
 /// (`SCALE_ARGS_HLSL`) into a scratch block: the block (INDIRECT_ARGUMENT until the caller puts
 /// it back to COMMON; with `batch` it stays there until the next rewrite into it,
@@ -311,49 +400,24 @@ pub(super) unsafe fn make_scaled_args_buffer(
     } else {
         D3D12_RESOURCE_STATE_COMMON
     };
-    let scoped_handles: Option<Vec<ID3D12Resource>> = if super::super::barrier_stats::scoped_indirect_barriers_enabled() {
-        let src_len = (max as usize).saturating_mul(stride as usize).max(4);
-        let probe_buf = |va: usize, len: usize| -> Option<Result<Option<(usize, bool)>, ()>> {
-            super::super::real::try_unique_console_buffer_at_va(va, len).map(|res| {
-                res.map(|opt| {
-                    opt.map(|raw| {
-                        let p = raw as *mut c_void;
-                        let uav = ID3D12Resource::from_raw_borrowed(&p)
-                            .is_some_and(|r| (r.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0);
-                        (raw, uav)
-                    })
-                })
-            })
-        };
-        let src_win = super::super::real::uma_window_buffer_gpu(src, src_len).map(|(r, _)| r);
-        let src_pl = super::super::placements::try_any_placement_overlaps_va(src, src_len).unwrap_or(true);
-        let src_buf = probe_buf(src, src_len);
-        let (cnt_win, cnt_pl, cnt_buf) = match count {
-            Some(c) => (
-                super::super::real::uma_window_buffer_gpu(c, 4).map(|(r, _)| r),
-                super::super::placements::try_any_placement_overlaps_va(c, 4).unwrap_or(true),
-                probe_buf(c, 4),
-            ),
-            None => (None, false, None),
-        };
-        plan_scaled_args_barriers(true, src_win, src_pl, src_buf, count.is_some(), cnt_win, cnt_pl, cnt_buf)
-            .and_then(|raws| {
-                let mut v = Vec::with_capacity(raws.len());
-                for raw in raws {
-                    let p = raw as *mut c_void;
-                    v.push(ID3D12Resource::from_raw_borrowed(&p).cloned()?);
-                }
-                (!v.is_empty()).then_some(v)
-            })
+    let scoped_handles = if super::super::barrier_stats::scoped_indirect_barriers_enabled() {
+        probe_scaled_args_barriers(
+            src,
+            (max as usize).saturating_mul(stride as usize),
+            count,
+        )
     } else {
         None
     };
-    if let Some(res_list) = scoped_handles {
+    if let Some(scoped) = scoped_handles {
         super::super::barrier_stats::note_uav_null_elided_scoped(1);
-        for res in &res_list[..res_list.len() - 1] {
+        for res in &scoped.barriers[..scoped.barriers.len() - 1] {
             emit_uav_barrier(list, Some(res));
         }
-        emit_uav_and_transition(list, Some(res_list.last().unwrap()), &dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        emit_uav_and_transition(list, Some(scoped.barriers.last().unwrap()), &dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if !scoped.retain.is_empty() {
+            super::super::list_x::retain_depth_uav_resources(this as usize, scoped.retain);
+        }
     } else if batch {
         emit_uav_and_transition(list, None, &dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     } else {
@@ -579,5 +643,107 @@ mod tests {
             plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(None)), true, None, false, Some(Ok(None))),
             None
         );
+    }
+
+    #[test]
+    fn unique_console_buffer_clones_strong_ref_under_lock_and_fails_closed_on_late_release() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[repr(C)]
+        struct FakeComBuf {
+            vtable: *const usize,
+            refs: AtomicUsize,
+        }
+        unsafe extern "system" fn fake_add_ref(this: *mut c_void) -> u32 {
+            (*(this as *mut FakeComBuf)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+        }
+        unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
+            ((*(this as *mut FakeComBuf)).refs.fetch_sub(1, Ordering::SeqCst) - 1) as u32
+        }
+
+        let vt = [0usize, fake_add_ref as usize, fake_release as usize];
+        let buf1 = FakeComBuf { vtable: vt.as_ptr(), refs: AtomicUsize::new(1) };
+        let buf2 = FakeComBuf { vtable: vt.as_ptr(), refs: AtomicUsize::new(1) };
+        let raw1 = (&buf1 as *const FakeComBuf) as usize;
+        let raw2 = (&buf2 as *const FakeComBuf) as usize;
+
+        // Distinct high VA ranges isolated from other parallel tests.
+        let va1 = 0x6E57_1000_0000usize;
+        let va_other = 0x6E57_2000_0000usize;
+        let dead_writer = 0x6E57_DEAD_0001usize;
+
+        struct Cleanup(usize, usize, usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::hle::d3d12x::real::set_test_console_buffer(self.0, None);
+                crate::hle::d3d12x::real::set_test_console_buffer(self.1, None);
+                crate::hle::d3d12x::real::forget_late_release_uma_buffer(self.2);
+            }
+        }
+        let _cleanup = Cleanup(raw1, raw2, dead_writer);
+
+        let probe_unique = |va: usize, len: usize| -> crate::hle::d3d12x::real::UniqueConsoleBuffer {
+            for _ in 0..256 {
+                if let Some(res) = unsafe { crate::hle::d3d12x::real::try_unique_console_buffer_at_va(va, len) } {
+                    return res;
+                }
+                std::thread::yield_now();
+            }
+            panic!("UMA_BUFFERS remained contended");
+        };
+
+        // 1. Single live console buffer -> returns Unique(strong ID3D12Resource) cloned under lock.
+        crate::hle::d3d12x::real::set_test_console_buffer(raw1, Some((va1, 4096)));
+        assert_eq!(buf1.refs.load(Ordering::SeqCst), 1);
+        match probe_unique(va1 + 64, 16) {
+            crate::hle::d3d12x::real::UniqueConsoleBuffer::Unique(strong) => {
+                assert_eq!(strong.as_raw() as usize, raw1);
+                assert_eq!(buf1.refs.load(Ordering::SeqCst), 2, "must AddRef while holding UMA_BUFFERS");
+                drop(strong);
+                assert_eq!(buf1.refs.load(Ordering::SeqCst), 1, "dropping strong ref must Release cleanly");
+            }
+            other => panic!("expected Unique(buf1), got {other:?}"),
+        }
+
+        // 2. Second overlapping live console buffer -> Ambiguous (fail closed).
+        crate::hle::d3d12x::real::set_test_console_buffer(raw2, Some((va1 + 32, 256)));
+        assert!(matches!(
+            probe_unique(va1 + 64, 16),
+            crate::hle::d3d12x::real::UniqueConsoleBuffer::Ambiguous
+        ));
+        crate::hle::d3d12x::real::set_test_console_buffer(raw2, None);
+
+        let probe_overlaps = |f: &dyn Fn() -> Option<bool>| -> bool {
+            for _ in 0..256 {
+                if let Some(v) = f() {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+            panic!("UMA_BUFFERS remained contended");
+        };
+
+        // 3. Released writer still pending in `late_release` overlapping [va1, va1 + 4096) ->
+        //    all overlap probes fail closed while unrelated ranges stay unaffected.
+        crate::hle::d3d12x::real::note_test_late_release_uma_buffer(dead_writer, va1, 512);
+        assert!(matches!(
+            probe_unique(va1 + 64, 16),
+            crate::hle::d3d12x::real::UniqueConsoleBuffer::Ambiguous
+        ));
+        assert!(probe_overlaps(&|| crate::hle::d3d12x::real::try_any_console_buffer_overlaps_va(va1 + 64, 16)));
+        assert!(probe_overlaps(&|| crate::hle::d3d12x::real::try_any_other_console_buffer_overlaps_va(va1 + 64, 16, raw1)));
+        assert!(matches!(
+            probe_unique(va_other, 64),
+            crate::hle::d3d12x::real::UniqueConsoleBuffer::None
+        ));
+
+        // 4. Once `late_release::dispose_resource_final` calls `forget_late_release_uma_buffer`,
+        //    the range resolves back to `Unique(buf1)`.
+        crate::hle::d3d12x::real::forget_late_release_uma_buffer(dead_writer);
+        assert!(matches!(
+            probe_unique(va1 + 64, 16),
+            crate::hle::d3d12x::real::UniqueConsoleBuffer::Unique(strong) if strong.as_raw() as usize == raw1
+        ));
+        assert_eq!(buf1.refs.load(Ordering::SeqCst), 1);
     }
 }

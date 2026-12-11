@@ -2532,21 +2532,29 @@ fn two_lists_sharing_tier1_scratch_match_unsplit_whole_on_gpu() {
 }
 
 #[test]
-fn r1_whole_tail_switch_parses_default_off_gating_and_restores_on_unwind() {
-    assert!(!r1_whole_tail_on(None));
-    assert!(!r1_whole_tail_on(Some("")));
-    assert!(!r1_whole_tail_on(Some("0")));
-    assert!(!r1_whole_tail_on(Some("false")));
-    assert!(!r1_whole_tail_on(Some("true")));
-    assert!(!r1_whole_tail_on(Some("2")));
+fn r1_whole_tail_switch_parses_default_on_gating_and_restores_on_unwind() {
+    assert!(r1_whole_tail_on(None));
+    assert!(r1_whole_tail_on(Some("")));
     assert!(r1_whole_tail_on(Some("1")));
     assert!(r1_whole_tail_on(Some(" 1 \n")));
+    assert!(r1_whole_tail_on(Some("true")));
+    assert!(r1_whole_tail_on(Some("2")));
+    assert!(!r1_whole_tail_on(Some("0")));
+    assert!(!r1_whole_tail_on(Some(" 0 \n")));
+    assert!(!r1_whole_tail_on(Some("false")));
+    assert!(!r1_whole_tail_on(Some("FALSE")));
+    assert!(!r1_whole_tail_on(Some("off")));
+    assert!(!r1_whole_tail_on(Some(" OFF ")));
 
-    // Strict gating: r1-whole-tail requires BOTH the env opt-in AND a ready whole PSO.
+    // Strict gating: r1-whole-tail requires BOTH the switch ON AND an already-ready whole PSO.
     assert!(!use_r1_whole_tail(false, false));
     assert!(!use_r1_whole_tail(false, true));
     assert!(!use_r1_whole_tail(true, false));
     assert!(use_r1_whole_tail(true, true));
+
+    if std::env::var_os("UCL_SPLIT_INDIRECT_R1_WHOLE_TAIL").is_none() {
+        assert!(r1_whole_tail_enabled(), "default without env must be enabled");
+    }
 
     let _off = R1WholeTailGuard::disable();
     assert!(!r1_whole_tail_enabled());
@@ -2891,7 +2899,47 @@ fn execute_indirect_r1_whole_tail_counts_only_when_whole_is_ready() {
                 "r1-whole-tail must emit zero redundant resource-specific UAV barriers"
             );
 
-            // 3. When UCL_SPLIT_PREFER_WHOLE=1 is also set, PREFER_WHOLE takes precedence directly.
+            // 3. With kill switch UCL_SPLIT_INDIRECT_R1_WHOLE_TAIL=0 and ready whole (PREFER_WHOLE=0):
+            //    reverts cleanly to standard `indirect_rounds()` with NULL count buffer.
+            {
+                let _r1_off = R1WholeTailGuard::disable();
+                let res_off = super::super::super::title_textures::own_work(|| {
+                    execute_indirect_with(
+                        list,
+                        key_ready,
+                        key_ready,
+                        allocator,
+                        args_va,
+                        || recorded += 1,
+                        |root| {
+                            assert_eq!(root, ready_rs.as_raw() as usize);
+                            Ok(())
+                        },
+                    )
+                });
+                assert_eq!(res_off, Ok(Indirect::Ran));
+                assert_eq!(recorded, 3);
+                assert_eq!(
+                    R1_WHOLE_TAIL_CALLS.load(Ordering::Relaxed),
+                    r1_before + 1,
+                    "kill switch =0 must not increment R1_WHOLE_TAIL_CALLS even with ready whole"
+                );
+                let off_consts = std::mem::take(&mut *spy.slicer_constants.lock().unwrap());
+                let off_eis = std::mem::take(&mut *spy.eis.lock().unwrap());
+                assert_eq!(off_consts.len(), 1);
+                assert_eq!(off_consts[0][0], std_rounds, "kill switch =0 must use standard indirect_rounds()");
+                assert_eq!(
+                    off_eis.len(),
+                    1 + std_rounds as usize * 2,
+                    "kill switch =0 with ready whole must record 1 whole-tail + rounds * P piece EIs"
+                );
+                assert!(
+                    off_eis.iter().all(|e| e.count_buf == 0 && e.count_off == 0),
+                    "kill switch =0 must not pass a count buffer"
+                );
+            }
+
+            // 4. When UCL_SPLIT_PREFER_WHOLE=1 is also set, PREFER_WHOLE takes precedence directly.
             let _pw_on = TestPreferWholeGuard::enable();
             let whole_before = INDIRECT_WHOLE.load(Ordering::Relaxed);
             let res_prefer = execute_indirect_with(
@@ -2904,7 +2952,7 @@ fn execute_indirect_r1_whole_tail_counts_only_when_whole_is_ready() {
                 |_| Err("PREFER_WHOLE must take precedence over r1-whole-tail".into()),
             );
             assert_eq!(res_prefer, Ok(Indirect::Whole));
-            assert_eq!(recorded, 2, "PREFER_WHOLE must not invoke on_record");
+            assert_eq!(recorded, 3, "PREFER_WHOLE must not invoke on_record");
             assert!(spy.eis.lock().unwrap().is_empty());
             assert_eq!(
                 R1_WHOLE_TAIL_CALLS.load(Ordering::Relaxed),

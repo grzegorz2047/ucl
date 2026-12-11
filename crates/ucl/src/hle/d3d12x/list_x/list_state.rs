@@ -408,7 +408,7 @@ pub(super) fn retain_depth_uav_resource(list: usize, resource: ID3D12Resource) {
     drop(redundant);
 }
 
-pub(super) fn retain_depth_uav_resources(list: usize, resources: Vec<ID3D12Resource>) {
+pub(in crate::hle::d3d12x) fn retain_depth_uav_resources(list: usize, resources: Vec<ID3D12Resource>) {
     if resources.is_empty() {
         return;
     }

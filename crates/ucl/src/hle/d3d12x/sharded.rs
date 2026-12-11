@@ -59,8 +59,48 @@ impl<V> Sharded<V> {
         self.shard(key).get_or_insert_with(Default::default).insert(key, value)
     }
 
+    /// Insert `(key, value)` only if `pred(existing)` returns `true` while holding `key`'s shard
+    /// lock. Returns `true` if inserted, `false` if aborted.
+    pub fn insert_if(&self, key: usize, value: V, pred: impl FnOnce(Option<&V>) -> bool) -> bool {
+        let mut guard = self.shard(key);
+        let existing = guard.as_ref().and_then(|m| m.get(&key));
+        if !pred(existing) {
+            return false;
+        }
+        guard.get_or_insert_with(Default::default).insert(key, value);
+        true
+    }
+
+    /// Insert `(key, value)` and invoke `on_locked` while still holding `key`'s shard lock.
+    pub fn insert_and(&self, key: usize, value: V, on_locked: impl FnOnce(Option<V>)) {
+        let mut guard = self.shard(key);
+        let prev = guard.get_or_insert_with(Default::default).insert(key, value);
+        on_locked(prev);
+    }
+
     pub fn remove(&self, key: usize) -> Option<V> {
         self.shard(key).as_mut()?.remove(&key)
+    }
+
+    /// Remove `key` (if present) and invoke `on_locked` while still holding `key`'s shard lock.
+    pub fn remove_and(&self, key: usize, on_locked: impl FnOnce(Option<V>)) {
+        let mut guard = self.shard(key);
+        let removed = guard.as_mut().and_then(|m| m.remove(&key));
+        on_locked(removed);
+    }
+
+    /// Remove `key` iff `pred(&existing)` returns `true`, and always invoke `on_locked` while still
+    /// holding `key`'s shard lock.
+    pub fn remove_if_and(&self, key: usize, pred: impl FnOnce(&V) -> bool, on_locked: impl FnOnce(bool)) {
+        let mut guard = self.shard(key);
+        let mut removed = false;
+        if let Some(map) = guard.as_mut() {
+            if map.get(&key).is_some_and(pred) {
+                map.remove(&key);
+                removed = true;
+            }
+        }
+        on_locked(removed);
     }
 
     pub fn contains(&self, key: usize) -> bool {

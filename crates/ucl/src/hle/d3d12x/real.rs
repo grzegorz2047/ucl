@@ -220,7 +220,9 @@ use compute_pso::*;
 mod uma_windows;
 use uma_windows::*;
 pub use uma_windows::{console_buffer, console_buffers, uma_gpu_va, uma_va_of, uma_window_vas};
-pub(super) use uma_windows::{set_uma_window, try_any_console_buffer_overlaps_va, try_any_other_console_buffer_overlaps_va, try_unique_console_buffer_at_va, uma_dxgi_bytes_for, uma_window_buffer_gpu, uma_window_va};
+pub(super) use uma_windows::{UniqueConsoleBuffer, forget_late_release_uma_buffer, set_uma_window, try_any_console_buffer_overlaps_va, try_any_other_console_buffer_overlaps_va, try_unique_console_buffer_at_va, uma_dxgi_bytes_for, uma_window_buffer_gpu, uma_window_va};
+#[cfg(test)]
+pub(super) use uma_windows::note_test_late_release_uma_buffer;
 pub(crate) use uma_windows::console_buffer_ranges;
 
 pub fn stats() -> D3d12Stats {
@@ -917,8 +919,15 @@ pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
     if dred_on() {
         name_for_report(obj, kind);
     }
-    if kind == Kind::Resource && !PLACING_UMA_BUFFER.with(|c| c.get()) {
-        note_adopted_pc_buffer(obj);
+    if kind == Kind::Resource {
+        // Evict any residual barrier-group layout/desc metadata (and any stale `late_release` UMA
+        // buffer range) from a prior resource lifetime at this address before the newly adopted
+        // pointer becomes visible to the title.
+        super::barrier_groups::forget(obj as usize);
+        forget_late_release_uma_buffer(obj as usize);
+        if !PLACING_UMA_BUFFER.with(|c| c.get()) {
+            note_adopted_pc_buffer(obj);
+        }
     }
     let ext = class_for(obj, v, kind);
     *(obj as *mut usize) = ext;
@@ -1728,7 +1737,14 @@ unsafe extern "system" fn dev_enqueue_make_resident(
 }
 
 fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
-    let mut v: Vec<(&'static str, usize)> = vec![("QueryInterface", qi_override as usize)];
+    let mut v: Vec<(&'static str, usize)> = vec![(
+        "QueryInterface",
+        if kind == Kind::Resource {
+            res_qi_override as usize
+        } else {
+            qi_override as usize
+        },
+    )];
     match kind {
         Kind::Device => v.extend_from_slice(&[
             ("CreateCommandQueue", dev_create_command_queue as usize),
@@ -1837,6 +1853,20 @@ unsafe extern "system" fn qi_override(this: *mut c_void, riid: *const GUID, ppv:
         let s = layout::guid_string(&*riid);
         if UNKNOWN_IIDS.lock().unwrap().insert(s.clone()) {
             crate::xlog_warn!("D3D12.X: QueryInterface({s}) – interface unknown on the PC (console-only?)");
+        }
+    }
+    hr
+}
+
+/// `Kind::Resource` `QueryInterface` hook: if the runtime or debug layer returns a distinct
+/// secondary/tear-off COM pointer (`*ppv != this`), its final `Release` may bypass
+/// `res_release(this)`, so mark `this` uncacheable in `barrier_groups::DESC_CACHE` immediately.
+unsafe extern "system" fn res_qi_override(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let hr = qi_override(this, riid, ppv);
+    if hr >= 0 && !ppv.is_null() {
+        let out = *ppv;
+        if !out.is_null() && out != this {
+            super::barrier_groups::mark_uncacheable(this as usize);
         }
     }
     hr
@@ -2134,6 +2164,9 @@ unsafe fn adopt_if_resource(obj: *mut c_void) {
         let release: RefFn = std::mem::transmute(*vt(res).add(2));
         release(res);
         adopt(res, Kind::Resource);
+        if res != obj {
+            super::barrier_groups::mark_uncacheable(res as usize);
+        }
     }
 }
 

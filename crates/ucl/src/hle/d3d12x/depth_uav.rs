@@ -830,6 +830,24 @@ fn parked(o: &Object) -> bool {
     plane_twinnable(o)
 }
 
+/// Fast sharded pre-check: true iff `any_kept()` is active AND at least one barrier in `barriers`
+/// is either an aliasing barrier (`Type == 1`, which may invalidate `depth_in_step`) or a
+/// transition (`Type == 0`) naming a registered parked depth-UAV object. When `false`,
+/// [`plan_barriers`] is guaranteed to leave `barriers` and `in_step` unchanged, so callers can
+/// skip `LISTS.lock()`, `GetType()`, and spilling inline barriers to the heap.
+pub(super) fn barriers_may_need_plan(barriers: &[[u32; 8]]) -> bool {
+    if !any_kept() {
+        return false;
+    }
+    barriers.iter().any(|b| {
+        b[0] == 1
+            || (b[0] == 0 && {
+                let res = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+                OBJECTS.read(res, parked).unwrap_or(false)
+            })
+    })
+}
+
 /// The title's barriers `barriers` (PC D3D12_RESOURCE_BARRIERs as words, the console's bits
 /// dropped) on a list (`direct`: a DIRECT one) as they go to the PC, and the copies around
 /// them. A transition of an object whose depth plane can have a twin into or out of

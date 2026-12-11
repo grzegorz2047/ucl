@@ -314,3 +314,293 @@ fn plan_barriers_classifies_global_buffer_and_fallback() {
         assert!(!super::super::barrier_stats::scoped_indirect_barriers_enabled());
     }
 }
+
+#[test]
+fn tex_desc_cache_hits_for_adopted_skips_unadopted_and_evicts_on_forget() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    let make_desc = |dim, mips: u16, depth_or_array: u16, fmt: i32, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+        Dimension: dim,
+        MipLevels: mips,
+        DepthOrArraySize: depth_or_array,
+        Format: DXGI_FORMAT(fmt),
+        Flags: flags,
+        ..Default::default()
+    };
+
+    let adopted_ptr = 0x7E57_B001usize;
+    let unadopted_ptr = 0x7E57_B002usize;
+    forget(adopted_ptr);
+    forget(unadopted_ptr);
+
+    // 1. Null pointer and buffer descriptors return None and never cache.
+    let mut queries = 0u32;
+    assert_eq!(
+        resolve_tex_desc(0, || true, || {
+            queries += 1;
+            Some(make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1, 28, D3D12_RESOURCE_FLAG_NONE))
+        }),
+        None
+    );
+    assert_eq!(queries, 0);
+    assert_eq!(
+        resolve_tex_desc(adopted_ptr, || true, || {
+            queries += 1;
+            Some(make_desc(D3D12_RESOURCE_DIMENSION_BUFFER, 1, 1, 0, D3D12_RESOURCE_FLAG_NONE))
+        }),
+        None
+    );
+    assert_eq!(queries, 1);
+
+    // 2. Unadopted resource (`adopted == false`) is NEVER inserted into DESC_CACHE (every lookup queries).
+    let tex_color = make_desc(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        4,
+        2,
+        28, // R8G8B8A8_UNORM
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    let mut unadopted_queries = 0u32;
+    for _ in 0..2 {
+        let got = resolve_tex_desc(unadopted_ptr, || false, || {
+            unadopted_queries += 1;
+            Some(tex_color)
+        })
+        .expect("unadopted tex desc");
+        assert_eq!(got.shape(), (false, 4, 2, 1));
+        assert_eq!(got.format, 28);
+    }
+    assert_eq!(unadopted_queries, 2, "unadopted resources must never populate DESC_CACHE");
+
+    // 3. Adopted resource (`adopted == true`) queries once on miss, then serves hits without calling query/adopted.
+    let mut adopted_queries = 0u32;
+    let mut adopted_checks = 0u32;
+    let first = resolve_tex_desc(
+        adopted_ptr,
+        || {
+            adopted_checks += 1;
+            true
+        },
+        || {
+            adopted_queries += 1;
+            Some(tex_color)
+        },
+    )
+    .expect("adopted first lookup");
+    assert_eq!(first.shape(), (false, 4, 2, 1));
+    assert_eq!(adopted_queries, 1);
+    assert_eq!(adopted_checks, 1);
+
+    let hit = resolve_tex_desc(
+        adopted_ptr,
+        || panic!("cache hit must not re-check is_adopted"),
+        || panic!("cache hit must not re-query GetDesc"),
+    )
+    .expect("adopted cache hit");
+    assert_eq!(hit, first);
+
+    // 4. `forget(res)` evicts the entry so address reuse with a different texture desc never observes stale data.
+    forget(adopted_ptr);
+    let tex_depth = make_desc(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        1,
+        1,
+        44, // R24G8_TYPELESS -> 2 planes
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    );
+    let reused = resolve_tex_desc(
+        adopted_ptr,
+        || true,
+        || {
+            adopted_queries += 1;
+            Some(tex_depth)
+        },
+    )
+    .expect("reused address lookup after forget");
+    assert_eq!(adopted_queries, 2, "address reuse after forget must re-query GetDesc");
+    assert_eq!(reused.shape(), (true, 1, 1, 2));
+    assert_eq!(reused.format, 44);
+    assert_ne!(reused, first);
+
+    // 5. Texture3D maps array size to 1 (matching D3D12 subresource math).
+    forget(adopted_ptr);
+    let tex_3d = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 3, 16, 28, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let got_3d = resolve_tex_desc(adopted_ptr, || true, || Some(tex_3d)).expect("3D texture");
+    assert_eq!(got_3d.shape(), (false, 3, 1, 1));
+
+    forget(adopted_ptr);
+    forget(unadopted_ptr);
+}
+
+#[test]
+fn tex_desc_cache_aborts_stale_insert_on_concurrent_forget_and_handles_uncacheable() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    let make_desc = |mips: u16, fmt: i32, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        MipLevels: mips,
+        DepthOrArraySize: 1,
+        Format: DXGI_FORMAT(fmt),
+        Flags: flags,
+        ..Default::default()
+    };
+
+    let ptr = 0x7E57_B101usize;
+    forget(ptr);
+
+    let tex_old = make_desc(2, 28, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    let tex_new = make_desc(5, 44, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+
+    // 1. Concurrent `forget(ptr)` during `query()` advances `FORGET_GEN`, so `store_tex_desc`
+    //    must abort inserting the stale pre-forget desc (even though `resolve_tex_desc` returns
+    //    the queried desc to the racing caller).
+    let got_racing = resolve_tex_desc(
+        ptr,
+        || true,
+        || {
+            forget(ptr);
+            Some(tex_old)
+        },
+    )
+    .expect("racing lookup still returns queried desc");
+    assert_eq!(got_racing.format, 28);
+    assert_eq!(got_racing.mips, 2);
+
+    // Next lookup MUST miss `DESC_CACHE` and observe the reused texture's new desc.
+    let mut queries = 0u32;
+    let after_forget = resolve_tex_desc(
+        ptr,
+        || true,
+        || {
+            queries += 1;
+            Some(tex_new)
+        },
+    )
+    .expect("lookup after TOCTOU abort");
+    assert_eq!(queries, 1, "stale pre-forget desc must NOT have been cached");
+    assert_eq!(after_forget.format, 44);
+    assert_eq!(after_forget.mips, 5);
+
+    // 2. Concurrent `forget(ptr)` during `adopted()` also advances `FORGET_GEN` and aborts insert.
+    forget(ptr);
+    let _ = resolve_tex_desc(
+        ptr,
+        || {
+            forget(ptr);
+            true
+        },
+        || Some(tex_old),
+    )
+    .expect("racing adopted lookup");
+    let mut queries_after_adopted_race = 0u32;
+    let fresh = resolve_tex_desc(
+        ptr,
+        || true,
+        || {
+            queries_after_adopted_race += 1;
+            Some(tex_new)
+        },
+    )
+    .expect("fresh lookup after adopted-phase TOCTOU abort");
+    assert_eq!(queries_after_adopted_race, 1, "forget during adopted() must abort stale insert");
+    assert_eq!(fresh.format, 44);
+
+    // Confirm `fresh` is now cached (hit without calling query).
+    let hit = resolve_tex_desc(
+        ptr,
+        || panic!("cache hit must not re-check adopted"),
+        || panic!("cache hit must not re-query"),
+    )
+    .expect("cached hit");
+    assert_eq!(hit, fresh);
+
+    // 3. `evict_desc_cache(ptr)` (used before `!last` native decrement in `res_release`) evicts
+    //    `DESC_CACHE` and bumps `FORGET_GEN` (aborting concurrent inserts).
+    evict_desc_cache(ptr);
+    let mut queries_after_evict = 0u32;
+    let _ = resolve_tex_desc(
+        ptr,
+        || true,
+        || {
+            queries_after_evict += 1;
+            evict_desc_cache(ptr);
+            Some(tex_old)
+        },
+    )
+    .expect("lookup racing evict_desc_cache");
+    assert_eq!(queries_after_evict, 1);
+    let mut queries_post_evict_race = 0u32;
+    let recached = resolve_tex_desc(
+        ptr,
+        || true,
+        || {
+            queries_post_evict_race += 1;
+            Some(tex_new)
+        },
+    )
+    .expect("post-evict lookup");
+    assert_eq!(queries_post_evict_race, 1, "evict_desc_cache during query must abort stale insert");
+    assert_eq!(recached.format, 44);
+
+    // 4. `mark_uncacheable(ptr)` (used when QI hands out a distinct tear-off `*ppv != this`)
+    //    evicts any cached entry, suppresses caching on subsequent lookups, and survives
+    //    `evict_desc_cache` until `forget(ptr)` clears it on final release / `adopt`.
+    mark_uncacheable(ptr);
+    let mut uncacheable_queries = 0u32;
+    for _ in 0..2 {
+        let got = resolve_tex_desc(
+            ptr,
+            || true,
+            || {
+                uncacheable_queries += 1;
+                Some(tex_old)
+            },
+        )
+        .expect("uncacheable lookup");
+        assert_eq!(got.format, 28);
+    }
+    assert_eq!(uncacheable_queries, 2, "uncacheable resource must never populate DESC_CACHE");
+
+    // Non-final `evict_desc_cache` must preserve the `Uncacheable` mark.
+    evict_desc_cache(ptr);
+    let mut still_uncacheable = 0u32;
+    let _ = resolve_tex_desc(
+        ptr,
+        || true,
+        || {
+            still_uncacheable += 1;
+            Some(tex_old)
+        },
+    );
+    let _ = resolve_tex_desc(
+        ptr,
+        || true,
+        || {
+            still_uncacheable += 1;
+            Some(tex_old)
+        },
+    );
+    assert_eq!(still_uncacheable, 2, "evict_desc_cache must preserve Uncacheable");
+
+    // Final `forget(ptr)` clears `Uncacheable` so a newly adopted resource at `ptr` caches again.
+    forget(ptr);
+    let mut recache_after_forget = 0u32;
+    let _ = resolve_tex_desc(
+        ptr,
+        || true,
+        || {
+            recache_after_forget += 1;
+            Some(tex_new)
+        },
+    );
+    let hit_again = resolve_tex_desc(
+        ptr,
+        || panic!("should hit after forget cleared Uncacheable"),
+        || panic!("should hit after forget cleared Uncacheable"),
+    )
+    .expect("cached hit after forget");
+    assert_eq!(recache_after_forget, 1);
+    assert_eq!(hit_again.format, 44);
+
+    forget(ptr);
+}

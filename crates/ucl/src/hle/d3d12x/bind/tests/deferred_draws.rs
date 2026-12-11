@@ -228,6 +228,7 @@ fn dummy_draw() -> DeferredDraw {
         raw_pso: 0,
         kind: "MS",
         size: [1, 1, 1],
+        indirect_input: None,
     }
 }
 
@@ -250,7 +251,7 @@ fn a_run_of_deferred_draws_records_its_compute_passes_then_one_barrier_then_its_
         let DeferredWork::Mesh { groups, .. } = d.work else { unreachable!() };
         want.push(Cmd::Dispatch(groups));
     }
-    want.extend([Cmd::TimesEnd, Cmd::Barriers { all: false, uav: Some(0x900), transitions: vec![] }]);
+    want.extend([Cmd::TimesEnd, Cmd::Barriers { all: false, uavs: vec![0x900], transitions: vec![] }]);
     for (i, d) in draws.iter().enumerate() {
         want.push(Cmd::TimesBegin(Some(i)));
         if i == 0 {
@@ -265,7 +266,7 @@ fn a_run_of_deferred_draws_records_its_compute_passes_then_one_barrier_then_its_
     let barriers = |c: &[Cmd]| c.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).count();
     assert_eq!(barriers(&cmds), 1, "one ResourceBarrier call for the run");
     let after_open = batch_commands(&steps(&draws), 0x900, true);
-    assert_eq!(after_open[0], Cmd::Barriers { all: false, uav: Some(0x900), transitions: vec![] }, "the last run's mesh passes first");
+    assert_eq!(after_open[0], Cmd::Barriers { all: false, uavs: vec![0x900], transitions: vec![] }, "the last run's mesh passes first");
     assert_eq!(after_open[1..], cmds[..]);
 }
 
@@ -287,9 +288,9 @@ fn a_run_of_deferred_execute_indirects_rewrites_every_argument_first() {
     assert_eq!(
         barriers,
         [
-            &Cmd::Barriers { all: true, uav: None, transitions: vec![(0xB1, D3D12_RESOURCE_STATE_COMMON, UAV), (0xB2, D3D12_RESOURCE_STATE_COMMON, UAV)] },
-            &Cmd::Barriers { all: false, uav: None, transitions: vec![(0xB1, UAV, ARGS), (0xB2, UAV, ARGS)] },
-            &Cmd::Barriers { all: false, uav: Some(0x900), transitions: vec![] },
+            &Cmd::Barriers { all: true, uavs: vec![], transitions: vec![(0xB1, D3D12_RESOURCE_STATE_COMMON, UAV), (0xB2, D3D12_RESOURCE_STATE_COMMON, UAV)] },
+            &Cmd::Barriers { all: false, uavs: vec![], transitions: vec![(0xB1, UAV, ARGS), (0xB2, UAV, ARGS)] },
+            &Cmd::Barriers { all: false, uavs: vec![0x900], transitions: vec![] },
         ]
     );
     let at = |c: &Cmd| cmds.iter().position(|x| x == c).unwrap();
@@ -404,6 +405,7 @@ fn a_recording_that_ends_drops_its_deferred_draws() {
         raw_pso: 0,
         kind: "MS",
         size: [1, 1, 1],
+        indirect_input: None,
     };
     let before = DEFERRING_LISTS.load(Ordering::Relaxed);
     with(list, |s| s.deferred.extend([RunItem::Draw(draw()), RunItem::Draw(draw())]));
@@ -467,4 +469,126 @@ fn indirect_feedback_slot_peak_ever_does_not_decay_past_history_ring() {
     // Higher spike raises peak_ever monotonically.
     slot.apply_window(1201);
     assert_eq!(slot.hint(), Some(1200));
+}
+
+#[test]
+fn batched_indirect_scoped_barriers_cover_all_inputs_and_open_records() {
+    use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
+    use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
+
+    // Two indirect draws spanning UMA windows 0x10 / 0x20 plus unique UAV console buffers 0xA0 / 0xA1.
+    let d0 = plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(Some((0xA0, true)))), false, None, false, None);
+    let d1 = plan_scaled_args_barriers(true, Some(0x20), false, Some(Ok(Some((0xA1, true)))), true, Some(0x10), false, Some(Ok(Some((0xA0, true)))));
+    let draws: Vec<DrawSnap> = vec![snap(0, Some(0xB1)), snap(1, None), snap(2, Some(0xB2))];
+
+    // 1. open == false: Barrier 1 scopes strictly to deduplicated input UMA windows + UAV console buffers,
+    //    coalesced with block transitions; Barrier 2 transitions blocks UAV -> ARGS; Barrier 3 scopes to records.
+    let uavs_closed = plan_batch_indirect_uavs(&[d0.clone(), d1.clone()], 0x900, false).expect("clean scoped plan");
+    assert_eq!(uavs_closed, vec![0x10, 0xA0, 0x20, 0xA1]);
+    let cmds_closed = batch_commands_with(&steps(&draws), 0x900, false, Some(&uavs_closed));
+    let barriers_closed: Vec<&Cmd> = cmds_closed.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).collect();
+    assert_eq!(
+        barriers_closed,
+        [
+            &Cmd::Barriers {
+                all: false,
+                uavs: vec![0x10, 0xA0, 0x20, 0xA1],
+                transitions: vec![(0xB1, D3D12_RESOURCE_STATE_COMMON, UAV), (0xB2, D3D12_RESOURCE_STATE_COMMON, UAV)],
+            },
+            &Cmd::Barriers {
+                all: false,
+                uavs: vec![],
+                transitions: vec![(0xB1, UAV, ARGS), (0xB2, UAV, ARGS)],
+            },
+            &Cmd::Barriers {
+                all: false,
+                uavs: vec![0x900],
+                transitions: vec![],
+            },
+        ]
+    );
+
+    // 2. open == true: previous run's mesh passes may still read `records` (0x900), so Barrier 1 MUST
+    //    include `records` alongside every indirect input target (both in planner and in batch_commands_with).
+    let uavs_open = plan_batch_indirect_uavs(&[d0, d1], 0x900, true).expect("clean scoped plan with open records");
+    assert_eq!(uavs_open, vec![0x10, 0xA0, 0x20, 0xA1, 0x900]);
+    let cmds_open = batch_commands_with(&steps(&draws), 0x900, true, Some(&uavs_closed));
+    let barriers_open: Vec<&Cmd> = cmds_open.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).collect();
+    assert_eq!(
+        barriers_open[0],
+        &Cmd::Barriers {
+            all: false,
+            uavs: vec![0x10, 0xA0, 0x20, 0xA1, 0x900],
+            transitions: vec![(0xB1, D3D12_RESOURCE_STATE_COMMON, UAV), (0xB2, D3D12_RESOURCE_STATE_COMMON, UAV)],
+        },
+        "batch_commands_with must always include open records in Barrier 1 even if caller omitted it"
+    );
+}
+
+#[test]
+fn batched_indirect_scoped_barriers_fail_closed_on_aliased_or_ambiguous_draw() {
+    use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
+
+    let clean = plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(None)), false, None, false, None);
+    let placed_overlap = plan_scaled_args_barriers(true, Some(0x20), true, Some(Ok(None)), false, None, false, None);
+    let multi_alias = plan_scaled_args_barriers(true, Some(0x20), false, Some(Err(())), false, None, false, None);
+
+    // Any single aliased / placed-overlapping / empty / zero draw fails the whole batch closed to None.
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), placed_overlap], 0x900, false), None);
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), multi_alias], 0x900, true), None);
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), Some(vec![])], 0x900, false), None);
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), Some(vec![0])], 0x900, false), None);
+    assert_eq!(plan_batch_indirect_uavs(&[clean], 0, true), None, "open without valid records must fail closed");
+    assert_eq!(plan_batch_indirect_uavs(&[], 0x900, false), None);
+
+    // batch_commands_with also fails closed to `all: true` on None, empty slice, zero handle, or open with records == 0.
+    let draws: Vec<DrawSnap> = vec![snap(0, Some(0xB1))];
+    for (records, open, arg) in [
+        (0x900, false, None),
+        (0x900, false, Some(&[][..])),
+        (0x900, false, Some(&[0x10, 0][..])),
+        (0, true, Some(&[0x10][..])),
+    ] {
+        let cmds = batch_commands_with(&steps(&draws), records, open, arg);
+        assert_eq!(
+            cmds[0],
+            Cmd::Barriers {
+                all: true,
+                uavs: vec![],
+                transitions: vec![(0xB1, D3D12_RESOURCE_STATE_COMMON, UAV)],
+            }
+        );
+    }
+}
+
+#[test]
+fn scoped_batch_indirect_barriers_switch_defaults_off_and_toggles_independently() {
+    use super::super::super::barrier_stats;
+
+    // Default must be off so existing `UCL_SCOPED_INDIRECT_BARRIERS=1` runs stay unchanged.
+    assert!(!barrier_stats::scoped_batch_indirect_barriers_enabled());
+    assert!(!barrier_stats::parse_scoped_batch_indirect_barriers(None));
+    assert!(!barrier_stats::parse_scoped_batch_indirect_barriers(Some("")));
+    assert!(!barrier_stats::parse_scoped_batch_indirect_barriers(Some("0")));
+    assert!(!barrier_stats::parse_scoped_batch_indirect_barriers(Some("false")));
+    assert!(!barrier_stats::parse_scoped_batch_indirect_barriers(Some("2")));
+    assert!(barrier_stats::parse_scoped_batch_indirect_barriers(Some("1")));
+    assert!(barrier_stats::parse_scoped_batch_indirect_barriers(Some(" 1 ")));
+
+    // With switch off, `probe_batch_indirect_uavs` immediately returns (empty, None).
+    let mut indirect_draw = dummy_draw();
+    indirect_draw.snap = snap(0, Some(0xB1));
+    indirect_draw.indirect_input = Some((0x1000, 16, None));
+    let (retain_off, uavs_off) = unsafe { probe_batch_indirect_uavs(&[&indirect_draw], 0x900, false) };
+    assert!(retain_off.is_empty());
+    assert_eq!(uavs_off, None);
+
+    // Enabling the independent test guard flips `scoped_batch_indirect_barriers_enabled()` on
+    // without touching `scoped_indirect_barriers_enabled()`, and restores off on drop.
+    {
+        let _guard = barrier_stats::set_scoped_batch_indirect_barriers_for_test(true);
+        assert!(barrier_stats::scoped_batch_indirect_barriers_enabled());
+        assert!(!barrier_stats::scoped_indirect_barriers_enabled());
+    }
+    assert!(!barrier_stats::scoped_batch_indirect_barriers_enabled());
 }

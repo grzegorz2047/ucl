@@ -978,6 +978,7 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
     };
     let reserved_drained = drained_reserved.len();
     for raw in drained_reserved {
+        super::super::barrier_groups::forget(raw);
         let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::super::real::orig_fn(raw as *mut c_void, 2));
         f(raw as *mut c_void);
     }

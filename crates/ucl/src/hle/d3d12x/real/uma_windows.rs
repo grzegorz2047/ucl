@@ -34,38 +34,173 @@ pub(super) fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize
 /// console buffers placed in unified memory: resource → (address, bytes)
 /// address, bytes, whether UCL allocated the memory (not: the title's own, CreatePlacedResourceX)
 type UmaBuffer = (usize, usize, bool);
-pub(super) static UMA_BUFFERS: Mutex<Option<HashMap<usize, UmaBuffer>>> = Mutex::new(None);
+
+/// Console buffers placed in unified memory (`live`) plus released console buffers still held in
+/// `late_release` for in-flight GPU work (`late_release`), both guarded by `UMA_BUFFERS` so
+/// `res_release` transfers an entry from `live` to `late_release` atomically with zero gap.
+#[derive(Default)]
+struct UmaBuffersState {
+    live: HashMap<usize, UmaBuffer>,
+    /// Released console buffers still pending final disposal in `late_release`:
+    /// `resource -> (va, bytes)`. Overlap probes fail closed while an entry is present here so a
+    /// writer buffer released before `flush_two_pass` / `make_scaled_args_buffer` /
+    /// `indirect_guard` / `#146` cannot be missed while its GPU writes are still in flight.
+    late_release: HashMap<usize, (usize, usize)>,
+}
+
+static UMA_BUFFERS: Mutex<Option<UmaBuffersState>> = Mutex::new(None);
+/// Sharded membership index mirroring `UMA_BUFFERS.live` keys so `res_release` on non-UMA
+/// resources (e.g. textures) skips the global `UMA_BUFFERS` mutex completely.
+static UMA_BUFFERS_INDEX: Sharded<()> = Sharded::new();
+static UMA_BUFFERS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LATE_RELEASE_UMA_BUFFERS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Lifetime guard holding `UMA_BUFFERS` across `res_release`'s refcount decrement and removal so
+/// `try_unique_console_buffer_at_va` can safely clone a strong `ID3D12Resource` while holding
+/// `UMA_BUFFERS` without racing destruction (`last == true` or concurrent `!last && n == 0`).
+pub(super) struct UmaBufferLifetimeGuard(std::sync::MutexGuard<'static, Option<UmaBuffersState>>);
+
+/// Record a live console buffer in unified memory (and clear any stale `late_release` range for
+/// the same pointer).
+pub(super) fn record_uma_buffer(res: usize, p: usize, bytes: usize, owned: bool) {
+    let mut g = UMA_BUFFERS.lock().unwrap();
+    let st = g.get_or_insert_with(UmaBuffersState::default);
+    if st.late_release.remove(&res).is_some() {
+        LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
+    }
+    st.live.insert(res, (p, bytes, owned));
+    UMA_BUFFERS_INDEX.insert(res, ());
+    UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
+}
+
+/// Serialize `res_release` of a live UMA console buffer against `try_unique_console_buffer_at_va`
+/// taking a strong COM reference. Non-UMA resources exit in one atomic load + sharded lookup
+/// without touching `UMA_BUFFERS`.
+pub(super) fn lock_uma_buffer_lifetime(res: usize) -> Option<UmaBufferLifetimeGuard> {
+    if res == 0
+        || UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0
+        || !UMA_BUFFERS_INDEX.contains(res)
+    {
+        return None;
+    }
+    let g = UMA_BUFFERS.lock().unwrap();
+    g.as_ref()
+        .is_some_and(|st| st.live.contains_key(&res))
+        .then_some(UmaBufferLifetimeGuard(g))
+}
+
+/// Remove `res` from `UMA_BUFFERS.live` while `res_release` holds [`UmaBufferLifetimeGuard`] at
+/// logical zero. When `track_late_release` is true (`late_release` is holding the COM ref for
+/// in-flight GPU work), atomically records its VA range in `UMA_BUFFERS.late_release` under the
+/// same lock until `late_release::dispose_resource_final` calls [`forget_late_release_uma_buffer`].
+pub(super) fn take_uma_buffer_locked(
+    res: usize,
+    guard: Option<&mut UmaBufferLifetimeGuard>,
+    track_late_release: bool,
+) -> Option<UmaBuffer> {
+    let g = guard?;
+    let st = g.0.as_mut()?;
+    let gone = st.live.remove(&res);
+    if gone.is_some() {
+        UMA_BUFFERS_INDEX.remove(res);
+        UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
+    }
+    if track_late_release {
+        if let Some((p, bytes, _)) = gone {
+            if bytes > 0 {
+                st.late_release.insert(res, (p, bytes));
+                LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
+            }
+        }
+    }
+    gone
+}
+
+/// Clear `res`'s pending `late_release` VA range right before `late_release::dispose_resource_final`
+/// drops its final native reference (after all queues have passed the fence) or on `adopt`.
+pub(in crate::hle::d3d12x) fn forget_late_release_uma_buffer(res: usize) {
+    if res == 0 || LATE_RELEASE_UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut g = UMA_BUFFERS.lock().unwrap();
+    if let Some(st) = g.as_mut() {
+        if st.late_release.remove(&res).is_some() {
+            LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn remove_test_uma_buffer(res: usize) {
+    let mut g = UMA_BUFFERS.lock().unwrap();
+    if let Some(st) = g.as_mut() {
+        if st.live.remove(&res).is_some() {
+            UMA_BUFFERS_INDEX.remove(res);
+            UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
+        }
+        if st.late_release.remove(&res).is_some() {
+            LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn note_test_late_release_uma_buffer(res: usize, va: usize, bytes: usize) {
+    let mut g = UMA_BUFFERS.lock().unwrap();
+    let st = g.get_or_insert_with(UmaBuffersState::default);
+    if bytes > 0 {
+        st.late_release.insert(res, (va, bytes));
+        LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
+    }
+}
+
+/// Result of probing live and pending-`late_release` console buffers overlapping a UMA VA range.
+#[derive(Debug)]
+pub(in crate::hle::d3d12x) enum UniqueConsoleBuffer {
+    /// Zero live or pending-`late_release` console buffers overlap the range.
+    None,
+    /// Exactly one live console buffer (and zero pending-`late_release` buffers) overlaps the
+    /// range, returned as a strong `ID3D12Resource` cloned while holding `UMA_BUFFERS`.
+    Unique(ID3D12Resource),
+    /// Multiple live console buffers overlap, a released console buffer still pending in
+    /// `late_release` overlaps the range, or COM reference cloning failed: fail closed to global
+    /// `UAV(NULL)`.
+    Ambiguous,
+}
 
 /// Where a console-created buffer lives in unified memory (its console GPU address).
 pub fn console_buffer(res: usize) -> Option<(usize, usize)> {
-    UMA_BUFFERS.lock().unwrap().as_ref()?.get(&res).map(|&(p, n, _)| (p, n))
+    UMA_BUFFERS.lock().unwrap().as_ref()?.live.get(&res).map(|&(p, n, _)| (p, n))
 }
 
 /// Where the live console buffers are in unified memory: (address, bytes).
 pub(crate) fn console_buffer_ranges() -> Vec<(usize, usize)> {
-    UMA_BUFFERS.lock().unwrap().as_ref().map_or_else(Vec::new, |m| m.values().map(|&(p, n, _)| (p, n)).collect())
+    UMA_BUFFERS.lock().unwrap().as_ref().map_or_else(Vec::new, |st| st.live.values().map(|&(p, n, _)| (p, n)).collect())
 }
 
 /// Number of live console buffers in unified memory.
 pub fn console_buffers() -> usize {
-    UMA_BUFFERS.lock().unwrap().as_ref().map_or(0, |m| m.len())
+    UMA_BUFFERS.lock().unwrap().as_ref().map_or(0, |st| st.live.len())
 }
 
-/// Non-blocking check whether any live console buffer in unified memory overlaps `[va, va + bytes)`.
-/// Returns `None` if `UMA_BUFFERS` is contended so callers can fall back conservatively without waiting.
+/// Non-blocking check whether any live or pending-`late_release` console buffer in unified memory
+/// overlaps `[va, va + bytes)`. Returns `None` if `UMA_BUFFERS` is contended so callers can fall
+/// back conservatively without waiting.
 pub(in crate::hle::d3d12x) fn try_any_console_buffer_overlaps_va(va: usize, bytes: usize) -> Option<bool> {
     if bytes == 0 {
         return Some(false);
     }
     let end = va.saturating_add(bytes);
     let g = UMA_BUFFERS.try_lock().ok()?;
-    let overlaps = g.as_ref().is_some_and(|m| {
-        m.values().any(|&(p, n, _)| n > 0 && p < end && p.saturating_add(n) > va)
+    let overlaps = g.as_ref().is_some_and(|st| {
+        st.live.values().any(|&(p, n, _)| n > 0 && p < end && p.saturating_add(n) > va)
+            || st.late_release.values().any(|&(p, n)| n > 0 && p < end && p.saturating_add(n) > va)
     });
     Some(overlaps)
 }
 
-/// Non-blocking check whether any live console buffer other than `exclude` overlaps `[va, va + bytes)`.
+/// Non-blocking check whether any live console buffer other than `exclude` — or any released
+/// console buffer still pending in `late_release` — overlaps `[va, va + bytes)`.
 /// Returns `None` if `UMA_BUFFERS` is contended.
 pub(in crate::hle::d3d12x) fn try_any_other_console_buffer_overlaps_va(
     va: usize,
@@ -77,36 +212,58 @@ pub(in crate::hle::d3d12x) fn try_any_other_console_buffer_overlaps_va(
     }
     let end = va.saturating_add(bytes);
     let g = UMA_BUFFERS.try_lock().ok()?;
-    let overlaps = g.as_ref().is_some_and(|m| {
-        m.iter().any(|(&res, &(p, n, _))| res != exclude && n > 0 && p < end && p.saturating_add(n) > va)
+    let overlaps = g.as_ref().is_some_and(|st| {
+        st.live.iter().any(|(&res, &(p, n, _))| res != exclude && n > 0 && p < end && p.saturating_add(n) > va)
+            || st.late_release.values().any(|&(p, n)| n > 0 && p < end && p.saturating_add(n) > va)
     });
     Some(overlaps)
 }
 
-/// Non-blocking lookup of live console buffers overlapping `[va, va + bytes)`: returns `Some(Ok(None))`
-/// when none overlap, `Some(Ok(Some(res)))` when at most one overlaps, `Some(Err(()))` when multiple
-/// distinct console buffers alias the range, or `None` on lock contention.
-pub(in crate::hle::d3d12x) fn try_unique_console_buffer_at_va(
+/// Non-blocking lookup of console buffers overlapping `[va, va + bytes)`:
+/// - `None`: `UMA_BUFFERS` lock contended (caller fails closed to global `UAV(NULL)`).
+/// - `Some(UniqueConsoleBuffer::None)`: zero live or pending-`late_release` buffers overlap.
+/// - `Some(UniqueConsoleBuffer::Unique(res))`: exactly one live buffer overlaps (and zero
+///   `late_release` buffers overlap), cloned to a strong `ID3D12Resource` **while holding
+///   `UMA_BUFFERS`** (serialized against `res_release`'s `lock_uma_buffer_lifetime`).
+/// - `Some(UniqueConsoleBuffer::Ambiguous)`: multiple live buffers overlap, a pending-`late_release`
+///   buffer overlaps, or COM borrow failed (caller fails closed to global `UAV(NULL)`).
+pub(in crate::hle::d3d12x) unsafe fn try_unique_console_buffer_at_va(
     va: usize,
     bytes: usize,
-) -> Option<Result<Option<usize>, ()>> {
+) -> Option<UniqueConsoleBuffer> {
     if bytes == 0 {
-        return Some(Ok(None));
+        return Some(UniqueConsoleBuffer::None);
     }
     let end = va.saturating_add(bytes);
     let g = UMA_BUFFERS.try_lock().ok()?;
+    let Some(st) = g.as_ref() else {
+        return Some(UniqueConsoleBuffer::None);
+    };
+    if st.late_release.values().any(|&(p, n)| n > 0 && p < end && p.saturating_add(n) > va) {
+        return Some(UniqueConsoleBuffer::Ambiguous);
+    }
     let mut found: Option<usize> = None;
-    if let Some(m) = g.as_ref() {
-        for (&res, &(p, n, _)) in m {
-            if n > 0 && p < end && p.saturating_add(n) > va {
-                if found.is_some() {
-                    return Some(Err(()));
-                }
-                found = Some(res);
+    for (&res, &(p, n, _)) in &st.live {
+        if n > 0 && p < end && p.saturating_add(n) > va {
+            if found.is_some() {
+                return Some(UniqueConsoleBuffer::Ambiguous);
+            }
+            found = Some(res);
+        }
+    }
+    match found {
+        None => Some(UniqueConsoleBuffer::None),
+        Some(res) => {
+            let p = res as *mut c_void;
+            // SAFETY: `UMA_BUFFERS` is held across both this `AddRef` and `res_release`'s
+            // `lock_uma_buffer_lifetime` refcount decrement + removal, so `res` has refcount >= 1
+            // and cannot be destroyed concurrently. `AddRef` is native (no UCL locks).
+            match ID3D12Resource::from_raw_borrowed(&p).cloned() {
+                Some(strong) => Some(UniqueConsoleBuffer::Unique(strong)),
+                None => Some(UniqueConsoleBuffer::Ambiguous),
             }
         }
     }
-    Some(Ok(found))
 }
 pub(super) static UMA_ERROR: Mutex<String> = Mutex::new(String::new());
 

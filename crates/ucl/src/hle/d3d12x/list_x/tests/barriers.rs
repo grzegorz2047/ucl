@@ -11,6 +11,11 @@ fn captured_resource_barriers(input: &[[u32; 8]]) -> Vec<[u32; 8]> {
         D3D12_COMMAND_LIST_TYPE_DIRECT
     }
     unsafe extern "system" fn barrier(this: *mut c_void, n: u32, b: *const [u32; 8]) {
+        assert_eq!(
+            (b as usize) % std::mem::align_of::<D3D12_RESOURCE_BARRIER>(),
+            0,
+            "PC ResourceBarrier input pointer must be 8-byte aligned",
+        );
         let list = &*(this as *const FakeList);
         list.sent.lock().unwrap().extend_from_slice(std::slice::from_raw_parts(b, n as usize));
     }
@@ -84,6 +89,111 @@ fn resource_barrier_console_flags_leave_existing_filters_in_place() {
     assert!(captured_resource_barriers(&[[0, 4, 0x1234, 0, 0, 0x8000_0400, 0x400, 0]]).is_empty());
     let input = [0, 4, 0x1234, 0, 0, 0x8000_0400, 0x800, 0];
     assert_eq!(captured_resource_barriers(&[input]), vec![[0, 0, 0x1234, 0, 0, 0x400, 0x800, 0]]);
+}
+
+#[test]
+fn inline_barriers_stays_on_stack_up_to_limit_and_spills_cleanly_to_heap() {
+    let make = |k: u32| [0, 0, 0x1234, 0, k, 0x400, 0x800, 0];
+
+    // 1. Capacity <= INLINE_BARRIERS starts inline and stays inline through exactly INLINE_BARRIERS items.
+    let mut buf = InlineBarriers::with_capacity(INLINE_BARRIERS);
+    assert!(buf.is_inline());
+    assert!(buf.is_empty());
+    for k in 0..INLINE_BARRIERS as u32 {
+        buf.push(make(k));
+        assert!(buf.is_inline(), "count == {} must remain inline", k + 1);
+    }
+    assert_eq!(buf.len(), INLINE_BARRIERS);
+    let expected_inline: Vec<[u32; 8]> = (0..INLINE_BARRIERS as u32).map(make).collect();
+    assert_eq!(buf.as_slice(), expected_inline.as_slice());
+
+    // Mutating in place on the inline variant works cleanly.
+    buf.as_mut_slice()[0][1] = 2;
+    assert_eq!(buf[0][1], 2);
+    buf.as_mut_slice()[0][1] = 0;
+
+    // 2. Pushing item INLINE_BARRIERS + 1 spills transparently to Heap preserving every element.
+    buf.push(make(INLINE_BARRIERS as u32));
+    assert!(!buf.is_inline(), "count > {INLINE_BARRIERS} must overflow to heap");
+    assert_eq!(buf.len(), INLINE_BARRIERS + 1);
+    let expected_spilled: Vec<[u32; 8]> = (0..=INLINE_BARRIERS as u32).map(make).collect();
+    assert_eq!(buf.as_slice(), expected_spilled.as_slice());
+    assert_eq!(buf.into_vec(), expected_spilled);
+
+    // 3. Capacity > INLINE_BARRIERS starts directly on Heap.
+    let mut pre_heap = InlineBarriers::with_capacity(INLINE_BARRIERS + 1);
+    assert!(!pre_heap.is_inline());
+    pre_heap.push(make(42));
+    assert_eq!(pre_heap.as_slice(), &[make(42)]);
+
+    // 4. End-to-end resource_barrier_x across exact inline (8) and overflow (9, and 8 + trailing UAV) boundaries.
+    let batch_8: Vec<[u32; 8]> = (0..INLINE_BARRIERS as u32).map(make).collect();
+    assert_eq!(captured_resource_barriers(&batch_8), batch_8);
+
+    let batch_9: Vec<[u32; 8]> = (0..=INLINE_BARRIERS as u32).map(make).collect();
+    assert_eq!(captured_resource_barriers(&batch_9), batch_9);
+
+    let mut batch_8_with_uav = batch_8.clone();
+    batch_8_with_uav[INLINE_BARRIERS - 1][5] = 8; // UNORDERED_ACCESS -> COPY_SOURCE appends 9th UAV(NULL)
+    let mut expected_8_with_uav = batch_8_with_uav.clone();
+    expected_8_with_uav.push([2, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(captured_resource_barriers(&batch_8_with_uav), expected_8_with_uav);
+}
+
+#[test]
+fn inline_barriers_guarantees_8_byte_alignment_for_inline_and_heap() {
+    assert!(std::mem::align_of::<AlignedBarrier>() >= 8);
+    assert!(std::mem::align_of::<InlineBarriers>() >= 8);
+    assert_eq!(
+        std::mem::size_of::<AlignedBarrier>(),
+        std::mem::size_of::<D3D12_RESOURCE_BARRIER>(),
+    );
+
+    // Embed after a 1-byte field to ensure the compiler cannot place the inline array at a
+    // 4-byte-only offset even when adjacent to unaligned stack fields.
+    struct PadProbe {
+        _pad: u8,
+        buf: InlineBarriers,
+    }
+    let make = |k: u32| [0, 0, 0x1234, 0, k, 0x400, 0x800, 0];
+
+    let mut probe = PadProbe { _pad: 0xAA, buf: InlineBarriers::with_capacity(INLINE_BARRIERS) };
+    let _ = probe._pad;
+    assert!(probe.buf.is_inline());
+    assert_eq!((probe.buf.as_slice().as_ptr() as usize) % 8, 0, "empty Inline must be 8-byte aligned");
+    assert_eq!((probe.buf.as_ptr() as usize) % 8, 0);
+
+    for k in 0..INLINE_BARRIERS as u32 {
+        probe.buf.push(make(k));
+        assert!(probe.buf.is_inline());
+        assert_eq!(
+            (probe.buf.as_slice().as_ptr() as usize) % 8,
+            0,
+            "populated Inline (len={}) must be 8-byte aligned",
+            k + 1
+        );
+    }
+
+    // Overflowing from Inline to Heap must preserve 8-byte alignment.
+    probe.buf.push(make(INLINE_BARRIERS as u32));
+    assert!(!probe.buf.is_inline());
+    assert_eq!((probe.buf.as_slice().as_ptr() as usize) % 8, 0, "spilled Heap must be 8-byte aligned");
+    assert_eq!((probe.buf.as_ptr() as usize) % 8, 0);
+
+    // Pre-allocated Heap (both empty and populated) must also be 8-byte aligned.
+    let mut pre_heap = InlineBarriers::with_capacity(INLINE_BARRIERS + 4);
+    assert!(!pre_heap.is_inline());
+    assert_eq!((pre_heap.as_slice().as_ptr() as usize) % 8, 0, "empty Heap must be 8-byte aligned");
+    pre_heap.push(make(99));
+    assert_eq!((pre_heap.as_slice().as_ptr() as usize) % 8, 0, "populated Heap must be 8-byte aligned");
+
+    // Round-tripping through from_vec preserves 8-byte alignment for both inline and heap sizes.
+    let small = InlineBarriers::from_vec(vec![make(1), make(2)]);
+    assert!(small.is_inline());
+    assert_eq!((small.as_slice().as_ptr() as usize) % 8, 0);
+    let large = InlineBarriers::from_vec((0..=INLINE_BARRIERS as u32).map(make).collect());
+    assert!(!large.is_inline());
+    assert_eq!((large.as_slice().as_ptr() as usize) % 8, 0);
 }
 
 #[test]

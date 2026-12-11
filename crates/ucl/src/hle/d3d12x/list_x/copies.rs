@@ -146,6 +146,137 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_flags_x(this:
 /// the D3D12_RESOURCE_STATES bits the PC knows
 const PC_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0xF_0000 | 0x20_0000 | 0x40_0000 | 0x80_0000 | 0x100_0000;
 
+/// Inline stack capacity for [`InlineBarriers`] before overflowing to a heap `Vec`.
+pub(super) const INLINE_BARRIERS: usize = 8;
+
+/// 32-byte raw `D3D12_RESOURCE_BARRIER` word image with guaranteed 8-byte alignment
+/// (`D3D12_RESOURCE_BARRIER` contains 64-bit `ID3D12Resource*` pointers and requires
+/// `align_of::<D3D12_RESOURCE_BARRIER>() == 8`).
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AlignedBarrier(pub(super) [u32; 8]);
+
+const _: () = assert!(std::mem::size_of::<AlignedBarrier>() == std::mem::size_of::<D3D12_RESOURCE_BARRIER>());
+const _: () = assert!(std::mem::align_of::<AlignedBarrier>() >= std::mem::align_of::<D3D12_RESOURCE_BARRIER>());
+const _: () = assert!(std::mem::size_of::<AlignedBarrier>() == std::mem::size_of::<[u32; 8]>());
+
+/// Stack-backed barrier scratch buffer for `resource_barrier_x_inner`: keeps the common `<= 8`
+/// barrier batch on the stack with zero heap allocation and overflows transparently to a heap
+/// `Vec<AlignedBarrier>` for larger batches. Both variants guarantee 8-byte alignment matching
+/// `D3D12_RESOURCE_BARRIER`.
+#[derive(Clone, Debug)]
+pub(super) enum InlineBarriers {
+    Inline { items: [AlignedBarrier; INLINE_BARRIERS], len: u8 },
+    Heap(Vec<AlignedBarrier>),
+}
+
+impl InlineBarriers {
+    #[inline]
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        if cap <= INLINE_BARRIERS {
+            Self::Inline { items: [AlignedBarrier([0; 8]); INLINE_BARRIERS], len: 0 }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_vec(v: Vec<[u32; 8]>) -> Self {
+        let mut out = Self::with_capacity(v.len());
+        for item in v {
+            out.push(item);
+        }
+        out
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, item: [u32; 8]) {
+        match self {
+            Self::Inline { items, len } if (*len as usize) < INLINE_BARRIERS => {
+                items[*len as usize] = AlignedBarrier(item);
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut v = Vec::with_capacity(INLINE_BARRIERS * 2);
+                v.extend_from_slice(&items[..*len as usize]);
+                v.push(AlignedBarrier(item));
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(AlignedBarrier(item)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[[u32; 8]] {
+        let s: &[AlignedBarrier] = match self {
+            Self::Inline { items, len } => &items[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        };
+        // SAFETY: `AlignedBarrier` is `#[repr(C, align(8))]` wrapping `[u32; 8]` at offset 0 with
+        // identical size (32 bytes, zero padding) and strictly stronger alignment (8 >= 4).
+        unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<[u32; 8]>(), s.len()) }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [[u32; 8]] {
+        let s: &mut [AlignedBarrier] = match self {
+            Self::Inline { items, len } => &mut items[..*len as usize],
+            Self::Heap(v) => v.as_mut_slice(),
+        };
+        // SAFETY: `AlignedBarrier` is `#[repr(C, align(8))]` wrapping `[u32; 8]` at offset 0 with
+        // identical size (32 bytes, zero padding) and strictly stronger alignment (8 >= 4).
+        unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<[u32; 8]>(), s.len()) }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(super) fn as_ptr(&self) -> *const [u32; 8] {
+        self.as_slice().as_ptr()
+    }
+
+    #[inline]
+    pub(super) fn into_vec(self) -> Vec<[u32; 8]> {
+        match self {
+            Self::Inline { items, len } => items[..len as usize].iter().map(|b| b.0).collect(),
+            Self::Heap(v) => v.into_iter().map(|b| b.0).collect(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+}
+
+impl std::ops::Deref for InlineBarriers {
+    type Target = [[u32; 8]];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for InlineBarriers {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
 /// #26 ResourceBarrier(count, barriers): console barriers (D3D12_RESOURCE_BARRIER, 32 bytes) as
 /// PC ones – state bits the PC does not know are dropped (logged: the console's own), a
 /// transition left with nothing to do goes, aliasing barriers name placed textures
@@ -163,23 +294,22 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
     }
     let scoped = super::super::barrier_stats::scoped_barriers_enabled();
     let capture = super::super::capture::op(this, || Some(super::super::capture::barrier(&(0..n as usize).map(|k| barriers.add(k).read_unaligned()).collect::<Vec<_>>())));
-    let mut out: Vec<[u32; 8]> = Vec::with_capacity(n as usize + 1);
+    let mut out = InlineBarriers::with_capacity(if (n as usize) <= INLINE_BARRIERS {
+        n as usize
+    } else {
+        n as usize + 1
+    });
     // a UAV barrier for all resources is in `out` / a transition from or to UNORDERED_ACCESS
     let (mut any_uav, mut uav_transition) = (false, false);
     let any_castable = super::super::vram::any_castable_alias();
-    let direct = if any_castable { list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT } else { true };
-    let (mut castable_state, mut castable_pending_splits, mut castable_transitions) = if any_castable {
-        let mut g = LISTS.lock().unwrap();
-        let entry = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
-        (
-            std::mem::take(&mut entry.castable_state),
-            std::mem::take(&mut entry.castable_pending_splits),
-            std::mem::take(&mut entry.castable_transitions),
-        )
-    } else {
-        (HashMap::new(), HashMap::new(), Vec::new())
-    };
-    let mut castable_batch_flags: HashMap<usize, u32> = HashMap::new();
+    let mut direct_cached: Option<bool> = None;
+    let mut castable: Option<(
+        HashMap<usize, u32>,
+        HashMap<usize, super::super::vram::CastableSplitState>,
+        Vec<super::super::vram::CastableListTransition>,
+        usize,
+    )> = None;
+    let mut castable_batch_flags: Option<HashMap<usize, u32>> = None;
     for k in 0..n as usize {
         let mut b = barriers.add(k).read_unaligned();
         let (ty, flags) = (b[0], b[1]);
@@ -308,17 +438,42 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                 b[5] &= !BUFFER_ONLY_STATES;
                 b[6] &= !BUFFER_ONLY_STATES;
             }
-            if any_castable {
-                match super::super::vram::reconcile_castable_transition(
-                    orig_res,
+            let castable_target = if any_castable {
+                super::super::vram::castable_barrier_target(orig_res)
+            } else {
+                None
+            };
+            if let Some(target) = castable_target {
+                let (castable_state, castable_pending_splits, castable_transitions, _) =
+                    castable.get_or_insert_with(|| {
+                        let (st, ps, tr, tracked_ty) = {
+                            let mut g = LISTS.lock().unwrap();
+                            let entry = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
+                            (
+                                std::mem::take(&mut entry.castable_state),
+                                std::mem::take(&mut entry.castable_pending_splits),
+                                std::mem::take(&mut entry.castable_transitions),
+                                entry.list_type,
+                            )
+                        };
+                        direct_cached = Some(match tracked_ty {
+                            Some(t) => t == D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            None => list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        });
+                        let start = tr.len();
+                        (st, ps, tr, start)
+                    });
+                let direct = direct_cached.unwrap();
+                match super::super::vram::reconcile_castable_transition_with_target(
+                    target,
                     b[4],
                     b[5],
                     b[6],
                     b[1],
                     direct,
-                    &mut castable_state,
-                    &mut castable_pending_splits,
-                    &mut castable_transitions,
+                    castable_state,
+                    castable_pending_splits,
+                    castable_transitions,
                 ) {
                     super::super::vram::CastableBarrierAction::Unchanged => {
                         if b[5] == b[6] {
@@ -345,7 +500,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                     super::super::vram::CastableBarrierAction::Skip { need_uav_flush } => {
                         uav_transition |= need_uav_flush;
                         let p = super::super::vram::castable_primary_raw_or_self(orig_res);
-                        let seen = castable_batch_flags.entry(p).or_insert(0);
+                        let seen = castable_batch_flags.get_or_insert_with(HashMap::new).entry(p).or_insert(0);
                         *seen |= b[6] & (UNORDERED_ACCESS | 0xC0);
                         if (*seen & UNORDERED_ACCESS) != 0 && (*seen & 0xC0) != 0 {
                             super::super::vram::note_same_batch_uav_srv_conflict(p);
@@ -363,7 +518,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                         b[5] = new_before;
                         b[6] = new_after;
                         uav_transition |= need_uav_flush;
-                        let seen = castable_batch_flags.entry(primary_raw).or_insert(0);
+                        let seen = castable_batch_flags.get_or_insert_with(HashMap::new).entry(primary_raw).or_insert(0);
                         *seen |= new_after & (UNORDERED_ACCESS | 0xC0);
                         if (*seen & UNORDERED_ACCESS) != 0 && (*seen & 0xC0) != 0 {
                             super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
@@ -397,20 +552,6 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
         }
         out.push(b);
     }
-    if any_castable {
-        let retained_primaries: Vec<ID3D12Resource> = castable_transitions
-            .iter()
-            .map(|t| t.primary_res.clone())
-            .collect();
-        if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
-            s.castable_state = castable_state;
-            s.castable_pending_splits = castable_pending_splits;
-            s.castable_transitions = castable_transitions;
-        }
-        if !retained_primaries.is_empty() {
-            retain_depth_uav_resources(this as usize, retained_primaries);
-        }
-    }
     if uav_transition && !any_uav {
         out.push([2, 0, 0, 0, 0, 0, 0, 0]);
         super::super::barrier_stats::note_uav_null(if from_enhanced {
@@ -419,19 +560,75 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
             super::super::barrier_stats::UavNullOrigin::LegacyUavTrans
         });
     }
+    let need_depth_plan = super::super::depth_uav::barriers_may_need_plan(out.as_slice());
+    let mut depth_in_step: Option<Vec<u64>> = None;
+    if castable.is_some() || need_depth_plan {
+        let new_primaries: Vec<ID3D12Resource> = match &castable {
+            Some((_, _, tr, start)) if tr.len() > *start => {
+                tr[*start..].iter().map(|t| t.primary_res.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let (unused_castable, redundant, tracked_ty) = {
+            let mut g = LISTS.lock().unwrap();
+            let mut redundant = Vec::new();
+            let mut tracked_ty = None;
+            if need_depth_plan {
+                let entry = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
+                if let Some((st, ps, tr, _)) = castable.take() {
+                    entry.castable_state = st;
+                    entry.castable_pending_splits = ps;
+                    entry.castable_transitions = tr;
+                }
+                for r in new_primaries {
+                    if let Some(dup) = entry.retain_depth_uav(r) {
+                        redundant.push(dup);
+                    }
+                }
+                tracked_ty = entry.list_type;
+                depth_in_step = Some(std::mem::take(&mut entry.depth_in_step));
+            } else if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+                if let Some((st, ps, tr, _)) = castable.take() {
+                    s.castable_state = st;
+                    s.castable_pending_splits = ps;
+                    s.castable_transitions = tr;
+                }
+                for r in new_primaries {
+                    if let Some(dup) = s.retain_depth_uav(r) {
+                        redundant.push(dup);
+                    }
+                }
+            } else {
+                redundant = new_primaries;
+            }
+            (castable.take(), redundant, tracked_ty)
+        };
+        // Drop any unused/redundant COM references strictly outside `LISTS`.
+        drop(unused_castable);
+        drop(redundant);
+        if need_depth_plan && direct_cached.is_none() {
+            direct_cached = Some(match tracked_ty {
+                Some(t) => t == D3D12_COMMAND_LIST_TYPE_DIRECT,
+                None => list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT,
+            });
+        }
+    }
     // depth buffers whose depth plane can have a twin: in PARK where the title has them in
     // UNORDERED_ACCESS, the twin copied around the transitions (`depth_uav`)
-    let plane_copies = super::super::depth_uav::any_kept().then(|| {
-        let direct = list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT;
-        let mut in_step = std::mem::take(&mut LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(this as usize).or_default().depth_in_step);
-        let plan = super::super::depth_uav::plan_barriers(&mut out, direct, &mut in_step);
+    let plane_copies = depth_in_step.map(|mut in_step| {
+        let direct = direct_cached.unwrap_or_else(|| list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let mut out_vec = std::mem::replace(&mut out, InlineBarriers::with_capacity(0)).into_vec();
+        let plan = super::super::depth_uav::plan_barriers(&mut out_vec, direct, &mut in_step);
+        out = InlineBarriers::from_vec(out_vec);
         if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
             s.depth_in_step = in_step;
         }
         plan
     });
     // the states uploads into textures kept in step start from once this list has run
-    if super::super::title_textures::any() || super::super::lut3d::on() || super::super::tiny_uav_probe::enabled() {
+    if (super::super::title_textures::any() || super::super::lut3d::on() || super::super::tiny_uav_probe::enabled())
+        && out.iter().any(|b| b[0] == 0)
+    {
         let t: Vec<(usize, u32, D3D12_RESOURCE_STATES)> =
             out.iter().filter(|b| b[0] == 0).map(|b| ((b[2] as u64 | (b[3] as u64) << 32) as usize, b[4], D3D12_RESOURCE_STATES(b[6] as i32))).collect();
         note_texture_transitions(this as usize, &t);
@@ -445,7 +642,8 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
     }
     capture.amend(|op| {
         if let super::super::capture::Op::Barrier { sent, plane_copies: copies, .. } = op {
-            sent.clone_from(&out);
+            sent.clear();
+            sent.extend_from_slice(out.as_slice());
             *copies = plane_copies.as_ref().map_or(0, |p| p.to_plane.len() + p.to_twin.len());
         }
     });
@@ -455,7 +653,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
     }
     if !out.is_empty() {
         if super::super::vram::any_deferred() {
-            for b in &mut out {
+            for b in out.as_mut_slice() {
                 if b[0] == 0 {
                     let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
                     let map_all = (b[5] | b[6]) & super::super::vram::DEFERRED_WRITE_STATES != 0;
@@ -490,7 +688,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
         }
         let mut trans_n = 0u64;
         let mut alias_n = 0u64;
-        for b in &out {
+        for b in out.as_slice() {
             if b[0] == 0 {
                 trans_n += 1;
             } else if b[0] == 1 {
@@ -498,6 +696,11 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
             }
         }
         super::super::barrier_stats::note_pc_barrier_batch(trans_n, alias_n);
+        debug_assert_eq!(
+            (out.as_ptr() as usize) % std::mem::align_of::<D3D12_RESOURCE_BARRIER>(),
+            0,
+            "D3D12_RESOURCE_BARRIER buffer must be 8-byte aligned",
+        );
         pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(this, PC_RESOURCE_BARRIER)(this, out.len() as u32, out.as_ptr());
     }
     if let Some(p) = &plane_copies {

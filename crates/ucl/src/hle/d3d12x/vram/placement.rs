@@ -403,6 +403,7 @@ unsafe fn place_on_pages_reason(
         let qi: QiFn = std::mem::transmute(super::super::real::orig_fn(pooled_raw as *mut c_void, 0));
         let rel: RelFn = std::mem::transmute(super::super::real::orig_fn(pooled_raw as *mut c_void, 2));
         let hr = qi(pooled_raw as *mut c_void, riid, ppv);
+        super::super::barrier_groups::forget(pooled_raw);
         rel(pooled_raw as *mut c_void);
         if hr >= 0 && !(*ppv).is_null() {
             super::super::real::note_reserved(hr, ppv);

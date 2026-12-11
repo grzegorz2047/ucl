@@ -1039,6 +1039,7 @@ pub(in crate::hle::d3d12x) unsafe fn finalize_castable_direct_close(
 ///   if the transition itself collapses to a no-op.
 /// - Records `(expected_before, final_after)` in `list_transitions` so `ExecuteCommandLists` can
 ///   emit a submit-time fixup barrier if parallel command lists reordered first use.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition(
     orig_res: usize,
@@ -1051,9 +1052,38 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition(
     pending_splits: &mut HashMap<usize, CastableSplitState>,
     list_transitions: &mut Vec<CastableListTransition>,
 ) -> CastableBarrierAction {
-    let Some((primary, primary_res, _is_alias)) = castable_barrier_target(orig_res) else {
+    let Some(target) = castable_barrier_target(orig_res) else {
         return CastableBarrierAction::Unchanged;
     };
+    reconcile_castable_transition_with_target(
+        target,
+        sub,
+        orig_before,
+        orig_after,
+        flags,
+        direct,
+        list_state,
+        pending_splits,
+        list_transitions,
+    )
+}
+
+/// Same as `reconcile_castable_transition` using a pre-resolved [`castable_barrier_target`],
+/// allowing `resource_barrier_x_inner` to skip `LISTS.lock()` and `GetType()` when a batch touches
+/// no castable alias or tracked primary.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
+    target: (Arc<CastablePrimary>, ID3D12Resource, bool),
+    sub: u32,
+    orig_before: u32,
+    orig_after: u32,
+    flags: u32,
+    direct: bool,
+    list_state: &mut HashMap<usize, u32>,
+    pending_splits: &mut HashMap<usize, CastableSplitState>,
+    list_transitions: &mut Vec<CastableListTransition>,
+) -> CastableBarrierAction {
+    let (primary, primary_res, _is_alias) = target;
     let is_begin = (flags & SPLIT_BEGIN_ONLY) != 0;
     let is_end = (flags & SPLIT_END_ONLY) != 0;
     let primary_raw = primary.primary_raw;

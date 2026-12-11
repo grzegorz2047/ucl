@@ -19,7 +19,7 @@
 //! `UCL_BARRIER_GROUPS=0` turns the transitions off (the UAV barrier stays).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::Interface;
@@ -368,10 +368,138 @@ struct Tracked {
     plane_stride: u32,
 }
 
+/// Immutable `D3D12_RESOURCE_DESC` fields needed by `plan_barriers`, cached per adopted texture
+/// pointer and evicted by [`forget`] before address reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CachedTexDesc {
+    pub(super) flags: u32,
+    pub(super) mips: u16,
+    pub(super) array: u16,
+    pub(super) planes: u8,
+    pub(super) format: i32,
+}
+
+impl CachedTexDesc {
+    pub(super) fn from_desc(d: &D3D12_RESOURCE_DESC) -> Option<Self> {
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            return None;
+        }
+        let array = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { d.DepthOrArraySize };
+        // (two planes: the depth-stencil formats R32G8X24 and R24G8 and their views)
+        let planes = if matches!(d.Format.0, 19..=22 | 44..=47) { 2 } else { 1 };
+        Some(Self {
+            flags: d.Flags.0 as u32,
+            mips: d.MipLevels,
+            array,
+            planes,
+            format: d.Format.0,
+        })
+    }
+
+    #[inline]
+    pub(super) fn shape(self) -> Shape {
+        let depth = (self.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32) != 0;
+        (depth, u32::from(self.mips), u32::from(self.array), u32::from(self.planes))
+    }
+
+    #[inline]
+    fn asked(self) -> Asked {
+        Asked {
+            flags: self.flags,
+            subresources: u32::from(self.mips) * u32::from(self.array) * u32::from(self.planes),
+            format: self.format,
+        }
+    }
+}
+
+/// Slot stored in [`DESC_CACHE`] per adopted resource pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DescSlot {
+    /// Cached immutable texture metadata for an adopted `ID3D12Resource`.
+    Cached(CachedTexDesc),
+    /// Adopted resource handed out a distinct secondary COM interface pointer from
+    /// `QueryInterface` (`*ppv != this`), so its final `Release` may bypass `res_release(this)`.
+    /// Suppresses caching at this address until [`forget`] (final release or `real::adopt`) clears
+    /// the slot.
+    Uncacheable,
+}
+
 /// The per-plane state each texture was last moved to by a barrier group (the title's recording order).
 static LAST: Sharded<Tracked> = Sharded::new();
+/// Cached immutable texture descriptions for adopted resources (`is_adopted(res)` only).
+///
+/// ABA & TOCTOU safety invariants:
+/// 1. Only adopted resources without distinct secondary QI pointers populate `DescSlot::Cached`.
+/// 2. Every destruction / reuse path evicts strictly before address reuse (including unadopted
+///    allocations):
+///    - `real::res_release`: calls [`evict_desc_cache`] before the native decrement on `!last`
+///      (closing the concurrent double-Release `!last && n == 0` window) and [`forget`] on
+///      `n == 0` (before `late_release` or native final Release on `last == true`).
+///    - `late_release::dispose_resource_final` and `vram` reserved-pool evictions: call [`forget`]
+///      before native final Release.
+///    - `real::adopt`: calls [`forget`] before installing the adopted vtable.
+///    - `real::res_qi_override` / `adopt_if_resource`: calls [`mark_uncacheable`] whenever
+///      `QueryInterface` hands out `*ppv != this`, evicting any cached entry and disabling future
+///      caching at `this` until `forget`/`adopt`.
+/// 3. [`FORGET_GEN`] is bumped under `res`'s `DESC_CACHE` shard lock in [`forget`],
+///    [`evict_desc_cache`], and [`mark_uncacheable`]. [`resolve_tex_desc`] snapshots `FORGET_GEN`
+///    before calling `adopted()` / `query()` and [`store_tex_desc`] aborts the insert under the
+///    same shard lock if `FORGET_GEN` changed or the slot is `DescSlot::Uncacheable`.
+static DESC_CACHE: Sharded<DescSlot> = Sharded::new();
+/// Monotonic activation flag for `DESC_CACHE` (set with `SeqCst` on first miss before snapshotting
+/// `FORGET_GEN`, and in `mark_uncacheable`) so `forget` / `evict_desc_cache` stay a single atomic
+/// load when `#146` barriers and tear-off QIs are unused.
+static DESC_CACHE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Monotonic eviction generation bumped while holding `res`'s `DESC_CACHE` shard lock.
+static FORGET_GEN: AtomicU64 = AtomicU64::new(0);
 /// Texture barriers read, and transitions made of them.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[inline]
+fn cached_tex_desc(res: usize) -> Option<CachedTexDesc> {
+    if !DESC_CACHE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    match DESC_CACHE.get(res) {
+        Some(DescSlot::Cached(desc)) => Some(desc),
+        Some(DescSlot::Uncacheable) | None => None,
+    }
+}
+
+#[inline]
+fn store_tex_desc(res: usize, desc: CachedTexDesc, gen_before: u64) {
+    let _ = DESC_CACHE.insert_if(res, DescSlot::Cached(desc), |existing| {
+        FORGET_GEN.load(Ordering::Relaxed) == gen_before
+            && !matches!(existing, Some(DescSlot::Uncacheable))
+    });
+}
+
+/// Look up cached immutable texture metadata for `res`, falling back to `query` on miss.
+/// Snapshots [`FORGET_GEN`] BEFORE calling `adopted()` / `query()`, and inserts into `DESC_CACHE`
+/// ONLY when `adopted()` is `true`, `FORGET_GEN` has not changed under `res`'s shard lock, and
+/// `res` is not marked `Uncacheable` (TOCTOU- and ABA-safe with zero hit-path overhead).
+pub(super) fn resolve_tex_desc(
+    res: usize,
+    adopted: impl FnOnce() -> bool,
+    query: impl FnOnce() -> Option<D3D12_RESOURCE_DESC>,
+) -> Option<CachedTexDesc> {
+    if res == 0 {
+        return None;
+    }
+    if let Some(hit) = cached_tex_desc(res) {
+        return Some(hit);
+    }
+    if !DESC_CACHE_ACTIVE.load(Ordering::Acquire) {
+        DESC_CACHE_ACTIVE.store(true, Ordering::SeqCst);
+    }
+    let gen_before = FORGET_GEN.load(Ordering::Acquire);
+    let d = query()?;
+    let cached = CachedTexDesc::from_desc(&d)?;
+    if adopted() {
+        store_tex_desc(res, cached, gen_before);
+    }
+    Some(cached)
+}
 
 /// Keep `LAST` in sync when a legacy `ResourceBarrier` transitions a tracked texture (e.g. to
 /// `COMMON` before returning to enhanced barriers). No-op if the resource is not tracked.
@@ -395,10 +523,48 @@ pub(super) fn note_legacy_state(res: usize, sub: u32, after: u32) {
     LAST.insert(res, cur);
 }
 
-/// The last reference of `res` goes (`real::res_release`).
+/// Evict any `DescSlot::Cached` entry for `res` and bump [`FORGET_GEN`] under `res`'s shard lock
+/// without clearing `LAST` layout state or `DescSlot::Uncacheable`. Called by `real::res_release`
+/// before the native decrement on `!last` so a concurrent double-Release reaching refcount 0 never
+/// leaves a stale cached descriptor across unadopted address reuse.
+pub(super) fn evict_desc_cache(res: usize) {
+    if res == 0 || !DESC_CACHE_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    DESC_CACHE.remove_if_and(
+        res,
+        |slot| matches!(slot, DescSlot::Cached(_)),
+        |_| {
+            FORGET_GEN.fetch_add(1, Ordering::AcqRel);
+        },
+    );
+}
+
+/// Evict any cached descriptor for `res` and disable caching for `res` until [`forget`] clears it
+/// (called when `QueryInterface` hands out a distinct secondary pointer `*ppv != this` whose
+/// `Release` may bypass `res_release(this)`).
+pub(super) fn mark_uncacheable(res: usize) {
+    if res == 0 {
+        return;
+    }
+    DESC_CACHE_ACTIVE.store(true, Ordering::SeqCst);
+    DESC_CACHE.insert_and(res, DescSlot::Uncacheable, |_| {
+        FORGET_GEN.fetch_add(1, Ordering::AcqRel);
+    });
+}
+
+/// The last reference of `res` goes (`real::res_release` / `late_release::dispose_resource_final`
+/// / `vram` reserved-pool eviction), or a newly adopted resource claims `res` (`real::adopt`):
+/// evict layout state, cached texture desc, and any `Uncacheable` mark while bumping [`FORGET_GEN`]
+/// under `res`'s shard lock so concurrent inserts abort cleanly.
 pub(super) fn forget(res: usize) {
     if COUNTS[0].load(Ordering::Relaxed) != 0 {
         LAST.remove(res);
+    }
+    if DESC_CACHE_ACTIVE.load(Ordering::SeqCst) {
+        DESC_CACHE.remove_and(res, |_| {
+            FORGET_GEN.fetch_add(1, Ordering::AcqRel);
+        });
     }
 }
 
@@ -610,22 +776,21 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     let mut out = transitions_of(
         &textures,
         &mut |res| {
-            if !crate::gpu::shader::readable(res, 8) {
-                return None;
-            }
-            let r = res as *mut c_void;
-            let d = ID3D12Resource::from_raw_borrowed(&r)?.GetDesc();
-            if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                return None;
-            }
-            let depth = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
-            let array = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { d.DepthOrArraySize as u32 };
-            // (two planes: the depth-stencil formats R32G8X24 and R24G8 and their views)
-            let planes = if matches!(d.Format.0, 19..=22 | 44..=47) { 2 } else { 1 };
+            let desc = resolve_tex_desc(
+                res,
+                || super::real::is_adopted(res as *mut c_void),
+                || {
+                    if !crate::gpu::shader::readable(res, 8) {
+                        return None;
+                    }
+                    let r = res as *mut c_void;
+                    Some(ID3D12Resource::from_raw_borrowed(&r)?.GetDesc())
+                },
+            )?;
             if !asked.iter().any(|a| a.0 == res) {
-                asked.push((res, Asked { flags: d.Flags.0 as u32, subresources: d.MipLevels as u32 * array * planes, format: d.Format.0 }));
+                asked.push((res, desc.asked()));
             }
-            Some((depth, d.MipLevels as u32, array, planes))
+            Some(desc.shape())
         },
         &mut |res| {
             LAST.get(res).map_or_else(

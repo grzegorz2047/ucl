@@ -93,6 +93,10 @@ pub(super) struct DeferredDraw {
     pub(super) raw_pso: usize,
     pub(super) kind: &'static str,
     pub(super) size: [u32; 3],
+    /// Console UMA input range `(src, stride_bytes, count)` of a deferred `ExecuteIndirect`,
+    /// used by `flush_two_pass` to plan scoped pre-rewrite UAV barriers when
+    /// `UCL_SCOPED_BATCH_INDIRECT_BARRIERS=1` is active (`None` for direct `DispatchMesh`).
+    pub(super) indirect_input: Option<(usize, usize, Option<usize>)>,
 }
 
 /// Why a two-pass draw is recorded at once rather than deferred.

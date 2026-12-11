@@ -1,16 +1,38 @@
 //! Putting off and replaying the commands of a list with deferred draws.
 use super::*;
 
-/// A UAV barrier on all resources or on `uav`, and transitions, in one ResourceBarrier call
-/// (`Cmd::Barriers`).
-unsafe fn emit_barrier_set(list: &ID3D12GraphicsCommandList, all: bool, uav: Option<&ID3D12Resource>, transitions: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)]) {
-    let mut b: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(transitions.len() + 2);
-    for r in [all.then_some(None), uav.map(Some)].into_iter().flatten() {
+/// A UAV barrier on all resources (`all`) or scoped UAV barriers on `uavs`, plus transitions, in
+/// one ResourceBarrier call (`Cmd::Barriers`).
+unsafe fn emit_barrier_set(
+    list: &ID3D12GraphicsCommandList,
+    all: bool,
+    uavs: &[&ID3D12Resource],
+    transitions: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
+) {
+    let uav_cap = if all { 1 } else { uavs.len() };
+    let mut b: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(transitions.len() + uav_cap);
+    if all {
         b.push(D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(r.cloned()) }) },
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
         });
+    } else {
+        for &r in uavs {
+            b.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    }),
+                },
+            });
+        }
     }
     for &(r, before, after) in transitions {
         b.push(D3D12_RESOURCE_BARRIER {
@@ -42,8 +64,8 @@ unsafe fn emit_barrier_set(list: &ID3D12GraphicsCommandList, all: bool, uav: Opt
 /// A command of a run of deferred draws (`batch_commands`); objects by address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Cmd {
-    /// one ResourceBarrier call: a UAV barrier on all resources (`all`), one on `uav`, transitions
-    Barriers { all: bool, uav: Option<usize>, transitions: Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> },
+    /// one ResourceBarrier call: a UAV barrier on all resources (`all`), scoped UAV barriers on `uavs`, transitions
+    Barriers { all: bool, uavs: Vec<usize>, transitions: Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> },
     ComputeRs(usize),
     GraphicsRs(usize),
     Pso(usize),
@@ -74,14 +96,116 @@ pub(super) enum Cmd {
     TimesEnd,
 }
 
+/// Pure planner for Barrier 1 (pre-rewrite / pre-batch) scoped UAV targets of a deferred two-pass
+/// run containing one or more `ExecuteIndirect` draws.
+///
+/// - Every indirect draw's `per_draw_uavs` entry MUST be `Some(non_empty_list)` (planned via
+///   [`plan_scaled_args_barriers`]); if ANY draw is `None` (placement overlap, aliased console
+///   buffers, lock contention, or missing UMA window) or empty/zero, returns `None` so the batch
+///   falls back conservatively to global `UAV(NULL)` (`all: true`).
+/// - When `open` is `true`, the previous batch's pass-2 mesh passes may still be reading `records`
+///   (`batch_buf` / `shared`), so `records` is ALWAYS included in the scoped UAV list (preventing
+///   a WAR hazard before this batch's pass-1 compute passes overwrite `records`).
+pub(super) fn plan_batch_indirect_uavs(
+    per_draw_uavs: &[Option<Vec<usize>>],
+    records: usize,
+    open: bool,
+) -> Option<Vec<usize>> {
+    if per_draw_uavs.is_empty() {
+        return None;
+    }
+    let mut out: Vec<usize> = Vec::with_capacity(per_draw_uavs.len() * 2 + usize::from(open));
+    for entry in per_draw_uavs {
+        let list = entry.as_deref()?;
+        if list.is_empty() {
+            return None;
+        }
+        for &r in list {
+            if r == 0 {
+                return None;
+            }
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+    if open {
+        if records == 0 {
+            return None;
+        }
+        if !out.contains(&records) {
+            out.push(records);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Probe and collect strong COM handles for every non-UMA-window console buffer referenced by
+/// scoped pre-rewrite UAV barriers across all deferred `ExecuteIndirect` draws in `draws` when
+/// `UCL_SCOPED_BATCH_INDIRECT_BARRIERS=1` is active.
+/// Returns `(retain_console_bufs, Some(uav_raws))` only when every indirect draw's inputs are
+/// provably unaliased; otherwise returns `(Vec::new(), None)` to fall back to global `UAV(NULL)`.
+/// Callers MUST retain `retain_console_bufs` on the command list until GPU execution/reset
+/// (`list_x::retain_depth_uav_resources`) rather than dropping them immediately after `emit_commands`.
+pub(super) unsafe fn probe_batch_indirect_uavs(
+    draws: &[&DeferredDraw],
+    records: usize,
+    open: bool,
+) -> (Vec<ID3D12Resource>, Option<Vec<usize>>) {
+    if !super::super::barrier_stats::scoped_batch_indirect_barriers_enabled() {
+        return (Vec::new(), None);
+    }
+    let mut has_indirect = false;
+    let mut retain: Vec<ID3D12Resource> = Vec::new();
+    let mut per_draw: Vec<Option<Vec<usize>>> = Vec::new();
+    for d in draws {
+        if !matches!(d.snap.work, DeferredWork::Indirect { .. }) {
+            continue;
+        }
+        has_indirect = true;
+        let Some((src, src_len, count)) = d.indirect_input else {
+            return (Vec::new(), None);
+        };
+        let Some(scoped) = probe_scaled_args_barriers(src, src_len, count) else {
+            return (Vec::new(), None);
+        };
+        let raws: Vec<usize> = scoped.barriers.iter().map(|r| r.as_raw() as usize).collect();
+        for r in scoped.retain {
+            let raw = r.as_raw() as usize;
+            if !retain.iter().any(|h| h.as_raw() as usize == raw) {
+                retain.push(r);
+            }
+        }
+        per_draw.push(Some(raws));
+    }
+    if !has_indirect {
+        return (Vec::new(), None);
+    }
+    match plan_batch_indirect_uavs(&per_draw, records, open) {
+        Some(uavs) => (retain, Some(uavs)),
+        None => (Vec::new(), None),
+    }
+}
+
 /// The commands of a run of `steps` with their records in `records`, after a run whose mesh
 /// passes may still read them (`open`): the argument rewrites (after a UAV barrier on all
-/// resources – the title's writes of the arguments, `fresh_indirect_arguments` – and the
-/// argument blocks to UNORDERED_ACCESS in the same call), the blocks to INDIRECT_ARGUMENT, every
-/// compute pass, one UAV barrier on the records, every mesh pass in the title's order with the
-/// title's pipeline sets between them where they came. A root signature or pipeline is set where
-/// it changes (and a pipeline after each of the title's); every pass sets all its root views.
+/// resources – or scoped input UAV targets plus `records` when `open`, `plan_batch_indirect_uavs`
+/// – and the argument blocks to UNORDERED_ACCESS in the same call), the blocks to
+/// INDIRECT_ARGUMENT, every compute pass, one UAV barrier on the records, every mesh pass in the
+/// title's order with the title's pipeline sets between them where they came. A root signature or
+/// pipeline is set where it changes (and a pipeline after each of the title's); every pass sets
+/// all its root views.
+#[cfg(test)]
 pub(super) fn batch_commands(steps: &[Step], records: usize, open: bool) -> Vec<Cmd> {
+    batch_commands_with(steps, records, open, None)
+}
+
+pub(super) fn batch_commands_with(
+    steps: &[Step],
+    records: usize,
+    open: bool,
+    scoped_indirect_uavs: Option<&[usize]>,
+) -> Vec<Cmd> {
     use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
     use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
     let draws: Vec<DrawSnap> = steps.iter().filter_map(|s| if let Step::Draw(d) = s { Some(*d) } else { None }).collect();
@@ -95,9 +219,25 @@ pub(super) fn batch_commands(steps: &[Step], records: usize, open: bool) -> Vec<
         }
     }
     if !blocks.is_empty() {
-        v.push(Cmd::Barriers { all: true, uav: None, transitions: blocks.iter().map(|&(b, s)| (b, s, UAV)).collect() });
+        let transitions = blocks.iter().map(|&(b, s)| (b, s, UAV)).collect();
+        if let Some(uavs) = scoped_indirect_uavs
+            .filter(|u| !u.is_empty() && (!open || records != 0) && u.iter().all(|&r| r != 0))
+        {
+            let mut scoped = Vec::with_capacity(uavs.len() + usize::from(open));
+            for &r in uavs {
+                if !scoped.contains(&r) {
+                    scoped.push(r);
+                }
+            }
+            if open && !scoped.contains(&records) {
+                scoped.push(records);
+            }
+            v.push(Cmd::Barriers { all: false, uavs: scoped, transitions });
+        } else {
+            v.push(Cmd::Barriers { all: true, uavs: Vec::new(), transitions });
+        }
     } else if open {
-        v.push(Cmd::Barriers { all: false, uav: Some(records), transitions: Vec::new() });
+        v.push(Cmd::Barriers { all: false, uavs: vec![records], transitions: Vec::new() });
     }
     v.push(Cmd::TimesBegin(None));
     let (mut crs, mut grs, mut pso) = (0usize, 0usize, 0usize);
@@ -131,7 +271,7 @@ pub(super) fn batch_commands(steps: &[Step], records: usize, open: bool) -> Vec<
         }
     }
     if !blocks.is_empty() {
-        v.push(Cmd::Barriers { all: false, uav: None, transitions: blocks.iter().map(|&(b, _)| (b, UAV, ARGS)).collect() });
+        v.push(Cmd::Barriers { all: false, uavs: Vec::new(), transitions: blocks.iter().map(|&(b, _)| (b, UAV, ARGS)).collect() });
     }
     for d in &draws {
         if set(&mut v, &mut crs, d.compute.rs, Cmd::ComputeRs) {
@@ -150,7 +290,7 @@ pub(super) fn batch_commands(steps: &[Step], records: usize, open: bool) -> Vec<
         });
     }
     v.push(Cmd::TimesEnd);
-    v.push(Cmd::Barriers { all: false, uav: Some(records), transitions: Vec::new() });
+    v.push(Cmd::Barriers { all: false, uavs: vec![records], transitions: Vec::new() });
     let mut i = 0;
     for s in steps {
         let d = match s {
@@ -237,17 +377,35 @@ unsafe fn emit_commands(
     };
     for c in cmds {
         match c {
-            Cmd::Barriers { all, uav, transitions } => {
-                if *all {
+            Cmd::Barriers { all, uavs, transitions } => {
+                let mut held_uavs: Vec<ID3D12Resource> = Vec::with_capacity(uavs.len());
+                let mut force_all = *all;
+                if !force_all {
+                    for &raw in uavs {
+                        if let Some(r) = res(raw) {
+                            held_uavs.push(r);
+                        } else {
+                            // Fail closed to global UAV(NULL) if any required scoped target
+                            // could not be borrowed.
+                            force_all = true;
+                            held_uavs.clear();
+                            break;
+                        }
+                    }
+                }
+                if force_all {
                     super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::ScaledArgs);
-                } else if uav.is_some() {
+                } else if !held_uavs.is_empty() {
                     super::super::barrier_stats::note_uav_scoped_two_pass();
+                    if !transitions.is_empty() {
+                        super::super::barrier_stats::note_uav_null_elided_scoped(1);
+                    }
                 }
                 super::super::barrier_stats::note_pc_barrier_batch(transitions.len() as u64, 0);
-                let uav = uav.and_then(res);
+                let uav_refs: Vec<&ID3D12Resource> = held_uavs.iter().collect();
                 let held: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = transitions.iter().filter_map(|&(r, a, b)| Some((res(r)?, a, b))).collect();
                 let t: Vec<_> = held.iter().map(|(r, a, b)| (r, *a, *b)).collect();
-                emit_barrier_set(list, *all, uav.as_ref(), &t);
+                emit_barrier_set(list, force_all, &uav_refs, &t);
             }
             Cmd::ComputeRs(r) => list.SetComputeRootSignature(rs(*r).as_ref()),
             Cmd::GraphicsRs(r) => list.SetGraphicsRootSignature(rs(*r).as_ref()),
@@ -389,10 +547,16 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
     let (Some(list), Some(records)) = (ID3D12GraphicsCommandList::from_raw_borrowed(&this), records) else { return };
     RUN_ENDS[run_end_index(why)].fetch_add(1, Ordering::Relaxed);
     let steps: Vec<Step> = items.iter().map(RunItem::step).collect();
-    let cmds = batch_commands(&steps, records.as_raw() as usize, open);
+    let (retain_scoped, scoped_raws) = probe_batch_indirect_uavs(&draws, records.as_raw() as usize, open);
+    let cmds = batch_commands_with(&steps, records.as_raw() as usize, open, scoped_raws.as_deref());
     let binds: Vec<(usize, Option<&super::super::pso_async::PipelineResolution>)> =
         items.iter().filter_map(|i| if let RunItem::Bind { pso, resolution, .. } = i { Some((*pso, resolution.as_ref())) } else { None }).collect();
     emit_commands(this, list, &cmds, &draws, &binds, ei_ctx);
+    if !retain_scoped.is_empty() {
+        // Keep any non-UMA-window console buffers named by Barrier 1 alive on the command list
+        // through GPU execution/reset so the GPU never observes a destroyed ID3D12Resource.
+        super::super::list_x::retain_depth_uav_resources(this as usize, retain_scoped);
+    }
     with(this, |s| {
         (s.batch_used, s.batch_open) = (0, true);
         if s.batch_buf.is_none() && s.shared.is_some() {
@@ -633,7 +797,7 @@ pub(super) unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::supe
     super::super::list_x::ensure_view_heap(this);
     let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
     let work = DeferredWork::Mesh { groups: n, mesh_groups: n * tp.mesh_groups_per_record };
-    push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: None, raw_pso, kind: tp.kind, size: dims });
+    push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: None, raw_pso, kind: tp.kind, size: dims, indirect_input: None });
     true
 }
 
@@ -684,7 +848,7 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
         std::mem::replace(&mut s.scratch_in_args, true)
     }));
     let work = DeferredWork::Indirect { rewrite, block: block_raw, before, companion: msig.companion_dispatch, sig, compute_at: at, mesh_at: at + msig.byte_stride as u64 };
-    push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: Some(block), raw_pso, kind: tp.kind, size: [max, 0, 0] });
+    push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: Some(block), raw_pso, kind: tp.kind, size: [max, 0, 0], indirect_input: Some((src, (msig.byte_stride as usize).max(4), count)) });
     true
 }
 

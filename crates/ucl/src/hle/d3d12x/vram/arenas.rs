@@ -580,6 +580,7 @@ pub(in crate::hle::d3d12x) unsafe fn drain_recycled() {
         }
     }
     for old in evicted {
+        super::super::barrier_groups::forget(old);
         let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::super::real::orig_fn(old as *mut c_void, 2));
         f(old as *mut c_void);
     }

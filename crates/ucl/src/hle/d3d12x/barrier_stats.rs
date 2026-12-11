@@ -99,6 +99,53 @@ pub(super) fn scoped_indirect_barriers_enabled() -> bool {
     })
 }
 
+pub(super) fn parse_scoped_batch_indirect_barriers(v: Option<&str>) -> bool {
+    v.is_some_and(|s| s.trim() == "1")
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SCOPED_BATCH_INDIRECT_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct ScopedBatchIndirectBarriersGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for ScopedBatchIndirectBarriersGuard {
+    fn drop(&mut self) {
+        TEST_SCOPED_BATCH_INDIRECT_BARRIERS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_scoped_batch_indirect_barriers_for_test(val: bool) -> ScopedBatchIndirectBarriersGuard {
+    let prev = TEST_SCOPED_BATCH_INDIRECT_BARRIERS.with(|c| c.replace(Some(val)));
+    ScopedBatchIndirectBarriersGuard(prev)
+}
+
+/// Whether deferred batched two-pass `ExecuteIndirect` runs (`bind::deferred_commands`) scope
+/// Barrier 1 (pre-rewrite / pre-batch) to deduplicated UMA windows, unique UAV console buffers,
+/// and `records` (when `open`). Controlled independently by
+/// `UCL_SCOPED_BATCH_INDIRECT_BARRIERS=1` (default off) so existing
+/// `UCL_SCOPED_INDIRECT_BARRIERS=1` runs stay 100% unchanged for clean A/B comparison.
+pub(super) fn scoped_batch_indirect_barriers_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SCOPED_BATCH_INDIRECT_BARRIERS.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_scoped_batch_indirect_barriers(
+            std::env::var("UCL_SCOPED_BATCH_INDIRECT_BARRIERS").ok().as_deref(),
+        );
+        if on {
+            crate::xlog_info!("D3D12.X: UCL_SCOPED_BATCH_INDIRECT_BARRIERS=1 – scoping batched two-pass ExecuteIndirect pre-rewrite UAV barriers");
+        }
+        on
+    })
+}
+
 fn logging_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

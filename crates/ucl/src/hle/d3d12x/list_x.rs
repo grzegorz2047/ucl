@@ -218,7 +218,7 @@ pub(super) use list_state::{
     Deferred, any_recording_poisoned, clear_segment_state, clear_texture_transitions, execute_bundle,
     note_shared_view_heap_use, note_texture_transitions, on_allocator_release, on_console_list_create,
     on_create_with_backing, on_execute_bundle, on_release, poison_recording, record_native_generation,
-    recording_poisoned, reset_pc, resolve_and_record_pipeline_wait,
+    recording_poisoned, reset_pc, resolve_and_record_pipeline_wait, retain_depth_uav_resources,
 };
 #[cfg(test)]
 pub(super) use list_state::{bound_pipeline_for_test, has_list_state, native_generation_count_for_test};

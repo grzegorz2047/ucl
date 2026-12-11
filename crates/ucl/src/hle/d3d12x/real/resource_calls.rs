@@ -456,6 +456,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         None
     };
     let mut page_target_lifetime = super::super::vram::lock_page_target_lifetime(this as usize);
+    let mut uma_buffer_lifetime = lock_uma_buffer_lifetime(this as usize);
     #[cfg(test)]
     if is_tex_for_pending {
         if let Some(hook) = TEST_RES_RELEASE_AFTER_PENDING_GATE.with(|c| c.borrow_mut().take()) {
@@ -478,6 +479,12 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
     let mut committed_default: Option<(usize, u64)> = None;
     let mut deferred_real: Option<(ID3D12Resource, usize, u64)> = None;
     let pc_va_ticket = if !last { pc_buffer_va_ticket(this as usize) } else { None };
+    if !last {
+        // Evict cached texture desc (and bump `FORGET_GEN`) BEFORE the native decrement below can
+        // drop refcount 1 -> 0 in a concurrent double-Release, closing the unadopted-reuse ABA
+        // window between native destruction and line 550's `barrier_groups::forget`.
+        super::super::barrier_groups::evict_desc_cache(this as usize);
+    }
     let n = if last { 0 } else { f(this) };
     #[cfg(test)]
     if !last && n == 0 {
@@ -503,6 +510,8 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             this as usize,
             page_target_lifetime.as_ref(),
         );
+        let gone = take_uma_buffer_locked(this as usize, uma_buffer_lifetime.as_mut(), held);
+        drop(uma_buffer_lifetime.take());
         drop(page_target_lifetime.take());
         drop(pending_tex_remap_lifetime.take());
         drop(owed_buffer_lifetime.take());
@@ -556,7 +565,6 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
                 super::super::vram::park_recyclable(this as usize, info, state.0 as u32);
             }
         }
-        let gone = UMA_BUFFERS.lock().unwrap().as_mut().and_then(|m| m.remove(&(this as usize)));
         // a buffer may be over a heap of pages that are freed next; a texture, and a buffer of UCL's
         // in video memory (or over a GPU view's tiles), is not
         let texture = held && ID3D12Resource::from_raw_borrowed(&this).is_some_and(|r| r.GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
@@ -570,6 +578,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             }
         }
     }
+    drop(uma_buffer_lifetime.take());
     drop(page_target_lifetime.take());
     drop(pending_tex_remap_lifetime.take());
     drop(owed_buffer_lifetime.take());

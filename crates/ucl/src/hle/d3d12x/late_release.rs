@@ -1629,6 +1629,8 @@ unsafe fn dispose_resource_final(res: usize, backing: Option<usize>) {
     super::sparse::forget_buffer(res);
     super::placements::gone(res);
     super::small_tex::gone(res);
+    super::barrier_groups::forget(res);
+    super::real::forget_late_release_uma_buffer(res);
     if !super::vram::recycle_ready(res) {
         let scratch = super::real::dispatch_chain::scratch_gone_before(res);
         let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::real::orig_fn(res as *mut c_void, 2));

@@ -1433,8 +1433,12 @@ fn release_pieces_enabled() -> bool {
     *ON.get_or_init(|| release_pieces_on(std::env::var("UCL_SPLIT_RELEASE_PIECES").ok().as_deref()))
 }
 
+/// Kill switch parser for `UCL_SPLIT_INDIRECT_R1_WHOLE_TAIL` (default ON; `0`/`false`/`off` disables).
 fn r1_whole_tail_on(val: Option<&str>) -> bool {
-    val.is_some_and(|v| v.trim() == "1")
+    !val.is_some_and(|v| {
+        let s = v.trim();
+        s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")
+    })
 }
 
 #[cfg(test)]
@@ -1469,7 +1473,9 @@ impl Drop for R1WholeTailGuard {
 }
 
 /// Whether split indirect dispatches with a ready whole form use 1 round + GPU count-buffer
-/// whole-tail (`UCL_SPLIT_INDIRECT_R1_WHOLE_TAIL=1`, default `0`).
+/// whole-tail (`UCL_SPLIT_INDIRECT_R1_WHOLE_TAIL`, default ON; `0`/`false`/`off` disables).
+/// Strictly gated by [`use_r1_whole_tail`] so it never blocks or engages unless `chain.whole` is
+/// already ready.
 fn r1_whole_tail_enabled() -> bool {
     #[cfg(test)]
     if let Some(overridden) = TEST_R1_WHOLE_TAIL.with(|cell| cell.get()) {
