@@ -796,7 +796,7 @@ fn upload_free_bytes_cap_adapts_to_tight_vram_and_host_ram_and_honors_env() {
 }
 
 #[test]
-fn upload_pool_pressure_trims_to_64_mib_on_hard_reclaim_or_low_host_phys() {
+fn upload_pool_pressure_keeps_staging_on_local_only_and_trims_on_non_local_or_low_host() {
     use super::super::vram::{
         set_test_hard_pressure_level, set_test_hard_reclaim_enabled, set_test_host_memory_avail,
         HardPressureLevel, HostMemoryAvail,
@@ -804,12 +804,12 @@ fn upload_pool_pressure_trims_to_64_mib_on_hard_reclaim_or_low_host_phys() {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
-    // Healthy host (>= 384 MiB phys) and inactive VRAM reclaim keep the 384 MiB tight-host cap.
+    // Healthy host (>= 384 MiB phys) and inactive non-local/total pressure keep the 384 MiB tight-host cap.
     assert!(!upload_pool_pressure_active_for(false, false, Some(UPLOAD_HOST_PHYS_TRIM_BYTES)));
     assert!(!upload_pool_pressure_active_for(false, false, Some(2 * GIB)));
     assert!(!upload_pool_pressure_active_for(false, false, None));
 
-    // Either hard_reclaim_active() or available host physical RAM < 384 MiB triggers 64 MiB trim.
+    // Total pressure, low non-local headroom, or available host physical RAM < 384 MiB triggers 64 MiB trim.
     assert!(upload_pool_pressure_active_for(true, false, Some(2 * GIB)));
     assert!(upload_pool_pressure_active_for(false, true, Some(2 * GIB)));
     assert!(upload_pool_pressure_active_for(false, false, Some(UPLOAD_HOST_PHYS_TRIM_BYTES - 1)));
@@ -827,8 +827,22 @@ fn upload_pool_pressure_trims_to_64_mib_on_hard_reclaim_or_low_host_phys() {
             384 * MIB
         );
     }
+    // Local-only VRAM pressure with healthy non-local & host RAM MUST NOT shrink non-local UPLOAD staging.
     {
         let _lvl = set_test_hard_pressure_level(HardPressureLevel::LocalOverOsBudget);
+        let _ok_host = set_test_host_memory_avail(Some(HostMemoryAvail {
+            avail_phys: 2 * GIB,
+            avail_commit: 8 * GIB,
+        }));
+        assert!(!upload_pool_pressure_active());
+        assert_eq!(
+            free_bytes_cap_for_host(None, false, upload_pool_pressure_active(), Some(5 * GIB), Some(16 * GIB)),
+            384 * MIB
+        );
+    }
+    // Total/non-local pressure trims non-local UPLOAD staging down to 64 MiB.
+    {
+        let _lvl = set_test_hard_pressure_level(HardPressureLevel::TotalNearOsBudget);
         let _ok_host = set_test_host_memory_avail(Some(HostMemoryAvail {
             avail_phys: 2 * GIB,
             avail_commit: 8 * GIB,
@@ -839,11 +853,25 @@ fn upload_pool_pressure_trims_to_64_mib_on_hard_reclaim_or_low_host_phys() {
             64 * MIB
         );
     }
+    // Low host physical RAM (< 384 MiB) trims non-local UPLOAD staging down to 64 MiB even under idle DXGI.
     {
         let _lvl = set_test_hard_pressure_level(HardPressureLevel::None);
         let _low_phys = set_test_host_memory_avail(Some(HostMemoryAvail {
             avail_phys: 300 * MIB,
             avail_commit: 8 * GIB,
+        }));
+        assert!(upload_pool_pressure_active());
+        assert_eq!(
+            free_bytes_cap_for_host(None, false, upload_pool_pressure_active(), Some(5 * GIB), Some(16 * GIB)),
+            64 * MIB
+        );
+    }
+    // Low host commit (< 2 GiB) trims non-local UPLOAD staging even under local-only DXGI pressure.
+    {
+        let _lvl = set_test_hard_pressure_level(HardPressureLevel::LocalOverOsBudget);
+        let _low_commit = set_test_host_memory_avail(Some(HostMemoryAvail {
+            avail_phys: 2 * GIB,
+            avail_commit: 1024 * MIB,
         }));
         assert!(upload_pool_pressure_active());
         assert_eq!(

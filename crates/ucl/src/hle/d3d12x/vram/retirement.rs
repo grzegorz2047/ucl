@@ -6,11 +6,18 @@ pub(super) struct BeforeExecuteQueue<D> {
     pub(super) serial: Mutex<()>,
     /// A queue's device is immutable. Cache only a successful, non-null lookup; failures retry.
     pub(super) device: OnceLock<D>,
+    /// `SUBMIT_WORK_GEN` observed and waited for by this queue's last clean `before_execute`
+    /// (`0` when unsynchronized or while `mapped_dirty` or `held_unmaps` remain pending).
+    pub(super) synced_work_gen: std::sync::atomic::AtomicU64,
 }
 
 impl<D> Default for BeforeExecuteQueue<D> {
     fn default() -> Self {
-        Self { serial: Mutex::new(()), device: OnceLock::new() }
+        Self {
+            serial: Mutex::new(()),
+            device: OnceLock::new(),
+            synced_work_gen: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 }
 
@@ -23,6 +30,14 @@ impl<D> BeforeExecuteQueue<D> {
         let device = lookup()?;
         let _ = self.device.set(device);
         self.device.get()
+    }
+
+    pub(super) fn is_synced_to(&self, work_gen: u64) -> bool {
+        work_gen != 0 && self.synced_work_gen.load(std::sync::atomic::Ordering::Acquire) == work_gen
+    }
+
+    pub(super) fn mark_synced(&self, work_gen: u64) {
+        self.synced_work_gen.store(work_gen, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -823,6 +838,56 @@ pub(super) unsafe fn wait_device_queues_idle(
     }
 }
 
+/// Minimum non-local DXGI headroom (512 MiB) required to keep non-local `UPLOAD` staging pools
+/// warm during local-only VRAM pressure reclaim.
+pub(super) const NON_LOCAL_STAGING_KEEP_HEADROOM: u64 = 512 * 1024 * 1024;
+/// Minimum available physical host RAM (384 MiB) required to keep non-local `UPLOAD` staging pools
+/// warm during local-only VRAM pressure reclaim.
+pub(super) const HOST_RAM_STAGING_KEEP_FLOOR: u64 = 384 * 1024 * 1024;
+/// Warm idle reserved resources retained per device during local-only reclaim so streaming reuse
+/// is preserved instead of thrashing `CreateReservedResource`.
+pub(super) const RESERVED_POOL_LOCAL_KEEP: usize = 64;
+
+/// Segment scope controlling which pools [`reclaim_under_pressure_scoped`] drains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReclaimScope {
+    pub local: bool,
+    pub non_local: bool,
+    pub host_ram: bool,
+}
+
+impl ReclaimScope {
+    pub(super) const ALL: Self = Self { local: true, non_local: true, host_ram: true };
+
+    pub(super) fn from_pressure(
+        non_local_headroom_bytes: u64,
+        host_avail_phys_bytes: u64,
+        reason: local_budget::RefusalReason,
+    ) -> Self {
+        let total_reason = matches!(reason, local_budget::RefusalReason::TotalResidency { .. });
+        let non_local = total_reason || non_local_headroom_bytes < NON_LOCAL_STAGING_KEEP_HEADROOM;
+        let host_ram = host_avail_phys_bytes < HOST_RAM_STAGING_KEEP_FLOOR;
+        Self { local: true, non_local, host_ram }
+    }
+
+    pub(super) const fn trims_non_local(self) -> bool {
+        self.non_local || self.host_ram
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match (self.local, self.non_local, self.host_ram) {
+            (true, true, true) => "all",
+            (true, true, false) => "local+non-local",
+            (true, false, true) => "local+host-ram",
+            (true, false, false) => "local-only",
+            (false, true, true) => "non-local+host-ram",
+            (false, true, false) => "non-local",
+            (false, false, true) => "host-ram",
+            (false, false, false) => "none",
+        }
+    }
+}
+
 /// Entry point for external callers (such as `device_x` committed-resource fallback) when a D3D12
 /// allocation fails with `E_OUTOFMEMORY`.
 pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_for(this: *mut c_void) {
@@ -859,15 +924,33 @@ pub(super) fn periodic_reclaim_policy(hard_active: bool, default_keep_spare: usi
     }
 }
 
-/// Synchronous VRAM OOM recovery path: flushes pending late releases, drains idle reserved
-/// resources, sweeps cold unreferenced `view_at` textures when hard reclaim is enabled, waits for
-/// GPU work submitted before `barrier_cutoff` (captured AFTER Steps 0-2 and BEFORE Step 3!) to
-/// complete, reclaims all idle `Pages` pool heaps (`keep_spare = 0`) and idle `ARENAS`, waits for
-/// their retirement fences, releases them back to the driver, and reclaims sparse pools and idle
-/// staging/upload/two-pass/split-scratch pools. Never holds any lock across COM calls or waits.
+/// Synchronous VRAM OOM recovery path: runs [`reclaim_under_pressure_scoped`] with
+/// [`ReclaimScope::ALL`] and resets `local_budget`'s zero-yield backoff streak so a fresh OOM
+/// never inherits a prior local-only backoff delay.
 pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) {
+    local_budget::reset_reclaim_backoff();
+    let _ = reclaim_under_pressure_scoped(dev, dev_key, ReclaimScope::ALL);
+}
+
+/// Segment-scoped synchronous VRAM reclaim path.
+///
+/// On local-only pressure (`!scope.non_local && !scope.host_ram`), reclaims local-VRAM pools,
+/// arenas, `view_at` textures, lazy mip levels, and sparse `DEFAULT` pools while keeping warm
+/// non-local `UPLOAD` staging rings intact and retaining up to [`RESERVED_POOL_LOCAL_KEEP`] warm
+/// entries in `reserved_pool`. On non-local/host-RAM pressure or OOM (`ReclaimScope::ALL`), also
+/// drains `reserved_pool` completely and drops idle/completed non-local upload staging buffers.
+///
+/// Returns local-VRAM bytes reclaimed directly by this pass (sealed pool/arena heaps, swept
+/// `view_at` textures, trimmed mips, sparse default pools, and default transient scratch).
+/// Never holds any lock across COM calls or waits.
+pub(super) unsafe fn reclaim_under_pressure_scoped(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    scope: ReclaimScope,
+) -> u64 {
     let _reclaim = part(Part::Reclaim);
     let hard = local_budget::hard_reclaim_enabled();
+    let reclaim_non_local = scope.trims_non_local();
     // Wake the dedicated failed-retirement retry worker right at the start of OOM recovery so any
     // pending retry overlaps Steps 0-2 (~300-400 ms of waits) and can unblock Steps 3-4 of this
     // same call. Never runs native driver retries inline on the OOM thread.
@@ -875,14 +958,23 @@ pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) 
     // Reclaim retired page-view memory before VRAM's own waits: on the console the driver's heaps
     // and Wine's page views draw from the same direct-memory pool.
     let _ = super::super::sparse::reclaim_views(std::time::Duration::from_millis(100));
-    // 0. Drop idle pooled reserved resources immediately to free kernel VM map entries.
+    // 0. Drop idle pooled reserved resources to free kernel VM map entries (retaining a warm slice
+    //    on local-only pressure so streaming warm reuse is not defeated).
     drain_recycled();
-    let drained_reserved: Vec<usize> = {
+    let drained_reserved: Vec<usize> = if scope.local || reclaim_non_local {
         let mut g = PAGES.lock().unwrap();
         g.get_mut(&dev_key)
             .and_then(Option::as_mut)
-            .map(|p| p.reserved_pool.drain_all())
+            .map(|p| {
+                if reclaim_non_local {
+                    p.reserved_pool.drain_all()
+                } else {
+                    p.reserved_pool.drain_excess(RESERVED_POOL_LOCAL_KEEP)
+                }
+            })
             .unwrap_or_default()
+    } else {
+        Vec::new()
     };
     let reserved_drained = drained_reserved.len();
     for raw in drained_reserved {
@@ -893,7 +985,7 @@ pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) 
     // 0b. Under the hard reclaim tier, sweep cold unreferenced `view_at` textures BEFORE
     // `late_release::flush_wait` and BEFORE `barrier_cutoff` so their pages enter `Pages::idle`
     // and their empty pool heaps / committed backing can be reclaimed in this same pass.
-    let (view_at_swept, view_at_bytes) = if hard {
+    let (view_at_swept, view_at_bytes) = if scope.local && hard {
         super::super::real::sweep_view_at_under_pressure(
             HARD_IDLE,
             super::super::real::VIEW_AT_HARD_SWEEP_BATCH,
@@ -907,109 +999,143 @@ pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) 
     // queue barrier + Step 4's `force_reclaim_before_class(barrier_cutoff)` can seal any emptied
     // pool heaps in this same pass. When candidates exist, `trim_levels_under_pressure` drains
     // active device queues first before submitting `UpdateTileMappings` on live resources.
-    let (mip_trim_textures, mip_trim_tiles) = trim_levels_under_pressure(dev, dev_key);
+    let (mip_trim_textures, mip_trim_tiles) = if scope.local {
+        trim_levels_under_pressure(dev, dev_key)
+    } else {
+        (0, 0)
+    };
     let mip_trim_bytes = mip_trim_tiles.saturating_mul(PAGE as u64);
 
     // 1. Drain completed late releases (and wait briefly for recently released resources/heaps).
     super::super::late_release::flush_wait(std::time::Duration::from_millis(200));
 
-    // 2. Wait for any held superseded-texture unmaps and submit their NULL tile mappings.
-    let unmap_wait_marks: Vec<(ID3D12Fence, u64)> = {
-        let pages = PAGES.lock().unwrap();
-        pages
-            .get(&dev_key)
-            .and_then(Option::as_ref)
-            .map(|p| p.held_unmaps.iter().flat_map(|h| h.marks.iter().map(|(f, v)| (f.clone(), *v))).collect())
-            .unwrap_or_default()
-    };
-    if !unmap_wait_marks.is_empty() {
-        let _ = wait_fences(&unmap_wait_marks, std::time::Duration::from_millis(100));
-        let observed = held_unmap_completions(dev_key);
-        let done = {
-            let mut g = PAGES.lock().unwrap();
-            g.get_mut(&dev_key)
-                .and_then(Option::as_mut)
-                .map(|p| {
-                    p.release_held_unmaps(std::time::Instant::now(), |fence| {
-                        observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
-                    })
-                })
-                .unwrap_or_default()
-        };
-        drop(done);
-    }
-
-    // Capture `barrier_cutoff` strictly AFTER Steps 0-2 (so pages released by `view_at`,
-    // `late_release::flush_wait`, and `release_held_unmaps` are stamped `<= barrier_cutoff`) and
-    // strictly BEFORE Step 3's queue barriers (so completing Step 3 proves zero GPU work submitted
-    // before `barrier_cutoff` can still touch any tile stamped `<= barrier_cutoff`).
-    let barrier_cutoff = std::time::Instant::now();
-
-    // 3. Wait for the tile-mapping queue and all live device queues to pass work submitted before `barrier_cutoff`.
-    let pages_mark: Option<(ID3D12Fence, u64)> = {
-        let g = PAGES.lock().unwrap();
-        g.get(&dev_key).and_then(Option::as_ref).map(|p| (p.fence.clone(), p.value))
-    };
-    let pages_done = match &pages_mark {
-        Some(mark) => wait_fences(std::slice::from_ref(mark), std::time::Duration::from_millis(100)),
-        None => true,
-    };
-    #[cfg(test)]
-    run_test_before_reclaim_step3_hook();
-    // If a failed queue still exists after Steps 0-2 freed resources, nudge the retry worker again.
-    super::super::present::wake_failed_queue_retry();
-    let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, std::time::Duration::from_millis(150));
-
-    // 4-5. Take a Ready snapshot before detaching empty `Pages` pool heaps (`keep_spare = 0`) and
-    //      idle arenas, reconcile against `QUEUES` state generation after detachment, seal (or
-    //      roll back on failure), wait for retirement fences, and actually Release() them.
     let mut detached_bytes = 0u64;
-    let (sealed_ok, pool_heaps_detached, arenas_detached) = detach_and_retire(
-        dev,
-        dev_key,
-        None,
-        barrier_ok,
-        || {
-            let (pools, mark) = {
-                let mut g = PAGES.lock().unwrap();
-                if let Some(Some(pages)) = g.get_mut(&dev_key) {
-                    let heaps = if pages_done && queues_done {
-                        pages.force_reclaim_before_class(barrier_cutoff)
-                    } else {
-                        let fallback_idle = if hard { HARD_IDLE } else { IDLE };
-                        pages.sweep_and_reclaim_with_policy(std::time::Instant::now(), fallback_idle, 0)
-                    };
-                    let mark = (!heaps.is_empty()).then(|| (pages.fence.clone(), pages.value));
-                    (heaps, mark)
-                } else {
-                    (Vec::new(), None)
-                }
+    let (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached) = if scope.local {
+        // 2. Wait for any held superseded-texture unmaps and submit their NULL tile mappings.
+        let unmap_wait_marks: Vec<(ID3D12Fence, u64)> =
+            if HELD_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                Vec::new()
+            } else {
+                let pages = PAGES.lock().unwrap();
+                pages
+                    .get(&dev_key)
+                    .and_then(Option::as_ref)
+                    .map(|p| p.held_unmaps.iter().flat_map(|h| h.marks.iter().map(|(f, v)| (f.clone(), *v))).collect())
+                    .unwrap_or_default()
             };
-            let arenas = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
-            detached_bytes = pools
-                .iter()
-                .fold(0u64, |acc, p| acc.saturating_add(p.bytes))
-                .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)));
-            (RetireCandidates { pools, arenas }, mark)
-        },
-        Some(std::time::Duration::from_millis(200)),
-    );
-    super::super::late_release::flush_wait(std::time::Duration::from_millis(200));
+        if !unmap_wait_marks.is_empty() {
+            let _ = wait_fences(&unmap_wait_marks, std::time::Duration::from_millis(100));
+            let observed = held_unmap_completions(dev_key);
+            let done = {
+                let mut g = PAGES.lock().unwrap();
+                g.get_mut(&dev_key)
+                    .and_then(Option::as_mut)
+                    .map(|p| {
+                        p.release_held_unmaps(std::time::Instant::now(), |fence| {
+                            observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
+                        })
+                    })
+                    .unwrap_or_default()
+            };
+            drop(done);
+        }
+
+        // Capture `barrier_cutoff` strictly AFTER Steps 0-2 (so pages released by `view_at`,
+        // `late_release::flush_wait`, and `release_held_unmaps` are stamped `<= barrier_cutoff`) and
+        // strictly BEFORE Step 3's queue barriers (so completing Step 3 proves zero GPU work submitted
+        // before `barrier_cutoff` can still touch any tile stamped `<= barrier_cutoff`).
+        let barrier_cutoff = std::time::Instant::now();
+
+        // 3. Wait for the tile-mapping queue and all live device queues to pass work submitted before `barrier_cutoff`.
+        let pages_mark: Option<(ID3D12Fence, u64)> = {
+            let g = PAGES.lock().unwrap();
+            g.get(&dev_key).and_then(Option::as_ref).map(|p| (p.fence.clone(), p.value))
+        };
+        let pages_done = match &pages_mark {
+            Some(mark) => wait_fences(std::slice::from_ref(mark), std::time::Duration::from_millis(100)),
+            None => true,
+        };
+        #[cfg(test)]
+        run_test_before_reclaim_step3_hook();
+        // If a failed queue still exists after Steps 0-2 freed resources, nudge the retry worker again.
+        super::super::present::wake_failed_queue_retry();
+        let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, std::time::Duration::from_millis(150));
+
+        // 4-5. Take a Ready snapshot before detaching empty `Pages` pool heaps (`keep_spare = 0`) and
+        //      idle arenas, reconcile against `QUEUES` state generation after detachment, seal (or
+        //      roll back on failure), wait for retirement fences, and actually Release() them.
+        let (sealed_ok, pool_heaps_detached, arenas_detached) = detach_and_retire(
+            dev,
+            dev_key,
+            None,
+            barrier_ok,
+            || {
+                let (pools, mark) = {
+                    let mut g = PAGES.lock().unwrap();
+                    if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                        let heaps = if pages_done && queues_done {
+                            pages.force_reclaim_before_class(barrier_cutoff)
+                        } else {
+                            let fallback_idle = if hard { HARD_IDLE } else { IDLE };
+                            pages.sweep_and_reclaim_with_policy(std::time::Instant::now(), fallback_idle, 0)
+                        };
+                        let mark = (!heaps.is_empty()).then(|| (pages.fence.clone(), pages.value));
+                        (heaps, mark)
+                    } else {
+                        (Vec::new(), None)
+                    }
+                };
+                let arenas = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
+                detached_bytes = pools
+                    .iter()
+                    .fold(0u64, |acc, p| acc.saturating_add(p.bytes))
+                    .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)));
+                (RetireCandidates { pools, arenas }, mark)
+            },
+            Some(std::time::Duration::from_millis(200)),
+        );
+        super::super::late_release::flush_wait(std::time::Duration::from_millis(200));
+        (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached)
+    } else {
+        (std::time::Instant::now(), false, false, true, 0, 0)
+    };
 
     // 6. Drop any GPU-completed retired sparse pools (flushing parked/quarantined/GPU-proven
-    //    cooling tiles when `hard` is enabled) and idle upload/staging/two-pass/split-scratch buffers.
-    let sparse_stats = super::super::sparse::reclaim_under_pressure(
-        (pages_done && queues_done).then_some(barrier_cutoff),
-        hard,
-    );
+    //    cooling tiles when `hard` is enabled) and idle local/non-local scratch pools. Non-local
+    //    `UPLOAD` staging rings are only drained when `scope.non_local || scope.host_ram` so
+    //    local-only VRAM pressure never destroys gigabytes of healthy upload staging.
+    let sparse_stats = if scope.local || reclaim_non_local {
+        super::super::sparse::reclaim_under_pressure(
+            (scope.local && pages_done && queues_done).then_some(barrier_cutoff),
+            hard,
+        )
+    } else {
+        Default::default()
+    };
     let sparse_freed = sparse_stats.pools_freed_bytes;
     let sparse_rb_freed = sparse_stats.readback_pool_freed_bytes as u64;
-    let upload_in_flight_freed = super::super::title_textures::reclaim_completed_uploads();
-    let upload_free_freed = super::super::texture_upload::drain_free();
-    let staging_freed = crate::gpu::texture::drain_uploaders();
-    let two_pass_freed = super::super::bind::drain_free_res();
-    let split_scratch_freed = super::super::real::dispatch_chain::drain_free_scratch();
-    let allocators_freed = super::super::alloc_pool::trim_idle_aside(hard);
+    let (upload_in_flight_freed, upload_free_freed, staging_freed) = if reclaim_non_local {
+        (
+            super::super::title_textures::reclaim_completed_uploads(),
+            super::super::texture_upload::drain_free(),
+            crate::gpu::texture::drain_uploaders(),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let (two_pass_freed, split_scratch_freed) = if scope.local {
+        (
+            super::super::bind::drain_free_res(),
+            super::super::real::dispatch_chain::drain_free_scratch(),
+        )
+    } else {
+        (0, 0)
+    };
+    let allocators_freed = if scope.local || reclaim_non_local {
+        super::super::alloc_pool::trim_idle_aside(hard)
+    } else {
+        0
+    };
     let transient_freed = upload_in_flight_freed
         .saturating_add(upload_free_freed)
         .saturating_add(staging_freed)
@@ -1021,8 +1147,8 @@ pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) 
     } else {
         (0, 0, pool_heaps_detached, arenas_detached)
     };
+    let sealed_bytes = if sealed_ok { detached_bytes } else { 0 };
     if hard {
-        let sealed_bytes = if sealed_ok { detached_bytes } else { 0 };
         local_budget::record_hard_reclaim(
             true,
             sealed_bytes,
@@ -1063,7 +1189,8 @@ pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) 
             extra.push_str(", sparse lock busy");
         }
         crate::xlog_info!(
-            "D3D12.X: VRAM pressure reclaim: {} pooled reserved resource(s), {} pool heap(s) sealed ({} rolled back), {} idle arena(s) sealed ({} rolled back), {} MiB sparse pool(s), {} MiB upload/staging/two-pass/split-scratch{extra}",
+            "D3D12.X: VRAM pressure reclaim [{}]: {} pooled reserved resource(s), {} pool heap(s) sealed ({} rolled back), {} idle arena(s) sealed ({} rolled back), {} MiB sparse pool(s), {} MiB upload/staging/two-pass/split-scratch{extra}",
+            scope.label(),
             reserved_drained,
             pool_heaps_sealed,
             pool_heaps_rolled_back,
@@ -1076,6 +1203,46 @@ pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) 
     // Invalidate `local_budget`'s 100 ms DXGI cache so immediate post-reclaim retries observe the
     // freed video-memory headroom rather than the stale pre-reclaim reading.
     local_budget::invalidate_cache();
+    sealed_bytes
+        .saturating_add(view_at_bytes)
+        .saturating_add(mip_trim_bytes)
+        .saturating_add(sparse_freed as u64)
+        .saturating_add(two_pass_freed)
+        .saturating_add(split_scratch_freed)
+}
+
+/// Pure predicate deciding whether `before_execute` may record `synced_work_gen = gen_snap`
+/// for the `before_execute_for_upload` fast path: requires zero pending `mapped_dirty` retries,
+/// zero pending `held_unmaps` awaiting fence completion, and no undrained physical remaps.
+#[inline]
+pub(super) fn can_mark_submit_synced(
+    mapped_dirty_empty: bool,
+    held_unmaps_empty: bool,
+    alias_enabled: bool,
+    remap_seq: u64,
+    last_remap_seq: u64,
+) -> bool {
+    mapped_dirty_empty && held_unmaps_empty && (!alias_enabled || remap_seq == last_remap_seq)
+}
+
+/// Fast path for internal texture-upload submissions (`title_textures::submit_on`): skips taking
+/// `wait_gate.serial` and `PAGES.lock()` when `queue` has already synchronized with the current
+/// `SUBMIT_WORK_GEN` (no new `Pages` creation, tile mapping/unmapping, queued `HeldUnmap`,
+/// `mapped_dirty` insertion, or physical remap since `queue`'s last clean [`before_execute`]).
+pub(in crate::hle::d3d12x) unsafe fn before_execute_for_upload(queue: &ID3D12CommandQueue) {
+    let queue_key = queue.as_raw() as usize;
+    let cur_gen = current_submit_work_gen();
+    if cur_gen != 0 {
+        let already_synced = wait_gates()
+            .lock()
+            .unwrap()
+            .get(&queue_key)
+            .is_some_and(|gate| gate.is_synced_to(cur_gen));
+        if already_synced {
+            return;
+        }
+    }
+    before_execute(queue);
 }
 
 /// Before GPU work on `queue`: have it wait for every tile mapping made so far on its device,
@@ -1124,6 +1291,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     }
     let hard = local_budget::hard_reclaim_active();
     let policy = periodic_reclaim_policy(hard, keep_spare_pools());
+    let mut synced_gen = 0u64;
     let mut do_reclaim = false;
     let mut completed_unmaps = Vec::new();
     let mut wait = None;
@@ -1134,6 +1302,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     {
         let mut g = lock_pages();
         if let Some(Some(pages)) = g.get_mut(&dev_key) {
+            let gen_snap = current_submit_work_gen();
             let has_remaps = current_remap_seq() != pages.last_remap_seq;
             retry_dirty = should_retry_mapped_dirty(
                 !pages.mapped_dirty.is_empty(),
@@ -1161,7 +1330,18 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                     pages.last_reclaim = now;
                     do_reclaim = true;
                 }
+                if can_mark_submit_synced(
+                    pages.mapped_dirty.is_empty(),
+                    pages.held_unmaps.is_empty(),
+                    alias_invalidate_enabled(),
+                    current_remap_seq(),
+                    pages.last_remap_seq,
+                ) {
+                    synced_gen = gen_snap;
+                }
             }
+        } else {
+            synced_gen = current_submit_work_gen();
         }
     }
     if let Some((delta, mut leased, adopted_keys)) = alias_scan {
@@ -1216,6 +1396,18 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                     pages.last_reclaim = now;
                     do_reclaim = true;
                 }
+                if eager_lazy.is_empty() {
+                    let gen_snap = current_submit_work_gen();
+                    if can_mark_submit_synced(
+                        pages.mapped_dirty.is_empty(),
+                        pages.held_unmaps.is_empty(),
+                        alias_invalidate_enabled(),
+                        current_remap_seq(),
+                        pages.last_remap_seq,
+                    ) {
+                        synced_gen = gen_snap;
+                    }
+                }
                 pending_prio = pages.take_pending_priorities();
             }
         }
@@ -1228,6 +1420,16 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                 let value = pages.value;
                 if reserve_page_wait(&mut pages.waited, queue_key, value) {
                     wait = Some((pages.fence.clone(), value));
+                }
+                let gen_snap = current_submit_work_gen();
+                if can_mark_submit_synced(
+                    pages.mapped_dirty.is_empty(),
+                    pages.held_unmaps.is_empty(),
+                    alias_invalidate_enabled(),
+                    current_remap_seq(),
+                    pages.last_remap_seq,
+                ) {
+                    synced_gen = gen_snap;
                 }
             }
         }
@@ -1245,10 +1447,12 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         measured.reclaim_passes = do_reclaim as usize;
     }
     let queue_wait_started = measure.then(std::time::Instant::now);
+    let mut wait_ok = true;
     if let Some((fence, value)) = wait {
-        let _ = super::super::real::native_queue_wait(queue, &fence, value);
+        wait_ok = super::super::real::native_queue_wait(queue, &fence, value).is_ok();
         super::super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
     }
+    wait_gate.mark_synced(if wait_ok { synced_gen } else { 0 });
     if let Some(started) = queue_wait_started {
         measured.queue_wait = started.elapsed();
     }

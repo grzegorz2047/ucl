@@ -153,3 +153,84 @@ fn before_execute_timing_is_one_thread_local_activity_sample() {
     assert_eq!((timing.mapping_waits, timing.reclaim_passes), (1, 1));
     assert!(!before_execute_timing_active());
 }
+
+#[test]
+fn before_execute_queue_sync_gen_tracks_work_gen_and_resets_on_remove() {
+    let gates = Mutex::new(HashMap::<usize, Arc<BeforeExecuteQueue<u32>>>::new());
+    let gate = gates.lock().unwrap().entry(11).or_default().clone();
+    let gen0 = current_submit_work_gen();
+    assert_ne!(gen0, 0);
+    assert!(!gate.is_synced_to(gen0), "fresh queue must start unsynchronized");
+    assert!(!gate.is_synced_to(0), "zero generation never counts as synced");
+
+    gate.mark_synced(gen0);
+    assert!(gate.is_synced_to(gen0));
+
+    // Any mapping or physical-remap bump invalidates the cached generation immediately.
+    bump_submit_work_gen();
+    let gen1 = current_submit_work_gen();
+    assert!(gen1 > gen0);
+    assert!(!gate.is_synced_to(gen1));
+
+    gate.mark_synced(gen1);
+    assert!(gate.is_synced_to(gen1));
+
+    // Removing the queue gate (as `forget_queue` does on destruction) forces a reused address
+    // to start fresh and unsynchronized.
+    drop(remove_wait_gate(&gates, 11));
+    let reused = gates.lock().unwrap().entry(11).or_default().clone();
+    assert!(!reused.is_synced_to(gen1));
+}
+
+#[test]
+fn mapped_dirty_and_held_unmap_insertions_invalidate_upload_sync_gen() {
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gate = BeforeExecuteQueue::<u32>::default();
+
+    // Sync queue to current generation before any dirty/held insertion.
+    let gen0 = current_submit_work_gen();
+    gate.mark_synced(gen0);
+    assert!(gate.is_synced_to(gen0));
+
+    // Inserting into `MappedDirtySet` (e.g. failed rebind after cancelling a `phys_dirty`
+    // `HeldUnmap`) must bump `SUBMIT_WORK_GEN` immediately, invalidating the fast path.
+    let mut dirty = MappedDirtySet::new();
+    assert!(dirty.insert(0x1000));
+    let gen1 = current_submit_work_gen();
+    assert!(gen1 > gen0, "MappedDirtySet::insert must bump SUBMIT_WORK_GEN");
+    assert!(!gate.is_synced_to(gen1));
+
+    // Re-inserting an existing key also bumps `SUBMIT_WORK_GEN`.
+    gate.mark_synced(gen1);
+    assert!(!dirty.insert(0x1000));
+    let gen2 = current_submit_work_gen();
+    assert!(gen2 > gen1, "re-inserting a mapped_dirty key must still bump SUBMIT_WORK_GEN");
+    assert!(!gate.is_synced_to(gen2));
+    assert!(dirty.remove(&0x1000));
+    assert!(dirty.is_empty());
+
+    // Queueing a `HeldUnmap` must bump both `HELD_UNMAPS_COUNT` and `SUBMIT_WORK_GEN`,
+    // invalidating any queue that previously synced while `held_unmaps` was empty.
+    {
+        let _pages_guard = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        gate.mark_synced(gen2);
+        let held_before = held_unmaps_count_for_test();
+        let mut held: HeldUnmapList<u32> = HeldUnmapList::new();
+        held.push(42);
+        let gen3 = current_submit_work_gen();
+        assert!(gen3 > gen2, "HeldUnmapList::push must bump SUBMIT_WORK_GEN");
+        assert_eq!(held_unmaps_count_for_test(), held_before + 1);
+        assert!(!gate.is_synced_to(gen3));
+        assert_eq!(held.swap_remove(0), 42);
+        assert_eq!(held_unmaps_count_for_test(), held_before);
+    }
+
+    // `can_mark_submit_synced` must refuse to cache `synced_work_gen` whenever `mapped_dirty`,
+    // `held_unmaps`, or an undrained physical remap remains pending.
+    assert!(can_mark_submit_synced(true, true, true, 7, 7));
+    assert!(can_mark_submit_synced(true, true, false, 9, 7));
+    assert!(!can_mark_submit_synced(false, true, true, 7, 7));
+    assert!(!can_mark_submit_synced(true, false, true, 7, 7));
+    assert!(!can_mark_submit_synced(true, false, false, 7, 7));
+    assert!(!can_mark_submit_synced(true, true, true, 8, 7));
+}

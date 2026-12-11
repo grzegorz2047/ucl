@@ -83,6 +83,24 @@ pub(super) const CACHE_TTL: Duration = Duration::from_millis(100);
 /// Minimum interval between `reclaim_under_pressure` runs while usage remains continuously over
 /// a residency ceiling. Cleared immediately as soon as any sample drops back under all ceilings.
 pub(super) const RECLAIM_COOLDOWN: Duration = Duration::from_secs(1);
+/// Maximum exponential-backoff cooldown after repeated zero/low-yield local reclaim passes.
+pub(super) const RECLAIM_COOLDOWN_MAX: Duration = Duration::from_secs(15);
+/// Local-VRAM freed threshold below which a reclaim pass advances exponential backoff.
+pub(super) const RECLAIM_LOW_YIELD_BYTES: u64 = 8 << 20;
+/// Local-VRAM freed threshold at or above which a reclaim pass resets exponential backoff.
+pub(super) const RECLAIM_GOOD_YIELD_BYTES: u64 = 16 << 20;
+
+/// Exponential backoff cooldown for consecutive zero/low-yield local reclaim passes:
+/// `0 -> 1 s`, `1 -> 2 s`, `2 -> 4 s`, `3 -> 8 s`, `>= 4 -> 15 s`.
+pub(super) const fn reclaim_backoff_cooldown(zero_yield_streak: u32) -> Duration {
+    match zero_yield_streak {
+        0 => RECLAIM_COOLDOWN,
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(4),
+        3 => Duration::from_secs(8),
+        _ => RECLAIM_COOLDOWN_MAX,
+    }
+}
 
 /// Minimum interval between refusal warning log lines.
 pub(super) const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(1);
@@ -575,6 +593,7 @@ impl HardReclaimSnapshot {
 }
 
 static HARD_PRESSURE_LEVEL: AtomicU8 = AtomicU8::new(0);
+static NON_LOCAL_LOW_HEADROOM: AtomicBool = AtomicBool::new(false);
 static HARD_LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HARD_RECLAIM_TRIGGERS: AtomicU64 = AtomicU64::new(0);
 static HARD_POOL_ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -887,6 +906,7 @@ pub(in crate::hle::d3d12x) fn set_test_budget(
 pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     *TRACKER.lock().unwrap() = LocalBudgetTracker::new();
     HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
+    NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
     HARD_LOGGED_ACTIVE.store(false, Ordering::Release);
     HARD_RECLAIM_TRIGGERS.store(0, Ordering::Release);
     HARD_POOL_ARENA_BYTES.store(0, Ordering::Release);
@@ -1351,12 +1371,30 @@ pub(in crate::hle::d3d12x) fn hard_total_pressure_active() -> bool {
             .is_some_and(|m| m.avail_commit < HARD_COMMIT_LOW_BYTES)
 }
 
+/// Lock-free check whether the DXGI non-local segment headroom has dropped below
+/// `NON_LOCAL_STAGING_KEEP_HEADROOM` (512 MiB) while hard reclaim is enabled.
+#[inline]
+pub(in crate::hle::d3d12x) fn non_local_headroom_low() -> bool {
+    if !hard_reclaim_enabled() {
+        return false;
+    }
+    #[cfg(test)]
+    if TEST_HARD_PRESSURE_OVERRIDE.with(|c| c.get()).is_some() {
+        return false;
+    }
+    NON_LOCAL_LOW_HEADROOM.load(Ordering::Acquire)
+}
+
 /// Update the lock-free hard-pressure state from a fresh DXGI `MemorySample`.
 pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -> HardPressureLevel {
     let prev = HardPressureLevel::from_u8(HARD_PRESSURE_LEVEL.load(Ordering::Acquire));
     let prev_total = matches!(prev, HardPressureLevel::TotalNearOsBudget | HardPressureLevel::Both);
     let level = evaluate_hard_pressure_with_hysteresis(sample, config, hard_reclaim_enabled(), prev_total);
     HARD_PRESSURE_LEVEL.store(level as u8, Ordering::Release);
+    let non_local_low = sample.non_local_os_budget > 0
+        && sample.non_local_os_budget.saturating_sub(sample.non_local_usage)
+            < super::NON_LOCAL_STAGING_KEEP_HEADROOM;
+    NON_LOCAL_LOW_HEADROOM.store(non_local_low, Ordering::Release);
     if level.is_active() && !HARD_LOGGED_ACTIVE.swap(true, Ordering::AcqRel) {
         crate::xlog_info!(
             "D3D12.X: hard VRAM reclaim tier engaged ({}; local {} / {} MB, non-local {} / {} MB, total {} / {} MB)",
@@ -1886,6 +1924,7 @@ pub(super) struct LocalBudgetTracker {
     reclaim_pending: bool,
     reclaim_in_flight: bool,
     reclaim_blocked_at: Option<Instant>,
+    zero_yield_streak: u32,
     reclaimed_bytes: u64,
     refusals: u64,
     total_refusals: u64,
@@ -1916,6 +1955,7 @@ impl LocalBudgetTracker {
             reclaim_pending: false,
             reclaim_in_flight: false,
             reclaim_blocked_at: None,
+            zero_yield_streak: 0,
             reclaimed_bytes: 0,
             refusals: 0,
             total_refusals: 0,
@@ -1938,6 +1978,24 @@ impl LocalBudgetTracker {
         }
     }
 
+    fn current_reclaim_cooldown(&self) -> Duration {
+        reclaim_backoff_cooldown(self.zero_yield_streak)
+    }
+
+    fn clear_reclaim_cooldown(&mut self) {
+        self.reclaim_blocked_at = None;
+        self.zero_yield_streak = 0;
+    }
+
+    pub(super) fn reset_reclaim_backoff(&mut self) {
+        self.zero_yield_streak = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) const fn zero_yield_streak(&self) -> u32 {
+        self.zero_yield_streak
+    }
+
     fn probe_cached(
         &mut self,
         now: Instant,
@@ -1957,7 +2015,7 @@ impl LocalBudgetTracker {
         let effective = with_in_flight(cached.sample, self.in_flight_bytes);
         let Some(reason) = check_ceilings(effective, alloc_bytes, config) else {
             if !cached.estimated && !suppress_reclaim {
-                self.reclaim_blocked_at = None;
+                self.clear_reclaim_cooldown();
             }
             return CachedProbe::Decided(CheckDecision::Allow);
         };
@@ -1965,7 +2023,8 @@ impl LocalBudgetTracker {
             // Confirm an optimistic `note_alloc` crossing with a real DXGI query before refusing.
             return CachedProbe::NeedFreshQuery;
         }
-        CachedProbe::Decided(self.decide_over_budget(now, cached.sample, reason, suppress_reclaim))
+        let total_over = !total_residency_fits(cached.sample, self.in_flight_bytes, alloc_bytes, config);
+        CachedProbe::Decided(self.decide_over_budget(now, cached.sample, reason, total_over, suppress_reclaim))
     }
 
     fn apply_fresh_sample_since(
@@ -1990,11 +2049,12 @@ impl LocalBudgetTracker {
         let effective = with_in_flight(sample, self.in_flight_bytes);
         let Some(reason) = check_ceilings(effective, alloc_bytes, config) else {
             if !estimated && !suppress_reclaim {
-                self.reclaim_blocked_at = None;
+                self.clear_reclaim_cooldown();
             }
             return CheckDecision::Allow;
         };
-        self.decide_over_budget(now, sample, reason, suppress_reclaim)
+        let total_over = !total_residency_fits(sample, self.in_flight_bytes, alloc_bytes, config);
+        self.decide_over_budget(now, sample, reason, total_over, suppress_reclaim)
     }
 
     fn decide_over_budget(
@@ -2002,11 +2062,17 @@ impl LocalBudgetTracker {
         now: Instant,
         before: MemorySample,
         reason: RefusalReason,
+        total_over: bool,
         suppress_reclaim: bool,
     ) -> CheckDecision {
         self.refusals = self.refusals.saturating_add(1);
         if matches!(reason, RefusalReason::TotalResidency { .. }) {
             self.total_refusals = self.total_refusals.saturating_add(1);
+            self.zero_yield_streak = 0;
+        } else if total_over {
+            // `check_ceilings` reports `Local` first when both ceilings are exceeded; never let
+            // local-only zero-yield backoff suppress a needed total/non-local reclaim.
+            self.zero_yield_streak = 0;
         }
         let should_log = self
             .last_refusal_log
@@ -2019,12 +2085,13 @@ impl LocalBudgetTracker {
             self.suppressed_refusals = self.suppressed_refusals.saturating_add(1);
             None
         };
+        let cooldown = self.current_reclaim_cooldown();
         let in_cooldown = suppress_reclaim
             || self.reclaim_pending
             || self.reclaim_in_flight
             || self
                 .reclaim_blocked_at
-                .is_some_and(|t| now.saturating_duration_since(t) < RECLAIM_COOLDOWN);
+                .is_some_and(|t| now.saturating_duration_since(t) < cooldown);
         let request_reclaim = !in_cooldown;
         if request_reclaim {
             self.reclaim_pending = true;
@@ -2129,10 +2196,12 @@ impl LocalBudgetTracker {
     }
 
     /// Record the fresh post-reclaim `MemorySample` accounting for any concurrent local commits
-    /// recorded since `committed_before`, update cumulative reclaimed bytes, and arm or clear the
-    /// reclaim cooldown depending on whether `alloc_bytes` now fits under all active ceilings.
+    /// recorded since `committed_before`, update cumulative reclaimed bytes, update exponential
+    /// zero/low-yield backoff state, and arm or clear the reclaim cooldown depending on whether
+    /// `alloc_bytes` now fits under all active ceilings.
     /// Returns `(measured_freed_bytes, effective_after_sample)`.
-    pub(super) fn finish_reclaim_sample_since(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_reclaim_sample_since_with_reported(
         &mut self,
         now: Instant,
         before: MemorySample,
@@ -2141,11 +2210,23 @@ impl LocalBudgetTracker {
         reason: RefusalReason,
         after_sample: Option<MemorySample>,
         committed_before: u64,
+        reported_local_freed: u64,
     ) -> (u64, Option<MemorySample>) {
         self.reclaim_pending = false;
         self.reclaim_in_flight = false;
+        let total_over_before = matches!(reason, RefusalReason::TotalResidency { .. })
+            || !total_residency_fits(before, self.in_flight_bytes, alloc_bytes, config);
         let Some(mut after) = after_sample else {
             self.reclaim_blocked_at = Some(now);
+            if !total_over_before && matches!(reason, RefusalReason::Local { .. }) {
+                if reported_local_freed < RECLAIM_LOW_YIELD_BYTES {
+                    self.zero_yield_streak = self.zero_yield_streak.saturating_add(1);
+                } else if reported_local_freed >= RECLAIM_GOOD_YIELD_BYTES {
+                    self.zero_yield_streak = 0;
+                }
+            } else {
+                self.zero_yield_streak = 0;
+            }
             return (0, None);
         };
         let concurrent_committed = self.committed_bytes_seq.wrapping_sub(committed_before);
@@ -2156,12 +2237,57 @@ impl LocalBudgetTracker {
         self.cached = Some(CachedSample { sample: after, at: now, estimated });
         let freed = reason.freed_bytes(before, after);
         self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(freed);
-        if check_ceilings(with_in_flight(after, self.in_flight_bytes), alloc_bytes, config).is_some() {
+        let effective_after = with_in_flight(after, self.in_flight_bytes);
+        if check_ceilings(effective_after, alloc_bytes, config).is_some() {
             self.reclaim_blocked_at = Some(now);
+            let local_still_over = effective_local_ceiling(effective_after, config)
+                .is_some_and(|b| exceeds_budget(effective_after.local_usage, alloc_bytes, b));
+            let total_still_over = !total_residency_fits(after, self.in_flight_bytes, alloc_bytes, config);
+            if total_over_before || total_still_over || !local_still_over {
+                self.zero_yield_streak = 0;
+            } else {
+                let local_freed = before
+                    .local_usage
+                    .saturating_sub(after.local_usage)
+                    .max(reported_local_freed);
+                if local_freed < RECLAIM_LOW_YIELD_BYTES {
+                    self.zero_yield_streak = self.zero_yield_streak.saturating_add(1);
+                } else if local_freed >= RECLAIM_GOOD_YIELD_BYTES {
+                    self.zero_yield_streak = 0;
+                }
+            }
         } else {
-            self.reclaim_blocked_at = None;
+            self.clear_reclaim_cooldown();
         }
         (freed, Some(after))
+    }
+
+    /// Record the fresh post-reclaim `MemorySample` accounting for any concurrent local commits
+    /// recorded since `committed_before`, update cumulative reclaimed bytes, and arm or clear the
+    /// reclaim cooldown depending on whether `alloc_bytes` now fits under all active ceilings.
+    /// Returns `(measured_freed_bytes, effective_after_sample)`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    pub(super) fn finish_reclaim_sample_since(
+        &mut self,
+        now: Instant,
+        before: MemorySample,
+        alloc_bytes: u64,
+        config: BudgetConfig,
+        reason: RefusalReason,
+        after_sample: Option<MemorySample>,
+        committed_before: u64,
+    ) -> (u64, Option<MemorySample>) {
+        self.finish_reclaim_sample_since_with_reported(
+            now,
+            before,
+            alloc_bytes,
+            config,
+            reason,
+            after_sample,
+            committed_before,
+            0,
+        )
     }
 
     /// Record the fresh post-reclaim `MemorySample`, update cumulative reclaimed bytes, and arm or
@@ -2197,6 +2323,18 @@ impl LocalBudgetTracker {
         }
         self.cached = Some(CachedSample { sample, at: now, estimated });
         Some(sample)
+    }
+
+    /// Reset exponential zero-yield backoff (while preserving any active base `reclaim_blocked_at`
+    /// timestamp) when a timer poll observes usage back below all ceilings or over the combined
+    /// total-residency ceiling.
+    pub(super) fn note_poll_under_ceiling(&mut self, sample: MemorySample, config: BudgetConfig) {
+        let effective = with_in_flight(sample, self.in_flight_bytes);
+        if check_ceilings(effective, 0, config).is_none()
+            || !total_residency_fits(sample, self.in_flight_bytes, 0, config)
+        {
+            self.zero_yield_streak = 0;
+        }
     }
 
     /// Apply a fresh timer-poll usage reading to the cache without clearing `reclaim_blocked_at`,
@@ -2286,24 +2424,30 @@ impl LocalBudgetTracker {
         suppress_reclaim: bool,
     ) -> Option<(MemorySample, RefusalReason)> {
         self.note_alloc(bytes);
-        let cached = self.cached.as_ref()?;
-        let reason = check_ceilings(cached.sample, self.in_flight_bytes, config)?;
+        let sample = self.cached?.sample;
+        let reason = check_ceilings(sample, self.in_flight_bytes, config)?;
+        if matches!(reason, RefusalReason::TotalResidency { .. })
+            || !total_residency_fits(sample, self.in_flight_bytes, 0, config)
+        {
+            self.zero_yield_streak = 0;
+        }
         if suppress_reclaim || self.reclaim_pending || self.reclaim_in_flight {
             return None;
         }
+        let cooldown = self.current_reclaim_cooldown();
         if let Some(blocked_at) = self.reclaim_blocked_at {
-            if now.saturating_duration_since(blocked_at) < RECLAIM_COOLDOWN {
+            if now.saturating_duration_since(blocked_at) < cooldown {
                 return None;
             }
         }
         self.reclaim_pending = true;
-        Some((cached.sample, reason))
+        Some((sample, reason))
     }
 
     /// Refresh `self.cached` from a periodic DXGI segment observation (e.g. `host.rs` every 2 s)
     /// so `note_default_alloc_and_check` never checks a stale pre-spike cached reading, and return
     /// `Some((reason, wake_config))` when usage exceeds an active residency ceiling (or hard OS
-    /// over-budget pressure) and async reclaim is eligible under `RECLAIM_COOLDOWN`.
+    /// over-budget pressure) and async reclaim is eligible under the active cooldown.
     pub(super) fn observe_sample_and_check(
         &mut self,
         now: Instant,
@@ -2320,7 +2464,7 @@ impl LocalBudgetTracker {
             match hard_level {
                 HardPressureLevel::None => {
                     if !suppress_reclaim {
-                        self.reclaim_blocked_at = None;
+                        self.clear_reclaim_cooldown();
                     }
                     return None;
                 }
@@ -2371,11 +2515,18 @@ impl LocalBudgetTracker {
                 }
             }
         };
+        if matches!(reason, RefusalReason::TotalResidency { .. })
+            || matches!(hard_level, HardPressureLevel::TotalNearOsBudget | HardPressureLevel::Both)
+            || !total_residency_fits(sample, self.in_flight_bytes, 0, wake_config)
+        {
+            self.zero_yield_streak = 0;
+        }
         if suppress_reclaim || self.reclaim_pending || self.reclaim_in_flight {
             return None;
         }
+        let cooldown = self.current_reclaim_cooldown();
         if let Some(blocked_at) = self.reclaim_blocked_at {
-            if now.saturating_duration_since(blocked_at) < RECLAIM_COOLDOWN {
+            if now.saturating_duration_since(blocked_at) < cooldown {
                 return None;
             }
         }
@@ -2770,6 +2921,52 @@ fn ensure_reclaim_worker() -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reclaim_scope_for_sample(
+    is_uma: bool,
+    before: MemorySample,
+    in_flight: u64,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    reason: RefusalReason,
+    host_avail_phys: Option<u64>,
+    hard_total_active: bool,
+) -> super::ReclaimScope {
+    if is_uma {
+        return super::ReclaimScope::ALL;
+    }
+    let non_local_headroom = before.non_local_os_budget.saturating_sub(before.non_local_usage);
+    let mut scope = super::ReclaimScope::from_pressure(
+        non_local_headroom,
+        host_avail_phys.unwrap_or(u64::MAX),
+        reason,
+    );
+    if hard_total_active || !total_residency_fits(before, in_flight, alloc_bytes, config) {
+        scope.non_local = true;
+    }
+    scope
+}
+
+unsafe fn reclaim_scope_for_request(
+    dev: &ID3D12Device,
+    before: MemorySample,
+    in_flight: u64,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    reason: RefusalReason,
+) -> super::ReclaimScope {
+    reclaim_scope_for_sample(
+        device_is_uma(dev),
+        before,
+        in_flight,
+        alloc_bytes,
+        config,
+        reason,
+        cached_host_avail_phys(),
+        hard_total_pressure_active(),
+    )
+}
+
 fn reclaim_worker_loop() {
     let sig = reclaim_signal();
     let mut last_small_retry: Option<Instant> = None;
@@ -2866,7 +3063,7 @@ fn reclaim_worker_loop() {
 
                 // Run with NO UCL locks held (never `PAGES`, `sparse::STATE`, `placements::REGISTRY`,
                 // `ARENAS`, `TEXTURES`, or any queue lease).
-                let (after, committed_before_query) = {
+                let (after, committed_before_query, local_reclaimed_bytes) = {
                     #[cfg(test)]
                     let hooked = {
                         let hook = TEST_RECLAIM_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2875,24 +3072,38 @@ fn reclaim_worker_loop() {
                             (
                                 h.lock().unwrap_or_else(|e| e.into_inner())(std::thread::current().id(), req.before, req.alloc_bytes),
                                 seq,
+                                0u64,
                             )
                         })
                     };
                     #[cfg(not(test))]
-                    let hooked: Option<(Option<MemorySample>, u64)> = None;
+                    let hooked: Option<(Option<MemorySample>, u64, u64)> = None;
 
                     match hooked {
                         Some(simulated) => simulated,
                         None => unsafe {
-                            super::reclaim_under_pressure(&req.dev.0, req.dev.0.as_raw() as usize);
+                            let in_flight = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).in_flight_bytes();
+                            let scope = reclaim_scope_for_request(
+                                &req.dev.0,
+                                req.before,
+                                in_flight,
+                                req.alloc_bytes,
+                                req.config,
+                                req.reason,
+                            );
+                            let local_freed = super::reclaim_under_pressure_scoped(
+                                &req.dev.0,
+                                req.dev.0.as_raw() as usize,
+                                scope,
+                            );
                             let seq = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
-                            (query_memory_sample(&req.dev.0), seq)
+                            (query_memory_sample(&req.dev.0), seq, local_freed)
                         },
                     }
                 };
                 let (freed, after_effective, in_flight) = {
                     let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-                    let (freed, effective_after) = tracker.finish_reclaim_sample_since(
+                    let (freed, effective_after) = tracker.finish_reclaim_sample_since_with_reported(
                         Instant::now(),
                         req.before,
                         req.alloc_bytes,
@@ -2900,11 +3111,15 @@ fn reclaim_worker_loop() {
                         req.reason,
                         after,
                         committed_before_query,
+                        local_reclaimed_bytes,
                     );
                     (freed, effective_after, tracker.in_flight_bytes())
                 };
                 if let Some(after_sample) = after_effective {
-                    let _ = update_hard_pressure(after_sample, req.config);
+                    let after_level = update_hard_pressure(after_sample, req.config);
+                    if matches!(after_level, HardPressureLevel::TotalNearOsBudget | HardPressureLevel::Both) {
+                        TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset_reclaim_backoff();
+                    }
                 }
                 guard.active = false;
                 let budget_open = after_effective.is_some_and(|after_sample| {
@@ -2987,7 +3202,11 @@ fn reclaim_worker_loop() {
                 drop(dev);
                 let (observed, in_flight) = {
                     let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-                    (tracker.apply_poll_sample_since(Instant::now(), sample, committed_before_poll), tracker.in_flight_bytes())
+                    let obs = tracker.apply_poll_sample_since(Instant::now(), sample, committed_before_poll);
+                    if let Some(s) = obs {
+                        tracker.note_poll_under_ceiling(s, config);
+                    }
+                    (obs, tracker.in_flight_bytes())
                 };
                 if let Some(sample) = observed {
                     let _ = update_hard_pressure(sample, config);
@@ -3278,6 +3497,11 @@ pub(super) fn note_fallback_arena(bytes: u64) {
 /// post-reclaim retries observe freed VRAM immediately.
 pub(super) fn invalidate_cache() {
     TRACKER.lock().unwrap().invalidate_cache();
+}
+
+/// Reset the exponential zero-yield reclaim backoff streak (e.g. on a fresh direct OOM failure).
+pub(super) fn reset_reclaim_backoff() {
+    TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset_reclaim_backoff();
 }
 
 /// Record a committed-resource fallback placed on `CUSTOM(L0)` non-local RAM after a budget refusal.

@@ -4,15 +4,16 @@ use crate::hle::d3d12x::vram::local_budget::{
     format_hard_reclaim_status_line, host_memory_allows_l0, host_ram_allows_l0, parse_budget_bytes,
     parse_hard_reclaim_enabled, parse_local_budget_auto, parse_prereserve_enabled,
     parse_residency_headroom, parse_soft_l0_cap, parse_soft_l0_commit_floor,
-    parse_soft_l0_host_floor, parse_soft_l0_margin, proactive_total_margin_bytes, resolve_config,
+    parse_soft_l0_host_floor, parse_soft_l0_margin, proactive_total_margin_bytes,
+    reclaim_backoff_cooldown, reclaim_scope_for_sample, resolve_config,
     resolve_config_with_os_margin, set_test_host_memory_avail, set_test_prereserve_enabled,
     should_open_budget_retries, should_soft_spill_to_l0, soft_l0_cap_allows,
-    test_open_retries_finished, BudgetConfig, CheckDecision, HeadroomSetting, HostMemoryAvail,
-    LocalBudgetTracker, MemorySample, RefusalLog, RefusalReason, CACHE_TTL,
+    test_open_retries_finished, total_residency_fits, BudgetConfig, CheckDecision, HeadroomSetting,
+    HostMemoryAvail, LocalBudgetTracker, MemorySample, RefusalLog, RefusalReason, CACHE_TTL,
     DEFAULT_LOCAL_OS_MARGIN_BYTES, DEFAULT_SOFT_L0_CAP_BYTES, DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES,
     DEFAULT_SOFT_L0_HOST_FLOOR_BYTES, DEFAULT_SOFT_L0_MARGIN_BYTES,
     PROACTIVE_EXTRA_HEADROOM_BYTES, PROACTIVE_TOTAL_MARGIN_BYTES, RECLAIM_COOLDOWN,
-    REFUSAL_LOG_INTERVAL,
+    RECLAIM_COOLDOWN_MAX, RECLAIM_GOOD_YIELD_BYTES, RECLAIM_LOW_YIELD_BYTES, REFUSAL_LOG_INTERVAL,
 };
 use super::*;
 use std::cell::Cell;
@@ -4238,9 +4239,11 @@ fn observe_sample_refreshes_cache_and_enforces_reclaim_cooldown() {
         None
     );
 
-    // 3. After reclaim finishes still over ceiling, RECLAIM_COOLDOWN strictly blocks early re-wake.
+    // 3. After reclaim finishes still over ceiling with low yield (5411 -> 5407 = 4 MB < 8 MB),
+    //    zero-yield backoff advances cooldown to 2 s (blocking both 500 ms and 1 s re-wakes).
     let t_done = t0 + Duration::from_secs(3);
     let _ = tracker.finish_reclaim_sample(t_done, before, 1, cfg, reason, Some(spike_over));
+    assert_eq!(tracker.zero_yield_streak(), 1);
     assert_eq!(
         tracker.observe_sample_and_check(
             t_done + Duration::from_millis(500),
@@ -4252,21 +4255,34 @@ fn observe_sample_refreshes_cache_and_enforces_reclaim_cooldown() {
         None,
         "observe_sample must enforce RECLAIM_COOLDOWN"
     );
-    let (wake_reason, wake_cfg) = tracker
-        .observe_sample_and_check(
+    assert_eq!(
+        tracker.observe_sample_and_check(
             t_done + RECLAIM_COOLDOWN,
             spike_over,
             cfg,
             HardPressureLevel::LocalOverOsBudget,
             false,
+        ),
+        None,
+        "low-yield local reclaim must back off beyond base 1 s RECLAIM_COOLDOWN"
+    );
+    let backoff_1 = reclaim_backoff_cooldown(1);
+    let (wake_reason, wake_cfg) = tracker
+        .observe_sample_and_check(
+            t_done + backoff_1,
+            spike_over,
+            cfg,
+            HardPressureLevel::LocalOverOsBudget,
+            false,
         )
-        .expect("observe_sample must wake reclaim once RECLAIM_COOLDOWN elapses");
+        .expect("observe_sample must wake reclaim once backed-off cooldown elapses");
     assert!(matches!(wake_reason, RefusalReason::Local { .. }));
     assert_eq!(wake_cfg, cfg);
 
-    // 4. Dropping back under ceiling clears cooldown and returns None.
-    let t_ok = t_done + RECLAIM_COOLDOWN + Duration::from_secs(1);
+    // 4. Dropping back under ceiling clears cooldown and backoff streak and returns None.
+    let t_ok = t_done + backoff_1 + Duration::from_secs(1);
     let _ = tracker.finish_reclaim_sample(t_ok, spike_over, 1, cfg, wake_reason, Some(under_after));
+    assert_eq!(tracker.zero_yield_streak(), 0);
     assert_eq!(
         tracker.observe_sample_and_check(t_ok, under_after, cfg, HardPressureLevel::None, false),
         None
@@ -4357,4 +4373,345 @@ fn observe_vram_segments_refreshes_cache_and_wakes_reclaim_worker() {
     );
 
     reset_global_local_budget_for_test();
+}
+
+#[test]
+fn reclaim_backoff_cooldown_grows_exponentially_and_resets_on_yield_or_clear() {
+    assert_eq!(RECLAIM_COOLDOWN, Duration::from_secs(1));
+    assert_eq!(RECLAIM_COOLDOWN_MAX, Duration::from_secs(15));
+    assert_eq!(RECLAIM_LOW_YIELD_BYTES, 8 * MB);
+    assert_eq!(RECLAIM_GOOD_YIELD_BYTES, 16 * MB);
+
+    assert_eq!(reclaim_backoff_cooldown(0), Duration::from_secs(1));
+    assert_eq!(reclaim_backoff_cooldown(1), Duration::from_secs(2));
+    assert_eq!(reclaim_backoff_cooldown(2), Duration::from_secs(4));
+    assert_eq!(reclaim_backoff_cooldown(3), Duration::from_secs(8));
+    assert_eq!(reclaim_backoff_cooldown(4), Duration::from_secs(15));
+    assert_eq!(reclaim_backoff_cooldown(5), Duration::from_secs(15));
+    assert_eq!(reclaim_backoff_cooldown(u32::MAX), Duration::from_secs(15));
+
+    let mut tracker = LocalBudgetTracker::new();
+    let budget = 7400 * MB;
+    let cfg = BudgetConfig::local_only(budget);
+    let heap = 16 * MB;
+    let over = MemorySample::local_only(7450 * MB);
+    let reason = RefusalReason::Local { local_usage: over.local_usage, local_budget: budget };
+
+    let mut now = Instant::now();
+    // Initial refusal requests reclaim immediately.
+    assert!(matches!(
+        tracker.check(now, heap, budget, || Some(over.local_usage)),
+        CheckDecision::Refuse { request_reclaim: true, .. }
+    ));
+
+    // Five consecutive zero/low-yield (< 8 MiB) reclaims progress cooldown: 2s -> 4s -> 8s -> 15s -> 15s.
+    for (idx, expected_cooldown) in [
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let freed_sim = if idx == 1 { 4 * MB } else { 0 };
+        let after = MemorySample::local_only(over.local_usage - freed_sim);
+        let _ = tracker.finish_reclaim_sample(now, over, heap, cfg, reason, Some(after));
+        assert_eq!(tracker.zero_yield_streak(), (idx + 1) as u32);
+
+        // 1 ms before the backed-off cooldown elapses: still suppressed.
+        let t_early = now + expected_cooldown - Duration::from_millis(1);
+        assert!(matches!(
+            tracker.check(t_early, heap, budget, || Some(over.local_usage)),
+            CheckDecision::Refuse { request_reclaim: false, .. }
+        ));
+
+        // Exactly at the backed-off cooldown: wakes reclaim again.
+        now += expected_cooldown;
+        assert!(matches!(
+            tracker.check(now, heap, budget, || Some(over.local_usage)),
+            CheckDecision::Refuse { request_reclaim: true, .. }
+        ));
+    }
+
+    // Hysteresis band (8 MiB <= freed < 16 MiB): keeps streak unchanged (5).
+    let _ = tracker.finish_reclaim_sample(
+        now,
+        over,
+        heap,
+        cfg,
+        reason,
+        Some(MemorySample::local_only(over.local_usage - 10 * MB)),
+    );
+    assert_eq!(tracker.zero_yield_streak(), 5);
+
+    // Good yield (>= 16 MiB freed, even while still over ceiling) resets streak to 0 -> 1 s cooldown.
+    now += Duration::from_secs(15);
+    assert!(matches!(
+        tracker.check(now, heap, budget, || Some(over.local_usage)),
+        CheckDecision::Refuse { request_reclaim: true, .. }
+    ));
+    let _ = tracker.finish_reclaim_sample(
+        now,
+        over,
+        heap,
+        cfg,
+        reason,
+        Some(MemorySample::local_only(over.local_usage - 16 * MB)),
+    );
+    assert_eq!(tracker.zero_yield_streak(), 0);
+    now += RECLAIM_COOLDOWN;
+    assert!(matches!(
+        tracker.check(now, heap, budget, || Some(over.local_usage)),
+        CheckDecision::Refuse { request_reclaim: true, .. }
+    ));
+
+    // Advance streak to 2, then verify reported_local_freed >= 16 MiB resets streak even if DXGI delta == 0.
+    let _ = tracker.finish_reclaim_sample(now, over, heap, cfg, reason, Some(over));
+    now += Duration::from_secs(2);
+    let _ = tracker.check(now, heap, budget, || Some(over.local_usage));
+    let _ = tracker.finish_reclaim_sample(now, over, heap, cfg, reason, Some(over));
+    assert_eq!(tracker.zero_yield_streak(), 2);
+    now += Duration::from_secs(4);
+    let _ = tracker.check(now, heap, budget, || Some(over.local_usage));
+    let _ = tracker.finish_reclaim_sample_since_with_reported(
+        now,
+        over,
+        heap,
+        cfg,
+        reason,
+        Some(over),
+        0,
+        16 * MB,
+    );
+    assert_eq!(tracker.zero_yield_streak(), 0);
+
+    // Advance streak again, then verify poll under ceiling resets streak to 0.
+    now += RECLAIM_COOLDOWN;
+    let _ = tracker.check(now, heap, budget, || Some(over.local_usage));
+    let _ = tracker.finish_reclaim_sample(now, over, heap, cfg, reason, Some(over));
+    assert_eq!(tracker.zero_yield_streak(), 1);
+    tracker.note_poll_under_ceiling(MemorySample::local_only(7200 * MB), cfg);
+    assert_eq!(tracker.zero_yield_streak(), 0);
+
+    // Advance streak again, then verify TotalNearOsBudget / TotalResidency immediately resets streak.
+    let _ = tracker.finish_reclaim_sample(now, over, heap, cfg, reason, Some(over));
+    assert_eq!(tracker.zero_yield_streak(), 1);
+    let full_sample = MemorySample {
+        local_usage: 7450 * MB,
+        local_os_budget: 7400 * MB,
+        non_local_usage: 6500 * MB,
+        non_local_os_budget: 7000 * MB,
+    };
+    now += RECLAIM_COOLDOWN;
+    let res = tracker.observe_sample_and_check(
+        now,
+        full_sample,
+        cfg,
+        HardPressureLevel::Both,
+        false,
+    );
+    assert!(res.is_some(), "hard_total pressure must reset local zero-yield backoff and wake at 1 s");
+    assert_eq!(tracker.zero_yield_streak(), 0);
+
+    // Direct OOM reset helper clears streak back to 0.
+    let _ = tracker.finish_reclaim_sample(now, over, heap, cfg, reason, Some(over));
+    assert_eq!(tracker.zero_yield_streak(), 1);
+    tracker.reset_reclaim_backoff();
+    assert_eq!(tracker.zero_yield_streak(), 0);
+}
+
+#[test]
+fn update_hard_pressure_tracks_non_local_headroom_low_signal() {
+    use crate::hle::d3d12x::vram::local_budget::{non_local_headroom_low, update_hard_pressure};
+
+    let _global = test_local_budget_global_lock();
+    reset_global_local_budget_for_test();
+    let _en = set_test_hard_reclaim_enabled(true);
+    let cfg = BudgetConfig::default();
+
+    // Healthy non-local headroom (512 MiB exact): non_local_headroom_low stays false even when
+    // local VRAM exceeds OS local.Budget.
+    let healthy_nl = MemorySample {
+        local_usage: 5400 * MB,
+        local_os_budget: 5226 * MB,
+        non_local_usage: (7395 - 512) * MB,
+        non_local_os_budget: 7395 * MB,
+    };
+    let _ = update_hard_pressure(healthy_nl, cfg);
+    assert!(!non_local_headroom_low());
+
+    // Non-local headroom drops 1 byte below 512 MiB: non_local_headroom_low turns true.
+    let tight_nl = MemorySample {
+        non_local_usage: (7395 - 512) * MB + 1,
+        ..healthy_nl
+    };
+    let _ = update_hard_pressure(tight_nl, cfg);
+    assert!(non_local_headroom_low());
+
+    // Recovering non-local headroom clears non_local_headroom_low back to false.
+    let _ = update_hard_pressure(healthy_nl, cfg);
+    assert!(!non_local_headroom_low());
+    reset_global_local_budget_for_test();
+}
+
+#[test]
+fn local_reason_with_total_over_ceiling_resets_backoff_and_enables_non_local_reclaim() {
+    let cfg = BudgetConfig {
+        local_bytes: Some(5000 * MB),
+        local_os_margin_bytes: None,
+        total_headroom_bytes: Some(512 * MB),
+    };
+    let heap = 16 * MB;
+    // OS budgets: local 5000 MB + non-local 7700 MB = 12700 MB; total ceiling = 12188 MB.
+    // Non-local headroom in `both_over` is 7700 - 7100 = 600 MB (>= 512 MB), so non-local
+    // reclaim would not trigger from non-local headroom alone unless `!total_residency_fits` fires.
+    let local_only = MemorySample {
+        local_usage: 5100 * MB,
+        local_os_budget: 5000 * MB,
+        non_local_usage: 3000 * MB,
+        non_local_os_budget: 7700 * MB,
+    };
+    let both_over = MemorySample {
+        local_usage: 5100 * MB,
+        local_os_budget: 5000 * MB,
+        non_local_usage: 7100 * MB, // total = 12200 MB > 12188 MB ceiling
+        non_local_os_budget: 7700 * MB,
+    };
+    let near_total = MemorySample {
+        non_local_usage: 7080 * MB, // total = 12180 MB <= 12188 MB; + 16 MB = 12196 > 12188
+        ..local_only
+    };
+
+    // Sanity-check that `check_ceilings` reports `Local` first even when total is also exceeded.
+    assert!(total_residency_fits(local_only, 0, heap, cfg));
+    assert!(!total_residency_fits(both_over, 0, heap, cfg));
+    let local_reason = check_ceilings(both_over, heap, cfg).expect("both ceilings exceeded");
+    assert!(
+        matches!(local_reason, RefusalReason::Local { .. }),
+        "local ceiling is checked before total ceiling"
+    );
+
+    // 1. Build a backed-off local-only zero-yield streak of 2 (cooldown = 4 s).
+    let mut tracker = LocalBudgetTracker::new();
+    let mut now = Instant::now();
+    assert!(matches!(
+        tracker.check_residency(now, heap, cfg, || Some(local_only)),
+        CheckDecision::Refuse { reason: RefusalReason::Local { .. }, request_reclaim: true, .. }
+    ));
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    assert_eq!(tracker.zero_yield_streak(), 1);
+    now += reclaim_backoff_cooldown(1);
+    assert!(matches!(
+        tracker.check_residency(now, heap, cfg, || Some(local_only)),
+        CheckDecision::Refuse { reason: RefusalReason::Local { .. }, request_reclaim: true, .. }
+    ));
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    assert_eq!(tracker.zero_yield_streak(), 2);
+
+    // 2. At +1 s (< 4 s local backoff), a fresh refusal where BOTH local and total exceed ceiling
+    //    returns `RefusalReason::Local`, yet must reset `zero_yield_streak` to 0 and wake reclaim.
+    now += RECLAIM_COOLDOWN;
+    assert!(matches!(
+        tracker.check_residency(now, heap, cfg, || Some(both_over)),
+        CheckDecision::Refuse { reason: RefusalReason::Local { .. }, request_reclaim: true, .. }
+    ));
+    assert_eq!(tracker.zero_yield_streak(), 0);
+
+    // 3. Reclaim scope for that `RefusalReason::Local` must include `non_local = true` whenever
+    //    `!total_residency_fits` is true (including via `in_flight`), even with 600 MiB non-local
+    //    headroom and ample host RAM, while pure local-only pressure stays local-only.
+    let local_scope = reclaim_scope_for_sample(
+        false,
+        local_only,
+        0,
+        heap,
+        cfg,
+        local_reason,
+        Some(2048 * MB),
+        false,
+    );
+    assert_eq!(local_scope, ReclaimScope { local: true, non_local: false, host_ram: false });
+    let both_scope = reclaim_scope_for_sample(
+        false,
+        both_over,
+        0,
+        heap,
+        cfg,
+        local_reason,
+        Some(2048 * MB),
+        false,
+    );
+    assert_eq!(both_scope, ReclaimScope { local: true, non_local: true, host_ram: false });
+    assert!(both_scope.trims_non_local());
+    let in_flight_scope = reclaim_scope_for_sample(
+        false,
+        near_total,
+        heap,
+        0,
+        cfg,
+        local_reason,
+        Some(2048 * MB),
+        false,
+    );
+    assert_eq!(in_flight_scope, ReclaimScope { local: true, non_local: true, host_ram: false });
+
+    // 4. `finish_reclaim_sample` with 0 local freed while total is over must NOT grow
+    //    `zero_yield_streak` (with a post-reclaim sample, with `None`, or when total crosses
+    //    ceiling during reclaim).
+    let _ = tracker.finish_reclaim_sample(now, both_over, heap, cfg, local_reason, Some(both_over));
+    assert_eq!(tracker.zero_yield_streak(), 0);
+    let _ = tracker.finish_reclaim_sample(now, both_over, heap, cfg, local_reason, None);
+    assert_eq!(tracker.zero_yield_streak(), 0);
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    assert_eq!(tracker.zero_yield_streak(), 1);
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(both_over));
+    assert_eq!(tracker.zero_yield_streak(), 0);
+
+    // 5. `note_default_alloc_and_check` crossing total under `RefusalReason::Local` resets local
+    //    zero-yield backoff and wakes at +1 s instead of waiting for 4 s local backoff.
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    assert_eq!(tracker.zero_yield_streak(), 2);
+    let _ = tracker.observe_sample_and_check(now, near_total, cfg, HardPressureLevel::None, true);
+    assert_eq!(tracker.zero_yield_streak(), 2, "local-only near-total observation keeps streak");
+    now += RECLAIM_COOLDOWN;
+    let (_, note_reason) = tracker
+        .note_default_alloc_and_check(now, heap, cfg, false)
+        .expect("crossing total ceiling via note_default_alloc must clear local backoff and wake at 1 s");
+    assert!(matches!(note_reason, RefusalReason::Local { .. }));
+    assert_eq!(tracker.zero_yield_streak(), 0);
+
+    // 6. Cached `probe_cached` hit within `CACHE_TTL` crossing total under `RefusalReason::Local`
+    //    must also reset local zero-yield backoff and wake without a fresh DXGI query.
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    assert_eq!(tracker.zero_yield_streak(), 2);
+    now += RECLAIM_COOLDOWN;
+    let _ = tracker.observe_sample_and_check(now, near_total, cfg, HardPressureLevel::None, true);
+    assert_eq!(tracker.zero_yield_streak(), 2);
+    now += Duration::from_millis(10);
+    assert!(matches!(
+        tracker.check_residency(now, heap, cfg, || panic!("cached sample within TTL must not query DXGI")),
+        CheckDecision::Refuse { reason: RefusalReason::Local { .. }, request_reclaim: true, .. }
+    ));
+    assert_eq!(tracker.zero_yield_streak(), 0);
+
+    // 7. `observe_sample_and_check` with `HardPressureLevel::None` (e.g. `UCL_HARD_VRAM_RECLAIM=0`)
+    //    and `note_poll_under_ceiling` must also clear local zero-yield backoff when total is over.
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    assert_eq!(tracker.zero_yield_streak(), 2);
+    now += RECLAIM_COOLDOWN;
+    let (obs_reason, _) = tracker
+        .observe_sample_and_check(now, both_over, cfg, HardPressureLevel::None, false)
+        .expect("observe_sample with total over ceiling must clear local backoff even when hard_level is None");
+    assert!(matches!(obs_reason, RefusalReason::Local { .. }));
+    assert_eq!(tracker.zero_yield_streak(), 0);
+
+    let _ = tracker.finish_reclaim_sample(now, local_only, heap, cfg, local_reason, Some(local_only));
+    assert_eq!(tracker.zero_yield_streak(), 1);
+    tracker.note_poll_under_ceiling(both_over, cfg);
+    assert_eq!(tracker.zero_yield_streak(), 0);
 }

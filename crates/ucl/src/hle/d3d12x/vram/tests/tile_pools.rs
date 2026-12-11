@@ -527,7 +527,7 @@ fn tile_pool_keep_spare_zero_drops_all_empty_heaps_both_classes() {
 }
 
 #[test]
-fn tile_pool_pick_heap_best_fit_packs_and_fallback_minimizes_splits() {
+fn tile_pool_pick_heap_best_fit_packs_and_fallback_compacts_fuller_heaps() {
     let mut pool = TilePool::new();
     let pool_pages = 64u32;
     // Heap 0: mostly full (4 free tiles left); Heap 1: nearly empty (60 free tiles left).
@@ -545,9 +545,69 @@ fn tile_pool_pick_heap_best_fit_packs_and_fallback_minimizes_splits() {
     assert_eq!(pool.pick_heap(4, None, false), Some(0));
     // A request that only fits in heap 1 (rem = 10) picks heap 1 via best-fit without splitting.
     assert_eq!(pool.pick_heap(10, None, false), Some(1));
-    // A request larger than any single heap (rem = 64) falls back to the largest pool (heap 1,
-    // 60 free) to minimize distinct heaps and `UpdateTileMappings` calls per batch.
-    assert_eq!(pool.pick_heap(64, None, false), Some(1));
+    // A request larger than any single heap (rem = 64) falls back to the fuller heap with fewest
+    // free tiles (heap 0, 4 free) so nearly-empty heap 1 (60 free) stays sealable.
+    assert_eq!(pool.pick_heap(64, None, false), Some(0));
+}
+
+#[test]
+fn tile_pool_pick_heap_compact_bias_preserves_sealable_heaps_and_cooling_gate() {
+    let t0 = Instant::now();
+    const P: u32 = 64;
+    let mut pool = TilePool::new();
+    // Heap 0: nearly full (8 fence-complete free tiles);
+    // Heap 1: nearly empty (60 fence-complete free tiles, 4 live);
+    // Heap 2: nearly full (8 fence-complete free tiles, higher heap index than Heap 0);
+    // Heap 3: partially empty (56 fence-complete free tiles).
+    pool.add_heap_at(0, P, false);
+    pool.add_heap_at(1, P, false);
+    pool.add_heap_at(2, P, false);
+    pool.add_heap_at(3, P, false);
+    for _ in 0..56 {
+        pool.free_by_heap[0].pop();
+        pool.free_by_heap[2].pop();
+    }
+    let mut heap1_live = Vec::new();
+    for _ in 0..4 {
+        heap1_live.push((1u32, pool.free_by_heap[1].pop().unwrap()));
+    }
+    for _ in 0..8 {
+        pool.free_by_heap[3].pop();
+    }
+    pool.free_total = 8 + 60 + 8 + 56;
+
+    // Best-fit prefers nearly-full heap 0 (8 free) over nearly-empty heap 1 (60 free) and
+    // tie-breaks equal free counts by lowest heap index (heap 0 over heap 2).
+    assert_eq!(pool.pick_heap(8, None, false), Some(0));
+    // Fallback when no single heap fits (rem = 64) also chooses the fewest free tiles with lowest
+    // heap index tie-break (heap 0, NOT heap 1 with 60 free and NOT heap 2).
+    assert_eq!(pool.pick_heap(64, None, false), Some(0));
+
+    // Allocating 64 tiles takes 8 from nearly-full heap 0 (compact fallback) and 56 from heap 3
+    // (best-fit), leaving nearly-empty heap 1 completely untouched so it can seal once drained.
+    let taken = pool.take_batch(64, None, false, t0, P, || panic!("no new heap needed")).unwrap();
+    assert_eq!(taken.iter().filter(|&&(h, _)| h == 0).count(), 8);
+    assert_eq!(taken.iter().filter(|&&(h, _)| h == 3).count(), 56);
+    assert_eq!(taken.iter().filter(|&&(h, _)| h == 1).count(), 0);
+    for tile in heap1_live {
+        pool.push_cooling(tile, t0);
+    }
+    // Cooling tiles returned to heap 0 must NOT count as free before COOL expires.
+    for tile in &taken[..8] {
+        pool.push_cooling(*tile, t0);
+    }
+    pool.drain_cooling(t0 + COOL / 2);
+    assert!(pool.reclaim_empty_heaps(0, P).is_empty(), "heap 1 tiles are still cooling");
+    assert_eq!(
+        pool.pick_heap(8, None, false),
+        Some(2),
+        "non-fence-complete cooling tiles in heap 0 must never make heap 0 eligible"
+    );
+    // Once COOL elapses, heap 0 becomes eligible again (lowest index tie-break vs heap 2) and
+    // heap 1 drains to 64/64 free and seals cleanly.
+    pool.drain_cooling(t0 + COOL);
+    assert_eq!(pool.pick_heap(8, None, false), Some(0));
+    assert_eq!(pool.reclaim_empty_heaps(0, P), vec![1]);
 }
 
 #[test]

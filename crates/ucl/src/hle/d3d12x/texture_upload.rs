@@ -1144,28 +1144,29 @@ const TIGHT_HOST_RAM_BYTES: u64 = 17 << 30;
 /// same physical RAM budget as VRAM and CPU direct memory; 64 MiB keeps hot <=32 MiB batches warm
 /// while reclaiming up to 448 MiB of idle staging memory).
 const WINE_FREE_BYTES: u64 = 64 << 20;
-/// Tighter idle upload-buffer cache under hard VRAM reclaim (`vram::hard_reclaim_active()`) or
-/// low available host physical RAM (`< 384 MiB`): trims idle non-local UPLOAD staging down to
-/// 64 MiB instead of hoarding 384-512 MiB ahead of a memory wall.
+/// Tighter idle upload-buffer cache under non-local/total residency pressure or low available
+/// host physical RAM (`< 384 MiB`): trims idle non-local UPLOAD staging down to 64 MiB instead of
+/// hoarding 384-512 MiB ahead of a memory wall, while keeping staging warm on local-only VRAM
+/// pressure when non-local headroom and host RAM are healthy.
 const HARD_FREE_BYTES: u64 = 64 << 20;
 /// Available host physical RAM threshold (`384 MiB`) below which idle UPLOAD staging buffers trim
 /// aggressively down to `HARD_FREE_BYTES` (`64 MiB`).
 const UPLOAD_HOST_PHYS_TRIM_BYTES: u64 = 384 << 20;
 
 pub(super) fn upload_pool_pressure_active_for(
-    hard_reclaim: bool,
     hard_total: bool,
+    non_local_low: bool,
     host_avail_phys: Option<u64>,
 ) -> bool {
-    hard_reclaim
-        || hard_total
+    hard_total
+        || non_local_low
         || host_avail_phys.is_some_and(|phys| phys < UPLOAD_HOST_PHYS_TRIM_BYTES)
 }
 
 fn upload_pool_pressure_active() -> bool {
     upload_pool_pressure_active_for(
-        super::vram::hard_reclaim_active(),
         super::vram::hard_total_pressure_active(),
+        super::vram::non_local_headroom_low(),
         super::vram::cached_host_avail_phys(),
     )
 }
@@ -1277,10 +1278,10 @@ fn should_run_hard_trim(
 
 static LAST_HARD_TRIM: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// Proactively trim cached idle UPLOAD staging buffers when `vram::hard_reclaim_active()`,
-/// combined OS residency pressure, or low available host physical RAM (`< 384 MiB`) is active,
-/// subject to `HARD_TRIM_COOLDOWN`. Safe to call from any thread (drops COM handles strictly
-/// outside `FREE`).
+/// Proactively trim cached idle UPLOAD staging buffers when combined OS residency pressure, low
+/// non-local headroom (`< 512 MiB`), or low available host physical RAM (`< 384 MiB`) is active,
+/// subject to `HARD_TRIM_COOLDOWN`. Local-only VRAM pressure with healthy non-local and host RAM
+/// keeps staging warm. Safe to call from any thread (drops COM handles strictly outside `FREE`).
 pub(crate) fn trim_free_under_hard_pressure() -> u64 {
     if !upload_pool_pressure_active() {
         return 0;

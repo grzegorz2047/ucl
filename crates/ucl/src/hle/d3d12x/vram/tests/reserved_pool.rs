@@ -339,3 +339,65 @@ fn sweep_all_idle_for_reclaims_unexpired_unused_arenas_only_for_target_device() 
     assert_eq!(arenas.bytes_for(1), PAGE);
     assert_eq!(arenas.bytes_for(2), PAGE);
 }
+
+#[test]
+fn reserved_pool_drain_excess_keeps_warmest_entries_and_drain_all_clears_all() {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 9,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let key = |w: u64| {
+        let mut d = desc;
+        d.Width = w;
+        ReservedKey::from_desc(&d, D3D12_RESOURCE_STATE_COMMON.0 as u32)
+    };
+
+    let mut pool = ReservedPool::new(16);
+    for i in 1..=8usize {
+        assert_eq!(pool.push(key(i as u64 * 64), i * 0x1000, 1), None);
+    }
+    // Repark entry 2 so it leaves a tombstone near the front and becomes the newest warm entry.
+    assert_eq!(pool.take(&key(128)), Some((0x2000, 1)));
+    assert_eq!(pool.push(key(128), 0x2000, 1), None);
+    assert_eq!(pool.live_gen.len(), 8);
+
+    // Keeping >= live count drains nothing.
+    assert!(pool.drain_excess(8).is_empty());
+    assert!(pool.drain_excess(64).is_empty());
+    assert_eq!(pool.live_gen.len(), 8);
+
+    // Drain down to 3 warmest entries: oldest 5 (0x1000, 0x3000, 0x4000, 0x5000, 0x6000) evict FIFO,
+    // leaving newest 3 (0x7000, 0x8000, reparked 0x2000) warm and reusable.
+    let evicted = pool.drain_excess(3);
+    assert_eq!(evicted, vec![0x1000, 0x3000, 0x4000, 0x5000, 0x6000]);
+    assert_eq!(pool.live_gen.len(), 3);
+    assert_eq!(pool.take(&key(64)), None);
+    assert_eq!(pool.take(&key(128)), Some((0x2000, 1)));
+    assert_eq!(pool.live_gen.len(), 2);
+
+    // Repush 0x2000, then verify drain_excess(0) and drain_all() both drain everything cleanly.
+    assert_eq!(pool.push(key(128), 0x2000, 1), None);
+    let mut rest = pool.drain_excess(0);
+    rest.sort_unstable();
+    assert_eq!(rest, vec![0x2000, 0x7000, 0x8000]);
+    assert!(pool.live_gen.is_empty());
+    assert!(pool.order.is_empty());
+    assert!(pool.by_key.is_empty());
+
+    assert_eq!(pool.push(key(64), 0x9000, 1), None);
+    assert_eq!(pool.push(key(128), 0xA000, 1), None);
+    let mut all = pool.drain_all();
+    all.sort_unstable();
+    assert_eq!(all, vec![0x9000, 0xA000]);
+    assert!(pool.live_gen.is_empty());
+    assert!(pool.order.is_empty());
+    assert!(pool.by_key.is_empty());
+}

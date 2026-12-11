@@ -52,6 +52,7 @@ pub(in crate::hle::d3d12x) use local_budget::{
     host_phys_low,
     live_l0_bytes,
     mark_budget_refused_place as mark_local_budget_refused_place,
+    non_local_headroom_low,
     note_buffer_tiles_refused as note_local_budget_buffer_tiles_refused,
     note_default_alloc as note_local_budget_default_alloc,
     note_fallback_committed as note_local_budget_fallback_committed,
@@ -193,7 +194,7 @@ mod retirement;
 use retirement::*;
 pub(super) use retirement::{
     BeforeExecuteTiming, begin_before_execute_timing, take_before_execute_timing, forget_queue,
-    reclaim_under_pressure_for, before_execute,
+    reclaim_under_pressure_for, before_execute, before_execute_for_upload,
 };
 
 static PLACED_TEXTURES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);

@@ -142,10 +142,11 @@ impl TilePool {
 
     /// Pick a pool heap in the requested allocation class to take up to `rem` tiles from:
     /// 1. `preferred` if it fits all `rem` tiles (keeps partial-overlap placements on 1 heap),
-    /// 2. otherwise best-fit heap with `len >= rem` (packs into the tightest fitting pool without
-    ///    splitting the batch),
-    /// 3. otherwise the heap with the most free tiles (minimizing distinct heaps and
-    ///    `UpdateTileMappings` calls per batch).
+    /// 2. otherwise best-fit heap with `len >= rem` (fewest free tiles that still fit `rem`,
+    ///    tie-breaking by lowest heap index, packing into fuller pools without splitting),
+    /// 3. otherwise the non-empty eligible heap with the fewest free tiles (tie-breaking by
+    ///    lowest heap index) so nearly-full lower-index heaps top off first and nearly-empty
+    ///    higher-index heaps can drain completely and seal via `reclaim_empty_heaps_with_class`.
     pub(super) fn pick_heap(&self, rem: usize, preferred: Option<u32>, evictable: bool) -> Option<usize> {
         if self.free_total == 0 {
             return None;
@@ -159,7 +160,7 @@ impl TilePool {
             }
         }
         let mut best_fit: Option<(usize, usize)> = None;
-        let mut largest: Option<(usize, usize)> = None;
+        let mut compact_fallback: Option<(usize, usize)> = None;
         for (h, tiles) in self.free_by_heap.iter().enumerate() {
             if self.heap_evictable.get(h).copied() != Some(evictable) {
                 continue;
@@ -172,11 +173,11 @@ impl TilePool {
                 if best_fit.is_none_or(|(_, blen)| len < blen) {
                     best_fit = Some((h, len));
                 }
-            } else if largest.is_none_or(|(lh, llen)| len > llen || (len == llen && preferred == Some(h as u32) && preferred != Some(lh as u32))) {
-                largest = Some((h, len));
+            } else if compact_fallback.is_none_or(|(_, flen)| len < flen) {
+                compact_fallback = Some((h, len));
             }
         }
-        best_fit.or(largest).map(|(h, _)| h)
+        best_fit.or(compact_fallback).map(|(h, _)| h)
     }
 
     /// Allocate `count` tiles in one allocation class, preferring a single heap and ascending
@@ -382,6 +383,128 @@ pub(super) struct HeldUnmap {
     pub(super) immediate_cool: bool,
 }
 
+/// Total `HeldUnmap` entries across all devices' `Pages::held_unmaps`. Keeps
+/// `held_unmap_completions` lock-free when no superseded textures are awaiting fence completion.
+pub(super) static HELD_UNMAPS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn held_unmaps_count_for_test() -> usize {
+    HELD_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Monotonic generation bumped whenever `Pages` creation, a tile mapping/unmapping (`pages.value`),
+/// a physical-page remap (`REMAP_SEQ`), a queued `HeldUnmap`, or a `mapped_dirty` insertion
+/// introduces work that a queue must observe via `before_execute` before uploading into placed
+/// textures. Starts at 1 so `0` means unsynchronized.
+static SUBMIT_WORK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(super) fn bump_submit_work_gen() {
+    SUBMIT_WORK_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(super) fn current_submit_work_gen() -> u64 {
+    SUBMIT_WORK_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Thin `Vec<T>` wrapper for `Pages::held_unmaps` that keeps `HELD_UNMAPS_COUNT` strictly in sync
+/// across every push, removal, clear, and drop, and bumps `SUBMIT_WORK_GEN` on every push so
+/// `before_execute_for_upload`'s fast path cannot skip flushing newly queued held unmaps.
+pub(super) struct HeldUnmapList<T = HeldUnmap>(Vec<T>);
+
+impl<T> HeldUnmapList<T> {
+    pub(super) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(super) fn push(&mut self, item: T) {
+        self.0.push(item);
+        HELD_UNMAPS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        bump_submit_work_gen();
+    }
+
+    pub(super) fn swap_remove(&mut self, index: usize) -> T {
+        let item = self.0.swap_remove(index);
+        HELD_UNMAPS_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        item
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        let n = self.0.len();
+        if n > 0 {
+            self.0.clear();
+            HELD_UNMAPS_COUNT.fetch_sub(n, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.0.iter()
+    }
+}
+
+impl<T> Drop for HeldUnmapList<T> {
+    fn drop(&mut self) {
+        let n = self.0.len();
+        if n > 0 {
+            HELD_UNMAPS_COUNT.fetch_sub(n, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Thin `HashSet<usize>` wrapper for `Pages::mapped_dirty` that bumps `SUBMIT_WORK_GEN` on every
+/// insertion so `before_execute_for_upload`'s generation fast path can never skip retrying a
+/// newly dirtied target (including when cancelling a `phys_dirty` `HeldUnmap`).
+pub(super) struct MappedDirtySet(HashSet<usize>);
+
+impl MappedDirtySet {
+    pub(super) fn new() -> Self {
+        Self(HashSet::new())
+    }
+
+    pub(super) fn insert(&mut self, key: usize) -> bool {
+        let inserted = self.0.insert(key);
+        bump_submit_work_gen();
+        inserted
+    }
+
+    pub(super) fn remove(&mut self, key: &usize) -> bool {
+        self.0.remove(key)
+    }
+
+    pub(super) fn contains(&self, key: &usize) -> bool {
+        self.0.contains(key)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> std::collections::hash_set::Iter<'_, usize> {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a MappedDirtySet {
+    type Item = &'a usize;
+    type IntoIter = std::collections::hash_set::Iter<'a, usize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 pub(super) fn all_marks_complete<F>(marks: &[(F, u64)], mut completed: impl FnMut(&F) -> u64) -> bool {
     marks.iter().all(|(fence, value)| completed(fence) >= *value)
 }
@@ -437,7 +560,7 @@ pub(super) struct Pages {
     /// resource → physical-aliasing metadata (`raw_va`, `placement_key`, `adopted`, `phys_dirty`)
     pub(super) alias_meta: std::collections::HashMap<usize, TargetAliasMeta>,
     /// mapped targets whose physical-remap rebind failed (e.g. budget refusal) and must be retried
-    pub(super) mapped_dirty: HashSet<usize>,
+    pub(super) mapped_dirty: MappedDirtySet,
     /// `local_budget::reclaim_open_epoch()` at which `mapped_dirty` last encountered a budget
     /// refusal; retries pause until a reclaim opens headroom (`cur_epoch != retry_epoch`).
     pub(super) mapped_dirty_retry_epoch: Option<u64>,
@@ -446,7 +569,7 @@ pub(super) struct Pages {
     /// queue → the fence value it last waited for
     pub(super) waited: std::collections::HashMap<usize, u64>,
     /// Superseded mappings waiting for all pre-existing queue work to finish.
-    pub(super) held_unmaps: Vec<HeldUnmap>,
+    pub(super) held_unmaps: HeldUnmapList,
     /// cached `reservable()` answers for `(DXGI_FORMAT, SampleCount)` on this device
     pub(super) reservable_cache: std::collections::HashMap<(i32, u32), bool>,
     /// idle reserved sampled textures kept for reuse by `(desc, state)` (#1268)
@@ -733,6 +856,7 @@ impl Pages {
                 "D3D12.X: textures in title memory: tiled resources on 64 KiB pages of video memory, one per page of the title's ({pool_mb} MiB pools)"
             );
         }
+        bump_submit_work_gen();
         Some(Pages {
             queue,
             fence,
@@ -754,11 +878,11 @@ impl Pages {
             targets: std::collections::HashMap::new(),
             target_va_buckets: std::collections::HashMap::new(),
             alias_meta: std::collections::HashMap::new(),
-            mapped_dirty: HashSet::new(),
+            mapped_dirty: MappedDirtySet::new(),
             mapped_dirty_retry_epoch: None,
             last_remap_seq: current_remap_seq(),
             waited: std::collections::HashMap::new(),
-            held_unmaps: Vec::new(),
+            held_unmaps: HeldUnmapList::new(),
             reservable_cache: std::collections::HashMap::new(),
             reserved_pool: ReservedPool::new(reserved_pool_cap_for(under_wine)),
             pending_recycles: std::collections::VecDeque::new(),
@@ -902,6 +1026,7 @@ impl Pages {
             });
         }
         self.value += 1;
+        bump_submit_work_gen();
         let _ = super::super::real::native_queue_signal(&self.queue, &self.fence, self.value);
     }
 
@@ -936,6 +1061,7 @@ impl Pages {
             );
         });
         self.value += 1;
+        bump_submit_work_gen();
         let _ = super::super::real::native_queue_signal(&self.queue, &self.fence, self.value);
     }
 
@@ -969,6 +1095,7 @@ impl Pages {
             );
         });
         self.value += 1;
+        bump_submit_work_gen();
         let _ = super::super::real::native_queue_signal(&self.queue, &self.fence, self.value);
     }
 
@@ -1010,9 +1137,14 @@ impl Pages {
         now: std::time::Instant,
         mut completed: impl FnMut(&ID3D12Fence) -> u64,
     ) -> Vec<ID3D12Resource> {
+        if self.held_unmaps.is_empty() {
+            return Vec::new();
+        }
         let mut done = Vec::new();
-        for held in std::mem::take(&mut self.held_unmaps) {
-            if all_marks_complete(&held.marks, &mut completed) {
+        let mut i = 0;
+        while i < self.held_unmaps.0.len() {
+            if all_marks_complete(&self.held_unmaps.0[i].marks, &mut completed) {
+                let held = self.held_unmaps.swap_remove(i);
                 let key = held.res.as_raw() as usize;
                 if let Some(levels) = self.targets.get_mut(&key).and_then(|target| target.levels.as_mut()) {
                     LEVEL_STATS[2].fetch_sub(levels.mapped_tiles(), std::sync::atomic::Ordering::Relaxed);
@@ -1032,7 +1164,7 @@ impl Pages {
                 }
                 done.push(held.res);
             } else {
-                self.held_unmaps.push(held);
+                i += 1;
             }
         }
         done
@@ -1300,6 +1432,9 @@ impl Pages {
 
 /// Poll a snapshot without `PAGES`; a held unmap added meanwhile has no observation and stays held.
 pub(super) unsafe fn held_unmap_completions(dev_key: usize) -> Vec<(ID3D12Fence, u64)> {
+    if HELD_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let mut fences = {
         let pages = lock_pages();
         pages.get(&dev_key).and_then(Option::as_ref).map(Pages::held_unmap_fences).unwrap_or_default()
@@ -1324,6 +1459,7 @@ pub(in crate::hle::d3d12x) unsafe fn note_mapping_for_test(dev: &ID3D12Device) -
     let mut g = PAGES.lock().unwrap();
     let pages = g.entry(dev.as_raw() as usize).or_insert_with(|| Pages::new(dev)).as_mut()?;
     pages.value += 1;
+    bump_submit_work_gen();
     super::super::real::native_queue_signal(&pages.queue, &pages.fence, pages.value).ok()?;
     Some(pages.value)
 }
@@ -1516,6 +1652,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_dedicated_reserved_resource(
             );
         });
         pages.value += 1;
+        bump_submit_work_gen();
         if super::super::real::native_queue_signal(&pages.queue, &pages.fence, pages.value).is_err() {
             return None;
         }

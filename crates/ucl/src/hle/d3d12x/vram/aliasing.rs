@@ -153,6 +153,7 @@ pub(crate) fn note_physical_remap_ranges(ranges: &[(usize, usize)]) {
     let mut log = PHYSICAL_REMAPS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(seq) = log.push_ranges(ranges) {
         REMAP_SEQ.store(seq, Ordering::Release);
+        bump_submit_work_gen();
     }
 }
 
@@ -577,6 +578,12 @@ pub(super) enum RebindTargetResult {
 }
 
 impl Pages {
+    /// Mark mapped target `key` for physical-remap retry and invalidate `SUBMIT_WORK_GEN`
+    /// (via `MappedDirtySet::insert`) so `before_execute_for_upload` cannot skip retrying it.
+    pub(super) fn mark_mapped_dirty(&mut self, key: usize) {
+        self.mapped_dirty.insert(key);
+    }
+
     pub(super) fn insert_target(&mut self, key: usize, meta: TargetAliasMeta, target: Target) {
         if self.targets.contains_key(&key) {
             self.remove_target(key);
@@ -831,11 +838,11 @@ impl Pages {
                     RebindTargetResult::Rebound(meta.placement_key, coalesce_page_ranges(&all_new_keys))
                 }
                 RebindRangeOutcome::RefusedBudget => {
-                    self.mapped_dirty.insert(key);
+                    self.mark_mapped_dirty(key);
                     RebindTargetResult::RefusedBudget
                 }
                 RebindRangeOutcome::Failed => {
-                    self.mapped_dirty.insert(key);
+                    self.mark_mapped_dirty(key);
                     RebindTargetResult::Unchanged
                 }
             }
@@ -915,7 +922,7 @@ impl Pages {
                 total_changed += changed_tiles;
             }
             if any_failed {
-                self.mapped_dirty.insert(key);
+                self.mark_mapped_dirty(key);
             } else {
                 self.mapped_dirty.remove(&key);
                 if let Some(m) = self.alias_meta.get_mut(&key) {

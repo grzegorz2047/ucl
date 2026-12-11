@@ -489,6 +489,36 @@ impl ReservedPool {
         self.live_gen.clear();
         out
     }
+
+    /// Drain the oldest idle reserved resources until at most `keep` remain, returning evicted raw
+    /// pointers so COM `Release` runs outside `PAGES.lock()`. `keep == 0` delegates to `drain_all`.
+    pub(super) fn drain_excess(&mut self, keep: usize) -> Vec<usize> {
+        if keep == 0 {
+            return self.drain_all();
+        }
+        if self.live_gen.len() <= keep {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.live_gen.len() - keep);
+        while self.live_gen.len() > keep {
+            let Some((old_key, old_raw, old_gen)) = self.order.pop_front() else { break };
+            if self.live_gen.get(&old_raw) != Some(&old_gen) {
+                continue;
+            }
+            self.live_gen.remove(&old_raw);
+            if let Some(bucket) = self.by_key.get_mut(&old_key) {
+                if let Some(pos) = bucket.iter().position(|&(r, _, g)| r == old_raw && g == old_gen) {
+                    bucket.swap_remove(pos);
+                    if bucket.is_empty() {
+                        self.by_key.remove(&old_key);
+                    }
+                }
+            }
+            out.push(old_raw);
+        }
+        self.compact_order();
+        out
+    }
 }
 
 /// Owns a retired reserved texture until the tile-mapping queue passes its last update mark.

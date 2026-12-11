@@ -213,9 +213,16 @@ fn superseded_texture_waits_for_every_title_queue() {
         let bytes = page_bytes_for(dev_key).0;
         assert!(bytes >= 16 * PAGE);
 
+        let assert_held_count_synced = || {
+            let g = PAGES.lock().unwrap();
+            let total_live: usize = g.values().flatten().map(|p| p.held_unmaps.len()).sum();
+            assert_eq!(held_unmaps_count_for_test(), total_live);
+        };
+
         unmap_superseded(&resource);
         before_execute(&polling);
         assert_eq!(held_unmaps_for(dev_key), 1);
+        assert_held_count_synced();
         assert_eq!(page_bytes_for(dev_key).0, bytes, "blocked queues must keep the physical tiles live");
 
         gate_first.Signal(1).unwrap();
@@ -231,6 +238,7 @@ fn superseded_texture_waits_for_every_title_queue() {
         second_done.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
         before_execute(&polling);
         assert_eq!(held_unmaps_for(dev_key), 0);
+        assert_held_count_synced();
         assert!(page_bytes_for(dev_key).0 < bytes, "tiles return only after every queue completes");
 
         let mut remap_raw = std::ptr::null_mut();
@@ -243,8 +251,10 @@ fn superseded_texture_waits_for_every_title_queue() {
         second.Wait(&gate_second, 2).unwrap();
         unmap_superseded(&remapped);
         assert_eq!(held_unmaps_for(dev_key), 1);
+        assert_held_count_synced();
         assert_eq!(remap_if_unmapped(&remapped), RemapOutcome::Mapped);
         assert_eq!(held_unmaps_for(dev_key), 0, "remapping cancels the deferred unmap");
+        assert_held_count_synced();
         assert_eq!(page_bytes_for(dev_key).0, remap_bytes, "cancellation preserves the original tiles");
         gate_first.Signal(2).unwrap();
         gate_second.Signal(2).unwrap();
@@ -1716,5 +1726,87 @@ fn gpu_failed_queue_retirement_wakes_retry_worker_and_allows_reclaim() {
         let retired = present::sweep_queue_retirements(&[retire_id]);
         drop((retired, fail_owner));
         super::super::super::queue_submit::release(q_raw, || 0);
+    }
+}
+
+#[test]
+fn reclaim_scope_from_pressure_gates_non_local_and_host_ram() {
+    use crate::hle::d3d12x::vram::local_budget::RefusalReason;
+    const MIB: u64 = 1 << 20;
+
+    assert_eq!(NON_LOCAL_STAGING_KEEP_HEADROOM, 512 * MIB);
+    assert_eq!(HOST_RAM_STAGING_KEEP_FLOOR, 384 * MIB);
+    assert_eq!(RESERVED_POOL_LOCAL_KEEP, 64);
+
+    let local_reason = RefusalReason::Local { local_usage: 5400 * MIB, local_budget: 5034 * MIB };
+    let total_reason = RefusalReason::TotalResidency {
+        local_usage: 5000 * MIB,
+        non_local_usage: 7200 * MIB,
+        total_usage: 12200 * MIB,
+        total_os_budget: 12621 * MIB,
+        headroom: 512 * MIB,
+        effective_ceiling: 12109 * MIB,
+    };
+
+    // ReclaimScope::ALL covers all three segments (used by direct OOM recovery).
+    assert_eq!(ReclaimScope::ALL, ReclaimScope { local: true, non_local: true, host_ram: true });
+    assert!(ReclaimScope::ALL.trims_non_local());
+    assert_eq!(ReclaimScope::ALL.label(), "all");
+
+    // Local-only pressure with healthy non-local headroom (>= 512 MiB) and host RAM (>= 384 MiB):
+    // keeps non-local upload staging warm.
+    let local_only = ReclaimScope::from_pressure(
+        NON_LOCAL_STAGING_KEEP_HEADROOM,
+        HOST_RAM_STAGING_KEEP_FLOOR,
+        local_reason,
+    );
+    assert_eq!(local_only, ReclaimScope { local: true, non_local: false, host_ram: false });
+    assert!(!local_only.trims_non_local());
+    assert_eq!(local_only.label(), "local-only");
+
+    let local_plenty = ReclaimScope::from_pressure(2048 * MIB, 2048 * MIB, local_reason);
+    assert_eq!(local_plenty, ReclaimScope { local: true, non_local: false, host_ram: false });
+    assert!(!local_plenty.trims_non_local());
+
+    // Low non-local headroom (< 512 MiB) enables non_local drain.
+    let low_nl = ReclaimScope::from_pressure(
+        NON_LOCAL_STAGING_KEEP_HEADROOM - 1,
+        2048 * MIB,
+        local_reason,
+    );
+    assert_eq!(low_nl, ReclaimScope { local: true, non_local: true, host_ram: false });
+    assert!(low_nl.trims_non_local());
+
+    // Low host physical RAM (< 384 MiB) enables host_ram drain.
+    let low_host = ReclaimScope::from_pressure(
+        2048 * MIB,
+        HOST_RAM_STAGING_KEEP_FLOOR - 1,
+        local_reason,
+    );
+    assert_eq!(low_host, ReclaimScope { local: true, non_local: false, host_ram: true });
+    assert!(low_host.trims_non_local());
+
+    // TotalResidency refusal always enables non_local drain even when headroom is high.
+    let total_scope = ReclaimScope::from_pressure(2048 * MIB, 2048 * MIB, total_reason);
+    assert_eq!(total_scope, ReclaimScope { local: true, non_local: true, host_ram: false });
+    assert!(total_scope.trims_non_local());
+
+    // Both low non-local headroom and low host RAM trigger all three segments.
+    let both_low = ReclaimScope::from_pressure(0, 128 * MIB, local_reason);
+    assert_eq!(both_low, ReclaimScope::ALL);
+}
+
+#[test]
+fn held_unmap_completions_empty_fast_path_skips_pages_lock() {
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Hold `PAGES` on this thread while verifying `HELD_UNMAPS_COUNT` matches live entries and
+    // calling `held_unmap_completions`: if it attempted to acquire `PAGES.lock()` when
+    // `HELD_UNMAPS_COUNT == 0`, this would deadlock immediately.
+    let pages_guard = PAGES.lock().unwrap();
+    let total_live: usize = pages_guard.values().flatten().map(|p| p.held_unmaps.len()).sum();
+    assert_eq!(held_unmaps_count_for_test(), total_live);
+    if total_live == 0 {
+        let completions = unsafe { held_unmap_completions(0xDEAD_BEEF) };
+        assert!(completions.is_empty());
     }
 }

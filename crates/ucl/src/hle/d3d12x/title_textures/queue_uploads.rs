@@ -219,8 +219,9 @@ pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, i
     // The textures' tile mappings made since the queue last waited for them (a texture made on
     // another thread after `refresh_once`'s wait, or its levels mapped just now by
     // `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine page fault
-    // on NVIDIA (`DmaPageFaultWrite`).
-    super::super::vram::before_execute(queue);
+    // on NVIDIA (`DmaPageFaultWrite`). Uses the `SUBMIT_WORK_GEN` fast path to skip re-locking
+    // `PAGES` when no new mappings or physical remaps happened since this queue last synced.
+    super::super::vram::before_execute_for_upload(queue);
     let key = queue.as_raw() as usize;
     let state = queue_upload_state(key);
     let mut slot = state.lock().unwrap();
