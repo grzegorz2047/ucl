@@ -1,0 +1,946 @@
+use super::*;
+
+#[test]
+fn dxc_mesh_shader_probe() {
+    use super::super::dxc;
+    if dxc::location().is_err() {
+        runner::skip_test("no DXC");
+        return;
+    }
+    let src = r#"
+struct V { float4 pos : SV_Position; float4 p0 : TEXCOORD0; };
+struct P { bool cull : SV_CullPrimitive; };
+groupshared uint ucl_nv;
+[WaveSize(64)]
+[outputtopology("triangle")]
+[numthreads(128, 1, 1)]
+void main(uint gi : SV_GroupIndex, out vertices V verts[128], out indices uint3 tris[128], out primitives P prims[128]) {
+    if (gi == 0) ucl_nv = 3;
+    GroupMemoryBarrierWithGroupSync();
+    uint n = ucl_nv;
+    SetMeshOutputCounts(n, 1);
+    if (gi < n) { verts[gi].pos = float4(gi, 0, 0, 1); verts[gi].p0 = 0; }
+    if (gi < 1) { tris[gi] = uint3(0, 1, 2); prims[gi].cull = false; }
+}
+"#;
+    for prof in ["ms_6_6", "ms_6_8"] {
+        let r = dxc::compile(src, "main", prof, &[]);
+        println!("{prof}: {:?}", r.as_ref().map(|b| b.len()).map_err(|e| e.lines().take(3).collect::<Vec<_>>().join(" | ")));
+    }
+}
+
+/// Mesh mode end to end: an NGG program in the console's style (wave index from s3, group
+/// from v5 >> 7, GS_ALLOC_REQ, exp pos0/param0/prim, two waves per group) runs as a compute
+/// shader, the pass-through mesh shader rasterises its records.
+#[test]
+fn gpu_mesh_mode_two_passes() {
+    if !gpu_ready() || !mesh_ready() {
+        return;
+    }
+    use super::super::{dxc, mesh_passthrough, MsInterface, MESH_HEADER};
+    let sig = |name: &str, sv: u32, reg: u32| crate::gpu::dxbc::SigElement {
+        name: name.into(),
+        index: 0,
+        system_value: sv,
+        component_type: 3,
+        register: reg,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+    };
+    let ms = MsInterface { outputs: vec![sig("SV_Position", 1, 0), sig("TEXCOORD", 0, 1)], threads: 128, max_vertices: 128, max_primitives: 128, params: None };
+    let exp = |tgt: u64, en: u64, v: [u64; 4], done: u64| -> (&'static str, &'static str, Vec<(&'static str, u64)>, Option<u32>) {
+        ("EXP", "ENC_EXP", vec![("TGT", tgt), ("EN", en), ("VSRC0", v[0]), ("VSRC1", v[1]), ("VSRC2", v[2]), ("VSRC3", v[3]), ("DONE", done)], None)
+    };
+    let mut list: Vec<(&str, &str, Vec<(&str, u64)>, Option<u32>)> = vec![
+        ("S_BFE_U32", "ENC_SOP2", vec![("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)), // wave index
+        ("V_MBCNT_LO_U32_B32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 193), ("SRC1", 128)], None),
+        ("V_MBCNT_HI_U32_B32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 193), ("SRC1", V)], None),
+        ("V_LSHL_ADD_U32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 0), ("SRC1", 134), ("SRC2", V)], None), // thread in group
+        ("V_READFIRSTLANE_B32", "ENC_VOP1", vec![("VDST", 1), ("SRC0", V + 5)], None),
+        ("S_LSHR_B32", "ENC_SOP2", vec![("SDST", 1), ("SSRC0", 1), ("SSRC1", 135)], None), // group = v5 >> 7
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 124), ("SSRC0", 255)], Some(1 << 12 | 3)), // 1 primitive, 3 vertices
+        ("S_SENDMSG", "ENC_SOPP", vec![("SIMM16", 9)], None),
+        ("S_BARRIER", "ENC_SOPP", vec![], None),
+        ("V_CMPX_GT_U32", "ENC_VOPC", vec![("SRC0", 131), ("VSRC1", 0)], None), // threads 0..2
+        ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", vec![("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 20), ("SRC0", 1)], None),
+        ("V_ADD_F32", "ENC_VOP2", vec![("VDST", 10), ("SRC0", V + 20), ("VSRC1", 10)], None), // x += group
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 14), ("SRC0", V + 20)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 15), ("SRC0", V)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 16), ("SRC0", 128)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 17), ("SRC0", 242)], None),
+    ];
+    list.push(exp(12, 0xF, [10, 11, 12, 13], 1));
+    list.push(exp(32, 0xF, [14, 15, 16, 17], 0));
+    list.push(("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 193)], None));
+    list.push(("V_CMPX_EQ_U32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 0)], None)); // thread 0
+    list.push(("V_MOV_B32", "ENC_VOP1", vec![("VDST", 21), ("SRC0", 255)], Some(1 << 10 | 2 << 20)));
+    list.push(exp(20, 1, [21, 0, 0, 0], 1));
+    let refs: Vec<(&str, &str, &[(&str, u64)], Option<u32>)> = list.iter().map(|(a, b, c, d)| (*a, *b, c.as_slice(), *d)).collect();
+    let code = prog(&refs);
+    let opt = on_gpu(Options { mode: Mode::Mesh(ms.clone()), wave64: true, ..Default::default() });
+    let t = translate(&code, &opt).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    let cs = direct_or(&code, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap());
+    let pass = mesh_passthrough(&ms);
+    let msb = dxc::compile(&pass, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{pass}"));
+    let ps_src = "struct V { float4 pos : SV_Position; float4 p0 : TEXCOORD0; };\nfloat4 main(V v) : SV_Target0 { return v.p0; }\n";
+    let ps = dxc::compile(ps_src, "main", "ps_6_6", &[]).unwrap();
+    // vertex table at byte 0x100, V# in s[16:19] (stride 16, 3 records)
+    let mut mem = vec![0u32; 256];
+    for (i, (x, y)) in [(-1.0f32, -1.0f32), (-1.0, 1.0), (0.0, -1.0)].iter().enumerate() {
+        mem[0x40 + 4 * i..0x40 + 4 * i + 4].copy_from_slice(&[f(*x), f(*y), f(0.0), f(1.0)]);
+    }
+    let mut sg = vec![0u32; 128];
+    sg[16..20].copy_from_slice(&[0x100, 16 << 16, 3, 0]);
+    let (px, rec) = runner::mesh_draw(&cs, &msb, &ps, 2, ms.record_dwords(), &sg, &mem, 32, [-1.0; 4]).unwrap();
+    let (rd, vd) = (ms.record_dwords(), ms.vert_dwords());
+    for g in 0..2usize {
+        let r = &rec[g * rd..(g + 1) * rd];
+        assert_eq!((r[0], r[1]), (3, 1), "group {g}: GS_ALLOC_REQ counts");
+        for v in 0..3usize {
+            let b = MESH_HEADER + v * vd;
+            let x = [-1.0f32, -1.0, 0.0][v] + g as f32;
+            assert_eq!(f32::from_bits(r[b]), x, "group {g} vertex {v} pos.x");
+            assert_eq!([f32::from_bits(r[b + 4]), f32::from_bits(r[b + 5]), f32::from_bits(r[b + 7])], [g as f32, v as f32, 1.0], "group {g} vertex {v} param0");
+        }
+        assert_eq!(r[MESH_HEADER + 128 * vd], 1 << 10 | 2 << 20, "group {g} primitive");
+    }
+    // A slice starting at group 1 must produce that group's geometry in record 0.
+    let mut sliced_sg = sg.clone();
+    sliced_sg[super::super::IO_MESH_GROUP_BASE] = 1;
+    let ref_group = &rec[rd..2 * rd];
+    let check_slice = |shader: &[u8]| {
+        let (_, record) = runner::mesh_draw(shader, &msb, &ps, 1, rd, &sliced_sg, &mem, 32, [-1.0; 4]).unwrap();
+        assert_eq!(&record[..2], &ref_group[..2]);
+        let vertices = MESH_HEADER..MESH_HEADER + 3 * vd;
+        assert_eq!(&record[vertices.clone()], &ref_group[vertices]);
+        assert_eq!(record[MESH_HEADER + 128 * vd], ref_group[MESH_HEADER + 128 * vd]);
+    };
+    check_slice(&cs);
+    // The direct backend rejects barriers across hardware waves. This fixture has no
+    // cross-wave dependency in its record writes, so it can use the same shader without it.
+    let direct_ops: Vec<_> = refs.iter().copied().filter(|(op, ..)| *op != "S_BARRIER").collect();
+    let direct = crate::gpu::dxil::kernel::translate_mesh(
+        &prog(&direct_ops),
+        crate::gpu::dxil::kernel::KernelOptions {
+            wave64: opt.wave64, split: opt.split_wave64 || runner::split_wave64(),
+            mem_windows: opt.mem_windows, sampler_base: opt.static_sampler_base,
+        },
+        &ms,
+    ).unwrap();
+    check_slice(&direct.dxil);
+    let at = |x: usize, y: usize| px[y * 32 + x];
+    assert_eq!((at(3, 29)[0], at(3, 29)[3]), (0.0, 1.0), "group 0 triangle (left)");
+    assert_eq!((at(19, 29)[0], at(19, 29)[3]), (1.0, 1.0), "group 1 triangle (right)");
+    assert_eq!(at(29, 3), [-1.0; 4], "outside both triangles");
+
+    // the same records through a pass-through for a pixel shader with 16 inputs: over the
+    // mesh output limit (17 · 16 B · 128 vertices), so 4 mesh groups per record, each a run
+    // of triangles with their own vertex copies; inputs the program does not write read 0
+    let ins: Vec<crate::gpu::dxbc::SigElement> = (0..16).map(|k| crate::gpu::dxbc::SigElement { index: k, register: k + 1, ..sig("TEXCOORD", 0, 0) }).collect();
+    let split = super::super::emit::passthrough_split(&ms, super::super::emit::passthrough_elements(&ms, Some(&ins)));
+    assert_eq!(split, 4);
+    let pass16 = super::super::emit::mesh_passthrough_for(&ms, Some(&ins));
+    let msb16 = dxc::compile(&pass16, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{pass16}"));
+    let fields: String = (0..16).map(|k| format!(" float4 t{k} : TEXCOORD{k};")).collect();
+    let ps16 = dxc::compile(&format!("struct V {{ float4 pos : SV_Position;{fields} }};\nfloat4 main(V v) : SV_Target0 {{ return v.t0 + v.t15; }}\n"), "main", "ps_6_6", &[]).unwrap();
+    let (px16, _) = runner::mesh_draw_split(&cs, &msb16, &ps16, 2, split, ms.record_dwords(), &sg, &mem, 32, [-1.0; 4]).unwrap();
+    assert!(px16 == px, "split pass-through draws the same pixels");
+
+    // and the records drawn by a vertex shader instead of a mesh shader
+    for (ins, ps) in [(None, &ps), (Some(&ins[..]), &ps16)] {
+        let h = super::super::emit::vertex_passthrough_for(&ms, ins);
+        let vs = dxc::compile(&h, "main", "vs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{h}"));
+        let pass = runner::RecordsPass::Vertices { vertices: super::super::emit::passthrough_draw_vertices(&ms) };
+        let none = windows::Win32::Graphics::Direct3D12::D3D12_CULL_MODE_NONE;
+        let (px_vs, _) = runner::records_draw(&cs, &vs, ps, pass, none, 2, ms.record_dwords(), &sg, &mem, 32, [-1.0; 4]).unwrap();
+        assert!(px_vs == px, "the vertex shader draws the same pixels");
+    }
+}
+
+/// `UCL_TWO_PASS_DRAW=vertices`: the vertex shader of the second pass compiles for every kind of
+/// element the mesh form has – without a PS, with 16 inputs, integer inputs, clip and cull
+/// distances – and the position diagnostic still finds its line.
+#[test]
+fn vertex_passthrough_compiles() {
+    use super::super::emit::{vertex_passthrough_for, with_positions};
+    use super::super::MsInterface;
+    if super::super::dxc::location().is_err() {
+        runner::skip_test("no DXC");
+        return;
+    }
+    let el = pass_element;
+    let outputs = vec![
+        el("SV_Position", 0, 1, 3, 0, 15),
+        el("TEXCOORD", 0, 0, 3, 1, 15),
+        el("ID", 0, 0, 1, 2, 1),
+        el("SG", 3, 0, 2, 3, 3),
+        el("SV_ClipDistance", 0, 2, 3, 4, 3),
+        el("SV_CullDistance", 0, 3, 3, 5, 1),
+    ];
+    let many: Vec<_> = (0..16).map(|k| el("TEXCOORD", k, 0, 3, k + 1, 15)).collect();
+    let ms = MsInterface { outputs: outputs.clone(), threads: 128, max_vertices: 128, max_primitives: 256, params: None };
+    for ins in [None, Some(&[][..]), Some(&outputs[1..4]), Some(&many[..])] {
+        let h = vertex_passthrough_for(&ms, ins);
+        super::super::dxc::compile(&h, "main", "vs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{h}"));
+        for mode in [1, 2] {
+            let moved = with_positions(&h, mode);
+            assert_ne!(moved, h, "mode {mode} found no position");
+            super::super::dxc::compile(&moved, "main", "vs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{moved}"));
+        }
+        let empty = super::super::emit::without_mesh_output(&h);
+        assert_ne!(empty, h, "UCL_TWO_PASS_EMPTY_MESH found no triangle test");
+        super::super::dxc::compile(&empty, "main", "vs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{empty}"));
+    }
+    assert_eq!(super::super::emit::passthrough_draw_vertices(&ms), 768);
+}
+
+fn pass_element(name: &str, index: u32, system_value: u32, component_type: u32, register: u32, mask: u8) -> crate::gpu::dxbc::SigElement {
+    crate::gpu::dxbc::SigElement { name: name.into(), index, system_value, component_type, register, mask, rw_mask: mask, stream: 0 }
+}
+
+/// Records of a two-pass draw written by hand, a grid of `PassScene::CELL` pixel cells to draw
+/// triangles in.
+struct PassScene {
+    ms: super::super::MsInterface,
+    dwords: Vec<u32>,
+}
+
+impl PassScene {
+    const SIZE: u32 = 64;
+    const CELL: u32 = 8;
+
+    /// Outputs: TEXCOORD0 (colour), ID0 (uint), SV_ClipDistance0, SV_CullDistance0 and, for a
+    /// record over the mesh output limit, `extra` more that nothing writes.
+    fn new(records: u32, max_vertices: u32, max_primitives: u32, extra: u32) -> PassScene {
+        let el = pass_element;
+        let mut outputs = vec![el("SV_Position", 0, 1, 3, 0, 15), el("TEXCOORD", 0, 0, 3, 1, 15), el("ID", 0, 0, 1, 2, 15)];
+        outputs.extend((0..extra).map(|k| el("EXTRA", k, 0, 3, 3 + k, 15)));
+        outputs.push(el("SV_ClipDistance", 0, 2, 3, 3 + extra, 1));
+        outputs.push(el("SV_CullDistance", 0, 3, 3, 4 + extra, 1));
+        let ms = super::super::MsInterface { outputs, threads: 128, max_vertices, max_primitives, params: None };
+        // (what a pass that wrote nothing would leave: a triangle of vertex 0, 1, 2 that is not null)
+        PassScene { dwords: vec![0; ms.record_dwords() * records as usize], ms }
+    }
+
+    fn inputs(&self) -> Vec<crate::gpu::dxbc::SigElement> {
+        self.ms.outputs.iter().filter(|e| e.system_value == 0).cloned().collect()
+    }
+
+    fn counts(&mut self, record: usize, vertices: u32, triangles: u32) {
+        let at = record * self.ms.record_dwords();
+        self.dwords[at..at + 2].copy_from_slice(&[vertices, triangles]);
+    }
+
+    fn primitive(&mut self, record: usize, k: usize, word: u32) {
+        let at = record * self.ms.record_dwords() + super::super::MESH_HEADER + self.ms.max_vertices as usize * self.ms.vert_dwords() + k;
+        self.dwords[at] = word;
+    }
+
+    /// Vertices `first`.. of `record`: a triangle over the top left half of `cell` (x, y),
+    /// clockwise on the screen (a front face) or not; corner `c` has the ID `id + c`.
+    fn triangle(&mut self, record: usize, first: usize, cell: (u32, u32), clockwise: bool, colour: f32, id: u32, clip: [f32; 3], cull: f32) {
+        let (rd, vd) = (self.ms.record_dwords(), self.ms.vert_dwords());
+        let n = (Self::SIZE / Self::CELL) as f32;
+        let corners = if clockwise { [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] } else { [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0)] };
+        for (c, (x, y)) in corners.into_iter().enumerate() {
+            let at = record * rd + super::super::MESH_HEADER + (first + c) * vd;
+            let v = &mut self.dwords[at..at + vd];
+            let pos = [(cell.0 as f32 + x) / n * 2.0 - 1.0, 1.0 - (cell.1 as f32 + y) / n * 2.0, 0.5, 1.0];
+            for (k, p) in pos.into_iter().enumerate() {
+                v[k] = f(p);
+            }
+            v[4] = f(colour);
+            v[8] = id + c as u32;
+            v[vd - 8] = f(clip[c]);
+            v[vd - 4] = f(cull);
+        }
+    }
+
+    /// Pixel (`dx`, `dy`) of a cell: [colour, ID].
+    fn at(px: &[[f32; 4]], cell: (u32, u32), dx: u32, dy: u32) -> [f32; 2] {
+        let p = px[((cell.1 * Self::CELL + dy) * Self::SIZE + cell.0 * Self::CELL + dx) as usize];
+        [p[0], p[1]]
+    }
+
+    /// The scene drawn through the vertex shader, and through the mesh shader where the GPU has
+    /// them (the same pixels, or this fails).
+    fn draw(&self, cull: windows::Win32::Graphics::Direct3D12::D3D12_CULL_MODE, split: u32) -> Vec<[f32; 4]> {
+        use super::super::{dxc, emit};
+        let ins = self.inputs();
+        let rd = self.ms.record_dwords();
+        let records = (self.dwords.len() / rd) as u32;
+        let build = |h: &str, profile: &str| dxc::compile(h, "main", profile, &[]).unwrap_or_else(|e| panic!("{e}\n{h}"));
+        let cs = build(
+            &format!(
+                "RWByteAddressBuffer res : register(u1);\nRWByteAddressBuffer mem : register(u2);\n[numthreads(64, 1, 1)]\nvoid main(uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)\n{{\n    for (uint i = gi; i < {rd}u; i += 64u)\n        res.Store((gid.x * {rd}u + i) * 4u, mem.Load((gid.x * {rd}u + i) * 4u));\n}}\n"
+            ),
+            "cs_6_6",
+        );
+        let extra: String = ins.iter().filter(|e| e.name == "EXTRA").map(|e| format!(" float4 e{0} : EXTRA{0};", e.index)).collect();
+        let ps = build(
+            &format!("struct V {{ float4 pos : SV_Position; float4 c : TEXCOORD0; nointerpolation uint4 id : ID0;{extra} }};\nfloat4 main(V v) : SV_Target0 {{ return float4(v.c.x, v.id.x, 0.0f, 1.0f); }}\n"),
+            "ps_6_6",
+        );
+        let run = |front: &[u8], pass| runner::records_draw(&cs, front, &ps, pass, cull, records, rd, &[], &self.dwords, Self::SIZE, [-1.0; 4]).unwrap();
+        let vs = build(&emit::vertex_passthrough_for(&self.ms, Some(&ins)), "vs_6_6");
+        let (px, got) = run(&vs, runner::RecordsPass::Vertices { vertices: emit::passthrough_draw_vertices(&self.ms) });
+        assert!(got == self.dwords, "the copy pass wrote the records");
+        assert_eq!(emit::passthrough_split(&self.ms, emit::passthrough_elements(&self.ms, Some(&ins))), split);
+        if runner::mesh_shaders_supported() == Ok(true) {
+            let msb = build(&emit::mesh_passthrough_for(&self.ms, Some(&ins)), "ms_6_6");
+            let (mesh, _) = run(&msb, runner::RecordsPass::Mesh { split });
+            assert!(px == mesh, "the mesh shader draws the same pixels ({cull:?}, split {split})");
+        }
+        px
+    }
+}
+
+/// The vertex form of the second pass draws what the records say and nothing else: triangles in
+/// record and primitive order, their winding, corner 0's integers, clip and cull distances; and
+/// no null, out-of-range or left-over triangle. All of those have vertices that would show.
+#[test]
+fn gpu_vertex_pass_draws_hand_written_records() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_CULL_MODE_BACK, D3D12_CULL_MODE_FRONT, D3D12_CULL_MODE_NONE};
+    if let Err(reason) = runner::adapter() {
+        println!("no GPU – skipping ({reason})");
+        runner::skip_test("no GPU");
+        return;
+    }
+    if super::super::dxc::location().is_err() {
+        runner::skip_test("no DXC");
+        return;
+    }
+    const CLEAR: [f32; 2] = [-1.0, -1.0];
+    const IN: [f32; 3] = [1.0; 3];
+    // (the second: 19 elements of 128 vertices are over the mesh output limit)
+    for (max_vertices, max_primitives, extra, split) in [(64, 12, 0, 1), (128, 64, 15, 2)] {
+        let mut s = PassScene::new(4, max_vertices, max_primitives, extra);
+        let word = |v: u32| v | (v + 1) << 10 | (v + 2) << 20;
+        // record 0: ten triangles; the last one's vertices are past the record's count
+        s.counts(0, 27, 10);
+        s.triangle(0, 0, (0, 0), true, 1.0, 10, IN, 1.0);
+        s.triangle(0, 3, (1, 0), false, 2.0, 20, IN, 1.0);
+        s.triangle(0, 6, (2, 0), true, 3.0, 30, IN, 1.0);
+        s.triangle(0, 9, (3, 0), true, 4.0, 40, IN, 1.0);
+        s.triangle(0, 12, (3, 0), true, 5.0, 50, IN, 1.0);
+        s.triangle(0, 15, (4, 0), true, 6.0, 60, [-1.0, 1.0, -1.0], 1.0);
+        s.triangle(0, 18, (5, 0), true, 7.0, 70, IN, -1.0);
+        s.triangle(0, 21, (6, 0), true, 8.0, 80, IN, 1.0);
+        s.triangle(0, 24, (7, 0), true, 9.0, 90, IN, 1.0);
+        s.triangle(0, 27, (0, 1), true, 10.0, 100, IN, 1.0);
+        for k in 0..10 {
+            s.primitive(0, k, word(3 * k as u32));
+        }
+        s.primitive(0, 2, word(6) | 1 << 31); // null
+        s.primitive(0, 7, word(21) | 1 << 9 | 1 << 19 | 1 << 29); // edge flags: not a part of the indices
+        s.primitive(0, 8, 25 | 26 << 10 | 24 << 20); // rotated: corner 0 is vertex 25
+        // record 1: no vertices, with the triangle count of something older
+        s.counts(1, 0, 1);
+        s.triangle(1, 0, (1, 1), true, 11.0, 110, IN, 1.0);
+        s.primitive(1, 0, word(0));
+        // record 2: more triangles than a record has room for; its last one is drawn, and
+        // record 3's header after it is no triangle of it
+        s.counts(2, 3, max_primitives + 5);
+        s.triangle(2, 0, (2, 1), true, 12.0, 120, IN, 1.0);
+        for k in 0..max_primitives as usize {
+            s.primitive(2, k, 1 << 31);
+        }
+        s.primitive(2, max_primitives as usize - 1, word(0));
+        // record 3: over record 0's cell (3, 0), and a triangle past its count
+        s.counts(3, 6, 1);
+        s.triangle(3, 0, (3, 0), true, 13.0, 130, IN, 1.0);
+        s.triangle(3, 3, (3, 1), true, 14.0, 140, IN, 1.0);
+        s.primitive(3, 0, word(0));
+        s.primitive(3, 1, word(3));
+
+        let px = s.draw(D3D12_CULL_MODE_NONE, split);
+        let at = |cell| PassScene::at(&px, cell, 1, 1);
+        assert_eq!(at((0, 0)), [1.0, 10.0], "clockwise, corner 0's ID");
+        assert_eq!(at((1, 0)), [2.0, 20.0], "counter-clockwise");
+        assert_eq!(at((2, 0)), CLEAR, "null triangle");
+        assert_eq!(at((3, 0)), [13.0, 130.0], "the last record is on top");
+        assert_eq!((at((4, 0)), PassScene::at(&px, (4, 0), 6, 0)), (CLEAR, [6.0, 60.0]), "clip distance cuts the left half");
+        assert_eq!(at((5, 0)), CLEAR, "cull distance");
+        assert_eq!(at((6, 0)), [8.0, 80.0], "edge flags");
+        assert_eq!(at((7, 0)), [9.0, 91.0], "corner 0 of a rotated triangle");
+        assert_eq!(at((0, 1)), CLEAR, "vertex past the record's count");
+        assert_eq!(at((1, 1)), CLEAR, "a record without vertices");
+        assert_eq!(at((2, 1)), [12.0, 120.0], "the last triangle a record has room for");
+        assert_eq!(at((3, 1)), CLEAR, "triangle past the record's count");
+        let drawn_in = [(0, 0), (1, 0), (3, 0), (4, 0), (6, 0), (7, 0), (2, 1)];
+        for (k, p) in px.iter().enumerate() {
+            let cell = (k as u32 % PassScene::SIZE / PassScene::CELL, k as u32 / PassScene::SIZE / PassScene::CELL);
+            assert!(p[3] != 1.0 || drawn_in.contains(&cell), "pixel {k} of cell {cell:?}: {p:?}");
+        }
+
+        // the last record no longer over it: the later triangle of record 0 is on top
+        s.counts(3, 0, 0);
+        let px = s.draw(D3D12_CULL_MODE_NONE, split);
+        assert_eq!(PassScene::at(&px, (3, 0), 1, 1), [5.0, 50.0], "the last triangle of a record is on top");
+        for (cull, front, back) in [(D3D12_CULL_MODE_BACK, [1.0, 10.0], CLEAR), (D3D12_CULL_MODE_FRONT, CLEAR, [2.0, 20.0])] {
+            let px = s.draw(cull, split);
+            assert_eq!((PassScene::at(&px, (0, 0), 1, 1), PassScene::at(&px, (1, 0), 1, 1)), (front, back), "{cull:?}");
+        }
+    }
+}
+
+/// As many records as the largest two-pass draws have, with the most triangles a group can
+/// have: each record draws in its own place, from its last vertices and its last triangle.
+#[test]
+fn gpu_vertex_pass_draws_every_record() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_CULL_MODE_BACK;
+    if runner::adapter().is_err() || super::super::dxc::location().is_err() {
+        runner::skip_test(if runner::adapter().is_err() { "no GPU" } else { "no DXC" });
+        return;
+    }
+    let records = 130usize;
+    let mut s = PassScene::new(records as u32, 256, 256, 0);
+    for r in 0..records {
+        s.counts(r, 256, 256);
+        for k in 0..255 {
+            s.primitive(r, k, 1 << 31);
+        }
+        // (64 cells: the last of the records that share one is on top)
+        s.triangle(r, 253, (r as u32 % 8, r as u32 / 8 % 8), true, r as f32, 1000 + r as u32, [1.0; 3], 1.0);
+        s.primitive(r, 255, 253 | 254 << 10 | 255 << 20);
+    }
+    let px = s.draw(D3D12_CULL_MODE_BACK, 1);
+    for cell in 0..64usize {
+        let last = (cell..records).step_by(64).last().unwrap();
+        assert_eq!(PassScene::at(&px, (cell as u32 % 8, cell as u32 / 8), 1, 1), [last as f32, 1000.0 + last as f32], "cell {cell}");
+    }
+}
+
+/// A mesh program's thread past its record's vertices or primitives exports nothing. A record
+/// has `max_vertices` vertex slots and `max_primitives` primitive slots, a group can have more
+/// threads, and the console's hardware drops what goes past the room the program asked for.
+/// In compute a store past the record lands in the next record, and past the last record of
+/// the buffer it is a store to an unmapped address (the record buffer is a root UAV: nothing
+/// bounds it). Here every one of 128 threads exports a position and a primitive with room for
+/// 64 and 32: the record's own slots are written and nothing lands behind it (the buffer has
+/// room for a second record, so the test faults no device without the bound either).
+#[test]
+fn gpu_mesh_mode_exports_stay_inside_the_record() {
+    use super::super::{dxc, mesh_passthrough, MsInterface, MESH_HEADER};
+    const MARK: u32 = 1 << 10 | 2 << 20;
+    let sig = |name: &str, sv: u32, reg: u32| crate::gpu::dxbc::SigElement {
+        name: name.into(),
+        index: 0,
+        system_value: sv,
+        component_type: 3,
+        register: reg,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+    };
+    let ms = MsInterface { outputs: vec![sig("SV_Position", 1, 0)], threads: 128, max_vertices: 64, max_primitives: 32, params: None };
+    let exp = |tgt: u64, en: u64, v: [u64; 4], done: u64| -> (&'static str, &'static str, Vec<(&'static str, u64)>, Option<u32>) {
+        ("EXP", "ENC_EXP", vec![("TGT", tgt), ("EN", en), ("VSRC0", v[0]), ("VSRC1", v[1]), ("VSRC2", v[2]), ("VSRC3", v[3]), ("DONE", done)], None)
+    };
+    let mut list: Vec<(&str, &str, Vec<(&str, u64)>, Option<u32>)> = vec![
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 124), ("SSRC0", 255)], Some(1 << 12 | 3)), // 1 primitive, 3 vertices
+        ("S_SENDMSG", "ENC_SOPP", vec![("SIMM16", 9)], None),
+        ("S_BARRIER", "ENC_SOPP", vec![], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 10), ("SRC0", 242)], None), // 1.0
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 21), ("SRC0", 255)], Some(MARK)),
+    ];
+    // (every thread of both waves exports: nothing masks EXEC)
+    list.push(exp(12, 0xF, [10, 10, 10, 10], 1));
+    list.push(exp(20, 1, [21, 0, 0, 0], 1));
+    let refs: Vec<(&str, &str, &[(&str, u64)], Option<u32>)> = list.iter().map(|(a, b, c, d)| (*a, *b, c.as_slice(), *d)).collect();
+    let code = prog(&refs);
+    // the HLSL form says it in text (no GPU needed)
+    let hlsl = translate(&code, &Options { mode: Mode::Mesh(ms.clone()), wave64: true, ..Default::default() }).unwrap();
+    assert!(hlsl.complete(), "{:?}", hlsl.unsupported_why);
+    assert!(hlsl.hlsl.contains("bool ucl_vok = ucl_slot < 64u;") && hlsl.hlsl.contains("bool ucl_pok = ucl_slot < 32u;"), "{}", hlsl.hlsl);
+    // (every store into a vertex or primitive slot has its bound; the header's has none to need)
+    let count = |what: &str| hlsl.hlsl.matches(what).count();
+    assert_eq!((count("res.Store((ucl_vtx"), count("res.Store(ucl_prm")), (4, 1), "{}", hlsl.hlsl);
+    assert_eq!((count("if (ucl_vok) res.Store((ucl_vtx"), count("if (ucl_pok) res.Store(ucl_prm")), (4, 1), "an export without its bound:\n{}", hlsl.hlsl);
+    // a title's layout on a 32-lane GPU: split wave64, 16 memory windows from the descriptor
+    // heap (the direct translator leaves this s_barrier of two console waves to the HLSL path)
+    let split = translate(&code, &Options { mode: Mode::Mesh(ms.clone()), wave64: true, split_wave64: true, mem_windows: super::super::HEAP_WINDOWS | 16, ..Default::default() }).unwrap();
+    assert!(split.complete(), "split, 16 heap windows: {:?}", split.unsupported_why);
+    if std::env::var("UCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0") {
+        assert!(split.hlsl.contains("ucl_s_barrier();"), "split, 16 heap windows: expected ucl_s_barrier()");
+    }
+    if dxc::location().is_ok() {
+        dxc::compile(&split.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("split, 16 heap windows: {e}\n{}", split.hlsl));
+    } else {
+        runner::skip_test("no DXC");
+    }
+    if !gpu_ready() || !mesh_ready() {
+        return;
+    }
+    let opt = on_gpu(Options { mode: Mode::Mesh(ms.clone()), wave64: true, ..Default::default() });
+    let t = translate(&code, &opt).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    let cs = direct_or(&code, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap());
+    let pass = mesh_passthrough(&ms);
+    let msb = dxc::compile(&pass, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{pass}"));
+    let ps = dxc::compile("struct V { float4 pos : SV_Position; };\nfloat4 main(V v) : SV_Target0 { return 1; }\n", "main", "ps_6_6", &[]).unwrap();
+    let (rd, vd) = (ms.record_dwords(), ms.vert_dwords());
+    // one group, and a buffer of two records: what a thread past the record's slots wrote
+    // would be in the second
+    let (_, rec) = runner::mesh_draw(&cs, &msb, &ps, 1, 2 * rd, &vec![0u32; 128], &vec![0u32; 256], 32, [-1.0; 4]).unwrap();
+    assert_eq!(rec.len(), 2 * rd);
+    assert_eq!((rec[0], rec[1]), (3, 1), "GS_ALLOC_REQ counts");
+    for v in [0usize, 31, 63] {
+        assert_eq!(f32::from_bits(rec[MESH_HEADER + v * vd]), 1.0, "vertex {v} of the record");
+    }
+    for p in [0usize, 31] {
+        assert_eq!(rec[MESH_HEADER + 64 * vd + p], MARK, "primitive {p} of the record");
+    }
+    assert_eq!(rec[rd..].iter().position(|&w| w != 0), None, "a thread past the record's slots wrote behind it");
+}
+
+#[test]
+fn mesh_passthrough_strips_rdna2_edge_flag_bits() {
+    use super::super::{mesh_passthrough, MsInterface};
+    let sig = |name: &str, sv: u32, reg: u32, idx: u32| crate::gpu::dxbc::SigElement {
+        name: name.into(),
+        index: idx,
+        system_value: sv,
+        component_type: 3,
+        register: reg,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+    };
+    let ms = MsInterface {
+        outputs: vec![sig("SV_Position", 1, 0, 0), sig("TEXCOORD", 0, 1, 0)],
+        threads: 128,
+        max_vertices: 128,
+        max_primitives: 128,
+        params: None,
+    };
+    let unsplit = mesh_passthrough(&ms);
+    assert!(unsplit.contains("uint3(p & 0x1FFu, (p >> 10) & 0x1FFu, (p >> 20) & 0x1FFu)"), "{unsplit}");
+    assert!(!unsplit.contains("0x3FFu"), "{unsplit}");
+
+    let ins: Vec<_> = (0..16).map(|k| sig("TEXCOORD", 0, k + 1, k)).collect();
+    assert!(super::super::emit::passthrough_split(&ms, super::super::emit::passthrough_elements(&ms, Some(&ins))) > 1);
+    let split = super::super::emit::mesh_passthrough_for(&ms, Some(&ins));
+    assert!(split.contains("uint3(p & 0x1FFu, (p >> 10) & 0x1FFu, (p >> 20) & 0x1FFu)"), "{split}");
+    assert!(!split.contains("0x3FFu"), "{split}");
+}
+
+/// The mesh output budget with wide vertices: DXC accounts whole chunks of 32 vertices even
+/// when fewer are declared, so 78 vertices with 22 float4 rows are accounted as 96 (33792 B >
+/// 32768) and the record must go out in split groups. A retail title's NGG transform programs
+/// have this shape (128 vertices / 128 primitives, 21 params + SV_ClipDistance0); the previous
+/// budget (32768 / stride) emitted verts[78] and DXC refused every one of them.
+#[test]
+fn mesh_split_accounts_vertex_chunks() {
+    use super::super::emit::{mesh_passthrough, passthrough_elements, passthrough_split};
+    use super::super::MsInterface;
+    if super::super::dxc::location().is_err() {
+        println!("no DXC – skipping");
+        runner::skip_test("no DXC");
+        return;
+    }
+    let sig = |name: &str, sv: u32, reg: u32, index: u32| crate::gpu::dxbc::SigElement {
+        name: name.into(),
+        index,
+        system_value: sv,
+        component_type: 3,
+        register: reg,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+    };
+    let mut outputs = vec![sig("SV_Position", 1, 0, 0)];
+    for k in 0..20u32 {
+        outputs.push(sig("TEXCOORD", 0, k + 1, k));
+    }
+    outputs.push(sig("SV_ClipDistance", 2, 21, 0));
+    let ms = MsInterface { outputs, threads: 128, max_vertices: 128, max_primitives: 128, params: None };
+    let elems = passthrough_elements(&ms, None);
+    assert_eq!(elems, 21);
+    // 22 rows * 16 B = 352 B/vertex: 64 accounted vertices fit (96 would be 33792 B), so at
+    // most 21 triangles' worth of copies per group, ceil(128/21) = 7 groups of 19
+    let split = passthrough_split(&ms, elems);
+    assert_eq!(split, 7, "chunks of 32: 78 verts are accounted as 96 and refused");
+    let pass = mesh_passthrough(&ms);
+    assert!(pass.contains("verts[57]"), "19 triangles per group:\n{pass}");
+    super::super::dxc::compile(&pass, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{pass}"));
+    // 20 rows * 16 B = 320 B/vertex: 96 accounted vertices fit (30720 B), but a whole record
+    // is 128 vertices (40960 B) – 4 groups of 32 triangles, 96 vertices each
+    let mut ms20 = ms.clone();
+    ms20.outputs.pop();
+    assert_eq!(passthrough_split(&ms20, passthrough_elements(&ms20, None)), 4);
+    let pass20 = mesh_passthrough(&ms20);
+    assert!(pass20.contains("verts[96]"), "96 vertices per group:\n{pass20}");
+    super::super::dxc::compile(&pass20, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{pass20}"));
+    // 8 rows * 16 B = 128 B/vertex: 128 vertices are 16384 B – the record stays whole
+    let mut ms8 = ms.clone();
+    ms8.outputs.truncate(8);
+    assert_eq!(passthrough_split(&ms8, passthrough_elements(&ms8, None)), 1);
+    let pass8 = mesh_passthrough(&ms8);
+    assert!(pass8.contains("verts[128]"), "whole record:\n{pass8}");
+    super::super::dxc::compile(&pass8, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{pass8}"));
+}
+
+/// The layout and the dispatch count are chosen separately: a record of 80 vertices with 22
+/// float4 rows does not fit the mesh output budget as a whole (DXC accounts 96 vertices:
+/// 33792 B > 32768 B), but its single triangle's copies fit one compact group. The pass-
+/// through must then declare the compact layout while `passthrough_split` returns 1, and DXC
+/// accepts it (the whole-record declaration is refused).
+#[test]
+fn mesh_layout_independent_of_group_count() {
+    use super::super::emit::{mesh_passthrough, passthrough_elements, passthrough_split};
+    use super::super::MsInterface;
+    if super::super::dxc::location().is_err() {
+        println!("no DXC – skipping");
+        runner::skip_test("no DXC");
+        return;
+    }
+    let sig = |name: &str, sv: u32, reg: u32, index: u32| crate::gpu::dxbc::SigElement {
+        name: name.into(),
+        index,
+        system_value: sv,
+        component_type: 3,
+        register: reg,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+    };
+    let mut outputs = vec![sig("SV_Position", 1, 0, 0)];
+    for k in 0..20u32 {
+        outputs.push(sig("TEXCOORD", 0, k + 1, k));
+    }
+    outputs.push(sig("SV_ClipDistance", 2, 21, 0));
+    // 22 rows * 16 B = 352 B/vertex: 64 accounted vertices fit; 80 declared do not
+    let ms = MsInterface { outputs, threads: 128, max_vertices: 80, max_primitives: 1, params: None };
+    let elems = passthrough_elements(&ms, None);
+    assert_eq!(elems, 21);
+    // one triangle: its 3 copies fit one compact group, so the dispatch count is 1
+    assert_eq!(passthrough_split(&ms, elems), 1, "one triangle fits one compact group");
+    let pass = mesh_passthrough(&ms);
+    assert!(pass.contains("verts[3]"), "the compact layout is chosen, not verts[80]:\n{pass}");
+    super::super::dxc::compile(&pass, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{pass}"));
+    // the whole-record form is what DXC refuses at this width: the same record declared whole
+    // (verts[80], accounted as 96: 33792 B) does not validate
+    let whole = pass.replace("verts[3]", "verts[80]");
+    assert!(whole.contains("verts[80]"), "the whole-record declaration for the refusal check:\n{whole}");
+    assert!(super::super::dxc::compile(&whole, "main", "ms_6_6", &[]).is_err(), "DXC refuses 96 accounted vertices of 352 B");
+}
+
+/// DXC optimisation levels on a saved HLSL file (`UCL_TIME_HLSL=path`, profile in `UCL_TIME_PROFILE`).
+#[test]
+#[ignore]
+fn dxc_time_levels() {
+    use super::super::dxc;
+    let Ok(path) = std::env::var("UCL_TIME_HLSL") else { return };
+    let src = std::fs::read_to_string(path).unwrap();
+    let prof = std::env::var("UCL_TIME_PROFILE").unwrap_or("cs_6_6".into());
+    for args in [vec!["-O0"], vec!["-O1"], vec!["-O2"], vec!["-O3"]] {
+        let t0 = std::time::Instant::now();
+        let r = dxc::compile(&src, "main", &prof, &args);
+        println!("{args:?}: {:.1} s, {:?}", t0.elapsed().as_secs_f64(), r.map(|b| b.len()).map_err(|e| e.chars().take(200).collect::<String>()));
+    }
+}
+
+/// Minimal RGB8 PNG writer (zlib via miniz_oxide).
+fn write_png(path: &std::path::Path, w: u32, h: u32, rgb: &[u8]) {
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    let chunk = |out: &mut Vec<u8>, ty: &[u8], d: &[u8]| {
+        out.extend_from_slice(&(d.len() as u32).to_be_bytes());
+        let mut td = ty.to_vec();
+        td.extend_from_slice(d);
+        out.extend_from_slice(&td);
+        out.extend_from_slice(&crc(&td).to_be_bytes());
+    };
+    let mut raw = Vec::with_capacity((w * 3 + 1) as usize * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgb[y * w as usize * 3..(y + 1) * w as usize * 3]);
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = w.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out).unwrap();
+}
+
+/// Retail pixel shaders (no textures) translated and drawn full screen on the GPU:
+/// attributes = screen uv, constants from a pattern. `UCL_SAMPLE_RPF`, `UCL_GALLERY_DIR`.
+#[test]
+#[ignore]
+fn retail_ps_gallery() {
+    use super::super::{dxc, ranked};
+    let (Ok(path), Ok(dir)) = (std::env::var("UCL_SAMPLE_RPF"), std::env::var("UCL_GALLERY_DIR")) else { return };
+    if !gpu_ready() {
+        return;
+    }
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = std::fs::read(&path).unwrap();
+    // descriptor table at 0x100: every V# points at the constants at 0x4000
+    let mut mem = vec![0u32; 0x3000];
+    for i in 0..256 {
+        mem[0x40 + 4 * i..0x40 + 4 * i + 4].copy_from_slice(&[0x4000, 0, 0x8000, 0x27FAC]);
+    }
+    for i in 0..0x2000 {
+        mem[0x1000 + i] = f(0.5 + 0.45 * ((i as f32) * 0.37).sin());
+    }
+    let mut io = vec![0u32; 128];
+    for k in (0..106).step_by(2) {
+        io[k] = 0x100;
+    }
+    let size = 160u32;
+    let t0 = std::time::Instant::now();
+    let (mut tried, mut kept) = (0, Vec::new());
+    for rec in crate::gpu::pack::scan(&data, 0x40) {
+        if kept.len() >= 24 || t0.elapsed().as_secs() > 150 {
+            break;
+        }
+        if !rec.name.starts_with("PS_") {
+            continue;
+        }
+        let Some(blob) = crate::gpu::pack::inflate(&data, &rec) else { continue };
+        let Some(sh) = crate::gpu::xbox::parse(&blob) else { continue };
+        let Some(fs) = sh.fssm.first() else { continue };
+        let Some(p) = fs.programs.first() else { continue };
+        let Some(mode) = super::super::interface(&blob, &sh, fs) else { continue };
+        let Mode::Pixel(ps) = mode.clone() else { continue };
+        if !ps.outputs.iter().any(|e| e.system_value == 64 && e.index == 0) {
+            continue;
+        }
+        let code = &fs.data[p.offset..p.offset + p.len];
+        let Ok(t) = translate(code, &Options { mode, wave64: super::super::detect_wave64(code), ..Default::default() }) else { continue };
+        if !t.complete() || t.hlsl.contains("ResourceDescriptorHeap") || t.hlsl.len() > 150_000 {
+            continue;
+        }
+        tried += 1;
+        let mut vs = String::from("struct O {\n    float4 pos : SV_Position;\n");
+        let ins = ranked(&ps.inputs, false);
+        for (k, e) in ins.iter().enumerate() {
+            let ty = match e.component_type {
+                1 => "uint",
+                2 => "int",
+                _ => "float",
+            };
+            vs.push_str(&format!("    {ty}4 a{k} : {};\n", e.semantic()));
+        }
+        vs.push_str("};\nO main(uint id : SV_VertexID) {\n    O o;\n    float2 uv = float2((id << 1) & 2, id & 2);\n");
+        vs.push_str("    o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);\n");
+        for (k, e) in ins.iter().enumerate() {
+            let v = match e.component_type {
+                1 => "uint4(uv * 255.0, 0, 1)",
+                2 => "int4(uv * 255.0, 0, 1)",
+                _ => "float4(uv, 1.0 - uv.x, 1.0)",
+            };
+            vs.push_str(&format!("    o.a{k} = {v};\n"));
+        }
+        vs.push_str("    return o;\n}\n");
+        let (Ok(vsb), Ok(psb)) = (dxc::compile(&vs, "main", "vs_6_6", &[]), dxc::compile(&t.hlsl, "main", "ps_6_6", &[])) else { continue };
+        let px = match runner::draw(&vsb, &psb, &[], &[0.0f32; 3], 4, &io, &mem, size, [0.0, 0.0, 0.0, 1.0]) {
+            Ok(px) => px,
+            Err(e) => {
+                println!("{}: {e}", rec.name);
+                break; // device trouble: stop
+            }
+        };
+        let rgb: Vec<f32> = px.iter().flat_map(|c| [c[0], c[1], c[2]]).map(|x| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 }).collect();
+        let mean = rgb.iter().sum::<f32>() / rgb.len() as f32;
+        let var = rgb.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / rgb.len() as f32;
+        if var < 0.002 {
+            continue; // flat colour: not worth a picture
+        }
+        let bytes: Vec<u8> = rgb.iter().map(|x| (x.powf(1.0 / 2.2) * 255.0).round() as u8).collect();
+        let file = format!("{:02}_{}.png", kept.len(), rec.name.split('_').take(4).collect::<Vec<_>>().join("_"));
+        write_png(&dir.join(&file), size, size, &bytes);
+        println!("{file}: {} instructions, variance {var:.3}", t.instructions);
+        kept.push(format!("{file}\t{}\t{}", rec.name, t.instructions));
+    }
+    std::fs::write(dir.join("index.txt"), kept.join("\n")).unwrap();
+    println!("tried {tried}, saved {} in {:.0} s", kept.len(), t0.elapsed().as_secs_f64());
+}
+
+#[test]
+fn gpu_image_sample_offset() {
+    if !gpu_ready() {
+        return;
+    }
+    use runner::{TestSampler, TestTexture, TexDim};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let mut code = encode("IMAGE_SAMPLE_LZ_O", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x3), ("DIM", 1)], None).unwrap();
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let mut st = KernelState::default();
+    st.sgpr[16..24].copy_from_slice(&tsharp(0, 77, 9));
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        let (x, y) = ((l % 4) as f32, (l / 4 % 4) as f32);
+        r[0] = 1 | 0x3F << 8; // offset (+1, -1)
+        r[1] = f((x + 0.5) / 4.0);
+        r[2] = f((y + 0.5) / 4.0);
+    }
+    let mut t0 = Vec::new();
+    for y in 0..4 {
+        for x in 0..4 {
+            for v in [x as f32, y as f32, 0.0, 1.0] {
+                t0.extend_from_slice(&f32::to_le_bytes(v));
+            }
+        }
+    }
+    let tex = vec![TestTexture { dim: TexDim::D2, format: DXGI_FORMAT_R32G32B32A32_FLOAT, width: 4, height: 4, depth: 1, texel_bytes: 16, data: t0, uav: false }];
+    let samp = vec![TestSampler { filter: D3D12_FILTER_MIN_MAG_MIP_POINT, address: D3D12_TEXTURE_ADDRESS_MODE_CLAMP, comparison: None }];
+    let r = runner::run_code_with(&code, &st, &[], &tex, &samp).unwrap();
+    for l in 0..64 {
+        let (x, y) = ((l % 4) as f32, (l / 4 % 4) as f32);
+        let got = [f32::from_bits(r.vgpr[l][10]), f32::from_bits(r.vgpr[l][11])];
+        assert_eq!(got, [(x + 1.0).min(3.0), (y - 1.0).max(0.0)], "lane {l} sample_lz_o");
+    }
+}
+
+/// Multi-wave `Mode::Mesh` `GS_ALLOC_REQ` (`s_sendmsg 9`) must write `(nv, np)` once per
+/// threadgroup from thread `slot == 0` rather than once per wave from `lane_id == 0`.
+/// With `threads = 128` (4 Wave32 waves or 2 Wave64 waves), wave 0 computes `M0 = (1 << 12) | 3`
+/// while waves `1..` compute `M0 = 0` and execute a runtime-controlled scalar delay loop before
+/// `s_sendmsg 9`; both HLSL and Direct-DXIL must preserve `(rec[0], rec[1]) == (3, 1)` across
+/// every group.
+#[test]
+fn gpu_mesh_gs_alloc_req_multi_wave_only_writes_from_slot_zero() {
+    use super::super::{dxc, emit, MsInterface};
+    use crate::gpu::dxil::kernel::{translate_mesh, KernelOptions};
+    use windows::Win32::Graphics::Direct3D12::D3D12_CULL_MODE_NONE;
+
+    let ms = MsInterface {
+        outputs: vec![el("SV_Position", 0, 1, 3, 0, 0xF)],
+        threads: 128,
+        max_vertices: 128,
+        max_primitives: 128,
+        params: None,
+    };
+
+    let mut head = Vec::new();
+    // s0 = wave index = (s3 >> 24) & 0xF (0 in wave 0, 1..3 in waves 1..3 for 128-thread Wave32)
+    head.extend(ins("S_BFE_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)));
+    // s1 = (1 << 12) | 3 (nv = 3, np = 1)
+    head.extend(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 1), ("SSRC0", 255)], Some((1 << 12) | 3)));
+    // s9 = 0 (delay accumulator; stays 0 on wave 0)
+    head.extend(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 9), ("SSRC0", 128)], None));
+    // scc = (s0 == 0); s2 = scc ? s1 : 0 (S_CSELECT_B32 preserves scc)
+    head.extend(ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None));
+    head.extend(ins("S_CSELECT_B32", "ENC_SOP2", &[("SDST", 2), ("SSRC0", 1), ("SSRC1", 128)], None));
+
+    // Runtime-controlled delay loop for waves 1.. using s10 (= 64) and s11 (= 0) from `io` so
+    // neither DXC nor Direct-DXIL can eliminate the delay loop.
+    let mut delay = Vec::new();
+    delay.extend(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 10)], None));
+    let loop_start = delay.len();
+    delay.extend(ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 8)], None));
+    delay.extend(ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)], None));
+    delay.extend(ins("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 128)], None));
+    let back_dwords = -(((delay.len() - loop_start + 4) / 4) as i64);
+    delay.extend(ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_dwords as u16 as u64)], None));
+    delay.extend(ins("S_AND_B32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 11)], None));
+
+    let mut code = head;
+    let skip_dwords = (delay.len() / 4) as u64;
+    code.extend(ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", skip_dwords)], None));
+    code.extend(&delay);
+    code.extend(ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 2), ("SSRC0", 2), ("SSRC1", 9)], None));
+    code.extend(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 2)], None));
+    // Mask lane 0 out of EXEC before scalar `s_sendmsg`: on RDNA2, scalar `GS_ALLOC_REQ` still
+    // executes even when wave 0's lane 0 is inactive in EXEC, so the header write must stay
+    // outside EXEC predication and still write (3, 1).
+    code.extend(ins("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 12), ("SSRC0", 255)], Some(0xFFFF_FFFE)));
+    code.extend(ins("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None));
+    code.extend(ins("S_ENDPGM", "ENC_SOPP", &[], None));
+
+    // Verify HLSL text unconditionally (no GPU required) for both Wave32 and Wave64.
+    for wave64 in [false, true] {
+        let tr = translate(&code, &Options { mode: Mode::Mesh(ms.clone()), wave64, ..Default::default() }).unwrap();
+        assert!(tr.complete(), "wave64={wave64}: {:?}", tr.unsupported_why);
+        assert!(
+            tr.hlsl.contains("if (ucl_slot == 0u) { res.Store2(ucl_rec * 4u, uint2("),
+            "wave64={wave64}: expected slot-0 Store2 GS_ALLOC_REQ:\n{}",
+            tr.hlsl
+        );
+        assert!(
+            !tr.hlsl.contains("if (lane_id == 0u)"),
+            "wave64={wave64}: GS_ALLOC_REQ must not guard on per-wave lane_id == 0u:\n{}",
+            tr.hlsl
+        );
+    }
+
+    if !gpu_ready() {
+        return;
+    }
+
+    let vs_hlsl = emit::vertex_passthrough_for(&ms, None);
+    let vs = dxc::compile(&vs_hlsl, "main", "vs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{vs_hlsl}"));
+    let ps = dxc::compile(
+        "struct V { float4 pos : SV_Position; };\nfloat4 main(V v) : SV_Target0 { return 1; }\n",
+        "main",
+        "ps_6_6",
+        &[],
+    )
+    .unwrap();
+    let pass = runner::RecordsPass::Vertices { vertices: emit::passthrough_draw_vertices(&ms) };
+    let rd = ms.record_dwords();
+    let groups = 16u32;
+    let mut sg = vec![0u32; 128];
+    sg[10] = 64;
+    sg[11] = 0;
+    let mem = vec![0u32; 64];
+
+    let check_backend = |label: &str, cs: &[u8]| {
+        let (_, rec) = runner::records_draw(cs, &vs, &ps, pass, D3D12_CULL_MODE_NONE, groups, rd, &sg, &mem, 32, [-1.0; 4])
+            .unwrap_or_else(|e| panic!("{label}: records_draw failed: {e}"));
+        for g in 0..groups as usize {
+            let r = &rec[g * rd..(g + 1) * rd];
+            assert_eq!((r[0], r[1]), (3, 1), "{label} group {g}: GS_ALLOC_REQ counts clobbered");
+        }
+    };
+
+    if runner::wave32_supported() == Ok(true) {
+        let opt32 = Options { mode: Mode::Mesh(ms.clone()), wave64: false, ..Default::default() };
+        let tr32 = translate(&code, &opt32).unwrap();
+        let hlsl32 = dxc::compile(&tr32.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("wave32 HLSL: {e}\n{}", tr32.hlsl));
+        check_backend("HLSL wave32", &hlsl32);
+
+        let direct32 = translate_mesh(
+            &code,
+            KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 },
+            &ms,
+        )
+        .unwrap();
+        check_backend("Direct-DXIL wave32", &direct32.dxil);
+    }
+
+    let opt64 = on_gpu(Options { mode: Mode::Mesh(ms.clone()), wave64: true, ..Default::default() });
+    let tr64 = translate(&code, &opt64).unwrap();
+    let hlsl64 = dxc::compile(&tr64.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("wave64 HLSL: {e}\n{}", tr64.hlsl));
+    check_backend("HLSL wave64", &hlsl64);
+
+    let direct64 = translate_mesh(
+        &code,
+        KernelOptions {
+            wave64: true,
+            split: opt64.split_wave64 || runner::split_wave64(),
+            mem_windows: 1,
+            sampler_base: 0,
+        },
+        &ms,
+    )
+    .unwrap();
+    check_backend("Direct-DXIL wave64", &direct64.dxil);
+}

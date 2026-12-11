@@ -1,0 +1,297 @@
+//! Reading the title's committed memory: zeros where nothing is mapped, the title's bytes kept.
+use super::*;
+
+/// Copy `[src, src + len)` into `dst` without faulting if another thread unmaps or
+/// decommits a page concurrently: `ReadProcessMemory` catches the fault in kernel mode and returns
+/// `0`. Because Windows may return `read == 0` when a fault occurs later in the span, binary-split
+/// failed multi-page ranges at 4 KiB boundaries so all still-committed pages are copied in O(log N)
+/// calls and only unreadable pages are zeroed.
+unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const PAGE: usize = 0x1000;
+
+    unsafe fn copy_rec(proc: *mut c_void, src: usize, dst: *mut u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let mut read = 0usize;
+        if ReadProcessMemory(proc, src as *const c_void, dst as *mut c_void, len, &mut read) != 0 {
+            return;
+        }
+        let read = read.min(len);
+        let src = src + read;
+        let dst = dst.add(read);
+        let len = len - read;
+        let page_end = (src & !(PAGE - 1)).saturating_add(PAGE).min(src + len);
+        if page_end == src + len {
+            std::ptr::write_bytes(dst, 0, len);
+            return;
+        }
+        let mid = ((src + len / 2) & !(PAGE - 1)).max(page_end);
+        let left = mid - src;
+        copy_rec(proc, src, dst, left);
+        copy_rec(proc, mid, dst.add(left), len - left);
+    }
+
+    copy_rec(GetCurrentProcess(), src, dst, len);
+}
+
+/// The bytes at `at` into `to` in one read, all zeros when it fails: for memory committed whole
+/// or not at all (a physical page where it is kept), with no question to Windows about it. Whether
+/// it was there.
+pub(in crate::hle::d3d12x) unsafe fn copy_or_zeros(at: usize, to: &mut [u8]) -> bool {
+    use crate::hle::kernelx::lazy;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let page = at & !(lazy::PAGE - 1);
+    let marked = !to.is_empty() && lazy::uncommitted(page);
+    let mut read = 0usize;
+    if ReadProcessMemory(GetCurrentProcess(), at as *const c_void, to.as_mut_ptr() as *mut c_void, to.len(), &mut read) == 0 || read < to.len() {
+        to.fill(0);
+        return false;
+    }
+    if marked {
+        // (a page still marked lazy is not committed, so it cannot be read: when it is, its mark
+        // outlived its commit and anything that trusts the mark reads zeros for its bytes)
+        stale_lazy_mark(page, to.iter().any(|&b| b != 0));
+    }
+    true
+}
+
+/// A page read as committed while `kernelx::lazy` still marks it (see `copy_or_zeros`).
+#[cold]
+fn stale_lazy_mark(page: usize, nonzero: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static NONZERO: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let nz = NONZERO.fetch_add(nonzero as u64, Ordering::Relaxed) + nonzero as u64;
+    if n <= 16 || n.is_power_of_two() {
+        crate::xlog_warn!(
+            "memory: page {page:#x} is committed but still marked lazy ({}; bytes {}); {n} such reads so far, {nz} of them not zero",
+            crate::hle::kernelx::lazy::mark_kind(page),
+            if nonzero { "not zero" } else { "zero" }
+        );
+    }
+}
+
+/// `len` bytes at `at`: the committed, readable pages copied, the rest zero (a streaming pool
+/// has only some of its pages mapped).
+pub(in crate::hle::d3d12x) unsafe fn read_committed(at: usize, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    read_committed_into(at, &mut out);
+    out
+}
+
+/// `read_committed` of `out.len()` bytes at `at` into `out` (every byte of it written).
+pub(in crate::hle::d3d12x) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let len = out.len();
+    let Some(limit) = at.checked_add(len) else { return out.fill(0) };
+    // (the coherent window is committed as a whole: no `VirtualQuery`, which sizes a region by
+    // walking it)
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
+        std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), len);
+        return;
+    }
+    // All of it readable (the usual case): one copy. `VirtualQuery` scans from the page asked
+    // about to the end of its run of like pages, and the title's memory is a few runs of hundreds
+    // of MiB – a 16 KiB texture cost ~120 µs at the start of a 64 MiB run, ~1.3 ms of 512 MiB.
+    // `ReadProcessMemory` refuses a range with a page that is not committed, no-access or a guard
+    // page (and leaves the guard in place: `title_bytes_leave_guard_pages_alone`). Under Wine
+    // that test fails with it (#2844), so there it is region by region.
+    let mut read = 0usize;
+    if len == 0 {
+        return;
+    }
+    if !region_walk_only() && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0 {
+        return;
+    }
+    // with holes: region by region (a refused `ReadProcessMemory` costs more than the walk; a
+    // retail title makes its textures before it maps their memory: 13.6 GB of them went up at
+    // 0.5 GB/s while its world loaded when every page was tried on its own). Inside a
+    // `region_scope` the last region is reused: a texture read in 64 KiB pieces asked the same
+    // run of hundreds of MiB once per piece.
+    let mut p = at;
+    while p < limit {
+        let cached = REGION_SCOPE.with(|c| c.get() > 0).then(|| LAST_REGION.with(|r| r.get())).flatten().filter(|&(b, e, _)| b <= p && p < e);
+        let (region_end, readable) = match cached {
+            Some((_, e, readable)) => (e, readable),
+            None => {
+                let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                #[cfg(test)]
+                REGION_QUERIES.with(|q| q.set(q.get() + 1));
+                let asked = super::super::texture_cost::within(super::super::texture_cost::Part::Regions, || VirtualQuery(p as *const c_void, &mut m, std::mem::size_of_val(&m)));
+                if asked == 0 || m.RegionSize == 0 {
+                    break;
+                }
+                let base = m.BaseAddress as usize;
+                let end = base.saturating_add(m.RegionSize);
+                let readable = m.State == MEM_COMMIT && m.Protect & 0xEE != 0 && m.Protect & 0x100 == 0; // R / RW / WC / X-R…, no guard
+                if REGION_SCOPE.with(|c| c.get() > 0) {
+                    LAST_REGION.with(|r| r.set(Some((base, end, readable))));
+                }
+                (end, readable)
+            }
+        };
+        let end = region_end.min(limit);
+        if end <= p {
+            break;
+        }
+        if readable {
+            copy_committed_region(p, out.as_mut_ptr().add(p - at), end - p);
+        } else {
+            out[p - at..end - at].fill(0);
+        }
+        p = end;
+    }
+    out[p - at..].fill(0);
+}
+
+thread_local! {
+    /// Open `region_scope`s on this thread.
+    static REGION_SCOPE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The last region `read_committed_into` asked about in the open scope: (base, end, readable).
+    static LAST_REGION: std::cell::Cell<Option<(usize, usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `VirtualQuery` calls made by `read_committed_into` on this thread (tests).
+    pub(super) static REGION_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+thread_local! {
+    /// The reads of `reads_as_zeros` on this thread (tests).
+    static ZERO_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn reads_for_test() -> u64 {
+    ZERO_READS.with(|r| r.get())
+}
+/// Tests: take `read_committed_into`'s region walk as under Wine.
+#[cfg(test)]
+pub(super) static REGION_WALK_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn region_walk_only() -> bool {
+    #[cfg(test)]
+    if REGION_WALK_FOR_TEST.load(Ordering::Relaxed) {
+        return true;
+    }
+    crate::util::under_wine()
+}
+
+/// While it lives, `read_committed_into` on this thread reuses the region it last asked about:
+/// for the reads of one texture (its levels in 64 KiB pieces), as one `read_committed_into` of
+/// all of it would. Not across textures: the title commits and decommits its memory meanwhile.
+pub(in crate::hle::d3d12x) struct RegionScope(());
+
+pub(in crate::hle::d3d12x) fn region_scope() -> RegionScope {
+    REGION_SCOPE.with(|c| c.set(c.get() + 1));
+    RegionScope(())
+}
+
+impl Drop for RegionScope {
+    fn drop(&mut self) {
+        REGION_SCOPE.with(|c| {
+            let n = c.get().saturating_sub(1);
+            c.set(n);
+            if n == 0 {
+                LAST_REGION.with(|r| r.set(None));
+            }
+        });
+    }
+}
+
+thread_local! {
+    /// Reusable copy of title bytes for `with_title_bytes` (a fresh one per texture cost its
+    /// allocation and page faults – as much as the detile of a video frame).
+    pub(super) static TITLE_BYTES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A `TITLE_BYTES` buffer grown past this is let go after its read (a thread does not keep the
+/// size of the largest texture it ever read)
+pub(super) const TITLE_BYTES_KEPT: usize = 64 << 20;
+
+/// `f` of the title's `len` bytes at `at`: where they are in the coherent window (committed as a
+/// whole, never decommitted), by the GPU's copy in a GPU_UPLOAD segment of a mixed driver window
+/// (CPU reads of that video memory through the BAR are slow), else as `read_committed` reads
+/// them, into a buffer reused on this thread – the title can decommit its other memory from
+/// another thread at any moment, and a read in place then faults.
+pub(in crate::hle::d3d12x) unsafe fn with_title_bytes<R>(at: usize, len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+    if let Some(bytes) = super::super::uma_driver::read_vram_bytes(at, len) {
+        return f(&bytes);
+    }
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
+        return f(std::slice::from_raw_parts(at as *const u8, len));
+    }
+    TITLE_BYTES.with(|b| match b.try_borrow_mut() {
+        Ok(mut buf) => {
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
+            // (`read_committed_into` writes every byte: what an earlier read left does not show
+            // through a hole)
+            read_committed_into(at, &mut buf[..len]);
+            let r = f(&buf[..len]);
+            if buf.capacity() > TITLE_BYTES_KEPT {
+                *buf = Vec::new();
+            }
+            r
+        }
+        Err(_) => f(&read_committed(at, len)),
+    })
+}
+
+/// Whether the title's `len` bytes at `at`, as `with_title_bytes` reads them, are zeros: first a
+/// page of them (what is not zero mostly shows at once), then 64 KiB at a time; from the first piece
+/// that cannot be read on to the end of its region without a read. For a `region_scope`.
+pub(in crate::hle::d3d12x) unsafe fn reads_as_zeros(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len) else { return true };
+    let (mut p, mut piece) = (at, 0x1000);
+    while p < end {
+        let n = piece.min(end - p);
+        #[cfg(test)]
+        ZERO_READS.with(|r| r.set(r.get() + 1));
+        if !with_title_bytes(p, n, texture_upload::bytes_all_zero) {
+            return false;
+        }
+        p += n;
+        piece = 0x1_0000;
+        if let Some((from, to, false)) = LAST_REGION.with(|r| r.get()) {
+            if (from..to).contains(&p) {
+                p = to;
+            }
+        }
+    }
+    true
+}
+
+/// Every subresource (D3D12 order) of a texture from the title's memory at `va`.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) unsafe fn subresources(va: usize, tex: &xg::Texture) -> Vec<Subresource> {
+    subresources_in(va, tex, None)
+}
+
+/// Every subresource (D3D12 order) of a texture from the title's memory at `va`, read through
+/// `pages` when it has a table of them.
+pub(super) unsafe fn subresources_in(va: usize, tex: &xg::Texture, pages: Option<&texture_upload::PageMap>) -> Vec<Subresource> {
+    let Some(tex) = tex.texels() else { return Vec::new() };
+    let c = &tex.chain;
+    let bpe = tex.bpe as usize;
+    if tex.depth > 0 {
+        return texture_upload::read(pages, va, tex.size() as usize, |mem| c.levels.iter().enumerate().map(|(i, l)| Subresource { depth: l.depth, rows: l.height, row_bytes: l.width * bpe, data: c.detile_volume(mem, i) }).collect());
+    }
+    let mut out = Vec::with_capacity(tex.array as usize * c.levels.len());
+    for s in 0..tex.array as usize {
+        texture_upload::read(pages, va + s * c.slice_bytes, c.slice_bytes, |slice| {
+            for (i, l) in c.levels.iter().enumerate() {
+                out.push(Subresource { depth: 1, rows: l.height, row_bytes: l.width * bpe, data: c.detile_level(slice, i, s) });
+            }
+        });
+    }
+    out
+}

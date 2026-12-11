@@ -1,0 +1,1037 @@
+use super::*;
+
+fn pressure_config() -> PressureAdmissionConfig {
+    PressureAdmissionConfig {
+        enabled: true,
+        low_basis_points: 7_000,
+        high_basis_points: 9_000,
+        max_sample_age_turns: 1,
+        max_evictions_per_turn: 3,
+        rehydrate_backoff_turns: 2,
+        max_rehydrate_backoff_turns: 8,
+    }
+}
+
+fn assert_shadow_blocks_restoration(
+    selected: &SelectedEvictionCandidate,
+    coordinator: &Arc<RestorationCoordinator<2, 8>>,
+    action: impl FnOnce(Arc<RestorationCoordinator<2, 8>>, EvictedBuildToken) + Send + 'static,
+) {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut worker = None;
+    let limits = EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    };
+    assert_eq!(preflight_exact_eviction_on(selected, 1, limits, coordinator, || {
+        let token = selected.candidate.build.eviction_token().unwrap();
+        let coordinator = coordinator.clone();
+        worker = Some(std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            action(coordinator, token);
+            done_tx.send(()).unwrap();
+        }));
+        started_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+    }), EvictionPreflight::Prepared);
+    done_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn pressure_admission_rejects_ambiguous_serial_horizons() {
+    let mut config = pressure_config();
+    config.max_sample_age_turns = PRESSURE_MAX_TURN_HORIZON;
+    config.rehydrate_backoff_turns = PRESSURE_MAX_TURN_HORIZON;
+    config.max_rehydrate_backoff_turns = PRESSURE_MAX_TURN_HORIZON;
+    assert!(PressureAdmission::new(config).is_some(), "the exact serial horizon was rejected");
+
+    let ambiguous = PRESSURE_MAX_TURN_HORIZON + 1;
+    let mut sample_age = pressure_config();
+    sample_age.max_sample_age_turns = ambiguous;
+    assert!(PressureAdmission::new(sample_age).is_none());
+    let mut initial_backoff = pressure_config();
+    initial_backoff.rehydrate_backoff_turns = ambiguous;
+    initial_backoff.max_rehydrate_backoff_turns = ambiguous;
+    assert!(PressureAdmission::new(initial_backoff).is_none());
+    let mut maximum_backoff = pressure_config();
+    maximum_backoff.max_rehydrate_backoff_turns = ambiguous;
+    assert!(PressureAdmission::new(maximum_backoff).is_none());
+}
+
+#[test]
+fn pressure_admission_maximum_cooldown_does_not_appear_expired() {
+    let mut config = pressure_config();
+    config.max_sample_age_turns = PRESSURE_MAX_TURN_HORIZON;
+    config.rehydrate_backoff_turns = PRESSURE_MAX_TURN_HORIZON;
+    config.max_rehydrate_backoff_turns = PRESSURE_MAX_TURN_HORIZON;
+    let mut state = PressureAdmission::new(config).unwrap();
+    assert_eq!(state.decide(0, Some(pressure_sample(0, 95))).max_evictions, 3);
+    assert!(state.decide(1, Some(pressure_sample(1, 60))).allow_rehydrate);
+    state.note_rehydrate_result(1, false);
+    assert!(!state.decide(2, Some(pressure_sample(2, 60))).allow_rehydrate,
+        "a maximum unambiguous cooldown appeared immediately expired");
+    assert!(!state.decide(PRESSURE_MAX_TURN_HORIZON,
+        Some(pressure_sample(PRESSURE_MAX_TURN_HORIZON, 60))).allow_rehydrate);
+    let retry = PRESSURE_MAX_TURN_HORIZON + 1;
+    assert!(state.decide(retry, Some(pressure_sample(retry, 60))).allow_rehydrate);
+}
+
+#[test]
+fn pressure_admission_hysteresis_bounds_each_eviction_turn() {
+    let mut state = PressureAdmission::new(pressure_config()).unwrap();
+    assert_eq!(state.decide(1, Some(pressure_sample(1, 85))), PressureDecision::default());
+    assert_eq!(state.decide(2, Some(pressure_sample(2, 90))).max_evictions, 3);
+    assert_eq!(state.decide(3, Some(pressure_sample(3, 85))).max_evictions, 3,
+        "falling below the high watermark churned the policy");
+    assert!(state.decide(4, Some(pressure_sample(4, 70))).allow_rehydrate);
+    assert!(state.decide(5, Some(pressure_sample(5, 85))).allow_rehydrate,
+        "rising above the low watermark churned the policy");
+    assert_eq!(state.decide(6, Some(pressure_sample(6, 90))).max_evictions, 3);
+}
+
+#[test]
+fn pressure_admission_charges_only_successful_evictions_within_a_turn() {
+    let mut state = PressureAdmission::new(pressure_config()).unwrap();
+    assert_eq!(state.decide(10, Some(pressure_sample(9, 95))).max_evictions, 3);
+    state.note_evictions(10, 0);
+    assert_eq!(state.evictions_succeeded, 0, "a failed attempt spent the success allowance");
+    state.note_evictions(10, 1);
+    assert_eq!(state.decide(10, Some(pressure_sample(10, 95))).max_evictions, 2);
+    state.note_evictions(10, 2);
+    assert_eq!(state.evictions_succeeded, 3,
+        "successful evictions did not exhaust the same-turn allowance");
+    state.note_evictions(9, 3);
+    assert_eq!(state.evictions_succeeded, 3,
+        "an out-of-turn result changed the current allowance");
+    assert_eq!(state.decide(11, Some(pressure_sample(11, 95))).max_evictions, 3,
+        "a new policy turn did not replenish its bounded allowance");
+}
+
+#[test]
+fn pressure_attempt_telemetry_accounts_shadow_and_eviction_outcomes_separately() {
+    let mut shadow = PressureObservation::default();
+    shadow.note_preflight(EvictionPreflight::Prepared);
+    shadow.note_preflight(EvictionPreflight::Busy);
+    assert_eq!((shadow.attempted, shadow.prepared, shadow.evicted), (2, 1, 0));
+    assert!(shadow.attempts_accounted());
+
+    let detached = PressureObservation { attempted: 2, evicted: 1, recent: 1, ..Default::default() };
+    assert!(detached.attempts_accounted());
+    assert!(!PressureObservation { attempted: 2, evicted: 1, ..Default::default() }.attempts_accounted());
+}
+
+#[test]
+fn pressure_admission_rejects_missing_invalid_and_stale_samples() {
+    let mut state = PressureAdmission::new(pressure_config()).unwrap();
+    assert_eq!(state.decide(1, Some(pressure_sample(1, 95))).max_evictions, 3);
+    assert_eq!(state.decide(2, None), PressureDecision::default());
+    assert_eq!(state.decide(2, Some(pressure_sample(1, 95))), PressureDecision::default());
+    assert_eq!(state.decide(4, Some(pressure_sample(2, 50))), PressureDecision::default());
+    let invalid = PressureSample {
+        observed_turn: 4,
+        segment: super::super::super::memory_report::Segment { usage: 95, budget: 0 },
+    };
+    assert_eq!(state.decide(4, Some(invalid)), PressureDecision::default());
+    assert_eq!(state.decide(5, Some(pressure_sample(5, 85))).max_evictions, 3,
+        "an unusable sample changed pressure state");
+
+    let mut disabled = PressureAdmission::new(PressureAdmissionConfig::default()).unwrap();
+    assert_eq!(disabled.decide(1, Some(pressure_sample(1, 100))), PressureDecision::default());
+}
+
+#[test]
+fn pressure_admission_freshness_is_conservative_across_turn_wrap() {
+    let mut state = PressureAdmission::new(pressure_config()).unwrap();
+    assert_eq!(state.decide(u64::MAX, Some(pressure_sample(0, 95))), PressureDecision::default(),
+        "a post-wrap sample was accepted before its turn");
+    assert_eq!(state.decide(u64::MAX, Some(pressure_sample(u64::MAX, 95))).max_evictions, 3);
+    assert_eq!(state.decide(0, Some(pressure_sample(0, 95))).max_evictions, 3,
+        "turn wrap did not advance the sample and eviction budget");
+    assert_eq!(state.decide(0, Some(pressure_sample(u64::MAX, 95))), PressureDecision::default(),
+        "a pre-wrap sample was accepted twice");
+    assert_eq!(state.decide(2, Some(pressure_sample(0, 95))), PressureDecision::default(),
+        "a wrapped sample older than the configured age was accepted");
+
+    let mut recovery = PressureAdmission::new(pressure_config()).unwrap();
+    assert_eq!(recovery.decide(u64::MAX - 2, Some(pressure_sample(u64::MAX - 2, 95))).max_evictions, 3);
+    assert!(recovery.decide(u64::MAX - 1, Some(pressure_sample(u64::MAX - 1, 60))).allow_rehydrate);
+    recovery.note_rehydrate_result(u64::MAX - 1, false);
+    assert!(!recovery.decide(u64::MAX, Some(pressure_sample(u64::MAX, 60))).allow_rehydrate);
+    assert!(recovery.decide(0, Some(pressure_sample(0, 60))).allow_rehydrate,
+        "rehydration backoff did not expire across turn wrap");
+}
+
+#[test]
+fn pressure_admission_backs_off_failures_and_resets_after_recovery() {
+    let mut state = PressureAdmission::new(pressure_config()).unwrap();
+    assert_eq!(state.decide(1, Some(pressure_sample(1, 95))).max_evictions, 3);
+    assert!(state.decide(2, Some(pressure_sample(2, 60))).allow_rehydrate);
+    state.note_rehydrate_result(2, false);
+    assert!(!state.decide(3, Some(pressure_sample(3, 60))).allow_rehydrate);
+    assert!(state.decide(4, Some(pressure_sample(4, 60))).allow_rehydrate);
+    state.note_rehydrate_result(4, false);
+    assert!(!state.decide(7, Some(pressure_sample(7, 60))).allow_rehydrate);
+    assert!(state.decide(8, Some(pressure_sample(8, 60))).allow_rehydrate);
+    state.note_rehydrate_result(8, true);
+    assert!(state.decide(9, Some(pressure_sample(9, 60))).allow_rehydrate);
+    state.note_rehydrate_result(9, false);
+    assert!(!state.decide(10, Some(pressure_sample(10, 60))).allow_rehydrate,
+        "a successful recovery did not reset the failure backoff");
+    assert!(state.decide(11, Some(pressure_sample(11, 60))).allow_rehydrate);
+    state.note_rehydration_complete();
+    assert_eq!(state.decide(12, Some(pressure_sample(12, 60))), PressureDecision::default());
+}
+
+#[test]
+fn pressure_observer_bounds_inspection_and_requeues_every_resident() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = [
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+    ];
+    let mut builds = Vec::new();
+    let mut recipes = Vec::new();
+    for value in &mut native {
+        let raw = value as *mut RebuildFakePso as usize;
+        let recipe = Recipe::new(move || raw);
+        let build = Arc::new(Build::new_keyed_kind(
+            recipe.initial_job(), false, None, Some(recipe.clone()), PipelineKind::Compute,
+        ));
+        let job = build.job.lock().unwrap().take().unwrap();
+        complete(&build, job());
+        builds.push(build);
+        recipes.push(recipe);
+    }
+    let queue = CandidateQueue::<Build, 4>::new();
+    for (build, last_use) in builds.iter().zip([99, 10, 20]) {
+        build.completed_frame.store(0, Ordering::Relaxed);
+        note_eviction_candidate_on(build, last_use, &queue);
+    }
+
+    let config = PressureAdmissionConfig {
+        enabled: true,
+        max_sample_age_turns: 1,
+        max_evictions_per_turn: 1,
+        ..PressureAdmissionConfig::default()
+    };
+    let limits = EvictionSelectionLimits {
+        max_scan: 3, max_select: 2, min_unused_frames: 10, min_resident_frames: 0,
+    };
+    let mut observer = PressureObserver::new(config, limits).unwrap();
+    let coordinator = RestorationCoordinator::<4, 4>::new(1).unwrap();
+    let positions = || (
+        queue.enqueue.load(Ordering::Relaxed), queue.dequeue.load(Ordering::Relaxed),
+    );
+
+    let before = positions();
+    let mut disabled = PressureObserver::new(PressureAdmissionConfig::default(), limits).unwrap();
+    assert_eq!(disabled.observe_on(&queue, 7, 100, Some(pressure_sample(7, 100))), PressureObservation::default());
+    assert_eq!(positions(), before, "a disabled observer touched the candidate journal");
+    assert_eq!(observer.observe_on(&queue, 8, 100, None), PressureObservation::default());
+    assert_eq!(positions(), before, "a missing sample touched the candidate journal");
+    let stale = PressureSample {
+        observed_turn: 7,
+        segment: super::super::super::memory_report::Segment { usage: 95, budget: 100 },
+    };
+    assert_eq!(observer.observe_on(&queue, 9, 100, Some(stale)), PressureObservation::default());
+    assert_eq!(positions(), before, "a stale sample touched the candidate journal");
+
+    let high = PressureSample {
+        observed_turn: 9,
+        segment: super::super::super::memory_report::Segment { usage: 95, budget: 100 },
+    };
+    let observed = observer.observe_exact_on(&queue, 10, 100, Some(high), &coordinator);
+    assert_eq!(positions(), (before.0 + 3, before.1 + 3), "an observed candidate was not requeued exactly once");
+    assert_eq!(observed, PressureObservation {
+        mode: PressureMode::Evicting,
+        scanned: 3,
+        eligible: 2,
+        deferred: 1,
+        discarded: 0,
+        requeue_saturated: 0,
+        attempted: 2,
+        prepared: 2,
+        ..Default::default()
+    });
+    assert!(observed.attempts_accounted());
+    assert_eq!((observer.scans_issued, observer.attempts_issued, observer.admission.evictions_succeeded),
+        (3, 2, 0), "scan, attempt, and success accounting were not independent");
+    assert!(builds.iter().all(|build| build.real.load(Ordering::Acquire) != 0));
+    assert!(builds.iter().all(|build| build.candidate_queued.load(Ordering::Acquire)));
+    assert!(builds.iter().all(|build| build.eviction_token().is_none()));
+    assert!(coordinator.evicted.records(4).is_empty());
+
+    let same_turn = PressureSample {
+        observed_turn: 10,
+        segment: super::super::super::memory_report::Segment { usage: 95, budget: 100 },
+    };
+    assert_eq!(observer.observe_on(&queue, 10, 100, Some(same_turn)), PressureObservation {
+        mode: PressureMode::Evicting, ..Default::default()
+    }, "a second sample replenished the same-turn scan or attempt allowance");
+
+    // Deterministically model producers consuming every freed slot between drain and requeue.
+    // The observer must retain exact candidates instead of clearing their queued identity.
+    let fillers: Vec<_> = (0..3).map(|_| Arc::new(Build::new(Box::new(|| 0), false))).collect();
+    let next = PressureSample {
+        observed_turn: 11,
+        segment: super::super::super::memory_report::Segment { usage: 95, budget: 100 },
+    };
+    let saturated = observer.observe_on_after_drain(&queue, 11, 100, Some(next), || {
+        for filler in &fillers {
+            assert!(queue.push(Arc::downgrade(filler)).is_ok());
+        }
+    });
+    assert_eq!(saturated, PressureObservation {
+        mode: PressureMode::Evicting,
+        scanned: 3,
+        eligible: 2,
+        deferred: 1,
+        discarded: 0,
+        requeue_saturated: 2,
+        ..Default::default()
+    });
+    assert_eq!(observer.held.len(), 2);
+    assert!(observer.held.iter().all(|candidate| candidate.build.upgrade()
+        .is_some_and(|build| build.candidate_queued.load(Ordering::Acquire))));
+    let blocked = observer.observe_on(&queue, 12, 100, None);
+    assert_eq!(blocked.requeue_saturated, 2);
+    assert_eq!(blocked.scanned, 0, "a saturated conservation backlog allowed another drain");
+    let crossing = observer.held[0].build.upgrade().unwrap();
+    let crossing_recipe = crossing.recipe.as_ref().unwrap().clone();
+    assert!(matches!(crossing_recipe.begin_rebuild(), RebuildTurn::Leader));
+    let before_crossing_bind = positions();
+    note_eviction_candidate_on(&crossing, 100, &queue);
+    assert_eq!(positions(), before_crossing_bind, "a crossing bind duplicated the held identity");
+
+    let mut seen = HashSet::new();
+    for _ in 0..2 {
+        let build = queue.pop().unwrap().upgrade().unwrap();
+        if builds.iter().any(|expected| Arc::ptr_eq(expected, &build)) {
+            assert!(seen.insert(Arc::as_ptr(&build) as usize));
+        }
+    }
+    let recovered = observer.observe_on(&queue, 13, 100, None);
+    assert_eq!(recovered.requeue_saturated, 0);
+    assert!(observer.held.is_empty());
+    crossing_recipe.finish_rebuild(RebuildResult::Failed);
+    drop(crossing);
+    drop(crossing_recipe);
+    for _ in 0..4 {
+        let build = queue.pop().unwrap().upgrade().unwrap();
+        if builds.iter().any(|expected| Arc::ptr_eq(expected, &build)) {
+            assert!(seen.insert(Arc::as_ptr(&build) as usize), "observation duplicated a journal record");
+        }
+    }
+    assert_eq!(seen.len(), 3);
+    assert!(queue.pop().is_none());
+    for build in &builds {
+        build.candidate_queued.store(false, Ordering::Release);
+    }
+
+    let finals: Vec<_> = builds.iter().map(|build| build.real.swap(0, Ordering::AcqRel)).collect();
+    drop(builds);
+    drop(recipes);
+    for raw in finals {
+        release(raw);
+    }
+    assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+}
+
+#[test]
+fn exact_eviction_preflight_aborts_without_mutating_the_resident_pipeline() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let raw = &mut native as *mut RebuildFakePso as usize;
+    let recipe = Recipe::new(move || raw);
+    let build = completed_recipe_build(&recipe);
+    build.completed_frame.store(1, Ordering::Relaxed);
+    build.last_use_frame.store(2, Ordering::Relaxed);
+    let selected = selected_candidate(&build);
+    let coordinator = RestorationCoordinator::<1, 1>::new(1).unwrap();
+    let limits = EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 10, min_resident_frames: 10,
+    };
+
+    assert_eq!(preflight_exact_eviction_on(&selected, 100, limits, &coordinator, || {}),
+        EvictionPreflight::Prepared);
+    assert_eq!(build.real.load(Ordering::Acquire), raw);
+    assert!(build.eviction_token().is_none());
+    assert!(coordinator.evicted.records(1).is_empty());
+    assert_eq!(recipe.pin_with_residency(raw).1, Residency::Resident);
+    assert_eq!(native.refs.load(Ordering::Relaxed), 2);
+
+    let panic_coordinator = RestorationCoordinator::<1, 1>::new(2).unwrap();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = preflight_exact_eviction_on(&selected, 100, limits, &panic_coordinator, || panic!("hook"));
+    })).is_err());
+    assert!(build.eviction_token().is_none());
+    assert!(panic_coordinator.evicted.records(1).is_empty());
+    assert_eq!(recipe.pin_with_residency(raw).1, Residency::Resident);
+
+    let pin = recipe.pin_with_residency(raw).0.unwrap();
+    let existing = coordinator.install_eviction(&build, pin.ledger_identity()).unwrap().commit();
+    assert_eq!(preflight_exact_eviction_on(&selected, 100, limits, &coordinator, || {}),
+        EvictionPreflight::Busy);
+    assert!(build.eviction_token().is_some_and(|token| token.exact(&existing)));
+    assert!(build.clear_eviction_token(&existing));
+    assert!(coordinator.evicted.finish(&existing, EvictedBuildState::Poisoned));
+    assert!(coordinator.evicted.retire(&existing));
+    drop(pin);
+
+    build.last_use_frame.store(100, Ordering::Relaxed);
+    assert_eq!(preflight_exact_eviction_on(&selected, 100, limits, &coordinator, || {}),
+        EvictionPreflight::Recent);
+    build.last_use_frame.store(2, Ordering::Relaxed);
+    assert_eq!(preflight_exact_eviction_on(&selected, 100, limits, &coordinator, || {
+        assert!(matches!(recipe.begin_rebuild(), RebuildTurn::Leader));
+    }),
+        EvictionPreflight::Busy);
+    recipe.finish_rebuild(RebuildResult::Failed);
+    assert_eq!(preflight_exact_eviction_on(&selected, 100, limits, &coordinator, || {
+        build.owners.store(0, Ordering::Release);
+    }),
+        EvictionPreflight::Released);
+
+    release(build.real.swap(0, Ordering::AcqRel));
+    drop(selected); drop(build); drop(recipe);
+    assert_eq!(native.refs.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn every_restoration_admission_path_waits_for_shadow_cleanup() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let raw = &mut native as *mut RebuildFakePso as usize;
+    let recipe = Recipe::new(move || raw);
+    let build = completed_recipe_build(&recipe);
+    let selected = selected_candidate(&build);
+    let coordinator = Arc::new(RestorationCoordinator::<2, 8>::new(1).unwrap());
+
+    assert_shadow_blocks_restoration(&selected, &coordinator,
+        |coordinator, token| { let _ = coordinator.refuse_rehydrate(&token); });
+    let _ = coordinator.reconcile(8);
+    assert_shadow_blocks_restoration(&selected, &coordinator,
+        |coordinator, token| { let _ = coordinator.queue_rehydrate(
+            &token, RehydratePriority::Background, true); });
+    let _ = coordinator.reconcile(8);
+    assert_shadow_blocks_restoration(&selected, &coordinator,
+        |coordinator, token| { let q = BuildQueue::new(); q.shutdown();
+            let _ = coordinator.request_exact_on(&token, RehydratePriority::Foreground, &q); });
+    let _ = coordinator.reconcile(8);
+    assert_shadow_blocks_restoration(&selected, &coordinator,
+        |coordinator, _| { let _ = coordinator.retries(1); });
+
+    release(build.real.swap(0, Ordering::AcqRel));
+    drop(selected); drop(build); drop(recipe);
+    assert_eq!(native.refs.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn exact_eviction_preflight_rejects_generation_change_after_install() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut first = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let mut second = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let first_raw = &mut first as *mut RebuildFakePso as usize;
+    let second_raw = &mut second as *mut RebuildFakePso as usize;
+    let source = Arc::new(AtomicUsize::new(first_raw));
+    let recipe = Recipe::new({ let source = source.clone(); move || source.load(Ordering::Acquire) });
+    let build = completed_recipe_build(&recipe);
+    let selected = selected_candidate(&build);
+    build.candidate_queued.store(true, Ordering::Release);
+    let coordinator = RestorationCoordinator::<1, 1>::new(1).unwrap();
+    let limits = EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    };
+
+    let candidate = match detach_exact_eviction_on(selected, 1, limits, &coordinator, || {
+        source.store(second_raw, Ordering::Release);
+        build.completed_frame.store(1, Ordering::Relaxed);
+        assert!(matches!(rebuild_once(&build), Some(RebuildResult::Published { generation: 2 })));
+    }, || {}) {
+        ExactDetachAttempt::Aborted(EvictionPreflight::Changed, candidate) => candidate,
+        _ => panic!("generation crossing did not abort exact detachment"),
+    };
+    assert_eq!(build.real.load(Ordering::Acquire), second_raw);
+    assert!(build.eviction_token().is_none());
+    assert!(coordinator.evicted.records(1).is_empty());
+    assert_eq!((first.refs.load(Ordering::Relaxed), second.refs.load(Ordering::Relaxed)), (0, 2));
+    let queue = CandidateQueue::<Build, 2>::new();
+    assert!(candidate.try_requeue_on(&queue).is_ok());
+    assert!(queue.pop().unwrap().upgrade().is_some());
+    assert!(queue.pop().is_none(), "aborted candidate was requeued more than once");
+    build.candidate_queued.store(false, Ordering::Release);
+
+    release(build.real.swap(0, Ordering::AcqRel));
+    drop(build); drop(recipe);
+    assert_eq!((first.refs.load(Ordering::Relaxed), second.refs.load(Ordering::Relaxed)), (0, 0));
+}
+
+#[test]
+fn detached_exact_eviction_unwind_retires_owners_outside_every_lock() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_reenter_release as usize];
+    let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let raw = &mut native as *mut RebuildFakePso as usize;
+    let recipe = Recipe::new(move || raw);
+    let build = completed_recipe_build(&recipe);
+    let coordinator = RestorationCoordinator::<1, 1>::new(1).unwrap();
+    let probe = EvictionReleaseProbe {
+        done: &build.done,
+        rebuild: &recipe.0.rebuild,
+        generation: &recipe.0.generation,
+        admission: &coordinator.admission,
+        timestamp_access: &build.eviction_timestamp_access,
+        observer: std::ptr::null(),
+        pressure_stats: std::ptr::null(),
+    };
+    EVICTION_RELEASE_PROBE.with(|address| address.set(&probe as *const _ as usize));
+    let limits = EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    };
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ExactDetachAttempt::Detached(_detached) = detach_exact_eviction_on(
+            selected_candidate(&build), 1, limits, &coordinator, || {}, || {},
+        ) else { panic!("exact detachment aborted") };
+        panic!("drop detached owners during unwind");
+    }));
+    EVICTION_RELEASE_PROBE.with(|address| address.set(0));
+    assert!(panicked.is_err());
+    assert_eq!(native.refs.load(Ordering::Relaxed), 0);
+    let token = build.eviction_token().unwrap();
+    assert!(build.clear_eviction_token(&token));
+    assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+    assert!(coordinator.evicted.retire(&token));
+}
+
+#[test]
+fn pressure_lifecycle_distinguishes_detach_retirement_and_final_generation_release() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_reenter_release as usize];
+    let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let raw = &mut native as *mut RebuildFakePso as usize;
+    let recipe = Recipe::new(move || raw);
+    let build = completed_recipe_build(&recipe);
+    let retained = recipe.pin_with_residency(raw).0.unwrap();
+    let coordinator = RestorationCoordinator::<1, 1>::new(1).unwrap();
+    let limits = EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    };
+    let ExactDetachAttempt::Detached(detached) = detach_exact_eviction_on(
+        selected_candidate(&build), 1, limits, &coordinator, || {}, || {},
+    ) else { panic!("exact detachment aborted") };
+    let stats = Arc::new(PipelinePressureCounters::default());
+    let probe = EvictionReleaseProbe {
+        done: &build.done,
+        rebuild: &recipe.0.rebuild,
+        generation: &recipe.0.generation,
+        admission: &coordinator.admission,
+        timestamp_access: &build.eviction_timestamp_access,
+        observer: std::ptr::null(),
+        pressure_stats: Arc::as_ptr(&stats),
+    };
+    EVICTION_RELEASE_PROBE.with(|address| address.set(&probe as *const _ as usize));
+    detached.retire_pressure(stats.clone());
+    assert_eq!(stats.snapshot(), PipelinePressureStats {
+        publications_detached: 1,
+        policy_owner_retirements: 1,
+        ..Default::default()
+    });
+    let line = pressure_observation_line(PressureObservation {
+        policy: PressurePolicyMode::Active,
+        mode: PressureMode::Evicting,
+        evicted: 1,
+        attempted: 1,
+        ..Default::default()
+    }, stats.snapshot());
+    assert!(line.ends_with(
+        "cumulative: 1 detached, 1 policy owners retired, 0 generation owners released, 0 restoration attempts (0 succeeded, 0 failed)"
+    ), "pressure line did not snapshot lifecycle counters after owner retirement: {line}");
+    assert_eq!(native.refs.load(Ordering::Relaxed), 1,
+        "policy retirement released a generation still retained by recorded work");
+    drop(retained);
+    assert_eq!(stats.generation_owners_released.load(Ordering::Relaxed), 1);
+    assert_eq!(native.refs.load(Ordering::Relaxed), 0);
+    EVICTION_RELEASE_PROBE.with(|address| address.set(0));
+
+    let token = build.eviction_token().unwrap();
+    assert!(build.clear_eviction_token(&token));
+    assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+    assert!(coordinator.evicted.retire(&token));
+}
+
+#[test]
+fn exact_eviction_preflight_reports_full_ledger_and_timestamp_crossing() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let raw = &mut native as *mut RebuildFakePso as usize;
+    let recipe = Recipe::new(move || raw);
+    let build = completed_recipe_build(&recipe);
+    let selected = selected_candidate(&build);
+    let coordinator = RestorationCoordinator::<1, 1>::new(1).unwrap();
+    let occupied_build = ledger_build();
+    let occupied = coordinator.reserve_eviction(&occupied_build, ledger_native(9)).unwrap().arm_detach().unwrap();
+    let limits = EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    };
+    assert_eq!(preflight_exact_eviction_on(&selected, 10, limits, &coordinator, || {}),
+        EvictionPreflight::LedgerFull);
+    assert!(coordinator.evicted.finish(&occupied, EvictedBuildState::Poisoned));
+    assert!(coordinator.evicted.retire(&occupied));
+
+    let candidate = match detach_exact_eviction_on(selected, 10, limits, &coordinator, || {
+        build.last_use_frame.store(1, Ordering::Relaxed);
+    }, || {}) {
+        ExactDetachAttempt::Aborted(EvictionPreflight::Recent, candidate) => candidate,
+        _ => panic!("timestamp crossing did not abort exact detachment"),
+    };
+    assert!(build.eviction_token().is_none());
+    assert!(coordinator.evicted.records(1).is_empty());
+    drop(candidate);
+
+    release(build.real.swap(0, Ordering::AcqRel));
+    drop(build); drop(recipe);
+    assert_eq!(native.refs.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn saturated_pressure_backlog_does_not_retain_a_released_native_pipeline() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let raw = &mut native as *mut RebuildFakePso as usize;
+    let recipe = Recipe::new(move || raw);
+    let build = Arc::new(Build::new_keyed_kind(
+        recipe.initial_job(), false, None, Some(recipe.clone()), PipelineKind::Compute,
+    ));
+    let job = build.job.lock().unwrap().take().unwrap();
+    complete(&build, job());
+    let queue = CandidateQueue::<Build, 2>::new();
+    note_eviction_candidate_on(&build, 0, &queue);
+    let fillers = [Arc::new(Build::new(Box::new(|| 0), false)),
+        Arc::new(Build::new(Box::new(|| 0), false))];
+    let config = PressureAdmissionConfig {
+        enabled: true, max_evictions_per_turn: 1, ..PressureAdmissionConfig::default()
+    };
+    let mut observer = PressureObserver::new(config, EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    }).unwrap();
+    let saturated = observer.observe_on_after_drain(&queue, 1, 1, Some(pressure_sample(1, 100)), || {
+        for filler in &fillers {
+            assert!(queue.push(Arc::downgrade(filler)).is_ok());
+        }
+    });
+    assert_eq!(saturated.requeue_saturated, 1);
+    assert_eq!(observer.held.len(), 1);
+
+    build.owners.store(0, Ordering::Release);
+    release(build.real.swap(0, Ordering::AcqRel));
+    drop(build);
+    drop(recipe);
+    assert_eq!(native.refs.load(Ordering::Relaxed), 0, "weak backlog retained the native generation");
+    assert!(observer.held[0].build.upgrade().is_none());
+    let expired = observer.observe_on(&queue, 2, 1, None);
+    assert_eq!((expired.requeue_saturated, expired.discarded), (0, 1));
+    assert!(observer.held.is_empty(), "an expired weak identity remained backlogged");
+}
+
+#[test]
+fn pressure_observer_reports_every_popped_invalid_record() {
+    let queue = CandidateQueue::<Build, 4>::new();
+    let dead = Arc::new(Build::new(Box::new(|| 0), false));
+    assert!(queue.push(Arc::downgrade(&dead)).is_ok());
+    drop(dead);
+    let nonresident = Arc::new(Build::new_keyed_kind(
+        Box::new(|| 0), false, None, None, PipelineKind::Compute,
+    ));
+    nonresident.candidate_queued.store(true, Ordering::Release);
+    assert!(queue.push(Arc::downgrade(&nonresident)).is_ok());
+    let config = PressureAdmissionConfig {
+        enabled: true, max_evictions_per_turn: 2, ..PressureAdmissionConfig::default()
+    };
+    let mut observer = PressureObserver::new(config, EvictionSelectionLimits {
+        max_scan: 2, max_select: 2, min_unused_frames: 0, min_resident_frames: 0,
+    }).unwrap();
+    assert_eq!(observer.observe_on(&queue, 1, 1, Some(pressure_sample(1, 100))), PressureObservation {
+        mode: PressureMode::Evicting,
+        scanned: 2,
+        eligible: 0,
+        deferred: 1,
+        discarded: 1,
+        requeue_saturated: 0,
+        ..Default::default()
+    });
+    assert!(queue.pop().unwrap().upgrade().is_some());
+}
+
+#[test]
+fn pressure_observer_discards_an_injected_ineligible_record_once() {
+    let queue = CandidateQueue::<Build, 2>::new();
+    let injected = Arc::new(Build::new_keyed_kind(
+        Box::new(|| 0), false, None, None, PipelineKind::ConsoleListCompute,
+    ));
+    injected.candidate_queued.store(true, Ordering::Release);
+    assert!(queue.push(Arc::downgrade(&injected)).is_ok());
+    let config = PressureAdmissionConfig {
+        enabled: true, max_evictions_per_turn: 1, ..PressureAdmissionConfig::default()
+    };
+    let mut observer = PressureObserver::new(config, EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    }).unwrap();
+
+    assert_eq!(observer.observe_on(&queue, 1, 1, Some(pressure_sample(1, 100))), PressureObservation {
+        mode: PressureMode::Evicting,
+        scanned: 1,
+        discarded: 1,
+        ..Default::default()
+    });
+    assert!(!injected.candidate_queued.load(Ordering::Acquire));
+    assert!(queue.pop().is_none());
+    assert!(observer.held.is_empty());
+    assert_eq!(observer.observe_on(&queue, 2, 1, Some(pressure_sample(2, 100))).scanned, 0,
+        "the observer requeued an ineligible identity");
+}
+
+#[test]
+fn rejected_pressure_turns_do_not_replenish_observer_work() {
+    let queue = CandidateQueue::<Build, 2>::new();
+    let nonresident = Arc::new(Build::new_keyed_kind(
+        Box::new(|| 0), false, None, None, PipelineKind::Compute,
+    ));
+    nonresident.candidate_queued.store(true, Ordering::Release);
+    assert!(queue.push(Arc::downgrade(&nonresident)).is_ok());
+    let config = PressureAdmissionConfig {
+        enabled: true, max_sample_age_turns: 2, max_evictions_per_turn: 1,
+        ..PressureAdmissionConfig::default()
+    };
+    let mut observer = PressureObserver::new(config, EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    }).unwrap();
+
+    assert_eq!(observer.observe_on(&queue, 10, 1, Some(pressure_sample(8, 100))).scanned, 1);
+    let positions = (queue.enqueue.load(Ordering::Relaxed), queue.dequeue.load(Ordering::Relaxed));
+    assert_eq!(observer.observe_on(&queue, 9, 1, Some(pressure_sample(9, 100))).scanned, 0,
+        "a backward policy turn with a forward sample replenished scan work");
+    assert_eq!(observer.observe_on(&queue, 11, 1, None).scanned, 0,
+        "a missing sample replenished scan work");
+    assert_eq!(observer.observe_on(&queue, 10, 1, Some(pressure_sample(10, 100))).scanned, 0,
+        "a later valid sample replenished an already-consumed policy turn");
+    assert_eq!((queue.enqueue.load(Ordering::Relaxed), queue.dequeue.load(Ordering::Relaxed)), positions);
+    assert_eq!((observer.work_budget_turn, observer.scans_issued), (Some(10), 1));
+
+    assert!(queue.pop().unwrap().upgrade().is_some());
+    nonresident.candidate_queued.store(false, Ordering::Release);
+}
+
+#[test]
+fn pressure_observer_work_replenishes_once_across_turn_wrap() {
+    let queue = CandidateQueue::<Build, 2>::new();
+    let nonresident = Arc::new(Build::new_keyed_kind(
+        Box::new(|| 0), false, None, None, PipelineKind::Compute,
+    ));
+    nonresident.candidate_queued.store(true, Ordering::Release);
+    assert!(queue.push(Arc::downgrade(&nonresident)).is_ok());
+    let config = PressureAdmissionConfig {
+        enabled: true, max_evictions_per_turn: 1, ..PressureAdmissionConfig::default()
+    };
+    let mut observer = PressureObserver::new(config, EvictionSelectionLimits {
+        max_scan: 1, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,
+    }).unwrap();
+
+    assert_eq!(observer.observe_on(&queue, u64::MAX, 1,
+        Some(pressure_sample(u64::MAX, 100))).scanned, 1);
+    assert_eq!(observer.observe_on(&queue, 0, 1, Some(pressure_sample(0, 100))).scanned, 1,
+        "the serial turn wrap did not replenish work");
+    let positions = (queue.enqueue.load(Ordering::Relaxed), queue.dequeue.load(Ordering::Relaxed));
+    assert_eq!(observer.observe_on(&queue, 0, 1, Some(pressure_sample(0, 100))).scanned, 0,
+        "the wrapped turn replenished work more than once");
+    assert_eq!((queue.enqueue.load(Ordering::Relaxed), queue.dequeue.load(Ordering::Relaxed)), positions);
+    assert_eq!((observer.work_budget_turn, observer.scans_issued), (Some(0), 1));
+
+    assert!(queue.pop().unwrap().upgrade().is_some());
+    nonresident.candidate_queued.store(false, Ordering::Release);
+}
+
+#[test]
+fn host_ram_pressure_triggers_batch_eviction_wall_clock_age_and_pin_guard() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = [
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+    ];
+    let queue = CandidateQueue::<Build, 8>::new();
+    let mut builds = Vec::new();
+    let mut recipes = Vec::new();
+    for (idx, value) in native.iter_mut().enumerate() {
+        let raw = value as *mut RebuildFakePso as usize;
+        let recipe = Recipe::new(move || raw);
+        let kind = if idx == 3 { PipelineKind::Graphics } else { PipelineKind::Compute };
+        let build = completed_recipe_build_as(&recipe, kind);
+        if idx == 3 {
+            build.evictable_graphics.store(true, Ordering::Release);
+        }
+        build.completed_frame.store(1, Ordering::Relaxed);
+        build.completed_secs.store(10, Ordering::Relaxed);
+        build.last_use_frame.store(2, Ordering::Relaxed);
+        build.last_use_secs.store(10, Ordering::Relaxed);
+        note_eviction_candidate_identity_on(&build, &queue);
+        builds.push(build);
+        recipes.push(recipe);
+    }
+
+    // Pin build[0] as if referenced by a recorded/in-flight command list.
+    let in_flight_pin = recipes[0]
+        .pin_with_residency(builds[0].real.load(Ordering::Acquire))
+        .0
+        .unwrap();
+
+    // Mark build[1] recently used (within 8-frame floor even though 100 s elapsed).
+    builds[1].last_use_frame.store(16, Ordering::Relaxed);
+
+    let config = PressureAdmissionConfig {
+        enabled: true,
+        max_sample_age_turns: 0,
+        max_evictions_per_turn: 4,
+        ..Default::default()
+    };
+    let limits = EvictionSelectionLimits {
+        max_scan: 8,
+        max_select: 8,
+        min_unused_frames: 600,
+        min_resident_frames: 60,
+    };
+    let clock = EvictionClockPolicy {
+        min_unused_secs: 60,
+        min_unused_floor_frames: 8,
+        min_resident_secs: 30,
+        skip_pinned: true,
+        allow_stalled_wall_clock_emergency: false,
+    };
+    let host_ram = HostRamPressureConfig {
+        enabled: true,
+        avail_phys_enter_bytes: 2048 << 20,
+        avail_phys_exit_bytes: 3072 << 20,
+        sys_commit_enter_bp: 8_500,
+        sys_commit_exit_bp: 7_500,
+    };
+    let mut observer = PressureObserver::new(config, limits)
+        .unwrap()
+        .with_clock_policy(clock)
+        .with_host_ram(host_ram);
+    let coordinator = RestorationCoordinator::<8, 8>::new(1).unwrap();
+
+    // Local VRAM is low (50%), but host avail_phys (1024 MB) is below 2048 MB -> Evicting!
+    // Only 20 frames elapsed (<< 600), but 100 s elapsed (>= 60 s idle, >= 30 s resident, >= 8 frame floor).
+    let low_vram = Some(pressure_sample(1, 50));
+    let low_phys = Some(HostRamSample {
+        avail_phys: 1024 << 20,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    });
+    let (obs, detached) = observer.evict_exact_batch_on(
+        &queue, 1, 20, 110, low_vram, low_phys, &coordinator,
+    );
+    assert_eq!(obs.mode, PressureMode::Evicting);
+    // build[0] skipped as Busy (in-flight pin), build[1] deferred (recent frame floor),
+    // build[2] (Compute) and build[3] (translated Graphics) both evicted in one batch!
+    assert_eq!(obs.evicted, 2, "expected compute + translated graphics batch eviction: {obs:?}");
+    assert_eq!(obs.busy, 1, "expected in-flight pinned PSO to abort as Busy: {obs:?}");
+    assert_eq!(detached.len(), 2);
+    assert_ne!(builds[0].real.load(Ordering::Acquire), 0, "pinned PSO must not be evicted");
+    assert_ne!(builds[1].real.load(Ordering::Acquire), 0, "recently used PSO must not be evicted");
+    assert_eq!(builds[2].real.load(Ordering::Acquire), 0, "idle compute PSO must be evicted");
+    assert_eq!(builds[3].real.load(Ordering::Acquire), 0, "idle translated graphics PSO must be evicted");
+    assert_eq!(builds[2].evicted_at_secs.load(Ordering::Relaxed), 110);
+    assert_eq!(builds[3].evicted_at_secs.load(Ordering::Relaxed), 110);
+
+    // Adaptive backoff on quick rehydrate misses doubles idle thresholds up to cap.
+    assert!(!observer.note_quick_rehydrate_misses(1));
+    assert!(observer.note_quick_rehydrate_misses(2));
+    assert_eq!(observer.clock.min_unused_secs, 120);
+    assert_eq!(observer.limits.min_unused_frames, 1200);
+    assert!(observer.note_quick_rehydrate_misses(4));
+    assert_eq!(observer.clock.min_unused_secs, 240);
+    assert_eq!(observer.limits.min_unused_frames, 2400);
+    assert!(observer.note_quick_rehydrate_misses(6));
+    assert_eq!(observer.clock.min_unused_secs, 300);
+
+    // Host RAM recovery with hysteresis: 2500 MB stays Evicting, 3500 MB enters Rehydrating.
+    let mid_phys = Some(HostRamSample {
+        avail_phys: 2500 << 20,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    });
+    assert_eq!(
+        observer.admission.decide_with_host_ram(2, Some(pressure_sample(2, 50)), mid_phys).max_evictions,
+        4,
+        "hysteresis should hold Evicting between enter and exit thresholds"
+    );
+    let ok_phys = Some(HostRamSample {
+        avail_phys: 3500 << 20,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    });
+    assert!(
+        observer.admission.decide_with_host_ram(3, Some(pressure_sample(3, 50)), ok_phys).allow_rehydrate,
+        "recovering above host-RAM exit threshold should transition to Rehydrating"
+    );
+
+    // Clean up all fake COM owners and tokens.
+    for owner in detached {
+        owner.retire();
+    }
+    drop(in_flight_pin);
+    for build in &builds {
+        if let Some(token) = build.eviction_token() {
+            assert!(build.clear_eviction_token(&token));
+            assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+            assert!(coordinator.evicted.retire(&token));
+        }
+        build.candidate_queued.store(false, Ordering::Release);
+        release(build.real.swap(0, Ordering::AcqRel));
+    }
+    drop(builds);
+    drop(recipes);
+    assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+}
+
+#[test]
+fn stalled_frame_wall_clock_aging_does_not_evict_recently_used_psos() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = [
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+    ];
+    let queue = CandidateQueue::<Build, 8>::new();
+    let mut builds = Vec::new();
+    let mut recipes = Vec::new();
+    for value in &mut native {
+        let raw = value as *mut RebuildFakePso as usize;
+        let recipe = Recipe::new(move || raw);
+        let build = completed_recipe_build_as(&recipe, PipelineKind::Compute);
+        note_eviction_candidate_identity_on(&build, &queue);
+        builds.push(build);
+        recipes.push(recipe);
+    }
+
+    // build[0]: used and completed on stalled frame 100 (0 presents elapsed).
+    builds[0].completed_frame.store(100, Ordering::Relaxed);
+    builds[0].completed_secs.store(10, Ordering::Relaxed);
+    builds[0].last_use_frame.store(100, Ordering::Relaxed);
+    builds[0].last_use_secs.store(10, Ordering::Relaxed);
+
+    // build[1]: used 4 frames ago (within 8-frame floor).
+    builds[1].completed_frame.store(90, Ordering::Relaxed);
+    builds[1].completed_secs.store(10, Ordering::Relaxed);
+    builds[1].last_use_frame.store(96, Ordering::Relaxed);
+    builds[1].last_use_secs.store(10, Ordering::Relaxed);
+
+    // build[2]: used 20 frames before frame 100 (well under 600-frame limit), then frame 100 stalls.
+    builds[2].completed_frame.store(50, Ordering::Relaxed);
+    builds[2].completed_secs.store(10, Ordering::Relaxed);
+    builds[2].last_use_frame.store(80, Ordering::Relaxed);
+    builds[2].last_use_secs.store(10, Ordering::Relaxed);
+
+    let config = PressureAdmissionConfig {
+        enabled: true,
+        max_sample_age_turns: 0,
+        max_evictions_per_turn: 4,
+        ..Default::default()
+    };
+    let limits = EvictionSelectionLimits {
+        max_scan: 8,
+        max_select: 8,
+        min_unused_frames: 600,
+        min_resident_frames: 60,
+    };
+    let clock = EvictionClockPolicy {
+        min_unused_secs: 60,
+        min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+        min_resident_secs: 30,
+        skip_pinned: true,
+        allow_stalled_wall_clock_emergency: false,
+    };
+    let host_ram = HostRamPressureConfig {
+        enabled: true,
+        avail_phys_enter_bytes: 2048 << 20,
+        avail_phys_exit_bytes: 3072 << 20,
+        sys_commit_enter_bp: 8_500,
+        sys_commit_exit_bp: 7_500,
+    };
+    let mut observer = PressureObserver::new(config, limits)
+        .unwrap()
+        .with_clock_policy(clock)
+        .with_host_ram(host_ram);
+    let coordinator = RestorationCoordinator::<8, 8>::new(1).unwrap();
+
+    let low_phys = Some(HostRamSample {
+        avail_phys: 1024 << 20,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    });
+
+    // Turn 1 at frame 100, t=20 s (10 s age < 60 s): nothing evicted, records frame 100.
+    let (obs1, detached1) = observer.evict_exact_batch_on(
+        &queue, 1, 100, 20, Some(pressure_sample(1, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs1.evicted, 0);
+    assert!(detached1.is_empty());
+
+    // Turn 2 at frame 100, t=140 s (120 s stalled on frame 100, 0 presents elapsed!):
+    // Normal host-RAM pressure (1024 MiB >= 256 MiB critical) must NOT evict ANY of these PSOs.
+    let (obs2, detached2) = observer.evict_exact_batch_on(
+        &queue, 2, 100, 140, Some(pressure_sample(2, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs2.evicted, 0, "120 s stalled frame must not evict recently-used PSOs: {obs2:?}");
+    assert!(detached2.is_empty());
+    assert!(builds.iter().all(|b| b.real.load(Ordering::Acquire) != 0));
+
+    // Even on a fresh observer seeing t=140 s on its first turn at frame 100, PSOs used or
+    // completed within the 8-frame floor (build[0] at 0f, build[1] at 4f) are NOT eligible.
+    assert!(!candidate_is_old_enough(100, 140, 100, 100, 10, 10, limits, clock));
+    assert!(!candidate_is_old_enough(100, 140, 96, 90, 10, 10, limits, clock));
+    // A PSO rehydrated on frame 100 (`resident_frames == 0`) cannot be evicted on frame 100 either,
+    // even if its `last_use_frame` were older than 8 frames.
+    assert!(!candidate_is_old_enough(100, 140, 50, 100, 10, 10, limits, clock));
+
+    // Once frames actually advance past the 8-frame floor (frame 112), wall-clock aging resumes
+    // and evicts idle pipelines cleanly.
+    let (obs3, detached3) = observer.evict_exact_batch_on(
+        &queue, 3, 112, 150, Some(pressure_sample(3, 50)), low_phys, &coordinator,
+    );
+    assert_eq!(obs3.evicted, 3, "advancing >= 8 frames should re-enable wall-clock eviction: {obs3:?}");
+    assert_eq!(detached3.len(), 3);
+
+    // Critical host-memory emergency (< 256 MiB available physical RAM or >= 95% commit) still
+    // permits wall-clock-only fallback during a stalled frame to prevent OOM.
+    assert!(is_critical_host_emergency(Some(HostRamSample {
+        avail_phys: CRITICAL_HOST_PHYS_BYTES - 1,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    })));
+    assert!(is_critical_host_emergency(Some(HostRamSample {
+        avail_phys: 2048 << 20,
+        commit_used: 23_000 << 20,
+        commit_limit: 24_000 << 20,
+    })));
+    assert!(!is_critical_host_emergency(low_phys));
+    let emergency_clock = effective_clock_for_turn(clock, true, true);
+    assert!(candidate_is_old_enough(100, 140, 100, 100, 10, 10, limits, emergency_clock));
+
+    for owner in detached3 {
+        owner.retire();
+    }
+    for build in &builds {
+        if let Some(token) = build.eviction_token() {
+            assert!(build.clear_eviction_token(&token));
+            assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+            assert!(coordinator.evicted.retire(&token));
+        }
+        build.candidate_queued.store(false, Ordering::Release);
+        release(build.real.swap(0, Ordering::AcqRel));
+    }
+    drop(builds);
+    drop(recipes);
+    assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+}

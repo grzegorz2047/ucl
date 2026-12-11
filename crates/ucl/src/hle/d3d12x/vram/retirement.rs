@@ -1,0 +1,1297 @@
+//! Multi-queue heap retirement, under-pressure VRAM reclaim, and `before_execute` queue synchronization.
+
+use super::*;
+
+pub(super) struct BeforeExecuteQueue<D> {
+    pub(super) serial: Mutex<()>,
+    /// A queue's device is immutable. Cache only a successful, non-null lookup; failures retry.
+    pub(super) device: OnceLock<D>,
+}
+
+impl<D> Default for BeforeExecuteQueue<D> {
+    fn default() -> Self {
+        Self { serial: Mutex::new(()), device: OnceLock::new() }
+    }
+}
+
+impl<D> BeforeExecuteQueue<D> {
+    /// Called with `serial` held, so the first successful lookup is also the only successful lookup.
+    pub(super) fn cached_or_try_device(&self, lookup: impl FnOnce() -> Option<D>) -> Option<&D> {
+        if let Some(device) = self.device.get() {
+            return Some(device);
+        }
+        let device = lookup()?;
+        let _ = self.device.set(device);
+        self.device.get()
+    }
+}
+
+type BeforeExecuteGate = BeforeExecuteQueue<ID3D12Device>;
+
+fn wait_gates() -> &'static Mutex<HashMap<usize, Arc<BeforeExecuteGate>>> {
+    static GATES: OnceLock<Mutex<HashMap<usize, Arc<BeforeExecuteGate>>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn remove_wait_gate<D>(gates: &Mutex<HashMap<usize, Arc<BeforeExecuteQueue<D>>>>, queue: usize) -> Option<Arc<BeforeExecuteQueue<D>>> {
+    gates.lock().unwrap().remove(&queue)
+}
+
+/// CPU time inside the residency work one `UCL_ACTIVITY` look caused. The look owns this
+/// thread-local accumulator; internal uploads on the same thread join the same sample without
+/// adding shared counters to the submission path.
+#[derive(Default)]
+pub(in crate::hle::d3d12x) struct BeforeExecuteTiming {
+    pub gate_wait: std::time::Duration,
+    pub device: std::time::Duration,
+    pub unmap_poll: std::time::Duration,
+    pub state: std::time::Duration,
+    pub queue_wait: std::time::Duration,
+    pub retirement: std::time::Duration,
+    pub calls: usize,
+    pub device_cache_hits: usize,
+    pub device_queries: usize,
+    pub mapping_waits: usize,
+    pub reclaim_passes: usize,
+    pub retirement_passes: usize,
+}
+
+thread_local! {
+    static BEFORE_EXECUTE_TIMING: std::cell::RefCell<Option<BeforeExecuteTiming>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Begin an activity look's residency measurement. Retried sparse preparation reaches this more
+/// than once, so an already-active accumulator is preserved until `take_before_execute_timing`.
+pub(in crate::hle::d3d12x) fn begin_before_execute_timing() {
+    BEFORE_EXECUTE_TIMING.with(|timing| {
+        let mut timing = timing.borrow_mut();
+        if timing.is_none() {
+            *timing = Some(BeforeExecuteTiming::default());
+        }
+    });
+}
+
+pub(in crate::hle::d3d12x) fn take_before_execute_timing() -> Option<BeforeExecuteTiming> {
+    BEFORE_EXECUTE_TIMING.with(|timing| timing.borrow_mut().take())
+}
+
+pub(super) fn before_execute_timing_active() -> bool {
+    BEFORE_EXECUTE_TIMING.with(|timing| timing.borrow().is_some())
+}
+
+pub(super) fn record_before_execute_timing(measured: BeforeExecuteTiming) {
+    BEFORE_EXECUTE_TIMING.with(|timing| {
+        let mut timing = timing.borrow_mut();
+        let Some(total) = timing.as_mut() else { return };
+        total.gate_wait += measured.gate_wait;
+        total.device += measured.device;
+        total.unmap_poll += measured.unmap_poll;
+        total.state += measured.state;
+        total.queue_wait += measured.queue_wait;
+        total.retirement += measured.retirement;
+        total.calls = total.calls.saturating_add(measured.calls);
+        total.device_cache_hits = total.device_cache_hits.saturating_add(measured.device_cache_hits);
+        total.device_queries = total.device_queries.saturating_add(measured.device_queries);
+        total.mapping_waits = total.mapping_waits.saturating_add(measured.mapping_waits);
+        total.reclaim_passes = total.reclaim_passes.saturating_add(measured.reclaim_passes);
+        total.retirement_passes = total.retirement_passes.saturating_add(measured.retirement_passes);
+    });
+}
+
+pub(super) fn reserve_page_wait(waited: &mut HashMap<usize, u64>, queue: usize, value: u64) -> bool {
+    if value == 0 || waited.get(&queue).copied().unwrap_or(0) >= value {
+        return false;
+    }
+    waited.insert(queue, value);
+    true
+}
+
+/// Reclaimed heaps waiting for `unmap_mark` (if any) and every live queue's fence mark on one device.
+pub(super) struct RetiringBatch<H, F> { pub(super) heaps: Vec<H>, pub(super) unmap_mark: Option<(F, u64)>, pub(super) marks: Vec<(F, u64)> }
+
+/// Outcome of attempting to seal reclaimed candidates behind all active and retiring queues.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RetireOutcome<C, H> {
+    /// Candidates were sealed into a retiring batch (or input was empty).
+    Sealed,
+    /// No GPU work guards these heaps (`queues` and `retiring` empty, `unmap_mark` absent); caller
+    /// may hand them straight to `late_release`.
+    Immediate(Vec<H>),
+    /// Snapshot was unavailable or fence creation/signalling failed on at least one active queue;
+    /// no batch was queued and the caller must restore `candidates` back to their pools/arenas.
+    Failed(C),
+}
+
+/// Per-device multi-queue retirement state (`H` = heap, `F` = fence; pure-CPU types in tests).
+pub(super) struct RetireQueue<H, F> {
+    pub(super) fences: std::collections::HashMap<usize, (F, u64)>,
+    pub(super) batches: Vec<RetiringBatch<H, F>>,
+}
+
+impl<H, F: Clone> RetireQueue<H, F> {
+    pub(super) fn new() -> Self {
+        Self { fences: std::collections::HashMap::new(), batches: Vec::new() }
+    }
+
+    fn has_work(&self) -> bool {
+        !self.batches.is_empty() || !self.fences.is_empty()
+    }
+
+    /// Signal one fresh fence value per queue in `queues` and combine with `retiring` marks.
+    /// Returns `None` if any active queue's `make_fence` or `signal` fails (failing closed so the
+    /// caller can restore its detached heaps with full metadata).
+    fn seal_marks<Q>(
+        &mut self,
+        queues: &[(usize, Q)],
+        retiring: &[(F, u64)],
+        mut make_fence: impl FnMut() -> Option<F>,
+        mut signal: impl FnMut(&Q, &F, u64) -> bool,
+    ) -> Option<Vec<(F, u64)>> {
+        let mut marks = Vec::with_capacity(queues.len() + retiring.len());
+        for (k, q) in queues {
+            let (f, v) = match self.fences.entry(*k) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let f = make_fence()?;
+                    e.insert((f, 0))
+                }
+            };
+            if signal(q, f, *v + 1) {
+                *v += 1;
+                marks.push((f.clone(), *v));
+            } else {
+                return None;
+            }
+        }
+        marks.extend(retiring.iter().cloned());
+        Some(marks)
+    }
+
+    /// Seal `candidates` behind `unmap_mark`, one fence signal per active queue, and every retiring
+    /// queue's completion mark. Converts `candidates` via `into_heaps` only after every queue has
+    /// signalled, failing closed (`RetireOutcome::Failed(candidates)`) whenever `snapshot` is
+    /// `None` or any active queue's `make_fence`/`signal` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn retire_with<C, Q>(
+        &mut self,
+        candidates: C,
+        is_empty: impl FnOnce(&C) -> bool,
+        into_heaps: impl FnOnce(C) -> Vec<H>,
+        unmap_mark: Option<(F, u64)>,
+        snapshot: Option<(&[(usize, Q)], &[(F, u64)])>,
+        make_fence: impl FnMut() -> Option<F>,
+        signal: impl FnMut(&Q, &F, u64) -> bool,
+    ) -> RetireOutcome<C, H> {
+        if is_empty(&candidates) {
+            return RetireOutcome::Sealed;
+        }
+        let Some((queues, retiring)) = snapshot else {
+            return RetireOutcome::Failed(candidates);
+        };
+        let Some(marks) = self.seal_marks(queues, retiring, make_fence, signal) else {
+            return RetireOutcome::Failed(candidates);
+        };
+        let heaps = into_heaps(candidates);
+        if marks.is_empty() && unmap_mark.is_none() {
+            return RetireOutcome::Immediate(heaps);
+        }
+        self.batches.push(RetiringBatch { heaps, unmap_mark, marks });
+        RetireOutcome::Sealed
+    }
+
+    /// Strong owners of every fence whose completion can change a sweep decision. The caller
+    /// polls them after dropping the retirement-state lock, then rechecks the current batches.
+    pub(super) fn completion_fences(&self) -> Vec<F> {
+        let mut fences: Vec<_> = self.fences.values().map(|(fence, _)| fence.clone()).collect();
+        for batch in &self.batches {
+            fences.extend(batch.unmap_mark.as_ref().map(|(fence, _)| fence.clone()));
+            fences.extend(batch.marks.iter().map(|(fence, _)| fence.clone()));
+        }
+        fences
+    }
+
+    /// Reap completed batches and, when a live-queue snapshot is available, prune dead-queue
+    /// fences once completed; caller drops outside locks.
+    pub(super) fn sweep_with(&mut self, live_queues: Option<&HashSet<usize>>, mut completed: impl FnMut(&F) -> u64) -> (Vec<RetiringBatch<H, F>>, Vec<F>) {
+        let (mut done, mut kept) = (Vec::new(), Vec::new());
+        for b in std::mem::take(&mut self.batches) {
+            if b.unmap_mark.as_ref().is_none_or(|(f, v)| completed(f) >= *v) && b.marks.iter().all(|(f, v)| completed(f) >= *v) { done.push(b); } else { kept.push(b); }
+        }
+        self.batches = kept;
+        let pruned = if let Some(live_queues) = live_queues {
+            let stale: Vec<usize> = self.fences.iter().filter(|(k, (f, v))| !live_queues.contains(k) && completed(f) >= *v).map(|(&k, _)| k).collect();
+            stale.into_iter().filter_map(|k| self.fences.remove(&k).map(|(f, _)| f)).collect()
+        } else {
+            Vec::new()
+        };
+        (done, pruned)
+    }
+
+    /// Signal a fresh fence value on each queue in `queues` using the reusable per-queue fences
+    /// (without queueing any heaps) and return the resulting `(fence, value)` marks.
+    fn signal_queues_barrier<Q>(
+        &mut self,
+        queues: &[(usize, Q)],
+        mut make_fence: impl FnMut() -> Option<F>,
+        mut signal: impl FnMut(&Q, &F, u64) -> bool,
+    ) -> (Vec<(F, u64)>, bool) {
+        let mut marks = Vec::with_capacity(queues.len());
+        let mut all_signaled = true;
+        for (k, q) in queues {
+            let (f, v) = match self.fences.entry(*k) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Some(f) = make_fence() else {
+                        all_signaled = false;
+                        continue;
+                    };
+                    e.insert((f, 0))
+                }
+            };
+            if signal(q, f, *v + 1) {
+                *v += 1;
+                marks.push((f.clone(), *v));
+            } else {
+                all_signaled = false;
+            }
+        }
+        (marks, all_signaled)
+    }
+
+    /// All `(fence, value)` marks guarding in-flight retiring batches.
+    fn batch_marks(&self) -> Vec<(F, u64)> {
+        let mut marks = Vec::new();
+        for batch in &self.batches {
+            if let Some((f, v)) = &batch.unmap_mark {
+                marks.push((f.clone(), *v));
+            }
+            for (f, v) in &batch.marks {
+                marks.push((f.clone(), *v));
+            }
+        }
+        marks
+    }
+
+    /// In-flight batches own their marks; only the address-keyed reusable fence is removed.
+    pub(super) fn forget_queue(&mut self, queue: usize) -> Option<F> {
+        self.fences.remove(&queue).map(|(fence, _)| fence)
+    }
+}
+
+pub(super) fn observed_completion<F>(observed: &[(F, u64)], fence: &F, mut same: impl FnMut(&F, &F) -> bool) -> u64 {
+    observed.iter().find_map(|(known, value)| same(known, fence).then_some(*value)).unwrap_or(0)
+}
+
+pub(super) struct ReclaimedPoolHeap {
+    pub(super) heap: ID3D12Heap,
+    pub(super) bytes: u64,
+    pub(super) evictable: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RetireCandidates {
+    pub(super) pools: Vec<ReclaimedPoolHeap>,
+    pub(super) arenas: Vec<Arena<ID3D12Heap>>,
+}
+
+impl RetireCandidates {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pools.is_empty() && self.arenas.is_empty()
+    }
+
+    fn into_retiring_heaps(self) -> Vec<RetiringHeap> {
+        let mut out = Vec::with_capacity(self.pools.len() + self.arenas.len());
+        out.extend(self.pools.into_iter().map(|p| RetiringHeap { heap: p.heap, bytes: p.bytes, is_arena: false }));
+        out.extend(self.arenas.into_iter().map(|a| RetiringHeap { heap: a.heap, bytes: a.size as u64, is_arena: true }));
+        out
+    }
+}
+
+/// Restore detached pool heaps and arenas back into `PAGES` and `ARENAS` with full metadata
+/// (pool `evictable` class and full `Arena` entries) when sealing failed.
+fn restore_retire_candidates(dev_key: usize, candidates: RetireCandidates) {
+    if !candidates.pools.is_empty() {
+        let mut g = PAGES.lock().unwrap();
+        if let Some(Some(pages)) = g.get_mut(&dev_key) {
+            pages.restore_pool_heaps(candidates.pools);
+        }
+    }
+    if !candidates.arenas.is_empty() {
+        ARENAS.lock().unwrap().restore(candidates.arenas);
+    }
+}
+
+pub(super) struct RetiringHeap {
+    pub(super) heap: ID3D12Heap,
+    pub(super) bytes: u64,
+    pub(super) is_arena: bool,
+}
+
+unsafe impl Send for RetireQueue<RetiringHeap, ID3D12Fence> {}
+
+pub(super) type DeviceRetire = std::sync::Arc<Mutex<RetireQueue<RetiringHeap, ID3D12Fence>>>;
+
+/// Per-device retirement states. The registry is held only while acquiring a strong state lease;
+/// fence creation, queue signaling, polling, and COM destruction never hold it.
+pub(super) static RETIRE: Mutex<Option<std::collections::HashMap<usize, DeviceRetire>>> = Mutex::new(None);
+/// Sealed batches waiting for GPU fences (`before_execute` sweeps these promptly on submits).
+pub(super) static RETIRING_BATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Per-device `(retiring_arena_bytes, retiring_pool_bytes)` currently queued in `RETIRE`.
+pub(super) static RETIRE_BYTES: Mutex<Option<std::collections::HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+
+fn adjust_retire_bytes(dev_key: usize, arena_delta: i128, pool_delta: i128) {
+    if dev_key == 0 || (arena_delta == 0 && pool_delta == 0) {
+        return;
+    }
+    let mut g = RETIRE_BYTES.lock().unwrap();
+    let m = g.get_or_insert_with(std::collections::HashMap::new);
+    let slot = m.entry(dev_key).or_default();
+    slot.0 = (slot.0 as i128 + arena_delta).max(0) as u64;
+    slot.1 = (slot.1 as i128 + pool_delta).max(0) as u64;
+    if *slot == (0, 0) {
+        m.remove(&dev_key);
+    }
+}
+
+fn sum_retiring_heaps(heaps: &[RetiringHeap]) -> (u64, u64) {
+    let mut arena = 0u64;
+    let mut pool = 0u64;
+    for h in heaps {
+        if h.is_arena {
+            arena = arena.saturating_add(h.bytes);
+        } else {
+            pool = pool.saturating_add(h.bytes);
+        }
+    }
+    (arena, pool)
+}
+
+pub(super) fn device_retire_state(dev_key: usize) -> DeviceRetire {
+    RETIRE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(std::collections::HashMap::new)
+        .entry(dev_key)
+        .or_insert_with(|| std::sync::Arc::new(Mutex::new(RetireQueue::new())))
+        .clone()
+}
+
+/// Remove raw queue-address state before a retired queue's final owner can be released. Fence and
+/// cached device objects are extracted from their locks and dropped afterward; batches keep clones.
+pub(in crate::hle::d3d12x) fn forget_queue(id: super::super::present::QueueId) {
+    let queue = id.raw();
+    {
+        let mut pages = PAGES.lock().unwrap();
+        for pages in pages.values_mut().flatten() {
+            pages.waited.remove(&queue);
+        }
+    }
+    let wait_gate = remove_wait_gate(wait_gates(), queue);
+    let states: Vec<_> = RETIRE.lock().unwrap().as_ref().into_iter().flat_map(|devices| devices.values().cloned()).collect();
+    let gone: Vec<_> = states
+        .iter()
+        .filter_map(|state| state.lock().unwrap().forget_queue(queue))
+        .collect();
+    drop((gone, wait_gate));
+}
+
+/// Device-scoped completion snapshot for heap retirement and pressure barriers.
+pub(super) enum DeviceQueueSnapshot {
+    Ready {
+        active: Vec<(usize, ID3D12CommandQueue)>,
+        retiring: Vec<(ID3D12Fence, u64)>,
+        state_gen: u64,
+        /// Duplicate or foreign-device queue clones to release alongside `active` in one
+        /// `present::drop_later` message.
+        extra_drop: Vec<ID3D12CommandQueue>,
+    },
+    Unavailable,
+}
+
+/// Collect all known active command queues and retiring-queue completion marks belonging to
+/// `dev_key` (deduplicated by raw ptr). Fails closed (`Unavailable`) if any queue is in
+/// `Preparing`/`Failed` retirement or if `GetDevice` fails on any active queue or retiring fence.
+/// Skips cloning `extra` when it is already present in the snapshot and returns any rejected
+/// clones inside `extra_drop` so the caller issues at most one `present::drop_later` message.
+pub(super) unsafe fn collect_device_queue_snapshot(dev_key: usize, extra: Option<&ID3D12CommandQueue>) -> DeviceQueueSnapshot {
+    let (snap, state_gen) = super::super::present::try_queue_completion_snapshot_for_device_with_gen(dev_key);
+    let (snap_active, snap_retiring) = match snap {
+        super::super::present::QueueCompletionTry::Ready { active, retiring } => (active, retiring),
+        super::super::present::QueueCompletionTry::Pending | super::super::present::QueueCompletionTry::Failed => {
+            return DeviceQueueSnapshot::Unavailable;
+        }
+    };
+    let (mut seen, mut active, mut drop_other) = (HashSet::new(), Vec::new(), Vec::new());
+    let mut all_candidates = snap_active;
+    if let Some(eq) = extra {
+        let eq_raw = eq.as_raw() as usize;
+        if !all_candidates.iter().any(|q| q.as_raw() as usize == eq_raw) {
+            all_candidates.push(eq.clone());
+        }
+    }
+    for q in super::super::title_textures::upload_queues() {
+        let raw = q.as_raw() as usize;
+        if all_candidates.iter().any(|existing| existing.as_raw() as usize == raw) {
+            drop_other.push(q);
+        } else {
+            all_candidates.push(q);
+        }
+    }
+    if let Some(q) = super::super::sparse::queue() {
+        let raw = q.as_raw() as usize;
+        if all_candidates.iter().any(|existing| existing.as_raw() as usize == raw) {
+            drop_other.push(q);
+        } else {
+            all_candidates.push(q);
+        }
+    }
+    let mut iter = all_candidates.into_iter();
+    while let Some(q) = iter.next() {
+        let key = q.as_raw() as usize;
+        let mut q_dev: Option<ID3D12Device> = None;
+        if q.GetDevice(&mut q_dev).is_err() || q_dev.is_none() {
+            drop_other.push(q);
+            drop_other.extend(iter);
+            drop_other.extend(active.into_iter().map(|(_, kept)| kept));
+            super::super::present::drop_later(drop_other);
+            return DeviceQueueSnapshot::Unavailable;
+        }
+        if q_dev.as_ref().is_some_and(|d| d.as_raw() as usize == dev_key) && seen.insert(key) {
+            active.push((key, q));
+        } else {
+            drop_other.push(q);
+        }
+    }
+    let mut retiring = Vec::with_capacity(snap_retiring.len());
+    for (fence, value) in snap_retiring {
+        let mut f_dev: Option<ID3D12Device> = None;
+        if fence.GetDevice(&mut f_dev).is_err() || f_dev.is_none() {
+            drop_other.extend(active.into_iter().map(|(_, kept)| kept));
+            super::super::present::drop_later(drop_other);
+            return DeviceQueueSnapshot::Unavailable;
+        }
+        if f_dev.as_ref().is_some_and(|d| d.as_raw() as usize == dev_key) {
+            retiring.push((fence, value));
+        }
+    }
+    DeviceQueueSnapshot::Ready { active, retiring, state_gen, extra_drop: drop_other }
+}
+
+#[cfg(test)]
+pub(super) static TEST_RETIRE_DETACH_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+type BeforeDetachHookFn = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static TEST_BEFORE_DETACH_HOOK: Mutex<Option<BeforeDetachHookFn>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) struct TestBeforeDetachHookGuard;
+
+#[cfg(test)]
+impl Drop for TestBeforeDetachHookGuard {
+    fn drop(&mut self) {
+        *TEST_BEFORE_DETACH_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(super) fn install_test_before_detach_hook(hook: impl FnOnce() + Send + 'static) -> TestBeforeDetachHookGuard {
+    *TEST_BEFORE_DETACH_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    TestBeforeDetachHookGuard
+}
+
+#[cfg(test)]
+static TEST_BEFORE_RECLAIM_STEP3_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) struct TestBeforeReclaimStep3HookGuard;
+
+#[cfg(test)]
+impl Drop for TestBeforeReclaimStep3HookGuard {
+    fn drop(&mut self) {
+        *TEST_BEFORE_RECLAIM_STEP3_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(super) fn install_test_before_reclaim_step3_hook(hook: impl FnOnce() + Send + 'static) -> TestBeforeReclaimStep3HookGuard {
+    *TEST_BEFORE_RECLAIM_STEP3_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    TestBeforeReclaimStep3HookGuard
+}
+
+#[cfg(test)]
+fn run_test_before_reclaim_step3_hook() {
+    let hook = TEST_BEFORE_RECLAIM_STEP3_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Shared snapshot -> Ready-gated detach -> queue-generation check -> seal/rollback -> sweep
+/// driver used by `before_execute`, `reclaim_under_pressure`, and `place()` arena expiration.
+/// If `QUEUES` changes between the pre-detach snapshot and detachment, takes one post-detach
+/// snapshot so any queue tracked before detachment is included (or rolls back if unavailable).
+/// Returns `(sealed_ok, detached_pool_count, detached_arena_count)`.
+pub(super) unsafe fn detach_and_retire(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    extra_queue: Option<&ID3D12CommandQueue>,
+    do_detach: bool,
+    detach: impl FnOnce() -> (RetireCandidates, Option<(ID3D12Fence, u64)>),
+    wait_timeout: Option<std::time::Duration>,
+) -> (bool, usize, usize) {
+    let mut snapshot = collect_device_queue_snapshot(dev_key, extra_queue);
+    let mut stale_drops: Vec<ID3D12CommandQueue> = Vec::new();
+    let (candidates, unmap_mark) = if do_detach {
+        if let DeviceQueueSnapshot::Ready { state_gen, .. } = &snapshot {
+            let snap_gen = *state_gen;
+            #[cfg(test)]
+            {
+                let hook = TEST_BEFORE_DETACH_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            #[cfg(test)]
+            TEST_RETIRE_DETACH_CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let (cands, mark) = detach();
+            if !cands.is_empty() && super::super::present::queue_state_gen() != snap_gen {
+                let old = std::mem::replace(&mut snapshot, collect_device_queue_snapshot(dev_key, extra_queue));
+                if let DeviceQueueSnapshot::Ready { active, extra_drop, .. } = old {
+                    stale_drops.extend(extra_drop);
+                    stale_drops.extend(active.into_iter().map(|(_, q)| q));
+                }
+            }
+            (cands, mark)
+        } else {
+            (RetireCandidates::default(), None)
+        }
+    } else {
+        (RetireCandidates::default(), None)
+    };
+    let pool_count = candidates.pools.len();
+    let arena_count = candidates.arenas.len();
+    let sealed_ok = if let Some(timeout) = wait_timeout {
+        retire_candidates_and_sweep_wait_with_snapshot(dev, dev_key, candidates, unmap_mark, snapshot, stale_drops, timeout)
+    } else {
+        retire_candidates_and_sweep_with_snapshot(dev, dev_key, candidates, unmap_mark, snapshot, stale_drops)
+    };
+    (sealed_ok, pool_count, arena_count)
+}
+
+/// Seal `candidates` using the already-taken `snapshot` (rolling every candidate back into
+/// `PAGES`/`ARENAS` with full metadata if `snapshot` is `Unavailable` or any queue fence creation
+/// or signal fails), sweep completed batches, and prune dead-queue fences; drops every finished
+/// `ID3D12Fence` outside all locks and releases cloned command queues via one `present::drop_later`.
+/// Finished heaps go to `late_release::hold_heap_with_bytes`, outside all locks too.
+/// Lock order: both this function and the pressure barrier hold the per-device retirement mutex
+/// across `native_queue_signal` (preserving signal order), and no caller holding a queue submit
+/// lease ever waits on the retirement mutex or on any lock held across it (`WAIT_GATES`, `REFRESH`,
+/// or `title_textures`'s per-queue upload slot).
+pub(super) unsafe fn retire_candidates_and_sweep_with_snapshot(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    candidates: RetireCandidates,
+    unmap_mark: Option<(ID3D12Fence, u64)>,
+    snapshot: DeviceQueueSnapshot,
+    stale_drops: Vec<ID3D12CommandQueue>,
+) -> bool {
+    retire_candidates_and_sweep_with_hooks(
+        dev_key,
+        candidates,
+        unmap_mark,
+        snapshot,
+        stale_drops,
+        || dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok(),
+        |q, f, v| super::super::real::native_queue_signal(q, f, v).is_ok(),
+    )
+}
+
+pub(super) unsafe fn retire_candidates_and_sweep_with_hooks(
+    dev_key: usize,
+    candidates: RetireCandidates,
+    unmap_mark: Option<(ID3D12Fence, u64)>,
+    snapshot: DeviceQueueSnapshot,
+    mut to_drop: Vec<ID3D12CommandQueue>,
+    make_fence: impl FnMut() -> Option<ID3D12Fence>,
+    signal: impl FnMut(&ID3D12CommandQueue, &ID3D12Fence, u64) -> bool,
+) -> bool {
+    let (active_queues, retiring_marks, live_keys) = match snapshot {
+        DeviceQueueSnapshot::Ready { active, retiring, extra_drop, .. } => {
+            to_drop.extend(extra_drop);
+            let live_keys: HashSet<usize> = active.iter().map(|&(k, _)| k).collect();
+            (Some(active), retiring, Some(live_keys))
+        }
+        DeviceQueueSnapshot::Unavailable => (None, Vec::new(), None),
+    };
+    if candidates.is_empty() {
+        if let Some(active) = active_queues {
+            to_drop.extend(active.into_iter().map(|(_, q)| q));
+        }
+        super::super::present::drop_later(to_drop);
+        drop(retiring_marks);
+        sweep_completed_batches(dev_key, live_keys.as_ref());
+        return true;
+    }
+    let pool_count = candidates.pools.len();
+    let pool_bytes: u64 = candidates.pools.iter().map(|p| p.bytes).sum();
+    let arena_count = candidates.arenas.len();
+    let state = device_retire_state(dev_key);
+    let (sealed_ok, immediate, rollback, mut probes) = {
+        let mut rq = state.lock().unwrap();
+        let snap_ref = active_queues.as_deref().map(|a| (a, retiring_marks.as_slice()));
+        let (sealed_ok, immediate, rollback) = match rq.retire_with(
+            candidates,
+            RetireCandidates::is_empty,
+            RetireCandidates::into_retiring_heaps,
+            unmap_mark,
+            snap_ref,
+            make_fence,
+            signal,
+        ) {
+            RetireOutcome::Sealed => {
+                if let Some(batch) = rq.batches.last() {
+                    let totals = sum_retiring_heaps(&batch.heaps);
+                    adjust_retire_bytes(dev_key, totals.0 as i128, totals.1 as i128);
+                    RETIRING_BATCHES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                (true, Vec::new(), None)
+            }
+            RetireOutcome::Immediate(heaps) => (true, heaps, None),
+            RetireOutcome::Failed(cands) => (false, Vec::new(), Some(cands)),
+        };
+        (sealed_ok, immediate, rollback, rq.completion_fences())
+    };
+    if let Some(active) = active_queues {
+        to_drop.extend(active.into_iter().map(|(_, q)| q));
+    }
+    super::super::present::drop_later(to_drop);
+    drop(retiring_marks);
+    if let Some(cands) = rollback {
+        restore_retire_candidates(dev_key, cands);
+        crate::xlog_info!(
+            "D3D12.X: rolled back {pool_count} empty VRAM pool heap(s) and {arena_count} idle arena(s) (retirement snapshot unavailable or queue signal failed)"
+        );
+    } else if pool_count > 0 {
+        let mb = pool_bytes >> 20;
+        let how = if immediate.is_empty() { "sealed for GPU retirement" } else { "released directly" };
+        crate::xlog_info!("D3D12.X: {how} {pool_count} empty VRAM pool heap(s) ({mb} MiB)");
+    }
+    sweep_completed_batches_with_probes(dev_key, &state, &mut probes, live_keys.as_ref(), immediate);
+    sealed_ok
+}
+
+unsafe fn sweep_completed_batches(dev_key: usize, live_keys: Option<&HashSet<usize>>) {
+    let state = {
+        let registry = RETIRE.lock().unwrap();
+        let Some(state) = registry.as_ref().and_then(|map| map.get(&dev_key)).cloned() else { return };
+        state
+    };
+    let mut probes = {
+        let rq = state.lock().unwrap();
+        if !rq.has_work() {
+            return;
+        }
+        rq.completion_fences()
+    };
+    sweep_completed_batches_with_probes(dev_key, &state, &mut probes, live_keys, Vec::new());
+}
+
+unsafe fn sweep_completed_batches_with_probes(
+    dev_key: usize,
+    state: &DeviceRetire,
+    probes: &mut Vec<ID3D12Fence>,
+    live_keys: Option<&HashSet<usize>>,
+    immediate: Vec<RetiringHeap>,
+) {
+    // Deduplication and every COM call/drop happen without RETIRE held. The strong snapshots keep
+    // raw addresses from being reused while results are identified by their exact fence object.
+    probes.sort_unstable_by_key(|fence| fence.as_raw() as usize);
+    probes.dedup_by_key(|fence| fence.as_raw() as usize);
+    let observed: Vec<_> = probes
+        .drain(..)
+        .map(|fence| {
+            // (UCL's own fences, without the title's hook)
+            let completed = super::super::real::fence_completed(&fence);
+            (fence, completed)
+        })
+        .collect();
+    let (done, pruned) = {
+        let mut rq = state.lock().unwrap();
+        rq.sweep_with(live_keys, |fence| {
+            observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
+        })
+    };
+    let (mut done_arena, mut done_pool) = (0u64, 0u64);
+    for b in &done {
+        let (a, p) = sum_retiring_heaps(&b.heaps);
+        done_arena = done_arena.saturating_add(a);
+        done_pool = done_pool.saturating_add(p);
+    }
+    if done_arena != 0 || done_pool != 0 {
+        adjust_retire_bytes(dev_key, -(done_arena as i128), -(done_pool as i128));
+    }
+    RETIRING_BATCHES.fetch_sub(done.len(), std::sync::atomic::Ordering::AcqRel);
+    // (the finished heaps go as a resource the title released does: a texture the title released
+    // may still map pages of one until the work queued before its release is done)
+    for h in immediate.into_iter().chain(done.into_iter().flat_map(|b| b.heaps)) {
+        super::super::late_release::hold_heap_with_bytes(h.heap, dev_key, h.bytes);
+    }
+    drop((pruned, observed));
+}
+
+/// Poll `marks` until every `(fence, value)` has completed or `timeout` elapses.
+unsafe fn wait_fences(marks: &[(ID3D12Fence, u64)], timeout: std::time::Duration) -> bool {
+    if marks.is_empty() {
+        return true;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        if marks.iter().all(|(f, v)| super::super::real::fence_completed(f) >= *v) {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Seal `candidates` with the already-taken `snapshot` (rolling back if sealing fails), then wait
+/// up to `timeout` for all retiring batches on `dev_key` to complete and reap them immediately
+/// into `late_release::hold_heap_with_bytes`. Returns whether sealing succeeded.
+unsafe fn retire_candidates_and_sweep_wait_with_snapshot(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    candidates: RetireCandidates,
+    unmap_mark: Option<(ID3D12Fence, u64)>,
+    snapshot: DeviceQueueSnapshot,
+    stale_drops: Vec<ID3D12CommandQueue>,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let sealed_ok = retire_candidates_and_sweep_with_snapshot(dev, dev_key, candidates, unmap_mark, snapshot, stale_drops);
+    let marks = {
+        let registry = RETIRE.lock().unwrap();
+        registry
+            .as_ref()
+            .and_then(|map| map.get(&dev_key))
+            .cloned()
+            .map(|state| state.lock().unwrap().batch_marks())
+            .unwrap_or_default()
+    };
+    if !marks.is_empty() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let _ = wait_fences(&marks, remaining);
+        sweep_completed_batches(dev_key, None);
+    }
+    sealed_ok
+}
+
+/// Signal a fresh fence on every active queue of `dev_key` and wait up to `timeout` for all
+/// active and retiring queues to complete. Returns `(barrier_ok, queues_done)` and fails closed
+/// if the queue snapshot is unavailable or any queue fence fails to signal. Never holds locks
+/// across fence waits or queue COM drops.
+pub(super) unsafe fn wait_device_queues_idle(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    timeout: std::time::Duration,
+) -> (bool, bool) {
+    match collect_device_queue_snapshot(dev_key, None) {
+        DeviceQueueSnapshot::Ready { active, retiring, mut extra_drop, .. } => {
+            let state = device_retire_state(dev_key);
+            let (mut queue_marks, all_signaled) = {
+                let mut rq = state.lock().unwrap();
+                rq.signal_queues_barrier(
+                    &active,
+                    || dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok(),
+                    |q, f, v| super::super::real::native_queue_signal(q, f, v).is_ok(),
+                )
+            };
+            extra_drop.extend(active.into_iter().map(|(_, q)| q));
+            super::super::present::drop_later(extra_drop);
+            queue_marks.extend(retiring);
+            if all_signaled {
+                (true, wait_fences(&queue_marks, timeout))
+            } else {
+                (false, false)
+            }
+        }
+        DeviceQueueSnapshot::Unavailable => (false, false),
+    }
+}
+
+/// Entry point for external callers (such as `device_x` committed-resource fallback) when a D3D12
+/// allocation fails with `E_OUTOFMEMORY`.
+pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_for(this: *mut c_void) {
+    let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else { return };
+    reclaim_under_pressure(dev, dev.as_raw() as usize);
+}
+
+/// Periodic `before_execute` reclaim parameters resolved from hard over-budget pressure state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PeriodicReclaimPolicy {
+    pub(super) interval: std::time::Duration,
+    pub(super) idle_age: std::time::Duration,
+    pub(super) keep_spare: usize,
+}
+
+/// Pure policy resolver for `before_execute`:
+/// - under hard over-budget VRAM pressure (`hard_active`), reclaim every `HARD_IDLE` (250 ms),
+///   expire idle pages and arenas after `HARD_IDLE` (250 ms), and drop ALL empty pool heaps
+///   (`keep_spare = 0`) instead of holding warm spare reserve slabs over OS VRAM budget;
+/// - otherwise keep the steady-state 1 s interval, `IDLE` (2 s), and `default_keep_spare`.
+pub(super) fn periodic_reclaim_policy(hard_active: bool, default_keep_spare: usize) -> PeriodicReclaimPolicy {
+    if hard_active {
+        PeriodicReclaimPolicy {
+            interval: HARD_IDLE,
+            idle_age: HARD_IDLE,
+            keep_spare: 0,
+        }
+    } else {
+        PeriodicReclaimPolicy {
+            interval: std::time::Duration::from_secs(1),
+            idle_age: IDLE,
+            keep_spare: default_keep_spare,
+        }
+    }
+}
+
+/// Synchronous VRAM OOM recovery path: flushes pending late releases, drains idle reserved
+/// resources, sweeps cold unreferenced `view_at` textures when hard reclaim is enabled, waits for
+/// GPU work submitted before `barrier_cutoff` (captured AFTER Steps 0-2 and BEFORE Step 3!) to
+/// complete, reclaims all idle `Pages` pool heaps (`keep_spare = 0`) and idle `ARENAS`, waits for
+/// their retirement fences, releases them back to the driver, and reclaims sparse pools and idle
+/// staging/upload/two-pass/split-scratch pools. Never holds any lock across COM calls or waits.
+pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) {
+    let _reclaim = part(Part::Reclaim);
+    let hard = local_budget::hard_reclaim_enabled();
+    // Wake the dedicated failed-retirement retry worker right at the start of OOM recovery so any
+    // pending retry overlaps Steps 0-2 (~300-400 ms of waits) and can unblock Steps 3-4 of this
+    // same call. Never runs native driver retries inline on the OOM thread.
+    super::super::present::wake_failed_queue_retry();
+    // Reclaim retired page-view memory before VRAM's own waits: on the console the driver's heaps
+    // and Wine's page views draw from the same direct-memory pool.
+    let _ = super::super::sparse::reclaim_views(std::time::Duration::from_millis(100));
+    // 0. Drop idle pooled reserved resources immediately to free kernel VM map entries.
+    drain_recycled();
+    let drained_reserved: Vec<usize> = {
+        let mut g = PAGES.lock().unwrap();
+        g.get_mut(&dev_key)
+            .and_then(Option::as_mut)
+            .map(|p| p.reserved_pool.drain_all())
+            .unwrap_or_default()
+    };
+    let reserved_drained = drained_reserved.len();
+    for raw in drained_reserved {
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::super::real::orig_fn(raw as *mut c_void, 2));
+        f(raw as *mut c_void);
+    }
+
+    // 0b. Under the hard reclaim tier, sweep cold unreferenced `view_at` textures BEFORE
+    // `late_release::flush_wait` and BEFORE `barrier_cutoff` so their pages enter `Pages::idle`
+    // and their empty pool heaps / committed backing can be reclaimed in this same pass.
+    let (view_at_swept, view_at_bytes) = if hard {
+        super::super::real::sweep_view_at_under_pressure(
+            HARD_IDLE,
+            super::super::real::VIEW_AT_HARD_SWEEP_BATCH,
+        )
+    } else {
+        (0, 0)
+    };
+
+    // 0c. Trim unread / pressure-clamped finest mips from lazy-level sampled textures BEFORE
+    // `barrier_cutoff` so their released tiles are stamped `<= barrier_cutoff` and Step 3's GPU
+    // queue barrier + Step 4's `force_reclaim_before_class(barrier_cutoff)` can seal any emptied
+    // pool heaps in this same pass. When candidates exist, `trim_levels_under_pressure` drains
+    // active device queues first before submitting `UpdateTileMappings` on live resources.
+    let (mip_trim_textures, mip_trim_tiles) = trim_levels_under_pressure(dev, dev_key);
+    let mip_trim_bytes = mip_trim_tiles.saturating_mul(PAGE as u64);
+
+    // 1. Drain completed late releases (and wait briefly for recently released resources/heaps).
+    super::super::late_release::flush_wait(std::time::Duration::from_millis(200));
+
+    // 2. Wait for any held superseded-texture unmaps and submit their NULL tile mappings.
+    let unmap_wait_marks: Vec<(ID3D12Fence, u64)> = {
+        let pages = PAGES.lock().unwrap();
+        pages
+            .get(&dev_key)
+            .and_then(Option::as_ref)
+            .map(|p| p.held_unmaps.iter().flat_map(|h| h.marks.iter().map(|(f, v)| (f.clone(), *v))).collect())
+            .unwrap_or_default()
+    };
+    if !unmap_wait_marks.is_empty() {
+        let _ = wait_fences(&unmap_wait_marks, std::time::Duration::from_millis(100));
+        let observed = held_unmap_completions(dev_key);
+        let done = {
+            let mut g = PAGES.lock().unwrap();
+            g.get_mut(&dev_key)
+                .and_then(Option::as_mut)
+                .map(|p| {
+                    p.release_held_unmaps(std::time::Instant::now(), |fence| {
+                        observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
+                    })
+                })
+                .unwrap_or_default()
+        };
+        drop(done);
+    }
+
+    // Capture `barrier_cutoff` strictly AFTER Steps 0-2 (so pages released by `view_at`,
+    // `late_release::flush_wait`, and `release_held_unmaps` are stamped `<= barrier_cutoff`) and
+    // strictly BEFORE Step 3's queue barriers (so completing Step 3 proves zero GPU work submitted
+    // before `barrier_cutoff` can still touch any tile stamped `<= barrier_cutoff`).
+    let barrier_cutoff = std::time::Instant::now();
+
+    // 3. Wait for the tile-mapping queue and all live device queues to pass work submitted before `barrier_cutoff`.
+    let pages_mark: Option<(ID3D12Fence, u64)> = {
+        let g = PAGES.lock().unwrap();
+        g.get(&dev_key).and_then(Option::as_ref).map(|p| (p.fence.clone(), p.value))
+    };
+    let pages_done = match &pages_mark {
+        Some(mark) => wait_fences(std::slice::from_ref(mark), std::time::Duration::from_millis(100)),
+        None => true,
+    };
+    #[cfg(test)]
+    run_test_before_reclaim_step3_hook();
+    // If a failed queue still exists after Steps 0-2 freed resources, nudge the retry worker again.
+    super::super::present::wake_failed_queue_retry();
+    let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, std::time::Duration::from_millis(150));
+
+    // 4-5. Take a Ready snapshot before detaching empty `Pages` pool heaps (`keep_spare = 0`) and
+    //      idle arenas, reconcile against `QUEUES` state generation after detachment, seal (or
+    //      roll back on failure), wait for retirement fences, and actually Release() them.
+    let mut detached_bytes = 0u64;
+    let (sealed_ok, pool_heaps_detached, arenas_detached) = detach_and_retire(
+        dev,
+        dev_key,
+        None,
+        barrier_ok,
+        || {
+            let (pools, mark) = {
+                let mut g = PAGES.lock().unwrap();
+                if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                    let heaps = if pages_done && queues_done {
+                        pages.force_reclaim_before_class(barrier_cutoff)
+                    } else {
+                        let fallback_idle = if hard { HARD_IDLE } else { IDLE };
+                        pages.sweep_and_reclaim_with_policy(std::time::Instant::now(), fallback_idle, 0)
+                    };
+                    let mark = (!heaps.is_empty()).then(|| (pages.fence.clone(), pages.value));
+                    (heaps, mark)
+                } else {
+                    (Vec::new(), None)
+                }
+            };
+            let arenas = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
+            detached_bytes = pools
+                .iter()
+                .fold(0u64, |acc, p| acc.saturating_add(p.bytes))
+                .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)));
+            (RetireCandidates { pools, arenas }, mark)
+        },
+        Some(std::time::Duration::from_millis(200)),
+    );
+    super::super::late_release::flush_wait(std::time::Duration::from_millis(200));
+
+    // 6. Drop any GPU-completed retired sparse pools (flushing parked/quarantined/GPU-proven
+    //    cooling tiles when `hard` is enabled) and idle upload/staging/two-pass/split-scratch buffers.
+    let sparse_stats = super::super::sparse::reclaim_under_pressure(
+        (pages_done && queues_done).then_some(barrier_cutoff),
+        hard,
+    );
+    let sparse_freed = sparse_stats.pools_freed_bytes;
+    let sparse_rb_freed = sparse_stats.readback_pool_freed_bytes as u64;
+    let upload_in_flight_freed = super::super::title_textures::reclaim_completed_uploads();
+    let upload_free_freed = super::super::texture_upload::drain_free();
+    let staging_freed = crate::gpu::texture::drain_uploaders();
+    let two_pass_freed = super::super::bind::drain_free_res();
+    let split_scratch_freed = super::super::real::dispatch_chain::drain_free_scratch();
+    let allocators_freed = super::super::alloc_pool::trim_idle_aside(hard);
+    let transient_freed = upload_in_flight_freed
+        .saturating_add(upload_free_freed)
+        .saturating_add(staging_freed)
+        .saturating_add(two_pass_freed)
+        .saturating_add(split_scratch_freed)
+        .saturating_add(sparse_rb_freed);
+    let (pool_heaps_sealed, arenas_sealed, pool_heaps_rolled_back, arenas_rolled_back) = if sealed_ok {
+        (pool_heaps_detached, arenas_detached, 0, 0)
+    } else {
+        (0, 0, pool_heaps_detached, arenas_detached)
+    };
+    if hard {
+        let sealed_bytes = if sealed_ok { detached_bytes } else { 0 };
+        local_budget::record_hard_reclaim(
+            true,
+            sealed_bytes,
+            view_at_swept as u64,
+            view_at_bytes,
+            sparse_freed as u64,
+            transient_freed,
+        );
+    }
+    if reserved_drained > 0
+        || view_at_swept > 0
+        || mip_trim_textures > 0
+        || pool_heaps_detached > 0
+        || arenas_detached > 0
+        || sparse_freed > 0
+        || sparse_stats.cooling_drained_tiles > 0
+        || sparse_stats.lock_missed
+        || transient_freed > 0
+        || allocators_freed > 0
+    {
+        let mut extra = String::new();
+        if view_at_swept > 0 {
+            extra.push_str(&format!(", {} view-at ({} MiB)", view_at_swept, view_at_bytes >> 20));
+        }
+        if mip_trim_textures > 0 {
+            extra.push_str(&format!(", {} mip-trimmed ({} MiB)", mip_trim_textures, mip_trim_bytes >> 20));
+        }
+        if allocators_freed > 0 {
+            extra.push_str(&format!(", {allocators_freed} put-aside allocator(s)"));
+        }
+        if sparse_rb_freed > 0 {
+            extra.push_str(&format!(", {} MiB sparse readback pool", sparse_rb_freed >> 20));
+        }
+        if sparse_stats.cooling_drained_tiles > 0 {
+            extra.push_str(&format!(", {} sparse cooling tile(s)", sparse_stats.cooling_drained_tiles));
+        }
+        if sparse_stats.lock_missed {
+            extra.push_str(", sparse lock busy");
+        }
+        crate::xlog_info!(
+            "D3D12.X: VRAM pressure reclaim: {} pooled reserved resource(s), {} pool heap(s) sealed ({} rolled back), {} idle arena(s) sealed ({} rolled back), {} MiB sparse pool(s), {} MiB upload/staging/two-pass/split-scratch{extra}",
+            reserved_drained,
+            pool_heaps_sealed,
+            pool_heaps_rolled_back,
+            arenas_sealed,
+            arenas_rolled_back,
+            sparse_freed >> 20,
+            transient_freed >> 20
+        );
+    }
+    // Invalidate `local_budget`'s 100 ms DXGI cache so immediate post-reclaim retries observe the
+    // freed video-memory headroom rather than the stale pre-reclaim reading.
+    local_budget::invalidate_cache();
+}
+
+/// Before GPU work on `queue`: have it wait for every tile mapping made so far on its device,
+/// release any previously retired heaps whose GPU fences have completed, and periodically (once
+/// per second per device) retire completely empty 64 MiB VRAM pool heaps and idle arenas behind
+/// per-queue GPU fence signals across all live queues on the device.
+pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
+    let measure = before_execute_timing_active();
+    let mut measured = BeforeExecuteTiming { calls: measure as usize, ..Default::default() };
+    let gate_started = measure.then(std::time::Instant::now);
+    let queue_key = queue.as_raw() as usize;
+    let wait_gate = wait_gates().lock().unwrap().entry(queue_key).or_default().clone();
+    let _queue_serial = wait_gate.serial.lock().unwrap();
+    if let Some(started) = gate_started {
+        measured.gate_wait = started.elapsed();
+    }
+    if measure {
+        let cached = wait_gate.device.get().is_some();
+        measured.device_cache_hits = cached as usize;
+        measured.device_queries = (!cached) as usize;
+    }
+    let device_started = measure.then(std::time::Instant::now);
+    let dev = wait_gate.cached_or_try_device(|| {
+        let mut dev: Option<ID3D12Device> = None;
+        queue.GetDevice(&mut dev).ok()?;
+        dev
+    });
+    let Some(dev) = dev else {
+        if let Some(started) = device_started {
+            measured.device = started.elapsed();
+        }
+        if measure {
+            record_before_execute_timing(measured);
+        }
+        return;
+    };
+    if let Some(started) = device_started {
+        measured.device = started.elapsed();
+    }
+    let dev_key = dev.as_raw() as usize;
+    let now = std::time::Instant::now();
+    let poll_started = measure.then(std::time::Instant::now);
+    let unmap_completions = held_unmap_completions(dev_key);
+    if let Some(started) = poll_started {
+        measured.unmap_poll = started.elapsed();
+    }
+    let hard = local_budget::hard_reclaim_active();
+    let policy = periodic_reclaim_policy(hard, keep_spare_pools());
+    let mut do_reclaim = false;
+    let mut completed_unmaps = Vec::new();
+    let mut wait = None;
+    let state_started = measure.then(std::time::Instant::now);
+    let cur_reclaim_epoch = local_budget::reclaim_open_epoch();
+    let mut alias_scan: Option<(RemapDelta, Vec<(usize, ID3D12Resource)>, Vec<usize>)> = None;
+    let mut retry_dirty = false;
+    {
+        let mut g = lock_pages();
+        if let Some(Some(pages)) = g.get_mut(&dev_key) {
+            let has_remaps = current_remap_seq() != pages.last_remap_seq;
+            retry_dirty = should_retry_mapped_dirty(
+                !pages.mapped_dirty.is_empty(),
+                pages.mapped_dirty_retry_epoch,
+                cur_reclaim_epoch,
+            );
+            if alias_invalidate_enabled() && (has_remaps || retry_dirty) {
+                alias_scan = Some(pages.collect_remap_candidates(retry_dirty));
+            }
+            if alias_scan.as_ref().is_none_or(|(_, u, a)| u.is_empty() && a.is_empty()) {
+                if let Some((delta, _, _)) = alias_scan.take() {
+                    pages.last_remap_seq = pages.last_remap_seq.max(delta.seq(pages.last_remap_seq));
+                    if retry_dirty && !pages.mapped_dirty.is_empty() {
+                        pages.mapped_dirty_retry_epoch = Some(cur_reclaim_epoch);
+                    }
+                }
+                completed_unmaps = pages.release_held_unmaps(now, |fence| {
+                    observed_completion(&unmap_completions, fence, |known, current| known.as_raw() == current.as_raw())
+                });
+                let value = pages.value;
+                if reserve_page_wait(&mut pages.waited, queue_key, value) {
+                    wait = Some((pages.fence.clone(), value));
+                }
+                if now.duration_since(pages.last_reclaim) >= policy.interval {
+                    pages.last_reclaim = now;
+                    do_reclaim = true;
+                }
+            }
+        }
+    }
+    if let Some((delta, mut leased, adopted_keys)) = alias_scan {
+        let had_remaps = !matches!(delta, RemapDelta::None);
+        leased.extend(lease_adopted_page_targets(&adopted_keys));
+        let mut placement_updates = Vec::new();
+        let mut pending_prio = Vec::new();
+        let mut eager_lazy = Vec::new();
+        {
+            let mut g = lock_pages();
+            if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                let mut saw_budget_refusal = false;
+                for (key, res) in &leased {
+                    if saw_budget_refusal && !had_remaps {
+                        // Pure dirty-retry pass already hit local VRAM budget: pause remaining
+                        // retries until `reclaim_open_epoch` advances instead of hammering
+                        // `local_budget::reserve` on every remaining dirty target.
+                        break;
+                    }
+                    match pages.rebind_target_phys(dev, res, *key, now, !saw_budget_refusal) {
+                        RebindTargetResult::Rebound(placement_key, ranges) => {
+                            placement_updates.push((placement_key, ranges));
+                        }
+                        RebindTargetResult::RefusedBudget => {
+                            saw_budget_refusal = true;
+                        }
+                        RebindTargetResult::Unchanged => {}
+                    }
+                    if let Some(t) = pages.targets.get(key) {
+                        if t.mapped && t.levels.is_some() {
+                            let meta = pages.target_meta(*key, t.va);
+                            if aliases_gpu_pages_for(meta.raw_va, t.va, t.console_bytes, &pages.pages, &pages.gpu_pages) {
+                                eager_lazy.push(res.clone());
+                            }
+                        }
+                    }
+                }
+                if pages.mapped_dirty.is_empty() {
+                    pages.mapped_dirty_retry_epoch = None;
+                } else if saw_budget_refusal || retry_dirty {
+                    pages.mapped_dirty_retry_epoch = Some(cur_reclaim_epoch);
+                }
+                pages.last_remap_seq = pages.last_remap_seq.max(delta.seq(pages.last_remap_seq));
+                completed_unmaps = pages.release_held_unmaps(now, |fence| {
+                    observed_completion(&unmap_completions, fence, |known, current| known.as_raw() == current.as_raw())
+                });
+                let value = pages.value;
+                if reserve_page_wait(&mut pages.waited, queue_key, value) {
+                    wait = Some((pages.fence.clone(), value));
+                }
+                if now.duration_since(pages.last_reclaim) >= policy.interval {
+                    pages.last_reclaim = now;
+                    do_reclaim = true;
+                }
+                pending_prio = pages.take_pending_priorities();
+            }
+        }
+        if !eager_lazy.is_empty() {
+            for res in eager_lazy {
+                map_levels(&res, None);
+            }
+            let mut g = lock_pages();
+            if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                let value = pages.value;
+                if reserve_page_wait(&mut pages.waited, queue_key, value) {
+                    wait = Some((pages.fence.clone(), value));
+                }
+            }
+        }
+        drop(leased);
+        if !pending_prio.is_empty() {
+            super::super::residency_priority::apply_heaps(dev, &pending_prio);
+        }
+        for (placement_key, ranges) in placement_updates {
+            super::super::placements::update_physical_ranges(placement_key, ranges);
+        }
+    }
+    if let Some(started) = state_started {
+        measured.state = started.elapsed();
+        measured.mapping_waits = wait.is_some() as usize;
+        measured.reclaim_passes = do_reclaim as usize;
+    }
+    let queue_wait_started = measure.then(std::time::Instant::now);
+    if let Some((fence, value)) = wait {
+        let _ = super::super::real::native_queue_wait(queue, &fence, value);
+        super::super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
+    }
+    if let Some(started) = queue_wait_started {
+        measured.queue_wait = started.elapsed();
+    }
+    let retirement_started = measure.then(std::time::Instant::now);
+    let retire = do_reclaim || RETIRING_BATCHES.load(std::sync::atomic::Ordering::Acquire) > 0;
+    if retire {
+        let mut detached_bytes = 0u64;
+        let (sealed_ok, _, _) = detach_and_retire(
+            dev,
+            dev_key,
+            Some(queue),
+            do_reclaim,
+            || {
+                let (pools, mark) = {
+                    let mut g = lock_pages();
+                    if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                        let pools = pages.sweep_and_reclaim_with_policy(now, policy.idle_age, policy.keep_spare);
+                        let mark = (!pools.is_empty()).then(|| (pages.fence.clone(), pages.value));
+                        (pools, mark)
+                    } else {
+                        (Vec::new(), None)
+                    }
+                };
+                let arenas = ARENAS.lock().unwrap().sweep_dropped_arenas_with_idle_for(dev_key, now, policy.idle_age);
+                detached_bytes = pools
+                    .iter()
+                    .fold(0u64, |acc, p| acc.saturating_add(p.bytes))
+                    .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)));
+                (RetireCandidates { pools, arenas }, mark)
+            },
+            None,
+        );
+        if hard && sealed_ok && detached_bytes > 0 {
+            local_budget::record_hard_reclaim(true, detached_bytes, 0, 0, 0, 0);
+        }
+    }
+    drop(completed_unmaps);
+    super::super::console_heap::sweep_retained_in_flight_fences();
+    if let Some(started) = retirement_started {
+        measured.retirement = started.elapsed();
+        measured.retirement_passes = retire as usize;
+    }
+    if measure {
+        record_before_execute_timing(measured);
+    }
+}

@@ -1,0 +1,1323 @@
+//! Physical-page mapping, unmapping, moving, home commit/reclaim helpers, and GPU-view placement.
+
+use super::*;
+
+/// Where UCL keeps page `page`'s bytes now: the address the title mapped it at last, else its
+/// home (`true`); `(0, false)` when no allocated page has that number. Caller holds AWAY.
+pub(super) fn place_of(away: Option<&Away>, page: usize) -> (usize, bool) {
+    if let Some(&at) = away.and_then(|a| a.page.get(&page)) {
+        return (at, false);
+    }
+    page_home(page).map_or((0, false), |h| (h, true))
+}
+
+/// Whether kernelx sees memory at `at` decommitted or released, and can tell sparse first:
+/// unified memory or a graphics reservation (a tile of a GPU view may show such a place).
+pub(super) fn freeing_is_seen(at: usize) -> bool {
+    crate::gpu::uma::get().is_some_and(|u| u.contains(at)) || in_graphics_reservation(at)
+}
+
+/// Classify GPU-view pages returned by `mirrors::peek_page_at` / `mirrors::page_at` into
+/// `(from, follow, relink)`: `follow` tiles were linked over `from` where a tile could show them
+/// and move to a place where a tile may show them; `relink` tiles are linked again on next submit.
+fn classify_moving(moving: &[(usize, usize, bool)], tile: bool) -> (usize, Vec<usize>, Vec<usize>) {
+    let from = if tile { moving.iter().find(|m| m.1 != 0 && m.2).map_or(0, |m| m.1) } else { 0 };
+    let (mut follow, mut relink): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    for &(g, was, could) in moving {
+        let to = if from != 0 && was == from && could { &mut follow } else { &mut relink };
+        to.push(g);
+    }
+    (from, follow, relink)
+}
+
+/// 64 KiB CPU copy for a moving physical page (`unmap_away`, `move_away`, `map_pages`), invoked
+/// inside `page_placed_with_copy`'s closure so tests can verify `STATE` ownership and pre-publish
+/// state at the exact point of the copy.
+unsafe fn copy_moving_page(from: usize, to: usize) {
+    #[cfg(test)]
+    tests::BEFORE_MOVE_COPY.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f(from, to);
+        }
+    });
+    #[cfg(test)]
+    tests::LAST_MOVE_COPY_HELD_STATE.with(|c| {
+        c.set(Some(crate::hle::d3d12x::sparse::state_held_by_current_thread()));
+    });
+    std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PHYS_PAGE);
+}
+
+/// UCL keeps physical page `page`'s bytes at `at` now (0: nowhere; `home`: its home): the
+/// GPU-view pages that show it follow (`mirrors::page_at`). `whole`: its 64 KiB were copied
+/// there, a known write at the new address – a CPU write made just before the move went with the
+/// page and has no other report. Call it with AWAY held, once the bytes are in place and before
+/// the memory the page left can go.
+pub(super) unsafe fn page_placed(page: usize, at: usize, home: bool, whole: bool) {
+    page_placed_inner(page, at, home, whole, false, || {});
+}
+
+/// Variant of `page_placed` for moving-page copies (`unmap_away`, `move_away`, `map_pages`):
+/// always performs an initial warm copy of the 64 KiB bytes without holding `STATE` so source and
+/// destination page faults and first touches happen outside the lock. When `SOURCES` does not show
+/// `from` (and no first link occurs while copying), publishes `mirrors::page_at` with `SOURCES`
+/// held (`SOURCES -> PAGES`), avoiding `STATE` contention on unlinked streaming pages. Whenever
+/// `SOURCES` shows `from` at either check (or a first link raced with the copy), takes `STATE`
+/// once via `sparse::copy_and_move` and runs the authoritative `copy`, `mirrors::page_at`, and
+/// `sparse::State::retarget` together inside that hold.
+unsafe fn page_placed_with_copy(page: usize, at: usize, home: bool, whole: bool, copy: impl FnMut()) {
+    page_placed_inner(page, at, home, whole, true, copy);
+}
+
+unsafe fn page_placed_inner(
+    page: usize,
+    at: usize,
+    home: bool,
+    whole: bool,
+    has_copy: bool,
+    mut copy: impl FnMut(),
+) {
+    if !mirrors::any_mapped() {
+        if has_copy {
+            copy();
+        }
+        return;
+    }
+    let tile = at != 0 && (home || freeing_is_seen(at));
+    let Some(peek) = mirrors::peek_page_at(page, at, tile) else {
+        if has_copy {
+            copy();
+        }
+        return;
+    };
+    let (peek_from, peek_follow, _) = classify_moving(&peek, tile);
+    #[cfg(test)]
+    let mut placed_from = 0usize;
+    #[cfg(test)]
+    let mut placed_follow = Vec::new();
+    let mut relink = Vec::new();
+    let mut published = true;
+
+    let mut publish = || -> (usize, Vec<usize>) {
+        let Some(moving) = mirrors::page_at(page, at, tile) else {
+            published = false;
+            return (0, Vec::new());
+        };
+        let (f, fl, rl) = classify_moving(&moving, tile);
+        #[cfg(test)]
+        {
+            placed_from = f;
+            placed_follow = fl.clone();
+        }
+        relink = rl;
+        (f, fl)
+    };
+
+    if !peek_follow.is_empty() && peek_from != 0 {
+        if !has_copy {
+            if crate::hle::d3d12x::sparse::publish_if_unshown(peek_from, None, &mut publish).is_none() {
+                crate::hle::d3d12x::sparse::copy_and_move(at, whole, &mut publish);
+            }
+        } else {
+            let (shown1, gen1) = crate::hle::d3d12x::sparse::sources_shows_with_gen(peek_from);
+            // Warm copy without `STATE` even when `from` is already shown so source/destination
+            // page faults and first touches happen outside the lock. May be torn by a concurrent
+            // landing; when shown or raced, the authoritative copy under `STATE` below is the one
+            // that counts.
+            copy();
+            if shown1 || crate::hle::d3d12x::sparse::publish_if_unshown(peek_from, Some(gen1), &mut publish).is_none() {
+                crate::hle::d3d12x::sparse::copy_and_move(at, whole, || {
+                    copy();
+                    publish()
+                });
+            }
+        }
+    } else {
+        if has_copy {
+            copy();
+        }
+        let _ = publish();
+    }
+
+    if !published {
+        return;
+    }
+    #[cfg(test)]
+    tests::PLACED.with(|s| s.borrow_mut().push((page, placed_from, at, placed_follow, relink.clone())));
+    if !relink.is_empty() {
+        crate::hle::d3d12x::sparse::remapped(&relink);
+        crate::hle::d3d12x::vram::note_physical_remap_pages(&relink);
+    }
+    if whole {
+        crate::hle::d3d12x::title_textures::note_known_write(at, PHYS_PAGE);
+    }
+}
+
+/// Homes `move_home_away` collects before it gives them back (`give_back_homes`).
+const GIVE_BACK_PAGES: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static GIVE_BACK_PAGES_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn give_back_pages() -> usize {
+    #[cfg(test)]
+    if let Some(n) = GIVE_BACK_PAGES_OVERRIDE.with(|v| v.get()) {
+        return n;
+    }
+    GIVE_BACK_PAGES
+}
+
+/// Pages `map_pages` mapped in a sparse window, told to `sparse::committed` once per run of
+/// neighbouring pages instead of once a page. Each call is an `UpdateTileMappings` and a fence
+/// signal: about 0.5 ms a page on NVIDIA, and a retail game in Series S mode maps 3.4 GB in one
+/// `MapTitlePhysicalPages` at boot – 24 s on its main thread, and its stall check ended it.
+pub(super) struct SparseRun {
+    start: usize,
+    end: usize,
+    commit: unsafe fn(usize, usize),
+}
+
+impl SparseRun {
+    pub(super) fn new(commit: unsafe fn(usize, usize)) -> Self {
+        SparseRun { start: 0, end: 0, commit }
+    }
+
+    /// The page at `at` was mapped in a sparse window.
+    pub(super) unsafe fn add(&mut self, at: usize) {
+        if self.start == self.end || at != self.end {
+            self.flush();
+            self.start = at;
+        }
+        self.end = at + PHYS_PAGE;
+    }
+
+    /// Whether the page at `a` waits in the run.
+    pub(super) fn holds(&self, a: usize) -> bool {
+        (self.start..self.end).contains(&a)
+    }
+
+    /// The run's pages are committed now (before anything decommits one of them).
+    pub(super) unsafe fn flush(&mut self) {
+        if self.end > self.start {
+            (self.commit)(self.start, self.end - self.start);
+        }
+        (self.start, self.end) = (0, 0);
+    }
+}
+
+/// A page's data went from `home` to another address: a home in a sparse window is
+/// decommitted at the end of the call or every 256 MB (`give_back_homes`; its GPU tiles go too: the GPU does
+/// not see the page while it is away). True if homes were given back now.
+unsafe fn move_home_away(away: &mut Away, home: usize) -> bool {
+    if lazy_home(home) {
+        away.gone.insert(home);
+        // (256 MB at a time: a call that maps gigabytes would otherwise hold them twice until
+        // it ends)
+        if away.gone.len() >= give_back_pages() {
+            give_back_homes(away);
+            return true;
+        }
+    }
+    false
+}
+
+/// Before a page takes ownership of `at` while `at` is still waiting in `away.gone`, or when a
+/// foreign page (`owner_home != at`) takes over a sparse address that still holds its own home
+/// page's retained GPU tile, flush any pending `sparse_run`, clear the tracking entries, and
+/// detach only the previous owner's GPU tile mapping (leaving CPU commit intact and preserving
+/// the previous page's `home -> tile` index by passing no home argument).
+unsafe fn detach_reused_home(away: &mut Away, at: usize, owner_home: usize, sparse_run: Option<&mut SparseRun>) {
+    let in_gone = away.gone.contains(&at);
+    let foreign_own_home = owner_home != at && away.has_own_home_tile(at);
+    if in_gone || foreign_own_home {
+        if let Some(run) = sparse_run {
+            run.flush();
+        }
+        away.gone.remove(&at);
+        away.remove_own_home_tiles(at, at + PHYS_PAGE);
+        if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
+            crate::hle::d3d12x::sparse::decommitted(at, PHYS_PAGE);
+        }
+    }
+}
+
+#[inline]
+fn is_bad_commit_request(err: u32) -> bool {
+    matches!(err, fnd::ERROR_INVALID_ADDRESS | fnd::ERROR_INVALID_PARAMETER)
+}
+
+/// Commit wrapper for UCL's CPU-copy allocations outside `AWAY`: try once, return immediately on
+/// bad-request errors (`ERROR_INVALID_ADDRESS` / `ERROR_INVALID_PARAMETER`), otherwise loop view
+/// reclamation up to `reclaim_error_limit()` (excluding pre-`STATE` wait, capped at 400 ms wall
+/// time), perform one final commit attempt, and restore the error code of the last real commit
+/// attempt on failure.
+pub(super) unsafe fn commit_cpu_alloc(addr: *const c_void, len: usize, alloc_type: u32, protect: u32) -> *mut c_void {
+    let q = lazy::try_commit_raw_ex(addr, len, alloc_type, protect);
+    if !q.is_null() || alloc_type & mem::MEM_COMMIT == 0 {
+        return q;
+    }
+    let mut last_err = fnd::GetLastError();
+    if is_bad_commit_request(last_err) {
+        return std::ptr::null_mut();
+    }
+    let mut loop_lim = lazy::ErrorReclaimLoop::start(lazy::reclaim_error_limit());
+    while let Some((rem, wall_rem)) = loop_lim.remaining() {
+        let (helped, state_wait) = lazy::reclaim_views_for_commit_timed(rem, wall_rem);
+        loop_lim.credit_state_wait(state_wait);
+        if !helped {
+            break;
+        }
+        let q = lazy::try_commit_raw_ex(addr, len, alloc_type, protect);
+        if !q.is_null() {
+            return q;
+        }
+        last_err = fnd::GetLastError();
+        if is_bad_commit_request(last_err) {
+            return std::ptr::null_mut();
+        }
+    }
+    let q = lazy::try_commit_raw_ex(addr, len, alloc_type, protect);
+    if !q.is_null() {
+        return q;
+    }
+    let final_err = fnd::GetLastError();
+    fnd::SetLastError(if final_err != 0 { final_err } else { last_err });
+    std::ptr::null_mut()
+}
+
+/// Commit `len` bytes of read/write CPU memory at `start` (callers outside `AWAY`, e.g. sparse
+/// window allocations): try once, then retry after the view-reclaim hook on failure.
+pub(crate) unsafe fn commit_cpu_copy(start: usize, len: usize) -> bool {
+    !commit_cpu_alloc(start as *const c_void, len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null()
+}
+
+/// Decommit collected old homes in `away.gone` in runs of neighbouring pages, keeping out any
+/// address in `away.at`, `away.ready`, `keep_out`, or `keep_range`. Excluded addresses that are
+/// not in `away.at` or `away.ready` remain in `away.gone` for the end-of-call give-back. Never
+/// drains `away.ready`. Returns the number of committed 64 KiB homes decommitted.
+unsafe fn give_back_homes_except(
+    away: &mut Away,
+    keep_out: &[usize],
+    keep_range: Option<&std::ops::Range<usize>>,
+) -> usize {
+    if away.gone.is_empty() {
+        return 0;
+    }
+    let mut homes: Vec<usize> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
+    for h in away.gone.drain() {
+        // `away.ready` and `away.gone` are structurally disjoint today (`commit_homes_ahead` only
+        // adds homes of non-lazy pages in `away.at` that are not in `away.gone`, while
+        // `move_home_away` only runs for pages not in `away.page` or lazy, and `unmap_away` removes
+        // `h` from `away.ready` before `p` leaves `away.page`); keep the `away.ready` check as a
+        // defensive guard against future multi-phase callers.
+        if away.at.contains_key(&h) || away.ready.contains(&h) {
+            continue;
+        }
+        if keep_out.contains(&h) || keep_range.is_some_and(|r| r.contains(&h)) {
+            kept.push(h);
+        } else {
+            homes.push(h);
+        }
+    }
+    away.gone.extend(kept);
+    if homes.is_empty() {
+        return 0;
+    }
+    homes.sort_unstable();
+    let mut decommitted = 0usize;
+    let mut i = 0;
+    while i < homes.len() {
+        let start = homes[i];
+        let mut end = start + PHYS_PAGE;
+        i += 1;
+        while i < homes.len() && homes[i] == end {
+            end += PHYS_PAGE;
+            i += 1;
+        }
+        away.remove_own_home_tiles(start, end);
+        if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(start)) {
+            crate::hle::d3d12x::sparse::decommitted(start, end - start);
+        }
+        // (a tile may show a page kept at its home: `source_part`)
+        let all_lazy = lazy::unmark_sparse_if_all(start, end - start);
+        if !all_lazy {
+            source_going(start, end - start, false, || mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT));
+            lazy::unmark_sparse(start, end - start);
+            let pages = (end - start) / PHYS_PAGE;
+            decommitted += pages;
+            #[cfg(test)]
+            tests::HOMES_GIVEN_BACK.with(|c| c.set(c.get() + pages));
+        }
+    }
+    decommitted
+}
+
+/// The homes `move_home_away` collected, decommitted in runs of neighbouring pages.
+unsafe fn give_back_homes(away: &mut Away) {
+    let _ = give_back_homes_except(away, &[], None);
+}
+
+/// Commit wrapper for callers holding `AWAY`:
+/// 1. Try once.
+/// 2. On failure, give back `away.gone` (without draining `away.ready`, excluding `keep_out` and
+///    `keep_range`) and try again.
+/// 3. On failure, loop view reclamation up to `min(page_limit, remaining call budget)`, retrying
+///    after each pass that freed memory.
+/// Returns `Ok(gave_back)` when the commit succeeded (`gave_back` indicates whether step 2
+/// decommitted homes so callers can invalidate cached `StateRun`s), or `Err(())` for the caller's
+/// fallback.
+unsafe fn commit_cpu_with_away(
+    away: &mut Away,
+    start: usize,
+    len: usize,
+    keep_out: &[usize],
+    keep_range: Option<&std::ops::Range<usize>>,
+    limit: std::time::Duration,
+) -> Result<bool, ()> {
+    if lazy::try_commit_raw(start, len) {
+        return Ok(false);
+    }
+    if is_bad_commit_request(fnd::GetLastError()) {
+        return Err(());
+    }
+    let gave_back = give_back_homes_except(away, keep_out, keep_range) > 0;
+    if gave_back && lazy::try_commit_raw(start, len) {
+        return Ok(true);
+    }
+    let call_budget = away_call_budget();
+    let mut loop_lim = lazy::ErrorReclaimLoop::start(limit);
+    while let Some((page_rem, wall_rem)) = loop_lim.remaining() {
+        let Some(call_rem) = call_budget.checked_sub(away.reclaim.spent).filter(|d| !d.is_zero()) else {
+            break;
+        };
+        let (helped, state_wait) = away_reclaim_once_timed(away, page_rem.min(call_rem), wall_rem.min(call_rem));
+        loop_lim.credit_state_wait(state_wait);
+        if !helped {
+            break;
+        }
+        if lazy::try_commit_raw(start, len) {
+            return Ok(gave_back);
+        }
+    }
+    if lazy::try_commit_raw(start, len) {
+        Ok(gave_back)
+    } else {
+        Err(())
+    }
+}
+
+/// The home of a page that is unmapped, committed again if `move_home_away` gave it back. Only CPU
+/// memory: no sparse GPU tile is allocated until the title maps the page at `home`.
+/// The only copy of the page's bytes goes there next: if it cannot be committed after giving back
+/// `away.gone` and reclaiming within the outer call's budget, it spends UCL's ballast first, then
+/// (if the call's budget was used up) runs its own 2 s view reclaim before ending the process so a
+/// multi-page scatter neither holds `AWAY` forever nor aborts while memory can come back.
+unsafe fn home_again(away: &mut Away, home: usize, at: usize) {
+    if lazy_home(home) && !committed_page(home) {
+        if commit_cpu_with_away(away, home, PHYS_PAGE, &[home, at], None, lazy::reclaim_fatal_limit()).is_err() {
+            let budget_exhausted = away.reclaim.spent >= away_call_budget();
+            if let Err((failed_page, err)) = lazy::try_commit_with_ballast(home, PHYS_PAGE) {
+                if budget_exhausted {
+                    crate::xlog_info!(
+                        "kernelx: home_again call reclaim budget exhausted ({} round(s), {:.1} ms) – running fallback reclaim",
+                        away.reclaim.rounds,
+                        away.reclaim.spent.as_secs_f64() * 1e3
+                    );
+                    let own_deadline = std::time::Instant::now() + lazy::reclaim_fatal_limit();
+                    while let Some(rem) = own_deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .filter(|d| !d.is_zero())
+                    {
+                        if !away_reclaim_once(away, rem) {
+                            break;
+                        }
+                        if lazy::try_commit_raw(home, PHYS_PAGE) {
+                            lazy::unmark_sparse(home, PHYS_PAGE);
+                            return;
+                        }
+                    }
+                    if lazy::try_commit_raw(home, PHYS_PAGE) {
+                        lazy::unmark_sparse(home, PHYS_PAGE);
+                        return;
+                    }
+                }
+                lazy::commit_failed(failed_page, PHYS_PAGE, err, "the home of a page that is unmapped");
+            }
+        }
+        lazy::unmark_sparse(home, PHYS_PAGE);
+    }
+}
+
+/// The pages of a scatter whose homes are committed ahead together: they and the memory the pages
+/// leave are both committed while these are copied (64 MiB).
+pub(super) const HOMES_AHEAD: usize = 1024;
+
+/// The homes of the pages mapped at `ats`, which the caller unmaps next, committed in runs of
+/// neighbouring pages (`Away::ready`) – `home_again` does it page by page, and committing only
+/// CPU memory avoids allocating GPU sparse tiles for unmapped cold-storage pages (a retail game
+/// unmaps thousands of streaming pages while loading, which otherwise consumed hundreds of MiB
+/// of VRAM for unmapped backup homes). A home committed already (another page may be mapped at
+/// that address, given up in this call), or that cannot be, is left to `home_again`.
+pub(super) unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>) {
+    let mut homes: Vec<usize> = ats
+        .filter_map(|at| away.at.get(&at).filter(|_| !lazy::is_marked(at)).and_then(|&p| page_home(p)))
+        .filter(|&h| lazy_home(h) && !away.gone.contains(&h))
+        .collect();
+    homes.sort_unstable();
+    homes.dedup();
+    let mut i = 0;
+    while i < homes.len() {
+        let start = homes[i];
+        let mut end = start + PHYS_PAGE;
+        i += 1;
+        while i < homes.len() && homes[i] == end {
+            end += PHYS_PAGE;
+            i += 1;
+        }
+        let mut a = start;
+        while a < end {
+            let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if mem::VirtualQuery(a as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 {
+                break;
+            }
+            let to = (m.BaseAddress as usize + m.RegionSize).min(end);
+            // (whole pages: a state that changes inside one is `home_again`'s)
+            let (first, last) = (a.next_multiple_of(PHYS_PAGE), to & !(PHYS_PAGE - 1));
+            if m.State == mem::MEM_RESERVE
+                && first < last
+                && lazy::try_commit_raw(first, last - first)
+            {
+                lazy::unmark_sparse(first, last - first);
+                #[cfg(test)]
+                tests::HOME_RUNS.with(|c| c.set(c.get() + 1));
+                away.ready.extend((first..last).step_by(PHYS_PAGE));
+            }
+            a = to;
+        }
+    }
+}
+
+/// Touch each 4 KiB page of `[base, base + len)` so write-watch marks previously cold committed
+/// storage dirty for the next sparse GPU upload.
+unsafe fn touch_pages_dirty(base: usize, len: usize) {
+    for off in (0..len).step_by(4096) {
+        let ptr = (base + off) as *mut u8;
+        let byte = std::ptr::read_volatile(ptr);
+        std::ptr::write_volatile(ptr, byte);
+    }
+}
+
+/// `n` pages from `home` committed and backed in sparse VRAM if `home` lies in a sparse window
+/// (a sparse home is only reserved, or CPU-committed as cold unmapped storage, until mapped here).
+/// When `aliases` supplies `(home_va, old_va)` pairs for pages moving back from pinned sparse
+/// mappings, those tiles alias the existing pinned pool tile before `sparse::committed` fills the
+/// rest of the range.
+///
+/// With `UCL_SPARSE_LAZY_CPU=1`, uncommitted sparse homes that do not need an immediate copy-back
+/// from `copy_back_homes` stay reserved and are marked in `lazy::sparse` while VRAM tiles are
+/// mapped immediately; already-committed cold-storage homes keep their bytes and are dirtied for
+/// upload, and `copy_back_homes` are committed up front before any lazy mark or sparse mutation.
+unsafe fn commit_homes_with_aliases(
+    away: &mut Away,
+    home: usize,
+    n: usize,
+    aliases: &[(usize, Option<usize>)],
+    copy_back_homes: &std::collections::HashSet<usize>,
+) -> bool {
+    let Some(u) = crate::gpu::uma::get() else { return false };
+    if !lazy_home(home) {
+        return true;
+    }
+    let len = n * PHYS_PAGE;
+    let keep_range = home..home + len;
+    if u.is_sparse(home) && lazy::sparse_cpu_enabled() {
+        let mut run = StateRun::default();
+        let mut touch_dirty: Vec<usize> = Vec::new();
+        let mut eager_homes: Vec<usize> = Vec::new();
+        let mut lazy_homes: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let h = home + i * PHYS_PAGE;
+            if committed_page_in(h, &mut run) {
+                touch_dirty.push(h);
+            } else if copy_back_homes.contains(&h) {
+                eager_homes.push(h);
+            } else {
+                lazy_homes.push(h);
+            }
+        }
+        // Commit required copy-back homes BEFORE mutating `lazy` or `sparse` state.
+        for (run_start, run_len) in lazy::coalesce_page_runs(&eager_homes) {
+            if commit_cpu_with_away(away, run_start, run_len, &[], Some(&keep_range), lazy::reclaim_error_limit()).is_err() {
+                crate::xlog_warn!("physical pages: {n} at sparse home {home:#x} failed copy-back commit at {run_start:#x}");
+                return false;
+            }
+            lazy::unmark_sparse(run_start, run_len);
+        }
+        for (run_start, run_len) in lazy::coalesce_page_runs(&lazy_homes) {
+            lazy::mark_sparse(run_start, run_len);
+        }
+        for &(home_i, old_at) in aliases {
+            crate::hle::d3d12x::sparse::alias_physical_tile(old_at, home_i, home_i);
+        }
+        crate::hle::d3d12x::sparse::committed(home, len);
+        for h in touch_dirty {
+            touch_pages_dirty(h, PHYS_PAGE);
+        }
+        return true;
+    }
+    let already_committed = committed_range(home, len);
+    if !already_committed && commit_cpu_with_away(away, home, len, &[], Some(&keep_range), lazy::reclaim_error_limit()).is_err() {
+        crate::xlog_warn!("physical pages: {n} at their home {home:#x} could not be committed");
+        return false;
+    }
+    lazy::unmark_sparse(home, len);
+    if u.is_sparse(home) {
+        for &(home_i, old_at) in aliases {
+            crate::hle::d3d12x::sparse::alias_physical_tile(old_at, home_i, home_i);
+        }
+        crate::hle::d3d12x::sparse::committed(home, len);
+        // Pages previously CPU-committed as cold unmapped storage may hold non-zero bytes whose
+        // write-watch dirty bits were already reset before sparse VRAM tiles were mapped; touch
+        // each 4 KiB page so `sparse` uploads their existing bytes on the next submit.
+        touch_pages_dirty(home, len);
+    }
+    true
+}
+
+/// Whether all of `[a, a + len)` is committed: one VirtualQuery per run of pages in one state
+/// (page by page each asked walked the rest of the run).
+pub(super) fn committed_range(a: usize, len: usize) -> bool {
+    if len > 0 && crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(a, len)) {
+        return true;
+    }
+    let mut p = a;
+    while p < a + len {
+        let mut m: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { mem::VirtualQuery(p as *const c_void, &mut m, std::mem::size_of_val(&m)) } == 0 || m.State != mem::MEM_COMMIT {
+            return false;
+        }
+        p = m.BaseAddress as usize + m.RegionSize;
+    }
+    true
+}
+
+pub(super) fn committed_page(a: usize) -> bool {
+    committed_page_in(a, &mut StateRun::default())
+}
+
+/// The run of pages around an address that one VirtualQuery found in one state. `map_pages`
+/// asks about the pages of a range one after the other and nothing it does in between (a page
+/// left lazy) changes that state: a run answers them without asking again (VirtualQuery walks
+/// the run to its end, and under Wine 98,304 fresh pages took 13 s).
+#[derive(Default)]
+pub(super) struct StateRun {
+    start: usize,
+    end: usize,
+    committed: bool,
+}
+
+/// `committed_page`, remembering in `run` the state of the pages around `a`.
+pub(super) fn committed_page_in(a: usize, run: &mut StateRun) -> bool {
+    if (run.start..run.end).contains(&a) {
+        return run.committed;
+    }
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(a, 1)) {
+        return true;
+    }
+    // A page in the working set is committed: asking for that is one entry, where VirtualQuery
+    // walks the page table to the end of the committed range the page is in (gigabytes of
+    // homes: 0.25 ms a page, and a scatter of pages from their homes grew with its square).
+    // Not under Wine: without /proc/self/pagemap (the PS5) the answer is always no, after a wait
+    // for the lock VirtualQuery then takes again.
+    let mut ws = windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: a as *mut c_void, ..Default::default() };
+    if !crate::util::under_wine()
+        && unsafe { windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx(thr::GetCurrentProcess(), &mut ws as *mut _ as *mut c_void, std::mem::size_of_val(&ws) as u32) } != 0
+        && unsafe { ws.VirtualAttributes.Flags } & 1 != 0
+    {
+        return true;
+    }
+    #[cfg(test)]
+    VIRTUAL_QUERIES.with(|n| n.set(n.get() + 1));
+    let mut m: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { mem::VirtualQuery(a as *const c_void, &mut m, std::mem::size_of_val(&m)) } == 0 {
+        return false;
+    }
+    let start = m.BaseAddress as usize;
+    *run = StateRun { start, end: start + m.RegionSize, committed: m.State == mem::MEM_COMMIT };
+    run.committed
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The VirtualQuery calls `committed_page_in` made on this thread.
+    pub(super) static VIRTUAL_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Copy what is mapped at `at` back home and unmap it (Windows memory is decommitted); the homes
+/// in `committed` the caller has committed. True if memory was committed or decommitted (a page
+/// never used, or none mapped at `at`, leaves it as it was).
+pub(super) unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usize>) -> bool {
+    if let Some(page) = away.at.remove(&at) {
+        away.page.remove(&page);
+        let home = page_home(page);
+        // Never used where it was mapped at its own sparse home: move `sparse_phys` back to
+        // `sparse` so the home keeps its lazy mark and sparse tile for later touches or remaps.
+        if home == Some(at) && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) && lazy::detach_sparse_phys(at) {
+            away.gone.remove(&at);
+            away.ready.remove(&at);
+            pagelog::note("page unmapped (never used at own sparse home)", at, 0, page);
+            page_placed(page, at, true, false);
+            return false;
+        }
+        // never used where it was mapped: its home still holds the page (zeros)
+        if lazy::unmark(at) {
+            if home != Some(at) && !committed.contains(&at) && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
+                crate::hle::d3d12x::sparse::decommitted_with_home(at, PHYS_PAGE, home);
+            }
+            pagelog::note("page unmapped (never used there)", at, 0, page);
+            page_placed(page, home.unwrap_or(0), true, false);
+            return false;
+        }
+        // Mixed calls can record a page in `away.at` at its own home address; unmapping that entry
+        // leaves the home's bytes in place without copying onto itself or decommitting the home.
+        if home == Some(at) {
+            away.gone.remove(&at);
+            away.ready.remove(&at);
+            pagelog::note("page unmapped (already at home)", at, 0, page);
+            page_placed(page, at, true, true);
+            return false;
+        }
+        pagelog::note("page unmapped (copied home)", at, 0, page);
+        // (a home this call has not given back yet is still committed)
+        let was_gone = home.is_some_and(|h| away.gone.remove(&h));
+        if let Some(home) = home {
+            if !was_gone && !committed.contains(&home) && !away.ready.remove(&home) {
+                home_again(away, home, at);
+            }
+            page_placed_with_copy(page, home, true, true, || {
+                copy_moving_page(at, home);
+            });
+            #[cfg(test)]
+            tests::HOME_COPIES.with(|c| c.set(c.get() + 1));
+        } else {
+            page_placed(page, 0, true, false);
+        }
+        // (an address among the homes the caller maps back is one of them: it stays)
+        if !committed.contains(&at) {
+            release_at_with_home(at, home);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// The memory at `at`, which a page mapped away from home left, decommitted (UMA memory that is
+/// committed as a whole stays). When `home` is provided, any pinned sparse pool tile at `at` is
+/// indexed under `home` before decommitting so a subsequent remap from `home` reuses it.
+unsafe fn release_at_with_home(at: usize, home: Option<usize>) {
+    if crate::gpu::uma::get().is_some_and(|u| u.is_committed(at)) {
+        return;
+    }
+    if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
+        crate::hle::d3d12x::sparse::decommitted_with_home(at, PHYS_PAGE, home);
+    }
+    // (most pages are mapped in the CPU view of a pair: the tiles of its GPU view show them)
+    source_going(at, PHYS_PAGE, false, || mem::VirtualFree(at as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT));
+}
+
+/// A page mapped away from home (at `old`) that the title maps at `at`: what `old` holds copied
+/// to `at`, and `old` given up – its home is not used. By way of its home a move was four
+/// commits and decommits, each a tile mapping in a sparse window: a retail game moving pages one
+/// at a time after its first movie spent 20 s in them and its watchdog ended it. False: the page
+/// was never used at `old` (its home holds it, zeros) and is not mapped anywhere now.
+pub(super) unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma: bool) -> Result<bool, ()> {
+    if lazy::unmark(old) {
+        let home = page_home(page).unwrap_or(0);
+        away.at.remove(&old);
+        away.page.remove(&page);
+        if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(old)) {
+            if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at))
+                && !in_uma
+                && !committed_page(at)
+                && lazy::sparse_cpu_enabled()
+            {
+                detach_reused_home(away, at, home, None);
+                if crate::hle::d3d12x::sparse::alias_physical_tile(Some(old), home, at) {
+                    lazy::mark_sparse_phys(at);
+                    if home == at {
+                        away.add_own_home_tiles(at, at + PHYS_PAGE);
+                    }
+                    crate::hle::d3d12x::sparse::decommitted_with_home(old, PHYS_PAGE, None);
+                    page_placed(page, at, false, false);
+                    away.at.insert(at, page);
+                    away.page.insert(page, at);
+                    pagelog::note("page aliased lazily from sparse mapping (never used on CPU)", at, old, page);
+                    return Ok(true);
+                }
+            }
+            crate::hle::d3d12x::sparse::decommitted_with_home(old, PHYS_PAGE, (home != 0).then_some(home));
+        }
+        pagelog::note("page mapped elsewhere, was never used here", old, at, page);
+        return Ok(false);
+    }
+    pagelog::note("page moved here from its other mapping (that one is given up)", at, old, page);
+    // (a destination that cannot be committed leaves the page where it was, mapped as before)
+    if !in_uma {
+        if !lazy::try_commit_raw(at, PHYS_PAGE) {
+            return Err(());
+        }
+        lazy::unmark_sparse(at, PHYS_PAGE);
+    }
+    away.at.remove(&old);
+    away.page.remove(&page);
+    let home = page_home(page).unwrap_or(0);
+    let mut aliased = false;
+    detach_reused_home(away, at, home, None);
+    // (before its bytes come, as in `map_pages`)
+    if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
+        aliased = crate::hle::d3d12x::sparse::alias_physical_tile(Some(old), home, at);
+        if !aliased {
+            crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
+        }
+        if home == at {
+            away.add_own_home_tiles(at, at + PHYS_PAGE);
+        }
+    }
+    page_placed_with_copy(page, at, false, true, || {
+        copy_moving_page(old, at);
+    });
+    release_at_with_home(old, (!aliased && home != 0).then_some(home));
+    away.at.insert(at, page);
+    away.page.insert(page, at);
+    Ok(true)
+}
+
+/// `TitlePages::changing` for a call that maps or unmaps `(address, pages, first page)`: at
+/// address 0 the pages go to their home.
+fn changing_pages(away: &Away, calls: impl IntoIterator<Item = (usize, usize, usize)>) -> title_pages::Changing {
+    away.title.changing(calls.into_iter().filter_map(|(va, n, first)| {
+        let start = if va != 0 { va } else { page_home(first)? };
+        Some((start & !(PHYS_PAGE - 1), start.saturating_add(n.saturating_mul(PHYS_PAGE))))
+    }))
+}
+
+fn record_page_map_phase_split(map_ns: u64, give_back_ns: u64) {
+    use std::sync::atomic::AtomicU64;
+    static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let calls = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total_map = STATS[1].fetch_add(map_ns, Ordering::Relaxed).saturating_add(map_ns);
+    let total_give = STATS[2].fetch_add(give_back_ns, Ordering::Relaxed).saturating_add(give_back_ns);
+    if calls >= 64 && calls.is_power_of_two() {
+        crate::xlog_info!(
+            "kernelx: page-map phase split ({calls} calls): map_pages {:.1} ms, give_back_homes {:.1} ms",
+            total_map as f64 / 1e6,
+            total_give as f64 / 1e6,
+        );
+    }
+}
+
+pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
+    let _cost = super::super::api_cost::time(super::super::api_cost::Call::PhysicalPages);
+    let mut g = AWAY.lock().unwrap();
+    let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
+    let changing = changing_pages(&away, [(va as usize, n, if arr.is_null() || n == 0 { 0 } else { *arr })]);
+    let t0 = std::time::Instant::now();
+    let r = map_pages(&mut away, va, n, arr);
+    let t1 = std::time::Instant::now();
+    // All `away.title` mutations are final; `give_back_homes` only decommits old homes in
+    // `away.gone` excluded from `away.at`/`away.ready`, so lock-free `resolve_title_page_homes`
+    // readers cannot see a half-done call or resolve to a decommitting home. Dropping `changing`
+    // here still runs `note_physical_remap_ranges` + `memory_changes::note` synchronously before
+    // decommit under unchanged `AWAY` lock order.
+    drop(changing);
+    give_back_homes(&mut away);
+    let t2 = std::time::Instant::now();
+    record_page_map_phase_split(
+        t1.duration_since(t0).as_nanos().min(u64::MAX as u128) as u64,
+        t2.duration_since(t1).as_nanos().min(u64::MAX as u128) as u64,
+    );
+    r
+}
+
+/// `MapTitlePhysicalPages` with `AWAY` held; the homes it moves away are given back by the
+/// caller (`give_back_homes`).
+unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize) -> *mut c_void {
+    note_mapping_range(va as usize, n.saturating_mul(PHYS_PAGE));
+    if crate::gpu::uma::get().is_none() || n == 0 || (va.is_null() && arr.is_null()) {
+        fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    // pages in a GPU view (a view window) are plain pages there, as before the views had windows
+    // (`contains` and `is_sparse` are false there: no sparse commit), which the GPU does not see
+    if !va.is_null() && crate::gpu::uma::get().is_some_and(|u| u.is_view(va as usize)) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::xlog_warn!("kernelx: the title maps physical pages in a GPU view ({va:?}, {n} pages): plain pages there, which the GPU does not see"));
+    }
+    let pages: Vec<usize> = if arr.is_null() { vec![0; n] } else { (0..n).map(|i| *arr.add(i)).collect() };
+    let mut homes: Vec<Option<usize>> = Vec::with_capacity(n);
+    for &p in &pages {
+        if p == 0 {
+            homes.push(None);
+        } else {
+            let Some(h) = page_home(p) else {
+                fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
+                return std::ptr::null_mut();
+            };
+            homes.push(Some(h));
+        }
+    }
+    // Consecutive page numbers can span separate `AllocateTitlePhysicalPages` blocks whose homes
+    // are not contiguous; accept the at-home fast path only when every page's home lies at
+    // `first_home + i * PHYS_PAGE`.
+    let home = homes[0].filter(|&first_home| (1..n).all(|i| first_home.checked_add(i * PHYS_PAGE) == homes[i]));
+    if va.is_null() || home == Some(va as usize) {
+        let Some(home) = home else {
+            crate::xlog_warn!(
+                "MapTitlePhysicalPages(NULL, {n}): pages do not form one contiguous home range – returning ERROR_NOT_SUPPORTED"
+            );
+            fnd::SetLastError(fnd::ERROR_NOT_SUPPORTED); // scattered or non-contiguous homes need an address
+            return std::ptr::null_mut();
+        };
+        // Evict any foreign page currently recorded in `away.at` inside `[home, home + n * PHYS_PAGE)`
+        // before computing aliases/copy-backs and committing homes, so its bytes return to its own
+        // home and no stale `away.at` entry remains at an address now occupied by its home page.
+        let home_end = home + n * PHYS_PAGE;
+        let foreign_ats: Vec<usize> = away
+            .at
+            .range(home..home_end)
+            .filter_map(|(&at, &existing)| {
+                let idx = (at - home) / PHYS_PAGE;
+                (existing != pages[idx]).then_some(at)
+            })
+            .collect();
+        if !foreign_ats.is_empty() {
+            if foreign_ats.len() > 1 {
+                commit_homes_ahead(away, foreign_ats.iter().copied());
+            }
+            for at in foreign_ats {
+                away.title.remove(at);
+                unmap_away(away, at, &(0..0));
+            }
+            if !away.ready.is_empty() {
+                away.gone.extend(away.ready.drain());
+                give_back_homes(away);
+            }
+        }
+        let in_sparse_home = crate::gpu::uma::get().is_some_and(|u| u.is_sparse(home));
+        let aliases: Vec<(usize, Option<usize>)> = if in_sparse_home {
+            pages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &p)| away.page.get(&p).copied().map(|old| (home + i * PHYS_PAGE, Some(old))))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let copy_back_homes: std::collections::HashSet<usize> = if in_sparse_home && lazy::sparse_cpu_enabled() {
+            pages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &p)| {
+                    let at = away.page.get(&p).copied()?;
+                    (!lazy::is_marked(at)).then_some(home + i * PHYS_PAGE)
+                })
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        if !commit_homes_with_aliases(away, home, n, &aliases, &copy_back_homes) {
+            fnd::SetLastError(fnd::ERROR_NOT_ENOUGH_MEMORY);
+            return std::ptr::null_mut();
+        }
+        if in_sparse_home {
+            away.add_own_home_tiles(home, home_end);
+        }
+        // (pages this call moved away and back are home again, not given back)
+        if !away.gone.is_empty() {
+            if n < away.gone.len() {
+                for i in 0..n {
+                    away.gone.remove(&(home + i * PHYS_PAGE));
+                }
+            } else {
+                away.gone.retain(|&h| h < home || h >= home + n * PHYS_PAGE);
+            }
+        }
+        away.title.insert_contiguous(home, &pages);
+        for (i, &p) in pages.iter().enumerate() {
+            pagelog::note("page mapped at its home", home + i * PHYS_PAGE, away.page.get(&p).copied().unwrap_or(0), p);
+        }
+        for (i, &p) in pages.iter().enumerate() {
+            if let Some(&at) = away.page.get(&p) {
+                unmap_away(away, at, &(home..home + n * PHYS_PAGE));
+            } else {
+                page_placed(p, home + i * PHYS_PAGE, true, true);
+            }
+        }
+        return home as *mut c_void;
+    }
+    let base = va as usize;
+    if !base.is_multiple_of(PHYS_PAGE) {
+        fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let in_uma = |a: usize| crate::gpu::uma::get().is_some_and(|u| u.is_committed(a));
+    // For multi-page mappings, pre-commit contiguous runs of homes for pages about to be unmapped
+    // (`commit_homes_ahead`) and contiguous runs of destination addresses that will be committed,
+    // collapsing N per-page 64 KiB `VirtualAlloc` calls into 1 run per contiguous span.
+    let used_homes_ahead = n > 1 && (0..n).any(|i| away.at.contains_key(&(base + i * PHYS_PAGE)));
+    if used_homes_ahead {
+        commit_homes_ahead(away, (0..n).map(|i| base + i * PHYS_PAGE));
+    }
+    let mut pre_committed = vec![false; if n > 1 { n } else { 0 }];
+    let mut cached_states: Vec<(bool, bool)> = Vec::new();
+    let mut cache_valid = false;
+    if n > 1 {
+        let call_homes: std::collections::HashSet<usize> = pages.iter().filter_map(|&p| (p != 0).then(|| page_home(p)).flatten()).collect();
+        let (mut pre_at_run, mut pre_home_run) = (StateRun::default(), StateRun::default());
+        cached_states.reserve(n);
+        let mut run_start: Option<usize> = None;
+        let flush_pre_run = |start: usize, end: usize, pre_committed: &mut [bool]| {
+            if end - start < 2 {
+                return;
+            }
+            let run_base = base + start * PHYS_PAGE;
+            let run_len = (end - start) * PHYS_PAGE;
+            if lazy::try_commit_raw(run_base, run_len) {
+                lazy::unmark_sparse(run_base, run_len);
+                pre_committed[start..end].fill(true);
+            }
+        };
+        let sparse_lazy = lazy::sparse_cpu_enabled();
+        for (i, &p) in pages.iter().enumerate() {
+            let at = base + i * PHYS_PAGE;
+            let at_comm = in_uma(at) || committed_page_in(at, &mut pre_at_run);
+            let home_comm = if p != 0 {
+                let h = page_home(p).unwrap();
+                committed_page_in(h, &mut pre_home_run)
+            } else {
+                false
+            };
+            cached_states.push((at_comm, home_comm));
+            // Defensive guard on `!away.gone.contains(&at)`: today `n > 1` is only reachable from
+            // `MapTitlePhysicalPages` (both scatter entry points pass `n == 1`), and every top-level
+            // call drains `away.gone` via `give_back_homes` before releasing `AWAY`, so `away.gone`
+            // is empty here; keep the guard so future multi-page scatter callers cannot overlap
+            // `pre_committed` with `away.gone`.
+            let eligible = p != 0
+                && !at_comm
+                && !away.at.contains_key(&at)
+                && !away.gone.contains(&at)
+                && !call_homes.contains(&at)
+                && match away.page.get(&p) {
+                    Some(&old) => !lazy::is_marked(old),
+                    None => {
+                        crate::gpu::uma::get().is_some_and(|u| u.contains(at) && !(sparse_lazy && u.is_sparse(at)))
+                            || home_comm
+                    }
+                };
+            if eligible {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+            } else if let Some(s) = run_start.take() {
+                flush_pre_run(s, i, &mut pre_committed);
+            }
+        }
+        if let Some(s) = run_start.take() {
+            flush_pre_run(s, n, &mut pre_committed);
+        }
+        cache_valid = true;
+    }
+    // the state of the addresses and homes asked about: dropped when `unmap_away` commits or
+    // decommits and when `move_home_away` gives homes back. The rest of a step changes only an
+    // address, or a home not asked about again (the addresses rise; a page mapped twice is
+    // unmapped first) – bar an address that is another page's home (a home in plain memory):
+    // that answer was wrong before the runs too.
+    let (mut at_run, mut home_run) = (StateRun::default(), StateRun::default());
+    let mut sparse_run = SparseRun::new(crate::hle::d3d12x::sparse::committed);
+    for (i, &p) in pages.iter().enumerate() {
+        let at = base + i * PHYS_PAGE;
+        let is_pre = pre_committed.get(i).copied().unwrap_or(false);
+        // what was mapped at `at` goes; the new page is written down once it is in place
+        away.title.remove(at);
+        if unmap_away(away, at, &(0..0)) {
+            (at_run, home_run) = Default::default();
+            cache_valid = false;
+        }
+        if p == 0 {
+            continue;
+        }
+        let home = page_home(p).unwrap();
+        if let Some(&old) = away.page.get(&p) {
+            // (the move decommits `old`, which may be an earlier page still buffered in
+            // `sparse_run`; `at` strictly increases across the call so `sparse_run` never holds it)
+            if sparse_run.holds(old) {
+                sparse_run.flush();
+            }
+            // (a move commits `at` and decommits `old`, which may lie in a run already answered:
+            // both runs go – #556; a failed commit leaves the page as it was so recovery can retry)
+            let at_ready = in_uma(at) || is_pre;
+            let mut moved = move_away(away, old, at, p, at_ready);
+            if moved.is_err() && !is_bad_commit_request(fnd::GetLastError()) {
+                if give_back_homes_except(away, &[home, old, at], None) > 0 {
+                    // `Ok(true)` resets `(at_run, home_run)` and `cache_valid` below, `Err(())`
+                    // returns immediately, and `Ok(false)` is unreachable once the first
+                    // `move_away` passed `lazy::unmark(old)` and failed on `try_commit_raw`.
+                    moved = move_away(away, old, at, p, at_ready);
+                }
+                if moved.is_err() {
+                    let call_budget = away_call_budget();
+                    let mut loop_lim = lazy::ErrorReclaimLoop::start(lazy::reclaim_error_limit());
+                    while let Some((page_rem, wall_rem)) = loop_lim.remaining() {
+                        let Some(call_rem) = call_budget.checked_sub(away.reclaim.spent).filter(|d| !d.is_zero()) else {
+                            break;
+                        };
+                        let (helped, state_wait) =
+                            away_reclaim_once_timed(away, page_rem.min(call_rem), wall_rem.min(call_rem));
+                        loop_lim.credit_state_wait(state_wait);
+                        if !helped {
+                            break;
+                        }
+                        moved = move_away(away, old, at, p, at_ready);
+                        if moved.is_ok() {
+                            break;
+                        }
+                    }
+                    if moved.is_err() {
+                        moved = move_away(away, old, at, p, at_ready);
+                    }
+                }
+            }
+            match moved {
+                Ok(true) => {
+                    (at_run, home_run) = Default::default();
+                    cache_valid = false;
+                    away.title.insert(at, p);
+                    continue;
+                }
+                // a lazy page is only unmarked: memory is as it was, the runs stay
+                Ok(false) => {}
+                Err(()) => {
+                    sparse_run.flush();
+                    if used_homes_ahead {
+                        away.gone.extend(away.ready.drain());
+                    }
+                    fnd::SetLastError(fnd::ERROR_INVALID_ADDRESS);
+                    return std::ptr::null_mut();
+                }
+            }
+        }
+        let fresh = is_pre || if cache_valid { !cached_states[i].0 } else { !in_uma(at) && !committed_page_in(at, &mut at_run) };
+        // a page never used (its home not committed) at the title's own reserved address space
+        // (or in a sparse window when `UCL_SPARSE_LAZY_CPU=1`): committed on first CPU use
+        // (`lazy`) – GPU-owned targets placed there are never touched
+        let in_sparse = crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at));
+        let defer_cpu = crate::gpu::uma::get().is_none_or(|u| !u.contains(at)) || (in_sparse && lazy::sparse_cpu_enabled());
+        let home_is_committed = if cache_valid { cached_states[i].1 } else { committed_page_in(home, &mut home_run) };
+        let home_was_lazy_sparse = !home_is_committed && home != at && lazy::sparse_is_marked(home);
+        if fresh && defer_cpu && !home_is_committed {
+            // (the title maps the page at its home too, and that home has bytes the call's
+            // snapshot did not see: they stay at the home and `at` starts as zeros)
+            if home != at && away.title.get(home) == Some(p) && committed_page(home) {
+                pagelog::note("page mapped lazily while its home holds bytes", at, home, p);
+            }
+            detach_reused_home(away, at, home, Some(&mut sparse_run));
+            if in_sparse {
+                lazy::mark_sparse_phys(at);
+                if crate::hle::d3d12x::sparse::alias_physical_tile(Some(home), home, at) {
+                    // (the GPU sees the home's tile here; the CPU side starts as zeros)
+                    pagelog::note("page mapped lazily over its home's GPU tile", at, home, p);
+                } else {
+                    sparse_run.add(at);
+                }
+                if home == at {
+                    away.add_own_home_tiles(at, at + PHYS_PAGE);
+                }
+            } else {
+                lazy::mark(at);
+            }
+            // Record the new mapping before `move_home_away` so an immediate `give_back_homes`
+            // sees `at` in `away.at` and does not decommit a home that another page now occupies.
+            away.at.insert(at, p);
+            away.page.insert(p, at);
+            away.title.insert(at, p);
+            if home_was_lazy_sparse {
+                if sparse_run.holds(home) || away.gone.len() + 1 >= give_back_pages() {
+                    sparse_run.flush();
+                }
+                if move_home_away(away, home) {
+                    (at_run, home_run) = Default::default();
+                    cache_valid = false;
+                }
+            }
+            page_placed(p, at, false, false);
+            pagelog::note("page mapped (never used: zeros on first touch)", at, 0, p);
+            continue;
+        }
+        pagelog::note("page mapped (its bytes copied from home, or zeros)", at, 0, p);
+        if !in_uma(at) && !is_pre {
+            match commit_cpu_with_away(away, at, PHYS_PAGE, &[home, at], None, lazy::reclaim_error_limit()) {
+                Ok(gave_back) => {
+                    if gave_back {
+                        (at_run, home_run) = Default::default();
+                        cache_valid = false;
+                    }
+                }
+                Err(()) => {
+                    sparse_run.flush();
+                    if used_homes_ahead {
+                        away.gone.extend(away.ready.drain());
+                    }
+                    fnd::SetLastError(fnd::ERROR_INVALID_ADDRESS);
+                    return std::ptr::null_mut();
+                }
+            }
+            lazy::unmark_sparse(at, PHYS_PAGE);
+        }
+        detach_reused_home(away, at, home, Some(&mut sparse_run));
+        if home_is_committed {
+            // (told before its bytes come: a look for CPU writes between the two would take the
+            // written pages of a tile that has no video memory yet, and nothing reported them again)
+            if in_sparse && !crate::hle::d3d12x::sparse::alias_physical_tile(Some(home), home, at) {
+                crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
+            }
+            if in_sparse && home == at {
+                away.add_own_home_tiles(at, at + PHYS_PAGE);
+            }
+            // Record `at` before `move_home_away` so a mid-call `give_back_homes` keeps it live.
+            away.at.insert(at, p);
+            away.page.insert(p, at);
+            away.title.insert(at, p);
+            // (before the home can be given back)
+            if home != at {
+                page_placed_with_copy(p, at, false, true, || {
+                    copy_moving_page(home, at);
+                });
+            } else {
+                if in_sparse {
+                    // Skipping the self-copy also skips the write that dirties a cold committed home
+                    // in write-watch; touch each 4 KiB page so the GPU sees its bytes on next submit.
+                    touch_pages_dirty(at, PHYS_PAGE);
+                }
+                page_placed(p, at, false, true);
+            }
+            if home != at {
+                // (giving homes back decommits them, and one may be an address in the run)
+                if sparse_run.holds(home) || away.gone.len() + 1 >= give_back_pages() {
+                    sparse_run.flush();
+                }
+                if move_home_away(away, home) {
+                    (at_run, home_run) = Default::default();
+                    cache_valid = false;
+                }
+            }
+        } else {
+            if !fresh {
+                std::ptr::write_bytes(at as *mut u8, 0, PHYS_PAGE); // a page never used: zeros
+            }
+            if in_sparse && (!home_was_lazy_sparse || !crate::hle::d3d12x::sparse::alias_physical_tile(Some(home), home, at)) {
+                sparse_run.add(at);
+            }
+            if in_sparse && home == at {
+                away.add_own_home_tiles(at, at + PHYS_PAGE);
+            }
+            // Record `at` before `move_home_away` so a mid-call `give_back_homes` keeps it live.
+            away.at.insert(at, p);
+            away.page.insert(p, at);
+            away.title.insert(at, p);
+            page_placed(p, at, false, true);
+            if home_was_lazy_sparse {
+                if sparse_run.holds(home) || away.gone.len() + 1 >= give_back_pages() {
+                    sparse_run.flush();
+                }
+                if move_home_away(away, home) {
+                    (at_run, home_run) = Default::default();
+                    cache_valid = false;
+                }
+            }
+        }
+    }
+    sparse_run.flush();
+    if used_homes_ahead {
+        away.gone.extend(away.ready.drain());
+    }
+    va
+}
+
+/// `void* XMemMapPhysicalPages(void* address, SIZE_T count, ULONG64* pages)`
+pub unsafe extern "system" fn XMemMapPhysicalPages(va: *mut c_void, n: usize, arr: *mut u64) -> *mut c_void {
+    MapTitlePhysicalPages(va, n, 0, 0, arr as *mut usize)
+}
+
+/// `BOOL XMemMapPhysicalPagesScatter(void** addresses, SIZE_T count, ULONG64* pages)`: one 64 KiB
+/// page at each address (page 0: the address is unmapped). No page array unmaps every address:
+/// a retail game unmaps that way while it streams its world and stops on its own `int3` when the
+/// call fails.
+pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut c_void, n: usize, pages: *mut u64) -> BOOL {
+    let _cost = super::super::api_cost::time(super::super::api_cost::Call::PhysicalPages);
+    if addresses.is_null() {
+        fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if crate::gpu::uma::get().is_none() {
+        fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut g = AWAY.lock().unwrap();
+    let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
+    let first_page = |i: usize| if pages.is_null() { 0 } else { *pages.add(i) as usize };
+    let changing = changing_pages(&away, (0..n).map(|i| (*addresses.add(i) as usize, 1, first_page(i))));
+    let t0 = std::time::Instant::now();
+    // no page array: page 0 (unmap) for every address
+    let ok = (0..n).all(|i| {
+        // a part of the call that only unmaps
+        if i % HOMES_AHEAD == 0 {
+            let part = i..n.min(i + HOMES_AHEAD);
+            if part.len() > 1 && part.clone().all(|k| pages.is_null() || *pages.add(k) == 0) {
+                commit_homes_ahead(&mut away, part.map(|k| *addresses.add(k) as usize));
+            }
+        }
+        let mut none = 0usize;
+        let page = if pages.is_null() { &mut none as *mut usize } else { pages.add(i) as *mut usize };
+        !map_pages(&mut away, *addresses.add(i), 1, page).is_null()
+    });
+    let t1 = std::time::Instant::now();
+    // Safe to publish before `give_back_homes`: all `away.title` updates are final and
+    // `give_back_homes` only decommits old `away.gone` homes not in `away.at`/`away.ready`.
+    drop(changing);
+    // (a call that failed part way: homes no page went back to)
+    let ready: Vec<usize> = away.ready.drain().collect();
+    away.gone.extend(ready);
+    give_back_homes(&mut away);
+    let t2 = std::time::Instant::now();
+    record_page_map_phase_split(
+        t1.duration_since(t0).as_nanos().min(u64::MAX as u128) as u64,
+        t2.duration_since(t1).as_nanos().min(u64::MAX as u128) as u64,
+    );
+    ok as BOOL
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn test_scatter_with_hook(
+    addrs: &[*mut c_void],
+    pages: &mut [u64],
+    mut after_each: impl FnMut(usize),
+) -> bool {
+    let mut g = AWAY.lock().unwrap();
+    let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
+    let changing = changing_pages(&away, (0..addrs.len()).map(|i| (addrs[i] as usize, 1, pages[i] as usize)));
+    let ok = (0..addrs.len()).all(|i| {
+        let mut p = pages[i] as usize;
+        let ok = !map_pages(&mut away, addrs[i], 1, &mut p).is_null();
+        after_each(i);
+        ok
+    });
+    drop(changing);
+    let ready: Vec<usize> = away.ready.drain().collect();
+    away.gone.extend(ready);
+    give_back_homes(&mut away);
+    ok
+}

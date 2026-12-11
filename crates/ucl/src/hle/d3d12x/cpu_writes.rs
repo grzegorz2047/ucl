@@ -1,0 +1,294 @@
+//! Write32/64BitValueBottomOfPipeX into memory the GPU does not see: done by the CPU once the GPU
+//! has finished the work before them.
+//!
+//! A console title marks its GPU progress with bottom-of-pipe writes into its own memory and
+//! waits on them (a retail game: plain `VirtualAlloc` memory, outside UCL's unified memory).
+//! The PC GPU cannot write there; dropped, the title waited for ever after its second frame.
+//! Here each queue gets a fence of UCL's: after a submission whose lists carry such writes the
+//! queue signals it, and a worker thread does the writes, in submission order, when the GPU is
+//! there – what bottom of pipe means.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+
+use windows::core::Interface;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows_sys::Win32::System::Threading as th;
+
+/// A bottom-of-pipe write into memory outside unified memory, applied by the CPU once the
+/// queue's fence reaches the submission that recorded it.
+#[derive(Clone)]
+pub(super) enum Write {
+    /// Immediate dwords to store starting at `va`.
+    Immediate(usize, Vec<u32>),
+    /// A 64-bit value resolved by the GPU into a persistently mapped READBACK buffer slot
+    /// (`src`), copied atomically to `va` once the queue's fence completes. Holding `_buf` keeps
+    /// the mapping alive until the worker finishes.
+    ReadbackU64 { va: usize, src: usize, _buf: ID3D12Resource },
+}
+
+struct Job {
+    fence: ID3D12Fence,
+    value: u64,
+    writes: Vec<Write>,
+    done: Option<mpsc::Sender<()>>,
+}
+
+// SAFETY: the fence is a free-threaded COM object; the writes are plain data
+unsafe impl Send for Job {}
+
+/// queue → its fence and the last value signalled
+struct QueueFence {
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+unsafe impl Send for QueueFence {}
+
+static FENCES: Mutex<Option<HashMap<usize, QueueFence>>> = Mutex::new(None);
+
+/// Forget a retired queue's cached fence before its address can be reused. Submitted jobs own
+/// fence clones, so extracting this entry cannot let their writes run early.
+pub(super) fn forget_queue(id: super::present::QueueId) {
+    let gone = {
+        let mut fences = FENCES.lock().unwrap();
+        fences.as_mut().and_then(|fences| fences.remove(&id.raw()))
+    };
+    drop(gone);
+}
+
+/// how long the worker waits for one submission before writing anyway (a removed device, a
+/// queue that never gets there)
+const WAIT_MS: u32 = 10_000;
+
+fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
+    static W: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    W.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new().name("ucl-cpu-writes".into()).spawn(move || unsafe {
+            let event = th::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            for job in rx {
+                if super::real::fence_completed(&job.fence) < job.value && job.fence.SetEventOnCompletion(job.value, HANDLE(event as *mut c_void)).is_ok() {
+                    th::WaitForSingleObject(event, WAIT_MS);
+                    if super::real::fence_completed(&job.fence) < job.value {
+                        static LATE: AtomicU64 = AtomicU64::new(0);
+                        let k = LATE.fetch_add(1, Ordering::Relaxed) + 1;
+                        if k.is_power_of_two() {
+                            crate::xlog_warn!("D3D12.X: {k} writes after the GPU so far done although their queue had not got there after {WAIT_MS} ms (fence at {}, wanted {}; {} writes)", super::real::fence_completed(&job.fence), job.value, job.writes.len());
+                        }
+                    }
+                }
+                for w in &job.writes {
+                    match w {
+                        Write::Immediate(va, words) => write_now(*va, words),
+                        Write::ReadbackU64 { va, src, .. } => {
+                            let value = (*(*src as *const AtomicU64)).load(Ordering::Acquire);
+                            write_u64_now(*va, value);
+                        }
+                    }
+                }
+                if let Some(done) = job.done {
+                    let _ = done.send(());
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            crate::xlog_error!("D3D12.X: no thread for the writes after the GPU: {e}");
+        }
+        Mutex::new(tx)
+    })
+}
+
+/// Where the CPU writes for the GPU at `va`: at the CPU view behind a GPU view of the title's
+/// memory in a view window (the CPU cannot touch the GPU view; its tiles show the CPU view, and
+/// the write reaches them as any CPU write does), else at `va`.
+fn cpu_at(va: usize) -> usize {
+    cpu_at_in(va, |a| super::view_want::is_view(a as u64))
+}
+
+/// `cpu_at`, with `in_view` saying which addresses lie in a view window.
+fn cpu_at_in(va: usize, in_view: impl Fn(usize) -> bool) -> usize {
+    if in_view(va) {
+        super::view_want::cpu(va as u64) as usize
+    } else {
+        va
+    }
+}
+
+/// The dwords at `va`, if the memory is still there and writable.
+unsafe fn write_now(va: usize, words: &[u32]) {
+    write_now_in(va, words, &|a, n| if super::view_want::is_view(a as u64) { super::view_want::cpu_run(a as u64, n as u64).map(|c| c as usize) } else { Some(a) });
+}
+
+/// `write_now`, with `run` giving where the CPU writes `[a, a + n)` (`cpu_at`) when that is one
+/// piece, None when the range covers pages of a GPU view kept apart (the queue's page mappings):
+/// then the dwords are written in two calls, split at the first 64 KiB page boundary, each part
+/// where its own pages are.
+unsafe fn write_now_in(va: usize, words: &[u32], run: &dyn Fn(usize, usize) -> Option<usize>) {
+    let bytes = 4 * words.len();
+    let asked = va;
+    let Some(va) = run(va, bytes) else {
+        let first = ((va | 0xFFFF) - va + 1).div_ceil(4);
+        if first < words.len() {
+            write_now_in(va, &words[..first], run);
+            write_now_in(va + 4 * first, &words[first..], run);
+        }
+        return;
+    };
+    if !crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(va, bytes)) {
+        use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+        // (pages committed on first use, reserved to the OS: committed for this write)
+        crate::hle::kernelx::lazy::ensure_sparse(va, bytes);
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.State != MEM_COMMIT {
+            return;
+        }
+        if m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 || (m.BaseAddress as usize + m.RegionSize) < va + bytes {
+            return;
+        }
+    }
+    for (i, &w) in words.iter().enumerate() {
+        (*((va + 4 * i) as *const AtomicU32)).store(w, Ordering::Release);
+    }
+    note_placed(asked, va, bytes);
+}
+
+/// A write for the GPU at `va` was made at `at`, where UCL keeps the page the queue's page
+/// mappings put at `va` (`kernelx::mirrors`): it is told as UCL's own write there
+/// (`title_textures::note_known_write`) – that place may be a home, which is not write-watched,
+/// and the tiles and textures that show the page would not see it. One atomic load while nothing
+/// is mapped.
+fn note_placed(va: usize, at: usize, bytes: usize) {
+    use crate::hle::kernelx::mirrors::{any_mapped, shows, Shows};
+    if at != va && any_mapped() && matches!(shows(va), Shows::Page { .. }) {
+        super::title_textures::note_known_write(at, bytes);
+    }
+}
+
+/// Whether `[va, va + 8)` is 8-byte aligned, committed, and writable without `PAGE_GUARD`.
+unsafe fn u64_writable_now(va: usize) -> bool {
+    if va == 0 || !va.is_multiple_of(8) {
+        return false;
+    }
+    let Some(end) = va.checked_add(8) else { return false };
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(va, 8)) {
+        return true;
+    }
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE};
+    // (pages committed on first use, reserved to the OS: committed for the write that follows)
+    crate::hle::kernelx::lazy::ensure_sparse(va, 8);
+    let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.State != MEM_COMMIT {
+        return false;
+    }
+    m.Protect & PAGE_GUARD == 0
+        && m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0
+        && (m.BaseAddress as usize).saturating_add(m.RegionSize) >= end
+}
+
+/// An 8-byte aligned 64-bit value at `va`, if the memory is still there and writable.
+unsafe fn write_u64_now(va: usize, value: u64) {
+    let (asked, va) = (va, cpu_at(va));
+    if u64_writable_now(va) {
+        (*(va as *const AtomicU64)).store(value, Ordering::Release);
+        note_placed(asked, va, 8);
+    }
+}
+
+/// Advance an 8-byte aligned 64-bit value at `va` to at least `value` (`fetch_max`), if the memory
+/// is still committed and writable (a GPU view's at its CPU view, `cpu_at`). Best-effort check
+/// before the atomic write (same TOCTOU trade-off as `write_u64_now`: a concurrent title decommit
+/// between check and store is unguarded).
+pub(super) unsafe fn max_u64_now(va: usize, value: u64) {
+    let (asked, va) = (va, cpu_at(va));
+    if u64_writable_now(va) {
+        (*(va as *const AtomicU64)).fetch_max(value, Ordering::AcqRel);
+        note_placed(asked, va, 8);
+    }
+}
+
+/// Whether `[va, va + bytes)` is memory the CPU can write for the GPU later (a GPU view's at its
+/// CPU view, `cpu_at`).
+pub(super) fn writable(va: usize, bytes: usize) -> bool {
+    let va = cpu_at(va);
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(va, bytes)) {
+        return true;
+    }
+    crate::hle::kernelx::lazy::ensure(va, bytes);
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let found = unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) } != 0;
+    found
+        && m.State == MEM_COMMIT
+        && m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0
+        && m.BaseAddress as usize + m.RegionSize >= va + bytes
+}
+
+/// Receipt published only after the worker has applied every deferred store in a submission.
+pub(super) struct Completion(mpsc::Receiver<()>);
+
+impl Completion {
+    pub(super) fn wait(self) -> bool {
+        let _stall = crate::stall::span(crate::stall::StallKind::MemorySynchronization);
+        self.0.recv().is_ok()
+    }
+}
+
+#[cfg(test)]
+pub(super) fn completion_pair_for_test() -> (Completion, mpsc::Sender<()>) {
+    let (tx, rx) = mpsc::channel();
+    (Completion(rx), tx)
+}
+
+/// Schedule `writes` from lists just submitted to `queue` after the GPU has finished them.
+unsafe fn schedule(queue: *mut c_void, writes: Vec<Write>, completion: bool) -> Option<Completion> {
+    if writes.is_empty() || queue.is_null() {
+        return None;
+    }
+    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return None };
+    let (done, receipt) = if completion {
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some(Completion(rx)))
+    } else {
+        (None, None)
+    };
+    let job = {
+        let mut g = FENCES.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        let entry = match m.entry(queue as usize) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut dev: Option<ID3D12Device> = None;
+                if q.GetDevice(&mut dev).is_err() {
+                    return None;
+                }
+                let Some(dev) = dev else { return None };
+                let Ok(fence) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return None };
+                v.insert(QueueFence { fence, value: 0 })
+            }
+        };
+        entry.value += 1;
+        if super::real::native_queue_signal(q, &entry.fence, entry.value).is_err() {
+            return None;
+        }
+        Job { fence: entry.fence.clone(), value: entry.value, writes, done }
+    };
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| crate::xlog_info!("D3D12.X: bottom-of-pipe writes outside unified memory are done by the CPU after the GPU ({} in the first submission)", job.writes.len()));
+    worker().lock().unwrap().send(job).ok()?;
+    receipt
+}
+
+pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
+    let _ = schedule(queue, writes, false);
+}
+
+pub(super) unsafe fn after_with_completion(queue: *mut c_void, writes: Vec<Write>) -> Option<Completion> {
+    schedule(queue, writes, true)
+}
+
+#[cfg(test)]
+mod tests;

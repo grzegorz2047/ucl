@@ -1,0 +1,178 @@
+//! Reading and resetting the write watch, and what is measured of it.
+use super::*;
+
+/// `refresh` before the title's ExecuteCommandLists of `lists` (its own pointers), registering
+/// `tracked_writes` for page-view remap protection before `sparse::before_execute` releases `STATE`.
+pub(in crate::hle::d3d12x) unsafe fn refresh_for_with_writes(
+    queue: *mut c_void,
+    lists: &[*mut c_void],
+    tracked_writes: &[(usize, usize)],
+) -> (super::super::sparse::PreparationOutcome, Option<super::super::sparse::TrackedWriteGuard>) {
+    if BUSY.with(|b| b.get()) {
+        return (super::super::sparse::PreparationOutcome::Ready, None);
+    }
+    let measure = super::super::memory_report::enabled();
+    let t0 = std::time::Instant::now();
+    let _refresh = REFRESH.lock().unwrap();
+    let locked = std::time::Instant::now();
+    super::super::submit_cost::lock_wait(locked.duration_since(t0));
+    // with the lock: the look before this one is done, and its uploads are submitted
+    let old = closed_before_last_look(lists);
+    static N: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let n = N[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let k = N[1].fetch_add(old as u64, Ordering::Relaxed) + old as u64;
+    if n % 1024 == 0 {
+        crate::xlog_info!(
+            "D3D12.X: {k} of {n} ExecuteCommandLists so far had all their lists closed before the last look for CPU writes began ({})",
+            if look_skip() { "their looks were left out" } else { "UCL_LOOK_SKIP=1 leaves their looks out" }
+        );
+    }
+    let t1 = std::time::Instant::now();
+    // (UCL's copy of the frame to its window reads no memory of the title)
+    let look = should_look(old, look_skip(), super::super::present::presenting());
+    if look && super::super::look_stats::on() {
+        CLOSED_AGO.with(|c| c.set(youngest_closed(lists).map(|t| now_us().saturating_sub(t))));
+    }
+    let mut sample = measure.then(super::super::sparse::LookSample::default);
+    let (outcome, tracked_guard) = own_work(|| refresh_once(queue, look, sample.as_mut(), tracked_writes));
+    super::super::submit_cost::refresh(t1.elapsed());
+    if let Some(sample) = sample {
+        super::super::sparse::note_look_sample(sample, locked.elapsed(), locked.duration_since(t0));
+    }
+    (outcome, tracked_guard)
+}
+
+/// The pages of `[base, base + size)` written since the last look, added to `dirty` and reset
+/// (`page`: their size). A full `buf` goes on after the last page it reported: starting again at
+/// `base` walked the pages already reset each time (4 GiB with every page written: 105 ms a
+/// look, 47 ms going on).
+#[derive(Default)]
+pub(super) struct WatchMeasurement {
+    pub(super) calls: u64,
+    pub(super) elapsed_ns: u64,
+}
+
+pub(super) fn split_reset_write_watch_for(env: Option<&str>, under_wine: bool) -> bool {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Some(_) => true,
+        None => under_wine,
+    }
+}
+
+/// Under Wine, `NtGetWriteWatch(WRITE_WATCH_FLAG_RESET, base, size, ...)` always runs
+/// `set_page_vprot_bits` + `mprotect_range` across the entire queried range even when zero or a
+/// handful of pages are dirty, turning multi-GiB write-watch looks into 9-18 ms `virtual_mutex`
+/// stalls. Querying with flags `0` and calling `ResetWriteWatch` only on contiguous runs of
+/// reported dirty pages avoids touching clean pages while keeping tracking lossless because UCL
+/// copies/uploads reported pages strictly after `ResetWriteWatch` re-arms them.
+fn split_reset_write_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        split_reset_write_watch_for(
+            std::env::var("UCL_WINE_SPLIT_RESET_WATCH").ok().as_deref(),
+            crate::util::under_wine(),
+        )
+    })
+}
+
+/// Coalesce reported dirty page addresses into minimal contiguous `(start, bytes)` runs for
+/// `ResetWriteWatch`.
+pub(super) fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Vec<(usize, usize)> {
+    if pages.is_empty() || page_bytes == 0 {
+        return Vec::new();
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &p in pages {
+        let addr = p as usize;
+        match runs.last_mut() {
+            Some((start, len)) if start.saturating_add(*len) == addr => {
+                *len = len.saturating_add(page_bytes);
+            }
+            Some((start, len)) if addr >= *start && addr < start.saturating_add(*len) => {}
+            _ => runs.push((addr, page_bytes)),
+        }
+    }
+    runs
+}
+
+pub(super) unsafe fn take_written_with_reset_mode(
+    base: usize,
+    size: usize,
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    mut measurement: Option<&mut WatchMeasurement>,
+    split_reset: bool,
+) -> bool {
+    let Some(end) = base.checked_add(size) else { return false };
+    let mut at = base;
+    // (`UCL_LOOK_STATS=2`: each call timed, for the look split)
+    let split = super::super::look_stats::deep();
+    let watch_flags = if split_reset { 0 } else { WRITE_WATCH_FLAG_RESET };
+    while at < end {
+        let mut n = buf.len();
+        let t = (split || measurement.is_some()).then(std::time::Instant::now);
+        let failed = GetWriteWatch(watch_flags, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, page) != 0;
+        if !failed && split_reset && n > 0 {
+            let page_bytes = (*page as usize).max(0x1000);
+            for (run_start, run_len) in coalesce_page_runs(&buf[..n], page_bytes) {
+                let _ = ResetWriteWatch(run_start as *const c_void, run_len);
+            }
+        }
+        if let Some(t) = t {
+            let took = t.elapsed();
+            if split {
+                super::super::look_stats::watch_call(took, end - at, if failed { 0 } else { n });
+            }
+            if let Some(m) = measurement.as_mut() {
+                m.calls += 1;
+                m.elapsed_ns = m.elapsed_ns.saturating_add(took.as_nanos().min(u64::MAX as u128) as u64);
+            }
+        }
+        if failed {
+            return false;
+        }
+        dirty.extend(buf[..n].iter().map(|&p| p as usize));
+        if n == 0 || n < buf.len() {
+            break;
+        }
+        let Some(next) = (buf[n - 1] as usize).checked_add(*page as usize) else { return false };
+        at = next;
+    }
+    true
+}
+
+pub(super) unsafe fn take_written(
+    base: usize,
+    size: usize,
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    measurement: Option<&mut WatchMeasurement>,
+) -> bool {
+    take_written_with_reset_mode(base, size, buf, dirty, page, measurement, split_reset_write_watch())
+}
+
+pub(super) fn note_watch_measurement(ranges: &[(usize, usize)], measurement: &WatchMeasurement) {
+    static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    let (wanted_bytes, excess_bytes, tex_bytes, sparse_bytes, mirror_bytes, mirror_all_bytes) = *WATCH_PLAN.lock().unwrap();
+    let values = [
+        1,
+        wanted_bytes as u64,
+        excess_bytes as u64,
+        ranges.len() as u64,
+        measurement.calls,
+        measurement.elapsed_ns,
+    ];
+    let mut totals = [0u64; 6];
+    for (i, value) in values.into_iter().enumerate() {
+        totals[i] = TOTALS[i].fetch_add(value, Ordering::Relaxed).saturating_add(value);
+    }
+    if totals[0].is_power_of_two() {
+        crate::xlog_info!(
+            "write-watch trace: {} looks, {} MB wanted + {} MB gaps (last: tex={} MB, sparse={} MB, mirrors={} MB / {} MB all), {} planned / {} actual calls, {} us in GetWriteWatch",
+            totals[0], totals[1] >> 20, totals[2] >> 20, tex_bytes >> 20, sparse_bytes >> 20, mirror_bytes >> 20, mirror_all_bytes >> 20, totals[3], totals[4], totals[5] / 1000
+        );
+    }
+}

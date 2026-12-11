@@ -1,0 +1,521 @@
+//! Building the pipelines of a corpus into the driver's cache: the threads and their cap.
+use super::*;
+
+/// `--precompile`: translate every VS / PS / MS / CS program and compile it into the DXIL cache
+/// (`recomp::dxc::cache_dir()`), matching the runtime path so a title does not translate or run
+/// DXC on first use. CS and standalone VS / PS variants also warm the runtime's `translated/v2`
+/// cache (including the direct graphics backend). Resumable: cached programs are skipped. GS
+/// halves need their pipeline partner and are left to the runtime.
+/// The options are the runtime's: `windows` memory windows as a title's unified memory has
+/// (`pso::mem_windows`, 4; `--windows 1` for a title without it), and the split wave64 form when
+/// this machine's GPU (`UCL_ADAPTER`) runs 32-lane waves. Still different at run time: a paired
+/// PS follows its VS's static samplers (only sampler base 0 can be known here), and the mesh
+/// pass-through is built with its pixel shader.
+/// `--pipelines`: each compute program's pipeline made on the GPU as a title's would be (UCL's
+/// ABI root signature with its static samplers). Save the driver's compiled blob in the same
+/// cache the runtime reads at startup. Nothing runs on the GPU.
+/// Programs whose DXIL is over `UCL_PIPELINE_MAX_KB` (8 MiB by default; 0 turns the cap off)
+/// and that have no blob yet are counted as capped and left to the runtime: their driver
+/// compile takes tens of minutes and gigabytes, and stopped the pass on the biggest programs
+/// (the > 8 MB HLSL programs DXC compiles at `-O0`, #1269).
+pub(super) struct Pipelines {
+    pub(super) dev: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    pub(super) scope: crate::hle::d3d12x::real::driver_cache::DriverCacheScope,
+    signatures: Mutex<std::collections::HashMap<(PipelineRoot, Vec<u32>), windows::Win32::Graphics::Direct3D12::ID3D12RootSignature>>,
+    pub(super) warm_blobs: Option<warm_blobs::Verified>,
+    /// `CreateComputePipelineState` calls, with and without a blob
+    #[cfg(test)]
+    pub(super) native_creates: AtomicUsize,
+    pub(super) verified: AtomicUsize,
+    pub(super) made: AtomicUsize,
+    pub(super) refused: AtomicUsize,
+    pub(super) reused: AtomicUsize,
+    /// Successful uncached native creations (as distinct from accepted saved blobs).
+    pub(super) created: AtomicUsize,
+    /// What durable artifact, if any, each successful uncached creation produced.
+    pub(super) persistence: PersistenceCounters,
+    persistence_warned: AtomicBool,
+    /// pipelines an OS-backed claim proves another preparation process is already building
+    pub(super) elsewhere: AtomicUsize,
+    pub(super) split_programs: AtomicUsize,
+    pub(super) split_pieces: AtomicUsize,
+    pub(super) indirect_programs: AtomicUsize,
+    /// programs over `max_dxil` with no blob yet, and their DXIL bytes
+    pub(super) capped: AtomicUsize,
+    pub(super) capped_bytes: AtomicUsize,
+    /// intra-process builds keyed by full pipeline cache identity, so duplicate threads wait
+    /// rather than entering the driver together when the disk claim is unavailable
+    inflight: (Mutex<InflightBuilds>, std::sync::Condvar),
+    /// driver compiles running and the most at once (`UCL_PIPELINE_THREADS`, 4): each of the
+    /// biggest takes ~1.5 GB in the driver – fifteen at once took 24 GB
+    running: (Mutex<usize>, std::sync::Condvar),
+    pub(super) most: usize,
+    /// DXIL bytes a pipeline is still handed to the driver (`UCL_PIPELINE_MAX_KB`, 8 MiB; 0: off)
+    pub(super) max_dxil: usize,
+    #[cfg(test)]
+    pub(super) cache_dir: Option<PathBuf>,
+}
+
+/// `UCL_PIPELINE_MAX_KB`: the KiB of DXIL `--pipelines` still compiles (default 8 MiB; 0: no
+/// cap). Above it sit the programs whose driver compile takes tens of minutes and gigabytes —
+/// the > 8 MB HLSL programs DXC compiles at `-O0` (#1269) — and they hang the pass.
+pub(super) fn pipeline_cap_kb(set: Option<&str>) -> usize {
+    set.and_then(|v| v.parse().ok()).unwrap_or(8192)
+}
+
+pub(super) fn default_pipeline_threads(cores: usize, memory_gb: Option<u64>) -> usize {
+    let by_memory = memory_gb.map_or(4, |gb| (gb / 2) as usize);
+    cores.min(by_memory).clamp(1, 32)
+}
+
+pub(super) fn pipeline_threads() -> usize {
+    if let Some(threads) = std::env::var("UCL_PIPELINE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return threads.max(1);
+    }
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let memory_gb = (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.ullTotalPhys >> 30);
+    default_pipeline_threads(cores, memory_gb)
+}
+
+// D3D12 devices and root signatures are free-threaded
+unsafe impl Sync for Pipelines {}
+
+impl Pipelines {
+    pub(super) fn new() -> Result<Pipelines, String> { Self::for_adapter("auto") }
+
+    pub(super) fn for_adapter(adapter: &str) -> Result<Pipelines, String> {
+        use windows::Win32::Graphics::Dxgi::*;
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| e.to_string())?;
+            let sel = crate::gpu::adapter::Selector::from_env_or(adapter);
+            let (dev, vendor) = if sel == crate::gpu::adapter::Selector::Warp {
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().map_err(|e| e.to_string())?;
+                let dev = crate::gpu::adapter::LEVELS
+                    .iter()
+                    .find_map(|&lvl| crate::gpu::agility::create_device(&warp, lvl).ok())
+                    .ok_or_else(|| "D3D12 device (WARP)".to_string())?;
+                (dev, 0)
+            } else {
+                let candidates = crate::gpu::adapter::candidates(&factory, &sel);
+                if candidates.is_empty() {
+                    return Err(crate::gpu::adapter::no_match(&factory, &sel));
+                }
+                let created = crate::gpu::adapter::create_device(&factory, &candidates)?;
+                (created.device, created.vendor)
+            };
+            crate::hle::d3d12x::real::driver_cache::note_vendor(vendor);
+            let scope = crate::hle::d3d12x::real::preparation_driver_cache_scope(&dev);
+            let most = pipeline_threads();
+            let max_dxil = pipeline_cap_kb(std::env::var("UCL_PIPELINE_MAX_KB").ok().as_deref()).saturating_mul(1024);
+            Ok(Pipelines {
+                dev,
+                scope,
+                signatures: Mutex::new(Default::default()),
+                warm_blobs: None,
+                #[cfg(test)]
+                native_creates: AtomicUsize::new(0),
+                verified: AtomicUsize::new(0),
+                made: AtomicUsize::new(0),
+                refused: AtomicUsize::new(0),
+                reused: AtomicUsize::new(0),
+                created: AtomicUsize::new(0),
+                persistence: PersistenceCounters::default(),
+                persistence_warned: AtomicBool::new(false),
+                elsewhere: AtomicUsize::new(0),
+                split_programs: AtomicUsize::new(0),
+                split_pieces: AtomicUsize::new(0),
+                indirect_programs: AtomicUsize::new(0),
+                capped: AtomicUsize::new(0),
+                capped_bytes: AtomicUsize::new(0),
+                inflight: (Mutex::new(InflightBuilds::default()), std::sync::Condvar::new()),
+                running: (Mutex::new(0), std::sync::Condvar::new()),
+                most,
+                max_dxil,
+                #[cfg(test)]
+                cache_dir: None,
+            })
+        }
+    }
+
+    /// The compute pipeline of `c` (made and released). When direct translation split the program
+    /// into a dispatch chain of at least two pieces, each piece is built and cached under the
+    /// dispatch-chain root signature (`.chain.pso`) as the runtime does (`dispatch_chain::build`),
+    /// instead of the unsplit whole container.
+    pub(super) fn make(&self, c: &recomp::pso::Compiled) {
+        self.make_selected(c, false, None);
+    }
+
+    #[cfg(test)]
+    pub(super) fn make_with_cache_path(&self, c: &recomp::pso::Compiled, path_override: Option<PathBuf>) {
+        self.make_selected(c, false, path_override);
+    }
+
+    pub(super) fn make_selected(&self, c: &recomp::pso::Compiled, prewarm_indirect: bool, path_override: Option<PathBuf>) {
+        if path_override.is_none() {
+            if let Some(chain) = c.dispatch_chain.as_deref().filter(|chain| chain.pieces.len() >= 2) {
+                self.split_programs.fetch_add(1, Ordering::Relaxed);
+                self.split_pieces.fetch_add(chain.pieces.len(), Ordering::Relaxed);
+                for &root in split_piece_roots(prewarm_indirect) {
+                    self.make_chain_pieces(&chain.pieces, &c.samplers, root);
+                }
+                if prewarm_indirect {
+                    self.indirect_programs.fetch_add(1, Ordering::Relaxed);
+                    for &root in split_whole_roots(true) {
+                        self.make_one(&c.dxil, &c.samplers, root, None);
+                    }
+                }
+                return;
+            }
+        }
+        self.make_one(&c.dxil, &c.samplers, PipelineRoot::Whole, path_override);
+    }
+
+    pub(super) fn prepare_compute(&self, blob: &[u8], windows: u32, prewarm_indirect: bool) -> Result<(), String> {
+        let split = recomp::pso::wave32_only_for_device(&self.dev);
+        let program = recomp::pso::console_to_dxil_in(blob, recomp::pso::Stage::Compute, 0, split, windows)?;
+        self.prepare_compiled_compute(&program, prewarm_indirect)
+    }
+
+    pub(super) fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, prewarm_indirect: bool) -> Result<(), String> {
+        let make = |dxil: &[u8], root| {
+            self.make_required(dxil, &program.samplers, root, None, true)
+        };
+        let whole = make(&program.dxil, PipelineRoot::Whole);
+        let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return whole };
+        let on_disk = whole.is_ok() && self.whole_blob_path(&program.dxil, &program.samplers).is_some_and(|p| p.is_file());
+        if !chain_needed(whole.is_ok(), on_disk) {
+            return Ok(());
+        }
+        if let Err(e) = &whole {
+            crate::xlog_info!("Shader preparation: {e}; the program's dispatch chain is prepared instead");
+        }
+        for &root in split_piece_roots(prewarm_indirect) {
+            self.make_chain_pieces_required(&chain.pieces, &program.samplers, root)?;
+            // (a whole refused or over the cap under the ABI root is that under a chain root too)
+            if whole.is_ok() {
+                make(&program.dxil, root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where `make_required` keeps the driver blob of `dxil` under the ABI root: the blob the
+    /// runtime's `CachedWhole` loads for a split program.
+    fn whole_blob_path(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler]) -> Option<PathBuf> {
+        use crate::hle::d3d12x::real::driver_cache;
+        #[cfg(test)]
+        if let Some(dir) = self.cache_dir.as_deref() {
+            return driver_cache::scoped_name_for_root(dxil, 0, false, samplers, self.scope)
+                .map(|name| dir.join(name));
+        }
+        driver_cache::path_for_root(dxil, 0, false, samplers, self.scope)
+    }
+
+    fn make_chain_pieces_required(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler],
+                                  root: PipelineRoot) -> Result<(), String> {
+        let largest = pieces.iter().map(Vec::len).max().unwrap_or(0);
+        let workers = crate::hle::d3d12x::real::piece_builds_at_once(pieces.len(), largest);
+        if workers <= 1 {
+            for piece in pieces {
+                self.make_required(piece, samplers, root, None, true)?;
+            }
+            return Ok(());
+        }
+
+        let next = AtomicUsize::new(0);
+        let failure = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for k in 0..workers {
+                // the driver builds each piece on this thread: the workers' stack too
+                worker_thread(format!("ucl-pipeline-piece-{k}")).spawn_scoped(scope, || loop {
+                    if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() { break }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(piece) = pieces.get(i) else { break };
+                    if let Err(error) = self.make_required(piece, samplers, root, None, true) {
+                        let mut first = failure.lock().unwrap_or_else(|e| e.into_inner());
+                        if first.is_none() { *first = Some(error) }
+                        break;
+                    }
+                }).expect("a pipeline piece thread");
+            }
+        });
+        failure.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
+    }
+
+    fn make_chain_pieces(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot) {
+        let workers = pieces.len().min(self.most);
+        if workers <= 1 {
+            for piece in pieces {
+                self.make_one(piece, samplers, root, None);
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for k in 0..workers {
+                    // the driver builds each piece on this thread: the workers' stack too
+                    worker_thread(format!("ucl-pipeline-piece-{k}")).spawn_scoped(s, || loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(piece) = pieces.get(i) else { break };
+                        self.make_one(piece, samplers, root, None);
+                    }).expect("a pipeline piece thread");
+                }
+            });
+        }
+    }
+
+    fn make_one(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot, path_override: Option<PathBuf>) {
+        let _ = self.make_required(dxil, samplers, root, path_override, false);
+    }
+
+    fn make_required(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot,
+                     path_override: Option<PathBuf>, required: bool) -> Result<(), String> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let sampler_words: Vec<u32> = samplers
+            .iter()
+            .flat_map(|(w, cmp)| w.iter().copied().chain([*cmp as u32]))
+            .collect();
+        let key = (root, sampler_words.clone());
+        let layout = self.warm_blobs.as_ref().map(|_| warm_blobs::digest(&key));
+        let rs = {
+            let mut g = self.signatures.lock().unwrap();
+            match g.get(&key) {
+                Some(rs) => rs.clone(),
+                None => {
+                    let created = match root {
+                        PipelineRoot::Whole => recomp::pso::abi_root_signature_with(&self.dev, true, samplers),
+                        PipelineRoot::DirectChain => recomp::pso::dispatch_chain_root_signature(&self.dev, samplers),
+                        PipelineRoot::IndirectChain => recomp::pso::dispatch_chain_indirect_root_signature(&self.dev, samplers),
+                    };
+                    match created {
+                        Ok(rs) => {
+                            g.insert(key, rs.clone());
+                            rs
+                        }
+                        Err(e) => {
+                            self.refused.fetch_add(1, Ordering::Relaxed);
+                            return Err(format!("Creating compute root signature: {e}"));
+                        }
+                    }
+                }
+            }
+        };
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
+            ..Default::default()
+        };
+        use crate::hle::d3d12x::real::driver_cache;
+        let library_name = match root {
+            PipelineRoot::Whole => driver_cache::name_for_root(dxil, desc.Flags.0, false, samplers),
+            PipelineRoot::DirectChain => driver_cache::name_for_chain_root_node(
+                dxil, desc.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, desc.NodeMask,
+            ),
+            PipelineRoot::IndirectChain => driver_cache::name_for_chain_root_node(
+                dxil, desc.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, desc.NodeMask,
+            ),
+        };
+        let path = path_override.or_else(|| {
+            #[cfg(test)]
+            if let Some(dir) = self.cache_dir.as_deref() {
+                let name = match root {
+                    PipelineRoot::Whole => driver_cache::scoped_name_for_root(dxil, desc.Flags.0, false, samplers, self.scope),
+                    PipelineRoot::DirectChain => driver_cache::scoped_name_for_chain_root_node(
+                        dxil, desc.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, desc.NodeMask, self.scope,
+                    ),
+                    PipelineRoot::IndirectChain => driver_cache::scoped_name_for_chain_root_node(
+                        dxil, desc.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, desc.NodeMask, self.scope,
+                    ),
+                };
+                return name.map(|n| dir.join(n));
+            }
+            match root {
+                PipelineRoot::Whole => driver_cache::path_for_root(dxil, desc.Flags.0, false, samplers, self.scope),
+                PipelineRoot::DirectChain => driver_cache::path_for_chain_root_node(
+                    dxil, desc.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, desc.NodeMask, self.scope,
+                ),
+                PipelineRoot::IndirectChain => driver_cache::path_for_chain_root_node(
+                    dxil, desc.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, desc.NodeMask, self.scope,
+                ),
+            }
+        });
+        let mut loaded = path.as_deref().and_then(|p| driver_cache::load_scoped(p, self.scope));
+        let mut cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
+        let receipt = self.warm_blobs.as_ref().zip(layout).zip(path.as_deref());
+        if let (Some(((book, layout), path)), Some(blob)) = (receipt, cached.as_ref()) {
+            if !pipeline_library::building() && book.contains(&warm_blobs::stamp(path, layout, blob)) {
+                self.verified.fetch_add(1, Ordering::Relaxed);
+                drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+                return Ok(());
+            }
+        }
+        if let Some(pso) = pipeline_library::load_compute(&library_name, &desc) {
+            self.reused.fetch_add(1, Ordering::Relaxed);
+            let library = pipeline_library::store(library_name, &pso);
+            drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+            let done = self.made.fetch_add(1, Ordering::Relaxed) + 1;
+            if done % 25 == 0 {
+                eprintln!("  pipelines: {} made, {} refused", self.made.load(Ordering::Relaxed), self.refused.load(Ordering::Relaxed));
+            }
+            return library;
+        }
+        let over_cap = self.max_dxil != 0 && dxil.len() > self.max_dxil;
+        // over the cap and no blob from an earlier run: the driver's compile of this one takes
+        // tens of minutes and gigabytes; the pass finishes without it, and the runtime builds it
+        // when a title needs the pipeline. `UCL_PIPELINE_MAX_KB` 0 turns the cap off.
+        if cached.is_none() && over_cap {
+            self.capped.fetch_add(1, Ordering::Relaxed);
+            self.capped_bytes.fetch_add(dxil.len(), Ordering::Relaxed);
+            drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+            return Err(format!("Compute DXIL exceeds the native pipeline size limit ({} bytes)", dxil.len()));
+        }
+        let identity = PipelineCacheIdentity::new(dxil, desc.Flags.0, desc.NodeMask, root, sampler_words, path.clone());
+        let _inflight = InflightGuard::enter(&self.inflight, identity);
+        // A valid blob may be used by many processes, but validation itself can fall through to
+        // a full driver compile when the blob is stale. Claim before either path so only one
+        // process can validate/rebuild/remove this exact cache entry at a time.
+        let _claim = match path.as_deref() {
+            Some(path) => match Claim::acquire(path) {
+                ClaimAcquire::Acquired(claim) => Some(claim),
+                ClaimAcquire::HeldElsewhere if required => None,
+                ClaimAcquire::HeldElsewhere => {
+                    self.elsewhere.fetch_add(1, Ordering::Relaxed);
+                    drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+                    return Err("Another process is preparing this compute pipeline".into());
+                }
+                ClaimAcquire::Unavailable(e) => {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        crate::xlog_warn!("Shader preparation: cannot coordinate claim for {}: {e}; building locally", path.display());
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+        if _claim.is_some() {
+            // The previous owner can publish and close between our first lookup and OPEN_ALWAYS.
+            loaded = path.as_deref().and_then(|p| driver_cache::load_scoped(p, self.scope));
+            cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
+            if cached.is_none() && over_cap {
+                self.capped.fetch_add(1, Ordering::Relaxed);
+                self.capped_bytes.fetch_add(dxil.len(), Ordering::Relaxed);
+                drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+                return Err(format!("Compute DXIL exceeds the native pipeline size limit ({} bytes)", dxil.len()));
+            }
+        }
+        let _permit = RunningPermit::enter(&self.running, self.most);
+        // (another process may have written the blob while this one waited for its turn)
+        if cached.is_none() {
+            loaded = path.as_deref().and_then(|p| driver_cache::load_scoped(p, self.scope));
+            cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
+        }
+        // (a blob is written where this process may write it: it claimed the pipeline, or the
+        // blob there was handed to the driver)
+        let persist_path = path.as_deref().filter(|_| _claim.is_some() || cached.is_some());
+        let mut cached_refusal_hr: Option<crate::util::HRESULT> = None;
+        let build = build_with_blob(
+            cached.as_deref().map(Vec::as_slice),
+            persist_path.is_some(),
+            over_cap,
+            |blob| {
+                desc.CachedPSO = blob.map_or_else(Default::default, |b| D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr().cast(), CachedBlobSizeInBytes: b.len() });
+                #[cfg(test)]
+                self.native_creates.fetch_add(1, Ordering::Relaxed);
+                let res = unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+                if blob.is_some() {
+                    if let Err(ref e) = res {
+                        cached_refusal_hr = Some(e.code().0);
+                    }
+                }
+                res
+            },
+            |pso| {
+                DriverBlob::of(unsafe { pso.GetCachedBlob() }.ok()?)
+            },
+        );
+        // A stale blob is not a usable cache hit: remove the file object that supplied it.
+        if cached.is_some() {
+            if matches!(build, BlobBuild::Made { reused: true, .. }) {
+                driver_cache::record_outcome_accepted(driver_cache::BlobOrigin::Prefetch);
+            } else {
+                let kind = match root {
+                    PipelineRoot::Whole => "offline-compute",
+                    PipelineRoot::DirectChain => "offline-compute-chain",
+                    PipelineRoot::IndirectChain => "offline-compute-indirect-chain",
+                };
+                driver_cache::record_outcome_refused(
+                    driver_cache::BlobOrigin::Prefetch,
+                    cached_refusal_hr.unwrap_or(crate::util::S_FALSE),
+                    kind,
+                    crate::gpu::shader::fnv64(dxil),
+                    self.scope,
+                );
+                if let Some(loaded) = loaded.take() {
+                    let _ = loaded.invalidate();
+                }
+            }
+        } else {
+            driver_cache::record_outcome_cold_miss(driver_cache::BlobOrigin::Prefetch);
+        }
+        let r = match build {
+            // A stale blob is not a usable cache hit. Do not let its presence bypass the offline
+            // size cap and start the expensive uncached driver compile.
+            BlobBuild::Capped => {
+                self.capped.fetch_add(1, Ordering::Relaxed);
+                self.capped_bytes.fetch_add(dxil.len(), Ordering::Relaxed);
+                drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+                return Err(format!("The cached compute pipeline was rejected and {} bytes of DXIL exceed the limit", dxil.len()));
+            }
+            BlobBuild::Made { pso, reused: true, .. } => {
+                if let (Some(((book, layout), path)), Some(blob)) = (receipt, cached.as_ref()) {
+                    book.record(warm_blobs::stamp(path, layout, blob));
+                }
+                self.reused.fetch_add(1, Ordering::Relaxed);
+                Ok(pso)
+            }
+            BlobBuild::Made { pso, reused: false, replacement } => {
+                let persistence = match (persist_path, replacement) {
+                    (None, _) => PersistenceOutcome::Disabled,
+                    (Some(_), None) => PersistenceOutcome::BlobUnavailable,
+                    (Some(path), Some(blob)) => {
+                        if driver_cache::write(path, blob.as_ref()) {
+                            if let Some(((book, layout), _)) = receipt {
+                                book.record(warm_blobs::stamp(path, layout, blob.as_ref()));
+                            }
+                            PersistenceOutcome::Saved
+                        } else {
+                            PersistenceOutcome::WriteFailed
+                        }
+                    }
+                };
+                record_fresh_creation(Some(persistence), &self.created, &self.persistence);
+                if matches!(persistence, PersistenceOutcome::BlobUnavailable | PersistenceOutcome::WriteFailed)
+                    && !self.persistence_warned.swap(true, Ordering::Relaxed)
+                {
+                    if let Some(path) = persist_path {
+                        crate::xlog_warn!("Shader preparation: failed to persist driver blob {}; this pipeline will be rebuilt on the next run", path.display());
+                    }
+                }
+                Ok(pso)
+            }
+            BlobBuild::Refused(e) => Err(e),
+        };
+        let library = match &r {
+            Ok(pso) => pipeline_library::store(library_name, pso),
+            Err(_) => Ok(()),
+        };
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        let done = match &r {
+            Ok(_) => self.made.fetch_add(1, Ordering::Relaxed) + 1,
+            Err(_) => self.refused.fetch_add(1, Ordering::Relaxed) + 1,
+        };
+        if done % 25 == 0 {
+            eprintln!("  pipelines: {} made, {} refused", self.made.load(Ordering::Relaxed), self.refused.load(Ordering::Relaxed));
+        }
+        r.map(drop).map_err(|e| format!("Creating native compute pipeline ({} bytes of DXIL): {e}", dxil.len()))?;
+        library
+    }
+}

@@ -1,0 +1,1720 @@
+use super::*;
+
+#[test]
+fn retire_queue_waits_for_all_queues_and_prunes_dead_queue_fences() {
+    use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+    let (mut rq, unmap_f) = (RetireQueue::<u32, Arc<AtomicU64>>::new(), Arc::new(AtomicU64::new(0)));
+    let mut qf: std::collections::HashMap<usize, Arc<AtomicU64>> = std::collections::HashMap::new();
+    let mk = || Some(Arc::new(AtomicU64::new(0)));
+    assert_eq!(rq.retire_with(vec![101], Vec::is_empty, |h| h, Some((unmap_f.clone(), 1)), Some((&[(1, 1usize), (2, 2), (3, 3)], &[])), mk, |q, f, _| { qf.entry(*q).or_insert_with(|| f.clone()); true }), RetireOutcome::Sealed);
+    assert_eq!(rq.retire_with(vec![202], Vec::is_empty, |h| h, None, Some((&[(1, 1usize), (2, 2), (4, 4)], &[])), mk, |q, f, _| { qf.entry(*q).or_insert_with(|| f.clone()); true }), RetireOutcome::Sealed);
+    qf[&2].store(2, Ordering::SeqCst);
+    qf[&3].store(1, Ordering::SeqCst);
+    unmap_f.store(1, Ordering::SeqCst);
+    let live: HashSet<usize> = [1, 2].into_iter().collect();
+    let (done, pruned) = rq.sweep_with(Some(&live), |f| f.load(Ordering::SeqCst));
+    assert!(done.is_empty() && pruned.len() == 1 && Arc::ptr_eq(&pruned[0], &qf[&3]) && rq.fences.contains_key(&4));
+    drop(pruned);
+    qf[&1].store(1, Ordering::SeqCst);
+    let (done, pruned) = rq.sweep_with(Some(&live), |f| f.load(Ordering::SeqCst));
+    assert_eq!((done.len(), done[0].heaps.as_slice(), pruned.len()), (1, &[101][..], 0));
+    assert!(Arc::strong_count(&qf[&3]) > 1, "completed batch fences must drop outside lock");
+    drop(done);
+    qf[&1].store(2, Ordering::SeqCst);
+    qf[&4].store(1, Ordering::SeqCst);
+    let (done, pruned) = rq.sweep_with(Some(&live), |f| f.load(Ordering::SeqCst));
+    assert_eq!((done[0].heaps.as_slice(), pruned.len(), rq.batches.is_empty()), (&[202][..], 1, true));
+    assert!(Arc::ptr_eq(&pruned[0], &qf[&4]));
+    assert_eq!(rq.retire_with(vec![303], Vec::is_empty, |h| h, None, Some((&[] as &[(usize, usize)], &[])), mk, |_, _, _| true), RetireOutcome::Immediate(vec![303]));
+}
+
+#[test]
+fn deferred_unmap_requires_every_queue_mark() {
+    use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+    let first = Arc::new(AtomicU64::new(0));
+    let second = Arc::new(AtomicU64::new(0));
+    let marks = [(first.clone(), 2), (second.clone(), 1)];
+    assert!(!all_marks_complete(&marks, |fence| fence.load(Ordering::SeqCst)));
+    first.store(2, Ordering::SeqCst);
+    assert!(!all_marks_complete(&marks, |fence| fence.load(Ordering::SeqCst)), "one completed queue must not release the mapping");
+    second.store(1, Ordering::SeqCst);
+    assert!(all_marks_complete(&marks, |fence| fence.load(Ordering::SeqCst)));
+}
+
+#[test]
+fn retirement_completion_poll_is_unlocked_and_new_marks_fail_closed() {
+    use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+    let first = Arc::new(AtomicU64::new(1));
+    let late = Arc::new(AtomicU64::new(0));
+    let state = Mutex::new(RetireQueue::<u32, Arc<AtomicU64>>::new());
+    {
+        let mut rq = state.lock().unwrap();
+        rq.fences.insert(1, (first.clone(), 1));
+        rq.batches.push(RetiringBatch { heaps: vec![101], unmap_mark: None, marks: vec![(first.clone(), 1)] });
+    }
+
+    let probes = state.lock().unwrap().completion_fences();
+    let mut inserted = false;
+    let observed: Vec<_> = probes.into_iter().map(|fence| {
+        assert!(state.try_lock().is_ok(), "completion polling held retirement state");
+        if !inserted {
+            inserted = true;
+            state.lock().unwrap().batches.extend([
+                RetiringBatch { heaps: vec![202], unmap_mark: None, marks: vec![(first.clone(), 2)] },
+                RetiringBatch { heaps: vec![303], unmap_mark: None, marks: vec![(late.clone(), 1)] },
+            ]);
+        }
+        let completed = fence.load(Ordering::SeqCst);
+        (fence, completed)
+    }).collect();
+
+    let (done, pruned) = state.lock().unwrap().sweep_with(Some(&HashSet::from([1])), |fence| {
+        observed_completion(&observed, fence, Arc::ptr_eq)
+    });
+    assert_eq!(done.iter().flat_map(|batch| &batch.heaps).copied().collect::<Vec<_>>(), [101]);
+    assert!(pruned.is_empty());
+    let rq = state.lock().unwrap();
+    assert_eq!(rq.batches.len(), 2);
+    assert_eq!(rq.batches[0].heaps, [202], "a higher requirement added during the poll must be tested against the observed value");
+    assert_eq!(rq.batches[1].heaps, [303], "a new fence added during the poll had no observation and must remain retired");
+}
+
+#[test]
+fn device_retirement_state_is_leased_outside_the_registry() {
+    let _guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (first_key, second_key) = (0x7ffe_7600usize, 0x7ffe_7700usize);
+    {
+        let mut registry = RETIRE.lock().unwrap();
+        let map = registry.get_or_insert_with(std::collections::HashMap::new);
+        map.remove(&first_key);
+        map.remove(&second_key);
+    }
+
+    let first = device_retire_state(first_key);
+    let second = device_retire_state(second_key);
+    let first_guard = first.lock().unwrap();
+    assert!(RETIRE.try_lock().is_ok(), "one device's driver turn must not hold the retirement registry");
+    assert!(second.try_lock().is_ok(), "one device must not serialize another device's retirement work");
+
+    let removed = RETIRE.lock().unwrap().as_mut().unwrap().remove(&first_key).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &removed));
+    let replacement = device_retire_state(first_key);
+    assert!(!std::sync::Arc::ptr_eq(&first, &replacement), "a removed device key gets a fresh state while old work retains its lease");
+
+    drop(first_guard);
+    drop(removed);
+    let mut registry = RETIRE.lock().unwrap();
+    registry.as_mut().unwrap().remove(&first_key);
+    registry.as_mut().unwrap().remove(&second_key);
+}
+
+#[test]
+fn forgetting_queue_cache_preserves_inflight_batch_marks() {
+    use std::sync::{atomic::AtomicU64, Arc};
+    let mut rq = RetireQueue::<u32, Arc<AtomicU64>>::new();
+    assert_eq!(
+        rq.retire_with(vec![101], Vec::is_empty, |h| h, None, Some((&[(7, 7usize)], &[])), || Some(Arc::new(AtomicU64::new(0))), |_, _, _| true),
+        RetireOutcome::Sealed
+    );
+    let cached = rq.fences[&7].0.clone();
+    let gone = rq.forget_queue(7).expect("cached queue fence");
+    assert!(Arc::ptr_eq(&gone, &cached) && !rq.fences.contains_key(&7));
+    assert_eq!(rq.batches.len(), 1);
+    assert!(Arc::strong_count(&cached) >= 3, "the in-flight batch lost its own fence clone");
+}
+
+#[test]
+fn gpu_retire_queue_holds_heap_until_blocked_queue_passes_mark() {
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    struct GuardedHeap(#[allow(dead_code)] ID3D12Heap, Arc<AtomicBool>);
+    impl Drop for GuardedHeap { fn drop(&mut self) { self.1.store(true, Ordering::SeqCst); } }
+    unsafe {
+        let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        let q1: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let q2: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let probe: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let desc = D3D12_HEAP_DESC { SizeInBytes: PAGE as u64, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: PAGE as u64, Flags: D3D12_HEAP_FLAG_NONE };
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&desc, &mut heap).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        q1.Wait(&gate, 1).unwrap();
+        let (k1, k2) = (q1.as_raw() as usize, q2.as_raw() as usize);
+        let mut rq: RetireQueue<GuardedHeap, ID3D12Fence> = RetireQueue::new();
+        assert!(matches!(
+            rq.retire_with(
+                vec![GuardedHeap(heap.unwrap(), dropped.clone())],
+                Vec::is_empty,
+                |h| h,
+                None,
+                Some((&[(k1, q1.clone()), (k2, q2.clone())], &[])),
+                || dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok(),
+                |q, f, v| q.Signal(f, v).is_ok(),
+            ),
+            RetireOutcome::Sealed,
+        ));
+        q2.Signal(&probe, 1).unwrap();
+        probe.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        let (done, pruned) = rq.sweep_with(Some(&[k1, k2].into_iter().collect()), |f| f.GetCompletedValue());
+        assert!(done.is_empty() && pruned.is_empty() && !dropped.load(Ordering::SeqCst), "heap dropped while Q1 was still blocked");
+        gate.Signal(1).unwrap();
+        q1.Signal(&probe, 2).unwrap();
+        probe.SetEventOnCompletion(2, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        let (done, pruned) = rq.sweep_with(Some(&[k1].into_iter().collect()), |f| f.GetCompletedValue());
+        assert_eq!((done.len(), pruned.len(), dropped.load(Ordering::SeqCst)), (1, 1, false));
+        drop((done, pruned));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn superseded_texture_waits_for_every_title_queue() {
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    unsafe {
+        let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let first: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let second: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let polling: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        super::super::super::present::note_execute(first.as_raw(), &[]);
+        super::super::super::present::note_execute(second.as_raw(), &[]);
+        let gate_first: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let gate_second: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        first.Wait(&gate_first, 1).unwrap();
+        second.Wait(&gate_second, 1).unwrap();
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let mut raw = std::ptr::null_mut();
+        let hr = place_pages(dev.as_raw(), 0x7_1000_0000, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw);
+        if hr.is_none_or(|hr| hr < 0) || raw.is_null() {
+            return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+        }
+        let resource = ID3D12Resource::from_raw(raw);
+        let dev_key = dev.as_raw() as usize;
+        sweep_idle_pages_for_test(dev_key);
+        let bytes = page_bytes_for(dev_key).0;
+        assert!(bytes >= 16 * PAGE);
+
+        unmap_superseded(&resource);
+        before_execute(&polling);
+        assert_eq!(held_unmaps_for(dev_key), 1);
+        assert_eq!(page_bytes_for(dev_key).0, bytes, "blocked queues must keep the physical tiles live");
+
+        gate_first.Signal(1).unwrap();
+        let first_done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        first.Signal(&first_done, 1).unwrap();
+        first_done.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        before_execute(&polling);
+        assert_eq!(held_unmaps_for(dev_key), 1, "the second queue still owns prior work");
+
+        gate_second.Signal(1).unwrap();
+        let second_done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        second.Signal(&second_done, 1).unwrap();
+        second_done.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        before_execute(&polling);
+        assert_eq!(held_unmaps_for(dev_key), 0);
+        assert!(page_bytes_for(dev_key).0 < bytes, "tiles return only after every queue completes");
+
+        let mut remap_raw = std::ptr::null_mut();
+        let remap_hr = place_pages(dev.as_raw(), 0x7_2000_0000, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut remap_raw);
+        assert!(remap_hr.is_some_and(|hr| hr >= 0) && !remap_raw.is_null());
+        let remapped = ID3D12Resource::from_raw(remap_raw);
+        sweep_idle_pages_for_test(dev_key);
+        let remap_bytes = page_bytes_for(dev_key).0;
+        first.Wait(&gate_first, 2).unwrap();
+        second.Wait(&gate_second, 2).unwrap();
+        unmap_superseded(&remapped);
+        assert_eq!(held_unmaps_for(dev_key), 1);
+        assert_eq!(remap_if_unmapped(&remapped), RemapOutcome::Mapped);
+        assert_eq!(held_unmaps_for(dev_key), 0, "remapping cancels the deferred unmap");
+        assert_eq!(page_bytes_for(dev_key).0, remap_bytes, "cancellation preserves the original tiles");
+        gate_first.Signal(2).unwrap();
+        gate_second.Signal(2).unwrap();
+        drop(remapped);
+        drop(resource);
+        sweep_idle_pages_for_test(dev_key);
+    }
+}
+
+/// Concurrent superseded-texture unmaps each allocate a fresh fence per queue (value `1`) rather
+/// than sharing one monotonically incremented fence: if caller A pauses after releasing `PAGES`
+/// while caller B reserves and signals first and caller A signals second, draining the queue
+/// completes both unmaps instead of rewinding a shared fence and stranding B's tiles.
+#[test]
+fn concurrent_superseded_unmaps_out_of_order_signals_both_complete() {
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::super::super::present::{self, QueueCompletionSnapshot};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    unsafe {
+        let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let polling: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let qraw = queue.as_raw() as usize;
+        let _watch = present::watch_test_queue(qraw);
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let mut raw_a = std::ptr::null_mut();
+        let hr_a = place_pages(dev.as_raw(), 0x7_3000_0000, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw_a);
+        if hr_a.is_none_or(|hr| hr < 0) || raw_a.is_null() {
+            return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+        }
+        let mut raw_b = std::ptr::null_mut();
+        let hr_b = place_pages(dev.as_raw(), 0x7_3100_0000, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw_b);
+        if hr_b.is_none_or(|hr| hr < 0) || raw_b.is_null() {
+            drop(ID3D12Resource::from_raw(raw_a));
+            return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+        }
+        let res_a = ID3D12Resource::from_raw(raw_a);
+        let res_b = ID3D12Resource::from_raw(raw_b);
+        let dev_key = dev.as_raw() as usize;
+        sweep_idle_pages_for_test(dev_key);
+        let initial_bytes = page_bytes_for(dev_key).0;
+        assert!(initial_bytes >= 32 * PAGE);
+
+        struct SendRes(ID3D12Resource);
+        unsafe impl Send for SendRes {}
+        struct SendDev(ID3D12Device);
+        unsafe impl Send for SendDev {}
+        struct SendQueue(ID3D12CommandQueue);
+        unsafe impl Send for SendQueue {}
+
+        let (reserved_tx, reserved_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let a_res = SendRes(res_a.clone());
+        let a_dev = SendDev(dev.clone());
+        let a_queue = SendQueue(queue.clone());
+
+        std::thread::scope(|s| {
+            let caller_a = s.spawn(move || {
+                let (r, d, q) = (a_res, a_dev, a_queue);
+                unmap_placed_with(
+                    &r.0,
+                    &d.0,
+                    true,
+                    QueueCompletionSnapshot { active: vec![q.0], retiring: Vec::new(), blocked: false },
+                    || {
+                        reserved_tx.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                    },
+                );
+            });
+
+            // Caller A has recorded its HeldUnmap under PAGES and paused before Signal.
+            reserved_rx.recv().unwrap();
+
+            // Caller B reserves and signals first on the same queue.
+            unmap_placed_with(
+                &res_b,
+                &dev,
+                true,
+                QueueCompletionSnapshot { active: vec![queue.clone()], retiring: Vec::new(), blocked: false },
+                || {},
+            );
+
+            // Both HeldUnmaps must have distinct fresh fences (value 1), not a shared fence.
+            {
+                let g = PAGES.lock().unwrap();
+                let pages = g.get(&dev_key).and_then(Option::as_ref).unwrap();
+                let a_marks = pages.held_unmaps.iter().find(|h| h.res.as_raw() == res_a.as_raw()).expect("res_a held");
+                let b_marks = pages.held_unmaps.iter().find(|h| h.res.as_raw() == res_b.as_raw()).expect("res_b held");
+                assert_eq!(a_marks.marks.len(), 1);
+                assert_eq!(b_marks.marks.len(), 1);
+                assert_eq!(a_marks.marks[0].1, 1);
+                assert_eq!(b_marks.marks[0].1, 1);
+                assert_ne!(
+                    a_marks.marks[0].0.as_raw(),
+                    b_marks.marks[0].0.as_raw(),
+                    "concurrent unmaps must use distinct fresh fences"
+                );
+            }
+
+            // Now let caller A signal second on the same queue.
+            go_tx.send(()).unwrap();
+            caller_a.join().unwrap();
+        });
+
+        // Drain the queue: both unmaps must complete and release their tiles.
+        let drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&drain, 1).unwrap();
+        drain.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        before_execute(&polling);
+        assert_eq!(held_unmaps_for(dev_key), 0, "both out-of-order unmaps must complete after queue drain");
+        assert!(page_bytes_for(dev_key).0 < initial_bytes, "both unmaps must return their physical tiles");
+
+        let poll_drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        polling.Signal(&poll_drain, 1).unwrap();
+        poll_drain.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+
+        let start = std::time::Instant::now();
+        while !present::test_was_dropped_by_drop_later(qraw) && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert!(present::test_was_dropped_by_drop_later(qraw), "queue refs must drop via present::drop_later");
+
+        drop(res_b);
+        drop(res_a);
+        sweep_idle_pages_for_test(dev_key);
+        super::super::super::queue_submit::release(qraw, || 0);
+        super::super::super::queue_submit::release(polling.as_raw() as usize, || 0);
+    }
+}
+
+/// Superseded-texture unmaps allocate their fresh per-queue fences with `PAGES` unlocked, and if
+/// the target becomes unmapped before the second `PAGES` check, the unused fences and snapshot
+/// queues are released outside `PAGES` without signalling.
+#[test]
+fn superseded_unmap_creates_fences_with_pages_unlocked_and_drops_unused_on_race() {
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::super::super::present::{self, QueueCompletionSnapshot};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    unsafe {
+        let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let polling: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let qraw = queue.as_raw() as usize;
+        let _watch = present::watch_test_queue(qraw);
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let mut raw_a = std::ptr::null_mut();
+        let hr_a = place_pages(dev.as_raw(), 0x7_3200_0000, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw_a);
+        if hr_a.is_none_or(|hr| hr < 0) || raw_a.is_null() {
+            return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+        }
+        let mut raw_b = std::ptr::null_mut();
+        let hr_b = place_pages(dev.as_raw(), 0x7_3300_0000, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw_b);
+        if hr_b.is_none_or(|hr| hr < 0) || raw_b.is_null() {
+            drop(ID3D12Resource::from_raw(raw_a));
+            return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+        }
+        let res_a = ID3D12Resource::from_raw(raw_a);
+        let res_b = ID3D12Resource::from_raw(raw_b);
+        let dev_key = dev.as_raw() as usize;
+
+        // 1. Normal path: `PAGES` must be unlocked while CreateFence runs.
+        let mut pages_free_during_create = false;
+        unmap_placed_with_hooks(
+            &res_a,
+            &dev,
+            true,
+            QueueCompletionSnapshot { active: vec![queue.clone()], retiring: Vec::new(), blocked: false },
+            || {
+                pages_free_during_create = PAGES.try_lock().is_ok();
+                dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()
+            },
+            || {},
+        );
+        assert!(pages_free_during_create, "PAGES must be unlocked while per-queue fences are created");
+        let drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&drain, 1).unwrap();
+        drain.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        before_execute(&polling);
+        assert_eq!(held_unmaps_for(dev_key), 0);
+
+        // 2. Concurrent unmap race between first and second `PAGES` check: unused fences and queues
+        //    drop outside `PAGES` and no signal is submitted.
+        let b_key = res_b.as_raw() as usize;
+        let mut signal_hook_ran = false;
+        unmap_placed_with_hooks(
+            &res_b,
+            &dev,
+            true,
+            QueueCompletionSnapshot { active: vec![queue.clone()], retiring: Vec::new(), blocked: false },
+            || {
+                let mut g = PAGES.try_lock().expect("PAGES must be unlocked during fence creation");
+                g.get_mut(&dev_key)
+                    .and_then(Option::as_mut)
+                    .unwrap()
+                    .targets
+                    .get_mut(&b_key)
+                    .unwrap()
+                    .mapped = false;
+                drop(g);
+                dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()
+            },
+            || {
+                signal_hook_ran = true;
+            },
+        );
+        assert!(!signal_hook_ran, "second check seeing unmapped target must skip signalling");
+        assert_eq!(held_unmaps_for(dev_key), 0, "aborted race must not push a HeldUnmap");
+
+        // Restore `mapped = true` and cleanly unmap `res_b` before dropping.
+        {
+            let mut g = PAGES.lock().unwrap();
+            g.get_mut(&dev_key)
+                .and_then(Option::as_mut)
+                .unwrap()
+                .targets
+                .get_mut(&b_key)
+                .unwrap()
+                .mapped = true;
+        }
+        unmap_placed_with(
+            &res_b,
+            &dev,
+            true,
+            QueueCompletionSnapshot { active: vec![queue.clone()], retiring: Vec::new(), blocked: false },
+            || {},
+        );
+        queue.Signal(&drain, 2).unwrap();
+        drain.SetEventOnCompletion(2, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        before_execute(&polling);
+        assert_eq!(held_unmaps_for(dev_key), 0);
+
+        let poll_drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        polling.Signal(&poll_drain, 1).unwrap();
+        poll_drain.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+
+        let start = std::time::Instant::now();
+        while !present::test_was_dropped_by_drop_later(qraw) && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert!(present::test_was_dropped_by_drop_later(qraw), "snapshot queue ref must drop via drop_later");
+
+        drop(res_b);
+        drop(res_a);
+        sweep_idle_pages_for_test(dev_key);
+        super::super::super::queue_submit::release(qraw, || 0);
+        super::super::super::queue_submit::release(polling.as_raw() as usize, || 0);
+    }
+}
+
+/// Cancelling a pending superseded-texture unmap via `remap_if_unmapped` while the signalled
+/// queue is still gated behind a Wait must keep the successfully signalled fresh fence alive in
+/// the in-flight retention pool until GPU completion, then sweep it once the queue drains.
+#[test]
+fn remapping_cancelled_unmap_retains_signaled_fence_until_gpu_completes() {
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::super::super::{console_heap, present::QueueCompletionSnapshot};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    unsafe {
+        let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let qraw = queue.as_raw() as usize;
+        let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Wait(&gate, 1).unwrap();
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let mut raw = std::ptr::null_mut();
+        let hr = place_pages(dev.as_raw(), 0x7_3400_0000, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw);
+        if hr.is_none_or(|hr| hr < 0) || raw.is_null() {
+            gate.Signal(1).unwrap();
+            return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+        }
+        let res = ID3D12Resource::from_raw(raw);
+        let dev_key = dev.as_raw() as usize;
+
+        unmap_placed_with(
+            &res,
+            &dev,
+            true,
+            QueueCompletionSnapshot { active: vec![queue.clone()], retiring: Vec::new(), blocked: false },
+            || {},
+        );
+        let fence_raw = {
+            let g = PAGES.lock().unwrap();
+            let pages = g.get(&dev_key).and_then(Option::as_ref).unwrap();
+            let held = pages.held_unmaps.iter().find(|h| h.res.as_raw() == res.as_raw()).expect("held unmap");
+            assert_eq!(held.marks.len(), 1);
+            held.marks[0].0.as_raw() as usize
+        };
+        assert!(console_heap::has_retained_in_flight_fence_for_test(fence_raw));
+
+        // Cancel the deferred unmap while `queue` is still blocked before Signal(1).
+        assert_eq!(remap_if_unmapped(&res), RemapOutcome::Mapped);
+        assert_eq!(held_unmaps_for(dev_key), 0);
+        console_heap::sweep_retained_in_flight_fences();
+        assert!(
+            console_heap::has_retained_in_flight_fence_for_test(fence_raw),
+            "cancelled unmap's signalled fence must remain retained while queue is still gated"
+        );
+
+        // Release the gate and drain `queue`: the retained fence is now swept.
+        gate.Signal(1).unwrap();
+        let drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&drain, 1).unwrap();
+        drain.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        console_heap::sweep_retained_in_flight_fences();
+        assert!(
+            !console_heap::has_retained_in_flight_fence_for_test(fence_raw),
+            "retained fence must be swept once its GPU signal completes"
+        );
+
+        drop(res);
+        sweep_idle_pages_for_test(dev_key);
+        super::super::super::queue_submit::release(qraw, || 0);
+    }
+}
+
+#[test]
+fn retire_queue_holds_heaps_on_unavailable_snapshot_and_retiring_marks() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    let mut rq = RetireQueue::<u32, Arc<AtomicU64>>::new();
+    let live_f = Arc::new(AtomicU64::new(1));
+    let done_f = Arc::new(AtomicU64::new(1));
+    let busy_f = Arc::new(AtomicU64::new(0));
+    rq.fences.insert(1, (live_f.clone(), 1));
+    rq.batches.push(RetiringBatch { heaps: vec![900], unmap_mark: None, marks: vec![(done_f, 1)] });
+    rq.batches.push(RetiringBatch { heaps: vec![901], unmap_mark: None, marks: vec![(busy_f.clone(), 1)] });
+
+    // Unavailable snapshot (`Pending`/`Failed`): returns incoming heaps for rollback without
+    // queuing a batch; completed sealed batches still reap while live queue fences are NOT pruned.
+    assert_eq!(
+        rq.retire_with(
+            vec![101],
+            Vec::is_empty,
+            |h| h,
+            None,
+            None::<(&[(usize, usize)], &[(Arc<AtomicU64>, u64)])>,
+            || Some(Arc::new(AtomicU64::new(0))),
+            |_, _, _| true,
+        ),
+        RetireOutcome::Failed(vec![101]),
+        "unavailable snapshot must return heaps for rollback",
+    );
+    assert_eq!(rq.batches.len(), 2);
+    let (done, pruned) = rq.sweep_with(None, |f| f.load(Ordering::SeqCst));
+    assert_eq!(done.iter().flat_map(|b| &b.heaps).copied().collect::<Vec<_>>(), [900]);
+    assert!(pruned.is_empty(), "sweep without a live-queue snapshot must not prune reusable fences");
+    assert!(rq.fences.contains_key(&1));
+
+    // Ready snapshot with a retiring-queue mark seals both batches behind it and holds them until
+    // both `unmap_mark` and `retire_f` complete.
+    let unmap_f = Arc::new(AtomicU64::new(0));
+    let retire_f = Arc::new(AtomicU64::new(0));
+    let empty_queues: [(usize, usize); 0] = [];
+    let retiring = [(retire_f.clone(), 1)];
+    assert_eq!(
+        rq.retire_with(vec![101], Vec::is_empty, |h| h, None, Some((&empty_queues, &retiring)), || Some(Arc::new(AtomicU64::new(0))), |_, _, _| true),
+        RetireOutcome::Sealed,
+    );
+    assert_eq!(
+        rq.retire_with(
+            vec![202],
+            Vec::is_empty,
+            |h| h,
+            Some((unmap_f.clone(), 1)),
+            Some((&empty_queues, &retiring)),
+            || Some(Arc::new(AtomicU64::new(0))),
+            |_, _, _| true,
+        ),
+        RetireOutcome::Sealed,
+    );
+    assert_eq!(rq.batches.len(), 3);
+
+    unmap_f.store(1, Ordering::SeqCst);
+    busy_f.store(1, Ordering::SeqCst);
+    let empty_live: HashSet<usize> = HashSet::new();
+    let (done, pruned) = rq.sweep_with(Some(&empty_live), |f| f.load(Ordering::SeqCst));
+    assert_eq!(done.iter().flat_map(|b| &b.heaps).copied().collect::<Vec<_>>(), [901]);
+    assert_eq!(pruned.len(), 1);
+    assert_eq!(rq.batches.len(), 2, "retiring-queue mark must hold both batches until completed");
+
+    retire_f.store(1, Ordering::SeqCst);
+    let (done, _) = rq.sweep_with(Some(&empty_live), |f| f.load(Ordering::SeqCst));
+    let mut reaped: Vec<u32> = done.into_iter().flat_map(|b| b.heaps).collect();
+    reaped.sort_unstable();
+    assert_eq!(reaped, [101, 202]);
+    assert!(rq.batches.is_empty());
+
+    // Ready snapshot with zero active queues and zero retiring marks: heaps without an unmap mark
+    // return `Immediate`, while those with an unmap mark seal behind it.
+    let unmap_f2 = Arc::new(AtomicU64::new(0));
+    assert_eq!(
+        rq.retire_with(vec![303], Vec::is_empty, |h| h, None, Some((&empty_queues, &[])), || None, |_, _, _| true),
+        RetireOutcome::Immediate(vec![303]),
+    );
+    assert_eq!(
+        rq.retire_with(vec![404], Vec::is_empty, |h| h, Some((unmap_f2.clone(), 1)), Some((&empty_queues, &[])), || None, |_, _, _| true),
+        RetireOutcome::Sealed,
+    );
+    assert_eq!(rq.batches.len(), 1);
+    assert_eq!(rq.batches[0].heaps, vec![404]);
+    let (done, _) = rq.sweep_with(Some(&empty_live), |f| f.load(Ordering::SeqCst));
+    assert!(done.is_empty());
+    unmap_f2.store(1, Ordering::SeqCst);
+    let (done, _) = rq.sweep_with(Some(&empty_live), |f| f.load(Ordering::SeqCst));
+    assert_eq!(done.iter().flat_map(|b| &b.heaps).copied().collect::<Vec<_>>(), [404]);
+}
+
+#[test]
+fn retire_queue_fails_closed_when_fence_or_signal_fails_for_any_queue() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    let mut rq = RetireQueue::<u32, Arc<AtomicU64>>::new();
+    let mut qf: std::collections::HashMap<usize, Arc<AtomicU64>> = std::collections::HashMap::new();
+    let mk = || Some(Arc::new(AtomicU64::new(0)));
+
+    // 1. Signal fails on the second of two queues: must NOT seal behind Q1 alone or release early;
+    //    returns exact input heaps in `Failed` for rollback.
+    let res = rq.retire_with(
+        vec![101],
+        Vec::is_empty,
+        |h| h,
+        None,
+        Some((&[(1, 1usize), (2, 2)], &[])),
+        mk,
+        |q, f, _| {
+            qf.entry(*q).or_insert_with(|| f.clone());
+            *q == 1
+        },
+    );
+    assert_eq!(res, RetireOutcome::Failed(vec![101]));
+    assert!(rq.batches.is_empty(), "partial signal failure must not seal an incomplete batch");
+    qf[&1].store(1, Ordering::SeqCst);
+    let (done, _) = rq.sweep_with(Some(&HashSet::from([1, 2])), |f| f.load(Ordering::SeqCst));
+    assert!(done.is_empty());
+
+    // Retrying with the rolled-back heap when both queues signal seals behind Q1 (val 2) and Q2 (val 1).
+    let res = rq.retire_with(
+        vec![101],
+        Vec::is_empty,
+        |h| h,
+        None,
+        Some((&[(1, 1usize), (2, 2)], &[])),
+        mk,
+        |q, f, _| {
+            qf.entry(*q).or_insert_with(|| f.clone());
+            true
+        },
+    );
+    assert_eq!(res, RetireOutcome::Sealed);
+    assert_eq!(rq.batches.len(), 1);
+    qf[&1].store(2, Ordering::SeqCst);
+    let (done, _) = rq.sweep_with(Some(&HashSet::from([1, 2])), |f| f.load(Ordering::SeqCst));
+    assert!(done.is_empty(), "Q2 mark is still pending");
+    qf[&2].store(1, Ordering::SeqCst);
+    let (done, _) = rq.sweep_with(Some(&HashSet::from([1, 2])), |f| f.load(Ordering::SeqCst));
+    assert_eq!(done.iter().flat_map(|b| &b.heaps).copied().collect::<Vec<_>>(), [101]);
+
+    // 2. Fence creation fails on the second queue: must NOT seal behind Q1 alone.
+    let res = rq.retire_with(vec![202], Vec::is_empty, |h| h, None, Some((&[(1, 1usize), (3, 3)], &[])), || None, |_, _, _| true);
+    assert_eq!(res, RetireOutcome::Failed(vec![202]));
+    assert!(rq.batches.is_empty());
+
+    // 3. Single queue failing make_fence / signal with no unmap_mark must NOT release immediately.
+    let mut single = RetireQueue::<u32, Arc<AtomicU64>>::new();
+    assert_eq!(
+        single.retire_with(vec![303], Vec::is_empty, |h| h, None, Some((&[(9, 9usize)], &[])), || None, |_, _, _| true),
+        RetireOutcome::Failed(vec![303]),
+    );
+    assert_eq!(
+        single.retire_with(vec![404], Vec::is_empty, |h| h, None, Some((&[(9, 9usize)], &[])), mk, |_, _, _| false),
+        RetireOutcome::Failed(vec![404]),
+    );
+    assert!(single.batches.is_empty());
+}
+
+#[test]
+fn gpu_retire_heaps_and_sweep_respects_preparing_and_retiring_queues() {
+    use super::super::super::present::{self, QueueRetirementMark};
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    const CHILD: &str = "UCL_TEST_VRAM_RETIRE_PREPARING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::vram::tests::retirement::gpu_retire_heaps_and_sweep_respects_preparing_and_retiring_queues",
+            CHILD,
+            "vram heap retirement with preparing/retiring queues",
+        );
+        return;
+    }
+    // Disable `late_release`'s background `ucl-late-seal` thread so `test_was_dropped_by_drop_later`
+    // exclusively proves `vram`'s own `present::drop_later` handoff.
+    std::env::set_var("UCL_LATE_RELEASE", "0");
+
+    unsafe {
+        let dev: ID3D12Device = match crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) {
+            Ok(d) => d,
+            Err(_) => {
+                let mut d: Option<ID3D12Device> = None;
+                match CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) {
+                    Ok(warp) if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut d).is_ok() => d.unwrap(),
+                    _ => crate::gpu::recomp::runner::child_skip("no D3D12 device"),
+                }
+            }
+        };
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let q_active: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let q_retiring: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        super::super::super::real::adopt(q_retiring.as_raw(), super::super::super::real::Kind::CommandQueue);
+
+        let active_raw = q_active.as_raw() as usize;
+        let retiring_raw = q_retiring.as_raw() as usize;
+        let _watch = present::watch_test_queue(active_raw);
+        present::note_execute(q_active.as_raw(), &[]);
+        present::note_execute(q_retiring.as_raw(), &[]);
+
+        // Release our local reference natively so only `present::QUEUES`'s owner remains, then move
+        // `q_retiring` into `Preparing` (`try_queue_completion_snapshot() == Pending`).
+        let native_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(super::super::super::real::orig_fn(q_retiring.as_raw(), 2));
+        std::mem::forget(q_retiring);
+        let _ = native_release(retiring_raw as *mut c_void);
+        let (retire_id, retiring_owner) =
+            present::begin_queue_retirement(retiring_raw).expect("queue must enter Preparing state");
+
+        let dev_key = dev.as_raw() as usize;
+        let state = device_retire_state(dev_key);
+        let now = std::time::Instant::now();
+        let va = 0x7_3900_0000usize;
+        let (taken, _) = ARENAS.lock().unwrap().take_for_with_size(dev_key, va, PAGE, PAGE, now, |size, align| {
+            arena_heap(&dev, va, size, align)
+        });
+        let (_heap, _off, arena_id) = taken.expect("create test arena");
+        ARENAS.lock().unwrap().release(arena_id, now);
+        let detached = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
+        assert_eq!(detached.len(), 1);
+
+        // 1. While `q_retiring` is `Preparing` (`Unavailable`): retirement rolls the detached arena
+        //    right back into `ARENAS`, keeps `RETIRING_BATCHES == 0` and `RETIRE_BYTES == None`,
+        //    and hands nothing off early.
+        let unavail_snap = collect_device_queue_snapshot(dev_key, None);
+        assert!(matches!(unavail_snap, DeviceQueueSnapshot::Unavailable));
+        assert!(!retire_candidates_and_sweep_with_snapshot(
+            &dev,
+            dev_key,
+            RetireCandidates { pools: Vec::new(), arenas: detached },
+            None,
+            unavail_snap,
+            Vec::new(),
+        ));
+        assert!(state.lock().unwrap().batches.is_empty(), "Preparing queue must not seal a batch");
+        assert_eq!(ARENAS.lock().unwrap().bytes_for(dev_key), PAGE, "Unavailable snapshot must roll arena back");
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+
+        // 2. Gate `q_retiring` and install its retiring completion mark: Ready snapshot seals the
+        //    detached arena behind both `q_active` and `retire_fence`, and drops cloned active
+        //    queues via `present::drop_later` BEFORE any heap reaches `late_release`.
+        let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let retire_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        retiring_owner.Wait(&gate, 1).unwrap();
+        super::super::super::real::native_queue_signal(&retiring_owner, &retire_fence, 1).unwrap();
+        assert!(
+            present::mark_queue_retirement(retire_id, QueueRetirementMark { fence: retire_fence.clone(), value: 1 })
+                .is_ok(),
+            "install retiring mark",
+        );
+
+        let ready_snap = collect_device_queue_snapshot(dev_key, None);
+        assert!(matches!(ready_snap, DeviceQueueSnapshot::Ready { .. }));
+        let detached2 = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
+        assert_eq!(detached2.len(), 1);
+        assert!(retire_candidates_and_sweep_with_snapshot(
+            &dev,
+            dev_key,
+            RetireCandidates { pools: Vec::new(), arenas: detached2 },
+            None,
+            ready_snap,
+            Vec::new(),
+        ));
+        assert_eq!(state.lock().unwrap().batches.len(), 1, "unfinished retiring-queue mark must hold the sealed batch");
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 1);
+        assert_eq!(
+            RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()),
+            Some((PAGE as u64, 0)),
+        );
+
+        // Verify `vram`'s own `present::drop_later` dropped `q_active` while the heap is still
+        // held in `batches` (before `hold_heap_with_bytes` is ever called).
+        let start = std::time::Instant::now();
+        while !present::test_was_dropped_by_drop_later(active_raw)
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            present::test_was_dropped_by_drop_later(active_raw),
+            "active queue clones collected for heap retirement must drop via present::drop_later",
+        );
+
+        // Drain `q_active` alone: batch MUST still stay held behind `retire_fence`.
+        let active_drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q_active.Signal(&active_drain, 1).unwrap();
+        active_drain.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        let sweep_snap = collect_device_queue_snapshot(dev_key, None);
+        assert!(retire_candidates_and_sweep_with_snapshot(&dev, dev_key, RetireCandidates::default(), None, sweep_snap, Vec::new()));
+        assert_eq!(state.lock().unwrap().batches.len(), 1, "retiring-queue mark must still hold the batch");
+
+        // 3. Unblock `q_retiring` and wait for `retire_fence`: sweep now reaps the batch cleanly.
+        gate.Signal(1).unwrap();
+        retire_fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        let sweep_snap2 = collect_device_queue_snapshot(dev_key, None);
+        assert!(retire_candidates_and_sweep_with_snapshot(&dev, dev_key, RetireCandidates::default(), None, sweep_snap2, Vec::new()));
+        assert!(state.lock().unwrap().batches.is_empty(), "completed retiring mark must allow sweep");
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+
+        let retired = present::sweep_queue_retirements(&[retire_id]);
+        drop((retired, retiring_owner));
+        super::super::super::late_release::flush_wait(std::time::Duration::from_secs(2));
+        super::super::super::queue_submit::release(active_raw, || 0);
+        super::super::super::queue_submit::release(retiring_raw, || 0);
+    }
+}
+
+/// When the device's queue snapshot is unavailable (`Preparing`/`Failed`), both the periodic
+/// `before_execute` reclaim pass and OOM `reclaim_under_pressure` must leave empty pool heaps and
+/// idle/expired arenas pooled rather than detaching them, so allocations can reuse them directly.
+#[test]
+fn gpu_reclaim_under_pressure_keeps_pools_and_arenas_when_snapshot_unavailable() {
+    use super::super::super::present::{self, QueueRetirementMark};
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    const CHILD: &str = "UCL_TEST_VRAM_PRESSURE_UNAVAILABLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::vram::tests::retirement::gpu_reclaim_under_pressure_keeps_pools_and_arenas_when_snapshot_unavailable",
+            CHILD,
+            "vram periodic and pressure reclaim with unavailable snapshot",
+        );
+        return;
+    }
+    std::env::set_var("UCL_LATE_RELEASE", "0");
+
+    unsafe {
+        let dev: ID3D12Device = match crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) {
+            Ok(d) => d,
+            Err(_) => {
+                let mut d: Option<ID3D12Device> = None;
+                match CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) {
+                    Ok(warp) if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut d).is_ok() => d.unwrap(),
+                    _ => crate::gpu::recomp::runner::child_skip("no D3D12 device"),
+                }
+            }
+        };
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let q_prep: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let q_poll: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        super::super::super::real::adopt(q_prep.as_raw(), super::super::super::real::Kind::CommandQueue);
+        let q_raw = q_prep.as_raw() as usize;
+        present::note_execute(q_prep.as_raw(), &[]);
+
+        // Release caller's native ref and hold `q_prep` in `Preparing` so snapshots are Unavailable.
+        let native_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(super::super::super::real::orig_fn(q_prep.as_raw(), 2));
+        std::mem::forget(q_prep);
+        let _ = native_release(q_raw as *mut c_void);
+        let (retire_id, prep_owner) = present::begin_queue_retirement(q_raw).expect("enter Preparing");
+
+        let dev_key = dev.as_raw() as usize;
+        let now = std::time::Instant::now();
+        let expired_time = now - IDLE - std::time::Duration::from_secs(2);
+        let va = 0x7_4000_0000usize;
+        let (taken, _) = ARENAS.lock().unwrap().take_for_with_size(dev_key, va, PAGE, PAGE, now, |size, align| {
+            arena_heap(&dev, va, size, align)
+        });
+        let (_heap, _off, arena_id) = taken.expect("create idle test arena");
+        ARENAS.lock().unwrap().release(arena_id, expired_time);
+
+        // Also seed cooled empty pool heaps in `PAGES` (exceeding warm spare count so `before_execute`
+        // would reclaim if a Ready snapshot were available) if tiled heaps exist on this device.
+        let seeded_pool = {
+            let mut g = PAGES.lock().unwrap();
+            let entry = g.entry(dev_key).or_insert_with(|| Pages::new(&dev));
+            if let Some(pages) = entry.as_mut() {
+                let want = keep_spare_pools() + 1;
+                let mut added = 0usize;
+                for _ in 0..want {
+                    let mut h: Option<ID3D12Heap> = None;
+                    let desc = D3D12_HEAP_DESC {
+                        SizeInBytes: pages.pool_pages as u64 * PAGE as u64,
+                        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        Alignment: PAGE as u64,
+                        Flags: D3D12_HEAP_FLAG_NONE,
+                    };
+                    if dev.CreateHeap(&desc, &mut h).is_ok() {
+                        if let Some(h) = h {
+                            let slot = pages.pools.push_heap(h);
+                            pages.pool.add_heap_at(slot, pages.pool_pages, false);
+                            added += 1;
+                        }
+                    }
+                }
+                pages.last_reclaim = now - std::time::Duration::from_secs(5);
+                added == want
+            } else {
+                false
+            }
+        };
+        let pool_heaps_before = PAGES
+            .lock()
+            .unwrap()
+            .get(&dev_key)
+            .and_then(Option::as_ref)
+            .map_or(0, |p| p.pools.len());
+        if !seeded_pool {
+            println!("SKIPPED gpu_reclaim_under_pressure_keeps_pools_and_arenas_when_snapshot_unavailable: Pages::new returned None (tiled pools unavailable)");
+        }
+
+        // 1. Periodic 1-s `before_execute` reclaim while snapshot is Unavailable: Ready gate must
+        //    prevent ANY detach (`TEST_RETIRE_DETACH_CALLS` unchanged) and leave both the expired
+        //    idle arena and empty pool heaps untouched.
+        let detaches_before_be = TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire);
+        before_execute(&q_poll);
+        assert_eq!(
+            TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire),
+            detaches_before_be,
+            "before_execute Ready gate must perform zero detaches when snapshot is Unavailable",
+        );
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+        assert_eq!(ARENAS.lock().unwrap().bytes_for(dev_key), PAGE, "before_execute must keep expired arena when snapshot is Unavailable");
+        if seeded_pool {
+            let pool_heaps_after = PAGES
+                .lock()
+                .unwrap()
+                .get(&dev_key)
+                .and_then(Option::as_ref)
+                .map_or(0, |p| p.pools.len());
+            assert_eq!(pool_heaps_after, pool_heaps_before, "before_execute must keep empty pool heaps when snapshot is Unavailable");
+        }
+
+        // 2. Pressure reclaim while snapshot is Unavailable: Ready gate must prevent ANY detach
+        //    (`TEST_RETIRE_DETACH_CALLS` unchanged), keeping pools and arenas reusable directly.
+        let detaches_before_oom = TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire);
+        reclaim_under_pressure(&dev, dev_key);
+        assert_eq!(
+            TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire),
+            detaches_before_oom,
+            "reclaim_under_pressure Ready gate must perform zero detaches when snapshot is Unavailable",
+        );
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+        if seeded_pool {
+            let pool_heaps_after = PAGES
+                .lock()
+                .unwrap()
+                .get(&dev_key)
+                .and_then(Option::as_ref)
+                .map_or(0, |p| p.pools.len());
+            assert_eq!(pool_heaps_after, pool_heaps_before, "empty pool heaps must remain pooled when snapshot is Unavailable");
+        }
+        let mut created_new = false;
+        let reused = ARENAS.lock().unwrap().take_existing_or_make(dev_key, va, PAGE, PAGE, |_, _| {
+            created_new = true;
+            None
+        });
+        assert!(!created_new && reused.is_some(), "retried allocation must reuse the kept idle arena");
+        ARENAS.lock().unwrap().release(reused.unwrap().2, std::time::Instant::now());
+
+        // 3. Once the queue installs a completed mark (`Ready`), pressure reclaim detaches and
+        //    frees the idle arena cleanly.
+        let retire_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        super::super::super::real::native_queue_signal(&prep_owner, &retire_fence, 1).unwrap();
+        retire_fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        assert!(present::mark_queue_retirement(retire_id, QueueRetirementMark { fence: retire_fence, value: 1 }).is_ok());
+
+        reclaim_under_pressure(&dev, dev_key);
+        assert!(TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire) > detaches_before_oom);
+        let mut recreated = false;
+        let after_ready = ARENAS.lock().unwrap().take_existing_or_make(dev_key, va, PAGE, PAGE, |_, _| {
+            recreated = true;
+            None
+        });
+        assert!(recreated && after_ready.is_none(), "Ready pressure reclaim must free the idle arena");
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+
+        let retired = present::sweep_queue_retirements(&[retire_id]);
+        drop((retired, prep_owner));
+        super::super::super::queue_submit::release(q_raw, || 0);
+        super::super::super::queue_submit::release(q_poll.as_raw() as usize, || 0);
+    }
+}
+
+/// On the `place()` arena path, a matching expired idle arena must be reused directly (no new
+/// `CreateHeap`, zero detaches) under BOTH an `Unavailable` snapshot and a `Ready` snapshot;
+/// placing at a different VA while `Unavailable` must perform zero detaches and keep expired
+/// arenas pooled, while placing at a different VA when `Ready` sweeps expired arenas cleanly.
+#[test]
+fn gpu_place_reuses_matching_idle_arena_when_snapshot_unavailable() {
+    use super::super::super::present::{self, QueueRetirementMark};
+    use std::sync::atomic::Ordering;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    const CHILD: &str = "UCL_TEST_VRAM_PLACE_REUSE_UNAVAILABLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::vram::tests::retirement::gpu_place_reuses_matching_idle_arena_when_snapshot_unavailable",
+            CHILD,
+            "vram place() reuses matching idle arena before expiry (Unavailable and Ready)",
+        );
+        return;
+    }
+    std::env::set_var("UCL_LATE_RELEASE", "0");
+    std::env::set_var("UCL_VRAM_ARENAS", "1");
+
+    unsafe {
+        let dev: ID3D12Device = match crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) {
+            Ok(d) => d,
+            Err(_) => {
+                let mut d: Option<ID3D12Device> = None;
+                match CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) {
+                    Ok(warp) if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut d).is_ok() => d.unwrap(),
+                    _ => crate::gpu::recomp::runner::child_skip("no D3D12 device"),
+                }
+            }
+        };
+        if !tier2(&dev) {
+            crate::gpu::recomp::runner::child_skip("no tiled resources tier 2");
+        }
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let q_prep: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        super::super::super::real::adopt(q_prep.as_raw(), super::super::super::real::Kind::CommandQueue);
+        let q_raw = q_prep.as_raw() as usize;
+        present::note_execute(q_prep.as_raw(), &[]);
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let va = 0x7_4000_0000usize;
+        let dev_key = dev.as_raw() as usize;
+
+        // Seed an arena at `va` through `place()`, then release it and backdate its `idle_since`
+        // past `IDLE` age.
+        let mut raw1 = std::ptr::null_mut();
+        let hr1 = place(dev.as_raw(), va, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw1);
+        assert!(hr1.is_some_and(|hr| hr >= 0) && !raw1.is_null(), "initial arena placement failed");
+        let arena_id = ARENA_OF.lock().unwrap().as_ref().unwrap()[&(raw1 as usize)];
+        drop(ID3D12Resource::from_raw(raw1));
+        {
+            let mut arenas = ARENAS.lock().unwrap();
+            let a = arenas.list.iter_mut().find(|a| a.id == arena_id).expect("arena present");
+            a.users = 0;
+            a.idle_since = Some(std::time::Instant::now() - IDLE - std::time::Duration::from_secs(2));
+        }
+        let made_before = MADE_BYTES.load(Ordering::Relaxed);
+
+        // Hold `q_prep` in `Preparing` so device completion snapshots are `Unavailable`.
+        let native_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(super::super::super::real::orig_fn(q_prep.as_raw(), 2));
+        std::mem::forget(q_prep);
+        let _ = native_release(q_raw as *mut c_void);
+        let (retire_id, prep_owner) = present::begin_queue_retirement(q_raw).expect("enter Preparing");
+        assert!(matches!(collect_device_queue_snapshot(dev_key, None), DeviceQueueSnapshot::Unavailable));
+
+        // 1. Placing at the same `va` while `Unavailable` reuses the expired matching idle arena
+        //    without creating a new heap or detaching anything.
+        let detaches_0 = TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire);
+        let mut raw2 = std::ptr::null_mut();
+        let hr2 = place(dev.as_raw(), va, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw2);
+        assert!(hr2.is_some_and(|hr| hr >= 0) && !raw2.is_null(), "reuse arena placement failed");
+        assert_eq!(MADE_BYTES.load(Ordering::Relaxed), made_before, "matching expired idle arena must be reused without CreateHeap");
+        assert_eq!(TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire), detaches_0);
+        {
+            let arenas = ARENAS.lock().unwrap();
+            assert_eq!(arenas.list.len(), 1);
+            assert_eq!(arenas.list[0].id, arena_id);
+            assert_eq!(arenas.list[0].users, 1);
+            assert!(arenas.list[0].idle_since.is_none());
+        }
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+
+        // 2. Release again (backdated past `IDLE`) and place at a DIFFERENT VA while still
+        //    `Unavailable`: Ready gate must perform ZERO detaches and keep the expired arena pooled.
+        drop(ID3D12Resource::from_raw(raw2));
+        {
+            let mut arenas = ARENAS.lock().unwrap();
+            let a = arenas.list.iter_mut().find(|a| a.id == arena_id).expect("arena present");
+            a.users = 0;
+            a.idle_since = Some(std::time::Instant::now() - IDLE - std::time::Duration::from_secs(2));
+        }
+        let va2 = 0x7_4200_0000usize;
+        let mut raw3 = std::ptr::null_mut();
+        let hr3 = place(dev.as_raw(), va2, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw3);
+        assert!(hr3.is_some_and(|hr| hr >= 0) && !raw3.is_null(), "second VA arena placement failed");
+        assert_eq!(
+            TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire),
+            detaches_0,
+            "place() Ready gate must perform zero detaches when snapshot is Unavailable",
+        );
+        {
+            let arenas = ARENAS.lock().unwrap();
+            assert_eq!(arenas.list.len(), 2, "Unavailable snapshot must not detach unrelated expired arenas");
+            assert!(arenas.list.iter().any(|a| a.id == arena_id && a.users == 0));
+        }
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+
+        // 3. Move `q_prep` to a completed `Mark` so the snapshot is now `Ready`: placing at `va`
+        //    while `arena_id` is expired MUST still reuse `arena_id` directly (before expiry sweep),
+        //    with no new `CreateHeap` and zero detaches!
+        let retire_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        super::super::super::real::native_queue_signal(&prep_owner, &retire_fence, 1).unwrap();
+        retire_fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        assert!(present::mark_queue_retirement(retire_id, QueueRetirementMark { fence: retire_fence, value: 1 }).is_ok());
+        assert!(matches!(collect_device_queue_snapshot(dev_key, None), DeviceQueueSnapshot::Ready { .. }));
+
+        let made_before_ready_reuse = MADE_BYTES.load(Ordering::Relaxed);
+        let detaches_before_ready_reuse = TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire);
+        let mut raw4 = std::ptr::null_mut();
+        let hr4 = place(dev.as_raw(), va, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw4);
+        assert!(hr4.is_some_and(|hr| hr >= 0) && !raw4.is_null(), "Ready-snapshot reuse placement failed");
+        assert_eq!(
+            MADE_BYTES.load(Ordering::Relaxed),
+            made_before_ready_reuse,
+            "place() with Ready snapshot must reuse matching expired arena without CreateHeap",
+        );
+        assert_eq!(
+            TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire),
+            detaches_before_ready_reuse,
+            "place() matching reuse must not trigger expired-arena sweep",
+        );
+        {
+            let arenas = ARENAS.lock().unwrap();
+            let a = arenas.list.iter().find(|a| a.id == arena_id).expect("reused arena present");
+            assert_eq!(a.users, 1);
+            assert!(a.idle_since.is_none());
+        }
+
+        // Release `raw4`, backdate past `IDLE`, and place at a non-matching `va3` with `Ready`:
+        // now `place()` DOES sweep the expired arena cleanly.
+        drop(ID3D12Resource::from_raw(raw4));
+        {
+            let mut arenas = ARENAS.lock().unwrap();
+            let a = arenas.list.iter_mut().find(|a| a.id == arena_id).expect("arena present");
+            a.users = 0;
+            a.idle_since = Some(std::time::Instant::now() - IDLE - std::time::Duration::from_secs(2));
+        }
+        let va3 = 0x7_4400_0000usize;
+        let mut raw5 = std::ptr::null_mut();
+        let hr5 = place(dev.as_raw(), va3, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw5);
+        assert!(hr5.is_some_and(|hr| hr >= 0) && !raw5.is_null(), "Ready non-matching placement failed");
+        assert!(TEST_RETIRE_DETACH_CALLS.load(Ordering::Acquire) > detaches_before_ready_reuse);
+        assert!(
+            !ARENAS.lock().unwrap().list.iter().any(|a| a.id == arena_id),
+            "Ready non-matching place() must retire the unrelated expired arena",
+        );
+
+        drop(ID3D12Resource::from_raw(raw5));
+        drop(ID3D12Resource::from_raw(raw3));
+        let retired = present::sweep_queue_retirements(&[retire_id]);
+        drop((retired, prep_owner));
+        super::super::super::queue_submit::release(q_raw, || 0);
+    }
+}
+
+/// When sealing a batch behind multiple active queues fails midway (queue 1 signals, queue 2
+/// fails), `retire_candidates_and_sweep_with_hooks` must roll back BOTH the detached pool heap
+/// (preserving its exact `evictable` class and `ID3D12Heap` pointer) AND the detached full
+/// `Arena` entry in its original `Arena::id` insertion order (so a newer overlapping arena still
+/// wins `take_existing`), with `RETIRING_BATCHES == 0`, `RETIRE_BYTES == None`, and zero heaps
+/// passed to `late_release`.
+#[test]
+fn gpu_partial_signal_failure_rolls_back_pool_class_and_arena_metadata() {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    const CHILD: &str = "UCL_TEST_VRAM_PARTIAL_SIGNAL_ROLLBACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::vram::tests::retirement::gpu_partial_signal_failure_rolls_back_pool_class_and_arena_metadata",
+            CHILD,
+            "vram partial signal failure rollback of pool class and arena insertion order",
+        );
+        return;
+    }
+
+    unsafe {
+        let dev: ID3D12Device = match crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) {
+            Ok(d) => d,
+            Err(_) => {
+                let mut d: Option<ID3D12Device> = None;
+                match CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) {
+                    Ok(warp) if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut d).is_ok() => d.unwrap(),
+                    _ => crate::gpu::recomp::runner::child_skip("no D3D12 device"),
+                }
+            }
+        };
+        let dev_key = dev.as_raw() as usize;
+        let q1: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let q2: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let (k1, k2) = (q1.as_raw() as usize, q2.as_raw() as usize);
+
+        // Seed an older idle 1-page arena (`id_old`) AND a newer live 2-page overlapping arena
+        // (`id_new`) at the SAME `va`: rolling back `id_old` must restore insertion order so
+        // `take_existing` for 1 page at `va` still chooses `id_new` (newest-fitting invariant).
+        let idle_stamp = std::time::Instant::now() - std::time::Duration::from_secs(3);
+        let va = 0x7_4500_0000usize;
+        let old_size = PAGE;
+        let new_size = 2 * PAGE;
+        let (old_heap, _, id_old) = ARENAS
+            .lock()
+            .unwrap()
+            .take_existing_or_make(dev_key, va, old_size, PAGE, |size, align| arena_heap(&dev, va, size, align))
+            .expect("seed older 1-page arena");
+        let old_raw = old_heap.as_raw() as usize;
+        drop(old_heap);
+        ARENAS.lock().unwrap().release(id_old, idle_stamp);
+
+        let (new_heap, _, id_new) = ARENAS
+            .lock()
+            .unwrap()
+            .take_existing_or_make(dev_key, va, new_size, PAGE, |size, align| arena_heap(&dev, va, size, align))
+            .expect("seed newer overlapping 2-page arena");
+        drop(new_heap);
+        assert!(id_new > id_old);
+
+        // Seed an empty `evictable = true` pool heap in `PAGES` if tiled pages are supported.
+        let seeded_pool_raw: Option<usize> = {
+            let mut g = PAGES.lock().unwrap();
+            let entry = g.entry(dev_key).or_insert_with(|| Pages::new(&dev));
+            if let Some(pages) = entry.as_mut() {
+                let mut h: Option<ID3D12Heap> = None;
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: pages.pool_pages as u64 * PAGE as u64,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: PAGE as u64,
+                    Flags: D3D12_HEAP_FLAG_NONE,
+                };
+                if dev.CreateHeap(&desc, &mut h).is_ok() {
+                    h.map(|h| {
+                        let raw = h.as_raw() as usize;
+                        let slot = pages.pools.push_heap(h);
+                        pages.pool.add_heap_at(slot, pages.pool_pages, true);
+                        raw
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if seeded_pool_raw.is_none() {
+            println!("SKIPPED gpu_partial_signal_failure_rolls_back_pool_class_and_arena_metadata: Pages::new returned None (tiled pools unavailable)");
+        }
+
+        // Detach idle candidates (`id_old` + empty pool heap); live `id_new` stays in `ARENAS`.
+        let pools = {
+            let mut g = PAGES.lock().unwrap();
+            g.get_mut(&dev_key)
+                .and_then(Option::as_mut)
+                .map(|p| p.reclaim_empty_heaps_with_class(0))
+                .unwrap_or_default()
+        };
+        let arenas = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
+        assert_eq!(arenas.len(), 1);
+        assert_eq!(arenas[0].id, id_old);
+        if seeded_pool_raw.is_some() {
+            assert_eq!(pools.len(), 1);
+            assert!(pools[0].evictable, "detached pool heap must carry evictable=true");
+        }
+        let late_before = super::super::super::late_release::held_bytes_for(dev_key);
+
+        // Fail signal on `q2` after `q1` succeeds.
+        let mut signaled = Vec::new();
+        let snapshot = DeviceQueueSnapshot::Ready {
+            active: vec![(k1, q1.clone()), (k2, q2.clone())],
+            retiring: Vec::new(),
+            state_gen: 1,
+            extra_drop: Vec::new(),
+        };
+        let sealed = retire_candidates_and_sweep_with_hooks(
+            dev_key,
+            RetireCandidates { pools, arenas },
+            None,
+            snapshot,
+            Vec::new(),
+            || dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok(),
+            |q, f, v| {
+                let raw = q.as_raw() as usize;
+                signaled.push(raw);
+                if raw == k1 {
+                    super::super::super::real::native_queue_signal(q, f, v).is_ok()
+                } else {
+                    false
+                }
+            },
+        );
+        assert!(!sealed, "partial signal failure must return false");
+        assert_eq!(signaled, vec![k1, k2], "both queues must have been attempted before failing on q2");
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+        assert!(device_retire_state(dev_key).lock().unwrap().batches.is_empty());
+        assert_eq!(
+            super::super::super::late_release::held_bytes_for(dev_key),
+            late_before,
+            "partial signal failure must pass zero heaps to late_release",
+        );
+
+        // Verify exact `Arena` metadata rollback AND original `id` insertion order (`id_old` before
+        // `id_new`) so `take_existing` still selects `id_new` for a 1-page placement at `va`.
+        {
+            let mut arenas = ARENAS.lock().unwrap();
+            let ids: Vec<u64> = arenas.list.iter().map(|a| a.id).collect();
+            assert_eq!(ids, vec![id_old, id_new], "rollback must restore original Arena::id insertion order");
+            let a = &arenas.list[0];
+            assert_eq!((a.dev, a.base, a.size, a.align, a.users, a.id), (dev_key, va, old_size, PAGE, 0, id_old));
+            assert_eq!(a.idle_since, Some(idle_stamp));
+            assert_eq!(a.heap.as_raw() as usize, old_raw, "exact Arena ID3D12Heap must be restored");
+
+            let (_, _, chosen_id) = arenas
+                .take_existing(dev_key, va, old_size, PAGE)
+                .expect("take_existing at va");
+            assert_eq!(chosen_id, id_new, "newest overlapping arena must still win take_existing after rollback");
+            arenas.release(chosen_id, std::time::Instant::now());
+        }
+
+        // Verify exact `Pages` pool heap rollback AND preserved `evictable == true` class.
+        if let Some(expected_pool_raw) = seeded_pool_raw {
+            let mut g = PAGES.lock().unwrap();
+            let pages = g.get_mut(&dev_key).and_then(Option::as_mut).expect("pages");
+            assert_eq!(pages.pools.len(), 1);
+            let reclaimed_again = pages.reclaim_empty_heaps_with_class(0);
+            assert_eq!(reclaimed_again.len(), 1);
+            assert_eq!(reclaimed_again[0].heap.as_raw() as usize, expected_pool_raw, "exact pool ID3D12Heap must be restored");
+            assert!(reclaimed_again[0].evictable, "rolled-back pool heap must preserve evictable=true class");
+            pages.restore_pool_heaps(reclaimed_again);
+        }
+
+        // Drain `q1` before dropping fences.
+        let drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q1.Signal(&drain, 1).unwrap();
+        drain.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+    }
+}
+
+/// If a new queue registers (or enters `Preparing`) between the pre-detach `Ready` snapshot and
+/// detachment, `detach_and_retire` must detect the `QUEUES` state generation change after
+/// detachment and take a post-detach snapshot: either sealing the newly detached arena behind the
+/// newly registered gated queue (never dropping it early under `UCL_LATE_RELEASE=0`) or rolling
+/// back cleanly if the new snapshot is `Unavailable`.
+#[test]
+fn gpu_reclaim_reconciles_new_queue_registered_between_snapshot_and_detach() {
+    use super::super::super::present::{self, QueueRetirementMark};
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    const CHILD: &str = "UCL_TEST_VRAM_STALE_READY_SNAPSHOT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::vram::tests::retirement::gpu_reclaim_reconciles_new_queue_registered_between_snapshot_and_detach",
+            CHILD,
+            "vram stale Ready snapshot reconciliation against newly tracked queue",
+        );
+        return;
+    }
+    std::env::set_var("UCL_LATE_RELEASE", "0");
+
+    unsafe {
+        let dev: ID3D12Device = match crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) {
+            Ok(d) => d,
+            Err(_) => {
+                let mut d: Option<ID3D12Device> = None;
+                match CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) {
+                    Ok(warp) if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut d).is_ok() => d.unwrap(),
+                    _ => crate::gpu::recomp::runner::child_skip("no D3D12 device"),
+                }
+            }
+        };
+        let dev_key = dev.as_raw() as usize;
+
+        // 1. Seed a LIVE arena (`users == 1`). Create `q_late` (NOT tracked yet!) and a gate fence.
+        let va1 = 0x7_4600_0000usize;
+        let (_h1, _, id1) = ARENAS
+            .lock()
+            .unwrap()
+            .take_existing_or_make(dev_key, va1, PAGE, PAGE, |size, align| arena_heap(&dev, va1, size, align))
+            .expect("seed live arena 1");
+        let q_late: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let q_late_raw = q_late.as_raw() as usize;
+        let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q_late.Wait(&gate, 1).unwrap();
+
+        // Between the pre-detach `Ready` snapshot (which sees 0 queues!) and `detach()`, track
+        // `q_late` and release the live arena so `detach()` detaches it.
+        let _hook1 = install_test_before_detach_hook(move || {
+            present::track_queue(q_late_raw);
+            ARENAS.lock().unwrap().release(id1, std::time::Instant::now());
+        });
+        reclaim_under_pressure(&dev, dev_key);
+
+        assert_eq!(ARENAS.lock().unwrap().bytes_for(dev_key), 0, "arena 1 was detached");
+        assert_eq!(
+            RETIRING_BATCHES.load(Ordering::Acquire),
+            1,
+            "post-detach re-snapshot must capture q_late and hold arena 1 behind its gated fence",
+        );
+        assert_eq!(device_retire_state(dev_key).lock().unwrap().batches.len(), 1);
+
+        // Unblock `q_late` and drain: batch completes cleanly.
+        gate.Signal(1).unwrap();
+        let drain: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q_late.Signal(&drain, 1).unwrap();
+        drain.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        reclaim_under_pressure(&dev, dev_key);
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert!(device_retire_state(dev_key).lock().unwrap().batches.is_empty());
+
+        // 2. If a newly tracked queue enters `Preparing` between the pre-detach `Ready` snapshot
+        //    and `detach()`, the post-detach re-snapshot sees `Unavailable` and rolls back the
+        //    detached arena.
+        let q_prep: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let q_prep_raw = q_prep.as_raw() as usize;
+        super::super::super::real::adopt(q_prep.as_raw(), super::super::super::real::Kind::CommandQueue);
+        let native_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(super::super::super::real::orig_fn(q_prep.as_raw(), 2));
+        std::mem::forget(q_prep);
+
+        let va2 = 0x7_4700_0000usize;
+        let (_h2, _, id2) = ARENAS
+            .lock()
+            .unwrap()
+            .take_existing_or_make(dev_key, va2, PAGE, PAGE, |size, align| arena_heap(&dev, va2, size, align))
+            .expect("seed live arena 2");
+        let (retire_tx, retire_rx) = std::sync::mpsc::channel();
+        let _hook2 = install_test_before_detach_hook(move || {
+            present::track_queue(q_prep_raw);
+            let _ = native_release(q_prep_raw as *mut c_void);
+            let (rid, owner) = present::begin_queue_retirement(q_prep_raw).expect("enter Preparing");
+            let _ = retire_tx.send((rid, owner.as_raw() as usize));
+            std::mem::forget(owner);
+            ARENAS.lock().unwrap().release(id2, std::time::Instant::now());
+        });
+        reclaim_under_pressure(&dev, dev_key);
+        let (retire_id, owner_raw) = retire_rx.recv().expect("hook ran");
+        let prep_owner = ID3D12CommandQueue::from_raw(owner_raw as *mut c_void);
+
+        assert_eq!(
+            ARENAS.lock().unwrap().bytes_for(dev_key),
+            PAGE,
+            "Unavailable post-detach re-snapshot must roll arena 2 back into ARENAS",
+        );
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+
+        let retire_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        super::super::super::real::native_queue_signal(&prep_owner, &retire_fence, 1).unwrap();
+        retire_fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        assert!(present::mark_queue_retirement(retire_id, QueueRetirementMark { fence: retire_fence, value: 1 }).is_ok());
+        let retired = present::sweep_queue_retirements(&[retire_id]);
+        drop((retired, prep_owner, q_late));
+        super::super::super::queue_submit::release(q_prep_raw, || 0);
+    }
+}
+
+/// A queue whose retirement marker failed (`Retiring::Failed`) must not block another device's
+/// snapshots or cause per-submit churn (`RETIRING_BATCHES` stays 0), must leave pools/arenas
+/// intact while `Failed`, and with backoff pinned to 30 s, OOM `reclaim_under_pressure` waking
+/// `ucl-queue-retire-retry` at its start is what recovers the queue within `< 1.5 s` and lets
+/// idle arenas free cleanly with `RETIRING_BATCHES == 0` and `RETIRE_BYTES == None`.
+#[test]
+fn gpu_failed_queue_retirement_wakes_retry_worker_and_allows_reclaim() {
+    use super::super::super::present::{self, QueueCompletionTry, RetryMarkOutcome};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    const CHILD: &str = "UCL_TEST_VRAM_FAILED_RETRY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::vram::tests::retirement::gpu_failed_queue_retirement_wakes_retry_worker_and_allows_reclaim",
+            CHILD,
+            "vram failed queue retirement retry worker wake under pinned backoff",
+        );
+        return;
+    }
+    std::env::set_var("UCL_LATE_RELEASE", "0");
+
+    unsafe {
+        let dev = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0)
+            .ok()
+            .or_else(|| {
+                let mut d: Option<ID3D12Device> = None;
+                CreateDXGIFactory1::<IDXGIFactory4>()
+                    .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
+                    .ok()
+                    .filter(|warp| D3D12CreateDevice(warp, D3D_FEATURE_LEVEL_11_0, &mut d).is_ok())?;
+                d
+            });
+        let Some(dev) = dev else {
+            crate::gpu::recomp::runner::child_skip("no D3D12 device");
+        };
+        let mut dev2: Option<ID3D12Device> = None;
+        let _ = CreateDXGIFactory1::<IDXGIFactory4>()
+            .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
+            .map(|warp| D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev2));
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let q_fail: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        super::super::super::real::adopt(q_fail.as_raw(), super::super::super::real::Kind::CommandQueue);
+        let q_raw = q_fail.as_raw() as usize;
+        present::note_execute(q_fail.as_raw(), &[]);
+
+        // Pin retry backoff to 30 s so the background timer CANNOT recover `q_fail` inside the
+        // assertion window without `reclaim_under_pressure` sending `wake_failed_queue_retry()`.
+        let _pinned_backoff = present::set_test_retry_backoff_min(std::time::Duration::from_secs(30));
+
+        let _hook = present::install_test_retry_mark_hook(move |_id, q| {
+            let mut d: Option<ID3D12Device> = None;
+            let Ok(()) = q.GetDevice(&mut d) else { return RetryMarkOutcome::TransientFail };
+            let Some(d) = d else { return RetryMarkOutcome::TransientFail };
+            let Ok(f) = d.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else {
+                return RetryMarkOutcome::TransientFail;
+            };
+            if super::super::super::real::native_queue_signal(q, &f, 1).is_err() {
+                return RetryMarkOutcome::TransientFail;
+            }
+            RetryMarkOutcome::Mark(present::QueueRetirementMark { fence: f, value: 1 })
+        });
+
+        let native_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(super::super::super::real::orig_fn(q_fail.as_raw(), 2));
+        std::mem::forget(q_fail);
+        let _ = native_release(q_raw as *mut c_void);
+        let (retire_id, fail_owner) = present::begin_queue_retirement(q_raw).expect("enter Preparing");
+        assert!(present::fail_queue_retirement(retire_id), "move Preparing -> Failed");
+
+        let dev_key = dev.as_raw() as usize;
+        let dev2_key = dev2
+            .as_ref()
+            .map(|d| d.as_raw() as usize)
+            .filter(|&k| k != dev_key)
+            .unwrap_or_else(|| dev_key.wrapping_add(0x1000));
+        assert!(matches!(present::try_queue_completion_snapshot_for_device(dev_key), QueueCompletionTry::Failed));
+        assert!(
+            matches!(present::try_queue_completion_snapshot_for_device(dev2_key), QueueCompletionTry::Ready { .. }),
+            "Failed queue on dev1 must not block dev2's completion snapshot",
+        );
+
+        let va = 0x7_4800_0000usize;
+        let taken = ARENAS.lock().unwrap().take_existing_or_make(dev_key, va, PAGE, PAGE, |size, align| {
+            arena_heap(&dev, va, size, align)
+        });
+        let (_h, _, arena_id) = taken.expect("seed idle arena");
+        ARENAS.lock().unwrap().release(arena_id, std::time::Instant::now());
+
+        // 1. With no prior `RetryNow` sent (`fail_queue_retirement` sends `Schedule` only), the
+        //    pinned 30 s backoff keeps `q_fail` Failed on its own without a wake.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            matches!(present::try_queue_completion_snapshot_for_device(dev_key), QueueCompletionTry::Failed),
+            "30 s backoff must not recover on its own before OOM wake",
+        );
+
+        // 2. Single `reclaim_under_pressure` call (the sole `RetryNow` source): the early
+        //    `wake_failed_queue_retry()` at entry must recover `q_fail` BEFORE Step 3's second
+        //    wake runs, allowing this same call to detach and free the idle arena.
+        let recovered_before_step3 = Arc::new(AtomicBool::new(false));
+        let recovered_hook = recovered_before_step3.clone();
+        let _step3_hook = install_test_before_reclaim_step3_hook(move || {
+            let t0 = std::time::Instant::now();
+            while !matches!(present::try_queue_completion_snapshot_for_device(dev_key), QueueCompletionTry::Ready { .. })
+                && t0.elapsed() < std::time::Duration::from_millis(1500)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if matches!(present::try_queue_completion_snapshot_for_device(dev_key), QueueCompletionTry::Ready { .. }) {
+                recovered_hook.store(true, Ordering::Release);
+            }
+        });
+        reclaim_under_pressure(&dev, dev_key);
+        drop(_step3_hook);
+
+        assert!(
+            recovered_before_step3.load(Ordering::Acquire),
+            "early wake at the start of reclaim_under_pressure must recover q_fail before Step 3 under pinned 30 s backoff",
+        );
+        assert_eq!(
+            ARENAS.lock().unwrap().bytes_for(dev_key),
+            0,
+            "the same reclaim_under_pressure call must free the idle arena without a fallback second call",
+        );
+        assert!(device_retire_state(dev_key).lock().unwrap().batches.is_empty());
+        assert_eq!(RETIRING_BATCHES.load(Ordering::Acquire), 0);
+        assert_eq!(RETIRE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dev_key).copied()), None);
+
+        let retired = present::sweep_queue_retirements(&[retire_id]);
+        drop((retired, fail_owner));
+        super::super::super::queue_submit::release(q_raw, || 0);
+    }
+}

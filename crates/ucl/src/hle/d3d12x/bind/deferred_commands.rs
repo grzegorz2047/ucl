@@ -1,0 +1,693 @@
+//! Putting off and replaying the commands of a list with deferred draws.
+use super::*;
+
+/// A UAV barrier on all resources or on `uav`, and transitions, in one ResourceBarrier call
+/// (`Cmd::Barriers`).
+unsafe fn emit_barrier_set(list: &ID3D12GraphicsCommandList, all: bool, uav: Option<&ID3D12Resource>, transitions: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)]) {
+    let mut b: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(transitions.len() + 2);
+    for r in [all.then_some(None), uav.map(Some)].into_iter().flatten() {
+        b.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(r.cloned()) }) },
+        });
+    }
+    for &(r, before, after) in transitions {
+        b.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        });
+    }
+    if b.is_empty() {
+        return;
+    }
+    list.ResourceBarrier(&b);
+    for x in &mut b {
+        if x.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+            std::mem::ManuallyDrop::drop(&mut (*x.Anonymous.UAV).pResource);
+        } else {
+            std::mem::ManuallyDrop::drop(&mut (*x.Anonymous.Transition).pResource);
+        }
+    }
+}
+
+/// A command of a run of deferred draws (`batch_commands`); objects by address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Cmd {
+    /// one ResourceBarrier call: a UAV barrier on all resources (`all`), one on `uav`, transitions
+    Barriers { all: bool, uav: Option<usize>, transitions: Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> },
+    ComputeRs(usize),
+    GraphicsRs(usize),
+    Pso(usize),
+    ComputeView(u32, u64),
+    GraphicsView(u32, u64),
+    Dispatch(u32),
+    DispatchMesh(u32),
+    /// ExecuteIndirect of one command: signature, argument buffer, offset
+    Indirect(usize, usize, u64),
+    /// the title's SetPipelineState to the pipeline `p`, as without a run (`replay_pipeline_bind`)
+    Bind(usize),
+    /// the title's OMSetStencilRef between deferred draws, replayed before subsequent mesh passes
+    StencilRef(u32),
+    /// the title's IASetPrimitiveTopology between deferred draws, replayed before subsequent mesh passes
+    Topology(u32),
+    /// the title's RSSetScissorRects between deferred draws, replayed before subsequent mesh passes
+    Scissors(Vec<[i32; 4]>),
+    /// the title's RSSetViewports between deferred draws, replayed before subsequent mesh passes
+    Viewports(Vec<[u32; 6]>),
+    /// the title's OMSetBlendFactor between deferred draws, replayed before subsequent mesh passes
+    BlendFactor(Option<[u32; 4]>),
+    /// the title's OMSetDepthBounds between deferred draws, replayed before subsequent mesh passes
+    DepthBounds(u32, u32),
+    /// the title's RSSetDepthBiasX between deferred draws, replayed before subsequent mesh passes
+    DepthBias(u32, u32, u32),
+    /// an `UCL_GPU_TIMES` span: the rewrites and compute passes (None), the mesh pass of draw `d`
+    TimesBegin(Option<usize>),
+    TimesEnd,
+}
+
+/// The commands of a run of `steps` with their records in `records`, after a run whose mesh
+/// passes may still read them (`open`): the argument rewrites (after a UAV barrier on all
+/// resources – the title's writes of the arguments, `fresh_indirect_arguments` – and the
+/// argument blocks to UNORDERED_ACCESS in the same call), the blocks to INDIRECT_ARGUMENT, every
+/// compute pass, one UAV barrier on the records, every mesh pass in the title's order with the
+/// title's pipeline sets between them where they came. A root signature or pipeline is set where
+/// it changes (and a pipeline after each of the title's); every pass sets all its root views.
+pub(super) fn batch_commands(steps: &[Step], records: usize, open: bool) -> Vec<Cmd> {
+    use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
+    use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
+    let draws: Vec<DrawSnap> = steps.iter().filter_map(|s| if let Step::Draw(d) = s { Some(*d) } else { None }).collect();
+    let mut v = Vec::with_capacity(steps.len() * 20 + 8);
+    let mut blocks: Vec<(usize, D3D12_RESOURCE_STATES)> = Vec::new();
+    for d in &draws {
+        if let DeferredWork::Indirect { block, before, .. } = d.work {
+            if !blocks.iter().any(|b| b.0 == block) {
+                blocks.push((block, before));
+            }
+        }
+    }
+    if !blocks.is_empty() {
+        v.push(Cmd::Barriers { all: true, uav: None, transitions: blocks.iter().map(|&(b, s)| (b, s, UAV)).collect() });
+    } else if open {
+        v.push(Cmd::Barriers { all: false, uav: Some(records), transitions: Vec::new() });
+    }
+    v.push(Cmd::TimesBegin(None));
+    let (mut crs, mut grs, mut pso) = (0usize, 0usize, 0usize);
+    let mut cviews: [Option<u64>; 6] = [None; 6];
+    let mut gviews: [Option<u64>; 6] = [None; 6];
+    let set = |v: &mut Vec<Cmd>, now: &mut usize, to: usize, cmd: fn(usize) -> Cmd| {
+        if *now != to {
+            v.push(cmd(to));
+            *now = to;
+            true
+        } else {
+            false
+        }
+    };
+    for d in &draws {
+        if let DeferredWork::Indirect { rewrite, .. } = d.work {
+            if set(&mut v, &mut crs, rewrite.rs, Cmd::ComputeRs) {
+                cviews = [None; 6];
+            }
+            set(&mut v, &mut pso, rewrite.pso, Cmd::Pso);
+            for &(slot, va) in &rewrite.views {
+                let idx = slot as usize;
+                if cviews.get(idx).copied().flatten() != Some(va) {
+                    v.push(Cmd::ComputeView(slot, va));
+                    if let Some(c) = cviews.get_mut(idx) {
+                        *c = Some(va);
+                    }
+                }
+            }
+            v.push(Cmd::Dispatch(rewrite.groups));
+        }
+    }
+    if !blocks.is_empty() {
+        v.push(Cmd::Barriers { all: false, uav: None, transitions: blocks.iter().map(|&(b, _)| (b, UAV, ARGS)).collect() });
+    }
+    for d in &draws {
+        if set(&mut v, &mut crs, d.compute.rs, Cmd::ComputeRs) {
+            cviews = [None; 6];
+        }
+        set(&mut v, &mut pso, d.compute.pso, Cmd::Pso);
+        for (k, &va) in d.compute.views.iter().enumerate() {
+            if cviews[k] != Some(va) {
+                v.push(Cmd::ComputeView(k as u32, va));
+                cviews[k] = Some(va);
+            }
+        }
+        v.push(match d.work {
+            DeferredWork::Mesh { groups, .. } => Cmd::Dispatch(groups),
+            DeferredWork::Indirect { block, companion, compute_at, .. } => Cmd::Indirect(companion, block, compute_at),
+        });
+    }
+    v.push(Cmd::TimesEnd);
+    v.push(Cmd::Barriers { all: false, uav: Some(records), transitions: Vec::new() });
+    let mut i = 0;
+    for s in steps {
+        let d = match s {
+            Step::Bind(p) => {
+                v.push(Cmd::Bind(*p));
+                // (it set the PC pipeline)
+                pso = 0;
+                continue;
+            }
+            Step::StencilRef(r) => {
+                v.push(Cmd::StencilRef(*r));
+                continue;
+            }
+            Step::Topology(t) => {
+                v.push(Cmd::Topology(*t));
+                continue;
+            }
+            Step::Scissors(r) => {
+                v.push(Cmd::Scissors(r.clone()));
+                continue;
+            }
+            Step::Viewports(vp) => {
+                v.push(Cmd::Viewports(vp.clone()));
+                continue;
+            }
+            Step::BlendFactor(b) => {
+                v.push(Cmd::BlendFactor(*b));
+                continue;
+            }
+            Step::DepthBounds(min, max) => {
+                v.push(Cmd::DepthBounds(*min, *max));
+                continue;
+            }
+            Step::DepthBias(a, b, c) => {
+                v.push(Cmd::DepthBias(*a, *b, *c));
+                continue;
+            }
+            Step::Draw(d) => d,
+        };
+        v.push(Cmd::TimesBegin(Some(i)));
+        i += 1;
+        if set(&mut v, &mut grs, d.mesh.rs, Cmd::GraphicsRs) {
+            gviews = [None; 6];
+        }
+        set(&mut v, &mut pso, d.mesh.pso, Cmd::Pso);
+        for (k, &va) in d.mesh.views.iter().enumerate() {
+            if gviews[k] != Some(va) {
+                v.push(Cmd::GraphicsView(k as u32, va));
+                gviews[k] = Some(va);
+            }
+        }
+        v.push(match d.work {
+            DeferredWork::Mesh { mesh_groups, .. } => Cmd::DispatchMesh(mesh_groups),
+            DeferredWork::Indirect { block, sig, mesh_at, .. } => Cmd::Indirect(sig, block, mesh_at),
+        });
+        v.push(Cmd::TimesEnd);
+    }
+    v
+}
+
+/// `cmds` (`batch_commands` of `draws`) on the list `this`.
+/// `binds`: the run's pipeline sets (`RunItem::Bind`), in the order of their `Cmd::Bind`s.
+unsafe fn emit_commands(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    cmds: &[Cmd],
+    draws: &[&DeferredDraw],
+    binds: &[(usize, Option<&super::super::pso_async::PipelineResolution>)],
+    ei_ctx: Option<(u64, usize, u64, u64, bool)>,
+) {
+    let mut next_bind = binds.iter();
+    type Ei = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
+    type Dm = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
+    let pc_ei: Ei = std::mem::transmute(super::super::real::orig_fn(this, 59));
+    let pc_dm: Dm = std::mem::transmute(super::super::real::orig_fn(this, 79));
+    // (every object here is held by `draws` or the list's state until this returns)
+    let res = |raw: usize| {
+        let p = raw as *mut c_void;
+        ID3D12Resource::from_raw_borrowed(&p).cloned()
+    };
+    let rs = |raw: usize| {
+        let p = raw as *mut c_void;
+        ID3D12RootSignature::from_raw_borrowed(&p).cloned()
+    };
+    for c in cmds {
+        match c {
+            Cmd::Barriers { all, uav, transitions } => {
+                if *all {
+                    super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::ScaledArgs);
+                } else if uav.is_some() {
+                    super::super::barrier_stats::note_uav_scoped_two_pass();
+                }
+                super::super::barrier_stats::note_pc_barrier_batch(transitions.len() as u64, 0);
+                let uav = uav.and_then(res);
+                let held: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = transitions.iter().filter_map(|&(r, a, b)| Some((res(r)?, a, b))).collect();
+                let t: Vec<_> = held.iter().map(|(r, a, b)| (r, *a, *b)).collect();
+                emit_barrier_set(list, *all, uav.as_ref(), &t);
+            }
+            Cmd::ComputeRs(r) => list.SetComputeRootSignature(rs(*r).as_ref()),
+            Cmd::GraphicsRs(r) => list.SetGraphicsRootSignature(rs(*r).as_ref()),
+            Cmd::Pso(p) => {
+                let p = *p as *mut c_void;
+                list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&p));
+            }
+            Cmd::ComputeView(slot, va) => list.SetComputeRootUnorderedAccessView(*slot, *va),
+            Cmd::GraphicsView(slot, va) => list.SetGraphicsRootUnorderedAccessView(*slot, *va),
+            Cmd::Dispatch(n) => list.Dispatch(*n, 1, 1),
+            Cmd::DispatchMesh(n) => pc_dm(this, *n, 1, 1),
+            Cmd::Indirect(sig, buf, at) => {
+                if let Some((serial, rec_ptr, rec_id, rec_bytes, rec_shared)) = ei_ctx {
+                    let matched = draws.iter().find_map(|d| match d.snap.work {
+                        DeferredWork::Indirect { rewrite, block, sig: mesh_sig, compute_at, mesh_at, .. }
+                            if block == *buf && (compute_at == *at || mesh_at == *at) =>
+                        {
+                            Some((d, rewrite, mesh_sig, mesh_at.saturating_sub(compute_at)))
+                        }
+                        _ => None,
+                    });
+                    let (stride, types, rec_va, consts_va, fb_va, src_va, count_va) = match matched {
+                        Some((d, rewrite, mesh_sig, stride)) => {
+                            let consts = rewrite.views[0].1;
+                            let fb = if rewrite.views[1].1 != consts { rewrite.views[1].1 } else { 0 };
+                            let src = rewrite.views[2].1;
+                            let cnt = if rewrite.views[4].1 != consts { rewrite.views[4].1 } else { 0 };
+                            (stride, indirect_signature(mesh_sig).arg_types(), d.snap.compute.views[1], consts, fb, src, cnt)
+                        }
+                        None => (0, indirect_signature(*sig).arg_types(), 0, 0, 0, 0, 0),
+                    };
+                    let scratch_va = res(*buf).map_or(0, |r| r.GetGPUVirtualAddress().saturating_add(*at));
+                    super::super::dred::note_indirect(
+                        this,
+                        super::super::dred::EiNote {
+                            kind: "deferred",
+                            at: crate::log::uptime(),
+                            serial,
+                            sig: *sig,
+                            stride: stride as u32,
+                            types,
+                            max: 1,
+                            k: 0,
+                            args: super::super::dred::BufRef::default(),
+                            count: super::super::dred::BufRef::default(),
+                            scratch: super::super::dred::BufRef {
+                                ptr: *buf,
+                                id: holder_id(*buf),
+                                va: scratch_va,
+                                len: stride,
+                                shared: false,
+                            },
+                            records: super::super::dred::BufRef {
+                                ptr: rec_ptr,
+                                id: rec_id,
+                                va: rec_va,
+                                len: rec_bytes,
+                                shared: rec_shared,
+                            },
+                            src_va,
+                            count_va,
+                            consts_va,
+                            fb_va,
+                            addr: Vec::new(),
+                            cpu_stale: false,
+                            probe: None,
+                            ..Default::default()
+                        },
+                    );
+                }
+                pc_ei(this, *sig, 1, *buf, *at, 0, 0);
+            }
+            Cmd::Bind(p) => {
+                let (pso, resolution) = next_bind.next().copied().unwrap_or((*p, None));
+                debug_assert_eq!(pso, *p);
+                replay_pipeline_bind(this, pso, resolution);
+            }
+            Cmd::StencilRef(r) => super::super::list_x::apply_stencil_ref(this, *r),
+            Cmd::Topology(t) => super::super::list_x::apply_topology(this, *t),
+            Cmd::Scissors(r) => super::super::list_x::apply_scissors(this, r),
+            Cmd::Viewports(vp) => super::super::list_x::apply_viewports(this, vp),
+            Cmd::BlendFactor(b) => super::super::list_x::apply_blend_factor(this, *b),
+            Cmd::DepthBounds(min, max) => super::super::list_x::apply_depth_bounds(this, f32::from_bits(*min), f32::from_bits(*max)),
+            Cmd::DepthBias(a, b, c) => super::super::list_x::apply_depth_bias(this, f32::from_bits(*a), f32::from_bits(*b), f32::from_bits(*c)),
+            Cmd::TimesBegin(None) => super::super::gpu_times::before(this, 0, super::super::gpu_times::Kind::MeshBatch, [draws.len() as u32, 0, 0], false),
+            Cmd::TimesBegin(Some(d)) => {
+                let d = &draws[*d];
+                let indirect = matches!(d.snap.work, DeferredWork::Indirect { .. });
+                super::super::gpu_times::before(this, d.snap.mesh.pso, super::super::gpu_times::Kind::Mesh(d.kind), d.size, indirect);
+            }
+            Cmd::TimesEnd => super::super::gpu_times::after(this),
+        }
+    }
+}
+
+/// The deferred draws of the list `this`, recorded now (`batch_commands`), for `why`; nothing
+/// when it has none.
+pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunEnd) {
+    if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        return;
+    }
+    unmark_deferring(this);
+    let dred_ei = super::super::dred::dred_ei();
+    let (items, records, open, ei_ctx) = with(this, |s| {
+        let (rec, is_shared) = match (&s.batch_buf, &s.shared) {
+            (Some(b), _) => (Some(b.res.clone()), false),
+            (None, Some(sh)) => (Some(sh.buf.res.clone()), true),
+            (None, None) => (None, false),
+        };
+        let ctx = dred_ei.then(|| {
+            let (ptr, id, bytes) = match (&s.batch_buf, &s.shared) {
+                (Some(b), _) => (b.res.as_raw() as usize, b.id, b.bytes),
+                (None, Some(sh)) => (sh.buf.res.as_raw() as usize, sh.buf.id, sh.buf.bytes),
+                (None, None) => (0, 0, 0),
+            };
+            (s.serial, ptr, id, bytes, is_shared)
+        });
+        let open = s.batch_open || (is_shared && s.record_open.is_some());
+        (std::mem::take(&mut s.deferred), rec, open, ctx)
+    });
+    let draws: Vec<&DeferredDraw> = items.iter().filter_map(|i| if let RunItem::Draw(d) = i { Some(d) } else { None }).collect();
+    if draws.is_empty() {
+        // (queued state sets only: as they would have gone)
+        for i in &items {
+            match i {
+                RunItem::Bind { pso, resolution, .. } => replay_pipeline_bind(this, *pso, resolution.as_ref()),
+                RunItem::StencilRef(r) => super::super::list_x::apply_stencil_ref(this, *r),
+                RunItem::Topology(t) => super::super::list_x::apply_topology(this, *t),
+                RunItem::Scissors(r) => super::super::list_x::apply_scissors(this, r),
+                RunItem::Viewports(vp) => super::super::list_x::apply_viewports(this, vp),
+                RunItem::BlendFactor(b) => super::super::list_x::apply_blend_factor(this, *b),
+                RunItem::DepthBounds(min, max) => super::super::list_x::apply_depth_bounds(this, f32::from_bits(*min), f32::from_bits(*max)),
+                RunItem::DepthBias(a, b, c) => super::super::list_x::apply_depth_bias(this, f32::from_bits(*a), f32::from_bits(*b), f32::from_bits(*c)),
+                RunItem::Draw(_) => {}
+            }
+        }
+        return;
+    }
+    let (Some(list), Some(records)) = (ID3D12GraphicsCommandList::from_raw_borrowed(&this), records) else { return };
+    RUN_ENDS[run_end_index(why)].fetch_add(1, Ordering::Relaxed);
+    let steps: Vec<Step> = items.iter().map(RunItem::step).collect();
+    let cmds = batch_commands(&steps, records.as_raw() as usize, open);
+    let binds: Vec<(usize, Option<&super::super::pso_async::PipelineResolution>)> =
+        items.iter().filter_map(|i| if let RunItem::Bind { pso, resolution, .. } = i { Some((*pso, resolution.as_ref())) } else { None }).collect();
+    emit_commands(this, list, &cmds, &draws, &binds, ei_ctx);
+    with(this, |s| {
+        (s.batch_used, s.batch_open) = (0, true);
+        if s.batch_buf.is_none() && s.shared.is_some() {
+            s.record_open = Some(WHOLE);
+        }
+    });
+    for d in &draws {
+        mesh_work(this, super::super::targets::RAN);
+        let (what, size) = match d.snap.work {
+            DeferredWork::Mesh { .. } => (super::super::watch::MESH, [d.size[0].saturating_mul(d.size[1]).saturating_mul(d.size[2]), 0, 0]),
+            DeferredWork::Indirect { .. } => (super::super::watch::INDIRECT_MESH, [1, 0, 0]),
+        };
+        super::super::watch::note(d.raw_pso, what, size);
+        count(DRAWS);
+    }
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+    let n = RUNS.fetch_add(1, Ordering::Relaxed) + 1;
+    let drawn = DRAWN.fetch_add(draws.len() as u64, Ordering::Relaxed) + draws.len() as u64;
+    if n <= 8 || n.is_power_of_two() {
+        let binds = items.len() - draws.len();
+        crate::xlog_info!("D3D12.X: deferred two-pass draws: run #{n} of {} with {binds} pipeline sets ({drawn} in all, {:.1} a run); runs ended by: {}", draws.len(), drawn as f64 / n as f64, run_ends_text(8));
+    }
+}
+
+/// A region of `region` bytes in the batch record buffer of `this` for the next deferred draw
+/// (the run so far is recorded first when it does not fit): its GPU address. Prefers the single
+/// device-shared two-pass record buffer (`shared_batch_records_for`) on single-direct-queue titles
+/// so 40+ concurrent direct lists share one 64 MiB buffer instead of allocating 2+ GiB of private
+/// buffers; falls back to a private per-list `batch_buf` only when sharing is disabled or a second
+/// direct queue is detected.
+unsafe fn batch_region(this: *mut c_void, region: u64) -> Result<u64, String> {
+    let bytes = batch_records_bytes();
+    let has_buf = with(this, |s| {
+        s.batch_buf.is_some() || s.shared.as_ref().is_some_and(|sh| sh.buf.bytes >= region)
+    });
+    if !has_buf {
+        let used_shared = shared_batch_records_for(this, bytes)
+            .is_some_and(|sh| sh.buf.bytes >= region);
+        if !used_shared {
+            let dev = super::super::real::list_device(this).ok_or("no device for two-pass buffer")?;
+            let total_cap = two_pass_cap();
+            let rec_cap = record_cap(total_cap);
+            let buf = match take_free(dev.as_raw() as usize, bytes, bytes) {
+                Some(b) => b,
+                // Reserve `total_cap - rec_cap` for indirect-argument scratch blocks just like
+                // `records_for` and `shared_records_for`, instead of refusing at half budget.
+                None => TwoPassBuf::try_make_with_cap(&dev, bytes, "two-pass batch records", rec_cap)?
+                    .ok_or_else(|| "the two-pass buffers alive are at their record cap".to_string())?,
+            };
+            let dred_ei = super::super::dred::dred_ei();
+            let (raw, id, buf_bytes, va) = if dred_ei {
+                (buf.res.as_raw() as usize, buf.id, buf.bytes, buf.res.GetGPUVirtualAddress())
+            } else {
+                (0, 0, 0, 0)
+            };
+            let taken = with(this, |s| {
+                mark_two_pass_tracking(this, &mut s.res_untracked);
+                (s.batch_buf, s.batch_used, s.batch_open) = (Some(buf), 0, false);
+                dred_ei.then(|| (swap_hold(raw, id, buf_bytes, va, this as usize, s.serial), s.serial))
+            });
+            if let Some((prev, serial)) = taken {
+                finish_take(prev, this as usize, serial);
+            }
+            track_two_pass_list(this as usize);
+        }
+    }
+    let (used, cap) = with(this, |s| {
+        let cap = s
+            .batch_buf
+            .as_ref()
+            .map(|b| b.bytes)
+            .or_else(|| s.shared.as_ref().map(|sh| sh.buf.bytes))
+            .unwrap_or(0);
+        (s.batch_used, cap)
+    });
+    let at = match batch_place(used, region, cap) {
+        Some(at) => at,
+        None => {
+            flush_two_pass(this, RunEnd::Full);
+            0
+        }
+    };
+    if at + region > cap {
+        return Err("its records are more than the batch record buffer".into());
+    }
+    let va = with(this, |s| {
+        s.batch_used = at + region;
+        s.batch_buf
+            .as_ref()
+            .map(|b| b.res.GetGPUVirtualAddress())
+            .or_else(|| s.shared.as_ref().map(|sh| sh.va))
+    });
+    va.map(|va| va + at).ok_or_else(|| "no batch record buffer".into())
+}
+
+/// Queue `OMSetStencilRef` into the list's deferred two-pass run when deferring, so it replays
+/// in title order between mesh passes instead of flushing the batch.
+pub(in crate::hle::d3d12x) unsafe fn queue_stencil_ref(this: *mut c_void, r: u32) -> bool {
+    if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        return false;
+    }
+    with(this, |s| s.deferred.push(RunItem::StencilRef(r)));
+    true
+}
+
+/// Queue `IASetPrimitiveTopology` into the list's deferred two-pass run when deferring, so it
+/// replays in title order between mesh passes instead of flushing the batch.
+pub(in crate::hle::d3d12x) unsafe fn queue_topology(this: *mut c_void, t: u32) -> bool {
+    if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        return false;
+    }
+    with(this, |s| s.deferred.push(RunItem::Topology(t)));
+    true
+}
+
+/// Queue `RSSetScissorRects` into the list's deferred two-pass run when deferring, so it
+/// replays in title order between mesh passes instead of flushing the batch.
+pub(in crate::hle::d3d12x) unsafe fn queue_scissors(this: *mut c_void, rects: Vec<[i32; 4]>) -> bool {
+    if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        return false;
+    }
+    with(this, |s| s.deferred.push(RunItem::Scissors(rects)));
+    true
+}
+
+/// Queue `RSSetViewports` into the list's deferred two-pass run when deferring, so it
+/// replays in title order between mesh passes instead of flushing the batch.
+pub(in crate::hle::d3d12x) unsafe fn queue_viewports(this: *mut c_void, viewports: Vec<[u32; 6]>) -> bool {
+    if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        return false;
+    }
+    with(this, |s| s.deferred.push(RunItem::Viewports(viewports)));
+    true
+}
+
+/// Queue `OMSetBlendFactor` into the list's deferred two-pass run when deferring, so it
+/// replays in title order between mesh passes instead of flushing the batch.
+pub(in crate::hle::d3d12x) unsafe fn queue_blend_factor(this: *mut c_void, factor: Option<[u32; 4]>) -> bool {
+    if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        return false;
+    }
+    with(this, |s| s.deferred.push(RunItem::BlendFactor(factor)));
+    true
+}
+
+/// Queue `OMSetDepthBounds` into the list's deferred two-pass run when deferring, so it
+/// replays in title order between mesh passes instead of flushing the batch.
+pub(in crate::hle::d3d12x) unsafe fn queue_depth_bounds(this: *mut c_void, min: f32, max: f32) -> bool {
+    if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        return false;
+    }
+    with(this, |s| s.deferred.push(RunItem::DepthBounds(min.to_bits(), max.to_bits())));
+    true
+}
+
+/// Queue `RSSetDepthBiasX` into the list's deferred two-pass run when deferring with native
+/// dynamic depth bias supported for the list's latest tracked PSO; otherwise flushes the run
+/// first so patched-PSO fallback cannot race with deferred `Cmd::Pso` replay.
+pub(in crate::hle::d3d12x) unsafe fn queue_depth_bias(
+    this: *mut c_void,
+    depth_bias: f32,
+    depth_bias_clamp: f32,
+    slope_scaled_depth_bias: f32,
+    supports_native: impl FnOnce(usize) -> bool,
+) -> bool {
+    if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        return false;
+    }
+    let tracked_pso = with(this, |s| s.pso);
+    if supports_native(tracked_pso) {
+        with(this, |s| {
+            s.deferred.push(RunItem::DepthBias(
+                depth_bias.to_bits(),
+                depth_bias_clamp.to_bits(),
+                slope_scaled_depth_bias.to_bits(),
+            ))
+        });
+        true
+    } else {
+        let slot = if super::super::real::QUEUE_SHIFTED.load(Ordering::Acquire) { 96 } else { 94 };
+        flush_two_pass(this, RunEnd::Call(slot));
+        false
+    }
+}
+
+/// `draw` deferred on `this`; the run is recorded when it has `batch_most` draws.
+unsafe fn push_deferred(this: *mut c_void, draw: DeferredDraw) {
+    let n = with(this, |s| {
+        s.deferred.push(RunItem::Draw(draw));
+        s.deferred.iter().filter(|i| matches!(i, RunItem::Draw(_))).count()
+    });
+    mark_deferring(this);
+    if n >= batch_most() {
+        flush_two_pass(this, RunEnd::Most);
+    }
+}
+
+/// What SetPipelineState does on a list: with no deferred draws, what it always did; with them,
+/// a two-pass pipeline goes into the run (`RunItem::Bind`) and any other records the run first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OnPipeline {
+    Bind,
+    Queue,
+    FlushThenBind,
+}
+
+pub(super) fn on_pipeline(deferring: bool, two_pass: bool) -> OnPipeline {
+    match (deferring, two_pass) {
+        (false, _) => OnPipeline::Bind,
+        (true, true) => OnPipeline::Queue,
+        (true, false) => OnPipeline::FlushThenBind,
+    }
+}
+
+/// A two-pass DispatchMesh of `dims` groups with `tp` (`pso`: its mesh pass's pipeline) deferred
+/// on `this` (`UCL_TWO_PASS_BATCH=2`). False: not deferred – the caller records the run so far
+/// and this draw at once, as without.
+pub(super) unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::super::real::TwoPassPso>, pso: usize, raw_pso: usize, dims: [u32; 3]) -> bool {
+    let groups = dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]);
+    let record_bytes = tp.record.record_dwords() as u64 * 4;
+    let region = batch_region_bytes((groups as u64).saturating_mul(record_bytes));
+    let ty = super::super::list_x::tracked_list_type(this);
+    if groups == 0 || defer_check(true, ty, super::super::capture::on(), 1, region, batch_records_bytes()).is_err() {
+        return false;
+    }
+    // (as many groups as the draw alone would have: its region holds them all)
+    let n = groups.min(record_groups(region, record_bytes, tp.mesh_groups_per_record));
+    if n == 0 {
+        return false;
+    }
+    let Ok(records) = batch_region(this, region) else { return false };
+    super::super::list_x::ensure_view_heap(this);
+    let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
+    let work = DeferredWork::Mesh { groups: n, mesh_groups: n * tp.mesh_groups_per_record };
+    push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: None, raw_pso, kind: tp.kind, size: dims });
+    true
+}
+
+/// A two-pass ExecuteIndirect of one command deferred (`defer_dispatch_mesh`): `sig` with the
+/// DispatchMesh signature `msig`, its command at UMA address `src`, its count at `count`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::super::real::TwoPassPso>, pso: usize, raw_pso: usize, sig: usize, msig: DispatchMeshSig, max: u32, src: usize, count: Option<usize>) -> bool {
+    let record_bytes = tp.record.record_dwords() as u64 * 4;
+    let fb_dev = super::super::real::list_device(this);
+    let (fb_va, fb_slot, hint) = match fb_dev.as_ref().and_then(|d| prepare_indirect_feedback(d, pso)) {
+        Some((va, slot, h)) => (Some(va), slot, h),
+        None => (None, 0, None),
+    };
+    let batch_cap = batch_records_bytes();
+    let region = batch_region_bytes(indirect_record_need_batch(record_bytes, tp.mesh_groups_per_record, hint, batch_cap));
+    let ty = super::super::list_x::tracked_list_type(this);
+    if defer_check(true, ty, super::super::capture::on(), max, region, batch_cap).is_err() {
+        return false;
+    }
+    // (the groups a command keeps: as the draw alone, `two_pass_record_buffers_fit_what_their_draws_need`)
+    let cap = record_groups(region, record_bytes, tp.mesh_groups_per_record);
+    if cap == 0 {
+        return false;
+    }
+    let Ok(records) = batch_region(this, region) else { return false };
+    super::super::list_x::ensure_view_heap(this);
+    let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
+    let Ok((rewrite, block, at, _scale)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, 0, fb_va, fb_slot) else { return false };
+    if let Some(d) = &fb_dev {
+        if fb_slot != 0 {
+            let dk = d.as_raw() as usize;
+            with(this, |s| s.fb_uses.push((dk, fb_slot, cap)));
+            track_two_pass_list(this as usize);
+        }
+    }
+    // (the block is in INDIRECT_ARGUMENT after the run, `scratch_in_args`)
+    let dred_ei = super::super::dred::dred_ei();
+    let block_raw = block.as_raw() as usize;
+    let before = scratch_state(with(this, |s| {
+        if dred_ei {
+            push_ei_ref(&mut s.ei_refs, block_raw);
+            if let Some(b) = &s.batch_buf {
+                push_ei_ref(&mut s.ei_refs, b.res.as_raw() as usize);
+            } else if let Some(sh) = &s.shared {
+                push_ei_ref(&mut s.ei_refs, sh.buf.res.as_raw() as usize);
+            }
+        }
+        std::mem::replace(&mut s.scratch_in_args, true)
+    }));
+    let work = DeferredWork::Indirect { rewrite, block: block_raw, before, companion: msig.companion_dispatch, sig, compute_at: at, mesh_at: at + msig.byte_stride as u64 };
+    push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: Some(block), raw_pso, kind: tp.kind, size: [max, 0, 0] });
+    true
+}
+
+/// A reference to the pipeline `pso` for as long as a deferred draw names it.
+pub(super) unsafe fn held_pso(pso: usize) -> Option<ID3D12PipelineState> {
+    let p = pso as *mut c_void;
+    if !super::super::real::is_adopted(p) {
+        return None;
+    }
+    ID3D12PipelineState::from_raw_borrowed(&p).cloned()
+}

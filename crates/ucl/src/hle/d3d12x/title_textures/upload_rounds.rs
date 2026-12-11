@@ -1,0 +1,448 @@
+//! A round of uploads before the title's submit, and retrying the ones that failed.
+use super::*;
+
+/// The uploads on UCL's own queue (its fence, the last value): each of the title's queues waits for
+/// them before its next lists (on the GPU; that queue waits for nothing of the title's).
+pub(super) static OWN_UPLOADS: Mutex<Option<(ID3D12Fence, u64)>> = Mutex::new(None);
+/// title queue → the value it waited for last
+pub(super) static OWN_WAITED: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+
+pub(super) unsafe fn wait_for_own_uploads(queue: &ID3D12CommandQueue) {
+    let Some((fence, v)) = OWN_UPLOADS.lock().unwrap().clone() else { return };
+    let key = queue.as_raw() as usize;
+    let mut g = OWN_WAITED.lock().unwrap();
+    if g.get(&key).is_some_and(|&w| w >= v) {
+        return;
+    }
+    // (through the PC queue slot: a title's queue may have the console's layout)
+    if super::super::real::fence_completed(&fence) < v && super::super::real::native_queue_wait(queue, &fence, v).is_ok() {
+        super::super::list_x::note_internal_wait(key, "texture uploads", &fence, v);
+    }
+    g.insert(key, v);
+}
+
+/// The pages `[src, src + size)` lies on that were written since the look that took them last; they
+/// stay reported. None for memory that is not watched.
+pub(super) unsafe fn written_pages(src: usize, size: usize) -> Vec<usize> {
+    const PAGE: usize = 0x1000;
+    let (mut at, end) = (src / PAGE * PAGE, (src + size).next_multiple_of(PAGE));
+    let mut out = Vec::new();
+    let mut buf = [std::ptr::null_mut::<c_void>(); 512];
+    // (the walk stays out of the way, as in a look)
+    let was = LOOKING.swap(true, Ordering::AcqRel);
+    while at < end {
+        let (mut n, mut page) = (buf.len(), PAGE as u32);
+        if GetWriteWatch(0, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, &mut page) != 0 {
+            break;
+        }
+        out.extend(buf[..n].iter().map(|&p| p as usize));
+        if n < buf.len() {
+            break;
+        }
+        at = buf[n - 1] as usize + PAGE;
+    }
+    LOOKING.store(was, Ordering::Release);
+    out
+}
+
+/// Whether the looks take every block `[src, src + size)` lies in.
+fn all_hot(src: usize, size: usize) -> bool {
+    if !hot_looks() {
+        return true;
+    }
+    let g = HOT.lock().unwrap();
+    let Some(h) = g.as_ref() else { return false };
+    (src & !(HOT_BLOCK - 1)..src + size).step_by(HOT_BLOCK).all(|b| h.hot.contains_key(&b))
+}
+
+/// The textures of failed batches whose time came (`retry_failed`), as (texture, registration
+/// generation): one still at that generation, CPU-backed, not written by the GPU and not pending is
+/// made pending again (a whole upload); a replacement, removal, GPU writer or non-CPU-backed entry
+/// owns its own state and is left alone. Returns the textures made pending.
+pub(super) fn requeue_generations(table: &mut Table, keys: &[(usize, u64)]) -> Vec<usize> {
+    let mut added = Vec::new();
+    for &(resource, generation) in keys {
+        let Some(entry) = table.by_res.get_mut(&resource) else { continue };
+        if entry.generation == generation && entry.cpu_backed && !entry.gpu_written && !entry.pending {
+            entry.pending = true;
+            added.push(resource);
+        }
+    }
+    for &resource in &added {
+        table.pending_res.insert(resource);
+    }
+    added
+}
+
+/// What changed of the textures `todo` (written pages: `dirty`, sorted) goes up, in batches of up to
+/// `BATCH_BYTES` and `BATCH_ITEMS` (one list each).
+pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option<&ID3D12CommandQueue>) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let warn = |e: &str| {
+        if N.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::xlog_warn!("title texture: upload failed: {e}");
+        }
+    };
+    // The written pages that hold what they held at their texture's last upload are nothing to do:
+    // the write watch is per page and a title writes next to its textures (and rewrites what it
+    // wrote).
+    let t = std::time::Instant::now();
+    // What nobody wrote may be something else all the same, where the title mapped or decommitted
+    // memory. (First: what is known of those pages goes.)
+    let memory_now = crate::hle::kernelx::memory_changes::now();
+    let mut moved: std::collections::VecDeque<texture_upload::Change> = {
+        let _moved = super::super::texture_cost::part(super::super::texture_cost::Part::Moved);
+        todo.iter().filter(|d| !d.whole).map(|d| texture_upload::moved(&d.known, d.src, d.tex.size() as usize, &d.pages, memory_now)).collect()
+    };
+    let mut changes: std::collections::VecDeque<texture_upload::Change> = {
+        let _compare = super::super::texture_cost::part(super::super::texture_cost::Part::Compare);
+        let pages: Vec<std::borrow::Cow<[usize]>> = todo
+            .iter()
+            .filter(|d| !d.whole)
+            .map(|d| {
+                let size = d.tex.size() as usize;
+                let (from, to) = (dirty.partition_point(|&p| p + page <= d.src), dirty.partition_point(|&p| p < d.src + size));
+                let mine = &dirty[from..to.max(from)];
+                // (a look takes the blocks written lately: the others' pages of this texture too, or
+                // it would go up in part as it was and in part as it is; not for one read through
+                // its pages, whose own address is not watched)
+                let also = if mine.is_empty() || d.pages.is_some() || all_hot(d.src, size) { Vec::new() } else { super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || written_pages(d.src, size)) };
+                if also.iter().all(|p| mine.binary_search(p).is_ok()) {
+                    return mine.into();
+                }
+                let mut all = [mine, &also].concat();
+                all.sort_unstable();
+                all.dedup();
+                all.into()
+            })
+            .collect();
+        let written: Vec<texture_upload::Written> = todo
+            .iter()
+            .filter(|d| !d.whole)
+            .zip(&pages)
+            .map(|(d, pages)| texture_upload::Written { src: d.src, size: d.tex.size() as usize, dirty: pages, known: &d.known, pages: d.pages.as_deref() })
+            .collect();
+        let (changes, compared) = texture_upload::changed(&written, unchanged_skip());
+        let same = changes.iter().filter(|c| **c == texture_upload::Change::None).count() as u64;
+        let before = UNCHANGED.fetch_add(same, Ordering::Relaxed);
+        if same > 0 && (before == 0 || (before >= 512 && before.ilog2() != (before + same).ilog2())) {
+            crate::xlog_info!("title textures: {} uploads left out so far – the texture's memory held what it held at its last upload", before + same);
+        }
+        super::super::submit_cost::textures_compared(written.len(), same as usize, compared, t.elapsed());
+        changes.into()
+    };
+    /// A texture that goes up: what of it, in how many bytes, and what was found of its levels.
+    struct Going {
+        d: Due,
+        changed: Option<Vec<(usize, usize)>>,
+        /// what changed since its last look, also where all of it goes up for another reason
+        written: Option<Vec<(usize, usize)>>,
+        bytes: usize,
+        /// every write to its memory shows in the looks (`writes_reported`)
+        reported: bool,
+        /// None: not looked for yet
+        levels: Option<Option<texture_upload::Levels>>,
+    }
+    let watched = last_watch_ranges().map(|w| w.0).unwrap_or_default();
+    let by_shaders = super::super::sparse::shaders_write_pages();
+    let mut todo: std::collections::VecDeque<Going> = todo.into_iter().filter_map(|d| {
+        let change = if d.whole { texture_upload::Change::All } else { texture_upload::join(changes.pop_front()?, moved.pop_front()?) };
+        let written = match texture_upload::join(change, d.again.clone()) {
+            texture_upload::Change::None => return None,
+            texture_upload::Change::All => None,
+            texture_upload::Change::Parts(p) => Some(p),
+        };
+        let changed = written.clone().filter(|_| !d.target && upload_parts());
+        // A deferred texture with no real resource yet, or one that got it from a view, a barrier
+        // or a copy, goes up whole (its pages were known as zeros only while it was on its
+        // placeholder: `texture_upload::all_zero`), and is counted so in the batch.
+        let changed = changed.filter(|_| !super::super::vram::deferred_upload_whole(d.res.as_raw() as usize));
+        let bytes = upload_bytes(changed.as_deref(), &d.tex);
+        // (of one whose writes are not all seen anything may have changed)
+        let reported = writes_reported(d.src, d.tex.size() as usize, d.pages.as_deref(), &watched, by_shaders);
+        Some(Going { d, changed, written: written.filter(|_| reported), bytes, reported, levels: None })
+    }).collect();
+    // Its levels are looked for in the title's memory: one on its placeholder, or with lazy levels.
+    let by_levels = |key: usize| {
+        let real = if super::super::vram::is_deferred(key) {
+            match super::super::vram::materialized_resource(key) {
+                Some(real) => real.as_raw() as usize,
+                None => return true,
+            }
+        } else {
+            key
+        };
+        super::super::vram::level_pages() && super::super::vram::has_lazy_levels(real)
+    };
+    let look = |going: &[&Going]| {
+        let _zeros = super::super::texture_cost::part(super::super::texture_cost::Part::Zeros);
+        let of: Vec<texture_upload::Looked> =
+            going.iter().map(|g| texture_upload::Looked { src: g.d.src, tex: &g.d.tex, pages: g.d.pages.as_deref(), known: &g.d.known, changed: g.written.as_deref() }).collect();
+        texture_upload::present_levels(&of)
+    };
+    // (about a batch of them together, so the workers share the look: the first ones of `todo`, and
+    // how many that was)
+    let look_ahead = |todo: &mut std::collections::VecDeque<Going>| {
+        let n = todo.len().min(BATCH_ITEMS);
+        let due: Vec<usize> = (0..n).filter(|&k| by_levels(todo[k].d.res.as_raw() as usize)).collect();
+        if !due.is_empty() {
+            let found = look(&due.iter().map(|&k| &todo[k]).collect::<Vec<_>>());
+            for (k, f) in due.into_iter().zip(found) {
+                todo[k].levels = Some(f);
+            }
+        }
+        n
+    };
+    let mut seen = 0usize;
+    while !todo.is_empty() {
+        // Keep deferred placeholders alive through `map_levels_found`, `levels_for_upload`, and
+        // `submit_on` (`ExecuteCommandLists`), dropping them after `items` at the end of this
+        // iteration. That guarantees `res_release` -> `vram::forget_deferred_with_bytes` ->
+        // `forget_pages` cannot run before the upload list is queued on the GPU.
+        let mut placeholders: Vec<ID3D12Resource> = Vec::new();
+        let (mut items, mut known): (Vec<texture_upload::Item>, Vec<texture_upload::Known>) = (Vec::new(), Vec::new());
+        let mut title_keys: Vec<usize> = Vec::new();
+        let mut generations: Vec<u64> = Vec::new();
+        // (item index, raw res, generation, uploaded bytes, source had any non-zero byte)
+        let mut fallback_meta: Vec<(usize, usize, u64, u64, bool)> = Vec::new();
+        let (mut bytes, mut device) = (0usize, 0usize);
+        while todo.front().is_some_and(|g| batch_fits(items.len(), bytes, device, g.d.device, g.bytes)) {
+            if seen == 0 {
+                seen = look_ahead(&mut todo);
+            }
+            let Some(mut g) = todo.pop_front() else { break };
+            seen -= 1;
+            let title_key = g.d.res.as_raw() as usize;
+            // (what it is may have changed since: it is looked at now then)
+            let levels = match g.levels.take() {
+                Some(f) => f,
+                None if by_levels(title_key) => look(&[&g]).pop().flatten(),
+                None => None,
+            };
+            let Going { d, mut changed, reported, .. } = g;
+            let size = d.tex.size() as usize;
+            let mut upload_res = d.res;
+            if super::super::vram::is_deferred(title_key) {
+                match super::super::vram::materialized_resource(title_key) {
+                    Some(real_res) => {
+                        placeholders.push(std::mem::replace(&mut upload_res, real_res));
+                        // (a view or a barrier may have made it real since it was chosen)
+                        if super::super::vram::deferred_upload_whole(title_key) {
+                            changed = None;
+                        }
+                        if changed.is_none() {
+                            super::super::vram::deferred_uploaded_whole(title_key);
+                        }
+                    }
+                    None => {
+                        if levels.as_ref().is_some_and(|f| f.present.is_empty()) {
+                            // All mip levels are currently zero: keep this texture on its shared
+                            // 4x4 placeholder (0 RADV VA, 0 CPU page tables) and skip upload. Its
+                            // pages are known as zeros from here on, so later writes elsewhere on
+                            // it are compared page by page instead of scanning all of it again
+                            // (a streaming title's looks spent seconds re-scanning thousands of
+                            // such textures region by region).
+                            super::super::texture_cost::within(super::super::texture_cost::Part::ZeroHashes, || texture_upload::all_zero(&d.known, d.src, size));
+                            continue;
+                        }
+                        let Some(real_res) = super::super::vram::materialize_deferred(title_key, false, super::super::vram::MaterializeWhy::Upload) else {
+                            texture_upload::unknown(&d.known);
+                            let at = std::time::Instant::now() + RETRY_AFTER;
+                            RETRY.lock().unwrap().push((at, title_key, d.generation));
+                            continue;
+                        };
+                        placeholders.push(std::mem::replace(&mut upload_res, real_res));
+                        changed = None;
+                    }
+                }
+            }
+            let real_key = upload_res.as_raw() as usize;
+            #[cfg(test)]
+            if let Some(hook) = TEST_AFTER_DEFERRED_RESOLVE.with(|c| c.borrow_mut().take()) {
+                hook(title_key, real_key);
+            }
+            let mut mapped_levels = None;
+            if super::super::vram::level_pages() && super::super::vram::has_lazy_levels(real_key) {
+                if let Some(f) = &levels {
+                    // (the queue waits for these mappings before the copies: `vram::before_execute`
+                    // below; what a level's fresh pages held is another texture's, so all of that
+                    // level goes up)
+                    let retry = level_pages_retry_enabled();
+                    let epoch_before = if retry {
+                        super::super::vram::local_budget_reclaim_open_epoch()
+                    } else {
+                        0
+                    };
+                    let mapped = map_levels_found_checked(&upload_res, f);
+                    if retry && mapped.refused_budget {
+                        note_level_map_refused(title_key, d.generation, size, epoch_before);
+                    }
+                    changed = with_fresh_levels(changed, &mapped.fresh, &d.tex);
+                }
+                if let Some((mask, fill)) = super::super::vram::levels_for_upload(real_key) {
+                    // (pages a GPU write was given hold what another texture left there, too, until
+                    // the GPU or an upload writes them)
+                    changed = with_fresh_levels(changed, &fill, &d.tex);
+                    mapped_levels = Some(mask);
+                }
+            }
+            let n = upload_bytes(changed.as_deref(), &d.tex);
+            device = d.device;
+            bytes += n;
+            if changed.is_none() {
+                // (before its bytes are read: what is written from here on is compared)
+                texture_upload::all_sent(&d.known, d.src, size);
+            }
+            if let Some(mask) = mapped_levels {
+                // A level left without pages goes up with none of the rest (`Item::mapped_levels`).
+                // What was found to be zeros stays known as that, also when the level held texels
+                // before: the title may write the same ones again, and they have to go up then. One
+                // with texels that got no pages is not known at all.
+                let count = d.tex.texels().map_or(0, |s| s.chain.levels.len() as u32);
+                let mut without = (0..count).filter(|&l| l >= 64 || mask & (1 << l) == 0).peekable();
+                texture_upload::looked_at(&d.known, memory_now, &d.pages, without.peek().is_some());
+                if !reported && without.peek().is_some() {
+                    // (a write nobody saw would make that wrong for good: its next one sends all)
+                    super::super::texture_cost::within(super::super::texture_cost::Part::Unseen, || texture_upload::unknown(&d.known));
+                }
+                for l in without {
+                    let zeros = levels.as_ref().is_some_and(|f| f.zero.contains(&l));
+                    texture_upload::left_out(&d.known, d.src, size, level_part(&d.tex, l), zeros);
+                }
+            }
+            if super::super::present::trace_frame() {
+                note_content(d.src, &upload_res, &subresources_in(d.src, &d.tex, d.pages.as_deref()));
+            }
+            if let Some(check_nonzero) = d.fallback_upload_diag {
+                if super::super::memory_report::enabled() {
+                    let nonzero = if check_nonzero {
+                        !texture_upload::range_all_zero(d.pages.as_deref(), d.src, d.tex.size() as usize)
+                    } else {
+                        true
+                    };
+                    fallback_meta.push((items.len(), title_key, d.generation, n as u64, nonzero));
+                }
+            }
+            title_keys.push(title_key);
+            generations.push(d.generation);
+            items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
+            known.push(d.known);
+        }
+        if items.is_empty() {
+            continue;
+        }
+        let p = device as *mut c_void;
+        let Some(dev) = ID3D12Device::from_raw_borrowed(&p) else { continue };
+        let t_submit = std::time::Instant::now();
+        let _send = super::super::texture_cost::part(super::super::texture_cost::Part::Send);
+        // (`submit_on` waits for the tile mappings made before it: the level pages mapped above too)
+        let done = own_work(|| match title_queue_for(dev, title) {
+            Some(q) => {
+                // what went up on UCL's own queue first: these may be newer bytes of the same texture
+                wait_for_own_uploads(&q);
+                submit_on(dev, &q, &items)
+            }
+            // not from a compute or copy queue: on UCL's own, which the title's queues wait for
+            None => {
+                let queue = upload_queue(dev, device)?;
+                let r = submit_on(dev, &queue, &items)?;
+                if let Some(s) = &r.2 {
+                    *OWN_UPLOADS.lock().unwrap() = Some((s.fence.clone(), s.value));
+                }
+                Ok(r)
+            }
+        });
+        // (what did not go up is not what the PC texture holds: as a whole at its next write)
+        match done {
+            Ok((failed, bytes, to)) => {
+                for (k, e) in &failed {
+                    warn(e);
+                    texture_upload::forget(&known[*k]);
+                }
+                if let Some(to) = to {
+                    let waited = QUEUES.lock().unwrap().get(&device).map_or(0, |q| q.as_raw() as usize);
+                    for (k, it) in items.iter().enumerate().filter(|(k, _)| !failed.iter().any(|f| f.0 == *k)) {
+                        // (UCL's own queue waits for none of the title's)
+                        if texture_upload::sent(&known[k], it.changed.as_deref(), &to, if to.queue == waited { 0 } else { waited }) {
+                            AGAIN.lock().unwrap().insert(title_keys[k]);
+                        }
+                    }
+                    // Batches returning `to == None` submitted no GPU copies (`pieces.is_empty()`),
+                    // so only submissions with a real fence receipt update fallback upload counters.
+                    if !fallback_meta.is_empty() {
+                        let mut t = TEXTURES.lock().unwrap();
+                        for (idx, res_raw, generation, sent_bytes, nonzero) in fallback_meta {
+                            if !failed.iter().any(|f| f.0 == idx) {
+                                t.record_fallback_upload(res_raw, generation, sent_bytes, nonzero);
+                            }
+                        }
+                    }
+                }
+                UPLOADS.fetch_add((items.len() - failed.len()) as u64, Ordering::Relaxed);
+                super::super::submit_cost::textures_uploaded(items.len() - failed.len(), bytes as usize, t_submit.elapsed());
+                #[cfg(test)]
+                SENT_BYTES.with(|n| n.set(n.get() + bytes));
+            }
+            Err(e) => {
+                warn(&e);
+                known.iter().for_each(texture_upload::forget);
+                // (no memory for a buffer, most likely: again in a moment)
+                let at = std::time::Instant::now() + RETRY_AFTER;
+                RETRY.lock().unwrap().extend(title_keys.iter().zip(&generations).map(|(&key, &generation)| (at, key, generation)));
+            }
+        }
+    }
+}
+
+/// The address of a texture whose memory counts as watched (`writes_reported`), whichever test's
+/// submit sends it.
+#[cfg(test)]
+pub(super) static REPORTED_FOR_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// bytes this thread's batches took in their upload buffers (tests)
+    pub(super) static SENT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// One-shot test hook invoked in `upload_all` right after resolving a deferred texture to its
+    /// materialized backing resource and before `has_lazy_levels`/`map_levels_found`/`submit_on`.
+    pub(super) static TEST_AFTER_DEFERRED_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// textures of batches that could not be uploaded, with their registration generation, and when
+/// they are tried again
+static RETRY: Mutex<Vec<(std::time::Instant, usize, u64)>> = Mutex::new(Vec::new());
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Those whose time has come are to be uploaded as a whole, like new ones: each still at the
+/// generation it failed at (`requeue_generations`).
+pub(super) fn retry_failed() {
+    let mut g = RETRY.lock().unwrap();
+    if g.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut due = Vec::new();
+    g.retain(|&(at, res, generation)| {
+        if at > now {
+            return true;
+        }
+        due.push((res, generation));
+        false
+    });
+    let added = requeue_generations(&mut TEXTURES.lock().unwrap(), &due);
+    PENDING.fetch_add(added.len(), Ordering::Relaxed);
+}
+
+/// An upload of `changed` (None: all) of `res`, a texture of the console description `desc` with its
+/// bytes in `mem`, on `queue`, waited for: for the test of its barriers under the debug layer.
+#[doc(hidden)]
+pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resource, desc: &[u8; 0x38], mem: &[u8], states: Vec<D3D12_RESOURCE_STATES>, changed: Option<Vec<(usize, usize)>>) -> Result<(), String> {
+    let tex = Arc::new(xg::Texture::new(desc).map_err(|hr| format!("layout {hr:#x}"))?);
+    if mem.len() < tex.size() as usize {
+        return Err(format!("{} bytes of {}", mem.len(), tex.size()));
+    }
+    let item = texture_upload::Item { res: res.clone(), src: mem.as_ptr() as usize, tex, states, changed, known: None, pages: None, mapped_levels: None };
+    let (failed, job, _) = own_work(|| texture_upload::submit(dev, queue, &[item]))?;
+    texture::wait(dev, queue)?;
+    job.into_iter().for_each(texture_upload::give_back);
+    failed.into_iter().next().map_or(Ok(()), |(_, e)| Err(e))
+}

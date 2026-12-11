@@ -1,0 +1,908 @@
+//! Per-list state, write producer tracking, PSO generation pins, list lifecycle, and Reset.
+use super::*;
+
+// ---------------------------------------------------------------------------------------
+// per-list state & live queue tracking (KickoffX, Wait32/64BitValueX, RSSetDepthBiasX,
+// index buffer restoration, nested occlusion queries)
+// ---------------------------------------------------------------------------------------
+
+/// Canonical half-open UMA ranges written by one command-list recording.
+///
+/// Keys are starts and values are exclusive ends. Overlapping and adjacent ranges are merged,
+/// so lookup examines at most the predecessor and successor around the requested address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RecordedWrites {
+    pub(super) ranges: BTreeMap<u64, u64>,
+}
+
+impl RecordedWrites {
+    pub(super) fn insert(&mut self, va: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let mut start = va;
+        let mut end = va.saturating_add(size);
+        if end <= start {
+            return;
+        }
+
+        if let Some((&previous_start, &previous_end)) = self.ranges.range(..=start).next_back() {
+            if previous_end >= start {
+                start = previous_start;
+                end = end.max(previous_end);
+                self.ranges.remove(&previous_start);
+            }
+        }
+        loop {
+            let next = self.ranges.range(start..).next().map(|(&s, &e)| (s, e));
+            match next {
+                Some((next_start, next_end)) if next_start <= end => {
+                    end = end.max(next_end);
+                    self.ranges.remove(&next_start);
+                }
+                _ => break,
+            }
+        }
+        self.ranges.insert(start, end);
+    }
+
+    pub(super) fn overlaps(&self, va: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let end = va.saturating_add(size);
+        if end <= va {
+            return false;
+        }
+        if self.ranges.range(..=va).next_back().is_some_and(|(_, &range_end)| range_end > va) {
+            return true;
+        }
+        self.ranges.range(va..).next().is_some_and(|(&range_start, _)| range_start < end)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.ranges.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        for (&start, &end) in &other.ranges {
+            self.insert(start, end - start);
+        }
+    }
+}
+
+/// When a recorded write becomes visible to later work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteProducer {
+    InSegmentGpu,
+    CpuAfterSegment,
+}
+
+/// Exact written ranges kept separately for each visibility class.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RecordedWriteProducers {
+    pub(super) in_segment_gpu: RecordedWrites,
+    pub(super) cpu_after_segment: RecordedWrites,
+}
+
+impl RecordedWriteProducers {
+    pub(super) fn ranges(&self, producer: WriteProducer) -> &RecordedWrites {
+        match producer {
+            WriteProducer::InSegmentGpu => &self.in_segment_gpu,
+            WriteProducer::CpuAfterSegment => &self.cpu_after_segment,
+        }
+    }
+
+    pub(super) fn ranges_mut(&mut self, producer: WriteProducer) -> &mut RecordedWrites {
+        match producer {
+            WriteProducer::InSegmentGpu => &mut self.in_segment_gpu,
+            WriteProducer::CpuAfterSegment => &mut self.cpu_after_segment,
+        }
+    }
+
+    pub(super) fn insert(&mut self, producer: WriteProducer, va: u64, size: u64) {
+        self.ranges_mut(producer).insert(va, size);
+    }
+
+    pub(super) fn overlaps(&self, producer: WriteProducer, va: u64, size: u64) -> bool {
+        self.ranges(producer).overlaps(va, size)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.in_segment_gpu.clear();
+        self.cpu_after_segment.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.in_segment_gpu.is_empty() && self.cpu_after_segment.is_empty()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ListState {
+    pub(super) allocator: usize,
+    pub(super) list_type: Option<D3D12_COMMAND_LIST_TYPE>,
+    pub(super) last_queue: Option<usize>,
+    /// Title's currently bound PSO (before dynamic depth-bias override)
+    pub(super) bound_pso: usize,
+    /// An unavailable non-evictable SetPipelineState made this recording unsafe to submit.
+    pub(super) poisoned: bool,
+    /// Recipe-backed native generations referenced by this physical recording.
+    pub(super) native_generations: Vec<super::super::pso_async::NativeGeneration>,
+    /// Allocation identities parallel to `native_generations`, for constant-time deduplication.
+    pub(super) native_generation_identities: HashSet<usize>,
+    /// Active `RSSetDepthBiasX` override (None = zero / disabled)
+    pub(super) depth_bias: Option<DepthBias>,
+    /// Last depth bias sent to `ID3D12GraphicsCommandList9::RSSetDepthBias` on this PC list
+    /// since CreateCommandList / Reset / ClearState / KickoffX (resets to ZERO on each).
+    pub(super) native_bias: DepthBias,
+    /// True when the PC list's bound PSO needs patching via the fallback cache before the next draw
+    pub(super) pso_dirty: bool,
+    /// True when a fallback depth-bias derived PSO is currently bound on the PC list
+    pub(super) using_fallback_pso: bool,
+    /// Bound index buffer (PC address), restored after `DrawIndexedX` and `KickoffX`
+    pub(super) index_buffer: Option<D3D12_INDEX_BUFFER_VIEW>,
+    /// Last `OMSetDepthBounds` values, restored after `KickoffX`
+    pub(super) depth_bounds: Option<(f32, f32)>,
+    pub(super) occlusion: Occlusion,
+    /// Address ranges written by this list since last Reset/KickoffX, by visibility class.
+    pub(super) written_ranges: RecordedWriteProducers,
+    /// Writes produced by this physical segment only (not cumulative across a split).
+    pub(super) segment_write_producers: RecordedWriteProducers,
+    /// Sparse-window `(va, bytes)` ranges written by memory ops (`Write32/64`, `Fill*`,
+    /// `CopyMemoryToMemoryX`, timestamps) to copy back to the CPU view after execution.
+    pub(super) sparse_writes: Vec<(usize, usize)>,
+    /// Writes into title textures produced by this physical segment.
+    pub(super) texture_writes: Vec<super::super::title_textures::GpuWrite>,
+    /// Ordered state transitions of tracked textures in this physical segment.
+    pub(super) texture_transitions: Vec<super::super::title_textures::Transition>,
+    /// A translated draw/dispatch in this physical segment successfully bound the shared view heap.
+    pub(super) uses_shared_view_heap: bool,
+    /// Bottom-of-pipe immediates into a window the GPU has a copy of: (address, value, bytes).
+    /// UCL knows what the GPU writes there, so the CPU's view gets the value from UCL once the
+    /// submission is done on the GPU (`sparse::readback_after_execute`), without a copy back.
+    pub(super) sparse_imm: Vec<(usize, u64, u8)>,
+    /// Non-timestamp 64-bit `(va, value)` writes recorded by `Write64BitValue{Bottom,Top}OfPipeX`
+    /// so `ExecuteCommandLists` / `KickoffX` can signal per-address GPU fences for cross-queue
+    /// `Wait64BitValueX` without blocking the submitter thread on the CPU.
+    pub(super) write64_signals: Vec<(u64, u64)>,
+    /// Causal dump token for this exact recording; absent unless scheduled dumps enabled tracing.
+    pub(super) write64_trace: Option<Arc<Mutex<ListTrace>>>,
+    /// External memory waits recorded on this list
+    pub(super) pending_waits: Vec<PendingWait>,
+    /// bottom-of-pipe writes into memory the GPU does not see (`cpu_writes`)
+    pub(super) cpu_writes: Vec<super::super::cpu_writes::Write>,
+    /// Dedicated 256-byte buffer holding the current predicate value (created lazily in COMMON state).
+    pub(super) pred_buf: Option<ID3D12Resource>,
+    /// True while `pred_buf` is in `D3D12_RESOURCE_STATE_PREDICATION` on this open recording.
+    pub(super) pred_in_state: bool,
+    /// Active `SetPredicationBufferX` op, restored across `KickoffX`.
+    pub(super) predication: Option<D3D12_PREDICATION_OP>,
+    /// state a PC Reset clears (restored after KickoffX)
+    pub(super) bindings: Bindings,
+    /// what this segment records at the submit (`defer`)
+    pub(super) deferred: Option<Deferred>,
+    /// on a title list's first segment: the allocator its deferred segments record on (the title's may be recording another list by the submit)
+    pub(super) own_alloc: Option<ID3D12CommandAllocator>,
+    /// depth buffers whose depth plane and twin hold the same on this recording (`depth_uav::plan_barriers`)
+    pub(super) depth_in_step: Vec<u64>,
+    /// `depth_uav` twins and stencil staging buffers referenced by commands recorded on this list.
+    pub(super) depth_uav_retained: Vec<ID3D12Resource>,
+    /// Raw resource pointers parallel to `depth_uav_retained`, for constant-time deduplication.
+    pub(super) depth_uav_retained_raws: HashSet<usize>,
+    /// Per-list current resource state for single-subresource aliased castable primaries (`primary_raw -> state`).
+    pub(super) castable_state: HashMap<usize, u32>,
+    /// Per-list open split barriers (`BEGIN_ONLY` awaiting matching `END_ONLY`) for aliased castable primaries.
+    pub(super) castable_pending_splits: HashMap<usize, super::super::vram::CastableSplitState>,
+    /// Ordered first-before / final-after transitions of aliased castable primaries recorded on this
+    /// list, reconciled at `ExecuteCommandLists` time if parallel lists ran out of order.
+    pub(super) castable_transitions: Vec<super::super::vram::CastableListTransition>,
+}
+
+/// A `Dispatch` or a dispatching `ExecuteIndirect` put off to the submit, with its arguments.
+pub(in crate::hle::d3d12x) enum Deferred {
+    /// x, y, z and `DispatchX`'s flags (0 for `Dispatch`)
+    Dispatch(u32, u32, u32, u32),
+    /// Raw signature/resources rely on the existing D3D12 caller lifetime requirement through
+    /// execution; this stage retains only the immutable classification snapshot.
+    Indirect {
+        sig: usize, max: u32, args: usize, args_off: u64, count_buf: usize, count_off: u64,
+        signature: super::super::bind::IndirectSignatureInfo,
+    },
+}
+
+/// Why a recording needs a physical command-list boundary.
+pub(super) enum SegmentReason {
+    WaitAfterWrite64,
+    WaitAfterCpuWrite,
+    DeferredDispatch(Deferred),
+}
+
+impl SegmentReason {
+    pub(super) fn extra_segments(&self) -> usize {
+        match self {
+            Self::WaitAfterWrite64 | Self::WaitAfterCpuWrite => 1,
+            Self::DeferredDispatch(_) => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaitPlacement {
+    OrderedInSegment,
+    RecordHere,
+    SplitAfterCpuWrite,
+    SplitAfterWrite64,
+}
+
+impl ListState {
+    /// Keep one owner of an exact native generation in this recording. Returns a redundant
+    /// owner so callers holding `LISTS` can destroy it after releasing the registry lock.
+    pub(super) fn pin_native_generation(
+        &mut self,
+        generation: super::super::pso_async::NativeGeneration,
+    ) -> Option<super::super::pso_async::NativeGeneration> {
+        if self.native_generations.last().is_some_and(|last| last.same(&generation)) {
+            return Some(generation);
+        }
+        if !self.native_generation_identities.insert(generation.identity()) {
+            return Some(generation);
+        }
+        self.native_generations.push(generation);
+        None
+    }
+
+    pub(super) fn take_native_generations(&mut self) -> Vec<super::super::pso_async::NativeGeneration> {
+        self.native_generation_identities.clear();
+        std::mem::take(&mut self.native_generations)
+    }
+
+    /// Keep one strong reference to a `depth_uav` twin or stencil staging buffer referenced on this
+    /// recording. Returns a redundant owner so callers holding `LISTS` drop it unlocked.
+    pub(super) fn retain_depth_uav(&mut self, resource: ID3D12Resource) -> Option<ID3D12Resource> {
+        let raw = resource.as_raw() as usize;
+        if self.depth_uav_retained.last().is_some_and(|last| last.as_raw() as usize == raw) {
+            return Some(resource);
+        }
+        if !self.depth_uav_retained_raws.insert(raw) {
+            return Some(resource);
+        }
+        self.depth_uav_retained.push(resource);
+        None
+    }
+
+    pub(super) fn take_depth_uav_retained(&mut self) -> Vec<ID3D12Resource> {
+        self.depth_uav_retained_raws.clear();
+        std::mem::take(&mut self.depth_uav_retained)
+    }
+
+    pub(super) fn note_write(&mut self, producer: WriteProducer, va: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        self.written_ranges.insert(producer, va, size);
+        self.segment_write_producers.insert(producer, va, size);
+        if producer == WriteProducer::InSegmentGpu {
+            super::super::sparse::note_gpu_write_range(va as usize, size as usize);
+        }
+        if producer == WriteProducer::InSegmentGpu && read_back(va) {
+            if !self.has_sparse() {
+                SPARSE_WRITE_LISTS.fetch_add(1, Ordering::AcqRel);
+            }
+            self.sparse_writes.push((va as usize, size as usize));
+            super::super::sparse::will_write(va as usize, size as usize);
+        }
+    }
+
+    pub(super) fn has_sparse(&self) -> bool {
+        !self.sparse_writes.is_empty() || !self.sparse_imm.is_empty()
+    }
+
+    /// `note_write` for an immediate of `bytes` (4 or 8) into a window the GPU has a copy of
+    pub(super) fn note_imm(&mut self, va: u64, value: u64, bytes: u8) {
+        // (a GPU write of the segment: later waits in it are ordered after it, as `note_write`'s)
+        let size = (bytes & 0x7f) as u64;
+        self.written_ranges.insert(WriteProducer::InSegmentGpu, va, size);
+        self.segment_write_producers.insert(WriteProducer::InSegmentGpu, va, size);
+        super::super::sparse::note_gpu_write_range(va as usize, size as usize);
+        if !self.has_sparse() {
+            SPARSE_WRITE_LISTS.fetch_add(1, Ordering::AcqRel);
+        }
+        self.sparse_imm.push((va as usize, value, bytes));
+        super::super::sparse::will_write(va as usize, (bytes & 0x7f) as usize);
+    }
+
+    pub(super) fn clear_sparse_writes(&mut self) -> (Vec<(usize, usize)>, Vec<(usize, u64, u8)>) {
+        if !self.has_sparse() {
+            return (Vec::new(), Vec::new());
+        }
+        SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
+        (std::mem::take(&mut self.sparse_writes), std::mem::take(&mut self.sparse_imm))
+    }
+
+    pub(super) fn push_write64_signal(&mut self, va: u64, value: u64) {
+        if self.write64_signals.is_empty() {
+            WRITE64_SIGNAL_LISTS.fetch_add(1, Ordering::AcqRel);
+        }
+        self.write64_signals.push((va, value));
+    }
+
+    pub(super) fn clear_write64_signals(&mut self) -> Vec<(u64, u64)> {
+        if self.write64_signals.is_empty() {
+            return Vec::new();
+        }
+        WRITE64_SIGNAL_LISTS.fetch_sub(1, Ordering::AcqRel);
+        std::mem::take(&mut self.write64_signals)
+    }
+
+    pub(super) fn has_prior_write(&self, va: u64, size: u64) -> bool {
+        // GPU writes are already ordered before later commands in the same physical list.
+        self.written_ranges.overlaps(WriteProducer::InSegmentGpu, va, size)
+    }
+
+    pub(super) fn wait_placement(&self, va: u64, size: u64) -> WaitPlacement {
+        if self.written_ranges.overlaps(WriteProducer::CpuAfterSegment, va, size) {
+            WaitPlacement::SplitAfterCpuWrite
+        } else if self.has_prior_write(va, size) {
+            WaitPlacement::OrderedInSegment
+        } else if !self.write64_signals.is_empty() {
+            WaitPlacement::SplitAfterWrite64
+        } else {
+            WaitPlacement::RecordHere
+        }
+    }
+
+    pub(super) fn clear_waits(&mut self) {
+        self.pending_waits.clear();
+    }
+
+    pub(super) fn push_wait(&mut self, w: PendingWait) {
+        self.pending_waits.push(w);
+    }
+}
+
+/// Record that a successfully bound translated draw/dispatch can address the shared view heap.
+/// Callers gate this with `srv_tracking_enabled` and the heap-binding result.
+pub(in crate::hle::d3d12x) fn note_shared_view_heap_use(list: *mut c_void) {
+    if list.is_null() {
+        return;
+    }
+    if let Some(state) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+        state.uses_shared_view_heap = true;
+    }
+}
+
+pub(super) fn propagate_bundle_shared_view_use(states: &mut HashMap<usize, ListState>, parent: usize, bundle: usize) {
+    if states.get(&bundle).is_some_and(|state| state.uses_shared_view_heap) {
+        states.entry(parent).or_default().uses_shared_view_heap = true;
+    }
+}
+
+pub(in crate::hle::d3d12x) fn record_native_generation(list: usize, generation: Option<super::super::pso_async::NativeGeneration>) {
+    if let Some(generation) = generation {
+        let redundant = LISTS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .entry(list)
+            .or_default()
+            .pin_native_generation(generation);
+        drop(redundant);
+    }
+}
+
+pub(super) fn retain_depth_uav_resource(list: usize, resource: ID3D12Resource) {
+    let redundant = LISTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(list)
+        .or_default()
+        .retain_depth_uav(resource);
+    drop(redundant);
+}
+
+pub(super) fn retain_depth_uav_resources(list: usize, resources: Vec<ID3D12Resource>) {
+    if resources.is_empty() {
+        return;
+    }
+    let redundant: Vec<ID3D12Resource> = {
+        let mut g = LISTS.lock().unwrap();
+        let state = g.get_or_insert_with(HashMap::new).entry(list).or_default();
+        resources.into_iter().filter_map(|r| state.retain_depth_uav(r)).collect()
+    };
+    drop(redundant);
+}
+
+/// Opaque fixture for measuring the actual exact-generation recording path without a device.
+#[cfg(feature = "pipeline-resolution-bench")]
+#[doc(hidden)]
+pub struct EmissionBookkeepingBench {
+    generations: super::super::pso_async::NativeGenerationBenchSet,
+    depth_lists: [usize; 4],
+    worker_lists: Vec<usize>,
+    _keys: Vec<Box<u8>>,
+}
+
+#[cfg(feature = "pipeline-resolution-bench")]
+impl EmissionBookkeepingBench {
+    pub fn new(workers: usize) -> Self {
+        assert!(workers != 0);
+        let generations = super::super::pso_async::NativeGenerationBenchSet::new(256);
+        let keys = (0..4 + workers).map(|index| Box::new(index as u8)).collect::<Vec<_>>();
+        let lists = keys.iter().map(|key| (&**key as *const u8) as usize).collect::<Vec<_>>();
+        let depth_lists = [lists[0], lists[1], lists[2], lists[3]];
+        let worker_lists = lists[4..].to_vec();
+        assert!(LISTS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|states| lists.iter().all(|list| !states.contains_key(list))));
+        for (slot, depth) in [1usize, 16, 64, 256].into_iter().enumerate() {
+            for index in 0..depth {
+                record_native_generation(depth_lists[slot], Some(generations.get(index)));
+            }
+        }
+        for (worker, &list) in worker_lists.iter().enumerate() {
+            record_native_generation(list, Some(generations.get(worker)));
+        }
+        Self { generations, depth_lists, worker_lists, _keys: keys }
+    }
+
+    /// Depth one hits the last-pin shortcut. Larger depths hit the identity index with an
+    /// existing non-last generation.
+    #[inline(never)]
+    pub fn record_at_depth(&self, slot: usize) {
+        record_native_generation(self.depth_lists[slot], Some(self.generations.get(0)));
+    }
+
+    #[inline(never)]
+    pub fn record_worker(&self, worker: usize) {
+        record_native_generation(self.worker_lists[worker], Some(self.generations.get(worker)));
+    }
+
+    #[inline(never)]
+    pub fn record_workers_serial(&self, workers: usize, batch: usize) {
+        for worker in 0..workers {
+            for _ in 0..batch {
+                self.record_worker(worker);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pipeline-resolution-bench")]
+impl Drop for EmissionBookkeepingBench {
+    fn drop(&mut self) {
+        let removed = {
+            let mut lists = LISTS.lock().unwrap();
+            let Some(lists) = lists.as_mut() else { return };
+            self.depth_lists
+                .iter()
+                .chain(&self.worker_lists)
+                .filter_map(|list| lists.remove(list))
+                .collect::<Vec<_>>()
+        };
+        drop(removed);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn native_generation_count_for_test(list: usize) -> usize {
+    LISTS.lock().unwrap().as_ref().and_then(|lists| lists.get(&list)).map_or(0, |state| state.native_generations.len())
+}
+
+#[cfg(test)]
+pub(super) fn depth_uav_retained_count_for_test(list: usize) -> usize {
+    LISTS.lock().unwrap().as_ref().and_then(|lists| lists.get(&list)).map_or(0, |state| state.depth_uav_retained.len())
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn bound_pipeline_for_test(list: usize) -> usize {
+    LISTS.lock().unwrap().as_ref().and_then(|lists| lists.get(&list)).map_or(0, |state| state.bound_pso)
+}
+
+pub(in crate::hle::d3d12x) fn poison_recording(list: usize) {
+    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().poisoned = true;
+    POISONED_EVER.store(true, Ordering::Release);
+}
+
+pub(in crate::hle::d3d12x) fn recording_poisoned(list: usize) -> bool {
+    if !POISONED_EVER.load(Ordering::Acquire) {
+        return false;
+    }
+    LISTS.lock().unwrap().as_ref().and_then(|lists| lists.get(&list)).is_some_and(|s| s.poisoned)
+}
+
+pub(in crate::hle::d3d12x) fn any_recording_poisoned(lists: &[*mut c_void]) -> bool {
+    if !POISONED_EVER.load(Ordering::Acquire) {
+        return false;
+    }
+    let states = LISTS.lock().unwrap();
+    states.as_ref().is_some_and(|states| {
+        lists.iter().any(|list| states.get(&(*list as usize)).is_some_and(|s| s.poisoned))
+    })
+}
+
+pub(super) fn resolve_and_record_pipeline(list: usize, pso: usize) -> usize {
+    let (resolved, generation) = super::super::pso_async::resolve_and_pin_if_enabled(pso);
+    record_native_generation(list, generation);
+    resolved
+}
+
+pub(super) fn resolve_and_record_pipeline_lazy(list: usize, pso: usize) -> usize {
+    let (resolved, generation) = super::super::pso_async::resolve_and_pin_if_enabled_lazy(pso);
+    record_native_generation(list, generation);
+    resolved
+}
+
+pub(in crate::hle::d3d12x) fn resolve_and_record_pipeline_wait(list: usize, pso: usize) -> usize {
+    let (resolved, generation) = super::super::pso_async::resolve_and_pin_if_enabled_wait(pso);
+    record_native_generation(list, generation);
+    resolved
+}
+
+/// Snapshot bundle descriptor, PSO-generation, and `depth_uav` companion use before the bundle may be reset.
+pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
+    let track_descriptors = super::super::vram::srv_tracking_enabled();
+    let mut g = LISTS.lock().unwrap();
+    let Some(m) = g.as_mut() else { return };
+    let (pins, depth_retained, poisoned) = m.get(&bundle)
+        .map(|s| (s.native_generations.clone(), s.depth_uav_retained.clone(), s.poisoned))
+        .unwrap_or_default();
+    if poisoned {
+        m.entry(parent).or_default().poisoned = true;
+    }
+    if !track_descriptors && pins.is_empty() && depth_retained.is_empty() { return }
+    if track_descriptors {
+        propagate_bundle_shared_view_use(m, parent, bundle);
+    }
+    let parent = m.entry(parent).or_default();
+    let redundant_pins = pins.into_iter().filter_map(|pin| parent.pin_native_generation(pin)).collect::<Vec<_>>();
+    let redundant_depth = depth_retained.into_iter().filter_map(|res| parent.retain_depth_uav(res)).collect::<Vec<_>>();
+    drop(g);
+    drop(redundant_pins);
+    drop(redundant_depth);
+}
+
+pub(in crate::hle::d3d12x) unsafe extern "system" fn execute_bundle(this: *mut c_void, bundle: *mut c_void) {
+    on_execute_bundle(this as usize, bundle as usize);
+    pc::<unsafe extern "system" fn(*mut c_void, *mut c_void)>(this, 27)(this, bundle);
+}
+
+/// Record immutable tracked-texture transitions on the physical segment that contains them.
+pub(in crate::hle::d3d12x) fn note_texture_transitions(list: usize, transitions: &[(usize, u32, D3D12_RESOURCE_STATES)]) {
+    let captured = super::super::title_textures::capture_transitions(transitions);
+    if captured.is_empty() {
+        return;
+    }
+    if let Some(state) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&list)) {
+        state.texture_transitions.extend(captured);
+    }
+}
+
+/// Discard transitions when a translated physical list is about to be recorded from the start.
+pub(in crate::hle::d3d12x) fn clear_texture_transitions(list: usize) {
+    if let Some(state) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&list)) {
+        state.texture_transitions.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct QueueInfo {
+    pub(super) queue: usize,
+    pub(super) id: super::super::title_textures::WriterQueueId,
+    pub(super) device: usize,
+    pub(super) ty: D3D12_COMMAND_LIST_TYPE,
+}
+
+pub(super) static LISTS: Mutex<Option<HashMap<usize, ListState>>> = Mutex::new(None);
+
+static POISONED_EVER: AtomicBool = AtomicBool::new(false);
+
+/// `f` with what is kept of every list.
+pub(super) fn every_list(mut f: impl FnMut(&mut ListState)) {
+    if let Some(m) = LISTS.lock().unwrap().as_mut() {
+        m.values_mut().for_each(&mut f);
+    }
+}
+
+pub(super) static LIVE_QUEUES: Mutex<Vec<QueueInfo>> = Mutex::new(Vec::new());
+
+pub(super) static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Number of lists with recorded sparse-window memory writes (fast-path guard for post-execute readback).
+pub(super) static SPARSE_WRITE_LISTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of lists with recorded non-timestamp `Write64BitValue*` signals (fast-path guard).
+pub(super) static WRITE64_SIGNAL_LISTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Set once any list uses `RSSetDepthBiasX` (fast-path guard for Draw* hooks).
+pub(super) static DEPTH_BIAS_USED: AtomicBool = AtomicBool::new(false);
+
+/// Set once any list uses `SetPredicationBufferX` (fast-path guard for Close/Reset hooks).
+pub(super) static PREDICATION_USED: AtomicBool = AtomicBool::new(false);
+
+/// Record a newly created command list's allocator, initial pipeline, and type.
+///
+/// # Safety
+/// `list` must be null or a valid `ID3D12GraphicsCommandList` COM pointer.
+pub unsafe fn on_create(list: *mut c_void, alloc: usize, pso: usize, ty: D3D12_COMMAND_LIST_TYPE) {
+    on_create_with_backing(list, alloc, alloc, pso, ty)
+}
+
+/// Register the exact PC list owned by a console-shaped list. Its adopted Reset and final Release
+/// use the normal hooks below, so this state has the same recording and object lifetime as `list`.
+pub(in crate::hle::d3d12x) unsafe fn on_console_list_create(list: *mut c_void, alloc: usize, pso: usize, ty: D3D12_COMMAND_LIST_TYPE) {
+    on_create(list, alloc, pso, ty)
+}
+
+/// Record a newly created command list's logical title allocator and native recording backing.
+///
+/// # Safety
+/// `list` must be null or a valid `ID3D12GraphicsCommandList` COM pointer.
+pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, backing: usize, pso: usize, ty: D3D12_COMMAND_LIST_TYPE) {
+    if list.is_null() {
+        return;
+    }
+    let key = list as usize;
+    // (of a list that was here before and whose release was not seen: the GPU may still use it)
+    release_copy_scratch(key);
+    super::super::real::dispatch_chain::list_reset(key);
+    let old = {
+        let mut g = LISTS.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        let old = m.remove(&key);
+        if let Some(ref old) = old {
+            if old.has_sparse() {
+                SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
+            }
+            if !old.write64_signals.is_empty() {
+                WRITE64_SIGNAL_LISTS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        super::super::alloc_pool::created_on(key, backing, ty.0);
+        m.insert(key, ListState { allocator: alloc, list_type: Some(ty), bound_pso: pso, ..Default::default() });
+        old
+    };
+    drop(old);
+    super::super::lut3d::list_reset(key);
+    // Dynamic-depth-bias PSOs ignore baked RasterizerState depth bias; seed the list with the
+    // initial PSO's static bias if non-zero (CreateCommandList resets RSSetDepthBias to 0).
+    if ty != D3D12_COMMAND_LIST_TYPE_BUNDLE && pso != 0 {
+        if let Some((true, static_bias)) = device_x::base_depth_bias_info(pso) {
+            if !static_bias.is_zero() && try_native_depth_bias(list, static_bias) {
+                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                    s.native_bias = static_bias;
+                }
+            }
+        }
+    }
+}
+
+/// Clean up all tracked state when a command list is released for good.
+pub(in crate::hle::d3d12x) fn on_release(list: usize) {
+    trace_list(list, ListEvent::Released);
+    super::super::alloc_pool::forget_list(list);
+    release_copy_scratch(list);
+    super::super::real::dispatch_chain::list_reset(list);
+    super::super::lut3d::list_reset(list);
+    let old = LISTS.lock().unwrap().as_mut().and_then(|m| m.remove(&list));
+    if let Some(old) = old {
+        if old.has_sparse() {
+            SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
+        }
+        if !old.write64_signals.is_empty() {
+            WRITE64_SIGNAL_LISTS.fetch_sub(1, Ordering::AcqRel);
+        }
+        // (the title may release a list the GPU still runs: its allocator must outlive that)
+        if let Some(a) = old.own_alloc {
+            // (the segments that recorded on it go with the list: they hold its PC allocators no
+            // more, which are released with it once the GPU is done with them)
+            super::super::alloc_pool::unpin_users(a.as_raw() as usize);
+            if unsafe { super::super::alloc_pool::allocator_in_flight(a.as_raw() as usize) } {
+                std::mem::forget(a);
+            }
+        }
+    }
+}
+
+/// Clear per-recording sync/write tracking on a split segment moved into `title_list`'s spare pool.
+pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
+    trace_list(list, ListEvent::Reset);
+    super::super::real::dispatch_chain::list_reset(list);
+    super::super::lut3d::list_reset(list);
+    let (old_generations, old_depth_retained, old_castable) = {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&list)) else { return };
+        s.occlusion = Occlusion::default();
+        s.written_ranges.clear();
+        s.segment_write_producers.clear();
+        s.clear_sparse_writes();
+        s.clear_write64_signals();
+        s.clear_waits();
+        s.texture_writes.clear();
+        s.texture_transitions.clear();
+        s.uses_shared_view_heap = false;
+        s.cpu_writes.clear();
+        s.predication = None;
+        s.pred_in_state = false;
+        s.bindings = Bindings::default();
+        s.deferred = None;
+        s.depth_in_step.clear();
+        s.castable_state.clear();
+        s.castable_pending_splits.clear();
+        let old_castable = std::mem::take(&mut s.castable_transitions);
+        (s.take_native_generations(), s.take_depth_uav_retained(), old_castable)
+    };
+    drop(old_generations);
+    drop(old_depth_retained);
+    drop(old_castable);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn has_list_state(list: usize) -> bool {
+    LISTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&list))
+}
+
+/// Forget a released command allocator so `KickoffX` will not reset a list with a dead allocator.
+pub(in crate::hle::d3d12x) fn on_allocator_release(alloc: usize) {
+    every_list(|s| {
+        if s.allocator == alloc {
+            s.allocator = 0;
+        }
+    });
+}
+
+pub(super) fn note_write(list: usize, producer: WriteProducer, va: u64, size: u64) {
+    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().note_write(producer, va, size);
+}
+
+pub(super) fn note_texture_write(list: usize, res: usize, subresource: u32) {
+    let Some(write) = super::super::title_textures::capture_gpu_write(res, subresource) else { return };
+    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().texture_writes.push(write);
+}
+
+/// A PC copy into `[offset, offset + n)` of console buffer `dst` whose memory the GPU only has
+/// a copy of in a committed window (`Uma::shadowed`: readback buffers live there, and titles
+/// read them through a pointer they keep mapped, without another Map), or placed in a GPU view
+/// (what the GPU writes there is its tiles', and the title reads it at the CPU view): the bytes
+/// come back to the CPU's view after the submit, like the lists' own memory writes.
+pub(super) fn note_copy_into(list: usize, dst: usize, offset: u64, n: u64) {
+    if super::super::memory_report::enabled() {
+        if let Some((p, bytes)) = real::console_buffer(dst) {
+            let offset = offset.min(bytes as u64);
+            crate::hle::kernelx::window_use::written(p + offset as usize, n.min(bytes as u64 - offset) as usize);
+        }
+    }
+    let Some(u) = crate::gpu::uma::get().filter(|u| u.shadowed() || super::super::bind::view_span().1 != 0) else { return };
+    let Some((p, bytes)) = real::console_buffer(dst).filter(|&(p, _)| (u.shadowed() && u.is_committed(p)) || u.is_view(p)) else { return };
+    let offset = offset.min(bytes as u64);
+    let (at, n) = (p as u64 + offset, n.min(bytes as u64 - offset));
+    // (a buffer placed in a GPU view is over its tiles already: this counts the path)
+    super::super::bind::want_view(super::super::view_want::Path::CopyInto, at, n);
+    note_write(list, WriteProducer::InSegmentGpu, at, n);
+}
+
+/// command list #10 Reset(allocator, initial pipeline) as console code calls it on a PC list.
+/// When `this` is the PC list a title's list (`title_list`) records on, the call came through
+/// that list's thunk to its PC list – the newer console layout's Reset (#139, allocator, NULL,
+/// 0) does, as it is not the title list's own #10 – and it is that list's Reset (`title_list::
+/// reset`: the primary PC list again, or a stand-in while the primary's last submit runs). Else
+/// `reset_pc`.
+///
+/// # Safety
+/// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
+pub unsafe extern "system" fn reset_x(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
+    if let Some(w) = super::super::title_list::wrapper_of(this) {
+        return super::super::title_list::reset(w, alloc, pso);
+    }
+    let hr = reset_pc(this, alloc, pso);
+    if hr >= 0 {
+        super::super::capture::list_begin(this as usize, pso);
+    }
+    hr
+}
+
+/// Reset of the PC list `this` (allocator, initial pipeline): updates allocator/pipeline and
+/// clears per-recording state (queries, index buffer, depth bias, pending waits, written ranges)
+///
+/// # Safety
+/// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
+pub(in crate::hle::d3d12x) unsafe fn reset_pc(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
+    reset_pc_inner(this, alloc, pso)
+}
+
+pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
+    // A failed native Reset leaves the old recording alive. Do not discard its tracked state or
+    // transfer its allocations until the driver accepts the new recording.
+    let ext = *(this as *const usize);
+    let prepared = super::super::bind::PreparedNativePipeline::new(pso);
+    let resolved = prepared.raw();
+    // (the PC allocator the title's allocator stands for now: `alloc_pool`)
+    let ty = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(this as usize))).and_then(|s| s.list_type).map_or(-1, |t| t.0);
+    if super::super::deferred_queue::wait_list_executed(this as usize, Duration::from_secs(5))
+        == super::super::deferred_queue::WaitOutcome::Timeout
+    {
+        crate::xlog_warn!(
+            "D3D12.X: reset_pc_inner refused – list {:#x} is still queued in deferred_queue after 5 s",
+            this as usize
+        );
+        return 0x8000_4005u32 as i32;
+    }
+    let mut on = alloc;
+    let hr = super::super::alloc_pool::reset_list(this as usize, alloc, ty, |pc_alloc| {
+        on = pc_alloc;
+        pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(this, PC_RESET)(this, pc_alloc, resolved)
+    });
+    real::preserve_vtable(this, ext);
+    if hr < 0 {
+        return hr;
+    }
+    trace_list(this as usize, ListEvent::Reset);
+
+    reset_copy_scratch(this);
+    reset_own_alloc(this);
+    let (is_bundle, old_generations, old_depth_retained, old_castable) = {
+        let mut g = LISTS.lock().unwrap();
+        let s = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
+        s.allocator = alloc;
+        s.bound_pso = pso;
+        s.poisoned = false;
+        s.depth_bias = None;
+        s.native_bias = DepthBias::ZERO;
+        s.pso_dirty = false;
+        s.using_fallback_pso = false;
+        s.index_buffer = None;
+        s.depth_bounds = None;
+        s.occlusion = Occlusion::default();
+        s.written_ranges.clear();
+        s.segment_write_producers.clear();
+        s.clear_sparse_writes();
+        s.clear_write64_signals();
+        s.clear_waits();
+        s.texture_writes.clear();
+        s.texture_transitions.clear();
+        s.uses_shared_view_heap = false;
+        s.cpu_writes.clear();
+        let old_generations = s.take_native_generations();
+        let old_depth_retained = s.take_depth_uav_retained();
+        s.predication = None;
+        s.pred_in_state = false;
+        s.bindings = Bindings::default();
+        s.depth_in_step.clear();
+        s.castable_state.clear();
+        s.castable_pending_splits.clear();
+        let old_castable = std::mem::take(&mut s.castable_transitions);
+        (s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE), old_generations, old_depth_retained, old_castable)
+    };
+    drop(old_generations);
+    drop(old_depth_retained);
+    drop(old_castable);
+    // (what the new recording puts in unified memory belongs to the PC allocator it is on)
+    prepared.commit(this, on);
+    super::super::lut3d::list_reset(this as usize);
+    super::super::dred::reset(this);
+    // (the switch is checked first: with it off a reset must not pay a GetType call)
+    if super::super::submit_markers::on() {
+        super::super::submit_markers::begin_list(this, list_type(this), super::super::submit_markers::Origin::Title);
+    }
+    if pso != 0 && resolved != 0 {
+        super::super::dred::mark_pipeline(this, pso, resolved);
+    }
+    if !is_bundle && pso != 0 {
+        if let Some((true, static_bias)) = device_x::base_depth_bias_info(pso) {
+            if !static_bias.is_zero() && try_native_depth_bias(this, static_bias) {
+                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+                    s.native_bias = static_bias;
+                }
+            }
+        }
+    }
+    hr
+}

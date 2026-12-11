@@ -1,0 +1,487 @@
+use super::*;
+
+#[test]
+fn physical_pages_in_uma() {
+    unsafe {
+        let Some(u) = crate::gpu::uma::get() else { return };
+        let mut n = 3usize;
+        let mut pages = [0usize; 3];
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+        // 4 KiB frame numbers: multiples of 16, consecutive pages 16 apart
+        assert!(pages[0].is_multiple_of(16) && pages[1] == pages[0] + 16);
+        let p = MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, 4, pages.as_mut_ptr());
+        assert!(!p.is_null() && u.contains(p as usize) && (p as usize - u.base()) % PHYS_PAGE == 0);
+        *(p as *mut u32).add(PHYS_PAGE / 4) = 0x55AA; // page 1
+        // the same pages mapped again: the same memory
+        let q = MapTitlePhysicalPages(p, 3, 0, 4, pages.as_mut_ptr());
+        assert_eq!(q, p);
+        // a single page of the block maps to its own place
+        let r = MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, pages.as_mut_ptr().add(1));
+        assert_eq!(*(r as *const u32), 0x55AA);
+        // scattered pages: refused
+        let mut scattered = [pages[2], pages[0]];
+        assert!(MapTitlePhysicalPages(std::ptr::null_mut(), 2, 0, 4, scattered.as_mut_ptr()).is_null());
+        // … but one by one they go to addresses of their own
+        let at = [page_home(pages[0]).unwrap(), page_home(pages[2]).unwrap()].map(|a| a as *mut c_void);
+        let mut ids = [pages[0] as u64, pages[2] as u64];
+        assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 2, ids.as_mut_ptr()), 1);
+        ids[1] += 1;
+        assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 2, ids.as_mut_ptr()), 0, "not a page number");
+        // Page numbers must refer to one registered allocation; arithmetic is checked before
+        // constructing an address inside the reserved UMA region.
+        let mut outside = [page_number(u.size() / PHYS_PAGE)];
+        assert!(MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, outside.as_mut_ptr()).is_null());
+        let mut wrapping = [usize::MAX];
+        assert!(MapTitlePhysicalPages(std::ptr::null_mut(), 2, 0, 4, wrapping.as_mut_ptr()).is_null());
+        // freed: the block is gone (other tests use UMA at the same time, so not `u.used()`)
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, pages.as_mut_ptr()), 1);
+        assert!(!PHYS_BLOCKS.lock().unwrap().contains_key(&page_index(pages[0]).unwrap()));
+        assert!(MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, 4, pages.as_mut_ptr()).is_null());
+    }
+}
+
+#[test]
+fn free_physical_pages_unmarks_lazy_away_mapping() {
+    unsafe {
+        let Some(u) = crate::gpu::uma::get() else { return };
+        let mut n = 1usize;
+        let mut page = 0usize;
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, &mut page), 1);
+        let home = page_home(page).expect("page home");
+        if !u.is_sparse(home) {
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut page);
+            return;
+        }
+        let r = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_ne!(r, 0);
+        assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, &mut page) as usize, r);
+        assert!(!committed_page(r), "fresh page mapped into reservation starts lazy");
+        // Freeing the physical page directly must drop the lazy entry so `r` is not
+        // silently committed later by `lazy::ensure` or the VEH handler.
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut page), 1);
+        lazy::ensure(r, 4);
+        assert!(!committed_page(r), "freed away-mapped page must not remain in lazy::LAZY");
+        mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
+#[test]
+fn free_physical_pages_stale_lazy_mark_does_not_lose_reused_reservation_writes() {
+    unsafe {
+        let Some(u) = crate::gpu::uma::get() else { return };
+        let mut n = 2usize;
+        let mut pages = [0usize; 2];
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+        let home_a = page_home(pages[0]).expect("page A home");
+        let home_b = page_home(pages[1]).expect("page B home");
+        if !u.is_sparse(home_a) || !u.is_sparse(home_b) {
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr());
+            return;
+        }
+        let r = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_ne!(r, 0);
+
+        // 1. Map untouched page A away at `r` (marks `r` lazy), then free A directly.
+        assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, &mut pages[0]) as usize, r);
+        assert!(!committed_page(r));
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut pages[0]), 1);
+
+        // 2. Write page B at home, then map B away at `r` and overwrite at `r`.
+        assert_eq!(MapTitlePhysicalPages(home_b as *mut c_void, 1, 0, 4, &mut pages[1]) as usize, home_b);
+        *(home_b as *mut u32) = 0x1122_3344;
+        assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, &mut pages[1]) as usize, r);
+        assert_eq!(*(r as *const u32), 0x1122_3344);
+        *(r as *mut u32) = 0xCAFE_BABE;
+
+        // 3. Map B back home: `unmap_away(r)` must copy `r` back to `home_b` instead of
+        //    skipping the copy on a stale lazy mark left behind by A.
+        assert_eq!(MapTitlePhysicalPages(home_b as *mut c_void, 1, 0, 4, &mut pages[1]) as usize, home_b);
+        assert_eq!(*(home_b as *const u32), 0xCAFE_BABE, "stale lazy mark must not drop writes on B");
+
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut pages[1]), 1);
+        mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
+/// A read by page number that comes while its pages are being freed finds them gone; it does not
+/// read memory that is released meanwhile.
+#[test]
+fn a_read_by_page_number_waits_for_the_pages_being_freed() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return;
+        }
+        let (mut n, mut page) = (1usize, 0usize);
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, &mut page), 1);
+        assert!(write_physical_pages(&[page], 0, &[7; 16]));
+        let reader = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let r = reader.clone();
+        BEFORE_BLOCKS_GO.set(Some(Box::new(move || {
+            let (started, go) = std::sync::mpsc::channel();
+            *r.borrow_mut() = Some(std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let mut b = [0u8; 16];
+                read_physical_pages(&[page], 0, &mut b)
+            }));
+            go.recv().unwrap();
+            // (time for a read that does not wait; one that does needs none)
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        })));
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut page), 1);
+        let read = reader.borrow_mut().take().unwrap().join().unwrap();
+        assert!(!read, "the page was read while its block was going");
+    }
+}
+
+/// A page is unmapped while its home cannot be committed again: with UCL's ballast the home is
+/// got after all and has the page's bytes; without, the process ends instead of going on with
+/// a page that lost them. (In a process of its own: the ballast is one for all tests.)
+#[test]
+fn a_page_is_not_lost_when_its_home_cannot_be_committed() {
+    const CHILD: &str = "UCL_TEST_HOME_COMMIT_CHILD";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for (mode, code) in [("ballast", 0), ("spent", 0), ("none", lazy::COMMIT_FAILED_STATUS)] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::kernelx::tests::physical_pages::a_page_is_not_lost_when_its_home_cannot_be_committed", "--nocapture"])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.status.code(), Some(code), "{mode}: {out}\n{err}");
+        }
+        return;
+    };
+    unsafe {
+        let skipped = || std::process::exit(if mode == "ballast" || mode == "spent" { 0 } else { lazy::COMMIT_FAILED_STATUS });
+        if crate::gpu::uma::get().is_none() {
+            skipped();
+        }
+        let (mut n, mut page) = (1usize, 0usize);
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, &mut page), 1);
+        let home = page_home(page).unwrap();
+        if !lazy_home(home) {
+            skipped();
+        }
+        let r = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, &mut page) as usize, r);
+        *(r as *mut u32) = 0x1234_5678;
+        assert!(!committed_page(home), "a home is given back while its page is away");
+        let rec0 = crate::alloc_guard::recovered();
+        if mode == "ballast" {
+            assert!(crate::alloc_guard::set_ballast(PHYS_PAGE));
+        } else if mode == "spent" {
+            assert!(crate::alloc_guard::set_ballast(PHYS_PAGE));
+            assert!(crate::alloc_guard::release_ballast());
+        }
+        // Fail both `commit_cpu_with_away`'s initial try and its post-reclaim retry so
+        // recovery reaches `try_commit_with_ballast` (and ends the process in `"none"`).
+        lazy::FAIL_COMMITS.set(2);
+        let mut none = 0usize;
+        MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, &mut none);
+        assert!(mode == "ballast" || mode == "spent", "the page was unmapped with no memory for its home");
+        assert!(!crate::alloc_guard::ballast_held(), "freed for the home");
+        if mode == "spent" {
+            assert_eq!(lazy::FAIL_COMMITS.get(), 0);
+            assert_eq!(crate::alloc_guard::recovered(), rec0, "spent-ballast retry must not increment recovered");
+        }
+        assert!(committed_page(home));
+        assert_eq!(*(home as *const u32), 0x1234_5678);
+    }
+}
+
+/// A page mapped away from a home in a sparse window is committed once: the home gives its
+/// memory back while the page is away and has the page's contents again when it returns.
+#[test]
+fn a_page_away_from_home_is_committed_once() {
+    unsafe {
+        let Some(u) = crate::gpu::uma::get() else { return };
+        let mut n = 2usize;
+        let mut pages = [0usize; 2];
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+        let home = page_home(pages[1]).unwrap();
+        if !u.is_sparse(home) {
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr());
+            return;
+        }
+        assert!(!committed_page(home), "a sparse home is only reserved until it is used");
+        let mut never = [pages[0]];
+        let r0 = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_eq!(MapTitlePhysicalPages(r0 as *mut c_void, 1, 0, 4, never.as_mut_ptr()) as usize, r0);
+        assert_eq!(*(r0 as *const u32), 0, "a page never used reads as zeros");
+        assert!(!committed_page(home - PHYS_PAGE), "and its home stays reserved");
+        assert_eq!(MapTitlePhysicalPages(std::ptr::null_mut(), 2, 0, 4, pages.as_mut_ptr()) as usize + PHYS_PAGE, home);
+        *(home as *mut u32) = 0x1234_5678;
+        let r = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        let mut one = [pages[1]];
+        assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, one.as_mut_ptr()) as usize, r);
+        assert_eq!(*(r as *const u32), 0x1234_5678);
+        assert!(!committed_page(home), "the home is given back while the page is away");
+        *(r as *mut u32) = 0x9ABC_DEF0;
+        // back home (the whole allocation at its home): committed, with what was written away
+        let p = MapTitlePhysicalPages(std::ptr::null_mut(), 2, 0, 4, pages.as_mut_ptr()) as usize;
+        assert_eq!(p + PHYS_PAGE, home);
+        assert!(committed_page(home));
+        assert_eq!(*(home as *const u32), 0x9ABC_DEF0);
+        assert!(!committed_page(r), "the other address is decommitted");
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
+        mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+        mem::VirtualFree(r0 as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
+/// Fresh pages mapped into a reservation in one call are left lazy with a few VirtualQuery
+/// calls, not two per page (13 s under Wine for a title's 98,304 pages); a committed page
+/// among them is still told from the reserved ones.
+#[test]
+fn mapping_fresh_pages_does_not_query_each_page() {
+    const N: usize = 64;
+    unsafe {
+        let Some(u) = crate::gpu::uma::get() else { return };
+        let mut n = N;
+        let mut pages = [0usize; N];
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+        let home = page_home(pages[0]).unwrap();
+        if !u.is_sparse(home) {
+            FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr());
+            return;
+        }
+        let r = mem::VirtualAlloc(std::ptr::null(), N * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        let used = r + 3 * PHYS_PAGE;
+        assert!(!mem::VirtualAlloc(used as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+        *(used as *mut u32) = 0xABAB_ABAB;
+        let before = VIRTUAL_QUERIES.with(|q| q.get());
+        assert_eq!(MapTitlePhysicalPages(r as *mut c_void, N, 0, 4, pages.as_mut_ptr()) as usize, r);
+        let queries = VIRTUAL_QUERIES.with(|q| q.get()) - before;
+        assert!(queries <= 8, "{queries} VirtualQuery calls for {N} pages");
+        assert_eq!(*(used as *const u32), 0, "a committed page is told from the reserved ones: it is not left lazy");
+        assert!(!committed_page(r + 2 * PHYS_PAGE) && !committed_page(r + 4 * PHYS_PAGE), "the others are left lazy");
+        assert!(!committed_page(page_home(pages[N - 1]).unwrap()), "and their homes stay reserved");
+        assert_eq!(*((r + 4 * PHYS_PAGE) as *const u32), 0);
+        // back home: the pages left lazy are unmarked (a freed one stays marked, and the address
+        // is another test's later)
+        assert!(!MapTitlePhysicalPages(std::ptr::null_mut(), N, 0, 4, pages.as_mut_ptr()).is_null());
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
+        mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
+/// `XMemMapPhysicalPagesScatter` with no page array unmaps each address, as page 0 does (a
+/// retail game unmaps so while it streams; refused, it stopped on its own `int3`).
+#[test]
+fn scatter_without_pages_unmaps() {
+    unsafe {
+        let Some(_) = crate::gpu::uma::get() else { return };
+        let mut n = 2;
+        let mut pages = [0usize; 2];
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+        let r = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert!(r != 0);
+        let addrs = [r as *mut c_void, (r + PHYS_PAGE) as *mut c_void];
+        let mut ids = [pages[0] as u64, pages[1] as u64];
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, ids.as_mut_ptr()), 1);
+        (r as *mut u32).write_volatile(7);
+        ((r + PHYS_PAGE) as *mut u32).write_volatile(9);
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, std::ptr::null_mut()), 1, "no page array: unmapped, not refused");
+        for a in addrs {
+            assert!(!crate::gpu::shader::readable(a as usize, 4), "{a:p} still mapped");
+        }
+        // the pages kept what was written: mapped again, they read it
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, ids.as_mut_ptr()), 1);
+        assert_eq!(((r as *const u32).read_volatile(), ((r + PHYS_PAGE) as *const u32).read_volatile()), (7, 9));
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, std::ptr::null_mut()), 1);
+        // no addresses: the same answer with and without a page array
+        let mut none = [0u64; 1];
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 0, std::ptr::null_mut()), XMemMapPhysicalPagesScatter(addrs.as_ptr(), 0, none.as_mut_ptr()));
+        mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
+/// Pages mapped, half of them written, then all mapped again in one call – at another
+/// address or the same one: the written ones keep their contents. The first pages of the
+/// call are never-used (nothing to move), the ones after them are moved: what a run of
+/// the pages asked about before says is no longer true (the home they moved to is committed
+/// by now, the address they left decommitted).
+unsafe fn remap_keeps_what_was_written(same_address: bool) {
+    const N: usize = 8;
+    let Some(mut pages) = sparse_pages(N) else { return };
+    let r1 = mem::VirtualAlloc(std::ptr::null(), N * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+    let r2 = if same_address { r1 } else { mem::VirtualAlloc(std::ptr::null(), N * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize };
+    assert_eq!(MapTitlePhysicalPages(r1 as *mut c_void, N, 0, 4, pages.as_mut_ptr()) as usize, r1);
+    for i in N / 2..N {
+        *((r1 + i * PHYS_PAGE) as *mut u32) = 0x100 + i as u32;
+    }
+    assert_eq!(MapTitlePhysicalPages(r2 as *mut c_void, N, 0, 4, pages.as_mut_ptr()) as usize, r2);
+    for i in 0..N {
+        let want = if i >= N / 2 { 0x100 + i as u32 } else { 0 };
+        assert_eq!(*((r2 + i * PHYS_PAGE) as *const u32), want, "page {i} (same address: {same_address})");
+    }
+    // back home: the pages left lazy are unmarked (a freed one stays marked, and the address
+    // is another test's later)
+    assert!(!MapTitlePhysicalPages(std::ptr::null_mut(), N, 0, 4, pages.as_mut_ptr()).is_null());
+    assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
+    mem::VirtualFree(r1 as *mut c_void, 0, mem::MEM_RELEASE);
+    if !same_address {
+        mem::VirtualFree(r2 as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
+#[test]
+fn pages_mapped_again_at_another_address_keep_what_was_written() {
+    unsafe { remap_keeps_what_was_written(false) }
+}
+
+#[test]
+fn pages_mapped_again_at_the_same_address_keep_what_was_written() {
+    unsafe { remap_keeps_what_was_written(true) }
+}
+
+/// Pages never used, mapped again (they are only unmarked: memory is as it was) cost no
+/// more queries than the first time.
+#[test]
+fn mapping_lazy_pages_again_does_not_query_each_page() {
+    const N: usize = 64;
+    unsafe {
+        let Some(mut pages) = sparse_pages(N) else { return };
+        let r1 = mem::VirtualAlloc(std::ptr::null(), N * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        let r2 = mem::VirtualAlloc(std::ptr::null(), N * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_eq!(MapTitlePhysicalPages(r1 as *mut c_void, N, 0, 4, pages.as_mut_ptr()) as usize, r1);
+        for to in [r1, r2] {
+            let before = VIRTUAL_QUERIES.with(|q| q.get());
+            assert_eq!(MapTitlePhysicalPages(to as *mut c_void, N, 0, 4, pages.as_mut_ptr()) as usize, to);
+            let queries = VIRTUAL_QUERIES.with(|q| q.get()) - before;
+            assert!(queries <= 8, "{queries} VirtualQuery calls for {N} pages mapped again");
+        }
+        // back home: the pages left lazy are unmarked (a freed one stays marked, and the address
+        // is another test's later)
+        assert!(!MapTitlePhysicalPages(std::ptr::null_mut(), N, 0, 4, pages.as_mut_ptr()).is_null());
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
+        mem::VirtualFree(r1 as *mut c_void, 0, mem::MEM_RELEASE);
+        mem::VirtualFree(r2 as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
+/// `XMemMapPhysicalPagesScatter` against a model of physical pages: random scatters of
+/// pages to addresses (page 0: unmap), writes through the addresses and maps of the whole
+/// allocation at its home. After each step every page reads what was last written to it
+/// wherever it is mapped, a page never written reads zeros, and an address with no page is
+/// not committed.
+#[test]
+fn scatter_matches_a_model_of_physical_pages() {
+    unsafe {
+        let Some(_) = crate::gpu::uma::get() else { return };
+        const PAGES: usize = 24;
+        const SLOTS: usize = 32;
+        for seed in 1..=4u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move || {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            };
+            let mut n = PAGES;
+            let mut pages = [0usize; PAGES];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let r = mem::VirtualAlloc(std::ptr::null(), SLOTS * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            assert!(r != 0);
+            let slot = |s: usize| r + s * PHYS_PAGE;
+            // model: what each page holds (first and last dword), where it is (None: home)
+            let mut value = [(0u32, 0u32); PAGES];
+            let mut at: [Option<usize>; PAGES] = [None; PAGES];
+            let mut held: [Option<usize>; SLOTS] = [None; SLOTS];
+            let mut home: Option<usize> = None;
+            let read = |a: usize| ((a as *const u32).read_volatile(), ((a + PHYS_PAGE - 4) as *const u32).read_volatile());
+            for step in 0..600 {
+                match next() % 8 {
+                    // a scatter of 1–4 (slot, page or none)
+                    0..=3 => {
+                        let k = 1 + (next() % 4) as usize;
+                        let mut addrs = Vec::new();
+                        let mut ids = Vec::new();
+                        for _ in 0..k {
+                            let s = (next() % SLOTS as u64) as usize;
+                            let p = if next() % 5 == 0 { None } else { Some((next() % PAGES as u64) as usize) };
+                            addrs.push(slot(s) as *mut c_void);
+                            ids.push(p.map_or(0, |p| pages[p] as u64));
+                            // model, in call order: what the slot held goes home; the page leaves
+                            // where it was
+                            if let Some(q) = held[s].take() {
+                                at[q] = None;
+                            }
+                            if let Some(p) = p {
+                                if let Some(old) = at[p].take() {
+                                    held[old] = None;
+                                }
+                                at[p] = Some(s);
+                                held[s] = Some(p);
+                            }
+                        }
+                        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), k, ids.as_mut_ptr()), 1, "seed {seed} step {step}");
+                    }
+                    // a write through a mapped slot
+                    4..=6 => {
+                        let s = (next() % SLOTS as u64) as usize;
+                        if let Some(p) = held[s] {
+                            let v = ((next() as u32) | 1, (next() as u32) | 1);
+                            (slot(s) as *mut u32).write_volatile(v.0);
+                            ((slot(s) + PHYS_PAGE - 4) as *mut u32).write_volatile(v.1);
+                            value[p] = v;
+                        }
+                    }
+                    // the whole allocation at its home: every page leaves its slot
+                    _ => {
+                        let h = MapTitlePhysicalPages(std::ptr::null_mut(), PAGES, 0, 4, pages.as_mut_ptr()) as usize;
+                        assert!(h != 0);
+                        home = Some(h);
+                        at = [None; PAGES];
+                        held = [None; SLOTS];
+                        for (p, &v) in value.iter().enumerate() {
+                            assert_eq!(read(h + p * PHYS_PAGE), v, "seed {seed} step {step}: page {p} at home");
+                        }
+                    }
+                }
+                for s in 0..SLOTS {
+                    match held[s] {
+                        Some(p) => assert_eq!(read(slot(s)), value[p], "seed {seed} step {step}: page {p} at slot {s}"),
+                        None => assert!(!committed_page(slot(s)), "seed {seed} step {step}: slot {s} has no page but is committed"),
+                    }
+                }
+            }
+            let _ = home;
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), PAGES, pages.as_mut_ptr()), 1);
+            mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+}
+
+/// A home a page went back to in a call, then decommitted in the same call because another
+/// page was mapped at that address and unmapped again, is not taken as committed: mapping
+/// its page away does not read decommitted memory.
+#[test]
+fn a_home_decommitted_in_the_same_call_is_asked_again() {
+    unsafe {
+        let Some(_) = crate::gpu::uma::get() else { return };
+        let mut n = 2usize;
+        let mut pages = [0usize; 2];
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+        let (p, q) = (pages[0], pages[1]);
+        let h = page_home(p).unwrap();
+        let r = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        let (s, t) = (r as *mut c_void, (r + PHYS_PAGE) as *mut c_void);
+        let mut one = [p as u64];
+        assert_eq!(XMemMapPhysicalPagesScatter(&s, 1, one.as_mut_ptr()), 1);
+        *(s as *mut u32) = 7;
+        // one call: p home (h holds it), q at h, h unmapped (decommitted), p to t
+        let at = [s, h as *mut c_void, h as *mut c_void, t];
+        let mut ids = [0, q as u64, 0, p as u64];
+        assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 4, ids.as_mut_ptr()), 1);
+        // (t reads: committed, or committed on first use)
+        let _ = (t as *const u32).read_volatile();
+        assert!(!committed_page(s as usize));
+        let mut none = [0u64, 0];
+        let both = [s, t];
+        assert_eq!(XMemMapPhysicalPagesScatter(both.as_ptr(), 2, none.as_mut_ptr()), 1);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
+        mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}

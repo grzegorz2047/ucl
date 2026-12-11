@@ -1,0 +1,216 @@
+use super::*;
+
+#[test]
+fn the_dsp_connects_and_takes_commands() {
+    unsafe {
+        let mut h = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(0, 0, 0, 0x80, 1, &mut h), S_OK);
+        assert!(!h.is_null());
+        assert_eq!(XDspActivate(h, 0, 0, 0), S_OK);
+        assert_eq!(XDspSubmitCommand(h, 1, 2, 3), S_OK);
+        assert_eq!(XDspDeactivate(h, 0, 0, 0), S_OK);
+        assert_eq!(XDspDisconnect(h), S_OK);
+        assert_eq!(XDspSubmitCommand(std::ptr::null_mut(), 0, 0, 0), E_INVALIDARG);
+    }
+}
+
+#[test]
+fn apu_memory_maps_both_ways() {
+    unsafe {
+        let (mut va, mut apu) = (std::ptr::null_mut(), 0u32);
+        assert_eq!(ApuAlloc(&mut va, &mut apu, 0x3000, 0x2_0000, 0), S_OK);
+        assert_eq!(va as usize % 0x2_0000, 0, "alignment above 64 KiB");
+        assert_eq!(ApuMapApuAddress(apu + 0x10) as usize, va as usize + 0x10);
+        let mut again = 0u32;
+        assert_eq!(ApuMapVirtualAddress(&mut again, (va as usize + 0x20) as *mut c_void, 4), S_OK);
+        assert_eq!(again, apu + 0x20);
+        assert_eq!(ApuFree(va), S_OK);
+        assert!(ApuMapApuAddress(apu).is_null());
+    }
+}
+
+#[test]
+fn channel_acknowledges_and_ticks() {
+    let t0 = Instant::now();
+    let mut c = Channel::default();
+    assert!(!c.submit(7), "not connected yet");
+    c.connect(t0);
+    assert!(c.submit(7));
+    assert!(c.submit(0), "id 0: no message");
+    assert_eq!(c.count(t0), 1);
+    assert_eq!(c.pop(t0), Some(Message { kind: MSG_COMMAND_DONE, id: 7, ..Default::default() }));
+    assert_eq!(c.pop(t0), None, "no frame due yet");
+    let later = t0 + FRAME * 3;
+    assert_eq!(c.pop(later).map(|m| m.kind), Some(MSG_AUDIO_FRAME));
+    c.disconnect();
+    assert_eq!(c.pop(later).map(|m| m.kind), Some(MSG_DISCONNECTED));
+}
+
+#[test]
+fn reconnect_drops_messages_queued_for_the_old_channel() {
+    let t0 = Instant::now();
+    let mut c = Channel::default();
+    c.connect(t0);
+    c.disconnect(); // queues MSG_DISCONNECTED; the title never pops it
+    c.connect(t0);
+    assert_eq!(c.pop(t0), None, "the stale disconnect must not surface on the new channel");
+    let later = t0 + FRAME * 3;
+    assert_eq!(c.pop(later).map(|m| m.kind), Some(MSG_AUDIO_FRAME));
+}
+
+#[test]
+fn decoder_returns_silence() {
+    unsafe {
+        let input = XApuConnectInput { process: 1, streams: 2, commands_per_stream: 4, data_bytes: 0, frames_per_output: 256, options: 0 };
+        let mut out = XApuConnectOutput { data: std::ptr::null_mut(), ready: std::ptr::null_mut() };
+        let mut h = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut out, &mut h), S_OK);
+        let mut buf = vec![0xAAu8; 4096];
+        let p = XApuProcess {
+            id: XApuCommand { kind: XAPU_PROCESS, stream: 1, sequence: 1, options: 0, context: std::ptr::null_mut() },
+            ramp: 0.0,
+            pitch: 1.0,
+            first_frame: 0,
+            frames: 0,
+            input_bytes: 0,
+            input: std::ptr::null_mut(),
+            output_bytes: buf.len() as u32,
+            output: buf.as_mut_ptr() as *mut c_void,
+        };
+        let mut n = 0;
+        assert_eq!(XApuEnqueueCommand(h, &p as *const _ as *const XApuCommand, &mut n), S_OK);
+        assert_eq!(n, 1);
+        assert_eq!(XApuGetResultCount(h, std::ptr::null_mut()), 1);
+        let mut r: XApuResult = std::mem::zeroed();
+        assert_eq!(XApuDequeueResult(h, &mut r), S_OK);
+        let frames = r.frames;
+        assert_eq!(frames, 256, "frames_per_output, stereo floats");
+        assert!(buf[..256 * 8].iter().all(|&b| b == 0) && buf[256 * 8] == 0xAA);
+        assert_eq!(XApuDequeueResult(h, &mut r), XAPU_NO_RESULTS);
+        assert_eq!(XApuDisconnect(h), S_OK);
+    }
+}
+
+#[test]
+fn apu_address_prevents_overflow_overlap_and_rejects_null_va() {
+    // u32::MAX cannot fit within [APU_BASE, 4 GiB) without wrapping.
+    let mut apu = Apu { regions: Vec::new(), next: 0x1000_0000 };
+    assert_eq!(apu.address(0x1_0000_0000, u32::MAX, false), None);
+
+    // Near the 4 GiB boundary: a region that would cross u32::MAX wraps to APU_BASE without
+    // overlapping an existing live region at APU_BASE.
+    let first = apu.address(0x2_0000_0000, 0x2000, false).unwrap();
+    assert_eq!(first, 0x1000_0000);
+    apu.next = 0xFFFF_F000;
+    let second = apu.address(0x3_0000_0000, 0x2000, false).unwrap();
+    assert_eq!(second, 0x1000_2000, "wrapped range must skip past live region at APU_BASE");
+
+    // Owned allocation must register its own entry even if an unowned mapping covers the VA.
+    let owned = apu.address(0x2_0000_0000, 0x1000, true).unwrap();
+    assert_ne!(owned, first);
+    assert!(apu.regions.iter().any(|r| r.apu == owned && r.owned));
+
+    unsafe {
+        let mut out = 0xDEAD_BEEFu32;
+        assert_eq!(ApuMapVirtualAddress(&mut out, std::ptr::null_mut(), 16), E_INVALIDARG);
+        assert_eq!(out, 0xDEAD_BEEF);
+    }
+}
+
+#[test]
+fn shape_contexts_overflow_and_partial_failure_roll_back() {
+    unsafe {
+        // Overflow on counts[1] * CONTEXT_BYTES fails cleanly without allocating slot 0.
+        let mut c = ShapeContexts {
+            counts: [4, u32::MAX / CONTEXT_BYTES + 1, 0, 0, 0],
+            reserved: 0,
+            contexts: [0x1234 as *mut c_void; 5],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut c), E_OUTOFMEMORY);
+        assert!(c.contexts.iter().all(|p| p.is_null()));
+
+        // Partial failure after slot 0 allocated via real ApuAlloc rolls back slot 0.
+        let mut first_apu = 0u32;
+        let mut c2 = ShapeContexts {
+            counts: [4, 4, 0, 0, 0],
+            reserved: 0,
+            contexts: [0x1234 as *mut c_void; 5],
+        };
+        let hr = allocate_shape_contexts_with(&mut c2, |idx, bytes| {
+            if idx == 0 {
+                let mut va = std::ptr::null_mut();
+                let hr = ApuAlloc(&mut va, &mut first_apu, bytes, 256, 0);
+                assert_eq!(hr, S_OK);
+                Ok(va)
+            } else {
+                Err(E_OUTOFMEMORY)
+            }
+        });
+        assert_eq!(hr, E_OUTOFMEMORY);
+        assert!(c2.contexts.iter().all(|p| p.is_null()));
+        assert!(ApuMapApuAddress(first_apu).is_null(), "slot 0 must be freed on rollback");
+
+        // Success followed by a failed replacement preserves the live allocation;
+        // a subsequent successful replacement frees the prior allocation cleanly.
+        let mut c3 = ShapeContexts { counts: [2, 0, 0, 0, 0], reserved: 0, contexts: [std::ptr::null_mut(); 5] };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut c3), S_OK);
+        let old_va = c3.contexts[0];
+        assert!(!old_va.is_null());
+        let mut old_apu = 0u32;
+        assert_eq!(ApuMapVirtualAddress(&mut old_apu, old_va, 128), S_OK);
+
+        let mut failed_replace = ShapeContexts { counts: [4, 0, 0, 0, 0], reserved: 0, contexts: [std::ptr::null_mut(); 5] };
+        assert_eq!(allocate_shape_contexts_with(&mut failed_replace, |_, _| Err(E_OUTOFMEMORY)), E_OUTOFMEMORY);
+        assert_eq!(ApuMapApuAddress(old_apu), old_va, "failed replacement must preserve prior live allocation");
+
+        let mut c4 = ShapeContexts { counts: [3, 0, 0, 0, 0], reserved: 0, contexts: [std::ptr::null_mut(); 5] };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut c4), S_OK);
+        assert!(!c4.contexts[0].is_null());
+        assert!(ApuMapApuAddress(old_apu).is_null(), "prior SHAPE context allocation must be freed on replace");
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+}
+
+#[test]
+fn xapu_connect_returns_oom_and_cleans_up_on_failure() {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_FREE};
+    unsafe {
+        let input = XApuConnectInput { process: 1, streams: 2, commands_per_stream: 4, data_bytes: 0x1000, frames_per_output: 256, options: 8 };
+        let sentinel = 0x1234 as *mut c_void;
+
+        // Data allocation failure returns E_OUTOFMEMORY and clears output + handle.
+        let mut out = XApuConnectOutput { data: sentinel, ready: sentinel };
+        let mut h = sentinel;
+        let hr = xapu_connect_with(&input, &mut out, &mut h, |_, _| None, || unreachable!());
+        assert_eq!(hr, E_OUTOFMEMORY);
+        assert!(h.is_null());
+        assert!({ out.data }.is_null() && { out.ready }.is_null());
+
+        // Event creation failure frees the allocated data buffer and returns E_OUTOFMEMORY.
+        let mut out2 = XApuConnectOutput { data: sentinel, ready: sentinel };
+        let mut h2 = sentinel;
+        let mut allocated_ptr = 0usize;
+        let mut event_attempted = false;
+        let hr2 = xapu_connect_with(
+            &input,
+            &mut out2,
+            &mut h2,
+            |sz, al| {
+                let p = alloc_aligned(sz, al);
+                allocated_ptr = p.unwrap_or(0);
+                p
+            },
+            || {
+                event_attempted = true;
+                0
+            },
+        );
+        assert_eq!(hr2, E_OUTOFMEMORY);
+        assert!(allocated_ptr != 0 && event_attempted);
+        assert!(h2.is_null());
+        assert!({ out2.data }.is_null() && { out2.ready }.is_null());
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        assert_ne!(VirtualQuery(allocated_ptr as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()), 0);
+        assert_eq!(mbi.State, MEM_FREE, "data buffer must be released when event creation fails");
+    }
+}

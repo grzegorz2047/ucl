@@ -1,0 +1,114 @@
+use super::*;
+const GIB: u64 = 1 << 30;
+
+#[test]
+fn big_compiles_follow_the_commit_left_over_the_reserve() {
+    let each = BIG_COMPILE_COMMIT;
+    // 20 GiB free, 6 GiB reserved: nine at 1.5 GiB each, ten with a bind waiting
+    assert_eq!(big_slots(1, false, Some(20 * GIB), 6 * GIB, each, 31), 9);
+    assert_eq!(big_slots(2, true, Some(20 * GIB), 6 * GIB, each, 31), 10);
+    // the compile threads cap it
+    assert_eq!(big_slots(1, false, Some(200 * GIB), 6 * GIB, each, 15), 15);
+    // short of commit, or not known: one and two, as before
+    assert_eq!(big_slots(1, false, Some(7 * GIB), 6 * GIB, each, 31), 1);
+    assert_eq!(big_slots(2, true, Some(7 * GIB), 6 * GIB, each, 31), 2);
+    assert_eq!(big_slots(1, false, None, 6 * GIB, each, 31), 1);
+    assert_eq!(big_slots(2, true, None, 6 * GIB, each, 31), 2);
+}
+
+#[test]
+fn big_compiles_are_capped_by_physical_ram_not_pagefile_unless_disabled() {
+    let each = BIG_COMPILE_COMMIT;
+
+    // Kill-switch parser.
+    assert!(parse_ram_cap_enabled(None));
+    assert!(parse_ram_cap_enabled(Some("1")));
+    assert!(!parse_ram_cap_enabled(Some("0")));
+    assert!(!parse_ram_cap_enabled(Some(" false ")));
+    assert!(!parse_ram_cap_enabled(Some("OFF")));
+
+    // 16 GiB RAM with huge 48 GiB pagefile (25 GiB commit free, 2 GiB avail phys):
+    // legacy (ram_cap=false) explodes to 12/13; ram_cap=true holds strictly to 1 bg / 2 wanted.
+    assert_eq!(big_slots_with_ram(1, false, Some(25 * GIB), Some((16 * GIB, 2 * GIB)), 6 * GIB, each, 15, false), 12);
+    assert_eq!(big_slots_with_ram(2, true, Some(25 * GIB), Some((16 * GIB, 2 * GIB)), 6 * GIB, each, 15, false), 13);
+    assert_eq!(big_slots_with_ram(1, false, Some(25 * GIB), Some((16 * GIB, 2 * GIB)), 6 * GIB, each, 15, true), 1);
+    assert_eq!(big_slots_with_ram(2, true, Some(25 * GIB), Some((16 * GIB, 2 * GIB)), 6 * GIB, each, 15, true), 2);
+
+    // 16 GiB RAM even at cold boot with 11 GiB avail phys is still tier-capped to 1 bg / 2 wanted.
+    assert_eq!(big_slots_with_ram(1, false, Some(35 * GIB), Some((16 * GIB, 11 * GIB)), 6 * GIB, each, 15, true), 1);
+    assert_eq!(big_slots_with_ram(2, true, Some(35 * GIB), Some((16 * GIB, 11 * GIB)), 6 * GIB, each, 15, true), 2);
+
+    // 32 GiB RAM with ample free RAM caps at 2 bg / 3 wanted; under tight RAM (4 GiB) drops to 1 / 2.
+    assert_eq!(big_slots_with_ram(1, false, Some(40 * GIB), Some((32 * GIB, 18 * GIB)), 6 * GIB, each, 15, true), 2);
+    assert_eq!(big_slots_with_ram(2, true, Some(40 * GIB), Some((32 * GIB, 18 * GIB)), 6 * GIB, each, 15, true), 3);
+    assert_eq!(big_slots_with_ram(1, false, Some(40 * GIB), Some((32 * GIB, 4 * GIB)), 6 * GIB, each, 15, true), 1);
+    assert_eq!(big_slots_with_ram(2, true, Some(40 * GIB), Some((32 * GIB, 4 * GIB)), 6 * GIB, each, 15, true), 2);
+
+    // 64 GiB RAM scales freely by min(commit_free, avail_phys) up to compile threads.
+    assert_eq!(big_slots_with_ram(1, false, Some(50 * GIB), Some((64 * GIB, 30 * GIB)), 6 * GIB, each, 15, true), 15);
+    assert_eq!(big_slots_with_ram(1, false, Some(50 * GIB), Some((64 * GIB, 12 * GIB)), 6 * GIB, each, 15, true), 4);
+}
+
+#[test]
+fn bulk_phase_expands_wanted_huge_slots_bounded_by_commit_headroom_and_ram_tier() {
+    let each = BIG_COMPILE_COMMIT;
+    let phys16 = Some((16 * GIB, 1 * GIB));
+
+    // Gameplay / Idle (`bulk=false`): strictly capped at 2 on 16 GiB RAM.
+    assert_eq!(big_slots_for_phase(2, true, Some(14 * GIB), phys16, 6 * GIB, each, 12, true, false, 12), 2);
+
+    // BulkCompile (`bulk=true`) + wanted on 12-thread / 16 GiB RAM with 14 GiB commit free:
+    // (14 - 4) / 1.5 = 6, capped at bulk_ram_tier_big_cap(16 GiB, 12) = 4.
+    assert_eq!(big_slots_for_phase(2, true, Some(14 * GIB), phys16, 6 * GIB, each, 12, true, true, 12), 4);
+
+    // Tight commit (7 GiB free -> (7 - 4) / 1.5 = 2) throttles back down to 2 so it cannot OOM.
+    assert_eq!(big_slots_for_phase(2, true, Some(7 * GIB), phys16, 6 * GIB, each, 12, true, true, 12), 2);
+    assert_eq!(big_slots_for_phase(2, true, Some(9 * GIB), phys16, 6 * GIB, each, 12, true, true, 12), 3);
+
+    // Non-wanted builds stay at 1 even in BulkCompile.
+    assert_eq!(big_slots_for_phase(1, false, Some(14 * GIB), phys16, 6 * GIB, each, 12, true, true, 12), 1);
+
+    // 32 GiB RAM + 12 cores can reach up to 6 slots in BulkCompile when commit allows.
+    assert_eq!(
+        big_slots_for_phase(2, true, Some(20 * GIB), Some((32 * GIB, 4 * GIB)), 6 * GIB, each, 12, true, true, 12),
+        6
+    );
+}
+
+#[test]
+fn cached_blob_slots_expand_in_bulk_phase_and_step_down_under_memory_pressure() {
+    const MIB: u64 = 1 << 20;
+    // Gameplay / Idle scales with live memory headroom: (4, 5) ample, (3, 4) moderate, (1, 2) tight.
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(8 * GIB), Some(20 * GIB)), (4, 5));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(1600 * MIB), Some(4 * GIB)), (3, 4));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(900 * MIB), Some(14 * GIB)), (1, 2));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, None, None), (1, 2));
+
+    // BulkCompile with ample physical RAM (>= 2 GiB) and commit (>= 6 GiB):
+    // scales to (6, 8) on a 16-thread CPU and (4, 6) on a 12-thread CPU.
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(2 * GIB), Some(8 * GIB)), (6, 8));
+    assert_eq!(cached_blob_slots_for_phase(true, 12, Some(3 * GIB), Some(10 * GIB)), (4, 6));
+
+    // Moderate headroom (>= 1.5 GiB phys, >= 2 GiB commit) steps down to (4, 5).
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(1600 * MIB), Some(4 * GIB)), (4, 5));
+
+    // Low RAM (< 1.5 GiB phys) or tight commit (< 2 GiB) or unknown tightens to (1, 2) to prevent
+    // driver-global lock convoys under memory pressure.
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(1024 * MIB), Some(14 * GIB)), (1, 2));
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(4 * GIB), Some(1 * GIB)), (1, 2));
+    assert_eq!(cached_blob_slots_for_phase(true, 16, None, None), (1, 2));
+
+    // 2 GiB / 3 GiB hysteresis latches throttle below 2 GiB and releases only at >= 3 GiB.
+    assert!(update_cached_blob_ram_throttle(false, Some(1900 * MIB), Some(10 * GIB)));
+    assert!(update_cached_blob_ram_throttle(false, Some(4 * GIB), Some(1900 * MIB)));
+    assert!(update_cached_blob_ram_throttle(true, Some(2500 * MIB), Some(10 * GIB)));
+    assert!(!update_cached_blob_ram_throttle(true, Some(3 * GIB), Some(3 * GIB)));
+    assert_eq!(cached_blob_slots_with_throttle(true, 16, Some(2500 * MIB), Some(10 * GIB), true), (1, 2));
+
+    // Effective cap disables the +1 blocked emergency overflow when `allow_blocked_overflow` is
+    // false (throttled `SlotsMode::CachedBlob`), while preserving it for unthrottled/cold lanes.
+    assert_eq!(effective_slot_cap(1, 2, false, false, false), 1);
+    assert_eq!(effective_slot_cap(1, 2, false, false, true), 2);
+    assert_eq!(effective_slot_cap(1, 2, false, true, true), 2, "throttled cached blob must not overflow +1");
+    assert_eq!(effective_slot_cap(1, 2, true, true, true), 3, "unthrottled / cold lanes retain +1 blocked slot");
+}

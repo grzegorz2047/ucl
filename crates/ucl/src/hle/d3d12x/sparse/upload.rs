@@ -1,0 +1,1595 @@
+//! Chunk hashing, dirty-page scanning, upload staging ring/slots, zero clears, scatter uploads, and upload wait tickets.
+
+use super::*;
+
+pub(super) struct UploadSlot {
+    pub(super) alloc: ID3D12CommandAllocator,
+    pub(super) list: ID3D12GraphicsCommandList,
+    pub(super) fence_val: u64,
+    /// `UCL_DRIVER_REMOVAL_DUMP`: what the open list holds, for the submit ring (empty when off)
+    pub(super) tally: super::super::sparse_submit_ring::Tally,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SubmitResult {
+    Submitted,
+    NotSubmitted,
+    Unordered,
+}
+
+pub(super) enum UploadStep {
+    Done(PreparationOutcome),
+    Wait(WaitTicket),
+}
+
+pub(super) enum BeginSlot {
+    Ready(usize),
+    Wait(WaitTicket),
+    RetryRequired,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WaitKind {
+    Slot { index: usize, next_slot: usize, fence: u64 },
+    Ring { front: (u64, u64), write: u64, submitted: u64, free: u64 },
+}
+
+pub(super) struct WaitTicket {
+    pub(super) state_generation: u64,
+    pub(super) mapping_epoch: u64,
+    pub(super) dev: ID3D12Device,
+    pub(super) fence: ID3D12Fence,
+    pub(super) target: u64,
+    pub(super) kind: WaitKind,
+}
+
+impl Drop for UploadSlot {
+    fn drop(&mut self) {
+        super::super::submit_markers::forget_list(self.list.as_raw());
+    }
+}
+
+const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+const K2: u64 = 0x94D0_49BB_1331_11EB;
+const K3: u64 = 0x243F_6A88_85A3_08D3;
+
+/// 4-way parallel hash over 8 `u64` words (64 bytes): breaks serial multiply latency chain.
+#[inline(always)]
+const fn hash_words(w: [u64; 8]) -> u64 {
+    let a = (w[0] ^ K3).wrapping_mul(K0) ^ w[4].wrapping_mul(K1);
+    let b = (w[1] ^ K0).wrapping_mul(K1) ^ w[5].wrapping_mul(K2);
+    let c = (w[2] ^ K1).wrapping_mul(K2) ^ w[6].wrapping_mul(K3);
+    let d = (w[3] ^ K2).wrapping_mul(K3) ^ w[7].wrapping_mul(K0);
+    let h = a.rotate_left(27).wrapping_add(b.rotate_left(13)) ^ c.rotate_left(41).wrapping_add(d.rotate_left(53));
+    h.wrapping_mul(K0) ^ (h >> 32)
+}
+
+pub(super) const ZERO_HASH: u64 = hash_words([0; 8]);
+pub(super) const ZERO_HASHES: [u64; CHUNKS] = [ZERO_HASH; CHUNKS];
+
+#[inline(always)]
+fn read_chunk_words(c: &[u8]) -> [u64; 8] {
+    debug_assert_eq!(c.len(), CHUNK);
+    let p = c.as_ptr() as *const [u8; 8];
+    unsafe {
+        [
+            u64::from_le_bytes(p.add(0).read_unaligned()),
+            u64::from_le_bytes(p.add(1).read_unaligned()),
+            u64::from_le_bytes(p.add(2).read_unaligned()),
+            u64::from_le_bytes(p.add(3).read_unaligned()),
+            u64::from_le_bytes(p.add(4).read_unaligned()),
+            u64::from_le_bytes(p.add(5).read_unaligned()),
+            u64::from_le_bytes(p.add(6).read_unaligned()),
+            u64::from_le_bytes(p.add(7).read_unaligned()),
+        ]
+    }
+}
+
+/// hash of 64 bytes
+#[inline(always)]
+pub(super) fn chunk_hash(c: &[u8]) -> u64 {
+    hash_words(read_chunk_words(c))
+}
+
+#[inline(always)]
+pub(super) fn push_run(out: &mut Vec<(usize, usize)>, addr: usize, len: usize) {
+    match out.last_mut() {
+        Some(last) if last.0 + last.1 == addr => last.1 += len,
+        _ => out.push((addr, len)),
+    }
+}
+
+/// Land GPU bytes in one CPU page, 64-byte chunk by chunk. A chunk still matching `sent` has
+/// no newer CPU write and may be replaced; a changed chunk keeps its CPU bytes and its old hash,
+/// so the next write-watch look uploads it. With `gpu_written`, `src` is bytes the GPU's own
+/// commands wrote: they land in a changed chunk too (the CPU wrote other bytes of it, such as the
+/// cells a wait before the write watched), and its old hash still makes the next look upload the
+/// whole chunk, the GPU's bytes with the CPU's. The hash check and copy are not atomic against a
+/// concurrent CPU store: callers rely on the title's fence discipline to exclude stores to the
+/// same bytes while its synchronous copy-back lands. Whether it wrote any (`State::own_pages`).
+pub(super) fn land_page(slot: &mut Option<Box<[u64; CHUNKS]>>, page: &mut [u8], at: usize, src: &[u8], gpu_written: bool) -> bool {
+    debug_assert_eq!(page.len(), PAGE);
+    debug_assert!(at + src.len() <= page.len());
+    let sent = slot.get_or_insert_with(|| Box::new(ZERO_HASHES));
+    let end = at + src.len();
+    let mut offset = at;
+    let mut wrote = false;
+    while offset < end {
+        let chunk = offset / CHUNK;
+        let chunk_start = chunk * CHUNK;
+        let copy_end = ((chunk + 1) * CHUNK).min(end);
+        let source = offset - at;
+        if chunk_hash(&page[chunk_start..chunk_start + CHUNK]) == sent[chunk] {
+            page[offset..copy_end].copy_from_slice(&src[source..source + copy_end - offset]);
+            sent[chunk] = chunk_hash(&page[chunk_start..chunk_start + CHUNK]);
+            wrote = true;
+        } else if gpu_written {
+            page[offset..copy_end].copy_from_slice(&src[source..source + copy_end - offset]);
+            wrote = true;
+        }
+        offset = copy_end;
+    }
+    wrote
+}
+
+/// `State::own_pages` keeps this many pages at most (a look's worth)
+pub(super) const OWN_PAGES_MAX: usize = 1 << 16;
+
+thread_local! {
+    /// `UCL_LOOK_STATS=2`: the next `before_execute` on this thread follows a look (`note_look`)
+    pub(super) static LOOKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The submit about to call `before_execute` on this thread looked for CPU writes
+/// (`UCL_LOOK_STATS=2`): UCL's own writes since the look before are counted against it.
+pub(in crate::hle::d3d12x) fn note_look() {
+    LOOKED.with(|l| l.set(true));
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HashUpdate {
+    pub(super) at: usize,
+    pub(super) hash: u64,
+}
+
+pub(super) const MAX_BATCH_HASH_UPDATES: usize = STAGING / CHUNK;
+
+/// One synchronously-recorded dirty upload batch. The slot, ring rollback point, and unpublished
+/// hash plan move together so a failed submission cannot publish bytes that have no fence receipt.
+pub(super) struct PreparedDirtyBatch {
+    pub(super) slot: usize,
+    pub(super) ring_start: u64,
+    pub(super) updates: Vec<HashUpdate>,
+}
+
+impl PreparedDirtyBatch {
+    pub(super) fn new(slot: usize, ring_start: u64) -> Self {
+        Self { slot, ring_start, updates: Vec::new() }
+    }
+
+    pub(super) fn reopen(mut self, slot: usize, ring_start: u64) -> Self {
+        debug_assert!(self.updates.is_empty());
+        self.slot = slot;
+        self.ring_start = ring_start;
+        self
+    }
+
+    pub(super) fn hash_plan_would_overflow(&self, bytes: usize) -> bool {
+        batch_hash_plan_would_overflow(self.updates.len(), bytes)
+    }
+
+    pub(super) fn append_hashes(&mut self, at: usize, bytes: &[u8]) {
+        append_hash_updates(at, bytes, &mut self.updates);
+    }
+
+    pub(super) fn clear_after_submit(&mut self) {
+        self.updates.clear();
+    }
+}
+
+pub(super) fn batch_hash_plan_would_overflow(current: usize, bytes: usize) -> bool {
+    bytes / CHUNK > MAX_BATCH_HASH_UPDATES.saturating_sub(current)
+}
+
+/// Plan changed 64-byte chunk runs in a 4 KiB page without publishing their hashes. The hashes
+/// become `sent` only after the corresponding upload has a durable queue-fence receipt.
+/// This keeps the fresh-zero-page fast path allocation-free.
+#[inline]
+pub(super) fn scan_page(
+    page: &[u8],
+    pg: usize,
+    slot: &Option<Box<[u64; CHUNKS]>>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if let Some(sent) = slot.as_deref() {
+        for (k, c) in page.chunks_exact(CHUNK).enumerate() {
+            let h = chunk_hash(c);
+            if h == sent[k] {
+                continue;
+            }
+            push_run(out, pg + k * CHUNK, CHUNK);
+        }
+        return;
+    }
+    // Page has never had non-zero data sent: skip zero chunks with a cheap OR-reduction and
+    // allocate the hash array only if at least one chunk is non-zero.
+    let mut chunks = page.chunks_exact(CHUNK).enumerate();
+    while let Some((k, c)) = chunks.next() {
+        let w = read_chunk_words(c);
+        if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0 {
+            continue;
+        }
+        let h = hash_words(w);
+        if h == ZERO_HASH {
+            continue;
+        }
+        push_run(out, pg + k * CHUNK, CHUNK);
+        for (k2, c2) in chunks {
+            let h2 = chunk_hash(c2);
+            if h2 == ZERO_HASH {
+                continue;
+            }
+            push_run(out, pg + k2 * CHUNK, CHUNK);
+        }
+        break;
+    }
+}
+
+pub(super) fn append_hash_updates(at: usize, bytes: &[u8], updates: &mut Vec<HashUpdate>) {
+    debug_assert_eq!(at % CHUNK, 0);
+    debug_assert_eq!(bytes.len() % CHUNK, 0);
+    debug_assert!(updates.len() + bytes.len() / CHUNK <= MAX_BATCH_HASH_UPDATES);
+    updates.extend(bytes.chunks_exact(CHUNK).enumerate().map(|(i, chunk)| HashUpdate {
+        at: at + i * CHUNK,
+        hash: chunk_hash(chunk),
+    }));
+}
+
+pub(super) fn publish_hash_updates(mapped: &mut FxHashMap<usize, TileEntry>, updates: &[HashUpdate]) {
+    for update in updates {
+        let tile = update.at & !(TILE - 1);
+        let Some(entry) = mapped.get_mut(&tile) else { continue };
+        let page = update.at & !(PAGE - 1);
+        let index = (page - tile) / PAGE;
+        let chunk = (update.at - page) / CHUNK;
+        if entry.holes & (1u16 << index) != 0 {
+            continue;
+        }
+        if update.hash == ZERO_HASH && entry.sent[index].is_none() {
+            continue;
+        }
+        entry.sent[index].get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = update.hash;
+    }
+}
+
+/// The byte ranges (offset, length) of `page` whose 64-byte chunks differ from `sent`
+/// (updated to the page's chunks).
+pub fn changed_chunks(page: &[u8], sent: &mut [u64; CHUNKS]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (k, c) in page.chunks_exact(CHUNK).enumerate() {
+        let h = chunk_hash(c);
+        if h == sent[k] {
+            continue;
+        }
+        sent[k] = h;
+        push_run(&mut out, k * CHUNK, CHUNK);
+    }
+    out
+}
+
+/// Plan a contiguous sub-allocation `(aligned_pos, chunk_len)` inside a ring buffer of `cap`
+/// bytes starting at monotonic cursor `ring_write`, keeping each chunk `<= cap / 2` and
+/// avoiding mid-copy wrap-around without wasting large tail gaps.
+#[inline]
+pub(super) fn plan_ring_chunk(ring_write: u64, want: usize, cap: usize) -> (u64, usize) {
+    let mut chunk = want.min(cap / 2);
+    let mut aligned = (ring_write + (RING_ALIGN as u64 - 1)) & !(RING_ALIGN as u64 - 1);
+    let off = (aligned as usize) % cap;
+    if off + chunk > cap {
+        let tail = cap - off;
+        if tail >= PAGE {
+            chunk = tail;
+        } else {
+            aligned += tail as u64;
+        }
+    }
+    (aligned, chunk)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PreparedDirtyCopy {
+    pub(super) ring_start: u64,
+    pub(super) staging_offset: usize,
+    pub(super) window_offset: usize,
+    pub(super) bytes: usize,
+}
+
+/// Bound one dirty copy to both its sparse window and its contiguous staging-ring allocation.
+/// Keeping this arithmetic pure lets planning and recording use exactly the same split points.
+pub(super) fn prepare_dirty_copy(
+    at: usize,
+    remaining: usize,
+    window_base: usize,
+    window_size: usize,
+    ring_write: u64,
+    staging_cap: usize,
+) -> PreparedDirtyCopy {
+    debug_assert!(at >= window_base && at < window_base + window_size);
+    let to_window_end = window_base + window_size - at;
+    let (ring_start, bytes) = plan_ring_chunk(ring_write, remaining.min(to_window_end), staging_cap);
+    PreparedDirtyCopy {
+        ring_start,
+        staging_offset: ring_start as usize % staging_cap,
+        window_offset: at - window_base,
+        bytes,
+    }
+}
+
+impl State {
+    /// Capture every identity used by unlocked sparse planning while this State is authoritative.
+    /// The returned value owns hashes and mapping metadata; it retains no title-memory borrow.
+    /// (A tile over a CPU view, `TileEntry::src`, is read at its CPU address: its own is no memory.)
+    pub(super) unsafe fn upload_page_observation(&self, page: usize) -> Option<UploadPageObservation> {
+        let tile = page & !(TILE - 1);
+        let entry = self.mapped.get(&tile)?;
+        let index = (page - tile) / PAGE;
+        if index >= PAGES_PER_TILE { return None }
+        let hole = entry.holes & (1u16 << index) != 0;
+        let sent = entry.sent[index].as_deref().copied();
+        let source = if hole {
+            ZERO_HASHES
+        } else {
+            let mut bytes = [0u8; PAGE];
+            if !crate::hle::dstorage::read_own(entry.cpu(tile) + index * PAGE, bytes.as_mut_ptr(), bytes.len()) {
+                return None;
+            }
+            std::array::from_fn(|chunk| {
+                let start = chunk * CHUNK;
+                chunk_hash(&bytes[start..start + CHUNK])
+            })
+        };
+        Some(UploadPageObservation { page, pool: entry.pool, hole, sent, source })
+    }
+}
+
+impl State {
+    #[inline]
+    pub(super) unsafe fn signal(&mut self) -> bool {
+        self.value += 1;
+        #[cfg(test)]
+        let injected_fail = tests::FAIL_NEXT_SIGNALS.with(|c| {
+            let n = c.get();
+            if n > 0 {
+                c.set(n - 1);
+                true
+            } else {
+                false
+            }
+        });
+        #[cfg(not(test))]
+        let injected_fail = false;
+        let ok = !injected_fail && super::super::real::native_queue_signal(&self.queue, &self.fence, self.value).is_ok();
+        #[cfg(test)]
+        {
+            let sent = std::mem::take(&mut *self.sent_tiles.borrow_mut());
+            if let Some(pv) = self.page_views.as_mut() {
+                let val = self.value;
+                for (at, unmap) in sent {
+                    pv.maker.mapping_queued(at, unmap, &self.fence, val);
+                }
+            }
+        }
+        ok
+    }
+
+    #[inline]
+    pub(super) unsafe fn wait_for(&self, target: u64) -> bool {
+        self.wait_for_ms(target, 5000)
+    }
+
+    unsafe fn wait_for_ms(&self, target: u64, timeout_ms: u32) -> bool {
+        if target == 0 || super::super::real::fence_completed(&self.fence) >= target {
+            return true;
+        }
+        // The event is one for all waits here, and a wait that gave up leaves its registration
+        // behind: that one sets the event later, and the next wait would return at once with the
+        // queue not there (10 such "after 5 s" lines within 100 ms in one run, each followed by a
+        // Reset of an allocator the GPU was still in). So: until the fence says so, or `timeout_ms`.
+        let t0 = std::time::Instant::now();
+        let wait_stall = crate::stall::span(crate::stall::StallKind::GpuWait);
+        loop {
+            let _ = self.fence.SetEventOnCompletion(target, self.event);
+            let left = (timeout_ms as u64).saturating_sub(t0.elapsed().as_millis() as u64).max(1) as u32;
+            windows::Win32::System::Threading::WaitForSingleObject(self.event, left);
+            if super::super::real::fence_completed(&self.fence) >= target {
+                return true;
+            }
+            if t0.elapsed().as_millis() >= timeout_ms as u128 {
+                break;
+            }
+        }
+        drop(wait_stall);
+        crate::xlog_warn!("sparse: the queue has not reached fence value {target} after {timeout_ms} ms (at {})", super::super::real::fence_completed(&self.fence));
+        false
+    }
+
+    /// Wait on `self.fence` for `target` up to `budget` without warning on expiry.
+    /// Returns `(reached, elapsed)`. Immediately returns `(false, ZERO)` on device loss (`u64::MAX`).
+    pub(super) unsafe fn wait_for_duration(&self, target: u64, budget: std::time::Duration) -> (bool, std::time::Duration) {
+        if target == 0 {
+            return (true, std::time::Duration::ZERO);
+        }
+        let done0 = super::super::real::fence_completed(&self.fence);
+        if fence_reached(done0, target) {
+            return (true, std::time::Duration::ZERO);
+        }
+        if done0 == u64::MAX || target == u64::MAX || budget.is_zero() {
+            return (false, std::time::Duration::ZERO);
+        }
+        #[cfg(test)]
+        tests::run_before_wait_for_duration_hook();
+        let t0 = std::time::Instant::now();
+        let wait_stall = crate::stall::span(crate::stall::StallKind::GpuWait);
+        loop {
+            let _ = self.fence.SetEventOnCompletion(target, self.event);
+            let rem = budget.saturating_sub(t0.elapsed());
+            if rem.is_zero() {
+                break;
+            }
+            let left_ms = rem.as_millis().clamp(1, u32::MAX as u128) as u32;
+            windows::Win32::System::Threading::WaitForSingleObject(self.event, left_ms);
+            let done = super::super::real::fence_completed(&self.fence);
+            if fence_reached(done, target) {
+                drop(wait_stall);
+                return (true, t0.elapsed());
+            }
+            if done == u64::MAX || t0.elapsed() >= budget {
+                break;
+            }
+        }
+        drop(wait_stall);
+        (fence_reached(super::super::real::fence_completed(&self.fence), target), t0.elapsed())
+    }
+
+    #[inline]
+    pub(super) unsafe fn reclaim_ring(&mut self) {
+        if self.inflight.is_empty() {
+            return;
+        }
+        let completed = super::super::real::fence_completed(&self.fence);
+        while let Some(&(fv, end_pos)) = self.inflight.front() {
+            if fv <= completed {
+                self.ring_free = end_pos;
+                self.inflight.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Whether `queue` was made by the device the windows live on. A queue of another device (a
+    /// second adapter, or a library's device of its own) cannot reach the windows' resources, and a
+    /// wait on `fence` there fails (E_INVALIDARG): its submits have nothing of the windows to wait
+    /// for. (False only when both devices are known and differ.)
+    pub(super) unsafe fn serves_queue(&self, queue: &ID3D12CommandQueue) -> bool {
+        let mut dev: Option<windows::core::IUnknown> = None;
+        if queue.GetDevice(&mut dev).is_err() {
+            return true;
+        }
+        let (Some(dev), Ok(own)) = (dev, self.dev.cast::<windows::core::IUnknown>()) else { return true };
+        dev.as_raw() == own.as_raw()
+    }
+
+    /// Acquire the next upload command slot, or return a ticket to wait for without `STATE`.
+    pub(super) unsafe fn begin_slot(&mut self) -> BeginSlot {
+        let next_slot = self.next_slot;
+        let completed = super::super::real::fence_completed(&self.fence);
+        let mut waiting = None;
+        let mut ready = None;
+        for offset in 0..self.slots.len() {
+            let idx = (next_slot + offset) % self.slots.len();
+            let fv = self.slots[idx].fence_val;
+            if fv == 0 || fv <= completed {
+                ready = Some(idx);
+                break;
+            }
+            if waiting.is_none_or(|(_, earliest)| fv < earliest) {
+                waiting = Some((idx, fv));
+            }
+        }
+        let Some(idx) = ready else {
+            let (idx, fv) = waiting.expect("sparse upload slots are not empty");
+            return BeginSlot::Wait(self.wait_ticket(fv, WaitKind::Slot { index: idx, next_slot, fence: fv }));
+        };
+        let slot = &self.slots[idx];
+        if slot.alloc.Reset().is_err()
+            || super::super::submit_markers::reset_ucl_list(&self.dev, &slot.list, &slot.alloc, "sparse-upload").is_err()
+        {
+            return BeginSlot::RetryRequired;
+        }
+        self.next_slot = (idx + 1) % self.slots.len();
+        if super::super::sparse_submit_ring::on() {
+            // (a list begun and never submitted leaves its counts here)
+            self.slots[idx].tally.clear();
+        }
+        BeginSlot::Ready(idx)
+    }
+
+    fn wait_ticket(&self, target: u64, kind: WaitKind) -> WaitTicket {
+        WaitTicket {
+            state_generation: self.generation,
+            mapping_epoch: self.mapping_epoch,
+            dev: self.dev.clone(),
+            fence: self.fence.clone(),
+            target,
+            kind,
+        }
+    }
+
+    pub(super) fn wait_ticket_owns_upload(&self, ticket: &WaitTicket) -> bool {
+        if !self.wait_ticket_generation(ticket) {
+            return false;
+        }
+        match ticket.kind {
+            WaitKind::Slot { index, next_slot, fence } => {
+                self.next_slot == next_slot && self.slots.get(index).is_some_and(|slot| slot.fence_val == fence)
+            }
+            WaitKind::Ring { front, write, submitted, free } => {
+                self.inflight.front().copied() == Some(front)
+                    && self.ring_write == write && self.ring_submitted == submitted && self.ring_free == free
+            }
+        }
+    }
+
+    pub(super) fn wait_ticket_generation(&self, ticket: &WaitTicket) -> bool {
+        self.generation == ticket.state_generation
+            && self.fence.as_raw() == ticket.fence.as_raw()
+            && self.uploads_ordered
+    }
+
+    pub(super) fn wait_ticket_valid(&self, ticket: &WaitTicket) -> bool {
+        self.mapping_epoch == ticket.mapping_epoch && self.wait_ticket_owns_upload(ticket)
+    }
+
+    /// Close and submit upload slot `idx` asynchronously (NO CPU wait — callers order GPU work
+    /// via `queue.Wait(&self.fence, self.value)`).
+    pub(super) unsafe fn submit_slot(&mut self, idx: usize, kind: super::super::sparse_submit_ring::Kind) -> SubmitResult {
+        // the copies on `queue` see every tile mapped (`pending` goes first on the same queue)
+        self.flush_pending();
+        if super::super::submit_markers::close_ucl_list(&self.slots[idx].list, super::super::submit_markers::OpKind::Copy).is_err() {
+            return SubmitResult::NotSubmitted;
+        }
+        let Ok(l) = self.slots[idx].list.cast::<ID3D12CommandList>() else {
+            return SubmitResult::NotSubmitted;
+        };
+        if super::super::sparse_submit_ring::on() {
+            // (before the execute: the driver may remove the device inside it)
+            self.note_submit(idx, kind, self.value + 1);
+        }
+        super::super::title_textures::own_work(|| {
+            super::super::real::native_queue_execute(&self.queue, &l);
+        });
+        let value = self.value + 1;
+        if super::super::real::native_queue_signal(&self.queue, &self.fence, value).is_err() {
+            self.uploads_ordered = false;
+            self.slots[idx].fence_val = u64::MAX;
+            return SubmitResult::Unordered;
+        }
+        self.value = value;
+        self.slots[idx].fence_val = value;
+        if self.ring_write > self.ring_submitted {
+            self.inflight.push_back((value, self.ring_write));
+            self.ring_submitted = self.ring_write;
+        }
+        SubmitResult::Submitted
+    }
+
+    /// `UCL_DRIVER_REMOVAL_DUMP`: the submit ring's record of the list of slot `idx`, which
+    /// signals `fence`; the slot's counts start again.
+    unsafe fn note_submit(&mut self, idx: usize, kind: super::super::sparse_submit_ring::Kind, fence: u64) {
+        let mut tally = std::mem::take(&mut self.slots[idx].tally);
+        self.note_list(kind, idx as u16, &mut tally, fence);
+        tally.clear();
+        self.slots[idx].tally = tally;
+    }
+
+    /// `UCL_DRIVER_REMOVAL_DUMP`: the submit ring's record of a list on `self.queue` that holds
+    /// `tally` and signals `fence`; the count of mappings since the last submit starts again.
+    pub(super) unsafe fn note_list(&self, kind: super::super::sparse_submit_ring::Kind, slot: u16, tally: &mut super::super::sparse_submit_ring::Tally, fence: u64) {
+        use super::super::sparse_submit_ring as ring;
+        let completed = super::super::real::fence_completed(&self.fence);
+        let mut remaps = self.ring_remaps.borrow_mut();
+        // (first: it drops the tiles the fence covers from `changed`)
+        let unfinished = if completed == u64::MAX { ring::UNKNOWN } else { remaps.unfinished(completed) };
+        let sum = ring::summarize(&mut tally.dst, |t| remaps.changed.contains_key(&t));
+        let remapped = remaps.all;
+        remaps.restart();
+        drop(remaps);
+        ring::record(&ring::Record {
+            serial: 0,
+            at: crate::log::uptime(),
+            thread: windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+            kind: kind as u8,
+            slot,
+            fence,
+            copies: tally.copies,
+            dispatches: tally.dispatches,
+            bytes: tally.bytes,
+            sum,
+            remapped,
+            unfinished,
+        });
+    }
+
+    pub(super) unsafe fn staging_ptr(&mut self) -> Option<*mut u8> {
+        if self.staging.is_none() {
+            let r = create_internal_committed_buffer(
+                &self.dev,
+                D3D12_HEAP_TYPE_UPLOAD,
+                STAGING as u64,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )
+            .ok()?;
+            let mut p = std::ptr::null_mut();
+            r.Map(0, None, Some(&mut p)).ok()?;
+            self.staging = Some((r, p as *mut u8));
+        }
+        self.staging.as_ref().map(|&(_, p)| p)
+    }
+
+    pub(super) unsafe fn ensure_zero_buf(&mut self) -> bool {
+        if self.zero_buf.is_none() {
+            let Ok(r) = create_internal_committed_buffer(
+                &self.dev,
+                D3D12_HEAP_TYPE_UPLOAD,
+                ZERO_BUF as u64,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            ) else {
+                return false;
+            };
+            let mut p = std::ptr::null_mut();
+            if r.Map(0, None, Some(&mut p)).is_err() {
+                return false;
+            }
+            std::ptr::write_bytes(p as *mut u8, 0, ZERO_BUF);
+            r.Unmap(0, None);
+            self.zero_buf = Some(r);
+        }
+        true
+    }
+
+    /// Ensures unmapped/demoted tiles in sparse windows have a safe zero-reading backing.
+    /// On Tiled Resources Tier 2+ (`null_tiles_read_zero`), `NULL` mappings natively read zero.
+    /// On Tier 1 (e.g. PS5 RADV), allocate a shared contiguous zeroed `DEFAULT` buffer heap
+    /// (up to 2 MiB = 32 tiles, falling back to 1 MiB or 64 KiB) once so `unmap_tiles` can bind
+    /// contiguous runs via `D3D12_TILE_RANGE_FLAG_NONE` without shattering kernel VM map entries.
+    /// The PS5's driver zero block is not used here: it is one writable block for the whole
+    /// process, and the title writes to its own windows' tiles.
+    pub(super) unsafe fn ensure_zero_heap(&mut self) -> bool {
+        if null_tiles_read_zero(&self.dev) || self.poison.is_some() || self.zero_heap.is_some() {
+            return true;
+        }
+        if !self.ensure_zero_buf() {
+            return false;
+        }
+        let zero_buf = self.zero_buf.as_ref().unwrap().clone();
+        let made = (|| -> windows::core::Result<(ID3D12Heap, u32)> {
+            let mut chosen: Option<(ID3D12Heap, u32)> = None;
+            let mut last_err = windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+            for tiles in [32u32, 16, 1] {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: tiles as u64 * TILE as u64,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                #[cfg(test)]
+                let injected_fail = tests::FAIL_HEAPS.with(|c| {
+                    let n = c.get();
+                    if n > 0 {
+                        c.set(n - 1);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                #[cfg(not(test))]
+                let injected_fail = false;
+                let res = if injected_fail {
+                    Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+                } else {
+                    super::super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap))
+                };
+                match res {
+                    Ok(()) => {
+                        if let Some(h) = heap {
+                            chosen = Some((h, tiles));
+                            break;
+                        }
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            let (heap, tiles) = chosen.ok_or(last_err)?;
+            let total_bytes = tiles as u64 * TILE as u64;
+            let _ = heap.SetName(windows::core::w!("ucl sparse zero heap"));
+            let mut d = buffer_desc(total_bytes);
+            d.Flags = D3D12_RESOURCE_FLAG_NONE;
+            let mut dst: Option<ID3D12Resource> = None;
+            super::super::title_textures::own_work(|| {
+                self.dev.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut dst)
+            })?;
+            let dst = dst.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            let alloc: ID3D12CommandAllocator = self.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                self.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+            let _marker_guard = super::super::submit_markers::UclListGuard::new(list.as_raw());
+            super::super::submit_markers::begin_ucl_list(&self.dev, &list, "sparse-zero");
+            let mut done = 0u64;
+            while done < total_bytes {
+                let chunk = (total_bytes - done).min(ZERO_BUF as u64);
+                list.CopyBufferRegion(&dst, done, &zero_buf, 0, chunk);
+                done += chunk;
+            }
+            super::super::submit_markers::close_ucl_list(&list, super::super::submit_markers::OpKind::Copy)?;
+            let cmd: ID3D12CommandList = list.cast()?;
+            super::super::title_textures::own_work(|| {
+                super::super::real::native_queue_execute(&self.queue, &cmd);
+            });
+            self.signal();
+            if !self.wait_for(self.value) {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
+            Ok((heap, tiles))
+        })();
+        match made {
+            Ok((heap, tiles)) => {
+                self.zero_heap = Some((heap, tiles));
+                crate::xlog_info!(
+                    "sparse windows: allocated shared {} KiB contiguous zero heap ({tiles} tiles) for Tier-1 texture demotion",
+                    (tiles as usize * TILE) >> 10
+                );
+                true
+            }
+            Err(e) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    crate::xlog_warn!("sparse windows: failed to allocate shared zero heap ({e})");
+                }
+                false
+            }
+        }
+    }
+
+    pub(super) unsafe fn readback_buf(&mut self) -> Option<(ID3D12Resource, *mut u8)> {
+        if self.readback.is_none() {
+            let r = create_internal_committed_buffer(
+                &self.dev,
+                D3D12_HEAP_TYPE_READBACK,
+                READBACK_STAGING as u64,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )
+            .ok()?;
+            let mut p = std::ptr::null_mut();
+            r.Map(0, None, Some(&mut p)).ok()?;
+            self.readback = Some((r, p as *mut u8));
+        }
+        self.readback.clone()
+    }
+
+    /// Clear `sent` hashes for every page overlapping `[a, a + n)`.
+    pub(super) fn clear_sent_range(&mut self, a: usize, n: usize) {
+        let mut pg = a & !(PAGE - 1);
+        let end = a + n;
+        while pg < end {
+            let t = pg & !(TILE - 1);
+            let tile_end = (t + TILE).min(end);
+            if let Some(entry) = self.mapped.get_mut(&t) {
+                let mut p = pg;
+                while p < tile_end {
+                    entry.sent[(p - t) / PAGE] = None;
+                    p += PAGE;
+                }
+            }
+            pg = tile_end;
+        }
+    }
+
+    /// Update `sent` hashes for all 64-byte chunks overlapping `[va, va + len)` so the CPU
+    /// copy-back we just wrote to `va` is not re-uploaded by the next `before_execute`.
+    pub(super) unsafe fn sync_sent_range(&mut self, va: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let mut pg = va & !(PAGE - 1);
+        let end = va + len;
+        while pg < end {
+            let t = pg & !(TILE - 1);
+            let tile_end = (t + TILE).min(end);
+            if let Some(entry) = self.mapped.get_mut(&t) {
+                let cpu = entry.cpu(t);
+                let mut p = pg;
+                while p < tile_end {
+                    let idx = (p - t) / PAGE;
+                    if entry.holes & (1u16 << idx) == 0 {
+                        let bytes = std::slice::from_raw_parts((cpu + (p - t)) as *const u8, PAGE);
+                        let sent = entry.sent[idx].get_or_insert_with(|| Box::new(ZERO_HASHES));
+                        let lo = va.saturating_sub(p) / CHUNK;
+                        let hi = (end.min(p + PAGE) - p).div_ceil(CHUNK).min(CHUNKS);
+                        for k in lo..hi {
+                            sent[k] = chunk_hash(&bytes[k * CHUNK..(k + 1) * CHUNK]);
+                        }
+                    }
+                    p += PAGE;
+                }
+            }
+            pg = tile_end;
+        }
+    }
+
+    fn publish_hashes(&mut self, updates: &[HashUpdate]) {
+        publish_hash_updates(&mut self.mapped, updates);
+    }
+
+    /// Submit one exact dirty batch. Until submission succeeds its ring bytes and hash plan are
+    /// provisional; a close/cast failure rolls the ring cursor back to this batch's start.
+    unsafe fn submit_dirty_batch(
+        &mut self,
+        mut batch: PreparedDirtyBatch,
+        reclaim: bool,
+    ) -> Result<PreparedDirtyBatch, PreparationOutcome> {
+        match self.submit_slot(batch.slot, super::super::sparse_submit_ring::Kind::Dirty) {
+            SubmitResult::Submitted => {
+                self.publish_hashes(&batch.updates);
+                batch.clear_after_submit();
+                if reclaim {
+                    self.reclaim_ring();
+                }
+                Ok(batch)
+            }
+            SubmitResult::NotSubmitted => {
+                self.ring_write = batch.ring_start;
+                Err(PreparationOutcome::RetryRequired)
+            }
+            SubmitResult::Unordered => Err(PreparationOutcome::ExecutedUntracked),
+        }
+    }
+
+    /// Whether nobody wrote the 64-byte chunk holding `va` since it was last sent to the GPU (its
+    /// page has video memory and its hash is the one known).
+    pub(super) unsafe fn chunk_clean(&self, va: usize) -> bool {
+        let pg = va & !(PAGE - 1);
+        let t = pg & !(TILE - 1);
+        let idx = (pg - t) / PAGE;
+        let Some(entry) = self.mapped.get(&t).filter(|e| e.pool != LAZY) else { return false };
+        if entry.holes & (1u16 << idx) != 0 {
+            return false;
+        }
+        let k = (va - pg) / CHUNK;
+        // (a page committed on first use that is still not: zeros, read without committing it)
+        if crate::hle::kernelx::lazy::sparse_is_marked(entry.cpu(t)) {
+            return entry.sent[idx].as_deref().map_or(true, |sent| sent[k] == ZERO_HASH);
+        }
+        let page = std::slice::from_raw_parts((entry.cpu(t) + (pg - t)) as *const u8, PAGE);
+        let h = chunk_hash(&page[k * CHUNK..(k + 1) * CHUNK]);
+        entry.sent[idx].as_deref().map_or(h == ZERO_HASH, |sent| h == sent[k])
+    }
+}
+
+impl State {
+    /// Asynchronously zero `runs` (address, bytes) in sparse VRAM using the pre-zeroed `zero_buf`
+    /// (zero staging ring bytes consumed, zero CPU stall).
+    pub(super) unsafe fn upload_zeros(&mut self, runs: &[(usize, usize)]) -> UploadStep {
+        // Guard: never issue a zero copy into a live or leaving page view (that would zero the
+        // title's CPU page directly).
+        let view_kept: Vec<(usize, usize)>;
+        let runs = if self.page_views.is_some() {
+            let mut blocked = 0u64;
+            let mut last_blocked = usize::MAX;
+            view_kept = runs_where(runs, |t| {
+                if self.is_view_live_or_leaving(t) {
+                    if t != last_blocked {
+                        blocked += 1;
+                        last_blocked = t;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if blocked > 0 {
+                self.page_views.as_mut().unwrap().counts.guard += blocked;
+                crate::xlog_error!("sparse: upload_zeros guard blocked {blocked} page-view tile(s)");
+            }
+            &view_kept[..]
+        } else {
+            runs
+        };
+        // (a tile with no video memory reads zeros already; a run goes on into its neighbours)
+        let kept: Vec<(usize, usize)>;
+        let runs = if lazy_commits() || self.demoted_lazy > 0 {
+            kept = runs_where(runs, |t| self.mapped.get(&t).is_none_or(|e| e.pool != LAZY));
+            &kept[..]
+        } else {
+            runs
+        };
+        if runs.is_empty() {
+            return UploadStep::Done(PreparationOutcome::Ready);
+        }
+        if !self.uploads_ordered {
+            return UploadStep::Done(PreparationOutcome::ExecutedUntracked);
+        }
+        if !self.ensure_zero_buf() {
+            return UploadStep::Done(PreparationOutcome::RetryRequired);
+        }
+        let slot_idx = match self.begin_slot() {
+            BeginSlot::Ready(index) => index,
+            BeginSlot::Wait(ticket) => return UploadStep::Wait(ticket),
+            BeginSlot::RetryRequired => return UploadStep::Done(PreparationOutcome::RetryRequired),
+        };
+        let mut last_wi: Option<usize> = None;
+        // (`UCL_DRIVER_REMOVAL_DUMP`: counted here, given back to the slot for its submit)
+        let ring = super::super::sparse_submit_ring::on();
+        let mut tally = if ring { std::mem::take(&mut self.slots[slot_idx].tally) } else { Default::default() };
+        let zero_buf = self.zero_buf.as_ref().unwrap();
+        let list = &self.slots[slot_idx].list;
+        for &(a, n) in runs {
+            let mut done = 0usize;
+            while done < n {
+                let cur = a + done;
+                let wi = match last_wi {
+                    Some(i) if cur >= self.windows[i].0 && cur < self.windows[i].0 + crate::gpu::uma::WINDOW => i,
+                    _ => match self.window_index(cur) {
+                        Some(i) => {
+                            last_wi = Some(i);
+                            i
+                        }
+                        None => break,
+                    },
+                };
+                let b = self.windows[wi].0;
+                let to_win_end = (b + crate::gpu::uma::WINDOW) - cur;
+                let chunk = (n - done).min(ZERO_BUF).min(to_win_end);
+                list.CopyBufferRegion(&self.windows[wi].1, (cur - b) as u64, zero_buf, 0, chunk as u64);
+                if ring {
+                    tally.copy(b, cur, chunk);
+                }
+                done += chunk;
+            }
+        }
+        if ring {
+            self.slots[slot_idx].tally = tally;
+        }
+        UploadStep::Done(self.submit_slot(slot_idx, super::super::sparse_submit_ring::Kind::Zeros).into())
+    }
+
+    /// Asynchronously copy `runs` (address, bytes) from the CPU view into sparse VRAM tiles via
+    /// the 64 MiB ring staging buffer (zero CPU stall on the common path).
+    pub(super) unsafe fn upload_dirty(&mut self, runs: &[(usize, usize)]) -> UploadStep {
+        self.upload_dirty_with_timeout(runs, 5000)
+    }
+
+    pub(super) unsafe fn upload_dirty_with_timeout(&mut self, runs: &[(usize, usize)], _wait_ms: u32) -> UploadStep {
+        if runs.is_empty() {
+            return UploadStep::Done(PreparationOutcome::Ready);
+        }
+        // Guard: never upload CPU bytes into a live or leaving page view.
+        let view_kept: Vec<(usize, usize)>;
+        let mut runs = if self.page_views.is_some() {
+            let mut blocked = 0u64;
+            let mut last_blocked = usize::MAX;
+            view_kept = runs_where(runs, |t| {
+                if self.is_view_live_or_leaving(t) {
+                    if t != last_blocked {
+                        blocked += 1;
+                        last_blocked = t;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if blocked > 0 {
+                self.page_views.as_mut().unwrap().counts.guard += blocked;
+                crate::xlog_error!("sparse: upload_dirty guard blocked {blocked} page-view tile(s)");
+            }
+            if view_kept.is_empty() {
+                return UploadStep::Done(PreparationOutcome::Ready);
+            }
+            &view_kept[..]
+        } else {
+            runs
+        };
+        if !self.uploads_ordered {
+            return UploadStep::Done(PreparationOutcome::ExecutedUntracked);
+        }
+        // the CPU's first bytes for a tile listed with no video memory: it gets it now, and its
+        // mapping is sent before the copies that fill it. One used before is cleared first, here
+        // and not at the next submit (`to_zero`), which would clear these bytes with it
+        let kept: Vec<(usize, usize)>;
+        if lazy_commits() || self.demoted_lazy > 0 {
+            let mut reused = Vec::new();
+            let (mut got, mut left) = (0, 0);
+            for &(a, n) in runs {
+                let (g, l) = self.materialize(a, n, false, &mut reused);
+                got += g;
+                left += l;
+            }
+            if got > 0 {
+                self.flush_pending();
+                match self.upload_zeros(&reused) {
+                    UploadStep::Done(PreparationOutcome::Ready) => {}
+                    step => {
+                        // not cleared now: cleared before anything else at the next try
+                        // (`to_zero`), and all of their bytes go up after that (no hashes known)
+                        for &(t, n) in &reused {
+                            self.clear_sent_range(t, n);
+                        }
+                        self.to_zero.extend(reused.iter().copied());
+                        return step;
+                    }
+                }
+            }
+            // none to be had: the bytes are not sent, whatever the scan noted, and all of the tile
+            // goes up once there is some (`starved`)
+            if left > 0 {
+                let mut starved: Vec<usize> = Vec::new();
+                kept = runs_where(runs, |t| {
+                    let has = self.mapped.get(&t).is_none_or(|e| e.pool != LAZY);
+                    if !has && starved.last() != Some(&t) {
+                        starved.push(t);
+                    }
+                    has
+                });
+                for &t in &starved {
+                    self.clear_sent_range(t, TILE);
+                }
+                self.starved.extend(starved);
+                runs = &kept[..];
+                if runs.is_empty() {
+                    return UploadStep::Done(PreparationOutcome::Ready);
+                }
+            }
+        }
+        let Some(p) = self.staging_ptr() else {
+            return UploadStep::Done(PreparationOutcome::RetryRequired);
+        };
+        // the open upload: its slot, where its ring bytes start, and the hashes it publishes once
+        // submitted (`submit_upload`); a submitted one's vector is used again
+        let mut batch: Option<PreparedDirtyBatch> = None;
+        let mut recycled_batch: Option<PreparedDirtyBatch> = None;
+        // the copies into the ring (window address, CPU source address, ring offset, bytes):
+        // hashed and copied in one L1-hot pass right before their slot is submitted (`submit_upload`)
+        let mut last_wi: Option<usize> = None;
+        let mut jobs: Vec<UploadCopyJob> = Vec::new();
+        // the many small ones first, together (the windows the open slot's dispatches write are
+        // UAVs in it until their first copy)
+        let mut uavs: Vec<usize> = Vec::new();
+        let ring = super::super::sparse_submit_ring::on();
+        let single = match self.scatter_small(runs, p, &mut batch, &mut recycled_batch, &mut jobs, &mut uavs) {
+            Ok(single) => single,
+            Err(step) => return step,
+        };
+        for &(a, n) in single.as_deref().unwrap_or(runs) {
+            let mut done = 0usize;
+            while done < n {
+                let cur = a + done;
+                let wi = match last_wi {
+                    Some(i) if cur >= self.windows[i].0 && cur < self.windows[i].0 + crate::gpu::uma::WINDOW => i,
+                    _ => match self.window_index(cur) {
+                        Some(i) => {
+                            last_wi = Some(i);
+                            i
+                        }
+                        None => {
+                            if let Some(batch) = batch {
+                                self.ring_write = batch.ring_start;
+                            }
+                            return UploadStep::Done(PreparationOutcome::RetryRequired);
+                        }
+                    },
+                };
+                let b = self.windows[wi].0;
+                let to_win_end = (b + crate::gpu::uma::WINDOW) - cur;
+                let (src, len) = self.cpu_span(cur, (n - done).min(to_win_end));
+                let copy = prepare_dirty_copy(cur, len, b, crate::gpu::uma::WINDOW, self.ring_write, STAGING);
+                if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, &mut recycled_batch, &mut jobs) {
+                    return step;
+                }
+                let slot_idx = match batch.as_ref() {
+                    Some(batch) => batch.slot,
+                    None => {
+                        uavs.clear();
+                        let idx = match self.begin_slot() {
+                            BeginSlot::Ready(index) => index,
+                            BeginSlot::Wait(ticket) => return UploadStep::Wait(ticket),
+                            BeginSlot::RetryRequired => return UploadStep::Done(PreparationOutcome::RetryRequired),
+                        };
+                        batch = Some(match recycled_batch.take() {
+                            Some(recycled) => recycled.reopen(idx, self.ring_write),
+                            None => PreparedDirtyBatch::new(idx, self.ring_write),
+                        });
+                        idx
+                    }
+                };
+                if let Some(k) = uavs.iter().position(|&w| w == wi) {
+                    uavs.swap_remove(k);
+                    self.slots[slot_idx].list.ResourceBarrier(&[uav_to_copy(&self.windows[wi].1)]);
+                }
+                jobs.push(UploadCopyJob { at: cur, src, off: copy.staging_offset, n: copy.bytes });
+                let staging_res = &self.staging.as_ref().unwrap().0;
+                self.slots[slot_idx].list.CopyBufferRegion(
+                    &self.windows[wi].1,
+                    copy.window_offset as u64,
+                    staging_res,
+                    copy.staging_offset as u64,
+                    copy.bytes as u64,
+                );
+                if ring {
+                    self.slots[slot_idx].tally.copy(b, cur, copy.bytes);
+                }
+                self.ring_write = copy.ring_start + copy.bytes as u64;
+                done += copy.bytes;
+            }
+        }
+        if let Some(batch) = batch {
+            if let Err(outcome) = self.submit_upload(batch, &mut jobs, p, false) {
+                return UploadStep::Done(outcome);
+            }
+        }
+        UploadStep::Done(PreparationOutcome::Ready)
+    }
+
+    /// Room in the upload ring up to its position `end`: what the GPU is done with is taken back;
+    /// when that is not enough, the open upload (`batch`) is submitted (a submitted one's vector
+    /// goes to `recycled`). Still not enough: a ticket for the oldest upload in the ring, which the
+    /// caller waits for with the state's lock and the upload gate given up, then starts again.
+    unsafe fn ring_room(
+        &mut self,
+        end: u64,
+        p: *mut u8,
+        batch: &mut Option<PreparedDirtyBatch>,
+        recycled: &mut Option<PreparedDirtyBatch>,
+        jobs: &mut Vec<UploadCopyJob>,
+    ) -> Result<(), UploadStep> {
+        if end.saturating_sub(self.ring_free) <= STAGING as u64 {
+            return Ok(());
+        }
+        self.reclaim_ring();
+        if end.saturating_sub(self.ring_free) <= STAGING as u64 {
+            return Ok(());
+        }
+        if let Some(ready) = batch.take() {
+            match self.submit_upload(ready, jobs, p, true) {
+                Ok(done) => *recycled = Some(done),
+                Err(outcome) => return Err(UploadStep::Done(outcome)),
+            }
+            if end.saturating_sub(self.ring_free) <= STAGING as u64 {
+                return Ok(());
+            }
+        }
+        let Some(&front) = self.inflight.front() else {
+            crate::xlog_warn!("sparse: the staging ring is full without a retirement fence; the unsubmitted CPU writes will be retried");
+            return Err(UploadStep::Done(PreparationOutcome::RetryRequired));
+        };
+        Err(UploadStep::Wait(self.wait_ticket(
+            front.0,
+            WaitKind::Ring { front, write: self.ring_write, submitted: self.ring_submitted, free: self.ring_free },
+        )))
+    }
+
+    /// Submit the open upload `batch`: each copy hashes its aligned chunks from the title's memory
+    /// right before copying the same L1-hot bytes into the staging ring (`run_copies_and_hash`; a
+    /// CPU write in between leaves the chunk changed, and it goes up again), then the submit. They
+    /// become `sent` only once it has its fence (`submit_dirty_batch`). A copy's partial chunks at
+    /// either end get none: they stay changed and go up with the next look.
+    unsafe fn submit_upload(
+        &mut self,
+        mut batch: PreparedDirtyBatch,
+        jobs: &mut Vec<UploadCopyJob>,
+        p: *mut u8,
+        reclaim: bool,
+    ) -> Result<PreparedDirtyBatch, PreparationOutcome> {
+        run_copies_and_hash(jobs, p, &mut batch.updates);
+        self.submit_dirty_batch(batch, reclaim)
+    }
+
+    /// Where the CPU bytes of window addresses `[a, a + n)` are: (CPU address of `a`, bytes from
+    /// `a` that lie in one piece there). The piece ends where a tile's CPU address does not follow
+    /// the one before it: a GPU view shown over another part of its CPU view, or a tile of the
+    /// window's own next to one over a CPU view (whose own address the CPU cannot read).
+    pub(super) fn cpu_span(&self, a: usize, n: usize) -> (usize, usize) {
+        if self.mirrors.is_empty() {
+            return (a, n);
+        }
+        let src = |t: usize| self.mapped.get(&t).map_or(t, |e| e.cpu(t));
+        let t0 = a & !(TILE - 1);
+        let s0 = src(t0);
+        let mut end = (t0 + TILE).min(a + n);
+        while end < a + n && src(end) == s0 + (end - t0) {
+            end = (end + TILE).min(a + n);
+        }
+        (s0 + (a - t0), end - a)
+    }
+
+    /// Record the small ones of `runs` as dispatches (`scatter`) that put many of them in their
+    /// places at once, in the open upload (`batch`, opened here if none is): the runs left for a
+    /// copy each (None: all of them). `uavs` are the windows the open slot's dispatches write.
+    /// Err: what the caller returns (a ticket to wait for, or the outcome of a failed submit).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scatter_small(
+        &mut self,
+        runs: &[(usize, usize)],
+        p: *mut u8,
+        batch: &mut Option<PreparedDirtyBatch>,
+        recycled: &mut Option<PreparedDirtyBatch>,
+        jobs: &mut Vec<UploadCopyJob>,
+        uavs: &mut Vec<usize>,
+    ) -> Result<Option<Vec<(usize, usize)>>, UploadStep> {
+        if runs.len() < SCATTER_FROM || !super::super::scatter::on() {
+            return Ok(None);
+        }
+        // (a run that ends in the next window is cut where the window ends, by the copies; one
+        // whose CPU bytes are not in one piece is cut where they break, by the copies too)
+        let small = |&(a, n): &(usize, usize)| n < SCATTER_RUN && a % CHUNK == 0 && n % CHUNK == 0 && self.window_index(a).is_some_and(|w| a + n <= self.windows[w].0 + crate::gpu::uma::WINDOW) && self.cpu_span(a, n).1 == n;
+        let (small, single): (Vec<_>, Vec<_>) = runs.iter().copied().partition(small);
+        if small.len() < SCATTER_FROM {
+            return Ok(None);
+        }
+        let Some(pass) = super::super::scatter::of(&self.dev) else { return Ok(None) };
+        let Some(ring_va) = self.staging.as_ref().map(|s| s.0.GetGPUVirtualAddress()) else { return Ok(None) };
+        let pieces = super::super::scatter::pieces(&small, SCATTER_CHUNKS, |a| self.window_index(a).map(|w| (w, self.windows[w].0)));
+        let mut bound = None;
+        let ring = super::super::sparse_submit_ring::on();
+        for piece in &pieces {
+            // the table of the piece and its chunks in one part of the ring
+            let bytes = super::super::scatter::Scatter::bytes(piece.chunks);
+            let mut at = self.ring_write.next_multiple_of(RING_ALIGN as u64);
+            let to_end = STAGING - at as usize % STAGING;
+            if bytes > to_end {
+                at += to_end as u64;
+            }
+            self.ring_room(at + bytes as u64, p, batch, recycled, jobs)?;
+            let slot_idx = match batch.as_ref() {
+                Some(open) => open.slot,
+                None => {
+                    uavs.clear();
+                    let idx = match self.begin_slot() {
+                        BeginSlot::Ready(index) => index,
+                        BeginSlot::Wait(ticket) => return Err(UploadStep::Wait(ticket)),
+                        BeginSlot::RetryRequired => return Err(UploadStep::Done(PreparationOutcome::RetryRequired)),
+                    };
+                    *batch = Some(match recycled.take() {
+                        Some(done) => done.reopen(idx, self.ring_write),
+                        None => PreparedDirtyBatch::new(idx, self.ring_write),
+                    });
+                    idx
+                }
+            };
+            let list = self.slots[slot_idx].list.clone();
+            if bound != Some((slot_idx, self.slots[slot_idx].fence_val)) {
+                bound = Some((slot_idx, self.slots[slot_idx].fence_val));
+                pass.bind(&list);
+            }
+            let off = at as usize % STAGING;
+            if ring {
+                self.slots[slot_idx].tally.dispatch();
+            }
+            let mut place = p.add(off) as *mut u32;
+            let mut data = off + super::super::scatter::Scatter::data_at(piece.chunks);
+            for &(a, n) in &small[piece.runs.clone()] {
+                for k in 0..n / CHUNK {
+                    place.write((a - piece.base + k * CHUNK) as u32);
+                    place = place.add(1);
+                }
+                let src = self.cpu_span(a, n).0;
+                jobs.push(UploadCopyJob { at: a, src, off: data, n });
+                if ring {
+                    self.slots[slot_idx].tally.write(self.windows[piece.window].0, a, n);
+                }
+                data += n;
+            }
+            let (base, buf) = &self.windows[piece.window];
+            pass.dispatch(&list, piece.chunks, ring_va + off as u64, buf.GetGPUVirtualAddress() + (piece.base - base) as u64);
+            if !uavs.contains(&piece.window) {
+                uavs.push(piece.window);
+            }
+            self.ring_write = at + bytes as u64;
+            SCATTERED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        SCATTERED[1].fetch_add(small.len() as u64, Ordering::Relaxed);
+        Ok(Some(single))
+    }
+}
+
+/// dispatches of `scatter_small` so far, and the runs in them
+pub(super) static SCATTERED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `r`, written by a dispatch of the list, becomes the destination of a copy.
+fn uav_to_copy(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: the list keeps no reference and the window outlives it
+                pResource: unsafe { std::mem::transmute_copy(r) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+            }),
+        },
+    }
+}
+
+/// Wait with both `STATE` and `UPLOAD_GATE` released. The caller's shared generation lease keeps
+/// every old-state allocator, list, staging byte and destination alive. Only an exact ticket may
+/// retire ring storage; a crossing uploader otherwise makes the caller rebuild from current state.
+pub(super) unsafe fn wait_upload_released(ticket: WaitTicket) -> bool {
+    loop {
+        match crate::gpu::fence::wait(&ticket.fence, ticket.target, &ticket.dev, None, 5000) {
+            Ok(()) => break,
+            Err(crate::gpu::fence::FenceError::Timeout(_)) => {
+                crate::xlog_warn!("sparse: upload retirement fence {} is still pending; STATE remains released", ticket.target);
+            }
+            Err(e) => {
+                crate::xlog_warn!("sparse: upload retirement fence {} failed: {e}", ticket.target);
+                return false;
+            }
+        }
+    }
+    let proceed = {
+        let mut g = lock_state();
+        let _held = holding(Holder::Other);
+        match g.as_mut() {
+            None => false,
+            Some(s) if s.generation != ticket.state_generation || s.fence.as_raw() != ticket.fence.as_raw() => {
+                // The caller's shared lifetime makes replacement impossible. Fail closed if a
+                // future teardown path violates that protocol.
+                false
+            }
+            Some(s) if !s.uploads_ordered => false,
+            Some(s) => {
+                // Another uploader can retire/reuse this slot or ring range after the waited
+                // target completes. That invalidates exact ownership but not the completed fence;
+                // loop on current state. Reclaim only if neither it nor a remap crossed this ticket.
+                if s.wait_ticket_valid(&ticket) {
+                    s.reclaim_ring();
+                }
+                true
+            }
+        }
+    };
+    drop(ticket);
+    proceed
+}
+
+/// Snapshot strong fence owners under `STATE`, then query them without it. A batch or a higher
+/// mark added while polling is checked against the same observation; a new fence has no
+/// observation and therefore remains quarantined.
+pub(super) unsafe fn poll_retirement_fences() -> Vec<(ID3D12Fence, u64)> {
+    let fences = {
+        let g = lock_state();
+        let _held = holding(Holder::Other);
+        let Some(s) = g.as_ref() else { return Vec::new() };
+        std::iter::once(s.fence.clone())
+            .chain(s.quarantined.iter().flat_map(|batch| batch.behind.marks.iter().map(|(fence, _)| fence.clone())))
+            .collect()
+    };
+    // (UCL's own query: not through the title's GetCompletedValue hook and its settle)
+    poll_unique(fences, |fence| fence.as_raw() as usize, |fence| super::super::real::fence_completed(fence))
+}
+
+/// One page to scan: the CPU address of its bytes, its address in its window, and the slot of its
+/// hashes (disjoint for every page of one submit: the window pages are distinct and their tiles'
+/// entries are only touched through these).
+pub(super) struct PageSlot {
+    pub(super) cpu: usize,
+    pub(super) win: usize,
+    pub(super) slot: *mut Option<Box<[u64; CHUNKS]>>,
+}
+
+/// Of the pages `found` (CPU addresses, sorted), how many slots of `pages` the scan went over and
+/// how many of those it found unchanged: no run of `runs` (window addresses, sorted, as the scan
+/// made them) in the slot's window page.
+pub(super) fn own_scanned(found: &[usize], pages: &[PageSlot], runs: &[(usize, usize)]) -> (usize, usize) {
+    if found.is_empty() {
+        return (0, 0);
+    }
+    let (mut scanned, mut unchanged) = (0, 0);
+    for p in pages.iter().filter(|p| found.binary_search(&p.cpu).is_ok()) {
+        scanned += 1;
+        let k = runs.partition_point(|r| r.0 + r.1 <= p.win);
+        if !runs.get(k).is_some_and(|r| r.0 < p.win + PAGE) {
+            unchanged += 1;
+        }
+    }
+    (scanned, unchanged)
+}
+
+/// The pages of one submit, shared with the worker threads (`worker_pool`).
+struct SharedPages<'a>(&'a [PageSlot]);
+// SAFETY: the slots are disjoint, and the scan finishes before the state's lock is given up
+unsafe impl Sync for SharedPages<'_> {}
+
+/// Scan `pages` (`scan_page` on each, the bytes at their CPU address); the changed runs go to
+/// `out` as window addresses, in their order. How the work was shared with the workers, if it was.
+pub(super) unsafe fn scan_pages(pages: &[PageSlot], out: &mut Vec<(usize, usize)>) -> Option<super::super::worker_pool::Shares> {
+    /// pages a worker takes at a time, and the number from which the work is shared
+    const PIECE: usize = 64;
+    const SHARE_FROM: usize = 256;
+    let scan = |p: &PageSlot, out: &mut Vec<(usize, usize)>| {
+        let bytes = std::slice::from_raw_parts(p.cpu as *const u8, PAGE);
+        scan_page(bytes, p.win, &mut *p.slot, out);
+    };
+    if pages.len() < SHARE_FROM {
+        pages.iter().for_each(|p| scan(p, out));
+        return None;
+    }
+    let pieces = pages.len().div_ceil(PIECE);
+    let outs: Vec<Mutex<Vec<(usize, usize)>>> = (0..pieces).map(|_| Mutex::new(Vec::new())).collect();
+    let shared = SharedPages(pages);
+    let work = |k: usize| {
+        // (the whole struct, not its field: that is what is Sync)
+        let shared = &shared;
+        let mut mine = Vec::new();
+        for p in &shared.0[k * PIECE..((k + 1) * PIECE).min(shared.0.len())] {
+            scan(p, &mut mine);
+        }
+        *outs[k].lock().unwrap_or_else(|e| e.into_inner()) = mine;
+    };
+    let shares = super::super::worker_pool::run(pieces, &work);
+    for o in outs {
+        for (addr, len) in o.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            push_run(out, addr, len);
+        }
+    }
+    Some(shares)
+}
+
+#[derive(Clone, Copy)]
+struct UploadCopyJob {
+    at: usize,
+    src: usize,
+    off: usize,
+    n: usize,
+}
+
+/// Hash aligned `CHUNK`s from `job.src` and immediately copy each L1-hot stripe into `staging`
+/// (strictly hashing before copying so any racing CPU write cannot be silently skipped, and never
+/// reading back from write-combined `staging` memory).
+#[inline]
+unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+    const STRIPE: usize = 16 << 10;
+    let mut pos = 0usize;
+    while pos < job.n {
+        let mut end = (pos + STRIPE).min(job.n);
+        if end < job.n {
+            let aligned_at = (job.at + end) & !(CHUNK - 1);
+            if aligned_at > job.at + pos {
+                end = aligned_at - job.at;
+            }
+        }
+        let s_at = job.at + pos;
+        let mut c = s_at.next_multiple_of(CHUNK);
+        let hi = (job.at + end) & !(CHUNK - 1);
+        while c < hi {
+            let bytes = std::slice::from_raw_parts((job.src + (c - job.at)) as *const u8, CHUNK);
+            updates.push(HashUpdate { at: c, hash: chunk_hash(bytes) });
+            c += CHUNK;
+        }
+        std::ptr::copy_nonoverlapping((job.src + pos) as *const u8, staging.add(job.off + pos), end - pos);
+        pos = end;
+    }
+}
+
+/// Hash aligned chunks and copy them from the title's memory into the staging ring in one L1-hot
+/// pass, shared with the worker threads when there are enough bytes or runs.
+unsafe fn run_copies_and_hash(jobs: &mut Vec<UploadCopyJob>, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+    const SHARE_FROM_BYTES: usize = 128 << 10;
+    const SHARE_FROM_JOBS: usize = 128;
+    let total: usize = jobs.iter().map(|j| j.n).sum();
+    if (total < SHARE_FROM_BYTES && jobs.len() < SHARE_FROM_JOBS) || jobs.len() < 2 {
+        for &job in jobs.iter() {
+            copy_and_hash_job(job, staging, updates);
+        }
+    } else {
+        // pieces balanced by bytes and job count, in the order of the jobs
+        let target_bytes = (total / 16).max(32 << 10);
+        let target_jobs = (jobs.len() / 16).max(32);
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        let (mut from, mut bytes, mut count) = (0usize, 0usize, 0usize);
+        for (k, j) in jobs.iter().enumerate() {
+            bytes += j.n;
+            count += 1;
+            if bytes >= target_bytes || count >= target_jobs {
+                pieces.push((from, k + 1));
+                from = k + 1;
+                bytes = 0;
+                count = 0;
+            }
+        }
+        if from < jobs.len() {
+            pieces.push((from, jobs.len()));
+        }
+        struct Staging(*mut u8);
+        // SAFETY: the copies go to disjoint pieces of the ring, all from the caller's job list
+        unsafe impl Sync for Staging {}
+        let st = Staging(staging);
+        let list: &[UploadCopyJob] = jobs;
+        let outs: Vec<Mutex<Vec<HashUpdate>>> = (0..pieces.len()).map(|_| Mutex::new(Vec::new())).collect();
+        super::super::worker_pool::run(pieces.len(), &|k| {
+            let st = &st;
+            let mut mine = Vec::new();
+            for &job in &list[pieces[k].0..pieces[k].1] {
+                unsafe { copy_and_hash_job(job, st.0, &mut mine) };
+            }
+            *outs[k].lock().unwrap_or_else(|e| e.into_inner()) = mine;
+        });
+        for o in outs {
+            updates.extend(o.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+    jobs.clear();
+}
+
+#[cfg(test)]
+mod upload_hash_tests {
+    use super::*;
+
+    #[test]
+    fn run_copies_and_hash_matches_reference_serial_across_stripes_and_parallel_batches() {
+        // Test unaligned start/end, multi-stripe (> 16 KiB) jobs, and >= 128 parallel jobs.
+        let mut src = vec![0u8; 96 << 10];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131)) ^ (i >> 3)) as u8;
+        }
+        let mut staging = vec![0u8; 96 << 10];
+
+        let mut specs: Vec<(usize, usize, usize, usize)> = vec![
+            // (window_at, src_off, dst_off, len)
+            (100, 100, 0, 20_000), // unaligned start/end + crosses 16 KiB STRIPE boundary
+            (32_768, 32_768, 20_480, 40_960), // aligned multi-stripe
+        ];
+        // Add 140 small runs to cross `SHARE_FROM_JOBS = 128` parallel worker threshold.
+        for k in 0..140usize {
+            let at = 65_536 + k * 256;
+            let src_off = (k * 256) % (32 << 10);
+            let dst_off = 61_440 + k * 256;
+            specs.push((at, src_off, dst_off, 256));
+        }
+
+        let mut expected_updates = Vec::new();
+        let mut expected_staging = vec![0u8; staging.len()];
+        let mut jobs = Vec::new();
+        for &(at, src_off, dst_off, n) in &specs {
+            let mut c = at.next_multiple_of(CHUNK);
+            let hi = (at + n) & !(CHUNK - 1);
+            while c < hi {
+                let s = src_off + (c - at);
+                expected_updates.push(HashUpdate { at: c, hash: chunk_hash(&src[s..s + CHUNK]) });
+                c += CHUNK;
+            }
+            expected_staging[dst_off..dst_off + n].copy_from_slice(&src[src_off..src_off + n]);
+            jobs.push(UploadCopyJob {
+                at,
+                src: unsafe { src.as_ptr().add(src_off) } as usize,
+                off: dst_off,
+                n,
+            });
+        }
+
+        let mut actual_updates = Vec::new();
+        unsafe {
+            run_copies_and_hash(&mut jobs, staging.as_mut_ptr(), &mut actual_updates);
+        }
+        assert!(jobs.is_empty());
+        assert_eq!(staging, expected_staging);
+        assert_eq!(actual_updates.len(), expected_updates.len());
+        for (a, e) in actual_updates.iter().zip(expected_updates.iter()) {
+            assert_eq!((a.at, a.hash), (e.at, e.hash));
+        }
+    }
+}

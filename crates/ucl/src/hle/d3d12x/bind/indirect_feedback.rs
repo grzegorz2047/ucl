@@ -1,0 +1,406 @@
+//! How many records an indirect two-pass draw needs, read back from the GPU.
+use super::*;
+
+/// Smallest and largest record buffer. The smallest is an argument scratch block's size
+/// (`SCRATCH_BLOCK`), so a freed one of either serves both.
+pub(super) const RECORD_MIN: u64 = 256 << 10;
+pub(super) const RECORD_MAX: u64 = 128 << 20;
+/// Record bytes an ExecuteIndirect of two-pass commands asks for when cold (no GPU feedback yet):
+/// a command's groups are known on the GPU only (`SCALE_ARGS_HLSL` keeps them to what fits).
+pub(super) const INDIRECT_RECORDS: u64 = 32 << 20;
+
+/// Bytes of a record buffer for `need` bytes of records: power-of-two / 1.5× half-step buckets
+/// from `RECORD_MIN` (256 KiB) to `RECORD_MAX` (128 MiB). Cuts worst-case rounding waste from 2×
+/// to 1.5× while keeping a small set of sizes for `FREE_RES` reuse.
+pub(super) fn record_buffer_bytes(need: u64) -> u64 {
+    let n = need.clamp(RECORD_MIN, RECORD_MAX);
+    let p = n.next_power_of_two();
+    let half = p >> 1;
+    let mid = half + (half >> 1);
+    if n <= mid && mid >= RECORD_MIN { mid } else { p }
+}
+
+/// Record bytes a two-pass ExecuteIndirect asks for: `INDIRECT_RECORDS`, or less when a command's
+/// groups (at most 65 535 / `split` in X, `record_groups`) need less – the same groups fit.
+pub(super) fn indirect_record_need(record_bytes: u64, split: u32) -> u64 {
+    INDIRECT_RECORDS.min(record_bytes.saturating_mul(65_535 / split.max(1) as u64))
+}
+
+/// Minimum record-buffer slice reserved for a deferred `UCL_TWO_PASS_BATCH=2` indirect draw:
+/// 4 MiB fits 16 draws inside a 64 MiB shared batch buffer (~94% barrier reduction, ~3× the
+/// steady-state average batch length) while holding hundreds-to-thousands of meshlet groups even
+/// when a previously frustum-culled PSO (`hint = Some(0)`) suddenly becomes visible again.
+pub(super) const BATCH_INDIRECT_MIN: u64 = 4 << 20;
+
+/// Record bytes sized from async GPU `SCALE_ARGS_HLSL` feedback (`hint_groups`): `None` (cold)
+/// keeps the full `indirect_record_need` (no cold-start clamping); `Some(0)` takes
+/// `RECORD_MIN.min(max_need)`; `Some(g)` reserves `2 × g` records up to `max_need`.
+pub(super) fn indirect_record_need_hint(record_bytes: u64, split: u32, hint_groups: Option<u32>) -> u64 {
+    let max_need = indirect_record_need(record_bytes, split);
+    match hint_groups {
+        None => max_need,
+        Some(0) => RECORD_MIN.min(max_need),
+        Some(g) => max_need.min(record_bytes.saturating_mul((g as u64).saturating_mul(2))),
+    }
+}
+
+/// Record bytes for a deferred `UCL_TWO_PASS_BATCH=2` ExecuteIndirect slice inside a `batch_cap`
+/// batch record buffer: unlike unbatched `records_for_draw` (which hands out the full 32 MiB
+/// shared buffer), a deferred slice caps `SCALE_ARGS_HLSL` strictly to its region size, so
+/// shrinking to `RECORD_MIN` (256 KiB) on `Some(0)` or `2×` on small hints clamps and drops live
+/// meshlet groups. Reserve at least `BATCH_INDIRECT_MIN` (2 MiB) and `4×` the historical peak,
+/// capped at `indirect_record_need(record_bytes, split).min(batch_cap)`.
+pub(super) fn indirect_record_need_batch(record_bytes: u64, split: u32, hint_groups: Option<u32>, batch_cap: u64) -> u64 {
+    let max_need = indirect_record_need(record_bytes, split).min(batch_cap);
+    match hint_groups {
+        None => max_need,
+        Some(0) => BATCH_INDIRECT_MIN.min(max_need),
+        Some(g) => max_need.min(record_bytes.saturating_mul((g as u64).saturating_mul(4)).max(BATCH_INDIRECT_MIN)),
+    }
+}
+
+const FEEDBACK_HEADER_U32S: usize = 2;
+const FEEDBACK_SLOTS: usize = 4096;
+const FEEDBACK_BYTES: u64 = ((FEEDBACK_HEADER_U32S + FEEDBACK_SLOTS) as u64) * 4;
+pub(super) const FEEDBACK_WINDOW_MS: u128 = 250;
+/// Most time a due feedback copyback defers behind another direct queue before expiring stale
+/// CPU hints on dirty slots; the GPU readback/clear still waits for all foreign queue marks
+/// to complete so the copy list never races with an in-flight feedback writer.
+pub(super) const FEEDBACK_DEFER_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+pub(super) const FEEDBACK_HISTORY: usize = 16;
+
+static FEEDBACK_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static FEEDBACK: Mutex<Option<HashMap<usize, IndirectFeedback>>> = Mutex::new(None);
+
+pub(super) struct IndirectFeedbackSlot {
+    history: [u32; FEEDBACK_HISTORY],
+    hist_valid: u8,
+    hist_idx: usize,
+    /// Monotonic high-water mark across the lifetime of this PSO slot so sporadic or oscillating
+    /// draws never decay past the 16-window (~4 s) ring and re-clamp in steady state.
+    peak_ever: u32,
+    pub(super) last_cap: u32,
+    pub(super) in_flight_cap: u32,
+    pub(super) dirty: bool,
+    ever_nonzero: bool,
+}
+
+impl IndirectFeedbackSlot {
+    pub(super) fn new() -> Self {
+        Self { history: [0; FEEDBACK_HISTORY], hist_valid: 0, hist_idx: 0, peak_ever: 0, last_cap: u32::MAX, in_flight_cap: u32::MAX, dirty: false, ever_nonzero: false }
+    }
+
+    pub(super) fn hint(&self) -> Option<u32> {
+        (self.hist_valid > 0).then(|| {
+            let win_max = self.history[..self.hist_valid as usize].iter().copied().max().unwrap_or(0);
+            win_max.max(self.peak_ever)
+        })
+    }
+
+    fn clear_hint(&mut self) {
+        self.hist_valid = 0;
+        self.hist_idx = 0;
+    }
+
+    pub(super) fn apply_window(&mut self, encoded: u32) {
+        let cap = std::mem::replace(&mut self.in_flight_cap, u32::MAX);
+        if encoded == 0 {
+            return;
+        }
+        let raw = encoded - 1;
+        if raw == 0 {
+            if self.ever_nonzero {
+                return;
+            }
+            self.history[self.hist_idx] = 0;
+            self.hist_idx = (self.hist_idx + 1) % FEEDBACK_HISTORY;
+            self.hist_valid = (self.hist_valid + 1).min(FEEDBACK_HISTORY as u8);
+            return;
+        }
+        self.ever_nonzero = true;
+        self.peak_ever = self.peak_ever.max(raw);
+        if cap != u32::MAX && raw > cap {
+            self.history = [raw; FEEDBACK_HISTORY];
+            self.hist_valid = FEEDBACK_HISTORY as u8;
+            self.hist_idx = 0;
+        } else {
+            self.history[self.hist_idx] = raw;
+            self.hist_idx = (self.hist_idx + 1) % FEEDBACK_HISTORY;
+            self.hist_valid = (self.hist_valid + 1).min(FEEDBACK_HISTORY as u8);
+        }
+    }
+}
+
+pub(super) struct IndirectFeedback {
+    _gpu: ID3D12Resource,
+    pub(super) gpu_va: u64,
+    pub(super) readback: ID3D12Resource,
+    _zero_upload: ID3D12Resource,
+    _copy_alloc: ID3D12CommandAllocator,
+    copy_list: ID3D12GraphicsCommandList,
+    pub(super) copy_fence: ID3D12Fence,
+    pub(super) copy_val: u64,
+    pub(super) copy_in_flight: bool,
+    pub(super) removed: bool,
+    pub(super) dirty: bool,
+    pub(super) last_copy: std::time::Instant,
+    pub(super) deferred_since: Option<std::time::Instant>,
+    pub(super) pending_fences: Vec<(usize, ID3D12Fence, u64)>,
+    pub(super) slots: Vec<IndirectFeedbackSlot>,
+    by_pso: HashMap<usize, usize>,
+}
+
+impl Drop for IndirectFeedback {
+    fn drop(&mut self) {
+        super::super::submit_markers::forget_list(self.copy_list.as_raw());
+    }
+}
+
+unsafe fn feedback_buffer(
+    dev: &ID3D12Device,
+    heap: D3D12_HEAP_TYPE,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Result<ID3D12Resource, String> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: FEEDBACK_BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    dev.CreateCommittedResource(
+        &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+        D3D12_HEAP_FLAG_NONE,
+        &desc,
+        state,
+        None,
+        &mut res,
+    )
+    .map_err(|e| format!("two-pass feedback ({heap:?}): {e}"))?;
+    res.ok_or_else(|| "null two-pass feedback buffer".into())
+}
+
+impl IndirectFeedback {
+    pub(super) unsafe fn new(dev: &ID3D12Device) -> Result<Self, String> {
+        let gpu = feedback_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+        let gpu_va = gpu.GetGPUVirtualAddress();
+        let readback = feedback_buffer(dev, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE)?;
+        let zero_upload = feedback_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE)?;
+        let mut p = std::ptr::null_mut();
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        zero_upload.Map(0, Some(&empty), Some(&mut p)).map_err(|e| format!("two-pass feedback zero Map: {e}"))?;
+        std::ptr::write_bytes(p, 0, FEEDBACK_BYTES as usize);
+        zero_upload.Unmap(0, None);
+        let copy_alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| format!("two-pass feedback alloc: {e}"))?;
+        let copy_list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &copy_alloc, None).map_err(|e| format!("two-pass feedback list: {e}"))?;
+        let marker_guard = super::super::submit_markers::UclListGuard::new(copy_list.as_raw());
+        super::super::submit_markers::begin_ucl_list(dev, &copy_list, "ei-feedback");
+        // `gpu` stays in COMMON across concurrent recording lists (implicit COMMON->UAV promotion and
+        // execute-boundary decay); the copy list reads from COMMON and restores COMMON after clearing.
+        copy_list.CopyResource(&readback, &gpu);
+        emit_transition(&copy_list, &gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_list.CopyResource(&gpu, &zero_upload);
+        emit_transition(&copy_list, &gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        super::super::submit_markers::close_ucl_list(&copy_list, super::super::submit_markers::OpKind::Copy)
+            .map_err(|e| format!("two-pass feedback Close: {e}"))?;
+        let copy_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("two-pass feedback fence: {e}"))?;
+        std::mem::forget(marker_guard);
+        Ok(Self {
+            _gpu: gpu,
+            gpu_va,
+            readback,
+            _zero_upload: zero_upload,
+            _copy_alloc: copy_alloc,
+            copy_list,
+            copy_fence,
+            copy_val: 0,
+            copy_in_flight: false,
+            removed: false,
+            dirty: false,
+            last_copy: std::time::Instant::now(),
+            deferred_since: None,
+            pending_fences: Vec::new(),
+            slots: Vec::new(),
+            by_pso: HashMap::new(),
+        })
+    }
+
+    pub(super) unsafe fn consume_completed(&mut self) -> bool {
+        if !self.copy_in_flight || self.removed {
+            return false;
+        }
+        match fence_state(&self.copy_fence, self.copy_val) {
+            FenceState::Pending => return false,
+            FenceState::Removed => {
+                self.removed = true;
+                return false;
+            }
+            FenceState::Completed => {}
+        }
+        self.copy_in_flight = false;
+        let len = self.slots.len();
+        if len == 0 {
+            return true;
+        }
+        let total = FEEDBACK_HEADER_U32S + len;
+        let range = D3D12_RANGE { Begin: 0, End: total * 4 };
+        let mut ptr = std::ptr::null_mut();
+        if self.readback.Map(0, Some(&range), Some(&mut ptr)).is_ok() {
+            let vals = std::slice::from_raw_parts(ptr.cast::<u32>(), total);
+            let (clamped_cmds, clamped_groups) = (vals[0] as u64, vals[1] as u64);
+            if clamped_cmds > 0 {
+                note_two_pass_add(TP_INDIRECT_CLAMPED, clamped_cmds);
+            }
+            if clamped_groups > 0 {
+                note_two_pass_add(TP_INDIRECT_GROUPS_DROPPED, clamped_groups);
+            }
+            for (slot, &encoded) in self.slots.iter_mut().zip(&vals[FEEDBACK_HEADER_U32S..]) {
+                slot.apply_window(encoded);
+            }
+            let empty = D3D12_RANGE { Begin: 0, End: 0 };
+            self.readback.Unmap(0, Some(&empty));
+        }
+        true
+    }
+
+    pub(super) unsafe fn schedule_copy(&mut self, queue: usize) -> Option<(ID3D12CommandList, ID3D12Fence, u64)> {
+        if self.removed || self.copy_in_flight || !self.dirty {
+            return None;
+        }
+        if fence_state(&self.copy_fence, self.copy_val) == FenceState::Removed
+            || self.pending_fences.iter().any(|(_, f, v)| fence_state(f, *v) == FenceState::Removed)
+        {
+            self.removed = true;
+            return None;
+        }
+        let cold_dirty = self.slots.iter().any(|s| s.dirty && s.hist_valid == 0);
+        if !cold_dirty && self.last_copy.elapsed().as_millis() < FEEDBACK_WINDOW_MS {
+            return None;
+        }
+        self.pending_fences.retain(|(_, f, v)| fence_state(f, *v) == FenceState::Pending);
+        if self.pending_fences.iter().any(|(q, _, _)| *q != queue) {
+            let since = *self.deferred_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= FEEDBACK_DEFER_LIMIT {
+                // Expire stale CPU hints so a slow foreign queue cannot pin an outdated cap,
+                // while keeping foreign marks and dirty state intact until the GPU writer finishes.
+                for s in &mut self.slots {
+                    if s.dirty {
+                        s.clear_hint();
+                    }
+                }
+            }
+            return None;
+        }
+        self.deferred_since = None;
+        for s in &mut self.slots {
+            if s.dirty {
+                s.in_flight_cap = s.last_cap;
+                s.last_cap = u32::MAX;
+                s.dirty = false;
+            }
+        }
+        self.dirty = false;
+        self.pending_fences.clear();
+        self.copy_in_flight = true;
+        self.copy_val += 1;
+        self.last_copy = std::time::Instant::now();
+        let cl: ID3D12CommandList = self.copy_list.cast().ok()?;
+        Some((cl, self.copy_fence.clone(), self.copy_val))
+    }
+
+    pub(super) fn slot_for(&mut self, pso: usize) -> Option<(u64, u32, Option<u32>)> {
+        if self.removed {
+            return None;
+        }
+        let idx = if let Some(&i) = self.by_pso.get(&pso) {
+            i
+        } else if self.slots.len() < FEEDBACK_SLOTS {
+            let i = self.slots.len();
+            self.slots.push(IndirectFeedbackSlot::new());
+            self.by_pso.insert(pso, i);
+            i
+        } else {
+            return None;
+        };
+        Some((self.gpu_va, idx as u32 + 1, self.slots[idx].hint()))
+    }
+}
+
+pub(super) unsafe fn prepare_indirect_feedback(dev: &ID3D12Device, pso: usize) -> Option<(u64, u32, Option<u32>)> {
+    let dev_key = dev.as_raw() as usize;
+    {
+        let mut g = FEEDBACK.lock().unwrap();
+        if let Some(fb) = g.as_mut().and_then(|m| m.get_mut(&dev_key)) {
+            return fb.slot_for(pso);
+        }
+    }
+    let created = match IndirectFeedback::new(dev) {
+        Ok(fb) => fb,
+        Err(e) => {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                crate::xlog_warn!("D3D12.X: two-pass indirect feedback disabled: {e}");
+            }
+            return None;
+        }
+    };
+    FEEDBACK_ACTIVE.store(true, Ordering::Release);
+    let mut g = FEEDBACK.lock().unwrap();
+    g.get_or_insert_with(HashMap::new).entry(dev_key).or_insert(created).slot_for(pso)
+}
+
+pub(super) fn mark_indirect_feedback_used(dev_key: usize, fb_slot: u32, cap: u32, queue: usize, fence: Option<(&ID3D12Fence, u64)>) {
+    if fb_slot == 0 {
+        return;
+    }
+    let mut g = FEEDBACK.lock().unwrap();
+    if let Some(fb) = g.as_mut().and_then(|m| m.get_mut(&dev_key)) {
+        if let Some(slot) = fb.slots.get_mut((fb_slot - 1) as usize) {
+            slot.last_cap = slot.last_cap.min(cap);
+            slot.dirty = true;
+            fb.dirty = true;
+            if let Some((f, v)) = fence {
+                record_queue_fence(&mut fb.pending_fences, queue, f, v);
+            }
+        }
+    }
+}
+
+/// Consume completed async `IndirectFeedback` copies and trigger the next pre-recorded
+/// readback+clear on `queue` when a cold slot finished or 250 ms passed.
+pub(in crate::hle::d3d12x) unsafe fn poll_two_pass_feedback(queue: *mut c_void) {
+    if !FEEDBACK_ACTIVE.load(Ordering::Acquire) || queue.is_null() {
+        return;
+    }
+    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return };
+    if q.GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return;
+    }
+    let mut dev: Option<ID3D12Device> = None;
+    if q.GetDevice(&mut dev).is_err() {
+        return;
+    }
+    let Some(dev_key) = dev.as_ref().map(|d| d.as_raw() as usize) else { return };
+    let to_submit = {
+        let mut g = FEEDBACK.lock().unwrap();
+        let Some(fb) = g.as_mut().and_then(|m| m.get_mut(&dev_key)) else { return };
+        fb.consume_completed();
+        fb.schedule_copy(queue as usize)
+    };
+    if let Some((cl, fence, val)) = to_submit {
+        super::super::real::native_queue_execute(q, &cl);
+        if super::super::real::native_queue_signal(q, &fence, val).is_err() {
+            let mut g = FEEDBACK.lock().unwrap();
+            if let Some(fb) = g.as_mut().and_then(|m| m.get_mut(&dev_key)) {
+                fb.removed = true;
+            }
+        }
+    }
+}

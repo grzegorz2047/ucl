@@ -1,0 +1,2195 @@
+//! Page-table eligibility policy, per-mip-level residency (`Levels`), and texel/touch accounting.
+
+use super::*;
+
+/// bytes of a page – of the title's addresses and of a tile
+pub(super) const PAGE: usize = 0x1_0000;
+/// default pages of a video-memory pool heap (64 MiB) on >= 9 GiB DXGI local budget
+pub(super) const POOL_PAGES: u32 = 1024;
+/// medium pool heap (32 MiB) on native Windows adapters with < 9 GiB DXGI local budget
+pub(super) const LOW_VRAM_POOL_PAGES: u32 = 512;
+/// smaller pool heap (16 MiB) under Wine
+pub(super) const WINE_POOL_PAGES: u32 = 256;
+/// fine-grained pool heap (4 MiB) on very tight (< 6.5 GiB) native Windows budgets
+pub(super) const TIGHT_VRAM_POOL_PAGES: u32 = 64;
+/// DXGI local budget threshold below which native Windows defaults to 32 MiB pools (9 GiB)
+pub(super) const LOW_VRAM_BUDGET_BYTES: u64 = 9 << 30;
+/// DXGI local budget threshold below which native Windows defaults to 4 MiB pools (6.5 GiB)
+pub(super) const TIGHT_VRAM_BUDGET_BYTES: u64 = (13 << 30) / 2;
+/// default minimum sampled-texture size on Tier-1 Wine hosts before using reserved pages unless
+/// aliasing an already-resident page (`u64::MAX` = only aliasing sampled textures use reserved
+/// pages unless Tier-1 shared-zero-tile lazy mip-level residency is active)
+pub(super) const WINE_TIER1_SAMPLED_PAGES_MIN_BYTES: u64 = u64::MAX;
+/// Minimum size of sampled 2D textures (single-mip, multi-mip, and 2D arrays) routed to Tier-1
+/// Minimum texture size (bytes) eligible for Tier-1 Wine lazy residency when
+/// `UCL_VRAM_SAMPLED_PAGES_MIN_KB` is unset: on hosts where each `CreateReservedResource` rounds
+/// up to a 2 MiB granule and consumes one hardware CPU page table per 2 MiB VA block, packing
+/// `< 512 KiB` textures into vkd3d's buddy suballocator saves 4x-16x CPU page tables at modest
+/// VRAM cost while `>= 512 KiB` streamed textures still avoid GiBs of unpopulated mip chains.
+pub(super) const WINE_TIER1_LAZY_SAMPLED_MIN_BYTES: u64 = 512 * 1024;
+/// Elevated minimum size once live Tier-1 lazy reserved textures pass 7/8 of the hard cap:
+/// reserve the remaining slots for large `>= 1 MiB` streamed textures while smaller textures
+/// suballocate cleanly in the driver's buddy chunks.
+pub(super) const WINE_TIER1_LAZY_HIGH_MIN_BYTES: u64 = 1024 * 1024;
+/// Default hard cap on concurrently live Tier-1 lazy reserved textures under Wine to preserve
+/// hardware CPU page-table headroom for GPU targets, driver buddy chunks, and streaming buffers
+/// (override with `UCL_VRAM_TIER1_LAZY_MAX`; `0` disables the cap). With the contiguous multi-tile
+/// zero heap or intact driver zero-block superpages, each unpopulated lazy texture consumes one
+/// 2 MiB granule (1 hardware CPU page table on PS5) instead of full committed VRAM.
+pub(super) const WINE_TIER1_LAZY_MAX_TEXTURES: usize = 8192;
+/// Runtime OOM backoff ceiling tightened if `CreateReservedResource` ever returns `E_OUTOFMEMORY`
+/// for a sampled texture on Tier 1.
+pub(super) static TIER1_LAZY_OOM_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// a page no target uses any more is kept this long for the next target at its address (with
+/// what it holds – a title may make a target again over memory it rendered to)
+pub(super) const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Shortened idle-page / idle-arena / idle-buffer eviction window under hard over-budget VRAM
+/// pressure (`UCL_HARD_VRAM_RECLAIM`, default on).
+pub(in crate::hle::d3d12x) const HARD_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
+/// a pool tile given back is not reused before this (the GPU may still be at work on what the
+/// title released)
+pub(super) const COOL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Minimum mip count for a lazy-level sampled texture to participate in mip trimming under
+/// VRAM pressure (protects tiny 1-3 mip UI/icon/LUT textures).
+pub(super) const MIN_TRIM_MIPS: u32 = 4;
+/// Default number of finest mip levels trimmed/clamped under hard over-budget VRAM pressure
+/// (`UCL_PRESSURE_MIP_CLAMP`; mip 0 alone is ~75% of a 2D mip chain's VRAM).
+pub(super) const DEFAULT_PRESSURE_MIP_CLAMP: u32 = 1;
+/// Hard ceiling for `UCL_PRESSURE_MIP_CLAMP` so even aggressive settings preserve coarse mips.
+pub(super) const MAX_PRESSURE_MIP_CLAMP: u32 = 4;
+
+pub(super) fn parse_mip_trim_pressure(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+pub(super) fn parse_pressure_mip_clamp(val: Option<&str>) -> u32 {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_PRESSURE_MIP_CLAMP,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => 0,
+        Some(v) => v
+            .parse::<u32>()
+            .map(|n| n.min(MAX_PRESSURE_MIP_CLAMP))
+            .unwrap_or(DEFAULT_PRESSURE_MIP_CLAMP),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MIP_TRIM_PRESSURE_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_PRESSURE_MIP_CLAMP: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestMipTrimPressureGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TestMipTrimPressureGuard {
+    fn drop(&mut self) {
+        TEST_MIP_TRIM_PRESSURE_ENABLED.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_mip_trim_pressure_enabled(enabled: bool) -> TestMipTrimPressureGuard {
+    let prev = TEST_MIP_TRIM_PRESSURE_ENABLED.with(|c| c.replace(Some(enabled)));
+    TestMipTrimPressureGuard(prev)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestPressureMipClampGuard(Option<u32>);
+
+#[cfg(test)]
+impl Drop for TestPressureMipClampGuard {
+    fn drop(&mut self) {
+        TEST_PRESSURE_MIP_CLAMP.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_pressure_mip_clamp(clamp: u32) -> TestPressureMipClampGuard {
+    let prev = TEST_PRESSURE_MIP_CLAMP.with(|c| c.replace(Some(clamp.min(MAX_PRESSURE_MIP_CLAMP))));
+    TestPressureMipClampGuard(prev)
+}
+
+/// Kill switch for general kept-mips trimming under VRAM pressure (`UCL_MIP_TRIM_PRESSURE=0`
+/// disables both lossless unread-top-mip trim and hard-pressure mip clamping; default ON).
+pub(in crate::hle::d3d12x) fn mip_trim_pressure_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_MIP_TRIM_PRESSURE_ENABLED.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_mip_trim_pressure(std::env::var("UCL_MIP_TRIM_PRESSURE").ok().as_deref());
+        if !on {
+            crate::xlog_info!("D3D12.X: UCL_MIP_TRIM_PRESSURE=0 - mip trimming under VRAM pressure disabled");
+        }
+        on
+    })
+}
+
+/// Number of finest mip levels clamped/skipped under hard over-budget VRAM pressure
+/// (`UCL_PRESSURE_MIP_CLAMP`, default `1`; `0` disables hard-pressure clamping while keeping
+/// lossless unread-top-mip trim).
+pub(in crate::hle::d3d12x) fn pressure_mip_clamp() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = TEST_PRESSURE_MIP_CLAMP.with(|c| c.get()) {
+        return v;
+    }
+    static CLAMP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CLAMP.get_or_init(|| {
+        parse_pressure_mip_clamp(std::env::var("UCL_PRESSURE_MIP_CLAMP").ok().as_deref())
+    })
+}
+
+/// Live lazy-level textures with `trimmed_min_mip > 0` (O(1) fast-path gate for SRV clamping).
+pub(super) static TRIMMED_TEXTURE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Live lazy-level textures with `refused_min_mip > 0` after `UCL_LOCAL_BUDGET` refused fine mips.
+pub(super) static REFUSED_CLAMP_TEXTURE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SRVs clamped due to budget-refused fine mips (`UCL_REFUSED_MIP_CLAMP=1`).
+pub(super) static REFUSED_CLAMP_SRVS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Cumulative mip-trim diagnostics: `[0]` textures trimmed in reclaim, `[1]` tiles freed in reclaim,
+/// `[2]` upload mip groups skipped under pressure, `[3]` SRVs clamped to avoid unmapped mips.
+pub(super) static MIP_TRIM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether SRVs of lazy-level textures whose fine mips were refused by `UCL_LOCAL_BUDGET` clamp
+/// `ResourceMinLODClamp` to the finest mapped mip so shaders sample coarse resident mips instead
+/// of unmapped zero tiles (default on; `UCL_REFUSED_MIP_CLAMP=0` disables).
+pub(super) fn refused_mip_clamp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("UCL_REFUSED_MIP_CLAMP").ok().as_deref().map(str::trim) {
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+            _ => true,
+        };
+        if !on {
+            crate::xlog_info!("D3D12.X: UCL_REFUSED_MIP_CLAMP=0 - budget-refused fine-mip SRV clamping disabled");
+        }
+        on
+    })
+}
+
+pub(super) fn parse_tier1_pages(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+/// Whether `Pages` may run on `D3D12_TILED_RESOURCES_TIER_1` hosts (with all tiles eagerly mapped
+/// and 3D/depth-stencil routed to arenas). Default on; `UCL_VRAM_PAGES_TIER1=0` restores Tier-2 minimum.
+pub(super) fn tier1_pages_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_tier1_pages(std::env::var("UCL_VRAM_PAGES_TIER1").ok().as_deref()))
+}
+
+/// On the PS5's RADV under Wine (where `CreateReservedResource` and `FLAG_NULL` back unbound
+/// ranges with a driver-managed 2 MiB shared zero block using 2 MiB superpages), avoid eagerly
+/// binding unpopulated lazy texture regions onto a separate zero heap. Binding sub-2 MiB
+/// regions shatters each 2 MiB superpage into full L1 CPU+GPU hardware page tables, exhausting the
+/// process page-table pool across thousands of unpopulated lazy textures.
+/// Only there: other Tier-1 drivers do not promise what an unbound tile reads, and even the PS5's
+/// zero block reads what was last written to it (one writable block for the whole process), so
+/// only read-only sampled textures use it (`sparse` keeps its own zero heap for the title's windows).
+/// Default on for the PS5; `UCL_VRAM_TIER1_BIND_ZERO=1` forces explicit zero-heap binding there,
+/// `=0` forces the driver zero block on any host.
+pub(super) fn tier1_null_tiles_safe_for(env: Option<&str>, ps5: bool) -> bool {
+    match env.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => false,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => true,
+        _ => ps5,
+    }
+}
+
+/// The PS5's RADV through vkd3d-proton: its adapter is named "PS5"
+/// (`real::adapter_name`: "PS5 (8160 MiB VRAM), feature level 11_0").
+pub(in crate::hle::d3d12x) fn adapter_is_ps5(name: &str) -> bool {
+    name == "PS5" || name.starts_with("PS5 (")
+}
+
+/// Asked once per device (`Pages::new`), after the device and its adapter's name exist.
+pub(super) fn tier1_null_tiles_safe() -> bool {
+    tier1_null_tiles_safe_for(
+        std::env::var("UCL_VRAM_TIER1_BIND_ZERO").ok().as_deref(),
+        crate::util::under_wine() && adapter_is_ps5(&super::super::real::adapter_name()),
+    )
+}
+
+pub(super) fn pool_pages_for_budget(
+    env: Option<&str>,
+    under_wine: bool,
+    local_budget_bytes: Option<u64>,
+) -> u32 {
+    if let Some(mb) = env.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&mb| mb > 0) {
+        return mb.clamp(4, 256) * 16;
+    }
+    if under_wine {
+        return WINE_POOL_PAGES;
+    }
+    match local_budget_bytes {
+        Some(b) if b > 0 && b < TIGHT_VRAM_BUDGET_BYTES => TIGHT_VRAM_POOL_PAGES,
+        Some(b) if b > 0 && b < LOW_VRAM_BUDGET_BYTES => LOW_VRAM_POOL_PAGES,
+        _ => POOL_PAGES,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn pool_pages_for(env: Option<&str>, under_wine: bool) -> u32 {
+    pool_pages_for_budget(env, under_wine, None)
+}
+
+/// Caches the resolved pool heap size (in 64 KiB pages) once a real `ID3D12Device` is observed.
+///
+/// Pre-device fallback queries (`has_device == false`, e.g. `pages_pool_heap_bytes()` invoked
+/// before `Pages::new(dev)`) return the current env/platform fallback WITHOUT populating the
+/// cache, so a later `Pages::new(dev)` still queries that adapter's live DXGI local budget and
+/// latches the low-VRAM pool size for all subsequent callers.
+pub(super) struct PoolPagesCache {
+    resolved: std::sync::OnceLock<u32>,
+}
+
+impl PoolPagesCache {
+    pub(super) const fn new() -> Self {
+        Self { resolved: std::sync::OnceLock::new() }
+    }
+
+    pub(super) fn resolve(
+        &self,
+        env: Option<&str>,
+        under_wine: bool,
+        has_device: bool,
+        query_budget: impl FnOnce() -> Option<u64>,
+    ) -> u32 {
+        if let Some(&cached) = self.resolved.get() {
+            return cached;
+        }
+        let explicit = env.and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|mb| mb > 0);
+        let budget = if !has_device || explicit || under_wine {
+            None
+        } else {
+            query_budget()
+        };
+        let pages = pool_pages_for_budget(env, under_wine, budget);
+        if has_device {
+            *self.resolved.get_or_init(|| pages)
+        } else {
+            pages
+        }
+    }
+}
+
+#[cfg(test)]
+static TEST_POOL_PAGES_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestPoolPagesGuard(u32);
+
+#[cfg(test)]
+impl Drop for TestPoolPagesGuard {
+    fn drop(&mut self) {
+        TEST_POOL_PAGES_OVERRIDE.store(self.0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Temporarily override `resolved_pool_pages_for` across threads (including background reclaim
+/// workers) so unit tests that depend on a specific `pages_pool_heap_bytes` stay deterministic
+/// on GPUs with different DXGI local budgets. Restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_pool_pages_override(pages: u32) -> TestPoolPagesGuard {
+    let prev = TEST_POOL_PAGES_OVERRIDE.swap(pages, std::sync::atomic::Ordering::AcqRel);
+    TestPoolPagesGuard(prev)
+}
+
+pub(super) fn resolved_pool_pages_for(dev: Option<&ID3D12Device>) -> u32 {
+    #[cfg(test)]
+    {
+        let ov = TEST_POOL_PAGES_OVERRIDE.load(std::sync::atomic::Ordering::Acquire);
+        if ov > 0 {
+            return ov;
+        }
+    }
+    static CACHE: PoolPagesCache = PoolPagesCache::new();
+    if let Some(&cached) = CACHE.resolved.get() {
+        return cached;
+    }
+    let env = std::env::var("UCL_VRAM_POOL_MB").ok();
+    CACHE.resolve(env.as_deref(), crate::util::under_wine(), dev.is_some(), || {
+        super::super::memory_report::local_vram_budget_for(dev)
+    })
+}
+
+pub(super) fn resolved_pool_pages() -> u32 {
+    resolved_pool_pages_for(None)
+}
+
+pub(in crate::hle::d3d12x) fn pages_pool_heap_bytes() -> u64 {
+    resolved_pool_pages() as u64 * PAGE as u64
+}
+
+pub(super) fn sampled_pages_min_bytes_for(env: Option<&str>, tiled_tier: i32, under_wine: bool) -> u64 {
+    if let Some(kb) = env.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return kb.saturating_mul(1024);
+    }
+    if under_wine && tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0 {
+        WINE_TIER1_SAMPLED_PAGES_MIN_BYTES
+    } else {
+        0
+    }
+}
+
+pub(super) fn tier1_lazy_max_textures_for(env: Option<&str>, under_wine: bool) -> usize {
+    if let Some(n) = env.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n;
+    }
+    if under_wine { WINE_TIER1_LAZY_MAX_TEXTURES } else { 0 }
+}
+
+pub(super) fn resolved_tier1_lazy_max_textures() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let base = *CAP.get_or_init(|| {
+        tier1_lazy_max_textures_for(
+            std::env::var("UCL_VRAM_TIER1_LAZY_MAX").ok().as_deref(),
+            crate::util::under_wine(),
+        )
+    });
+    let oom = TIER1_LAZY_OOM_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if base == 0 {
+        if oom == usize::MAX { 0 } else { oom }
+    } else {
+        base.min(oom)
+    }
+}
+
+/// Parse `UCL_VRAM_TIER1_LAZY_MIN_KB` (in KiB) to override only the Wine Tier-1 lazy threshold
+/// `(base_min, high_min)` while preserving the 8192 hard cap, OOM backoff, 7/8 elevated tier, and
+/// `effective_lazy && has_zero_heap` guard.
+pub(super) fn tier1_lazy_min_bytes_for(env: Option<&str>) -> (u64, u64) {
+    if let Some(kb) = env.and_then(|v| v.trim().parse::<u64>().ok()) {
+        let min = kb.saturating_mul(1024);
+        let high = min.saturating_mul(2).max(256 * 1024);
+        return (min, high);
+    }
+    (WINE_TIER1_LAZY_SAMPLED_MIN_BYTES, WINE_TIER1_LAZY_HIGH_MIN_BYTES)
+}
+
+pub(super) fn resolved_tier1_lazy_min_bytes() -> (u64, u64) {
+    static VAL: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        tier1_lazy_min_bytes_for(std::env::var("UCL_VRAM_TIER1_LAZY_MIN_KB").ok().as_deref())
+    })
+}
+
+/// Effective minimum sampled-texture byte threshold for reserved pages: when Tier-1 Wine defaults
+/// to aliasing-only (`u64::MAX`) and shared-zero-tile lazy residency is active for a sampled 2D
+/// texture (single-mip, multi-mip, or 2D array), admit textures >= `lazy_min` up to 7/8 of
+/// `hard_cap`, then >= `lazy_high` up to `hard_cap`, and aliasing-only (`u64::MAX`) once
+/// `hard_cap` is reached so hardware CPU page tables never exhaust.
+pub(super) fn sampled_pages_min_bytes_effective_with(
+    configured_min: u64,
+    effective_lazy: bool,
+    has_zero_heap: bool,
+    live_lazy: usize,
+    hard_cap: usize,
+    lazy_min: u64,
+    lazy_high: u64,
+) -> u64 {
+    if configured_min != u64::MAX {
+        return configured_min;
+    }
+    if !(effective_lazy && has_zero_heap) {
+        return u64::MAX;
+    }
+    if hard_cap > 0 {
+        if live_lazy >= hard_cap {
+            return u64::MAX;
+        }
+        if live_lazy >= (hard_cap * 7) / 8 {
+            return lazy_high;
+        }
+    }
+    lazy_min
+}
+
+#[cfg(test)]
+pub(super) fn sampled_pages_min_bytes_effective(
+    configured_min: u64,
+    effective_lazy: bool,
+    has_zero_heap: bool,
+    live_lazy: usize,
+    hard_cap: usize,
+) -> u64 {
+    sampled_pages_min_bytes_effective_with(
+        configured_min,
+        effective_lazy,
+        has_zero_heap,
+        live_lazy,
+        hard_cap,
+        WINE_TIER1_LAZY_SAMPLED_MIN_BYTES,
+        WINE_TIER1_LAZY_HIGH_MIN_BYTES,
+    )
+}
+
+/// Strip non-write flags (`ALLOW_SIMULTANEOUS_ACCESS`, `ALLOW_CROSS_ADAPTER`) from read-only
+/// sampled textures (`!gpu_owned`) before routing them to `CreateReservedResource` + lazy `Pages`:
+/// D3D12/vkd3d-proton rejects `ALLOW_SIMULTANEOUS_ACCESS` on some reserved/BCn formats and the
+/// flag is unnecessary on read-only sampled textures.
+pub(super) fn sampled_reserved_flags(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_FLAGS {
+    if gpu_owned(flags.0 as u32) {
+        flags
+    } else {
+        flags & !(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)
+    }
+}
+
+/// Classify why a sampled texture skipped reserved shared `Pages` and fell back to committed VRAM.
+pub(super) fn classify_skipped_pages_reason(
+    desc: &D3D12_RESOURCE_DESC,
+    effective_lazy: bool,
+    has_zero_heap: bool,
+    live_lazy: usize,
+    hard_cap: usize,
+    configured_min: u64,
+) -> super::super::title_textures::CommittedReason {
+    use super::super::title_textures::CommittedReason;
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 {
+        return CommittedReason::Non2dArray;
+    }
+    if desc.Flags != D3D12_RESOURCE_FLAG_NONE {
+        return CommittedReason::TargetFlags;
+    }
+    if configured_min == u64::MAX {
+        if !has_zero_heap {
+            return CommittedReason::NoZeroHeap;
+        }
+        if !effective_lazy {
+            return CommittedReason::LazyNotAllowed;
+        }
+        if hard_cap > 0 && live_lazy >= hard_cap {
+            return CommittedReason::LazyCap;
+        }
+    }
+    CommittedReason::BelowThreshold
+}
+
+/// Whether `desc` may be placed as a reserved tiled resource at `tiled_tier`, and whether lazy
+/// mip-level residency (`UCL_TEXTURE_LEVEL_PAGES`) is permitted at that tier.
+/// On Tier 1, read-only sampled textures (`Flags == NONE`) may use lazy mip levels when backed
+/// by a shared 64 KiB zero tile (`has_zero_heap`) instead of NULL tiles.
+pub(super) fn pages_eligible_with_zero(desc: &D3D12_RESOURCE_DESC, tiled_tier: i32, has_zero_heap: bool) -> (bool, bool, &'static str) {
+    if desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        return (false, false, "unsupported layout or 1D dimension");
+    }
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tiled_tier < D3D12_TILED_RESOURCES_TIER_3.0 {
+        return (false, false, "3D textures require tiled resources tier 3");
+    }
+    if tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
+    {
+        return (false, false, "depth-stencil textures stay in arenas on tiled resources tier 1");
+    }
+    let clean_flags = sampled_reserved_flags(desc.Flags);
+    let allow_lazy = tiled_tier >= D3D12_TILED_RESOURCES_TIER_2.0
+        || (has_zero_heap && clean_flags == D3D12_RESOURCE_FLAG_NONE);
+    (true, allow_lazy, "")
+}
+
+#[cfg(test)]
+pub(super) fn pages_eligible(desc: &D3D12_RESOURCE_DESC, tiled_tier: i32) -> (bool, bool, &'static str) {
+    pages_eligible_with_zero(desc, tiled_tier, false)
+}
+
+/// Whether `[va, va + console_bytes)` overlaps any currently live shared 64 KiB VRAM page (either
+/// at the same virtual address, via `MapTitlePhysicalPages` physical-page home, or via
+/// `CopyPageMappingsBatchX` GPU-view mappings when `raw_va != va`).
+pub(super) fn aliases_existing_pages_for(
+    raw_va: usize,
+    va: usize,
+    console_bytes: Option<u64>,
+    pages: &std::collections::HashMap<usize, Page>,
+) -> bool {
+    if pages.is_empty() {
+        return false;
+    }
+    let Some(bytes) = console_bytes.and_then(|b| usize::try_from(b).ok()).filter(|&b| b > 0) else {
+        return false;
+    };
+    let first = va & !(PAGE - 1);
+    let raw_first = if raw_va == va { first } else { raw_va & !(PAGE - 1) };
+    let end = va.saturating_add(bytes);
+    let count = end.saturating_sub(first).div_ceil(PAGE);
+    if count == 0 {
+        return false;
+    }
+    let keys = crate::hle::kernelx::resolve_title_page_homes_for(raw_first, first, count);
+    keys.iter().enumerate().any(|(i, &k)| {
+        let a = first.saturating_add(i.saturating_mul(PAGE));
+        pages.contains_key(&k) || (k != a && pages.contains_key(&a))
+    })
+}
+
+/// Like [`aliases_existing_pages_for`], restricted to live pages that were bound by a GPU-owned
+/// target (`Pages::gpu_pages`). Two CPU-sampled format aliases (e.g. UNORM + sRGB over the same
+/// CPU texture) do NOT match here and stay lazy level-by-level, whereas a sampled format alias
+/// over a GPU-owned RT/DS/UAV writer (e.g. `R9G9B9E5_SHAREDEXP` over `R32_UINT` UAV) matches and
+/// binds eagerly.
+pub(super) fn aliases_gpu_pages_for(
+    raw_va: usize,
+    va: usize,
+    console_bytes: Option<u64>,
+    pages: &std::collections::HashMap<usize, Page>,
+    gpu_pages: &HashSet<usize>,
+) -> bool {
+    if gpu_pages.is_empty() || pages.is_empty() {
+        return false;
+    }
+    let Some(bytes) = console_bytes.and_then(|b| usize::try_from(b).ok()).filter(|&b| b > 0) else {
+        return false;
+    };
+    let first = va & !(PAGE - 1);
+    let raw_first = if raw_va == va { first } else { raw_va & !(PAGE - 1) };
+    let end = va.saturating_add(bytes);
+    let count = end.saturating_sub(first).div_ceil(PAGE);
+    if count == 0 {
+        return false;
+    }
+    let keys = crate::hle::kernelx::resolve_title_page_homes_for(raw_first, first, count);
+    keys.iter().enumerate().any(|(i, &k)| {
+        let a = first.saturating_add(i.saturating_mul(PAGE));
+        (pages.contains_key(&k) && gpu_pages.contains(&k))
+            || (k != a && pages.contains_key(&a) && gpu_pages.contains(&a))
+    })
+}
+
+/// Whether a sampled texture at `[va, va + console_bytes)` should use reserved shared `Pages`.
+/// When `min_bytes > 0` (e.g. Tier-1 Wine hosts conserving kernel VM map entries), small textures
+/// below `min_bytes` skip reserved pages unless they alias an already-mapped 64 KiB page (either
+/// at the same virtual address or via `MapTitlePhysicalPages` / `CopyPageMappingsBatchX`).
+pub(super) fn sampled_pages_eligible_for(
+    raw_va: usize,
+    va: usize,
+    console_bytes: Option<u64>,
+    min_bytes: u64,
+    pages: &std::collections::HashMap<usize, Page>,
+) -> bool {
+    if min_bytes == 0 || (min_bytes != u64::MAX && console_bytes.is_some_and(|b| b >= min_bytes)) {
+        return true;
+    }
+    aliases_existing_pages_for(raw_va, va, console_bytes, pages)
+}
+
+#[cfg(test)]
+pub(super) fn sampled_pages_eligible(
+    va: usize,
+    console_bytes: Option<u64>,
+    min_bytes: u64,
+    pages: &std::collections::HashMap<usize, Page>,
+) -> bool {
+    sampled_pages_eligible_for(va, va, console_bytes, min_bytes, pages)
+}
+
+/// A pool tile: (pool heap, tile in it).
+pub(super) type Tile = (u32, u32);
+
+pub(super) struct Page {
+    pub(super) tile: Tile,
+    /// targets using the page
+    pub(super) users: u32,
+    /// when the last of them went
+    pub(super) idle_since: Option<std::time::Instant>,
+}
+
+/// A page of `Pages::pages` (its title address) or of `Pages::extra_pages` (its key there).
+#[derive(Clone, Copy)]
+pub(super) enum PageKey {
+    Own(usize),
+    Extra(usize, usize),
+}
+
+/// The pages of `idle` – those whose last user went, oldest first, each with when – that no
+/// resource has used for `idle_age` go back to the pools: out of their map, their tile to `cooling`.
+/// An entry whose page was used again since (in use now, or idle again from a later moment, with
+/// a later entry) is dropped. Only the queue is looked at: every page of both maps, looked at at
+/// every placement, grew with the square of what a title streams.
+pub(super) fn sweep_idle_with_age(
+    idle: &mut std::collections::VecDeque<(PageKey, std::time::Instant)>,
+    pages: &mut std::collections::HashMap<usize, Page>,
+    extra_pages: &mut std::collections::HashMap<(usize, usize), Page>,
+    cooling: &mut std::collections::VecDeque<(Tile, std::time::Instant)>,
+    now: std::time::Instant,
+    idle_age: std::time::Duration,
+) -> usize {
+    let mut swept = 0usize;
+    while idle.front().is_some_and(|&(_, since)| now.duration_since(since) >= idle_age) {
+        let Some((key, since)) = idle.pop_front() else { break };
+        let still_idle = |p: &Page| p.idle_since == Some(since);
+        let page = match key {
+            PageKey::Own(a) if pages.get(&a).is_some_and(still_idle) => pages.remove(&a),
+            PageKey::Extra(va, i) if extra_pages.get(&(va, i)).is_some_and(still_idle) => extra_pages.remove(&(va, i)),
+            _ => None,
+        };
+        if let Some(p) = page {
+            cooling.push_back((p.tile, now));
+            swept += 1;
+        }
+    }
+    swept
+}
+
+/// `sweep_idle_with_age` using the standard `IDLE` age.
+#[cfg(test)]
+pub(super) fn sweep_idle(
+    idle: &mut std::collections::VecDeque<(PageKey, std::time::Instant)>,
+    pages: &mut std::collections::HashMap<usize, Page>,
+    extra_pages: &mut std::collections::HashMap<(usize, usize), Page>,
+    cooling: &mut std::collections::VecDeque<(Tile, std::time::Instant)>,
+    now: std::time::Instant,
+) {
+    let _ = sweep_idle_with_age(idle, pages, extra_pages, cooling, now, IDLE);
+}
+
+/// Under VRAM pressure after waiting for all GPU work submitted prior to `cutoff`, immediately
+/// retire every idle page stamped `<= cutoff` into `cooling` (stamped `cutoff`) without waiting
+/// for `IDLE`.
+pub(super) fn sweep_idle_before(
+    idle: &mut std::collections::VecDeque<(PageKey, std::time::Instant)>,
+    pages: &mut std::collections::HashMap<usize, Page>,
+    extra_pages: &mut std::collections::HashMap<(usize, usize), Page>,
+    cooling: &mut std::collections::VecDeque<(Tile, std::time::Instant)>,
+    cutoff: std::time::Instant,
+) {
+    while idle.front().is_some_and(|&(_, since)| since <= cutoff) {
+        let Some((key, since)) = idle.pop_front() else { break };
+        let still_idle = |p: &Page| p.idle_since == Some(since);
+        let page = match key {
+            PageKey::Own(a) if pages.get(&a).is_some_and(still_idle) => pages.remove(&a),
+            PageKey::Extra(va, i) if extra_pages.get(&(va, i)).is_some_and(still_idle) => extra_pages.remove(&(va, i)),
+            _ => None,
+        };
+        if let Some(p) = page {
+            cooling.push_back((p.tile, cutoff));
+        }
+    }
+}
+
+/// `UCL_ACTIVITY=1` bitmask flags recording how the title touched a placed texture before it was
+/// uploaded or destroyed (informs whether deferred `CreateReservedResource` is viable).
+pub(in crate::hle::d3d12x) const TOUCH_SRV: u8 = 1 << 0;
+pub(in crate::hle::d3d12x) const TOUCH_BARRIER: u8 = 1 << 1;
+pub(in crate::hle::d3d12x) const TOUCH_COPY: u8 = 1 << 2;
+pub(in crate::hle::d3d12x) const TOUCH_WRITE: u8 = 1 << 3;
+
+/// Lifetime counters for destroyed lazy sampled textures (`UCL_ACTIVITY=1` telemetry):
+/// `[0]` total destroyed, `[1]` destroyed with 0 resident pages, `[2]` destroyed with 0 pages and
+/// zero title touches (`touch_mask == 0`), `[3]` destroyed with 0 pages and SRV-only touch,
+/// `[4]` estimated 2 MiB VA blocks (`ceil(tiles / 32)`) of destroyed 0-page lazy textures.
+pub(super) static DESTROYED_LAZY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Live tiled resource tracked in `Pages::targets`.
+///
+/// Invariant: `va`, `console_bytes`, and `total` are **immutable after `Pages::insert_target`**
+/// because `Pages::target_va_buckets` indexes their 64 MiB VA spans (alongside
+/// `TargetAliasMeta::raw_va`). Any change must go through `remove_target` + `insert_target`.
+pub(super) struct Target {
+    pub(super) va: usize,
+    pub(super) console_bytes: Option<u64>,
+    pub(super) total: u32,
+    pub(super) mapped: bool,
+    pub(super) used: Vec<usize>,
+    pub(super) used_extra: Vec<(usize, usize)>,
+    /// its levels get their pages one by one (`map_levels`); None: all of it has pages
+    pub(super) levels: Option<Levels>,
+    /// virtual, resident, and SRV-sampled texel accounting for sampled placed textures (`None` for GPU-owned targets)
+    pub(super) texels: Option<TexelMeta>,
+    pub(super) recycle: Option<ReservedKey>,
+    /// bitmask of `TOUCH_*` operations observed on this resource while `UCL_ACTIVITY=1` is enabled
+    pub(super) touch_mask: u8,
+}
+
+/// The tiles of a texture whose levels get video memory when an upload first has texels for
+/// them (`level_pages`): a group for each level with tiles of its own, in order, then one for
+/// the packed levels.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Levels {
+    /// (the group's first subresource, its first tile in the resource, its tiles, mapped)
+    pub(super) groups: Vec<(u32, u32, u32, bool)>,
+    /// Physical-page keys owned by each mapped group.
+    pub(super) group_tiles: Vec<(Vec<usize>, Vec<(usize, usize)>)>,
+    /// the texture's levels (the last group's go up to here)
+    pub(super) mips: u32,
+    /// The GPU writes the texture (`map_levels` of all of it, before a GPU write): its texels are
+    /// not in the title's memory, so no level gives its pages back when that memory reads as
+    /// zeros (`unmap_levels`).
+    pub(super) gpu_written: bool,
+    /// The groups (a bit each) that got pages for a GPU write (`map_levels` of all of it) that was
+    /// not submitted yet, and no texels since: those pages may hold another texture's
+    /// (`levels_for_upload`, `levels_written`).
+    pub(super) owed: u64,
+    /// Smallest mip index readable by any SRV created on this texture so far (`None` if no
+    /// mipmapped SRV has been observed yet). Always recorded when `mip_trim_pressure_enabled()`.
+    pub(super) min_srv_mip: Option<u32>,
+    /// Finest mip index guaranteed to remain mapped/untrimmed (`> 0` means mips `0..trimmed_min_mip`
+    /// were trimmed or skipped under pressure, so uploads skip them and new SRVs clamp to at least
+    /// `trimmed_min_mip` to prevent sampling unmapped zero tiles).
+    pub(super) trimmed_min_mip: u32,
+    /// Finest currently mapped mip when `UCL_LOCAL_BUDGET` refused a finer mip group (`> 0` causes
+    /// SRVs to clamp `ResourceMinLODClamp` to at least `refused_min_mip` until finer mips map).
+    pub(super) refused_min_mip: u32,
+}
+
+impl Levels {
+    /// From the resource's tiling: `standard` (first tile, tiles) of each level with tiles of
+    /// its own, `packed` the same of the packed levels, `total` tiles in all. None: they do not
+    /// add up to the resource (it then gets all its pages at once).
+    pub(super) fn new(standard: &[(u32, u32)], packed: Option<(u32, u32)>, total: u32, mips: u32) -> Option<Levels> {
+        let mut groups: Vec<(u32, u32, u32, bool)> = standard.iter().enumerate().map(|(i, &(first, n))| (i as u32, first, n, false)).collect();
+        if let Some((first, n)) = packed {
+            groups.push((standard.len() as u32, first, n, false));
+        }
+        let mut next = 0u32;
+        let mut by_tile = groups.clone();
+        by_tile.sort_by_key(|g| g.1);
+        for g in &by_tile {
+            if g.2 == 0 || g.1 != next {
+                return None;
+            }
+            next = g.1.checked_add(g.2)?;
+        }
+        let group_tiles = vec![(Vec::new(), Vec::new()); groups.len()];
+        (next == total && !groups.is_empty()).then_some(Levels {
+            groups,
+            group_tiles,
+            mips,
+            gpu_written: false,
+            owed: 0,
+            min_srv_mip: None,
+            trimmed_min_mip: 0,
+            refused_min_mip: 0,
+        })
+    }
+
+    /// Whole-resource lazy residency as a single group covering all `total` tiles and `0..mips`:
+    /// used for sampled 2D arrays / cubemaps where packed mip-tail layouts vary across array slices.
+    pub(super) fn whole(total: u32, mips: u32) -> Option<Levels> {
+        (total > 0 && mips > 0).then(|| Levels {
+            groups: vec![(0, 0, total, false)],
+            group_tiles: vec![(Vec::new(), Vec::new())],
+            mips,
+            gpu_written: false,
+            owed: 0,
+            min_srv_mip: None,
+            trimmed_min_mip: 0,
+            refused_min_mip: 0,
+        })
+    }
+
+    /// Finest mip level whose group currently has physical pages mapped (`None` if 0 groups mapped).
+    pub(super) fn finest_mapped_mip(&self) -> Option<u32> {
+        self.groups.iter().find(|g| g.3).map(|g| g.0)
+    }
+
+    /// Update `refused_min_mip` and keep `REFUSED_CLAMP_TEXTURE_COUNT` balanced.
+    pub(super) fn set_refused_min_mip(&mut self, next: u32) {
+        let prev = self.refused_min_mip;
+        if prev == next {
+            return;
+        }
+        if prev == 0 && next > 0 {
+            REFUSED_CLAMP_TEXTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if prev > 0 && next == 0 {
+            REFUSED_CLAMP_TEXTURE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.refused_min_mip = next;
+    }
+
+    /// The levels of group `k`.
+    pub(super) fn levels_of(&self, k: usize) -> std::ops::Range<u32> {
+        self.groups[k].0..self.groups.get(k + 1).map_or(self.mips, |g| g.0)
+    }
+
+    /// The group level `level` is in (the packed levels share the last one).
+    pub(super) fn group_of(&self, level: u32) -> usize {
+        self.groups.partition_point(|g| g.0 <= level).saturating_sub(1)
+    }
+}
+
+pub(super) fn take_level_tiles(levels: Option<&mut Levels>) -> Vec<(Vec<usize>, Vec<(usize, usize)>)> {
+    levels
+        .map(|levels| levels.group_tiles.iter_mut().map(std::mem::take).collect())
+        .unwrap_or_default()
+}
+
+pub(super) fn level_pages_for(env: Option<&str>, under_wine: bool) -> bool {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        _ => under_wine,
+    }
+}
+
+/// `UCL_TEXTURE_LEVEL_PAGES=1` (default on under Wine, off on native Windows; `=0` disables):
+/// a sampled 2D texture of one slice on the shared pages gets the pages of a level when an upload
+/// first has texels for it. A retail game places its streamed textures at full size and maps
+/// memory under their levels as it loads them, the small ones first; with a page for every 64 KiB
+/// a texture covers most of the pages are for levels that are not loaded.
+pub(in crate::hle::d3d12x) fn level_pages() -> bool {
+    #[cfg(test)]
+    if LEVEL_PAGES_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = level_pages_for(std::env::var("UCL_TEXTURE_LEVEL_PAGES").ok().as_deref(), crate::util::under_wine());
+        if on {
+            crate::xlog_info!("D3D12.X: lazy texture level pages enabled - a sampled texture's levels get their video memory pages when an upload first has texels for them");
+        }
+        on
+    })
+}
+
+/// `level_pages` for a test (under `VRAM_TEST_LOCK`)
+#[cfg(test)]
+pub(in crate::hle::d3d12x) static LEVEL_PAGES_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Of the textures with lazy levels there are now: how many, the tiles they stand for, and the
+/// tiles of them that have pages; and the level groups given pages so far.
+pub(super) static LEVEL_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// (textures with lazy levels, the tiles they stand for, the tiles of them with pages, level
+/// groups given pages so far)
+fn level_stats() -> (u64, u64, u64, u64) {
+    let l = |k: usize| LEVEL_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1), l(2), l(3))
+}
+
+/// Snapshot of placed sampled-texture residency and SRV mip coverage (`UCL_ACTIVITY`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TexelStats {
+    pub sampled_textures: u64,
+    pub srv_textures: u64,
+    pub total_texels: u64,
+    pub resident_texels: u64,
+    pub srv_sampled_texels: u64,
+}
+
+pub(super) static TEXEL_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub fn texel_stats() -> TexelStats {
+    let l = |k: usize| TEXEL_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    TexelStats {
+        sampled_textures: l(0),
+        srv_textures: l(1),
+        total_texels: l(2),
+        resident_texels: l(3),
+        srv_sampled_texels: l(4),
+    }
+}
+
+pub(super) fn mip_texels(width: u64, height: u32, depth: u16, dim: i32, mip: u32) -> u64 {
+    let shift = mip.min(63);
+    let w = (width >> shift).max(1);
+    let slices = (depth as u64).max(1);
+    if dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 {
+        let h = ((height as u64) >> shift).max(1);
+        let d = ((depth as u64) >> shift).max(1);
+        w.saturating_mul(h).saturating_mul(d)
+    } else if dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D.0 {
+        w.saturating_mul(slices)
+    } else {
+        let h = ((height as u64) >> shift).max(1);
+        w.saturating_mul(h).saturating_mul(slices)
+    }
+}
+
+pub(super) fn range_texels(width: u64, height: u32, depth: u16, dim: i32, mips: std::ops::Range<u32>) -> u64 {
+    mips.fold(0u64, |acc, m| acc.saturating_add(mip_texels(width, height, depth, dim, m)))
+}
+
+pub(super) fn srv_mip_range(res_mips: u32, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> std::ops::Range<u32> {
+    let Some(v) = desc else { return 0..res_mips };
+    // SAFETY: each branch reads only the union field named by `v.ViewDimension`.
+    let (most_detailed, mip_levels, min_lod_clamp) = unsafe {
+        match v.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let s = &v.Anonymous.Texture1D;
+                (s.MostDetailedMip, s.MipLevels, s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let s = &v.Anonymous.Texture1DArray;
+                (s.MostDetailedMip, s.MipLevels, s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let s = &v.Anonymous.Texture2D;
+                (s.MostDetailedMip, s.MipLevels, s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMS | D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => (0, 1, 0.0),
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let s = &v.Anonymous.Texture2DArray;
+                (s.MostDetailedMip, s.MipLevels, s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let s = &v.Anonymous.Texture3D;
+                (s.MostDetailedMip, s.MipLevels, s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let s = &v.Anonymous.TextureCube;
+                (s.MostDetailedMip, s.MipLevels, s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let s = &v.Anonymous.TextureCubeArray;
+                (s.MostDetailedMip, s.MipLevels, s.ResourceMinLODClamp)
+            }
+            _ => return 0..0,
+        }
+    };
+    let end = if mip_levels == 0 || mip_levels == u32::MAX {
+        res_mips
+    } else {
+        most_detailed.saturating_add(mip_levels).min(res_mips)
+    };
+    let clamp_mip = if min_lod_clamp.is_finite() && min_lod_clamp > 0.0 {
+        min_lod_clamp.floor() as u32
+    } else {
+        0
+    };
+    let start = most_detailed.max(clamp_mip).min(end);
+    start..end
+}
+
+fn srv_slice_range(res_slices: u32, dim: i32, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> std::ops::Range<u32> {
+    if dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 {
+        return 0..1;
+    }
+    let limit = res_slices.max(1);
+    let Some(v) = desc else { return 0..limit };
+    // SAFETY: each branch reads only the union field named by `v.ViewDimension`.
+    let (first, count) = unsafe {
+        match v.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D | D3D12_SRV_DIMENSION_TEXTURE2D | D3D12_SRV_DIMENSION_TEXTURE2DMS => (0, 1),
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let s = &v.Anonymous.Texture1DArray;
+                (s.FirstArraySlice, s.ArraySize)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let s = &v.Anonymous.Texture2DArray;
+                (s.FirstArraySlice, s.ArraySize)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                let s = &v.Anonymous.Texture2DMSArray;
+                (s.FirstArraySlice, s.ArraySize)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => (0, 6),
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let s = &v.Anonymous.TextureCubeArray;
+                (s.First2DArrayFace, s.NumCubes.saturating_mul(6))
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => (0, 1),
+            _ => return 0..0,
+        }
+    };
+    let start = first.min(limit);
+    start..first.saturating_add(count).min(limit)
+}
+
+/// Add `new` to sorted, disjoint half-open ranges and return how many indices were new.
+fn union_range(ranges: &mut Vec<std::ops::Range<u32>>, new: std::ops::Range<u32>) -> u32 {
+    if new.is_empty() {
+        return 0;
+    }
+    let before = ranges.iter().map(|r| r.end - r.start).sum::<u32>();
+    let first = ranges.partition_point(|range| range.end < new.start);
+    let mut end = first;
+    let mut merged = new;
+    while end < ranges.len() && ranges[end].start <= merged.end {
+        merged.start = merged.start.min(ranges[end].start);
+        merged.end = merged.end.max(ranges[end].end);
+        end += 1;
+    }
+    if first == end {
+        ranges.insert(first, merged);
+    } else {
+        ranges[first] = merged;
+        ranges.drain(first + 1..end);
+    }
+    let after = ranges.iter().map(|r| r.end - r.start).sum::<u32>();
+    after - before
+}
+
+pub(super) struct TexelMeta {
+    pub(super) width: u64,
+    pub(super) height: u32,
+    pub(super) depth: u16,
+    pub(super) mips: u16,
+    pub(super) dim: i32,
+    pub(super) total_texels: u64,
+    pub(super) resident_texels: u64,
+    pub(super) srv_slices: Vec<Vec<std::ops::Range<u32>>>,
+    pub(super) srv_sampled_texels: u64,
+}
+
+impl TexelMeta {
+    pub(super) fn from_desc(desc: &D3D12_RESOURCE_DESC, resident: bool) -> Self {
+        let mips = desc.MipLevels.max(1);
+        let total_texels = range_texels(desc.Width, desc.Height, desc.DepthOrArraySize, desc.Dimension.0, 0..mips as u32);
+        TexelMeta {
+            width: desc.Width,
+            height: desc.Height,
+            depth: desc.DepthOrArraySize,
+            mips,
+            dim: desc.Dimension.0,
+            total_texels,
+            resident_texels: if resident { total_texels } else { 0 },
+            srv_slices: vec![Vec::new(); mips as usize],
+            srv_sampled_texels: 0,
+        }
+    }
+
+    pub(super) fn record_srv(&mut self, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> (bool, u64) {
+        let first_srv = self.srv_sampled_texels == 0;
+        let mips = srv_mip_range(self.mips as u32, desc);
+        let slices = srv_slice_range(self.depth as u32, self.dim, desc);
+        let mut added = 0u64;
+        for mip in mips {
+            let new_slices = union_range(&mut self.srv_slices[mip as usize], slices.clone()) as u64;
+            if new_slices == 0 {
+                continue;
+            }
+            let per_slice = if self.dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 {
+                mip_texels(self.width, self.height, self.depth, self.dim, mip)
+            } else {
+                mip_texels(self.width, self.height, 1, self.dim, mip)
+            };
+            added = added.saturating_add(per_slice.saturating_mul(new_slices));
+        }
+        self.srv_sampled_texels = self.srv_sampled_texels.saturating_add(added);
+        (first_srv && added != 0, added)
+    }
+}
+
+pub(super) fn record_texel_insert(texels: &Option<TexelMeta>) {
+    let Some(tm) = texels.as_ref() else { return };
+    TEXEL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if tm.total_texels > 0 {
+        TEXEL_STATS[2].fetch_add(tm.total_texels, std::sync::atomic::Ordering::Relaxed);
+    }
+    if tm.resident_texels > 0 {
+        TEXEL_STATS[3].fetch_add(tm.resident_texels, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(super) fn record_texel_remove(texels: &Option<TexelMeta>) {
+    let Some(tm) = texels.as_ref() else { return };
+    TEXEL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    if tm.srv_sampled_texels != 0 {
+        TEXEL_STATS[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        TEXEL_STATS[4].fetch_sub(tm.srv_sampled_texels, std::sync::atomic::Ordering::Relaxed);
+    }
+    if tm.total_texels > 0 {
+        TEXEL_STATS[2].fetch_sub(tm.total_texels, std::sync::atomic::Ordering::Relaxed);
+    }
+    if tm.resident_texels > 0 {
+        TEXEL_STATS[3].fetch_sub(tm.resident_texels, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Levels {
+    /// Its tiles that have pages.
+    pub(super) fn mapped_tiles(&self) -> u64 {
+        self.groups.iter().filter(|g| g.3).map(|g| g.2 as u64).sum()
+    }
+}
+
+/// Effective pressure mip-clamp depth for a lazy-level sampled texture:
+/// - `0` whenever disabled, GPU-written, fewer than `MIN_TRIM_MIPS` (4) mips, fewer than 2 tile
+///   groups, or the last (packed-tail) group already starts at mip 0;
+/// - otherwise bounded strictly by `last_group_first_mip` (never trims the packed mip tail) and
+///   `mips - 3` (always preserves at least the 3 coarsest mips).
+pub(super) fn effective_pressure_clamp(
+    mips: u32,
+    group_count: usize,
+    gpu_written: bool,
+    last_group_first_mip: u32,
+    clamp: u32,
+) -> u32 {
+    if clamp == 0 || gpu_written || mips < MIN_TRIM_MIPS || group_count < 2 || last_group_first_mip == 0 {
+        return 0;
+    }
+    clamp.min(last_group_first_mip).min(mips - 3)
+}
+
+/// Effective pressure mip-clamp depth for an unmaterialized deferred sampled 2D texture (before
+/// `GetResourceTiling` is available). Small committed-target textures (`prefer_committed`),
+/// arrays/cubemaps, MSAA, target-flagged resources, and `< MIN_TRIM_MIPS` textures return `0`.
+pub(super) fn deferred_pressure_clamp(
+    desc: &D3D12_RESOURCE_DESC,
+    prefer_committed: bool,
+    clamp: u32,
+) -> u32 {
+    let mips = desc.MipLevels as u32;
+    if clamp == 0
+        || prefer_committed
+        || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Flags != D3D12_RESOURCE_FLAG_NONE
+        || mips < MIN_TRIM_MIPS
+    {
+        return 0;
+    }
+    clamp.min(mips - 3)
+}
+
+/// Exclusive upper mip bound `cutoff` for `trim_levels_under_pressure`: mapped groups whose
+/// `levels_of(k).end <= cutoff` may be unmapped safely without ever causing black/zero reads.
+///
+/// - **Pass 1 (Lossless):** mips strictly below `lv.min_srv_mip` were never readable by any SRV.
+/// - **Pass 2 (Hard pressure):** when `hard_active`, mips strictly below `effective_pressure_clamp`
+///   are trimmed when no live unclamped SRV reads them (`lv.min_srv_mip.is_none_or(|m| m >= pclamp)`).
+///   Any SRV created or rewritten later unconditionally clamps `ResourceMinLODClamp`/`MostDetailedMip`
+///   to `>= lv.trimmed_min_mip`, so `min_srv_mip == None` cannot cause black zero-tile reads.
+/// - Never trims `gpu_written`, `owed != 0`, `< MIN_TRIM_MIPS`, `< 2` groups, or the packed tail.
+pub(super) fn trim_cutoff_mip(lv: &Levels, hard_active: bool, pressure_clamp: u32) -> u32 {
+    if lv.gpu_written || lv.owed != 0 || lv.mips < MIN_TRIM_MIPS || lv.groups.len() < 2 {
+        return 0;
+    }
+    let last_first = lv.groups.last().map_or(0, |g| g.0);
+    if last_first == 0 {
+        return 0;
+    }
+    let lossless = lv.min_srv_mip.unwrap_or(0).min(last_first);
+    let pclamp = if hard_active {
+        effective_pressure_clamp(lv.mips, lv.groups.len(), lv.gpu_written, last_first, pressure_clamp)
+    } else {
+        0
+    };
+    let pressure = if pclamp > 0 && lv.min_srv_mip.is_none_or(|m| m >= pclamp) {
+        pclamp
+    } else {
+        0
+    };
+    let existing = lv.trimmed_min_mip.min(last_first);
+    lossless.max(pressure).max(existing)
+}
+
+/// Exclusive upper mip bound `skip` for CPU-upload `map_levels(res, Some(levels))`:
+/// - outside hard pressure, only skips mips already recorded as trimmed (`lv.trimmed_min_mip`);
+/// - under hard pressure, also skips mips strictly below `pclamp` when `min_srv_mip` is `None`
+///   or `>= pclamp`, and skips mips strictly below any observed `lv.min_srv_mip`.
+pub(super) fn upload_skip_below_mip(
+    lv: &Levels,
+    enabled: bool,
+    hard_active: bool,
+    pressure_clamp: u32,
+) -> u32 {
+    if !enabled || lv.gpu_written || lv.mips < MIN_TRIM_MIPS || lv.groups.len() < 2 {
+        return 0;
+    }
+    let last_first = lv.groups.last().map_or(0, |g| g.0);
+    if last_first == 0 {
+        return 0;
+    }
+    let mut skip = lv.trimmed_min_mip.min(last_first);
+    if hard_active {
+        let pclamp = effective_pressure_clamp(lv.mips, lv.groups.len(), lv.gpu_written, last_first, pressure_clamp);
+        if pclamp > 0 && lv.min_srv_mip.is_none_or(|m| m >= pclamp) {
+            skip = skip.max(pclamp);
+        }
+        if let Some(m) = lv.min_srv_mip {
+            skip = skip.max(m.min(last_first));
+        }
+    }
+    skip
+}
+
+/// Clamp `desc` so shaders cannot sample mips below `min_mip` (strictly `< view_end` so the SRV
+/// stays D3D12-valid with at least one visible mip). Respects the D3D12 rule against setting both
+/// `MostDetailedMip != 0` and `ResourceMinLODClamp != 0.0` on the same SRV:
+/// - when `MostDetailedMip == 0`, raises `ResourceMinLODClamp` to `>= target as f32` (preserving
+///   `MostDetailedMip`, `MipLevels`, and shader `GetDimensions`);
+/// - when `0 < MostDetailedMip < target`, advances `MostDetailedMip = target`, reduces finite
+///   `MipLevels` by the delta, and keeps `ResourceMinLODClamp = 0.0`.
+/// Returns `true` iff `desc` was modified.
+pub(super) fn clamp_srv_desc_min_lod(
+    desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC,
+    res_mips: u32,
+    min_mip: u32,
+) -> bool {
+    if min_mip == 0 || res_mips <= 1 {
+        return false;
+    }
+    // SAFETY: each arm touches only the union member selected by `desc.ViewDimension`.
+    let (most_detailed, mip_levels, min_lod_clamp): (&mut u32, &mut u32, &mut f32) = unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let s = &mut desc.Anonymous.Texture1D;
+                (&mut s.MostDetailedMip, &mut s.MipLevels, &mut s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let s = &mut desc.Anonymous.Texture1DArray;
+                (&mut s.MostDetailedMip, &mut s.MipLevels, &mut s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let s = &mut desc.Anonymous.Texture2D;
+                (&mut s.MostDetailedMip, &mut s.MipLevels, &mut s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let s = &mut desc.Anonymous.Texture2DArray;
+                (&mut s.MostDetailedMip, &mut s.MipLevels, &mut s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let s = &mut desc.Anonymous.Texture3D;
+                (&mut s.MostDetailedMip, &mut s.MipLevels, &mut s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let s = &mut desc.Anonymous.TextureCube;
+                (&mut s.MostDetailedMip, &mut s.MipLevels, &mut s.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let s = &mut desc.Anonymous.TextureCubeArray;
+                (&mut s.MostDetailedMip, &mut s.MipLevels, &mut s.ResourceMinLODClamp)
+            }
+            _ => return false,
+        }
+    };
+    let end = if *mip_levels == 0 || *mip_levels == u32::MAX {
+        res_mips
+    } else {
+        most_detailed.saturating_add(*mip_levels).min(res_mips)
+    };
+    if end <= 1 {
+        return false;
+    }
+    let target = min_mip.min(end - 1);
+    if target == 0 {
+        return false;
+    }
+    if *most_detailed == 0 {
+        let cur = if min_lod_clamp.is_finite() && *min_lod_clamp > 0.0 {
+            *min_lod_clamp
+        } else {
+            0.0
+        };
+        if cur >= target as f32 {
+            return false;
+        }
+        *min_lod_clamp = target as f32;
+        true
+    } else if *most_detailed < target {
+        let delta = target - *most_detailed;
+        *most_detailed = target;
+        if *mip_levels != 0 && *mip_levels != u32::MAX {
+            *mip_levels = (*mip_levels).saturating_sub(delta).max(1);
+        }
+        *min_lod_clamp = 0.0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Synthesize a default single-slice `TEXTURE2D` SRV description for a `NULL`-desc SRV so a
+/// non-zero mip clamp can still be applied cleanly without modifying the caller's pointer.
+pub(super) fn default_tex2d_srv_desc(rdesc: &D3D12_RESOURCE_DESC) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    if rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || rdesc.DepthOrArraySize != 1
+        || rdesc.SampleDesc.Count != 1
+        || rdesc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN
+    {
+        return None;
+    }
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: rdesc.Format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: if rdesc.MipLevels == 0 { u32::MAX } else { rdesc.MipLevels as u32 },
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    })
+}
+
+/// Atomically prepare a mip-clamped SRV description (when `trimmed_min_mip > 0` or hard VRAM
+/// pressure is active) AND record the resulting SRV's minimum readable mip (`min_srv_mip`) under
+/// the same `DEFERRED` or `PAGES` lock. Combining both eliminates the race where a concurrent
+/// `map_levels` or `trim_levels_under_pressure` trims mip 0 between clamp-check and usage-note.
+/// Never invokes COM calls while holding `DEFERRED` or `PAGES`.
+pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim(
+    resource: usize,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    res_desc: impl FnOnce() -> Option<D3D12_RESOURCE_DESC>,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let mip_trim = mip_trim_pressure_enabled();
+    let refused_on = refused_mip_clamp_enabled();
+    let refused_any = refused_on && REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0;
+    if (!mip_trim && !refused_any) || resource == 0 {
+        return None;
+    }
+    if desc.is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        return None;
+    }
+    if LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0 && !any_deferred() {
+        return None;
+    }
+    let hard_active = mip_trim && local_budget::hard_reclaim_active();
+    let pclamp = if hard_active { pressure_mip_clamp() } else { 0 };
+    let may_clamp = pclamp > 0
+        || (mip_trim && TRIMMED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0)
+        || refused_any;
+
+    let mut target_key = resource;
+    let mut deferred_rdesc: Option<D3D12_RESOURCE_DESC> = None;
+    let mut resolved_from_deferred = false;
+    if any_deferred() {
+        let mut d = lock_deferred();
+        if let Some(entry) = d.as_mut().and_then(|m| m.get_mut(&resource)) {
+            if let Some(real_res) = &entry.materialized {
+                if entry.materialized_reserved {
+                    target_key = real_res.as_raw() as usize;
+                    deferred_rdesc = Some(entry.desc);
+                    resolved_from_deferred = true;
+                } else {
+                    return None;
+                }
+            } else {
+                let res_mips = entry.desc.MipLevels.max(1) as u32;
+                let clamp = if pclamp > 0 {
+                    deferred_pressure_clamp(&entry.desc, entry.prefer_committed, pclamp)
+                } else {
+                    0
+                };
+                let mut clamped_out = None;
+                if clamp > 0 {
+                    let candidate = match desc {
+                        Some(v) => Some(*v),
+                        None => default_tex2d_srv_desc(&entry.desc),
+                    };
+                    if let Some(mut out) = candidate {
+                        if clamp_srv_desc_min_lod(&mut out, res_mips, clamp) {
+                            MIP_TRIM_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            clamped_out = Some(out);
+                        }
+                    }
+                }
+                let effective = clamped_out.as_ref().or(desc);
+                let range = srv_mip_range(res_mips, effective);
+                if !range.is_empty() {
+                    entry.min_srv_mip = Some(entry.min_srv_mip.map_or(range.start, |prev| prev.min(range.start)));
+                }
+                return clamped_out;
+            }
+        }
+    }
+    if !resolved_from_deferred && !is_adopted_page_target(target_key) {
+        return None;
+    }
+    // Fetch `ID3D12Resource::GetDesc` strictly outside `PAGES` when a NULL-desc SRV might need
+    // clamping so no COM call ever runs under `PAGES`.
+    let fallback_rdesc = if desc.is_none() && may_clamp {
+        deferred_rdesc.or_else(res_desc)
+    } else {
+        deferred_rdesc
+    };
+    let mut g = lock_pages();
+    for pages in g.values_mut().flatten() {
+        let Some(t) = pages.targets.get_mut(&target_key) else { continue };
+        let Some(lv) = t.levels.as_mut() else { return None };
+        let mut clamped_out = None;
+        if may_clamp {
+            let last_first = lv.groups.last().map_or(0, |grp| grp.0);
+            let trimmed_clamp = if mip_trim { lv.trimmed_min_mip } else { 0 };
+            let refused_clamp = if refused_on { lv.refused_min_mip } else { 0 };
+            let mut clamp = trimmed_clamp.max(refused_clamp).min(last_first);
+            if pclamp > 0 {
+                let pc = effective_pressure_clamp(lv.mips, lv.groups.len(), lv.gpu_written, last_first, pclamp);
+                clamp = clamp.max(pc);
+            }
+            if clamp > 0 {
+                let candidate = match desc {
+                    Some(v) => Some(*v),
+                    None => fallback_rdesc.as_ref().and_then(default_tex2d_srv_desc),
+                };
+                if let Some(mut out) = candidate {
+                    if clamp_srv_desc_min_lod(&mut out, lv.mips, clamp) {
+                        MIP_TRIM_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if refused_clamp > trimmed_clamp && pclamp == 0 {
+                            let n = REFUSED_CLAMP_SRVS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if n == 1 || n.is_power_of_two() {
+                                crate::xlog_info!("D3D12.X: refused-mip SRV clamp: {n} SRV(s) clamped to finest mapped mip (last clamp={clamp})");
+                            }
+                        }
+                        clamped_out = Some(out);
+                    }
+                }
+            }
+        }
+        if mip_trim {
+            let effective = clamped_out.as_ref().or(desc);
+            let range = srv_mip_range(lv.mips, effective);
+            if !range.is_empty() {
+                lv.min_srv_mip = Some(lv.min_srv_mip.map_or(range.start, |prev| prev.min(range.start)));
+            }
+        }
+        return clamped_out;
+    }
+    None
+}
+
+/// Belt-and-suspenders clamp for deferred SRV rewrites (`flush_deferred_srv_rewrites`,
+/// `copy_console_slots`, `rebind_deferred_copies`): ensures a materialized reserved target whose
+/// `trimmed_min_mip > 0` never gets an unclamped SRV written.
+pub(in crate::hle::d3d12x) fn clamp_srv_for_trimmed_target(
+    real_key: usize,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    res_desc: impl FnOnce() -> Option<D3D12_RESOURCE_DESC>,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let mip_trim = mip_trim_pressure_enabled();
+    let refused_on = refused_mip_clamp_enabled();
+    if real_key == 0
+        || ((!mip_trim || TRIMMED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0)
+            && (!refused_on || REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0))
+    {
+        return None;
+    }
+    let (res_mips, clamp) = {
+        let g = lock_pages();
+        let mut found = None;
+        for pages in g.values().flatten() {
+            let Some(t) = pages.targets.get(&real_key) else { continue };
+            let Some(lv) = t.levels.as_ref() else { break };
+            let c = (if mip_trim { lv.trimmed_min_mip } else { 0 })
+                .max(if refused_on { lv.refused_min_mip } else { 0 });
+            if c > 0 {
+                found = Some((lv.mips, c));
+            }
+            break;
+        }
+        found?
+    };
+    let mut out = match desc {
+        Some(v) => *v,
+        None => default_tex2d_srv_desc(&res_desc()?)?,
+    };
+    if clamp_srv_desc_min_lod(&mut out, res_mips, clamp) {
+        MIP_TRIM_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Protect mips read by GPU copy/resolve operations (`CopyTextureRegion`, `CopyResource`,
+/// `ResolveSubresource`, `ResolveSubresourceRegion`) on lazy-level or deferred sampled textures.
+/// Pass the title's resource key (`placeholder_raw` for deferred, `raw` for direct) and the
+/// accessed subresource (`None` for whole-resource copies -> mip 0).
+pub(in crate::hle::d3d12x) fn note_copy_source_read(resource: usize, subresource: Option<u32>) {
+    if !mip_trim_pressure_enabled() || resource == 0 {
+        return;
+    }
+    if LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0 && !any_deferred() {
+        return;
+    }
+    let mut target_key = resource;
+    let mut resolved_from_deferred = false;
+    if any_deferred() {
+        let mut d = lock_deferred();
+        if let Some(entry) = d.as_mut().and_then(|m| m.get_mut(&resource)) {
+            if let Some(real_res) = &entry.materialized {
+                if entry.materialized_reserved {
+                    target_key = real_res.as_raw() as usize;
+                    resolved_from_deferred = true;
+                } else {
+                    return;
+                }
+            } else {
+                let res_mips = entry.desc.MipLevels.max(1) as u32;
+                let mip = subresource.map_or(0, |s| s % res_mips);
+                entry.min_srv_mip = Some(entry.min_srv_mip.map_or(mip, |prev| prev.min(mip)));
+                return;
+            }
+        }
+    }
+    if !resolved_from_deferred && !is_adopted_page_target(target_key) {
+        return;
+    }
+    let mut g = lock_pages();
+    for pages in g.values_mut().flatten() {
+        let Some(t) = pages.targets.get_mut(&target_key) else { continue };
+        if let Some(lv) = t.levels.as_mut() {
+            let mip = subresource.map_or(0, |s| s % lv.mips.max(1));
+            lv.min_srv_mip = Some(lv.min_srv_mip.map_or(mip, |prev| prev.min(mip)));
+            if mip < lv.trimmed_min_mip {
+                if mip == 0 {
+                    TRIMMED_TEXTURE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                lv.trimmed_min_mip = mip;
+            }
+        }
+        return;
+    }
+}
+
+/// Reclaim mapped top mip groups from lazy-level sampled textures on `dev_key`:
+/// - Pass 1 (lossless): unmaps mapped groups strictly below `min_srv_mip`.
+/// - Pass 2 (hard pressure): when `hard_reclaim_active()`, unmaps mapped groups strictly below
+///   `effective_pressure_clamp` ONLY for textures without any live unclamped SRV.
+///
+/// Whenever candidates exist, drains all active and retiring GPU queues on `dev_key` BEFORE
+/// submitting `UpdateTileMappings` on `pages.queue` (failing closed if queues cannot be drained)
+/// so no in-flight GPU work can still read the mips being unmapped. Leases adopted COM resources
+/// strictly outside `PAGES` via `lease_adopted_page_targets` and drops all leased COM references
+/// after releasing `PAGES`. Returns `(trimmed_textures, trimmed_tiles)`.
+pub(super) unsafe fn trim_levels_under_pressure(dev: &ID3D12Device, dev_key: usize) -> (u64, u64) {
+    if !mip_trim_pressure_enabled() || LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return (0, 0);
+    }
+    let _levels = part(Part::Levels);
+    let hard_active = local_budget::hard_reclaim_active();
+    let pclamp = pressure_mip_clamp();
+    let (mut leased, adopted_keys) = {
+        let g = lock_pages();
+        let Some(Some(pages)) = g.get(&dev_key) else {
+            return (0, 0);
+        };
+        let mut unadopted = Vec::new();
+        let mut adopted = Vec::new();
+        for (&key, t) in &pages.targets {
+            if !t.mapped {
+                continue;
+            }
+            let Some(lv) = t.levels.as_ref() else { continue };
+            let cutoff = trim_cutoff_mip(lv, hard_active, pclamp);
+            if cutoff == 0 {
+                continue;
+            }
+            let has_mapped_below = lv
+                .groups
+                .iter()
+                .enumerate()
+                .any(|(k, grp)| grp.3 && lv.levels_of(k).end <= cutoff);
+            if !has_mapped_below {
+                continue;
+            }
+            let meta = pages.target_meta(key, t.va);
+            if !meta.adopted {
+                let raw = key as *mut c_void;
+                if let Some(res) = ID3D12Resource::from_raw_borrowed(&raw).cloned() {
+                    unadopted.push((key, res));
+                }
+            } else {
+                adopted.push(key);
+            }
+        }
+        (unadopted, adopted)
+    };
+    if leased.is_empty() && adopted_keys.is_empty() {
+        return (0, 0);
+    }
+    // Drain active/retiring device queues strictly outside `PAGES` before submitting
+    // `UpdateTileMappings` on live resources. Fail closed if queues cannot be drained cleanly.
+    let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, std::time::Duration::from_millis(100));
+    if !(barrier_ok && queues_done) {
+        drop(leased);
+        return (0, 0);
+    }
+    leased.extend(lease_adopted_page_targets(&adopted_keys));
+    if leased.is_empty() {
+        return (0, 0);
+    }
+    let now = std::time::Instant::now();
+    let mut trimmed_textures = 0u64;
+    let mut trimmed_tiles = 0u64;
+    {
+        let mut g = lock_pages();
+        if let Some(Some(pages)) = g.get_mut(&dev_key) {
+            for (key, res) in &leased {
+                let (ranges, gone, gone_extra, freed_tiles, freed_texels, new_mapped_bytes) = {
+                    let Some(t) = pages.targets.get_mut(key) else { continue };
+                    if !t.mapped {
+                        continue;
+                    }
+                    let Some(lv) = t.levels.as_mut() else { continue };
+                    let cutoff = trim_cutoff_mip(lv, hard_active, pclamp);
+                    if cutoff == 0 {
+                        continue;
+                    }
+                    let mut ranges = Vec::new();
+                    let (mut gone, mut gone_extra) = (Vec::new(), Vec::new());
+                    let mut freed_tiles = 0u64;
+                    let mut trimmed_end = 0u32;
+                    let mut removed_ranges = Vec::new();
+                    for k in 0..lv.groups.len() {
+                        let level_range = lv.levels_of(k);
+                        if !lv.groups[k].3 || level_range.end > cutoff {
+                            continue;
+                        }
+                        let (sub, _, n, _) = lv.groups[k];
+                        lv.groups[k].3 = false;
+                        lv.owed &= !(1u64.checked_shl(k as u32).unwrap_or(0));
+                        ranges.push((sub, n));
+                        freed_tiles = freed_tiles.saturating_add(n as u64);
+                        trimmed_end = trimmed_end.max(level_range.end);
+                        removed_ranges.push(level_range);
+                        let (used, used_extra) = std::mem::take(&mut lv.group_tiles[k]);
+                        gone.extend(used);
+                        gone_extra.extend(used_extra);
+                    }
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    if trimmed_end > lv.trimmed_min_mip {
+                        if lv.trimmed_min_mip == 0 {
+                            TRIMMED_TEXTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        lv.trimmed_min_mip = trimmed_end;
+                    }
+                    let mut freed_texels = 0u64;
+                    if let Some(tm) = t.texels.as_mut() {
+                        for r in removed_ranges {
+                            let sub_texels = range_texels(tm.width, tm.height, tm.depth, tm.dim, r);
+                            let delta = tm.resident_texels.min(sub_texels);
+                            tm.resident_texels -= delta;
+                            freed_texels = freed_texels.saturating_add(delta);
+                        }
+                    }
+                    let new_mapped_bytes = target_mapped_bytes(t);
+                    (ranges, gone, gone_extra, freed_tiles, freed_texels, new_mapped_bytes)
+                };
+                for (sub, n) in ranges {
+                    if pages.zero_heap.is_some() {
+                        pages.map_zero_range(res, sub, n);
+                    } else {
+                        pages.unmap_range(res, sub, n);
+                    }
+                }
+                pages.release_tiles(gone, gone_extra, now, false);
+                if freed_texels > 0 {
+                    TEXEL_STATS[3].fetch_sub(freed_texels, std::sync::atomic::Ordering::Relaxed);
+                }
+                LEVEL_STATS[2].fetch_sub(freed_tiles, std::sync::atomic::Ordering::Relaxed);
+                if super::super::real::view_at_release_active() {
+                    super::super::real::note_view_at_pages_bytes(*key, new_mapped_bytes);
+                }
+                trimmed_textures += 1;
+                trimmed_tiles = trimmed_tiles.saturating_add(freed_tiles);
+            }
+        }
+    }
+    drop(leased);
+    if trimmed_textures > 0 {
+        MIP_TRIM_STATS[0].fetch_add(trimmed_textures, std::sync::atomic::Ordering::Relaxed);
+        MIP_TRIM_STATS[1].fetch_add(trimmed_tiles, std::sync::atomic::Ordering::Relaxed);
+    }
+    (trimmed_textures, trimmed_tiles)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn level_mip_trim_state(resource: usize) -> Option<(Option<u32>, u32)> {
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    PAGES
+        .lock()
+        .unwrap()
+        .values()
+        .flatten()
+        .find_map(|p| p.targets.get(&key).and_then(|t| t.levels.as_ref()).map(|l| (l.min_srv_mip, l.trimmed_min_mip)))
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn trimmed_texture_count_for_test() -> u64 {
+    TRIMMED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The tiling of reserved texture `res` of `mips` levels as `Levels`, and its tiles in all.
+pub(super) unsafe fn level_tiling(dev: &ID3D12Device, res: &ID3D12Resource, mips: u32) -> (Option<Levels>, u32) {
+    let mut total = 0u32;
+    let mut packed = D3D12_PACKED_MIP_INFO::default();
+    let mut n = mips;
+    let mut tilings = vec![D3D12_SUBRESOURCE_TILING::default(); mips as usize];
+    let _driver = part(Part::Driver);
+    dev.GetResourceTiling(res, Some(&mut total), Some(&mut packed), None, Some(&mut n), 0, tilings.as_mut_ptr());
+    let standard: Vec<(u32, u32)> = tilings
+        .iter()
+        .take((packed.NumStandardMips as usize).min(n as usize))
+        .map(|t| (t.StartTileIndexInOverallResource, t.WidthInTiles * t.HeightInTiles as u32 * t.DepthInTiles as u32))
+        .collect();
+    let tail = (packed.NumPackedMips > 0).then_some((packed.StartTileIndexInOverallResource, packed.NumTilesForPackedMips));
+    let whole = standard.len() == packed.NumStandardMips as usize && packed.NumStandardMips as u32 + packed.NumPackedMips as u32 == mips;
+    (if whole { Levels::new(&standard, tail, total, mips) } else { None }, total)
+}
+
+/// Result of [`map_levels_checked`]: the mip levels newly given pages and whether any requested,
+/// non-trimmed level group was refused by `UCL_LOCAL_BUDGET` / total residency ceilings.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct MapLevelsOutcome {
+    pub(in crate::hle::d3d12x) fresh: Vec<u32>,
+    pub(in crate::hle::d3d12x) refused_budget: bool,
+}
+
+/// The levels `levels` of `res` (None: all of them) get their pages if they have none yet: a
+/// texture placed with lazy levels (any other: nothing to do). Returns the levels that got pages
+/// by this call - the queue the texture is used on next has to wait for that (`before_execute`),
+/// and what the pages held before is another texture's.
+pub(in crate::hle::d3d12x) unsafe fn map_levels(res: &ID3D12Resource, levels: Option<&[u32]>) -> Vec<u32> {
+    map_levels_checked(res, levels).fresh
+}
+
+/// Like [`map_levels`], also reporting whether any requested, non-trimmed level group was refused
+/// by `UCL_LOCAL_BUDGET` / total residency ceilings so callers can retry on the next reclaim-open
+/// edge instead of leaving those levels permanently unmapped.
+pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, levels: Option<&[u32]>) -> MapLevelsOutcome {
+    let _levels = part(Part::Levels);
+    let gpu_write = levels.is_none();
+    let orig_key = res.as_raw() as usize;
+    let deferred_real = if is_deferred(orig_key) {
+        match materialized_resource(orig_key) {
+            Some(real_res) => Some(real_res),
+            None if levels.is_none() => materialize_deferred(orig_key, false, MaterializeWhy::GpuWrite),
+            None => return MapLevelsOutcome::default(),
+        }
+    } else {
+        None
+    };
+    let res = deferred_real.as_ref().unwrap_or(res);
+    let key = res.as_raw() as usize;
+    let (fresh, refused_budget, pending_prio) = {
+        let mut g = lock_pages();
+        let mut result: Option<(Vec<u32>, bool, Option<(ID3D12Device, Vec<(ID3D12Heap, super::super::residency_priority::ResidencyTier)>)>)> = None;
+        for (&dev_key, pages) in g.iter_mut() {
+            let Some(pages) = pages.as_mut() else { continue };
+            let Some(t) = pages.targets.get_mut(&key) else { continue };
+            if levels.is_none() {
+                // (all of it before a GPU write: what the GPU writes is not in the title's memory)
+                if let Some(lv) = t.levels.as_mut() {
+                    lv.gpu_written = true;
+                    if lv.trimmed_min_mip > 0 {
+                        lv.trimmed_min_mip = 0;
+                        TRIMMED_TEXTURE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    lv.set_refused_min_mip(0);
+                }
+            }
+            if !t.mapped {
+                result = Some((Vec::new(), false, None));
+                break;
+            }
+            let (lv_gpu_written, todo) = {
+                let Some(lv) = t.levels.as_mut() else {
+                    result = Some((Vec::new(), false, None));
+                    break;
+                };
+                let mut wanted: Vec<usize> = match levels {
+                    Some(l) => l.iter().map(|&x| lv.group_of(x)).collect(),
+                    None => (0..lv.groups.len()).collect(),
+                };
+                wanted.sort_unstable();
+                wanted.dedup();
+                let skip_below = if levels.is_some() {
+                    upload_skip_below_mip(
+                        lv,
+                        mip_trim_pressure_enabled(),
+                        local_budget::hard_reclaim_active(),
+                        pressure_mip_clamp(),
+                    )
+                } else {
+                    0
+                };
+                let mut skipped_end = 0u32;
+                let mut skipped_groups = 0u64;
+                let mut todo = Vec::with_capacity(wanted.len());
+                for k in wanted {
+                    if lv.groups[k].3 {
+                        continue;
+                    }
+                    let range = lv.levels_of(k);
+                    if skip_below > 0 && range.end <= skip_below {
+                        skipped_end = skipped_end.max(range.end);
+                        skipped_groups += 1;
+                        continue;
+                    }
+                    todo.push((k, lv.groups[k].0, lv.groups[k].1, lv.groups[k].2, range));
+                }
+                if skipped_end > lv.trimmed_min_mip {
+                    if lv.trimmed_min_mip == 0 {
+                        TRIMMED_TEXTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    lv.trimmed_min_mip = skipped_end;
+                }
+                if skipped_groups > 0 {
+                    MIP_TRIM_STATS[2].fetch_add(skipped_groups, std::sync::atomic::Ordering::Relaxed);
+                }
+                (lv.gpu_written, todo)
+            };
+            if todo.is_empty() {
+                result = Some((Vec::new(), false, None));
+                break;
+            }
+            // Map coarsest mip groups first (packed mip tail -> coarse -> mip 0) so under tight
+            // `UCL_LOCAL_BUDGET` a texture always gets resident coarse mips rather than failing on
+            // large mip 0 and sampling all-zero NULL tiles.
+            let mut todo = todo;
+            todo.reverse();
+            let (va, console_bytes, total) = (t.va, t.console_bytes, t.total);
+            let raw_va = pages.alias_meta.get(&key).map_or(va, |m| m.raw_va);
+            let d = dev_key as *mut c_void;
+            let Some(dev) = ID3D12Device::from_raw_borrowed(&d) else {
+                result = Some((Vec::new(), false, None));
+                break;
+            };
+            let evictable = !gpu_write && !lv_gpu_written && super::super::residency_priority::enabled();
+            let mut fresh = Vec::new();
+            let mut refused_budget = false;
+            let mut target_gone = false;
+            for (k, sub, first, n, levels) in todo {
+                let (used, used_extra) = match pages.bind_range_with_raw(dev, res, raw_va, va, console_bytes, total, sub, first as usize..(first + n) as usize, evictable) {
+                    BindOutcome::Bound(used, used_extra) => (used, used_extra),
+                    BindOutcome::RefusedBudget => {
+                        refused_budget = true;
+                        // `todo` is ordered coarsest -> finest; once a coarser mip hits local
+                        // budget refusal, larger finer mips will also refuse, so break early to
+                        // avoid hammering `local_budget::reserve` across the rest of the chain.
+                        break;
+                    }
+                    BindOutcome::Failed => continue,
+                };
+                let Some(t) = pages.targets.get_mut(&key) else {
+                    pages.release_tiles(used, used_extra, std::time::Instant::now(), false);
+                    target_gone = true;
+                    break;
+                };
+                if let Some(l) = t.levels.as_mut() {
+                    l.groups[k].3 = true;
+                    if gpu_write && k < 64 {
+                        l.owed |= 1 << k;
+                    }
+                    l.group_tiles[k].0.extend(used);
+                    l.group_tiles[k].1.extend(used_extra);
+                }
+                if let Some(tm) = t.texels.as_mut() {
+                    let added = range_texels(tm.width, tm.height, tm.depth, tm.dim, levels.clone());
+                    let delta = tm.total_texels.saturating_sub(tm.resident_texels).min(added);
+                    if delta > 0 {
+                        tm.resident_texels += delta;
+                        TEXEL_STATS[3].fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                LEVEL_STATS[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                let groups = LEVEL_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if groups >= 64 && groups.is_power_of_two() {
+                    let (textures, stand, mapped, _) = level_stats();
+                    crate::xlog_info!("D3D12.X: level pages: {textures} textures standing for {} MB have pages for {} MB ({groups} levels given pages so far)", stand >> 4, mapped >> 4);
+                }
+                fresh.extend(levels);
+            }
+            fresh.sort_unstable();
+            if !target_gone {
+                if let Some(t) = pages.targets.get_mut(&key) {
+                    if let Some(l) = t.levels.as_mut() {
+                        if !l.gpu_written {
+                            let finest = l.finest_mapped_mip();
+                            if refused_budget {
+                                if let Some(fm) = finest {
+                                    if fm > 0 {
+                                        l.set_refused_min_mip(fm);
+                                    }
+                                }
+                            } else if l.refused_min_mip > 0 {
+                                let next = match finest {
+                                    Some(0) | None => 0,
+                                    Some(fm) => fm.min(l.refused_min_mip),
+                                };
+                                l.set_refused_min_mip(next);
+                            }
+                        }
+                    }
+                    if !fresh.is_empty() && super::super::real::view_at_release_active() {
+                        super::super::real::note_view_at_pages_bytes(key, target_mapped_bytes(t));
+                    }
+                }
+            }
+            let pending = pages.take_pending_priorities();
+            let prio = (!pending.is_empty()).then(|| (dev.clone(), pending));
+            result = Some((fresh, refused_budget, prio));
+            break;
+        }
+        result.unwrap_or_else(|| (Vec::new(), false, None))
+    };
+    if let Some((dev, pending)) = pending_prio {
+        super::super::residency_priority::apply_heaps(&dev, &pending);
+    }
+    MapLevelsOutcome { fresh, refused_budget }
+}
+
+/// The levels `zero` of `res` hold no texels now: the title took the memory from under them, as
+/// a streaming title does with the levels of a texture it no longer shows at that size. A
+/// texture placed with lazy levels gives back the pages of each group of levels that has pages
+/// and whose levels are all in `zero`, as it had none before their first texels (`map_levels`
+/// gives them pages again with their next ones): tiles without memory read as zeros, as those
+/// levels would with it (tiled resources tier 2). Its pages go back to the pools when no other
+/// texture uses them (`release_tiles`, `IDLE`). Returns the tiles that lost their pages.
+pub(in crate::hle::d3d12x) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[u32]) -> u64 {
+    if zero.is_empty() {
+        return 0;
+    }
+    let _levels = part(Part::Levels);
+    let key = res.as_raw() as usize;
+    let mut g = lock_pages();
+    for pages in g.values_mut().flatten() {
+        let Some(t) = pages.targets.get_mut(&key) else { continue };
+        let Some(lv) = t.levels.as_mut().filter(|_| t.mapped) else { return 0 };
+        if lv.gpu_written {
+            // (its texels are the GPU's: zeros in the title's memory say nothing about them)
+            return 0;
+        }
+        let mut ranges = Vec::new();
+        let (mut gone, mut gone_extra) = (Vec::new(), Vec::new());
+        for k in 0..lv.groups.len() {
+            if !lv.groups[k].3 || !lv.levels_of(k).all(|l| zero.contains(&l)) {
+                continue;
+            }
+            let (sub, _, n, _) = lv.groups[k];
+            lv.groups[k].3 = false;
+            lv.owed &= !(1u64.checked_shl(k as u32).unwrap_or(0));
+            ranges.push((sub, n));
+            // (the pages the group owns)
+            let (used, used_extra) = std::mem::take(&mut lv.group_tiles[k]);
+            gone.extend(used);
+            gone_extra.extend(used_extra);
+        }
+        if ranges.is_empty() {
+            return 0;
+        }
+        let freed: u64 = ranges.iter().map(|&(_, n)| n as u64).sum();
+        for (sub, n) in ranges {
+            if pages.zero_heap.is_some() {
+                pages.map_zero_range(res, sub, n);
+            } else {
+                pages.unmap_range(res, sub, n);
+            }
+        }
+        pages.release_tiles(gone, gone_extra, std::time::Instant::now(), false);
+        if super::super::real::view_at_release_active() {
+            if let Some(t) = pages.targets.get(&key) {
+                super::super::real::note_view_at_pages_bytes(key, target_mapped_bytes(t));
+            }
+        }
+        LEVEL_STATS[2].fetch_sub(freed, std::sync::atomic::Ordering::Relaxed);
+        let n = LEVELS_GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let sample_info = (n <= 8).then(|| {
+            pages.targets.get(&key).map(|t| {
+                let dims = t.texels.as_ref().map(|tm| (tm.width, tm.height));
+                let rem_finest = t.levels.as_ref().and_then(Levels::finest_mapped_mip);
+                let total_mips = t.levels.as_ref().map_or(0, |l| l.mips);
+                (dims, rem_finest, total_mips, t.va)
+            })
+        }).flatten();
+        drop(g);
+        if let Some((dims, rem_finest, total_mips, va)) = sample_info {
+            let rd = res.GetDesc();
+            let (w, h) = dims.unwrap_or((rd.Width, rd.Height));
+            crate::xlog_info!(
+                "D3D12.X: level pages unmap #{n}: {w}x{h} ({total_mips} mips, fmt {}, flags {:#x}, va {va:#x}) freed {freed} tiles; zero={zero:?}, remaining_finest_mapped={rem_finest:?}",
+                rd.Format.0,
+                rd.Flags.0,
+            );
+        }
+        if n.is_power_of_two() && n >= 64 {
+            let (textures, stand, mapped, _) = level_stats();
+            crate::xlog_info!("D3D12.X: level pages: {n} times a texture's levels lost their texels and gave their pages back; {textures} textures standing for {} MB have pages for {} MB", stand >> 4, mapped >> 4);
+        }
+        return freed;
+    }
+    0
+}
+
+/// The times `unmap_levels` gave pages back.
+static LEVELS_GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The tiles of texture `resource` (lazy levels) that have pages: for a test.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn mapped_level_tiles(resource: usize) -> Option<u64> {
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    PAGES.lock().unwrap().values().flatten().find_map(|p| p.targets.get(&key).and_then(|t| t.levels.as_ref()).map(|l| l.mapped_tiles()))
+}
+
+/// Record which mip levels of placed sampled texture `resource` an SRV can sample.
+/// Runs under `UCL_ACTIVITY=1` to maintain `TEXEL_STATS` (`sampled texels`), while the
+/// `TOUCH_SRV` bit used by `lazy sampled breakdown` is gated on `UCL_TILE_TELEMETRY=1`
+/// alongside `note_touch`.
+pub(in crate::hle::d3d12x) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) {
+    // (a small deferred texture is no placed one: its views count all the same)
+    if !super::super::memory_report::enabled() || resource == 0 || !(is_placed_texture(resource) || is_small_deferred(resource)) {
+        return;
+    }
+    let record_touch = super::super::memory_report::tile_telemetry_enabled();
+    let mut target_key = resource;
+    if any_deferred() {
+        let mut d = DEFERRED.lock().unwrap();
+        if let Some(entry) = d.as_mut().and_then(|m| m.get_mut(&resource)) {
+            if let Some(real_res) = &entry.materialized {
+                if entry.materialized_reserved {
+                    target_key = real_res.as_raw() as usize;
+                } else {
+                    if record_touch {
+                        entry.touch_mask |= TOUCH_SRV;
+                    }
+                    if let Some(tm) = entry.texels.as_mut() {
+                        let (first_srv, added) = tm.record_srv(desc);
+                        if first_srv {
+                            TEXEL_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if added > 0 {
+                            TEXEL_STATS[4].fetch_add(added, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    return;
+                }
+            } else {
+                if record_touch {
+                    entry.touch_mask |= TOUCH_SRV;
+                }
+                if let Some(tm) = entry.texels.as_mut() {
+                    let (first_srv, added) = tm.record_srv(desc);
+                    if first_srv {
+                        TEXEL_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if added > 0 {
+                        TEXEL_STATS[4].fetch_add(added, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    let mut g = PAGES.lock().unwrap();
+    for pages in g.values_mut().flatten() {
+        let Some(t) = pages.targets.get_mut(&target_key) else { continue };
+        if record_touch {
+            t.touch_mask |= TOUCH_SRV;
+        }
+        let Some(tm) = t.texels.as_mut() else { return };
+        let (first_srv, added) = tm.record_srv(desc);
+        if first_srv {
+            TEXEL_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if added > 0 {
+            TEXEL_STATS[4].fetch_add(added, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
+}
+
+/// Record a `TOUCH_*` interaction on placed texture `resource` (`UCL_TILE_TELEMETRY=1` only).
+pub(in crate::hle::d3d12x) fn note_touch(resource: usize, bits: u8) {
+    if !super::super::memory_report::tile_telemetry_enabled() || resource == 0 || bits == 0 || !is_placed_texture(resource) {
+        return;
+    }
+    let mut target_key = resource;
+    if any_deferred() {
+        let mut d = DEFERRED.lock().unwrap();
+        if let Some(entry) = d.as_mut().and_then(|m| m.get_mut(&resource)) {
+            entry.touch_mask |= bits;
+            match &entry.materialized {
+                Some(real_res) if entry.materialized_reserved => target_key = real_res.as_raw() as usize,
+                _ => return,
+            }
+        }
+    }
+    let mut g = PAGES.lock().unwrap();
+    for pages in g.values_mut().flatten() {
+        if let Some(t) = pages.targets.get_mut(&target_key) {
+            t.touch_mask |= bits;
+            return;
+        }
+    }
+}
+
+/// Title VA and byte span of a placed `vram` texture (used by `UCL_TILE_TELEMETRY=1` GPU-write telemetry).
+pub(in crate::hle::d3d12x) fn target_va_bytes(resource: usize) -> Option<(usize, usize)> {
+    if resource == 0 || !is_placed_texture(resource) {
+        return None;
+    }
+    if any_deferred() {
+        let d = DEFERRED.lock().unwrap();
+        if let Some(entry) = d.as_ref().and_then(|m| m.get(&resource)) {
+            let bytes = entry
+                .console_bytes
+                .or_else(|| least_texture_bytes(&entry.desc))
+                .unwrap_or(PAGE as u64)
+                .max(PAGE as u64);
+            return Some((entry.va, usize::try_from(bytes).unwrap_or(usize::MAX)));
+        }
+    }
+    let g = PAGES.lock().unwrap();
+    for pages in g.values().flatten() {
+        if let Some(t) = pages.targets.get(&resource) {
+            let bytes = t.console_bytes.unwrap_or(t.total as u64 * PAGE as u64).max(PAGE as u64);
+            return Some((t.va, usize::try_from(bytes).unwrap_or(usize::MAX)));
+        }
+    }
+    None
+}
+
+/// Whether `resource` is a texture whose levels get their pages one by one (`map_levels`).
+pub(in crate::hle::d3d12x) fn has_lazy_levels(resource: usize) -> bool {
+    let _levels = part(Part::Levels);
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    lock_pages().values().flatten().any(|p| p.targets.get(&key).is_some_and(|t| t.levels.is_some()))
+}
+
+/// Whether `resource` is a texture with lazy levels of which some have no pages yet.
+pub(in crate::hle::d3d12x) fn has_unmapped_levels(resource: usize) -> bool {
+    let _levels = part(Part::Levels);
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    lock_pages().values().flatten().any(|p| p.targets.get(&key).and_then(|t| t.levels.as_ref()).is_some_and(|l| l.groups.iter().any(|g| !g.3)))
+}
+
+/// Bitmask of mip levels currently backed by private pool pages for a lazy-level texture
+/// (`None` when `resource` does not use lazy levels, meaning all levels are writable normally).
+/// Skipping subresources with bit 0 in `texture_upload` prevents copies from touching unmapped
+/// tiles or the Tier-1 shared zero tile and avoids staging megabytes of zero mips.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn mapped_level_mask(resource: usize) -> Option<u64> {
+    level_mask(resource, false).map(|m| m.0)
+}
+
+/// For an upload of `resource` (lazy levels; else None): a bit for each level with pages, the
+/// others are left out of it, and the levels whose pages it has to fill whatever changed of them.
+/// They were given to a GPU write (`Levels::owed`) and count as filled from here on.
+pub(in crate::hle::d3d12x) fn levels_for_upload(resource: usize) -> Option<(u64, Vec<u32>)> {
+    level_mask(resource, true)
+}
+
+/// The GPU wrote `resource`: the pages its levels got for that are its own.
+pub(in crate::hle::d3d12x) fn levels_written(resource: usize) {
+    level_mask(resource, true);
+}
+
+fn level_mask(resource: usize, fill: bool) -> Option<(u64, Vec<u32>)> {
+    let _levels = part(Part::Levels);
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    let mut g = lock_pages();
+    for pages in g.values_mut().flatten() {
+        let Some(t) = pages.targets.get_mut(&key) else { continue };
+        let lv = t.levels.as_mut()?;
+        let owed = if fill { std::mem::take(&mut lv.owed) } else { 0 };
+        let mut mask = 0u64;
+        for (k, group) in lv.groups.iter().enumerate() {
+            if group.3 {
+                for l in lv.levels_of(k) {
+                    if l < 64 {
+                        mask |= 1u64 << l;
+                    }
+                }
+            }
+        }
+        let fill = (0..lv.groups.len().min(64)).filter(|k| owed & (1 << k) != 0).flat_map(|k| lv.levels_of(k)).collect();
+        return Some((mask, fill));
+    }
+    None
+}

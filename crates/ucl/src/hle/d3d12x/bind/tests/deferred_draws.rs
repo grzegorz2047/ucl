@@ -1,0 +1,470 @@
+use super::*;
+
+/// A deferred DispatchMesh or ExecuteIndirect as `prepare_two_pass_stage` would snapshot it,
+/// draw `k` of a run with one pipeline pair: the title's root arguments of each draw give it
+/// io blocks of its own; its records are region `k` of the batch buffer at `0x9000_0000`.
+fn snap(k: u64, indirect: Option<usize>) -> DrawSnap {
+    let records = 0x9000_0000 + k * 0x1_0000;
+    let w = [0x5000_0000, 0x5100_0000, 0x5200_0000, 0x5300_0000];
+    let compute = StageBind { rs: 0xC0, pso: 0xC1, views: [0x4000_0000 + k * 0x200, records, w[0], w[1], w[2], w[3]] };
+    let mesh = StageBind { rs: 0xA0, pso: 0xA1, views: [0x4000_0100 + k * 0x200, records, w[0], w[1], w[2], w[3]] };
+    let work = match indirect {
+        None => DeferredWork::Mesh { groups: 3 + k as u32, mesh_groups: 2 * (3 + k as u32) },
+        Some(block) => DeferredWork::Indirect {
+            rewrite: Rewrite { rs: 0xE0, pso: 0xE1, views: [(0, 0x4100_0000 + k * 0x100), (1, 0x4100_0000 + k * 0x100), (2, 0x4200_0000 + k * 16), (3, 0x7000 + k * 32), (4, 0x4100_0000 + k * 0x100)], groups: 1 },
+            block,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            companion: 0xD0,
+            sig: 0xD1,
+            compute_at: k * 32,
+            mesh_at: k * 32 + 16,
+        },
+    };
+    DrawSnap { compute, mesh, work }
+}
+
+/// What the unbatched path records for `d`, as `make_scaled_args_buffer`,
+/// `emit_two_pass_stage` and the PC calls after it record it (barriers left out).
+fn unbatched_commands(d: &DrawSnap) -> Vec<Cmd> {
+    let mut v = Vec::new();
+    if let DeferredWork::Indirect { rewrite, .. } = d.work {
+        v.extend([Cmd::ComputeRs(rewrite.rs), Cmd::Pso(rewrite.pso)]);
+        v.extend(rewrite.views.iter().map(|&(s, va)| Cmd::ComputeView(s, va)));
+        v.push(Cmd::Dispatch(rewrite.groups));
+    }
+    v.push(Cmd::ComputeRs(d.compute.rs));
+    v.extend(d.compute.views.iter().enumerate().map(|(k, &va)| Cmd::ComputeView(k as u32, va)));
+    v.push(Cmd::Pso(d.compute.pso));
+    v.push(match d.work {
+        DeferredWork::Mesh { groups, .. } => Cmd::Dispatch(groups),
+        DeferredWork::Indirect { block, companion, compute_at, .. } => Cmd::Indirect(companion, block, compute_at),
+    });
+    v.push(Cmd::GraphicsRs(d.mesh.rs));
+    v.extend(d.mesh.views.iter().enumerate().map(|(k, &va)| Cmd::GraphicsView(k as u32, va)));
+    v.push(Cmd::Pso(d.mesh.pso));
+    v.push(match d.work {
+        DeferredWork::Mesh { mesh_groups, .. } => Cmd::DispatchMesh(mesh_groups),
+        DeferredWork::Indirect { block, sig, mesh_at, .. } => Cmd::Indirect(sig, block, mesh_at),
+    });
+    v
+}
+
+fn steps(draws: &[DrawSnap]) -> Vec<Step> {
+    draws.iter().map(|&d| Step::Draw(d)).collect()
+}
+
+/// `snap` with the pipeline pair `pipe` (its compute pass's and mesh pass's PC pipelines).
+fn snap_on(k: u64, pipe: usize, indirect: Option<usize>) -> DrawSnap {
+    let mut d = snap(k, indirect);
+    d.compute.pso += pipe * 0x10;
+    d.mesh.pso += pipe * 0x10;
+    d
+}
+
+/// A run across the title's SetPipelineState calls (DispatchMesh and ExecuteIndirect draws
+/// on two pipelines, root arguments set between them): the compute passes each with their
+/// draw's pipeline, then the mesh passes with each pipeline set (`real::bind_pipeline`, with
+/// the depth bias and the rest it records) between them where the title made it, and each
+/// mesh pass with its own pipeline after it – what the unbatched path gives every call, in
+/// the order it gives the mesh passes and the sets.
+#[test]
+fn a_run_goes_on_across_pipeline_sets_in_the_titles_order() {
+    let (a, b) = (0x7A00usize, 0x7B00usize);
+    let run = vec![
+        Step::Draw(snap_on(0, 0, None)),
+        Step::Draw(snap_on(1, 0, Some(0xB1))),
+        Step::Bind(b),
+        Step::Draw(snap_on(2, 1, None)),
+        Step::Draw(snap_on(3, 1, Some(0xB1))),
+        Step::Bind(a),
+        Step::Draw(snap_on(4, 0, None)),
+    ];
+    let cmds = batch_commands(&run, 0x900, false);
+    let batched = calls(&cmds);
+    let mut alone = Vec::new();
+    for s in &run {
+        match s {
+            Step::Bind(p) => alone.push(calls(&[Cmd::Bind(*p)])[0].clone()),
+            Step::StencilRef(r) => alone.push(calls(&[Cmd::StencilRef(*r)])[0].clone()),
+            Step::Topology(t) => alone.push(calls(&[Cmd::Topology(*t)])[0].clone()),
+            Step::Scissors(r) => alone.push(calls(&[Cmd::Scissors(r.clone())])[0].clone()),
+            Step::Viewports(vp) => alone.push(calls(&[Cmd::Viewports(vp.clone())])[0].clone()),
+            Step::BlendFactor(b) => alone.push(calls(&[Cmd::BlendFactor(*b)])[0].clone()),
+            Step::DepthBounds(mn, mx) => alone.push(calls(&[Cmd::DepthBounds(*mn, *mx)])[0].clone()),
+            Step::DepthBias(a, b, c) => alone.push(calls(&[Cmd::DepthBias(*a, *b, *c)])[0].clone()),
+            Step::Draw(d) => alone.extend(calls(&unbatched_commands(d))),
+        }
+    }
+    // the mesh passes and the pipeline sets: the same calls with the same state, in order
+    let mesh_side = |c: &[Call]| -> Vec<Call> { c.iter().filter(|x| matches!(x.call, Cmd::Bind(_) | Cmd::DispatchMesh(_) | Cmd::Indirect(0xD1, ..))).cloned().collect() };
+    assert_eq!(mesh_side(&batched), mesh_side(&alone));
+    assert_eq!(mesh_side(&batched).iter().map(|x| matches!(x.call, Cmd::Bind(_))).collect::<Vec<_>>(), [false, false, true, false, false, true, false]);
+    // the compute passes and rewrites: each with its draw's pipeline, root signature, views
+    let compute_side = |c: &[Call]| -> Vec<Call> { c.iter().filter(|x| matches!(x.call, Cmd::Dispatch(_) | Cmd::Indirect(0xD0, ..))).cloned().collect() };
+    let (mut got, mut want) = (compute_side(&batched), compute_side(&alone));
+    got.sort_by_key(|x| (x.pso, format!("{:?}", x.call)));
+    want.sort_by_key(|x| (x.pso, format!("{:?}", x.call)));
+    assert_eq!(got, want);
+    // no pipeline set among the compute passes; a mesh pass sets its pipeline after a set
+    let first_mesh = cmds.iter().position(|c| matches!(c, Cmd::TimesBegin(Some(_)))).unwrap();
+    assert!(!cmds[..first_mesh].iter().any(|c| matches!(c, Cmd::Bind(_))));
+    for (i, c) in cmds.iter().enumerate() {
+        if matches!(c, Cmd::Bind(_)) {
+            let next_pso = cmds[i..].iter().position(|c| matches!(c, Cmd::Pso(_))).unwrap();
+            let next_call = cmds[i..].iter().position(|c| matches!(c, Cmd::DispatchMesh(_) | Cmd::Indirect(..))).unwrap();
+            assert!(next_pso < next_call, "the mesh pass after a set binds its own pipeline");
+        }
+    }
+    assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).count(), 3, "still three ResourceBarrier calls");
+}
+
+/// A run with the title's stencil reference, topology and scissor sets between its draws: the
+/// sets come among the mesh passes where the title made them (each mesh pass draws with the
+/// state of its draw, as the unbatched path gives it), none among the compute passes.
+#[test]
+fn state_sets_in_a_run_come_between_the_mesh_passes_in_the_titles_order() {
+    let vp0 = [0.0f32.to_bits(), 0.0f32.to_bits(), 1280.0f32.to_bits(), 720.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()];
+    let bf0 = Some([1.0f32.to_bits(), 0.5f32.to_bits(), 0.25f32.to_bits(), 1.0f32.to_bits()]);
+    let run = vec![
+        Step::Draw(snap(0, None)),
+        Step::StencilRef(3),
+        Step::Viewports(vec![vp0]),
+        Step::Draw(snap(1, Some(0xB1))),
+        Step::Scissors(vec![[0, 0, 640, 360]]),
+        Step::BlendFactor(bf0),
+        Step::DepthBounds(0.1f32.to_bits(), 0.9f32.to_bits()),
+        Step::DepthBias(1.0f32.to_bits(), 0.0f32.to_bits(), 2.0f32.to_bits()),
+        Step::Topology(4),
+        Step::Draw(snap(2, None)),
+        Step::Scissors(Vec::new()),
+        Step::BlendFactor(None),
+        Step::Draw(snap(3, None)),
+    ];
+    let cmds = batch_commands(&run, 0x900, false);
+    let mut alone = Vec::new();
+    for s in &run {
+        match s {
+            Step::StencilRef(r) => alone.push(Cmd::StencilRef(*r)),
+            Step::Topology(t) => alone.push(Cmd::Topology(*t)),
+            Step::Scissors(r) => alone.push(Cmd::Scissors(r.clone())),
+            Step::Viewports(vp) => alone.push(Cmd::Viewports(vp.clone())),
+            Step::BlendFactor(b) => alone.push(Cmd::BlendFactor(*b)),
+            Step::DepthBounds(mn, mx) => alone.push(Cmd::DepthBounds(*mn, *mx)),
+            Step::DepthBias(a, b, c) => alone.push(Cmd::DepthBias(*a, *b, *c)),
+            Step::Draw(d) => alone.extend(unbatched_commands(d)),
+            Step::Bind(p) => alone.push(Cmd::Bind(*p)),
+        }
+    }
+    let is_state = |x: &Cmd| {
+        matches!(
+            x,
+            Cmd::StencilRef(_)
+                | Cmd::Topology(_)
+                | Cmd::Scissors(_)
+                | Cmd::Viewports(_)
+                | Cmd::BlendFactor(_)
+                | Cmd::DepthBounds(..)
+                | Cmd::DepthBias(..)
+        )
+    };
+    let mesh_side = |c: &[Cmd]| -> Vec<Cmd> {
+        c.iter()
+            .filter(|x| is_state(x) || matches!(x, Cmd::DispatchMesh(_) | Cmd::Indirect(0xD1, ..)))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(mesh_side(&cmds), mesh_side(&alone));
+    let first_mesh = cmds.iter().position(|c| matches!(c, Cmd::TimesBegin(Some(_)))).unwrap();
+    assert!(!cmds[..first_mesh].iter().any(is_state), "no state set among the compute passes");
+}
+
+/// SetPipelineState with no deferred draws binds as it always did; with them a two-pass
+/// pipeline goes into the run and any other pipeline records the run first. Into the run, it
+/// becomes the pipeline the next draws resolve, and nothing is recorded yet.
+#[test]
+fn set_pipeline_state_goes_into_a_run_only_with_a_two_pass_pipeline() {
+    assert_eq!(on_pipeline(false, true), OnPipeline::Bind);
+    assert_eq!(on_pipeline(false, false), OnPipeline::Bind);
+    assert_eq!(on_pipeline(true, true), OnPipeline::Queue);
+    assert_eq!(on_pipeline(true, false), OnPipeline::FlushThenBind);
+    let list = 0x7500_0041usize as *mut c_void;
+    let pso = 0x7C00_0041usize;
+    real::register_two_pass_for_test(pso, "MS");
+    with(list, |s| s.deferred.push(RunItem::Draw(dummy_draw())));
+    mark_deferring(list);
+    unsafe { set_pipeline_state(list, pso as *mut c_void) };
+    assert_eq!(with(list, |s| s.pso), pso);
+    assert_eq!(with(list, |s| s.deferred.iter().map(RunItem::step).collect::<Vec<_>>()), [Step::Draw(snap(0, None)), Step::Bind(pso)]);
+    assert!(DEFERRING.contains(list as usize), "still deferring");
+    forget(list);
+}
+
+/// SetDescriptorHeaps between deferred draws records the run first (the heap a pass reads its
+/// views and samplers from is the one bound when it was deferred), as do render target,
+/// barrier and other calls; the log names the call that ended each run.
+#[test]
+fn set_descriptor_heaps_between_deferred_draws_records_the_run_first() {
+    for newer in [false, true] {
+        assert!(flush_wanted(32, newer, true, true));
+    }
+    assert_eq!(super::super::super::real::list_slot_name(32), "SetDescriptorHeaps");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Call(32)), false), "SetDescriptorHeaps");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Call(26)), false), "ResourceBarrier");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Call(50)), false), "OMSetRenderTargets");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Call(12)), false), "DrawInstanced");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Call(29)), false), "EndQuery");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Call(93)), false), "console list method #93");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Call(93)), true), "console list slot #93 (newer layout)");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Pipeline), false), "SetPipelineState to a pipeline that is not two-pass");
+    assert_eq!(run_end_name(run_end_index(RunEnd::Close), false), "Close");
+}
+
+fn dummy_draw() -> DeferredDraw {
+    DeferredDraw {
+        snap: snap(0, None),
+        _tp: Arc::new(super::super::super::real::TwoPassPso { compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" }),
+        _mesh_pso: None,
+        _block: None,
+        raw_pso: 0,
+        kind: "MS",
+        size: [1, 1, 1],
+    }
+}
+
+/// A run of N DispatchMesh draws, the title's root arguments set between them (an io block
+/// each): every compute pass, then one ResourceBarrier call (a UAV barrier on the records),
+/// then every mesh pass in the title's order; the root signatures and pipelines set once,
+/// each pass with all its root views. After a run whose mesh passes may still read the
+/// records, one barrier on them first.
+#[test]
+fn a_run_of_deferred_draws_records_its_compute_passes_then_one_barrier_then_its_mesh_passes() {
+    let n = 5;
+    let draws: Vec<DrawSnap> = (0..n).map(|k| snap(k, None)).collect();
+    let cmds = batch_commands(&steps(&draws), 0x900, false);
+    let mut want = vec![Cmd::TimesBegin(None), Cmd::ComputeRs(0xC0), Cmd::Pso(0xC1)];
+    for (i, d) in draws.iter().enumerate() {
+        // Draw 0 sets all 6 root UAVs; subsequent draws with the same root signature skip
+        // unchanged UMA window slots `u2..u5` and only update `u0` (io) and `u1` (records).
+        let slots = if i == 0 { 0..d.compute.views.len() } else { 0..2 };
+        want.extend(slots.map(|k| Cmd::ComputeView(k as u32, d.compute.views[k])));
+        let DeferredWork::Mesh { groups, .. } = d.work else { unreachable!() };
+        want.push(Cmd::Dispatch(groups));
+    }
+    want.extend([Cmd::TimesEnd, Cmd::Barriers { all: false, uav: Some(0x900), transitions: vec![] }]);
+    for (i, d) in draws.iter().enumerate() {
+        want.push(Cmd::TimesBegin(Some(i)));
+        if i == 0 {
+            want.extend([Cmd::GraphicsRs(0xA0), Cmd::Pso(0xA1)]);
+        }
+        let slots = if i == 0 { 0..d.mesh.views.len() } else { 0..2 };
+        want.extend(slots.map(|k| Cmd::GraphicsView(k as u32, d.mesh.views[k])));
+        let DeferredWork::Mesh { mesh_groups, .. } = d.work else { unreachable!() };
+        want.extend([Cmd::DispatchMesh(mesh_groups), Cmd::TimesEnd]);
+    }
+    assert_eq!(cmds, want);
+    let barriers = |c: &[Cmd]| c.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).count();
+    assert_eq!(barriers(&cmds), 1, "one ResourceBarrier call for the run");
+    let after_open = batch_commands(&steps(&draws), 0x900, true);
+    assert_eq!(after_open[0], Cmd::Barriers { all: false, uav: Some(0x900), transitions: vec![] }, "the last run's mesh passes first");
+    assert_eq!(after_open[1..], cmds[..]);
+}
+
+/// ExecuteIndirect draws in a run: one ResourceBarrier call before the argument rewrites (a
+/// UAV barrier on all resources and each argument block, once, from the state it was in, to
+/// UNORDERED_ACCESS), the rewrites, one call taking the blocks to INDIRECT_ARGUMENT, the
+/// compute passes, one barrier on the records, the mesh passes.
+#[test]
+fn a_run_of_deferred_execute_indirects_rewrites_every_argument_first() {
+    use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
+    use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
+    let mut draws: Vec<DrawSnap> = vec![snap(0, Some(0xB1)), snap(1, None), snap(2, Some(0xB1)), snap(3, Some(0xB2))];
+    if let DeferredWork::Indirect { before, .. } = &mut draws[2].work {
+        // (a later draw in the block found it left in INDIRECT_ARGUMENT by the first)
+        *before = ARGS;
+    }
+    let cmds = batch_commands(&steps(&draws), 0x900, true);
+    let barriers: Vec<&Cmd> = cmds.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).collect();
+    assert_eq!(
+        barriers,
+        [
+            &Cmd::Barriers { all: true, uav: None, transitions: vec![(0xB1, D3D12_RESOURCE_STATE_COMMON, UAV), (0xB2, D3D12_RESOURCE_STATE_COMMON, UAV)] },
+            &Cmd::Barriers { all: false, uav: None, transitions: vec![(0xB1, UAV, ARGS), (0xB2, UAV, ARGS)] },
+            &Cmd::Barriers { all: false, uav: Some(0x900), transitions: vec![] },
+        ]
+    );
+    let at = |c: &Cmd| cmds.iter().position(|x| x == c).unwrap();
+    let c = calls(&cmds);
+    // three rewrites, four compute passes, four mesh passes, in that order
+    let kinds: Vec<u8> = c.iter().map(|x| if x.pso == 0xE1 { 0 } else if x.pso == 0xC1 { 1 } else { 2 }).collect();
+    assert_eq!(kinds, [0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
+    assert!(at(barriers[1]) > at(&Cmd::Dispatch(1)) && at(barriers[1]) < at(&Cmd::Indirect(0xD0, 0xB1, 0)));
+}
+
+/// Each draw of a run runs every call – the rewrite, the compute pass, the mesh pass – with the
+/// pipeline, root signature and root views the unbatched path gives it, and its mesh passes
+/// keep the title's order.
+#[test]
+fn deferred_draws_run_with_what_the_unbatched_path_gives_them() {
+    let draws: Vec<DrawSnap> = (0..6).map(|k| snap(k, (k % 2 == 1).then_some(0xB0 + k as usize / 4))).collect();
+    let batched = calls(&batch_commands(&steps(&draws), 0x900, false));
+    let alone: Vec<Vec<Call>> = draws.iter().map(|d| calls(&unbatched_commands(d))).collect();
+    let indirect: Vec<usize> = (0..draws.len()).filter(|&k| matches!(draws[k].work, DeferredWork::Indirect { .. })).collect();
+    let rewrites: Vec<Call> = indirect.iter().map(|&k| alone[k][0].clone()).collect();
+    let compute: Vec<Call> = alone.iter().map(|c| c[c.len() - 2].clone()).collect();
+    let mesh: Vec<Call> = alone.iter().map(|c| c[c.len() - 1].clone()).collect();
+    let want: Vec<Call> = rewrites.into_iter().chain(compute).chain(mesh).collect();
+    assert_eq!(batched, want);
+}
+
+/// A run goes on only across the title's root signature and root argument sets, the calls
+/// that record nothing, and DispatchMesh / ExecuteIndirect (at their slots of the title's
+/// layout): every other title call records it first. Calls from UCL or the runtime, and calls
+/// on a list with nothing deferred, do not.
+#[test]
+fn a_title_call_records_the_deferred_draws_first_unless_it_cannot_change_them() {
+    for newer in [false, true] {
+        let kept: Vec<usize> = (0..600).filter(|&s| keeps_two_pass_batch(s, newer)).collect();
+        let (ei, db, bias, dm) = if newer { (61, 70, 96, 129) } else { (59, 68, 94, 127) };
+        let mut want: Vec<usize> = (0..=8).chain(20..=25).chain(33..=46).chain([ei, db, bias, dm]).collect();
+        if newer {
+            want.push(142);
+        }
+        assert_eq!(kept, want, "newer layout: {newer}");
+        // pipelines, barriers, draws, dispatches, copies, clears, heaps,
+        // queries, predication, bundles, markers, Close, Reset, the console's own methods
+        for slot in [26, 12, 13, 14, 15, 16, 17, 18, 19, 27, 28, 29, 30, 31, 32, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 9, 10, 11, 60, 67, 78, 81, 85, 93, 104, 105, 106, 124, 125, 139, 146, 148] {
+            assert!(flush_wanted(slot, newer, true, true), "slot {slot}, newer layout: {newer}");
+        }
+        // the other layout's DispatchMesh / ExecuteIndirect / DepthBounds / DepthBias slots are other methods there
+        let (other_ei, other_db, other_bias, other_dm) = if newer { (59, 68, 94, 127) } else { (61, 70, 96, 129) };
+        assert!(flush_wanted(other_ei, newer, true, true) && flush_wanted(other_dm, newer, true, true));
+        assert!(flush_wanted(other_db, newer, true, true) && flush_wanted(other_bias, newer, true, true));
+        assert!(!flush_wanted(ei, newer, true, true) && !flush_wanted(36, newer, true, true));
+        assert!(!flush_wanted(25, newer, false, true), "UCL's own calls");
+        assert!(!flush_wanted(25, newer, true, false), "nothing deferred");
+    }
+}
+
+/// A two-pass draw is deferred only on a direct list, without a capture, as one command, with
+/// records that fit a batch record buffer; otherwise the run is recorded and it goes at once.
+#[test]
+fn only_single_two_pass_draws_on_direct_lists_are_deferred() {
+    let direct = Some(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let mib = 1u64 << 20;
+    assert_eq!(defer_check(true, direct, false, 1, 32 * mib, 128 * mib), Ok(()));
+    assert_eq!(defer_check(true, direct, false, 1, 128 * mib, 128 * mib), Ok(()));
+    assert_eq!(defer_check(false, direct, false, 1, mib, 128 * mib), Err(NoDefer::Off));
+    for ty in [Some(D3D12_COMMAND_LIST_TYPE_BUNDLE), Some(D3D12_COMMAND_LIST_TYPE_COMPUTE), None] {
+        assert_eq!(defer_check(true, ty, false, 1, mib, 128 * mib), Err(NoDefer::NotDirect));
+    }
+    assert_eq!(defer_check(true, direct, true, 1, mib, 128 * mib), Err(NoDefer::Capture));
+    for commands in [0, 2, 64] {
+        assert_eq!(defer_check(true, direct, false, commands, mib, 128 * mib), Err(NoDefer::Commands));
+    }
+    assert_eq!(defer_check(true, direct, false, 1, 128 * mib + 256, 128 * mib), Err(NoDefer::TooBig));
+}
+
+/// Each deferred draw has a region of its own in the batch record buffer, one after the other
+/// (256-aligned, as much as the draw alone would have); one that does not fit after them has
+/// the run recorded first and starts again at the start. An ExecuteIndirect keeps the groups
+/// it had alone.
+#[test]
+fn deferred_draws_take_regions_of_their_own_until_the_buffer_is_full() {
+    let mib = 1u64 << 20;
+    assert_eq!(batch_region_bytes(2 * 47_632), 95_488);
+    assert_eq!(batch_region_bytes(0), 256);
+    let (mut used, mut at) = (0, Vec::new());
+    for need in [95_264u64, 32 * mib, 32 * mib, 32 * mib, 32 * mib] {
+        let region = batch_region_bytes(need);
+        let place = batch_place(used, region, 128 * mib);
+        at.push(place);
+        used = place.unwrap_or(0) + region;
+    }
+    assert_eq!(at, [Some(0), Some(95_488), Some(95_488 + 32 * mib), Some(95_488 + 64 * mib), None], "the fifth after a recorded run");
+    assert_eq!(batch_place(96 * mib, 32 * mib, 128 * mib), Some(96 * mib), "up to the end");
+    assert_eq!(batch_place(u64::MAX - 8, 256, 128 * mib), None);
+    for record in [64u64, 4_096, 47_632, 300_000] {
+        for split in [1u32, 3] {
+            let need = indirect_record_need(record, split);
+            assert_eq!(record_groups(batch_region_bytes(need), record, split), record_groups(record_buffer_bytes(need), record, split), "{record} B, split {split}");
+        }
+    }
+}
+
+/// A recording that ends with deferred draws (a Reset with no Close, a list let go) drops them,
+/// the list is no longer counted as deferring, and its batch record buffer goes with its others.
+#[test]
+fn a_recording_that_ends_drops_its_deferred_draws() {
+    let list = 0x7500_0031usize as *mut c_void;
+    let draw = || DeferredDraw {
+        snap: snap(0, None),
+        _tp: Arc::new(super::super::super::real::TwoPassPso { compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" }),
+        _mesh_pso: None,
+        _block: None,
+        raw_pso: 0,
+        kind: "MS",
+        size: [1, 1, 1],
+    };
+    let before = DEFERRING_LISTS.load(Ordering::Relaxed);
+    with(list, |s| s.deferred.extend([RunItem::Draw(draw()), RunItem::Draw(draw())]));
+    mark_deferring(list);
+    mark_deferring(list);
+    assert!(DEFERRING.contains(list as usize));
+    reset(list, 0, 0);
+    assert!(!DEFERRING.contains(list as usize));
+    assert!(with(list, |s| s.deferred.is_empty() && s.batch_buf.is_none() && !s.batch_open));
+    with(list, |s| s.deferred.push(RunItem::Draw(draw())));
+    mark_deferring(list);
+    forget(list);
+    assert!(!DEFERRING.contains(list as usize));
+    // (other tests' lists may come and go meanwhile; this one is counted once and gone)
+    assert!(DEFERRING_LISTS.load(Ordering::Relaxed) <= before + 1);
+}
+
+#[test]
+fn default_batch_record_size_scales_down_on_6gib_caps() {
+    let mib = 1u64 << 20;
+    assert_eq!(default_batch_records_bytes(256 * mib), 32 * mib);
+    assert_eq!(default_batch_records_bytes(512 * mib), 64 * mib);
+    assert_eq!(default_batch_records_bytes(1024 * mib), 64 * mib);
+    assert_eq!(default_batch_records_bytes(2048 * mib), 64 * mib);
+}
+
+#[test]
+fn batch_indirect_record_need_uses_safe_floor_and_4x_headroom() {
+    let mib = 1u64 << 20;
+    let rec = 4_096u64;
+    let cap = 64 * mib;
+    // Cold (None) keeps full indirect_record_need (32 MiB) capped at batch_cap.
+    assert_eq!(indirect_record_need_batch(rec, 1, None, cap), 32 * mib);
+    // Previously frustum-culled PSO (Some(0)) keeps at least BATCH_INDIRECT_MIN (4 MiB),
+    // never shrinking to RECORD_MIN (256 KiB).
+    assert_eq!(indirect_record_need_batch(rec, 1, Some(0), cap), BATCH_INDIRECT_MIN);
+    // Small non-zero hint stays at least BATCH_INDIRECT_MIN.
+    assert_eq!(indirect_record_need_batch(rec, 1, Some(16), cap), BATCH_INDIRECT_MIN);
+    // Larger non-zero hint reserves 4x records (e.g. 512 * 4 * 4 KiB = 8 MiB).
+    assert_eq!(indirect_record_need_batch(rec, 1, Some(512), cap), 8 * mib);
+    // Very large hint is capped at indirect_record_need and batch_cap.
+    assert_eq!(indirect_record_need_batch(rec, 1, Some(10_000), cap), 32 * mib);
+    assert_eq!(indirect_record_need_batch(rec, 1, Some(10_000), 16 * mib), 16 * mib);
+}
+
+#[test]
+fn indirect_feedback_slot_peak_ever_does_not_decay_past_history_ring() {
+    let mut slot = IndirectFeedbackSlot::new();
+    assert_eq!(slot.hint(), None);
+    // Initial culled window records Some(0).
+    slot.apply_window(1);
+    assert_eq!(slot.hint(), Some(0));
+    // Spike to 600 groups updates peak_ever.
+    slot.apply_window(601);
+    assert_eq!(slot.hint(), Some(600));
+    // 20 subsequent small windows (exceeding FEEDBACK_HISTORY = 16) must not decay below peak_ever.
+    for _ in 0..20 {
+        slot.apply_window(11);
+    }
+    assert_eq!(slot.hint(), Some(600));
+    // Higher spike raises peak_ever monotonically.
+    slot.apply_window(1201);
+    assert_eq!(slot.hint(), Some(1200));
+}

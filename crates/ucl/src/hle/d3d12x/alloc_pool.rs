@@ -1,0 +1,2055 @@
+//! A title's command allocator Reset does not take recordings the title still submits.
+//!
+//! On the PC a list's recording lives in its allocator: after `allocator.Reset()` a list that
+//! recorded on it must not be submitted again ("The command allocator was reset after the
+//! command list was recorded", debug layer id 541 – the runtime removes the device,
+//! 0x887a0001). A retail title does exactly that, which its console lets it: one recording,
+//! submitted at 61.6 s, at 63.2 s on a second queue and at 67.8 s again, with the allocator
+//! it had been given reset at 67.2 s.
+//!
+//! So the title's allocator is a name for a PC allocator that changes: at the title's Reset,
+//! when lists still hold recordings on the PC allocator in use (or the GPU has not finished
+//! them), that one is put aside as it is and the title's allocator goes on with another – one
+//! put aside earlier whose lists have all been reset since and whose submits are done, or a new
+//! one. A list reset on the title's allocator records on the PC allocator in use. A list holds
+//! one recording, so no more allocators are put aside than there are lists.
+use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::ffi::c_void;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use crate::util::HRESULT;
+
+#[derive(Default)]
+struct Backing {
+    /// Raw-address generation: a completed probe must not free a replacement at the same key.
+    generation: u64,
+    /// PC lists whose recording is on this allocator
+    users: HashSet<usize>,
+    /// queue → (fence, value after the last submit of one of them)
+    marks: HashMap<usize, (ID3D12Fence, u64)>,
+    /// Submits reserved before ExecuteCommandLists whose completion is not marked yet.
+    submit_pins: usize,
+    /// Probe reference transferred from the title's Release while this backing is busy.
+    release_owner: Option<ID3D12CommandAllocator>,
+    /// Its allocator namespace is gone; release its retained/raw owner once it becomes free.
+    retire_when_free: bool,
+    /// The driver Reset this backing while idle, and no recording has used it since.
+    already_reset: bool,
+    /// When this backing was first observed free while put aside (`None` while in active use).
+    idle_since: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+struct State {
+    /// title allocator → the PC allocator in use (absent: itself)
+    cur: HashMap<usize, usize>,
+    /// title allocator → PC allocators put aside
+    aside: HashMap<usize, Vec<usize>>,
+    backings: HashMap<usize, Backing>,
+    next_backing_generation: u64,
+    /// Title allocator -> exact reset operation currently outside this lock.
+    resetting: HashMap<usize, u64>,
+    next_reset_generation: u64,
+    of_list: HashMap<usize, usize>,
+    /// title allocator → the type of the lists on it
+    types: HashMap<usize, i32>,
+    fences: HashMap<usize, Arc<QueueFence>>,
+    made: u64,
+    swaps: u64,
+    /// PC list → its last submit (queue, fence, value after it, recording number then)
+    last_submit: HashMap<usize, LastSubmit>,
+    /// PC list → recordings so far (a Reset or creation starts the next one)
+    recordings: HashMap<usize, u64>,
+    /// PC list → object lifetime, so a late reservation cannot mark a reused address.
+    list_lifetimes: HashMap<usize, u64>,
+    next_list_lifetime: u64,
+    resubmits: u64,
+    /// (PC list, object lifetime) → reserved submits not yet associated with a queue fence.
+    submit_pins: HashMap<(usize, u64), usize>,
+}
+
+enum ResetWork {
+    Reset { owner: ID3D12CommandAllocator, swap: bool, needed: bool },
+    Create { owner: ID3D12CommandAllocator, ty: i32 },
+}
+
+struct ResetClaim {
+    alloc: usize,
+    current: usize,
+    token: u64,
+    mine: Vec<usize>,
+    probes: Vec<BackingProbe>,
+    work: ResetWork,
+}
+
+struct IdleResetClaim {
+    alloc: usize,
+    token: u64,
+    mine: Vec<usize>,
+    probes: Vec<BackingProbe>,
+    work: Vec<(BackingProbe, ID3D12CommandAllocator)>,
+}
+
+#[derive(Clone)]
+struct LastSubmit {
+    queue: usize,
+    fence: ID3D12Fence,
+    value: u64,
+    recording: u64,
+}
+
+struct QueueFence {
+    fence: ID3D12Fence,
+    next_value: AtomicU64,
+}
+
+impl QueueFence {
+    fn new(fence: ID3D12Fence) -> Self {
+        Self { fence, next_value: AtomicU64::new(0) }
+    }
+}
+
+fn same_submit(a: &LastSubmit, b: &LastSubmit) -> bool {
+    a.queue == b.queue
+        && a.fence.as_raw() == b.fence.as_raw()
+        && a.value == b.value
+        && a.recording == b.recording
+}
+
+unsafe impl Send for State {}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Whether a submit marked at fence `value` must be treated as still in flight given
+/// `GetCompletedValue() == completed`. D3D12 returns `u64::MAX` after device removal; treating
+/// that as still in flight prevents post-removal title threads from resetting an in-flight list or
+/// allocator in place and clobbering DRED diagnostics before the removal report runs.
+fn fence_is_in_flight(completed: u64, value: u64) -> bool {
+    completed == u64::MAX || completed < value
+}
+
+#[derive(Clone)]
+struct BackingProbe {
+    raw: usize,
+    generation: u64,
+    users: HashSet<usize>,
+    marks: Vec<(usize, ID3D12Fence, u64)>,
+    submit_pins: usize,
+    release_owner: Option<usize>,
+    retire_when_free: bool,
+    already_reset: bool,
+}
+
+impl BackingProbe {
+    fn new(raw: usize, backing: &Backing) -> Self {
+        Self {
+            raw,
+            generation: backing.generation,
+            users: backing.users.clone(),
+            marks: backing.marks.iter().map(|(&queue, (fence, value))| (queue, fence.clone(), *value)).collect(),
+            submit_pins: backing.submit_pins,
+            release_owner: backing.release_owner.as_ref().map(|owner| owner.as_raw() as usize),
+            retire_when_free: backing.retire_when_free,
+            already_reset: backing.already_reset,
+        }
+    }
+
+    unsafe fn free(&self) -> bool {
+        self.users.is_empty()
+            && self.submit_pins == 0
+            && self
+                .marks
+                .iter()
+                .all(|(_, fence, value)| !fence_is_in_flight(super::real::fence_completed(fence), *value))
+    }
+
+    unsafe fn in_flight(&self) -> bool {
+        self.submit_pins != 0
+            || self
+                .marks
+                .iter()
+                .any(|(_, fence, value)| fence_is_in_flight(super::real::fence_completed(fence), *value))
+    }
+
+    fn matches(&self, backing: &Backing) -> bool {
+        self.generation == backing.generation
+            && self.users == backing.users
+            && self.submit_pins == backing.submit_pins
+            && self.release_owner == backing.release_owner.as_ref().map(|owner| owner.as_raw() as usize)
+            && self.retire_when_free == backing.retire_when_free
+            && self.already_reset == backing.already_reset
+            && self.marks.len() == backing.marks.len()
+            && self.marks.iter().all(|(queue, fence, value)| {
+                backing.marks.get(queue).is_some_and(|(current, current_value)| current.as_raw() == fence.as_raw() && current_value == value)
+            })
+    }
+}
+
+fn backing_mut(state: &mut State, raw: usize) -> &mut Backing {
+    if !state.backings.contains_key(&raw) {
+        state.next_backing_generation = state.next_backing_generation.wrapping_add(1).max(1);
+        state.backings.insert(raw, Backing { generation: state.next_backing_generation, ..Default::default() });
+    }
+    state.backings.get_mut(&raw).unwrap()
+}
+
+fn namespace(state: &State, alloc: usize) -> Vec<usize> {
+    let mut mine: Vec<_> = state.cur.get(&alloc).into_iter().chain(state.aside.get(&alloc).into_iter().flatten()).chain([&alloc]).copied().collect();
+    mine.sort_unstable();
+    mine.dedup();
+    mine
+}
+
+fn namespace_probes(state: &State, alloc: usize) -> (Vec<usize>, Vec<BackingProbe>) {
+    let mine = namespace(state, alloc);
+    let probes = mine.iter().filter_map(|raw| state.backings.get(raw).map(|backing| BackingProbe::new(*raw, backing))).collect();
+    (mine, probes)
+}
+
+fn namespace_matches(state: &State, alloc: usize, mine: &[usize], probes: &[BackingProbe]) -> bool {
+    namespace(state, alloc) == mine
+        && mine.iter().all(|raw| match (state.backings.get(raw), probes.iter().find(|probe| probe.raw == *raw)) {
+            (None, None) => true,
+            (Some(backing), Some(probe)) => probe.matches(backing),
+            _ => false,
+        })
+}
+
+fn reserve_reset(state: &mut State, alloc: usize) -> Option<u64> {
+    if state.resetting.contains_key(&alloc) {
+        return None;
+    }
+    state.next_reset_generation = state.next_reset_generation.wrapping_add(1).max(1);
+    let token = state.next_reset_generation;
+    state.resetting.insert(alloc, token);
+    Some(token)
+}
+
+fn cancel_reset(state: &mut State, alloc: usize, token: u64) {
+    if state.resetting.get(&alloc) == Some(&token) {
+        state.resetting.remove(&alloc);
+    }
+}
+
+fn run_reset(raw: *mut c_void, reset: impl FnOnce(*mut c_void) -> HRESULT) -> HRESULT {
+    reset(raw)
+}
+
+#[cfg(test)]
+unsafe fn backing_free_for_test(backing: &Backing) -> bool { BackingProbe::new(0, backing).free() }
+
+/// Remove completion caches for a retired queue before its raw address can be reused. This is
+/// called only after its retirement mark completes; every removed COM fence drops unlocked.
+pub(super) fn forget_queue(id: super::present::QueueId) {
+    let queue = id.raw();
+    let (marker, gone) = {
+        let mut state = STATE.lock().unwrap();
+        let Some(state) = state.as_mut() else { return };
+        let mut gone = Vec::new();
+        let marker = state.fences.remove(&queue);
+        for backing in state.backings.values_mut() {
+            if let Some((fence, _)) = backing.marks.remove(&queue) {
+                gone.push(fence);
+            }
+        }
+        let lists: Vec<_> = state.last_submit.iter().filter_map(|(&list, submit)| (submit.queue == queue).then_some(list)).collect();
+        for list in lists {
+            if let Some(submit) = state.last_submit.remove(&list) {
+                gone.push(submit.fence);
+            }
+        }
+        (marker, gone)
+    };
+    drop(marker);
+    drop(gone);
+}
+
+pub(super) fn release_with_probe(
+    add_ref: impl FnOnce(),
+    mut release: impl FnMut() -> u32,
+    retain_probe: impl FnOnce() -> bool,
+) -> (u32, bool) {
+    add_ref();
+    let after_caller = release();
+    if after_caller == 1 && retain_probe() { (0, true) } else { (release(), false) }
+}
+
+/// Transfer the caller's temporary AddRef probe into pool ownership when releasing `raw` would
+/// otherwise destroy an allocator that still owns recordings or unretired GPU work.
+pub(super) unsafe fn retain_release_probe(raw: *mut c_void) -> bool {
+    let key = raw as usize;
+    loop {
+        let probe = {
+            let g = STATE.lock().unwrap();
+            let Some(backing) = g.as_ref().and_then(|s| s.backings.get(&key)) else { return false };
+            if backing.release_owner.is_some() { return false }
+            BackingProbe::new(key, backing)
+        };
+        let free = probe.free();
+        let mut g = STATE.lock().unwrap();
+        let Some(backing) = g.as_mut().and_then(|s| s.backings.get_mut(&key)) else { return false };
+        if backing.release_owner.is_some() {
+            return false;
+        }
+        if backing.generation != probe.generation || !probe.matches(backing) {
+            drop(g);
+            continue;
+        }
+        if free {
+            return false;
+        }
+        backing.release_owner = Some(ID3D12CommandAllocator::from_raw(raw));
+        return true;
+    }
+}
+
+/// Drop transferred Release probes only after leaving STATE: their hooked Release re-enters here.
+pub(super) fn sweep_release_owners() {
+    sweep_release_owners_with(super::real::release_retained_allocator, drop);
+}
+
+fn sweep_release_owners_with(
+    mut release_transferred: impl FnMut(ID3D12CommandAllocator),
+    mut release_made: impl FnMut(ID3D12CommandAllocator),
+) {
+    loop {
+        let probes: Vec<_> = {
+            let g = STATE.lock().unwrap();
+            let Some(s) = g.as_ref() else { return };
+            s.backings.iter().filter_map(|(&raw, backing)| backing.retire_when_free.then(|| BackingProbe::new(raw, backing))).collect()
+        };
+        let ready: Vec<_> = probes.into_iter().filter(|probe| unsafe { probe.free() }).collect();
+        if ready.is_empty() { return }
+        let removed = {
+            let mut g = STATE.lock().unwrap();
+            let Some(s) = g.as_mut() else { return };
+            ready.iter().find_map(|probe| {
+                s.backings.get(&probe.raw).is_some_and(|backing| probe.matches(backing)).then(|| probe.raw)
+            }).and_then(|raw| s.backings.remove(&raw).map(|backing| (raw, backing)))
+        };
+        let Some((raw, mut backing)) = removed else { continue };
+        let owner = backing.release_owner.take();
+        drop(backing);
+        super::real::dispatch_chain::allocator_reset(raw);
+        super::console_list::allocator_reset(raw as *mut c_void);
+        match owner {
+            Some(owner) => release_transferred(owner),
+            None => release_made(unsafe { ID3D12CommandAllocator::from_raw(raw as *mut c_void) }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct AllocatorSubmitStats {
+    pub outer_execute_calls: u64,
+    pub chunks: u64,
+    pub multi_chunk_calls: u64,
+    pub forced_wait_boundaries: u64,
+    pub lists_marked: u64,
+    /// Backing mark-map insertions, including overwrites when lists share a backing.
+    pub backing_mark_writes: u64,
+    pub signal_attempts: u64,
+    pub signal_failures: u64,
+    pub state_lock_wait_ns: u64,
+    pub state_lock_hold_ns: u64,
+}
+
+struct SubmitCounters {
+    outer_execute_calls: AtomicU64,
+    chunks: AtomicU64,
+    multi_chunk_calls: AtomicU64,
+    forced_wait_boundaries: AtomicU64,
+    lists_marked: AtomicU64,
+    backing_mark_writes: AtomicU64,
+    signal_attempts: AtomicU64,
+    signal_failures: AtomicU64,
+    state_lock_wait_ns: AtomicU64,
+    state_lock_hold_ns: AtomicU64,
+}
+
+macro_rules! submit_counters {
+    ($($name:ident),+ $(,)?) => {
+        static SUBMIT: SubmitCounters = SubmitCounters { $($name: AtomicU64::new(0)),+ };
+
+        pub fn submit_stats() -> AllocatorSubmitStats {
+            AllocatorSubmitStats { $($name: SUBMIT.$name.load(Ordering::Relaxed)),+ }
+        }
+    };
+}
+
+submit_counters!(
+    outer_execute_calls, chunks, multi_chunk_calls, forced_wait_boundaries,
+    lists_marked, backing_mark_writes, signal_attempts, signal_failures,
+    state_lock_wait_ns, state_lock_hold_ns,
+);
+
+/// Number of PC command allocators currently put aside across all title allocators.
+pub(super) fn aside_count() -> usize {
+    STATE.lock().unwrap().as_ref().map_or(0, |s| s.aside.values().map(Vec::len).sum())
+}
+
+/// Cumulative count of idle put-aside pool-created PC allocators released back to the driver.
+static TRIMMED_ASIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum idle age before releasing excess put-aside allocators under hard VRAM pressure.
+const HARD_IDLE_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+/// Minimum interval between routine (non-pressure) global aside trims.
+const NORMAL_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Upper bound on native `ID3D12CommandAllocator::Release` calls per trim pass.
+const MAX_TRIM_PER_PASS: usize = 16;
+
+/// Opt-in parser for `UCL_ALLOC_POOL_RECLAIM` (default OFF).
+///
+/// Releasing idle put-aside allocators under hard pressure triggered fresh
+/// `CreateCommandAllocator` churn in the driver, increasing driver `other` VRAM instead of
+/// shrinking it. Keep reclaim opt-in (`1`/`true`/`on`) so default runs stay warm.
+fn parse_reclaim_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+    })
+}
+
+/// `UCL_ALLOC_POOL_RECLAIM=1` opts in to releasing idle put-aside pool-created PC allocators
+/// (default OFF; see `parse_reclaim_enabled`).
+fn reclaim_aside_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_reclaim_enabled(std::env::var("UCL_ALLOC_POOL_RECLAIM").ok().as_deref()))
+}
+
+fn parse_idle_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(5).clamp(1, 300)
+}
+
+fn idle_secs() -> u64 {
+    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SECS.get_or_init(|| parse_idle_secs(std::env::var("UCL_ALLOC_POOL_IDLE_SECS").ok().as_deref()))
+}
+
+fn parse_keep_idle_per_type(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8).clamp(0, 256)
+}
+
+fn keep_idle_per_type() -> usize {
+    static KEEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| parse_keep_idle_per_type(std::env::var("UCL_ALLOC_POOL_KEEP_IDLE").ok().as_deref()))
+}
+
+fn aside_trim_policy(hard: bool, normal_keep: usize, normal_idle_secs: u64) -> (usize, std::time::Duration, usize) {
+    if hard {
+        (normal_keep.min(1), HARD_IDLE_AGE, MAX_TRIM_PER_PASS)
+    } else {
+        (normal_keep, std::time::Duration::from_secs(normal_idle_secs), MAX_TRIM_PER_PASS)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrimCandidate {
+    owner: usize,
+    raw: usize,
+    ty: i32,
+    idle_since: std::time::Instant,
+}
+
+/// Choose idle pool-created put-aside allocators to release: keep the `keep_per_type` most
+/// recently used spares warm per command-list type, select older excess spares whose idle age is
+/// at least `min_idle`, and release oldest-first up to `max_release`.
+fn select_idle_aside_to_trim(
+    candidates: &[TrimCandidate],
+    now: std::time::Instant,
+    keep_per_type: usize,
+    min_idle: std::time::Duration,
+    max_release: usize,
+) -> Vec<(usize, usize)> {
+    if candidates.is_empty() || max_release == 0 {
+        return Vec::new();
+    }
+    let mut by_type: HashMap<i32, Vec<&TrimCandidate>> = HashMap::new();
+    for c in candidates {
+        by_type.entry(c.ty).or_default().push(c);
+    }
+    let mut excess: Vec<&TrimCandidate> = Vec::new();
+    for group in by_type.values_mut() {
+        group.sort_unstable_by_key(|c| (c.idle_since, c.raw));
+        let drop_n = group.len().saturating_sub(keep_per_type);
+        for &c in &group[..drop_n] {
+            if now.saturating_duration_since(c.idle_since) >= min_idle {
+                excess.push(c);
+            }
+        }
+    }
+    excess.sort_unstable_by_key(|c| (c.idle_since, c.raw));
+    excess.truncate(max_release);
+    excess.into_iter().map(|c| (c.owner, c.raw)).collect()
+}
+
+/// Release GPU-completed, idle, pool-created (`raw != owner`) put-aside `ID3D12CommandAllocator`s
+/// so NVIDIA frees their high-water per-allocator GPU pushbuffer (LOCAL) and CPU template
+/// (NON-LOCAL) memory that `ID3D12CommandAllocator::Reset` never shrinks.
+///
+/// Never holds `STATE` across fence queries, `allocator_reset`, or COM `Release`.
+pub(super) unsafe fn trim_idle_aside(hard: bool) -> usize {
+    if !enabled() || !reclaim_aside_enabled() {
+        return 0;
+    }
+    let now = std::time::Instant::now();
+    if !hard {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| now.saturating_duration_since(t) < NORMAL_TRIM_INTERVAL) {
+            return 0;
+        }
+        *last = Some(now);
+    }
+    let (keep_per_type, min_idle, max_release) = aside_trim_policy(hard, keep_idle_per_type(), idle_secs());
+    let freed = trim_idle_aside_with(
+        now,
+        keep_per_type,
+        min_idle,
+        max_release,
+        |probe| probe.free(),
+        |raw| {
+            super::real::dispatch_chain::allocator_reset(raw);
+            super::console_list::allocator_reset(raw as *mut c_void);
+            drop(ID3D12CommandAllocator::from_raw(raw as *mut c_void));
+        },
+    );
+    if freed > 0 {
+        let total = TRIMMED_ASIDE.fetch_add(freed as u64, Ordering::Relaxed) + freed as u64;
+        if total <= 8 || total.is_power_of_two() || hard {
+            crate::xlog_info!(
+                "D3D12.X: released {freed} idle put-aside PC command allocator(s) ({total} total, {} remaining aside; hard={hard})",
+                aside_count()
+            );
+        }
+    }
+    freed
+}
+
+fn collect_trim_probes_in(s: &State) -> Vec<(usize, usize, i32, BackingProbe)> {
+    let mut out = Vec::new();
+    for (&owner, aside) in &s.aside {
+        if s.resetting.contains_key(&owner) {
+            continue;
+        }
+        let cur = s.cur.get(&owner).copied();
+        let ty = s.types.get(&owner).copied().unwrap_or(0);
+        for &raw in aside {
+            // Never release the title's own allocator (`raw == owner`) or active `cur`.
+            if raw == owner || cur == Some(raw) {
+                continue;
+            }
+            let Some(backing) = s.backings.get(&raw) else { continue };
+            if !backing.users.is_empty()
+                || backing.submit_pins != 0
+                || backing.release_owner.is_some()
+                || backing.retire_when_free
+            {
+                continue;
+            }
+            out.push((owner, raw, ty, BackingProbe::new(raw, backing)));
+        }
+    }
+    out
+}
+
+fn detach_trimmed_aside_in(
+    s: &mut State,
+    free_probes: &[(usize, usize, i32, BackingProbe)],
+    now: std::time::Instant,
+    keep_per_type: usize,
+    min_idle: std::time::Duration,
+    max_release: usize,
+) -> Vec<(usize, Backing)> {
+    let mut eligible = Vec::new();
+    for (owner, raw, ty, probe) in free_probes {
+        if s.resetting.contains_key(owner)
+            || s.cur.get(owner).copied() == Some(*raw)
+            || *raw == *owner
+            || s.aside.get(owner).is_none_or(|a| !a.contains(raw))
+        {
+            continue;
+        }
+        let Some(backing) = s.backings.get_mut(raw) else { continue };
+        if !probe.matches(backing) || backing.release_owner.is_some() || backing.retire_when_free {
+            continue;
+        }
+        let idle_since = *backing.idle_since.get_or_insert(now);
+        eligible.push(TrimCandidate { owner: *owner, raw: *raw, ty: *ty, idle_since });
+    }
+    let chosen = select_idle_aside_to_trim(&eligible, now, keep_per_type, min_idle, max_release);
+    let mut detached = Vec::with_capacity(chosen.len());
+    for (owner, raw) in chosen {
+        if let Some(aside) = s.aside.get_mut(&owner) {
+            if let Some(pos) = aside.iter().position(|&r| r == raw) {
+                aside.remove(pos);
+            }
+            if aside.is_empty() {
+                s.aside.remove(&owner);
+            }
+        }
+        if let Some(backing) = s.backings.remove(&raw) {
+            detached.push((raw, backing));
+        }
+    }
+    detached
+}
+
+fn trim_idle_aside_with(
+    now: std::time::Instant,
+    keep_per_type: usize,
+    min_idle: std::time::Duration,
+    max_release: usize,
+    mut is_free: impl FnMut(&BackingProbe) -> bool,
+    mut release_backing: impl FnMut(usize),
+) -> usize {
+    let probes = {
+        let g = STATE.lock().unwrap();
+        let Some(s) = g.as_ref() else { return 0 };
+        collect_trim_probes_in(s)
+    };
+    if probes.is_empty() {
+        return 0;
+    }
+    let free_probes: Vec<_> = probes.into_iter().filter(|(_, _, _, probe)| is_free(probe)).collect();
+    if free_probes.is_empty() {
+        return 0;
+    }
+    let detached = {
+        let mut g = STATE.lock().unwrap();
+        let Some(s) = g.as_mut() else { return 0 };
+        detach_trimmed_aside_in(s, &free_probes, now, keep_per_type, min_idle, max_release)
+    };
+    let count = detached.len();
+    for (raw, backing) in detached {
+        drop(backing);
+        release_backing(raw);
+    }
+    count
+}
+
+fn add_duration(counter: &AtomicU64, elapsed: std::time::Duration) {
+    counter.fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+}
+
+struct SubmitStateGuard<'a> {
+    guard: MutexGuard<'a, Option<State>>,
+    held: std::time::Instant,
+}
+
+impl Deref for SubmitStateGuard<'_> {
+    type Target = Option<State>;
+    fn deref(&self) -> &Self::Target { &self.guard }
+}
+
+impl DerefMut for SubmitStateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.guard }
+}
+
+impl Drop for SubmitStateGuard<'_> {
+    fn drop(&mut self) {
+        add_duration(&SUBMIT.state_lock_hold_ns, self.held.elapsed());
+    }
+}
+
+fn lock_for_submit() -> SubmitStateGuard<'static> {
+    let waiting = std::time::Instant::now();
+    let guard = STATE.lock().unwrap();
+    add_duration(&SUBMIT.state_lock_wait_ns, waiting.elapsed());
+    SubmitStateGuard { guard, held: std::time::Instant::now() }
+}
+
+pub fn note_execute_call(chunks: usize) {
+    let (multi_chunk, boundaries) = execute_topology(chunks);
+    SUBMIT.outer_execute_calls.fetch_add(1, Ordering::Relaxed);
+    SUBMIT.chunks.fetch_add(chunks as u64, Ordering::Relaxed);
+    SUBMIT.multi_chunk_calls.fetch_add(multi_chunk, Ordering::Relaxed);
+    SUBMIT.forced_wait_boundaries.fetch_add(boundaries, Ordering::Relaxed);
+}
+
+fn execute_topology(chunks: usize) -> (u64, u64) {
+    ((chunks > 1) as u64, chunks.saturating_sub(1) as u64)
+}
+
+#[derive(Clone, Copy)]
+struct SubmitEntry {
+    list: usize,
+    backing: Option<usize>,
+    recording: u64,
+    lifetime: u64,
+}
+
+/// A fail-closed reservation made before native ExecuteCommandLists. Dropping it before
+/// `execution_possible` releases the reservation because no GPU work can refer to it yet.
+#[must_use]
+pub(super) struct BeginSubmit {
+    entries: Vec<SubmitEntry>,
+}
+
+/// A reservation armed immediately before native execution. Once armed, execution may begin at
+/// any point, so dropping it before `finish` deliberately leaves its allocator and lists pinned.
+#[must_use]
+pub(super) struct PendingSubmit {
+    entries: Vec<SubmitEntry>,
+}
+
+/// Exact queue progress after a native submission. Keeping the fence owner makes this receipt
+/// independent of a command queue raw address being released and reused for another generation.
+#[derive(Clone)]
+#[allow(dead_code)] // consumed by the later opt-in generation-pin stage
+pub(super) struct SubmissionReceipt {
+    marker: Arc<QueueFence>,
+    value: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubmissionReceiptStatus {
+    Pending,
+    Complete,
+    DeviceLost,
+}
+
+#[allow(dead_code)] // consumed by the later opt-in generation-pin stage
+impl SubmissionReceipt {
+    /// Exact queue-marker generation. The retained `Arc` prevents pointer reuse while a
+    /// retirement sweep observes this identity.
+    pub(super) fn fence_identity(&self) -> usize {
+        Arc::as_ptr(&self.marker) as usize
+    }
+
+    pub(super) fn completed_value(&self) -> u64 {
+        unsafe { super::real::fence_completed(&self.marker.fence) }
+    }
+
+    pub(super) fn target_value(&self) -> u64 {
+        self.value
+    }
+
+    /// Exact state of the native submission represented by this receipt. D3D12 fences return
+    /// `u64::MAX` after device removal; that sentinel is not successful completion.
+    pub(super) fn status(&self) -> SubmissionReceiptStatus {
+        match self.completed_value() {
+            u64::MAX => SubmissionReceiptStatus::DeviceLost,
+            completed if completed >= self.value => SubmissionReceiptStatus::Complete,
+            _ => SubmissionReceiptStatus::Pending,
+        }
+    }
+
+    /// Whether resources protected by this receipt may be retired. Device loss ends their GPU
+    /// use even though diagnostics must not report it as successful submission completion.
+    pub(super) fn is_complete(&self) -> bool {
+        self.completed_value() >= self.value
+    }
+}
+
+/// Best-effort exact queue progress for diagnostics that own no submitted resources. The caller
+/// must already hold the queue's ordered turn. Failure leaves the sample untracked and does not
+/// poison a [`SubmissionGate`] or change later title submission behavior.
+pub(super) unsafe fn try_timing_receipt(queue: *mut c_void) -> Option<SubmissionReceipt> {
+    PendingSubmit { entries: Vec::new() }.finish_receipted(queue)
+}
+
+#[cfg(test)]
+pub(super) fn submission_receipt_for_test(completed: u64, value: u64) -> (SubmissionReceipt, &'static AtomicU64) {
+    use std::mem::{offset_of, size_of};
+    use std::sync::atomic::AtomicU32;
+
+    #[repr(C)]
+    struct Fence { vtable: *const usize, completed: AtomicU64, refs: AtomicU32 }
+    unsafe extern "system" fn get_completed(this: *mut c_void) -> u64 {
+        (*(this as *mut Fence)).completed.load(Ordering::Acquire)
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        (*(this as *mut Fence)).refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        (*(this as *mut Fence)).refs.fetch_sub(1, Ordering::Relaxed) - 1
+    }
+    extern "system" fn unexpected() { panic!("unexpected test fence call") }
+
+    let mut vtable = vec![unexpected as usize; size_of::<ID3D12Fence_Vtbl>() / size_of::<usize>()].into_boxed_slice();
+    vtable[offset_of!(ID3D12Fence_Vtbl, GetCompletedValue) / size_of::<usize>()] = get_completed as usize;
+    vtable[offset_of!(ID3D12Fence_Vtbl, base__.base__.base__.base__.AddRef) / size_of::<usize>()] = add_ref as usize;
+    vtable[offset_of!(ID3D12Fence_Vtbl, base__.base__.base__.base__.Release) / size_of::<usize>()] = release as usize;
+    let vtable = Box::leak(vtable);
+    let object = Box::leak(Box::new(Fence {
+        vtable: vtable.as_ptr(), completed: AtomicU64::new(completed), refs: AtomicU32::new(1),
+    }));
+    let object = object as *mut Fence;
+    let completed = unsafe { &(*object).completed };
+    let fence = unsafe { ID3D12Fence::from_raw(object.cast()) };
+    (SubmissionReceipt { marker: Arc::new(QueueFence::new(fence)), value }, completed)
+}
+
+/// Result of a receipt-requesting submission. Once execution begins, failure to mark it cannot
+/// be turned back into `NotExecuted`: callers must retain dependent objects indefinitely.
+#[allow(dead_code)] // consumed by the later opt-in generation-pin stage
+pub(super) enum ReceiptedSubmission {
+    NotExecuted,
+    Executed(SubmissionReceipt),
+    ExecutedUntracked,
+}
+
+fn release_submit_pins(s: &mut State, entries: &[SubmitEntry]) {
+    for entry in entries {
+        let key = (entry.list, entry.lifetime);
+        if let Some(n) = s.submit_pins.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                s.submit_pins.remove(&key);
+            }
+        }
+        if let Some(backing) = entry.backing.and_then(|b| s.backings.get_mut(&b)) {
+            backing.submit_pins = backing.submit_pins.saturating_sub(1);
+        }
+    }
+}
+
+fn record_submit(s: &mut State, entries: &[SubmitEntry], queue: usize, fence: &ID3D12Fence, value: u64) -> (u64, Vec<ID3D12Fence>) {
+    let mut backing_mark_writes = 0;
+    let mut replaced = Vec::new();
+    for entry in entries {
+        if let Some(backing) = entry.backing {
+            backing_mark_writes += 1;
+            let backing = backing_mut(s, backing);
+            backing.already_reset = false;
+            if let Some((old, _)) = backing.marks.insert(queue, (fence.clone(), value)) {
+                replaced.push(old);
+            }
+        }
+        if s.list_lifetimes.get(&entry.list) == Some(&entry.lifetime) {
+            if let Some(old) = s.last_submit.insert(
+                entry.list,
+                LastSubmit { queue, fence: fence.clone(), value, recording: entry.recording },
+            ) {
+                replaced.push(old.fence);
+            }
+        }
+    }
+    release_submit_pins(s, entries);
+    (backing_mark_writes, replaced)
+}
+
+/// Capture and pin the exact backing and recording that a native submit will execute. The caller
+/// must keep this token until it knows ExecuteCommandLists cannot have run, or convert it with
+/// `execution_possible` immediately before making the native call.
+pub(super) fn begin_submit(lists: &[*mut c_void]) -> Option<BeginSubmit> {
+    sweep_release_owners();
+    if !enabled() {
+        return Some(BeginSubmit { entries: Vec::new() });
+    }
+    let mut entries = Vec::new();
+    entries.try_reserve(lists.len()).ok()?;
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(State::default);
+    s.list_lifetimes.try_reserve(lists.len()).ok()?;
+    s.submit_pins.try_reserve(lists.len()).ok()?;
+    for &list in lists {
+        let list = list as usize;
+        if entries.iter().any(|entry: &SubmitEntry| entry.list == list) {
+            continue;
+        }
+        let lifetime = match s.list_lifetimes.get(&list) {
+            Some(&lifetime) => lifetime,
+            None => {
+                s.next_list_lifetime = s.next_list_lifetime.wrapping_add(1).max(1);
+                s.list_lifetimes.insert(list, s.next_list_lifetime);
+                s.next_list_lifetime
+            }
+        };
+        entries.push(SubmitEntry {
+            list,
+            backing: s.of_list.get(&list).copied(),
+            recording: s.recordings.get(&list).copied().unwrap_or(0),
+            lifetime,
+        });
+    }
+    for entry in &entries {
+        *s.submit_pins.entry((entry.list, entry.lifetime)).or_default() += 1;
+        if let Some(backing) = entry.backing {
+            s.backings.get_mut(&backing).unwrap().submit_pins += 1;
+        }
+    }
+    Some(BeginSubmit { entries })
+}
+
+impl BeginSubmit {
+    /// Arm immediately before calling native ExecuteCommandLists. From this point onward, any
+    /// unwind, drop, or completion-mark failure must retain the reservation permanently.
+    pub(super) fn execution_possible(mut self) -> PendingSubmit {
+        PendingSubmit { entries: std::mem::take(&mut self.entries) }
+    }
+}
+
+impl Drop for BeginSubmit {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let mut g = STATE.lock().unwrap();
+            if let Some(s) = g.as_mut() {
+                release_submit_pins(s, &self.entries);
+            }
+            drop(g);
+            sweep_release_owners();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SIGNAL_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Inject a one-shot signal failure on the calling thread's next `SubmissionGate` submit mark.
+#[cfg(test)]
+pub(super) fn fail_next_signal_for_test() {
+    FAIL_NEXT_SIGNAL_FOR_TEST.with(|f| f.set(true));
+}
+
+impl PendingSubmit {
+    /// `finish_marked` without the mark (`false`: all reservations stay pinned).
+    #[cfg(test)]
+    pub(super) unsafe fn finish(self, queue: *mut c_void) -> bool {
+        self.finish_marked(queue).is_ok()
+    }
+
+    /// Associate the captured submit with the queue's existing retirement fence (`Err`: all
+    /// reservations stay pinned, execution may have happened but cannot be retired), with the
+    /// queue fence/value the submit was marked with (`Ok(None)`: nothing to
+    /// mark, allocator swapping is off) for the two-pass buffers of the lists (`bind`).
+    unsafe fn finish_marked(self, queue: *mut c_void) -> Result<Option<SubmissionReceipt>, ()> {
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
+        let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return Err(()) };
+        let key = queue as usize;
+        super::queue_submit::with(key, || self.finish_with_queue_ops_marked(
+            key,
+            || {
+                let mut dev: Option<ID3D12Device> = None;
+                q.GetDevice(&mut dev).ok()?;
+                dev?.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()
+            },
+            |fence, value| {
+                #[cfg(test)]
+                if FAIL_NEXT_SIGNAL_FOR_TEST.with(|f| f.replace(false)) {
+                    return false;
+                }
+                super::real::native_queue_signal(q, fence, value).is_ok()
+            },
+        ))
+    }
+
+    /// Mark a submission and return its exact queue fence/value. Unlike `finish`, this also makes
+    /// a marker when allocator swapping is disabled and therefore `entries` is empty.
+    #[allow(dead_code)] // consumed through `submit_receipted` by the later generation-pin stage
+    unsafe fn finish_receipted(self, queue: *mut c_void) -> Option<SubmissionReceipt> {
+        let q = ID3D12CommandQueue::from_raw_borrowed(&queue)?;
+        let key = queue as usize;
+        super::queue_submit::with(key, || self.finish_with_queue_ops_receipted(
+            key,
+            || {
+                let mut dev: Option<ID3D12Device> = None;
+                q.GetDevice(&mut dev).ok()?;
+                dev?.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()
+            },
+            |fence, value| {
+                #[cfg(test)]
+                if FAIL_NEXT_SIGNAL_FOR_TEST.with(|f| f.replace(false)) {
+                    return false;
+                }
+                super::real::native_queue_signal(q, fence, value).is_ok()
+            },
+        ))
+    }
+
+    /// The queue turn excludes another thread while the state lock is released around driver
+    /// calls. An `Arc` keeps the exact marker alive; replacement means the queue generation was
+    /// invalidated, so the submitted work deliberately remains pinned.
+    #[cfg(test)]
+    fn finish_with_queue_ops(
+        self,
+        key: usize,
+        create: impl FnOnce() -> Option<ID3D12Fence>,
+        signal: impl FnOnce(&ID3D12Fence, u64) -> bool,
+    ) -> bool {
+        self.finish_with_queue_ops_marked(key, create, signal).is_ok()
+    }
+
+    fn finish_with_queue_ops_marked(
+        self,
+        key: usize,
+        create: impl FnOnce() -> Option<ID3D12Fence>,
+        signal: impl FnOnce(&ID3D12Fence, u64) -> bool,
+    ) -> Result<Option<SubmissionReceipt>, ()> {
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
+        self.finish_with_queue_ops_inner(key, create, signal).map(Some).ok_or(())
+    }
+
+    #[allow(dead_code)] // production consumer lands with the generation-pin stage
+    fn finish_with_queue_ops_receipted(
+        self,
+        key: usize,
+        create: impl FnOnce() -> Option<ID3D12Fence>,
+        signal: impl FnOnce(&ID3D12Fence, u64) -> bool,
+    ) -> Option<SubmissionReceipt> {
+        // `begin_submit` intentionally does not initialize allocator state when swapping is off;
+        // a requested receipt still needs the shared queue-generation marker namespace.
+        if self.entries.is_empty() {
+            STATE.lock().unwrap().get_or_insert_with(State::default);
+        }
+        self.finish_with_queue_ops_inner(key, create, signal)
+    }
+
+    fn finish_with_queue_ops_inner(
+        mut self,
+        key: usize,
+        create: impl FnOnce() -> Option<ID3D12Fence>,
+        signal: impl FnOnce(&ID3D12Fence, u64) -> bool,
+    ) -> Option<SubmissionReceipt> {
+        let marker = {
+            let g = lock_for_submit();
+            let s = g.as_ref()?;
+            s.fences.get(&key).cloned()
+        };
+        let marker = match marker {
+            Some(marker) => marker,
+            None => {
+                let fence = create()?;
+                let made = Arc::new(QueueFence::new(fence));
+                let mut g = lock_for_submit();
+                let s = g.as_mut()?;
+                let (marker, unused) = match s.fences.entry(key) {
+                    Entry::Occupied(entry) => (Arc::clone(entry.get()), Some(made)),
+                    Entry::Vacant(entry) => {
+                        let marker = Arc::clone(&made);
+                        entry.insert(made);
+                        (marker, None)
+                    }
+                };
+                drop(g);
+                drop(unused);
+                marker
+            }
+        };
+        // Reserve before entering the driver. The queue lease excludes another thread, while an
+        // atomic reservation lets intentional same-thread re-entry take a distinct later value.
+        // A failed Signal burns its value; its submit remains pinned and a gap is harmless.
+        let Ok(value) = marker.next_value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) else {
+            return None;
+        };
+        let value = value + 1;
+        SUBMIT.signal_attempts.fetch_add(1, Ordering::Relaxed);
+        if !signal(&marker.fence, value) {
+            SUBMIT.signal_failures.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let fence = marker.fence.clone();
+        let mut g = lock_for_submit();
+        let s = g.as_mut()?;
+        if s.fences.get(&key).is_none_or(|current| !Arc::ptr_eq(current, &marker)) {
+            return None;
+        }
+        let (backing_mark_writes, replaced) = record_submit(s, &self.entries, key, &fence, value);
+        SUBMIT.lists_marked.fetch_add(self.entries.len() as u64, Ordering::Relaxed);
+        SUBMIT.backing_mark_writes.fetch_add(backing_mark_writes, Ordering::Relaxed);
+        self.entries.clear();
+        drop(g);
+        drop(replaced);
+        sweep_release_owners();
+        Some(SubmissionReceipt { marker, value })
+    }
+
+    #[cfg(test)]
+    fn finish_with_mark(mut self, queue: usize, fence: &ID3D12Fence, value: u64) {
+        let mut g = STATE.lock().unwrap();
+        let (_, replaced) = record_submit(g.as_mut().unwrap(), &self.entries, queue, fence, value);
+        self.entries.clear();
+        drop(g);
+        drop(replaced);
+    }
+}
+
+/// Single production submission sequence shared by `SubmissionGate::submit`, `submit_receipted`,
+/// and the gate order unit tests: check `failed`, reserve (`begin`), run `prepare`, then run
+/// `around` wrapping the indivisible `arm -> execute -> finish` sequence.
+fn reserve_and_execute_with<B, P, R>(
+    failed: &mut bool,
+    begin: impl FnOnce() -> Option<B>,
+    prepare: impl FnOnce(),
+    arm: impl FnOnce(B) -> P,
+    execute: impl FnOnce(),
+    finish: impl FnOnce(P) -> R,
+    around: impl FnOnce(&mut dyn FnMut() -> Option<R>),
+) -> bool {
+    if *failed {
+        return false;
+    }
+    let Some(begin) = begin() else {
+        *failed = true;
+        return false;
+    };
+    prepare();
+    let mut step = Some((begin, arm, execute, finish));
+    around(&mut || {
+        let (begin, arm, execute, finish) = step.take().expect("gate hook ran twice");
+        let pending = arm(begin);
+        execute();
+        Some(finish(pending))
+    });
+    true
+}
+
+/// `lists` were just submitted to `queue` (outside `STATE`): any unknown shared two-pass mark on
+/// `queue` is replaced by the new mark, the two-pass buffers their recordings hold go with the
+/// queue mark (`None`: unmarked – they fall back to allocator/age holding), and the queue's
+/// finished indirect feedback is read (#2815, #2816).
+unsafe fn two_pass_after_submit(queue: *mut c_void, lists: &[*mut c_void], mark: Option<&SubmissionReceipt>) {
+    if queue.is_null() {
+        return;
+    }
+    if let Some(r) = mark {
+        super::bind::resolve_shared_unknown_mark(queue as usize, &r.marker.fence, r.value);
+        super::real::dispatch_chain::resolve_shared_unknown_mark(queue as usize, &r.marker.fence, r.value);
+    }
+    if !lists.is_empty() {
+        super::bind::two_pass_submitted(queue, mark.map(|r| &r.marker.fence), mark.map_or(0, |r| r.value), lists);
+        super::real::dispatch_chain::submitted(queue, mark.map(|r| &r.marker.fence), mark.map_or(0, |r| r.value), lists);
+    }
+    super::bind::poll_two_pass_feedback(queue);
+}
+
+#[derive(Default)]
+pub(super) struct SubmissionGate {
+    failed: bool,
+}
+
+impl SubmissionGate {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn submit_inner(
+        &mut self,
+        queue: *mut c_void,
+        lists: &[*mut c_void],
+        shared_wait: Option<(std::time::Duration, &std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicU64)>,
+        prepare: impl FnOnce(),
+        execute: impl FnOnce(),
+        finish: impl FnOnce(PendingSubmit) -> Result<Option<SubmissionReceipt>, ()>,
+    ) -> Option<Result<Option<SubmissionReceipt>, ()>> {
+        let mut mark_out: Option<Result<Option<SubmissionReceipt>, ()>> = None;
+        let ran = reserve_and_execute_with(
+            &mut self.failed,
+            || begin_submit(lists),
+            prepare,
+            BeginSubmit::execution_possible,
+            execute,
+            |pending| {
+                let res = finish(pending);
+                let hook_res = match &res {
+                    Ok(m) => Ok(m.as_ref().map(|r| (r.marker.fence.clone(), r.value))),
+                    Err(()) => Err(()),
+                };
+                mark_out = Some(res);
+                hook_res
+            },
+            |run| {
+                super::bind::with_shared_two_pass_submit_opt(queue, lists, shared_wait, || {
+                    super::real::dispatch_chain::with_shared_scratch_submit(queue, lists, || {
+                        run().expect("gate execute step ran")
+                    })
+                });
+            },
+        );
+        if !ran {
+            return None;
+        }
+        mark_out
+    }
+
+    /// `prepare` runs before the reservation is armed; `execute` must contain only the native call.
+    pub(super) unsafe fn submit(
+        &mut self,
+        queue: *mut c_void,
+        lists: &[*mut c_void],
+        prepare: impl FnOnce(),
+        execute: impl FnOnce(),
+    ) -> bool {
+        let Some(res) = self.submit_inner(queue, lists, None, prepare, execute, |p| p.finish_marked(queue)) else {
+            return false;
+        };
+        let mark = res.ok().flatten();
+        two_pass_after_submit(queue, lists, mark.as_ref());
+        true
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn submit_with_shared_wait(
+        &mut self,
+        queue: *mut c_void,
+        lists: &[*mut c_void],
+        wait_limit: std::time::Duration,
+        total_budget_us: &std::sync::atomic::AtomicU64,
+        timeout_counter: &std::sync::atomic::AtomicU64,
+        prepare: impl FnOnce(),
+        execute: impl FnOnce(),
+    ) -> bool {
+        let Some(res) = self.submit_inner(
+            queue,
+            lists,
+            Some((wait_limit, total_budget_us, timeout_counter)),
+            prepare,
+            execute,
+            |p| p.finish_marked(queue),
+        ) else {
+            return false;
+        };
+        let mark = res.ok().flatten();
+        two_pass_after_submit(queue, lists, mark.as_ref());
+        true
+    }
+
+    /// Submit and request an exact retirement receipt. The existing `submit` path remains the
+    /// zero-extra-marker path; this variant is for future resources that need queue-fenced pins.
+    #[allow(dead_code)] // production consumer lands with the generation-pin stage
+    pub(super) unsafe fn submit_receipted(
+        &mut self,
+        queue: *mut c_void,
+        lists: &[*mut c_void],
+        prepare: impl FnOnce(),
+        execute: impl FnOnce(),
+    ) -> ReceiptedSubmission {
+        let Some(res) = self.submit_inner(
+            queue,
+            lists,
+            None,
+            prepare,
+            execute,
+            |p| p.finish_receipted(queue).map(Some).ok_or(()),
+        ) else {
+            return ReceiptedSubmission::NotExecuted;
+        };
+        match res {
+            Ok(Some(receipt)) => {
+                two_pass_after_submit(queue, lists, Some(&receipt));
+                ReceiptedSubmission::Executed(receipt)
+            }
+            Ok(None) | Err(()) => {
+                self.failed = true;
+                two_pass_after_submit(queue, lists, None);
+                ReceiptedSubmission::ExecutedUntracked
+            }
+        }
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
+/// `UCL_ALLOC_SWAP=0` turns it off.
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("UCL_ALLOC_SWAP").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn move_list(s: &mut State, list: usize, backing: usize) {
+    if let Some(old) = s.of_list.insert(list, backing) {
+        if old != backing {
+            if let Some(b) = s.backings.get_mut(&old) {
+                b.users.remove(&list);
+            }
+        }
+    }
+    let backing = backing_mut(s, backing);
+    backing.users.insert(list);
+    backing.already_reset = false;
+    backing.idle_since = None;
+}
+
+/// Detach a recording that is no longer in the title list's submission graph. Its object
+/// lifetime, last submit and submit pins remain, so address reuse and GPU completion stay exact.
+pub(super) fn retire_recording(list: usize) {
+    let mut g = STATE.lock().unwrap();
+    let Some(s) = g.as_mut() else { return };
+    retire_recording_in(s, list);
+    drop(g);
+    sweep_release_owners();
+}
+
+fn retire_recording_in(s: &mut State, list: usize) {
+    if let Some(backing) = s.of_list.remove(&list) {
+        if let Some(backing) = s.backings.get_mut(&backing) {
+            backing.users.remove(&list);
+        }
+    }
+}
+
+/// The PC list's final Release ended its recording. Submitted work still holds the backing
+/// through `marks`; removing the list must not remove those fences or the other users.
+pub(super) fn forget_list(list: usize) {
+    let mut g = STATE.lock().unwrap();
+    let Some(s) = g.as_mut() else { return };
+    let last_submit = s.last_submit.remove(&list);
+    s.recordings.remove(&list);
+    if let Some(lifetime) = s.list_lifetimes.remove(&list) {
+        s.submit_pins.remove(&(list, lifetime));
+    }
+    if let Some(backing) = s.of_list.remove(&list) {
+        if let Some(b) = s.backings.get_mut(&backing) {
+            b.users.remove(&list);
+        }
+    }
+    drop(g);
+    drop(last_submit);
+    sweep_release_owners();
+}
+
+/// Reset `list` on the title's allocator `alloc`, committing its new recording association
+/// only after native Reset succeeds. No pool lock is held across the driver call.
+pub fn reset_list(list: usize, alloc: usize, ty: i32, reset: impl FnOnce(usize) -> HRESULT) -> HRESULT {
+    let backing = current(alloc);
+    let hr = {
+        let _in_reset = super::late_release::InListReset::enter();
+        reset(backing)
+    };
+    if hr < 0 || !enabled() || alloc == 0 {
+        return hr;
+    }
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(State::default);
+    if ty >= 0 {
+        s.types.insert(alloc, ty);
+    }
+    move_list(s, list, backing);
+    *s.recordings.entry(list).or_default() += 1;
+    hr
+}
+
+#[cfg(test)]
+pub(super) use recording_backing as recording_backing_for_test;
+
+/// The type the pool knows of the title's allocator `alloc`.
+#[cfg(test)]
+pub(super) fn type_for_test(alloc: usize) -> Option<i32> {
+    STATE.lock().unwrap().as_ref()?.types.get(&alloc).copied()
+}
+
+pub(super) fn recording_backing(list: usize) -> Option<usize> {
+    STATE.lock().unwrap().as_ref()?.of_list.get(&list).copied()
+}
+
+/// The title's allocator `alloc` stands for the PC allocator `pc` (as after a Reset put its own
+/// aside); `pc == alloc` ends that.
+#[cfg(test)]
+pub(super) fn stand_in_for_test(alloc: usize, pc: usize) {
+    STATE.lock().unwrap().get_or_insert_with(State::default).cur.insert(alloc, pc);
+}
+
+/// Take away an allocator of a test that is no COM object and that `list` still records on: left
+/// here, it would be released once a list of another test at `list`'s address goes.
+#[cfg(test)]
+pub(super) fn remove_busy_for_test(list: usize, raw: usize) {
+    let mut g = STATE.lock().unwrap();
+    let s = g.as_mut().unwrap();
+    assert_eq!(s.of_list.remove(&list), Some(raw));
+    let gone = s.backings.remove(&raw);
+    drop(g);
+    assert!(gone.is_some_and(|b| b.retire_when_free), "the allocator waits for its list");
+}
+
+/// Take away what the pool keeps of a test's own allocator, before the test releases it. `forget`
+/// keeps a busy one (after a failed signal: for good) and later releases a reference, but the test
+/// keeps its own here: the allocator of another test at the address would meet the entry, its Reset
+/// would fail and its last reference could go.
+#[cfg(test)]
+pub(super) fn remove_for_test(alloc: usize) {
+    let gone = {
+        let mut g = STATE.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        assert_eq!(namespace(s, alloc), [alloc], "nothing was put aside for it");
+        s.types.remove(&alloc);
+        s.of_list.retain(|_, backing| *backing != alloc);
+        s.backings.remove(&alloc)
+    };
+    drop(gone);
+    super::console_list::allocator_reset(alloc as *mut c_void);
+}
+
+/// The PC allocator the title's allocator `alloc` stands for now.
+pub fn current(alloc: usize) -> usize {
+    if !enabled() {
+        return alloc;
+    }
+    STATE.lock().unwrap().as_ref().and_then(|s| s.cur.get(&alloc).copied()).unwrap_or(alloc)
+}
+
+/// `list` (of type `ty`) was made recording on the PC allocator `raw` itself
+/// (CreateCommandList).
+pub fn created_on(list: usize, raw: usize, ty: i32) {
+    if !enabled() || raw == 0 {
+        return;
+    }
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(State::default);
+    // (over what an earlier allocator at the address left: the driver took a list of this type)
+    s.types.insert(raw, ty);
+    move_list(s, list, raw);
+    *s.recordings.entry(list).or_default() += 1;
+}
+
+/// Diagnostic (#1452): `lists` are about to be submitted to `queue`. A PC list whose previous
+/// submit the GPU has not finished must not be submitted again on the PC (debug layer id 553,
+/// "the command queue fence has not advanced past previous executions of the command list");
+/// a console lets a title do it. Logged (the first 8, then at powers of two) with whether it is
+/// the same recording and the same queue. Every submitted PC list is seen (`executed` marks them all).
+pub unsafe fn note_resubmits(queue: *mut c_void, lists: &[*mut c_void]) -> usize {
+    if !enabled() {
+        return 0;
+    }
+    // A driver query may block or call back into UCL. Keep strong fence snapshots alive, but
+    // never make GetCompletedValue while the allocator pool's global state is locked.
+    let mut probes = Vec::with_capacity(lists.len());
+    {
+        let g = lock_for_submit();
+        let Some(s) = g.as_ref() else { return 0 };
+        for &list in lists {
+            let list = list as usize;
+            if let (Some(&lifetime), Some(last)) = (s.list_lifetimes.get(&list), s.last_submit.get(&list)) {
+                probes.push((list, lifetime, last.clone()));
+            }
+        }
+    }
+    let incomplete: Vec<_> = probes
+        .into_iter()
+        .filter(|(_, _, last)| super::real::fence_completed(&last.fence) < last.value)
+        .collect();
+    if incomplete.is_empty() {
+        return 0;
+    }
+    let mut warnings = Vec::with_capacity(incomplete.len());
+    let found = {
+        let mut g = lock_for_submit();
+        let Some(s) = g.as_mut() else { return 0 };
+        let mut found = 0;
+        for (list, lifetime, observed) in incomplete {
+            if s.list_lifetimes.get(&list) != Some(&lifetime)
+                || s.last_submit.get(&list).is_none_or(|current| !same_submit(current, &observed))
+            {
+                continue;
+            }
+            let same_recording = s.recordings.get(&list).copied().unwrap_or(0) == observed.recording;
+            let same_queue = observed.queue == queue as usize;
+            found += 1;
+            s.resubmits += 1;
+            let n = s.resubmits;
+            if n <= 8 || n.is_power_of_two() {
+                warnings.push((list, same_recording, same_queue, n));
+            }
+        }
+        found
+    };
+    let show_list = super::dred::dred_ei();
+    for (list, same_recording, same_queue, n) in warnings {
+        let list_note = if show_list { format!(" list {list:#x}") } else { String::new() };
+        crate::xlog_warn!(
+            "D3D12.X: a command list{list_note} is submitted while its previous submit is still on the GPU ({}, {}; #{n} so far) – the PC does not allow it (debug layer id 553)",
+            if same_recording { "the same recording" } else { "a new recording" },
+            if same_queue { "the same queue" } else { "another queue" },
+        );
+    }
+    found
+}
+
+/// How long a submit waits for the previous submits of its lists (`UCL_RESUBMIT_WAIT_MS`, 2 000;
+/// 0: not at all, as before).
+fn resubmit_wait() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| std::env::var("UCL_RESUBMIT_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000)))
+}
+
+/// `lists` are about to be submitted: the ones whose previous submit the GPU has not finished
+/// (`note_resubmits`) wait for it first, `limit` at most for all of them; then they go as they
+/// are. On the PC a list must not be executed again before its previous execution is done (debug
+/// layer id 553); a console lets a title do it, and a retail title did it about once a second in
+/// its world – 128 times before its device was removed with shader memory faults, and not once in
+/// a run that ended well. Returns (lists waited for, of them not done in time).
+pub unsafe fn wait_for_previous_submits(lists: &[*mut c_void]) -> (usize, usize) {
+    wait_for_previous_submits_within(lists, resubmit_wait())
+}
+
+/// Poll every `(item, value)` in `pending` using `completed` until all reach `value` or
+/// `deadline` expires. Returns how many entries timed out and, when `late_indices` is `Some`,
+/// records their exact indices from that same observation.
+fn poll_until_with<T>(
+    pending: &[(T, u64)],
+    deadline: std::time::Instant,
+    mut completed: impl FnMut(&T) -> u64,
+    mut late_indices: Option<&mut Vec<usize>>,
+) -> usize {
+    let mut late = 0;
+    for (idx, (fence, value)) in pending.iter().enumerate() {
+        let mut polls = 0u32;
+        while completed(fence) < *value {
+            if std::time::Instant::now() >= deadline {
+                late += 1;
+                if let Some(out) = late_indices.as_deref_mut() {
+                    out.push(idx);
+                }
+                break;
+            }
+            if polls < 64 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            polls += 1;
+        }
+    }
+    late
+}
+
+/// Poll every `(fence, value)` in `pending` until all complete (or device removal, where
+/// `fence_completed` returns `u64::MAX`), stopping at `deadline`. Returns how many did not finish
+/// before `deadline`.
+pub(super) unsafe fn poll_fences_until(pending: &[(ID3D12Fence, u64)], deadline: std::time::Instant) -> usize {
+    // (UCL's own fence, read without the title's hook; a removed device reads as the largest
+    // value: no wait then. Such a submit is milliseconds from done: a short poll)
+    poll_until_with(pending, deadline, |f| super::real::fence_completed(f), None)
+}
+
+fn format_late_lists(pending_lists: &[usize], late_indices: &[usize]) -> String {
+    let late_ptrs: Vec<String> = late_indices
+        .iter()
+        .filter_map(|&i| pending_lists.get(i))
+        .map(|l| format!("{l:#x}"))
+        .collect();
+    format!(" (late lists: [{}])", late_ptrs.join(", "))
+}
+
+unsafe fn wait_for_previous_submits_within(lists: &[*mut c_void], limit: std::time::Duration) -> (usize, usize) {
+    if !enabled() || limit.is_zero() {
+        return (0, 0);
+    }
+    let track_lists = super::dred::dred_ei();
+    // (the fences are taken out: nothing is waited for with STATE held; list pointers are
+    // collected only when `UCL_DRED_EI=1` so plain runs incur zero extra allocation)
+    let mut pending: Vec<(ID3D12Fence, u64)> = Vec::new();
+    let mut pending_lists: Vec<usize> = Vec::new();
+    {
+        let g = STATE.lock().unwrap();
+        let Some(s) = g.as_ref() else { return (0, 0) };
+        for &l in lists {
+            let key = l as usize;
+            if let Some(last) = s.last_submit.get(&key) {
+                if super::real::fence_completed(&last.fence) < last.value {
+                    pending.push((last.fence.clone(), last.value));
+                    if track_lists {
+                        pending_lists.push(key);
+                    }
+                }
+            }
+        }
+    }
+    if pending.is_empty() {
+        return (0, 0);
+    }
+    let start = std::time::Instant::now();
+    let mut late_indices: Vec<usize> = Vec::new();
+    let late = poll_until_with(
+        &pending,
+        start + limit,
+        |f| super::real::fence_completed(f),
+        track_lists.then_some(&mut late_indices),
+    );
+    super::watch::own_wait(start.elapsed());
+    static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if late > 0 {
+        let late_lists = if track_lists {
+            format_late_lists(&pending_lists, &late_indices)
+        } else {
+            String::new()
+        };
+        crate::xlog_warn!(
+            "D3D12.X: {late} of {} previous submits of lists submitted again were not done after {} ms – they go as they are{late_lists} (#{n} such submits)",
+            pending.len(),
+            limit.as_millis()
+        );
+    } else if n <= 8 || n.is_power_of_two() {
+        crate::xlog_info!(
+            "D3D12.X: a submit waited {:.1} ms for the previous submits of {} of its lists (#{n} such submits)",
+            start.elapsed().as_secs_f64() * 1e3,
+            pending.len()
+        );
+    }
+    (pending.len(), late)
+}
+
+/// Whether the GPU has not finished the last submit of the PC list `list` (#1452: it must not be
+/// submitted again before that; `title_list` records the title's next recording elsewhere).
+/// (`fence_completed`: UCL's own fence, without the title's hook, STATE held)
+pub fn in_flight(list: usize) -> bool {
+    let (lifetime, last) = {
+        let g = STATE.lock().unwrap();
+        let Some(s) = g.as_ref() else { return false };
+        let Some(&lifetime) = s.list_lifetimes.get(&list) else { return false };
+        if s.submit_pins.get(&(list, lifetime)).copied().unwrap_or(0) != 0 {
+            return true;
+        }
+        let Some(last) = s.last_submit.get(&list).cloned() else { return false };
+        (lifetime, last)
+    };
+    if fence_is_in_flight(unsafe { super::real::fence_completed(&last.fence) }, last.value) {
+        return true;
+    }
+    // If the address changed generation, or another submit was reserved/published while the
+    // driver call ran, fail closed. The caller may spend another list/allocator but cannot reset
+    // storage that newly became busy.
+    let g = STATE.lock().unwrap();
+    let Some(s) = g.as_ref() else { return false };
+    s.list_lifetimes.get(&list) != Some(&lifetime)
+        || s.submit_pins.get(&(list, lifetime)).copied().unwrap_or(0) != 0
+        || s.last_submit.get(&list).is_none_or(|current| !same_submit(current, &last))
+}
+
+/// Compatibility helper for tests that submit directly instead of using `SubmissionGate`.
+#[cfg(test)]
+pub unsafe fn executed(queue: *mut c_void, lists: &[*mut c_void]) {
+    let Some(begin) = begin_submit(lists) else { return };
+    let _ = begin.execution_possible().finish(queue);
+}
+
+/// The lists recording on the PC allocators of `alloc` hold them no more: the allocator a title
+/// list keeps for its put-off dispatches goes with the list, before the list's segments that
+/// recorded on it are released (`list_x::on_release`), and `forget` gives back only what nothing
+/// holds.
+pub(super) fn unpin_users(alloc: usize) {
+    let mut g = STATE.lock().unwrap();
+    if let Some(s) = g.as_mut() {
+        unpin_users_in(s, alloc);
+    }
+}
+
+fn unpin_users_in(s: &mut State, alloc: usize) {
+    let mine: Vec<usize> = s.cur.get(&alloc).copied().into_iter().chain(s.aside.get(&alloc).into_iter().flatten().copied()).chain([alloc]).collect();
+    for b in mine {
+        if let Some(b) = s.backings.get_mut(&b) {
+            for l in std::mem::take(&mut b.users) {
+                s.of_list.remove(&l);
+            }
+        }
+    }
+}
+
+/// Whether the GPU may still run a recording made on the title's allocator `alloc`.
+pub(super) unsafe fn allocator_in_flight(alloc: usize) -> bool {
+    let (mine, probes) = {
+        let g = STATE.lock().unwrap();
+        let Some(s) = g.as_ref() else { return false };
+        namespace_probes(s, alloc)
+    };
+    let busy = probes.iter().any(|probe| probe.in_flight());
+    let stable = {
+        let g = STATE.lock().unwrap();
+        let Some(s) = g.as_ref() else { return false };
+        namespace_matches(s, alloc, &mine, &probes)
+    };
+    sweep_release_owners();
+    busy || !stable
+}
+
+/// The title's allocator `alloc` reached its logical final Release. Detach its namespace now;
+/// backings still used by recordings/submits retain their native owner until a later sweep.
+unsafe fn forget_in(s: &mut State, alloc: usize, free: &HashSet<usize>) -> (Vec<usize>, Vec<Backing>) {
+    s.types.remove(&alloc);
+    s.resetting.remove(&alloc);
+    let mut mine: Vec<usize> = s.aside.remove(&alloc).unwrap_or_default();
+    mine.extend(s.cur.remove(&alloc));
+    mine.push(alloc);
+    mine.sort_unstable();
+    mine.dedup();
+    let mut made = Vec::new();
+    let mut removed = Vec::new();
+    for b in mine {
+        if s.backings.contains_key(&b) && !free.contains(&b) {
+            if let Some(backing) = s.backings.get_mut(&b) {
+                backing.retire_when_free = true;
+            }
+            continue;
+        }
+        if let Some(mut gone) = s.backings.remove(&b) {
+            for l in gone.users.drain() {
+                s.of_list.remove(&l);
+            }
+            if gone.release_owner.is_none() && b != alloc {
+                made.push(b);
+            }
+            removed.push(gone);
+        } else if b != alloc {
+            made.push(b);
+        }
+    }
+    (made, removed)
+}
+
+pub unsafe fn forget(alloc: usize) {
+    let (made, removed, free) = loop {
+        let (mine, probes) = {
+            let g = STATE.lock().unwrap();
+            let Some(s) = g.as_ref() else {
+                drop(g);
+                super::console_list::allocator_reset(alloc as *mut c_void);
+                return;
+            };
+            namespace_probes(s, alloc)
+        };
+        let free: HashSet<_> = probes.iter().filter(|probe| unsafe { probe.free() }).map(|probe| probe.raw).collect();
+        let mut g = STATE.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        if namespace_matches(s, alloc, &mine, &probes) {
+            let (made, removed) = forget_in(s, alloc, &free);
+            break (made, removed, free);
+        }
+    };
+    // Native backing ownership also keys console UMA allocations. Free only backings whose
+    // exact generation was proved idle, and do it outside STATE because freeing can re-enter.
+    for raw in free {
+        super::real::dispatch_chain::allocator_reset(raw);
+        super::console_list::allocator_reset(raw as *mut c_void);
+    }
+    for mut backing in removed {
+        let owner = backing.release_owner.take();
+        drop(backing);
+        if let Some(owner) = owner {
+            super::real::release_retained_allocator(owner);
+        }
+    }
+    // (outside the lock: their Release comes back here)
+    for b in made {
+        drop(ID3D12CommandAllocator::from_raw(b as *mut c_void));
+    }
+}
+
+/// Reset every idle aside backing of `a` once. The namespace token and backing probes make a driver
+/// callback, final Release, or newly recorded list invalidate the whole unlocked batch.
+unsafe fn reset_idle_aside_for(a: usize) {
+    let claim = loop {
+        let (mine, probes, free) = {
+            let g = STATE.lock().unwrap();
+            let Some(s) = g.as_ref() else { return };
+            if s.resetting.contains_key(&a) { return }
+            let (mine, probes) = namespace_probes(s, a);
+            let free = probes.iter().filter(|probe| probe.free()).map(|probe| probe.raw).collect::<HashSet<_>>();
+            (mine, probes, free)
+        };
+        let mut g = STATE.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        if !namespace_matches(s, a, &mine, &probes) { continue }
+        if s.resetting.contains_key(&a) { return }
+        let mut work = Vec::new();
+        for raw in s.aside.get(&a).into_iter().flatten().copied() {
+            let Some(probe) = probes.iter().find(|probe| probe.raw == raw && free.contains(&raw) && !probe.already_reset) else { continue };
+            let raw_ptr = raw as *mut c_void;
+            if let Some(owner) = ID3D12CommandAllocator::from_raw_borrowed(&raw_ptr).cloned() {
+                work.push((probe.clone(), owner));
+            }
+        }
+        if work.is_empty() { return }
+        let token = reserve_reset(s, a).unwrap();
+        break IdleResetClaim { alloc: a, token, mine, probes, work };
+    };
+
+    let IdleResetClaim { alloc, token, mine, probes, work } = claim;
+    let results = work.into_iter().map(|(probe, owner)| {
+        let ok = run_reset(owner.as_raw(), |raw| super::real::reset_pc_allocator(raw)) >= 0;
+        (probe, owner, ok)
+    }).collect::<Vec<_>>();
+    let successful = results.iter().filter(|(_, _, ok)| *ok).map(|(probe, _, _)| probe.clone()).collect::<Vec<_>>();
+    let mut retired = Vec::new();
+    {
+        let mut g = STATE.lock().unwrap();
+        if let Some(s) = g.as_mut() {
+            commit_idle_resets(s, alloc, token, &mine, &probes, &successful, &mut retired);
+        }
+    }
+    drop(retired);
+    drop(results);
+}
+
+/// Reset idle aside backings for `a`, then unconditionally invoke `trim` so already-reset spares
+/// aged past `UCL_ALLOC_POOL_IDLE_SECS` are still trimmed even when `reset_idle_aside_for` found
+/// no un-reset work (`work.is_empty()`).
+unsafe fn reclaim_idle_aside_with(a: usize, trim: impl FnOnce()) {
+    reset_idle_aside_for(a);
+    trim();
+}
+
+/// Reset every idle aside backing once, then run the throttled global idle-aside trim pass.
+unsafe fn reclaim_idle_aside(alloc: *mut c_void) {
+    reclaim_idle_aside_with(alloc as usize, || {
+        trim_idle_aside(false);
+    });
+}
+
+fn commit_idle_resets(
+    s: &mut State,
+    alloc: usize,
+    token: u64,
+    mine: &[usize],
+    probes: &[BackingProbe],
+    successful: &[BackingProbe],
+    retired: &mut Vec<ID3D12Fence>,
+) -> bool {
+    let valid = s.resetting.get(&alloc) == Some(&token) && namespace_matches(s, alloc, mine, probes);
+    if valid {
+        let now = std::time::Instant::now();
+        for probe in successful {
+            if s.aside.get(&alloc).is_some_and(|aside| aside.contains(&probe.raw)) {
+                if let Some(backing) = s.backings.get_mut(&probe.raw) {
+                    retired.extend(backing.marks.drain().map(|(_, (fence, _))| fence));
+                    backing.already_reset = true;
+                    backing.idle_since.get_or_insert(now);
+                }
+            }
+        }
+    }
+    cancel_reset(s, alloc, token);
+    valid
+}
+
+/// Free spares owned by another title allocator of the same type. The backing snapshot lets the
+/// caller ask the driver fences outside STATE, then reject a candidate whose use changed meanwhile.
+fn shared_aside_probes(s: &State, alloc: usize, ty: i32) -> Vec<(usize, usize, Option<BackingProbe>)> {
+    s.aside.iter().filter(|(owner, _)| {
+        **owner != alloc && s.types.get(owner) == Some(&ty) && !s.resetting.contains_key(owner)
+    }).flat_map(|(&owner, aside)| {
+        aside.iter().copied().filter(move |&raw| raw != owner).map(move |raw| {
+            (owner, raw, s.backings.get(&raw).map(|backing| BackingProbe::new(raw, backing)))
+        })
+    }).collect()
+}
+
+/// Transfer one still-free shared spare into `alloc`'s namespace. A donor with a reset in progress
+/// is skipped: its unlocked driver call may already target the candidate.
+fn take_shared_aside(
+    s: &mut State,
+    alloc: usize,
+    ty: i32,
+    candidates: &[(usize, usize, Option<BackingProbe>)],
+    free: &HashSet<usize>,
+) -> bool {
+    for (owner, raw, observed) in candidates {
+        if !free.contains(raw)
+            || s.types.get(owner) != Some(&ty)
+            || s.resetting.contains_key(owner)
+            || s.aside.get(owner).is_none_or(|aside| !aside.contains(raw))
+        {
+            continue;
+        }
+        let stable = match (observed, s.backings.get(raw)) {
+            (Some(probe), Some(backing)) => probe.matches(backing),
+            (None, None) => true,
+            _ => false,
+        };
+        if !stable {
+            continue;
+        }
+        let aside = s.aside.get_mut(owner).unwrap();
+        aside.remove(aside.iter().position(|candidate| candidate == raw).unwrap());
+        s.aside.entry(alloc).or_default().push(*raw);
+        return true;
+    }
+    false
+}
+
+/// The title resets its allocator `alloc`. `None`: reset it as it is (nothing holds a
+/// recording on it, or this is off). `Some(hr)`: done here – the PC allocator in use was put
+/// aside with its recordings and another one took its place.
+///
+/// What ended recordings left in unified memory is held per PC allocator
+/// (`console_list::hold_until_reset`). It goes back here for the PC allocators of `alloc` whose
+/// submits the GPU has passed – not for one put aside because the GPU still runs what was
+/// recorded on it (#1358).
+pub unsafe fn title_reset(alloc: *mut c_void) -> Option<HRESULT> {
+    if !enabled() {
+        return None;
+    }
+    let a = alloc as usize;
+    let claim = loop {
+        let (mine, probes, shared) = {
+            let mut g = STATE.lock().unwrap();
+            let s = g.get_or_insert_with(State::default);
+            if s.resetting.contains_key(&a) {
+                return Some(crate::util::E_FAIL);
+            }
+            let (mine, probes) = namespace_probes(s, a);
+            let shared = s.types.get(&a).map(|&ty| shared_aside_probes(s, a, ty)).unwrap_or_default();
+            (mine, probes, shared)
+        };
+        let mut free: HashSet<_> = probes.iter().filter(|probe| unsafe { probe.free() }).map(|probe| probe.raw).collect();
+        free.extend(shared.iter().filter_map(|(_, raw, probe)| {
+            probe.as_ref().is_none_or(|probe| unsafe { probe.free() }).then_some(*raw)
+        }));
+        let mut g = STATE.lock().unwrap();
+        let Some(s) = g.as_mut() else { return None };
+        if !namespace_matches(s, a, &mine, &probes) {
+            continue;
+        }
+        if s.resetting.contains_key(&a) {
+            return Some(crate::util::E_FAIL);
+        }
+        let current = s.cur.get(&a).copied().unwrap_or(a);
+        if !s.backings.contains_key(&current) || free.contains(&current) {
+            if current == a {
+                let retired = s.backings.get_mut(&current)
+                    .map(|backing| backing.marks.drain().map(|(_, (fence, _))| fence).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                drop(g);
+                drop(retired);
+                drop(probes);
+                reclaim_idle_aside(alloc);
+                return None;
+            }
+            let raw = current as *mut c_void;
+            let Some(owner) = ID3D12CommandAllocator::from_raw_borrowed(&raw).cloned() else { return Some(crate::util::E_FAIL) };
+            let token = reserve_reset(s, a).unwrap();
+            let needed = s.backings.get(&current).is_none_or(|backing| !backing.already_reset);
+            break ResetClaim { alloc: a, current, token, mine, probes, work: ResetWork::Reset { owner, swap: false, needed } };
+        }
+        let Some(&ty) = s.types.get(&a) else { return Some(crate::util::E_FAIL) };
+        if let Some(candidate) = s.aside.get(&a).and_then(|values| values.iter().copied().find(|raw| !s.backings.contains_key(raw) || free.contains(raw))) {
+            let raw = candidate as *mut c_void;
+            let Some(owner) = ID3D12CommandAllocator::from_raw_borrowed(&raw).cloned() else { return Some(crate::util::E_FAIL) };
+            let token = reserve_reset(s, a).unwrap();
+            let needed = s.backings.get(&candidate).is_none_or(|backing| !backing.already_reset);
+            break ResetClaim { alloc: a, current, token, mine, probes, work: ResetWork::Reset { owner, swap: true, needed } };
+        }
+        if take_shared_aside(s, a, ty, &shared, &free) {
+            // Restart so the transferred candidate participates in this namespace's snapshot and
+            // reset token exactly like a spare it had always owned.
+            continue;
+        }
+        let Some(owner) = ID3D12CommandAllocator::from_raw_borrowed(&alloc).cloned() else { return Some(crate::util::E_FAIL) };
+        let token = reserve_reset(s, a).unwrap();
+        break ResetClaim { alloc: a, current, token, mine, probes, work: ResetWork::Create { owner, ty } };
+    };
+
+    let ResetClaim { alloc, current, token, mine, probes, work } = claim;
+    match work {
+        ResetWork::Reset { owner, swap, needed } => {
+            let candidate = owner.as_raw() as usize;
+            let hr = if needed { run_reset(owner.as_raw(), |raw| super::real::reset_pc_allocator(raw)) } else { 0 };
+            let mut retired = Vec::new();
+            let result = {
+                let mut g = STATE.lock().unwrap();
+                let Some(s) = g.as_mut() else { return Some(crate::util::E_FAIL) };
+                if hr >= 0 && commit_reset(s, alloc, current, candidate, token, &mine, &probes, swap, false, &mut retired) {
+                    hr
+                } else {
+                    cancel_reset(s, alloc, token);
+                    if hr < 0 { hr } else { crate::util::E_FAIL }
+                }
+            };
+            drop(retired);
+            drop(owner);
+            if result >= 0 {
+                reclaim_idle_aside(alloc as *mut c_void);
+            }
+            Some(result)
+        }
+        ResetWork::Create { owner, ty } => {
+            let mut dev: Option<ID3D12Device> = None;
+            let made: Result<ID3D12CommandAllocator, HRESULT> = match owner.GetDevice(&mut dev) {
+                Err(error) => Err(error.code().0),
+                Ok(()) => match dev {
+                    Some(dev) => dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE(ty)).map_err(|error| error.code().0),
+                    None => Err(crate::util::E_FAIL),
+                },
+            };
+            let made = match made {
+                Ok(made) => made,
+                Err(error) => {
+                    let mut g = STATE.lock().unwrap();
+                    if let Some(s) = g.as_mut() { cancel_reset(s, alloc, token); }
+                    return Some(error);
+                }
+            };
+            let raw = made.into_raw();
+            if !super::real::is_adopted(raw) {
+                super::real::adopt(raw, super::real::Kind::CommandAllocator);
+            }
+            let mut retired = Vec::new();
+            let committed = {
+                let mut g = STATE.lock().unwrap();
+                g.as_mut().is_some_and(|s| commit_reset(s, alloc, current, raw as usize, token, &mine, &probes, true, true, &mut retired))
+            };
+            drop(retired);
+            drop(owner);
+            if committed {
+                reclaim_idle_aside(alloc as *mut c_void);
+                Some(0)
+            } else {
+                drop(ID3D12CommandAllocator::from_raw(raw));
+                Some(crate::util::E_FAIL)
+            }
+        }
+    }
+}
+
+fn commit_reset(
+    s: &mut State,
+    alloc: usize,
+    current: usize,
+    candidate: usize,
+    token: u64,
+    mine: &[usize],
+    probes: &[BackingProbe],
+    swap: bool,
+    created: bool,
+    retired: &mut Vec<ID3D12Fence>,
+) -> bool {
+    if s.resetting.get(&alloc) != Some(&token) || !namespace_matches(s, alloc, mine, probes) {
+        cancel_reset(s, alloc, token);
+        return false;
+    }
+    if swap && !created {
+        let Some(position) = s.aside.get(&alloc).and_then(|values| values.iter().position(|raw| *raw == candidate)) else {
+            cancel_reset(s, alloc, token);
+            return false;
+        };
+        s.aside.get_mut(&alloc).unwrap().remove(position);
+    }
+    if let Some(backing) = s.backings.get_mut(&candidate) {
+        retired.extend(backing.marks.drain().map(|(_, (fence, _))| fence));
+        backing.already_reset = true;
+        backing.idle_since = None;
+    }
+    if !swap {
+        cancel_reset(s, alloc, token);
+        return true;
+    }
+    s.aside.entry(alloc).or_default().push(current);
+    s.cur.insert(alloc, candidate);
+    if created { s.made += 1; }
+    s.swaps += 1;
+    cancel_reset(s, alloc, token);
+    if s.swaps.is_power_of_two() {
+        let aside: usize = s.aside.values().map(|v| v.len()).sum();
+        crate::xlog_info!(
+            "D3D12.X: {} allocator resets so far with recordings still held or on the GPU – another PC allocator took its place ({} made, {aside} put aside now)",
+            s.swaps,
+            s.made
+        );
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests;

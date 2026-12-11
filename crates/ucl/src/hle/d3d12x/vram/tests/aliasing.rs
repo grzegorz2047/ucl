@@ -1,0 +1,373 @@
+use super::*;
+
+#[test]
+fn parse_alias_invalidate_defaults_on_and_honors_kill_switch() {
+    assert!(parse_alias_invalidate(None));
+    assert!(parse_alias_invalidate(Some("")));
+    assert!(parse_alias_invalidate(Some("1")));
+    assert!(parse_alias_invalidate(Some("true")));
+    assert!(!parse_alias_invalidate(Some("0")));
+    assert!(!parse_alias_invalidate(Some(" 0 ")));
+    assert!(!parse_alias_invalidate(Some("false")));
+    assert!(!parse_alias_invalidate(Some("OFF")));
+}
+
+#[test]
+fn remap_log_coalesces_tracks_cursors_and_signals_overflow() {
+    let mut log = RemapLog::new(3);
+    assert_eq!(log.since(0), RemapDelta::None);
+
+    // Adjacent/unaligned ranges coalesce onto 64 KiB page boundaries.
+    let s1 = log.push_ranges(&[(0x10_1000, 0x10_4000), (0x11_0000, 0x12_0000)]).unwrap();
+    assert_eq!(s1, 1);
+    let d1 = log.since(0);
+    assert_eq!(d1, RemapDelta::Ranges(vec![(0x10_0000, 0x12_0000)], 1));
+    assert!(d1.overlaps(Some((0x11_0000, 0x13_0000))));
+    assert!(!d1.overlaps(Some((0x12_0000, 0x13_0000))));
+    assert!(!d1.overlaps(Some((0x0f_0000, 0x10_0000))));
+    assert_eq!(log.since(s1), RemapDelta::None);
+
+    // Independent second device cursor at s1 sees only later remaps.
+    let s2 = log.push_ranges(&[(0x40_0000, 0x41_0000)]).unwrap();
+    let s3 = log.push_ranges(&[(0x50_0000, 0x51_0000)]).unwrap();
+    assert_eq!(log.since(s1), RemapDelta::Ranges(vec![(0x40_0000, 0x41_0000), (0x50_0000, 0x51_0000)], s3));
+    assert_eq!(log.since(s2), RemapDelta::Ranges(vec![(0x50_0000, 0x51_0000)], s3));
+
+    // Exceeding capacity (3) evicts s1 and forces cursor 0 into lossless Overflow while cursor s1 stays exact.
+    let s4 = log.push_ranges(&[(0x60_0000, 0x61_0000)]).unwrap();
+    assert_eq!(log.since(0), RemapDelta::Overflow(s4));
+    assert!(log.since(0).overlaps(Some((0x99_0000, 0x9a_0000))));
+    assert!(!log.since(0).overlaps(None));
+    assert_eq!(
+        log.since(s1),
+        RemapDelta::Ranges(vec![(0x40_0000, 0x41_0000), (0x50_0000, 0x51_0000), (0x60_0000, 0x61_0000)], s4)
+    );
+}
+
+#[test]
+fn coalesce_page_ranges_sorts_dedups_and_merges_adjacent_pages() {
+    assert!(coalesce_page_ranges(&[]).is_empty());
+    assert_eq!(
+        coalesce_page_ranges(&[0x30_0000, 0x10_0000, 0x20_0000, 0x10_0000, 0x11_0000]),
+        vec![(0x10_0000, 0x12_0000), (0x20_0000, 0x21_0000), (0x30_0000, 0x31_0000)]
+    );
+    assert_eq!(
+        coalesce_page_ranges(&[0x12_0000, 0x10_0000, 0x11_0000]),
+        vec![(0x10_0000, 0x13_0000)]
+    );
+}
+
+#[test]
+fn rebind_owned_keys_rebinds_changed_tiles_shares_existing_and_releases_old() {
+    let now = Instant::now();
+    let mut pool = TilePool::new();
+    pool.add_heap_at(0, 8, false);
+    let mut pages = HashMap::new();
+    // Initial binding: target uses [H1, H2]; another target already holds H3 (tile (0, 2)).
+    let initial = pool.take_batch(3, None, false, now, 8, || None).unwrap();
+    let (h1, h2, h3, h4) = (0x10_0000usize, 0x11_0000usize, 0x20_0000usize, 0x30_0000usize);
+    pages.insert(h1, Page { tile: initial[0], users: 1, idle_since: None });
+    pages.insert(h2, Page { tile: initial[1], users: 1, idle_since: None });
+    pages.insert(h3, Page { tile: initial[2], users: 1, idle_since: Some(now) });
+    let mut used = vec![h1, h2];
+
+    // Identical keys -> Unchanged, zero tiles allocated.
+    let free_before = pool.free_total;
+    assert_eq!(
+        rebind_owned_keys(&mut used, &[h1, h2], &mut pages, &mut pool, 8, now, || Err(false)),
+        RebindRangeOutcome::Unchanged
+    );
+    assert_eq!(pool.free_total, free_before);
+
+    // Remap tile 0 -> existing H3 (shared!) and tile 1 -> brand-new H4 (fresh pool tile).
+    let out = rebind_owned_keys(&mut used, &[h3, h4], &mut pages, &mut pool, 8, now, || Err(false));
+    let RebindRangeOutcome::Rebound { tiles, released, changed_tiles } = out else {
+        panic!("expected Rebound, got {out:?}");
+    };
+    assert_eq!(changed_tiles, 2);
+    assert_eq!(used, vec![h3, h4]);
+    assert_eq!(released, vec![h1, h2]);
+    assert_eq!(tiles[0], initial[2], "tile 0 must alias H3's existing VRAM tile");
+    assert_ne!(tiles[1], initial[1], "tile 1 must receive a fresh VRAM tile for H4");
+    assert_eq!(pages[&h3].users, 2);
+    assert_eq!(pages[&h3].idle_since, None, "reused idle page must clear idle_since");
+    assert_eq!(pages[&h4].users, 1);
+    assert_eq!(pool.free_total, free_before - 1, "only 1 new tile allocated for H4");
+}
+
+#[test]
+fn rebind_owned_keys_handles_duplicates_swaps_and_budget_rollback() {
+    let now = Instant::now();
+    let mut pool = TilePool::new();
+    pool.add_heap_at(0, 4, false);
+    let mut pages = HashMap::new();
+    let init = pool.take_batch(2, None, false, now, 4, || None).unwrap();
+    let (h1, h2, h3, h4, h5) = (0x10_0000usize, 0x11_0000, 0x12_0000, 0x13_0000, 0x14_0000);
+    pages.insert(h1, Page { tile: init[0], users: 1, idle_since: None });
+    pages.insert(h2, Page { tile: init[1], users: 1, idle_since: None });
+    let mut used = vec![h1, h2];
+
+    // 1. Swap [H1, H2] -> [H2, H1]: needs 0 fresh tiles, increments both before caller releases old.
+    let out = rebind_owned_keys(&mut used, &[h2, h1], &mut pages, &mut pool, 4, now, || Err(false));
+    let RebindRangeOutcome::Rebound { tiles, released, changed_tiles } = out else {
+        panic!("expected Rebound, got {out:?}");
+    };
+    assert_eq!(changed_tiles, 2);
+    assert_eq!(used, vec![h2, h1]);
+    assert_eq!(tiles, vec![init[1], init[0]]);
+    assert_eq!(released, vec![h1, h2]);
+    assert_eq!((pages[&h1].users, pages[&h2].users), (2, 2));
+    // Simulate caller's release_tiles on released old keys.
+    for k in released {
+        pages.get_mut(&k).unwrap().users -= 1;
+    }
+    assert_eq!((pages[&h1].users, pages[&h2].users), (1, 1));
+
+    // 2. Broadcast duplicate [H2, H1] -> [H3, H3]: allocates only ONE fresh tile for H3 with users=2.
+    let free_before = pool.free_total;
+    let out = rebind_owned_keys(&mut used, &[h3, h3], &mut pages, &mut pool, 4, now, || Err(false));
+    let RebindRangeOutcome::Rebound { tiles, released, changed_tiles } = out else {
+        panic!("expected Rebound, got {out:?}");
+    };
+    assert_eq!(changed_tiles, 2);
+    assert_eq!(tiles[0], tiles[1], "broadcast duplicate keys must map to the same tile");
+    assert_eq!(pages[&h3].users, 2);
+    assert_eq!(pool.free_total, free_before - 1);
+    assert_eq!(released, vec![h2, h1]);
+
+    // 3. Budget refusal when missing keys (2: H4, H5) exceed remaining pool (1) rolls back untouched.
+    assert_eq!(pool.free_total, 1);
+    let before_used = used.clone();
+    let out = rebind_owned_keys(&mut used, &[h4, h5], &mut pages, &mut pool, 4, now, || Err(true));
+    assert_eq!(out, RebindRangeOutcome::RefusedBudget);
+    assert_eq!(used, before_used, "budget refusal must not mutate used keys");
+    assert!(!pages.contains_key(&h4) && !pages.contains_key(&h5));
+    assert_eq!(pool.free_total, 1, "budget refusal must return taken tiles untouched");
+}
+
+#[test]
+fn alias_invalidate_kill_switch_suppresses_remap_recording() {
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let seq0 = current_remap_seq();
+    {
+        let _off = set_alias_invalidate_for_test(false);
+        note_physical_remap_pages(&[0x50_0000, 0x51_0000]);
+        note_physical_remap_ranges(&[(0x50_0000, 0x52_0000)]);
+        assert_eq!(current_remap_seq(), seq0, "UCL_VRAM_ALIAS_INVALIDATE=0 must suppress remap log");
+    }
+    {
+        let _on = set_alias_invalidate_for_test(true);
+        note_physical_remap_pages(&[0x50_0000, 0x51_0000]);
+        let delta = physical_remaps_since(seq0);
+        assert!(delta.overlaps(Some((0x50_0000, 0x52_0000))));
+        assert!(!delta.overlaps(Some((0x52_0000, 0x53_0000))));
+    }
+}
+
+#[test]
+fn copy_page_mappings_and_physical_page_remaps_notify_vram_and_resolve_homes() {
+    use crate::hle::kernelx::{self, mirrors};
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _on = set_alias_invalidate_for_test(true);
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let size = 223 * PAGE;
+        let cpu = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
+        let gpu = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
+        assert!(cpu != 0 && gpu != 0);
+        struct ViewCleanup(usize, usize);
+        impl Drop for ViewCleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    mirrors::released(self.0);
+                    VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+                    VirtualFree(self.1 as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        mirrors::reserved(cpu, size, 0x2040_2000, 0x04);
+        assert!(mirrors::reserved(gpu, size, 0x2040_2000, 0x801));
+        let _views = ViewCleanup(cpu, gpu);
+
+        let (mut n, mut phys) = (2usize, [0usize; 2]);
+        assert_eq!(kernelx::AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, phys.as_mut_ptr()), 1);
+        struct PhysCleanup([usize; 2]);
+        impl Drop for PhysCleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = kernelx::FreeTitlePhysicalPages(std::ptr::null_mut(), 2, self.0.as_mut_ptr());
+                }
+            }
+        }
+        let _phys_cleanup = PhysCleanup(phys);
+
+        let seq_before_map = current_remap_seq();
+        let home = kernelx::MapTitlePhysicalPages(std::ptr::null_mut(), 2, 0, 4, phys.as_mut_ptr()) as usize;
+        assert_ne!(home, 0);
+        assert!(
+            physical_remaps_since(seq_before_map).overlaps(Some((home, home + 2 * PAGE))),
+            "MapTitlePhysicalPages must publish changed VA range to vram remap log"
+        );
+
+        // Before CopyPageMappingsBatchX, GPU view resolves to CPU view.
+        assert_eq!(
+            kernelx::resolve_title_page_homes_for(gpu, cpu, 2),
+            vec![cpu, cpu + PAGE]
+        );
+
+        // CopyPageMappingsBatchX maps gpu + PAGE to pool page 0 (home).
+        let seq_before_batch = current_remap_seq();
+        let ranges: [[u32; 3]; 1] = [[0, 0, 1]];
+        let batch = [(gpu + PAGE) as u64, 1, ranges.as_ptr() as u64];
+        assert!(mirrors::apply_batches(1, batch.as_ptr() as usize, home, 2).is_some());
+        assert!(
+            physical_remaps_since(seq_before_batch).overlaps(Some((gpu + PAGE, gpu + 2 * PAGE))),
+            "CopyPageMappingsBatchX must notify vram remap log"
+        );
+        assert_eq!(
+            kernelx::resolve_title_page_homes_for(gpu, cpu, 2),
+            vec![cpu, home],
+            "mapped GPU-view page must resolve to its physical page home"
+        );
+
+        // Reassign gpu + PAGE to pool page 1 (home + PAGE), then unmap it (kind = 2).
+        let seq_before_swap = current_remap_seq();
+        let ranges2: [[u32; 3]; 1] = [[0, 1, 1]];
+        let batch2 = [(gpu + PAGE) as u64, 1, ranges2.as_ptr() as u64];
+        assert!(mirrors::apply_batches(1, batch2.as_ptr() as usize, home, 2).is_some());
+        assert!(physical_remaps_since(seq_before_swap).overlaps(Some((gpu + PAGE, gpu + 2 * PAGE))));
+        assert_eq!(kernelx::resolve_title_page_homes_for(gpu, cpu, 2), vec![cpu, home + PAGE]);
+
+        let ranges3: [[u32; 3]; 1] = [[2, 0, 1]];
+        let batch3 = [(gpu + PAGE) as u64, 1, ranges3.as_ptr() as u64];
+        assert!(mirrors::apply_batches(1, batch3.as_ptr() as usize, home, 2).is_some());
+        assert_eq!(
+            kernelx::resolve_title_page_homes_for(gpu, cpu, 2),
+            vec![cpu, gpu + PAGE],
+            "unmapped GPU-view page must stay distinct from CPU view"
+        );
+    }
+}
+
+#[test]
+fn held_unmap_rebind_and_materialized_ranges_refresh_placements_after_pre_bind_remap() {
+    use super::super::super::placements::{self, Backing, Kind};
+
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _on = set_alias_invalidate_for_test(true);
+
+    // 1. Cancelled HeldUnmap triggers rebind when either phys_dirty is set or an undrained remap
+    //    advanced current_remap_seq past the device cursor (and never when kill-switched off).
+    assert!(should_rebind_cancelled_held_unmap(true, true, 5, 5));
+    assert!(should_rebind_cancelled_held_unmap(true, false, 6, 5));
+    assert!(!should_rebind_cancelled_held_unmap(true, false, 5, 5));
+    assert!(!should_rebind_cancelled_held_unmap(false, true, 6, 5));
+
+    // 2. Newly bound physical keys coalesce into placement-range updates only when enabled & non-empty.
+    assert_eq!(
+        remapped_ranges_for_keys(true, 0x1234, &[0x20_0000, 0x21_0000, 0x30_0000]),
+        Some((0x1234, vec![(0x20_0000, 0x22_0000), (0x30_0000, 0x31_0000)])),
+    );
+    assert_eq!(remapped_ranges_for_keys(true, 0x1234, &[]), None);
+    assert_eq!(remapped_ranges_for_keys(false, 0x1234, &[0x20_0000]), None);
+
+    // 3. Lazy-level physical-range helper resolves owned pages and returns None for zero-page targets.
+    assert_eq!(
+        resolve_target_physical_ranges(0x40_0000, 0x40_0000, Some(2 * PAGE as u64), 2),
+        Some(vec![(0x40_0000, 0x42_0000)]),
+    );
+    assert_eq!(resolve_target_physical_ranges(0x40_0000, 0x40_0000, Some(0), 0), None);
+
+    // 4. End-to-end: deferred placeholder registered on H1, remapped to H2 before materialization,
+    //    then `publish_materialized_physical_ranges` updates `placements::REGISTRY` in place.
+    unsafe extern "system" fn add_ref(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn release(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn get_device(_: *mut c_void, _: *const windows_sys::core::GUID, out: *mut *mut c_void) -> i32 {
+        if !out.is_null() {
+            *out = std::ptr::null_mut();
+        }
+        0x8000_4005u32 as i32
+    }
+    let mut vt = [0usize; 16];
+    vt[1] = add_ref as usize;
+    vt[2] = release as usize;
+    vt[7] = get_device as usize;
+    let fake_placeholder = vt.as_ptr();
+    let fake_old_probe = vt.as_ptr();
+    let fake_new_probe = vt.as_ptr();
+    let placeholder_raw = (&fake_placeholder as *const *const usize) as usize;
+    let old_probe_raw = (&fake_old_probe as *const *const usize) as usize;
+    let new_probe_raw = (&fake_new_probe as *const *const usize) as usize;
+
+    let dev_tag = 0x7E57_B601usize;
+    let va_placeholder = 0x70_0000_0000usize;
+    let va_old_probe = 0x70_3000_0000usize;
+    let va_new_probe = 0x70_4000_0000usize;
+    let h1 = 0x70_1000_0000usize;
+    let h2 = 0x70_2000_0000usize;
+    let desc = D3D12_RESOURCE_DESC { Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, ..Default::default() };
+
+    struct PlacementCleanup(Vec<usize>);
+    impl Drop for PlacementCleanup {
+        fn drop(&mut self) {
+            for res in &self.0 {
+                placements::gone(*res);
+            }
+        }
+    }
+    // Remove placeholder first on unwind so newer probes never trigger map_again on it.
+    let _cleanup = PlacementCleanup(vec![placeholder_raw, old_probe_raw, new_probe_raw]);
+
+    let victims0 = placements::placed_with_raw(
+        placeholder_raw,
+        h1,
+        va_placeholder,
+        (h1, h1 + 2 * PAGE),
+        Backing::Pages(dev_tag),
+        Kind::Target,
+        &desc,
+    );
+    assert!(victims0.is_empty());
+    assert_eq!(placements::physical_ranges_of_for_test(placeholder_raw), Some(vec![(h1, h1 + 2 * PAGE)]));
+
+    // Non-reserved materialization fallback must not rewrite placement ranges.
+    publish_materialized_physical_ranges(false, placeholder_raw, Some(vec![(h2, h2 + 2 * PAGE)]));
+    assert_eq!(placements::physical_ranges_of_for_test(placeholder_raw), Some(vec![(h1, h1 + 2 * PAGE)]));
+
+    // Reserved materialization refreshes physical-home ranges to H2 in place.
+    publish_materialized_physical_ranges(true, placeholder_raw, Some(vec![(h2, h2 + 2 * PAGE)]));
+    assert_eq!(placements::physical_ranges_of_for_test(placeholder_raw), Some(vec![(h2, h2 + 2 * PAGE)]));
+
+    // Probing OLD physical home H1 at a distinct VA must NOT supersede placeholder.
+    let victims_old = placements::placed_with_raw(
+        old_probe_raw,
+        h1,
+        va_old_probe,
+        (h1, h1 + PAGE),
+        Backing::Pages(dev_tag),
+        Kind::Sampled,
+        &desc,
+    );
+    assert!(victims_old.is_empty(), "old physical home H1 must not supersede remapped materialized target");
+    assert!(!placements::is_superseded(placeholder_raw));
+
+    // Probing NEW physical home H2 at a distinct VA MUST detect overlap (and supersede when retire is active).
+    let victims_new = placements::placed_with_raw(
+        new_probe_raw,
+        h2,
+        va_new_probe,
+        (h2, h2 + PAGE),
+        Backing::Pages(dev_tag),
+        Kind::Sampled,
+        &desc,
+    );
+    assert!(
+        victims_new.iter().any(|v| v.as_raw() as usize == placeholder_raw),
+        "new physical home H2 must return remapped placeholder as superseded victim",
+    );
+    assert!(placements::is_superseded(placeholder_raw), "new physical home H2 must supersede remapped materialized target");
+}

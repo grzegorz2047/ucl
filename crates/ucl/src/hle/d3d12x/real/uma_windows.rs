@@ -1,0 +1,486 @@
+//! The windows of unified memory on the GPU: their heaps, buffers and addresses.
+use super::*;
+
+/// Each UMA window as one D3D12 buffer (placed in a heap opened over the process memory):
+/// `mem`, `mem1`.. of recompiled shaders. (buffer, GPU VA) per window, kept for the process
+/// lifetime.
+pub(super) static UMA_BUFFER: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// the committed UMA windows opened as D3D12 heaps (indexed by window `k`; `None` for sparse windows)
+/// Window heaps for `CreatePlacedResource` inside coherent UMA windows: for each window `k`,
+/// contiguous `(seg_offset, seg_len, heap_raw)` segments (1 entry for single-heap windows, N for
+/// `UCL_UMA_DRIVER=mixed:...`).
+static UMA_HEAPS: Mutex<Vec<Vec<(usize, usize, usize)>>> = Mutex::new(Vec::new());
+/// Coherent UMA bytes counted by DXGI for the device that opened them: `(device_raw, non_local, local)`.
+/// Shadowed windows are omitted because their CPU and GPU allocations are separate.
+static UMA_DXGI_BYTES: Mutex<(usize, u64, u64)> = Mutex::new((0, 0, 0));
+
+/// Coherent UMA bytes counted by DXGI for `device`: `(non_local, local)`.
+/// Never initializes the UMA region.
+pub(in crate::hle::d3d12x) fn uma_dxgi_bytes_for(device: usize) -> (u64, u64) {
+    let &(dev, non_local, local) = &*UMA_DXGI_BYTES.lock().unwrap();
+    if dev == device && device != 0 { (non_local, local) } else { (0, 0) }
+}
+
+pub(super) fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize, usize)> {
+    let g = UMA_HEAPS.lock().unwrap();
+    let segs = g.get(k)?;
+    for &(seg_off, seg_len, heap_raw) in segs {
+        if offset >= seg_off && offset.saturating_add(len) <= seg_off.saturating_add(seg_len) {
+            return Some((heap_raw, offset - seg_off));
+        }
+    }
+    None
+}
+/// console buffers placed in unified memory: resource → (address, bytes)
+/// address, bytes, whether UCL allocated the memory (not: the title's own, CreatePlacedResourceX)
+type UmaBuffer = (usize, usize, bool);
+pub(super) static UMA_BUFFERS: Mutex<Option<HashMap<usize, UmaBuffer>>> = Mutex::new(None);
+
+/// Where a console-created buffer lives in unified memory (its console GPU address).
+pub fn console_buffer(res: usize) -> Option<(usize, usize)> {
+    UMA_BUFFERS.lock().unwrap().as_ref()?.get(&res).map(|&(p, n, _)| (p, n))
+}
+
+/// Where the live console buffers are in unified memory: (address, bytes).
+pub(crate) fn console_buffer_ranges() -> Vec<(usize, usize)> {
+    UMA_BUFFERS.lock().unwrap().as_ref().map_or_else(Vec::new, |m| m.values().map(|&(p, n, _)| (p, n)).collect())
+}
+
+/// Number of live console buffers in unified memory.
+pub fn console_buffers() -> usize {
+    UMA_BUFFERS.lock().unwrap().as_ref().map_or(0, |m| m.len())
+}
+
+/// Non-blocking check whether any live console buffer in unified memory overlaps `[va, va + bytes)`.
+/// Returns `None` if `UMA_BUFFERS` is contended so callers can fall back conservatively without waiting.
+pub(in crate::hle::d3d12x) fn try_any_console_buffer_overlaps_va(va: usize, bytes: usize) -> Option<bool> {
+    if bytes == 0 {
+        return Some(false);
+    }
+    let end = va.saturating_add(bytes);
+    let g = UMA_BUFFERS.try_lock().ok()?;
+    let overlaps = g.as_ref().is_some_and(|m| {
+        m.values().any(|&(p, n, _)| n > 0 && p < end && p.saturating_add(n) > va)
+    });
+    Some(overlaps)
+}
+
+/// Non-blocking check whether any live console buffer other than `exclude` overlaps `[va, va + bytes)`.
+/// Returns `None` if `UMA_BUFFERS` is contended.
+pub(in crate::hle::d3d12x) fn try_any_other_console_buffer_overlaps_va(
+    va: usize,
+    bytes: usize,
+    exclude: usize,
+) -> Option<bool> {
+    if bytes == 0 {
+        return Some(false);
+    }
+    let end = va.saturating_add(bytes);
+    let g = UMA_BUFFERS.try_lock().ok()?;
+    let overlaps = g.as_ref().is_some_and(|m| {
+        m.iter().any(|(&res, &(p, n, _))| res != exclude && n > 0 && p < end && p.saturating_add(n) > va)
+    });
+    Some(overlaps)
+}
+
+/// Non-blocking lookup of live console buffers overlapping `[va, va + bytes)`: returns `Some(Ok(None))`
+/// when none overlap, `Some(Ok(Some(res)))` when at most one overlaps, `Some(Err(()))` when multiple
+/// distinct console buffers alias the range, or `None` on lock contention.
+pub(in crate::hle::d3d12x) fn try_unique_console_buffer_at_va(
+    va: usize,
+    bytes: usize,
+) -> Option<Result<Option<usize>, ()>> {
+    if bytes == 0 {
+        return Some(Ok(None));
+    }
+    let end = va.saturating_add(bytes);
+    let g = UMA_BUFFERS.try_lock().ok()?;
+    let mut found: Option<usize> = None;
+    if let Some(m) = g.as_ref() {
+        for (&res, &(p, n, _)) in m {
+            if n > 0 && p < end && p.saturating_add(n) > va {
+                if found.is_some() {
+                    return Some(Err(()));
+                }
+                found = Some(res);
+            }
+        }
+    }
+    Some(Ok(found))
+}
+pub(super) static UMA_ERROR: Mutex<String> = Mutex::new(String::new());
+
+/// GPU virtual address of the unified memory buffer of window 0 (0: not available).
+pub fn uma_gpu_va() -> u64 {
+    uma_window_vas().first().copied().unwrap_or(0)
+}
+
+/// GPU virtual addresses of the UMA window buffers (`u2`, `u3`.. of the shader ABI).
+pub fn uma_window_vas() -> Vec<u64> {
+    UMA_BUFFER.lock().map(|g| g.iter().map(|b| b.1).collect()).unwrap_or_default()
+}
+
+/// the windows' addresses again, for what asks for every draw and dispatch (0: no such window);
+/// one for each window of the widest layout (16: a GPU view at window 8 or past had no PC address)
+pub(super) static UMA_WINDOW_VAS: [AtomicU64; crate::gpu::uma::MAX_HEAP_WINDOWS] = [const { AtomicU64::new(0) }; crate::gpu::uma::MAX_HEAP_WINDOWS];
+/// how many there are
+static UMA_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `uma_window_vas()[k]`, without its lock (None when unmaterialized / 0).
+pub(in crate::hle::d3d12x) fn uma_window_va(k: usize) -> Option<u64> {
+    (k < UMA_WINDOWS.load(Ordering::Acquire))
+        .then(|| UMA_WINDOW_VAS[k].load(Ordering::Acquire))
+        .filter(|&va| va != 0)
+}
+
+fn set_uma_windows(bufs: Vec<(usize, u64)>) {
+    UMA_WINDOWS.store(0, Ordering::Release);
+    for (k, at) in UMA_WINDOW_VAS.iter().enumerate() {
+        at.store(bufs.get(k).map_or(0, |b| b.1), Ordering::Release);
+    }
+    UMA_WINDOWS.store(bufs.len().min(UMA_WINDOW_VAS.len()), Ordering::Release);
+    *UMA_BUFFER.lock().unwrap() = bufs;
+}
+
+/// Publish a lazily materialized sparse/view window `k` into `UMA_BUFFER` and `UMA_WINDOW_VAS`.
+/// Returns `false` if slot `k` is out of range or already populated (caller releases `buf_raw`).
+pub(in crate::hle::d3d12x) fn set_uma_window(k: usize, buf_raw: usize, va: u64) -> bool {
+    let mut guard = UMA_BUFFER.lock().unwrap();
+    let Some(slot) = guard.get_mut(k) else { return false };
+    if slot.0 != 0 {
+        return false;
+    }
+    *slot = (buf_raw, va);
+    if let Some(at) = UMA_WINDOW_VAS.get(k) {
+        at.store(va, Ordering::Release);
+    }
+    true
+}
+
+/// The window buffer holding `len` bytes at UMA address `p`, and their offset in it. Not for a
+/// view window: what the lists' memory operations write is read back to the CPU at its own
+/// address (`sparse::readback_after_execute`), and a GPU view has no CPU memory there.
+pub(in crate::hle::d3d12x) fn uma_window_buffer(p: usize, len: usize) -> Option<(usize, u64)> {
+    let u = crate::gpu::uma::get()?;
+    let k = u.window_of(p).filter(|&k| !u.is_view_window(k))?;
+    let base = u.window(k).0;
+    let size = u.buffer_size(k);
+    if p - base + len > size {
+        return None;
+    }
+    let mut raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
+    if raw == 0 && u.is_sparse_window(k) && u.is_title_address(p) && unsafe { super::super::sparse::ensure_window(k) } {
+        raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
+    }
+    (raw != 0).then_some((raw, (p - base) as u64))
+}
+
+/// `uma_window_buffer`, and a view window's buffer too: for a caller that hands the range to
+/// the GPU only, or reads and writes it on the CPU at `view_want::cpu` of the address (the CPU
+/// cannot touch a GPU view), and that has asked for its tiles (`view_want::want`).
+pub(in crate::hle::d3d12x) fn uma_window_buffer_gpu(p: usize, len: usize) -> Option<(usize, u64)> {
+    let u = crate::gpu::uma::get()?;
+    let k = u.window_of(p)?;
+    let base = u.window(k).0;
+    let size = u.buffer_size(k);
+    if p - base + len > size {
+        return None;
+    }
+    let mut raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
+    if raw == 0 && (u.is_sparse_window(k) || u.is_view_window(k)) && u.is_title_address(p) && unsafe { super::super::sparse::ensure_window(k) } {
+        raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
+    }
+    (raw != 0).then_some((raw, (p - base) as u64))
+}
+
+/// GPU virtual address of a UMA address (None: not in UMA or not open on the GPU).
+pub fn uma_va_of(p: usize) -> Option<u64> {
+    let u = crate::gpu::uma::get()?;
+    let k = u.window_of(p)?;
+    let base = u.window(k).0;
+    let off = p - base;
+    let buf_size = u.buffer_size(k);
+    if off >= buf_size {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if u.is_view_window(k) && !WARNED.swap(true, Ordering::AcqRel) {
+            crate::xlog_warn!(
+                "D3D12.X: GPU-view address {p:#x} (window {k} offset {} MiB) exceeds view buffer cap {} MiB (raise UCL_VIEW_WINDOW_MB)",
+                off >> 20,
+                buf_size >> 20
+            );
+        }
+        return None;
+    }
+    let w = uma_window_va(k).or_else(|| {
+        ((u.is_sparse_window(k) || u.is_view_window(k)) && u.is_title_address(p) && unsafe { super::super::sparse::ensure_window(k) })
+            .then(|| uma_window_va(k))
+            .flatten()
+    })?;
+    Some(w + off as u64)
+}
+
+/// What the start-up check of the coherent UMA windows found (`check_uma_import`): empty – not
+/// run, "ok …", "off (UCL_UMA_CHECK=0)", or why the GPU does not see the CPU's writes.
+pub(super) static UMA_IMPORT_CHECK: Mutex<String> = Mutex::new(String::new());
+
+/// A word the CPU writes into each coherent window, read back by a GPU copy. The windows are
+/// imported as heaps (`OpenExistingHeapFromAddress`), and a runtime that cannot import them may
+/// still succeed with memory of its own: vkd3d-proton under a Wine without `userfaultfd` write
+/// watches (#175). The GPU then reads zeros where the title wrote, and nothing else says so.
+/// Off with `UCL_UMA_CHECK=0`.
+unsafe fn check_uma_import(device: &ID3D12Device, u: &crate::gpu::uma::Uma, bufs: &[(usize, u64)]) -> Result<String, String> {
+    let t0 = std::time::Instant::now();
+    let wins: Vec<usize> = (0..bufs.len()).filter(|&k| u.is_committed_window(k) && bufs[k].0 != 0).collect();
+    if wins.is_empty() {
+        return Ok("no coherent window".into());
+    }
+    let queue: ID3D12CommandQueue = super::super::title_textures::own_work(|| {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+    })
+    .map_err(|e| format!("check not run: queue: {e}"))?;
+    let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| format!("check not run: allocator: {e}"))?;
+    let list: ID3D12GraphicsCommandList =
+        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| format!("check not run: list: {e}"))?;
+    let _marker_guard = super::super::submit_markers::UclListGuard::new(list.as_raw());
+    super::super::submit_markers::begin_ucl_list(device, &list, "uma-check");
+    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("check not run: fence: {e}"))?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut readback: Option<ID3D12Resource> = None;
+    device
+        .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+        .map_err(|e| format!("check not run: readback buffer: {e}"))?;
+    let readback = readback.ok_or("check not run: readback buffer")?;
+    // a block of the window's own (title data is not touched), one word per window
+    let mut probes = Vec::new();
+    for (i, &k) in wins.iter().take(64).enumerate() {
+        let Some(p) = u.alloc_in(k, 4, 0) else { continue };
+        let canary = 0x5843_4C00 | k as u32; // "UCL" + the window
+        std::ptr::write_volatile(p as *mut u32, canary);
+        if let Some(src) = ID3D12Resource::from_raw_borrowed(&(bufs[k].0 as *mut c_void)) {
+            list.CopyBufferRegion(&readback, 4 * i as u64, src, (p as usize - u.window(k).0) as u64, 4);
+        }
+        probes.push((k, i, p as usize, canary));
+    }
+    let run = || -> Result<Vec<u32>, String> {
+        super::super::submit_markers::close_ucl_list(&list, super::super::submit_markers::OpKind::Copy)
+            .map_err(|e| format!("check not run: Close: {e}"))?;
+        let cmd: ID3D12CommandList = list.cast().map_err(|e| e.to_string())?;
+        native_queue_execute(&queue, &cmd);
+        native_queue_signal(&queue, &fence, 1).map_err(|e| format!("check not run: Signal: {e}"))?;
+        crate::gpu::fence::wait(&fence, 1, device, None, 2000).map_err(|e| format!("check not run: {e}"))?;
+        let mut m = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut m)).map_err(|e| format!("check not run: Map: {e}"))?;
+        let got = std::slice::from_raw_parts(m as *const u32, 64).to_vec();
+        readback.Unmap(0, None);
+        Ok(got)
+    };
+    let got = match run() {
+        Ok(got) => got,
+        Err(e) => {
+            // The copy may still be running: what it uses stays (a few KiB, once). Released under
+            // the GPU, vkd3d-proton frees it at once and the GPU faults (RADV: page faults, then a
+            // ring timeout) – a slow first use of the imported window is enough to get here.
+            std::mem::forget((queue, alloc, list, fence, readback));
+            return Err(e);
+        }
+    };
+    for &(_, _, p, _) in &probes {
+        u.free(p);
+    }
+    let wrong: Vec<String> =
+        probes.iter().filter(|&&(_, i, _, c)| got[i] != c).map(|&(k, i, _, c)| format!("window {k}: wrote {c:#x}, the GPU read {:#x}", got[i])).collect();
+    if !wrong.is_empty() {
+        return Err(format!(
+            "the GPU does not see what the CPU writes to unified memory ({}): the host-memory import fell back to memory of its own (Wine without userfaultfd write watches?); shaders will read zeros or stale data where the title wrote",
+            wrong.join("; ")
+        ));
+    }
+    Ok(format!("ok, {} window(s), {} µs", probes.len(), t0.elapsed().as_micros()))
+}
+
+/// `UCL_UMA_SHADOW`: 1 = the committed windows get GPU copies without asking for a heap over
+/// them (to try the path on a GPU that has `OpenExistingHeapFromAddress`), 0 = never.
+fn shadow_choice() -> Option<bool> {
+    std::env::var("UCL_UMA_SHADOW").ok().map(|v| v != "0")
+}
+
+pub(super) unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
+    let Some(u) = crate::gpu::uma::get() else {
+        *UMA_ERROR.lock().unwrap() = "no UMA region".into();
+        return;
+    };
+    let buffer = |size: usize, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let open = |k: usize| -> Result<Option<ID3D12Heap>, String> {
+        if shadow_choice() == Some(true) {
+            return Ok(None);
+        }
+        let dev3: ID3D12Device3 = device.cast().map_err(|e| format!("ID3D12Device3: {e}"))?;
+        match dev3.OpenExistingHeapFromAddress::<ID3D12Heap>(u.window(k).0 as *const c_void) {
+            Ok(heap) => Ok(Some(heap)),
+            Err(e) if e.code() == windows::Win32::Foundation::E_NOTIMPL && shadow_choice() != Some(false) => {
+                *UMA_ERROR.lock().unwrap() = format!("OpenExistingHeapFromAddress (window {k}): {e}");
+                Ok(None)
+            }
+            Err(e) => Err(format!("OpenExistingHeapFromAddress (window {k}): {e}")),
+        }
+    };
+    let shadow = |k: usize| -> Result<ID3D12Heap, String> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: u.window(k).1 as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        super::super::title_textures::own_work(|| device.CreateHeap(&desc, &mut heap)).map_err(|e| format!("CreateHeap (window {k}, {} MB of video memory): {e}", u.window(k).1 >> 20))?;
+        let heap = heap.ok_or_else(|| "CreateHeap".to_string())?;
+        super::super::residency_priority::set_heap(
+            device,
+            &heap,
+            super::super::residency_priority::ResidencyTier::High,
+        );
+        Ok(heap)
+    };
+    let n = u.shader_windows();
+    let mut bufs: Vec<(usize, u64)> = vec![(0, 0); n];
+    let mut heaps: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n];
+    let mut shadows: Vec<(usize, ID3D12Resource)> = Vec::new();
+    let (mut uma_non_local, mut uma_local) = (0u64, 0u64);
+    for k in 0..n {
+        if !u.is_committed_window(k) {
+            continue;
+        }
+        // on NVIDIA the window becomes a driver CUSTOM write-back L0 heap at its own address: the
+        // GPU's loads and atomics on imported pages are an order of magnitude slower (`uma_driver`)
+        if allow_driver_remap && shadow_choice() != Some(true) && super::super::uma_driver::wanted(device) {
+            let (base, size) = u.window(k);
+            match super::super::uma_driver::remake_window(device, base, size, u.committed_window() == Some(k)) {
+                Ok(remade) => {
+                    u.set_driver_window(k);
+                    let l0 = remade.watched_regions.as_ref().map_or(size, |segs| segs.iter().map(|&(_, l)| l).sum()) as u64;
+                    let l1 = (size as u64).saturating_sub(l0);
+                    uma_non_local = uma_non_local.saturating_add(l0);
+                    uma_local = uma_local.saturating_add(l1);
+                    if let Some(segs) = remade.watched_regions {
+                        crate::gpu::uma::set_driver_watch_segments(k, segs);
+                    }
+                    bufs[k] = (remade.buf_raw, remade.gpu_va);
+                    heaps[k] = remade.heaps;
+                    continue;
+                }
+                Err(e) => crate::xlog_warn!("D3D12.X: coherent window {k} stays imported: {e}"),
+            }
+        }
+        let made = open(k).and_then(|heap| {
+            let shadowed = heap.is_none();
+            let heap = match heap {
+                Some(h) => h,
+                None => shadow(k)?,
+            };
+            let flags = if shadowed { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER };
+            let mut buf: Option<ID3D12Resource> = None;
+            device.CreatePlacedResource(&heap, 0, &buffer(u.window(k).1, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut buf).map_err(|e| format!("CreatePlacedResource: {e}"))?;
+            let buf = buf.ok_or("CreatePlacedResource")?;
+            if shadowed {
+                shadows.push((k, buf.clone()));
+            }
+            let va = buf.GetGPUVirtualAddress();
+            Ok((buf.into_raw() as usize, va, heap.into_raw() as usize, shadowed))
+        });
+        match made {
+            Ok((buf_raw, va, heap_raw, shadowed)) => {
+                bufs[k] = (buf_raw, va);
+                heaps[k] = vec![(0, u.window(k).1, heap_raw)];
+                if !shadowed {
+                    uma_non_local = uma_non_local.saturating_add(u.window(k).1 as u64);
+                }
+            }
+            Err(e) => {
+                crate::xlog_warn!("D3D12.X: UMA not available to the GPU: {e}");
+                *UMA_ERROR.lock().unwrap() = e;
+                return;
+            }
+        }
+    }
+    let check = if !shadows.is_empty() {
+        Ok("not run: the coherent window has a copy in video memory (no host-memory heaps on this D3D12)".into())
+    } else if std::env::var("UCL_UMA_CHECK").is_ok_and(|v| v == "0") {
+        Ok("off (UCL_UMA_CHECK=0)".into())
+    } else {
+        check_uma_import(device, u, &bufs)
+    };
+    match &check {
+        Ok(s) => crate::xlog_info!("D3D12.X: UMA import check: {s}"),
+        Err(e) => crate::xlog_error!("D3D12.X: UMA import check: {e}"),
+    }
+    *UMA_IMPORT_CHECK.lock().unwrap() = check.unwrap_or_else(|e| e);
+    let sparse = super::super::sparse::init(device);
+    for (k, buf_raw, va) in &sparse {
+        if let Some(slot) = bufs.get_mut(*k) {
+            *slot = (*buf_raw, *va);
+        }
+    }
+    let w0_va = bufs.first().map_or(0, |b| b.1);
+    crate::xlog_info!(
+        "D3D12.X: UMA opened ({} sparse VRAM window(s), {} MB coherent window), window 0 buffer at VA {:#x}",
+        sparse.len(),
+        u.size() >> 20,
+        w0_va
+    );
+    *UMA_HEAPS.lock().unwrap() = heaps;
+    *UMA_DXGI_BYTES.lock().unwrap() = (device.as_raw() as usize, uma_non_local, uma_local);
+    for (k, buf) in &shadows {
+        let (base, size) = u.window(*k);
+        u.set_shadowed();
+        if super::super::sparse::shadow_window(device, base, size, buf) {
+            crate::xlog_warn!(
+                "D3D12.X: UMA window {k} is not shared with the GPU ({}) \u{2013} {} MB of video memory at VA {:#x} stand for it: CPU writes are uploaded before each submit, GPU writes read back on Map and after the lists' memory writes",
+                match shadow_choice() {
+                    Some(true) => "UCL_UMA_SHADOW=1",
+                    _ => "OpenExistingHeapFromAddress is not implemented",
+                },
+                size >> 20,
+                bufs[*k].1
+            );
+        } else {
+            crate::xlog_warn!("D3D12.X: UMA window {k} is not shared with the GPU and its copy in video memory is not kept in step");
+        }
+    }
+    // shaders take the windows from the shared descriptor heap (`pso::heap_windows`)
+    if n > 1 && crate::gpu::recomp::pso::heap_windows() {
+        let views: Vec<(usize, usize)> = bufs
+            .iter()
+            .enumerate()
+            .map(|(k, b)| {
+                if b.0 == 0 && super::super::sparse::is_lazy_window(u, k) {
+                    (0, 0)
+                } else {
+                    (b.0, u.buffer_size(k))
+                }
+            })
+            .collect();
+        if super::super::console_heap::set_window_views(device, &views) {
+            crate::xlog_info!("D3D12.X: memory windows from the shared descriptor heap (no per-access switch)");
+        }
+    }
+    set_uma_windows(bufs);
+}

@@ -1,0 +1,1270 @@
+//! Root arguments of console code, bound when it dispatches with a translated pipeline.
+//!
+//! A translated console shader reads its root arguments the console's way (user SGPRs s4…,
+//! the rest from a table at s[0:1]: `console_list::user_data`) and memory through UCL's
+//! shader ABI (u0 io, u1 res, u2… unified memory). So on a command list of console code the
+//! compute root signature and root arguments are kept here – packed by the root signature's
+//! layout – instead of going to the PC list, and each Dispatch with a translated pipeline
+//! binds the ABI root signature, writes the user SGPRs (`io`) and the argument table to
+//! unified memory and dispatches. That memory stays until the list's allocator is reset.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::console_list::{self, Layout, Param};
+use crate::gpu::recomp::pso::TwoPassDraw;
+
+#[derive(Clone)]
+enum PcGfxOp {
+    Table(u32, u64),
+    Constant(u32, u32, u32),
+    Constants(u32, Vec<u32>, u32),
+    Cbv(u32, u64),
+    Srv(u32, u64),
+    Uav(u32, u64),
+}
+
+#[derive(Default)]
+struct State {
+    layout: Option<Arc<Layout>>,
+    args: Vec<u8>,
+    /// the graphics root signature's layout and arguments
+    layout_gfx: Option<Arc<Layout>>,
+    args_gfx: Vec<u8>,
+    /// the title's graphics root signature (a PC object), bound before a draw with an
+    /// untranslated pipeline – created with it – since SetGraphicsRootSignature binds nothing
+    rs_gfx: usize,
+    /// graphics root bindings replayed for untranslated PC pipelines
+    pc_gfx_ops: Vec<PcGfxOp>,
+    pso: usize,
+    /// Retained nonblocking decision for `pso`.
+    resolution: Option<super::pso_async::PipelineResolution>,
+    /// 32-bit addresses of the view heap and the sampler heap set (0: none)
+    heaps: [u32; 2],
+    /// the PC allocator (native backing, `native_backing`) this recording is on (`alloc_pool`:
+    /// not always the title's allocator)
+    allocator: usize,
+    /// unified memory of this recording (io, argument tables)
+    uma: Vec<usize>,
+    /// where the next draw's io and argument table go (blocks in `uma`)
+    arena: crate::gpu::uma::Arena,
+    /// a heap of views is bound (`list_x::ensure_view_heap`), and what that call said (the shared
+    /// view heap is bound: `list_x::note_shared_view_heap_use`)
+    heap_bound: bool,
+    shared_view_bound: bool,
+    shared: Option<Arc<Shared>>,
+    shared_refused: bool,
+    res_buf: Option<TwoPassBuf>,
+    res_retired: Vec<TwoPassBuf>,
+    res_marks: Vec<(usize, ID3D12Fence, u64)>,
+    res_untracked: bool,
+    fb_uses: Vec<(usize, u32, u32)>,
+    /// rewritten indirect arguments (`scratch_args`): the block (and its bytes), its bytes in
+    /// use, the bytes of blocks this recording took, and the current block's history id
+    scratch: Option<(ID3D12Resource, u64)>,
+    scratch_id: u64,
+    scratch_used: u64,
+    scratch_taken: u64,
+    /// `scratch` was left in INDIRECT_ARGUMENT by the last two-pass ExecuteIndirect (only with
+    /// `two_pass_batch`; otherwise it goes back to COMMON after each)
+    scratch_in_args: bool,
+    /// the record regions a mesh pass may still be reading, with no UAV barrier on the records
+    /// since (`two_pass_plan`; only with `two_pass_batch`)
+    record_open: Option<u8>,
+    /// two-pass draws deferred to `flush_two_pass` (`two_pass_defer`) and the title's pipeline
+    /// sets between them, in the title's order
+    deferred: Vec<RunItem>,
+    /// the records of deferred draws: a region each from the start (`batch_region`), and whether
+    /// the mesh passes of the last run may still read them (no barrier after them)
+    batch_buf: Option<TwoPassBuf>,
+    batch_used: u64,
+    batch_open: bool,
+    /// recording sequence number and raw two-pass buffer pointers referenced by ExecuteIndirect
+    /// notes (`UCL_DRED_EI=1`, diagnostic only)
+    serial: u64,
+    ei_refs: Vec<usize>,
+}
+
+mod two_pass_buffers;
+use two_pass_buffers::*;
+pub(super) use two_pass_buffers::two_pass_submitted;
+
+mod two_pass_holders;
+use two_pass_holders::*;
+pub(super) use two_pass_holders::{HolderReport, check_counts, note_kickoff_kept_state, report_for};
+
+mod shared_queues;
+use shared_queues::*;
+pub(super) use shared_queues::{forget_counted_direct_queue, note_title_direct_queue_created, note_title_direct_queue_seen, resolve_shared_unknown_mark};
+
+mod shared_records;
+use shared_records::*;
+pub(super) use shared_records::{forget_two_pass_queue_log, with_shared_two_pass_submit_opt};
+#[cfg(test)]
+pub(super) use shared_records::{lock_warp_tests_for_test, make_and_let_go_two_pass_for_test};
+
+mod free_buffers;
+use free_buffers::*;
+pub(super) use free_buffers::{drain_free_res, release_allocator_res};
+
+mod bind_states;
+use bind_states::*;
+pub use bind_states::activity;
+#[cfg(feature = "pipeline-resolution-bench")]
+pub use bind_states::BindStateBench;
+
+fn native_backing(list: *mut c_void, allocator: usize) -> usize {
+    if allocator == 0 {
+        0
+    } else {
+        super::alloc_pool::recording_backing(list as usize)
+            .unwrap_or_else(|| super::alloc_pool::current(allocator))
+    }
+}
+
+/// The list was created or reset onto `allocator` with `initial_pso`: the previous
+/// recording's memory is the previous native backing's until that backing is reset, and
+/// pipeline and root signature state reset per D3D12 `CreateCommandList` / `Reset` semantics.
+pub(super) fn reset(list: *mut c_void, allocator: usize, initial_pso: usize) {
+    super::tiny_uav_probe::list_reset(list as usize);
+    let resolution = super::pso_async::begin_pipeline_resolution(initial_pso);
+    install_reset(list, allocator, initial_pso, resolution);
+}
+
+fn install_reset(
+    list: *mut c_void,
+    allocator: usize,
+    initial_pso: usize,
+    resolution: Option<super::pso_async::PipelineResolution>,
+) {
+    let backing = native_backing(list, allocator);
+    let (old, old_serial, blocks, res_bufs, res_marks, res_untracked, had_fb, old_shared, old_resolution) = with(list, |s| {
+        let old = std::mem::replace(&mut s.allocator, backing);
+        let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
+        s.ei_refs.clear();
+        s.arena = Default::default();
+        s.heap_bound = false;
+        s.pso = initial_pso;
+        let old_resolution = std::mem::replace(&mut s.resolution, resolution);
+        s.layout = None;
+        s.args.clear();
+        s.layout_gfx = None;
+        s.args_gfx.clear();
+        s.rs_gfx = 0;
+        s.pc_gfx_ops.clear();
+        s.heaps = [0; 2];
+        // (the scratch blocks are in `res_retired` already)
+        (s.scratch, s.scratch_id, s.scratch_used, s.scratch_taken, s.scratch_in_args, s.record_open) = (None, 0, 0, 0, false, None);
+        let old_shared = s.shared.take();
+        s.shared_refused = false;
+        let mut res_bufs = std::mem::take(&mut s.res_retired);
+        if let Some(b) = s.res_buf.take() {
+            res_bufs.push(b);
+        }
+        res_bufs.extend(s.end_batch());
+        let res_marks = std::mem::take(&mut s.res_marks);
+        let res_untracked = std::mem::take(&mut s.res_untracked);
+        let had_fb = !s.fb_uses.is_empty();
+        s.fb_uses.clear();
+        (old, old_serial, std::mem::take(&mut s.uma), res_bufs, res_marks, res_untracked, had_fb, old_shared, old_resolution)
+    });
+    if !res_bufs.is_empty() || !res_marks.is_empty() || res_untracked || had_fb || old_shared.is_some() {
+        untrack_two_pass_list(list as usize);
+    }
+    drop(old_shared);
+    unmark_deferring(list);
+    console_list::hold_until_reset(old, blocks);
+    retire_recording_res_for(list as usize, old_serial, old, res_bufs, res_marks, res_untracked);
+    drop(old_resolution);
+}
+
+impl State {
+    /// The deferred draws of a recording that ends without them (a Reset without a Close, a
+    /// list let go): dropped, and the buffer of their records for the caller to hold.
+    fn end_batch(&mut self) -> Option<TwoPassBuf> {
+        self.deferred.clear();
+        (self.batch_used, self.batch_open) = (0, false);
+        self.batch_buf.take()
+    }
+}
+
+pub(super) struct PreparedNativePipeline {
+    original: usize,
+    raw: usize,
+    resolution: Option<super::pso_async::PipelineResolution>,
+    generation: Option<super::pso_async::NativeGeneration>,
+    poison_on_commit: bool,
+}
+
+impl PreparedNativePipeline {
+    pub(super) fn new(original: usize) -> Self {
+        Self::from_resolution(original, super::pso_async::begin_pipeline_resolution(original))
+    }
+
+    fn from_resolution(
+        original: usize,
+        resolution: Option<super::pso_async::PipelineResolution>,
+    ) -> Self {
+        use super::pso_async::{NativePipelineBindMode, NativePipelineChoice};
+        let choice = resolution.as_ref().map(|r| r.select_for_native_bind(NativePipelineBindMode::ForBind));
+        let (raw, generation, poison_on_commit) = match choice {
+            Some(NativePipelineChoice::Exact { raw, generation }) => (raw, Some(generation), false),
+            Some(NativePipelineChoice::InitialFallback { raw, .. }) => (raw, None, false),
+            Some(NativePipelineChoice::Unavailable) => {
+                (0, None, !resolution.as_ref().unwrap().unavailable_is_emission_guarded())
+            }
+            None => (original, None, false),
+        };
+        Self { original, raw, resolution, generation, poison_on_commit }
+    }
+
+    pub(super) fn raw(&self) -> usize { self.raw }
+
+    pub(super) fn record_generation(self, list: usize) {
+        super::list_x::record_native_generation(list, self.generation);
+        if self.poison_on_commit {
+            super::list_x::poison_recording(list);
+        }
+    }
+
+    pub(super) fn commit(self, list: *mut c_void, allocator: usize) {
+        super::list_x::record_native_generation(list as usize, self.generation);
+        install_reset(list, allocator, self.original, self.resolution);
+        if self.poison_on_commit {
+            super::list_x::poison_recording(list as usize);
+        }
+    }
+}
+
+/// `ClearState(pso)`: resets pipeline and root-argument state back to creation defaults
+/// with `pso` bound, keeping the current recording's allocator and UMA arena intact.
+#[cfg(test)]
+pub(super) fn clear_state(list: *mut c_void, pso: usize) {
+    let resolution = super::pso_async::begin_pipeline_resolution(pso);
+    install_clear_state(list, pso, resolution);
+}
+
+fn install_clear_state(
+    list: *mut c_void,
+    pso: usize,
+    resolution: Option<super::pso_async::PipelineResolution>,
+) {
+    let old_resolution = with(list, |s| {
+        s.heap_bound = false;
+        s.pso = pso;
+        let old_resolution = std::mem::replace(&mut s.resolution, resolution);
+        s.layout = None;
+        s.args.clear();
+        s.layout_gfx = None;
+        s.args_gfx.clear();
+        s.rs_gfx = 0;
+        s.pc_gfx_ops.clear();
+        s.heaps = [0; 2];
+        old_resolution
+    });
+    drop(old_resolution);
+}
+
+/// Allocation-bearing root state captured before a mid-list split commits. Preparation also
+/// transfers the reserved destination's old UMA ownership (and retires its previous recording's
+/// two-pass buffers and deferred run), so installation cannot allocate.
+pub(super) struct PreparedSplit {
+    to: usize,
+    allocator: usize,
+    layout: Option<Arc<Layout>>,
+    args: Vec<u8>,
+    layout_gfx: Option<Arc<Layout>>,
+    args_gfx: Vec<u8>,
+    rs_gfx: usize,
+    pc_gfx_ops: Vec<PcGfxOp>,
+    pso: usize,
+    resolution: Option<super::pso_async::PipelineResolution>,
+    heaps: [u32; 2],
+}
+
+impl PreparedSplit {
+    /// Native Reset may borrow only an already-owned exact generation. A retained asynchronous
+    /// pipeline which is not ready starts the continuation with no PSO and binds at emission.
+    pub(super) fn initial_pipeline(&self) -> (usize, Option<super::pso_async::NativeGeneration>) {
+        initial_pipeline_for_reset(self.pso, self.resolution.as_ref())
+    }
+}
+
+fn initial_pipeline_for_reset(
+    pso: usize,
+    resolution: Option<&super::pso_async::PipelineResolution>,
+) -> (usize, Option<super::pso_async::NativeGeneration>) {
+    match resolution {
+        Some(resolution) => resolution.ready_for_reset().map_or((0, None), |(raw, pin)| (raw, Some(pin))),
+        None => (pso, None),
+    }
+}
+
+/// Exact retained initial pipeline for Reset after a recording is submitted. This snapshots the
+/// bind identity before waiting on no work and never resolves the title's reusable address.
+pub(super) fn initial_pipeline(list: *mut c_void) -> (usize, Option<super::pso_async::NativeGeneration>) {
+    let (pso, resolution) = with(list, |s| (s.pso, s.resolution.clone()));
+    initial_pipeline_for_reset(pso, resolution.as_ref())
+}
+
+/// Carry bound pipeline and root-signature / root-argument state from `from` to `to` across a
+/// deferred mid-list split (`to` records into `allocator` with its own fresh UMA arena while
+/// `from` retains its previously allocated blocks until `allocator` resets): the part that
+/// allocates and retires, before the split commits (`install_prepared_split` stores it).
+pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize) -> PreparedSplit {
+    let backing = native_backing(to, allocator);
+    let (layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps) = with(from, |s| {
+        (s.layout.clone(), s.args.clone(), s.layout_gfx.clone(), s.args_gfx.clone(), s.rs_gfx, s.pc_gfx_ops.clone(), s.pso,
+            s.resolution.clone(), s.heaps)
+    });
+    let (old, old_serial, blocks, res_bufs, res_marks, res_untracked, had_fb, old_shared) = with(to, |s| {
+        let old = std::mem::replace(&mut s.allocator, 0);
+        let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
+        s.ei_refs.clear();
+        s.arena = Default::default();
+        s.heap_bound = false;
+        // the two-pass record buffers and argument scratch of `to`'s previous recording, as in
+        // `reset`: the GPU may still read them, so the new one takes fresh ones
+        (s.scratch, s.scratch_id, s.scratch_used, s.scratch_taken, s.scratch_in_args, s.record_open) = (None, 0, 0, 0, false, None);
+        let old_shared = s.shared.take();
+        s.shared_refused = false;
+        let mut res_bufs = std::mem::take(&mut s.res_retired);
+        if let Some(b) = s.res_buf.take() {
+            res_bufs.push(b);
+        }
+        res_bufs.extend(s.end_batch());
+        let res_marks = std::mem::take(&mut s.res_marks);
+        let res_untracked = std::mem::take(&mut s.res_untracked);
+        let had_fb = !s.fb_uses.is_empty();
+        s.fb_uses.clear();
+        (old, old_serial, std::mem::take(&mut s.uma), res_bufs, res_marks, res_untracked, had_fb, old_shared)
+    });
+    if !res_bufs.is_empty() || !res_marks.is_empty() || res_untracked || had_fb || old_shared.is_some() {
+        untrack_two_pass_list(to as usize);
+    }
+    drop(old_shared);
+    unmark_deferring(to);
+    console_list::hold_until_reset(old, blocks);
+    retire_recording_res_for(to as usize, old_serial, old, res_bufs, res_marks, res_untracked);
+    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps }
+}
+
+/// Install a preflighted split state without cloning or growing the state map.
+pub(super) fn install_prepared_split(prepared: PreparedSplit) {
+    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps } = prepared;
+    let entry = STATES.get(to).expect("prepared split destination state");
+    let old_resolution = {
+        let mut s = entry.state.lock().unwrap();
+        debug_assert_eq!(s.allocator, 0);
+        debug_assert!(s.uma.is_empty());
+        s.allocator = allocator;
+        s.layout = layout;
+        s.args = args;
+        s.layout_gfx = layout_gfx;
+        s.args_gfx = args_gfx;
+        s.rs_gfx = rs_gfx;
+        s.pc_gfx_ops = pc_gfx_ops;
+        s.pso = pso;
+        s.heaps = heaps;
+        std::mem::replace(&mut s.resolution, resolution)
+    };
+    drop(old_resolution);
+}
+
+/// The title changed what descriptor heaps the list has: they are looked at again.
+pub(super) fn heaps_changed(list: *mut c_void) {
+    with(list, |s| s.heap_bound = false);
+}
+
+pub(super) fn inherit_for_split(from: *mut c_void, to: *mut c_void, allocator: usize) {
+    install_prepared_split(prepare_split(from, to, allocator));
+}
+
+/// The pipeline the title has bound on `this` (a stand-in while its build goes on).
+pub(super) fn bound_pso(this: *mut c_void) -> usize {
+    with(this, |s| s.pso)
+}
+
+/// Remap any superseded targets named in the first 256 slots of each descriptor table in `layout`
+/// / `args`. Only called when `placements::any_superseded()` is true.
+unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&Layout>, args: &[u8]) {
+    let Some(layout) = layout else { return };
+    const TABLE_SLOTS: usize = 256;
+    let mut table = [0u8; TABLE_SLOTS * 32];
+    for p in &layout.params {
+        let Param::Table { at } = *p else { continue };
+        let at = at as usize;
+        let Some(word) = args.get(at..at + 4) else { continue };
+        let offset = u32::from_le_bytes(word.try_into().unwrap()) as usize;
+        if offset == 0 {
+            continue;
+        }
+        let addr = u.base() + offset;
+        if u.in_committed_window(addr, table.len()) {
+            std::ptr::copy_nonoverlapping(addr as *const u8, table.as_mut_ptr(), table.len());
+        } else {
+            table.fill(0);
+            super::title_textures::read_committed_into(addr, &mut table);
+        }
+        for slot in table.chunks_exact(32) {
+            let index = u32::from_le_bytes(slot[..4].try_into().unwrap());
+            if slot[15] >> 4 < 8 || index == 0 {
+                continue;
+            }
+            let res = super::console_heap::named_by_index(index);
+            if res != 0 && res != super::console_heap::GONE {
+                super::placements::note_use(res);
+            }
+        }
+    }
+}
+
+/// `UCL_DUMP_TARGETS`: the resources the first 16 slots of each descriptor table of `this`'s
+/// graphics arguments name, each once (as `trace_reads_of_watched` reads them).
+pub(super) fn table_resources(this: *mut c_void) -> Vec<usize> {
+    table_resources_of(this, true, 16)
+}
+
+/// The resources the first `slots` slots of each descriptor table of `this`'s graphics (`gfx`)
+/// or compute arguments name, each once.
+fn table_resources_of(this: *mut c_void, gfx: bool, slots: usize) -> Vec<usize> {
+    let Some(u) = crate::gpu::uma::get() else { return Vec::new() };
+    let (layout, args) = with(this, |s| if gfx { (s.layout_gfx.clone(), s.args_gfx.clone()) } else { (s.layout.clone(), s.args.clone()) });
+    let Some(layout) = layout else { return Vec::new() };
+    let word = |at: usize| args.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+    let mut out = Vec::new();
+    for p in layout.params.iter() {
+        let Param::Table { at } = *p else { continue };
+        let t = word(at as usize) as usize;
+        for k in 0..slots {
+            if let Some(r) = super::console_heap::resource_at(u.base() + t + 32 * k).filter(|r| !out.contains(r)) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// `UCL_CAPTURE_FRAME`: a draw or dispatch of the title's on `this` (`gfx`: with the graphics
+/// root arguments), with the root arguments, heaps and pipeline it has, until the call returns.
+pub(super) unsafe fn capture_work(this: *mut c_void, kind: impl FnOnce() -> super::capture::WorkKind, gfx: bool) -> super::capture::Guard {
+    use super::capture::{RootArg, RootVal};
+    super::capture::op(this, || {
+        let (root, heaps, pso) = with(this, |s| {
+            let (layout, args) = if gfx { (&s.layout_gfx, &s.args_gfx) } else { (&s.layout, &s.args) };
+            let word = |at: usize| args.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+            let root: Vec<RootArg> = layout.as_ref().map_or(Vec::new(), |l| {
+                l.params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| RootArg {
+                        i: i as u32,
+                        v: match *p {
+                            Param::Constants { at, count } => RootVal::Constants((0..count as usize).map(|k| word(at as usize + 4 * k)).collect()),
+                            Param::Descriptor { at } => RootVal::View(word(at as usize) as u64 | (word(at as usize + 4) as u64) << 32),
+                            Param::Table { at } => RootVal::Table(word(at as usize)),
+                        },
+                    })
+                    .collect()
+            });
+            (root, s.heaps, s.pso)
+        });
+        let views = table_resources_of(this, gfx, super::capture::TABLE_SLOTS);
+        Some(super::capture::work(this, kind(), pso, gfx, root, heaps, views))
+    })
+}
+
+/// A put-off dispatch that could not be recorded.
+pub(super) fn dispatch_dropped() {
+    count(DISPATCHES_SKIPPED);
+}
+
+/// `to` goes on in the arena `from` took its pieces from (`from` takes no more).
+pub(super) fn pass_arena(from: *mut c_void, to: *mut c_void) {
+    let arena = with(from, |s| std::mem::take(&mut s.arena));
+    with(to, |s| s.arena = arena);
+}
+
+/// Read-only snapshot of two-pass state still kept on `list` (`UCL_DRED_EI=1` KickoffX diagnostic):
+/// `(has_res_buf, retired_count, scratch_used, scratch_taken, marks_count)`.
+pub(super) fn kept_state(list: *mut c_void) -> (bool, usize, u64, u64, usize) {
+    let Some(entry) = STATES.get(list as usize) else {
+        return (false, 0, 0, 0, 0);
+    };
+    let s = entry.state.lock().unwrap();
+    (s.res_buf.is_some(), s.res_retired.len(), s.scratch_used, s.scratch_taken, s.res_marks.len())
+}
+
+/// The list is gone.
+pub(super) fn forget(list: *mut c_void) {
+    unmark_deferring(list);
+    if let Some(mut s) = take_state(list as usize) {
+        let batch = s.end_batch();
+        let had_shared = s.shared.take().is_some();
+        if !s.res_retired.is_empty()
+            || s.res_buf.is_some()
+            || batch.is_some()
+            || !s.res_marks.is_empty()
+            || s.res_untracked
+            || !s.fb_uses.is_empty()
+            || had_shared
+        {
+            untrack_two_pass_list(list as usize);
+        }
+        console_list::hold_until_reset(s.allocator, s.uma);
+        if let Some(b) = s.res_buf.take() {
+            s.res_retired.push(b);
+        }
+        s.res_retired.extend(batch);
+        retire_recording_res_for(list as usize, s.serial, s.allocator, s.res_retired, s.res_marks, s.res_untracked);
+    }
+}
+
+fn take_state(list: usize) -> Option<State> {
+    let entry = STATES.remove(list)?;
+    let state = std::mem::take(&mut *entry.state.lock().unwrap());
+    Some(state)
+}
+
+#[cfg(test)]
+pub(crate) fn seed_reset_state_for_test(list: *mut c_void, allocator: usize, pso: usize, uma: Vec<usize>) {
+    with(list, |s| {
+        s.allocator = allocator;
+        s.pso = pso;
+        s.layout = Some(Arc::new(Layout::default()));
+        s.args = vec![1, 2, 3, 4];
+        s.layout_gfx = Some(Arc::new(Layout::default()));
+        s.args_gfx = vec![5, 6, 7, 8];
+        s.uma = uma;
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn reset_state_for_test(list: *mut c_void) -> (usize, usize, Vec<u8>, Vec<u8>, Vec<usize>) {
+    with(list, |s| (s.allocator, s.pso, s.args.clone(), s.args_gfx.clone(), s.uma.clone()))
+}
+
+#[cfg(test)]
+pub(crate) fn remove_state_for_test(list: *mut c_void) {
+    drop(take_state(list as usize));
+}
+
+/// SetDescriptorHeaps: the console addresses of `heaps`, for shaders that index them themselves
+/// (`Layout::heaps`).
+pub(super) fn set_heaps(list: *mut c_void, heaps: &[usize]) {
+    let mut bases = [0u32; 2];
+    for (sampler, base) in heaps.iter().filter_map(|&h| super::console_heap::base(h)) {
+        bases[sampler as usize] = base;
+    }
+    with(list, |s| s.heaps = bases);
+}
+
+/// bytes of parameter `i` at constant `offset` (of the compute or the graphics arguments)
+fn put_in(list: *mut c_void, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
+    with(list, |s| {
+        let (layout, args) = if gfx { (&s.layout_gfx, &mut s.args_gfx) } else { (&s.layout, &mut s.args) };
+        let Some((at, limit)) = layout.as_ref().and_then(|l| l.params.get(i as usize)).and_then(|p| match *p {
+            Param::Constants { at, count } => {
+                let end = (at as usize).checked_add((count as usize).checked_mul(4)?)?;
+                let start = (at as usize).checked_add((offset as usize).checked_mul(4)?)?;
+                Some((start, end))
+            }
+            Param::Descriptor { at } => Some((at as usize, (at as usize).checked_add(8)?)),
+            Param::Table { at } => Some((at as usize, (at as usize).checked_add(4)?)),
+        }) else {
+            return;
+        };
+        let Some(end) = at.checked_add(bytes.len()) else {
+            return;
+        };
+        let write_end = end.min(limit);
+        if write_end > at {
+            if let Some(t) = args.get_mut(at..write_end) {
+                t.copy_from_slice(&bytes[..write_end - at]);
+            }
+        }
+    })
+}
+
+fn put(list: *mut c_void, i: u32, offset: u32, bytes: &[u8]) {
+    put_in(list, false, i, offset, bytes)
+}
+
+/// #34 SetGraphicsRootSignature (PC #30)
+pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_void, rs: *mut c_void) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: true, rs: rs as usize }));
+    let layout = console_list::layout_of(rs as usize);
+    with(this, |s| {
+        // the same root signature again keeps the bound arguments (D3D12: only a different
+        // one invalidates them)
+        if !console_list::same_layout(&s.layout_gfx, &layout) {
+            s.args_gfx = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+        }
+        s.layout_gfx = layout;
+        s.rs_gfx = rs as usize;
+        s.pc_gfx_ops.clear();
+    });
+}
+
+/// #36 SetGraphicsRootDescriptorTable (PC #32)
+pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void, i: u32, handle: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    put_in(this, true, i, 0, &(handle as u32).to_le_bytes());
+    with(this, |s| {
+        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Table(idx, _) if *idx == i));
+        s.pc_gfx_ops.push(PcGfxOp::Table(i, handle));
+    });
+}
+
+/// #38 SetGraphicsRoot32BitConstant (PC #34)
+pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_void, i: u32, value: u32, offset: u32) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    put_in(this, true, i, offset, &value.to_le_bytes());
+    with(this, |s| s.pc_gfx_ops.push(PcGfxOp::Constant(i, value, offset)));
+}
+
+/// #40 SetGraphicsRoot32BitConstants (PC #36)
+pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_void, i: u32, n: u32, data: *const u32, offset: u32) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    if !data.is_null() {
+        let slice = std::slice::from_raw_parts(data, n as usize);
+        let bytes: Vec<u8> = slice.iter().flat_map(|w| w.to_le_bytes()).collect();
+        put_in(this, true, i, offset, &bytes);
+        let words = slice.to_vec();
+        with(this, |s| s.pc_gfx_ops.push(PcGfxOp::Constants(i, words, offset)));
+    }
+}
+
+/// #42 SetGraphicsRootConstantBufferView (PC #38)
+pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i: u32, va: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    note_address(va);
+    put_in(this, true, i, 0, &va.to_le_bytes());
+    with(this, |s| {
+        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Cbv(idx, _) if *idx == i));
+        s.pc_gfx_ops.push(PcGfxOp::Cbv(i, va));
+    });
+}
+
+/// #44 SetGraphicsRootShaderResourceView (PC #40)
+pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i: u32, va: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    note_address(va);
+    put_in(this, true, i, 0, &va.to_le_bytes());
+    with(this, |s| {
+        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Srv(idx, _) if *idx == i));
+        s.pc_gfx_ops.push(PcGfxOp::Srv(i, va));
+    });
+}
+
+/// #46 SetGraphicsRootUnorderedAccessView (PC #42)
+pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i: u32, va: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    note_address(va);
+    super::sparse::note_gpu_write_range(va as usize, 1);
+    put_in(this, true, i, 0, &va.to_le_bytes());
+    with(this, |s| {
+        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Uav(idx, _) if *idx == i));
+        s.pc_gfx_ops.push(PcGfxOp::Uav(i, va));
+    });
+}
+
+enum TitleRootSkip {
+    NoRootSignature,
+    UnbackedRootView(&'static str, u32, u64),
+}
+
+/// Resolve all recorded PC graphics root ops in place before touching the native list. An
+/// explicit null root view (`va == 0`) stays `0` so replay clears any prior draw's binding; a
+/// non-zero root CBV/SRV/UAV whose backing is gone (`pc_va_of(va) == 0`) rejects the draw
+/// instead of passing VA 0 to a shader that expects a live buffer or retaining a prior draw's VA.
+fn resolve_pc_graphics_ops(ops: &mut [PcGfxOp], list: usize, rs: usize) -> Result<(), TitleRootSkip> {
+    use super::va_checks::{self, Cover, Detail, Reason, Site};
+    let check_va = va_checks::on();
+    for op in ops.iter_mut() {
+        let (site, kind, idx, va) = match op {
+            PcGfxOp::Cbv(i, va) => (Site::PcRootCbv, "CBV", *i, va),
+            PcGfxOp::Srv(i, va) => (Site::PcRootSrv, "SRV", *i, va),
+            PcGfxOp::Uav(i, va) => (Site::PcRootUav, "UAV", *i, va),
+            _ => continue,
+        };
+        let console_va = *va;
+        if console_va == 0 {
+            if check_va {
+                va_checks::note(site, Reason::Zero, || Detail {
+                    console: 0,
+                    pc: 0,
+                    bytes: 1,
+                    cover: Cover::None,
+                    list,
+                    label: rs as u64,
+                    cause: None,
+                });
+            }
+            continue;
+        }
+        let pc_va = super::list_x::pc_va_of(console_va);
+        if pc_va == 0 {
+            if check_va {
+                va_checks::note(site, Reason::Unbacked, || Detail {
+                    console: console_va,
+                    pc: 0,
+                    bytes: 1,
+                    cover: Cover::None,
+                    list,
+                    label: rs as u64,
+                    cause: None,
+                });
+            }
+            return Err(TitleRootSkip::UnbackedRootView(kind, idx, console_va));
+        }
+        *va = pc_va;
+    }
+    Ok(())
+}
+
+unsafe fn replay_pc_graphics_ops(list: &ID3D12GraphicsCommandList, ops: Vec<PcGfxOp>) {
+    for op in ops {
+        match op {
+            PcGfxOp::Table(i, handle) => {
+                if let Some(gpu) = super::console_heap::pc_gpu_handle(handle) {
+                    list.SetGraphicsRootDescriptorTable(i, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
+                }
+            }
+            PcGfxOp::Constant(i, value, offset) => {
+                list.SetGraphicsRoot32BitConstant(i, value, offset);
+            }
+            PcGfxOp::Constants(i, words, offset) => {
+                if !words.is_empty() {
+                    list.SetGraphicsRoot32BitConstants(i, words.len() as u32, words.as_ptr() as *const c_void, offset);
+                }
+            }
+            PcGfxOp::Cbv(i, pc_va) => {
+                list.SetGraphicsRootConstantBufferView(i, pc_va);
+            }
+            PcGfxOp::Srv(i, pc_va) => {
+                list.SetGraphicsRootShaderResourceView(i, pc_va);
+            }
+            PcGfxOp::Uav(i, pc_va) => {
+                list.SetGraphicsRootUnorderedAccessView(i, pc_va);
+            }
+        }
+    }
+}
+
+/// `UCL_TRACE_ADDRESSES=1`: root descriptor addresses of console code – in unified memory
+/// (translated shaders see them) or not – counted and logged
+fn note_address(va: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static IN: AtomicU64 = AtomicU64::new(0);
+    static OUT: AtomicU64 = AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("UCL_TRACE_ADDRESSES").is_some()) {
+        return;
+    }
+    let inside = crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize));
+    let (i, o) = if inside { (IN.fetch_add(1, Ordering::Relaxed) + 1, OUT.load(Ordering::Relaxed)) } else { (IN.load(Ordering::Relaxed), OUT.fetch_add(1, Ordering::Relaxed) + 1) };
+    if (i + o).is_power_of_two() {
+        crate::xlog_info!("D3D12.X: root descriptor addresses: {i} in unified memory, {o} outside (latest {va:#x})");
+    }
+}
+
+mod root_view_wants;
+use root_view_wants::*;
+pub(super) use root_view_wants::{check_root_views, in_span, view_span, want_root_views, want_view};
+#[cfg(test)]
+pub(super) use indirect_executes::classify_slicer_console_va;
+#[cfg(test)]
+pub(super) use root_view_wants::view_span_of;
+
+mod command_signatures;
+use command_signatures::*;
+pub(super) use command_signatures::{
+    IndirectSignatureInfo, forget_dispatch_mesh_signature, note_dispatch_mesh_signature, note_indirect_sig_layout,
+    note_indirect_signature,
+};
+
+mod resource_barriers;
+use resource_barriers::*;
+
+mod two_pass_plans;
+use two_pass_plans::*;
+pub(super) use two_pass_plans::two_pass_defer;
+
+mod deferred_draws;
+use deferred_draws::*;
+pub(super) use deferred_draws::{RunEnd, before_list_call};
+
+mod deferred_commands;
+use deferred_commands::*;
+pub(super) use deferred_commands::{
+    flush_two_pass, queue_blend_factor, queue_depth_bias, queue_depth_bounds, queue_scissors,
+    queue_stencil_ref, queue_topology, queue_viewports,
+};
+
+mod indirect_feedback;
+use indirect_feedback::*;
+pub(super) use indirect_feedback::poll_two_pass_feedback;
+
+mod two_pass_stages;
+use two_pass_stages::*;
+
+mod scaled_args;
+use scaled_args::*;
+#[cfg(test)]
+pub(super) use scaled_args::SCALE_ARGS_HLSL;
+
+mod ei_probe;
+
+mod mesh_dispatches;
+use mesh_dispatches::*;
+pub(super) use mesh_dispatches::dispatch_mesh;
+
+mod indirect_executes;
+use indirect_executes::*;
+pub(super) use indirect_executes::{
+    buf_ref_of, classify_indirect_address, execute_indirect, execute_indirect_retained,
+    note_dispatch_chain_indirect, note_pc_execute_indirect,
+};
+
+/// A DrawInstanced of the console's rect list (three corners of each rectangle, the fourth
+/// implied) as two triangles a rectangle; false: not a rect list, or one this cannot expand
+/// (the caller draws the three vertices as a triangle – half of each rectangle).
+///
+/// The PC has no rect lists. The fourth corner is made here, on the CPU, from the title's
+/// vertex data: v3 = v0 + v2 − v1 (seen in a retail title's full-screen passes: (−1,1) (−1,−1)
+/// (1,−1) with texture coordinates (0,0) (0,1) (1,1) – the missing corner is (1,1), (1,0)).
+/// The vertex layout is not looked at: each 4-byte word that is the same in all three vertices
+/// is kept (a packed colour), any other is taken as a float. Vertices a shader makes from the
+/// vertex index alone (no vertex buffer) are not expanded.
+unsafe fn draw_rects(this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: usize, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) -> bool {
+    if !cpu_rect_expansion(pso) {
+        if super::list_x::rect_list_state(this).is_some() {
+            static GS_DRAWS: AtomicU64 = AtomicU64::new(0);
+            let n = GS_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::xlog_info!(
+                    "D3D12.X: rect list GS draws: {n} (general_path={}, pso={pso:#x}, vertices={vertices}, instances={instances})",
+                    crate::gpu::recomp::emit::rect_list_general_enabled()
+                );
+            }
+        }
+        return false;
+    }
+    let Some(vbs) = super::list_x::rect_list_state(this) else { return false };
+    let rects = (vertices / 3) as usize;
+    if vbs.is_empty() || rects == 0 || rects > 4096 {
+        return false;
+    }
+    let mut views = Vec::new();
+    for &(slot, (va, bytes, stride), _) in &vbs {
+        let (s, start) = (stride as usize, va as usize + first_vertex as usize * stride as usize);
+        let len = rects * 3 * s;
+        // (a buffer in a GPU view is read where the CPU has it, its CPU view: the range of the
+        // vertices, which must be one piece there)
+        let at = if in_views(va) {
+            let Some(c) = super::view_want::cpu_run(start as u64, len as u64) else { return false };
+            c as usize
+        } else {
+            start
+        };
+        if va == 0 || s == 0 || s % 4 != 0 || first_vertex as usize * s + len > bytes as usize || !crate::gpu::shader::readable(at, len) {
+            return false;
+        }
+        let p = allocate_upload_memory(this, rects * 6 * s, 16);
+        if p.is_null() {
+            return false;
+        }
+        let word = |v: usize, w: usize| (at as *const u8).add(v * s + w * 4).cast::<u32>().read_unaligned();
+        for r in 0..rects {
+            let out = p.add(r * 6 * s);
+            let src = (at as *const u8).add(r * 3 * s);
+            // v0 v1 v2, then v0 v2 v3
+            std::ptr::copy_nonoverlapping(src, out, 3 * s);
+            std::ptr::copy_nonoverlapping(src, out.add(3 * s), s);
+            std::ptr::copy_nonoverlapping(src.add(2 * s), out.add(4 * s), s);
+            for w in 0..s / 4 {
+                let (a, b, c) = (word(r * 3, w), word(r * 3 + 1, w), word(r * 3 + 2, w));
+                let d = if a == b && b == c { a } else { (f32::from_bits(a) + f32::from_bits(c) - f32::from_bits(b)).to_bits() };
+                out.add(5 * s + w * 4).cast::<u32>().write_unaligned(d);
+            }
+        }
+        let pc_va = super::list_x::pc_va_of(p as u64);
+        if pc_va == 0 {
+            return false;
+        }
+        views.push((slot, D3D12_VERTEX_BUFFER_VIEW { BufferLocation: pc_va, SizeInBytes: (rects * 6 * s) as u32, StrideInBytes: stride }));
+    }
+    for (slot, v) in &views {
+        list.IASetVertexBuffers(*slot, Some(&[*v]));
+    }
+    list.DrawInstanced(rects as u32 * 6, instances, 0, first_instance);
+    for &(slot, _, pc) in &vbs {
+        if let Some(v) = pc {
+            list.IASetVertexBuffers(slot, Some(&[v]));
+        }
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::xlog_info!("D3D12.X: rect lists are drawn as two triangles a rectangle, the fourth corner made on the CPU");
+    }
+    true
+}
+
+/// Whether a rect list drawn with the bound pipeline `pso` is expanded on the CPU (`draw_rects`):
+/// not with the rect list GS (`real::has_rect_list_gs`), which completes each rect itself – both
+/// would draw every rect twice (each CPU half is three corners of the rect).
+fn cpu_rect_expansion(pso: usize) -> bool {
+    !super::real::has_rect_list_gs(pso)
+}
+
+/// Log unique small-quad (4 or 6 vertices/indices) and console `RECT_LIST` draw topologies once
+/// per `(pso, indexed, topo, rect_list, count)` (capped at 256 unique entries) to pinpoint
+/// half-quad / missing-triangle rendering defects without hot-path overhead.
+unsafe fn note_small_or_rect_draw(this: *mut c_void, pso: usize, indexed: bool, count: u32, instances: u32) {
+    const MAX_LOGGED: u64 = 256;
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.load(Ordering::Relaxed) >= MAX_LOGGED {
+        return;
+    }
+    let small = count == 4 || count == 6;
+    let (topo, rect_list) = super::list_x::current_topology(this);
+    if !small && !rect_list {
+        return;
+    }
+    let topo_u32 = topo.unwrap_or(u32::MAX);
+    let rect_gs = super::real::has_rect_list_gs(pso);
+    static SEEN: Mutex<Option<HashSet<(usize, bool, u32, bool, u32)>>> = Mutex::new(None);
+    let inserted = {
+        let mut g = SEEN.lock().unwrap();
+        let set = g.get_or_insert_with(HashSet::new);
+        set.len() < MAX_LOGGED as usize && set.insert((pso, indexed, topo_u32, rect_list, count))
+    };
+    if inserted {
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+        let rt0 = super::present::rt0_resource(this as usize).and_then(|r| {
+            ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| {
+                let d = x.GetDesc();
+                (d.Width, d.Height, d.Format.0)
+            })
+        });
+        crate::xlog_info!(
+            "D3D12.X: [DRAW-TOPO] small/rect draw #{n}: indexed={indexed} count={count} instances={instances} topo={topo_u32} rect_list={rect_list} rect_gs={rect_gs} pso={pso:#x} rt0={rt0:?}"
+        );
+    }
+}
+
+/// #12 DrawInstanced
+pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDraw);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
+    let _c = capture_work(this, || super::capture::WorkKind::Draw { vertices, instances, first_vertex, first_instance }, true);
+    DRAW_ARGS.with(|d| d.set((false, vertices, instances, first_vertex, 0)));
+    if let Some((list, pso)) = graphics_bound(this) {
+        note_small_or_rect_draw(this, pso, false, vertices, instances);
+        super::list_x::note_quad_mask_draw(this, pso, false, vertices, instances);
+        let bound_pso = with(this, |s| s.pso);
+        let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
+        if !draw_rects(this, &list, pso, vertices, instances, first_vertex, first_instance) {
+            super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
+            list.DrawInstanced(vertices, instances, first_vertex, first_instance);
+        }
+        super::gpu_profile::end(this, t);
+        if super::tiny_uav_probe::follow_recording() {
+            let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
+            super::tiny_uav_probe::after_graphics_draw(this, &list, bound_pso, pso, layout.as_ref(), &args, view_heap);
+        }
+    }
+}
+
+thread_local! {
+    /// the draw being bound: (indexed, count, instances, first index / vertex, base vertex) – for the frame trace
+    static DRAW_ARGS: std::cell::Cell<(bool, u32, u32, u32, i32)> = const { std::cell::Cell::new((false, 0, 0, 0, 0)) };
+}
+
+#[cfg(test)]
+static LAST_ABI_PSO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static STOP_ABI_LIST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static STOP_ABI_AFTER_BIND_LIST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static STOP_ABI_TEST: Mutex<()> = Mutex::new(());
+
+/// #13 DrawIndexedInstanced
+pub(super) unsafe extern "system" fn draw_indexed_instanced(this: *mut c_void, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDraw);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
+    let _c = capture_work(this, || super::capture::WorkKind::DrawIndexed { indices, instances, first_index, base_vertex, first_instance }, true);
+    if let Some(list) = prepare_indexed_draw(this, indices, instances, first_index, base_vertex) {
+        super::list_x::sync_title_buffers(this, Some((first_index, indices, base_vertex)), 0, 0, if first_instance != 0 { instances.max(2) } else { instances });
+        emit_prepared_indexed_draw(&list, indices, instances, first_index, base_vertex, first_instance);
+    }
+}
+
+/// Prepare an indexed draw once, before callers make temporary native state changes.
+pub(super) unsafe fn prepare_indexed_draw(
+    this: *mut c_void,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+) -> Option<ID3D12GraphicsCommandList> {
+    DRAW_ARGS.with(|d| d.set((true, indices, instances, first_index, base_vertex)));
+    graphics_bound(this).map(|(list, _)| list)
+}
+
+/// Submit an indexed draw whose translated graphics state has already been prepared.
+pub(super) unsafe fn emit_prepared_indexed_draw(
+    list: &ID3D12GraphicsCommandList,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) {
+    let this = list.as_raw();
+    let bound_pso = with(this, |s| s.pso);
+    let resolved_pso = super::pso_async::peek(bound_pso);
+    note_small_or_rect_draw(this, resolved_pso, true, indices, instances);
+    super::list_x::note_quad_mask_draw(this, resolved_pso, true, indices, instances);
+    let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [indices, instances, 0]);
+    list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+    super::gpu_profile::end(this, t);
+    if super::tiny_uav_probe::follow_recording() {
+        let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
+        super::tiny_uav_probe::after_graphics_draw(this, list, bound_pso, bound_pso, layout.as_ref(), &args, view_heap);
+    }
+}
+
+/// Resolve one retained bind for correctness-critical draw or dispatch emission and record its
+/// exact generation before native commands can consume it. None is fail-closed.
+fn resolve_pipeline(
+    list: usize,
+    pso: usize,
+    resolution: Option<super::pso_async::PipelineResolution>,
+) -> Option<usize> {
+    match resolution.map(|resolution| resolution.resolve_for_emission()) {
+        Some(super::pso_async::PipelineChoice::Available { raw, generation }) => {
+            super::list_x::record_native_generation(list, Some(generation));
+            Some(raw)
+        }
+        Some(super::pso_async::PipelineChoice::Unavailable) => None,
+        None => Some(pso),
+    }
+}
+
+fn resolve_bound_graphics_pipeline(this: *mut c_void, list: usize) -> Option<(usize, usize)> {
+    let (pso, resolution) = with(this, |s| (s.pso, s.resolution.clone()));
+    resolve_pipeline(list, pso, resolution).map(|real| (pso, real))
+}
+
+unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList, usize)> {
+    let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this)?.clone();
+    let Some((pso, real)) = resolve_bound_graphics_pipeline(this, list.as_raw() as usize) else {
+        super::list_x::note_dropped_draw(this);
+        count(DRAWS_SKIPPED);
+        return None;
+    };
+    if !super::real::is_translated_graphics(real) {
+        // A finished two-pass MS/GS pipeline is a PC mesh shader pipeline (MS+PS) registered in
+        // TWO_PASS rather than TRANSLATED_GRAPHICS. Binding the title's graphics RS and issuing
+        // DrawInstanced / DrawIndexedInstanced against a mesh PSO invalidates the command list
+        // (Close → E_INVALIDARG). It draws only through DispatchMesh.
+        if let Some(tp) = super::real::two_pass_of_exact(real) {
+            super::targets::note_draw(this, super::targets::SKIPPED);
+            count(DRAWS_SKIPPED);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::xlog_warn!(
+                    "D3D12.X: draw with two-pass {} pipeline ({real:#x}) skipped – PC pipeline is a mesh shader",
+                    tp.kind
+                );
+            }
+            return None;
+        }
+        if super::targets::enabled() {
+            super::targets::note_draw(this, if super::pso_async::is_pending(pso) { super::targets::STANDIN } else { super::targets::PC });
+        }
+        count(DRAWS_PC);
+        if super::present::trace_frame() {
+            // which pipelines draw without a translation (first 12 distinct)
+            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+            let mut g = SEEN.lock().unwrap();
+            if !g.contains(&pso) && g.len() < 12 {
+                g.push(pso);
+                crate::xlog_info!(
+                    "frame trace: draw with an untranslated pipeline {pso:#x} (resolves to {real:#x}; pending {}, two-pass {}, RT0 {:?})",
+                    super::pso_async::is_pending(pso),
+                    super::real::two_pass_of_exact(real).is_some(),
+                    super::present::rt0_resource(this as usize).map(|r| ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| { let d = x.GetDesc(); (d.Width, d.Height, d.Format.0) }))
+                );
+            }
+        }
+        // a pending stand-in draws nothing: an occlusion query around it resolves as visible
+        if super::pso_async::is_pending(pso) {
+            if let Some(hash) = super::pso_async::standin_hash(pso) {
+                static LOGGED_SKIP: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+                let first = LOGGED_SKIP.lock().unwrap().get_or_insert_with(Default::default).insert(hash);
+                if first {
+                    let rt0 = super::present::rt0_resource(this as usize).and_then(|r| {
+                        ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| {
+                            let d = x.GetDesc();
+                            (d.Width, d.Height, d.Format.0)
+                        })
+                    });
+                    crate::xlog_info!(
+                        "D3D12.X: draw with pending graphics stand-in {:016x} skipped (RT0 {:?})",
+                        hash,
+                        rt0
+                    );
+                }
+            }
+            super::list_x::note_dropped_draw(this);
+        }
+        // a PC pipeline (also a stand-in or fallback): bind the title's root signature and
+        // replay any recorded PC graphics root arguments (CBVs, constants, descriptor tables).
+        if let Err(why) = bind_title_root_signature(this, &list) {
+            note_title_root_skip(why);
+            return None;
+        }
+        return Some((list, real));
+    }
+    if super::present::trace_frame() {
+        trace_ui_draw(this, pso, real, false);
+    }
+    match bind_abi_resolved(this, &list, pso, real, true) {
+        Ok(_) => {
+            super::targets::note_draw(this, super::targets::RAN);
+            count(DRAWS);
+            Some((list, real))
+        }
+        Err(e) => {
+            super::targets::note_draw(this, super::targets::SKIPPED);
+            super::list_x::note_dropped_draw(this);
+            count(DRAWS_SKIPPED);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                crate::xlog_warn!("D3D12.X: draw with a translated pipeline skipped: {e}");
+            }
+            None
+        }
+    }
+}
+
+mod draw_traces;
+use draw_traces::*;
+pub(super) use draw_traces::{trace_dsv_formats, trace_formats};
+
+/// #33 SetComputeRootSignature (PC #29)
+pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_void, rs: *mut c_void) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: false, rs: rs as usize }));
+    let layout = console_list::layout_of(rs as usize);
+    with(this, |s| {
+        if !console_list::same_layout(&s.layout, &layout) {
+            s.args = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+        }
+        s.layout = layout;
+    });
+}
+
+/// #35 SetComputeRootDescriptorTable (PC #31): the table's console address, 32 bits
+pub(super) unsafe extern "system" fn set_compute_root_table(this: *mut c_void, i: u32, handle: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    put(this, i, 0, &(handle as u32).to_le_bytes());
+}
+
+/// #37 SetComputeRoot32BitConstant (PC #33)
+pub(super) unsafe extern "system" fn set_compute_root_constant(this: *mut c_void, i: u32, value: u32, offset: u32) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    put(this, i, offset, &value.to_le_bytes());
+}
+
+/// #39 SetComputeRoot32BitConstants (PC #35)
+pub(super) unsafe extern "system" fn set_compute_root_constants(this: *mut c_void, i: u32, n: u32, data: *const u32, offset: u32) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    if !data.is_null() {
+        let bytes: Vec<u8> = std::slice::from_raw_parts(data, n as usize).iter().flat_map(|w| w.to_le_bytes()).collect();
+        put(this, i, offset, &bytes);
+    }
+}
+
+/// #41 / #43 SetComputeRoot{ConstantBuffer,ShaderResource}View (PC #37 / #39): the 64-bit GPU address
+pub(super) unsafe extern "system" fn set_compute_root_descriptor(this: *mut c_void, i: u32, va: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    note_address(va);
+    put(this, i, 0, &va.to_le_bytes());
+}
+
+/// #45 SetComputeRootUnorderedAccessView (PC #41): the 64-bit GPU address
+pub(super) unsafe extern "system" fn set_compute_root_uav(this: *mut c_void, i: u32, va: u64) {
+    super::sparse::note_gpu_write_range(va as usize, 1);
+    set_compute_root_descriptor(this, i, va);
+}
+
+mod pipeline_binds;
+use pipeline_binds::*;
+pub(super) use pipeline_binds::{clear_pipeline_state, set_pipeline_state};
+
+mod compute_dispatches;
+use compute_dispatches::*;
+pub(super) use compute_dispatches::{allocate_upload_memory, dispatch, dispatch_flags, dispatch_loop_budget_wanted};
+
+mod abi_binds;
+use abi_binds::*;
+pub(super) use abi_binds::fold;
+
+#[cfg(test)]
+pub(super) fn last_draw_args() -> (bool, u32, u32, u32, i32) {
+    DRAW_ARGS.with(|d| d.get())
+}
+
+#[cfg(test)]
+pub(super) fn counts_snapshot() -> [u64; 5] {
+    std::array::from_fn(|k| COUNTS[k].load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(super) fn tracked_pso(list: *mut c_void) -> usize {
+    let Some(entry) = STATES.get(list as usize) else { return 0 };
+    let pso = entry.state.lock().unwrap().pso;
+    pso
+}
+
+#[cfg(test)]
+fn state_locks_available_for_test(list: usize) -> bool {
+    let shard = match STATES.shards[state_shard_index(list)].try_lock() {
+        Ok(shard) => shard,
+        Err(_) => return false,
+    };
+    let entry = shard.as_ref().and_then(|states| states.get(&list)).cloned();
+    drop(shard);
+    let Some(entry) = entry else { return true };
+    let available = entry.state.try_lock().is_ok();
+    available
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod trinityxsx_tests;

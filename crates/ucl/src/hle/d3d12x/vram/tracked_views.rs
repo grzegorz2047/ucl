@@ -1,0 +1,888 @@
+//! Shared view-heap epochs and tracked SRV descriptor identities.
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::hle::d3d12x) struct SharedViewEpoch(pub(super) u64);
+
+pub(super) enum EpochRetirement<R> {
+    Reserved,
+    Receipt(R),
+    Poisoned,
+}
+
+pub(super) struct SharedViewEpochs<R> {
+    pub(super) next: u64,
+    pub(super) poisoned: bool,
+    pub(super) pending: Vec<(SharedViewEpoch, EpochRetirement<R>)>,
+}
+
+impl<R> SharedViewEpochs<R> {
+    pub(super) const fn new() -> Self {
+        Self { next: 0, poisoned: false, pending: Vec::new() }
+    }
+
+    pub(super) fn reserve(&mut self) -> SharedViewEpoch {
+        self.next = self.next.checked_add(1).expect("shared view heap epoch overflow");
+        let epoch = SharedViewEpoch(self.next);
+        self.pending.push((epoch, EpochRetirement::Reserved));
+        epoch
+    }
+
+    pub(super) fn cancel(&mut self, epoch: SharedViewEpoch) {
+        match self.pending.iter().position(|entry| entry.0 == epoch) {
+            Some(i) if matches!(self.pending[i].1, EpochRetirement::Reserved) => {
+                self.pending.remove(i);
+            }
+            _ => self.poisoned = true,
+        }
+    }
+
+    pub(super) fn attach(&mut self, epoch: SharedViewEpoch, receipt: R) {
+        match self.pending.iter_mut().find(|entry| entry.0 == epoch) {
+            Some((_, state @ EpochRetirement::Reserved)) => *state = EpochRetirement::Receipt(receipt),
+            _ => self.poisoned = true,
+        }
+    }
+
+    pub(super) fn poison(&mut self, epoch: SharedViewEpoch) {
+        match self.pending.iter_mut().find(|entry| entry.0 == epoch) {
+            Some((_, state @ EpochRetirement::Reserved)) => *state = EpochRetirement::Poisoned,
+            _ => self.poisoned = true,
+        }
+    }
+
+    pub(super) fn sweep(&mut self, complete: impl Fn(&R) -> bool) {
+        self.pending.retain(|(_, state)| !matches!(state, EpochRetirement::Receipt(receipt) if complete(receipt)));
+    }
+
+    pub(super) fn quiescent(&mut self, complete: impl Fn(&R) -> bool) -> bool {
+        self.sweep(complete);
+        !self.poisoned && self.pending.is_empty()
+    }
+}
+
+pub(super) fn with_quiescent_epochs<R, T>(
+    tracking_enabled: bool,
+    epochs: &Mutex<SharedViewEpochs<R>>,
+    complete: impl Fn(&R) -> bool,
+    mutation: impl FnOnce() -> T,
+) -> Option<T> {
+    if !tracking_enabled {
+        return None;
+    }
+    let mut epochs = epochs.lock().unwrap();
+    if !epochs.quiescent(complete) {
+        return None;
+    }
+    let result = mutation();
+    drop(epochs);
+    Some(result)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum QuiesceError {
+    Disabled,
+    Poisoned,
+    TimedOut,
+}
+
+/// Wait up to `timeout` for every tracked shared-view submission to complete, then run `mutation`
+/// while holding the epoch lock so no new submission can cross the descriptor update. Never holds
+/// `epochs` while sleeping so concurrent `attach`/`cancel` calls can finish cleanly.
+pub(super) fn with_quiescent_epochs_wait<R: Clone, T>(
+    tracking_enabled: bool,
+    epochs: &Mutex<SharedViewEpochs<R>>,
+    complete: impl Fn(&R) -> bool,
+    timeout: std::time::Duration,
+    mutation: impl FnOnce() -> T,
+) -> Result<T, QuiesceError> {
+    if !tracking_enabled {
+        return Err(QuiesceError::Disabled);
+    }
+    let start = std::time::Instant::now();
+    loop {
+        let (receipts, has_reserved) = {
+            let mut g = epochs.lock().unwrap();
+            g.sweep(&complete);
+            if g.poisoned {
+                return Err(QuiesceError::Poisoned);
+            }
+            if g.pending.is_empty() {
+                let result = mutation();
+                drop(g);
+                return Ok(result);
+            }
+            let mut receipts = Vec::new();
+            let mut has_reserved = false;
+            for (_, state) in &g.pending {
+                match state {
+                    EpochRetirement::Receipt(r) => receipts.push(r.clone()),
+                    EpochRetirement::Reserved => has_reserved = true,
+                    EpochRetirement::Poisoned => return Err(QuiesceError::Poisoned),
+                }
+            }
+            (receipts, has_reserved)
+        };
+        if start.elapsed() >= timeout {
+            return Err(QuiesceError::TimedOut);
+        }
+        if !receipts.is_empty() {
+            while !receipts.iter().all(&complete) {
+                if start.elapsed() >= timeout {
+                    return Err(QuiesceError::TimedOut);
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+        } else if has_reserved {
+            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+}
+
+pub(super) static SHARED_VIEW_EPOCHS: Mutex<SharedViewEpochs<super::super::alloc_pool::SubmissionReceipt>> =
+    Mutex::new(SharedViewEpochs::new());
+
+pub(in crate::hle::d3d12x) fn reserve_shared_view_epoch() -> SharedViewEpoch {
+    let mut epochs = SHARED_VIEW_EPOCHS.lock().unwrap();
+    epochs.sweep(super::super::alloc_pool::SubmissionReceipt::is_complete);
+    epochs.reserve()
+}
+
+pub(in crate::hle::d3d12x) fn cancel_shared_view_epoch(epoch: SharedViewEpoch) {
+    SHARED_VIEW_EPOCHS.lock().unwrap().cancel(epoch);
+}
+
+pub(in crate::hle::d3d12x) fn attach_shared_view_epoch(epoch: SharedViewEpoch, receipt: super::super::alloc_pool::SubmissionReceipt) {
+    SHARED_VIEW_EPOCHS.lock().unwrap().attach(epoch, receipt);
+}
+
+pub(in crate::hle::d3d12x) fn poison_shared_view_epoch(epoch: SharedViewEpoch) {
+    SHARED_VIEW_EPOCHS.lock().unwrap().poison(epoch);
+}
+
+/// Run a descriptor mutation only while every tracked shared-view submission is retired, holding
+/// the epoch lock until the mutation ends so a new reservation cannot cross the check. This lock
+/// is outermost: the closure may take descriptor backing/tracker locks, but must not submit GPU
+/// work or call anything that reserves another shared-view epoch.
+///
+/// A missing post-execute receipt permanently returns `None`, so an untracked submission (or a
+/// reused queue address) can never be mistaken for quiescence.
+#[allow(dead_code)] // consumed by the later descriptor-rewrite stage
+pub(in crate::hle::d3d12x) fn with_quiescent_shared_view_heap<T>(mutation: impl FnOnce() -> T) -> Option<T> {
+    with_quiescent_epochs(
+        srv_tracking_enabled(), &SHARED_VIEW_EPOCHS, super::super::alloc_pool::SubmissionReceipt::is_complete, mutation,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::hle::d3d12x) struct SrvSlot {
+    pub(super) heap_generation: u64,
+    pub(super) slot: u32,
+}
+
+impl SrvSlot {
+    pub(super) fn of(slot: &super::super::console_heap::Slot) -> Self {
+        Self { heap_generation: slot.generation, slot: slot.k }
+    }
+}
+
+/// Numeric COM identities are never dereferenced here. Resource and heap lifetime hooks remove
+/// them; a later descriptor-generation design must still prove queue-fence safety before use.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct TrackedSrv {
+    pub(super) generation: u64,
+    pub(super) device: usize,
+    pub(super) resource: usize,
+    pub(super) pc_srv: u64,
+    pub(super) shared_srv: u64,
+    pub(super) index: u32,
+    pub(super) desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    /// Exact UCL ABI descriptor bytes written for this logical generation. Only shared-heap slots
+    /// are tracked: their global word-0 index makes an unhooked raw overwrite observable.
+    pub(super) words: [u32; 8],
+}
+
+#[derive(Default)]
+pub(super) struct TrackedSrvs {
+    pub(super) next_generation: u64,
+    pub(super) by_slot: HashMap<SrvSlot, TrackedSrv>,
+}
+
+impl TrackedSrvs {
+    pub(super) fn write_with_delta(&mut self, slot: SrvSlot, entry: Option<TrackedSrv>) -> (Option<usize>, Option<usize>) {
+        let removed = self.by_slot.remove(&slot).map(|e| e.resource);
+        let inserted = if let Some(mut entry) = entry {
+            let res = entry.resource;
+            self.next_generation = self.next_generation.wrapping_add(1).max(1);
+            entry.generation = self.next_generation;
+            self.by_slot.insert(slot, entry);
+            Some(res)
+        } else {
+            None
+        };
+        (removed, inserted)
+    }
+
+    #[cfg(test)]
+    pub(super) fn write(&mut self, slot: SrvSlot, entry: Option<TrackedSrv>) {
+        let _ = self.write_with_delta(slot, entry);
+    }
+
+    pub(super) fn copy_range_with_effects(
+        &mut self,
+        device: usize,
+        copies: &[(SrvSlot, u64, u64, u32, SrvSlot, bool, bool, [u32; 8], [u32; 8])],
+    ) -> (Vec<(usize, isize)>, Vec<(usize, super::super::real::ViewAtPinFlags)>) {
+        let sources: Vec<_> = copies
+            .iter()
+            .map(|(src, _, _, _, _, src_shared, ..)| src_shared.then(|| self.by_slot.get(src).copied()).flatten())
+            .collect();
+        let mut deltas: HashMap<usize, isize> = HashMap::new();
+        let mut pins: Vec<(usize, super::super::real::ViewAtPinFlags)> = Vec::new();
+        for ((_, pc_srv, shared_srv, index, dst, src_shared, dst_shared, source_words, destination_words), source) in
+            copies.iter().zip(sources)
+        {
+            let matching_source = source.filter(|entry| entry.words == *source_words);
+            if let Some(entry) = source {
+                if matching_source.is_none() {
+                    // Source slot was tracked for `entry.resource`, but its console words no
+                    // longer match (raw in-place overwrite). `copy_console_slots` already copied
+                    // and published the PC descriptor of `entry.resource` into `dst` without
+                    // tracking `dst`: pin `RAW_OVERWRITE` so sweep never releases `entry.resource`.
+                    pins.push((entry.resource, super::super::real::ViewAtPinFlags::RAW_OVERWRITE));
+                } else if *src_shared && !*dst_shared {
+                    pins.push((entry.resource, super::super::real::ViewAtPinFlags::COPY_NON_SHARED));
+                }
+            }
+            let entry = (*dst_shared).then(|| {
+                matching_source.map(|mut entry| {
+                    entry.device = device;
+                    entry.pc_srv = *pc_srv;
+                    entry.shared_srv = *shared_srv;
+                    entry.index = *index;
+                    entry.words = *destination_words;
+                    entry
+                })
+            }).flatten();
+            let (removed, inserted) = self.write_with_delta(*dst, entry);
+            if removed != inserted {
+                if let Some(old_r) = removed {
+                    *deltas.entry(old_r).or_insert(0) -= 1;
+                }
+                if let Some(new_r) = inserted {
+                    *deltas.entry(new_r).or_insert(0) += 1;
+                }
+            }
+        }
+        let net_deltas = deltas.into_iter().filter(|&(_, d)| d != 0).collect();
+        (net_deltas, pins)
+    }
+
+    #[cfg(test)]
+    pub(super) fn copy_range(
+        &mut self,
+        device: usize,
+        copies: &[(SrvSlot, u64, u64, u32, SrvSlot, bool, [u32; 8], [u32; 8])],
+    ) {
+        let adapted: Vec<_> = copies
+            .iter()
+            .map(|&(src, pc_srv, shared_srv, index, dst, track_source, sw, dw)| {
+                (src, pc_srv, shared_srv, index, dst, track_source, track_source, sw, dw)
+            })
+            .collect();
+        let _ = self.copy_range_with_effects(device, &adapted);
+    }
+
+    pub(super) fn forget_heap_with_deltas(&mut self, generation: u64) -> Vec<(usize, isize)> {
+        let mut deltas: HashMap<usize, isize> = HashMap::new();
+        self.by_slot.retain(|slot, entry| {
+            if slot.heap_generation == generation {
+                *deltas.entry(entry.resource).or_insert(0) -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        deltas.into_iter().filter(|&(_, d)| d != 0).collect()
+    }
+
+    fn forget_resource_with_delta(&mut self, resource: usize) -> isize {
+        let mut removed = 0isize;
+        self.by_slot.retain(|_, entry| {
+            if entry.resource == resource {
+                removed -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// Apply raw-memory observations made without this lock. A concurrent tracked overwrite has
+    /// another logical generation and is omitted from this snapshot rather than judged against
+    /// words observed for its predecessor.
+    pub(super) fn reconcile_observed_with_effects(
+        &mut self,
+        observed: &[(SrvSlot, u64, Option<[u32; 8]>)],
+    ) -> (Vec<(SrvSlot, TrackedSrv)>, Vec<(usize, isize)>, Vec<usize>) {
+        let mut snapshot = Vec::new();
+        let mut deltas: HashMap<usize, isize> = HashMap::new();
+        let mut raw_pins: Vec<usize> = Vec::new();
+        for &(slot, generation, words) in observed {
+            let Some(entry) = self.by_slot.get(&slot).copied().filter(|entry| entry.generation == generation) else { continue };
+            if words == Some(entry.words) {
+                snapshot.push((slot, entry));
+            } else {
+                self.by_slot.remove(&slot);
+                *deltas.entry(entry.resource).or_insert(0) -= 1;
+                raw_pins.push(entry.resource);
+            }
+        }
+        let net_deltas = deltas.into_iter().filter(|&(_, d)| d != 0).collect();
+        (snapshot, net_deltas, raw_pins)
+    }
+
+    #[cfg(test)]
+    pub(super) fn reconcile_observed(&mut self, observed: &[(SrvSlot, u64, Option<[u32; 8]>)]) -> Vec<(SrvSlot, TrackedSrv)> {
+        self.reconcile_observed_with_effects(observed).0
+    }
+}
+
+pub(super) static TRACKED_SRVS: Mutex<Option<TrackedSrvs>> = Mutex::new(None);
+pub(super) static TRACKED_SRV_WRITES: Mutex<()> = Mutex::new(());
+static TRACKED_SRV_LIFETIMES: Mutex<()> = Mutex::new(());
+
+pub(in crate::hle::d3d12x) type TrackedSrvWriteGuard = std::sync::MutexGuard<'static, ()>;
+pub(in crate::hle::d3d12x) type TrackedSrvLifetimeGuard = std::sync::MutexGuard<'static, ()>;
+
+/// Serialize an entire hooked descriptor mutation while tracking is enabled. Operation tokens
+/// alone order hook starts, not native/console writes that complete in the opposite order.
+pub(in crate::hle::d3d12x) fn lock_tracked_srv_write() -> Option<TrackedSrvWriteGuard> {
+    srv_tracking_enabled().then(|| TRACKED_SRV_WRITES.lock().unwrap())
+}
+
+/// Exclude final native resource Release while a tracked entry is turned into a strong owner.
+/// This is deliberately distinct from `TRACKED_SRV_WRITES`: descriptor hooks hold the write gate
+/// across driver calls which may make a temporary, non-final resource Release.
+pub(in crate::hle::d3d12x) fn lock_tracked_srv_lifetime() -> Option<TrackedSrvLifetimeGuard> {
+    srv_tracking_enabled().then(|| TRACKED_SRV_LIFETIMES.lock().unwrap())
+}
+
+/// Whether views of `resource` are tracked: those of placed textures for `UCL_TEXTURE_BUDGET_EVICT`,
+/// those of deferred textures until they materialize, and (when `UCL_VIEW_AT_RELEASE=1`) live
+/// view-by-address resources even after deferred materialization.
+pub(super) fn tracks_srvs_of(resource: usize) -> bool {
+    (budget_evict_enabled() && is_placed_texture(resource))
+        || is_unmaterialized_deferred(resource)
+        || super::super::real::view_at_tracks_srvs(resource)
+}
+
+/// Record the descriptor currently in `slot`. `None` clears an SRV overwritten by another view.
+/// When `known_view_at` is true, avoids an extra `MADE` lookup in `tracks_srvs_of`.
+/// When `release_lease` is true, atomically decrements `in_flight` under the same `MADE` lock
+/// acquisition as the descriptor delta and returns `true` iff the lease was released.
+pub(in crate::hle::d3d12x) fn track_srv_with_lease(
+    device: usize,
+    resource: usize,
+    slot: &super::super::console_heap::Slot,
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    words: [u32; 8],
+    known_view_at: bool,
+    release_lease: bool,
+) -> bool {
+    if !srv_tracking_enabled() || slot.shared_srv == 0 {
+        return false;
+    }
+    let texture_view = desc.is_none_or(|v| {
+        v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && v.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+    });
+    let entry = (resource != 0 && texture_view && (known_view_at || tracks_srvs_of(resource))).then_some(TrackedSrv {
+        generation: 0,
+        device,
+        resource,
+        pc_srv: slot.pc_srv,
+        shared_srv: slot.shared_srv,
+        index: slot.index,
+        desc,
+        words,
+    });
+    let mut guard = TRACKED_SRVS.lock().unwrap();
+    let (removed, inserted) = guard.get_or_insert_with(Default::default).write_with_delta(SrvSlot::of(slot), entry);
+    let lease_res = if release_lease { resource } else { 0 };
+    if removed != inserted || lease_res != 0 {
+        let mut deltas = [(0usize, 0isize); 2];
+        let mut n = 0usize;
+        if removed != inserted {
+            if let Some(old_r) = removed {
+                deltas[n] = (old_r, -1);
+                n += 1;
+            }
+            if let Some(new_r) = inserted {
+                deltas[n] = (new_r, 1);
+                n += 1;
+            }
+        }
+        return super::super::real::view_at_apply_srv_effects_and_lease(&deltas[..n], &[], lease_res);
+    }
+    false
+}
+
+#[cfg(test)]
+pub(super) fn track_srv(
+    device: usize,
+    resource: usize,
+    slot: &super::super::console_heap::Slot,
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    words: [u32; 8],
+) {
+    let _ = track_srv_with_lease(device, resource, slot, desc, words, false, false);
+}
+
+pub(in crate::hle::d3d12x) fn clear_tracked_srv(slot: &super::super::console_heap::Slot) {
+    if srv_tracking_enabled() {
+        let mut guard = TRACKED_SRVS.lock().unwrap();
+        let (removed, _) = guard.get_or_insert_with(Default::default).write_with_delta(SrvSlot::of(slot), None);
+        if let Some(old_r) = removed {
+            super::super::real::view_at_apply_srv_effects(&[(old_r, -1)], &[]);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn is_srv_tracked_for_test(slot: &super::super::console_heap::Slot) -> bool {
+    TRACKED_SRVS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|tracked| tracked.by_slot.contains_key(&SrvSlot::of(slot)))
+}
+
+pub(in crate::hle::d3d12x) fn copy_tracked_srvs(
+    device: usize,
+    copies: &[(super::super::console_heap::Slot, super::super::console_heap::Slot, [u32; 8], [u32; 8])],
+) {
+    if !srv_tracking_enabled() || copies.is_empty() {
+        return;
+    }
+    let copies: Vec<_> = copies
+        .iter()
+        .map(|(src, dst, source_words, destination_words)| {
+            (
+                SrvSlot::of(src),
+                dst.pc_srv,
+                dst.shared_srv,
+                dst.index,
+                SrvSlot::of(dst),
+                src.shared_srv != 0,
+                dst.shared_srv != 0,
+                *source_words,
+                *destination_words,
+            )
+        })
+        .collect();
+    let mut guard = TRACKED_SRVS.lock().unwrap();
+    let (deltas, pins) = guard.get_or_insert_with(Default::default).copy_range_with_effects(device, &copies);
+    super::super::real::view_at_apply_srv_effects(&deltas, &pins);
+}
+
+/// A view copied into a console slot without a shared-heap place (`shared_srv == 0`) is not
+/// tracked (`copy_range`): a copy of a deferred placeholder's view there would keep naming the
+/// 4x4 placeholder after the texture materializes. Returns `(destination pc_srv, placeholder,
+/// view)` for each such copy, read before `copy_tracked_srvs` replaces the destinations' entries;
+/// the caller drops `TRACKED_SRV_WRITES` and hands them to `rebind_deferred_copies`.
+pub(in crate::hle::d3d12x) fn untracked_deferred_copies(
+    copies: &[(super::super::console_heap::Slot, super::super::console_heap::Slot, [u32; 8], [u32; 8])],
+) -> Vec<(u64, usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)> {
+    if !any_deferred() || !srv_tracking_enabled() {
+        return Vec::new();
+    }
+    let found: Vec<_> = {
+        let tracked = TRACKED_SRVS.lock().unwrap();
+        let Some(tracked) = tracked.as_ref() else { return Vec::new() };
+        copies
+            .iter()
+            .filter(|(src, dst, ..)| !dst.sampler && dst.shared_srv == 0 && src.shared_srv != 0)
+            .filter_map(|(src, dst, source_words, _)| {
+                tracked.by_slot.get(&SrvSlot::of(src)).filter(|e| e.words == *source_words).map(|e| (dst.pc_srv, e.resource, e.desc))
+            })
+            .collect()
+    };
+    found.into_iter().filter(|&(_, resource, _)| is_deferred(resource)).collect()
+}
+
+/// Shared-heap copies whose tracked source slot names a deferred placeholder that already has its
+/// real resource. Read before `copy_tracked_srvs` updates destination entries so overlapping ranges
+/// inspect the pre-copy source metadata; the caller writes the real view to `dst.pc_srv` and
+/// republishes the shared slot while still holding `TRACKED_SRV_WRITES`.
+pub(in crate::hle::d3d12x) fn materialized_shared_deferred_copies(
+    copies: &[(super::super::console_heap::Slot, super::super::console_heap::Slot, [u32; 8], [u32; 8])],
+) -> Vec<(super::super::console_heap::Slot, usize, ID3D12Resource, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)> {
+    if !any_deferred() || !srv_tracking_enabled() {
+        return Vec::new();
+    }
+    let found: Vec<_> = {
+        let tracked = TRACKED_SRVS.lock().unwrap();
+        let Some(tracked) = tracked.as_ref() else { return Vec::new() };
+        copies
+            .iter()
+            .filter(|(src, dst, ..)| !dst.sampler && src.shared_srv != 0 && dst.shared_srv != 0)
+            .filter_map(|(src, dst, source_words, _)| {
+                tracked
+                    .by_slot
+                    .get(&SrvSlot::of(src))
+                    .filter(|e| e.words == *source_words)
+                    .map(|e| (*dst, e.resource, e.desc))
+            })
+            .collect()
+    };
+    found
+        .into_iter()
+        .filter_map(|(dst, placeholder, desc)| {
+            materialized_resource(placeholder).map(|real| (dst, placeholder, real, desc))
+        })
+        .collect()
+}
+
+/// The copies `untracked_deferred_copies` found get a view of the real resource: the texture
+/// materializes now (`MaterializeWhy::DescriptorCopy`). The title is writing those slots in this
+/// call, so no GPU work of its reads them.
+pub(in crate::hle::d3d12x) unsafe fn rebind_deferred_copies(dev: &ID3D12Device, copies: Vec<(u64, usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)>) {
+    for (pc_srv, placeholder, mut desc) in copies {
+        if let Some(real) = materialize_deferred(placeholder, false, MaterializeWhy::DescriptorCopy) {
+            if let Some(clamped) = clamp_srv_for_trimmed_target(
+                real.as_raw() as usize,
+                desc.as_ref(),
+                || Some(real.GetDesc()),
+            ) {
+                desc = Some(clamped);
+            }
+            super::super::real::native_create_srv(dev, real.as_raw(), desc.as_ref(), pc_srv);
+        }
+    }
+}
+
+pub(in crate::hle::d3d12x) fn forget_srv_heap(generation: u64) {
+    if !srv_tracking_enabled() {
+        return;
+    }
+    let _write = lock_tracked_srv_write();
+    if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
+        let deltas = tracked.forget_heap_with_deltas(generation);
+        super::super::real::view_at_apply_srv_effects(&deltas, &[]);
+    };
+}
+
+/// Remove candidates for a descriptor heap that reached final native `Release`, while the heap
+/// lifetime gate still excludes snapshots. Do not take `TRACKED_SRV_WRITES`: a descriptor hook
+/// may hold it across a driver call which reenters a temporary heap Release.
+pub(in crate::hle::d3d12x) fn forget_srv_heap_after_release(
+    generation: u64, lifetime: Option<&super::super::console_heap::HeapLifetimeGuard>,
+) {
+    debug_assert!(!srv_tracking_enabled() || lifetime.is_some());
+    if lifetime.is_some() {
+        if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
+            let deltas = tracked.forget_heap_with_deltas(generation);
+            super::super::real::view_at_apply_srv_effects(&deltas, &[]);
+        }
+    }
+}
+
+pub(super) fn forget_tracked_srvs_locked(resource: usize) {
+    if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
+        let delta = tracked.forget_resource_with_delta(resource);
+        if delta != 0 {
+            super::super::real::view_at_apply_srv_effects(&[(resource, delta)], &[]);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn forget_tracked_srvs(resource: usize) {
+    if !srv_tracking_enabled() {
+        return;
+    }
+    let _write = lock_tracked_srv_write();
+    forget_tracked_srvs_locked(resource);
+}
+
+/// Clone an owner for one exact tracked resource while final `Release` is excluded. The tracker
+/// mutex makes the snapshot coherent; this does not take the descriptor-write gate. A later
+/// mutator must take that gate and revalidate the logical generation, as well as lease the exact
+/// heap generation, before using `pc_srv` or `shared_srv`.
+#[allow(dead_code)] // consumed by the later descriptor-rewrite stage
+pub(super) fn lease_tracked_srv_resource(slot: SrvSlot, generation: u64) -> Option<(TrackedSrv, ID3D12Resource, super::super::console_heap::ViewSlotLease)> {
+    let (entry, resource) = lease_tracked_srv_resource_with(slot, generation, |resource| {
+        let raw = resource as *mut std::ffi::c_void;
+        unsafe { ID3D12Resource::from_raw_borrowed(&raw).cloned() }
+    })?;
+    let heap = super::super::console_heap::lease_view_slot(
+        slot.heap_generation, slot.slot, entry.pc_srv, entry.shared_srv, entry.index,
+    )?;
+    Some((entry, resource, heap))
+}
+
+pub(super) fn lease_tracked_srv_resource_with<T>(
+    slot: SrvSlot, generation: u64, lease: impl FnOnce(usize) -> Option<T>,
+) -> Option<(TrackedSrv, T)> {
+    if !srv_tracking_enabled() {
+        return None;
+    }
+    let _lifetime = TRACKED_SRV_LIFETIMES.lock().unwrap();
+    let entry = TRACKED_SRVS
+        .lock()
+        .unwrap()
+        .as_ref()?
+        .by_slot
+        .get(&slot)
+        .copied()
+        .filter(|entry| entry.generation == generation)?;
+    let owner = lease(entry.resource)?;
+    Some((entry, owner))
+}
+
+/// Execute one point-in-time mutation of an exact tracked SRV generation. Queue quiescence is
+/// held outermost so no new shared-view submission can cross the mutation. Strong resource and
+/// heap owners are acquired before `WRITE`, then the tracker generation and all eight console
+/// words are revalidated immediately before `mutate` runs. The tracker mutex is not held across
+/// `mutate`; `WRITE` is, so the closure must call only unhooked descriptor operations and must not
+/// submit work or reserve another shared-view epoch.
+///
+/// Title code can write console descriptor memory without using a hook. Such a write can race
+/// after the point-in-time word check, so this primitive deliberately promises no stronger
+/// atomicity than the title's descriptor-lifetime rules. A mismatch fails closed and forgets only
+/// the stale generation. Strong owners are dropped after `WRITE` and the tracker lock are gone.
+#[allow(dead_code)] // consumed by the later descriptor-rewrite policy
+fn with_exact_tracked_srv_mutation<T>(
+    slot: SrvSlot,
+    generation: u64,
+    mutate: impl FnOnce(&TrackedSrv, &ID3D12Resource, &super::super::console_heap::ViewSlotLease) -> T,
+) -> Option<T> {
+    with_exact_tracked_srv_mutation_on(
+        slot,
+        generation,
+        lease_tracked_srv_resource,
+        |slot| super::super::console_heap::exact_view_slot_words(slot.heap_generation, slot.slot),
+        mutate,
+    )
+}
+
+pub(super) fn with_exact_tracked_srv_mutation_on<T, Resource, Heap>(
+    slot: SrvSlot,
+    generation: u64,
+    lease: impl FnOnce(SrvSlot, u64) -> Option<(TrackedSrv, Resource, Heap)>,
+    observe_words: impl FnOnce(SrvSlot) -> Option<[u32; 8]>,
+    mutate: impl FnOnce(&TrackedSrv, &Resource, &Heap) -> T,
+) -> Option<T> {
+    with_quiescent_shared_view_heap(|| {
+        let (snapshot, resource, heap) = lease(slot, generation)?;
+        let result = {
+            let _write = lock_tracked_srv_write()?;
+            let valid = {
+                let mut tracked = TRACKED_SRVS.lock().unwrap();
+                let current = tracked.as_mut()?.by_slot.get(&slot).copied()?;
+                if current.generation != generation {
+                    return None;
+                }
+                // This is TRACKED_SRVS -> HEAPS. Final heap cleanup drops HEAPS before taking
+                // TRACKED_SRVS, and descriptor-hook lookups also take them sequentially, so there
+                // is no nested inverse while the exact words are observed.
+                if observe_words(slot) != Some(current.words) {
+                    tracked.as_mut()?.by_slot.remove(&slot);
+                    super::super::real::view_at_apply_srv_effects(
+                        &[(current.resource, -1)],
+                        &[(current.resource, super::super::real::ViewAtPinFlags::RAW_OVERWRITE)],
+                    );
+                    return None;
+                }
+                // The generation identifies the complete immutable tracker snapshot. Drop this
+                // mutex before the supplied operation; WRITE keeps hooked mutations excluded.
+                current
+            };
+            debug_assert_eq!(valid.generation, snapshot.generation);
+            Some(mutate(&valid, &resource, &heap))
+        };
+        // `resource` and `heap` drop here, after the tracker and WRITE guards above.
+        result
+    })
+    .flatten()
+}
+
+/// One exact tracked descriptor and the native owners which make its resource and heap safe to
+/// use during a batch mutation.
+#[allow(dead_code)] // consumed by the later descriptor-rewrite policy
+pub(super) struct ExactSrvMutation<'a, Resource, Heap> {
+    pub(super) entry: TrackedSrv,
+    pub(super) resource: &'a Resource,
+    pub(super) heap: &'a Heap,
+}
+
+/// Execute one point-in-time mutation of a batch of tracked SRV generations. One quiescent epoch
+/// and one descriptor-write exclusion cover the whole batch; missing leases and stale candidates
+/// fail closed independently, in the caller's deterministic order. The operation is not called if
+/// no candidate survives revalidation. The supplied operation has the same restrictions as
+/// `with_exact_tracked_srv_mutation`: it must use only unhooked descriptor operations and must not
+/// submit work or reserve another shared-view epoch.
+///
+/// Raw title descriptor writes remain outside UCL's exclusion. All eight words are observed under
+/// `WRITE` immediately before the operation, but title code can still race after that point; a
+/// future policy must obey the title's descriptor-lifetime rules.
+#[allow(dead_code)] // consumed by the later descriptor-rewrite policy
+fn with_exact_tracked_srv_mutations<T>(
+    candidates: &[(SrvSlot, u64)],
+    mutate: impl FnOnce(&[ExactSrvMutation<'_, ID3D12Resource, super::super::console_heap::ViewSlotLease>]) -> T,
+) -> Option<T> {
+    with_exact_tracked_srv_mutations_on(
+        candidates,
+        lease_tracked_srv_resource,
+        |slots| super::super::console_heap::view_slot_words(slots),
+        mutate,
+    )
+}
+
+pub(super) fn run_exact_tracked_srv_mutations_locked<T, Resource, Heap>(
+    candidates: Vec<(SrvSlot, u64)>,
+    mut lease: impl FnMut(SrvSlot, u64) -> Option<(TrackedSrv, Resource, Heap)>,
+    observe_words: impl FnOnce(&[(u64, u32)]) -> Vec<Option<[u32; 8]>>,
+    remove_after: bool,
+    mutate: impl FnOnce(&[ExactSrvMutation<Resource, Heap>]) -> T,
+) -> Option<T> {
+    let leased: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|(slot, generation)| lease(slot, generation).map(|(snapshot, resource, heap)| {
+            (slot, generation, snapshot, resource, heap)
+        }))
+        .collect();
+    if leased.is_empty() {
+        return None;
+    }
+    let slots: Vec<_> = leased.iter().map(|(slot, ..)| (slot.heap_generation, slot.slot)).collect();
+
+    // `leased` owns every native object and was declared before `write`: unwind therefore
+    // drops the later-declared guard first, even for candidates rejected below.
+    let mut valid = Vec::with_capacity(leased.len());
+    let write = lock_tracked_srv_write()?;
+    let observed = observe_words(&slots);
+    let mut validated = Vec::with_capacity(leased.len());
+    {
+        let mut tracked = TRACKED_SRVS.lock().unwrap();
+        let tracked = tracked.as_mut()?;
+        let mut raw_deltas: HashMap<usize, isize> = HashMap::new();
+        let mut raw_pins: Vec<(usize, super::super::real::ViewAtPinFlags)> = Vec::new();
+        for (i, (slot, generation, snapshot, ..)) in leased.iter().enumerate() {
+            let Some(current) = tracked.by_slot.get(slot).copied() else {
+                validated.push(None);
+                continue;
+            };
+            if current.generation != *generation {
+                validated.push(None);
+                continue;
+            }
+            let words = observed.get(i).copied().flatten();
+            if words != Some(current.words) {
+                // `current` was read under this mutex and still names the requested exact
+                // generation, so removal cannot erase a concurrent replacement.
+                tracked.by_slot.remove(slot);
+                *raw_deltas.entry(current.resource).or_insert(0) -= 1;
+                raw_pins.push((current.resource, super::super::real::ViewAtPinFlags::RAW_OVERWRITE));
+                validated.push(None);
+                continue;
+            }
+            debug_assert_eq!(snapshot.generation, current.generation);
+            validated.push(Some(current));
+        }
+        if !raw_pins.is_empty() {
+            let deltas: Vec<(usize, isize)> = raw_deltas.into_iter().filter(|&(_, d)| d != 0).collect();
+            super::super::real::view_at_apply_srv_effects(&deltas, &raw_pins);
+        }
+    }
+    let mut rewritten_slots = Vec::new();
+    for ((slot, _, _, resource, heap), entry) in leased.iter().zip(validated) {
+        if let Some(entry) = entry {
+            if remove_after && !super::super::real::view_at_tracks_srvs(entry.resource) {
+                rewritten_slots.push((*slot, entry.generation));
+            }
+            valid.push(ExactSrvMutation { entry, resource, heap });
+        }
+    }
+    if valid.is_empty() {
+        drop(write);
+        drop(valid);
+        drop(leased);
+        return None;
+    }
+    let result = mutate(&valid);
+    if remove_after && !rewritten_slots.is_empty() {
+        if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
+            for (slot, generation) in rewritten_slots {
+                if tracked.by_slot.get(&slot).is_some_and(|cur| cur.generation == generation) {
+                    if let Some(removed) = tracked.by_slot.remove(&slot) {
+                        // `rewritten_slots` excluded every view-at resource above while `leased`
+                        // and `WRITE` keep it live and unchanging, so `MADE` needs no lock here.
+                        debug_assert!(!super::super::real::view_at_tracks_srvs(removed.resource));
+                    }
+                }
+            }
+        }
+    }
+    drop(write);
+    drop(valid);
+    drop(leased);
+    Some(result)
+}
+
+pub(super) fn with_exact_tracked_srv_mutations_on<T, Resource, Heap>(
+    candidates: &[(SrvSlot, u64)],
+    lease: impl FnMut(SrvSlot, u64) -> Option<(TrackedSrv, Resource, Heap)>,
+    observe_words: impl FnOnce(&[(u64, u32)]) -> Vec<Option<[u32; 8]>>,
+    mutate: impl FnOnce(&[ExactSrvMutation<Resource, Heap>]) -> T,
+) -> Option<T> {
+    if !srv_tracking_enabled() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let candidates: Vec<_> = candidates.iter().copied().filter(|candidate| seen.insert(*candidate)).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    with_quiescent_shared_view_heap(|| {
+        run_exact_tracked_srv_mutations_locked(candidates, lease, observe_words, false, mutate)
+    })
+    .flatten()
+}
+
+/// An exact, on-demand snapshot for a future residency consumer. It is deliberately not on the
+/// submit path: scanning every live SRV there would turn descriptor count into foreground cost.
+/// A consumer must still capture descriptor generations with recorded lists and queue fences;
+/// title code can raw-write descriptor memory immediately after this point-in-time snapshot.
+#[allow(dead_code)]
+pub(super) fn reconciled_tracked_srvs() -> Vec<(SrvSlot, TrackedSrv)> {
+    if !srv_tracking_enabled() {
+        return Vec::new();
+    }
+    let candidates: Vec<_> = TRACKED_SRVS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|tracked| tracked.by_slot.iter().map(|(&slot, entry)| (slot, entry.generation)).collect())
+        .unwrap_or_default();
+    let slots: Vec<_> = candidates.iter().map(|(slot, _)| (slot.heap_generation, slot.slot)).collect();
+    let words = super::super::console_heap::view_slot_words(&slots);
+    let observed: Vec<_> = candidates
+        .into_iter()
+        .zip(words)
+        .map(|((slot, generation), words)| (slot, generation, words))
+        .collect();
+    let mut guard = TRACKED_SRVS.lock().unwrap();
+    let Some(tracked) = guard.as_mut() else { return Vec::new() };
+    let (snapshot, deltas, raw_pins) = tracked.reconcile_observed_with_effects(&observed);
+    let pins: Vec<_> = raw_pins
+        .into_iter()
+        .map(|r| (r, super::super::real::ViewAtPinFlags::RAW_OVERWRITE))
+        .collect();
+    super::super::real::view_at_apply_srv_effects(&deltas, &pins);
+    snapshot
+}

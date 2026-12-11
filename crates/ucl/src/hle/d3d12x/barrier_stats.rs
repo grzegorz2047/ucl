@@ -1,0 +1,620 @@
+//! Lock-free per-frame barrier telemetry, coarse CPU phase profile, and opt-in
+//! `UCL_SCOPED_BARRIERS=1` switch.
+//!
+//! Tracks every PC barrier emitted across `#146` enhanced barrier groups, `#26` legacy
+//! `ResourceBarrier`, console cache/pipeline flushes, two-pass mesh draws, indirect guard/clamp,
+//! split compute chains, castable-alias fixups, and software console lists, plus coarse per-frame
+//! submit/present CPU phase timings. Counters use relaxed atomics (<2 ns, zero locks) and report
+//! per-frame averages at `PresentX` boundaries when `UCL_BARRIER_STATS=1` or `UCL_ACTIVITY=1`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Mode for `UCL_SCOPED_BARRIERS`:
+/// - `Off` (default / `0`): every `#146` and `#26` UAV barrier emits global `UAV(NULL)`.
+/// - `ElideOnly` (`elide_only` / `elide`): keeps every title barrier global `UAV(NULL)` with zero
+///   semantic change, dropping only the redundant double `UAV(NULL)` (`146_dbl`) when `#146`
+///   already emits a global `UAV(NULL)` alongside texture UAV transitions.
+/// - `Full` (`1` / `full`): inspects `#146` groups and scopes known-unaliased texture barriers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScopedBarriersMode {
+    Off,
+    ElideOnly,
+    Full,
+}
+
+pub(super) fn parse_scoped_barriers_mode(v: Option<&str>) -> ScopedBarriersMode {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "full") => ScopedBarriersMode::Full,
+        Some("elide_only" | "elide") => ScopedBarriersMode::ElideOnly,
+        _ => ScopedBarriersMode::Off,
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SCOPED_BARRIERS: std::cell::Cell<Option<ScopedBarriersMode>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct ScopedBarriersGuard(Option<ScopedBarriersMode>);
+
+#[cfg(test)]
+impl Drop for ScopedBarriersGuard {
+    fn drop(&mut self) {
+        TEST_SCOPED_BARRIERS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_scoped_barriers_for_test(val: bool) -> ScopedBarriersGuard {
+    set_scoped_barriers_mode_for_test(if val { ScopedBarriersMode::Full } else { ScopedBarriersMode::Off })
+}
+
+#[cfg(test)]
+pub(super) fn set_scoped_barriers_mode_for_test(mode: ScopedBarriersMode) -> ScopedBarriersGuard {
+    let prev = TEST_SCOPED_BARRIERS.with(|c| c.replace(Some(mode)));
+    ScopedBarriersGuard(prev)
+}
+
+pub(super) fn scoped_barriers_mode() -> ScopedBarriersMode {
+    #[cfg(test)]
+    if let Some(v) = TEST_SCOPED_BARRIERS.with(|c| c.get()) {
+        return v;
+    }
+    static MODE: OnceLock<ScopedBarriersMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_scoped_barriers_mode(std::env::var("UCL_SCOPED_BARRIERS").ok().as_deref());
+        match mode {
+            ScopedBarriersMode::Off => {}
+            ScopedBarriersMode::ElideOnly => {
+                crate::xlog_info!("D3D12.X: UCL_SCOPED_BARRIERS=elide_only – eliding redundant double UAV(NULL) in #146 while keeping all title barriers global");
+            }
+            ScopedBarriersMode::Full => {
+                crate::xlog_info!("D3D12.X: UCL_SCOPED_BARRIERS=1 – inspecting #146 groups and scoping known-unaliased texture barriers");
+            }
+        }
+        mode
+    })
+}
+
+/// True iff full `UCL_SCOPED_BARRIERS=1` texture scoping is active.
+pub(super) fn scoped_barriers_enabled() -> bool {
+    scoped_barriers_mode() == ScopedBarriersMode::Full
+}
+
+/// Whether UCL's own internal indirect-argument barriers (`indirect_guard`, `clamp`, and
+/// `make_scaled_args_buffer`) scope their `UAV` barrier to the specific UMA memory window /
+/// buffer resource(s) they read instead of emitting a global `UAV(NULL)`
+/// (`UCL_SCOPED_INDIRECT_BARRIERS=1`, default off until proven on PC runs).
+pub(super) fn scoped_indirect_barriers_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("UCL_SCOPED_INDIRECT_BARRIERS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            crate::xlog_info!("D3D12.X: UCL_SCOPED_INDIRECT_BARRIERS=1 – scoping unaliased indirect guard/clamp/scale UAV barriers");
+        }
+        on
+    })
+}
+
+fn logging_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("UCL_BARRIER_STATS").is_ok_and(|v| v.trim() != "0")
+            || std::env::var("UCL_ACTIVITY").is_ok_and(|v| v.trim() != "0")
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum UavNullOrigin {
+    Slot146,
+    FlushRange,
+    FlushPipe,
+    LegacyUav,
+    LegacyUavTrans,
+    ScaledArgs,
+    GuardClamp,
+    CastableFixup,
+    ConsoleList,
+}
+
+static UAV_NULL_SLOT146: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_FLUSH_RANGE: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_FLUSH_PIPE: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_LEGACY_UAV: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_LEGACY_UAV_TRANS: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_SCALED_ARGS: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_GUARD_CLAMP: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_SPLIT_CHAIN: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_CASTABLE_FIXUP: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_CONSOLE_LIST: AtomicU64 = AtomicU64::new(0);
+
+static UAV_SCOPED_TITLE: AtomicU64 = AtomicU64::new(0);
+static UAV_SCOPED_TWO_PASS: AtomicU64 = AtomicU64::new(0);
+static UAV_SCOPED_FALLBACK_ALIASED: AtomicU64 = AtomicU64::new(0);
+static TRANS_EMITTED: AtomicU64 = AtomicU64::new(0);
+static ALIASING_EMITTED: AtomicU64 = AtomicU64::new(0);
+static PC_BARRIER_CALLS: AtomicU64 = AtomicU64::new(0);
+
+static SLOT146_TEX_ONLY_NO_UAV: AtomicU64 = AtomicU64::new(0);
+static SLOT146_DOUBLE_UAV_NULL: AtomicU64 = AtomicU64::new(0);
+static LEGACY_UAV_TRANS_TEX_ONLY: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_ELIDED_SCOPED: AtomicU64 = AtomicU64::new(0);
+
+// Coarse per-frame CPU phase accumulators (microseconds, updated only at submit/present edges).
+static CPU_SUBMITS: AtomicU64 = AtomicU64::new(0);
+static CPU_SUBMIT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static CPU_SUBMIT_DEFER_PSO_US: AtomicU64 = AtomicU64::new(0);
+static CPU_SUBMIT_REFRESH_US: AtomicU64 = AtomicU64::new(0);
+static CPU_SUBMIT_SRV_RW_US: AtomicU64 = AtomicU64::new(0);
+static CPU_SUBMIT_PREV_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static CPU_SUBMIT_EXEC_US: AtomicU64 = AtomicU64::new(0);
+static CPU_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn to_us(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+#[inline]
+pub(super) fn note_uav_null(origin: UavNullOrigin) {
+    let c = match origin {
+        UavNullOrigin::Slot146 => &UAV_NULL_SLOT146,
+        UavNullOrigin::FlushRange => &UAV_NULL_FLUSH_RANGE,
+        UavNullOrigin::FlushPipe => &UAV_NULL_FLUSH_PIPE,
+        UavNullOrigin::LegacyUav => &UAV_NULL_LEGACY_UAV,
+        UavNullOrigin::LegacyUavTrans => &UAV_NULL_LEGACY_UAV_TRANS,
+        UavNullOrigin::ScaledArgs => &UAV_NULL_SCALED_ARGS,
+        UavNullOrigin::GuardClamp => &UAV_NULL_GUARD_CLAMP,
+        UavNullOrigin::CastableFixup => &UAV_NULL_CASTABLE_FIXUP,
+        UavNullOrigin::ConsoleList => &UAV_NULL_CONSOLE_LIST,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_uav_null_split_chain() {
+    UAV_NULL_SPLIT_CHAIN.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_uav_scoped_title(n: u64) {
+    if n > 0 {
+        UAV_SCOPED_TITLE.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn note_uav_scoped_two_pass() {
+    UAV_SCOPED_TWO_PASS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_uav_scoped_fallback_aliased(n: u64) {
+    if n > 0 {
+        UAV_SCOPED_FALLBACK_ALIASED.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn note_pc_barrier_batch(trans: u64, aliasing: u64) {
+    PC_BARRIER_CALLS.fetch_add(1, Ordering::Relaxed);
+    if trans > 0 {
+        TRANS_EMITTED.fetch_add(trans, Ordering::Relaxed);
+    }
+    if aliasing > 0 {
+        ALIASING_EMITTED.fetch_add(aliasing, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn note_slot146_tex_only_no_uav() {
+    SLOT146_TEX_ONLY_NO_UAV.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_slot146_double_uav_null() {
+    SLOT146_DOUBLE_UAV_NULL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_legacy_uav_trans_tex_only() {
+    LEGACY_UAV_TRANS_TEX_ONLY.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_uav_null_elided_scoped(n: u64) {
+    if n > 0 {
+        UAV_NULL_ELIDED_SCOPED.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn note_submit_total(d: Duration) {
+    CPU_SUBMITS.fetch_add(1, Ordering::Relaxed);
+    CPU_SUBMIT_TOTAL_US.fetch_add(to_us(d), Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_submit_defer_pso(d: Duration) {
+    CPU_SUBMIT_DEFER_PSO_US.fetch_add(to_us(d), Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_submit_refresh(d: Duration) {
+    CPU_SUBMIT_REFRESH_US.fetch_add(to_us(d), Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_submit_srv_rewrite(d: Duration) {
+    CPU_SUBMIT_SRV_RW_US.fetch_add(to_us(d), Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_submit_prev_wait(d: Duration) {
+    CPU_SUBMIT_PREV_WAIT_US.fetch_add(to_us(d), Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_submit_exec(d: Duration) {
+    CPU_SUBMIT_EXEC_US.fetch_add(to_us(d), Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn note_present_total(d: Duration) {
+    CPU_PRESENT_US.fetch_add(to_us(d), Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Default)]
+struct Snap {
+    s146: u64,
+    flush_r: u64,
+    flush_p: u64,
+    leg_uav: u64,
+    leg_tr: u64,
+    scale: u64,
+    guard: u64,
+    split: u64,
+    fixup: u64,
+    clist: u64,
+    sc_title: u64,
+    sc_tp: u64,
+    sc_fb: u64,
+    trans: u64,
+    alias: u64,
+    pc_calls: u64,
+    w_tex_no_uav: u64,
+    w_dbl: u64,
+    w_leg_tex: u64,
+    elided_sc: u64,
+    submits: u64,
+    sub_tot: u64,
+    sub_pso: u64,
+    sub_ref: u64,
+    ref_lock: u64,
+    ref_tex: u64,
+    ref_sparse: u64,
+    ref_look: u64,
+    sub_rw: u64,
+    sub_pw: u64,
+    sub_ex: u64,
+    pres: u64,
+}
+
+impl Snap {
+    fn read() -> Self {
+        let [ref_lock, ref_tex] = super::submit_cost::refresh_lock_and_textures_us();
+        let [ref_look, sp_lock, sp_scan, sp_up] = super::sparse::timing_totals();
+        let ref_sparse = sp_lock.saturating_add(sp_scan).saturating_add(sp_up);
+        Self {
+            s146: UAV_NULL_SLOT146.load(Ordering::Relaxed),
+            flush_r: UAV_NULL_FLUSH_RANGE.load(Ordering::Relaxed),
+            flush_p: UAV_NULL_FLUSH_PIPE.load(Ordering::Relaxed),
+            leg_uav: UAV_NULL_LEGACY_UAV.load(Ordering::Relaxed),
+            leg_tr: UAV_NULL_LEGACY_UAV_TRANS.load(Ordering::Relaxed),
+            scale: UAV_NULL_SCALED_ARGS.load(Ordering::Relaxed),
+            guard: UAV_NULL_GUARD_CLAMP.load(Ordering::Relaxed),
+            split: UAV_NULL_SPLIT_CHAIN.load(Ordering::Relaxed),
+            fixup: UAV_NULL_CASTABLE_FIXUP.load(Ordering::Relaxed),
+            clist: UAV_NULL_CONSOLE_LIST.load(Ordering::Relaxed),
+            sc_title: UAV_SCOPED_TITLE.load(Ordering::Relaxed),
+            sc_tp: UAV_SCOPED_TWO_PASS.load(Ordering::Relaxed),
+            sc_fb: UAV_SCOPED_FALLBACK_ALIASED.load(Ordering::Relaxed),
+            trans: TRANS_EMITTED.load(Ordering::Relaxed),
+            alias: ALIASING_EMITTED.load(Ordering::Relaxed),
+            pc_calls: PC_BARRIER_CALLS.load(Ordering::Relaxed),
+            w_tex_no_uav: SLOT146_TEX_ONLY_NO_UAV.load(Ordering::Relaxed),
+            w_dbl: SLOT146_DOUBLE_UAV_NULL.load(Ordering::Relaxed),
+            w_leg_tex: LEGACY_UAV_TRANS_TEX_ONLY.load(Ordering::Relaxed),
+            elided_sc: UAV_NULL_ELIDED_SCOPED.load(Ordering::Relaxed),
+            submits: CPU_SUBMITS.load(Ordering::Relaxed),
+            sub_tot: CPU_SUBMIT_TOTAL_US.load(Ordering::Relaxed),
+            sub_pso: CPU_SUBMIT_DEFER_PSO_US.load(Ordering::Relaxed),
+            sub_ref: CPU_SUBMIT_REFRESH_US.load(Ordering::Relaxed),
+            ref_lock,
+            ref_tex,
+            ref_sparse,
+            ref_look,
+            sub_rw: CPU_SUBMIT_SRV_RW_US.load(Ordering::Relaxed),
+            sub_pw: CPU_SUBMIT_PREV_WAIT_US.load(Ordering::Relaxed),
+            sub_ex: CPU_SUBMIT_EXEC_US.load(Ordering::Relaxed),
+            pres: CPU_PRESENT_US.load(Ordering::Relaxed),
+        }
+    }
+
+    fn sub(self, prev: Self) -> Self {
+        Self {
+            s146: self.s146.saturating_sub(prev.s146),
+            flush_r: self.flush_r.saturating_sub(prev.flush_r),
+            flush_p: self.flush_p.saturating_sub(prev.flush_p),
+            leg_uav: self.leg_uav.saturating_sub(prev.leg_uav),
+            leg_tr: self.leg_tr.saturating_sub(prev.leg_tr),
+            scale: self.scale.saturating_sub(prev.scale),
+            guard: self.guard.saturating_sub(prev.guard),
+            split: self.split.saturating_sub(prev.split),
+            fixup: self.fixup.saturating_sub(prev.fixup),
+            clist: self.clist.saturating_sub(prev.clist),
+            sc_title: self.sc_title.saturating_sub(prev.sc_title),
+            sc_tp: self.sc_tp.saturating_sub(prev.sc_tp),
+            sc_fb: self.sc_fb.saturating_sub(prev.sc_fb),
+            trans: self.trans.saturating_sub(prev.trans),
+            alias: self.alias.saturating_sub(prev.alias),
+            pc_calls: self.pc_calls.saturating_sub(prev.pc_calls),
+            w_tex_no_uav: self.w_tex_no_uav.saturating_sub(prev.w_tex_no_uav),
+            w_dbl: self.w_dbl.saturating_sub(prev.w_dbl),
+            w_leg_tex: self.w_leg_tex.saturating_sub(prev.w_leg_tex),
+            elided_sc: self.elided_sc.saturating_sub(prev.elided_sc),
+            submits: self.submits.saturating_sub(prev.submits),
+            sub_tot: self.sub_tot.saturating_sub(prev.sub_tot),
+            sub_pso: self.sub_pso.saturating_sub(prev.sub_pso),
+            sub_ref: self.sub_ref.saturating_sub(prev.sub_ref),
+            ref_lock: self.ref_lock.saturating_sub(prev.ref_lock),
+            ref_tex: self.ref_tex.saturating_sub(prev.ref_tex),
+            ref_sparse: self.ref_sparse.saturating_sub(prev.ref_sparse),
+            ref_look: self.ref_look.saturating_sub(prev.ref_look),
+            sub_rw: self.sub_rw.saturating_sub(prev.sub_rw),
+            sub_pw: self.sub_pw.saturating_sub(prev.sub_pw),
+            sub_ex: self.sub_ex.saturating_sub(prev.sub_ex),
+            pres: self.pres.saturating_sub(prev.pres),
+        }
+    }
+
+    fn uav_null_total(self) -> u64 {
+        self.s146
+            + self.flush_r
+            + self.flush_p
+            + self.leg_uav
+            + self.leg_tr
+            + self.scale
+            + self.guard
+            + self.split
+            + self.fixup
+            + self.clist
+    }
+}
+
+/// Single-frame slow-frame threshold (`1000 ms`) for the stall classifier line.
+const SLOW_FRAME_WALL_MS: f64 = 1000.0;
+
+/// Classify the dominant contributor to a single slow frame (`wall_ms > SLOW_FRAME_WALL_MS`).
+fn classify_slow_frame_dominant(
+    defer_pso_ms: f64,
+    refresh_ms: f64,
+    srv_rw_ms: f64,
+    prev_wait_ms: f64,
+    exec_ms: f64,
+    present_ms: f64,
+    other_ms: f64,
+) -> &'static str {
+    let parts = [
+        ("defer_pso", defer_pso_ms),
+        ("refresh", refresh_ms),
+        ("srv_rw", srv_rw_ms),
+        ("prev_wait", prev_wait_ms),
+        ("exec", exec_ms),
+        ("present", present_ms),
+        ("title_other", other_ms),
+    ];
+    parts
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or("unknown", |(name, _)| name)
+}
+
+/// Format the per-frame slow-frame diagnostic line, including the `refresh` sub-breakdown
+/// (`ref_lock`, `ref_tex`, `ref_sparse`, `ref_look`, `ref_other`) while keeping all top-level
+/// `wall=`, `dominant=`, `defer_pso=`, `refresh=`, `srv_rw=`, `prev_wait=`, `exec=`, `present=`,
+/// and `title_other=` key-value tokens intact for existing parsers.
+fn format_slow_frame_line(frames: u64, wall_ms: f64, fd: Snap) -> String {
+    let ms1 = |us: u64| us as f64 / 1000.0;
+    let sub_tot = ms1(fd.sub_tot);
+    let sub_pso = ms1(fd.sub_pso);
+    let sub_ref = ms1(fd.sub_ref);
+    let ref_lock = ms1(fd.ref_lock);
+    let ref_tex = ms1(fd.ref_tex);
+    let ref_sparse = ms1(fd.ref_sparse);
+    let ref_look = ms1(fd.ref_look);
+    let ref_oth = (sub_ref - ref_lock - ref_tex - ref_sparse - ref_look).max(0.0);
+    let sub_rw = ms1(fd.sub_rw);
+    let sub_pw = ms1(fd.sub_pw);
+    let sub_ex = ms1(fd.sub_ex);
+    let sub_oth = (sub_tot - sub_pso - sub_ref - sub_rw - sub_pw - sub_ex).max(0.0);
+    let pres_ms = ms1(fd.pres);
+    let title_oth = (wall_ms - sub_tot - pres_ms).max(0.0);
+    let dom = classify_slow_frame_dominant(sub_pso, sub_ref, sub_rw, sub_pw, sub_ex, pres_ms, title_oth);
+    format!(
+        "D3D12.X: slow frame #{frames} (wall={wall_ms:.1} ms): dominant={dom} (submits={}: defer_pso={sub_pso:.1} refresh={sub_ref:.1} [ref_lock={ref_lock:.1} ref_tex={ref_tex:.1} ref_sparse={ref_sparse:.1} ref_look={ref_look:.1} ref_other={ref_oth:.1}] srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} sub_rest={sub_oth:.1} | present={pres_ms:.1} | title_other={title_oth:.1} ms)",
+        fd.submits,
+    )
+}
+
+/// Called once per `PresentX` boundary (`present::present_x_frame`): emits compact per-frame
+/// average barrier and coarse CPU-phase breakdowns every ~2 s when `UCL_BARRIER_STATS=1` or
+/// `UCL_ACTIVITY=1`, plus one diagnostic line for any individual frame exceeding 1000 ms.
+pub(super) fn on_present(frames: u64) {
+    if !logging_enabled() {
+        return;
+    }
+    struct PresentWindow {
+        win_t: Instant,
+        win_f: u64,
+        win_s: Snap,
+        prev_t: Instant,
+        prev_s: Snap,
+    }
+    static STATE: Mutex<Option<PresentWindow>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut g = match STATE.try_lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let cur = Snap::read();
+    match g.as_mut() {
+        None => {
+            *g = Some(PresentWindow {
+                win_t: now,
+                win_f: frames,
+                win_s: cur,
+                prev_t: now,
+                prev_s: cur,
+            });
+        }
+        Some(st) => {
+            let frame_dt_ms = now.duration_since(st.prev_t).as_secs_f64() * 1000.0;
+            let frame_d = cur.sub(st.prev_s);
+            st.prev_t = now;
+            st.prev_s = cur;
+            let slow_frame = (frame_dt_ms >= SLOW_FRAME_WALL_MS).then_some((frame_dt_ms, frame_d));
+
+            let dt = now.duration_since(st.win_t).as_secs_f64();
+            let df = frames.saturating_sub(st.win_f);
+            let window = if dt >= 2.0 && df > 0 {
+                let d = cur.sub(st.win_s);
+                st.win_t = now;
+                st.win_f = frames;
+                st.win_s = cur;
+                Some((dt, df, d))
+            } else {
+                None
+            };
+            drop(g);
+
+            if let Some((wall_ms, fd)) = slow_frame {
+                crate::xlog_info!("{}", format_slow_frame_line(frames, wall_ms, fd));
+            }
+
+            let Some((dt, df, d)) = window else {
+                return;
+            };
+            let f = df as f64;
+            let tot = d.uav_null_total();
+            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 {
+                let flush = d.flush_r + d.flush_p;
+                crate::xlog_info!(
+                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | scoped={:.0} (title={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0}",
+                    f / dt,
+                    tot as f64 / f,
+                    d.s146 as f64 / f,
+                    flush as f64 / f,
+                    d.leg_uav as f64 / f,
+                    d.leg_tr as f64 / f,
+                    d.scale as f64 / f,
+                    d.guard as f64 / f,
+                    d.split as f64 / f,
+                    d.fixup as f64 / f,
+                    d.clist as f64 / f,
+                    (d.sc_title + d.sc_tp) as f64 / f,
+                    d.sc_title as f64 / f,
+                    d.sc_tp as f64 / f,
+                    d.sc_fb as f64 / f,
+                    d.trans as f64 / f,
+                    d.alias as f64 / f,
+                    d.pc_calls as f64 / f,
+                    d.w_tex_no_uav as f64 / f,
+                    d.w_dbl as f64 / f,
+                    d.w_leg_tex as f64 / f,
+                    d.elided_sc as f64 / f,
+                );
+            }
+            if d.submits > 0 || d.pres > 0 {
+                let ms = |us: u64| us as f64 / (1000.0 * f);
+                let wall_ms = dt * 1000.0 / f;
+                let sub_tot = ms(d.sub_tot);
+                let sub_pso = ms(d.sub_pso);
+                let sub_ref = ms(d.sub_ref);
+                let sub_rw = ms(d.sub_rw);
+                let sub_pw = ms(d.sub_pw);
+                let sub_ex = ms(d.sub_ex);
+                let sub_oth = (sub_tot - sub_pso - sub_ref - sub_rw - sub_pw - sub_ex).max(0.0);
+                let pres_ms = ms(d.pres);
+                let title_oth = (wall_ms - sub_tot - pres_ms).max(0.0);
+                let close_err = super::list_x::close_failures();
+                let sparse_none = super::sparse::tile_none_count();
+                let mut suffix = String::new();
+                if close_err > 0 {
+                    suffix.push_str(&format!(" | close_err={close_err}"));
+                }
+                if sparse_none > 0 {
+                    suffix.push_str(&format!(" | sparse_tile_none={sparse_none}"));
+                }
+                crate::xlog_info!(
+                    "D3D12.X: frame CPU ({df} f, wall={wall_ms:.1} ms/f, {:.2} fps): submit={sub_tot:.1} ms ({:.1}/f: defer_pso={sub_pso:.1} refresh={sub_ref:.1} srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} rest={sub_oth:.1}) | present={pres_ms:.1} ms | title_other={title_oth:.1} ms{suffix}",
+                    f / dt,
+                    d.submits as f64 / f,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod slow_frame_tests {
+    use super::*;
+
+    #[test]
+    fn slow_frame_dominant_picks_largest_phase() {
+        assert_eq!(classify_slow_frame_dominant(2400.0, 200.0, 0.0, 10.0, 5.0, 40.0, 50.0), "defer_pso");
+        assert_eq!(classify_slow_frame_dominant(10.0, 1850.0, 5.0, 20.0, 5.0, 40.0, 50.0), "refresh");
+        assert_eq!(classify_slow_frame_dominant(1.0, 80.0, 0.0, 1100.0, 2.0, 30.0, 0.0), "prev_wait");
+        assert_eq!(classify_slow_frame_dominant(0.0, 50.0, 0.0, 10.0, 2.0, 1200.0, 0.0), "present");
+        assert_eq!(classify_slow_frame_dominant(0.0, 50.0, 0.0, 10.0, 2.0, 30.0, 1500.0), "title_other");
+    }
+
+    #[test]
+    fn slow_frame_line_includes_refresh_sub_breakdown_and_preserves_fields() {
+        let fd = Snap {
+            submits: 6,
+            sub_tot: 1_900_000,
+            sub_pso: 120_000,
+            sub_ref: 1_650_000,
+            ref_lock: 820_000,
+            ref_tex: 680_000,
+            ref_sparse: 90_000,
+            ref_look: 35_000,
+            sub_rw: 15_000,
+            sub_pw: 40_000,
+            sub_ex: 25_000,
+            pres: 50_000,
+            ..Default::default()
+        };
+        let line = format_slow_frame_line(6146, 2000.0, fd);
+        assert_eq!(
+            line,
+            "D3D12.X: slow frame #6146 (wall=2000.0 ms): dominant=refresh (submits=6: defer_pso=120.0 refresh=1650.0 [ref_lock=820.0 ref_tex=680.0 ref_sparse=90.0 ref_look=35.0 ref_other=25.0] srv_rw=15.0 prev_wait=40.0 exec=25.0 sub_rest=50.0 | present=50.0 | title_other=50.0 ms)"
+        );
+
+        // Concurrent relaxed counters slightly exceeding sub_ref clamp ref_other cleanly to 0.0.
+        let clamped = Snap {
+            submits: 2,
+            sub_tot: 1_100_000,
+            sub_ref: 1_000_000,
+            ref_lock: 600_000,
+            ref_tex: 500_000,
+            ..Default::default()
+        };
+        let clamped_line = format_slow_frame_line(7, 1200.0, clamped);
+        assert!(clamped_line.contains("refresh=1000.0 [ref_lock=600.0 ref_tex=500.0 ref_sparse=0.0 ref_look=0.0 ref_other=0.0]"));
+    }
+}

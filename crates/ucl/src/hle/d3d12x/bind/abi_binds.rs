@@ -1,0 +1,558 @@
+//! Binding UCL's shader ABI for a draw or dispatch: root signature, io, views; folded group counts.
+use super::*;
+
+/// A dispatch of `x` × `y` × `z` groups as D3D12 takes it: (the count for
+/// `recomp::IO_GROUP_LIMIT` – 0: not folded –, the groups to dispatch). More than 65 535 in X
+/// with 1 in Y is folded into Y; any other count past 65 535 is clamped (logged once).
+pub(in crate::hle::d3d12x) fn fold(x: u32, y: u32, z: u32) -> (u32, [u32; 3]) {
+    let (limit, groups) = fold_counts(x, y, z);
+    if limit == 0 && groups != [x, y, z] {
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 4 {
+            if left_out([x, y, z], groups) {
+                crate::xlog_warn!("D3D12.X: a dispatch of {x}x{y}x{z} groups is left out: more groups than a dispatch may have (UCL_INDIRECT_MAX_GROUPS)");
+            } else {
+                crate::xlog_warn!("D3D12.X: a dispatch of {x}x{y}x{z} groups cannot be folded – clamped to 65535 a dimension");
+            }
+        }
+    }
+    (limit, groups)
+}
+
+/// Whether `fold_counts` left a dispatch of `asked` groups out (it gave no groups for counts
+/// that had some).
+pub(super) fn left_out(asked: [u32; 3], groups: [u32; 3]) -> bool {
+    groups == [0, 0, 0] && asked.iter().all(|&n| n != 0)
+}
+
+/// `fold` without its log line (for a caller that says it with the program)
+pub(super) fn fold_counts(x: u32, y: u32, z: u32) -> (u32, [u32; 3]) {
+    fold_counts_within(x, y, z, super::super::indirect_guard::max_groups())
+}
+
+/// `fold_counts` with `most`, the groups in all a dispatch that needs folding or clamping may
+/// still run (`indirect_guard`'s bound). Counts D3D12 takes pass as they are, whatever their
+/// product. Past them, more groups than that are counts no title asks for – where the counts
+/// should be lies something else: 1 065 353 216, the bits of 1.0f, is 16 257 rows of 65 535
+/// groups once folded, and 70 000 x 70 000 x 16 clamped is still 68 thousand million – and
+/// nothing runs: such a dispatch kept an NVIDIA GPU busy until the driver reset the device.
+pub(super) fn fold_counts_within(x: u32, y: u32, z: u32, most: u32) -> (u32, [u32; 3]) {
+    use crate::gpu::recomp::FOLD_X;
+    if x <= FOLD_X && y <= 65_535 && z <= 65_535 {
+        return (0, [x, y, z]);
+    }
+    let (limit, groups) =
+        if y == 1 && z <= 65_535 && x.div_ceil(FOLD_X) <= 65_535 { (x, [FOLD_X, x.div_ceil(FOLD_X), z]) } else { (0, [x.min(65_535), y.min(65_535), z.min(65_535)]) };
+    // (a folded dispatch has up to one row of groups more than the console's count; the bound in
+    // 32 bits, as `clamp`'s pass takes it)
+    if groups.iter().map(|&n| n as u64).product::<u64>() > most.saturating_add(FOLD_X) as u64 {
+        return (0, [0, 0, 0]);
+    }
+    (limit, groups)
+}
+
+/// What a bind on UCL's ABI set on a list, for setting it again after other work in between
+/// (`rebind`), the GPU address of its `io`, and the PC allocator the list records with.
+pub(in crate::hle::d3d12x) struct Bound {
+    pub(super) rs: ID3D12RootSignature,
+    pub(super) views: [u64; 6],
+    /// the title's pipeline and the PC pipeline bound for it (held)
+    pub(super) original: usize,
+    pub(super) pso: ID3D12PipelineState,
+    pub io: u64,
+    pub allocator: usize,
+}
+
+/// The binding a bind on UCL's ABI made, set on `list` (`this`) again.
+pub(in crate::hle::d3d12x) unsafe fn rebind(this: *mut c_void, list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
+    set_abi_roots(list, b, gfx);
+    // (past the hook of a title's SetPipelineState: the pipeline was resolved at the bind)
+    super::super::real::bind_pipeline_exact(this, b.original, b.pso.as_raw() as usize);
+}
+
+/// A bind's root signature and its six root views (`io`, res, the four memory windows)
+pub(super) unsafe fn set_abi_roots(list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
+    if gfx {
+        list.SetGraphicsRootSignature(&b.rs);
+        for (k, v) in b.views.iter().enumerate() {
+            list.SetGraphicsRootUnorderedAccessView(k as u32, *v);
+        }
+    } else {
+        list.SetComputeRootSignature(&b.rs);
+        for (k, v) in b.views.iter().enumerate() {
+            list.SetComputeRootUnorderedAccessView(k as u32, *v);
+        }
+        super::super::real::dispatch_chain::set_unused_roots(list, b.pso.as_raw() as usize, b.io);
+    }
+}
+
+/// UCL's ABI for a translated pipeline: its root signature, the user SGPRs (`io`, the kept
+/// arguments the console's way – compute or graphics) and the argument table in unified
+/// memory, u1 res, u2… the memory windows; then the pipeline. The list's arguments and its
+/// pieces of unified memory are taken under one lock.
+pub(super) struct PreparedAbiState {
+    pub(super) layout: Option<Arc<Layout>>,
+    pub(super) args: Vec<u8>,
+    pub(super) inline: usize,
+    pub(super) table_at: usize,
+    pub(super) io_at: usize,
+    pub(super) res_at: usize,
+    pub(super) allocator: usize,
+    heaps: [u32; 2],
+}
+
+pub(super) fn prepare_abi_state(
+    this: *mut c_void,
+    u: &crate::gpu::uma::Uma,
+    gfx: bool,
+    user_sgprs: Option<u32>,
+) -> Result<PreparedAbiState, String> {
+    // 32-bit console addresses: window 0; pieces of the list's arena (not a 64 KiB grain each)
+    let full = |asked: usize| {
+        note_arena_full(u, asked);
+        "unified memory is full".to_string()
+    };
+    with(this, |state| {
+        let (layout, args) = if gfx {
+            (state.layout_gfx.clone(), state.args_gfx.clone())
+        } else {
+            (state.layout.clone(), state.args.clone())
+        };
+        let inline = layout
+            .as_ref()
+            .map_or(0, |layout| if gfx { layout.inline_gfx } else { console_list::inline_for(layout, user_sgprs) } as usize)
+            .min(args.len());
+        let table_bytes = (args.len() - inline).max(16);
+        let table_at = state.arena.take(u, table_bytes, 256, &mut state.uma)
+            .ok_or_else(|| full(table_bytes))? as usize;
+        let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
+        let io_at = state.arena.take(u, io_bytes, 256, &mut state.uma).ok_or_else(|| full(io_bytes))? as usize;
+        let res_at = state.arena.take(u, 256, 256, &mut state.uma).ok_or_else(|| full(256))? as usize;
+        Ok(PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator: state.allocator, heaps: state.heaps })
+    })
+}
+
+/// The user SGPRs of a bind (`io`). `groups`: the thread groups of a dispatch whose counts are
+/// known here (`IO_LOOP_BUDGET`: the console's, also when folded). `group_limit`: a folded
+/// dispatch's group count in X (`recomp::IO_GROUP_LIMIT`), 0 for any other. `limits`: a
+/// `DispatchX` with thread dimensions' thread counts (`IO_THREAD_LIMIT`, compute only).
+pub(super) fn prepared_abi_io(
+    layout: Option<&Layout>, args: &[u8], table_at: usize, gfx: bool,
+    user_sgprs: Option<u32>, uma_base: usize, heaps: [u32; 2], limits: [u32; 3],
+    groups: Option<[u32; 3]>, group_limit: u32,
+) -> Vec<u32> {
+    let mut io = match layout {
+        Some(layout) if gfx => console_list::with_heaps(layout, None, console_list::user_data_gfx(layout, args, table_at as u64), heaps),
+        Some(layout) => console_list::with_heaps(layout, user_sgprs, console_list::user_data_for(layout, user_sgprs, args, table_at as u64), heaps),
+        None => vec![table_at as u32, (table_at >> 32) as u32],
+    };
+    io.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
+    io[crate::gpu::recomp::IO_UMA_BASE_HI] = (uma_base >> 32) as u32;
+    if let Some(groups) = groups.filter(|_| dispatch_loop_budget_wanted()) {
+        io[crate::gpu::recomp::IO_LOOP_BUDGET] = crate::gpu::recomp::dispatch_loop_budget(groups);
+    }
+    io[crate::gpu::recomp::IO_GROUP_LIMIT] = group_limit;
+    if !gfx {
+        for (k, limit) in limits.into_iter().enumerate() {
+            io[crate::gpu::recomp::IO_THREAD_LIMIT[k]] = limit;
+        }
+    }
+    io
+}
+
+/// Write the full shader `io` buffer (`io.len() * 4` little-endian bytes) to `dst`.
+///
+/// Takes `&[u32]` and computes `io.len() * size_of::<u32>()` (never `size_of_val(&vec)`) while
+/// copying through `*mut u8` so no alignment assumption is made on `dst`.
+pub(super) unsafe fn write_abi_io(io: &[u32], dst: *mut u8) {
+    debug_assert_eq!(io.len(), crate::gpu::recomp::KERNEL_SGPRS);
+    #[cfg(target_endian = "little")]
+    std::ptr::copy_nonoverlapping(
+        io.as_ptr() as *const u8,
+        dst,
+        io.len() * std::mem::size_of::<u32>(),
+    );
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (k, word) in io.iter().enumerate() {
+            let bytes = word.to_le_bytes();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(k * 4), 4);
+        }
+    }
+}
+
+/// A draw's or an indirect command's bind on UCL's ABI (no groups known here)
+pub(super) unsafe fn bind_abi_resolved(
+    this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
+) -> Result<Bound, String> {
+    bind_abi_with_root_resolved(this, list, original, pso, gfx, 0, [0; 3], None, 0)
+}
+
+/// A bind on UCL's ABI of `pso`, the PC pipeline resolved for the title's `original`. `root`:
+/// a root signature to bind in place of the pipeline's (a split chain's indirect form; the
+/// pipeline is then not bound here).
+pub(super) unsafe fn bind_abi_with_root_resolved(
+    this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
+    root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32,
+) -> Result<Bound, String> {
+    #[cfg(test)]
+    {
+        if STOP_ABI_LIST.load(Ordering::Acquire) == this as usize {
+            LAST_ABI_PSO.store(pso, Ordering::Release);
+            return Err("stopped after resolved PSO for test".into());
+        }
+    }
+    #[cfg(test)]
+    if STOP_ABI_AFTER_BIND_LIST.load(Ordering::Acquire) == this as usize && root == 0 {
+        super::super::real::bind_pipeline_exact(this, original, pso);
+        LAST_ABI_PSO.store(pso, Ordering::Release);
+        return Err("stopped after exact native bind for test".into());
+    }
+    // the shared view and sampler heaps: once a recording until the title sets heaps again
+    // (`heaps_changed`), and whether the shared view heap is among them
+    let cached = with(this, |s| s.heap_bound.then_some(s.shared_view_bound));
+    let shared_view_bound = match cached {
+        Some(shared) => shared,
+        None => {
+            let shared = super::super::list_x::ensure_view_heap(this);
+            with(this, |s| {
+                s.heap_bound = true;
+                s.shared_view_bound = shared;
+            });
+            shared
+        }
+    };
+    let u = crate::gpu::uma::get().ok_or("no unified memory")?;
+    let first = first_window(super::super::real::uma_window_va(0), u.shadowed())?;
+    // a compute shader takes no more arguments from registers than it has (`inline_for`)
+    let user_sgprs = if gfx { None } else { super::super::real::pso_user_sgprs_exact(pso) };
+    let prepared = prepare_abi_state(this, u, gfx, user_sgprs)?;
+    let PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator, heaps } = prepared;
+    check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootAbi, this as usize, pso);
+    want_root_views(layout.as_deref(), &args, super::super::view_want::Path::RootView);
+    if super::super::placements::any_superseded() {
+        note_superseded_in_tables(u, layout.as_deref(), &args);
+    }
+    std::ptr::copy_nonoverlapping(args[inline..].as_ptr(), table_at as *mut u8, args.len() - inline);
+    let io = prepared_abi_io(layout.as_deref(), &args, table_at, gfx, user_sgprs, u.base(), heaps, limits, groups, group_limit);
+    write_abi_io(&io, io_at as *mut u8);
+    std::ptr::write_bytes(res_at as *mut u8, 0, 256);
+    let abi_site = if gfx { super::super::va_checks::Site::AbiGfx } else { super::super::va_checks::Site::AbiCompute };
+    let va = |p: usize| match super::super::real::uma_va_of(p) {
+        Some(v) => v,
+        None => {
+            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::IoFallback, || super::super::va_checks::Detail {
+                console: p as u64,
+                pc: first,
+                bytes: 256,
+                cover: super::super::va_checks::Cover::None,
+                list: this as usize,
+                label: super::super::va_checks::pso_label(pso),
+                cause: None,
+            });
+            first
+        }
+    };
+    let rs = (root != 0).then_some(root)
+        .or_else(|| super::super::real::pso_root_signature_exact(pso))
+        .or_else(|| super::super::real::abi_rs_cached().map(|p| p as usize))
+        .ok_or("no UCL ABI root signature")?;
+    let rs = rs as *mut c_void;
+    let rs = ID3D12RootSignature::from_raw_borrowed(&rs).ok_or("root signature")?.clone();
+    let mut views = [first; 6];
+    views[0] = va(io_at);
+    views[1] = va(res_at);
+    // (every window slot gets a buffer: direct DXIL compute reads all four, `with_mem_raw_loads`)
+    let checked_windows = if super::super::va_checks::on() { u.shader_windows().min(4) } else { 0 };
+    for k in 0..4 {
+        let win_va = super::super::real::uma_window_va(k).filter(|&v| v != 0);
+        if win_va.is_none() && k < checked_windows {
+            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::WindowMissing, || super::super::va_checks::Detail {
+                console: u.window(k).0 as u64,
+                pc: first,
+                bytes: 0,
+                cover: super::super::va_checks::Cover::Window { k, buf: u.buffer_size(k) as u64, room: 0 },
+                list: this as usize,
+                label: super::super::va_checks::pso_label(pso),
+                cause: None,
+            });
+        }
+        views[2 + k] = win_va.unwrap_or(first);
+    }
+    let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
+    let b = Bound { rs, views, original, pso: pc, io: views[0], allocator };
+    set_abi_roots(list, &b, gfx);
+    if root == 0 {
+        super::super::real::bind_pipeline_exact(this, original, pso);
+    }
+    if shared_view_bound && super::super::vram::srv_tracking_enabled() {
+        super::super::list_x::note_shared_view_heap_use(this);
+    }
+    Ok(b)
+}
+
+#[cfg(test)]
+mod abi_io_tests {
+    use super::*;
+    use crate::gpu::recomp::{
+        IO_GROUP_LIMIT, IO_LOOP_BUDGET, IO_THREAD_LIMIT, IO_UMA_BASE_HI, KERNEL_SGPRS,
+    };
+
+    #[test]
+    fn write_abi_io_copies_all_kernel_sgprs_not_vec_header() {
+        let mut io = prepared_abi_io(
+            None,
+            &[],
+            0x1122_3344_5566_7788usize,
+            false,
+            None,
+            0x0000_0042_0000_0000usize,
+            [0xAAAA_BBBB, 0xCCCC_DDDD],
+            [17, 19, 23],
+            Some([8, 4, 2]),
+            65_535,
+        );
+        assert_eq!(io.len(), KERNEL_SGPRS);
+        // Populate words past the 24-byte Vec header (`s6..`) and the tail word (`s127`).
+        io[6] = 0xDEAD_BEEF;
+        io[7] = 0xCAFE_BABE;
+        io[KERNEL_SGPRS - 1] = 0x8765_4321;
+
+        let expected_bytes = KERNEL_SGPRS * std::mem::size_of::<u32>();
+        assert!(expected_bytes > std::mem::size_of::<Vec<u32>>());
+        let mut dst = vec![0xAAu8; expected_bytes];
+        unsafe {
+            write_abi_io(&io, dst.as_mut_ptr());
+        }
+
+        let got: Vec<u32> = dst
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(got, io);
+        assert_eq!(got[6], 0xDEAD_BEEF);
+        assert_eq!(got[IO_UMA_BASE_HI], 0x0000_0042);
+        assert_eq!(got[IO_GROUP_LIMIT], 65_535);
+        assert_eq!(got[IO_THREAD_LIMIT[0]], 17);
+        assert_eq!(got[IO_THREAD_LIMIT[1]], 19);
+        assert_eq!(got[IO_THREAD_LIMIT[2]], 23);
+        assert_eq!(got[KERNEL_SGPRS - 1], 0x8765_4321);
+        // Ensure IO_LOOP_BUDGET matches whatever prepared_abi_io populated (no 0xAAAA_AAAA residue).
+        assert_eq!(got[IO_LOOP_BUDGET], io[IO_LOOP_BUDGET]);
+        assert_ne!(got[IO_LOOP_BUDGET], 0xAAAA_AAAA);
+    }
+
+    fn console_cs_blob(code: &[u8], rsrc2: u32, threads: [u32; 3], flags: u32) -> Vec<u8> {
+        let le = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+        let code_at = 0x308usize;
+        let mut fssm = vec![0u8; code_at];
+        fssm[0..4].copy_from_slice(b"FSSM");
+        fssm[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+        fssm[0xC0..0xC8].copy_from_slice(&((code_at - 0x10) as u64).to_le_bytes());
+        fssm[0xC8..0xD0].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        fssm[0xD4..0xD8].copy_from_slice(&flags.to_le_bytes());
+        fssm[0x100..0x108].copy_from_slice(&0x0000_00C0_0002_0106u64.to_le_bytes());
+        for (k, x) in [rsrc2, threads[0], threads[1], threads[2]].into_iter().enumerate() {
+            fssm[0x138 + 4 * k..0x13C + 4 * k].copy_from_slice(&x.to_le_bytes());
+        }
+        fssm.extend_from_slice(code);
+        let size = (fssm.len() - 0x10) as u32;
+        fssm[8..12].copy_from_slice(&size.to_le_bytes());
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&fssm, 6);
+        let mut xbch = b"XBCH".to_vec();
+        for x in [3, z.len() as u32, 0, fssm.len() as u32, 0] {
+            le(&mut xbch, x);
+        }
+        xbch.extend_from_slice(&z);
+        let table = 0x18 + 12;
+        let data_at = table + 2 * 12;
+        let mut d = Vec::new();
+        for x in [5 << 16 | 0x66, 0, u32::from_le_bytes(*b"DXIL"), 0x106, 0, 4] {
+            le(&mut d, x);
+        }
+        d.extend_from_slice(b"XDAT");
+        for x in [2, table as u32, 0x12, data_at as u32, 16, 0x0d, (data_at + 16) as u32, xbch.len() as u32] {
+            le(&mut d, x);
+        }
+        d.extend_from_slice(&[0x5a; 16]);
+        d.extend_from_slice(&xbch);
+        while d.len() % 4 != 0 {
+            d.push(0);
+        }
+        let nobc = d.len();
+        d.extend_from_slice(b"NOBC");
+        let dwords = (d.len() / 4) as u32;
+        d[4..8].copy_from_slice(&dwords.to_le_bytes());
+        d[16..20].copy_from_slice(&((nobc - 8) as u32).to_le_bytes());
+        let mut v = vec![0u8; 36];
+        v[0..4].copy_from_slice(b"DXBC");
+        v[20..24].copy_from_slice(&1u32.to_le_bytes());
+        v[28..32].copy_from_slice(&1u32.to_le_bytes());
+        v[32..36].copy_from_slice(&36u32.to_le_bytes());
+        v.extend_from_slice(b"DXIL");
+        le(&mut v, d.len() as u32);
+        v.extend_from_slice(&d);
+        let total = v.len() as u32;
+        v[24..28].copy_from_slice(&total.to_le_bytes());
+        v
+    }
+
+    /// Real-GPU end-to-end test through production `bind::dispatch` ->
+    /// `bind_abi_with_root_resolved` -> `write_abi_io`: verifies that user SGPRs past the first 6
+    /// dwords (`s6..s9`) AND `IO_UMA_BASE_HI` (`s112`, byte 448, required to translate 64-bit UMA
+    /// addresses) reach the shader intact on the GPU.
+    #[test]
+    fn abi_binds_real_gpu_dispatch_delivers_high_user_sgprs_and_uma_base_hi() {
+        const CHILD: &str = "UCL_TEST_CHILD_ABI_BINDS_REAL_GPU";
+        if std::env::var_os(CHILD).is_none() {
+            crate::gpu::recomp::runner::run_child_test(
+                "hle::d3d12x::bind::abi_binds::abi_io_tests::abi_binds_real_gpu_dispatch_delivers_high_user_sgprs_and_uma_base_hi",
+                CHILD,
+                "real-GPU abi_binds dispatch (isolated child so global Real backend stays uninitialized in parent)",
+            );
+            return;
+        }
+
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::recomp::runner;
+        use crate::hle::d3d12x::{pso_async, real};
+
+        if crate::gpu::recomp::dxc::location().is_err() {
+            runner::child_skip("no DXC");
+        }
+        if crate::hle::d3d12x::backend() != crate::hle::d3d12x::Backend::Real {
+            runner::child_skip("no GPU");
+        }
+        if !runner::wave32_supported().unwrap_or(false) {
+            runner::child_skip("no wave32 GPU");
+        }
+        let raw = real::device_raw();
+        let dev = unsafe { ID3D12Device::from_raw_borrowed(&raw) }.unwrap().clone();
+        let Some(u) = crate::gpu::uma::get() else {
+            runner::child_skip("no UMA");
+        };
+        if u.shadowed() || real::uma_window_vas().first().copied().unwrap_or(0) == 0 {
+            runner::child_skip("coherent UMA unavailable");
+        }
+
+        let out_ptr = u.alloc(256, 256).expect("coherent UMA allocation");
+        let out_addr = out_ptr as usize as u64;
+        assert_ne!(
+            (u.base() >> 32) as u32,
+            0,
+            "test requires non-zero UMA base high dword to exercise IO_UMA_BASE_HI"
+        );
+        let sentinel = [0x5555_5555u32; 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(sentinel.as_ptr(), out_ptr as *mut u32, sentinel.len());
+        }
+
+        // Wave32 kernel with 10 user SGPRs (`s0..s9`):
+        // - `s4..s5` = 64-bit UMA destination address (relies on `IO_UMA_BASE_HI` at `s112`
+        //   matching `u.base() >> 32` when translating the 64-bit store into UMA),
+        // - `s6..s9` = 4 distinct 32-bit values strictly past the 24-byte `Vec` header (`s0..s5`).
+        let expected = [0xDEAD_BEEFu32, 0xCAFE_BABE, 0x1357_2468, 0x9ABC_DEF0];
+        let ops: &[(&str, &str, &[(&str, u64)], Option<u32>)] = &[
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 4)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 5)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 6)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 7)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 8)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 9)], None),
+            ("GLOBAL_STORE_DWORDX4", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 2), ("SADDR", 0x7D)], None),
+            ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ];
+        let code: Vec<u8> = ops
+            .iter()
+            .flat_map(|(n, e, f, l)| encode(n, e, f, *l).unwrap_or_else(|x| panic!("{n}: {x}")))
+            .collect();
+        let blob = console_cs_blob(&code, 10 << 1, [32, 1, 1], 0x20);
+
+        let param = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 6 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 1,
+            pParameters: &param,
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let game_rs: ID3D12RootSignature = unsafe {
+            let mut ser = None;
+            D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut ser, None).unwrap();
+            let ser = ser.unwrap();
+            dev.CreateRootSignature(
+                0,
+                std::slice::from_raw_parts(ser.GetBufferPointer() as *const u8, ser.GetBufferSize()),
+            )
+            .unwrap()
+        };
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(game_rs.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: blob.as_ptr() as _, BytecodeLength: blob.len() },
+            ..Default::default()
+        };
+        let pso: Result<ID3D12PipelineState, _> = unsafe { dev.CreateComputePipelineState(&desc) };
+        unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+        let pso = pso.expect("CreateComputePipelineState through backend hook");
+        let real_raw = pso_async::resolve_wait(pso.as_raw() as usize);
+        assert!(
+            real::is_translated_compute(real_raw),
+            "compute PSO was not built from translated shader: {:?}",
+            real::stats().translation_errors
+        );
+
+        unsafe {
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let cl: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None::<&ID3D12PipelineState>)
+                .unwrap();
+            let cl_raw = cl.as_raw();
+            let consts = [
+                out_addr as u32,
+                (out_addr >> 32) as u32,
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+            ];
+            // Invoke the exact production console hooks that title dispatches run through.
+            super::super::set_compute_root_signature(cl_raw, game_rs.as_raw());
+            super::super::set_compute_root_constants(cl_raw, 0, consts.len() as u32, consts.as_ptr(), 0);
+            super::super::set_pipeline_state(cl_raw, pso.as_raw());
+            super::super::dispatch(cl_raw, 1, 1, 1);
+            cl.Close().unwrap();
+
+            let cmd: ID3D12CommandList = cl.cast().unwrap();
+            real::native_queue_execute(&queue, &cmd);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            real::native_queue_signal(&queue, &fence, 1).unwrap();
+            let t0 = std::time::Instant::now();
+            while real::fence_completed(&fence) < 1 && t0.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(dev.GetDeviceRemovedReason().is_ok(), "device removed during ABI dispatch test");
+            assert!(real::fence_completed(&fence) >= 1, "GPU dispatch did not complete in 10 s");
+
+            let mut got = [0u32; 4];
+            for (i, slot) in got.iter_mut().enumerate() {
+                *slot = std::ptr::read_volatile((out_ptr as *const u32).add(i));
+            }
+            assert_eq!(
+                got, expected,
+                "real abi_binds GPU dispatch failed to deliver s6..s9 and/or IO_UMA_BASE_HI (got {got:#x?})"
+            );
+        }
+    }
+}

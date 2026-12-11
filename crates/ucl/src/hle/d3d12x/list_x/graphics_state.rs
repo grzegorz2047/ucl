@@ -1,0 +1,1301 @@
+//! Graphics state bindings, depth bias and PSO tracking, predication, and nested occlusion queries.
+use super::*;
+
+/// a query: (heap, index)
+pub(super) type Query = (usize, u32);
+
+/// Number of command lists currently inside an active occlusion query (zero-cost fast-path guard
+/// for `note_dropped_draw` on the hot draw path).
+pub(super) static ACTIVE_OCCLUSION_LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One list's occlusion queries: the one active on the PC (with its type and whether any draw
+/// inside it was skipped or rendered with a pending stand-in PSO) and the outer ones it ended early.
+#[derive(Default)]
+pub(super) struct Occlusion {
+    pub(super) active: Option<(Query, D3D12_QUERY_TYPE, bool)>,
+    pub(super) ended_early: Vec<Query>,
+}
+
+impl Drop for Occlusion {
+    fn drop(&mut self) {
+        if self.active.is_some() {
+            ACTIVE_OCCLUSION_LISTS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Occlusion {
+    /// Begin `q` on the PC; Some(outer): end that one on the PC first.
+    pub(super) fn begin(&mut self, q: Query, ty: D3D12_QUERY_TYPE) -> Option<(Query, D3D12_QUERY_TYPE)> {
+        let outer = self.active.replace((q, ty, false));
+        match outer {
+            None => {
+                ACTIVE_OCCLUSION_LISTS.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Some((o, oty, _)) => {
+                self.ended_early.push(o);
+                Some((o, oty))
+            }
+        }
+    }
+
+    /// End the currently active PC query early (e.g. before a `KickoffX` split), so `EndQuery`
+    /// later resolves it as visible.
+    pub(super) fn end_active_early(&mut self) -> Option<(Query, D3D12_QUERY_TYPE)> {
+        let (q, ty, _) = self.active.take()?;
+        ACTIVE_OCCLUSION_LISTS.fetch_sub(1, Ordering::Relaxed);
+        self.ended_early.push(q);
+        Some((q, ty))
+    }
+
+    /// Record that a draw inside the currently active occlusion query was skipped or used a
+    /// pending stand-in PSO, so the query must resolve as visible rather than falsely culling.
+    pub(super) fn mark_dropped_draw(&mut self) {
+        if let Some(a) = &mut self.active {
+            a.2 = true;
+        }
+    }
+
+    /// Returns `(forward_pc_end, force_visible)`:
+    /// - `forward_pc_end`: whether the PC list must call `EndQuery` for `q`.
+    /// - `force_visible`: whether `ResolveQueryData` must overwrite `q` with a visible count
+    ///   (either an outer nested/split query ended early, or an active query that saw a dropped draw).
+    pub(super) fn end(&mut self, q: Query) -> (bool, bool) {
+        if self.active.is_some_and(|(a, _, _)| a == q) {
+            let (_, _, dropped) = self.active.take().unwrap();
+            ACTIVE_OCCLUSION_LISTS.fetch_sub(1, Ordering::Relaxed);
+            return (true, dropped);
+        }
+        match self.ended_early.iter().position(|e| *e == q) {
+            Some(i) => {
+                self.ended_early.swap_remove(i);
+                (false, true)
+            }
+            None => (true, false),
+        }
+    }
+}
+
+/// Called by `bind` when a graphics draw on `list` is skipped or uses a pending stand-in PSO:
+/// if `list` currently has an open occlusion query, force it to resolve as visible so the title
+/// does not falsely occlusion-cull world geometry while shaders compile or fail to bind.
+pub(in crate::hle::d3d12x) fn note_dropped_draw(list: *mut c_void) {
+    if list.is_null() || ACTIVE_OCCLUSION_LISTS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+        s.occlusion.mark_dropped_draw();
+    }
+}
+
+/// Recorded `OMSetRenderTargets` state for `KickoffX` restoration and `UCL_TRACE_FRAME`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RenderTargets {
+    /// Requested `NumRenderTargetDescriptors` (clamped to D3D12 max 8; 0 if `handles` is empty).
+    pub(super) num_targets: u32,
+    /// Saved descriptor handles: 1 base handle when `single != 0` and `num_targets > 0`,
+    /// otherwise `num_targets` handles.
+    pub(super) handles: Vec<usize>,
+    pub(super) single: i32,
+    pub(super) dsv: Option<usize>,
+}
+
+/// What console code set on a list that a PC Reset clears: `KickoffX` closes, submits and
+/// resets the PC list mid-recording, and on the console a kickoff leaves the list's state as it
+/// was – so it is set again (descriptor heaps above all: translated shaders index the bound
+/// heap, and a draw without one reads garbage descriptors).
+#[derive(Default, Clone)]
+pub(super) struct Bindings {
+    pub(super) heaps: Vec<usize>,
+    pub(super) has_sampler_heap: bool,
+    pub(super) shared_view_heap: bool,
+    pub(super) topology: Option<u32>,
+    pub(super) viewports: Vec<D3D12_VIEWPORT>,
+    pub(super) scissors: Vec<windows::Win32::Foundation::RECT>,
+    pub(super) blend: Option<[f32; 4]>,
+    pub(super) stencil: Option<u32>,
+    pub(super) vertex_buffers: std::collections::BTreeMap<u32, D3D12_VERTEX_BUFFER_VIEW>,
+    pub(super) render_targets: Option<RenderTargets>,
+    /// slot → the title's (address, bytes, stride) of the vertex buffer (`UCL_TRACE_FRAME`)
+    pub(super) vertex_titles: std::collections::BTreeMap<u32, (u64, u32, u32)>,
+    /// the title's (address, bytes, format) of the index buffer (`UCL_TRACE_FRAME`)
+    pub(super) index_title: Option<(u64, u32, i32)>,
+    /// the title set the console's rect list topology
+    pub(super) rect_list: bool,
+    /// latest raw arguments `(a1, a2, a3)` passed to console command-list slot `#142` (quad sample mask)
+    pub(super) quad_sample_mask: Option<(usize, usize, usize)>,
+}
+
+/// Whether `list` draws rect lists now, and the title's vertex buffers (slot, (address, bytes, stride)).
+pub(in crate::hle::d3d12x) fn rect_list_state(list: *mut c_void) -> Option<Vec<(u32, (u64, u32, u32), Option<D3D12_VERTEX_BUFFER_VIEW>)>> {
+    let g = LISTS.lock().unwrap();
+    let b = &g.as_ref()?.get(&(list as usize))?.bindings;
+    b.rect_list.then(|| b.vertex_titles.iter().map(|(&k, &v)| (k, v, b.vertex_buffers.get(&k).copied())).collect())
+}
+
+/// `UCL_TRACE_FRAME`: the fixed-function state a list last set (topology, first viewport and
+/// scissor, render targets) as text, and what the bound DSV names (`UCL_DUMP_TARGETS` keeps that).
+pub(in crate::hle::d3d12x) fn state_summary(list: *mut c_void) -> String {
+    let mut out = String::new();
+    let mut dsv = None;
+    with_bindings(list, |b| {
+        dsv = b.render_targets.as_ref().and_then(|rt| rt.dsv);
+        let vp = b.viewports.first().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth));
+        let sc = b.scissors.first().map(|r| (r.left, r.top, r.right, r.bottom));
+        out = format!(
+            "topology {:?}, stencil ref {:?}, viewport {vp:?} ({} set), scissor {sc:?} ({} set), render targets {:?}{}",
+            b.topology,
+            b.stencil,
+            b.viewports.len(),
+            b.scissors.len(),
+            b.render_targets.as_ref().map(|rt| (rt.num_targets as usize, rt.dsv.is_some())),
+            b.render_targets.as_ref().and_then(|rt| rt.dsv).map_or(String::new(), |d| format!(", DSV {d:#x}"))
+        );
+    });
+    // (after the bindings' lock: the map has its own; the resource is taken with a reference of
+    // its own there, since another CreateDepthStencilView at the handle releases the map's)
+    if let Some(x) = dsv.and_then(super::super::present::rtv_resource).and_then(|r| unsafe { super::super::present::view_resource(r) }) {
+        let d = unsafe { x.GetDesc() };
+        // flags: the resource's; the view's (1 read-only depth, 2 read-only stencil) when `depth_uav` keeps the DSV
+        out += &format!(" names {:#x} {}x{} PC format {} flags {:#x}", x.as_raw() as usize, d.Width, d.Height, d.Format.0, d.Flags.0);
+        if let Some(f) = dsv.and_then(super::super::depth_uav::dsv_flags) {
+            out += &format!(", view flags {f:#x}");
+        }
+    }
+    out
+}
+
+/// `UCL_TRACE_FRAME`: the vertex and index buffers a list binds, with their first vertices
+/// and indices as the CPU sees the title's memory.
+pub(in crate::hle::d3d12x) unsafe fn geometry_summary(list: *mut c_void, draw: (bool, u32, u32, u32, i32)) -> String {
+    let (vbs, ib) = {
+        let mut out = (Vec::new(), None);
+        with_bindings(list, |b| out = (b.vertex_titles.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(), b.index_title));
+        out
+    };
+    let words = |a: u64, n: usize| -> Option<Vec<u32>> {
+        (a != 0 && crate::gpu::shader::readable(a as usize, 4 * n)).then(|| (0..n).map(|k| ((a as usize + 4 * k) as *const u32).read_unaligned()).collect())
+    };
+    let mut out = Vec::new();
+    for (slot, (a, size, stride)) in vbs {
+        let per = (stride as usize / 4).clamp(1, 12);
+        let verts: Vec<String> = (0..4u64).filter_map(|i| words(a + i * stride as u64, per).map(|w| format!("{w:x?}"))).collect();
+        out.push(format!("VB{slot} {a:#x} ({size} bytes, stride {stride}): {}", verts.join(" ")));
+    }
+    // the vertices the draw names: through its indices (indexed) or from its first vertex
+    let (indexed, count, _, first, base) = draw;
+    let n = count.min(6) as usize;
+    let names: Option<Vec<u64>> = if indexed {
+        ib.and_then(|(a, _, fmt)| {
+            let w = if fmt == 57 { 2 } else { 4 };
+            let at = a as usize + w * first as usize;
+            (a != 0 && crate::gpu::shader::readable(at, w * n)).then(|| {
+                (0..n).map(|k| if w == 2 { ((at + 2 * k) as *const u16).read_unaligned() as u64 } else { ((at + 4 * k) as *const u32).read_unaligned() as u64 }).map(|i| (i as i64 + base as i64) as u64).collect()
+            })
+        })
+    } else {
+        Some((0..n as u64).map(|k| first as u64 + k).collect())
+    };
+    out.push(format!("IB {:x?}; the draw's vertices (as indexed now) {names:?}", ib.map(|(a, size, fmt)| (a, size, fmt))));
+    // the title fills ring buffers after recording a draw: the vertices are read again when
+    // the list is executed (`dump_pending_geometry`)
+    if let Some((_, vb)) = vbs_first(list) {
+        PENDING_GEOMETRY.lock().unwrap().push((list as usize, vb, ib, draw));
+    }
+    out.join("; ")
+}
+
+/// draws whose vertices are dumped when their list runs: (list, (VB address, bytes, stride),
+/// (IB address, bytes, format), draw arguments)
+#[allow(clippy::type_complexity)]
+static PENDING_GEOMETRY: Mutex<Vec<(usize, (u64, u32, u32), Option<(u64, u32, i32)>, (bool, u32, u32, u32, i32))>> = Mutex::new(Vec::new());
+
+/// `UCL_TRACE_FRAME`: the vertices of traced draws as the title's memory holds them at the
+/// next present (the CPU has written the frame's vertices by then).
+pub(in crate::hle::d3d12x) unsafe fn dump_pending_geometry() {
+    let mine: Vec<_> = std::mem::take(&mut *PENDING_GEOMETRY.lock().unwrap());
+    for (_, (a, _, stride), ib, (indexed, count, _, first, base)) in mine {
+        let n = count.min(48) as usize;
+        let names: Vec<u64> = match (indexed, ib) {
+            (true, Some((ia, _, fmt))) => {
+                let w = if fmt == 57 { 2 } else { 4 };
+                let at = ia as usize + w * first as usize;
+                if !crate::gpu::shader::readable(at, w * n) {
+                    continue;
+                }
+                (0..n).map(|k| if w == 2 { ((at + 2 * k) as *const u16).read_unaligned() as u64 } else { ((at + 4 * k) as *const u32).read_unaligned() as u64 }).map(|i| (i as i64 + base as i64) as u64).collect()
+            }
+            _ => (0..n as u64).map(|k| first as u64 + k).collect(),
+        };
+        let per = (stride as usize / 4).clamp(1, 12);
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        let verts: Vec<String> = unique
+            .iter()
+            .take(24)
+            .map(|&i| {
+                let at = (a + i * stride as u64) as usize;
+                let w: Option<Vec<u32>> = crate::gpu::shader::readable(at, 4 * per).then(|| (0..per).map(|k| ((at + 4 * k) as *const u32).read_unaligned()).collect());
+                format!("v{i}: {w:x?}")
+            })
+            .collect();
+        crate::xlog_info!("frame trace: … its vertices at the present (VB {a:#x}, stride {stride}, indices {names:?}): {}", verts.join("; "));
+    }
+}
+
+fn vbs_first(list: *mut c_void) -> Option<(u32, (u64, u32, u32))> {
+    let mut first = None;
+    with_bindings(list, |b| first = b.vertex_titles.iter().next().map(|(&k, &v)| (k, v)));
+    first
+}
+
+/// The depth-stencil view handle a list last bound (`UCL_TRACE_FRAME`).
+pub(in crate::hle::d3d12x) fn bound_dsv(list: *mut c_void) -> Option<usize> {
+    let mut d = None;
+    with_bindings(list, |b| d = b.render_targets.as_ref().and_then(|rt| rt.dsv));
+    d
+}
+
+/// depth-stencil views bound by draws that read a watched target: their clears are traced
+pub(super) static WATCHED_DSVS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+pub(in crate::hle::d3d12x) fn watch_dsv(dsv: usize) {
+    let mut g = WATCHED_DSVS.lock().unwrap();
+    if !g.contains(&dsv) && g.len() < 8 {
+        g.push(dsv);
+    }
+}
+
+pub(super) fn with_bindings(list: *mut c_void, f: impl FnOnce(&mut Bindings)) {
+    let mut g = LISTS.lock().unwrap();
+    f(&mut g.get_or_insert_with(HashMap::new).entry(list as usize).or_default().bindings);
+}
+
+/// (tests) The view heaps UCL counts as bound on `list`; forgetting the list with `forget`.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn bound_heaps(list: *mut c_void, forget: bool) -> Vec<usize> {
+    let mut heaps = Vec::new();
+    with_bindings(list, |b| heaps = b.heaps.clone());
+    if forget {
+        LISTS.lock().unwrap().as_mut().map(|m| m.remove(&(list as usize)));
+    }
+    heaps
+}
+
+pub(super) const PC_IA_SET_PRIMITIVE_TOPOLOGY: usize = 20;
+
+pub(super) const PC_RS_SET_VIEWPORTS: usize = 21;
+
+pub(super) const PC_RS_SET_SCISSOR_RECTS: usize = 22;
+
+const PC_OM_SET_BLEND_FACTOR: usize = 23;
+
+const PC_OM_SET_STENCIL_REF: usize = 24;
+
+pub(super) const PC_OM_SET_RENDER_TARGETS: usize = 46;
+
+/// console #20 IASetPrimitiveTopology (PC #20)
+/// The console's rect list (AMD's DI_PT_RECTLIST, 0x11): three vertices of a rectangle, the
+/// fourth implied. The PC has no such topology: the draw is a triangle list, and a translated
+/// pipeline of topology type 19 completes each rect in a geometry shader (`pso::rect_list_gs`);
+/// where it has none (refused, see `real::rect_list_gs`) each rect is drawn as the triangle of
+/// its three vertices (a retail game's full-screen passes).
+pub(super) const RECT_LIST: u32 = 17;
+
+pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_topology_x(this: *mut c_void, t: u32) {
+    // a topology the PC does not have (console ones): logged once each
+    if !matches!(t, 0..=5 | 10..=13 | 33..=64) {
+        static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let new = {
+            let mut g = SEEN.lock().unwrap();
+            let n = !g.contains(&t);
+            if n {
+                g.push(t);
+            }
+            n
+        };
+        if new {
+            crate::xlog_warn!("D3D12.X: IASetPrimitiveTopology({t}) – a console topology the PC does not have{}", if t == RECT_LIST { ": rect lists are drawn as triangle lists, completed by a GS in rect list pipelines" } else { "" });
+        }
+    }
+    if super::super::bind::queue_topology(this, t) {
+        return;
+    }
+    apply_topology(this, t);
+}
+
+pub(in crate::hle::d3d12x) unsafe fn apply_topology(this: *mut c_void, t: u32) {
+    let rect = t == RECT_LIST;
+    let t = if t == RECT_LIST { windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32 } else { t };
+    with_bindings(this, |b| {
+        b.topology = Some(t);
+        b.rect_list = rect;
+    });
+    pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_IA_SET_PRIMITIVE_TOPOLOGY)(this, t)
+}
+
+/// Current bound primitive topology (PC enum value) and whether the title originally set
+/// console `RECT_LIST` (`17`) on this command list.
+pub(in crate::hle::d3d12x) fn current_topology(this: *mut c_void) -> (Option<u32>, bool) {
+    let mut out = (None, false);
+    with_bindings(this, |b| out = (b.topology, b.rect_list));
+    out
+}
+
+static QUAD_MASK_CALLS: AtomicU64 = AtomicU64::new(0);
+static QUAD_MASK_DRAWS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static QUAD_MASK_DRAWS_NONTRIVIAL: AtomicU64 = AtomicU64::new(0);
+static QUAD_MASK_DRAWS_ZERO: AtomicU64 = AtomicU64::new(0);
+
+/// Classify a raw `#142` quad-sample-mask argument word (`a1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuadMaskKind {
+    Full,
+    Zero,
+    Partial,
+}
+
+pub(super) fn classify_quad_mask(a1: usize) -> QuadMaskKind {
+    let mask = a1 as u64;
+    if mask == 0 {
+        QuadMaskKind::Zero
+    } else if mask == u64::MAX {
+        QuadMaskKind::Full
+    } else {
+        QuadMaskKind::Partial
+    }
+}
+
+/// console #142 (quad sample mask): record raw arguments `(a1, a2, a3)` in list bindings and
+/// log the first 32 distinct argument patterns so Phase 2 can wire exact PS quad-mask variants.
+pub(in crate::hle::d3d12x) unsafe extern "system" fn set_quad_sample_mask_x(
+    this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> i32 {
+    let calls = QUAD_MASK_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if !this.is_null() {
+        with_bindings(this, |b| b.quad_sample_mask = Some((a1, a2, a3)));
+    }
+    static SEEN: Mutex<Option<HashSet<(usize, usize, usize)>>> = Mutex::new(None);
+    let log_unique = {
+        let mut g = SEEN.lock().unwrap();
+        let set = g.get_or_insert_with(HashSet::new);
+        set.len() < 32 && set.insert((a1, a2, a3))
+    };
+    if log_unique {
+        crate::xlog_info!(
+            "D3D12.X: [QUAD-MASK] #142 call #{calls} kind={:?} args=({a1:#x}, {a2:#x}, {a3:#x})",
+            classify_quad_mask(a1)
+        );
+    } else if calls.is_power_of_two() && calls >= 64 {
+        crate::xlog_info!(
+            "D3D12.X: [QUAD-MASK] #142 summary: calls={calls} draws_with_state={} nontrivial={} zero={}",
+            QUAD_MASK_DRAWS_TOTAL.load(Ordering::Relaxed),
+            QUAD_MASK_DRAWS_NONTRIVIAL.load(Ordering::Relaxed),
+            QUAD_MASK_DRAWS_ZERO.load(Ordering::Relaxed),
+        );
+    }
+    0
+}
+
+/// Draw-time telemetry for draws issued while console `#142` quad sample mask state is set.
+pub(in crate::hle::d3d12x) fn note_quad_mask_draw(
+    this: *mut c_void,
+    pso: usize,
+    indexed: bool,
+    count: u32,
+    instances: u32,
+) {
+    if this.is_null() || QUAD_MASK_CALLS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut state = None;
+    with_bindings(this, |b| state = b.quad_sample_mask);
+    let Some((a1, a2, _a3)) = state else { return };
+    let total = QUAD_MASK_DRAWS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let kind = classify_quad_mask(a1);
+    match kind {
+        QuadMaskKind::Zero => {
+            QUAD_MASK_DRAWS_ZERO.fetch_add(1, Ordering::Relaxed);
+            QUAD_MASK_DRAWS_NONTRIVIAL.fetch_add(1, Ordering::Relaxed);
+        }
+        QuadMaskKind::Partial => {
+            QUAD_MASK_DRAWS_NONTRIVIAL.fetch_add(1, Ordering::Relaxed);
+        }
+        QuadMaskKind::Full => return,
+    }
+    static SEEN_DRAWS: Mutex<Option<HashSet<(usize, usize, usize, bool)>>> = Mutex::new(None);
+    let first = {
+        let mut g = SEEN_DRAWS.lock().unwrap();
+        let set = g.get_or_insert_with(HashSet::new);
+        set.len() < 32 && set.insert((a1, a2, pso, indexed))
+    };
+    if first {
+        let rt0 = unsafe {
+            super::super::present::rt0_resource(this as usize).and_then(|r| {
+                windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| {
+                    let d = x.GetDesc();
+                    (d.Width, d.Height, d.Format.0)
+                })
+            })
+        };
+        crate::xlog_info!(
+            "D3D12.X: [QUAD-MASK] draw #{total} kind={kind:?} args=({a1:#x}, {a2:#x}) pso={pso:#x} rt0={rt0:?} indexed={indexed} count={count} instances={instances}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod quad_mask_tests {
+    use super::*;
+
+    #[test]
+    fn quad_mask_classifier_distinguishes_zero_full_and_partial() {
+        assert_eq!(classify_quad_mask(0), QuadMaskKind::Zero);
+        assert_eq!(classify_quad_mask(usize::MAX), QuadMaskKind::Full);
+        assert_eq!(classify_quad_mask(0xFFFF_FFFF), QuadMaskKind::Partial);
+        assert_eq!(classify_quad_mask(0xFFFF), QuadMaskKind::Partial);
+        assert_eq!(classify_quad_mask(0x5555), QuadMaskKind::Partial);
+        assert_eq!(classify_quad_mask(0x000F), QuadMaskKind::Partial);
+    }
+}
+
+/// `draw` on the PC list with a triangle list bound, and the title's topology again after it:
+/// the title's draw was a DispatchMesh, which neither has nor changes one (`with_bindings` keeps
+/// what the title set, so its rect list flag too). A list without one is left with the triangle
+/// list: the title sets its own before a draw that reads it.
+pub(in crate::hle::d3d12x) unsafe fn with_triangle_list(this: *mut c_void, draw: impl FnOnce()) {
+    let set = pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_IA_SET_PRIMITIVE_TOPOLOGY);
+    let triangles = windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32;
+    let mut title = None;
+    with_bindings(this, |b| title = b.topology);
+    if title != Some(triangles) {
+        set(this, triangles);
+    }
+    draw();
+    if let Some(t) = title.filter(|&t| t != triangles) {
+        set(this, t);
+    }
+}
+
+/// console #21 RSSetViewports (PC #21)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn rs_set_viewports_x(this: *mut c_void, n: u32, v: *const D3D12_VIEWPORT) {
+    let _c = super::super::capture::op(this, || {
+        let vs = if v.is_null() { &[][..] } else { std::slice::from_raw_parts(v, n as usize) };
+        Some(super::super::capture::Op::Viewports(vs.iter().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth]).collect()))
+    });
+    let bits: Vec<[u32; 6]> = if !v.is_null() && n > 0 {
+        std::slice::from_raw_parts(v, n as usize)
+            .iter()
+            .map(|vp| [vp.TopLeftX.to_bits(), vp.TopLeftY.to_bits(), vp.Width.to_bits(), vp.Height.to_bits(), vp.MinDepth.to_bits(), vp.MaxDepth.to_bits()])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if super::super::bind::queue_viewports(this, bits) {
+        return;
+    }
+    if !v.is_null() {
+        let vs = std::slice::from_raw_parts(v, n as usize).to_vec();
+        with_bindings(this, |b| b.viewports = vs);
+    }
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, n, v)
+}
+
+pub(in crate::hle::d3d12x) unsafe fn apply_viewports(this: *mut c_void, viewports: &[[u32; 6]]) {
+    let vs: Vec<D3D12_VIEWPORT> = viewports
+        .iter()
+        .map(|&[x, y, w, h, mn, mx]| D3D12_VIEWPORT {
+            TopLeftX: f32::from_bits(x),
+            TopLeftY: f32::from_bits(y),
+            Width: f32::from_bits(w),
+            Height: f32::from_bits(h),
+            MinDepth: f32::from_bits(mn),
+            MaxDepth: f32::from_bits(mx),
+        })
+        .collect();
+    if !vs.is_empty() {
+        with_bindings(this, |b| b.viewports = vs.clone());
+    }
+    let ptr = if vs.is_empty() { std::ptr::null() } else { vs.as_ptr() };
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, vs.len() as u32, ptr)
+}
+
+/// console #22 RSSetScissorRects (PC #22)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn rs_set_scissors_x(this: *mut c_void, n: u32, r: *const windows::Win32::Foundation::RECT) {
+    let _c = super::super::capture::op(this, || {
+        let rs = if r.is_null() { &[][..] } else { std::slice::from_raw_parts(r, n as usize) };
+        Some(super::super::capture::Op::Scissors(rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect()))
+    });
+    if !r.is_null() && n > 0 {
+        let rs = std::slice::from_raw_parts(r, n as usize);
+        let rects: Vec<[i32; 4]> = rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect();
+        if super::super::bind::queue_scissors(this, rects) {
+            return;
+        }
+        with_bindings(this, |b| b.scissors = rs.to_vec());
+    } else if r.is_null() || n == 0 {
+        if super::super::bind::queue_scissors(this, Vec::new()) {
+            return;
+        }
+    }
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, n, r)
+}
+
+pub(in crate::hle::d3d12x) unsafe fn apply_scissors(this: *mut c_void, rects: &[[i32; 4]]) {
+    let rs: Vec<windows::Win32::Foundation::RECT> = rects
+        .iter()
+        .map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom })
+        .collect();
+    if !rs.is_empty() {
+        with_bindings(this, |b| b.scissors = rs.clone());
+    }
+    let ptr = if rs.is_empty() { std::ptr::null() } else { rs.as_ptr() };
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, rs.len() as u32, ptr)
+}
+
+/// console #23 OMSetBlendFactor (PC #23)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn om_set_blend_factor_x(this: *mut c_void, f: *const [f32; 4]) {
+    let v = f.as_ref().copied();
+    let bits = v.map(|a| [a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits()]);
+    if super::super::bind::queue_blend_factor(this, bits) {
+        return;
+    }
+    with_bindings(this, |b| b.blend = v);
+    pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, f)
+}
+
+pub(in crate::hle::d3d12x) unsafe fn apply_blend_factor(this: *mut c_void, bits: Option<[u32; 4]>) {
+    let v = bits.map(|a| [f32::from_bits(a[0]), f32::from_bits(a[1]), f32::from_bits(a[2]), f32::from_bits(a[3])]);
+    with_bindings(this, |b| b.blend = v);
+    let ptr = v.as_ref().map_or(std::ptr::null(), |a| a as *const [f32; 4]);
+    pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, ptr)
+}
+
+/// console #24 OMSetStencilRef (PC #24)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn om_set_stencil_ref_x(this: *mut c_void, r: u32) {
+    if super::super::bind::queue_stencil_ref(this, r) {
+        return;
+    }
+    apply_stencil_ref(this, r);
+}
+
+pub(in crate::hle::d3d12x) unsafe fn apply_stencil_ref(this: *mut c_void, r: u32) {
+    with_bindings(this, |b| b.stencil = Some(r));
+    pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_OM_SET_STENCIL_REF)(this, r)
+}
+
+/// OMSetRenderTargets as the PC list got it (`real::cl_om_set_render_targets`)
+pub(in crate::hle::d3d12x) unsafe fn note_render_targets(this: *mut c_void, n: u32, rtvs: *const usize, single: i32, dsv: *const usize) {
+    let num_targets = if rtvs.is_null() { 0 } else { n.min(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) };
+    let read_count = if single != 0 { num_targets.min(1) } else { num_targets } as usize;
+    // SAFETY: `rtvs` is non-null whenever `read_count > 0`, and D3D12 requires at least 1
+    // handle when `RTsSingleHandleToDescriptorRange != 0` or `num_targets` handles otherwise.
+    let handles = if read_count == 0 { Vec::new() } else { std::slice::from_raw_parts(rtvs, read_count).to_vec() };
+    let d = dsv.as_ref().copied();
+    with_bindings(this, |b| b.render_targets = Some(RenderTargets { num_targets, handles, single, dsv: d }));
+}
+
+/// The render target views bound on `list` (each one of a single descriptor range too).
+pub(in crate::hle::d3d12x) unsafe fn bound_render_targets(list: *mut c_void) -> Vec<usize> {
+    static INC: AtomicU32 = AtomicU32::new(0);
+    let Some(rt) = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).and_then(|s| s.bindings.render_targets.clone()) else {
+        return Vec::new();
+    };
+    if rt.single == 0 || rt.num_targets <= 1 {
+        return rt.handles;
+    }
+    let Some(&base) = rt.handles.first() else { return Vec::new() };
+    let mut inc = INC.load(Ordering::Relaxed) as usize;
+    if inc == 0 {
+        inc = device_of(list).map_or(0, |d| d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize);
+        INC.store(inc as u32, Ordering::Relaxed);
+    }
+    (0..rt.num_targets as usize).map(|i| base + i * inc).collect()
+}
+
+/// Set again what `b` holds (after KickoffX's Reset or a deferred mid-list split).
+pub(super) unsafe fn restore_bindings(this: *mut c_void, b: &Bindings, ty: D3D12_COMMAND_LIST_TYPE) {
+    if ty == D3D12_COMMAND_LIST_TYPE_COPY {
+        return;
+    }
+    if !b.heaps.is_empty() {
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(this, 28)(this, b.heaps.len() as u32, b.heaps.as_ptr());
+    }
+    if ty != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return;
+    }
+    if let Some(t) = b.topology {
+        pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_IA_SET_PRIMITIVE_TOPOLOGY)(this, t);
+    }
+    if !b.viewports.is_empty() {
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, b.viewports.len() as u32, b.viewports.as_ptr());
+    }
+    if !b.scissors.is_empty() {
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, b.scissors.len() as u32, b.scissors.as_ptr());
+    }
+    if let Some(f) = b.blend {
+        pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, &f);
+    }
+    if let Some(r) = b.stencil {
+        pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_OM_SET_STENCIL_REF)(this, r);
+    }
+    for (&slot, v) in &b.vertex_buffers {
+        pc::<unsafe extern "system" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(this, PC_IA_SET_VERTEX_BUFFERS)(this, slot, 1, v);
+    }
+    if let Some(rt) = &b.render_targets {
+        let d = rt.dsv.unwrap_or(0);
+        let (n, rts_ptr) = if rt.handles.is_empty() { (0, std::ptr::null()) } else { (rt.num_targets, rt.handles.as_ptr()) };
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(this, PC_OM_SET_RENDER_TARGETS)(
+            this,
+            n,
+            rts_ptr,
+            rt.single,
+            if rt.dsv.is_some() { &d } else { std::ptr::null() },
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Optional test interceptor for `try_native_depth_bias` so unit tests deterministically
+    /// verify the native `ID3D12GraphicsCommandList9::RSSetDepthBias` path and its fallback
+    /// even on Windows builds whose inbox D3D12Core.dll stops at `ID3D12GraphicsCommandList7`.
+    pub(super) static TEST_NATIVE_BIAS: std::cell::RefCell<Option<Box<dyn FnMut(usize, DepthBias) -> bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Apply depth bias natively via `ID3D12GraphicsCommandList9::RSSetDepthBias` (exact f32,
+/// without rounding to i32 or deriving a patched PSO). Returns `false` if unavailable.
+pub(super) unsafe fn try_native_depth_bias(list: *mut c_void, bias: DepthBias) -> bool {
+    if list.is_null() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(res) = TEST_NATIVE_BIAS.with(|h| h.borrow_mut().as_mut().map(|f| f(list as usize, bias))) {
+        return res;
+    }
+    let Some(cl) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) else {
+        return false;
+    };
+    let Ok(cl9) = cl.cast::<ID3D12GraphicsCommandList9>() else {
+        return false;
+    };
+    cl9.RSSetDepthBias(bias.depth_bias(), bias.depth_bias_clamp(), bias.slope_scaled_depth_bias());
+    true
+}
+
+/// Track `SetPipelineState` on a command list (for `RSSetDepthBiasX` and `KickoffX`),
+/// syncing `ID3D12GraphicsCommandList9::RSSetDepthBias` when the bound PSO uses native dynamic
+/// depth bias.
+pub(in crate::hle::d3d12x) unsafe fn on_set_pipeline_state(list: *mut c_void, pso: usize) {
+    let key = list as usize;
+    let sync_target = {
+        let mut g = LISTS.lock().unwrap();
+        let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+        // UCL-owned exact binds bypass this hook, so every call here is title-visible.
+        s.bound_pso = pso;
+        let effective = s.bound_pso;
+        s.using_fallback_pso = false;
+        let is_bundle = s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE);
+        let info = if effective != 0 { device_x::base_depth_bias_info(effective) } else { None };
+        if !is_bundle {
+            if let Some((true, static_bias)) = info {
+                let target = s.depth_bias.unwrap_or(static_bias);
+                s.pso_dirty = false;
+                if target != s.native_bias {
+                    Some((target, s.depth_bias.is_some()))
+                } else {
+                    None
+                }
+            } else {
+                s.pso_dirty = s.depth_bias.is_some();
+                if s.pso_dirty {
+                    DEPTH_BIAS_USED.store(true, Ordering::Release);
+                }
+                None
+            }
+        } else {
+            s.pso_dirty = s.depth_bias.is_some();
+            if s.pso_dirty {
+                DEPTH_BIAS_USED.store(true, Ordering::Release);
+            }
+            None
+        }
+    };
+    if let Some((target, has_override)) = sync_target {
+        if try_native_depth_bias(list, target) {
+            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                s.native_bias = target;
+            }
+        } else if has_override {
+            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                s.pso_dirty = true;
+            }
+            DEPTH_BIAS_USED.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Track `ClearState` on a command list: resets dynamic state and binds `pso`.
+pub(in crate::hle::d3d12x) unsafe fn on_clear_state(list: *mut c_void, pso: usize) {
+    let key = list as usize;
+    let is_bundle = {
+        let mut g = LISTS.lock().unwrap();
+        if let Some(s) = g.get_or_insert_with(HashMap::new).get_mut(&key) {
+            s.bound_pso = pso;
+            s.depth_bias = None;
+            s.native_bias = DepthBias::ZERO;
+            s.pso_dirty = false;
+            s.using_fallback_pso = false;
+            s.index_buffer = None;
+            s.depth_bounds = None;
+            s.predication = None;
+            s.bindings = Bindings::default();
+            s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE)
+        } else {
+            false
+        }
+    };
+    if !is_bundle && pso != 0 {
+        if let Some((true, static_bias)) = device_x::base_depth_bias_info(pso) {
+            if !static_bias.is_zero() && try_native_depth_bias(list, static_bias) {
+                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                    s.native_bias = static_bias;
+                }
+            }
+        }
+    }
+}
+
+/// command list #68 OMSetDepthBounds(min, max) (PC #62)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn set_depth_bounds_x(this: *mut c_void, min: f32, max: f32) {
+    if super::super::bind::queue_depth_bounds(this, min, max) {
+        return;
+    }
+    apply_depth_bounds(this, min, max);
+}
+
+pub(in crate::hle::d3d12x) unsafe fn apply_depth_bounds(this: *mut c_void, min: f32, max: f32) {
+    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(this as usize).or_default().depth_bounds = Some((min, max));
+    pc::<unsafe extern "system" fn(*mut c_void, f32, f32)>(this, PC_OM_SET_DEPTH_BOUNDS)(this, min, max);
+}
+
+/// command list #78 DispatchX(x, y, z, flags)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
+    super::super::bind::dispatch_flags(this, x, y, z, flags);
+}
+
+/// Return `list`'s dedicated 256-byte predication buffer, creating it lazily in `COMMON` state.
+unsafe fn predication_buffer(list: *mut c_void) -> Option<usize> {
+    if let Some(p) = LISTS.lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(list as usize)))
+        .and_then(|s| s.pred_buf.as_ref())
+        .map(|r| r.as_raw() as usize)
+    {
+        return Some(p);
+    }
+    let dev = device_of(list)?;
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let mut buf: Option<ID3D12Resource> = None;
+    dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf).ok()?;
+    let buf = buf?;
+    let (raw, extra) = {
+        let mut g = LISTS.lock().unwrap();
+        let s = g.get_or_insert_with(HashMap::new).entry(list as usize).or_default();
+        if let Some(existing) = s.pred_buf.as_ref() {
+            (existing.as_raw() as usize, Some(buf))
+        } else {
+            let raw = buf.as_raw() as usize;
+            s.pred_buf = Some(buf);
+            (raw, None)
+        }
+    };
+    drop(extra);
+    Some(raw)
+}
+
+/// Before `Close()` on a DIRECT command list (normal `Close`, `mid-list split`, or `KickoffX`):
+/// transition any aliased castable primary left in a non-compute-legal state (e.g. `RENDER_TARGET`,
+/// `DEPTH_*`, `PIXEL_SHADER_RESOURCE`) back to `COMMON (0)` so subsequent COMPUTE (`type 2`) lists
+/// always see a compute-legal state without risking `Close -> E_INVALIDARG` or skipped decompress.
+pub(in crate::hle::d3d12x) unsafe fn close_castable_direct_primaries(list: *mut c_void) {
+    if list.is_null() || !super::super::vram::any_castable_alias() {
+        return;
+    }
+    if list_type(list) != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return;
+    }
+    let to_common = {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else {
+            return;
+        };
+        if s.castable_transitions.is_empty() {
+            return;
+        }
+        super::super::vram::finalize_castable_direct_close(
+            &mut s.castable_state,
+            &s.castable_pending_splits,
+            &mut s.castable_transitions,
+        )
+    };
+    if to_common.is_empty() {
+        return;
+    }
+    let barriers: Vec<[u32; 8]> = to_common
+        .iter()
+        .map(|(res, sub, before)| {
+            let r = res.as_raw() as usize;
+            [0, 0, r as u32, (r as u64 >> 32) as u32, *sub, *before, 0, 0]
+        })
+        .collect();
+    super::super::barrier_stats::note_pc_barrier_batch(barriers.len() as u64, 0);
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(list, PC_RESOURCE_BARRIER)(
+        list,
+        barriers.len() as u32,
+        barriers.as_ptr(),
+    );
+}
+
+/// Before `Close()` on a command list: transition non-compute-legal castable primaries on DIRECT
+/// lists back to `COMMON`, and return `pred_buf` to `COMMON` if it is currently in
+/// `D3D12_RESOURCE_STATE_PREDICATION`.
+pub(in crate::hle::d3d12x) unsafe fn before_close(list: *mut c_void) {
+    if list.is_null() {
+        return;
+    }
+    close_castable_direct_primaries(list);
+    if !PREDICATION_USED.load(Ordering::Acquire) {
+        return;
+    }
+    let pb = {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else {
+            return;
+        };
+        if s.pred_in_state {
+            s.pred_in_state = false;
+            s.pred_buf.as_ref().map(|r| r.as_raw() as usize)
+        } else {
+            None
+        }
+    };
+    if let Some(pb) = pb {
+        transition(list, pb, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COMMON);
+    }
+}
+
+/// Clear active predication state when `ID3D12GraphicsCommandList::Reset` resets a recording.
+pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
+    reset_copy_scratch(list);
+    if list.is_null() {
+        return;
+    }
+    let clear_predication = PREDICATION_USED.load(Ordering::Acquire);
+    let old_generations = {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return };
+        s.poisoned = false;
+        if clear_predication {
+            s.predication = None;
+            s.pred_in_state = false;
+        }
+        s.take_native_generations()
+    };
+    drop(old_generations);
+}
+
+/// Copy 8 predicate bytes from `(uma_buf, off)` into `pb` with exact barrier transitions and
+/// bind `SetPredication(pb, 0, op)` on `this`.
+pub(super) unsafe fn apply_predication_copy(this: *mut c_void, uma_buf: usize, off: u64, pb: usize, op: D3D12_PREDICATION_OP) {
+    type F = unsafe extern "system" fn(*mut c_void, usize, u64, D3D12_PREDICATION_OP);
+    let f = pc::<F>(this, PC_SET_PREDICATION);
+    let (was_active, was_in_state) = LISTS.lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(this as usize)))
+        .map_or((false, false), |s| (s.predication.is_some(), s.pred_in_state));
+    // Disarm any active predicate before copying the new predicate value so a failing predicate
+    // does not suppress `CopyBufferRegion` when switching directly between buffers.
+    if was_active {
+        f(this, 0, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    }
+    transition(this, uma_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let pb_before = if was_in_state { D3D12_RESOURCE_STATE_PREDICATION } else { D3D12_RESOURCE_STATE_COMMON };
+    transition(this, pb, pb_before, D3D12_RESOURCE_STATE_COPY_DEST);
+    copy_buffer_region(this, pb, 0, uma_buf, off, 8);
+    transition(this, uma_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    transition(this, pb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+    f(this, pb, 0, op);
+    PREDICATION_USED.store(true, Ordering::Release);
+    if let Some(s) = LISTS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(&(this as usize)) {
+        s.predication = Some(op);
+        s.pred_in_state = true;
+    }
+}
+
+/// command list #85 SetPredicationBufferX({ u64 address; u32 operation }*)
+///
+/// # Safety
+/// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer, and non-null `desc`
+/// must point to readable memory if present.
+pub unsafe extern "system" fn set_predication_buffer_x(this: *mut c_void, desc: *const u64) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let ty = list_type(this);
+    if ty != D3D12_COMMAND_LIST_TYPE_DIRECT && ty != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        return warn(&N, "SetPredicationBufferX", format_args!("unsupported command list type {}", ty.0));
+    }
+    type F = unsafe extern "system" fn(*mut c_void, usize, u64, D3D12_PREDICATION_OP);
+    if desc.is_null() {
+        let f = pc::<F>(this, PC_SET_PREDICATION);
+        f(this, 0, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        let pb = {
+            let mut g = LISTS.lock().unwrap();
+            g.as_mut().and_then(|m| m.get_mut(&(this as usize))).and_then(|s| {
+                s.predication = None;
+                if s.pred_in_state {
+                    s.pred_in_state = false;
+                    s.pred_buf.as_ref().map(|r| r.as_raw() as usize)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(pb) = pb {
+            transition(this, pb, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COMMON);
+        }
+        return;
+    }
+    if !crate::gpu::shader::readable(desc as usize, 12) {
+        return warn(&N, "SetPredicationBufferX", format_args!("descriptor {desc:p} is not readable"));
+    }
+    let (va, op_raw) = (desc.read_unaligned(), (desc.add(1) as *const u32).read_unaligned());
+    if op_raw > 1 {
+        return warn(&N, "SetPredicationBufferX", format_args!("unknown predication op {op_raw}"));
+    }
+    // (the GPU alone reads the predicate: in a GPU view, from its tile)
+    super::super::bind::want_view(super::super::view_want::Path::MemoryOp, va, 8);
+    let Some((uma_buf, off)) = real::uma_window_buffer_gpu(va as usize, 8).filter(|&(b, _)| b != 0 && va.is_multiple_of(8)) else {
+        return warn(&N, "SetPredicationBufferX", format_args!("{va:#x} is not 8-byte aligned in unified memory"));
+    };
+    let Some(pb) = predication_buffer(this) else {
+        return warn(&N, "SetPredicationBufferX", format_args!("could not allocate predication buffer"));
+    };
+    apply_predication_copy(this, uma_buf, off, pb, D3D12_PREDICATION_OP(op_raw as i32));
+}
+
+/// command list #94 RSSetDepthBiasX(depthBias, depthBiasClamp, slopeScaledDepthBias):
+/// dynamic depth bias override. Uses `ID3D12GraphicsCommandList9::RSSetDepthBias` natively
+/// when `D3D12_FEATURE_D3D12_OPTIONS16::DynamicDepthBiasSupported` and the bound PSO support
+/// it (preserving exact `f32` bias with zero PSO derivation), falling back to the patched-PSO
+/// cache (`device_x::depth_bias_pso`) otherwise.
+pub(in crate::hle::d3d12x) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_bias: f32, depth_bias_clamp: f32, slope_scaled_depth_bias: f32) {
+    if super::super::bind::queue_depth_bias(
+        this,
+        depth_bias,
+        depth_bias_clamp,
+        slope_scaled_depth_bias,
+        |tracked_pso| {
+            let is_bundle = LISTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(this as usize)))
+                .is_some_and(|s| s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE));
+            if is_bundle {
+                false
+            } else if tracked_pso != 0 {
+                matches!(device_x::base_depth_bias_info(tracked_pso), Some((true, _)))
+            } else {
+                device_of(this).is_some_and(|dev| device_x::dynamic_depth_bias_supported(dev.as_raw()))
+            }
+        },
+    ) {
+        return;
+    }
+    apply_depth_bias(this, depth_bias, depth_bias_clamp, slope_scaled_depth_bias);
+}
+
+pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_bias: f32, depth_bias_clamp: f32, slope_scaled_depth_bias: f32) {
+    static NON_FINITE: AtomicU64 = AtomicU64::new(0);
+    let clean = |v: f32| {
+        if v.is_finite() {
+            v
+        } else {
+            if once(&NON_FINITE, 4) {
+                crate::xlog_warn!("D3D12.X: RSSetDepthBiasX – non-finite value {v} clamped to 0.0");
+            }
+            0.0
+        }
+    };
+    let bias = DepthBias::new(clean(depth_bias), clean(depth_bias_clamp), clean(slope_scaled_depth_bias));
+    let key = this as usize;
+
+    let (bound_pso, is_bundle) = {
+        let mut g = LISTS.lock().unwrap();
+        let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+        (s.bound_pso, s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE))
+    };
+
+    let can_native = if is_bundle {
+        false
+    } else if bound_pso != 0 {
+        matches!(device_x::base_depth_bias_info(bound_pso), Some((true, _)))
+    } else {
+        device_of(this).is_some_and(|dev| device_x::dynamic_depth_bias_supported(dev.as_raw()))
+    };
+
+    if can_native {
+        let target = if bias.is_zero() { DepthBias::ZERO } else { bias };
+        let (need_restore_base, need_native_call) = {
+            let mut g = LISTS.lock().unwrap();
+            let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+            s.depth_bias = if bias.is_zero() { None } else { Some(bias) };
+            s.pso_dirty = false;
+            let restore = s.using_fallback_pso && s.bound_pso != 0;
+            s.using_fallback_pso = false;
+            (if restore { Some(s.bound_pso) } else { None }, target != s.native_bias)
+        };
+        if let Some(base) = need_restore_base {
+            let resolved = resolve_and_record_pipeline(this as usize, base);
+            pc::<unsafe extern "system" fn(*mut c_void, usize)>(this, PC_SET_PIPELINE_STATE)(this, resolved);
+        }
+        if !need_native_call {
+            return;
+        }
+        if try_native_depth_bias(this, target) {
+            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                s.native_bias = target;
+            }
+            return;
+        }
+        // ID3D12GraphicsCommandList9 unavailable: fall through to patched-PSO fallback.
+        if !bias.is_zero() {
+            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                s.pso_dirty = true;
+            }
+            DEPTH_BIAS_USED.store(true, Ordering::Release);
+        }
+        return;
+    }
+
+    let restore = {
+        let mut g = LISTS.lock().unwrap();
+        let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+        if bias.is_zero() {
+            let was_active = s.depth_bias.take().is_some();
+            let was_fallback = std::mem::take(&mut s.using_fallback_pso);
+            s.pso_dirty = false;
+            if (was_active || was_fallback) && s.bound_pso != 0 {
+                Some(s.bound_pso)
+            } else {
+                None
+            }
+        } else {
+            if s.depth_bias != Some(bias) || !s.using_fallback_pso {
+                s.depth_bias = Some(bias);
+                s.pso_dirty = true;
+                DEPTH_BIAS_USED.store(true, Ordering::Release);
+            }
+            None
+        }
+    };
+    if let Some(base) = restore {
+        let resolved = resolve_and_record_pipeline(this as usize, base);
+        pc::<unsafe extern "system" fn(*mut c_void, usize)>(this, PC_SET_PIPELINE_STATE)(this, resolved);
+    }
+}
+
+/// Apply a pending fallback `RSSetDepthBiasX` override before a draw call on `list`.
+pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
+    if !DEPTH_BIAS_USED.load(Ordering::Acquire) {
+        return;
+    }
+    let (bound_pso, bias) = {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else {
+            return;
+        };
+        if !s.pso_dirty {
+            return;
+        }
+        s.pso_dirty = false;
+        (s.bound_pso, s.depth_bias)
+    };
+    if bound_pso == 0 {
+        return;
+    }
+    let (target, is_fallback) = match bias {
+        Some(b) => {
+            static MISS: AtomicU64 = AtomicU64::new(0);
+            let Some(dev) = device_of(list) else { return };
+            match device_x::depth_bias_pso(dev.as_raw(), bound_pso, b) {
+                Some(derived) => (derived, true),
+                None => {
+                    if once(&MISS, 4) {
+                        crate::xlog_warn!("D3D12.X: RSSetDepthBiasX – could not derive pipeline for {bound_pso:#x}, using base pipeline");
+                    }
+                    return;
+                }
+            }
+        }
+        None => (bound_pso, false),
+    };
+    let resolved = resolve_and_record_pipeline(list as usize, target);
+    pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
+    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+        s.using_fallback_pso = is_fallback;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// nested occlusion queries & Reset
+// ---------------------------------------------------------------------------------------
+
+/// outer queries ended early, and the result they resolve to
+pub(super) static VISIBLE: Mutex<Option<HashMap<Query, u64>>> = Mutex::new(None);
+
+/// what such an OCCLUSION query reports (BINARY_OCCLUSION: 1)
+pub(super) const VISIBLE_SAMPLES: u64 = 0x1_0000;
+
+fn is_occlusion(ty: D3D12_QUERY_TYPE) -> bool {
+    ty == D3D12_QUERY_TYPE_OCCLUSION || ty == D3D12_QUERY_TYPE_BINARY_OCCLUSION
+}
+
+pub(super) type QueryFn = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32);
+
+/// command list #28 BeginQuery(heap, type, index) (PC #52)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn begin_query_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, index: u32) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if is_occlusion(ty) {
+        let outer = LISTS.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .entry(this as usize)
+            .or_default()
+            .occlusion
+            .begin((heap, index), ty);
+        if let Some(((h, i), oty)) = outer {
+            if once(&N, 1) {
+                crate::xlog_info!("D3D12.X: nested occlusion query – the outer one ends there and reports visible, the inner one counts");
+            }
+            pc::<QueryFn>(this, PC_END_QUERY)(this, h, oty, i);
+        }
+        if let Some(m) = VISIBLE.lock().unwrap().as_mut() {
+            m.remove(&(heap, index));
+        }
+    }
+    pc::<QueryFn>(this, PC_BEGIN_QUERY)(this, heap, ty, index);
+}
+
+/// command list #29 EndQuery(heap, type, index) (PC #53)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn end_query_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, index: u32) {
+    if is_occlusion(ty) {
+        let (forward, force_visible) = LISTS.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .entry(this as usize)
+            .or_default()
+            .occlusion
+            .end((heap, index));
+        if force_visible {
+            let v = if ty == D3D12_QUERY_TYPE_BINARY_OCCLUSION { 1 } else { VISIBLE_SAMPLES };
+            VISIBLE.lock().unwrap().get_or_insert_with(HashMap::new).insert((heap, index), v);
+        }
+        if !forward {
+            return;
+        }
+    }
+    pc::<QueryFn>(this, PC_END_QUERY)(this, heap, ty, index);
+}
+
+/// Byte size written per query by `ResolveQueryData` for each `D3D12_QUERY_TYPE`.
+fn query_result_bytes(ty: D3D12_QUERY_TYPE) -> u64 {
+    use std::mem::size_of;
+    match ty {
+        D3D12_QUERY_TYPE_PIPELINE_STATISTICS => size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64,
+        D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0
+        | D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1
+        | D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2
+        | D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3 => size_of::<D3D12_QUERY_DATA_SO_STATISTICS>() as u64,
+        // D3D12_QUERY_DATA_VIDEO_DECODE_STATISTICS: 2x u64 + DXGI_RATIONAL (8 B) + u32 + 4 B pad.
+        D3D12_QUERY_TYPE_VIDEO_DECODE_STATISTICS => 32,
+        D3D12_QUERY_TYPE_PIPELINE_STATISTICS1 => size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>() as u64,
+        _ => 8,
+    }
+}
+
+/// command list #30 ResolveQueryData(heap, type, first, count, destination, offset) (PC #54):
+/// outer occlusion queries ended early (or queries whose draws were dropped/pending) are written
+/// over the resolved data (after it, in COPY_DEST as ResolveQueryData wants the destination).
+/// Buffers placed below their console address add `buffer_delta(dest)` to the destination offset.
+pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_query_data_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, first: u32, count: u32, dest: usize, offset: u64) {
+    note_copy_into(this as usize, dest, offset, (count as u64).saturating_mul(query_result_bytes(ty)));
+    let pc_offset = offset.saturating_add(real::buffer_delta(dest));
+    type F = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32, u32, usize, u64);
+    pc::<F>(this, PC_RESOLVE_QUERY_DATA)(this, heap, ty, first, count, dest, pc_offset);
+    if !is_occlusion(ty) {
+        return;
+    }
+    let visible: Vec<(u32, u64)> = match VISIBLE.lock().unwrap().as_ref() {
+        Some(m) if !m.is_empty() => (first..first.saturating_add(count)).filter_map(|i| m.get(&(heap, i)).map(|&v| (i, v))).collect(),
+        _ => return,
+    };
+    let dest = dest as *mut c_void;
+    if dest.is_null() || visible.is_empty() {
+        return;
+    }
+    // `dest` may be an adopted console ID3D12Resource whose slot 11 (`GetGPUVirtualAddress`)
+    // returns the console CPU UMA address; `WriteBufferImmediate` requires the real PC GPU VA.
+    // Guard `real::orig_fn` with `real::is_adopted` so unadopted PC resources (and test fakes)
+    // do not read `vt[-1]` out of bounds.
+    let pc_va = if real::is_adopted(dest) {
+        type GpuVaFn = unsafe extern "system" fn(*mut c_void) -> u64;
+        std::mem::transmute::<usize, GpuVaFn>(real::orig_fn(dest, 11))(dest)
+    } else if let Some(res) = ID3D12Resource::from_raw_borrowed(&dest) {
+        res.GetGPUVirtualAddress()
+    } else {
+        return;
+    };
+    if pc_va == 0 {
+        return;
+    }
+    let at = pc_va.saturating_add(pc_offset);
+    if super::super::sparse::imm_naming_enabled() {
+        if let Some((p, _)) = real::console_buffer(dest as usize) {
+            if super::super::view_want::is_view(p as u64) {
+                super::super::sparse::check_resolve_query_not_view(
+                    p.saturating_add(offset as usize),
+                    (count as usize).saturating_mul(8),
+                );
+            }
+        }
+    }
+    let params: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = visible
+        .iter()
+        .flat_map(|&(i, v)| {
+            let a = at + 8 * (i - first) as u64;
+            [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: a, Value: v as u32 }, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: a + 4, Value: (v >> 32) as u32 }]
+        })
+        .collect();
+    let modes = vec![D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT; params.len()];
+    type W = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, *const D3D12_WRITEBUFFERIMMEDIATE_MODE);
+    pc::<W>(this, PC_WRITE_BUFFER_IMMEDIATE)(this, params.len() as u32, params.as_ptr(), modes.as_ptr());
+}

@@ -1,0 +1,1508 @@
+//! Resource barriers, DMA close, buffer/texture copies, footprint realignment, clears, and resolves.
+use super::*;
+
+unsafe fn emit_uav_barrier_pc(this: *mut c_void, origin: super::super::barrier_stats::UavNullOrigin) {
+    super::super::barrier_stats::note_uav_null(origin);
+    super::super::barrier_stats::note_pc_barrier_batch(0, 0);
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+        },
+    };
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)>(this, PC_RESOURCE_BARRIER)(this, 1, &b);
+}
+
+/// Resolve a texture handle to valid scoped `D3D12_RESOURCE_BARRIER_TYPE_UAV` PC target(s) iff
+/// the texture is provably unaliased across arenas, castable aliases, shared tiled pages, and
+/// live UMA console buffers (`vram::texture_is_known_unaliased`) and carries
+/// `ALLOW_UNORDERED_ACCESS` (or has an active `depth_uav` twin). Returns `None` to fall back
+/// conservatively to global `UAV(NULL)`.
+unsafe fn resolve_scoped_uav_targets(res: usize) -> Option<Vec<usize>> {
+    if !super::super::vram::texture_is_known_unaliased(res) {
+        return None;
+    }
+    let r = res as *mut c_void;
+    let desc = ID3D12Resource::from_raw_borrowed(&r)?.GetDesc();
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return None;
+    }
+    if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        return Some(vec![res]);
+    }
+    if super::super::depth_uav::any() {
+        if let Some(twins) = super::super::depth_uav::try_twins_of(res) {
+            return Some(twins);
+        }
+    }
+    None
+}
+
+/// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
+/// build passes and by titles using enhanced barriers): translates barrier groups (`barrier_groups`)
+/// into legacy transitions routed through `resource_barrier_x`. Under default mode, emits a global
+/// UAV barrier upfront; under `UCL_SCOPED_BARRIERS=1`, skips the global UAV barrier for pure
+/// non-UAV texture transitions and scopes known-unaliased texture UAV-to-UAV barriers.
+pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    if !super::super::barrier_groups::enabled() {
+        emit_uav_barrier_pc(this, super::super::barrier_stats::UavNullOrigin::Slot146);
+        return;
+    }
+    let direct = list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    let plan = super::super::barrier_groups::plan_barriers(n, barriers, direct);
+    if plan.tex_only_no_uav {
+        super::super::barrier_stats::note_slot146_tex_only_no_uav();
+    }
+    if plan.has_texture_uav_transition {
+        super::super::barrier_stats::note_slot146_double_uav_null();
+    }
+    match super::super::barrier_stats::scoped_barriers_mode() {
+        super::super::barrier_stats::ScopedBarriersMode::Off => {
+            emit_uav_barrier_pc(this, super::super::barrier_stats::UavNullOrigin::Slot146);
+            if !plan.transitions.is_empty() {
+                resource_barrier_x_inner(this, plan.transitions.len() as u32, plan.transitions.as_ptr(), false);
+            }
+            return;
+        }
+        super::super::barrier_stats::ScopedBarriersMode::ElideOnly => {
+            if plan.transitions.is_empty() {
+                emit_uav_barrier_pc(this, super::super::barrier_stats::UavNullOrigin::Slot146);
+                return;
+            }
+            // Keep one global UAV(NULL) upfront (zero semantic change) and coalesce transitions in
+            // the same PC ResourceBarrier call so `resource_barrier_x_inner` sets `any_uav = true`
+            // and never emits a redundant second `UAV(NULL)` for `uav_transition`.
+            let mut combined = Vec::with_capacity(plan.transitions.len() + 1);
+            combined.push([2, 0, 0, 0, 0, 0, 0, 0]);
+            combined.extend(plan.transitions);
+            if plan.has_texture_uav_transition {
+                super::super::barrier_stats::note_uav_null_elided_scoped(1);
+            }
+            resource_barrier_x_inner(this, combined.len() as u32, combined.as_ptr(), true);
+            return;
+        }
+        super::super::barrier_stats::ScopedBarriersMode::Full => {}
+    }
+    let mut combined = plan.transitions;
+    let mut need_global = plan.need_global_uav;
+    for r in plan.scoped_uav {
+        if let Some(targets) = resolve_scoped_uav_targets(r) {
+            for t in targets {
+                combined.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);
+            }
+        } else {
+            need_global = true;
+            super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+        }
+    }
+    if need_global {
+        combined.push([2, 0, 0, 0, 0, 0, 0, 0]);
+    } else {
+        super::super::barrier_stats::note_uav_null_elided_scoped(1);
+    }
+    if !combined.is_empty() {
+        resource_barrier_x_inner(this, combined.len() as u32, combined.as_ptr(), true);
+    }
+}
+
+/// A UAV barrier for all resources on `list`, where a list takes one (a copy list and a bundle
+/// do not).
+unsafe fn flush_barrier(list: *mut c_void, origin: super::super::barrier_stats::UavNullOrigin) {
+    let ty = list_type(list);
+    if ty == D3D12_COMMAND_LIST_TYPE_DIRECT || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        emit_uav_barrier_pc(list, origin);
+    }
+}
+
+/// command list #131 FlushGpuCacheRangeX / #132 FlushShaderCacheRangeX (cache flags, wait flags,
+/// address, bytes), the newer layout's: the console writes its caches back (or drops what they
+/// hold) for a range of memory and waits for the work before it. It is how a title orders a pass
+/// behind the one that wrote what it reads – a retail title calls them thousands of times a minute,
+/// and answered with nothing its passes had no order there. The PC has no ranges of caches: a UAV
+/// barrier for everything.
+pub(in crate::hle::d3d12x) unsafe extern "system" fn flush_cache_range_x(this: *mut c_void, flags: u32, wait: u32, _va: u64, bytes: u64) {
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    if (flags != 0 || wait != 0) && bytes != 0 {
+        flush_barrier(this, super::super::barrier_stats::UavNullOrigin::FlushRange);
+    }
+}
+
+/// command list #67 (newer layout: #69) FlushPipelineX(flags, address, bytes)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn flush_pipeline_x(this: *mut c_void, _flags: u32, _va: u64, _bytes: u64) {
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    flush_barrier(this, super::super::barrier_stats::UavNullOrigin::FlushPipe);
+}
+
+/// command list #84 CopyResourceX(destination, source, flags); in place (the console's
+/// compression operations) there is nothing to do on PC
+pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_flags_x(this: *mut c_void, dst: usize, src: usize, _flags: u32) {
+    if dst != src {
+        copy_resource_x(this, dst, src);
+    }
+}
+
+/// the D3D12_RESOURCE_STATES bits the PC knows
+const PC_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0xF_0000 | 0x20_0000 | 0x40_0000 | 0x80_0000 | 0x100_0000;
+
+/// #26 ResourceBarrier(count, barriers): console barriers (D3D12_RESOURCE_BARRIER, 32 bytes) as
+/// PC ones – state bits the PC does not know are dropped (logged: the console's own), a
+/// transition left with nothing to do goes, aliasing barriers name placed textures
+pub(in crate::hle::d3d12x) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u32, barriers: *const [u32; 8]) {
+    resource_barrier_x_inner(this, n, barriers, false);
+}
+
+unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [u32; 8], from_enhanced: bool) {
+    super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Barrier);
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBarrier);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    static N: AtomicU64 = AtomicU64::new(0);
+    if barriers.is_null() || n == 0 {
+        return;
+    }
+    let scoped = super::super::barrier_stats::scoped_barriers_enabled();
+    let capture = super::super::capture::op(this, || Some(super::super::capture::barrier(&(0..n as usize).map(|k| barriers.add(k).read_unaligned()).collect::<Vec<_>>())));
+    let mut out: Vec<[u32; 8]> = Vec::with_capacity(n as usize + 1);
+    // a UAV barrier for all resources is in `out` / a transition from or to UNORDERED_ACCESS
+    let (mut any_uav, mut uav_transition) = (false, false);
+    let any_castable = super::super::vram::any_castable_alias();
+    let direct = if any_castable { list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT } else { true };
+    let (mut castable_state, mut castable_pending_splits, mut castable_transitions) = if any_castable {
+        let mut g = LISTS.lock().unwrap();
+        let entry = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
+        (
+            std::mem::take(&mut entry.castable_state),
+            std::mem::take(&mut entry.castable_pending_splits),
+            std::mem::take(&mut entry.castable_transitions),
+        )
+    } else {
+        (HashMap::new(), HashMap::new(), Vec::new())
+    };
+    let mut castable_batch_flags: HashMap<usize, u32> = HashMap::new();
+    for k in 0..n as usize {
+        let mut b = barriers.add(k).read_unaligned();
+        let (ty, flags) = (b[0], b[1]);
+        if super::super::present::trace_frame() && ty == 0 {
+            let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+            if super::super::present::is_watched(r) {
+                static W: AtomicU64 = AtomicU64::new(0);
+                if W.fetch_add(1, Ordering::Relaxed) < 24 {
+                    crate::xlog_info!("frame trace: ResourceBarrier on a watched target {r:#x}: subresource {:#x}, {:#x} → {:#x}, flags {flags:#x}", b[4], b[5], b[6]);
+                }
+            }
+        }
+        if ty > 2 {
+            if N.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::xlog_warn!("D3D12.X: ResourceBarrier: console barrier type {ty} flags {flags:#x} dropped ({:x?})", b);
+            }
+            continue;
+        }
+        // Console cache hints must not discard the transition or memory ordering itself.
+        // Keep the PC split-barrier bits and let the PC perform its normal synchronization.
+        const PC_FLAGS: u32 = (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.0) as u32;
+        if flags & !PC_FLAGS != 0 {
+            if N.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::xlog_warn!("D3D12.X: ResourceBarrier: console flag bits {:#x} dropped", flags & !PC_FLAGS);
+            }
+            b[1] &= PC_FLAGS;
+        }
+        if ty == 1 {
+            if any_castable {
+                let r_before = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+                let r_after = (b[4] as u64 | (b[5] as u64) << 32) as usize;
+                let p_before = super::super::vram::castable_primary_raw_or_self(r_before);
+                let p_after = super::super::vram::castable_primary_raw_or_self(r_after);
+                if p_before != 0 && p_before == p_after && (r_before != p_before || r_after != p_after) {
+                    // Alias and primary are the exact same single PC resource now: drop the
+                    // redundant ALIASING barrier and ensure a UAV cache flush instead.
+                    uav_transition = true;
+                    continue;
+                }
+            }
+            // Keep the identity of textures that really share placed GPU memory.
+            // Committed resources still need the wildcard form on the PC.
+            for words in b[2..6].chunks_exact_mut(2) {
+                let resource = (words[0] as u64 | (words[1] as u64) << 32) as usize;
+                if resource != 0 {
+                    let resolved = if any_castable {
+                        super::super::vram::castable_primary_raw_or_self(resource)
+                    } else {
+                        resource
+                    };
+                    if super::super::vram::is_placed_texture(resolved) {
+                        if resolved != resource {
+                            words[0] = resolved as u32;
+                            words[1] = (resolved as u64 >> 32) as u32;
+                        }
+                        if super::super::memory_report::tile_telemetry_enabled() {
+                            super::super::vram::note_touch(resolved, super::super::vram::TOUCH_BARRIER);
+                        }
+                    } else {
+                        words.fill(0);
+                    }
+                }
+            }
+        }
+        if ty == 2 {
+            // UAV (resource +8): translated shaders reach title memory through UCL's memory
+            // window buffers – other resources over the same memory – which a UAV barrier for
+            // the title's resource alone does not order (AMD drivers wait and flush for any UAV
+            // barrier, NVIDIA's need not): a UAV barrier for all resources, once per batch.
+            // Under `UCL_SCOPED_BARRIERS=1`, known-unaliased textures keep scoped `UAV(Some(res))`.
+            let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+            if super::super::memory_report::tile_telemetry_enabled() {
+                super::super::vram::note_touch(r, super::super::vram::TOUCH_BARRIER | super::super::vram::TOUCH_WRITE);
+            }
+            if scoped && r != 0 {
+                if from_enhanced {
+                    // Already validated by `uav_barrier_x::resolve_scoped_uav_targets`.
+                    super::super::barrier_stats::note_uav_scoped_title(1);
+                    out.push(b);
+                    continue;
+                }
+                if !is_buffer(r) {
+                    let resolved = if any_castable {
+                        super::super::vram::castable_primary_raw_or_self(r)
+                    } else {
+                        r
+                    };
+                    if let Some(targets) = resolve_scoped_uav_targets(resolved) {
+                        super::super::barrier_stats::note_uav_scoped_title(targets.len() as u64);
+                        super::super::barrier_stats::note_uav_null_elided_scoped(1);
+                        for t in targets {
+                            out.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);
+                        }
+                        continue;
+                    }
+                    super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                }
+            }
+            b[2..4].fill(0);
+            if any_uav {
+                continue;
+            }
+            any_uav = true;
+            super::super::barrier_stats::note_uav_null(if from_enhanced {
+                super::super::barrier_stats::UavNullOrigin::Slot146
+            } else {
+                super::super::barrier_stats::UavNullOrigin::LegacyUav
+            });
+        }
+        if ty == 0 {
+            // transition: resource (+8), subresource (+16), before (+20), after (+24)
+            let orig_res = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+            if super::super::memory_report::tile_telemetry_enabled() {
+                super::super::vram::note_touch(orig_res, super::super::vram::TOUCH_BARRIER);
+            }
+            let (before, after) = (b[5], b[6]);
+            if (before | after) & !PC_STATES != 0 && N.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::xlog_warn!("D3D12.X: ResourceBarrier: console state bits {:#x} → {:#x} dropped", before & !PC_STATES, after & !PC_STATES);
+            }
+            b[5] &= PC_STATES;
+            b[6] &= PC_STATES;
+            // VERTEX_AND_CONSTANT_BUFFER / INDEX_BUFFER are buffer states on the PC; the console
+            // takes them for textures too (game A moves a texture to a generic-read
+            // combination) – the PC list then fails to close
+            if (b[5] | b[6]) & BUFFER_ONLY_STATES != 0 && !is_buffer(orig_res) {
+                b[5] &= !BUFFER_ONLY_STATES;
+                b[6] &= !BUFFER_ONLY_STATES;
+            }
+            if any_castable {
+                match super::super::vram::reconcile_castable_transition(
+                    orig_res,
+                    b[4],
+                    b[5],
+                    b[6],
+                    b[1],
+                    direct,
+                    &mut castable_state,
+                    &mut castable_pending_splits,
+                    &mut castable_transitions,
+                ) {
+                    super::super::vram::CastableBarrierAction::Unchanged => {
+                        if b[5] == b[6] {
+                            continue;
+                        }
+                        if (b[5] | b[6]) & UNORDERED_ACCESS != 0 {
+                            if scoped && !is_buffer(orig_res) {
+                                if super::super::vram::texture_is_known_unaliased(orig_res) {
+                                    super::super::barrier_stats::note_uav_null_elided_scoped(1);
+                                } else {
+                                    uav_transition = true;
+                                    super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                                }
+                            } else {
+                                uav_transition = true;
+                                if !scoped && (from_enhanced || super::super::real::console_buffer(orig_res).is_none()) {
+                                    super::super::barrier_stats::note_legacy_uav_trans_tex_only();
+                                }
+                            }
+                        }
+                        super::super::vram::note_castable_primary_state(orig_res, b[6]);
+                        super::super::barrier_groups::note_legacy_state(orig_res, b[4], b[6]);
+                    }
+                    super::super::vram::CastableBarrierAction::Skip { need_uav_flush } => {
+                        uav_transition |= need_uav_flush;
+                        let p = super::super::vram::castable_primary_raw_or_self(orig_res);
+                        let seen = castable_batch_flags.entry(p).or_insert(0);
+                        *seen |= b[6] & (UNORDERED_ACCESS | 0xC0);
+                        if (*seen & UNORDERED_ACCESS) != 0 && (*seen & 0xC0) != 0 {
+                            super::super::vram::note_same_batch_uav_srv_conflict(p);
+                        }
+                        continue;
+                    }
+                    super::super::vram::CastableBarrierAction::Emit {
+                        primary_raw,
+                        before: new_before,
+                        after: new_after,
+                        need_uav_flush,
+                    } => {
+                        b[2] = primary_raw as u32;
+                        b[3] = (primary_raw as u64 >> 32) as u32;
+                        b[5] = new_before;
+                        b[6] = new_after;
+                        uav_transition |= need_uav_flush;
+                        let seen = castable_batch_flags.entry(primary_raw).or_insert(0);
+                        *seen |= new_after & (UNORDERED_ACCESS | 0xC0);
+                        if (*seen & UNORDERED_ACCESS) != 0 && (*seen & 0xC0) != 0 {
+                            super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
+                        }
+                        super::super::barrier_groups::note_legacy_state(primary_raw, b[4], new_after);
+                    }
+                }
+            } else {
+                if b[5] == b[6] {
+                    continue;
+                }
+                // UAV writes before (or after) the transition: the same holds for the window buffers
+                if (b[5] | b[6]) & UNORDERED_ACCESS != 0 {
+                    if scoped && !is_buffer(orig_res) {
+                        if super::super::vram::texture_is_known_unaliased(orig_res) {
+                            super::super::barrier_stats::note_uav_null_elided_scoped(1);
+                        } else {
+                            uav_transition = true;
+                            super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                        }
+                    } else {
+                        uav_transition = true;
+                        if !scoped && (from_enhanced || super::super::real::console_buffer(orig_res).is_none()) {
+                            super::super::barrier_stats::note_legacy_uav_trans_tex_only();
+                        }
+                    }
+                }
+                super::super::vram::note_castable_primary_state(orig_res, b[6]);
+                super::super::barrier_groups::note_legacy_state(orig_res, b[4], b[6]);
+            }
+        }
+        out.push(b);
+    }
+    if any_castable {
+        let retained_primaries: Vec<ID3D12Resource> = castable_transitions
+            .iter()
+            .map(|t| t.primary_res.clone())
+            .collect();
+        if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+            s.castable_state = castable_state;
+            s.castable_pending_splits = castable_pending_splits;
+            s.castable_transitions = castable_transitions;
+        }
+        if !retained_primaries.is_empty() {
+            retain_depth_uav_resources(this as usize, retained_primaries);
+        }
+    }
+    if uav_transition && !any_uav {
+        out.push([2, 0, 0, 0, 0, 0, 0, 0]);
+        super::super::barrier_stats::note_uav_null(if from_enhanced {
+            super::super::barrier_stats::UavNullOrigin::Slot146
+        } else {
+            super::super::barrier_stats::UavNullOrigin::LegacyUavTrans
+        });
+    }
+    // depth buffers whose depth plane can have a twin: in PARK where the title has them in
+    // UNORDERED_ACCESS, the twin copied around the transitions (`depth_uav`)
+    let plane_copies = super::super::depth_uav::any_kept().then(|| {
+        let direct = list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let mut in_step = std::mem::take(&mut LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(this as usize).or_default().depth_in_step);
+        let plan = super::super::depth_uav::plan_barriers(&mut out, direct, &mut in_step);
+        if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+            s.depth_in_step = in_step;
+        }
+        plan
+    });
+    // the states uploads into textures kept in step start from once this list has run
+    if super::super::title_textures::any() || super::super::lut3d::on() || super::super::tiny_uav_probe::enabled() {
+        let t: Vec<(usize, u32, D3D12_RESOURCE_STATES)> =
+            out.iter().filter(|b| b[0] == 0).map(|b| ((b[2] as u64 | (b[3] as u64) << 32) as usize, b[4], D3D12_RESOURCE_STATES(b[6] as i32))).collect();
+        note_texture_transitions(this as usize, &t);
+        super::super::lut3d::note_transitions(this as usize, &t);
+        super::super::tiny_uav_probe::note_transitions(this as usize, &t);
+    }
+    // (a superseded target the title moves is used again: `placements`)
+    for b in out.iter().filter(|b| b[0] == 0) {
+        let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+        super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(r));
+    }
+    capture.amend(|op| {
+        if let super::super::capture::Op::Barrier { sent, plane_copies: copies, .. } = op {
+            sent.clone_from(&out);
+            *copies = plane_copies.as_ref().map_or(0, |p| p.to_plane.len() + p.to_twin.len());
+        }
+    });
+    if let Some(p) = &plane_copies {
+        stencil_copies_on(this, &p.stencil_to_plane, false);
+        plane_copies_on(this, &p.to_plane, false);
+    }
+    if !out.is_empty() {
+        if super::super::vram::any_deferred() {
+            for b in &mut out {
+                if b[0] == 0 {
+                    let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+                    let map_all = (b[5] | b[6]) & super::super::vram::DEFERRED_WRITE_STATES != 0;
+                    let why = super::super::vram::barrier_why(b[1], b[4], b[5], b[6]);
+                    let real = super::super::vram::materialize_deferred_raw_or_self(r, map_all, why);
+                    if real != r {
+                        b[2] = real as u32;
+                        b[3] = (real as u64 >> 32) as u32;
+                    }
+                } else if b[0] == 1 {
+                    for words in b[2..6].chunks_exact_mut(2) {
+                        let r = (words[0] as u64 | (words[1] as u64) << 32) as usize;
+                        if r != 0 {
+                            let real = super::super::vram::materialize_deferred_raw_or_self(r, false, super::super::vram::MaterializeWhy::Barrier);
+                            if real != r {
+                                words[0] = real as u32;
+                                words[1] = (real as u64 >> 32) as u32;
+                            }
+                        }
+                    }
+                } else if b[0] == 2 {
+                    let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+                    if r != 0 {
+                        let real = super::super::vram::materialize_deferred_raw_or_self(r, true, super::super::vram::MaterializeWhy::Barrier);
+                        if real != r {
+                            b[2] = real as u32;
+                            b[3] = (real as u64 >> 32) as u32;
+                        }
+                    }
+                }
+            }
+        }
+        let mut trans_n = 0u64;
+        let mut alias_n = 0u64;
+        for b in &out {
+            if b[0] == 0 {
+                trans_n += 1;
+            } else if b[0] == 1 {
+                alias_n += 1;
+            }
+        }
+        super::super::barrier_stats::note_pc_barrier_batch(trans_n, alias_n);
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(this, PC_RESOURCE_BARRIER)(this, out.len() as u32, out.as_ptr());
+    }
+    if let Some(p) = &plane_copies {
+        plane_copies_on(this, &p.to_twin, true);
+        stencil_copies_on(this, &p.stencil_to_twin, true);
+    }
+    if let Some(p) = plane_copies {
+        retain_depth_uav_resources(this as usize, p.into_retained_resources());
+    }
+}
+
+/// The copies between stencil planes and their twins around a title's barriers
+/// (`depth_uav::plan_barriers`) on `list`, through each twin's buffer: into the twins
+/// (`to_twin`) or into the planes. The depth buffer rests in `depth_uav::PARK` (COPY_SOURCE)
+/// before and after, the twin in UNORDERED_ACCESS, the buffer in COPY_DEST. Whole subresources
+/// (a D3D12 copy of a stencil plane takes the whole of it).
+unsafe fn stencil_copies_on(list: *mut c_void, copies: &[super::super::depth_uav::StencilCopy], to_twin: bool) {
+    let barriers = |b: &[[u32; 8]]| pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(list, PC_RESOURCE_BARRIER)(list, b.len() as u32, b.as_ptr());
+    let tr = |res: usize, sub: u32, before: u32, after: u32| [0, 0, res as u32, (res as u64 >> 32) as u32, sub, before, after, 0];
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let at = |res: usize, k: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k } };
+    let copy = pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(list, PC_COPY_TEXTURE_REGION);
+    let (copy_src, copy_dst) = (D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+    for c in copies {
+        let (twin, through) = (c.twin.as_raw() as usize, c.through.as_raw() as usize);
+        let mips = c.mips.max(1) as u32;
+        for &k in &c.subs {
+            let m = k % mips;
+            let (w, h) = ((c.width >> m).max(1), (c.height >> m).max(1));
+            let placed = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: transmute_copy(&through),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8_TYPELESS, Width: w, Height: h, Depth: 1, RowPitch: super::super::depth_uav::stencil_pitch(w) },
+                    },
+                },
+            };
+            let plane = c.first + k;
+            if to_twin {
+                // plane → buffer → twin
+                copy(list, &placed, 0, 0, 0, &at(c.depth, plane), std::ptr::null());
+                barriers(&[tr(through, all, copy_dst, copy_src), tr(twin, k, UNORDERED_ACCESS, copy_dst)]);
+                copy(list, &at(twin, k), 0, 0, 0, &placed, std::ptr::null());
+                barriers(&[tr(twin, k, copy_dst, UNORDERED_ACCESS), tr(through, all, copy_src, copy_dst)]);
+            } else {
+                // twin → buffer → plane
+                barriers(&[tr(twin, k, UNORDERED_ACCESS, copy_src)]);
+                copy(list, &placed, 0, 0, 0, &at(twin, k), std::ptr::null());
+                barriers(&[tr(twin, k, copy_src, UNORDERED_ACCESS), tr(through, all, copy_dst, copy_src), tr(c.depth, plane, super::super::depth_uav::PARK, copy_dst)]);
+                copy(list, &at(c.depth, plane), 0, 0, 0, &placed, std::ptr::null());
+                barriers(&[tr(c.depth, plane, copy_dst, super::super::depth_uav::PARK), tr(through, all, copy_src, copy_dst)]);
+            }
+        }
+    }
+}
+
+/// The copies between depth planes and their twins around a title's barriers
+/// (`depth_uav::plan_barriers`) on `list`: into the twins (`to_twin`, after the barriers: the
+/// buffer rests in `depth_uav::PARK`, COPY_SOURCE) or into the planes (before them: the buffer
+/// goes PARK → COPY_DEST for direct formats, or PARK → DEPTH_WRITE for `R24G8_TYPELESS`, where
+/// the title's transition out of UNORDERED_ACCESS takes it on). The twin rests in
+/// UNORDERED_ACCESS. Formats `19 | 39 | 53` copy directly; `R24G8_TYPELESS` (`44`) unpacks via
+/// `depth_uav::D24Convert` compute (`to_twin`) and writes via a hardware `SV_Depth` fullscreen
+/// draw (`to_plane`, keeping stencil untouched and matching GPU float->D24 quantization
+/// bit-for-bit), restoring the list's tracked pipeline and graphics bindings.
+unsafe fn plane_copies_on(list: *mut c_void, copies: &[super::super::depth_uav::PlaneCopy], to_twin: bool) {
+    if copies.is_empty() {
+        return;
+    }
+    let barriers = |b: &[[u32; 8]]| pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(list, PC_RESOURCE_BARRIER)(list, b.len() as u32, b.as_ptr());
+    let tr = |res: usize, sub: u32, before: u32, after: u32| [0, 0, res as u32, (res as u64 >> 32) as u32, sub, before, after, 0];
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let at = |res: usize, k: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k } };
+    let copy = pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(list, PC_COPY_TEXTURE_REGION);
+    let (copy_src, copy_dst) = (D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+    let (depth_write, ps_srv) = (D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32);
+    let mut touched_pso = false;
+    let mut touched_gfx = false;
+    for c in copies {
+        let twin = c.twin.as_raw() as usize;
+        let Some(d24) = &c.d24 else {
+            let twin_in = if to_twin { copy_dst } else { copy_src };
+            if to_twin {
+                barriers(&[tr(twin, all, UNORDERED_ACCESS, twin_in)]);
+            } else {
+                barriers(&[tr(twin, all, UNORDERED_ACCESS, twin_in), tr(c.depth, c.sub, super::super::depth_uav::PARK, copy_dst)]);
+            }
+            for &k in &c.subs {
+                let (dst, src) = if to_twin { (at(twin, k), at(c.depth, k)) } else { (at(c.depth, k), at(twin, k)) };
+                copy(list, &dst, 0, 0, 0, &src, std::ptr::null());
+            }
+            barriers(&[tr(twin, all, twin_in, UNORDERED_ACCESS)]);
+            continue;
+        };
+
+        // Keep the depth buffer state machine consistent with `plan_barriers` (`before = DEPTH_WRITE`)
+        // even if `D24Convert` is unavailable.
+        if !to_twin {
+            barriers(&[tr(c.depth, c.sub, super::super::depth_uav::PARK, depth_write)]);
+        }
+        let Some(dev) = device_of(list) else { continue };
+        let Some(pass) = super::super::depth_uav::D24Convert::of(&dev) else { continue };
+        let through_raw = d24.through.as_raw() as usize;
+        let through_va = d24.through.GetGPUVirtualAddress();
+        if through_va == 0 {
+            continue;
+        }
+        let set_pso = pc::<unsafe extern "system" fn(*mut c_void, *mut c_void)>(list, PC_SET_PIPELINE_STATE);
+        let mips = d24.mips.max(1) as u32;
+        let twin_fmt = if d24.r16 { DXGI_FORMAT_R16_TYPELESS } else { DXGI_FORMAT_R32_TYPELESS };
+
+        if to_twin {
+            let set_rs = pc::<unsafe extern "system" fn(*mut c_void, *mut c_void)>(list, PC_SET_COMPUTE_ROOT_SIGNATURE);
+            let set_consts = pc::<unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32)>(list, PC_SET_COMPUTE_ROOT_32BIT_CONSTANTS);
+            let set_uav = pc::<unsafe extern "system" fn(*mut c_void, u32, u64)>(list, PC_SET_COMPUTE_ROOT_UAV);
+            let dispatch = pc::<unsafe extern "system" fn(*mut c_void, u32, u32, u32)>(list, PC_DISPATCH);
+            let mode = super::super::depth_uav::D24UnpackMode::select(d24.r16);
+            for &k in &c.subs {
+                let m = k % mips;
+                let (w, h) = ((d24.width >> m).max(1), (d24.height >> m).max(1));
+                let (plane_pitch, twin_pitch, twin_off, _) = super::super::depth_uav::d24_staging_layout(w, h, d24.r16);
+                let plane_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&through_raw),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_TYPELESS,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: plane_pitch,
+                            },
+                        },
+                    },
+                };
+                let twin_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&through_raw),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: twin_off,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: twin_fmt,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: twin_pitch,
+                            },
+                        },
+                    },
+                };
+                let consts = [w, h, plane_pitch, twin_pitch, 0u32, twin_off as u32, mode as u32];
+                let (gx, gy) = mode.groups(w, h);
+                // plane 0 (PARK=COPY_SOURCE) -> through@0 -> unpack -> through@twin_off -> twin
+                copy(list, &plane_loc, 0, 0, 0, &at(c.depth, k), std::ptr::null());
+                barriers(&[tr(through_raw, all, copy_dst, UNORDERED_ACCESS)]);
+                set_rs(list, pass.unpack_rs_raw());
+                set_pso(list, pass.unpack_pso_raw());
+                set_consts(list, 0, consts.len() as u32, consts.as_ptr(), 0);
+                set_uav(list, 1, through_va);
+                dispatch(list, gx, gy, 1);
+                touched_pso = true;
+                barriers(&[tr(through_raw, all, UNORDERED_ACCESS, copy_src), tr(twin, k, UNORDERED_ACCESS, copy_dst)]);
+                copy(list, &at(twin, k), 0, 0, 0, &twin_loc, std::ptr::null());
+                barriers(&[tr(twin, k, copy_dst, UNORDERED_ACCESS), tr(through_raw, all, copy_src, copy_dst)]);
+            }
+        } else {
+            let set_gfx_rs = pc::<unsafe extern "system" fn(*mut c_void, *mut c_void)>(list, PC_SET_GRAPHICS_ROOT_SIGNATURE);
+            let set_gfx_consts = pc::<unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32)>(list, PC_SET_GRAPHICS_ROOT_32BIT_CONSTANTS);
+            let set_gfx_srv = pc::<unsafe extern "system" fn(*mut c_void, u32, u64)>(list, PC_SET_GRAPHICS_ROOT_SRV);
+            let set_topo = pc::<unsafe extern "system" fn(*mut c_void, u32)>(list, PC_IA_SET_PRIMITIVE_TOPOLOGY);
+            let set_vp = pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(list, PC_RS_SET_VIEWPORTS);
+            let set_sc = pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(list, PC_RS_SET_SCISSOR_RECTS);
+            let set_rt = pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS);
+            let draw = pc::<unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32)>(list, PC_DRAW_INSTANCED);
+            for &k in &c.subs {
+                let m = k % mips;
+                let (w, h) = ((d24.width >> m).max(1), (d24.height >> m).max(1));
+                let (_, twin_pitch, twin_off, _) = super::super::depth_uav::d24_staging_layout(w, h, d24.r16);
+                let twin_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&through_raw),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: twin_off,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: twin_fmt,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: twin_pitch,
+                            },
+                        },
+                    },
+                };
+                // twin -> through@twin_off -> fullscreen SV_Depth draw into plane 0 (DEPTH_WRITE)
+                barriers(&[tr(twin, k, UNORDERED_ACCESS, copy_src)]);
+                copy(list, &twin_loc, 0, 0, 0, &at(twin, k), std::ptr::null());
+                barriers(&[tr(twin, k, copy_src, UNORDERED_ACCESS), tr(through_raw, all, copy_dst, ps_srv)]);
+                let dsv = pass.create_dsv_slot(&dev, c.depth, k, d24.mips, d24.array);
+                let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+                let sc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+                let consts = [twin_pitch, u32::from(d24.r16)];
+                set_gfx_rs(list, pass.write_rs_raw());
+                set_pso(list, pass.write_pso_raw());
+                set_gfx_consts(list, 0, consts.len() as u32, consts.as_ptr(), 0);
+                set_gfx_srv(list, 1, through_va + twin_off);
+                // D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4
+                set_topo(list, 4);
+                set_vp(list, 1, &vp);
+                set_sc(list, 1, &sc);
+                set_rt(list, 0, std::ptr::null(), 0, &dsv);
+                draw(list, 3, 1, 0, 0);
+                if super::super::tiny_uav_probe::follow_recording() {
+                    super::super::tiny_uav_probe::after_d24_to_plane(list, c.depth, twin, k, w, h, d24.r16);
+                }
+                touched_pso = true;
+                touched_gfx = true;
+                barriers(&[tr(through_raw, all, ps_srv, copy_dst)]);
+            }
+        }
+    }
+    if touched_pso || touched_gfx {
+        let (restore_pso, bindings) = {
+            let mut g = LISTS.lock().unwrap();
+            if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+                if touched_pso && s.using_fallback_pso {
+                    s.pso_dirty = true;
+                    s.using_fallback_pso = false;
+                }
+                (
+                    (touched_pso && s.bound_pso != 0).then_some(s.bound_pso),
+                    touched_gfx.then(|| s.bindings.clone()),
+                )
+            } else {
+                (None, None)
+            }
+        };
+        if touched_gfx {
+            if let Some(b) = &bindings {
+                if let Some(t) = b.topology {
+                    pc::<unsafe extern "system" fn(*mut c_void, u32)>(list, PC_IA_SET_PRIMITIVE_TOPOLOGY)(list, t);
+                }
+                if !b.viewports.is_empty() {
+                    pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(list, PC_RS_SET_VIEWPORTS)(list, b.viewports.len() as u32, b.viewports.as_ptr());
+                }
+                if !b.scissors.is_empty() {
+                    pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(list, PC_RS_SET_SCISSOR_RECTS)(list, b.scissors.len() as u32, b.scissors.as_ptr());
+                }
+                if let Some(rt) = &b.render_targets {
+                    let d = rt.dsv.unwrap_or(0);
+                    let (n, rts_ptr) = if rt.handles.is_empty() { (0, std::ptr::null()) } else { (rt.num_targets, rt.handles.as_ptr()) };
+                    pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS)(
+                        list,
+                        n,
+                        rts_ptr,
+                        rt.single,
+                        if rt.dsv.is_some() { &d } else { std::ptr::null() },
+                    );
+                } else {
+                    pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS)(
+                        list, 0, std::ptr::null(), 0, std::ptr::null(),
+                    );
+                }
+            } else {
+                pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS)(
+                    list, 0, std::ptr::null(), 0, std::ptr::null(),
+                );
+            }
+        }
+        if let Some(bound_pso) = restore_pso {
+            let resolved = resolve_and_record_pipeline_lazy(list as usize, bound_pso);
+            if resolved != 0 {
+                pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
+            }
+        }
+    }
+}
+
+/// D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | INDEX_BUFFER: valid for buffers only
+const BUFFER_ONLY_STATES: u32 = 0x1 | 0x2;
+
+/// D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+const UNORDERED_ACCESS: u32 = 0x8;
+
+/// Whether `res` is a buffer (null / unknown: taken as one – its states are left alone).
+unsafe fn is_buffer(res: usize) -> bool {
+    let r = res as *mut c_void;
+    ID3D12Resource::from_raw_borrowed(&r).is_none_or(|x| x.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+}
+
+/// DMA list #9 Close: as on the PC; a failure is logged (the title stops on it)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn dma_close_x(this: *mut c_void) -> i32 {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailListLifecycle);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
+    super::super::submit_markers::end_list(this);
+    let ext = *(this as *const usize);
+    let hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(this, 9)(this);
+    real::preserve_vtable(this, ext);
+    if hr >= 0
+        && !super::super::title_textures::is_own_work()
+        && !super::super::present::presenting()
+        && super::super::title_list::wrapper_of(this).is_none()
+        && !super::super::console_list::is_backing(this)
+    {
+        super::super::title_textures::note_list_closed(this as usize);
+    }
+    if hr < 0 {
+        note_close_failure();
+        let ty = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(this, PC_GET_TYPE)(this);
+        crate::xlog_warn!("D3D12.X: DMA list Close → {:#x} (PC list type {ty})", hr as u32);
+    }
+    hr
+}
+
+/// a copy location with the offset of a buffer placed below its console address added
+unsafe fn pc_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
+    let mut l = std::ptr::read(l.as_ref()?);
+    if l.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+        l.Anonymous.PlacedFootprint.Offset += real::buffer_delta(transmute_copy::<_, usize>(&l.pResource));
+    }
+    Some(l)
+}
+
+/// CopyBufferRegion(dst, dst offset, src, src offset, bytes) (PC #15; DMA list #11)
+/// `UCL_TRACE_FRAME`: a GPU copy into title memory that a texture kept in step lies in (the
+/// texture does not see GPU writes)
+pub(super) fn note_gpu_write(what: &str, va: usize, n: u64) {
+    if !super::super::present::trace_frame() {
+        return;
+    }
+    let hit = super::super::title_textures::overlapping(va, n as usize);
+    if hit.is_empty() {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    let k = N.fetch_add(1, Ordering::Relaxed);
+    if k < 16 || k.is_power_of_two() {
+        crate::xlog_info!("frame trace: {what} #{k} writes {n:#x} bytes at {va:#x} – into title textures {hit:x?}");
+    }
+}
+
+pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_buffer_region_x(this: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
+    super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::super::capture::op(this, || {
+        use super::super::capture as c;
+        Some(c::Op::Copy { kind: "buffer_region", dst: c::buffer(dst, dst_off), src: c::buffer(src, src_off), at: [0; 3], bx: None, bytes: Some(n), refused: false })
+    });
+    copy_buffer_region_inner(this, dst, dst_off, src, src_off, n)
+}
+
+unsafe fn copy_buffer_region_inner(this: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
+    if super::super::present::trace_frame() || super::super::memory_report::tile_telemetry_enabled() {
+        if let Some(a) = real::title_address(dst) {
+            let va = a.saturating_add(dst_off as usize);
+            if super::super::present::trace_frame() {
+                note_gpu_write("CopyBufferRegion", va, n);
+            }
+            super::super::sparse::note_gpu_write_range(va, usize::try_from(n).unwrap_or(usize::MAX));
+        }
+    }
+    note_copy_into(this as usize, dst, dst_off, n);
+    pc::<unsafe extern "system" fn(*mut c_void, usize, u64, usize, u64, u64)>(this, PC_COPY_BUFFER_REGION)(this, dst, dst_off + real::buffer_delta(dst), src, src_off + real::buffer_delta(src), n)
+}
+
+/// `UCL_TRACE_FRAME` with a watched target (`present::watch_rt`): copies out of it – that
+/// object, or another at its title address (the first 16)
+unsafe fn trace_watched_copy(what: &str, dst: usize, src: usize) {
+    let Some(w) = super::super::present::watched_rt() else { return };
+    let addr = |r: usize| real::title_address(r).or_else(|| super::super::title_textures::address(r));
+    if !super::super::present::is_watched(src) && (addr(src).is_none() || addr(src) != addr(w)) {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    if !super::super::present::is_presented(dst) {
+        super::super::present::follow(dst);
+    }
+    let d = |r: usize| ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| { let d = x.GetDesc(); (d.Dimension.0, d.Width, d.Height, d.Format.0, d.Flags.0) });
+    crate::xlog_info!(
+        "frame trace: {what} out of a watched target {src:#x} {:?} into {dst:#x} {:?}{}",
+        d(src),
+        d(dst),
+        if super::super::present::is_presented(dst) { " (presented)" } else { "" }
+    );
+}
+
+/// One buffer copy between a title buffer and the copy scratch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RowCopy {
+    pub(super) buffer: u64,
+    pub(super) scratch: u64,
+    pub(super) bytes: u64,
+}
+
+/// Which side of a CopyTextureRegion is the placed footprint, with what the plan needs to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FootprintSide {
+    /// buffer -> texture: the rows (in blocks) and slices the source box covers, read up to the
+    /// end of the buffer (`buffer_bytes`)
+    Source { buffer_bytes: u64, rows: std::ops::Range<u32>, slices: std::ops::Range<u32> },
+    /// texture -> buffer: only the bytes the copy writes go back, so the bytes between rows and
+    /// outside the box stay as they are. Rows and slices in blocks, bytes within a row.
+    Destination { rows: std::ops::Range<u32>, slices: std::ops::Range<u32>, bytes: std::ops::Range<u64> },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FootprintPlan {
+    /// PC D3D12 takes the footprint as it is
+    PassThrough,
+    /// copy through a scratch buffer at offset 0 with `row_pitch` (a multiple of 256)
+    ViaScratch { row_pitch: u32, scratch_bytes: u64, copies: Vec<RowCopy> },
+}
+
+/// rows of blocks of a DXGI format (block-compressed formats: 4 texels high)
+fn block_height(format: u32) -> u32 {
+    match format {
+        70..=84 | 94..=99 => 4,
+        _ => 1,
+    }
+}
+
+/// How to issue a CopyTextureRegion whose placed footprint is at `offset` with `row_pitch`.
+/// PC D3D12 requires `Offset` % 512 (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) and `RowPitch` %
+/// 256 (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT), in both directions; console footprints may be packed
+/// tighter. With `OPTIONS13.UnrestrictedBufferTextureCopyPitchSupported`, both only need to be
+/// multiples of the format's unit (texel or block) size: `unrestricted_unit` is that size when the
+/// device reports it. Rows are rows of blocks; `height` is in texels.
+pub(super) fn footprint_plan(offset: u64, row_pitch: u32, format: u32, height: u32, depth: u32, unrestricted_unit: Option<u64>, side: &FootprintSide) -> FootprintPlan {
+    let align = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as u64;
+    if offset.is_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64) && (row_pitch as u64).is_multiple_of(align) {
+        return FootprintPlan::PassThrough;
+    }
+    if unrestricted_unit.is_some_and(|u| u > 0 && offset.is_multiple_of(u) && (row_pitch as u64).is_multiple_of(u)) {
+        return FootprintPlan::PassThrough;
+    }
+    if row_pitch == 0 || height == 0 || depth == 0 {
+        return FootprintPlan::PassThrough;
+    }
+    let (p, q) = (row_pitch as u64, (row_pitch as u64).next_multiple_of(align));
+    let rows = height.div_ceil(block_height(format)) as u64;
+    let scratch_bytes = rows * depth as u64 * q;
+    let mut copies = Vec::new();
+    match side {
+        FootprintSide::Source { buffer_bytes, rows: ys, slices: zs } => {
+            let (ys, zs) = (ys.start..ys.end.min(rows as u32), zs.start..zs.end.min(depth));
+            if ys.is_empty() || zs.is_empty() {
+                return FootprintPlan::ViaScratch { row_pitch: q as u32, scratch_bytes, copies };
+            }
+            if p == q {
+                // only the offset is off: from the box's first row to its last in one copy
+                let (r0, r1) = (zs.start as u64 * rows + ys.start as u64, (zs.end - 1) as u64 * rows + ys.end as u64);
+                let at = offset + r0 * p;
+                let span = ((r1 - r0) * p).min(buffer_bytes.saturating_sub(at));
+                if span > 0 {
+                    copies.push(RowCopy { buffer: at, scratch: r0 * q, bytes: span });
+                }
+            } else {
+                'rows: for z in zs {
+                    for y in ys.clone() {
+                        let r = z as u64 * rows + y as u64;
+                        let at = offset + r * p;
+                        let bytes = p.min(buffer_bytes.saturating_sub(at));
+                        if bytes == 0 {
+                            break 'rows;
+                        }
+                        copies.push(RowCopy { buffer: at, scratch: r * q, bytes });
+                    }
+                }
+            }
+        }
+        FootprintSide::Destination { rows: ys, slices: zs, bytes: xs } => {
+            let n = xs.end.saturating_sub(xs.start).min(p.saturating_sub(xs.start));
+            if n > 0 {
+                for z in zs.clone() {
+                    for y in ys.clone() {
+                        let r = z as u64 * rows + y as u64;
+                        copies.push(RowCopy { buffer: offset + r * p + xs.start, scratch: r * q + xs.start, bytes: n });
+                    }
+                }
+            }
+        }
+    }
+    FootprintPlan::ViaScratch { row_pitch: q as u32, scratch_bytes, copies }
+}
+
+/// `OPTIONS13.UnrestrictedBufferTextureCopyPitchSupported`, probed once (-1: not yet; a failed
+/// query counts as unsupported)
+static UNRESTRICTED_COPY_PITCH: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+unsafe fn unrestricted_copy_pitch(dev: &ID3D12Device) -> bool {
+    match UNRESTRICTED_COPY_PITCH.load(Ordering::Acquire) {
+        -1 => {}
+        v => return v == 1,
+    }
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
+    let yes = dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &mut o as *mut _ as *mut c_void, std::mem::size_of_val(&o) as u32).is_ok() && o.UnrestrictedBufferTextureCopyPitchSupported.as_bool();
+    UNRESTRICTED_COPY_PITCH.store(yes as i8, Ordering::Release);
+    crate::xlog_info!("D3D12.X: unrestricted buffer-texture copy pitch (OPTIONS13): {yes}");
+    yes
+}
+
+/// A CopyTextureRegion with a placed footprint PC D3D12 does not take, through an aligned copy
+/// scratch of the list. `false`: not such a copy, or no scratch (the call goes as it is).
+unsafe fn copy_texture_region_realigned(this: *mut c_void, d: &D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, s: &D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) -> bool {
+    let placed = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    let to_texture = s.Type == placed;
+    if to_texture == (d.Type == placed) {
+        return false;
+    }
+    let loc = if to_texture { s } else { d };
+    let f = loc.Anonymous.PlacedFootprint;
+    let fp = f.Footprint;
+    if f.Offset.is_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64) && fp.RowPitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
+        return false;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    const W: &str = "CopyTextureRegion through an aligned scratch";
+    let Some(buffer) = loc.pResource.as_ref() else { return false };
+    let buf = buffer.as_raw() as usize;
+    let Some(dev) = device_of(this) else { return false };
+    let bw = block_height(fp.Format.0 as u32);
+    // the texture side's subresource as the PC lays it out, and its bytes per block
+    let tex_loc = if to_texture { d } else { s };
+    let unit = || {
+        let tex = tex_loc.pResource.as_ref()?;
+        let (mut rows, mut row_size) = (0u32, 0u64);
+        let mut sub = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        dev.GetCopyableFootprints(&tex.GetDesc(), tex_loc.Anonymous.SubresourceIndex, 1, 0, Some(&mut sub), Some(&mut rows), Some(&mut row_size), None);
+        Some((row_size / sub.Footprint.Width.div_ceil(bw).max(1) as u64, sub.Footprint))
+    };
+    let unrestricted = if unrestricted_copy_pitch(&dev) { unit().map(|(u, _)| u) } else { None };
+    let side = if to_texture {
+        let (rows, slices) = match bx.as_ref() {
+            Some(b) => (b.top / bw..b.bottom.div_ceil(bw), b.front..b.back),
+            None => (0..fp.Height.div_ceil(bw), 0..fp.Depth),
+        };
+        FootprintSide::Source { buffer_bytes: buffer.GetDesc().Width, rows, slices }
+    } else {
+        let Some((per_block, sub)) = unit() else { return false };
+        // the extent written into the footprint: the box, or the whole subresource
+        let (w, h, dz) = match bx.as_ref() {
+            Some(b) => (b.right.saturating_sub(b.left), b.bottom.saturating_sub(b.top), b.back.saturating_sub(b.front)),
+            None => (sub.Width, sub.Height, sub.Depth),
+        };
+        let bx0 = (x / bw) as u64 * per_block;
+        FootprintSide::Destination {
+            rows: y / bw..(y + h).div_ceil(bw),
+            slices: z..z + dz,
+            bytes: bx0..bx0 + w.div_ceil(bw) as u64 * per_block,
+        }
+    };
+    let FootprintPlan::ViaScratch { row_pitch, scratch_bytes, copies } = footprint_plan(f.Offset, fp.RowPitch, fp.Format.0 as u32, fp.Height, fp.Depth, unrestricted, &side) else {
+        return false;
+    };
+    // a scratch already used in this recording keeps its size: too small -> the call as it is
+    let Some((t, _)) = copy_scratch(this, scratch_bytes).filter(|&(_, c)| c >= scratch_bytes) else {
+        warn(&N, W, format_args!("no scratch of {scratch_bytes:#x} bytes for a footprint at {:#x} with row pitch {}", f.Offset, fp.RowPitch));
+        return false;
+    };
+    let mut scratch: D3D12_TEXTURE_COPY_LOCATION = std::ptr::read(loc);
+    std::ptr::write(&mut scratch.pResource as *mut _ as *mut usize, t);
+    scratch.Anonymous.PlacedFootprint.Offset = 0;
+    scratch.Anonymous.PlacedFootprint.Footprint.RowPitch = row_pitch;
+    let copy = |dl: &D3D12_TEXTURE_COPY_LOCATION, sl: &D3D12_TEXTURE_COPY_LOCATION| {
+        pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(this, PC_COPY_TEXTURE_REGION)(this, dl, x, y, z, sl, bx)
+    };
+    if to_texture {
+        as_copy_dest(this, t, || copies.iter().for_each(|c| copy_buffer_region(this, t, c.scratch, buf, c.buffer, c.bytes)));
+        transition(this, t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy(d, &scratch);
+    } else {
+        as_copy_dest(this, t, || copy(&scratch, s));
+        transition(this, t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copies.iter().for_each(|c| copy_buffer_region(this, buf, c.buffer, t, c.scratch, c.bytes));
+    }
+    transition(this, t, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    std::mem::forget(scratch); // borrowed resource pointers
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let k = DONE.fetch_add(1, Ordering::Relaxed) + 1;
+    if k.is_power_of_two() {
+        crate::xlog_info!("D3D12.X: {W}: {k} copies (last: offset {:#x}, row pitch {} -> {row_pitch}, {} buffer copies)", f.Offset, fp.RowPitch, copies.len());
+    }
+    true
+}
+
+/// CopyTextureRegion(dst, x, y, z, src, box) (PC #16; DMA list #12)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
+    super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::super::capture::op(this, || {
+        use super::super::capture as c;
+        let b = bx.as_ref().map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back]);
+        Some(c::Op::Copy { kind: "texture_region", dst: c::location(dst), src: c::location(src), at: [x, y, z], bx: b, bytes: None, refused: dst.is_null() || src.is_null() })
+    });
+    if let Some(d) = dst.as_ref() {
+        let r: usize = transmute_copy(&d.pResource);
+        super::super::present::note_use(r, super::super::present::USE_COPY);
+        let sub = if d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+            d.Anonymous.SubresourceIndex
+        } else {
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+        };
+        note_texture_write(this as usize, r, sub);
+        super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(r));
+        if super::super::memory_report::tile_telemetry_enabled() {
+            super::super::vram::note_touch(r, super::super::vram::TOUCH_COPY | super::super::vram::TOUCH_WRITE);
+            if d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                let f = &d.Anonymous.PlacedFootprint;
+                let n = f.Footprint.RowPitch as u64 * f.Footprint.Height.max(1) as u64 * f.Footprint.Depth.max(1) as u64;
+                if let Some(a) = real::title_address(r) {
+                    super::super::sparse::note_gpu_write_range(a.saturating_add(f.Offset as usize), usize::try_from(n).unwrap_or(usize::MAX));
+                }
+            } else if let Some((p, bytes)) = super::super::vram::target_va_bytes(r) {
+                super::super::sparse::note_gpu_write_range(p, bytes);
+            }
+        }
+        if let Some(s) = src.as_ref() {
+            let sr: usize = transmute_copy(&s.pResource);
+            super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(sr));
+            if super::super::memory_report::tile_telemetry_enabled() {
+                super::super::vram::note_touch(sr, super::super::vram::TOUCH_COPY);
+            }
+        }
+        super::super::lut3d::wrote(r, true, || {
+            let from = src.as_ref().map_or("nothing".to_string(), |sl| {
+                let sr: usize = transmute_copy(&sl.pResource);
+                if sl.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                    let f = sl.Anonymous.PlacedFootprint;
+                    format!("buffer {sr:#x} (title address {:?}) at {:#x}, footprint format {} {}x{}x{} row pitch {}", real::title_address(sr).map(|a| format!("{a:#x}")), f.Offset, f.Footprint.Format.0, f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth, f.Footprint.RowPitch)
+                } else {
+                    format!("subresource {} of {sr:#x}", sl.Anonymous.SubresourceIndex)
+                }
+            });
+            let b = bx.as_ref().map(|b| (b.left, b.top, b.front, b.right, b.bottom, b.back));
+            format!("CopyTextureRegion into subresource {} at ({x}, {y}, {z}) from {from}, box {b:?}", d.Anonymous.SubresourceIndex)
+        });
+        if super::super::present::trace_frame() {
+            if let Some(va) = super::super::title_textures::address(r) {
+                static N: AtomicU64 = AtomicU64::new(0);
+                let k = N.fetch_add(1, Ordering::Relaxed);
+                if k < 8 || k.is_power_of_two() {
+                    // the source: a buffer footprint – where its bytes are for the CPU, and whether
+                    // there is anything there
+                    let src_info = src.as_ref().map(|sl| {
+                        let sr: usize = transmute_copy(&sl.pResource);
+                        let rr = sr as *mut c_void;
+                        let heap = ID3D12Resource::from_raw_borrowed(&rr).and_then(|x| {
+                            let mut hp = D3D12_HEAP_PROPERTIES::default();
+                            let mut hf = D3D12_HEAP_FLAGS::default();
+                            x.GetHeapProperties(Some(&mut hp), Some(&mut hf)).ok().map(|_| hp.Type.0)
+                        });
+                        let (ty, fp) = (sl.Type.0, if sl.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT { Some(sl.Anonymous.PlacedFootprint) } else { None });
+                        let cpu = real::title_address(sr);
+                        let nonzero = match (cpu, fp) {
+                            (Some(a), Some(f)) => {
+                                let at = a + f.Offset as usize;
+                                let n = (f.Footprint.RowPitch as usize * 4).min(4096);
+                                if crate::gpu::shader::readable(at, n) { Some(std::slice::from_raw_parts(at as *const u8, n).iter().filter(|&&b| b != 0).count()) } else { None }
+                            }
+                            _ => None,
+                        };
+                        format!("src {sr:#x} type {ty} heap {heap:?} title address {:?} delta {:#x} footprint {:?} nonzero in the first rows {nonzero:?}", cpu.map(|a| format!("{a:#x}")), real::buffer_delta(sr), fp.map(|f| (f.Offset, f.Footprint.Format.0, f.Footprint.Width, f.Footprint.Height, f.Footprint.RowPitch)))
+                    });
+                    crate::xlog_info!("frame trace: CopyTextureRegion #{k} into title texture {r:#x} (at {va:#x}), subresource {}; {src_info:?}", d.Anonymous.SubresourceIndex);
+                }
+            }
+        }
+    }
+    if super::super::present::trace_frame() {
+        if let (Some(d), Some(sl)) = (dst.as_ref(), src.as_ref()) {
+            trace_watched_copy("CopyTextureRegion", transmute_copy(&d.pResource), transmute_copy(&sl.pResource));
+            // footprints the PC's copy rules do not allow (row pitch: 256 bytes, offset: 512)
+            if sl.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                let f = sl.Anonymous.PlacedFootprint;
+                if f.Footprint.RowPitch % 256 != 0 || f.Offset % 512 != 0 {
+                    // each (format, pitch alignment, offset alignment) once
+                    static SEEN: Mutex<Vec<(i32, u32, u64)>> = Mutex::new(Vec::new());
+                    let key = (f.Footprint.Format.0, f.Footprint.RowPitch % 256, f.Offset % 512);
+                    let new = {
+                        let mut g = SEEN.lock().unwrap();
+                        let n = !g.contains(&key) && g.len() < 24;
+                        if n {
+                            g.push(key);
+                        }
+                        n
+                    };
+                    if new {
+                        crate::xlog_info!(
+                            "frame trace: CopyTextureRegion from a footprint the PC does not take: offset {:#x}, format {}, {}x{}x{}, row pitch {} (box {:?}, to ({x}, {y}, {z}))",
+                            f.Offset,
+                            f.Footprint.Format.0,
+                            f.Footprint.Width,
+                            f.Footprint.Height,
+                            f.Footprint.Depth,
+                            f.Footprint.RowPitch,
+                            bx.as_ref().map(|b| (b.left, b.top, b.right, b.bottom))
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(l) = dst.as_ref().filter(|l| l.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+        // (the rows of the footprint: at most what the copy writes)
+        let f = &l.Anonymous.PlacedFootprint;
+        let n = f.Footprint.RowPitch as u64 * f.Footprint.Height.max(1) as u64 * f.Footprint.Depth.max(1) as u64;
+        note_copy_into(this as usize, transmute_copy::<_, usize>(&l.pResource), f.Offset, n);
+    }
+    let (Some(mut d), Some(mut s)) = (pc_location(dst), pc_location(src)) else { return };
+    if super::super::vram::any_deferred() {
+        if d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+            let r: usize = transmute_copy(&d.pResource);
+            let castable_primary_fmt = super::super::vram::castable_alias_primary_format(r);
+            let real = super::super::vram::materialize_deferred_raw_or_self(r, true, super::super::vram::MaterializeWhy::Copy);
+            if real != r {
+                std::ptr::write(&mut d.pResource as *mut _ as *mut usize, real);
+                if let Some(pfmt) = castable_primary_fmt {
+                    if s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                        s.Anonymous.PlacedFootprint.Footprint.Format = pfmt;
+                    }
+                }
+            }
+        }
+        if s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+            let r: usize = transmute_copy(&s.pResource);
+            let castable_primary_fmt = super::super::vram::castable_alias_primary_format(r);
+            super::super::vram::note_copy_source_read(r, Some(s.Anonymous.SubresourceIndex));
+            let real = super::super::vram::materialize_deferred_raw_or_self(r, false, super::super::vram::MaterializeWhy::Copy);
+            if real != r {
+                std::ptr::write(&mut s.pResource as *mut _ as *mut usize, real);
+                if let Some(pfmt) = castable_primary_fmt {
+                    if d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                        d.Anonymous.PlacedFootprint.Footprint.Format = pfmt;
+                    }
+                }
+            }
+        }
+    }
+    if copy_texture_region_realigned(this, &d, x, y, z, &s, bx) {
+        std::mem::forget((d, s)); // borrowed resource pointers
+        return;
+    }
+    pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(this, PC_COPY_TEXTURE_REGION)(this, &d, x, y, z, &s, bx);
+    std::mem::forget((d, s)); // borrowed resource pointers
+}
+
+/// command list #83 CopyTextureRegionX(dst, x, y, z, src, box, flags): CopyTextureRegion with
+/// console copy flags (the title's texture streaming calls it where the DMA list gets #12)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_flags_x(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX, _flags: u32) {
+    copy_texture_region_x(this, dst, x, y, z, src, bx)
+}
+
+const PC_CLEAR_DEPTH_STENCIL_VIEW: usize = 47;
+
+/// command list #51 ClearDepthStencilView(dsv, flags, depth, stencil, rects, rect list) (PC #47)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn clear_depth_stencil_x(this: *mut c_void, dsv: usize, flags: u32, depth: f32, stencil: u8, n: u32, rects: *const windows::Win32::Foundation::RECT) {
+    super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Clear);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::super::capture::op(this, || Some(super::super::capture::clear("dsv", dsv as u64, None, [depth.to_bits(), stencil as u32, 0, 0], flags, n)));
+    if super::super::present::trace_frame() {
+        static N: AtomicU64 = AtomicU64::new(0);
+        static W: AtomicU64 = AtomicU64::new(0);
+        let k = N.fetch_add(1, Ordering::Relaxed);
+        let watched = WATCHED_DSVS.lock().unwrap().contains(&dsv);
+        if k < 8 || k.is_power_of_two() || (watched && W.fetch_add(1, Ordering::Relaxed) < 12) {
+            crate::xlog_info!(
+                "frame trace: ClearDepthStencilView #{k} {dsv:#x}{}: flags {flags:#x} (1 depth, 2 stencil), depth {depth}, stencil {stencil}, {n} rects",
+                if watched { " (bound by a draw reading a watched target)" } else { "" }
+            );
+        }
+    }
+    if flags & 1 != 0 && super::super::depth_uav::any_kept() {
+        if let Some(id) = super::super::depth_uav::cell_id_of_dsv(dsv) {
+            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+                s.depth_in_step.retain(|&c| c != id);
+            }
+        }
+    }
+    pc::<unsafe extern "system" fn(*mut c_void, usize, u32, f32, u8, u32, *const windows::Win32::Foundation::RECT)>(this, PC_CLEAR_DEPTH_STENCIL_VIEW)(this, dsv, flags, depth, stencil, n, rects)
+}
+
+const PC_CLEAR_UAV_UINT: usize = 49;
+
+const PC_CLEAR_UAV_FLOAT: usize = 50;
+
+/// The handles a ClearUnorderedAccessView* of console code goes to the PC with.
+#[derive(Debug, PartialEq)]
+pub(super) enum UavClearHandles {
+    /// both are console slots: their PC UAVs (GPU: in the heap lists bind; CPU: in the
+    /// title's CPU-only heap)
+    Console { gpu: u64, cpu: u64 },
+    /// neither is a console slot: PC handles already
+    Pc,
+    /// one console slot and one not, or a slot with no shader-visible UAV
+    Unusable,
+}
+
+pub(super) fn uav_clear_handles(gpu: Option<super::super::console_heap::Slot>, cpu: Option<super::super::console_heap::Slot>) -> UavClearHandles {
+    match (gpu, cpu) {
+        (None, None) => UavClearHandles::Pc,
+        (Some(g), Some(c)) if !g.sampler && !c.sampler && g.pc_gpu_uav != 0 => UavClearHandles::Console { gpu: g.pc_gpu_uav, cpu: c.pc_uav },
+        _ => UavClearHandles::Unusable,
+    }
+}
+
+/// Outcome of resolving the resource for a `ClearUnorderedAccessView*` call.
+pub(in crate::hle::d3d12x) enum UavClearTarget {
+    /// Proceed with the PC clear on this resource (either the title's resource or a retained twin).
+    Resource(usize),
+    /// Bit-zero clear on an unbacked lazy reserved twin: elide the PC clear as a clean no-op.
+    SkipZeroUnbacked,
+    /// Cannot safely clear (unknown slot target or null/unbacked failure).
+    NotDone,
+}
+
+/// The resource a ClearUnorderedAccessView* of `res` through the GPU slot `gpu` goes to the PC
+/// with: `res`, or the twin of a depth buffer the slot's view names (`depth_uav`), retained on
+/// `list` until reset and GPU completion. Elides bit-zero clears of unbacked lazy depth twins.
+/// Also used for the clears of console-recorded lists.
+pub(in crate::hle::d3d12x) fn uav_clear_target(
+    list: usize,
+    res: usize,
+    gpu: Option<super::super::console_heap::Slot>,
+    values: Option<[u32; 4]>,
+    is_float: bool,
+) -> UavClearTarget {
+    if !super::super::depth_uav::any() {
+        return UavClearTarget::Resource(res);
+    }
+    let named = gpu.filter(|s| s.shared_srv != 0).map(|s| super::super::console_heap::names_of(&s).1);
+    match super::super::depth_uav::clear_target_retained_with_values(res, named, values, is_float) {
+        super::super::depth_uav::ClearRetained::AsIs => UavClearTarget::Resource(res),
+        super::super::depth_uav::ClearRetained::Twin(twin) => {
+            let raw = twin.as_raw() as usize;
+            retain_depth_uav_resource(list, twin);
+            UavClearTarget::Resource(raw)
+        }
+        super::super::depth_uav::ClearRetained::SkippedZeroUnbacked => UavClearTarget::SkipZeroUnbacked,
+        super::super::depth_uav::ClearRetained::NotDone => UavClearTarget::NotDone,
+    }
+}
+
+/// command list #53 / #54 ClearUnorderedAccessViewUint / Float(GPU handle, CPU handle,
+/// resource, values[4], rects, rect list) (PC #49 / #50): console handles are addresses of
+/// console heap slots (heap #9 / #10), not PC descriptors. A depth buffer whose UAV views are
+/// views of its twin (`depth_uav`) is cleared through the twin the GPU slot's view names.
+unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usize, values: *const c_void, n: u32, rects: *const windows::Win32::Foundation::RECT) {
+    super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Clear);
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let raw_values = values.cast::<[u32; 4]>().as_ref().copied();
+    let is_float = slot == PC_CLEAR_UAV_FLOAT;
+    let capture = super::super::capture::op(this, || {
+        let v = raw_values.unwrap_or_default();
+        Some(super::super::capture::clear(if slot == PC_CLEAR_UAV_UINT { "uav_uint" } else { "uav_float" }, gpu, Some(res), v, 0, n))
+    });
+    let refused = || capture.amend(|op| if let super::super::capture::Op::Clear { refused, .. } = op { *refused = true });
+    let gpu_slot = super::super::console_heap::slot(gpu);
+    let (gpu, cpu) = match uav_clear_handles(gpu_slot, super::super::console_heap::slot(cpu)) {
+        UavClearHandles::Console { gpu, cpu } => (gpu, cpu),
+        UavClearHandles::Pc => (gpu, cpu),
+        UavClearHandles::Unusable => {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if once(&N, 1) {
+                crate::xlog_warn!("D3D12.X: ClearUnorderedAccessView with GPU handle {gpu:#x} / CPU handle {cpu:#x}: not both a console slot with a shader-visible UAV – not done");
+            }
+            return refused();
+        }
+    };
+    let res = super::super::vram::castable_primary_raw_or_self(res);
+    let res = match uav_clear_target(this as usize, res, gpu_slot, raw_values, is_float) {
+        UavClearTarget::Resource(r) => r,
+        UavClearTarget::SkipZeroUnbacked => return,
+        UavClearTarget::NotDone => return refused(),
+    };
+    if super::super::memory_report::tile_telemetry_enabled() {
+        super::super::vram::note_touch(res, super::super::vram::TOUCH_WRITE);
+        if let Some((p, bytes)) = real::console_buffer(res).or_else(|| super::super::vram::target_va_bytes(res)) {
+            super::super::sparse::note_gpu_write_range(p, bytes);
+        }
+    }
+    pc::<unsafe extern "system" fn(*mut c_void, u64, u64, usize, *const c_void, u32, *const windows::Win32::Foundation::RECT)>(this, slot)(this, gpu, cpu, res, values, n, rects)
+}
+
+pub(in crate::hle::d3d12x) unsafe extern "system" fn clear_uav_uint_x(this: *mut c_void, gpu: u64, cpu: u64, res: usize, values: *const u32, n: u32, rects: *const windows::Win32::Foundation::RECT) {
+    clear_uav(this, PC_CLEAR_UAV_UINT, gpu, cpu, res, values as *const c_void, n, rects)
+}
+
+pub(in crate::hle::d3d12x) unsafe extern "system" fn clear_uav_float_x(this: *mut c_void, gpu: u64, cpu: u64, res: usize, values: *const f32, n: u32, rects: *const windows::Win32::Foundation::RECT) {
+    clear_uav(this, PC_CLEAR_UAV_FLOAT, gpu, cpu, res, values as *const c_void, n, rects)
+}
+
+const PC_RESOLVE_SUBRESOURCE: usize = 19;
+
+const PC_RESOLVE_SUBRESOURCE_REGION: usize = 64;
+
+/// `UCL_TRACE_FRAME`: a resolve (first 12 and powers of two) – what goes where
+unsafe fn trace_resolve(what: &str, dst: usize, src: usize, format: i32, extra: &str) {
+    if !super::super::present::trace_frame() {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    let k = N.fetch_add(1, Ordering::Relaxed);
+    if k >= 12 && !k.is_power_of_two() {
+        return;
+    }
+    let desc = |r: usize| {
+        let p = r as *mut c_void;
+        ID3D12Resource::from_raw_borrowed(&p).map(|x| {
+            let d = x.GetDesc();
+            (d.Width, d.Height, d.Format.0, d.SampleDesc.Count)
+        })
+    };
+    crate::xlog_info!(
+        "frame trace: {what} #{k} {src:#x} {:?} → {dst:#x} {:?}{} format {format}{extra}",
+        desc(src),
+        desc(dst),
+        if super::super::present::is_presented(dst) { " (presented)" } else { "" }
+    );
+}
+
+/// command list #19 ResolveSubresource(dst, dst sub, src, src sub, format) (PC #19)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, dst: usize, dst_sub: u32, src: usize, src_sub: u32, format: i32) {
+    super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Resolve);
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::super::capture::op(this, || {
+        use super::super::capture as c;
+        Some(c::Op::Resolve { dst: c::describe(dst), dst_sub, src: c::describe(src), src_sub, format, region: None })
+    });
+    super::super::present::note_use(dst, super::super::present::USE_COPY);
+    note_texture_write(this as usize, dst, dst_sub);
+    trace_resolve("ResolveSubresource", dst, src, format, "");
+    super::super::vram::note_copy_source_read(src, Some(src_sub));
+    let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::Copy);
+    let pc_src = super::super::vram::materialize_deferred_raw_or_self(src, false, super::super::vram::MaterializeWhy::Copy);
+    pc::<unsafe extern "system" fn(*mut c_void, usize, u32, usize, u32, i32)>(this, PC_RESOLVE_SUBRESOURCE)(this, pc_dst, dst_sub, pc_src, src_sub, format)
+}
+
+/// command list #108 ResolveSubresourceRegion(dst, dst sub, x, y, src, src sub, rect, format,
+/// mode) (PC #64)
+#[allow(clippy::too_many_arguments)]
+pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_void, dst: usize, dst_sub: u32, x: u32, y: u32, src: usize, src_sub: u32, rect: *const windows::Win32::Foundation::RECT, format: i32, mode: i32) {
+    super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Resolve);
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::super::capture::op(this, || {
+        use super::super::capture as c;
+        let r = rect.as_ref().map(|r| [r.left, r.top, r.right, r.bottom]);
+        Some(c::Op::Resolve { dst: c::describe(dst), dst_sub, src: c::describe(src), src_sub, format, region: Some((x, y, r, mode)) })
+    });
+    super::super::present::note_use(dst, super::super::present::USE_COPY);
+    note_texture_write(this as usize, dst, dst_sub);
+    if super::super::present::trace_frame() {
+        trace_resolve("ResolveSubresourceRegion", dst, src, format, &format!(" mode {mode} at ({x}, {y}) rect {:?}", rect.as_ref().map(|r| (r.left, r.top, r.right, r.bottom))));
+    }
+    super::super::vram::note_copy_source_read(src, Some(src_sub));
+    let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::Copy);
+    let pc_src = super::super::vram::materialize_deferred_raw_or_self(src, false, super::super::vram::MaterializeWhy::Copy);
+    pc::<unsafe extern "system" fn(*mut c_void, usize, u32, u32, u32, usize, u32, *const windows::Win32::Foundation::RECT, i32, i32)>(this, PC_RESOLVE_SUBRESOURCE_REGION)(this, pc_dst, dst_sub, x, y, pc_src, src_sub, rect, format, mode)
+}
+
+/// CopyResource(dst, src) (PC #17; DMA list #13): buffers placed below their console address
+/// are copied as their own bytes (the PC resources also hold what lies before them)
+pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usize, src: usize) {
+    super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::super::capture::op(this, || {
+        use super::super::capture as c;
+        Some(c::Op::Copy { kind: "resource", dst: c::buffer(dst, 0), src: c::buffer(src, 0), at: [0; 3], bx: None, bytes: None, refused: false })
+    });
+    super::super::present::note_use(dst, super::super::present::USE_COPY);
+    note_texture_write(this as usize, dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+    super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(dst));
+    super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(src));
+    if super::super::memory_report::tile_telemetry_enabled() {
+        super::super::vram::note_touch(dst, super::super::vram::TOUCH_COPY | super::super::vram::TOUCH_WRITE);
+        super::super::vram::note_touch(src, super::super::vram::TOUCH_COPY);
+        if let Some((p, bytes)) = real::console_buffer(dst).or_else(|| super::super::vram::target_va_bytes(dst)) {
+            super::super::sparse::note_gpu_write_range(p, bytes);
+        }
+    }
+    super::super::lut3d::wrote(dst, true, || format!("CopyResource from {src:#x}"));
+    if super::super::present::trace_frame() {
+        trace_watched_copy("CopyResource", dst, src);
+    }
+    let (dd, sd) = (real::buffer_delta(dst), real::buffer_delta(src));
+    if dd == 0 && sd == 0 {
+        note_copy_into(this as usize, dst, 0, u64::MAX);
+        super::super::vram::note_copy_source_read(src, None);
+        let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::Copy);
+        let pc_src = super::super::vram::materialize_deferred_raw_or_self(src, false, super::super::vram::MaterializeWhy::Copy);
+        return pc::<unsafe extern "system" fn(*mut c_void, usize, usize)>(this, PC_COPY_RESOURCE)(this, pc_dst, pc_src);
+    }
+    let n = real::console_buffer(dst).or(real::console_buffer(src)).map_or(0, |b| b.1 as u64);
+    copy_buffer_region_inner(this, dst, 0, src, 0, n);
+}

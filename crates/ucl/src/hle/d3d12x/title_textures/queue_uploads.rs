@@ -1,0 +1,261 @@
+//! Uploads on UCL's queues: batches, the bytes in flight, reclaiming what has finished.
+use super::*;
+
+/// bytes and textures of one batch at most: a batch's upload buffer is kept at its size, and each GPU
+/// copy list stays short enough for the 2 s a driver gives one, when thousands of small textures
+/// stream at once
+pub(super) const BATCH_BYTES: usize = 32 << 20;
+pub(super) const BATCH_ITEMS: usize = 256;
+
+/// Whether another upload `(next_dev, next_bytes)` still fits in the current batch of
+/// `picked_count` textures totalling `picked_bytes` on `batch_dev`. An empty batch always takes
+/// its first upload (even if larger than `BATCH_BYTES`) so progress is guaranteed.
+pub(super) fn batch_fits(picked_count: usize, picked_bytes: usize, batch_dev: usize, next_dev: usize, next_bytes: usize) -> bool {
+    picked_count == 0
+        || (picked_count < BATCH_ITEMS
+            && next_dev == batch_dev
+            && picked_bytes.saturating_add(next_bytes) <= BATCH_BYTES)
+}
+
+pub(super) struct QueueUploads {
+    pub(super) fence: ID3D12Fence,
+    pub(super) value: u64,
+    pub(super) in_flight: std::collections::VecDeque<(u64, texture_upload::Job)>,
+    pub(super) bytes: u64,
+}
+
+unsafe impl Send for QueueUploads {}
+
+impl Drop for QueueUploads {
+    fn drop(&mut self) {
+        let n = self.in_flight.len();
+        if n > 0 {
+            IN_FLIGHT_JOBS.fetch_sub(n, Ordering::Release);
+        }
+        if self.bytes > 0 {
+            IN_FLIGHT_BYTES_LIVE.fetch_sub(self.bytes, Ordering::Release);
+            self.bytes = 0;
+        }
+    }
+}
+
+/// Total number of upload `Job`s currently held across all queues in `ON_QUEUE`. Fast-paths
+/// `reclaim_completed_to_free` with a single atomic load when idle.
+static IN_FLIGHT_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Total `UPLOAD` buffer bytes currently held in flight across all queues in `ON_QUEUE`
+/// (lock-free read for `memory_report`'s `"texture upload staging"` row).
+static IN_FLIGHT_BYTES_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Total `UPLOAD` staging buffer bytes currently in flight across all tracked queues.
+pub(in crate::hle::d3d12x) fn in_flight_upload_bytes() -> u64 {
+    IN_FLIGHT_BYTES_LIVE.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(super) fn in_flight_jobs_for_test() -> usize {
+    IN_FLIGHT_JOBS.load(Ordering::Acquire)
+}
+
+pub(super) type QueueUploadState = Arc<Mutex<Option<QueueUploads>>>;
+
+/// Queue-local serialization for upload retirement. The registry is held only long enough to
+/// acquire a strong state lease; driver calls and waits on one title queue do not block another.
+pub(super) static ON_QUEUE: Mutex<BTreeMap<usize, QueueUploadState>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn queue_upload_state(key: usize) -> QueueUploadState {
+    Arc::clone(
+        ON_QUEUE
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(None))),
+    )
+}
+
+/// Drop completed uploads cached for a retired title queue after releasing the cache and queue
+/// locks, and what it waited for of UCL's own uploads (a queue made later at the same address has
+/// waited for none of them).
+pub(in crate::hle::d3d12x) fn forget_queue(id: super::super::present::QueueId) {
+    let raw = id.raw();
+    let gone = ON_QUEUE.lock().unwrap().remove(&raw);
+    if let Some(state) = gone {
+        let taken = state.lock().unwrap().take();
+        drop(taken);
+    }
+    OWN_WAITED.lock().unwrap().remove(&raw);
+    let known: Vec<texture_upload::Known> = {
+        let t = TEXTURES.lock().unwrap();
+        t.by_res.values().chain(t.shadowed.values()).map(|e| Arc::clone(&e.known)).collect()
+    };
+    for k in &known {
+        texture_upload::forget_queue(k, raw);
+    }
+}
+
+/// upload buffers the GPU has not read yet, before a submit waits for it: a moment past the first,
+/// in earnest past the second (a title's queue can stand at a wait that another submit ends)
+pub(super) const IN_FLIGHT_BYTES: u64 = 512 << 20;
+pub(super) const IN_FLIGHT_MAX: u64 = 2 << 30;
+/// Tighter in-flight upload caps under Wine so streaming bursts recycle completed UPLOAD buffers
+/// promptly instead of piling up hundreds of MiB in unified memory.
+pub(super) const WINE_IN_FLIGHT_BYTES: u64 = 64 << 20;
+pub(super) const WINE_IN_FLIGHT_MAX: u64 = 256 << 20;
+
+pub(super) fn in_flight_caps_for(under_wine: bool) -> (u64, u64) {
+    if under_wine { (WINE_IN_FLIGHT_BYTES, WINE_IN_FLIGHT_MAX) } else { (IN_FLIGHT_BYTES, IN_FLIGHT_MAX) }
+}
+
+/// Return all GPU-completed in-flight upload jobs across tracked queues to `texture_upload::FREE`
+/// without waiting, dropping their retained destination references outside `ON_QUEUE`, per-queue
+/// `slot`, and `FREE`. Fast-paths on a single atomic load when no jobs are in flight.
+pub(super) unsafe fn reclaim_completed_to_free() {
+    if IN_FLIGHT_JOBS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let states: Vec<QueueUploadState> = ON_QUEUE.lock().unwrap().values().cloned().collect();
+    let mut retired = Vec::new();
+    for state in states {
+        let Ok(mut slot) = state.try_lock() else { continue };
+        if let Some(q) = slot.as_mut() {
+            retired.extend(reclaim(q, u64::MAX, 0));
+        }
+    }
+    retired.into_iter().for_each(texture_upload::give_back);
+}
+
+/// Drop all GPU-completed in-flight upload jobs across every tracked queue without returning them
+/// to `texture_upload::FREE`. Uses `try_lock()` per queue so callers already holding a queue slot
+/// (such as `texture_upload::take` under OOM pressure) never deadlock.
+pub(in crate::hle::d3d12x) unsafe fn reclaim_completed_uploads() -> u64 {
+    let states: Vec<QueueUploadState> = ON_QUEUE.lock().unwrap().values().cloned().collect();
+    let mut retired = Vec::new();
+    for state in states {
+        let Ok(mut slot) = state.try_lock() else { continue };
+        if let Some(q) = slot.as_mut() {
+            retired.extend(reclaim(q, u64::MAX, 0));
+        }
+    }
+    let bytes = retired.iter().map(|j| j.bytes).sum();
+    drop(retired);
+    bytes
+}
+
+pub(super) unsafe fn title_queue_for(dev: &ID3D12Device, title: Option<&ID3D12CommandQueue>) -> Option<ID3D12CommandQueue> {
+    let q = title?;
+    if !super::super::present::queue_accepts_internal_work(q.as_raw() as usize) {
+        return None;
+    }
+    if q.GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return None;
+    }
+    let mut qd: Option<ID3D12Device> = None;
+    q.GetDevice(&mut qd).ok()?;
+    (qd?.as_raw() == dev.as_raw()).then(|| q.clone())
+}
+
+/// The uploads of `q` the GPU is done with, oldest first, and, while more than `cap` bytes are in
+/// flight, the older ones as it gets done with them, for up to `wait_ms`. The caller gives them
+/// back (`texture_upload::give_back`) once it no longer holds the queue's state.
+pub(super) unsafe fn reclaim(q: &mut QueueUploads, cap: u64, wait_ms: u64) -> Vec<texture_upload::Job> {
+    let mut retired = Vec::new();
+    let mut reclaimed_bytes = 0u64;
+    let start = std::time::Instant::now();
+    while let Some(&(v, _)) = q.in_flight.front() {
+        if super::super::real::fence_completed(&q.fence) < v {
+            if q.bytes <= cap || start.elapsed().as_millis() as u64 >= wait_ms {
+                break;
+            }
+            // (no event: a wait that gives up would leave its registration behind)
+            std::thread::sleep(std::time::Duration::from_micros(500));
+            continue;
+        }
+        let Some((_, job)) = q.in_flight.pop_front() else { break };
+        q.bytes -= job.bytes;
+        reclaimed_bytes += job.bytes;
+        retired.push(job);
+    }
+    if !retired.is_empty() {
+        IN_FLIGHT_JOBS.fetch_sub(retired.len(), Ordering::Release);
+        IN_FLIGHT_BYTES_LIVE.fetch_sub(reclaimed_bytes, Ordering::Release);
+    }
+    retired
+}
+
+/// The queue a submit's uploads go to, by device, and the one it waits for first.
+pub(super) struct Target {
+    /// the title's queue, when they go to it
+    title: Option<(usize, usize)>,
+}
+
+impl Target {
+    /// (the queue, the one it has waited for) of uploads for `device`; 0: none.
+    pub(super) fn on(&self, device: usize) -> (usize, usize) {
+        let own = QUEUES.lock().unwrap().get(&device).map_or(0, |q| q.as_raw() as usize);
+        match self.title {
+            Some((q, d)) if d == device => (q, own),
+            _ => (own, 0),
+        }
+    }
+}
+
+pub(super) unsafe fn upload_target(title: Option<&ID3D12CommandQueue>) -> Target {
+    let of = |q: &ID3D12CommandQueue| {
+        if q.GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+            return None;
+        }
+        let mut dev: Option<ID3D12Device> = None;
+        q.GetDevice(&mut dev).ok()?;
+        Some((q.as_raw() as usize, dev?.as_raw() as usize))
+    };
+    Target { title: title.and_then(of) }
+}
+
+/// textures with something to send again (`texture_upload::sent`)
+pub(super) static AGAIN: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Upload `items` on `queue`, a DIRECT one: the ones that could not be, the bytes of the others and
+/// where they went (None: there were none).
+pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
+    // The textures' tile mappings made since the queue last waited for them (a texture made on
+    // another thread after `refresh_once`'s wait, or its levels mapped just now by
+    // `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine page fault
+    // on NVIDIA (`DmaPageFaultWrite`).
+    super::super::vram::before_execute(queue);
+    let key = queue.as_raw() as usize;
+    let state = queue_upload_state(key);
+    let mut slot = state.lock().unwrap();
+    if slot.is_none() {
+        // (before anything runs that it would have to follow)
+        let fence = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+        *slot = Some(QueueUploads { fence, value: 0, in_flight: std::collections::VecDeque::new(), bytes: 0 });
+    }
+    let Some(q) = slot.as_mut() else { return Err("no fence for the queue".into()) };
+    // (a piece that panicked on the way into the upload buffer: the batch fails before anything
+    // is executed and is tried again, `RETRY`, rather than going up with what the buffer held)
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::submit(dev, queue, items)));
+    let (failed, f, bytes) = submitted.map_err(|_| "texture upload: filling the upload buffer panicked".to_string())??;
+    let Some(f) = f else { return Ok((failed, 0, None)) };
+    // (through the PC queue slot: a title's queue may have the console's layout)
+    if let Err(e) = super::super::real::native_queue_signal(queue, &q.fence, q.value + 1) {
+        drop(slot);
+        // the GPU may still run the list and read the buffer: they stay when it does not get there
+        match texture::wait(dev, queue) {
+            Ok(()) => drop(f),
+            Err(_) => std::mem::forget(f),
+        }
+        return Err(e.to_string());
+    }
+    q.value += 1;
+    q.bytes += f.bytes;
+    let sent = texture_upload::Sent { queue: key, fence: q.fence.clone(), value: q.value };
+    let job_bytes = f.bytes;
+    q.in_flight.push_back((sent.value, f));
+    IN_FLIGHT_JOBS.fetch_add(1, Ordering::Release);
+    IN_FLIGHT_BYTES_LIVE.fetch_add(job_bytes, Ordering::Release);
+    let (soft_cap, hard_cap) = in_flight_caps_for(crate::util::under_wine());
+    let mut retired = reclaim(q, soft_cap, 20);
+    retired.extend(reclaim(q, hard_cap, 10_000));
+    drop(slot);
+    retired.into_iter().for_each(texture_upload::give_back);
+    Ok((failed, bytes, Some(sent)))
+}

@@ -1,0 +1,237 @@
+use super::*;
+
+#[test]
+fn console_reset_preserves_the_physical_initial_generation_capture() {
+    let mut pins = vec![1u64];
+    let hr = unsafe { forward_reset(0xC1, std::ptr::null_mut(), std::ptr::null_mut(), |_, _, _| {
+        pins.clear();
+        pins.push(2);
+        S_OK
+    }) };
+    assert_eq!(hr, S_OK);
+    assert_eq!(pins, [2], "the outer wrapper must not clear the physical Reset hook's new pin");
+}
+
+#[test]
+fn layout_packs_parameters_in_order() {
+    // RTS0 v2: consts b0 x19 | UAV u0 | UAV u1 | SRV t0
+    let mut r = vec![2u32, 4, 24, 0, 0, 0];
+    let pay = 24 + 4 * 12;
+    r.extend([1, 0, pay as u32, 4, 0, pay as u32 + 12, 4, 0, pay as u32 + 24, 3, 0, pay as u32 + 36]);
+    r.extend([0, 0, 19, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+    let bytes: Vec<u8> = r.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let l = layout_from_blob(&bytes).unwrap();
+    assert_eq!(l.params, vec![Param::Constants { at: 0, count: 19 }, Param::Descriptor { at: 76 }, Param::Descriptor { at: 84 }, Param::Descriptor { at: 92 }]);
+    assert_eq!(l.size, 100);
+    assert_eq!(l.inline, 0, "19 constants do not fit in user SGPRs: everything in the table");
+}
+
+/// The shader's own count of user SGPRs caps what goes inline: a shader built with four
+/// (XboxBvhBuilder.dll's, whatever the root signature) takes every argument from the table.
+#[test]
+fn a_shader_with_four_user_sgprs_takes_every_argument_from_the_table() {
+    // two root descriptors and 16 constants: by the rule alone the descriptors are inline
+    let l = layout_from_blob(&rts0(&[(4, 0), (4, 0), (1, 16)])).unwrap();
+    assert_eq!((l.size, l.inline), (80, 16));
+    let args: Vec<u8> = (0..80u8).collect();
+    assert_eq!(inline_for(&l, None), 16, "count not known: the rule");
+    assert_eq!(inline_for(&l, Some(8)), 16, "four registers of arguments: the rule");
+    assert_eq!(inline_for(&l, Some(20)), 16, "more registers than the rule uses: the rule");
+    assert_eq!(inline_for(&l, Some(6)), 8, "two registers of arguments: one descriptor");
+    assert_eq!(inline_for(&l, Some(7)), 8, "three: still one descriptor, a parameter stays whole");
+    assert_eq!(inline_for(&l, Some(4)), 0, "s4 is not an argument: everything in the table");
+    assert_eq!(inline_for(&l, Some(0)), 0, "no user SGPR at all");
+    assert_eq!(user_data_for(&l, Some(4), &args, 0x7_0000_0100), vec![0x100, 7, 0, 0]);
+    assert_eq!(user_data_for(&l, Some(8), &args, 0x7_0000_0100), user_data(&l, &args, 0x7_0000_0100));
+}
+
+/// RTS0 v2 of parameters (type: 0 table, 1 constants, 2–4 CBV / SRV / UAV; constant count)
+fn rts0(params: &[(u32, u32)]) -> Vec<u8> {
+    let n = params.len() as u32;
+    let mut r = vec![2u32, n, 24, 0, 0, 0];
+    let pay = 24 + 12 * n;
+    for (k, &(ty, _)) in params.iter().enumerate() {
+        r.extend([ty, 0, pay + 12 * k as u32]);
+    }
+    for &(_, count) in params {
+        r.extend([0, 0, count]);
+    }
+    r.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Shaders that index the heaps set themselves get the heaps' addresses after their
+/// arguments, the view heap's first; a compute shader without registers for them does not.
+#[test]
+fn heap_addresses_follow_the_arguments() {
+    let layout = |flags: u32, p: &[(u32, u32)]| {
+        let mut blob = rts0(p);
+        blob[20..24].copy_from_slice(&flags.to_le_bytes());
+        layout_from_blob(&blob).unwrap()
+    };
+    let heaps = [0x6000_0000, 0x6381_0000];
+    // a table and two constants
+    let args: Vec<u8> = [0x80u32, 5, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let gfx = |flags: u32| {
+        let l = layout(flags, &[(0, 0), (1, 2)]);
+        with_heaps(&l, None, user_data_gfx(&l, &args, 0x200), heaps)[8..].to_vec()
+    };
+    assert_eq!(gfx(1), [0x80, 5, 0]);
+    assert_eq!(gfx(0x801), [0x80, 5, 0, 0x6381_0000]);
+    assert_eq!(gfx(0x401), [0x80, 5, 0, 0x6000_0000]);
+    assert_eq!(gfx(0xC01), [0x80, 5, 0, 0x6000_0000, 0x6381_0000]);
+    let cs = |flags: u32, user: u32| {
+        let l = layout(flags, &[(0, 0), (1, 2)]);
+        with_heaps(&l, Some(user), user_data_for(&l, Some(user), &args, 0x200), heaps)[4..].to_vec()
+    };
+    assert_eq!(cs(0xC00, 9), [0x80, 5, 0, 0x6000_0000, 0x6381_0000]);
+    assert_eq!(cs(0xC00, 8), [0x80, 5, 0, 0x6000_0000]);
+    assert_eq!(cs(0xC00, 7), [0x80, 5, 0], "no register left");
+    assert_eq!(cs(0, 9), [0x80, 5, 0]);
+}
+
+/// A blob whose constant count makes the arguments overflow u32 (0x4000_0000) or take
+/// gigabytes (0x3FFF_FFFF: 0xFFFF_FFFC bytes, allocated at every Set*RootSignature) has no
+/// layout; the largest one allowed still has one.
+#[test]
+fn a_huge_constant_count_has_no_layout() {
+    assert!(layout_from_blob(&rts0(&[(1, 0x4000_0000)])).is_none());
+    assert!(layout_from_blob(&rts0(&[(1, 0x3FFF_FFFF)])).is_none());
+    assert!(layout_from_blob(&rts0(&[(4, 0), (1, 0xFFFF_FFFF)])).is_none());
+    assert!(layout_from_blob(&rts0(&[(1, MAX_ARGS / 4), (0, 0)])).is_none());
+    let l = layout_from_blob(&rts0(&[(1, MAX_ARGS / 4 - 3), (4, 0), (0, 0)])).unwrap();
+    assert_eq!((l.size, l.inline), (MAX_ARGS, 0));
+}
+
+/// What the console's compiler does (its output on these root signatures): parameters in
+/// user SGPRs s4… while each fits whole, the rest in the table from its start.
+#[test]
+fn arguments_that_fit_go_in_user_sgprs() {
+    let inline = |p: &[(u32, u32)]| layout_from_blob(&rts0(p)).unwrap().inline;
+    assert_eq!(inline(&[(4, 0)]), 8);
+    assert_eq!(inline(&[(1, 2), (4, 0)]), 16);
+    assert_eq!(inline(&[(0, 0)]), 4);
+    assert_eq!(inline(&[(4, 0); 6]), 48);
+    assert_eq!(inline(&[(1, 10), (4, 0)]), 48);
+    assert_eq!(inline(&[(1, 11), (4, 0)]), 44, "the UAV goes to the table");
+    assert_eq!(inline(&[(4, 0), (1, 11)]), 8, "the constants go to the table, whole");
+    assert_eq!(inline(&[(1, 20), (4, 0)]), 0, "once one goes to the table, the rest follow");
+    let l = layout_from_blob(&rts0(&[(1, 1), (4, 0), (1, 11)])).unwrap();
+    let args: Vec<u8> = [7u32, 0x1000, 4].iter().flat_map(|w| w.to_le_bytes()).chain([0u8; 44]).collect();
+    assert_eq!(user_data(&l, &args, 0x4_0000_0100), vec![0x100, 4, 0, 0, 7, 0x1000, 4]);
+}
+
+/// The same for a vertex / pixel shader: from s8, 24 SGPRs (the console compiler's output).
+#[test]
+fn graphics_arguments_go_in_user_sgprs_from_s8() {
+    let inline = |p: &[(u32, u32)]| layout_from_blob(&rts0(p)).unwrap().inline_gfx;
+    assert_eq!(inline(&[(1, 2), (2, 0), (0, 0)]), 20);
+    assert_eq!(inline(&[(1, 22), (2, 0)]), 96);
+    assert_eq!(inline(&[(1, 23), (2, 0)]), 92, "the CBV goes to the table");
+    assert_eq!(inline(&[(1, 25), (2, 0)]), 0);
+    let l = layout_from_blob(&rts0(&[(1, 2), (2, 0), (0, 0)])).unwrap();
+    let args: Vec<u8> = [1u32, 2, 0x5000, 4, 0x80].iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(user_data_gfx(&l, &args, 0x200), vec![0x200, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0x5000, 4, 0x80]);
+}
+
+#[test]
+fn mesh_arguments_go_in_user_sgprs_from_s16() {
+    let inline = |p: &[(u32, u32)]| layout_from_blob(&rts0(p)).unwrap().inline_ms;
+    assert_eq!(inline(&[(1, 2), (2, 0), (0, 0)]), 20);
+    assert_eq!(inline(&[(1, 14), (2, 0)]), 64);
+    assert_eq!(inline(&[(1, 15), (2, 0)]), 60);
+    assert_eq!(inline(&[(1, 17), (2, 0)]), 0);
+    let l = layout_from_blob(&rts0(&[(1, 2), (2, 0), (0, 0)])).unwrap();
+    let args: Vec<u8> = [1u32, 2, 0x5000, 4, 0x80].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let got = user_data_ms(&l, &args, 0x7_0000_0200);
+    assert_eq!(got[8], 0x200);
+    assert_eq!(got[9], 7);
+    assert_eq!(&got[16..], &[1, 2, 0x5000, 4, 0x80]);
+}
+
+#[test]
+fn force_memory_based_abi_spills_all_parameters_and_strips_xbox_flags() {
+    let mut blob = rts0(&[(1, 2), (2, 0), (0, 0)]);
+    assert!(pc_root_signature_blob(&blob).is_none());
+    let flags = CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | FORCE_MEMORY_BASED_ABI | 0x0200_0000;
+    blob[20..24].copy_from_slice(&flags.to_le_bytes());
+    let l = layout_from_blob(&blob).expect("layout");
+    assert_eq!((l.size, l.inline, l.inline_gfx, l.inline_ms), (20, 0, 0, 0));
+    assert_eq!(l.heaps, [true, false]);
+    let pc = pc_root_signature_blob(&blob).expect("sanitized blob");
+    assert_eq!(u32::from_le_bytes(pc[20..24].try_into().unwrap()), CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED);
+    assert!(pc_root_signature_blob(&pc).is_none());
+
+    // FORCE_COMPUTE_2_SPILL_AREA alone is stripped for PC without forcing memory-based ABI.
+    let mut spill2 = rts0(&[(1, 2), (2, 0)]);
+    spill2[20..24].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+    let l2 = layout_from_blob(&spill2).expect("layout2");
+    assert_eq!((l2.inline, l2.inline_gfx, l2.inline_ms), (16, 16, 16));
+    let pc2 = pc_root_signature_blob(&spill2).expect("sanitized spill2");
+    assert_eq!(u32::from_le_bytes(pc2[20..24].try_into().unwrap()), 0);
+}
+
+#[test]
+fn default_dispatch_heaps_binds_and_upgrades_missing_view_or_sampler() {
+    // 0 heaps bound: binds both under heap_windows, or sampler alone when view == None.
+    assert_eq!(default_dispatch_heaps(Some(0x10usize), Some(0x20), &[], false), Some((vec![0x10, 0x20], true)));
+    assert_eq!(default_dispatch_heaps(None, Some(0x20usize), &[], false), Some((vec![0x20], true)));
+    assert_eq!(default_dispatch_heaps(Some(0x10usize), None, &[], false), Some((vec![0x10], false)));
+    assert_eq!(default_dispatch_heaps::<usize>(None, None, &[], false), None);
+    // 1 view heap bound -> appends sampler heap; 1 sampler heap bound -> prepends view heap when needed.
+    assert_eq!(default_dispatch_heaps(Some(0x10usize), Some(0x20), &[0x77], false), Some((vec![0x77, 0x20], true)));
+    assert_eq!(default_dispatch_heaps(None, Some(0x20usize), &[0x77], false), Some((vec![0x77, 0x20], true)));
+    assert_eq!(default_dispatch_heaps(Some(0x10usize), Some(0x20), &[0x99], true), Some((vec![0x10, 0x99], true)));
+    assert_eq!(default_dispatch_heaps(None, Some(0x20usize), &[0x99], true), None);
+    // Both heaps already bound -> no-op.
+    assert_eq!(default_dispatch_heaps(Some(0x10usize), Some(0x20), &[0x10, 0x20], true), None);
+}
+
+#[test]
+fn gpu_ensure_dispatch_heaps_binds_view_and_sampler_heaps() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    unsafe {
+        let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        let mk_heap = |ty| -> ID3D12DescriptorHeap {
+            dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: ty,
+                NumDescriptors: 8,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .unwrap()
+        };
+        let (view, sampler) = (mk_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), mk_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER));
+
+        // 0 heaps -> binds [view, sampler]; second call is a no-op.
+        let (mut bound, mut has_sampler) = (Vec::new(), false);
+        assert!(ensure_dispatch_heaps_with(&list, &mut bound, &mut has_sampler, Some(view.clone()), Some(sampler.clone())));
+        assert_eq!((bound.len(), has_sampler), (2, true));
+        assert!(!ensure_dispatch_heaps_with(&list, &mut bound, &mut has_sampler, Some(view.clone()), Some(sampler.clone())));
+
+        // Clearing via SetDescriptorHeaps(&[]) resets state; !heap_windows (view == None) still binds sampler.
+        list.SetDescriptorHeaps(&[]);
+        bound.clear();
+        has_sampler = false;
+        assert!(ensure_dispatch_heaps_with(&list, &mut bound, &mut has_sampler, None, Some(sampler.clone())));
+        assert_eq!((bound.len(), has_sampler), (1, true));
+
+        // 1 view heap alone upgrades to [view, sampler]; 1 sampler alone upgrades to [view, sampler].
+        list.SetDescriptorHeaps(&[Some(view.clone())]);
+        bound = vec![view.clone()];
+        has_sampler = false;
+        assert!(ensure_dispatch_heaps_with(&list, &mut bound, &mut has_sampler, Some(view.clone()), Some(sampler.clone())));
+        assert_eq!((bound.len(), has_sampler), (2, true));
+
+        list.SetDescriptorHeaps(&[Some(sampler.clone())]);
+        bound = vec![sampler.clone()];
+        has_sampler = true;
+        assert!(ensure_dispatch_heaps_with(&list, &mut bound, &mut has_sampler, Some(view.clone()), Some(sampler.clone())));
+        assert_eq!((bound.len(), has_sampler), (2, true));
+
+        list.Close().unwrap();
+    }
+}

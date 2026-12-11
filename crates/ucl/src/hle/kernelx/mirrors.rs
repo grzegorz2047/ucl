@@ -1,0 +1,813 @@
+//! GPU views of the title's CPU memory. A retail game reserves 24 GB of 64 KiB pages twice
+//! in a row: once readable by the CPU (PAGE_READWRITE), once with PAGE_NOACCESS |
+//! PAGE_GRAPHICS_NOACCESS. It maps physical pages only into the first, yet places GPU
+//! resources at the same offset in the second (its Bink video planes: the decoder writes the
+//! first view, the video shader samples textures in the second). On the console the second
+//! reservation is a GPU-only view of the first; here it is separate, empty memory – the
+//! video was its colour of zero luma and chroma, a green screen. `source` names the CPU view
+//! behind an address of such a GPU view, which `d3d12x::title_textures` reads and watches.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, RwLock};
+
+/// MEM_LARGE_PAGES | MEM_PHYSICAL: the console's 64 KiB pages
+const PAGES_64K: u32 = 0x2040_0000;
+/// PAGE_GRAPHICS_NOACCESS
+const GRAPHICS_NOACCESS: u32 = 0x800;
+
+struct State {
+    /// CPU-readable reservations of 64 KiB pages, oldest first: (base, size)
+    cpu: Vec<(usize, usize)>,
+    /// GPU view base → (size, CPU view base)
+    gpu: BTreeMap<usize, (usize, usize)>,
+}
+static STATE: Mutex<State> = Mutex::new(State { cpu: Vec::new(), gpu: BTreeMap::new() });
+/// The pairs in `STATE.gpu`: while there are none no GPU view shows CPU memory, and a
+/// decommit asks nothing more (`cpu_view_part`).
+static PAIRS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `(t, p)` is a CPU-inaccessible GPU-view alias reservation (`MEM_64K_PAGES`
+/// reserve with `PAGE_GRAPHICS_NOACCESS | PAGE_NOACCESS`).
+pub fn is_gpu_view_reservation(t: u32, p: u32) -> bool {
+    t & PAGES_64K == PAGES_64K && t & 0x1000 == 0 && p & GRAPHICS_NOACCESS != 0 && p & 0xFF == super::mem::PAGE_NOACCESS
+}
+
+/// The most recent CPU view of `size` bytes without a GPU view yet.
+fn unpaired_cpu(s: &State, size: usize) -> Option<usize> {
+    let taken: Vec<usize> = s.gpu.values().map(|&(_, c)| c).collect();
+    s.cpu.iter().rev().find(|&&(b, n)| n == size && !taken.contains(&b)).map(|&(b, _)| b)
+}
+
+/// Whether a GPU-view reservation of `size` bytes made now would be paired (`reserved`): a
+/// CPU view of that size waits for its GPU view.
+pub fn would_pair(size: usize) -> bool {
+    unpaired_cpu(&STATE.lock().unwrap(), size).is_some()
+}
+
+/// A reservation of `size` bytes at `base` with allocation type `t` and protection `p`.
+/// True: it is a GPU view and was paired with its CPU view.
+pub fn reserved(base: usize, size: usize, t: u32, p: u32) -> bool {
+    if t & PAGES_64K != PAGES_64K || t & 0x1000 != 0 {
+        return false;
+    }
+    let mut s = STATE.lock().unwrap();
+    if p & GRAPHICS_NOACCESS != 0 && p & 0xFF == super::mem::PAGE_NOACCESS {
+        if let Some(cpu) = unpaired_cpu(&s, size) {
+            if s.gpu.insert(base, (size, cpu)).is_none() {
+                PAIRS.fetch_add(1, Ordering::Release);
+            }
+            drop(s);
+            crate::xlog_info!("kernelx: reservation {base:#x} ({size:#x} bytes, no CPU access) is the GPU view of {cpu:#x}");
+            // what `source` says for these addresses changed (readers of GPU views look again)
+            super::note_gpu_view_change(base, size);
+            return true;
+        }
+    } else if p & 0xFF != super::mem::PAGE_NOACCESS {
+        s.cpu.push((base, size));
+    }
+    false
+}
+
+/// The reservation at `base` was released (before its address can be handed out again: a
+/// new reservation there would otherwise still be paired). A pair that goes takes the
+/// tiles that showed its CPU view with it (`sparse::forget_mirrors`, told with this lock
+/// dropped: sparse asks `source` with its own held), and both addresses may be given out anew.
+pub fn released(base: usize) {
+    let mut s = STATE.lock().unwrap();
+    s.cpu.retain(|&(b, _)| b != base);
+    // (GPU view, size, CPU view)
+    let mut gone: Vec<(usize, usize, usize)> = s.gpu.remove(&base).map(|(n, c)| (base, n, c)).into_iter().collect();
+    s.gpu.retain(|&g, &mut (n, c)| {
+        if c == base {
+            gone.push((g, n, c));
+        }
+        c != base
+    });
+    PAIRS.fetch_sub(gone.len(), Ordering::Release);
+    // the pages the page-mapping method named in the views that go (with the views' lock held)
+    if !gone.is_empty() && MAPPED.load(Ordering::Acquire) != 0 {
+        let mut p = write_pages();
+        for &(g, n, _) in &gone {
+            let named: Vec<usize> = p.shown.range(g..g + n).map(|(&k, _)| k).collect();
+            for k in named {
+                p.unset(k);
+            }
+        }
+    }
+    drop(s);
+    for (g, n, c) in gone {
+        super::note_gpu_view_change(g, n);
+        crate::hle::d3d12x::vram::note_physical_remap_ranges(&[(g, g.saturating_add(n))]);
+        for (a, len) in [(g, n), (c, n)] {
+            #[cfg(test)]
+            super::tests::FORGOTTEN.with(|f| f.borrow_mut().push((a, len)));
+            crate::hle::d3d12x::sparse::forget_mirrors(a, len);
+        }
+    }
+}
+
+/// The part of `[a, a + n)` (`n == 0`: from `a` to the end of its reservation) that lies in
+/// the CPU view of a pair – memory whose pages tiles of its GPU view may show – as (start,
+/// bytes). One atomic load while nothing is paired.
+pub fn cpu_view_part(a: usize, n: usize) -> Option<(usize, usize)> {
+    if PAIRS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let s = STATE.lock().unwrap();
+    s.gpu.values().find_map(|&(size, c)| {
+        let end = c + size;
+        (a >= c && a < end).then(|| (a, if n == 0 { end - a } else { n.min(end - a) }))
+    })
+}
+
+/// The CPU-view address behind `va` when `va` lies in a GPU view.
+pub fn source(va: usize) -> Option<usize> {
+    let s = STATE.lock().unwrap();
+    let (&gpu, &(size, cpu)) = s.gpu.range(..=va).next_back()?;
+    (va < gpu + size).then(|| cpu + (va - gpu))
+}
+
+/// All GPU-view addresses paired with `cpu_va` (reverse of `source`).
+pub fn gpu_views_of(cpu_va: usize) -> Vec<usize> {
+    let s = STATE.lock().unwrap();
+    s.gpu
+        .iter()
+        .filter_map(|(&gpu, &(size, cpu))| (cpu_va >= cpu && cpu_va < cpu + size).then(|| gpu + (cpu_va - cpu)))
+        .collect()
+}
+
+/// Bytes of a page the queue's page-mapping method maps (the console's 64 KiB pages).
+pub const PAGE: usize = 0x1_0000;
+/// Shift (`2 MiB`) for coarse write-watch buckets tracking mapped mirror places (matching
+/// `title_textures::SRC_COARSE_SHIFT`).
+pub const WATCH_BLOCK_SHIFT: usize = 21;
+/// Size in bytes (`2 MiB`) of one coarse mirror write-watch block.
+pub const WATCH_BLOCK: usize = 1 << WATCH_BLOCK_SHIFT;
+
+/// The mappings of one call of the queue's page-mapping method, `CopyPageMappingsBatchX(count,
+/// batches, pool, pool pages, …)` (queue #29; #31 in the newer layout), checked whole: (GPU-view
+/// page, the pool page it is given or `None`: unmapped), in the call's order. `count` batches
+/// of 24 bytes – the first destination address (u64), the number of ranges (u32), a pointer
+/// to them at +16 – each range three u32: the kind (0: `count` pool pages from `start` on,
+/// 1: pool page `start` at each of `count` pages, 2: unmapped, 3: left as they are), `start`
+/// and `count`. The pool is `pool_pages` pages of `PAGE` at `pool`. `None` when a batch or a
+/// range is not readable, a range leaves the pool or has an unknown kind, or the call names
+/// over `MOST` pages. No lock.
+pub unsafe fn decode_batches(count: u32, batches: usize, pool: usize, pool_pages: u32) -> Option<Vec<(usize, Option<usize>)>> {
+    const BATCH: usize = 24;
+    const RANGE: usize = 12;
+    const MOST: usize = 1 << 20;
+    let readable = crate::gpu::shader::readable;
+    let n = count as usize;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if n > MOST || !readable(batches, n * BATCH) {
+        return None;
+    }
+    let mut changes: Vec<(usize, Option<usize>)> = Vec::new();
+    for b in 0..n {
+        let p = batches + b * BATCH;
+        let dest = (p as *const u64).read_unaligned() as usize & !(PAGE - 1);
+        let ranges_n = ((p + 8) as *const u32).read_unaligned() as usize;
+        let ranges = ((p + 16) as *const usize).read_unaligned();
+        if ranges_n == 0 {
+            continue;
+        }
+        if ranges_n > MOST || !readable(ranges, ranges_n * RANGE) {
+            return None;
+        }
+        let mut at = dest;
+        for r in 0..ranges_n {
+            let q = (ranges + r * RANGE) as *const u32;
+            let (kind, start, len) = (q.read_unaligned(), q.add(1).read_unaligned() as usize, q.add(2).read_unaligned() as usize);
+            let inside = |k: usize| start.checked_add(k).is_some_and(|e| e <= pool_pages as usize);
+            if changes.len() + len > MOST || at.checked_add(len * PAGE).is_none() {
+                return None;
+            }
+            match kind {
+                0 if inside(len) => changes.extend((0..len).map(|k| (at + k * PAGE, Some(pool + (start + k) * PAGE)))),
+                1 if start < pool_pages as usize => changes.extend((0..len).map(|k| (at + k * PAGE, Some(pool + start * PAGE)))),
+                2 => changes.extend((0..len).map(|k| (at + k * PAGE, None))),
+                3 => {}
+                _ => return None,
+            }
+            at += len * PAGE;
+        }
+    }
+    Some(changes)
+}
+
+/// What a GPU-view page the page-mapping method named shows (`apply_batches`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    /// the physical page (0: nothing)
+    pub page: usize,
+    /// where UCL keeps that page's bytes now (0: nothing)
+    pub at: usize,
+    /// the place is memory whose decommit and release kernelx sees: a tile may show it
+    pub tile: bool,
+    /// the call (`calls`) that last changed what it shows
+    pub call: u64,
+    /// its key in `Pages::log`
+    pub seq: u64,
+}
+
+/// The record of the page-mapping method: the GPU-view pages it named, and what leads to them.
+#[derive(Default)]
+struct Pages {
+    /// GPU-view page → what it shows
+    shown: BTreeMap<usize, Shown>,
+    /// physical page → the GPU-view pages that show it
+    by_page: HashMap<usize, Vec<usize>>,
+    /// (place, GPU-view page); pages with no place are not in it
+    by_at: BTreeSet<(usize, usize)>,
+    /// 2 MiB block of a place (`place >> WATCH_BLOCK_SHIFT`) → the pages kept in it
+    blocks: HashMap<usize, u32>,
+    /// `(gpu_view_block, place_block)` 2 MiB pairs → pages mapping between them; tracks when a
+    /// watched GPU-view block gains or loses a backing place block even if that place block was
+    /// already referenced by another GPU-view block.
+    pair_blocks: HashMap<(usize, usize), u32>,
+    /// seq → GPU-view page: one entry a page, its last change
+    log: BTreeMap<u64, usize>,
+    seq: u64,
+}
+
+impl Pages {
+    /// `g` shows `page`, kept at `at`, from `call` on. False, and nothing logged, when it
+    /// shows that page at that place already (the title named the mapping it has).
+    fn set(&mut self, g: usize, page: usize, at: usize, tile: bool, call: u64) -> bool {
+        if self.shown.get(&g).is_some_and(|e| e.page == page && e.at == at) {
+            return false;
+        }
+        self.unlink(g);
+        self.seq += 1;
+        let seq = self.seq;
+        if page != 0 {
+            self.by_page.entry(page).or_default().push(g);
+        }
+        self.link_at(at, g);
+        self.log.insert(seq, g);
+        self.shown.insert(g, Shown { page, at, tile, call, seq });
+        MAPPED.store(self.shown.len(), Ordering::Release);
+        CHANGE_SEQ.store(seq, Ordering::Release);
+        true
+    }
+
+    /// `g` leaves the record (its view went).
+    fn unset(&mut self, g: usize) {
+        self.unlink(g);
+        self.shown.remove(&g);
+        MAPPED.store(self.shown.len(), Ordering::Release);
+    }
+
+    /// `g`'s entry out of the indexes and the log (it stays in `shown`).
+    fn unlink(&mut self, g: usize) {
+        let Some(e) = self.shown.get(&g).copied() else { return };
+        if let Some(v) = self.by_page.get_mut(&e.page) {
+            v.retain(|&x| x != g);
+            if v.is_empty() {
+                self.by_page.remove(&e.page);
+            }
+        }
+        self.unlink_at(e.at, g);
+        self.log.remove(&e.seq);
+    }
+
+    /// `g` is kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_blocks`.
+    fn link_at(&mut self, at: usize, g: usize) {
+        if at != 0 {
+            self.by_at.insert((at, g));
+            let at_blk = at >> WATCH_BLOCK_SHIFT;
+            let n = self.blocks.entry(at_blk).or_insert(0);
+            *n += 1;
+            let mut changed = *n == 1;
+            let pn = self.pair_blocks.entry((g >> WATCH_BLOCK_SHIFT, at_blk)).or_insert(0);
+            *pn += 1;
+            if *pn == 1 {
+                changed = true;
+            }
+            if changed {
+                SHOWN_GEN.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// `g` is no longer kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_blocks`.
+    fn unlink_at(&mut self, at: usize, g: usize) {
+        if at != 0 {
+            self.by_at.remove(&(at, g));
+            let at_blk = at >> WATCH_BLOCK_SHIFT;
+            let mut changed = false;
+            if let Some(n) = self.blocks.get_mut(&at_blk) {
+                *n -= 1;
+                if *n == 0 {
+                    self.blocks.remove(&at_blk);
+                    changed = true;
+                }
+            }
+            let pair = (g >> WATCH_BLOCK_SHIFT, at_blk);
+            if let Some(pn) = self.pair_blocks.get_mut(&pair) {
+                *pn -= 1;
+                if *pn == 0 {
+                    self.pair_blocks.remove(&pair);
+                    changed = true;
+                }
+            }
+            if changed {
+                SHOWN_GEN.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// The page `g` shows is kept at `at` now (0: nowhere), with `tile` for it. A move
+    /// keeps its call and its place in the log; `changed` (a call) logs it as a change of
+    /// what `g` shows: its bytes appear or go.
+    fn place(&mut self, g: usize, at: usize, tile: bool, changed: Option<u64>) {
+        let Some(mut e) = self.shown.get(&g).copied() else { return };
+        self.unlink_at(e.at, g);
+        self.link_at(at, g);
+        (e.at, e.tile) = (at, tile);
+        if let Some(call) = changed {
+            self.log.remove(&e.seq);
+            self.seq += 1;
+            (e.seq, e.call) = (self.seq, call);
+            self.log.insert(e.seq, g);
+            CHANGE_SEQ.store(e.seq, Ordering::Release);
+        }
+        self.shown.insert(g, e);
+    }
+}
+
+/// The record, under a lock of its own: `STATE` → `PAGES` where both are held (`apply_batches`,
+/// `released`); every reader takes it alone. Nothing is called with it held.
+static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(Default::default);
+/// The pages in the record: while there are none, a reader takes today's path after one
+/// atomic load.
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+/// The calls of the page-mapping method that were recorded.
+static CALLS: AtomicU64 = AtomicU64::new(0);
+/// `Pages::seq`: the last change of the record.
+static CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Counts the times a 2 MiB `(gpu_view_block, place_block)` pair or place block came to hold the
+/// place of a shown page, or ceased to.
+static SHOWN_GEN: AtomicU64 = AtomicU64::new(0);
+/// GPU-view pages whose page moved, and whose place followed it (`page_at`).
+static MOVED: AtomicU64 = AtomicU64::new(0);
+
+fn read_pages() -> std::sync::RwLockReadGuard<'static, Pages> {
+    PAGES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_pages() -> std::sync::RwLockWriteGuard<'static, Pages> {
+    PAGES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What one `apply_batches` call did, in 64 KiB pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mapped {
+    /// given a pool page with a physical page the title mapped there
+    pub mapped: u64,
+    /// unmapped
+    pub unmapped: u64,
+    /// given a pool page with no physical page mapped there (or one with no place): they
+    /// show nothing
+    pub empty: u64,
+    /// outside every GPU view: not recorded
+    pub elsewhere: u64,
+}
+
+/// One call of the queue's page-mapping method (`decode_batches`): each page of a GPU view it
+/// names records the physical page the title had mapped at its pool page then (the console
+/// copies the mapping at the call; `Away::title`) and where UCL keeps that page's bytes now.
+/// A pool page with no page mapped shows nothing. `None` – nothing recorded – for a call
+/// `decode_batches` refuses. AWAY is held from the lookup to the record, so a page that moves
+/// in between cannot be recorded at the place it left.
+pub unsafe fn apply_batches(count: u32, batches: usize, pool: usize, pool_pages: u32) -> Option<Mapped> {
+    let changes = decode_batches(count, batches, pool, pool_pages)?;
+    let call = CALLS.fetch_add(1, Ordering::AcqRel) + 1;
+    let away = super::AWAY.lock().unwrap();
+    // (GPU-view page, None: unmapped, or (physical page, place, tile) with 0 for none)
+    let changes: Vec<(usize, Option<(usize, usize, bool)>)> = changes
+        .into_iter()
+        .map(|(g, to)| {
+            let to = to.map(|pool| {
+                let page = away.as_ref().and_then(|a| a.title.get(pool)).unwrap_or(0);
+                let (at, home) = if page != 0 { super::place_of(away.as_ref(), page) } else { (0, false) };
+                (page, at, at != 0 && (home || super::freeing_is_seen(at)))
+            });
+            (g, to)
+        })
+        .collect();
+    // (the views stay while the record is written)
+    let s = STATE.lock().unwrap();
+    let in_view = |va: usize| s.gpu.range(..=va).next_back().is_some_and(|(&g, &(size, _))| va < g + size);
+    let mut pages = write_pages();
+    let mut out = Mapped::default();
+    // (the GPU-view pages that show something else now)
+    let mut changed: Vec<usize> = Vec::new();
+    for (g, to) in changes {
+        if !in_view(g) {
+            out.elsewhere += 1;
+            continue;
+        }
+        let set = match to {
+            None => {
+                out.unmapped += 1;
+                pages.set(g, 0, 0, false, call)
+            }
+            Some((page, at, _)) if page == 0 || at == 0 => {
+                out.empty += 1;
+                pages.set(g, 0, 0, false, call)
+            }
+            Some((page, at, tile)) => {
+                out.mapped += 1;
+                pages.set(g, page, at, tile, call)
+            }
+        };
+        if set {
+            changed.push(g);
+        }
+    }
+    drop(pages);
+    drop(s);
+    // (the tiles over them are linked again at the next submit)
+    crate::hle::d3d12x::sparse::remapped(&changed);
+    crate::hle::d3d12x::vram::note_physical_remap_pages(&changed);
+    drop(away);
+    Some(out)
+}
+
+/// What an address shows to the GPU (`shows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shows {
+    /// not in a GPU view
+    NoView,
+    /// a page the page-mapping method never named: the CPU view at the same offset (this
+    /// address of it)
+    Same(usize),
+    /// the mapped page: this byte's address where it is kept; `tile`: a tile may show it
+    Page { at: usize, tile: bool },
+    /// nothing (zeros): unmapped, or no page behind it
+    Nothing,
+}
+
+/// What `va` shows. One atomic load more than `source` while nothing is mapped.
+pub fn shows(va: usize) -> Shows {
+    if MAPPED.load(Ordering::Acquire) != 0 {
+        let p = read_pages();
+        if let Some(e) = p.shown.get(&(va & !(PAGE - 1))) {
+            return if e.at == 0 { Shows::Nothing } else { Shows::Page { at: e.at + (va & (PAGE - 1)), tile: e.tile } };
+        }
+    }
+    source(va).map_or(Shows::NoView, Shows::Same)
+}
+
+/// The first and the last 64 KiB page of `[va, va + len)` (`len` 0: one byte).
+fn span(va: usize, len: usize) -> (usize, usize) {
+    (va & !(PAGE - 1), va.saturating_add(len.max(1) - 1) & !(PAGE - 1))
+}
+
+/// Where the pages of `[va, va + len)` are read: `None` when the page-mapping method named
+/// none of them. Else `at` gets one address for each 64 KiB page from `va`'s on: where the
+/// mapped page is kept, 0 for nothing, and for a page never named the CPU view's same
+/// offset (outside a view the page itself) with bit 0 set (read as any title memory). The
+/// counts: [kept elsewhere, kept at the CPU view's same offset, never named, nothing].
+pub fn resolve(va: usize, len: usize, at: &mut Vec<usize>) -> Option<[u32; 4]> {
+    at.clear();
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let (first, last) = span(va, len);
+    let view = STATE.lock().unwrap().gpu.range(..=first).next_back().map(|(&g, &(size, c))| (g, size, c));
+    let same = |g: usize| match view {
+        Some((b, size, c)) if g >= b && g < b + size => c + (g - b),
+        _ => g,
+    };
+    let p = read_pages();
+    if p.shown.range(first..=last).next().is_none() {
+        return None;
+    }
+    let mut counts = [0u32; 4];
+    let mut g = first;
+    loop {
+        at.push(match p.shown.get(&g) {
+            None => {
+                counts[2] += 1;
+                same(g) | 1
+            }
+            Some(e) if e.at == 0 => {
+                counts[3] += 1;
+                0
+            }
+            Some(e) => {
+                counts[(e.at == same(g)) as usize] += 1;
+                e.at
+            }
+        });
+        if g == last {
+            break;
+        }
+        g += PAGE;
+    }
+    Some(counts)
+}
+
+/// Whether the page-mapping method named a page of `[va, va + len)`.
+pub fn touched(va: usize, len: usize) -> bool {
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let (first, last) = span(va, len);
+    read_pages().shown.range(first..=last).next().is_some()
+}
+
+/// Whether any page of a GPU view is in the record.
+pub fn any_mapped() -> bool {
+    MAPPED.load(Ordering::Acquire) != 0
+}
+
+/// `(index, physical_page)` for each 64 KiB GPU-view page `first + index * PAGE` (`index` in
+/// `0..count`) explicitly recorded by `CopyPageMappingsBatchX` (`physical_page == 0` means
+/// unmapped). Takes only the leaf `PAGES` read lock (one atomic load when nothing is mapped) and
+/// uses a single `BTreeMap::range` scan rather than `count` per-page tree walks.
+pub fn shown_pages_at(first: usize, count: usize) -> Vec<(usize, usize)> {
+    if count == 0 || MAPPED.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let p = read_pages();
+    if p.shown.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match count.checked_mul(PAGE).and_then(|bytes| first.checked_add(bytes)) {
+        Some(end) => {
+            for (&addr, e) in p.shown.range(first..end) {
+                let off = addr - first;
+                if off % PAGE == 0 {
+                    out.push((off / PAGE, e.page));
+                }
+            }
+        }
+        None => {
+            for (&addr, e) in p.shown.range(first..) {
+                let off = addr - first;
+                if off % PAGE == 0 {
+                    let idx = off / PAGE;
+                    if idx >= count {
+                        break;
+                    }
+                    out.push((idx, e.page));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The calls of the page-mapping method recorded so far.
+pub fn calls() -> u64 {
+    CALLS.load(Ordering::Acquire)
+}
+
+/// Whether the queue's page-mapping method is applied (`apply_batches`). Off
+/// (UCL_PAGE_MAPPINGS=0) its queue slot is the stub it was and the record stays empty.
+pub fn page_mappings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = page_mappings_on(std::env::var("UCL_PAGE_MAPPINGS").ok().as_deref());
+        if !on {
+            crate::xlog_info!("kernelx: UCL_PAGE_MAPPINGS=0 – the queue's page mappings (CopyPageMappingsBatchX) are left out: a GPU-view page shows the CPU view at the same offset");
+        }
+        on
+    })
+}
+
+/// UCL_PAGE_MAPPINGS `v`: on unless it is 0.
+pub fn page_mappings_on(v: Option<&str>) -> bool {
+    v.map_or(true, |v| v.trim() != "0")
+}
+
+/// Read-only preview of what `page_at(page, at, tile)` would move (`AWAY` held).
+pub(super) fn peek_page_at(page: usize, at: usize, tile: bool) -> Option<Vec<(usize, usize, bool)>> {
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let p = read_pages();
+    let moving: Vec<(usize, usize, bool)> = p
+        .by_page
+        .get(&page)?
+        .iter()
+        .filter_map(|&g| p.shown.get(&g).filter(|e| e.at != at || e.tile != tile).map(|e| (g, e.at, e.tile)))
+        .collect();
+    (!moving.is_empty()).then_some(moving)
+}
+
+/// UCL keeps physical page `page`'s bytes at `at` now (0: nowhere; `tile`: a tile may show
+/// it there): the GPU-view pages that show it follow. A move is no change of what they show
+/// (their call and their place in the log stay), but a page that gets its first place, or
+/// loses it, is: its bytes appear or go. `None` when no page shows it elsewhere (one atomic
+/// load while nothing is recorded); else the pages that followed, each with where it was kept
+/// and whether a tile could show it there (`Shown::at`, `Shown::tile`).
+/// Called on the moving thread with AWAY held, before the memory it left can go.
+pub(super) fn page_at(page: usize, at: usize, tile: bool) -> Option<Vec<(usize, usize, bool)>> {
+    if MAPPED.load(Ordering::Acquire) == 0 || !read_pages().by_page.contains_key(&page) {
+        return None;
+    }
+    let mut p = write_pages();
+    let moving: Vec<(usize, usize, bool)> =
+        p.by_page.get(&page)?.iter().filter_map(|&g| p.shown.get(&g).filter(|e| e.at != at || e.tile != tile).map(|e| (g, e.at, e.tile))).collect();
+    if moving.is_empty() {
+        return None;
+    }
+    let call = calls();
+    for &(g, was, _) in &moving {
+        p.place(g, at, tile, ((was == 0) != (at == 0)).then_some(call));
+    }
+    drop(p);
+    MOVED.fetch_add(moving.len() as u64, Ordering::Relaxed);
+    Some(moving)
+}
+
+/// Physical page `page` was freed: the GPU-view pages that showed it show nothing from here
+/// on (a change of what they show). Returns them. Caller holds AWAY.
+pub(super) fn page_freed(page: usize) -> Vec<usize> {
+    if MAPPED.load(Ordering::Acquire) == 0 || !read_pages().by_page.contains_key(&page) {
+        return Vec::new();
+    }
+    let mut p = write_pages();
+    let gone = p.by_page.get(&page).cloned().unwrap_or_default();
+    let call = calls();
+    for &g in &gone {
+        p.set(g, 0, 0, false, call);
+    }
+    drop(p);
+    crate::hle::d3d12x::vram::note_physical_remap_pages(&gone);
+    gone
+}
+
+/// The memory `[base, base + len)` was released: the shown pages kept there have no place
+/// from now on (they show nothing until their page is placed again; a change of what they
+/// show). Returns those GPU-view pages.
+pub(super) fn place_gone(base: usize, len: usize) -> Vec<usize> {
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let end = base.saturating_add(len);
+    if read_pages().by_at.range((base, 0)..(end, 0)).next().is_none() {
+        return Vec::new();
+    }
+    let mut p = write_pages();
+    let gone: Vec<usize> = p.by_at.range((base, 0)..(end, 0)).map(|&(_, g)| g).collect();
+    let call = calls();
+    for &g in &gone {
+        p.place(g, 0, false, Some(call));
+    }
+    drop(p);
+    crate::hle::d3d12x::vram::note_physical_remap_pages(&gone);
+    gone
+}
+
+/// The GPU-view pages in `[lo, hi)` whose content changed after cursor `seen` (0 at first),
+/// each once, with the call that last changed it, in the order of their last change – at
+/// most `most` – and the cursor to pass next. Nothing is drained: each reader keeps a cursor
+/// of its own. One atomic load when nothing changed.
+pub fn changes_since(seen: u64, lo: usize, hi: usize, most: usize) -> (u64, Vec<(usize, u64)>) {
+    let mut out = Vec::new();
+    if CHANGE_SEQ.load(Ordering::Acquire) == seen {
+        return (seen, out);
+    }
+    let p = read_pages();
+    let mut cursor = seen;
+    for (&seq, &g) in p.log.range(seen.saturating_add(1)..) {
+        if g >= lo && g < hi {
+            if out.len() >= most {
+                return (cursor, out);
+            }
+            out.push((g, p.shown.get(&g).map_or(0, |e| e.call)));
+        }
+        cursor = seq;
+    }
+    (p.seq.max(cursor), out)
+}
+
+/// The GPU-view pages a CPU write reaches, added to `out` for `dirty` (sorted 4 KiB pages
+/// written): each written page of a place where a mapped page is kept, at every GPU-view
+/// page that shows it; and a written page of a CPU view at its GPU-view page when the
+/// page-mapping method never named that one (it shows the CPU view at the same offset). A
+/// GPU-view page that is mapped or unmapped gets nothing from the CPU view under it.
+pub fn views_of_written(dirty: &[usize], out: &mut Vec<usize>) {
+    if MAPPED.load(Ordering::Acquire) == 0 || dirty.is_empty() {
+        return;
+    }
+    // (GPU view, size, CPU view)
+    let pairs: Vec<(usize, usize, usize)> = STATE.lock().unwrap().gpu.iter().map(|(&g, &(n, c))| (g, n, c)).collect();
+    let p = read_pages();
+    let mut i = 0;
+    while i < dirty.len() {
+        let page = dirty[i] & !(PAGE - 1);
+        let n = dirty[i..].iter().take_while(|&&d| d & !(PAGE - 1) == page).count();
+        let written = &dirty[i..i + n];
+        for &(_, g) in p.by_at.range((page, 0)..=(page, usize::MAX)) {
+            out.extend(written.iter().map(|&d| g + (d - page)));
+        }
+        for &(gv, size, c) in &pairs {
+            if page >= c && page < c + size && !p.shown.contains_key(&(gv + (page - c))) {
+                out.extend(written.iter().map(|&d| gv + (d - c)));
+            }
+        }
+        i += n;
+    }
+}
+
+/// The 2 MiB blocks that hold the place of a shown page, as (start, end), in order.
+pub fn shown_blocks() -> Vec<(usize, usize)> {
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut v: Vec<(usize, usize)> = read_pages()
+        .blocks
+        .keys()
+        .map(|&b| (b << WATCH_BLOCK_SHIFT, (b + 1) << WATCH_BLOCK_SHIFT))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The 2 MiB place blocks backing mapped GPU-view pages whose GPU-view address lies inside one of
+/// `gpu_blocks` (2 MiB block indices `va >> WATCH_BLOCK_SHIFT`), plus the total byte span of all
+/// unfiltered 2 MiB mirror place blocks for diagnostics. Avoids write-watching gigabytes of
+/// mapped mirror pool pages that have no live CPU-backed texture consumer (sparse tiles already
+/// watch their own backing CPU ranges via `sparse::mapped_ranges`).
+pub fn shown_blocks_for_gpu_blocks(gpu_blocks: &[usize]) -> (Vec<(usize, usize)>, usize) {
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return (Vec::new(), 0);
+    }
+    let p = read_pages();
+    let all_bytes = p.blocks.len() << WATCH_BLOCK_SHIFT;
+    if gpu_blocks.is_empty() || p.shown.is_empty() {
+        return (Vec::new(), all_bytes);
+    }
+    let mut at_blocks = BTreeSet::new();
+    for &gb in gpu_blocks {
+        let Some(lo) = gb.checked_shl(WATCH_BLOCK_SHIFT as u32) else { continue };
+        let hi = lo.saturating_add(WATCH_BLOCK);
+        for (_, e) in p.shown.range(lo..hi) {
+            if e.at != 0 {
+                at_blocks.insert(e.at >> WATCH_BLOCK_SHIFT);
+            }
+        }
+    }
+    let ranges = at_blocks
+        .into_iter()
+        .map(|b| (b << WATCH_BLOCK_SHIFT, (b + 1) << WATCH_BLOCK_SHIFT))
+        .collect();
+    (ranges, all_bytes)
+}
+
+/// Changes each time a 2 MiB `(gpu_view_block, place_block)` pair or place block comes to hold a
+/// shown page, or ceases to.
+pub fn shown_gen() -> u64 {
+    SHOWN_GEN.load(Ordering::Acquire)
+}
+
+/// The GPU-view pages that followed their physical page to another place so far.
+pub fn moved_pages() -> u64 {
+    MOVED.load(Ordering::Relaxed)
+}
+
+/// What the record says of GPU-view page `g` (a test's own pages).
+#[cfg(test)]
+pub(super) fn shown_at(g: usize) -> Option<Shown> {
+    read_pages().shown.get(&g).copied()
+}
+
+#[cfg(test)]
+mod shown_pages_tests {
+    use super::*;
+
+    #[test]
+    fn shown_pages_at_range_scan_returns_exact_indices_and_pages() {
+        let base = 0x5_8000_0000usize;
+        {
+            let mut p = write_pages();
+            p.set(base + PAGE, 16, base + PAGE, false, 1);
+            p.set(base + 3 * PAGE, 0, 0, false, 2);
+            p.set(base + 4 * PAGE, 48, base + 4 * PAGE, false, 3);
+            p.set(base + 5 * PAGE, 64, base + 5 * PAGE, false, 4);
+        }
+        assert_eq!(shown_pages_at(base, 0), Vec::new());
+        assert_eq!(shown_pages_at(base + 6 * PAGE, 4), Vec::new());
+        assert_eq!(shown_pages_at(base, 5), vec![(1, 16), (3, 0), (4, 48)]);
+        assert_eq!(shown_pages_at(base + PAGE, 5), vec![(0, 16), (2, 0), (3, 48), (4, 64)]);
+        // Unaligned start skips page-aligned entries that do not fall on `first + i * PAGE`.
+        assert_eq!(shown_pages_at(base + 0x1000, 4), Vec::new());
+        {
+            let mut p = write_pages();
+            for i in [1, 3, 4, 5] {
+                p.unset(base + i * PAGE);
+            }
+        }
+    }
+}

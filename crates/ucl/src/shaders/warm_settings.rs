@@ -1,0 +1,74 @@
+//! The settings that key a warm pack: the switches that change pipelines, and the older key.
+use super::*;
+
+pub(crate) fn warm_settings_key() -> u64 { warm_settings(std::env::vars_os()) }
+pub(crate) fn legacy_warm_settings_key() -> u64 { legacy_warm_settings(std::env::vars_os()) }
+
+// Driver and cache directory are keyed separately. Worker PIDs, title paths, scheduling
+// and observation settings do not affect the recipe the driver validates.
+fn semantic_pipeline_setting(name: &str) -> bool {
+    matches!(name,
+        "UCL_BAR_ALIVE" | "UCL_BAR_STATE" | "UCL_COHERENT_IMAGES" | "UCL_DEBUG_CS_SUB" | "UCL_DEBUG_LOD0" |
+        "UCL_DEBUG_MAGENTA" | "UCL_DEBUG_NO_CULL" | "UCL_DEBUG_NO_STENCIL" |
+        "UCL_DEBUG_PS_EXPR" | "UCL_DEBUG_PS_SUB" | "UCL_DIRECT_COMPACT" |
+        "UCL_DIRECT_COMPACT_NEST" | "UCL_DIRECT_DXIL" | "UCL_DIRECT_HUGE" |
+        "UCL_DIRECT_SPLIT_INSTRUCTIONS" | "UCL_DXIL_NO_OPT" | "UCL_HEAP_FLAT" |
+        "UCL_HEAP_WINDOWS" | "UCL_LDS_TOP" | "UCL_LINK_MEM" | "UCL_MEM_ACCESSORS" |
+        "UCL_MW" | "UCL_NATIVE_16BIT_STORE" | "UCL_PAGE_ALIAS" | "UCL_PER_ACCESS_COHERENT" | "UCL_PER_LANE" | "UCL_PIXEL" |
+        "UCL_RECOMP_DXIL" | "UCL_RECOMP_NO_STRUCTURED" | "UCL_SAFE_BARRIER" |
+        "UCL_SPLIT_WAVE64" | "UCL_TWO_PASS_DRAW" | "UCL_TWO_PASS_EMPTY_MESH" |
+        "UCL_TWO_PASS_FINITE_POS" | "UCL_TWO_PASS_NO_VIEW_INSTANCING" |
+        "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_WAVE64_SPIN" | "UCL_WT" | "UCL_X64_ALL_MASKS" |
+        "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
+        "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
+}
+
+pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
+    let mut settings = Vec::new();
+    for (name, value) in vars {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        if semantic_pipeline_setting(&name) { settings.push((name, value.to_string_lossy().into_owned())); }
+    }
+    settings.sort();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"ucl-pipeline-settings-v2\0");
+    for (name, value) in settings {
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    shader::fnv64(&bytes)
+}
+
+fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
+    let mut settings = Vec::new();
+    for (name, value) in vars {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        if !name.starts_with("UCL_") { continue; }
+        if matches!(name.as_str(),
+            "UCL_HOST" | "UCL_DATA_ROOT" | "UCL_ADAPTER" | "UCL_DXIL_CACHE" | "UCL_UMA_MB" |
+            "UCL_PRECOMPILE_PARENT" | "UCL_PREPARATION_PARENT" | "UCL_PREPARATION_MENU" |
+            "UCL_PRECOMPILE_SLICE" | "UCL_PRECOMPILE_COVERAGE_MAP" | "UCL_PRECOMPILE_COVERAGE_DIR" |
+            "UCL_DXC_THREADS" | "UCL_PIPELINE_THREADS" | "UCL_PREPARE_WORKERS" | "UCL_PIPELINE_LIBRARY_OUT" | "UCL_PREPARE" |
+            "UCL_HUGE_PSO_CONCURRENCY" | "UCL_PSO_AHEAD" | "UCL_PSO_PRELOAD" |
+            "UCL_PREPARE_HISTORY_PRESENT" | "UCL_PREPARE_HISTORY_SECONDS" |
+            "UCL_PREPARE_GRAPHICS" | "UCL_PREPARE_ALL_LIVE" | "UCL_RUN_SECONDS" | "UCL_PRESS_AT" |
+            "UCL_PRESS_AFTER_POLL" | "UCL_ACTIVITY" | "UCL_SKIP_BINK" | "UCL_FRAME_DUMP" |
+            "UCL_FRAME_DUMP_FULL" | "UCL_GPU_CULPRIT" | "UCL_DSTORAGE_LATE_PAGE_MS" | "UCL_DISPATCH_TILE_AXIS" |
+            // how long binds wait and how many huge builds run at once, which builds keep a file,
+            // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
+            // and its log
+            "UCL_PSO_WAIT_MS" | "UCL_GFX_PSO_WAIT_MS" |
+            "UCL_HUGE_PSO_WANTED_CONCURRENCY" | "UCL_PSO_DISK_CACHE_MIN_MS" | "UCL_PREPARE_CACHE_ONLY" |
+            "UCL_GPU_WAIT_TIMEOUT_MS" | "UCL_WAIT_TIMEOUT_MS" | "UCL_DUMP_TARGETS" | "UCL_DUMP_AFTER_S" |
+            "UCL_THREAD_DUMP_AT" | "UCL_NETWORK" | "UCL_DRED" | "UCL_PLACE_RETIRE" | "UCL_PLACE_CHECK")
+            // logging only: the trace family
+            || name.starts_with("UCL_TRACE_") {
+            continue;
+        }
+        settings.push((name, value));
+    }
+    settings.sort();
+    warm_blobs::digest(&settings)
+}

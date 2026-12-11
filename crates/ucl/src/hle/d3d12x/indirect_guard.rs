@@ -1,0 +1,649 @@
+//! The counts of an ExecuteIndirect, looked at before the GPU runs them.
+//!
+//! The counts come from memory the GPU (or an older copy) wrote. Where they are not what the
+//! title meant, they can be anything: a float's bits are a billion groups, and a dispatch of a
+//! billion groups or a draw of a billion vertices holds the GPU for seconds or until Windows
+//! resets the driver (a retail title's world on an RTX 5090: culling passes that ran for 1.4 to
+//! 30 s, and an indirect draw that ended in a driver error). So a program of UCL's own reads the
+//! counts first and hands them to the ExecuteIndirect through a buffer of UCL's own: zeros where
+//! they are out of range. It also writes them where the CPU reads them: the log names the first
+//! ones out of range, and the profile (`UCL_GPU_PROFILE=1`) shows what an ExecuteIndirect ran.
+//!
+//! `UCL_INDIRECT_GUARD=0` turns it off (`=dispatch`: only dispatches are checked);
+//! `UCL_INDIRECT_MAX_GROUPS` is the most groups one ExecuteIndirect may run (4 Mi: a 4K target
+//! in 8x8 groups has 130 thousand).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::{transmute_copy, ManuallyDrop};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+use super::real;
+
+/// ExecuteIndirects whose counts are kept (a ring). A title can submit a recording again seconds
+/// later, when its slot has been given to another: then one of the two runs the other's counts
+/// (in range, but another program's), so the ring holds minutes of them.
+const SLOTS: u32 = 1 << 18;
+/// bytes of a slot in `out` and in `seen`: the arguments (5 words at most), in `seen` then 1
+const SLOT: u32 = 32;
+/// the word of a `seen` slot that says the GPU read it
+const SEEN_WORD: u32 = 5;
+/// `seen`: how many counts were out of range, how many the title's buffer showed differently, how
+/// many of either kind, the first of these, then the slots
+const BAD_AT: u32 = 32;
+const BAD_SIZE: u32 = 64;
+const BAD_KEPT: u32 = 128;
+const SEEN_AT: u32 = BAD_AT + BAD_KEPT * BAD_SIZE;
+
+/// vertices (indices) and instances one draw may have, and their product: far above what a
+/// frame draws
+const MAX_VERTICES: u32 = 1 << 28;
+const MAX_INSTANCES: u32 = 1 << 24;
+
+/// `UCL_INDIRECT_GUARD=compare`: what the title's buffer shows is read as well and compared with
+/// the memory window (a diagnostic: the two are one memory).
+fn compare() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("UCL_INDIRECT_GUARD").is_ok_and(|v| v.trim() == "compare"));
+    *ON
+}
+
+/// What a command signature of one argument runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Counts {
+    /// groups x, y, z
+    Dispatch = 0,
+    /// vertices, instances, first vertex, first instance
+    Draw = 1,
+    /// indices, instances, first index, base vertex, first instance
+    DrawIndexed = 2,
+}
+
+impl Counts {
+    /// Bytes the guard shader reads from `args` / `shown` (`program()`).
+    const fn read_bytes(self) -> u64 {
+        match self {
+            Self::Dispatch => 12,
+            Self::Draw => 16,
+            Self::DrawIndexed => 20,
+        }
+    }
+}
+
+fn on(kind: Counts) -> bool {
+    static MODE: LazyLock<u32> = LazyLock::new(|| match std::env::var("UCL_INDIRECT_GUARD").as_deref().map(str::trim) {
+        Ok("0") => 0,
+        Ok("dispatch") => 1,
+        _ => 2,
+    });
+    *MODE == 2 || (*MODE == 1 && kind == Counts::Dispatch)
+}
+
+/// The groups in all a dispatch whose counts UCL has to check, fold or clamp may have
+/// (`UCL_INDIRECT_MAX_GROUPS`, 2^22 unless set).
+pub(super) fn max_groups() -> u32 {
+    static MAX: LazyLock<u32> = LazyLock::new(|| std::env::var("UCL_INDIRECT_MAX_GROUPS").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(1 << 22));
+    *MAX
+}
+
+/// command signatures of one dispatch or draw and nothing else (its counts come first)
+static PLAIN: Mutex<Option<HashMap<usize, Counts>>> = Mutex::new(None);
+
+/// A command signature was made from arguments of the types `types` (at each creation: one at a
+/// freed one's address does not keep what that was).
+pub(super) fn note_signature(sig: usize, types: &[i32]) {
+    let counts = match types {
+        [t] if *t == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 => Some(Counts::Dispatch),
+        [t] if *t == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 => Some(Counts::Draw),
+        [t] if *t == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 => Some(Counts::DrawIndexed),
+        _ => None,
+    };
+    let mut g = PLAIN.lock().unwrap();
+    let g = g.get_or_insert_with(Default::default);
+    match counts {
+        Some(c) => {
+            g.insert(sig, c);
+        }
+        None => {
+            g.remove(&sig);
+        }
+    }
+}
+
+/// Whether `sig` is a signature of one dispatch and nothing else (its group counts first).
+pub(super) fn plain_dispatch(sig: usize) -> bool {
+    PLAIN.lock().unwrap().as_ref().and_then(|g| g.get(&sig).copied()) == Some(Counts::Dispatch)
+}
+
+fn program() -> String {
+    format!(
+        r#"
+cbuffer C : register(b0) {{ uint max_groups, slot, id_lo, id_hi, at_lo, at_hi, kind; }};
+RWByteAddressBuffer args : register(u0);
+RWByteAddressBuffer outp : register(u1);
+RWByteAddressBuffer seen : register(u2);
+// the same memory as the title's buffer shows it
+RWByteAddressBuffer shown : register(u3);
+[numthreads(1, 1, 1)]
+void main() {{
+    // (what lies behind the arguments may be no memory at all)
+    uint4 a = uint4(args.Load3(0u), 0u);
+    uint4 b = uint4(shown.Load3(0u), 0u);
+    uint a4 = 0u;
+    uint b4 = 0u;
+    [branch] if (kind != 0u) {{ a.w = args.Load(12u); b.w = shown.Load(12u); }}
+    [branch] if (kind == 2u) {{ a4 = args.Load(16u); b4 = shown.Load(16u); }}
+    // (as floats: the product of the counts does not fit 32 bits; a count of 0 runs nothing)
+    bool ok;
+    if (kind == 0u)
+        ok = a.x == 0u || a.y == 0u || a.z == 0u || (a.x <= max_groups && a.y <= 65535u && a.z <= 65535u && (float)a.x * (float)a.y * (float)a.z <= (float)max_groups);
+    else
+        ok = a.x == 0u || a.y == 0u || (a.x <= {MAX_VERTICES}u && a.y <= {MAX_INSTANCES}u && (float)a.x * (float)a.y <= (float){MAX_VERTICES}u);
+    uint at = slot * {SLOT}u;
+    outp.Store4(at, ok ? a : uint4(0u, 0u, 0u, 0u));
+    outp.Store(at + 16u, ok ? a4 : 0u);
+    seen.Store4({SEEN_AT}u + at, a);
+    seen.Store2({SEEN_AT}u + at + 16u, uint2(a4, 1u));
+    bool differs = any(a != b) || a4 != b4;
+    if (differs) {{
+        uint m;
+        seen.InterlockedAdd(4u, 1u, m);
+    }}
+    if (!ok) {{
+        uint m;
+        seen.InterlockedAdd(0u, 1u, m);
+    }}
+    if (!ok || differs) {{
+        uint n;
+        seen.InterlockedAdd(8u, 1u, n);
+        if (n < {BAD_KEPT}u) {{
+            uint r = {BAD_AT}u + n * {BAD_SIZE}u;
+            seen.Store4(r, a);
+            seen.Store4(r + 16u, uint4(id_lo, id_hi, at_lo, at_hi));
+            seen.Store4(r + 32u, b);
+            // (the last word says that the record is there)
+            seen.Store4(r + 48u, uint4(kind, (differs ? 1u : 0u) | (ok ? 0u : 2u), slot, 1u));
+        }}
+    }}
+}}
+"#
+    )
+}
+
+struct Guard {
+    dev: usize,
+    rs: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    /// the arguments the ExecuteIndirects read: COMMON between its uses
+    out: ID3D12Resource,
+    out_va: u64,
+    /// what the GPU found, on the CPU
+    _seen: ID3D12Resource,
+    seen_va: u64,
+    seen_at: usize,
+    next: AtomicU32,
+}
+
+// SAFETY: the mapping lives as long as `_seen`; D3D12 objects are free-threaded.
+unsafe impl Send for Guard {}
+unsafe impl Sync for Guard {}
+
+impl Guard {
+    fn word(&self, byte: u32) -> &AtomicU32 {
+        unsafe { &*((self.seen_at + byte as usize) as *const AtomicU32) }
+    }
+}
+
+static GUARD: Mutex<Option<Arc<Guard>>> = Mutex::new(None);
+
+/// The device's guard, made on first use; None: not possible (logged once)
+unsafe fn guard_of(list: &ID3D12GraphicsCommandList) -> Option<Arc<Guard>> {
+    static FAILED: AtomicU32 = AtomicU32::new(0);
+    if FAILED.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let mut dev: Option<ID3D12Device> = None;
+    list.GetDevice(&mut dev).ok()?;
+    let dev = dev?;
+    let mut g = GUARD.lock().unwrap();
+    if let Some(g) = g.as_ref().filter(|g| g.dev == dev.as_raw() as usize) {
+        return Some(g.clone());
+    }
+    match super::title_textures::own_work(|| make(&dev)) {
+        Ok(n) => {
+            let n = Arc::new(n);
+            *g = Some(n.clone());
+            Some(n)
+        }
+        Err(e) => {
+            FAILED.store(1, Ordering::Relaxed);
+            crate::xlog_warn!("D3D12.X: ExecuteIndirect: the counts are not checked ({e})");
+            None
+        }
+    }
+}
+
+unsafe fn make(dev: &ID3D12Device) -> Result<Guard, String> {
+    let cs = real::compile(&program(), "cs_5_0");
+    if cs.is_empty() {
+        return Err("its program does not compile".into());
+    }
+    let root = |ty, anonymous| D3D12_ROOT_PARAMETER { ParameterType: ty, Anonymous: anonymous, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL };
+    let uav = |k| root(D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: k, RegisterSpace: 0 } });
+    let params = [
+        root(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 7 } }),
+        uav(0),
+        uav(1),
+        uav(2),
+        uav(3),
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), ..Default::default() };
+    let mut blob: Option<ID3DBlob> = None;
+    D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).map_err(|e| format!("root signature: {e}"))?;
+    let blob = blob.ok_or("root signature")?;
+    let rs: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).map_err(|e| format!("CreateRootSignature: {e}"))?;
+    let code = D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const c_void, BytecodeLength: cs.len() };
+    let pso: ID3D12PipelineState = dev
+        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: transmute_copy(&rs), CS: code, ..Default::default() })
+        .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
+    let buffer = |heap: D3D12_HEAP_PROPERTIES, width: u64| -> Result<ID3D12Resource, String> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).map_err(|e| format!("a buffer of {width} bytes: {e}"))?;
+        r.ok_or_else(|| "a buffer".into())
+    };
+    let out = buffer(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, SLOTS as u64 * SLOT as u64)?;
+    let cpu = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() };
+    let bytes = SEEN_AT as u64 + SLOTS as u64 * SLOT as u64;
+    let seen = buffer(cpu, bytes)?;
+    let mut p = std::ptr::null_mut();
+    seen.Map(0, None, Some(&mut p)).map_err(|e| format!("Map: {e}"))?;
+    std::ptr::write_bytes(p.cast::<u8>(), 0, bytes as usize);
+    Ok(Guard {
+        dev: dev.as_raw() as usize,
+        out_va: out.GetGPUVirtualAddress(),
+        seen_va: seen.GetGPUVirtualAddress(),
+        seen_at: p as usize,
+        rs,
+        pso,
+        out,
+        _seen: seen,
+        next: AtomicU32::new(0),
+    })
+}
+
+/// bytes of an argument record the program reads (`check`)
+const COUNT_BYTES: usize = 5 * 4;
+
+/// The GPU address of the arguments at UMA address `t` through their memory window, when all
+/// `COUNT_BYTES` of them are in one window. The program reads them through a root UAV, which
+/// has no bounds: a record across a view window's end would be read past that window's buffer
+/// (the view windows are separate 4 GiB resources). None: the caller reads the title's buffer.
+fn counts_va(t: usize) -> Option<u64> {
+    counts_va_in(t, |p, n| real::uma_window_buffer_gpu(p, n).is_some(), real::uma_va_of)
+}
+
+/// `counts_va` with the window lookups given: whether `n` bytes at an address are in one
+/// window, and an address's GPU address.
+fn counts_va_in(t: usize, in_one_window: impl Fn(usize, usize) -> bool, va_of: impl Fn(usize) -> Option<u64>) -> Option<u64> {
+    in_one_window(t, COUNT_BYTES).then(|| va_of(t)).flatten()
+}
+
+/// Console address of the arguments in unified memory when `args` is a console buffer (`args_off`
+/// is the PC buffer offset, which includes `delta = real::buffer_delta(args)`).
+fn title_address(console: Option<(usize, usize)>, delta: u64, args_off: u64) -> Option<usize> {
+    let (base, _) = console?;
+    let guest_off = args_off.checked_sub(delta)?;
+    base.checked_add(usize::try_from(guest_off).ok()?)
+}
+
+/// Resolve `(slot1_va, slot4_va)` for the guard compute shader from the resource's native PC GPU
+/// VA, the PC buffer offset `args_off`, its lazy native buffer width, the shader read width
+/// (`12`/`16`/`20`), the optional window-backed `counts_va`, and `compare`.
+/// Never binds a console address or an out-of-range native input: if no valid aligned native PC VA
+/// exists, or if a selected native input (fallback or compare-mode slot 4) exceeds `native_width`,
+/// returns `None` so the caller runs `ExecuteIndirect` unguarded.
+fn guard_vas(
+    native_va: Option<u64>,
+    args_off: u64,
+    native_width: impl FnOnce() -> Option<u64>,
+    read_bytes: u64,
+    counts_va: Option<u64>,
+    compare: bool,
+) -> Option<(u64, u64)> {
+    let shown = native_va
+        .filter(|&v| v != 0)
+        .and_then(|v| v.checked_add(args_off))
+        .filter(|&v| v % 4 == 0)?;
+    let window_va = counts_va.filter(|&v| v != 0 && v % 4 == 0);
+    if window_va.is_none() || compare {
+        let width = native_width()?;
+        if args_off.checked_add(read_bytes).is_none_or(|end| end > width) {
+            return None;
+        }
+    }
+    let va = window_va.unwrap_or(shown);
+    let slot4 = if compare { shown } else { va };
+    Some((va, slot4))
+}
+
+/// Resolve `(slot1_va, slot4_va)` from the title's `ID3D12Resource` pointer (`res`), rejecting
+/// zero base VA, addition overflow, misalignment, and out-of-range buffer reads on fallback or
+/// compare mode. Note: resource slot 11 (`res_gpu_va_x`) is installed via `guard::make_split`, so
+/// UCL callers already reach the native PC `GetGPUVirtualAddress` arm without `is_adopted`.
+unsafe fn resolve_guard_vas(
+    res: *mut c_void,
+    args_off: u64,
+    read_bytes: u64,
+    counts: Option<u64>,
+    compare_on: bool,
+    mut on_past_end: impl FnMut(u64, u64),
+) -> Option<(u64, u64)> {
+    let r = ID3D12Resource::from_raw_borrowed(&res)?;
+    let base_va = r.GetGPUVirtualAddress();
+    let native_va = (base_va != 0).then_some(base_va);
+    let native_width = || {
+        let d = r.GetDesc();
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            return None;
+        }
+        if args_off.checked_add(read_bytes).is_none_or(|end| end > d.Width) {
+            on_past_end(base_va.saturating_add(args_off), d.Width);
+        }
+        Some(d.Width)
+    };
+    guard_vas(native_va, args_off, native_width, read_bytes, counts, compare_on)
+}
+
+/// An ExecuteIndirect whose counts UCL's program reads: what it runs instead of the title's.
+pub(super) struct Checked {
+    guard: Arc<Guard>,
+    pub(super) slot: u32,
+}
+
+/// Barrier plan for `indirect_guard::check` before its compute shader reads the argument record
+/// at `[title, title + COUNT_BYTES)`. Because `check` requires `max == 1 && count_buf == 0`, the
+/// guard reads strictly that single range (via `counts_va(title)` inside the UMA window buffer
+/// `win` when `!compare_on && counts_va.is_some()`). Any overlap with a placed VRAM resource or
+/// another console buffer, or any non-UMA/compare/disabled case, falls back to global `UAV(NULL)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndirectGuardBarrier {
+    Global,
+    Scoped { win: usize, extra_args: Option<usize> },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_indirect_guard_barrier(
+    enabled: bool,
+    compare_on: bool,
+    counts_va: Option<u64>,
+    win_raw: Option<usize>,
+    args_raw: usize,
+    args_has_uav: bool,
+    overlaps_placement: bool,
+    overlaps_other_buf: bool,
+) -> IndirectGuardBarrier {
+    if !enabled || compare_on || counts_va.is_none() || overlaps_placement || overlaps_other_buf {
+        return IndirectGuardBarrier::Global;
+    }
+    let Some(win) = win_raw.filter(|&w| w != 0) else {
+        return IndirectGuardBarrier::Global;
+    };
+    let extra_args = (win != args_raw && args_has_uav && args_raw != 0).then_some(args_raw);
+    IndirectGuardBarrier::Scoped { win, extra_args }
+}
+
+/// Record the check of an ExecuteIndirect's counts (`args` + `args_off`, the PC buffer and the
+/// offset in it) on `list`; None: not one this checks, it runs as it is. Binds a compute root
+/// signature and a pipeline: the caller binds the dispatch's or draw's after it.
+pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, args: usize, args_off: u64, count_buf: usize) -> Option<Checked> {
+    if max != 1 || count_buf != 0 {
+        return None;
+    }
+    let kind = *PLAIN.lock().unwrap().as_ref()?.get(&sig)?;
+    if !on(kind) {
+        return None;
+    }
+    let ty = super::list_x::tracked_list_type(list)?;
+    if ty != D3D12_COMMAND_LIST_TYPE_DIRECT && ty != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        return None;
+    }
+    let l = ID3D12GraphicsCommandList::from_raw_borrowed(&list)?;
+    let res = args as *mut c_void;
+    if res.is_null() || args_off % 4 != 0 {
+        return None;
+    }
+    // The memory window is what the title's shaders write: the counts are read there. (The
+    // title's buffer is a resource of its own over the same video memory.)
+    let delta = real::buffer_delta(args);
+    let title = title_address(real::console_buffer(args), delta, args_off);
+    // (in a GPU view: its window, which has the arguments once their tiles are asked for; the
+    // program reads them on the GPU only)
+    if let Some(t) = title {
+        super::bind::want_view(super::view_want::Path::MemoryOp, t as u64, COUNT_BYTES as u64);
+    }
+    let counts = title.and_then(counts_va);
+    let compare_on = compare();
+    let read_bytes = kind.read_bytes();
+    // Validate the native PC GPU VA (`GetGPUVirtualAddress` already hits the PC arm of slot 11's
+    // `make_split` for UCL callers) for zero, overflow, alignment, and buffer width before binding
+    // any root UAV; if invalid, run `ExecuteIndirect` unguarded.
+    let (va, shown) = resolve_guard_vas(res, args_off, read_bytes, counts, compare_on, |pc, width| {
+        super::va_checks::note(
+            super::va_checks::Site::IndirectGuard,
+            super::va_checks::Reason::PastEnd,
+            || super::va_checks::Detail {
+                console: title.unwrap_or(0) as u64,
+                pc,
+                bytes: read_bytes,
+                cover: super::va_checks::Cover::PcBuffer { room: width.saturating_sub(args_off) },
+                list: list as usize,
+                label: super::va_checks::pso_label(pso),
+                cause: None,
+            },
+        );
+    })?;
+    let g = guard_of(l)?;
+    let slot = g.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
+    g.word(SEEN_AT + slot * SLOT + 4 * SEEN_WORD).store(0, Ordering::Release);
+    let id = real::pso_shaders(pso).map_or(0, |(a, _)| a);
+    // the counts were written as UAVs: they are read after those writes. Because `check` requires
+    // `max == 1 && count_buf == 0`, `counts` (`counts_va(title)`) is the single range
+    // `[title, title + COUNT_BYTES)` inside one UMA window buffer. Scope only when that range is
+    // strictly inside the UMA window with zero overlapping placed VRAM resources or other console
+    // buffers; otherwise keep global `UAV(NULL)`.
+    let enabled = super::barrier_stats::scoped_indirect_barriers_enabled();
+    let (win_raw, overlaps_placement, overlaps_other_buf) = if enabled && !compare_on && counts.is_some() {
+        match title {
+            Some(t) => (
+                real::uma_window_buffer_gpu(t, COUNT_BYTES).map(|(w, _)| w),
+                super::placements::try_any_placement_overlaps_va(t, COUNT_BYTES).unwrap_or(true),
+                real::try_any_other_console_buffer_overlaps_va(t, COUNT_BYTES, args).unwrap_or(true),
+            ),
+            None => (None, true, true),
+        }
+    } else {
+        (None, false, false)
+    };
+    let args_has_uav = win_raw.is_some_and(|w| {
+        w != args
+            && ID3D12Resource::from_raw_borrowed(&res)
+                .is_some_and(|r| (r.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0)
+    });
+    let scoped = match plan_indirect_guard_barrier(
+        enabled,
+        compare_on,
+        counts,
+        win_raw,
+        args,
+        args_has_uav,
+        overlaps_placement,
+        overlaps_other_buf,
+    ) {
+        IndirectGuardBarrier::Scoped { win, extra_args } => {
+            let pw = win as *mut c_void;
+            ID3D12Resource::from_raw_borrowed(&pw).cloned().map(|win_res| {
+                let extra_res = extra_args.and_then(|a| {
+                    let pa = a as *mut c_void;
+                    ID3D12Resource::from_raw_borrowed(&pa).cloned()
+                });
+                (win_res, extra_res)
+            })
+        }
+        IndirectGuardBarrier::Global => None,
+    };
+    if let Some((win_res, extra_args)) = scoped {
+        super::barrier_stats::note_uav_scoped_two_pass();
+        super::barrier_stats::note_uav_null_elided_scoped(1);
+        super::barrier_stats::note_pc_barrier_batch(0, 0);
+        let mut b0 = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(Some(win_res)) }),
+            },
+        };
+        if let Some(args_res) = extra_args {
+            let mut b1 = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(Some(args_res)) }),
+                },
+            };
+            l.ResourceBarrier(&[std::ptr::read(&b0), std::ptr::read(&b1)]);
+            ManuallyDrop::drop(&mut (*b1.Anonymous.UAV).pResource);
+        } else {
+            l.ResourceBarrier(&[std::ptr::read(&b0)]);
+        }
+        ManuallyDrop::drop(&mut (*b0.Anonymous.UAV).pResource);
+    } else {
+        let written = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }) },
+        };
+        super::barrier_stats::note_uav_null(super::barrier_stats::UavNullOrigin::GuardClamp);
+        super::barrier_stats::note_pc_barrier_batch(0, 0);
+        l.ResourceBarrier(&[written]);
+    }
+    l.SetComputeRootSignature(&g.rs);
+    // (past the hook of a title's call: what the title bound stays the list's pipeline)
+    super::list_x::set_compute_pipeline(list, g.pso.as_raw());
+    // (the title's address, for the log; a buffer that is not in unified memory: the GPU's)
+    let at = title.map_or(va, |t| t as u64);
+    let constants = [max_groups(), slot, id as u32, (id >> 32) as u32, at as u32, (at >> 32) as u32, kind as u32];
+    l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr() as *const c_void, 0);
+    l.SetComputeRootUnorderedAccessView(1, va);
+    l.SetComputeRootUnorderedAccessView(2, g.out_va);
+    l.SetComputeRootUnorderedAccessView(3, g.seen_va);
+    l.SetComputeRootUnorderedAccessView(4, shown);
+    l.Dispatch(1, 1, 1);
+    report(&g);
+    Some(Checked { guard: g, slot })
+}
+
+impl Checked {
+    /// `op(buffer, offset)`: the ExecuteIndirect with the checked counts.
+    pub(super) unsafe fn run(&self, list: *mut c_void, op: impl FnOnce(usize, u64)) {
+        let out = self.guard.out.as_raw() as usize;
+        // (the driver reads the counts after the program's writes with this transition only,
+        // `bind::fresh_indirect_arguments`)
+        super::list_x::transition(list, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        op(out, self.slot as u64 * SLOT as u64);
+        super::list_x::transition(list, out, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+    }
+
+    /// Where the checked counts are (buffer, offset), for a pass that reads them as a UAV in place
+    /// of `run` (`clamp::before`); `read` after it.
+    pub(super) fn arguments(&self) -> (usize, u64) {
+        (self.guard.out.as_raw() as usize, self.slot as u64 * SLOT as u64)
+    }
+
+    /// After a pass read the counts at `arguments`: the buffer back to COMMON (its write and that
+    /// read left it in UNORDERED_ACCESS).
+    pub(super) unsafe fn read(&self, list: *mut c_void) {
+        super::list_x::transition(list, self.guard.out.as_raw() as usize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    }
+}
+
+/// The counts slot `slot`'s ExecuteIndirect was asked to run (groups; vertices or indices,
+/// instances, the first of them), once the GPU has read them.
+pub(super) fn counts(slot: u32) -> Option<[u32; 3]> {
+    let g = GUARD.lock().unwrap().clone()?;
+    let at = SEEN_AT + slot * SLOT;
+    (g.word(at + 4 * SEEN_WORD).load(Ordering::Acquire) != 0).then(|| std::array::from_fn(|k| g.word(at + 4 * k as u32).load(Ordering::Relaxed)))
+}
+
+/// Counts out of range so far.
+fn bad_so_far(g: &Guard) -> u32 {
+    g.word(0).load(Ordering::Acquire)
+}
+
+/// A counter that stood at `last` when it was last logged and stands at `now`: is it logged again
+/// (the first few, then at each doubling)? It is looked at now and then, so it jumps.
+fn logged_again(last: u64, now: u64) -> bool {
+    now > last && (last < 4 || now.ilog2() > last.ilog2())
+}
+
+/// `report` from elsewhere (the GPU wait watchdog: nothing may be recorded any more).
+pub(super) fn report_now() {
+    let g = GUARD.lock().unwrap().clone();
+    if let Some(g) = g {
+        report(&g);
+    }
+}
+
+/// Log the counts found out of range since the last time (and how often the window and the
+/// title's buffer held different ones).
+fn report(g: &Guard) {
+    static DIFFERED: AtomicU64 = AtomicU64::new(0);
+    static BAD: AtomicU64 = AtomicU64::new(0);
+    static RECORDS: Mutex<u32> = Mutex::new(0);
+    let (bad, d, n) = (bad_so_far(g) as u64, g.word(4).load(Ordering::Acquire) as u64, g.word(8).load(Ordering::Acquire));
+    let records = RECORDS.try_lock();
+    let Ok(mut records) = records else { return };
+    while *records < n.min(BAD_KEPT) {
+        let at = BAD_AT + *records * BAD_SIZE;
+        // (a record the GPU has counted but not written yet is logged the next time)
+        if g.word(at + 60).load(Ordering::Acquire) == 0 {
+            break;
+        }
+        *records += 1;
+        let w: [u32; 16] = std::array::from_fn(|i| g.word(at + 4 * i as u32).load(Ordering::Relaxed));
+        let id = w[4] as u64 | (w[5] as u64) << 32;
+        let title = w[6] as u64 | (w[7] as u64) << 32;
+        let what = match w[12] {
+            0 => format!("CS {id:016x}: {:#x} x {:#x} x {:#x} groups", w[0], w[1], w[2]),
+            _ => format!("VS {id:016x}: {:#x} vertices or indices x {:#x} instances", w[0], w[1]),
+        };
+        let shown = if w[13] & 1 != 0 { format!(" (the title's buffer shows {:#x}, {:#x}, {:#x})", w[8], w[9], w[10]) } else { String::new() };
+        let verdict = if w[13] & 2 != 0 { "out of range, not run" } else { "run" };
+        crate::xlog_warn!("D3D12.X: ExecuteIndirect of {what}, arguments at {title:#x}{shown} – {verdict} ({bad} out of range so far)");
+    }
+    drop(records);
+    for (counter, now, what) in [(&BAD, bad, "counts out of range so far, not run"), (&DIFFERED, d, "time(s) the title's buffer did not show the counts the memory window holds")] {
+        let last = counter.load(Ordering::Relaxed);
+        if logged_again(last, now) && counter.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() && last >= BAD_KEPT as u64 {
+            crate::xlog_warn!("D3D12.X: ExecuteIndirect: {now} {what}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

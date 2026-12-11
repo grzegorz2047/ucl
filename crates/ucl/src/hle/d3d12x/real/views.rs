@@ -1,0 +1,1584 @@
+//! Views in the title's descriptor heaps: their shapes, making them, and copying descriptors.
+use super::*;
+
+pub(super) mod view_at;
+
+fn view_dim_to_image_type(dim: i32) -> Option<crate::gpu::desc::ImageType> {
+    use crate::gpu::desc::ImageType as T;
+    match dim {
+        2 => Some(T::D1),
+        3 => Some(T::D1Array),
+        4 => Some(T::D2),
+        5 => Some(T::D2Array),
+        6 => Some(T::D2Msaa),
+        7 => Some(T::D2MsaaArray),
+        8 => Some(T::D3),
+        9 | 10 => Some(T::Cube),
+        _ => None,
+    }
+}
+
+/// What a console view slot describes: (GFX10 format, image type, width, height, depth, mips)
+/// from the view (or the resource when the view is NULL); None for buffers.
+unsafe fn view_shape(res: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, dim: i32, array: u32, mips: u32) -> Option<(u32, crate::gpu::desc::ImageType, u32, u32, u32, u32)> {
+    let r = res.GetDesc();
+    let (fmt, ty, w, h, depth, _, last_level, _) = view_shape_desc(&r, format, dim, array, 0, mips)?;
+    Some((fmt, ty, w, h, depth, last_level + 1))
+}
+
+/// Pure-desc shape and mip/sample-level breakdown for a console texture view:
+/// `(gfx10_format, image_type, width, height, depth, base_level, last_level, max_mip)`.
+/// For MSAA views, `base_level = 0`, `last_level = log2(SampleDesc.Count)` (GFX10 T# ABI),
+/// and `max_mip = 0`.
+fn view_shape_desc(
+    r: &D3D12_RESOURCE_DESC,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    dim: i32,
+    array: u32,
+    base_mip: u32,
+    mips: u32,
+) -> Option<(u32, crate::gpu::desc::ImageType, u32, u32, u32, u32, u32, u32)> {
+    use crate::gpu::desc::ImageType as T;
+    let f = if format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN { r.Format } else { format };
+    let fmt = view_tsharp_format(f);
+    let (w, h, d) = (r.Width as u32, r.Height, r.DepthOrArraySize as u32);
+    let ty = view_dim_to_image_type(dim)?;
+    let depth = match ty {
+        T::D3 => d,
+        T::D1Array | T::D2Array | T::D2MsaaArray => array.max(1),
+        // a cube view: its faces (6 per cube)
+        T::Cube => array.max(6),
+        _ => 1,
+    };
+    let (base_level, last_level, max_mip) = if matches!(ty, T::D2Msaa | T::D2MsaaArray) {
+        (0, r.SampleDesc.Count.max(1).trailing_zeros().min(4), 0)
+    } else {
+        let res_max_mip = (r.MipLevels as u32).max(1) - 1;
+        let base = base_mip.min(res_max_mip).min(15);
+        let last = if mips == 0 || mips == u32::MAX {
+            res_max_mip
+        } else {
+            base.saturating_add(mips.saturating_sub(1)).min(res_max_mip)
+        }
+        .min(15);
+        (base, last, res_max_mip.min(15))
+    };
+    Some((fmt, ty, w, h, depth, base_level, last_level, max_mip))
+}
+
+/// The GFX10 format in the T# of a view in PC format `f` (0, a float image, when the table has
+/// none). The PC's stencil views (X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT) are not in the
+/// table but are UINT views: they get 8_UINT, so that translated shaders load them as integers
+/// (`img_cls`); a float load of a UINT view is undefined in D3D12.
+fn view_tsharp_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> u32 {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UINT, DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT};
+    let f = if f == DXGI_FORMAT_X24_TYPELESS_G8_UINT || f == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT { DXGI_FORMAT_R8_UINT } else { f };
+    crate::gpu::desc::gfx10_format(f).unwrap_or(0)
+}
+
+/// Encode D3D12 `ResourceMinLODClamp` as GFX10 T# `MIN_LOD` (`t[1][19:8]`, u4.8 fixed point).
+fn encode_tsharp_min_lod(min_lod_clamp: f32) -> u32 {
+    if min_lod_clamp.is_finite() && min_lod_clamp > 0.0 {
+        ((min_lod_clamp.min(4095.0 / 256.0) * 256.0).round() as u32).min(0xFFF)
+    } else {
+        0
+    }
+}
+
+/// Build the UCL shader-ABI T# for an SRV, populating GFX10 `MIN_LOD` (`t[1][19:8]`, u4.8),
+/// `BASE_LEVEL` (`t[3][15:12]`), `LAST_LEVEL` (`t[3][19:16]`, or `log2(SampleDesc.Count)` for
+/// MSAA), and `MAX_MIP` (`t[5][7:4]`).
+pub(super) fn srv_tsharp_from_desc(slot_index: u32, r: &D3D12_RESOURCE_DESC, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<[u32; 8]> {
+    let (format, dim, array, base_mip, mips, min_lod_clamp) = match desc {
+        Some(v) => {
+            // SAFETY: each branch reads the union member selected by `v.ViewDimension`.
+            let (array, base_mip, mips, min_lod_clamp) = unsafe {
+                let a = &v.Anonymous;
+                match v.ViewDimension.0 {
+                    2 => (1, a.Texture1D.MostDetailedMip, a.Texture1D.MipLevels, a.Texture1D.ResourceMinLODClamp),
+                    3 => (a.Texture1DArray.ArraySize, a.Texture1DArray.MostDetailedMip, a.Texture1DArray.MipLevels, a.Texture1DArray.ResourceMinLODClamp),
+                    4 => (1, a.Texture2D.MostDetailedMip, a.Texture2D.MipLevels, a.Texture2D.ResourceMinLODClamp),
+                    5 => (a.Texture2DArray.ArraySize, a.Texture2DArray.MostDetailedMip, a.Texture2DArray.MipLevels, a.Texture2DArray.ResourceMinLODClamp),
+                    6 => (1, 0, 1, 0.0),
+                    7 => (a.Texture2DMSArray.ArraySize, 0, 1, 0.0),
+                    8 => (1, a.Texture3D.MostDetailedMip, a.Texture3D.MipLevels, a.Texture3D.ResourceMinLODClamp),
+                    9 => (6, a.TextureCube.MostDetailedMip, a.TextureCube.MipLevels, a.TextureCube.ResourceMinLODClamp),
+                    10 => (a.TextureCubeArray.NumCubes.max(1) * 6, a.TextureCubeArray.MostDetailedMip, a.TextureCubeArray.MipLevels, a.TextureCubeArray.ResourceMinLODClamp),
+                    _ => (1, 0, 1, 0.0),
+                }
+            };
+            (v.Format, v.ViewDimension.0, array, base_mip, mips, min_lod_clamp)
+        }
+        None => (r.Format, resource_dim_to_view(r), r.DepthOrArraySize as u32, 0, r.MipLevels as u32, 0.0),
+    };
+    let (fmt, ty, w, h, d, base_level, last_level, max_mip) = view_shape_desc(r, format, dim, array, base_mip, mips)?;
+    let mut t = crate::gpu::desc::ucl_image_for_view(slot_index, fmt, ty, w, h, d, 1);
+    let min_lod_u48 = encode_tsharp_min_lod(min_lod_clamp);
+    t[1] = (t[1] & !(0xFFF << 8)) | (min_lod_u48 << 8);
+    t[3] = (t[3] & !0x000F_F000) | ((base_level & 0xF) << 12) | ((last_level & 0xF) << 16);
+    t[5] = (t[5] & !0x0000_00F0) | ((max_mip & 0xF) << 4);
+    Some(t)
+}
+
+fn resource_dim_to_view(r: &D3D12_RESOURCE_DESC) -> i32 {
+    match r.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            if r.DepthOrArraySize > 1 {
+                3
+            } else {
+                2
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => match (r.SampleDesc.Count > 1, r.DepthOrArraySize > 1) {
+            (true, true) => 7,
+            (true, false) => 6,
+            (false, true) => 5,
+            (false, false) => 4,
+        },
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => 8,
+        _ => 1,
+    }
+}
+
+static NON_UMA_BUFFER_VIEWS: AtomicU64 = AtomicU64::new(0);
+static COHERENT_IMAGE_NO_UAV_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+fn note_coherent_image_no_uav_fallback() {
+    let n = COHERENT_IMAGE_NO_UAV_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if crate::gpu::recomp::emit::coherent_images_wanted() && (n == 1 || n.is_power_of_two()) {
+        crate::xlog_info!("coherent image fallbacks {n} (UAV without ALLOW_UNORDERED_ACCESS left SRV-only)");
+    }
+}
+
+/// V# of a buffer view (raw: 4-byte elements, num_records in bytes; structured / typed:
+/// stride = element size, num_records in elements); empty when the buffer is not in UMA. A
+/// buffer placed in a GPU view asks for the tiles of the range viewed (`view_want`).
+fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool) -> [u32; 4] {
+    let Some((at, bytes)) = console_buffer(res) else {
+        note_buffer_view();
+        return [0; 4];
+    };
+    let fmt = crate::gpu::desc::gfx10_format(format).unwrap_or(22);
+    let (stride, elem) = if raw {
+        (0, 4)
+    } else if stride > 0 {
+        (stride, stride)
+    } else {
+        let e = crate::gpu::desc::format_bytes(fmt);
+        (e, e)
+    };
+    let base = at as u64 + first * elem as u64;
+    let room = (bytes as u64).saturating_sub(first * elem as u64);
+    let records = if stride == 0 { (n as u64 * 4).min(room) } else { (n as u64).min(room / stride as u64) };
+    super::super::view_want::want(super::super::view_want::Path::BufferView, base, if stride == 0 { records } else { records * stride as u64 });
+    crate::gpu::desc::buffer_words(base, stride, records as u32, fmt)
+}
+
+fn note_buffer_view() {
+    if NON_UMA_BUFFER_VIEWS.fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::xlog_warn!("buffer view in the console heap: the buffer is not in UMA – the shader gets an empty V# (num_records 0)");
+    }
+}
+
+fn check_desc_window(site: super::super::va_checks::Site, va: u64, bytes: u64) {
+    use super::super::va_checks;
+    if !va_checks::on() {
+        return;
+    }
+    let Some(u) = crate::gpu::uma::get() else { return };
+    let base = u.base() as u64;
+    let shader_windows = u.shader_windows();
+    if let Some(reason) = va_checks::classify_window(
+        va,
+        bytes,
+        base,
+        shader_windows,
+        |k| u.buffer_size(k) as u64,
+        uma_window_va,
+    ) {
+        va_checks::note(site, reason, || va_checks::Detail {
+            console: va,
+            pc: 0,
+            bytes,
+            cover: va_checks::window_cover(va, base, shader_windows, |k| u.buffer_size(k) as u64),
+            list: 0,
+            label: 0,
+            cause: None,
+        });
+    }
+}
+
+/// #17 CreateConstantBufferView: a V# of float4 rows at the buffer's console address
+/// (`desc::cbv_words`; unified memory, anything else gets an empty V#). No PC CBV: translated
+/// shaders read buffers through `mem`. One in a GPU view of the title's memory asks for its
+/// tiles (`view_want`).
+pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC, cpu: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let Some(slot) = super::super::console_heap::slot(cpu).filter(|s| !s.sampler) else {
+        if super::super::va_checks::on() {
+            if let Some(d) = desc.as_ref() {
+                if d.BufferLocation != 0
+                    && crate::gpu::uma::get().is_some_and(|u| u.is_title_address(d.BufferLocation as usize))
+                    && live_pc_buffer_room_in_uma(d.BufferLocation, 1).is_none()
+                {
+                    super::super::va_checks::note(
+                        super::super::va_checks::Site::DescCbv,
+                        super::super::va_checks::Reason::ConsoleVa,
+                        || super::super::va_checks::Detail {
+                            console: d.BufferLocation,
+                            pc: d.BufferLocation,
+                            bytes: d.SizeInBytes as u64,
+                            cover: super::super::va_checks::Cover::None,
+                            list: 0,
+                            label: 0,
+                            cause: Some("native_cbv_uma_address"),
+                        },
+                    );
+                }
+            }
+        }
+        let f: unsafe extern "system" fn(*mut c_void, *const D3D12_CONSTANT_BUFFER_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 17));
+        return f(this, desc, cpu);
+    };
+    let _tracked_write_lock = super::super::vram::lock_tracked_srv_write();
+    let (va, size) = desc.as_ref().map_or((0, 0), |d| (d.BufferLocation, d.SizeInBytes));
+    check_desc_window(super::super::va_checks::Site::DescCbv, va, size as u64);
+    let words = cbv_at(crate::gpu::uma::get(), va, size).unwrap_or_else(|| {
+        note_buffer_view();
+        crate::gpu::desc::cbv_words(0, 0)
+    });
+    super::super::view_want::want(super::super::view_want::Path::Cbv, va, size as u64);
+    super::super::vram::clear_tracked_srv(&slot);
+    super::super::console_heap::write(&slot, &words);
+}
+
+/// The V# of a constant buffer view of `size` bytes at `va`, when shaders reach it there: the
+/// CPU's unified memory, or a view window (a GPU view of the title's memory: the CPU cannot touch
+/// it, its tiles show the CPU view). None: anywhere else.
+pub(super) fn cbv_at(u: Option<&crate::gpu::uma::Uma>, va: u64, size: u32) -> Option<[u32; 4]> {
+    let u = u?;
+    (u.contains(va as usize) || u.is_view(va as usize)).then(|| crate::gpu::desc::cbv_words(va, size))
+}
+
+/// #22 CreateSampler: the PC sampler at the slot's index, the S# in UCL ABI form (word 3
+/// [11:0] = sampler heap index; the state lives in the PC sampler).
+pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_sampler_x(this: *mut c_void, desc: *const D3D12_SAMPLER_DESC, cpu: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let f: unsafe extern "system" fn(*mut c_void, *const D3D12_SAMPLER_DESC, u64) = std::mem::transmute(orig_fn(this, 22));
+    let Some(slot) = super::super::console_heap::slot(cpu).filter(|s| s.sampler) else { return f(this, desc, cpu) };
+    f(this, desc, slot.pc_srv);
+    super::super::console_heap::publish(&slot, false, 0);
+    super::super::console_heap::write(&slot, &[0, 0, 0, slot.index & 0xFFF]);
+}
+
+/// Copy `n` console slots from `src` to `dst` (both in console heaps of one kind): the PC
+/// descriptors (2 per view slot) and the slots. False: not two console ranges.
+unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: u32) -> bool {
+    use super::super::console_heap::{copy_words, copy_words_captured, slot, SAMPLER_SLOT, SLOT};
+    let (Some(d0), Some(s0)) = (slot(dst), slot(src)) else { return false };
+    if d0.sampler != s0.sampler {
+        return false;
+    }
+    let step = if d0.sampler { SAMPLER_SLOT } else { SLOT } as u64;
+    // (slots past a heap's end are left out: what lies there may be another heap's)
+    let n = n.min(d0.remaining).min(s0.remaining);
+    // Where the slots' own descriptors lie one after the other: a run ends with a page of either
+    // view heap. Found before the write gate, as a page may have to be made.
+    let mut runs = vec![(d0, s0, n)];
+    if !d0.sampler {
+        let (mut done, mut at) = (0, Some((d0, s0)));
+        runs.clear();
+        while let Some((d, s)) = at {
+            let run = super::super::console_heap::own_run(&d).min(super::super::console_heap::own_run(&s)).min(n - done);
+            runs.push((d, s, run));
+            done += run;
+            at = if done < n { slot(dst + done as u64 * step).zip(slot(src + done as u64 * step)) } else { None };
+        }
+    }
+    let n = runs.iter().map(|r| r.2).sum::<u32>();
+    let _tracked_write_lock = (!d0.sampler).then(super::super::vram::lock_tracked_srv_write).flatten();
+    let ty = pc_heap_type(ty);
+    // Capture source shared-heap indices, resource names, and retirement generations under
+    // `SLOT_WRITES` before the CPU-only descriptor copy only when at least one destination slot
+    // publishes into the shared heap (`shared_srv != 0`). Keep registration even when all source
+    // slots are non-shared staging slots (`None`) so a placeholder retired between `publish_range`
+    // and `republish_copied_srv` is still caught.
+    let has_shared_dst = !d0.sampler && runs.iter().any(|&(d, _, _)| d.shared_srv != 0);
+    let mut sources = if !has_shared_dst {
+        super::super::console_heap::CopySources::empty()
+    } else {
+        let mut src_indices = Vec::with_capacity(n as usize);
+        for &(_, s, run) in &runs {
+            for j in 0..run {
+                src_indices.push((s.shared_srv != 0).then_some(s.index + 2 * j));
+            }
+        }
+        super::super::console_heap::capture_copy_sources(&src_indices)
+    };
+    let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
+    for (d, s, run) in &runs {
+        f(this, if d.sampler { *run } else { 2 * run }, d.pc_srv, s.pc_srv, ty);
+    }
+    let tracking = !d0.sampler && super::super::vram::srv_tracking_enabled();
+    let may_republish_direct = tracking && has_shared_dst && super::super::vram::any_deferred();
+    super::super::console_heap::publish_range_for_copy(&d0, n, &mut sources, may_republish_direct);
+    #[cfg(test)]
+    srv_tests::observe_post_publish_in_flight();
+    let mut tracked_copies = tracking.then(Vec::new);
+    for k in 0..n as u64 {
+        if let (Some(d), Some(s)) = (slot(dst + k * step), slot(src + k * step)) {
+            if let Some(copies) = tracked_copies.as_mut() {
+                let (source_words, destination_words) = copy_words_captured(&s, &d);
+                copies.push((s, d, source_words, destination_words));
+            } else {
+                copy_words(&s, &d);
+            }
+        }
+    }
+    let mut rebinds = Vec::new();
+    if let Some(copies) = tracked_copies {
+        rebinds = super::super::vram::untracked_deferred_copies(&copies);
+        let direct_real = if may_republish_direct {
+            super::super::vram::materialized_shared_deferred_copies(&copies)
+        } else {
+            Vec::new()
+        };
+        if direct_real.is_empty() {
+            sources.release();
+        }
+        #[cfg(test)]
+        srv_tests::observe_pre_copy_tracked_srvs_in_flight();
+        super::super::vram::copy_tracked_srvs(this as usize, &copies);
+        if !direct_real.is_empty() {
+            if let Some(dev) = ID3D12Device::from_raw_borrowed(&this) {
+                let drop_tracked = !super::super::vram::budget_evict_enabled();
+                for (dst_slot, placeholder, real_res, mut desc) in direct_real {
+                    if let Some(clamped) = super::super::vram::clamp_srv_for_trimmed_target(
+                        real_res.as_raw() as usize,
+                        desc.as_ref(),
+                        || Some(real_res.GetDesc()),
+                    ) {
+                        desc = Some(clamped);
+                    }
+                    native_create_srv(dev, real_res.as_raw(), desc.as_ref(), dst_slot.pc_srv);
+                    super::super::console_heap::republish_copied_srv(&dst_slot, placeholder, &sources);
+                    if drop_tracked && !view_at::tracks_resource(placeholder) {
+                        super::super::vram::clear_tracked_srv(&dst_slot);
+                    }
+                }
+            }
+        }
+    }
+    drop(sources);
+    // (materializing takes `TRACKED_SRV_WRITES` itself)
+    drop(_tracked_write_lock);
+    if !rebinds.is_empty() {
+        if let Some(dev) = ID3D12Device::from_raw_borrowed(&this) {
+            super::super::vram::rebind_deferred_copies(dev, rebinds);
+        }
+    }
+    true
+}
+
+/// `UCL_TRACE_FRAME`: the device's descriptor copies (first few, and a count)
+fn note_copy_call(what: &str, n: u32, dst: u64, src: u64) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let k = N.fetch_add(1, Ordering::Relaxed);
+    if super::super::present::trace_frame() && (k < 4 || k.is_power_of_two()) {
+        crate::xlog_info!("frame trace: {what} #{k}: {n} from {src:#x} to {dst:#x}");
+    }
+}
+
+static MIXED_COPIES: AtomicU64 = AtomicU64::new(0);
+
+fn note_mixed_copy() {
+    if MIXED_COPIES.fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::xlog_warn!("CopyDescriptors (console): range outside the UCL console heaps – copying on the PC only");
+    }
+}
+
+/// #24 CopyDescriptorsSimple(n, dst, src, type)
+pub(super) unsafe extern "system" fn dev_copy_descriptors_simple_x(this: *mut c_void, n: u32, dst: u64, src: u64, ty: u32) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let ty = pc_heap_type(ty);
+    note_copy_call("CopyDescriptorsSimple", n, dst, src);
+    if copy_console_slots(this, n, dst, src, ty) {
+        return;
+    }
+    if super::super::console_heap::slot(dst).is_some() || super::super::console_heap::slot(src).is_some() {
+        note_mixed_copy();
+        return;
+    }
+    if ty == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32 {
+        super::super::depth_uav::dsvs_copied(this, n, dst, src);
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
+    f(this, n, dst, src, ty);
+}
+
+/// #23 CopyDescriptors(dst ranges, src ranges, type): range by range over console slots.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, nd: u32, dsts: *const u64, dsizes: *const u32, ns: u32, srcs: *const u64, ssizes: *const u32, ty: u32) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let ty = pc_heap_type(ty);
+    note_copy_call("CopyDescriptors", nd, if dsts.is_null() { 0 } else { *dsts }, if srcs.is_null() { 0 } else { *srcs });
+    use super::super::console_heap::{slot, SAMPLER_SLOT, SLOT};
+    let console = !dsts.is_null() && !srcs.is_null() && nd > 0 && slot(*dsts).is_some();
+    if !console {
+        if !srcs.is_null() && ns > 0 && slot(*srcs).is_some() {
+            note_mixed_copy();
+            return;
+        }
+        if ty == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32 {
+            super::super::depth_uav::dsv_ranges_copied(this, nd, dsts, dsizes, ns, srcs, ssizes);
+        }
+        type F = unsafe extern "system" fn(*mut c_void, u32, *const u64, *const u32, u32, *const u64, *const u32, u32);
+        let f: F = std::mem::transmute(orig_fn(this, 23));
+        return f(this, nd, dsts, dsizes, ns, srcs, ssizes, ty);
+    }
+    // every descriptor as (dst, src) handle, ranges walked in step
+    let step = if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32 { SAMPLER_SLOT } else { SLOT } as u64;
+    let expand = |starts: *const u64, sizes: *const u32, n: u32| -> Vec<u64> {
+        (0..n as usize).flat_map(|r| {
+            let (h, len) = (*starts.add(r), if sizes.is_null() { 1 } else { *sizes.add(r) });
+            (0..len as u64).map(move |k| h + k * step)
+        })
+        .collect()
+    };
+    let (d, s) = (expand(dsts, dsizes, nd), expand(srcs, ssizes, ns));
+    for (a, b) in d.iter().zip(s.iter()) {
+        if !copy_console_slots(this, 1, *a, *b, ty) {
+            note_mixed_copy();
+        }
+    }
+}
+
+/// Default UAV dimension for a texture resource when `CreateUnorderedAccessView` receives a NULL desc.
+fn default_uav_dimension(rd: &D3D12_RESOURCE_DESC) -> D3D12_UAV_DIMENSION {
+    match rd.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            if rd.DepthOrArraySize > 1 { D3D12_UAV_DIMENSION_TEXTURE1DARRAY } else { D3D12_UAV_DIMENSION_TEXTURE1D }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => D3D12_UAV_DIMENSION_TEXTURE3D,
+        _ => {
+            if rd.DepthOrArraySize > 1 { D3D12_UAV_DIMENSION_TEXTURE2DARRAY } else { D3D12_UAV_DIMENSION_TEXTURE2D }
+        }
+    }
+}
+
+/// Build an explicit default `D3D12_UNORDERED_ACCESS_VIEW_DESC` matching `rd`'s dimension and
+/// array/depth extent with format `fmt` (used when `desc` was NULL and `rd.Format` needed linear/view mapping).
+fn default_uav_desc(rd: &D3D12_RESOURCE_DESC, fmt: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let dim = default_uav_dimension(rd);
+    let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(fmt as i32),
+        ViewDimension: dim,
+        ..Default::default()
+    };
+    match dim {
+        D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+            d.Anonymous.Texture1DArray.ArraySize = rd.DepthOrArraySize as u32;
+        }
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+            d.Anonymous.Texture2DArray.ArraySize = rd.DepthOrArraySize as u32;
+        }
+        D3D12_UAV_DIMENSION_TEXTURE3D => {
+            d.Anonymous.Texture3D.WSize = rd.DepthOrArraySize as u32;
+        }
+        _ => {}
+    }
+    d
+}
+
+/// Device #19 wrapper: guards non-depth texture UAVs against sRGB or host-unsupported
+/// `D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW` formats (preventing `0x887A0001`)
+/// before delegating to `dev_create_uav_x`.
+pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_uav_checked_x(
+    this: *mut c_void,
+    res: *mut c_void,
+    counter: *mut c_void,
+    desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    cpu: u64,
+) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    dev_create_uav_checked_inner(this, res, counter, desc, cpu);
+}
+
+unsafe fn dev_create_uav_checked_inner(
+    this: *mut c_void,
+    res: *mut c_void,
+    counter: *mut c_void,
+    desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    cpu: u64,
+) {
+    if let Some(r) = ID3D12Resource::from_raw_borrowed(&res) {
+        let rd = r.GetDesc();
+        let is_tex = rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+        let has_uav_flag = rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+        if is_tex && has_uav_flag {
+            let mut patched = desc.as_ref().copied();
+            let raw_fmt = patched.as_ref().map_or(0, |d| d.Format.0 as u32);
+            let res_fmt = rd.Format.0 as u32;
+            let mapped_fmt = super::super::device_x::pc_uav_linear_format(if raw_fmt == 0 { res_fmt } else { raw_fmt });
+            let eff_fmt = super::super::device_x::pc_shader_view_format(res_fmt, mapped_fmt);
+            if let Some(c) = patched.as_mut() {
+                if eff_fmt != 0 && (eff_fmt != raw_fmt && (raw_fmt != 0 || eff_fmt != res_fmt)) {
+                    c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(eff_fmt as i32);
+                }
+            } else if eff_fmt != 0 && eff_fmt != res_fmt {
+                patched = Some(default_uav_desc(&rd, eff_fmt));
+            }
+            if eff_fmt != 0 && !super::super::device_x::pc_typed_uav_supported(this, eff_fmt as i32) {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_warn!(
+                        "D3D12.X: CreateUnorderedAccessView format {} (resource fmt {}) lacks TYPED_UNORDERED_ACCESS_VIEW support on this GPU – binding null view",
+                        eff_fmt,
+                        rd.Format.0
+                    );
+                }
+                let null_dim = desc.as_ref().map_or_else(|| default_uav_dimension(&rd), |d| d.ViewDimension);
+                let null_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: null_dim,
+                    ..Default::default()
+                };
+                return dev_create_uav_x(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, cpu);
+            }
+            if let Some(ref c) = patched {
+                return dev_create_uav_x(this, res, counter, c as *const _, cpu);
+            }
+        }
+    }
+    dev_create_uav_x(this, res, counter, desc, cpu)
+}
+
+/// #21 CreateDepthStencilView: the console's view formats as the PC's (`pc_view_format`).
+pub(super) unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, cpu: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DEPTH_STENCIL_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 21));
+    let mut copy = desc.as_ref().copied();
+    if let Some(c) = copy.as_mut() {
+        c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::super::device_x::pc_target_format(c.Format.0 as u32) as i32);
+    }
+    // no description: the resource's format – which a depth buffer made typeless
+    // (`device_x::pc_resource_desc`) is not one a view can have
+    if copy.is_none() {
+        copy = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| default_dsv(&r.GetDesc()));
+    }
+    // `UCL_DUMP_TARGETS`: the depth buffer a DSV names, kept with the RTVs' resources (DSV
+    // and RTV handles are in different heaps)
+    if super::super::targets::enabled() || super::super::tiny_uav_probe::follow_enabled() {
+        super::super::present::note_rtv(cpu as usize, res);
+    }
+    if super::super::capture::enabled() {
+        super::super::capture::note_view(cpu as usize, res as usize, true, copy.as_ref().map(|c| (c as *const D3D12_DEPTH_STENCIL_VIEW_DESC as *const [u32; 6]).read_unaligned()));
+    }
+    // `UCL_TRACE_FRAME`: the first 64 DSVs of depth buffers at least 1920 wide (flags 1: read-only
+    // depth, 2: read-only stencil)
+    if super::super::present::trace_frame() {
+        if let Some(d) = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc()).filter(|d| d.Width >= 1920 && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0) {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 64 {
+                let (vf, flags) = copy.as_ref().map_or((0, 0), |c| (c.Format.0, c.Flags.0));
+                // (the buffer's title address: two buffers at one address are one memory on
+                // the console – a D16 buffer over the depth plane of a D16S8 one)
+                let at = title_address(res as usize).or_else(|| super::super::title_textures::address(res as usize)).map_or(String::new(), |a| format!(", the buffer at {a:#x}"));
+                crate::xlog_info!("frame trace: CreateDepthStencilView {cpu:#x} → {res:p} {}x{} PC format {}, view format {vf}, flags {flags:#x}{at}", d.Width, d.Height, d.Format.0);
+            }
+        }
+    }
+    let flags = copy.as_ref().map_or(0, |c| c.Flags.0 as u32);
+    let pc_res = super::super::vram::materialize_deferred_raw_or_self(res as usize, true, super::super::vram::MaterializeWhy::View) as *mut c_void;
+    f(this, pc_res, copy.as_ref().map_or(desc, |c| c as *const _), cpu);
+    if super::super::memory_report::tile_telemetry_enabled() && !res.is_null() {
+        super::super::vram::note_touch(res as usize, super::super::vram::TOUCH_WRITE);
+        if let Some((p, bytes)) = super::super::vram::target_va_bytes(res as usize) {
+            super::super::sparse::note_gpu_write_range(p, bytes);
+        } else if let Some(p) = title_address(res as usize) {
+            super::super::sparse::note_gpu_write_range(p, 0x1_0000);
+        }
+    }
+    super::super::depth_uav::note_dsv(cpu as usize, res as usize, flags);
+}
+
+/// The view a DSV without a description has, for a depth buffer `pc_resource_desc` made
+/// typeless (None: the resource's own format is a depth one).
+fn default_dsv(d: &D3D12_RESOURCE_DESC) -> Option<D3D12_DEPTH_STENCIL_VIEW_DESC> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let format = match d.Format.0 {
+        19 => 20,
+        39 => 40,
+        44 => 45,
+        53 => 55,
+        _ => return None,
+    };
+    let mut v = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT(format), ..Default::default() };
+    if d.DepthOrArraySize > 1 {
+        v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+        v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: d.DepthOrArraySize as u32 };
+    } else {
+        v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    }
+    Some(v)
+}
+
+/// A shader view `v` (None: the resource's default one) of `rd` with the PC's format names
+/// (`device_x::pc_shader_view_format`) – None: as it is.
+fn pc_srv(rd: &D3D12_RESOURCE_DESC, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    if rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return None;
+    }
+    let rf = rd.Format.0 as u32;
+    let mut out = match v {
+        Some(v) => *v,
+        None => {
+            // only a typeless depth buffer needs a description of its own
+            if !matches!(rf, 19 | 39 | 44 | 53) {
+                return None;
+            }
+            let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC { Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+            let slices = u32::from(rd.DepthOrArraySize);
+            // a multisampled depth buffer has only the MS view dimensions
+            match (rd.SampleDesc.Count > 1, slices > 1) {
+                (true, true) => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+                    v.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: 0, ArraySize: slices };
+                }
+                (true, false) => v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS,
+                (false, true) => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: slices, ..Default::default() };
+                }
+                (false, false) => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    v.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: u32::MAX, ..Default::default() };
+                }
+            }
+            v
+        }
+    };
+    if out.ViewDimension == D3D12_SRV_DIMENSION_BUFFER || out.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+        return None;
+    }
+    let f = super::super::device_x::pc_shader_view_format(rf, out.Format.0 as u32);
+    let stencil = super::super::device_x::stencil_view(rf, f);
+    if v.is_some() && f == out.Format.0 as u32 && !stencil {
+        return None;
+    }
+    out.Format = DXGI_FORMAT(f as i32);
+    // the PC reads stencil from plane 1; the console's view of it is plane 0 in a stencil format
+    if stencil {
+        if out.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+            out.Anonymous.Texture2D.PlaneSlice = 1;
+        } else if out.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+            out.Anonymous.Texture2DArray.PlaneSlice = 1;
+        }
+    }
+    Some(out)
+}
+
+/// An empty acceleration structure of UCL's own in unified memory (`UCL_BVH_EMPTY`): a header
+/// whose root is a box32 node with no child, so a traversal ends at the root.
+fn empty_bvh() -> Option<u64> {
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let p = crate::gpu::uma::get()?.alloc(0x1_0000, 0x1_0000)?;
+        let data = crate::gpu::bvh::empty().data;
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) };
+        Some(p as u64)
+    })
+}
+
+fn pin_srv_and_consume_lease(
+    res: usize,
+    flag: view_at::PinFlags,
+    lease: &mut Option<view_at::ViewAtLease>,
+) {
+    if res == 0 {
+        return;
+    }
+    let release_lease = lease.as_ref().is_some_and(|l| l.is_leased_for(res));
+    if view_at::pin_and_release_lease(res, flag, release_lease) {
+        if let Some(l) = lease.as_mut() {
+            l.disarm();
+        }
+    }
+}
+
+pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, cpu: u64) {
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    dev_create_srv_inner(this, res, desc, cpu, None);
+}
+
+/// Default SRV description for a promoted sRGB texture (`29 -> 27`, `91 -> 90`) when the title
+/// passes a NULL desc or `DXGI_FORMAT_UNKNOWN`.
+fn default_srv_desc_with_format(rd: &D3D12_RESOURCE_DESC, fmt: u32) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(fmt as i32),
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    let slices = u32::from(rd.DepthOrArraySize);
+    match rd.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            if slices > 1 {
+                v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+                v.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: slices, ..Default::default() };
+            } else {
+                v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                v.Anonymous.Texture1D = D3D12_TEX1D_SRV { MipLevels: u32::MAX, ..Default::default() };
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            match (rd.SampleDesc.Count > 1, slices > 1) {
+                (true, true) => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+                    v.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: 0, ArraySize: slices };
+                }
+                (true, false) => v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS,
+                (false, true) => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: slices, ..Default::default() };
+                }
+                (false, false) => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    v.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: u32::MAX, ..Default::default() };
+                }
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            v.Anonymous.Texture3D = D3D12_TEX3D_SRV { MipLevels: u32::MAX, ..Default::default() };
+        }
+        _ => return None,
+    }
+    Some(v)
+}
+
+unsafe fn dev_create_srv_inner(
+    this: *mut c_void,
+    res: *mut c_void,
+    desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+    cpu: u64,
+    mut lease: Option<view_at::ViewAtLease>,
+) {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
+    let format_override = super::super::device_x::promoted_srgb_format(res as usize)
+        .or_else(|| super::super::vram::castable_alias_format(res as usize));
+    let mut copy = desc.as_ref().copied();
+    if copy.is_none() {
+        if let Some(fmt) = format_override {
+            copy = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| default_srv_desc_with_format(&r.GetDesc(), fmt));
+        }
+    }
+    if let Some(c) = copy.as_mut() {
+        if c.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN {
+            if let Some(fmt) = format_override {
+                c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(fmt as i32);
+            }
+        }
+        c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::super::device_x::pc_view_format(c.Format.0 as u32) as i32);
+        if res.is_null()
+            && c.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN
+            && view_dim_to_image_type(c.ViewDimension.0).is_some()
+        {
+            c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+        }
+    }
+    // a depth buffer's view in the formats the PC has for it (a D24S8 format itself, R16_UNORM of
+    // a D16S8 buffer …: an invalid call, the device removed)
+    if let Some(v) = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| pc_srv(&r.GetDesc(), copy.as_ref())) {
+        copy = Some(v);
+    }
+    let desc = copy.as_ref().map_or(desc, |c| c as *const _);
+    let Some(slot) = super::super::console_heap::slot(cpu) else {
+        pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NO_CONSOLE_SLOT, &mut lease);
+        let pc_res = super::super::vram::materialize_deferred_raw_or_self(res as usize, false, super::super::vram::MaterializeWhy::View) as *mut c_void;
+        let mip_clamped = if !res.is_null() {
+            super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
+                ID3D12Resource::from_raw_borrowed(&pc_res).map(|r| r.GetDesc())
+            })
+        } else {
+            None
+        };
+        let desc = mip_clamped.as_ref().map_or(desc, |v| v as *const _);
+        return f(this, pc_res, desc, cpu);
+    };
+    // Non-shared console slots cannot be tracked/rewritten via `GLOBAL`; pin view-at resources
+    // and materialize deferred textures upfront.
+    if slot.shared_srv == 0 {
+        pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NON_SHARED_SLOT, &mut lease);
+        if super::super::vram::is_deferred(res as usize) {
+            let _ = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
+        }
+    }
+    let mut tracked_write_lock = super::super::vram::lock_tracked_srv_write();
+    super::super::vram::clear_tracked_srv(&slot);
+    // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
+    // translated shaders read BVH nodes from UMA (`bvh_intersect`), never from a PC DXR SRV,
+    // so write the RDNA2 BVH descriptor directly and skip forwarding the console VA to PC.
+    if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        let va = v.Anonymous.RaytracingAccelerationStructure.Location;
+        // in a GPU view: its tiles are asked for from the root's on (the size is not known; the
+        // build wrote the nodes through views that asked for theirs, and a buffer placed there
+        // has all its tiles)
+        let view = super::super::view_want::want(super::super::view_want::Path::Bvh, va, 0x1_0000);
+        let in_uma = va != 0 && (view || crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize)));
+        // `UCL_BVH_EMPTY=1` (a test): every acceleration structure is an empty one – the title's
+        // rays hit nothing. Tells what its ray tracing shaders do to the picture and the device.
+        static EMPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let empty = *EMPTY.get_or_init(|| {
+            let on = std::env::var("UCL_BVH_EMPTY").is_ok_and(|v| v.trim() == "1");
+            if on {
+                crate::xlog_info!("D3D12.X: UCL_BVH_EMPTY: acceleration structures are given to the shaders as empty ones");
+            }
+            on
+        });
+        if in_uma && !empty {
+            // and what rays read past it: the rest of the top level, its bottom levels, the
+            // parent pointers (`bvh_want`; `UCL_BVH_WALK=0`: the 64 KiB above only)
+            super::super::bvh_want::view_made(va);
+            let w = crate::gpu::desc::bvh_words(va, true);
+            return super::super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
+        }
+        // (an all-zero descriptor is no empty structure: the shader reads its root at 0x30 of
+        // window 0)
+        if let Some(at) = empty.then(empty_bvh).flatten() {
+            let w = crate::gpu::desc::bvh_words(at, true);
+            return super::super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
+        }
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::xlog_warn!("D3D12.X: CreateShaderResourceView(RAYTRACING_ACCELERATION_STRUCTURE) at {va:#x} is not in unified memory – writing empty BVH descriptor");
+        }
+        super::super::va_checks::note(
+            super::super::va_checks::Site::DescBvh,
+            super::super::va_checks::Reason::Zero,
+            || super::super::va_checks::Detail {
+                console: va,
+                pc: 0,
+                bytes: 0,
+                cover: super::super::va_checks::Cover::None,
+                list: 0,
+                label: 0,
+                cause: Some("non_uma_bvh_zero_fallback"),
+            },
+        );
+        return super::super::console_heap::write(&slot, &[0; 8]);
+    }
+    // Placed buffers with `buffer_delta != 0` can have unaligned structured offsets on the PC
+    // backing; write a valid null PC buffer SRV so `slot.pc_srv` and `GLOBAL` never keep a stale
+    // descriptor while translated shaders read the exact UMA address via `buffer_view` below.
+    let buf_delta_null = desc
+        .as_ref()
+        .is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && buffer_delta(res as usize) != 0);
+    // translated shaders declare every cube T# as a TextureCubeArray: a title's TEXTURECUBE
+    // view becomes the cube array of that one cube (a dimension mismatch is undefined in D3D12)
+    let cube = desc.as_ref().and_then(cube_as_cube_array);
+    let desc = cube.as_ref().map_or(desc, |v| v as *const _);
+    // Under VRAM pressure or after top-mip trimming, atomically clamp SRV minimum LOD and record
+    // the resulting SRV's minimum readable mip before PC view creation, deferred tracking, and T#
+    // emission so shaders never sample unmapped top mips and concurrent trimming cannot race.
+    let mut mip_clamped = if !res.is_null() && !buf_delta_null {
+        super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
+            ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc())
+        })
+    } else {
+        None
+    };
+    let mut desc = mip_clamped.as_ref().map_or(desc, |v| v as *const _);
+    if buf_delta_null {
+        let null_buf = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            ..Default::default()
+        };
+        f(this, std::ptr::null_mut(), &null_buf, slot.pc_srv);
+        super::super::console_heap::publish(&slot, false, 0);
+    } else {
+        let mut action = super::super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
+        if matches!(action, super::super::vram::DeferredSrvAction::NeedMaterialize) {
+            drop(tracked_write_lock.take());
+            let _ = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
+            tracked_write_lock = super::super::vram::lock_tracked_srv_write();
+            super::super::vram::clear_tracked_srv(&slot);
+            // Re-run atomic clamp + min-mip note against the newly materialized target in case
+            // an upload or pressure trim ran while `tracked_write_lock` was released.
+            if let Some(clamped) = super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
+                ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc())
+            }) {
+                mip_clamped = Some(clamped);
+                desc = mip_clamped.as_ref().unwrap() as *const _;
+            }
+            action = super::super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
+        }
+        let ticket = super::super::console_heap::capture_publish_ticket_for_slot(&slot, res as usize);
+        match action {
+            super::super::vram::DeferredSrvAction::NotDeferred | super::super::vram::DeferredSrvAction::NeedMaterialize => {
+                f(this, res, desc, slot.pc_srv);
+                super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+            }
+            super::super::vram::DeferredSrvAction::Materialized(real_res) => {
+                f(this, real_res.as_raw(), desc, slot.pc_srv);
+                super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+            }
+            super::super::vram::DeferredSrvAction::Deferred(clamped) => {
+                f(this, res, &clamped, slot.pc_srv);
+                super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+            }
+        }
+    }
+    let _tracked_write_lock = tracked_write_lock;
+    super::super::console_heap::note_resource(&slot, res as usize);
+    if res.is_null() || desc.as_ref().is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        super::super::lut3d::slot_reused(slot.index, cpu, res as usize, || format!("a shader resource view of {res:p} (a buffer or none)"));
+    }
+    if !res.is_null() && super::super::memory_report::enabled() {
+        super::super::vram::note_srv(res as usize, desc.as_ref());
+    }
+    if super::super::present::trace_frame() && super::super::title_textures::address(res as usize).is_some() {
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 24 {
+            let rd = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
+            let v = desc.as_ref().map(|v| (v.Format.0, v.ViewDimension.0, v.Shader4ComponentMapping, v.Anonymous.Texture2D.MostDetailedMip, v.Anonymous.Texture2D.MipLevels, v.Anonymous.Texture2D.ResourceMinLODClamp));
+            crate::xlog_info!(
+                "frame trace: SRV of title texture {res:p} {:?}: view (format, dimension, mapping, mip, mips, clamp) {v:x?}",
+                rd.map(|d| (d.Width, d.Height, d.Format.0, d.MipLevels, d.Flags.0))
+            );
+        }
+    }
+    let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else {
+        // A null image SRV was already created and published at `slot.index`. Writing `[0; 8]`
+        // would point shaders at `ResourceDescriptorHeap[0]` (memory window 0 / uninitialized),
+        // so write a valid T# referencing `slot.index` with the view's format class and type.
+        if let Some(v) = desc.as_ref() {
+            if let Some(ty) = view_dim_to_image_type(v.ViewDimension.0) {
+                let fmt = view_tsharp_format(v.Format);
+                let depth = if ty == crate::gpu::desc::ImageType::Cube { 6 } else { 1 };
+                return super::super::console_heap::write(&slot, &crate::gpu::desc::ucl_image_for_view(slot.index, fmt, ty, 1, 1, depth, 1));
+            }
+        }
+        return super::super::console_heap::write(&slot, &[0; 8]);
+    };
+    if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        let b = &v.Anonymous.Buffer;
+        let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        super::super::console_heap::write(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw));
+    } else {
+        let rdesc = r.GetDesc();
+        super::super::lut3d::viewed(res as usize, &rdesc, desc.as_ref(), slot.index, cpu);
+        if super::super::tiny_uav_probe::follow_enabled() {
+            let va = title_address(res as usize)
+                .or_else(|| super::super::title_textures::address(res as usize))
+                .or_else(|| super::super::vram::target_va_bytes(res as usize).map(|(p, _)| p))
+                .unwrap_or(0) as u64;
+            super::super::tiny_uav_probe::note_srv_texture(slot.index, res as usize, va, &rdesc, desc.as_ref());
+        }
+        if let Some(t) = srv_tsharp_from_desc(slot.index, &rdesc, desc.as_ref()) {
+            super::super::console_heap::write(&slot, &t);
+            #[cfg(test)]
+            view_at::run_test_between_hit_and_track(res as usize);
+            let known_view_at = lease.as_ref().is_some_and(|l| l.is_leased_for(res as usize));
+            if super::super::vram::track_srv_with_lease(
+                this as usize,
+                res as usize,
+                &slot,
+                desc.as_ref().copied(),
+                t,
+                known_view_at,
+                known_view_at,
+            ) {
+                if let Some(l) = lease.as_mut() {
+                    l.disarm();
+                }
+            }
+            return;
+        }
+        note_buffer_view();
+        super::super::console_heap::write(&slot, &[0; 8]);
+    }
+    pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NO_TSHARP, &mut lease);
+}
+
+/// A TEXTURECUBE view as the TEXTURECUBEARRAY of its one cube (None: any other view).
+fn cube_as_cube_array(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    if v.ViewDimension != D3D12_SRV_DIMENSION_TEXTURECUBE {
+        return None;
+    }
+    // SAFETY: the union member the view dimension names
+    let c = unsafe { v.Anonymous.TextureCube };
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                MostDetailedMip: c.MostDetailedMip,
+                MipLevels: c.MipLevels,
+                First2DArrayFace: 0,
+                NumCubes: 1,
+                ResourceMinLODClamp: c.ResourceMinLODClamp,
+            },
+        },
+        ..*v
+    })
+}
+
+/// The PC part of a resource desc (`D3D12_RESOURCE_DESC`, 0x38 bytes) as `resource_at` keys it:
+/// its two padding gaps, after `Dimension` (@0x4..0x8) and after `Flags` (@0x34..0x38), are zero,
+/// so whatever a title leaves there does not make a new resource for the same view.
+pub(super) fn view_at_key(mut x: [u8; 0x38]) -> [u8; 0x38] {
+    x[0x4..0x8].fill(0);
+    x[0x34..].fill(0);
+    x
+}
+
+/// device #70 (a retail game): a shader resource view of memory, without a resource object:
+/// (resource desc, { the PC's SRV desc; GPU address @0x28; … }, destination).
+pub(super) unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdesc: *const u8, view: *const u8, cpu: u64) {
+    if view.is_null() || !crate::gpu::shader::readable(view as usize, 0x40) {
+        return;
+    }
+    let va = (view.add(0x28) as *const u64).read_unaligned();
+    let v = (view as *const D3D12_SHADER_RESOURCE_VIEW_DESC).read_unaligned();
+    if v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+        let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+        let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+        let Some(slot) = super::super::console_heap::slot(cpu) else { return };
+        let _tracked_write_lock = super::super::vram::lock_tracked_srv_write();
+        super::super::vram::clear_tracked_srv(&slot);
+        let b = &v.Anonymous.Buffer;
+        let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        let (words, at, len) = buffer_words_at_checked(Some(super::super::va_checks::Site::DescBufferSrv), va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
+        super::super::view_want::want(super::super::view_want::Path::ViewAt, at, len);
+        return super::super::console_heap::write(&slot, &words);
+    }
+    let lease = view_at::resource_at_pinned(this, rdesc, va, view_at::PinFlags::NONE);
+    let r = lease.raw();
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    dev_create_srv_inner(this, r, &v, cpu, Some(lease));
+}
+
+/// device #71: the same for an unordered access view ({ the PC's UAV desc; GPU address @0x28;
+/// the counter's address @0x30; … }).
+pub(super) unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdesc: *const u8, view: *const u8, cpu: u64) {
+    if view.is_null() || !crate::gpu::shader::readable(view as usize, 0x40) {
+        return;
+    }
+    let va = (view.add(0x28) as *const u64).read_unaligned();
+    let v = (view as *const D3D12_UNORDERED_ACCESS_VIEW_DESC).read_unaligned();
+    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
+    if v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+        let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+        let Some(slot) = super::super::console_heap::slot(cpu) else { return };
+        let _tracked_write_lock = super::super::vram::lock_tracked_srv_write();
+        super::super::vram::clear_tracked_srv(&slot);
+        let b = &v.Anonymous.Buffer;
+        let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        let (words, at, len) = buffer_words_at_checked(Some(super::super::va_checks::Site::DescBufferUav), va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
+        if super::super::tiny_uav_probe::enabled() {
+            let stride = if raw { 0 } else { b.StructureByteStride };
+            let fmt = crate::gpu::desc::gfx10_format(v.Format).unwrap_or(22);
+            super::super::tiny_uav_probe::note_uav_buffer(at, len, stride, fmt, v.Format);
+        }
+        super::super::sparse::note_gpu_write_range(at as usize, usize::try_from(len).unwrap_or(usize::MAX));
+        super::super::view_want::want(super::super::view_want::Path::ViewAt, at, len);
+        return super::super::console_heap::write(&slot, &words);
+    }
+    let lease = view_at::resource_at_pinned(this, rdesc, va, view_at::PinFlags::UAV);
+    let r = lease.raw();
+    #[cfg(test)]
+    view_at::run_test_between_uav_hit_and_create(r as usize);
+    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    dev_create_uav_inner(this, r, std::ptr::null_mut(), &v, cpu, true);
+    drop(lease);
+}
+
+fn buffer_words_at_checked(
+    site: Option<super::super::va_checks::Site>,
+    va: u64,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    first: u64,
+    n: u32,
+    stride: u32,
+    raw: bool,
+) -> ([u32; 4], u64, u64) {
+    let fmt = crate::gpu::desc::gfx10_format(format).unwrap_or(22);
+    let (stride, elem) = match (raw, stride) {
+        (true, _) => (0, 4),
+        (false, 0) => {
+            let e = crate::gpu::desc::format_bytes(fmt);
+            (e, e)
+        }
+        (false, s) => (s, s),
+    };
+    if let Some(site) = site.filter(|_| super::super::va_checks::on()) {
+        let checked_at = first.checked_mul(elem as u64).and_then(|off| va.checked_add(off));
+        let checked_len = if stride == 0 {
+            (n as u64).checked_mul(4)
+        } else {
+            (n as u64).checked_mul(stride as u64)
+        };
+        match (checked_at, checked_len) {
+            (Some(at), Some(len)) => check_desc_window(site, at, len),
+            _ => super::super::va_checks::note(site, super::super::va_checks::Reason::PastEnd, || super::super::va_checks::Detail {
+                console: va,
+                pc: 0,
+                bytes: u64::MAX,
+                cover: super::super::va_checks::Cover::None,
+                list: 0,
+                label: 0,
+                cause: Some("buffer_view_overflow"),
+            }),
+        }
+    }
+    let records = if stride == 0 { n.saturating_mul(4) } else { n };
+    let at = va + first * elem as u64;
+    let len = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
+    (crate::gpu::desc::buffer_words(at, stride, records, fmt), at, len)
+}
+
+/// V# of `n` elements from element `first` of the buffer at `va`, and the bytes it covers
+/// (address, length): what a view in a GPU view asks the tiles of (`view_want`).
+#[cfg(test)]
+pub(super) fn buffer_words_at(va: u64, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool) -> ([u32; 4], u64, u64) {
+    buffer_words_at_checked(None, va, format, first, n, stride, raw)
+}
+
+fn resolve_uav_array_size(array_size: u32, total_slices: u32, first_slice: u32) -> u32 {
+    if array_size == 0 || array_size == u32::MAX {
+        total_slices.saturating_sub(first_slice).max(1)
+    } else {
+        array_size
+    }
+}
+
+/// Null-resource UAV descriptor matching `desc`'s (or `rd`'s) image dimension so PC D3D12
+/// accepts a null UAV fallback when a resource lacks `ALLOW_UNORDERED_ACCESS`.
+fn null_uav_desc(
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    rd: Option<&D3D12_RESOURCE_DESC>,
+) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+    let dim = desc
+        .map(|v| v.ViewDimension.0)
+        .or_else(|| rd.map(resource_dim_to_view))
+        .unwrap_or(D3D12_UAV_DIMENSION_TEXTURE2D.0);
+    match dim {
+        2 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
+            ..Default::default()
+        },
+        3 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_UAV { MipSlice: 0, FirstArraySlice: 0, ArraySize: 1 },
+            },
+        },
+        5 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_UAV { MipSlice: 0, FirstArraySlice: 0, ArraySize: 1, PlaneSlice: 0 },
+            },
+        },
+        8 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: 1 },
+            },
+        },
+        _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        },
+    }
+}
+
+/// Companion SRV for an image UAV slot so translated shaders can read from the UAV's T#
+/// (`ResourceDescriptorHeap[slot.index]`). Returns `None` for buffer or unsupported dimensions.
+/// When `null_resource` is true (either `pResource == NULL` or `DENY_SHADER_RESOURCE`),
+/// returns a valid null-resource SRV descriptor of the matching dimension and concrete format.
+fn uav_companion_srv(
+    rd: Option<&D3D12_RESOURCE_DESC>,
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    null_resource: bool,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN};
+
+    let (dim, raw_fmt, mip, first_slice, array_size, plane) = match desc {
+        Some(v) => {
+            // SAFETY: each branch reads the union field named by `v.ViewDimension`.
+            let (mip, first, array, plane) = unsafe {
+                match v.ViewDimension.0 {
+                    2 => (v.Anonymous.Texture1D.MipSlice, 0, 1, 0),
+                    3 => (
+                        v.Anonymous.Texture1DArray.MipSlice,
+                        v.Anonymous.Texture1DArray.FirstArraySlice,
+                        v.Anonymous.Texture1DArray.ArraySize,
+                        0,
+                    ),
+                    4 => (v.Anonymous.Texture2D.MipSlice, 0, 1, v.Anonymous.Texture2D.PlaneSlice),
+                    5 => (
+                        v.Anonymous.Texture2DArray.MipSlice,
+                        v.Anonymous.Texture2DArray.FirstArraySlice,
+                        v.Anonymous.Texture2DArray.ArraySize,
+                        v.Anonymous.Texture2DArray.PlaneSlice,
+                    ),
+                    8 => (v.Anonymous.Texture3D.MipSlice, 0, 1, 0),
+                    _ => return None,
+                }
+            };
+            (v.ViewDimension.0, v.Format, mip, first, array, plane)
+        }
+        None => {
+            let r = rd?;
+            let dim = resource_dim_to_view(r);
+            if !matches!(dim, 2 | 3 | 4 | 5 | 8) {
+                return None;
+            }
+            (dim, r.Format, 0, 0, r.DepthOrArraySize as u32, 0)
+        }
+    };
+
+    let fmt = if null_resource {
+        // Avoid inheriting a potentially typeless or depth resource format for a null SRV.
+        match desc.map(|v| v.Format).filter(|&f| f != DXGI_FORMAT_UNKNOWN) {
+            Some(f) => f,
+            None => DXGI_FORMAT_R32_FLOAT,
+        }
+    } else if raw_fmt == DXGI_FORMAT_UNKNOWN {
+        rd.map_or(DXGI_FORMAT_R32_FLOAT, |r| {
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::super::device_x::pc_uav_linear_format(r.Format.0 as u32) as i32)
+        })
+    } else {
+        raw_fmt
+    };
+
+    let (mip, first_slice, array_size, plane) = if null_resource {
+        (0, 0, 1, 0)
+    } else {
+        let total = rd.map_or(1, |r| r.DepthOrArraySize as u32);
+        let array = resolve_uav_array_size(array_size, total, first_slice);
+        (mip, first_slice, array, plane)
+    };
+
+    let mut srv = match dim {
+        2 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV { MostDetailedMip: mip, MipLevels: 1, ResourceMinLODClamp: 0.0 },
+            },
+        },
+        3 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MostDetailedMip: mip,
+                    MipLevels: 1,
+                    FirstArraySlice: first_slice,
+                    ArraySize: array_size,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+        4 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: mip, MipLevels: 1, PlaneSlice: plane, ResourceMinLODClamp: 0.0 },
+            },
+        },
+        5 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: mip,
+                    MipLevels: 1,
+                    FirstArraySlice: first_slice,
+                    ArraySize: array_size,
+                    PlaneSlice: plane,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+        8 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV { MostDetailedMip: mip, MipLevels: 1, ResourceMinLODClamp: 0.0 },
+            },
+        },
+        _ => return None,
+    };
+
+    if let Some(r) = rd.filter(|_| !null_resource) {
+        if let Some(v) = pc_srv(r, Some(&srv)) {
+            srv = v;
+        }
+    }
+    Some(srv)
+}
+
+unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, cpu: u64) {
+    dev_create_uav_inner(this, res, counter, desc, cpu, false);
+}
+
+unsafe fn dev_create_uav_inner(
+    this: *mut c_void,
+    res: *mut c_void,
+    counter: *mut c_void,
+    desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    cpu: u64,
+    already_pinned_uav: bool,
+) {
+    if !already_pinned_uav && !res.is_null() {
+        view_at::pin_resource(res as usize, view_at::PinFlags::UAV);
+    }
+    let rd_opt = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
+    // a UAV of the stencil plane of a depth buffer with unordered access: a view of its twin
+    // (`depth_uav`), made the way a UAV of a texture with unordered access is
+    let null_why = match super::super::depth_uav::resolve_uav(this, res, rd_opt.as_ref(), desc.as_ref()) {
+        super::super::depth_uav::Resolve::Twin(twin, view) => {
+            if !res.is_null() {
+                view_at::pin_resource(res as usize, view_at::PinFlags::DEPTH_TWIN);
+            }
+            return dev_create_uav_checked_inner(this, twin, std::ptr::null_mut(), &view, cpu);
+        }
+        super::super::depth_uav::Resolve::Null(why) => Some(why),
+        super::super::depth_uav::Resolve::NotOurs => None,
+    };
+    // the view's format as the PC's for the resource (B5G5R5A1 of a target made R8G8B8A8,
+    // `device_x::pc_resource_desc`: an invalid call, the device removed)
+    let mut copy = desc.as_ref().copied();
+    let alias_uav_fmt = if !res.is_null() {
+        super::super::vram::castable_alias_format(res as usize)
+    } else {
+        None
+    };
+    if let (None, Some(afmt), Some(rd)) = (&copy, alias_uav_fmt, rd_opt.as_ref()) {
+        // NULL UAV desc on a castable alias: synthesize an explicit desc carrying the alias's
+        // format since the redirected PC primary has the primary's format.
+        let mut synth = D3D12_UNORDERED_ACCESS_VIEW_DESC::default();
+        synth.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(afmt as i32);
+        match rd.Dimension {
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+            }
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                synth.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: u32::MAX };
+            }
+            _ => {
+                synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            }
+        }
+        copy = Some(synth);
+    }
+    if let Some(c) = copy.as_mut() {
+        if let Some(rd) = rd_opt.as_ref() {
+            let rf = rd.Format.0 as u32;
+            let raw_fmt = c.Format.0 as u32;
+            let effective_fmt = if raw_fmt == 0 {
+                alias_uav_fmt.unwrap_or(rf)
+            } else {
+                raw_fmt
+            };
+            let mapped = super::super::device_x::pc_uav_linear_format(effective_fmt);
+            c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::super::device_x::pc_shader_view_format(rf, mapped) as i32);
+        } else {
+            c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::super::device_x::pc_view_format(c.Format.0 as u32) as i32);
+            if c.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN && view_dim_to_image_type(c.ViewDimension.0).is_some() {
+                c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+            }
+        }
+    }
+    let desc = copy.as_ref().map_or(desc, |c| c as *const _);
+    super::super::present::note_use(res as usize, super::super::present::USE_UAV);
+    if super::super::memory_report::tile_telemetry_enabled() && !res.is_null() {
+        super::super::vram::note_touch(res as usize, super::super::vram::TOUCH_WRITE);
+        if let Some((p, bytes)) = console_buffer(res as usize).or_else(|| super::super::vram::target_va_bytes(res as usize)) {
+            super::super::sparse::note_gpu_write_range(p, bytes);
+        } else if let Some(p) = title_address(res as usize) {
+            let len = rd_opt.map_or(0x1_0000usize, |d| usize::try_from(d.Width).unwrap_or(0x1_0000).max(0x1_0000));
+            super::super::sparse::note_gpu_write_range(p, len);
+        }
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 19));
+    if super::super::present::trace_frame() {
+        if rd_opt.is_some_and(|d| d.Width >= 1920 && d.Flags.0 & 1 != 0) {
+            let s = super::super::console_heap::slot(cpu);
+            crate::xlog_info!(
+                "frame trace: UAV of render target {res:p} {:?} at {cpu:#x}: console slot {:?}, view {:?}",
+                rd_opt.map(|d| (d.Width, d.Height, d.Format.0)),
+                s.as_ref().map(|s| (s.index, s.pc_uav, s.at)),
+                desc.as_ref().map(|v| (v.Format.0, v.ViewDimension.0))
+            );
+        }
+    }
+    // a resource without ALLOW_UNORDERED_ACCESS (a console depth buffer that also had it: the PC
+    // refuses the pair, `device_x::pc_resource_desc`): a null view – a UAV of it is an invalid
+    // call, and the device is removed (0x887A0001)
+    let no_uav = rd_opt.is_some_and(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0);
+    let null_desc = null_uav_desc(desc.as_ref(), rd_opt.as_ref());
+    let pc_res = if !no_uav {
+        super::super::vram::materialize_deferred_raw_or_self(res as usize, true, super::super::vram::MaterializeWhy::View) as *mut c_void
+    } else {
+        res
+    };
+    let pc_uav = |at: u64| {
+        if no_uav {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if let Some(why) = null_why {
+                let pc_fmt = rd_opt.as_ref().map_or(0, |d| d.Format.0 as u32);
+                let view_fmt = desc.as_ref().map_or(0, |v| v.Format.0 as u32);
+                super::super::depth_uav::null_view(why, pc_fmt, view_fmt);
+            } else if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                let pc_fmt = rd_opt.as_ref().map_or(0, |d| d.Format.0 as u32);
+                let view_fmt = desc.as_ref().map_or(0, |v| v.Format.0 as u32);
+                let flags = rd_opt.as_ref().map_or(0, |d| d.Flags.0 as u32);
+                let (dim, w, h) = rd_opt.as_ref().map_or((0, 0, 0), |d| (d.Dimension.0, d.Width, d.Height));
+                crate::xlog_warn!(
+                    "D3D12.X: a UAV of a resource that cannot have one on the PC (a depth buffer) – a null view (dim={dim} {w}x{h} pc_fmt={pc_fmt} view_fmt={view_fmt} flags={flags:#x})"
+                );
+            }
+            f(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, at)
+        } else {
+            f(this, pc_res, counter, desc, at)
+        }
+    };
+    let Some(slot) = super::super::console_heap::slot(cpu) else { return pc_uav(cpu) };
+    let _tracked_write_lock = super::super::vram::lock_tracked_srv_write();
+    super::super::vram::clear_tracked_srv(&slot);
+    let uav_ticket = super::super::console_heap::capture_publish_ticket_for_slot(&slot, if no_uav { 0 } else { res as usize });
+    pc_uav(slot.pc_uav);
+    super::super::lut3d::slot_reused(slot.index, cpu, res as usize, || format!("an unordered access view of {res:p} (its companion view)"));
+    super::super::console_heap::publish_with_ticket(&slot, true, uav_ticket);
+    super::super::console_heap::note_resource(&slot, res as usize);
+    let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else {
+        // A null image UAV was already created and published at `slot.index + 1`. Create a
+        // matching null companion SRV at `slot.index` and write a valid T# referencing
+        // `slot.index` so shaders never fall back to `ResourceDescriptorHeap[0]` / `[1]`.
+        if let Some(v) = desc.as_ref() {
+            if let Some(ty) = view_dim_to_image_type(v.ViewDimension.0) {
+                if let Some(srv) = uav_companion_srv(None, Some(v), true) {
+                    let g: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
+                    g(this, std::ptr::null_mut(), &srv, slot.pc_srv);
+                    super::super::console_heap::publish(&slot, false, 0);
+                }
+                let fmt = view_tsharp_format(v.Format);
+                return super::super::console_heap::write(&slot, &crate::gpu::desc::ucl_image_for_view(slot.index, fmt, ty, 1, 1, 1, 1));
+            }
+        }
+        return super::super::console_heap::write(&slot, &[0; 8]);
+    };
+    let rd = rd_opt.unwrap();
+    if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        let b = &v.Anonymous.Buffer;
+        let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        let words = buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
+        if super::super::tiny_uav_probe::enabled() && words[2] != 0 {
+            let va = (words[0] as u64) | (((words[1] & 0xFFFF) as u64) << 32);
+            let stride = (words[1] >> 16) & 0x3FFF;
+            let fmt = (words[3] >> 12) & 0x7F;
+            let bytes = if stride == 0 { words[2] as u64 } else { (stride as u64).saturating_mul(words[2] as u64) };
+            super::super::tiny_uav_probe::note_uav_buffer(va, bytes, stride, fmt, v.Format);
+        }
+        return super::super::console_heap::write(&slot, &words);
+    }
+    // UAV dimensions: 1 buffer, 2 tex1d, 3 tex1d array, 4 tex2d, 5 tex2d array, 8 tex3d
+    let (format, dim, array, mip) = match desc.as_ref() {
+        Some(v) => {
+            let a = &v.Anonymous;
+            let (array, mip) = match v.ViewDimension.0 {
+                2 => (1, a.Texture1D.MipSlice),
+                3 => (resolve_uav_array_size(a.Texture1DArray.ArraySize, rd.DepthOrArraySize as u32, a.Texture1DArray.FirstArraySlice), a.Texture1DArray.MipSlice),
+                4 => (1, a.Texture2D.MipSlice),
+                5 => (resolve_uav_array_size(a.Texture2DArray.ArraySize, rd.DepthOrArraySize as u32, a.Texture2DArray.FirstArraySlice), a.Texture2DArray.MipSlice),
+                8 => (a.Texture3D.WSize, a.Texture3D.MipSlice),
+                _ => (1, 0),
+            };
+            (v.Format, v.ViewDimension.0, array, mip)
+        }
+        None => (rd.Format, resource_dim_to_view(&rd), rd.DepthOrArraySize as u32, 0),
+    };
+    super::super::lut3d::wrote(res as usize, false, || {
+        let first = desc.as_ref().filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D).map_or(0, |v| v.Anonymous.Texture3D.FirstWSlice);
+        format!("an unordered access view made in console slot {cpu:#x} (T# index {}, the UAV at + 1): format {}, mip {mip}, depth slices {first} (+{})", slot.index, format.0, array as i32)
+    });
+    let Some((fmt, ty, w, h, d, _)) = view_shape(r, format, dim, array, 1) else {
+        note_buffer_view();
+        return super::super::console_heap::write(&slot, &[0; 8]);
+    };
+    // RDNA images have no SRV / UAV distinction: console shaders may read any image UAV slot
+    // (`image_load`, `image_sample_*`, `image_get_resinfo` all index `ResourceDescriptorHeap[slot.index]`).
+    let deny_srv = rd.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0;
+    if let Some(srv) = uav_companion_srv(Some(&rd), desc.as_ref(), deny_srv) {
+        let srv_res = if deny_srv { std::ptr::null_mut() } else { pc_res };
+        let srv_ticket = super::super::console_heap::capture_publish_ticket_for_slot(&slot, srv_res as usize);
+        let g: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
+        g(this, srv_res, &srv, slot.pc_srv);
+        super::super::console_heap::publish_with_ticket(&slot, false, srv_ticket);
+    }
+    let (w, h) = ((w >> mip).max(1), (h >> mip).max(1));
+    let d = if dim == 8 { (d >> mip).max(1) } else { d };
+    if super::super::tiny_uav_probe::enabled() {
+        let first_slice = desc.as_ref().map_or(0, |v| match v.ViewDimension.0 {
+            3 => unsafe { v.Anonymous.Texture1DArray.FirstArraySlice },
+            5 => unsafe { v.Anonymous.Texture2DArray.FirstArraySlice },
+            _ => 0,
+        });
+        let va = if super::super::tiny_uav_probe::follow_enabled() {
+            title_address(res as usize)
+                .or_else(|| super::super::title_textures::address(res as usize))
+                .or_else(|| super::super::vram::target_va_bytes(res as usize).map(|(p, _)| p))
+                .unwrap_or(0) as u64
+        } else {
+            0
+        };
+        super::super::tiny_uav_probe::note_uav_texture(slot.index, pc_res as usize, va, format, mip, first_slice, rd.MipLevels as u32, w, h, d, dim == 8);
+    }
+    let words = if no_uav {
+        note_coherent_image_no_uav_fallback();
+        crate::gpu::desc::ucl_image_for_view(slot.index, fmt, ty, w, h, d, 1)
+    } else {
+        crate::gpu::desc::ucl_image_for_uav_view(slot.index, fmt, ty, w, h, d, 1)
+    };
+    super::super::console_heap::write(&slot, &words);
+}
+
+#[cfg(test)]
+mod srv_tests;
+
+#[cfg(test)]
+mod uav_companion_srv_tests;
+
+#[cfg(test)]
+mod depth_uav_twin_tests;
+
+#[cfg(test)]
+mod view_at_key_tests;
+
+#[cfg(test)]
+mod view_at_tests;

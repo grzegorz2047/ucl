@@ -1,0 +1,742 @@
+//! Evicting exactly one generation, and the coordinator that has evicted pipelines built again.
+use super::*;
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(super) struct RestorationRetry { pub(super) token: EvictedBuildToken }
+
+#[allow(dead_code)]
+/// Private and unwired: composes exact eviction identity with one queue job and its strong result.
+pub(super) struct RestorationCoordinator<const E: usize, const R: usize> {
+    pub(super) evicted: EvictedBuildLedger<E>,
+    pub(super) receipts: Arc<RehydrateReceiptRegistry<R>>,
+    pub(super) admission: Mutex<()>,
+    pub(super) attempts: Mutex<Vec<Arc<RestorationAttempt>>>,
+    pressure_stats: Option<Arc<PipelinePressureCounters>>,
+    #[cfg(test)]
+    pub(super) captured: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    #[cfg(test)]
+    pub(super) before_rebuild: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    #[cfg(test)]
+    pub(super) before_classified_request: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+/// An exact ledger record installed on its build before native detachment can begin. Dropping an
+/// uncommitted preparation clears only that record and poisons its ledger slot; committing leaves
+/// both visible for a later restoration request.
+#[allow(dead_code)]
+pub(super) struct InstalledEviction<'a, const E: usize, const R: usize> {
+    coordinator: &'a RestorationCoordinator<E, R>,
+    build: Arc<Build>,
+    token: Option<EvictedBuildToken>,
+}
+
+#[allow(dead_code)]
+impl<const E: usize, const R: usize> InstalledEviction<'_, E, R> {
+    pub(super) fn token(&self) -> &EvictedBuildToken {
+        self.token.as_ref().expect("committed eviction preparation")
+    }
+
+    /// Consume only after exact generation revalidation and native detachment have succeeded.
+    pub(super) fn commit(mut self) -> EvictedBuildToken {
+        self.token.take().expect("committed eviction preparation")
+    }
+
+    fn cleanup(&mut self) {
+        let Some(token) = self.token.take() else { return };
+        let _ = self.build.clear_eviction_token(&token);
+        let _ = self.coordinator.evicted.finish(&token, EvictedBuildState::Poisoned);
+        let _ = self.coordinator.evicted.retire(&token);
+    }
+}
+
+impl<const E: usize, const R: usize> Drop for InstalledEviction<'_, E, R> {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+pub(super) struct ExactEvictionSnapshot {
+    pub(super) generation: NativeGeneration,
+    pub(super) last_use_frame: u64,
+    pub(super) completed_frame: u64,
+    pub(super) last_use_secs: u64,
+    pub(super) completed_secs: u64,
+}
+
+fn exact_eviction_snapshot(build: &Build, max_unpinned_refs: Option<usize>) -> Result<ExactEvictionSnapshot, EvictionPreflight> {
+    if !build.is_evictable() {
+        return Err(EvictionPreflight::Changed);
+    }
+    let done = build.done.lock().unwrap();
+    if !*done {
+        return Err(EvictionPreflight::Busy);
+    }
+    if build.owners.load(Ordering::Acquire) == 0 || build.orphan.load(Ordering::Acquire) {
+        return Err(EvictionPreflight::Released);
+    }
+    let Some(recipe) = build.recipe.as_ref() else { return Err(EvictionPreflight::Changed) };
+    let rebuild = recipe.0.rebuild.lock().unwrap();
+    if rebuild.active || rebuild.waiters != 0 {
+        return Err(EvictionPreflight::Busy);
+    }
+    let raw = build.real.load(Ordering::Acquire);
+    if raw == 0 {
+        return Err(EvictionPreflight::Changed);
+    }
+    let (generation, residency) = recipe.pin_with_residency(raw);
+    let Some(generation) = generation.filter(|_| residency == Residency::Resident) else {
+        return Err(EvictionPreflight::Changed);
+    };
+    // `slot.resident` + `generation` (+ `self.first` during revalidation) hold `max_refs`; more
+    // means a recorded or in-flight command list currently pins this native generation.
+    if let Some(max_refs) = max_unpinned_refs {
+        if Arc::strong_count(&generation.generation) > max_refs {
+            return Err(EvictionPreflight::Busy);
+        }
+    }
+    let last_use_frame = build.last_use_frame.load(Ordering::Relaxed);
+    let completed_frame = build.completed_frame.load(Ordering::Relaxed);
+    let last_use_secs = build.last_use_secs.load(Ordering::Relaxed);
+    let completed_secs = build.completed_secs.load(Ordering::Relaxed);
+    drop(rebuild);
+    drop(done);
+    Ok(ExactEvictionSnapshot { generation, last_use_frame, completed_frame, last_use_secs, completed_secs })
+}
+
+fn exact_eviction_snapshot_is_old_enough(
+    snapshot: &ExactEvictionSnapshot,
+    frame: u64,
+    now_secs: u64,
+    limits: EvictionSelectionLimits,
+    clock: EvictionClockPolicy,
+) -> bool {
+    candidate_is_old_enough(
+        frame,
+        now_secs,
+        snapshot.last_use_frame,
+        snapshot.completed_frame,
+        snapshot.last_use_secs,
+        snapshot.completed_secs,
+        limits,
+        clock,
+    )
+}
+
+pub(super) struct PreparedExactEviction<'a, const E: usize, const R: usize> {
+    // Fields drop in declaration order: clean the transient token while admission is still held.
+    pub(super) installed: InstalledEviction<'a, E, R>,
+    pub(super) _admission: std::sync::MutexGuard<'a, ()>,
+    pub(super) first: ExactEvictionSnapshot,
+    pub(super) frame: u64,
+    pub(super) now_secs: u64,
+    pub(super) limits: EvictionSelectionLimits,
+    pub(super) clock: EvictionClockPolicy,
+}
+
+#[allow(dead_code)]
+pub(super) struct DetachedExactEviction {
+    raw: Option<usize>,
+    pins: Option<[NativeGeneration; 2]>,
+    token: EvictedBuildToken,
+}
+
+#[allow(dead_code)]
+impl DetachedExactEviction {
+    pub(super) fn token(&self) -> &EvictedBuildToken { &self.token }
+
+    /// Native destruction may re-enter pipeline bookkeeping. The transaction returns every owner
+    /// so its caller can retire them only after releasing policy, admission, and state locks.
+    pub(super) fn retire(mut self) { self.release_owners(); }
+
+    pub(super) fn retire_pressure(mut self, counters: Arc<PipelinePressureCounters>) {
+        counters.publications_detached.fetch_add(1, Ordering::Relaxed);
+        if let Some(pins) = self.pins.as_ref() {
+            pins[0].generation.pressure_release.arm(counters.clone());
+        }
+        self.release_owners();
+        counters.policy_owner_retirements.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn release_owners(&mut self) {
+        drop(self.pins.take());
+        if let Some(raw) = self.raw.take() { release(raw) }
+    }
+}
+
+impl Drop for DetachedExactEviction {
+    fn drop(&mut self) { self.release_owners(); }
+}
+
+#[allow(dead_code)]
+pub(super) enum ExactDetachAttempt {
+    Aborted(EvictionPreflight, EvictionCandidate),
+    Detached(DetachedExactEviction),
+}
+
+fn prepare_exact_eviction_on<'a, const E: usize, const R: usize>(
+    build: &Arc<Build>,
+    frame: u64,
+    now_secs: u64,
+    limits: EvictionSelectionLimits,
+    clock: EvictionClockPolicy,
+    coordinator: &'a RestorationCoordinator<E, R>,
+) -> Result<PreparedExactEviction<'a, E, R>, EvictionPreflight> {
+    if !build.is_evictable() {
+        return Err(EvictionPreflight::Changed);
+    }
+    let admission = coordinator.admission.lock().unwrap();
+    if build.eviction_token().is_some() {
+        return Err(EvictionPreflight::Busy);
+    }
+    let first = exact_eviction_snapshot(build, clock.skip_pinned.then_some(2))?;
+    if !exact_eviction_snapshot_is_old_enough(&first, frame, now_secs, limits, clock) {
+        return Err(EvictionPreflight::Recent);
+    }
+    let Some(reservation) = coordinator.reserve_eviction(build, first.generation.ledger_identity()) else {
+        return Err(EvictionPreflight::LedgerFull);
+    };
+    let Some(token) = reservation.arm_detach() else { return Err(EvictionPreflight::Changed) };
+    if !build.install_eviction_token(&token) {
+        let _ = coordinator.evicted.finish(&token, EvictedBuildState::Poisoned);
+        let _ = coordinator.evicted.retire(&token);
+        return Err(EvictionPreflight::Busy);
+    }
+    let installed = InstalledEviction { coordinator, build: build.clone(), token: Some(token) };
+    Ok(PreparedExactEviction { installed, _admission: admission, first, frame, now_secs, limits, clock })
+}
+
+impl<const E: usize, const R: usize> PreparedExactEviction<'_, E, R> {
+    fn abort_after_revalidation(self) -> EvictionPreflight {
+        let result = match exact_eviction_snapshot(&self.installed.build, self.clock.skip_pinned.then_some(3)) {
+            Ok(second) if !self.first.generation.same(&second.generation) => EvictionPreflight::Changed,
+            Ok(second) if self.first.last_use_frame != second.last_use_frame
+                || self.first.completed_frame != second.completed_frame
+                || !exact_eviction_snapshot_is_old_enough(&second, self.frame, self.now_secs, self.limits, self.clock) => {
+                    EvictionPreflight::Recent
+                }
+            Ok(_) => EvictionPreflight::Prepared,
+            Err(result) => result,
+        };
+        drop(self);
+        result
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn commit_exact(self, after_final_timestamp: impl FnOnce()) -> Result<DetachedExactEviction, EvictionPreflight> {
+        let build = self.installed.build.clone();
+        let timestamp_claim = build.claim_eviction_timestamps();
+        let done = build.done.lock().unwrap();
+        if !build.is_evictable() { return Err(EvictionPreflight::Changed) }
+        if !*done { return Err(EvictionPreflight::Busy) }
+        if build.owners.load(Ordering::Acquire) == 0 || build.orphan.load(Ordering::Acquire) {
+            return Err(EvictionPreflight::Released);
+        }
+        let Some(recipe) = build.recipe.as_ref() else { return Err(EvictionPreflight::Changed) };
+        let rebuild = recipe.0.rebuild.lock().unwrap();
+        if rebuild.active || rebuild.waiters != 0 { return Err(EvictionPreflight::Busy) }
+        let raw = build.real.load(Ordering::Acquire);
+        let mut slot = recipe.0.generation.lock().unwrap();
+        if slot.residency != Residency::Resident || raw != self.first.generation.raw()
+            || slot.resident.as_ref().is_none_or(|generation| {
+                !Arc::ptr_eq(generation, &self.first.generation.generation)
+            }) {
+            return Err(EvictionPreflight::Changed);
+        }
+        if self.clock.skip_pinned
+            && slot.resident.as_ref().is_some_and(|g| Arc::strong_count(g) > 2)
+        {
+            return Err(EvictionPreflight::Busy);
+        }
+        let last_use_frame = build.last_use_frame.load(Ordering::Relaxed);
+        let completed_frame = build.completed_frame.load(Ordering::Relaxed);
+        let last_use_secs = build.last_use_secs.load(Ordering::Relaxed);
+        let completed_secs = build.completed_secs.load(Ordering::Relaxed);
+        let second = ExactEvictionSnapshot {
+            generation: self.first.generation.clone(),
+            last_use_frame,
+            completed_frame,
+            last_use_secs,
+            completed_secs,
+        };
+        if self.first.last_use_frame != last_use_frame
+            || self.first.completed_frame != completed_frame
+            || !exact_eviction_snapshot_is_old_enough(&second, self.frame, self.now_secs, self.limits, self.clock) {
+            return Err(EvictionPreflight::Recent);
+        }
+        after_final_timestamp();
+        let Some(detached) = slot.detach(raw) else { return Err(EvictionPreflight::Changed) };
+        recipe.0.resident_generation.store(0, Ordering::Release);
+        build.evicted_at_secs.store(self.now_secs, Ordering::Relaxed);
+        let old_raw = build.real.swap(0, Ordering::AcqRel);
+        debug_assert_eq!(old_raw, raw);
+        let token = self.installed.commit();
+        let first = self.first.generation;
+        let admission = self._admission;
+        drop(slot); drop(rebuild); drop(done); drop(timestamp_claim); drop(admission);
+        Ok(DetachedExactEviction {
+            raw: Some(old_raw),
+            pins: Some([first, NativeGeneration { generation: detached, recipe: Arc::downgrade(&recipe.0) }]),
+            token,
+        })
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn detach_exact_eviction_on<const E: usize, const R: usize>(
+    selected: SelectedEvictionCandidate, frame: u64, limits: EvictionSelectionLimits,
+    coordinator: &RestorationCoordinator<E, R>, after_install: impl FnOnce(),
+    after_final_timestamp: impl FnOnce(),
+) -> ExactDetachAttempt {
+    detach_exact_eviction_with_clock_on(
+        selected, frame, pressure_clock_secs(), limits, EvictionClockPolicy::default(),
+        coordinator, after_install, after_final_timestamp,
+    )
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(super) fn detach_exact_eviction_with_clock_on<const E: usize, const R: usize>(
+    selected: SelectedEvictionCandidate,
+    frame: u64,
+    now_secs: u64,
+    limits: EvictionSelectionLimits,
+    clock: EvictionClockPolicy,
+    coordinator: &RestorationCoordinator<E, R>,
+    after_install: impl FnOnce(),
+    after_final_timestamp: impl FnOnce(),
+) -> ExactDetachAttempt {
+    let prepared = match prepare_exact_eviction_on(
+        &selected.candidate.build, frame, now_secs, limits, clock, coordinator,
+    ) {
+        Ok(prepared) => prepared,
+        Err(result) => return ExactDetachAttempt::Aborted(result, selected.candidate),
+    };
+    after_install();
+    match prepared.commit_exact(after_final_timestamp) {
+        Ok(detached) => {
+            drop(selected.candidate);
+            ExactDetachAttempt::Detached(detached)
+        }
+        Err(result) => ExactDetachAttempt::Aborted(result, selected.candidate),
+    }
+}
+
+/// Exercise the exact production transaction through publication and revalidation, then always
+/// abort it. The admission lock prevents a restoration request from observing the transient
+/// `Evicted` record while the native pipeline remains resident.
+pub(super) fn preflight_exact_eviction_on<const E: usize, const R: usize>(
+    selected: &SelectedEvictionCandidate,
+    frame: u64,
+    limits: EvictionSelectionLimits,
+    coordinator: &RestorationCoordinator<E, R>,
+    after_install: impl FnOnce(),
+) -> EvictionPreflight {
+    preflight_exact_eviction_with_clock_on(
+        selected, frame, pressure_clock_secs(), limits, EvictionClockPolicy::default(),
+        coordinator, after_install,
+    )
+}
+
+pub(super) fn preflight_exact_eviction_with_clock_on<const E: usize, const R: usize>(
+    selected: &SelectedEvictionCandidate,
+    frame: u64,
+    now_secs: u64,
+    limits: EvictionSelectionLimits,
+    clock: EvictionClockPolicy,
+    coordinator: &RestorationCoordinator<E, R>,
+    after_install: impl FnOnce(),
+) -> EvictionPreflight {
+    let build = &selected.candidate.build;
+    let prepared = match prepare_exact_eviction_on(build, frame, now_secs, limits, clock, coordinator) {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
+    after_install();
+    prepared.abort_after_revalidation()
+}
+
+pub(super) struct RestorationAttempt {
+    pub(super) token: RehydrateAttemptToken,
+    pub(super) job: Mutex<Option<JobHandle>>,
+    submitted: Condvar,
+    foreground: AtomicBool,
+    outcome: Mutex<Option<RestorationOutcome>>,
+    pressure_stats: Option<Arc<PipelinePressureCounters>>,
+    pressure_reported: AtomicBool,
+}
+
+#[allow(dead_code)]
+enum RestorationOutcome {
+    Failed(RehydrateCompletion),
+    Succeeded(NativeGeneration),
+}
+
+impl RestorationAttempt {
+    fn report_terminal(&self, succeeded: bool) {
+        if self.pressure_reported.compare_exchange(
+            false, true, Ordering::AcqRel, Ordering::Acquire,
+        ).is_err() {
+            return;
+        }
+        if let Some(stats) = &self.pressure_stats {
+            let counter = if succeeded {
+                &stats.restoration_succeeded
+            } else {
+                &stats.restoration_failed
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn finish(&self, outcome: RestorationOutcome) {
+        let succeeded = matches!(outcome, RestorationOutcome::Succeeded(_));
+        let mut current = self.outcome.lock().unwrap();
+        if current.is_some() {
+            return;
+        }
+        *current = Some(outcome);
+        drop(current);
+        self.report_terminal(succeeded);
+    }
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(super) struct RestorationTicket<const R: usize> {
+    receipts: Arc<RehydrateReceiptRegistry<R>>,
+    attempt: Arc<RestorationAttempt>,
+}
+
+#[allow(dead_code)]
+pub(super) enum RestorationQueue<'a, const E: usize, const R: usize> {
+    Queued(RestorationQueued<'a, E, R>),
+    Existing,
+    Promoted,
+}
+
+#[allow(dead_code)]
+pub(super) struct RestorationQueued<'a, const E: usize, const R: usize> {
+    coordinator: &'a RestorationCoordinator<E, R>,
+    receipt: RehydrateQueuedReceipt<'a, R>,
+}
+
+#[allow(dead_code)]
+impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
+    pub(super) fn new(generation: u64) -> Option<Self> {
+        Self::new_with_pressure_stats(generation, None)
+    }
+
+    pub(super) fn new_with_pressure_stats(
+        generation: u64, pressure_stats: Option<Arc<PipelinePressureCounters>>,
+    ) -> Option<Self> {
+        Some(Self {
+            evicted: EvictedBuildLedger::new(generation)?,
+            receipts: Arc::new(RehydrateReceiptRegistry::new()?),
+            admission: Mutex::new(()),
+            attempts: Mutex::new(Vec::new()),
+            pressure_stats,
+            #[cfg(test)]
+            captured: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_rebuild: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_classified_request: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub(super) fn reserve_eviction<'a>(
+        &'a self, build: &Arc<Build>, native: LedgerNativeGeneration,
+    ) -> Option<EvictedBuildReservation<'a, E>> {
+        self.evicted.reserve(build, native)
+    }
+
+    /// Arm the exact ledger record, then publish it on the build. A future eviction path must
+    /// perform its state-chain revalidation and detach only while holding the returned guard.
+    pub(super) fn install_eviction<'a>(
+        &'a self, build: &Arc<Build>, native: LedgerNativeGeneration,
+    ) -> Option<InstalledEviction<'a, E, R>> {
+        let token = self.reserve_eviction(build, native)?.arm_detach()?;
+        if !build.install_eviction_token(&token) {
+            let _ = self.evicted.finish(&token, EvictedBuildState::Poisoned);
+            let _ = self.evicted.retire(&token);
+            return None;
+        }
+        Some(InstalledEviction { coordinator: self, build: build.clone(), token: Some(token) })
+    }
+
+    pub(super) fn refuse_rehydrate(&self, evicted: &EvictedBuildToken) -> bool {
+        let _admission = self.admission.lock().unwrap();
+        match self.receipts.reserve_unique(evicted, true) {
+            Ok(Some(reservation)) => reservation.refused().is_some(),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
+    pub(super) fn queue_rehydrate(
+        &self, evicted: &EvictedBuildToken, priority: RehydratePriority, background_ready: bool,
+    ) -> Option<RestorationQueue<'_, E, R>> {
+        let _admission = self.admission.lock().unwrap();
+        let allow_new = priority == RehydratePriority::Foreground || background_ready;
+        let reservation = match self.receipts.reserve_unique(evicted, allow_new) {
+            Err(record) => {
+                if !record.state.terminal() && priority == RehydratePriority::Foreground
+                    && record.priority != RehydratePriority::Foreground {
+                    return self.receipts.promote(&record.token).then_some(RestorationQueue::Promoted);
+                }
+                return Some(RestorationQueue::Existing);
+            }
+            Ok(Some(reservation)) => reservation,
+            Ok(None) => return None,
+        };
+        let (_, receipt) = reservation.accepted(priority)?;
+        if !self.evicted.rehydrate_queued(evicted) {
+            drop(receipt);
+            return None;
+        }
+        Some(RestorationQueue::Queued(RestorationQueued { coordinator: self, receipt }))
+    }
+
+    /// Snapshot receipt state first, then mutate the exact eviction record, then retire the
+    /// receipt. No two policy locks overlap, and a stale token can never touch a reused slot.
+    pub(super) fn reconcile(&self, limit: usize) -> usize {
+        let attempts = self.attempts.lock().unwrap().clone();
+        for attempt in &attempts {
+            if attempt.outcome.lock().unwrap().is_some() { continue }
+            let status = attempt.job.lock().unwrap().as_ref().map(JobHandle::status);
+            let completion = match status {
+                Some(JobStatus::Cancelled) => Some(RehydrateCompletion::Cancelled),
+                Some(JobStatus::Panicked) => Some(RehydrateCompletion::Panicked),
+                _ => None,
+            };
+            if let Some(completion) = completion {
+                if self.receipts.publish(&attempt.token, completion) {
+                    attempt.report_terminal(false);
+                }
+            }
+        }
+        let records = self.receipts.records(limit);
+        let mut reconciled = 0;
+        for record in records.into_iter().filter(|record| record.state.terminal()) {
+            if let Some(attempt) = attempts.iter().find(|attempt| attempt.token.exact(&record.token)) {
+                attempt.report_terminal(matches!(record.state, RehydrateCompletion::Succeeded { .. }));
+            }
+            let token = &record.token.evicted;
+            let ok = match record.state {
+                RehydrateCompletion::Refused => self.evicted.rehydrate_retry(token)
+                    || self.evicted.state(token) == Some(EvictedBuildState::Evicted),
+                RehydrateCompletion::Cancelled | RehydrateCompletion::Panicked | RehydrateCompletion::BuildFailed => {
+                    self.evicted.rehydrate_retry(token) || self.evicted.state(token) == Some(EvictedBuildState::Evicted)
+                }
+                RehydrateCompletion::Released => self.evicted.finish(token, EvictedBuildState::Released)
+                    || self.evicted.state(token) == Some(EvictedBuildState::Released),
+                RehydrateCompletion::Succeeded { .. } => self.evicted.finish(token, EvictedBuildState::Restored)
+                    || self.evicted.state(token) == Some(EvictedBuildState::Restored),
+                _ => false,
+            };
+            if !ok && self.evicted.state(token).is_some_and(|state| !state.terminal()) {
+                let _ = self.evicted.finish(token, EvictedBuildState::Poisoned);
+            }
+            if self.receipts.retire(&record.token) { reconciled += 1 }
+            // Receipt, build, and ledger locks never overlap. Exact matching makes this safe
+            // after address or bounded-slot reuse, and retryable failures remain nonterminal.
+            if self.evicted.state(token).is_some_and(EvictedBuildState::terminal) {
+                if let Some(build) = token.build.upgrade() {
+                    let _ = build.clear_eviction_token(token);
+                }
+                let _ = self.evicted.retire(token);
+            }
+        }
+        let removed = {
+            let mut attempts = self.attempts.lock().unwrap();
+            let (active, removed) = std::mem::take(&mut *attempts).into_iter().partition(|attempt| {
+                attempt.outcome.lock().unwrap().is_none()
+                    && attempt.job.lock().unwrap().as_ref().is_none_or(|job| {
+                        matches!(job.status(), JobStatus::Queued | JobStatus::Running)
+                    })
+            });
+            *attempts = active;
+            removed
+        };
+        drop(removed); // NativeGeneration/COM destruction can re-enter pipeline bookkeeping.
+        reconciled
+    }
+
+    pub(super) fn retries(&self, limit: usize) -> Vec<RestorationRetry> {
+        let _admission = self.admission.lock().unwrap();
+        self.evicted.records(limit).into_iter().filter_map(|record| {
+            (record.state == EvictedBuildState::Evicted).then_some(RestorationRetry { token: record.token })
+        }).collect()
+    }
+
+    /// Private queue seam for a later bind integration. Submission never invokes the work inline;
+    /// foreground demand uses the normal worker band, while an exact queued background attempt is
+    /// promoted through its retained `JobHandle`.
+    pub(super) fn request_exact_on(
+        &self, evicted: &EvictedBuildToken, priority: RehydratePriority, q: &BuildQueue,
+    ) -> Option<RestorationTicket<R>> {
+        let build = evicted.build.upgrade()?;
+        let admission = self.admission.lock().unwrap();
+        if let Some(attempt) = self.attempts.lock().unwrap().iter()
+            .find(|attempt| attempt.token.evicted.exact(evicted)).cloned() {
+            drop(admission);
+            if priority == RehydratePriority::Foreground {
+                attempt.foreground.store(true, Ordering::Release);
+                if let Some(job) = attempt.job.lock().unwrap().as_ref() {
+                    let _ = job.promote(Priority::Foreground);
+                }
+                let _ = self.receipts.promote(&attempt.token);
+            }
+            return Some(RestorationTicket { receipts: self.receipts.clone(), attempt });
+        }
+        let receipt = match self.receipts.reserve_unique(evicted, true) {
+            Ok(Some(receipt)) => receipt,
+            Err(_) => return None,
+            Ok(None) => return None,
+        };
+        let token = receipt.accepted_token(priority)?;
+        if let Some(stats) = &self.pressure_stats {
+            stats.restoration_attempts.fetch_add(1, Ordering::Relaxed);
+            let evicted_at = build.evicted_at_secs.load(Ordering::Relaxed);
+            let now_s = pressure_clock_secs();
+            if evicted_at > 0 && now_s.saturating_sub(evicted_at) <= REHYDRATE_QUICK_MISS_WINDOW_SECS {
+                stats.rehydrate_quick_misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let attempt = Arc::new(RestorationAttempt {
+            token: token.clone(), job: Mutex::new(None), submitted: Condvar::new(),
+            foreground: AtomicBool::new(priority == RehydratePriority::Foreground), outcome: Mutex::new(None),
+            pressure_stats: self.pressure_stats.clone(), pressure_reported: AtomicBool::new(false),
+        });
+        self.attempts.lock().unwrap().push(attempt.clone());
+        drop(admission);
+        if !self.evicted.rehydrate_queued(evicted) {
+            let _ = self.receipts.publish(&token, RehydrateCompletion::Cancelled);
+            attempt.finish(RestorationOutcome::Failed(RehydrateCompletion::Cancelled));
+            attempt.submitted.notify_all();
+            return Some(RestorationTicket { receipts: self.receipts.clone(), attempt });
+        }
+        let reservation = match reserve_rehydrate_on(&build) {
+            Ok(reservation) => reservation,
+            Err(result) => {
+                let completion = if result == RehydrateRequest::Abandoned {
+                    RehydrateCompletion::Released
+                } else {
+                    RehydrateCompletion::Cancelled
+                };
+                let _ = self.receipts.publish(&token, completion);
+                attempt.finish(RestorationOutcome::Failed(completion));
+                attempt.submitted.notify_all();
+                return Some(RestorationTicket { receipts: self.receipts.clone(), attempt });
+            }
+        };
+        let worker_attempt = attempt.clone();
+        let receipts = self.receipts.clone();
+        let queued_build = build.clone();
+        #[cfg(test)]
+        let captured = self.captured.clone();
+        #[cfg(test)]
+        let before_rebuild = self.before_rebuild.clone();
+        let queue_priority = if attempt.foreground.load(Ordering::Acquire) {
+            Priority::Foreground
+        } else {
+            Priority::Speculative
+        };
+        let job = q.submit(queue_priority, Box::new(move || {
+            #[cfg(test)]
+            let before_rebuild = before_rebuild.lock().unwrap().take();
+            #[cfg(test)]
+            if let Some(before_rebuild) = before_rebuild { before_rebuild() }
+            let recipe = reservation.recipe.clone();
+            let (result, proof) = rebuild_reserved_pinned(&queued_build, &recipe, Some(&token));
+            drop(reservation);
+            #[cfg(test)]
+            let captured = captured.lock().unwrap().take();
+            #[cfg(test)]
+            if let Some(captured) = captured { captured() }
+            let outcome = match (result, proof) {
+                (RebuildResult::Published { .. }, Some(proof)) => {
+                    let pin = proof.pin();
+                    if receipts.publish_success(&token, &proof) { RestorationOutcome::Succeeded(pin) }
+                    else { RestorationOutcome::Failed(RehydrateCompletion::Released) }
+                }
+                (RebuildResult::Published { .. }, None) => RestorationOutcome::Failed(RehydrateCompletion::BuildFailed),
+                (RebuildResult::Failed, _) => RestorationOutcome::Failed(RehydrateCompletion::BuildFailed),
+                (RebuildResult::Abandoned, _) => RestorationOutcome::Failed(RehydrateCompletion::Released),
+                (RebuildResult::NotReady, _) => RestorationOutcome::Failed(RehydrateCompletion::Cancelled),
+            };
+            if let RestorationOutcome::Failed(completion) = &outcome {
+                let _ = receipts.publish(&token, *completion);
+            }
+            worker_attempt.finish(outcome);
+        }));
+        match job {
+            Some(job) => {
+                *attempt.job.lock().unwrap() = Some(job.clone());
+                if attempt.foreground.load(Ordering::Acquire) { let _ = job.promote(Priority::Foreground); }
+                attempt.submitted.notify_all();
+            }
+            None => {
+                let _ = self.receipts.publish(&attempt.token, RehydrateCompletion::Refused);
+                attempt.finish(RestorationOutcome::Failed(RehydrateCompletion::Refused));
+                attempt.submitted.notify_all();
+            }
+        }
+        Some(RestorationTicket { receipts: self.receipts.clone(), attempt })
+    }
+
+    pub(super) fn request_foreground(&self, evicted: &EvictedBuildToken) -> Option<RestorationTicket<R>> {
+        if !start_normal_workers() { return None }
+        self.request_exact_on(evicted, RehydratePriority::Foreground, queue())
+    }
+}
+
+#[allow(dead_code)]
+impl<const R: usize> RestorationTicket<R> {
+    pub(super) fn token(&self) -> &RehydrateAttemptToken { &self.attempt.token }
+
+    /// Waits only on this queue job, with no Build, recipe, ledger, list, or coordinator lock.
+    pub(super) fn wait_and_take_pin(&self) -> Result<NativeGeneration, RehydrateCompletion> {
+        let waiting = self.attempt.outcome.lock().unwrap().is_none();
+        let _pipeline_wait = waiting.then(|| crate::stall::span(crate::stall::StallKind::PipelineWait)).flatten();
+        let _restoration_wait = waiting.then(|| crate::stall::span(crate::stall::StallKind::PipelineRestoreWait)).flatten();
+        let mut job = self.attempt.job.lock().unwrap();
+        while job.is_none() && self.attempt.outcome.lock().unwrap().is_none() {
+            job = self.attempt.submitted.wait(job).unwrap();
+        }
+        let queued = job.clone();
+        drop(job);
+        let status = queued.map(|job| {
+            // (one of the title's threads: ahead of what a submit will wait for)
+            let _ = job.promote(Priority::Blocking);
+            job.wait()
+        });
+        let outcome = self.attempt.outcome.lock().unwrap();
+        match outcome.as_ref() {
+            Some(RestorationOutcome::Succeeded(pin)) => Ok(pin.clone()),
+            Some(RestorationOutcome::Failed(completion)) => Err(*completion),
+            None => {
+                let completion = match status {
+                    Some(JobStatus::Panicked) => RehydrateCompletion::Panicked,
+                    Some(JobStatus::Cancelled) => RehydrateCompletion::Cancelled,
+                    _ => RehydrateCompletion::Cancelled,
+                };
+                drop(outcome);
+                if self.receipts.publish(&self.attempt.token, completion) {
+                    self.attempt.report_terminal(false);
+                }
+                Err(completion)
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<const E: usize, const R: usize> RestorationQueued<'_, E, R> {
+    fn token(&self) -> &RehydrateAttemptToken { &self.receipt.token }
+    pub(super) fn replacement(&self, build: &Arc<Build>, replacement: &NativeGeneration) -> Option<rehydrate_success::Proof> {
+        self.receipt.replacement(build, replacement)
+    }
+    fn promote(&self) -> bool { self.coordinator.receipts.promote(&self.receipt.token) }
+    pub(super) fn complete(self, completion: RehydrateCompletion) -> bool { self.receipt.complete(completion) }
+    pub(super) fn complete_success(self, proof: rehydrate_success::Proof) -> bool { self.receipt.complete_success(proof) }
+}

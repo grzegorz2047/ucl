@@ -1,0 +1,332 @@
+//! Mesh pipelines from console shaders: the build from a stream, its record for the preparation, and replaying that.
+use super::*;
+
+/// Keep the source states the mesh translator will use again during preparation.
+pub(super) unsafe fn record_mesh_stream(stream: &[u8]) -> Option<Vec<u8>> {
+    let subs = stream_subobjects(stream)?;
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+    let mut layout = Vec::with_capacity(subs.len());
+    let (mut ms, mut amplification, mut ps) = (None, None, None);
+    let mut depth_bounds = false;
+    let (mut seen, mut size) = (0u32, 0usize);
+
+    fn value<T: Copy>(payload: &[u8]) -> Option<T> {
+        (payload.len() == std::mem::size_of::<T>()).then(|| unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) })
+    }
+
+    for (ty, payload) in subs {
+        let (_, align) = super::super::null::subobject_payload(ty)?;
+        size += (align + payload.len() + 7) & !7;
+        let bit = 1u32 << ty;
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
+        match ty {
+            0 => {} // The translator supplies its own root signature.
+            19 => continue, // The title's cache blob is never an input to translation.
+            24 | 25 if payload.iter().all(|&b| b == 0) => continue,
+            1..=5 if payload.iter().all(|&b| b == 0) => {}
+            2 => ps = Some(payload_shader(payload)?),
+            24 => amplification = Some(payload_shader(payload)?),
+            25 => ms = Some(payload_shader(payload)?),
+            8 => desc.BlendState = value(payload)?,
+            9 => desc.SampleMask = value(payload)?,
+            10 => desc.RasterizerState = value(payload)?,
+            11 => desc.DepthStencilState = value(payload)?,
+            12 if value::<D3D12_INPUT_LAYOUT_DESC>(payload).is_some_and(|d| d.NumElements == 0 && d.pInputElementDescs.is_null()) => {}
+            21 => {
+                let d = value::<D3D12_DEPTH_STENCIL_DESC1>(payload)?;
+                depth_bounds = d.DepthBoundsTestEnable.as_bool();
+                desc.DepthStencilState = D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: d.DepthEnable, DepthWriteMask: d.DepthWriteMask, DepthFunc: d.DepthFunc,
+                    StencilEnable: d.StencilEnable, StencilReadMask: d.StencilReadMask, StencilWriteMask: d.StencilWriteMask,
+                    FrontFace: d.FrontFace, BackFace: d.BackFace,
+                };
+            }
+            13 => desc.IBStripCutValue = value(payload)?,
+            14 => desc.PrimitiveTopologyType = value(payload)?,
+            15 => {
+                let rt: D3D12_RT_FORMAT_ARRAY = value(payload)?;
+                if rt.NumRenderTargets > 8 {
+                    return None;
+                }
+                desc.NumRenderTargets = rt.NumRenderTargets;
+                desc.RTVFormats = rt.RTFormats;
+            }
+            16 => desc.DSVFormat = value(payload)?,
+            17 => desc.SampleDesc = value(payload)?,
+            18 => desc.NodeMask = value(payload)?,
+            20 => desc.Flags = value(payload)?,
+            _ => return None,
+        }
+        layout.push(ty);
+    }
+    if size != stream.len() || (ms.is_some() && amplification.is_some()) {
+        return None;
+    }
+    let ms = ms.or(amplification)?;
+    if !crate::gpu::xbox::parse(ms).is_some_and(|shader| shader.stage == "MS") {
+        return None;
+    }
+    let shaders = [shader_key(ms), ps.map_or(0, shader_key)];
+    let key = shader_set_key(std::iter::once(ms).chain(ps));
+    super::super::gfx_records::encode_mesh(key, shaders, &layout, &desc, depth_bounds)
+}
+
+/// Build both recorded mesh passes on the adopted device from `prepare_device`.
+///
+/// # Safety
+/// `device` must be the live adopted device returned from `prepare_device`.
+pub(crate) unsafe fn replay_mesh_record(
+    device: usize,
+    record: &super::super::gfx_records::MeshRecord,
+    shaders: [Option<&[u8]>; 2],
+) -> Result<(), String> {
+    let [Some(ms), ps] = shaders else { return Err("mesh shader missing from the job".into()) };
+    if record.shaders != [shader_key(ms), ps.map_or(0, shader_key)] ||
+        record.key != shader_set_key(std::iter::once(ms).chain(ps))
+    {
+        return Err("mesh shaders do not match the recorded keys".into());
+    }
+
+    let d = record.state();
+    let mut stream = StreamOut::default();
+    for &ty in &record.layout {
+        let subobject = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(ty as i32);
+        match ty {
+            0 => stream.put(subobject, &std::ptr::null::<c_void>()),
+            2 => match ps {
+                Some(bytes) => stream.shader(subobject, bytes),
+                None => stream.put(subobject, &D3D12_SHADER_BYTECODE::default()),
+            },
+            1 | 3..=5 => stream.put(subobject, &D3D12_SHADER_BYTECODE::default()),
+            24 | 25 => stream.shader(subobject, ms),
+            8 => stream.put(subobject, &d.BlendState),
+            9 => stream.put(subobject, &d.SampleMask),
+            10 => stream.put(subobject, &d.RasterizerState),
+            11 => stream.put(subobject, &d.DepthStencilState),
+            12 => stream.put(subobject, &D3D12_INPUT_LAYOUT_DESC::default()),
+            21 => stream.put(subobject, &super::super::gfx_records::depth_stencil1(&d.DepthStencilState, record.depth_bounds)),
+            13 => stream.put(subobject, &d.IBStripCutValue),
+            14 => stream.put(subobject, &d.PrimitiveTopologyType),
+            15 => stream.put(subobject, &D3D12_RT_FORMAT_ARRAY { RTFormats: d.RTVFormats, NumRenderTargets: d.NumRenderTargets }),
+            16 => stream.put(subobject, &d.DSVFormat),
+            17 => stream.put(subobject, &d.SampleDesc),
+            18 => stream.put(subobject, &d.NodeMask),
+            20 => stream.put(subobject, &d.Flags),
+            _ => return Err(format!("unsupported mesh subobject {ty}")),
+        }
+    }
+    let desc = [stream.0.len(), stream.0.as_ptr() as usize];
+    let mut out = std::ptr::null_mut();
+    let hr = unsafe {
+        translated_mesh_stream(device as *mut c_void, desc.as_ptr().cast(), &pc_iid(Kind::PipelineState), &mut out)
+    };
+    if !out.is_null() {
+        forget_pso(out as usize);
+    }
+    super::super::pso_async::release(out as usize);
+    match hr {
+        Some(hr) if hr >= 0 && !out.is_null() => Ok(()),
+        Some(hr) => Err(format!("mesh pipeline replay failed ({hr:#x})")),
+        None => Err("mesh pipeline record could not be translated".into()),
+    }
+}
+
+/// The mesh and amplification shaders of a stream, as UCL translates them: a console MS
+/// container in the AS slot with no MS subobject (a retail game's minimap pipelines) is the
+/// mesh shader it says it is. It used to be refused – translated, the title rendered nothing
+/// from then on, which was the translated mesh shaders failing their output budget (ms_6_6),
+/// not the slot. With the chunk budget fixed they translate and the title keeps rendering.
+/// Returns (MS to translate, AS left): the moved shader is not an AS any more.
+fn mesh_shader_slots<'a>(ms_slot: Option<&'a [u8]>, as_slot: Option<&'a [u8]>) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
+    use crate::gpu::recomp::pso::is_console;
+    match (ms_slot, as_slot) {
+        (None, Some(a)) if is_console(a) && crate::gpu::xbox::parse(a).is_some_and(|sh| sh.stage == "MS") => (Some(a), None),
+        (ms, a) => (ms, a),
+    }
+}
+
+/// CreatePipelineState with a console MS: Some(hr) when it was a console mesh pipeline
+/// (translated, or E_INVALIDARG – console bytecode must not reach the driver).
+pub(super) unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
+    with_switch_fallback(|| translated_mesh_stream_once(this, desc, riid, ppv))
+}
+
+unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
+    use crate::gpu::recomp::pso::{console_mesh, is_console};
+    if !crate::gpu::shader::readable(desc as usize, 16) {
+        return None;
+    }
+    let (size, base) = (*(desc as *const usize), *((desc as usize + 8) as *const usize));
+    if !crate::gpu::shader::readable(base, size) {
+        return None;
+    }
+    let subs = stream_subobjects(std::slice::from_raw_parts(base as *const u8, size))?;
+    let as_slot = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0 as u32).and_then(|s| payload_shader(s.1));
+    let ms_slot = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32).and_then(|s| payload_shader(s.1));
+    // a console MS in the AS slot with no MS subobject: moved, and translated when first
+    // bound (below), not on the title's thread for each of tens of thousands
+    let moved = ms_slot.is_none();
+    let (ms, as_slot) = mesh_shader_slots(ms_slot, as_slot);
+    let Some(ms) = ms else { return None };
+    if !is_console(ms) {
+        return None;
+    }
+    if let Some(a) = as_slot {
+        let types: Vec<u32> = subs.iter().map(|s| s.0).collect();
+        note_translation_error(format!(
+            "mesh pipeline with AS {:016x} (MS {:016x}) – not supported yet; subobjects {types:?}",
+            crate::gpu::shader::fnv64(a),
+            crate::gpu::shader::fnv64(ms)
+        ));
+        return Some(E_INVALIDARG);
+    }
+    // made when first bound (`pso_async::lazy`): not even translated now. A moved MS too: the
+    // title creates tens of thousands of these during boot and uses few; translating each on
+    // the calling thread delayed the intro by seconds (NVIDIA) or past a minute (AMD wave64,
+    // the split path). The attempt defers, `go_background` hands the title a stand-in and the
+    // worker (or the bind) runs this path again outside cached-only.
+    if super::super::pso_async::lazy() && crate::gpu::recomp::dxc::defer() {
+        return None;
+    }
+    if moved {
+        let n = AS_SLOT_MS.fetch_add(1, Ordering::Relaxed);
+        if n < 5 || n % 1000 == 0 {
+            crate::xlog_info!("D3D12.X: mesh pipeline with its MS {:016x} in the AS slot – translated as MS (#{})", crate::gpu::shader::fnv64(ms), n + 1);
+        }
+    }
+    let ps = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS.0 as u32).and_then(|s| payload_shader(s.1));
+    let console_ps = ps;
+    let (rt_count, rt_formats) = stream_rt_formats(&subs);
+    let rt32 = rt32_mask_d3d12(rt_count, &rt_formats);
+    if let Some(p) = console_ps.filter(|p| is_console(p)) {
+        super::gfx_export_audit::audit_console_ps(p, rt_count, &rt_formats);
+    }
+    let (tp, (ps, ps_samplers)) = match (console_mesh(ms, ps, wave32_only(this), two_pass_draw(this)), two_pass_ps(ps, graphics_wave32(this), rt32)) {
+        (Ok(tp), Ok(ps)) => (tp, ps),
+        (Err(e), _) => {
+            note_translation_error(format!("MS: {e}"));
+            return Some(E_INVALIDARG);
+        }
+        (_, Err(e)) => {
+            note_translation_error(e);
+            return Some(E_INVALIDARG);
+        }
+    };
+    let Some(rs) = abi_rs_for(this, &ps_samplers) else { return Some(E_INVALIDARG) };
+    let ps = match ps {
+        Some(_) if two_pass_trivial_ps() => match crate::gpu::recomp::dxc::compile_cached(TRIVIAL_PS, "main", "ps_6_6") {
+            Ok((dxil, _)) => Some(dxil),
+            Err(e) => {
+                note_translation_error(format!("trivial PS: {e}"));
+                return Some(E_INVALIDARG);
+            }
+        },
+        ps => ps,
+    };
+    // the title's state (blend, rasteriser, depth, formats …) with UCL's RS and shaders
+    let mut out = two_pass_mesh_stream(rs, tp.draw, &tp.ms, ps.as_deref());
+    note_two_pass_view_instancing(&subs, &tp.record);
+    for (ty, payload) in &subs {
+        // (UCL_TWO_PASS_NO_VIEW_INSTANCING: the title's view instancing left out, a diagnostic)
+        let skip = two_pass_drops(*ty, tp.draw) || (*ty == 22 && two_pass_no_view_instancing());
+        if !skip {
+            let (_, palign) = super::super::null::subobject_payload(*ty).unwrap_or((0, 4));
+            // BLEND: clear BlendEnable / LogicOpEnable on integer render targets (PC D3D12 rejects them)
+            if *ty == 8 && payload.len() >= std::mem::size_of::<D3D12_BLEND_DESC>() {
+                let mut blend: D3D12_BLEND_DESC = std::ptr::read_unaligned(payload.as_ptr() as *const D3D12_BLEND_DESC);
+                sanitize_integer_rt_blend(&mut blend, rt_count, &rt_formats, logic_op_supported());
+                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
+                continue;
+            }
+            // RENDER_TARGET_FORMATS, DEPTH_STENCIL_FORMAT: the console's formats as the PC's
+            if (*ty == 15 && payload.len() >= 32) || (*ty == 16 && payload.len() >= 4) {
+                let mut p = payload.to_vec();
+                for k in 0..if *ty == 15 { 8 } else { 1 } {
+                    let f = if *ty == 15 {
+                        super::super::device_x::pc_target_format(u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))
+                    } else {
+                        super::super::device_x::pc_view_format(u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))
+                    };
+                    p[4 * k..4 * k + 4].copy_from_slice(&f.to_le_bytes());
+                }
+                out.raw(*ty, &p, palign == 8);
+                continue;
+            }
+            out.raw(*ty, payload, palign == 8);
+        }
+    }
+    let node_mask = stream_node_mask(&subs);
+    let views = view_instance_count(&subs);
+    let hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, node_mask, "MS", riid, ppv);
+    if hr >= 0 {
+        super::super::dred::label(*ppv as usize, &[("ms", Some(ms)), ("ps", console_ps)]);
+        name_two_pass_compute(*ppv as usize);
+        // (always: a hang report names a two-pass draw's shaders, and there are few of these)
+        PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(ms), console_ps.map_or(0, crate::gpu::shader::fnv64)));
+        TWO_PASS_VIEWS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, views);
+    }
+    Some(hr)
+}
+
+/// A console MS container in the stream's AS subobject and no MS subobject (`mesh_shader_slots`).
+pub(super) unsafe fn console_ms_in_as_slot(subs: &[(u32, &[u8])]) -> bool {
+    let shader = |ty: i32| subs.iter().find(|s| s.0 == ty as u32).and_then(|s| payload_shader(s.1));
+    shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0).is_none()
+        && shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0).is_some_and(|a| crate::gpu::recomp::pso::is_console(a) && crate::gpu::xbox::parse(a).is_some_and(|sh| sh.stage == "MS"))
+}
+
+/// `UCL_DUMP_TARGETS`: a pipeline stream with a console mesh shader (`translated_mesh_stream`)
+/// is noted with its MS and PS, render target 0's blend and the formats, as a graphics desc is
+/// (`note_pipeline_for_dump`): without it a dumped target drawn by mesh pipelines lists them as
+/// "not known" and their pixel shaders are not written.
+pub(super) unsafe fn note_mesh_stream_for_dump(desc: *const c_void, ppv: *mut *mut c_void, hr: HRESULT) {
+    if !super::super::targets::enabled() || hr < 0 || ppv.is_null() || (*ppv).is_null() || !crate::gpu::shader::readable(desc as usize, 16) {
+        return;
+    }
+    let (size, base) = (*(desc as *const usize), *((desc as usize + 8) as *const usize));
+    if !crate::gpu::shader::readable(base, size) {
+        return;
+    }
+    let subs = known_subobjects(std::slice::from_raw_parts(base as *const u8, size));
+    if let Some(m) = mesh_stream_for_dump(&subs) {
+        super::super::targets::note_pipeline(*ppv as usize, &m.stages, &m.blend, &m.formats, false);
+    }
+}
+
+/// What `note_mesh_stream_for_dump` notes of a stream's subobjects: its MS (also from the AS
+/// slot, `mesh_shader_slots`) and PS if the MS is a console one, render target 0's blend and
+/// the render target formats.
+struct MeshStreamForDump<'a> {
+    stages: Vec<(&'static str, &'a [u8])>,
+    blend: D3D12_RENDER_TARGET_BLEND_DESC,
+    formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>,
+}
+
+unsafe fn mesh_stream_for_dump<'a>(subs: &[(u32, &'a [u8])]) -> Option<MeshStreamForDump<'a>> {
+    let shader = |ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE| subs.iter().find(|s| s.0 == ty.0 as u32).and_then(|s| payload_shader(s.1));
+    let (ms, _) = mesh_shader_slots(shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS), shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS));
+    let ms = ms.filter(|ms| crate::gpu::recomp::pso::is_console(ms))?;
+    let mut stages = vec![("ms", ms)];
+    if let Some(ps) = shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) {
+        stages.push(("ps", ps));
+    }
+    let payload = |ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE| subs.iter().find(|s| s.0 == ty.0 as u32).map(|s| s.1);
+    let blend = payload(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND)
+        .filter(|p| p.len() >= std::mem::size_of::<D3D12_BLEND_DESC>())
+        .map(|p| std::ptr::read_unaligned(p.as_ptr() as *const D3D12_BLEND_DESC).RenderTarget[0])
+        .unwrap_or_default();
+    let formats = payload(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS)
+        .filter(|p| p.len() >= std::mem::size_of::<D3D12_RT_FORMAT_ARRAY>())
+        .map(|p| {
+            let rt = std::ptr::read_unaligned(p.as_ptr() as *const D3D12_RT_FORMAT_ARRAY);
+            rt.RTFormats[..rt.NumRenderTargets.min(8) as usize].to_vec()
+        })
+        .unwrap_or_default();
+    Some(MeshStreamForDump { stages, blend, formats })
+}
+
+#[cfg(test)]
+mod mesh_slot_tests;

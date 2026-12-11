@@ -1,0 +1,480 @@
+//! Console descriptor heap table, allocation, lifecycle, slot lookup, and exact-generation view-slot leases.
+
+use super::*;
+
+/// bytes of a CBV/SRV/UAV slot (T# / V#) and of a sampler slot (S#)
+pub const SLOT: u32 = 32;
+pub const SAMPLER_SLOT: u32 = 16;
+
+/// Whose memory a heap's slots are in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Memory {
+    /// a sparse VRAM allocation in window 0
+    Sparse,
+    /// committed system RAM
+    Uma,
+    /// the title's (its allocation hook gave it: `kernelx::runtime_alloc`)
+    Title,
+}
+
+pub(super) struct Heap {
+    pub(super) generation: u64,
+    pub(super) obj: usize,
+    pub(super) shadow: usize,
+    pub(super) n: u32,
+    pub(super) pc_cpu: u64,
+    /// 0: not shader visible
+    pub(super) pc_gpu: u64,
+    pub(super) inc: u32,
+    pub(super) sampler: bool,
+    /// views in the shared heap: the index there of each page's first SRV (`UNMAPPED`: the
+    /// page has no place yet); empty: the heap's views are not in the shared heap
+    pub(super) pages: Vec<u32>,
+    /// views in the shared heap: each page's own descriptors (None: no slot of it was used yet);
+    /// empty: they lie one after the other from `pc_cpu`
+    pub(super) own: Vec<Option<std::sync::Arc<own::Page>>>,
+    /// shader visible as the title made it
+    pub(super) visible: bool,
+    pub(super) memory: Memory,
+}
+
+impl Heap {
+    pub(super) fn slot_bytes(&self) -> u32 {
+        if self.sampler {
+            SAMPLER_SLOT
+        } else {
+            SLOT
+        }
+    }
+
+    /// CPU handle of the SRV (the UAV is the next one) or sampler of slot `k` outside the shared heap.
+    pub(super) fn own_cpu(&self, k: u32) -> u64 {
+        if self.own.is_empty() {
+            return self.pc_cpu + (if self.sampler { 1 } else { 2 }) * k as u64 * self.inc as u64;
+        }
+        // (0: the page has none yet, `slot` gives it some)
+        self.own.get((k / PAGE_SLOTS) as usize).and_then(|p| p.as_ref()).map_or(0, |p| p.cpu() + 2 * (k % PAGE_SLOTS) as u64 * self.inc as u64)
+    }
+
+    /// The page of slot `k` gets its own descriptors if it has none yet. False: none are ready
+    /// (`own::refill`, with no lock held, makes some).
+    fn want_own(&mut self, k: u32) -> bool {
+        if let Some(p @ None) = self.own.get_mut((k / PAGE_SLOTS) as usize) {
+            *p = own::take();
+            return p.is_some();
+        }
+        true
+    }
+
+    /// What keeps the own descriptors of slot `k` this heap's (besides the heap object).
+    pub(super) fn own_page(&self, k: u32) -> Option<std::sync::Arc<own::Page>> {
+        self.own.get((k / PAGE_SLOTS) as usize).cloned().flatten()
+    }
+}
+
+pub(super) static HEAPS: Mutex<Vec<Heap>> = Mutex::new(Vec::new());
+pub(super) static NEXT_HEAP_GENERATION: AtomicU64 = AtomicU64::new(0);
+pub(super) static HEAP_LIFETIMES: Mutex<()> = Mutex::new(());
+
+pub(in crate::hle::d3d12x) type HeapLifetimeGuard = std::sync::MutexGuard<'static, ()>;
+
+/// Exclude final descriptor-heap `Release` while an exact heap generation is turned into
+/// strong native owners. This is separate from the descriptor-write gate: hooks keep that gate
+/// across driver calls which may temporarily release a heap.
+pub(in crate::hle::d3d12x) fn lock_lifetime() -> Option<HeapLifetimeGuard> {
+    super::super::vram::srv_tracking_enabled().then(|| HEAP_LIFETIMES.lock().unwrap())
+}
+
+/// Memory for a heap of `bytes` from the title's allocation hook – where the title expects the
+/// heap then. Only what descriptor tables can address (window 0) and is committed; anything else
+/// goes back to the title.
+unsafe fn title_memory(u: &crate::gpu::uma::Uma, bytes: usize) -> Option<usize> {
+    use crate::hle::kernelx::{runtime_alloc, runtime_free, D3D_DESCRIPTOR_HEAP};
+    let p = runtime_alloc(bytes, D3D_DESCRIPTOR_HEAP)?;
+    let readable = crate::gpu::shader::readable(p, bytes);
+    if title_memory_fits(u, p, bytes, readable) {
+        return Some(p);
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        let (free, largest) = u.sparse_free_in(0);
+        crate::xlog_warn!(
+            "console descriptor heap: the title's memory {p:#x} ({bytes:#x} bytes) not used (window {:?}, committed {readable}; window 0 has {} MB free, {} MB at most in one run)",
+            u.window_of(p),
+            free >> 20,
+            largest >> 20
+        );
+    }
+    runtime_free(p, D3D_DESCRIPTOR_HEAP);
+    None
+}
+
+/// Whether the title's `[p, p + bytes)` can hold a heap's slots: committed (`readable`) and all
+/// in window 0. A descriptor table is a 32-bit address, high half 0, which shaders and
+/// `words_at` read in window 0 – at `base + (p as u32)`. In another window the tables would name
+/// other bytes, and the substitute heap the title then gets does not start at its memory (a
+/// retail game asserts that it does).
+pub(super) fn title_memory_fits(u: &crate::gpu::uma::Uma, p: usize, bytes: usize, readable: bool) -> bool {
+    readable && bytes > 0 && u.window_of(p) == Some(0) && p.checked_add(bytes - 1).is_some_and(|e| u.window_of(e) == Some(0))
+}
+
+/// PC samplers of a console sampler heap of `n` slots: a shader-visible one gets the 2 048 a
+/// shader-visible PC sampler heap holds at most, whatever `n` is. Translated shaders index the
+/// bound sampler heap with S# word 3 [10:0] (0..2047), and a title builds S#s itself (a border
+/// color pointer there): with only `n` PC samplers an index from `n` on read past the heap's end.
+/// The samplers past `n` are the zero sampler; the console heap keeps its `n` slots.
+pub fn pc_samplers(n: u32, visible: bool) -> u32 {
+    if visible {
+        n.max(D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE)
+    } else {
+        n
+    }
+}
+
+/// `obj` is a PC heap from `pc_cpu` / `pc_gpu` (increment `inc`; `pc_gpu` 0 when not shader
+/// visible) with 2·`n` view descriptors or `n` samplers: give it `n` console slots in
+/// unified memory. `shared`: its views go to the shared heap (`shared_heap`), a page at a
+/// time as slots are used; `visible`: what the title asked for. `pc_cpu` 0 (views in the shared
+/// heap, after `own_pages`): the heap's own descriptors come a page at a time too.
+pub fn register(obj: usize, n: u32, pc_cpu: u64, pc_gpu: u64, inc: u32, sampler: bool, shared: bool, visible: bool) -> bool {
+    let Some(u) = crate::gpu::uma::get() else { return false };
+    let Some(bytes) = n.max(1).checked_mul(if sampler { SAMPLER_SLOT } else { SLOT }) else { return false };
+    // Descriptor tables are 32-bit console addresses (high dword 0): must live in window 0.
+    // On the sparse-window path, `sparse::alloc_in(0, ...)` commits fresh zeroed pages so we
+    // avoid touching unused pages with `write_bytes` (which would mark them dirty for write-watch).
+    let (p, memory) = if let Some(p) = unsafe { title_memory(u, bytes as usize) } {
+        (p as *mut u8, Memory::Title)
+    } else if u.is_sparse_window(0) {
+        let Some((addr, _)) = (unsafe { super::super::sparse::alloc_in(0, bytes as usize, 256) }) else {
+            return false;
+        };
+        (addr as *mut u8, Memory::Sparse)
+    } else {
+        let Some(p) = u.alloc_in(0, bytes as usize, 256) else { return false };
+        unsafe { std::ptr::write_bytes(p, 0, bytes as usize) };
+        (p, Memory::Uma)
+    };
+    {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+            crate::xlog_info!(
+                "console descriptor heap {obj:#x}: {n} {} slots at {} {:#x}, {}",
+                if sampler { "sampler" } else { "view" },
+                match memory {
+                    Memory::Sparse => "sparse VRAM",
+                    Memory::Uma => "UMA",
+                    Memory::Title => "the title's memory",
+                },
+                p as usize - u.base(),
+                if visible { "shader visible" } else { "CPU only" }
+            );
+        }
+    }
+    let pages = if shared && !sampler && GLOBAL.lock().unwrap().is_some() {
+        vec![UNMAPPED; n.div_ceil(PAGE_SLOTS).max(1) as usize]
+    } else if shared && sampler && GLOBAL_SAMPLER.lock().unwrap().is_some() {
+        vec![UNMAPPED; n.div_ceil(SAMPLER_PAGE_SLOTS).max(1) as usize]
+    } else {
+        Vec::new()
+    };
+    let own = if pc_cpu == 0 && !sampler { vec![None; pages.len()] } else { Vec::new() };
+    let generation = NEXT_HEAP_GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    HEAPS.lock().unwrap().push(Heap { generation, obj, shadow: p as usize, n, pc_cpu, pc_gpu, inc, sampler, pages, own, visible, memory });
+    true
+}
+
+/// Whether a view heap in the shared heap can take its own descriptors a page at a time: its PC
+/// heap then needs none of them (`register` with `pc_cpu` 0).
+pub fn own_pages() -> bool {
+    crate::gpu::uma::get().is_some() && own::prepare()
+}
+
+/// Tests: pages of own descriptors the heaps hold, and PC heaps made for them.
+#[cfg(test)]
+pub fn own_counts() -> (usize, usize) {
+    own::counts()
+}
+
+/// Slots from `s` on whose own descriptors lie one after the other (`Slot::pc_srv`).
+pub fn own_run(s: &Slot) -> u32 {
+    if s.sampler {
+        s.remaining
+    } else {
+        PAGE_SLOTS - s.k % PAGE_SLOTS
+    }
+}
+
+/// The heap object was released for good: its slots go back to unified memory.
+pub fn unregister(obj: usize) {
+    if let Some(h) = take(obj) {
+        free(h);
+    }
+}
+
+/// A heap removed by `take`; its backing storage remains live until `free`.
+pub struct Taken(pub(super) Heap);
+
+/// Stop finding a heap by object address without freeing memory the object may still use.
+pub fn take(obj: usize) -> Option<Taken> {
+    let heap = detach(obj)?;
+    super::super::vram::forget_srv_heap(heap.generation);
+    Some(Taken(heap))
+}
+
+fn detach(obj: usize) -> Option<Heap> {
+    let mut heaps = HEAPS.lock().unwrap();
+    heaps.iter().position(|h| h.obj == obj).map(|i| heaps.swap_remove(i))
+}
+
+pub(in crate::hle::d3d12x) fn generation(obj: usize) -> Option<u64> {
+    HEAPS.lock().unwrap().iter().find(|heap| heap.obj == obj).map(|heap| heap.generation)
+}
+
+/// Detach bookkeeping before the native object can die. The caller holds `HEAP_LIFETIMES`, so
+/// cleanup must not wait for the descriptor-write gate (a reentrant temporary Release may hold
+/// that gate while waiting here).
+pub(in crate::hle::d3d12x) fn take_after_release(obj: usize, generation: Option<u64>, lifetime: Option<&HeapLifetimeGuard>) -> Option<Taken> {
+    let mut heaps = HEAPS.lock().unwrap();
+    let heap = heaps.iter().position(|h| h.obj == obj && Some(h.generation) == generation).map(|i| heaps.swap_remove(i))?;
+    drop(heaps);
+    super::super::vram::forget_srv_heap_after_release(heap.generation, lifetime);
+    Some(Taken(heap))
+}
+
+/// Return a taken heap's slots and shadow memory after its native object is gone.
+pub fn free(Taken(h): Taken) {
+    for (p, &f) in h.pages.iter().enumerate().filter(|&(_, &f)| f != UNMAPPED) {
+        if h.sampler {
+            release_global_sampler(f, sampler_page_descriptors(h.n, p as u32));
+        } else {
+            release_global(f, page_descriptors(h.n, p as u32));
+            PAGES_PLACED.fetch_sub(1, Relaxed);
+        }
+    }
+    match h.memory {
+        Memory::Sparse => {
+            unsafe { super::super::sparse::free(h.shadow) };
+        }
+        Memory::Uma => {
+            if let Some(u) = crate::gpu::uma::get() {
+                u.free(h.shadow);
+            }
+        }
+        Memory::Title => unsafe { crate::hle::kernelx::runtime_free(h.shadow, crate::hle::kernelx::D3D_DESCRIPTOR_HEAP) },
+    }
+}
+
+/// Whether heap `obj` holds samplers, and the 32-bit console address of its slots.
+pub fn base(obj: usize) -> Option<(bool, u32)> {
+    HEAPS.lock().unwrap().iter().find(|h| h.obj == obj).map(|h| (h.sampler, h.shadow as u32))
+}
+
+/// Start of the console slots of heap `obj` (CPU handle = GPU handle on the console).
+pub fn start(obj: usize) -> Option<u64> {
+    HEAPS.lock().unwrap().iter().find(|h| h.obj == obj).map(|h| h.shadow as u64)
+}
+
+/// Shader-visible PC GPU descriptor handle for the SRV (or sampler) at a console descriptor handle.
+pub fn pc_gpu_handle(handle: u64) -> Option<u64> {
+    if handle == 0 {
+        return None;
+    }
+    let full = if handle < (1u64 << 32) {
+        crate::gpu::uma::get().map(|u| u.base() as u64 + handle)?
+    } else {
+        handle
+    };
+    let s = slot(full)?;
+    if s.sampler {
+        let heaps = HEAPS.lock().unwrap();
+        let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
+        return (h.pc_gpu != 0).then(|| h.pc_gpu + (s.k * h.inc) as u64);
+    }
+    if s.shared_srv != 0 {
+        let g = GLOBAL.lock().unwrap();
+        let g = g.as_ref()?;
+        return Some(g.gpu + s.index as u64 * g.inc as u64);
+    }
+    let heaps = HEAPS.lock().unwrap();
+    let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
+    (h.pc_gpu != 0).then(|| h.pc_gpu + (2 * s.k * h.inc) as u64)
+}
+
+/// A console slot: where its descriptor goes and its PC descriptors.
+#[derive(Clone, Copy, Debug)]
+pub struct Slot {
+    pub(in crate::hle::d3d12x) generation: u64,
+    pub at: usize,
+    /// views: PC heap index of the SRV (the UAV is at + 1); samplers: of the sampler
+    pub index: u32,
+    /// PC CPU handles of the SRV / UAV where views are made (the title's heap)
+    pub pc_srv: u64,
+    pub pc_uav: u64,
+    /// PC GPU handle of the UAV (0: heap not shader visible)
+    pub pc_gpu_uav: u64,
+    pub sampler: bool,
+    /// CPU handle of the SRV in the shared heap (0: the heap is not in it)
+    pub shared_srv: u64,
+    /// the slot's number in its heap
+    pub k: u32,
+    /// slots from this one through the end of its heap
+    pub remaining: u32,
+}
+
+/// Strong ownership and the exact handles of one view slot. Holding this value only proves CPU
+/// object lifetime; a consumer must separately prove queue quiescence, take the descriptor-write
+/// gate, and revalidate the tracked logical generation and words before mutating descriptors.
+#[allow(dead_code)]
+pub(in crate::hle::d3d12x) struct ViewSlotLease {
+    pub pc_srv: u64,
+    pub shared_srv: u64,
+    pub index: u32,
+    pub(super) _device: ID3D12Device,
+    _source_heap: ID3D12DescriptorHeap,
+    _source_page: Option<std::sync::Arc<own::Page>>,
+    _shared_heap: Option<ID3D12DescriptorHeap>,
+}
+
+impl ViewSlotLease {
+    pub(in crate::hle::d3d12x) fn device(&self) -> &ID3D12Device {
+        &self._device
+    }
+}
+
+/// Lease the native objects behind one exact heap generation and slot. All arithmetic and both
+/// CPU handles are checked while `HEAPS` (and, for a shared slot, `GLOBAL`) still identify that
+/// generation. Driver calls happen only after allocator locks have been dropped.
+#[allow(dead_code)]
+pub(in crate::hle::d3d12x) fn lease_view_slot(generation: u64, k: u32, pc_srv: u64, shared_srv: u64, index: u32) -> Option<ViewSlotLease> {
+    let _lifetime = lock_lifetime()?;
+    let (source_raw, source_page, shared_index) = {
+        let heaps = HEAPS.lock().unwrap();
+        let h = heaps.iter().find(|h| h.generation == generation && !h.sampler && k < h.n)?;
+        let local_index = k.checked_mul(2)?;
+        if h.own_cpu(k) != pc_srv {
+            return None;
+        }
+        let shared_index = if h.pages.is_empty() {
+            if shared_srv != 0 || index != local_index {
+                return None;
+            }
+            None
+        } else {
+            let first = *h.pages.get((k / PAGE_SLOTS) as usize)?;
+            if first == UNMAPPED {
+                return None;
+            }
+            Some(first.checked_add(2 * (k % PAGE_SLOTS))?)
+        };
+        (h.obj as *mut std::ffi::c_void, h.own_page(k), shared_index)
+    };
+    let shared_raw = if let Some(expected_index) = shared_index {
+        let global = GLOBAL.lock().unwrap();
+        let global = global.as_ref()?;
+        if expected_index.checked_add(1)? >= global.cap
+            || index != expected_index
+            || shared_srv != global.cpu.checked_add(expected_index as u64 * global.inc as u64)?
+        {
+            return None;
+        }
+        Some((global.dev.as_raw(), global.heap.as_raw()))
+    } else {
+        None
+    };
+    // The lifetime gate prevents source final Release, and process-global heaps are never
+    // replaced. Invoke COM only after allocator mutexes have been dropped.
+    let source_heap = unsafe { ID3D12DescriptorHeap::from_raw_borrowed(&source_raw)?.clone() };
+    // The strong source owner now prevents native final Release. Leave the non-reentrant gate
+    // before any fallible COM work so an error or unwind can drop that owner through our hooked
+    // Release without trying to reacquire a gate this thread still holds.
+    drop(_lifetime);
+    let (device, shared_heap) = if let Some((device_raw, heap_raw)) = shared_raw {
+        let device = unsafe { ID3D12Device::from_raw_borrowed(&device_raw)?.clone() };
+        let heap = unsafe { ID3D12DescriptorHeap::from_raw_borrowed(&heap_raw)?.clone() };
+        (device, Some(heap))
+    } else {
+        let mut device = None;
+        unsafe { source_heap.GetDevice(&mut device).ok()? };
+        (device?, None)
+    };
+    Some(ViewSlotLease { pc_srv, shared_srv, index, _device: device, _source_heap: source_heap, _source_page: source_page, _shared_heap: shared_heap })
+}
+
+fn finish_view_slot(h: &Heap, k: u32, page: Option<(u32, u32)>) -> Slot {
+    let uav = ((2 * k + 1) * h.inc) as u64;
+    let shared = page.and_then(|(first, k0)| {
+        let g = GLOBAL.lock().unwrap();
+        let g = g.as_ref()?;
+        let i = first + 2 * (k - k0);
+        Some((i, g.gpu + (i as u64 + 1) * g.inc as u64, g.cpu + i as u64 * g.inc as u64))
+    });
+    // A heap meant for the shared heap whose page found no room there: lists bind only the
+    // shared heap, where 2k is another heap's view, a memory window's raw UAV (k from 2 to 9) or
+    // past the heap's end; its T#s name the null views at 0 / 1 instead, and nothing is copied.
+    let own = if h.pages.is_empty() { (2 * k, if h.pc_gpu == 0 { 0 } else { h.pc_gpu + uav }, 0) } else { (0, 0, 0) };
+    let (index, pc_gpu_uav, shared_srv) = shared.unwrap_or(own);
+    Slot { generation: h.generation, at: h.shadow + (k * SLOT) as usize, index, pc_srv: h.own_cpu(k), pc_uav: h.own_cpu(k) + h.inc as u64, pc_gpu_uav, sampler: false, shared_srv, k, remaining: h.n - k }
+}
+
+/// The slot behind a console CPU handle (None: not one of UCL's console heaps). A view slot
+/// of a heap in the shared heap gets its page's place there now if the page has none yet; one
+/// whose page finds no room there gets index 0, the null SRV / UAV pair.
+pub fn slot(cpu: u64) -> Option<Slot> {
+    drain_global_retired();
+    let mut heaps = HEAPS.lock().unwrap();
+    let find = |heaps: &[Heap]| heaps.iter().position(|h| cpu >= h.shadow as u64 && cpu < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64);
+    let mut idx = find(&heaps)?;
+    // (pages are made with no lock held; another thread may take them all before this one is back)
+    loop {
+        let k = ((cpu - heaps[idx].shadow as u64) / heaps[idx].slot_bytes() as u64) as u32;
+        if heaps[idx].want_own(k) {
+            break;
+        }
+        drop(heaps);
+        own::refill();
+        heaps = HEAPS.lock().unwrap();
+        idx = find(&heaps)?;
+    }
+    let k = ((cpu - heaps[idx].shadow as u64) / heaps[idx].slot_bytes() as u64) as u32;
+    if heaps[idx].sampler {
+        let h = &mut heaps[idx];
+        let shared = sampler_page_of(h, k).and_then(|(first, k0)| {
+            let g = GLOBAL_SAMPLER.lock().unwrap();
+            let g = g.as_ref()?;
+            let i = first + (k - k0);
+            Some((i, g.cpu + i as u64 * g.inc as u64))
+        });
+        // If this sampler heap is hosted in `GLOBAL_SAMPLER` (`!h.pages.is_empty()`), an exhausted
+        // shared heap must map overflowed slots to reserved zero-sampler slot 0 rather than
+        // aliasing unrelated heap entries at local index `k`.
+        let (index, shared_srv) = shared.unwrap_or_else(|| (sampler_unmapped_index(!h.pages.is_empty(), k), 0));
+        return Some(Slot { generation: h.generation, at: h.shadow + (k * SAMPLER_SLOT) as usize, index, pc_srv: h.pc_cpu + (k * h.inc) as u64, pc_uav: 0, pc_gpu_uav: 0, sampler: true, shared_srv, k, remaining: h.n - k });
+    }
+    let drain_seq = GLOBAL_DRAIN_SEQ.load(Acquire);
+    let page = page_of(&mut heaps[idx], k);
+    if page.is_none() && !heaps[idx].pages.is_empty() {
+        // Check `GLOBAL_RETIRED` before `GLOBAL_DRAIN_SEQ` (reverse of the Release order in
+        // `drain_global_retired_with`): observing `GLOBAL_RETIRED == false` guarantees the
+        // preceding `GLOBAL_DRAIN_SEQ` increment is visible.
+        if GLOBAL_RETIRED.load(Acquire) {
+            let generation = heaps[idx].generation;
+            drop(heaps);
+            let drained = drain_global_retired_since(drain_seq);
+            heaps = HEAPS.lock().unwrap();
+            let i = find(&heaps)?;
+            // (another heap is there now: `k` is not its slot, and it may be a sampler heap)
+            if heaps[i].generation != generation {
+                drop(heaps);
+                return slot(cpu);
+            }
+            let h = &mut heaps[i];
+            let page = if drained || GLOBAL_DRAIN_SEQ.load(Acquire) != drain_seq { page_of(h, k) } else { None };
+            return Some(finish_view_slot(h, k, page));
+        }
+        if GLOBAL_DRAIN_SEQ.load(Acquire) != drain_seq {
+            let page = page_of(&mut heaps[idx], k);
+            return Some(finish_view_slot(&heaps[idx], k, page));
+        }
+    }
+    Some(finish_view_slot(&heaps[idx], k, page))
+}

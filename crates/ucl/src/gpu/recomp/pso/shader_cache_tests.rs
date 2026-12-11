@@ -1,0 +1,1083 @@
+use super::*;
+
+/// The switch form (no heap windows, or a pipeline retried in it) has 4 root UAVs: a wider
+/// count there is 4, which every translator takes; the heap form keeps all of them.
+#[test]
+fn the_switch_form_never_asks_for_more_windows_than_root_uavs() {
+    let heap = super::super::HEAP_WINDOWS;
+    // (`UCL_HEAP_FLAT=1` adds its own flag to the heap form: not what this checks)
+    let windows_for = |n, h| windows_for_mode(n, h) & !super::super::HEAP_FLAT;
+    assert_eq!(windows_for(16, false), 4);
+    assert_eq!(windows_for(8, false), 4);
+    assert_eq!(windows_for(16, true), 16 | heap);
+    assert_eq!((windows_for(4, false), windows_for(4, true)), (4, 4 | heap));
+    assert_eq!((windows_for(1, false), windows_for(1, true)), (1, 1));
+    for n in [1u32, 2, 4, 8, 16] {
+        for h in [false, true] {
+            let w = windows_for(n, h);
+            assert!(super::super::valid_window_count((w & !heap) as usize, w & heap != 0), "{n} windows, heap {h}: {w:#x}");
+        }
+    }
+}
+
+#[test]
+fn heap_flat_partitions_only_compute_cache_keys() {
+    let windows = 4 | super::super::HEAP_WINDOWS | super::super::HEAP_FLAT;
+    assert_eq!(windows_for_stage(windows, Stage::Compute), windows);
+    for stage in [Stage::Vertex, Stage::Pixel, Stage::Mesh] {
+        assert_eq!(windows_for_stage(windows, stage), windows & !super::super::HEAP_FLAT);
+    }
+}
+
+#[test]
+fn translated_identity_tracks_sources_and_dxc() {
+    let built_source = env!("UCL_TRANSLATOR_SOURCE_ID");
+    assert_eq!(built_source.len(), 16);
+    assert!(u64::from_str_radix(built_source, 16).is_ok());
+    let a = translated::identity_for("source-a", "dxc-a");
+    assert_ne!(a, 0);
+    assert_eq!(a, translated::identity_for("source-a", "dxc-a"));
+    assert_ne!(a, translated::identity_for("source-b", "dxc-a"));
+    assert_ne!(a, translated::identity_for("source-a", "dxc-b"));
+}
+
+#[test]
+fn translated_namespace_tracks_every_request_input() {
+    let dir = PathBuf::from("cache");
+    let base = translated::file(&dir, 42, b"console", Stage::Compute, 3, 2, false);
+    let paths = [
+        base.clone(),
+        translated::file(&dir, 43, b"console", Stage::Compute, 3, 2, false),
+        translated::file(&dir, 42, b"consolf", Stage::Compute, 3, 2, false),
+        translated::file(&dir, 42, b"console", Stage::Vertex, 3, 2, false),
+        translated::file(&dir, 42, b"console", Stage::Compute, 4, 2, false),
+        translated::file(&dir, 42, b"console", Stage::Compute, 3, 3, false),
+        translated::file(&dir, 42, b"console", Stage::Compute, 3, 2, true),
+    ];
+    assert_eq!(paths.iter().collect::<std::collections::HashSet<_>>().len(), paths.len());
+    assert!(base.starts_with(dir.join("translated").join("v2").join("000000000000002a")));
+}
+
+/// A translation on disk comes back for the same bytes and semantic identity only: other
+/// bytes of the same length, another translator/toolchain or a cut file are misses.
+#[test]
+fn translations_on_disk_need_the_same_bytes_and_identity() {
+    let dir = std::env::temp_dir().join(format!("ucl-translated-{}", std::process::id()));
+    let path = dir.join("t.bin");
+    let c = Compiled { dispatch_chain: None, dxil: synthetic_dxil(5), samplers: vec![([7, 8, 9, 10], true), ([1, 2, 3, 4], false)], dispatch_remap: Some((2, 1)) };
+    translated::store_in(&path, 42, b"console", &c);
+    let back = translated::load_in(&path, 42, b"console").expect("stored");
+    assert_eq!((back.dxil, back.samplers, back.dispatch_remap), (c.dxil.clone(), c.samplers.clone(), c.dispatch_remap));
+    assert!(translated::load_in(&path, 43, b"console").is_none(), "another identity");
+    assert!(translated::load_in(&path, 42, b"consolf").is_none(), "other bytes");
+    let full = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &full[..full.len() - 1]).unwrap();
+    assert!(translated::load_in(&path, 42, b"console").is_none(), "a cut file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn translated_v2_ignores_valid_entries_outside_its_namespace() {
+    let dir = std::env::temp_dir().join(format!("ucl-translated-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blob = b"console";
+    let ident = 42;
+    let unnamespaced = dir.join("translated").join(format!("{:016x}_Compute_0_1_0.bin", crate::gpu::shader::fnv64(blob)));
+    // Use a valid v2 payload so the miss proves the namespace, rather than header parsing,
+    // kept the old root-level location out of consideration.
+    let old = compiled(3);
+    translated::store_in(&unnamespaced, ident, blob, &old);
+
+    let mut calls = 0;
+    let first = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+        calls += 1;
+        Ok(compiled(7))
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(first.dxil, synthetic_dxil(7));
+    assert!(unnamespaced.exists());
+    assert!(translated::file(&dir, ident, blob, Stage::Compute, 0, 1, false).exists());
+
+    let second = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || panic!("v2 entry was not reused")).unwrap();
+    assert_eq!(second.dxil, first.dxil);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct DXIL entries have their own identity per routing mode and translator version;
+/// the HLSL identity is the pre-direct one (its entries stay valid).
+#[test]
+fn direct_dxil_identity_never_collides_with_hlsl() {
+    use translated::{identity_for, identity_with, Backend};
+    let hlsl = identity_with("s", "t", Backend::Hlsl, 1);
+    assert_eq!(hlsl, identity_for("s", "t"));
+    assert_eq!(hlsl, identity_with("s", "t", Backend::Hlsl, 2), "the direct version does not touch HLSL entries");
+    let ids = [
+        hlsl,
+        identity_with("s", "t", Backend::DirectCompute, 1),
+        identity_with("s", "t", Backend::DirectAll, 1),
+        identity_with("s", "t", Backend::DirectCompute, 2),
+        identity_with("s2", "t", Backend::DirectCompute, 1),
+        identity_with("s", "t2", Backend::DirectCompute, 1),
+    ];
+    assert!(ids.iter().all(|&i| i != 0));
+    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), ids.len());
+}
+
+/// An edit of the direct translator's sources changes the direct entries' identity (no
+/// `TRANSLATOR_VERSION` bump needed) and leaves the HLSL path's.
+#[test]
+fn direct_dxil_identity_tracks_its_sources() {
+    use translated::{direct_version, identity_with, Backend};
+    let built = env!("UCL_DIRECT_DXIL_SOURCE_ID");
+    assert_eq!(built.len(), 16);
+    assert!(u64::from_str_radix(built, 16).is_ok());
+    let id = |backend, version, source| identity_with("s", "t", backend, direct_version(version, source));
+    for backend in [Backend::DirectCompute, Backend::DirectAll] {
+        assert_ne!(id(backend, 7, built), id(backend, 7, "edited"), "{backend:?}: edited sources, same version");
+        assert_ne!(id(backend, 7, built), id(backend, 8, built), "{backend:?}: a version bump");
+    }
+    assert_eq!(id(Backend::Hlsl, 7, built), id(Backend::Hlsl, 8, "edited"));
+}
+
+#[test]
+fn huge_direct_threshold_from_env() {
+    assert_eq!(huge_direct_min_from(None), Some(HUGE_DIRECT_MIN_DEFAULT));
+    assert_eq!(huge_direct_min_from(Some("1")), Some(HUGE_DIRECT_MIN_DEFAULT));
+    assert_eq!(huge_direct_min_from(Some("0")), None);
+    assert_eq!(huge_direct_min_from(Some(" 200 ")), Some(200 << 10));
+    assert_eq!(huge_direct_min_from(Some("junk")), Some(HUGE_DIRECT_MIN_DEFAULT));
+}
+
+/// Hit / miss through a temp cache dir: a direct entry is reused by the same identity and
+/// is a miss for the HLSL identity (and the other way round) for the same request.
+#[test]
+fn direct_and_hlsl_disk_entries_are_separate() {
+    use translated::{cached_in, identity_with, Backend};
+    let dir = std::env::temp_dir().join(format!("ucl-translated-direct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blob = b"console-direct";
+    let hlsl = identity_with("s", "t", Backend::Hlsl, 1);
+    let direct = identity_with("s", "t", Backend::DirectCompute, 1);
+    let go = |ident, marker: u8, calls: &mut u32| {
+        cached_in(&dir, ident, blob, Stage::Compute, 0, 1, true, || {
+            *calls += 1;
+            Ok(compiled(marker))
+        })
+        .unwrap()
+        .dxil[67]
+    };
+    let mut calls = 0;
+    assert_eq!(go(direct, 1, &mut calls), 1);
+    assert_eq!(go(direct, 9, &mut calls), 1, "direct hit");
+    assert_eq!(calls, 1);
+    assert_eq!(go(hlsl, 2, &mut calls), 2, "HLSL misses the direct entry");
+    assert_eq!(calls, 2);
+    assert_eq!(go(hlsl, 9, &mut calls), 2, "HLSL hit");
+    assert_eq!(go(direct, 9, &mut calls), 1, "direct entry not overwritten");
+    assert_eq!(calls, 2);
+    let v2 = identity_with("s", "t", Backend::DirectCompute, 2);
+    assert_eq!(go(v2, 3, &mut calls), 3, "a version bump misses");
+    // another split_wave64 / sampler base is another entry
+    let other = cached_in(&dir, direct, blob, Stage::Compute, 0, 1, false, || Ok(compiled(4))).unwrap();
+    assert_eq!(other.dxil[67], 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Only compute HLSL that DXC would compile unoptimised goes to the direct translator.
+#[test]
+fn only_enormous_compute_hlsl_is_rerouted() {
+    let at = dxc::UNOPTIMISED_ABOVE;
+    assert!(enormous(Stage::Compute, at + 1));
+    assert!(!enormous(Stage::Compute, at), "compiled at -O1 as before");
+    assert!(!enormous(Stage::Vertex, at + 1));
+    assert!(!enormous(Stage::Pixel, at + 1));
+}
+
+/// A rerouted translation comes back from the disk under its own identity, which follows the
+/// direct translator's version; the HLSL path's entries are not touched by a version bump.
+#[test]
+fn rerouted_disk_entries_follow_the_direct_translator() {
+    use translated::{cached_rerouted, rerouted_identity};
+    let dir = std::env::temp_dir().join(format!("ucl-translated-rerouted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (enormous_blob, plain_blob) = (b"console-enormous".as_slice(), b"console-plain".as_slice());
+    let ident = 0x1234;
+    let go = |blob: &[u8], version: u64, marker: u8, rerouted: bool, calls: &mut u32| {
+        cached_rerouted(&dir, ident, version, blob, Stage::Compute, 0, 1, true, || {
+            *calls += 1;
+            Ok((compiled(marker), rerouted))
+        })
+        .unwrap()
+        // (`compiled`: a DXIL container whose marker byte is 67, not its first byte)
+        .dxil[67]
+    };
+    let mut calls = 0;
+    assert_eq!(go(enormous_blob, 7, 1, true, &mut calls), 1);
+    assert_eq!(go(enormous_blob, 7, 9, true, &mut calls), 1, "rerouted hit");
+    assert_eq!(calls, 1);
+    let rerouted_file = translated::file(&dir, rerouted_identity(ident, 7), enormous_blob, Stage::Compute, 0, 1, true);
+    assert!(rerouted_file.exists(), "kept under the rerouted identity");
+    assert!(!translated::file(&dir, ident, enormous_blob, Stage::Compute, 0, 1, true).exists(), "not under the HLSL one");
+    assert_eq!(go(plain_blob, 7, 2, false, &mut calls), 2);
+    assert_eq!(calls, 2);
+    // a new direct translator: the rerouted program is translated again, the HLSL one is not
+    assert_eq!(go(enormous_blob, 8, 3, true, &mut calls), 3, "a version bump misses");
+    assert_eq!(go(plain_blob, 8, 9, false, &mut calls), 2, "HLSL entry kept");
+    assert_eq!(calls, 3);
+    assert_ne!(rerouted_identity(ident, 7), ident);
+    assert_ne!(rerouted_identity(ident, 7), rerouted_identity(ident + 1, 7));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rerouted_disk_entries_follow_compact_nesting_policy() {
+    use std::process::Command;
+
+    const RUN: &str = "UCL_TEST_REROUTED_CACHE_RUN";
+    if let Ok(case) = std::env::var(RUN) {
+        let (marker, expected) = case.split_once(':').unwrap();
+        let marker = marker.parse::<u8>().unwrap();
+        let read = |blob: &[u8], value, rerouted| {
+            translated::cached(&dxc::cache_dir(), blob, Stage::Compute, 0, 1, true, || {
+                Ok((compiled(value), rerouted))
+            }).unwrap().dxil[67]
+        };
+        assert_eq!(read(b"console-enormous", marker, true), expected.parse::<u8>().unwrap());
+        assert_eq!(read(b"console-plain", marker + 16, false), 17);
+        return;
+    }
+
+    // These identities use OnceLock. Restart to test what changing real CLI settings does
+    // to a shared disk cache, including the HLSL entry written by the first process.
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("ucl-translated-nesting-{}-{nonce}", std::process::id()));
+    for (nest, split, case) in [
+        ("0", "12500", "1:1"),
+        ("4", "12500", "2:2"),
+        ("4", "0", "3:3"),
+        ("off", "12500", "9:1"),
+        ("4", "12500", "9:2"),
+        ("4", "0", "9:3"),
+    ] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["gpu::recomp::pso::shader_cache_tests::rerouted_disk_entries_follow_compact_nesting_policy", "--exact", "--nocapture"])
+            .env(RUN, case)
+            .env("UCL_DXIL_CACHE", &dir)
+            .env("UCL_TRANSLATED_CACHE", "1")
+            .env("UCL_DIRECT_DXIL", "0")
+            .env("UCL_DIRECT_COMPACT_NEST", nest)
+            .env("UCL_DIRECT_SPLIT_INSTRUCTIONS", split)
+            .output().unwrap();
+        assert!(out.status.success(), "nest={nest}, split={split}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn key(hash: u64) -> ShaderKey {
+    ShaderKey {
+        hash,
+        stage: Stage::Compute,
+        sampler_base: 0,
+        windows: 1,
+        split_wave64: false,
+        rt32_mask: 0,
+        cache_dir: "cache".into(),
+    }
+}
+
+fn synthetic_dxil(marker: u8) -> Vec<u8> {
+    let mut b = vec![0u8; 68];
+    b[..4].copy_from_slice(b"DXBC");
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[24..28].copy_from_slice(&68u32.to_le_bytes());
+    b[28..32].copy_from_slice(&1u32.to_le_bytes());
+    b[32..36].copy_from_slice(&36u32.to_le_bytes());
+    b[36..40].copy_from_slice(b"DXIL");
+    b[40..44].copy_from_slice(&24u32.to_le_bytes());
+    b[52..56].copy_from_slice(b"DXIL");
+    b[67] = marker;
+    b
+}
+
+#[test]
+fn translated_cache_rejects_corrupt_dxil_payload_and_rebuilds() {
+    let dir = std::env::temp_dir().join(format!("ucl-translated-corrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blob = b"console-corrupt";
+    let ident = 42u64;
+    let path = translated::file(&dir, ident, blob, Stage::Compute, 0, 1, false);
+
+    // Store a valid entry first, then corrupt only the DXIL payload while keeping the
+    // UCLTRAN2 header and payload length intact (e.g. zeroed blocks after a hard reset).
+    let valid = Compiled { dispatch_chain: None, dxil: synthetic_dxil(1), samplers: vec![([1, 2, 3, 4], false)], dispatch_remap: None };
+    translated::store_in(&path, ident, blob, &valid);
+    let mut raw = std::fs::read(&path).unwrap();
+    let dxil_start = raw.len() - valid.dxil.len();
+    raw[dxil_start..].fill(0);
+    std::fs::write(&path, &raw).unwrap();
+    assert!(translated::load_in(&path, ident, blob).is_none(), "zeroed DXIL payload must not load as a cache hit");
+
+    // Also corrupt only the inner DXIL magic inside an otherwise valid-looking DXBC chunk.
+    let mut bad_inner = valid.dxil.clone();
+    bad_inner[52..56].fill(0);
+    raw[dxil_start..].copy_from_slice(&bad_inner);
+    std::fs::write(&path, &raw).unwrap();
+    assert!(translated::load_in(&path, ident, blob).is_none(), "corrupt inner DXIL header must not load as a cache hit");
+
+    // `cached_in` must rebuild, overwrite the corrupt file on disk, and reuse the rebuilt entry.
+    let mut calls = 0usize;
+    let rebuilt = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+        calls += 1;
+        Ok(Compiled { dispatch_chain: None, dxil: synthetic_dxil(9), samplers: vec![([5, 6, 7, 8], true)], dispatch_remap: None })
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(rebuilt.dxil, synthetic_dxil(9));
+
+    let cached = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+        panic!("rebuilt translated cache entry was not reused")
+    })
+    .unwrap();
+    assert_eq!(cached.dxil, synthetic_dxil(9));
+    assert_eq!(cached.samplers, vec![([5, 6, 7, 8], true)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn translated_cache_rejects_invalid_fresh_dxil_without_poisoning_disk() {
+    let dir = std::env::temp_dir().join(format!("ucl-translated-fresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blob = b"console-fresh";
+    let ident = 42u64;
+    let path = translated::file(&dir, ident, blob, Stage::Compute, 0, 1, false);
+
+    let err = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+        Ok(Compiled { dispatch_chain: None, dxil: b"not DXIL".to_vec(), samplers: Vec::new(), dispatch_remap: None })
+    })
+    .err()
+    .expect("invalid fresh DXIL must be rejected");
+    assert!(err.contains("invalid DXIL container"), "{err}");
+    assert!(!path.exists(), "invalid fresh DXIL must not be written to disk");
+
+    translated::store_in(&path, ident, blob, &Compiled { dispatch_chain: None, dxil: b"not DXIL".to_vec(), samplers: Vec::new(), dispatch_remap: None });
+    assert!(!path.exists(), "store_in must not write an invalid DXIL container");
+
+    // A real container emitted by the direct DXIL backend must be accepted and cached.
+    let real_direct = crate::gpu::dxil::shader::Shader::new(crate::gpu::dxil::container::Stage::Compute, (6, 6)).finish([1, 1, 1], None);
+    let stored = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+        Ok(Compiled { dispatch_chain: None, dxil: real_direct.clone(), samplers: Vec::new(), dispatch_remap: None })
+    })
+    .unwrap();
+    assert_eq!(stored.dxil, real_direct);
+    let hit = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+        panic!("valid direct DXIL entry was not reused")
+    })
+    .unwrap();
+    assert_eq!(hit.dxil, real_direct);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn compiled(marker: u8) -> Compiled {
+    Compiled {
+        dispatch_chain: None,
+        dxil: synthetic_dxil(marker),
+        samplers: vec![([marker as u32; 4], false)],
+        dispatch_remap: None,
+    }
+}
+
+#[test]
+fn translated_cache_reuses_unsplit_read_buffer() {
+    let dir = std::env::temp_dir().join(format!("ucl-translated-buffer-{}", std::process::id()));
+    let path = dir.join("entry");
+    let blob = b"console-buffer";
+    for count in [0, 1, 65] {
+        let mut expected = compiled(7);
+        expected.samplers = (0..count).map(|i| ([i, i + 1, i + 2, i + 3], i % 2 != 0)).collect();
+        translated::store_in(&path, 42, blob, &expected);
+        let raw = std::fs::read(&path).unwrap();
+        let (ptr, capacity) = (raw.as_ptr(), raw.capacity());
+        let actual = translated::decode_entry(raw, 42, blob).unwrap();
+        assert_eq!(actual.dxil, expected.dxil);
+        assert_eq!(actual.samplers, expected.samplers);
+        assert!(actual.dispatch_chain.is_none());
+        assert_eq!(actual.dxil.as_ptr(), ptr, "reuse the file allocation");
+        assert_eq!(actual.dxil.capacity(), capacity);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn translated_cache_buffer_decode_preserves_validation_and_split_entries() {
+    let dir = std::env::temp_dir().join(format!("ucl-translated-decode-{}", std::process::id()));
+    let path = dir.join("entry");
+    let blob = b"console-decode";
+    let mut expected = compiled(9);
+    translated::store_in(&path, 42, blob, &expected);
+    let raw = std::fs::read(&path).unwrap();
+    for len in 0..raw.len() {
+        assert!(translated::decode_entry(raw[..len].to_vec(), 42, blob).is_none(), "truncated at {len}");
+    }
+    for count in 1..=16 {
+        let mut trailing = raw.clone();
+        trailing.resize(raw.len() + count, 0);
+        assert!(translated::decode_entry(trailing, 42, blob).is_none(), "{count} trailing bytes");
+    }
+
+    let chain = Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+        dwords_per_group: 8,
+        pieces: vec![synthetic_dxil(2), synthetic_dxil(3)],
+    });
+    expected.dispatch_chain = Some(chain.clone());
+    translated::store_in(&path, 42, blob, &expected);
+    let split = std::fs::read(&path).unwrap();
+    let actual = translated::load_in(&path, 42, blob).unwrap();
+    assert_eq!(actual.dxil, expected.dxil);
+    assert_eq!(actual.samplers, expected.samplers);
+    let actual_chain = actual.dispatch_chain.unwrap();
+    assert_eq!(actual_chain.dwords_per_group, chain.dwords_per_group);
+    assert_eq!(actual_chain.pieces, chain.pieces);
+    for len in raw.len() + 1..split.len() {
+        assert!(translated::decode_entry(split[..len].to_vec(), 42, blob).is_none(), "split truncated at {len}");
+    }
+    for offset in [0, 4, 8, 12] {
+        let mut corrupt = split.clone();
+        corrupt[raw.len() + offset..raw.len() + offset + 4].fill(0);
+        assert!(translated::decode_entry(corrupt, 42, blob).is_none(), "invalid split field at {offset}");
+    }
+    let mut trailing = split;
+    trailing.push(0);
+    assert!(translated::decode_entry(trailing, 42, blob).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shader_cache_skips_repeated_translation_and_disk_lookups() {
+    let cache = Mutex::new(ShaderCache::new(1 << 20));
+    let mut calls = 0;
+    let first = cached_shader(&cache, key(1), b"a", || {
+        calls += 1;
+        Ok(compiled(7))
+    })
+    .unwrap();
+    for _ in 0..100 {
+        let next = cached_shader(&cache, key(1), b"a", || {
+            panic!("repeated shader reached the compiler path")
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &next));
+        assert_eq!(next.dxil, first.dxil);
+        assert_eq!(next.samplers, first.samplers);
+    }
+    assert_eq!(calls, 1);
+    let mut owned = first.as_ref().clone();
+    owned.dxil[67] = 99;
+    owned.samplers.clear();
+    assert_eq!(first.dxil[67], 7);
+    assert_eq!(first.samplers.len(), 1);
+}
+
+#[test]
+fn shader_cache_checks_context_and_blob_bytes() {
+    let cache = Mutex::new(ShaderCache::new(1 << 20));
+    let original = key(7);
+    let a = cached_shader(&cache, original.clone(), b"a", || Ok(compiled(1))).unwrap();
+    for changed in [
+        ShaderKey {
+            stage: Stage::Vertex,
+            ..original.clone()
+        },
+        ShaderKey {
+            sampler_base: 1,
+            ..original.clone()
+        },
+        ShaderKey {
+            windows: 2,
+            ..original.clone()
+        },
+        ShaderKey {
+            cache_dir: "other cache".into(),
+            ..original.clone()
+        },
+    ] {
+        let b = cached_shader(&cache, changed, b"a", || Ok(compiled(2))).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(b.dxil[67], 2);
+    }
+    let b = cached_shader(&cache, original.clone(), b"b", || Ok(compiled(3))).unwrap();
+    assert_eq!(b.dxil[67], 3);
+    let a_again =
+        cached_shader(&cache, original, b"a", || panic!("original entry lost")).unwrap();
+    assert!(Arc::ptr_eq(&a, &a_again));
+}
+
+#[test]
+fn shader_cache_retries_failed_and_deferred_compiles() {
+    let cache = Mutex::new(ShaderCache::new(1 << 20));
+    assert!(cached_shader(&cache, key(1), b"a", || Err("compile failed".into())).is_err());
+    let dir = std::env::temp_dir().join(format!("ucl-shader-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (result, missed) = dxc::cached_only(|| {
+        cached_shader(&cache, key(1), b"a", || {
+            let dxil = dxc::compile_cached_in(&dir, "probe", "main", "cs_6_6")?.0;
+            Ok(Compiled {
+                        dispatch_chain: None,
+                dxil,
+                samplers: Vec::new(),
+                dispatch_remap: None,
+            })
+        })
+    });
+    assert!(result.is_err() && missed);
+    assert!(cache.lock().unwrap().entries.is_empty());
+    let t = cached_shader(&cache, key(1), b"a", || Ok(compiled(9))).unwrap();
+    assert_eq!(t.dxil[67], 9);
+}
+
+#[test]
+fn shader_cache_evicts_old_entries_and_skips_oversized_shaders() {
+    let t = Arc::new(compiled(1));
+    let limit = 2 * ShaderEntry {
+        key: key(1),
+        blob: b"a".to_vec(),
+        shader: t.clone(),
+        gen: 0,
+    }
+    .bytes();
+    let mut cache = ShaderCache::new(limit);
+    cache.insert(key(1), b"a", t.clone());
+    cache.insert(key(2), b"b", t.clone());
+    assert!(cache.get(&key(1), b"a").is_some());
+    cache.insert(key(3), b"c", t.clone());
+    assert!(cache.get(&key(2), b"b").is_none());
+    assert!(cache.get(&key(1), b"a").is_some());
+    assert!(cache.get(&key(3), b"c").is_some());
+    cache.insert(
+        key(4),
+        b"d",
+        Arc::new(Compiled {
+            dispatch_chain: None,
+            dxil: vec![0; limit + 1],
+            samplers: Vec::new(),
+            dispatch_remap: None,
+        }),
+    );
+    assert!(cache.get(&key(4), b"d").is_none());
+    assert_eq!(cache.bytes, limit);
+    assert_eq!(cache.entries.len(), 2);
+    let mut cache = ShaderCache::new(64 << 20);
+    for i in 0..=(SHADER_CACHE_MAX_ENTRIES as u64) {
+        cache.insert(key(i), b"a", t.clone());
+    }
+    assert_eq!(cache.entries.len(), SHADER_CACHE_MAX_ENTRIES);
+    assert!(cache.get(&key(0), b"a").is_none());
+}
+
+#[test]
+fn shader_cache_charges_split_piece_capacity_on_insert() {
+    let mut split = compiled(7);
+    split.dispatch_chain = Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+        dwords_per_group: 8,
+        pieces: vec![vec![0u8; 4096], vec![0u8; 2048]],
+    }));
+    let split = Arc::new(split);
+    let entry = ShaderEntry { key: key(1), blob: b"split".to_vec(), shader: split.clone(), gen: 0 };
+    let piece_bytes: usize = split.dispatch_chain.as_ref().unwrap().pieces.iter().map(Vec::capacity).sum();
+    let mut cache = ShaderCache::new(entry.bytes() - piece_bytes);
+    cache.insert(key(1), b"split", split);
+    assert!(cache.entries.is_empty(), "a split shader larger than the byte budget is not admitted");
+    assert_eq!(cache.bytes, 0);
+}
+
+#[test]
+fn shader_cache_coalesces_concurrent_same_key_compiles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cache = Mutex::new(ShaderCache::new(1 << 20));
+    let compiles = AtomicUsize::new(0);
+    let barrier = std::sync::Barrier::new(4);
+    let k = key(0xC0A1_E5CE);
+    std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let cache = &cache;
+            let compiles = &compiles;
+            let barrier = &barrier;
+            let k = k.clone();
+            threads.push(scope.spawn(move || {
+                barrier.wait();
+                cached_shader(cache, k, b"shared-ms", || {
+                    compiles.fetch_add(1, Ordering::AcqRel);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    Ok(compiled(0x42))
+                })
+            }));
+        }
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap().unwrap()).collect();
+        assert_eq!(compiles.load(Ordering::Acquire), 1, "concurrent same-key translates must coalesce to 1");
+        for r in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], r));
+        }
+    });
+}
+
+fn synthetic_mesh_container() -> Vec<u8> {
+    use crate::gpu::xbox::tests::{container, dxil_part, fssm, CODE};
+    use crate::gpu::xbox::shader_container::mesh_psv;
+    let psv0 = mesh_psv(3, 1, [32, 1, 1], [0, 0]);
+
+    // Minimal OSG1 with SV_Position (system_value = 1, mask = 0xF, float = 3).
+    let name = b"SV_Position\0";
+    let mut osg1 = Vec::new();
+    osg1.extend_from_slice(&1u32.to_le_bytes()); // count
+    osg1.extend_from_slice(&8u32.to_le_bytes()); // offset
+    let name_off = (8 + 32) as u32;
+    for w in [0u32, name_off, 0, 1, 3, 0, 0x0F0F, 0] {
+        osg1.extend_from_slice(&w.to_le_bytes());
+    }
+    osg1.extend_from_slice(name);
+
+    let f = fssm(&CODE, &[(7, 0)]);
+    container(&[
+        (b"SFI0", &[0; 8]),
+        (b"HASH", &[0; 20]),
+        (b"OSG1", &osg1),
+        (b"PSV0", &psv0),
+        (b"DXIL", &dxil_part(13, &[f])),
+    ])
+}
+
+#[test]
+fn console_mesh_caches_hlsl_compute_pass_in_memory_and_on_disk() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let blob = synthetic_mesh_container();
+    let dir = std::env::temp_dir().join(format!("ucl-mesh-hlsl-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = Mutex::new(ShaderCache::new(64 << 20));
+    let compiles = AtomicUsize::new(0);
+
+    let run = |c: &Mutex<ShaderCache>| {
+        console_mesh_with(&blob, None, false, 1, &dir, c, TwoPassDraw::Mesh, |code, rodata, ms, wave64| {
+            compiles.fetch_add(1, Ordering::SeqCst);
+            compile_console_mesh(&blob, code, rodata, ms, wave64, 1, false)
+        })
+    };
+
+    let first = run(&cache).expect("first console_mesh compile");
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.lock().unwrap().entries.len(), 1);
+
+    // Second call must hit in-memory ShaderCache without re-translating or recompiling.
+    let second = run(&cache).expect("in-memory cached console_mesh");
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    assert_eq!(second.cs, first.cs);
+    assert_eq!(second.samplers, first.samplers);
+
+    // Cold RAM cache must hit the on-disk translated/v2 Stage::Mesh entry unless disk caching is disabled.
+    if std::env::var("UCL_TRANSLATED_CACHE").ok().as_deref() != Some("0") {
+        let cold_cache = Mutex::new(ShaderCache::new(64 << 20));
+        let third = run(&cold_cache).expect("disk cached console_mesh");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(third.cs, first.cs);
+        assert_eq!(third.samplers, first.samplers);
+    }
+
+    // Public entry point also populates the global cache so a cached_only repeat succeeds.
+    let pub_first = console_mesh(&blob, None, false, TwoPassDraw::Mesh).expect("public console_mesh");
+    let (pub_second, missed) = dxc::cached_only(|| console_mesh(&blob, None, false, TwoPassDraw::Mesh));
+    let pub_second = pub_second.expect("cached_only console_mesh hit");
+    assert!(!missed);
+    assert_eq!(pub_second.cs, pub_first.cs);
+    assert_eq!(pub_second.ms, pub_first.ms);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A VS with its ES variant and a GS (triangles in, a strip of up to 3 vertices out), each
+/// one trivial program; `hash` fills the GS's HASH part (another GS of the same shape).
+fn synthetic_geometry_pair(hash: u8) -> (Vec<u8>, Vec<u8>) {
+    use crate::gpu::xbox::tests::{container, dxil_part, fssm, CODE};
+    let mut r = vec![0u8; 48];
+    r[0..4].copy_from_slice(&3u32.to_le_bytes());
+    r[4..8].copy_from_slice(&5u32.to_le_bytes());
+    r[24] = 2; // GS
+    r[26..28].copy_from_slice(&3u16.to_le_bytes());
+    let mut psv0 = 48u32.to_le_bytes().to_vec();
+    psv0.extend_from_slice(&r);
+    psv0.extend_from_slice(&0u32.to_le_bytes());
+    let vs = container(&[(b"SFI0", &[0; 8]), (b"HASH", &[0; 20]), (b"DXIL", &dxil_part(1, &[fssm(&CODE, &[(2, 0)]), fssm(&CODE, &[(4, 0)])]))]);
+    let gs = container(&[(b"SFI0", &[0; 8]), (b"HASH", &[hash; 20]), (b"PSV0", &psv0), (b"DXIL", &dxil_part(2, &[fssm(&CODE, &[(3, 2)])]))]);
+    (vs, gs)
+}
+
+#[test]
+fn console_geometry_caches_its_compute_pass_in_memory_and_on_disk() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (vs, gs) = synthetic_geometry_pair(0);
+    let (_, other_gs) = synthetic_geometry_pair(1);
+    let dir = std::env::temp_dir().join(format!("ucl-geometry-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = Mutex::new(ShaderCache::new(64 << 20));
+    let compiles = AtomicUsize::new(0);
+    let run = |c: &Mutex<ShaderCache>, gs: &[u8]| {
+        console_geometry_cs_with(&vs, gs, false, 1, &dir, c, |_, _| {
+            compiles.fetch_add(1, Ordering::SeqCst);
+            Ok(compiled(0x5A))
+        })
+    };
+
+    let (first, record) = run(&cache, &gs).expect("first geometry pass");
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    assert_eq!(record.max_vertices, super::super::GS_PRIMS_PER_GROUP * 3);
+    // the same pair again (another PS or state): from RAM
+    let (second, _) = run(&cache, &gs).expect("in-memory geometry pass");
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    assert_eq!((second.dxil, second.samplers), (first.dxil.clone(), first.samplers.clone()));
+    // a cold RAM cache (the next run, or the run after a precompile): from translated/v2
+    if std::env::var("UCL_TRANSLATED_CACHE").ok().as_deref() != Some("0") {
+        let cold = Mutex::new(ShaderCache::new(64 << 20));
+        let (third, _) = run(&cold, &gs).expect("disk cached geometry pass");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(third.dxil, first.dxil);
+        let names: Vec<String> = std::fs::read_dir(dir.join("translated").join("v2")).unwrap().flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("_Geometry_0_1_0.bin")), "{names:?}");
+    }
+    // another GS with the same VS: its own pass
+    run(&cache, &other_gs).expect("other GS");
+    assert_eq!(compiles.load(Ordering::SeqCst), 2);
+    // (the VS's length keeps the boundary between the two containers in the key)
+    assert_ne!(geometry_key_blob(b"ab", b"c"), geometry_key_blob(b"a", b"bc"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shader_cache_bypasses_debug_overrides() {
+    for name in ["UCL_RECOMP_NO_STRUCTURED", "UCL_RECOMP_WHY", "UCL_X64_ALL_MASKS", "UCL_WAVE64_SPIN", "UCL_SAFE_BARRIER", "UCL_DXIL_NO_OPT"] {
+        assert!(!cache_allowed(Stage::Compute, |v| v == name));
+        assert!(!cache_allowed(Stage::Mesh, |v| v == name));
+        assert!(!cache_allowed(Stage::Vertex, |v| v == name));
+        assert!(!cache_allowed(Stage::Pixel, |v| v == name));
+    }
+    for name in [
+        "UCL_DEBUG_MAGENTA",
+        "UCL_DEBUG_LOD0",
+        "UCL_DEBUG_PS_SUB",
+        "UCL_DEBUG_PS_EXPR",
+    ] {
+        assert!(!cache_allowed(Stage::Pixel, |v| v == name));
+        assert!(cache_allowed(Stage::Compute, |v| v == name));
+    }
+    assert!(cache_allowed(Stage::Pixel, |_| false));
+}
+
+/// `UCL_DEBUG_PS_SUB` / `UCL_DEBUG_CS_SUB`: the pairs of the shader named, none for another.
+#[test]
+fn a_debug_substitution_names_one_shader_by_its_dump_hash() {
+    let pairs = |v: &[(&str, &str)]| v.iter().map(|(f, t)| (f.to_string(), t.to_string())).collect::<Vec<_>>();
+    let v = "00000000DEADBEEF:r0.x=>0.0f||max(a, b)=>a";
+    assert_eq!(debug_subs(v, 0xdead_beef), Some(pairs(&[("r0.x", "0.0f"), ("max(a, b)", "a")])));
+    assert_eq!(debug_subs(" deadbeef :x=>y", 0xdead_beef), Some(pairs(&[("x", "y")])));
+    assert_eq!(debug_subs(v, 0xdead_bee0), None, "another shader");
+    assert_eq!(debug_subs("deadbeef", 0xdead_beef), None, "no substitutions");
+    assert_eq!(debug_subs("nothex:x=>y", 0xdead_beef), None);
+    // a part without `=>` is left out; `to` may hold a `:`
+    assert_eq!(debug_subs("deadbeef:x||a=>b?c:d", 0xdead_beef), Some(pairs(&[("a", "b?c:d")])));
+    let mut hlsl = "float r0 = a; r0 = a + a;".to_string();
+    apply_debug_subs(&mut hlsl, &pairs(&[("a", "1.0f"), ("r0", "q")]), "UCL_DEBUG_CS_SUB");
+    assert_eq!(hlsl, "flo1.0ft q = 1.0f; q = 1.0f + 1.0f;");
+    // with the switch unset no compute shader is named
+    if std::env::var_os("UCL_DEBUG_CS_SUB").is_none() {
+        assert_eq!(cs_subs(b"console", Stage::Compute), None);
+    }
+}
+
+#[test]
+fn shader_cache_probe_does_not_wait_for_an_in_flight_compile() {
+    let cache = Mutex::new(ShaderCache::new(1 << 20));
+    let dir = std::env::temp_dir().join(format!("ucl-shader-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let cache = &cache;
+        let worker = scope.spawn(move || {
+            cached_shader(cache, key(1), b"a", || {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                Ok(compiled(1))
+            })
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let probe = scope.spawn(move || {
+            let (result, missed) = dxc::cached_only(|| {
+                cached_shader(cache, key(1), b"a", || {
+                    let dxil =
+                        dxc::compile_cached_in(&dir, "pending probe", "main", "cs_6_6")?.0;
+                    Ok(Compiled {
+                        dispatch_chain: None,
+                        dxil,
+                        samplers: Vec::new(),
+                        dispatch_remap: None,
+                    })
+                })
+            });
+            probe_tx.send(result.is_err() && missed).unwrap();
+        });
+        let result = probe_rx.recv_timeout(std::time::Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        probe.join().unwrap();
+        assert!(result.unwrap());
+    });
+}
+
+#[test]
+fn shader_cache_does_not_serialize_different_compiles() {
+    let cache = Mutex::new(ShaderCache::new(1 << 20));
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for hash in [1, 2] {
+            let cache = &cache;
+            let barrier = &barrier;
+            threads.push(scope.spawn(move || {
+                cached_shader(cache, key(hash), b"a", || {
+                    barrier.wait();
+                    Ok(compiled(1))
+                })
+            }));
+        }
+        for thread in threads {
+            assert_eq!(thread.join().unwrap().unwrap().dxil[67], 1);
+        }
+    });
+}
+
+#[test]
+fn translated_cache_caches_refusals_by_capability_identity() {
+    let dir = std::env::temp_dir().join(format!("ucl-translated-neg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blob = b"console-shader-with-unsupported-op";
+    let ident_v1 = translated::identity_for("src-v1", "dxc-v1");
+    let ident_v2 = translated::identity_for("src-v2", "dxc-v1");
+
+    // 1. First refusal lowers once and writes capability-scoped `.err` marker with reason text.
+    let mut calls = 0usize;
+    let err1 = translated::cached_in(&dir, ident_v1, blob, Stage::Compute, 0, 1, false, || {
+        calls += 1;
+        Err("image_atomic_add_64 is not supported".into())
+    })
+    .err()
+    .unwrap();
+    assert_eq!(err1, "image_atomic_add_64 is not supported");
+    assert_eq!(calls, 1);
+
+    // 2. Second run with unchanged capability identity returns the identical reason with 0 lowerings.
+    let err2 = translated::cached_in(&dir, ident_v1, blob, Stage::Compute, 0, 1, false, || {
+        panic!("cached refusal must not re-lower")
+    })
+    .err()
+    .unwrap();
+    assert_eq!(err2, err1);
+
+    // 3. Changing wave mode (`split: true`) or translator source identity (`ident_v2`) invalidates
+    //    the marker and allows the shader to succeed cleanly.
+    let ok_split = translated::cached_in(&dir, ident_v1, blob, Stage::Compute, 0, 1, true, || {
+        Ok(compiled(3))
+    })
+    .unwrap();
+    assert_eq!(ok_split.dxil, compiled(3).dxil);
+
+    let ok_v2 = translated::cached_in(&dir, ident_v2, blob, Stage::Compute, 0, 1, false, || {
+        Ok(compiled(4))
+    })
+    .unwrap();
+    assert_eq!(ok_v2.dxil, compiled(4).dxil);
+
+    // 4. Disabled cache (`ident == 0`) bypasses negative markers completely.
+    let ok_disabled = translated::cached_in(&dir, 0, blob, Stage::Compute, 0, 1, false, || {
+        Ok(compiled(5))
+    })
+    .unwrap();
+    assert_eq!(ok_disabled.dxil, compiled(5).dxil);
+
+    // 5. A deferred `cached_only` miss is never recorded as a permanent refusal.
+    let deferred_blob = b"console-shader-deferred";
+    let (res, missed) = dxc::cached_only(|| {
+        translated::cached_in(&dir, ident_v1, deferred_blob, Stage::Compute, 0, 1, false, || {
+            let dxil = dxc::compile_cached_in(&dir, "deferred probe", "main", "cs_6_6")?.0;
+            Ok(Compiled { dxil, samplers: Vec::new(), dispatch_chain: None, dispatch_remap: None })
+        })
+    });
+    assert!(res.is_err() && missed);
+    let ok_after_defer = translated::cached_in(&dir, ident_v1, deferred_blob, Stage::Compute, 0, 1, false, || {
+        Ok(compiled(6))
+    })
+    .unwrap();
+    assert_eq!(ok_after_defer.dxil, compiled(6).dxil);
+
+    // 6. A transient DXC failure (e.g. OOM `0x8007000E`) formatted by `dxc.rs` is NOT cached
+    //    in `translated`, so the next call retries and succeeds; deterministic `: dxc: `
+    //    compile errors remain cached.
+    let transient_blob = b"console-shader-transient-dxc-oom";
+    let oom = translated::cached_in(&dir, ident_v1, transient_blob, Stage::Compute, 0, 1, false, || {
+        Err("DXIL cache C:\\cache\\0001.dxil (cs_6_6, entry \"main\", 128 B HLSL): Compile: E_OUTOFMEMORY (0x8007000E)".into())
+    })
+    .err()
+    .unwrap();
+    assert!(oom.contains("0x8007000E"));
+    let ok_after_oom = translated::cached_in(&dir, ident_v1, transient_blob, Stage::Compute, 0, 1, false, || {
+        Ok(compiled(7))
+    })
+    .unwrap();
+    assert_eq!(ok_after_oom.dxil, compiled(7).dxil);
+
+    let dxc_err_blob = b"console-shader-deterministic-dxc-err";
+    let dxc_err1 = translated::cached_in(&dir, ident_v1, dxc_err_blob, Stage::Compute, 0, 1, false, || {
+        Err("DXIL cache C:\\cache\\0002.dxil (cs_6_6, entry \"main\", 128 B HLSL): dxc: error: invalid op".into())
+    })
+    .err()
+    .unwrap();
+    let dxc_err2 = translated::cached_in(&dir, ident_v1, dxc_err_blob, Stage::Compute, 0, 1, false, || {
+        panic!("deterministic DXC rejection must stay cached in translated")
+    })
+    .err()
+    .unwrap();
+    assert_eq!(dxc_err2, dxc_err1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn translated_cache_rerouted_caches_refusals_and_skips_transient_errors() {
+    let dir = std::env::temp_dir().join(format!("ucl-rerouted-refusal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ident = 0x5555_6666_7777_8888u64;
+
+    // 1. Deterministic refusal cached under rerouted identity; version bump invalidates it.
+    let blob = b"console-rerouted-refusal";
+    let err1 = translated::cached_rerouted(&dir, ident, 7, blob, Stage::Compute, 0, 1, false, || {
+        Err("unsupported opcode".into())
+    })
+    .err()
+    .unwrap();
+    let err2 = translated::cached_rerouted(&dir, ident, 7, blob, Stage::Compute, 0, 1, false, || {
+        panic!("cached rerouted refusal must not re-lower")
+    })
+    .err()
+    .unwrap();
+    assert_eq!(err2, err1);
+    let ok_v8 = translated::cached_rerouted(&dir, ident, 8, blob, Stage::Compute, 0, 1, false, || {
+        Ok((compiled(11), true))
+    })
+    .unwrap();
+    assert_eq!(ok_v8.dxil, compiled(11).dxil);
+
+    // 2. Cross-process lock error ("DXIL cache: ...") is NOT cached by cached_rerouted.
+    let lock_blob = b"console-rerouted-lock-err";
+    let lock_err = translated::cached_rerouted(&dir, ident, 7, lock_blob, Stage::Compute, 0, 1, false, || {
+        Err("DXIL cache: cannot create the cross-process mutex".into())
+    })
+    .err()
+    .unwrap();
+    assert!(lock_err.contains("cross-process mutex"));
+    let ok_after_lock = translated::cached_rerouted(&dir, ident, 7, lock_blob, Stage::Compute, 0, 1, false, || {
+        Ok((compiled(12), false))
+    })
+    .unwrap();
+    assert_eq!(ok_after_lock.dxil, compiled(12).dxil);
+
+    // 3. DXC internal compiler error (which can wrap E_OUTOFMEMORY) is NOT cached.
+    let ice_blob = b"console-rerouted-dxc-ice";
+    let _ = translated::cached_rerouted(&dir, ident, 7, ice_blob, Stage::Compute, 0, 1, false, || {
+        Err("DXIL cache C:\\cache\\0003.dxil (cs_6_6, entry \"main\", 128 B HLSL): dxc: Internal Compiler error: ".into())
+    })
+    .err()
+    .unwrap();
+    let ok_after_ice = translated::cached_rerouted(&dir, ident, 7, ice_blob, Stage::Compute, 0, 1, false, || {
+        Ok((compiled(13), false))
+    })
+    .unwrap();
+    assert_eq!(ok_after_ice.dxil, compiled(13).dxil);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_16bit_store_salts_only_affected_compute_shaders() {
+    // Global translator identity must NOT change when UCL_NATIVE_16BIT_STORE toggles: unaffected
+    // graphics and compute shaders must keep their warm translated DXIL & driver PSO caches.
+    let base_id = {
+        let _g = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
+        translated::identity_from_source("test-source-id")
+    };
+    let on_id = {
+        let _g = crate::gpu::recomp::emit::set_native_16bit_store_for_test(true);
+        translated::identity_from_source("test-source-id")
+    };
+    assert_eq!(base_id, on_id, "global translated identity must stay stable across UCL_NATIVE_16BIT_STORE");
+
+    // Per-shader identity salts ONLY direct-DXIL compute shaders that actually contain 16-bit /
+    // formatted buffer stores.
+    let salted = translated::effective_identity_with(base_id, Stage::Compute, true, true, true);
+    assert_ne!(salted, base_id);
+    assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, true, true, false), base_id);
+    assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, true, false, true), base_id);
+    assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, false, true, true), base_id);
+    assert_eq!(translated::effective_identity_with(base_id, Stage::Pixel, true, true, true), base_id);
+    assert_eq!(translated::effective_identity_with(base_id, Stage::Vertex, true, true, true), base_id);
+    assert_eq!(translated::effective_identity_with(0, Stage::Compute, true, true, true), 0);
+
+    // Encoded RDNA2 microcode check: plain ALU + s_endpgm vs global_store_short + s_endpgm.
+    let plain_words: [u32; 2] = [0x0600_0100, 0xBF81_0000]; // v_add_f32 + s_endpgm
+    let plain_code: Vec<u8> = plain_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(!crate::gpu::dxil::code_uses_native_16bit_store(&plain_code));
+
+    let store_short = crate::gpu::rdna2::encode(
+        "GLOBAL_STORE_SHORT",
+        "ENC_FLAT_GLBL",
+        &[("ADDR", 1), ("DATA", 2), ("SADDR", 0x7F), ("OFFSET", 0)],
+        None,
+    )
+    .expect("encode GLOBAL_STORE_SHORT");
+    let mut with_short = store_short;
+    with_short.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+    assert!(crate::gpu::dxil::code_uses_native_16bit_store(&with_short));
+}
+
+#[test]
+fn uniform_mem_handles_salts_only_direct_compute_shaders() {
+    let base_id = translated::identity_from_source("test-uniform-handles-id");
+    let u_only = translated::effective_identity_with_flags(base_id, Stage::Compute, true, false, false, true);
+    let n_only = translated::effective_identity_with_flags(base_id, Stage::Compute, true, true, true, false);
+    let both = translated::effective_identity_with_flags(base_id, Stage::Compute, true, true, true, true);
+    assert_ne!(u_only, base_id);
+    assert_ne!(both, u_only);
+    assert_ne!(both, n_only);
+    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Compute, true, false, false, false), base_id);
+    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Compute, false, false, false, true), base_id);
+    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Vertex, true, false, false, true), base_id);
+    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Pixel, true, false, false, true), base_id);
+    assert_eq!(translated::effective_identity_with_flags(0, Stage::Compute, true, false, false, true), 0);
+}
+
+#[test]
+fn x64_lds_mask_demand_salts_only_direct_compute_shaders() {
+    let base_id = translated::identity_from_source("test-lds-mask-demand-id");
+    let m_only = translated::effective_identity_with_all_flags(base_id, Stage::Compute, true, false, false, false, true);
+    let both = translated::effective_identity_with_all_flags(base_id, Stage::Compute, true, false, false, true, true);
+    assert_ne!(m_only, base_id);
+    assert_ne!(both, m_only);
+    assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Compute, true, false, false, false, false), base_id);
+    assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Compute, false, false, false, false, true), base_id);
+    assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Vertex, true, false, false, false, true), base_id);
+    assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Pixel, true, false, false, false, true), base_id);
+    assert_eq!(translated::effective_identity_with_all_flags(0, Stage::Compute, true, false, false, false, true), 0);
+}

@@ -1,0 +1,173 @@
+# TrinityXSX game compatibility database.
+#
+# One [[title]] per game. The library is built with this file: it shows the status and applies
+# [title.ucl] on top of the PS5 defaults when a game has no ucl.toml of its own yet.
+# docs/COMPATIBILITY.md is generated from it (python tools/compat.py --write).
+# New entries usually come from a "Game compatibility report" issue labelled compat-verified
+# (.github/workflows/compat-report.yml opens a PR); edit by hand when needed.
+#
+# Fields:
+#   title_id   8 hex digits from MicrosoftGame.config (TitleId), or "" when the package has none
+#   identity   Identity Name from MicrosoftGame.config
+#   name       display name
+#   versions   tested package versions
+#   status     playable | ingame | menus | boots | nothing
+#   release    TrinityXSX release it was tested on
+#   notes      one line, shown in the library and the table
+#   reports    GitHub issue numbers
+#   [title.ucl] ucl.toml keys applied on top of the PS5 defaults (library.rs default_config_for_title)
+
+[[title]]
+title_id = "639AA8DD"
+identity = "Microsoft.MinecraftBeta"
+name = "Minecraft Preview"
+versions = ["1.18.3064.0"]
+status = "playable"
+release = "v0.2.7"
+notes = "~60 FPS offline: DualSense (OreUI and gameplay), 3D worlds, persistent saves and WASAPI audio verified."
+reports = []
+
+[title.ucl]
+title_memory = "standard"
+pls_mb = 2048
+uma_mb = 2048
+
+[[title]]
+title_id = ""
+identity = "UCL.TestTitle"
+name = "UCL Test Title"
+versions = []
+status = "playable"
+release = "v0.2.7"
+notes = "Passes 51/51: full D3D12.X + vkd3d-proton + RADV verification suite, 60 FPS fullscreen."
+reports = []
+
+[[title]]
+title_id = "34320054"
+identity = "GOG.1558393671"
+name = "Hollow Knight: Silksong"
+versions = ["1.0.30000"]
+status = "playable"
+release = "v0.2.9"
+notes = "Smooth 1080p gameplay, DualSense XInput and audio via GOG PC handoff; press Options to skip opening video cutscene."
+reports = []
+
+[[title]]
+title_id = "60F703B1"
+identity = "GOG.1207658930"
+name = "The Witcher 2: Assassins of Kings Enhanced Edition"
+versions = ["3.5.0.26"]
+status = "playable"
+release = "v0.2.11"
+notes = "Locked 60 FPS 1080p gameplay, DualSense XInput and audio via GOG PC handoff + Wine Mono 11.3.0; switch Controls to Gamepad in Options (or use Touchpad Mouse+KB mode)."
+reports = []
+
+[[title]]
+title_id = ""
+identity = "PC.worms-forts-under-siege-2-0-0-9"
+name = "Worms Forts: Under Siege"
+versions = ["2.0.0.9"]
+status = "playable"
+release = "v0.2.12"
+notes = "32-bit fixed-base PE via Mesa Zink (OpenGL) with DualSense Mouse & Keyboard mode and audio verified on PS5."
+reports = []
+
+[[title]]
+title_id = ""
+identity = "PC.AOE2-CON"
+name = "Age of Empires II: The Conquerors"
+versions = ["1.5"]
+status = "playable"
+release = "v0.2.12"
+notes = "32-bit fixed-base PE playable with audio and DualSense Mouse & Keyboard mode; pick the expansion executable in R1 Game info."
+reports = []
+
+[[title]]
+title_id = "E20307B7"
+identity = "GOG.1207658947"
+name = "Rayman 3: Hoodlum Havoc"
+versions = ["1.0.0"]
+status = "playable"
+release = "v0.2.12"
+notes = "Locked 60 FPS 1440x1080 via DXVK D3D8 with audio; run R3 Setup DX8 once to create Ubi.ini and use Arrows + Action preset (minor parchment flicker in pause menu)."
+reports = []
+
+[[title]]
+title_id = "CFFC2F9C"
+identity = "GOG.1207658915"
+name = "Heroes of Might and Magic 4 Complete"
+versions = ["3.0"]
+status = "playable"
+release = "v0.2.12"
+notes = "Smooth 1080p (4:3 fit) gameplay via bundled ddraw.dll and DXVK D3D9 with audio, DualSense Mouse & Keyboard mode, and automatic save folder creation."
+reports = []
+
+[[title]]
+title_id = "6D6FC0AD"
+identity = "GOG.1207658787"
+name = "Heroes of Might and Magic 3 Complete"
+versions = ["4.0"]
+status = "playable"
+release = "v0.2.13"
+notes = "Full 1440x1080 (4:3) gameplay and battles with audio and DualSense/USB Mouse & Keyboard mode; automatic DDrawCompat xdd.dll forwarder, Win98 SDB compatibility, and D:/E:/F: storage drive mapping."
+reports = []
+
+[[title]]
+title_id = "38F969C0"
+identity = "GOG.1103900211"
+name = "Crysis Remastered"
+versions = ["1.0.0.0"]
+status = "playable"
+release = "v0.2.19"
+notes = "64-bit DX11 (DXVK) 1080p gameplay with automatic DualSense XInput, rumble and audio verified (~1.5 GiB dmem); lower Raytracing quality for higher framerate."
+reports = []
+
+[[title]]
+title_id = "DBF2BB41"
+identity = "GOG.1889754300"
+name = "The Blood of Dawnwalker"
+versions = ["1.0.1.256189"]
+status = "ingame"
+release = "v0.2.19"
+notes = "Unreal Engine 5.5.4 (DX12 via vkd3d-proton 12.1 + descriptor buffer) compiles shaders and enters gameplay with automatic DualSense XInput; lower graphics quality to stay within PS5 12 GiB UMA."
+reports = []
+
+[[title]]
+title_id = "645E6961"
+identity = "GOG.1207658718"
+name = "Gothic 2 Gold"
+versions = ["2.7"]
+status = "playable"
+release = "v0.2.20"
+notes = "1080p gameplay via bundled ddraw.dll and DXVK D3D9 with audio; use Arrows + Action input preset in R1 Game info (D-pad arrows, Triangle Enter, R1 Ctrl action, Cross Space)."
+reports = []
+
+[[title]]
+title_id = "931EF12D"
+identity = "GOG.1963513391"
+name = "Cuphead"
+versions = ["1.3.9"]
+status = "playable"
+release = "v0.2.19"
+notes = "Smooth 1080p Unity gameplay with automatic DualSense XInput controls and audio via GOG PC handoff."
+reports = []
+
+[[title]]
+title_id = "9F9184AD"
+identity = "GOG.1789244239"
+name = "Breach 2"
+versions = ["1.0"]
+status = "playable"
+release = "v0.2.20"
+notes = "MS-DOS classic running via bundled Windows DOSBox with automatic GOG .bat launcher and argument resolution plus DualSense Mouse & Keyboard controls."
+reports = []
+
+[[title]]
+title_id = "BDAC9E45"
+identity = "GOG.1207663903"
+name = "Neighbours From Hell"
+versions = ["1.00"]
+status = "playable"
+release = "v0.2.19"
+notes = "Smooth 32-bit classic gameplay with audio and DualSense Mouse & Keyboard controls via GOG PC handoff (~135 MiB dmem)."
+reports = []

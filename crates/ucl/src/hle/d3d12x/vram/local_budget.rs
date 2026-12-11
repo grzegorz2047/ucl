@@ -1,0 +1,3380 @@
+//! Video-memory residency ceiling (`UCL_LOCAL_BUDGET=<MB>`, `UCL_RESIDENCY_HEADROOM_MB=<MB>`,
+//! and `UCL_LOCAL_BUDGET_PRERESERVE=<0|1>`) for UCL pool-heap growth.
+//!
+//! On drivers where `CreateHeap` succeeds well past Windows' video-memory budgets and the kernel's
+//! VidMm either removes the device (`0x887A0007`, Reason 12/23) trying to page in/defragment or
+//! fails `MakeResident` (`STATUS_NO_MEMORY`) inside driver-internal command-buffer allocation
+//! rollback (`NtGdiDdDDIDestroyAllocation2`), UCL's post-OOM `reclaim_under_pressure` never runs.
+//! This module gates new pool heap allocations in `vram::alloc_pool_heap` and
+//! `sparse::State::take_tile` against cached (~100 ms) `QueryVideoMemoryInfo(LOCAL)` and
+//! `QueryVideoMemoryInfo(NON_LOCAL)` readings (plus atomic in-flight pre-reservations unless
+//! disabled via `UCL_LOCAL_BUDGET_PRERESERVE=0`):
+//! - under both the optional local ceiling (`UCL_LOCAL_BUDGET`) and the combined OS residency
+//!   ceiling (`local.Budget + non_local.Budget - headroom`): allow immediately;
+//! - over either ceiling: refuse cleanly through the existing "no video memory" `None` path and
+//!   wake the dedicated `ucl-local-reclaim` thread. Reclaim NEVER runs inline from a gate, so
+//!   callers holding `PAGES`, `sparse::STATE`, `placements::REGISTRY`, or queue leases cannot
+//!   deadlock.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12Device, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_FEATURE_ARCHITECTURE,
+    D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+};
+
+use super::super::memory_report::Segment;
+
+/// Default headroom kept below the OS combined segment budgets
+/// (`QueryVideoMemoryInfo(LOCAL).Budget + QueryVideoMemoryInfo(NON_LOCAL).Budget`) when
+/// total-residency capping is active, so Windows `dxgmms2` keeps room for driver-internal
+/// command-buffer allocations without hitting `MakeResident -> STATUS_NO_MEMORY`.
+pub(super) const DEFAULT_RESIDENCY_HEADROOM_MB: u64 = 512;
+pub(super) const DEFAULT_RESIDENCY_HEADROOM_BYTES: u64 = DEFAULT_RESIDENCY_HEADROOM_MB << 20;
+
+/// Default margin kept below OS `QueryVideoMemoryInfo(LOCAL).Budget` when `UCL_LOCAL_BUDGET=auto`
+/// is configured, preventing WDDM local overcommit and PCIe paging storms on 6 GiB GPUs.
+pub(super) const DEFAULT_LOCAL_OS_MARGIN_MB: u64 = 192;
+pub(super) const DEFAULT_LOCAL_OS_MARGIN_BYTES: u64 = DEFAULT_LOCAL_OS_MARGIN_MB << 20;
+
+/// Default proactive margin below the effective local ceiling where newly materialized cold
+/// sampled textures (no RT/DS/UAV) spill directly into `CUSTOM(L0)` non-local RAM so hot
+/// targets, depth/UAV buffers, and tiled pools keep local VRAM headroom (`UCL_LOCAL_SOFT_L0_MARGIN_MB`).
+pub(super) const DEFAULT_SOFT_L0_MARGIN_MB: u64 = 192;
+pub(super) const DEFAULT_SOFT_L0_MARGIN_BYTES: u64 = DEFAULT_SOFT_L0_MARGIN_MB << 20;
+
+/// Minimum available physical host RAM required before spilling cold sampled textures into
+/// `CUSTOM(L0)` non-local RAM (`UCL_LOCAL_SOFT_L0_HOST_FLOOR_MB`, default 256 MB; `0` disables).
+/// Normal gameplay on a 16 GiB PC sits around 400-900 MB free physical RAM while commit headroom
+/// is 9-11 GiB, so the physical floor guards against acute paging while the commit floor and
+/// live soft-L0 cap bound total system-RAM usage.
+pub(super) const DEFAULT_SOFT_L0_HOST_FLOOR_MB: u64 = 256;
+pub(super) const DEFAULT_SOFT_L0_HOST_FLOOR_BYTES: u64 = DEFAULT_SOFT_L0_HOST_FLOOR_MB << 20;
+
+/// Minimum available system commit (`MEMORYSTATUSEX::ullAvailPageFile`) required before spilling
+/// cold sampled textures into `CUSTOM(L0)` (`UCL_LOCAL_SOFT_L0_COMMIT_FLOOR_MB`, default 4096 MB;
+/// `0` disables).
+pub(super) const DEFAULT_SOFT_L0_COMMIT_FLOOR_MB: u64 = 4096;
+pub(super) const DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES: u64 = DEFAULT_SOFT_L0_COMMIT_FLOOR_MB << 20;
+
+/// Maximum live bytes of proactively soft-spilled `CUSTOM(L0)` cold sampled textures allowed at
+/// once (`UCL_LOCAL_SOFT_L0_CAP_MB`, default 512 MB; `0` disables).
+pub(super) const DEFAULT_SOFT_L0_CAP_MB: u64 = 512;
+pub(super) const DEFAULT_SOFT_L0_CAP_BYTES: u64 = DEFAULT_SOFT_L0_CAP_MB << 20;
+
+/// Cache TTL for `GlobalMemoryStatusEx().ullAvailPhys` host-RAM safety checks.
+pub(super) const HOST_RAM_CACHE_TTL: Duration = Duration::from_millis(250);
+
+/// Proactive margin below `OS local.Budget + OS non_local.Budget` where the hard over-budget
+/// reclaim tier activates BEFORE hitting the residency ceiling or the `dxgmms2` cliff (768 MiB
+/// default, or `total_headroom + 256 MiB`, whichever is larger).
+pub(super) const PROACTIVE_TOTAL_MARGIN_BYTES: u64 = 768 << 20;
+pub(super) const PROACTIVE_EXTRA_HEADROOM_BYTES: u64 = 256 << 20;
+
+/// Cache TTL for `IDXGIAdapter3::QueryVideoMemoryInfo` so hot paths never query per page.
+pub(super) const CACHE_TTL: Duration = Duration::from_millis(100);
+
+/// Minimum interval between `reclaim_under_pressure` runs while usage remains continuously over
+/// a residency ceiling. Cleared immediately as soon as any sample drops back under all ceilings.
+pub(super) const RECLAIM_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Minimum interval between refusal warning log lines.
+pub(super) const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Poll interval for `ucl-local-reclaim` while any deferred remap or owed placed-buffer queue is
+/// non-empty, so pending entries recover cleanly if usage drops later without a new refusal.
+const PENDING_RETRY_POLL: Duration = Duration::from_millis(250);
+
+#[cfg(test)]
+static TEST_PENDING_POLL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn pending_poll_interval() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_PENDING_POLL_MS.load(Ordering::Acquire);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    PENDING_RETRY_POLL
+}
+
+/// Parse `UCL_LOCAL_BUDGET=<MB>` into bytes. Unset, empty, `"0"`, `"auto"`, or invalid returns `None`.
+pub(super) fn parse_budget_bytes(raw: Option<&str>) -> Option<u64> {
+    let s = raw?.trim();
+    if s.is_empty() || s == "0" {
+        return None;
+    }
+    let mb = s.parse::<u64>().ok()?;
+    if mb == 0 {
+        return None;
+    }
+    mb.checked_mul(1u64 << 20)
+}
+
+/// True when `UCL_LOCAL_BUDGET=auto` (case-insensitive) requests dynamic tracking of the OS
+/// local video-memory budget (`QueryVideoMemoryInfo(LOCAL).Budget - margin`).
+pub(super) fn parse_local_budget_auto(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+}
+
+/// Parse `UCL_LOCAL_SOFT_L0_MARGIN_MB=<MB>`: unset/empty/invalid uses `DEFAULT_SOFT_L0_MARGIN_BYTES`,
+/// `"0"` disables proactive soft `CUSTOM(L0)` spilling for cold sampled textures.
+pub(super) fn parse_soft_l0_margin(raw: Option<&str>) -> Option<u64> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_SOFT_L0_MARGIN_BYTES);
+    };
+    match s.parse::<u64>() {
+        Ok(0) => None,
+        Ok(mb) => mb.checked_mul(1u64 << 20).or(Some(DEFAULT_SOFT_L0_MARGIN_BYTES)),
+        Err(_) => Some(DEFAULT_SOFT_L0_MARGIN_BYTES),
+    }
+}
+
+/// Parse `UCL_LOCAL_SOFT_L0_HOST_FLOOR_MB=<MB>`: unset/empty/invalid uses
+/// `DEFAULT_SOFT_L0_HOST_FLOOR_BYTES` (256 MB), `"0"` disables the host physical-RAM floor.
+pub(super) fn parse_soft_l0_host_floor(raw: Option<&str>) -> Option<u64> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_SOFT_L0_HOST_FLOOR_BYTES);
+    };
+    match s.parse::<u64>() {
+        Ok(0) => None,
+        Ok(mb) => mb.checked_mul(1u64 << 20).or(Some(DEFAULT_SOFT_L0_HOST_FLOOR_BYTES)),
+        Err(_) => Some(DEFAULT_SOFT_L0_HOST_FLOOR_BYTES),
+    }
+}
+
+/// Parse `UCL_LOCAL_SOFT_L0_COMMIT_FLOOR_MB=<MB>`: unset/empty/invalid uses
+/// `DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES` (4096 MB), `"0"` disables the host commit floor.
+pub(super) fn parse_soft_l0_commit_floor(raw: Option<&str>) -> Option<u64> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES);
+    };
+    match s.parse::<u64>() {
+        Ok(0) => None,
+        Ok(mb) => mb.checked_mul(1u64 << 20).or(Some(DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES)),
+        Err(_) => Some(DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES),
+    }
+}
+
+/// Parse `UCL_LOCAL_SOFT_L0_CAP_MB=<MB>`: unset/empty/invalid uses `DEFAULT_SOFT_L0_CAP_BYTES`
+/// (512 MB), `"0"` disables the live soft-L0 cap.
+pub(super) fn parse_soft_l0_cap(raw: Option<&str>) -> Option<u64> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_SOFT_L0_CAP_BYTES);
+    };
+    match s.parse::<u64>() {
+        Ok(0) => None,
+        Ok(mb) => mb.checked_mul(1u64 << 20).or(Some(DEFAULT_SOFT_L0_CAP_BYTES)),
+        Err(_) => Some(DEFAULT_SOFT_L0_CAP_BYTES),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeadroomSetting {
+    Default,
+    Disabled,
+    Explicit(u64),
+    Invalid,
+}
+
+/// Parse `UCL_RESIDENCY_HEADROOM_MB=<MB>`: unset/empty uses default (512 MB when `UCL_LOCAL_BUDGET`
+/// is set), `"0"` disables total-residency capping explicitly, and positive integers enable it with
+/// that headroom below `OS local.Budget + OS non_local.Budget` even when `UCL_LOCAL_BUDGET` is unset.
+pub(super) fn parse_residency_headroom(raw: Option<&str>) -> HeadroomSetting {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return HeadroomSetting::Default;
+    };
+    match s.parse::<u64>() {
+        Ok(0) => HeadroomSetting::Disabled,
+        Ok(mb) => mb.checked_mul(1u64 << 20).map_or(HeadroomSetting::Invalid, HeadroomSetting::Explicit),
+        Err(_) => HeadroomSetting::Invalid,
+    }
+}
+
+/// Parse `UCL_LOCAL_BUDGET_PRERESERVE` (default `true`; `"0"`, `"false"`, or `"off"` disables
+/// atomic in-flight pre-reservation and falls back to the original check + post-alloc `note_alloc`
+/// path so pre-reservation can be bisected without rebuilding).
+pub(super) fn parse_prereserve_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+/// Parse `UCL_HARD_VRAM_RECLAIM` (default `true`; `"0"`, `"false"`, or `"off"` disables the hard
+/// over-budget reclaim tier and restores prior idle/spare-pool thresholds for clean A/B testing).
+pub(super) fn parse_hard_reclaim_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+/// Parse `UCL_LOCAL_BUDGET_ALL_DEFAULT` (default `true`; `"0"`, `"false"`, or `"off"` disables
+/// gating/accounting of `arenas`, `small_tex`, committed `deferred`/`device_x`, `scratch_pool`,
+/// and `bind/resource_barriers` `DEFAULT` allocations against `local_budget`).
+pub(super) fn parse_all_default_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+/// Parse `UCL_LOCAL_BUDGET_L0_FALLBACK` (default `true`; `"0"`, `"false"`, or `"off"` disables
+/// spilling budget-refused committed fallbacks into `CUSTOM(L0)` non-local system RAM on discrete
+/// GPUs and keeps them on `DEFAULT`).
+pub(super) fn parse_l0_fallback_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+const HOT_GPU_RESOURCE_FLAGS: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+    | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+
+/// Only cold sampled textures (non-buffer, no RT/DS/UAV flags) may spill to `CUSTOM(L0)`.
+/// Hot render targets, depth/stencil targets, UAV textures, and GPU buffers must never be placed
+/// on L0 over PCIe (trim/reclaim first instead).
+pub(super) const fn is_cold_l0_eligible(is_buffer: bool, flags: D3D12_RESOURCE_FLAGS) -> bool {
+    !is_buffer && (flags.0 & HOT_GPU_RESOURCE_FLAGS) == 0
+}
+
+/// Pure check of whether `local + non_local + in_flight + alloc_bytes` fits under the OS total
+/// residency ceiling (`local_os_budget + non_local_os_budget - headroom`).
+pub(super) fn total_residency_fits(
+    sample: MemorySample,
+    in_flight: u64,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+) -> bool {
+    let Some(headroom) = config.total_headroom_bytes else {
+        return true;
+    };
+    if sample.local_os_budget == 0 || sample.non_local_os_budget == 0 {
+        return true;
+    }
+    let ceiling = sample.total_os_budget().saturating_sub(headroom);
+    if ceiling == 0 {
+        return true;
+    }
+    let projected_total = sample
+        .total_usage()
+        .saturating_add(in_flight)
+        .saturating_add(alloc_bytes);
+    projected_total <= ceiling
+}
+
+/// Pure policy deciding whether a committed resource fallback should use `CUSTOM(L0)` non-local
+/// system RAM rather than `DEFAULT` local VRAM.
+pub(super) const fn should_use_l0_fallback(
+    budget_active: bool,
+    budget_refused: bool,
+    l0_enabled: bool,
+    is_uma: bool,
+    is_buffer: bool,
+    flags: D3D12_RESOURCE_FLAGS,
+    total_fits: bool,
+) -> bool {
+    budget_active
+        && budget_refused
+        && l0_enabled
+        && !is_uma
+        && is_cold_l0_eligible(is_buffer, flags)
+        && total_fits
+}
+
+pub(super) fn default_heap_properties() -> D3D12_HEAP_PROPERTIES {
+    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+}
+
+pub(in crate::hle::d3d12x) fn l0_heap_properties() -> D3D12_HEAP_PROPERTIES {
+    D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        ..Default::default()
+    }
+}
+
+/// Cached host available memory snapshot returned by `GlobalMemoryStatusEx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct HostMemoryAvail {
+    pub(in crate::hle::d3d12x) avail_phys: u64,
+    pub(in crate::hle::d3d12x) avail_commit: u64,
+}
+
+/// Reason a cold sampled texture was withheld from spilling into `CUSTOM(L0)` non-local RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum L0WithholdReason {
+    Phys,
+    Commit,
+    Cap,
+}
+
+static L0_WITHHELD_PHYS: AtomicU64 = AtomicU64::new(0);
+static L0_WITHHELD_COMMIT: AtomicU64 = AtomicU64::new(0);
+static L0_WITHHELD_CAP: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn l0_withheld_counts() -> (u64, u64, u64) {
+    (
+        L0_WITHHELD_PHYS.load(Ordering::Relaxed),
+        L0_WITHHELD_COMMIT.load(Ordering::Relaxed),
+        L0_WITHHELD_CAP.load(Ordering::Relaxed),
+    )
+}
+
+#[inline]
+fn note_l0_withheld(reason: L0WithholdReason) {
+    match reason {
+        L0WithholdReason::Phys => L0_WITHHELD_PHYS.fetch_add(1, Ordering::Relaxed),
+        L0WithholdReason::Commit => L0_WITHHELD_COMMIT.fetch_add(1, Ordering::Relaxed),
+        L0WithholdReason::Cap => L0_WITHHELD_CAP.fetch_add(1, Ordering::Relaxed),
+    };
+}
+
+/// Pure check returning why host memory withholds a `CUSTOM(L0)` spill (`Phys` or `Commit`), or
+/// `None` if both floors are satisfied (or disabled / unavailable).
+pub(super) const fn host_memory_withhold_reason(
+    host_mem: Option<HostMemoryAvail>,
+    alloc_bytes: u64,
+    phys_floor_bytes: Option<u64>,
+    commit_floor_bytes: Option<u64>,
+) -> Option<L0WithholdReason> {
+    let Some(mem) = host_mem else {
+        return None;
+    };
+    if let Some(floor) = phys_floor_bytes {
+        if floor > 0 && mem.avail_phys < floor.saturating_add(alloc_bytes) {
+            return Some(L0WithholdReason::Phys);
+        }
+    }
+    if let Some(floor) = commit_floor_bytes {
+        if floor > 0 && mem.avail_commit > 0 && mem.avail_commit < floor.saturating_add(alloc_bytes) {
+            return Some(L0WithholdReason::Commit);
+        }
+    }
+    None
+}
+
+/// Pure check whether available host physical RAM and system commit stay at or above their
+/// configured floors after placing `alloc_bytes` in `CUSTOM(L0)` non-local RAM. Fails open if a
+/// floor is disabled (`None`) or the OS memory query is unavailable (`None`).
+pub(super) const fn host_memory_allows_l0(
+    host_mem: Option<HostMemoryAvail>,
+    alloc_bytes: u64,
+    phys_floor_bytes: Option<u64>,
+    commit_floor_bytes: Option<u64>,
+) -> bool {
+    host_memory_withhold_reason(host_mem, alloc_bytes, phys_floor_bytes, commit_floor_bytes).is_none()
+}
+
+/// Pure check whether available host physical RAM stays at or above `host_floor_bytes` after
+/// placing `alloc_bytes` in `CUSTOM(L0)` non-local RAM.
+#[cfg(test)]
+pub(super) const fn host_ram_allows_l0(
+    avail_phys_bytes: Option<u64>,
+    alloc_bytes: u64,
+    host_floor_bytes: Option<u64>,
+) -> bool {
+    let host_mem = match avail_phys_bytes {
+        Some(avail_phys) => Some(HostMemoryAvail { avail_phys, avail_commit: 0 }),
+        None => None,
+    };
+    host_memory_allows_l0(host_mem, alloc_bytes, host_floor_bytes, None)
+}
+
+/// Pure check whether live `CUSTOM(L0)` residency stays within `soft_cap_bytes` after spilling
+/// `alloc_bytes`.
+pub(super) const fn soft_l0_cap_allows(
+    live_l0_bytes: u64,
+    alloc_bytes: u64,
+    soft_cap_bytes: Option<u64>,
+) -> bool {
+    match soft_cap_bytes {
+        Some(cap) if cap > 0 => live_l0_bytes.saturating_add(alloc_bytes) <= cap,
+        _ => true,
+    }
+}
+
+/// Pure policy deciding whether a newly materialized cold sampled texture should proactively
+/// spill into `CUSTOM(L0)` non-local RAM once projected local usage enters the soft margin
+/// (`effective_local_ceiling - soft_margin_bytes`) while combined OS residency, the live soft-L0
+/// cap, and the host physical-RAM + system-commit safety floors all hold.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_soft_spill_to_l0(
+    sample: MemorySample,
+    in_flight: u64,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    soft_margin_bytes: Option<u64>,
+    l0_enabled: bool,
+    is_uma: bool,
+    is_buffer: bool,
+    flags: D3D12_RESOURCE_FLAGS,
+    live_l0_bytes: u64,
+    soft_cap_bytes: Option<u64>,
+    host_mem: Option<HostMemoryAvail>,
+    host_floor_bytes: Option<u64>,
+    commit_floor_bytes: Option<u64>,
+) -> bool {
+    let Some(soft_margin) = soft_margin_bytes.filter(|&m| m > 0) else {
+        return false;
+    };
+    if !l0_enabled || is_uma || !is_cold_l0_eligible(is_buffer, flags) {
+        return false;
+    }
+    if !soft_l0_cap_allows(live_l0_bytes, alloc_bytes, soft_cap_bytes)
+        || !host_memory_allows_l0(host_mem, alloc_bytes, host_floor_bytes, commit_floor_bytes)
+    {
+        return false;
+    }
+    let Some(local_ceiling) = effective_local_ceiling(sample, config) else {
+        return false;
+    };
+    let soft_ceiling = local_ceiling.saturating_sub(soft_margin);
+    if soft_ceiling == 0 {
+        return false;
+    }
+    let projected_local = sample
+        .local_usage
+        .saturating_add(in_flight)
+        .saturating_add(alloc_bytes);
+    projected_local > soft_ceiling && total_residency_fits(sample, in_flight, alloc_bytes, config)
+}
+
+/// Which OS residency pressure condition activated the hard over-budget reclaim tier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(in crate::hle::d3d12x) enum HardPressureLevel {
+    #[default]
+    None = 0,
+    LocalOverOsBudget = 1,
+    TotalNearOsBudget = 2,
+    Both = 3,
+}
+
+impl HardPressureLevel {
+    #[inline]
+    pub(in crate::hle::d3d12x) const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(in crate::hle::d3d12x) const fn label(self) -> &'static str {
+        match self {
+            Self::None => "idle",
+            Self::LocalOverOsBudget => "local>os-budget",
+            Self::TotalNearOsBudget => "total-near-os-budget",
+            Self::Both => "local+total-pressure",
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::LocalOverOsBudget,
+            2 => Self::TotalNearOsBudget,
+            3 => Self::Both,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Proactive byte margin below `OS local.Budget + OS non_local.Budget` at which the hard reclaim
+/// tier engages ahead of the configured residency ceiling and OS commit wall.
+pub(super) const fn proactive_total_margin_bytes(config: BudgetConfig) -> u64 {
+    let from_headroom = match config.total_headroom_bytes {
+        Some(h) => h.saturating_add(PROACTIVE_EXTRA_HEADROOM_BYTES),
+        None => PROACTIVE_TOTAL_MARGIN_BYTES,
+    };
+    if from_headroom > PROACTIVE_TOTAL_MARGIN_BYTES {
+        from_headroom
+    } else {
+        PROACTIVE_TOTAL_MARGIN_BYTES
+    }
+}
+
+/// Hysteresis band below the `TotalNearOsBudget` threshold: once `total_near` engages, it stays
+/// engaged until `local + non_local < threshold - HARD_TOTAL_HYSTERESIS_BYTES`, preventing rapid
+/// every-2-s toggling at the OS total residency wall.
+pub(super) const HARD_TOTAL_HYSTERESIS_BYTES: u64 = 256 << 20;
+
+/// Pure hard-pressure classification for a DXGI `MemorySample` with optional hysteresis on
+/// `TotalNearOsBudget`:
+/// - `LocalOverOsBudget`: adapter local usage strictly exceeds OS `local.Budget` (`local_os_budget > 0`).
+/// - `TotalNearOsBudget`: engages when `local + non_local >= total_os_budget - margin`; once active
+///   (`prev_total_active == true`), releases only when `local + non_local < threshold - 256 MiB`.
+/// - Returns `HardPressureLevel::None` whenever `enabled` is `false` (`UCL_HARD_VRAM_RECLAIM=0`).
+pub(super) fn evaluate_hard_pressure_with_hysteresis(
+    sample: MemorySample,
+    config: BudgetConfig,
+    enabled: bool,
+    prev_total_active: bool,
+) -> HardPressureLevel {
+    if !enabled {
+        return HardPressureLevel::None;
+    }
+    let local_over = sample.local_os_budget > 0 && sample.local_usage > sample.local_os_budget;
+    let total_near = if sample.local_os_budget > 0 && sample.non_local_os_budget > 0 {
+        let total_os_budget = sample.total_os_budget();
+        let margin = proactive_total_margin_bytes(config);
+        let threshold = total_os_budget.saturating_sub(margin);
+        let effective = if prev_total_active {
+            threshold.saturating_sub(HARD_TOTAL_HYSTERESIS_BYTES)
+        } else {
+            threshold
+        };
+        threshold > 0 && sample.total_usage() >= effective
+    } else {
+        false
+    };
+    match (local_over, total_near) {
+        (false, false) => HardPressureLevel::None,
+        (true, false) => HardPressureLevel::LocalOverOsBudget,
+        (false, true) => HardPressureLevel::TotalNearOsBudget,
+        (true, true) => HardPressureLevel::Both,
+    }
+}
+
+/// Pure stateless hard-pressure classification (fresh engagement boundary, `prev_total_active = false`).
+#[cfg(test)]
+pub(super) fn evaluate_hard_pressure(
+    sample: MemorySample,
+    config: BudgetConfig,
+    enabled: bool,
+) -> HardPressureLevel {
+    evaluate_hard_pressure_with_hysteresis(sample, config, enabled, false)
+}
+
+/// Lock-free telemetry snapshot for the hard over-budget VRAM reclaim tier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct HardReclaimSnapshot {
+    pub(in crate::hle::d3d12x) triggers: u64,
+    pub(in crate::hle::d3d12x) pool_arena_heaps_bytes: u64,
+    pub(in crate::hle::d3d12x) view_at_count: u64,
+    pub(in crate::hle::d3d12x) view_at_bytes: u64,
+    pub(in crate::hle::d3d12x) sparse_bytes: u64,
+    pub(in crate::hle::d3d12x) staging_bytes: u64,
+}
+
+impl HardReclaimSnapshot {
+    pub(in crate::hle::d3d12x) const fn total_reclaimed_bytes(self) -> u64 {
+        self.pool_arena_heaps_bytes
+            .saturating_add(self.view_at_bytes)
+            .saturating_add(self.sparse_bytes)
+            .saturating_add(self.staging_bytes)
+    }
+}
+
+static HARD_PRESSURE_LEVEL: AtomicU8 = AtomicU8::new(0);
+static HARD_LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HARD_RECLAIM_TRIGGERS: AtomicU64 = AtomicU64::new(0);
+static HARD_POOL_ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
+static HARD_VIEW_AT_COUNT: AtomicU64 = AtomicU64::new(0);
+static HARD_VIEW_AT_BYTES: AtomicU64 = AtomicU64::new(0);
+static HARD_SPARSE_BYTES: AtomicU64 = AtomicU64::new(0);
+static HARD_STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Active video-memory ceiling configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct BudgetConfig {
+    /// Optional explicit local-segment ceiling in bytes (`UCL_LOCAL_BUDGET=<MB>`).
+    pub(in crate::hle::d3d12x) local_bytes: Option<u64>,
+    /// Optional dynamic margin kept below OS `local.Budget` in bytes
+    /// (`UCL_LOCAL_BUDGET=auto` defaults to `DEFAULT_LOCAL_OS_MARGIN_BYTES`, or explicit
+    /// `UCL_LOCAL_OS_MARGIN_MB=<MB>` clamps any local ceiling to `OS local.Budget - margin`).
+    pub(in crate::hle::d3d12x) local_os_margin_bytes: Option<u64>,
+    /// Optional headroom kept below `OS local.Budget + OS non_local.Budget` in bytes
+    /// (`UCL_RESIDENCY_HEADROOM_MB=<MB>`; defaults to 512 MB whenever `UCL_LOCAL_BUDGET` is set).
+    pub(in crate::hle::d3d12x) total_headroom_bytes: Option<u64>,
+}
+
+impl BudgetConfig {
+    #[cfg(test)]
+    pub(in crate::hle::d3d12x) const fn disabled() -> Self {
+        Self { local_bytes: None, local_os_margin_bytes: None, total_headroom_bytes: None }
+    }
+
+    #[cfg(test)]
+    pub(in crate::hle::d3d12x) const fn local_only(local_bytes: u64) -> Self {
+        Self { local_bytes: Some(local_bytes), local_os_margin_bytes: None, total_headroom_bytes: None }
+    }
+
+    pub(in crate::hle::d3d12x) const fn is_active(self) -> bool {
+        self.local_bytes.is_some()
+            || self.local_os_margin_bytes.is_some()
+            || self.total_headroom_bytes.is_some()
+    }
+}
+
+/// Resolve `UCL_LOCAL_BUDGET`, `UCL_RESIDENCY_HEADROOM_MB`, and `UCL_LOCAL_OS_MARGIN_MB` into an
+/// active `BudgetConfig`.
+pub(super) fn resolve_config_with_os_margin(
+    local_raw: Option<&str>,
+    headroom_raw: Option<&str>,
+    os_margin_raw: Option<&str>,
+) -> BudgetConfig {
+    let is_auto = parse_local_budget_auto(local_raw);
+    let local_bytes = parse_budget_bytes(local_raw);
+    let local_os_margin_bytes = match parse_residency_headroom(os_margin_raw) {
+        HeadroomSetting::Explicit(bytes) => Some(bytes),
+        HeadroomSetting::Disabled => None,
+        HeadroomSetting::Default | HeadroomSetting::Invalid => {
+            is_auto.then_some(DEFAULT_LOCAL_OS_MARGIN_BYTES)
+        }
+    };
+    let total_headroom_bytes = match parse_residency_headroom(headroom_raw) {
+        HeadroomSetting::Explicit(bytes) => Some(bytes),
+        HeadroomSetting::Disabled => None,
+        HeadroomSetting::Default | HeadroomSetting::Invalid => {
+            (local_bytes.is_some() || local_os_margin_bytes.is_some())
+                .then_some(DEFAULT_RESIDENCY_HEADROOM_BYTES)
+        }
+    };
+    BudgetConfig { local_bytes, local_os_margin_bytes, total_headroom_bytes }
+}
+
+/// Resolve `UCL_LOCAL_BUDGET` and `UCL_RESIDENCY_HEADROOM_MB` into an active `BudgetConfig`.
+#[cfg(test)]
+pub(super) fn resolve_config(local_raw: Option<&str>, headroom_raw: Option<&str>) -> BudgetConfig {
+    resolve_config_with_os_margin(local_raw, headroom_raw, None)
+}
+
+/// Snapshot of both DXGI video-memory segments returned by `QueryVideoMemoryInfo`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct MemorySample {
+    pub(in crate::hle::d3d12x) local_usage: u64,
+    pub(in crate::hle::d3d12x) local_os_budget: u64,
+    pub(in crate::hle::d3d12x) non_local_usage: u64,
+    pub(in crate::hle::d3d12x) non_local_os_budget: u64,
+}
+
+impl MemorySample {
+    #[cfg(test)]
+    pub(in crate::hle::d3d12x) const fn local_only(local_usage: u64) -> Self {
+        Self { local_usage, local_os_budget: 0, non_local_usage: 0, non_local_os_budget: 0 }
+    }
+
+    pub(super) fn total_usage(self) -> u64 {
+        self.local_usage.saturating_add(self.non_local_usage)
+    }
+
+    pub(super) fn total_os_budget(self) -> u64 {
+        self.local_os_budget.saturating_add(self.non_local_os_budget)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread override for `configured_config()` so tests can toggle ceilings without mutating
+    /// process-wide environment variables. `Some(cfg)` forces `cfg`, `None` reads real env vars.
+    static TEST_BUDGET_OVERRIDE: std::cell::Cell<Option<BudgetConfig>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `prereserve_enabled()` (`UCL_LOCAL_BUDGET_PRERESERVE`).
+    static TEST_PRERESERVE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `hard_reclaim_enabled()` (`UCL_HARD_VRAM_RECLAIM`).
+    static TEST_HARD_RECLAIM_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `hard_reclaim_active()` so parallel unit tests never race on the
+    /// process-wide `HARD_PRESSURE_LEVEL` atomic.
+    static TEST_HARD_PRESSURE_OVERRIDE: std::cell::Cell<Option<HardPressureLevel>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `all_default_enabled()` (`UCL_LOCAL_BUDGET_ALL_DEFAULT`).
+    static TEST_ALL_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `l0_fallback_enabled()` (`UCL_LOCAL_BUDGET_L0_FALLBACK`).
+    static TEST_L0_FALLBACK_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `soft_l0_margin_bytes()` (`UCL_LOCAL_SOFT_L0_MARGIN_MB`).
+    static TEST_SOFT_L0_MARGIN_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `cached_host_memory_avail()` during unit tests.
+    static TEST_HOST_MEM_OVERRIDE: std::cell::Cell<Option<Option<HostMemoryAvail>>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `device_is_uma()` during unit tests.
+    static TEST_DEVICE_UMA_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `query_memory_sample()` during real call-site tests.
+    static TEST_USAGE_QUERY: std::cell::RefCell<Option<Box<dyn FnMut() -> Option<MemorySample>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestPrereserveGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestPrereserveGuard {
+    fn drop(&mut self) {
+        TEST_PRERESERVE_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `UCL_LOCAL_BUDGET_PRERESERVE` on the current test thread; restored on drop.
+#[cfg(test)]
+pub(super) fn set_test_prereserve_enabled(enabled: bool) -> TestPrereserveGuard {
+    let prev = TEST_PRERESERVE_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    TestPrereserveGuard { prev }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestHardReclaimGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestHardReclaimGuard {
+    fn drop(&mut self) {
+        TEST_HARD_RECLAIM_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `UCL_HARD_VRAM_RECLAIM` on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_hard_reclaim_enabled(enabled: bool) -> TestHardReclaimGuard {
+    let prev = TEST_HARD_RECLAIM_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    TestHardReclaimGuard { prev }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestHardPressureGuard {
+    prev: Option<HardPressureLevel>,
+}
+
+#[cfg(test)]
+impl Drop for TestHardPressureGuard {
+    fn drop(&mut self) {
+        TEST_HARD_PRESSURE_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override active hard-pressure level on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_hard_pressure_level(
+    level: HardPressureLevel,
+) -> TestHardPressureGuard {
+    let prev = TEST_HARD_PRESSURE_OVERRIDE.with(|c| c.replace(Some(level)));
+    TestHardPressureGuard { prev }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestAllDefaultGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestAllDefaultGuard {
+    fn drop(&mut self) {
+        TEST_ALL_DEFAULT_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `UCL_LOCAL_BUDGET_ALL_DEFAULT` on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_all_default_enabled(enabled: bool) -> TestAllDefaultGuard {
+    let prev = TEST_ALL_DEFAULT_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    TestAllDefaultGuard { prev }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestL0FallbackGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestL0FallbackGuard {
+    fn drop(&mut self) {
+        TEST_L0_FALLBACK_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `UCL_LOCAL_BUDGET_L0_FALLBACK` on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_l0_fallback_enabled(enabled: bool) -> TestL0FallbackGuard {
+    let prev = TEST_L0_FALLBACK_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    TestL0FallbackGuard { prev }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestDeviceUmaGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestDeviceUmaGuard {
+    fn drop(&mut self) {
+        TEST_DEVICE_UMA_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `device_is_uma` on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_device_uma(is_uma: bool) -> TestDeviceUmaGuard {
+    let prev = TEST_DEVICE_UMA_OVERRIDE.with(|c| c.replace(Some(is_uma)));
+    TestDeviceUmaGuard { prev }
+}
+
+#[cfg(test)]
+type TestReclaimHook =
+    std::sync::Arc<Mutex<Box<dyn Fn(std::thread::ThreadId, MemorySample, u64) -> Option<MemorySample> + Send>>>;
+
+#[cfg(test)]
+static TEST_RECLAIM_HOOK: Mutex<Option<TestReclaimHook>> = Mutex::new(None);
+
+#[cfg(test)]
+type TestPollUsageHook = Box<dyn Fn() -> Option<MemorySample> + Send>;
+
+#[cfg(test)]
+static TEST_POLL_USAGE_HOOK: Mutex<Option<TestPollUsageHook>> = Mutex::new(None);
+
+#[cfg(test)]
+static TEST_BUDGET_ACTIVE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestBudgetGuard {
+    prev_budget: Option<BudgetConfig>,
+    prev_query: Option<Box<dyn FnMut() -> Option<MemorySample>>>,
+    counted: bool,
+}
+
+#[cfg(test)]
+impl Drop for TestBudgetGuard {
+    fn drop(&mut self) {
+        if self.counted {
+            TEST_BUDGET_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        TEST_BUDGET_OVERRIDE.with(|c| c.set(self.prev_budget));
+        TEST_USAGE_QUERY.with(|q| *q.borrow_mut() = self.prev_query.take());
+    }
+}
+
+/// Enable or disable local/total residency capping on the current test thread with an optional
+/// segment-sample query override. Restored automatically on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_residency_budget(
+    config: BudgetConfig,
+    usage_query: Option<Box<dyn FnMut() -> Option<MemorySample>>>,
+) -> TestBudgetGuard {
+    let counted = config.is_active();
+    if counted {
+        TEST_BUDGET_ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+    let prev_budget = TEST_BUDGET_OVERRIDE.with(|c| c.replace(Some(config)));
+    let prev_query = TEST_USAGE_QUERY.with(|q| q.replace(usage_query));
+    TestBudgetGuard { prev_budget, prev_query, counted }
+}
+
+/// Enable or disable `UCL_LOCAL_BUDGET` (local-only ceiling) on the current test thread with an
+/// optional local-usage query override. Restored automatically on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_budget(
+    budget_bytes: Option<u64>,
+    usage_query: Option<Box<dyn FnMut() -> Option<u64>>>,
+) -> TestBudgetGuard {
+    let config = budget_bytes.map_or(BudgetConfig::disabled(), BudgetConfig::local_only);
+    let mapped = usage_query.map(|mut q| {
+        Box::new(move || q().map(MemorySample::local_only)) as Box<dyn FnMut() -> Option<MemorySample>>
+    });
+    set_test_residency_budget(config, mapped)
+}
+
+/// Reset the global tracker state for isolated real-call-site tests (hold a test mutex around
+/// tests that inspect global `TRACKER` / `TEST_RECLAIM_HOOK`).
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
+    *TRACKER.lock().unwrap() = LocalBudgetTracker::new();
+    HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
+    HARD_LOGGED_ACTIVE.store(false, Ordering::Release);
+    HARD_RECLAIM_TRIGGERS.store(0, Ordering::Release);
+    HARD_POOL_ARENA_BYTES.store(0, Ordering::Release);
+    HARD_VIEW_AT_COUNT.store(0, Ordering::Release);
+    HARD_VIEW_AT_BYTES.store(0, Ordering::Release);
+    HARD_SPARSE_BYTES.store(0, Ordering::Release);
+    HARD_STAGING_BYTES.store(0, Ordering::Release);
+    LIVE_L0_BYTES.store(0, Ordering::Release);
+    L0_WITHHELD_PHYS.store(0, Ordering::Release);
+    L0_WITHHELD_COMMIT.store(0, Ordering::Release);
+    L0_WITHHELD_CAP.store(0, Ordering::Release);
+    let old_poll = {
+        let sig = reclaim_signal();
+        let mut st = sig.state.lock().unwrap_or_else(|e| e.into_inner());
+        POLL_ARMED.store(false, Ordering::SeqCst);
+        st.poll.take()
+    };
+    drop(old_poll);
+    let old_dev = {
+        let mut guard = LAST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        LAST_DEVICE_RAW.store(0, Ordering::Release);
+        guard.take()
+    };
+    drop(old_dev);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestReclaimHookGuard;
+
+#[cfg(test)]
+impl Drop for TestReclaimHookGuard {
+    fn drop(&mut self) {
+        *TEST_RECLAIM_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Intercept the `ucl-local-reclaim` worker's reclaim step with full segment samples.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_residency_reclaim_hook(
+    hook: impl Fn(std::thread::ThreadId, MemorySample, u64) -> Option<MemorySample> + Send + 'static,
+) -> TestReclaimHookGuard {
+    *TEST_RECLAIM_HOOK.lock().unwrap() = Some(std::sync::Arc::new(Mutex::new(Box::new(hook))));
+    TestReclaimHookGuard
+}
+
+/// Intercept the `ucl-local-reclaim` worker's reclaim step, receiving the worker's `ThreadId`,
+/// `before_local_usage`, and `alloc_bytes`, and returning the simulated post-reclaim local usage.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_reclaim_hook(
+    hook: impl Fn(std::thread::ThreadId, u64, u64) -> Option<u64> + Send + 'static,
+) -> TestReclaimHookGuard {
+    set_test_residency_reclaim_hook(move |tid, before, alloc| {
+        hook(tid, before.local_usage, alloc).map(MemorySample::local_only)
+    })
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestPollUsageGuard {
+    prev_ms: u64,
+}
+
+#[cfg(test)]
+impl Drop for TestPollUsageGuard {
+    fn drop(&mut self) {
+        *TEST_POLL_USAGE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        TEST_PENDING_POLL_MS.store(self.prev_ms, Ordering::Release);
+    }
+}
+
+/// Override the worker's timer-poll segment sample query and poll interval (ms).
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_residency_poll_usage(
+    poll_ms: u64,
+    query: impl Fn() -> Option<MemorySample> + Send + 'static,
+) -> TestPollUsageGuard {
+    let prev_ms = TEST_PENDING_POLL_MS.swap(poll_ms, Ordering::AcqRel);
+    *TEST_POLL_USAGE_HOOK.lock().unwrap() = Some(Box::new(query));
+    TestPollUsageGuard { prev_ms }
+}
+
+/// Override the worker's timer-poll local-usage query and poll interval (ms) for deterministic timer tests.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_poll_usage(
+    poll_ms: u64,
+    query: impl Fn() -> Option<u64> + Send + 'static,
+) -> TestPollUsageGuard {
+    set_test_residency_poll_usage(poll_ms, move || query().map(MemorySample::local_only))
+}
+
+/// Serialization lock for tests that touch the global `TRACKER` / `ucl-local-reclaim` worker.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+struct TestReclaimDone {
+    count: Mutex<u64>,
+    cv: Condvar,
+}
+
+#[cfg(test)]
+fn test_reclaim_done() -> &'static TestReclaimDone {
+    static DONE: OnceLock<TestReclaimDone> = OnceLock::new();
+    DONE.get_or_init(|| TestReclaimDone { count: Mutex::new(0), cv: Condvar::new() })
+}
+
+#[cfg(test)]
+fn notify_test_reclaim_finished() {
+    let done = test_reclaim_done();
+    let mut c = done.count.lock().unwrap_or_else(|e| e.into_inner());
+    *c = c.saturating_add(1);
+    done.cv.notify_all();
+}
+
+/// Number of completed `ucl-local-reclaim` iterations so far (strictly after `finish_reclaim_sample`
+/// and any post-reclaim retries).
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn test_reclaim_finished_count() -> u64 {
+    *test_reclaim_done().count.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Block until `ucl-local-reclaim` finishes at least one iteration past `prev_count`.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn wait_for_test_reclaim_finish(prev_count: u64, timeout: Duration) {
+    let done = test_reclaim_done();
+    let deadline = Instant::now() + timeout;
+    let mut c = done.count.lock().unwrap_or_else(|e| e.into_inner());
+    while *c <= prev_count {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            panic!("timed out waiting for ucl-local-reclaim iteration past {prev_count} (at {})", *c);
+        };
+        let (guard, _) = done.cv.wait_timeout(c, rem).unwrap_or_else(|e| e.into_inner());
+        c = guard;
+    }
+}
+
+/// Configured video-memory ceilings (`UCL_LOCAL_BUDGET`, `UCL_LOCAL_OS_MARGIN_MB`, and
+/// `UCL_RESIDENCY_HEADROOM_MB`). Resolved and logged once per process.
+pub(super) fn configured_config() -> BudgetConfig {
+    #[cfg(test)]
+    if let Some(ov) = TEST_BUDGET_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static CONFIG: OnceLock<BudgetConfig> = OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let local_raw = std::env::var("UCL_LOCAL_BUDGET").ok();
+        let headroom_raw = std::env::var("UCL_RESIDENCY_HEADROOM_MB").ok();
+        let os_margin_raw = std::env::var("UCL_LOCAL_OS_MARGIN_MB").ok();
+        let cfg = resolve_config_with_os_margin(
+            local_raw.as_deref(),
+            headroom_raw.as_deref(),
+            os_margin_raw.as_deref(),
+        );
+        if cfg.local_bytes.is_none() && !parse_local_budget_auto(local_raw.as_deref()) {
+            if let Some(v) = local_raw.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "0") {
+                crate::xlog_warn!("D3D12.X: ignoring invalid UCL_LOCAL_BUDGET={v:?} (expected positive integer MB or 'auto')");
+            }
+        }
+        if parse_residency_headroom(os_margin_raw.as_deref()) == HeadroomSetting::Invalid {
+            if let Some(v) = os_margin_raw.as_deref().map(str::trim) {
+                crate::xlog_warn!(
+                    "D3D12.X: ignoring invalid UCL_LOCAL_OS_MARGIN_MB={v:?} (expected non-negative integer MB)"
+                );
+            }
+        }
+        if parse_residency_headroom(headroom_raw.as_deref()) == HeadroomSetting::Invalid {
+            if let Some(v) = headroom_raw.as_deref().map(str::trim) {
+                crate::xlog_warn!(
+                    "D3D12.X: ignoring invalid UCL_RESIDENCY_HEADROOM_MB={v:?} (expected non-negative integer MB)"
+                );
+            }
+        }
+        match (cfg.local_bytes, cfg.local_os_margin_bytes, cfg.total_headroom_bytes) {
+            (Some(local), Some(margin), Some(headroom)) => {
+                crate::xlog_info!(
+                    "D3D12.X: UCL_LOCAL_BUDGET={} MB clamped to OS local.Budget - {} MB + total residency ceiling ({} MB headroom)",
+                    local >> 20,
+                    margin >> 20,
+                    headroom >> 20,
+                );
+            }
+            (Some(local), Some(margin), None) => {
+                crate::xlog_info!(
+                    "D3D12.X: UCL_LOCAL_BUDGET={} MB clamped to OS local.Budget - {} MB (total residency ceiling disabled via UCL_RESIDENCY_HEADROOM_MB=0)",
+                    local >> 20,
+                    margin >> 20,
+                );
+            }
+            (None, Some(margin), Some(headroom)) => {
+                crate::xlog_info!(
+                    "D3D12.X: UCL_LOCAL_BUDGET=auto (OS local.Budget - {} MB) + total residency ceiling ({} MB headroom below OS local + non-local budgets)",
+                    margin >> 20,
+                    headroom >> 20,
+                );
+            }
+            (None, Some(margin), None) => {
+                crate::xlog_info!(
+                    "D3D12.X: UCL_LOCAL_BUDGET=auto (OS local.Budget - {} MB; total residency ceiling disabled via UCL_RESIDENCY_HEADROOM_MB=0)",
+                    margin >> 20,
+                );
+            }
+            (Some(local), None, Some(headroom)) => {
+                crate::xlog_info!(
+                    "D3D12.X: UCL_LOCAL_BUDGET={} MB + total residency ceiling ({} MB headroom below OS local + non-local budgets)",
+                    local >> 20,
+                    headroom >> 20,
+                );
+            }
+            (Some(local), None, None) => {
+                crate::xlog_info!(
+                    "D3D12.X: UCL_LOCAL_BUDGET={} MB - capping target-page and sparse pool heap growth at {} MB local video memory (total residency ceiling disabled via UCL_RESIDENCY_HEADROOM_MB=0)",
+                    local >> 20,
+                    local >> 20,
+                );
+            }
+            (None, None, Some(headroom)) => {
+                crate::xlog_info!(
+                    "D3D12.X: total residency ceiling active ({} MB headroom below OS local + non-local budgets via UCL_RESIDENCY_HEADROOM_MB)",
+                    headroom >> 20,
+                );
+            }
+            (None, None, None) => {}
+        }
+        cfg
+    })
+}
+
+/// Whether atomic in-flight pre-reservation is enabled (`UCL_LOCAL_BUDGET_PRERESERVE`, default
+/// `true`). Setting `UCL_LOCAL_BUDGET_PRERESERVE=0` bypasses `in_flight_bytes` pre-reservation
+/// and falls back to the original check + post-alloc `note_alloc` path.
+pub(super) fn prereserve_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_PRERESERVE_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("UCL_LOCAL_BUDGET_PRERESERVE").ok();
+        let on = parse_prereserve_enabled(raw.as_deref());
+        if !on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_LOCAL_BUDGET_PRERESERVE=0 - bypassing atomic in-flight pre-reservation (using legacy check + note_alloc fallback)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the hard over-budget VRAM reclaim tier is enabled (`UCL_HARD_VRAM_RECLAIM`, default
+/// `true`; `"0"`, `"false"`, or `"off"` disables it for clean A/B comparison).
+pub fn hard_reclaim_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_HARD_RECLAIM_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("UCL_HARD_VRAM_RECLAIM").ok();
+        let on = parse_hard_reclaim_enabled(raw.as_deref());
+        if !on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_HARD_VRAM_RECLAIM=0 - hard over-budget VRAM reclaim tier disabled"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `local_budget` covers remaining `DEFAULT` allocations (`arenas`, `small_tex`, committed
+/// `deferred`/`device_x`, `scratch_pool`, `bind/resource_barriers`; `UCL_LOCAL_BUDGET_ALL_DEFAULT`,
+/// default `true`).
+pub(in crate::hle::d3d12x) fn all_default_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_ALL_DEFAULT_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("UCL_LOCAL_BUDGET_ALL_DEFAULT").ok();
+        let on = parse_all_default_enabled(raw.as_deref());
+        if !on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_LOCAL_BUDGET_ALL_DEFAULT=0 - remaining DEFAULT allocs bypass local_budget"
+            );
+        }
+        on
+    })
+}
+
+/// Whether budget-refused committed fallbacks spill into `CUSTOM(L0)` non-local RAM on discrete
+/// GPUs (`UCL_LOCAL_BUDGET_L0_FALLBACK`, default `true`).
+pub(super) fn l0_fallback_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_L0_FALLBACK_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("UCL_LOCAL_BUDGET_L0_FALLBACK").ok();
+        let on = parse_l0_fallback_enabled(raw.as_deref());
+        if !on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_LOCAL_BUDGET_L0_FALLBACK=0 - budget-refused fallbacks stay on DEFAULT heap"
+            );
+        }
+        on
+    })
+}
+
+static UMA_CACHE: OnceLock<Mutex<std::collections::HashMap<(u32, i32), bool>>> = OnceLock::new();
+
+unsafe fn device_is_uma(dev: &ID3D12Device) -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_DEVICE_UMA_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    let luid = dev.GetAdapterLuid();
+    let key = (luid.LowPart, luid.HighPart);
+    let cache = UMA_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(&uma) = cache.lock().unwrap().get(&key) {
+        return uma;
+    }
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    let is_uma = dev
+        .CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            (&mut arch as *mut D3D12_FEATURE_DATA_ARCHITECTURE).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE>() as u32,
+        )
+        .is_ok()
+        && arch.UMA.as_bool();
+    cache.lock().unwrap().insert(key, is_uma);
+    is_uma
+}
+
+/// Heap properties for a committed resource fallback, returning `(props, used_l0, total_over)`:
+/// - Hot resources (buffers, RT/DS/UAV) ALWAYS stay on `DEFAULT` (`used_l0 = false`); callers
+///   reclaim first when `budget_refused` is true.
+/// - Cold sampled textures (`!is_buffer && no RT/DS/UAV`) spill to `CUSTOM(NOT_AVAILABLE, L0)`
+///   on discrete GPUs when `budget_refused` is true, `UCL_LOCAL_BUDGET_L0_FALLBACK` is enabled,
+///   and `local + non_local + alloc_bytes` fits under the OS total residency ceiling.
+/// - When `total_over` is `true`, the combined OS `local + non_local` ceiling is also full, so
+///   callers should reclaim before falling back.
+pub(in crate::hle::d3d12x) unsafe fn fallback_heap_properties(
+    dev: &ID3D12Device,
+    budget_refused: bool,
+    is_buffer: bool,
+    flags: D3D12_RESOURCE_FLAGS,
+    alloc_bytes: u64,
+) -> (D3D12_HEAP_PROPERTIES, bool, bool) {
+    remember_device(dev);
+    let config = configured_config();
+    let active = config.is_active();
+    let l0_on = l0_fallback_enabled();
+    if !active || !budget_refused {
+        return (default_heap_properties(), false, false);
+    }
+    let now = Instant::now();
+    let cached_fit = {
+        let tracker = TRACKER.lock().unwrap();
+        match tracker.cached {
+            Some(c) if now.saturating_duration_since(c.at) < CACHE_TTL => {
+                Some(total_residency_fits(c.sample, tracker.in_flight_bytes, alloc_bytes, config))
+            }
+            _ => None,
+        }
+    };
+    let total_fits = match cached_fit {
+        Some(fits) => fits,
+        None => match query_memory_sample(dev) {
+            Some(sample) => {
+                let in_flight = TRACKER.lock().unwrap().in_flight_bytes;
+                total_residency_fits(sample, in_flight, alloc_bytes, config)
+            }
+            None => true,
+        },
+    };
+    if !l0_on || !is_cold_l0_eligible(is_buffer, flags) {
+        return (default_heap_properties(), false, !total_fits);
+    }
+    let phys_floor = soft_l0_host_floor_bytes();
+    let commit_floor = soft_l0_commit_floor_bytes();
+    let host_mem = if phys_floor.is_some() || commit_floor.is_some() {
+        cached_host_memory_avail(now)
+    } else {
+        None
+    };
+    let withhold = host_memory_withhold_reason(host_mem, alloc_bytes, phys_floor, commit_floor);
+    let host_ok = withhold.is_none();
+    let is_uma = device_is_uma(dev);
+    if should_use_l0_fallback(active, budget_refused, l0_on, is_uma, is_buffer, flags, total_fits && host_ok) {
+        (l0_heap_properties(), true, false)
+    } else {
+        if !is_uma && total_fits {
+            if let Some(reason) = withhold {
+                note_l0_withheld(reason);
+            }
+        }
+        (default_heap_properties(), false, !total_fits || !host_ok)
+    }
+}
+
+/// Lock-free read of the current hard over-budget pressure level.
+#[inline]
+pub(in crate::hle::d3d12x) fn hard_pressure_level() -> HardPressureLevel {
+    if !hard_reclaim_enabled() {
+        return HardPressureLevel::None;
+    }
+    #[cfg(test)]
+    if let Some(ov) = TEST_HARD_PRESSURE_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    HardPressureLevel::from_u8(HARD_PRESSURE_LEVEL.load(Ordering::Acquire))
+}
+
+/// Lock-free check for subsystems (`before_execute`, `sparse`, `view_at`, upload/scratch pools)
+/// asking whether hard over-budget VRAM reclaim thresholds are currently active.
+#[inline]
+pub(in crate::hle::d3d12x) fn hard_reclaim_active() -> bool {
+    hard_pressure_level().is_active()
+}
+
+/// Host commit-left threshold below which non-local `UPLOAD` staging caches trim aggressively
+/// even if DXGI `local + non_local` has not yet reached the combined OS residency wall.
+pub(super) const HARD_COMMIT_LOW_BYTES: u64 = 2048 << 20;
+
+/// Host available physical RAM threshold below which idle non-local caches (such as the sparse
+/// readback staging pool) are drained even when combined DXGI residency is still below the OS wall.
+pub(super) const HOST_PHYS_LOW_BYTES: u64 = 512 << 20;
+
+/// Lock-free (100 ms cached) check whether available host physical RAM has dropped below
+/// `HOST_PHYS_LOW_BYTES` (512 MiB).
+#[inline]
+pub(in crate::hle::d3d12x) fn host_phys_low() -> bool {
+    cached_host_memory_avail(Instant::now())
+        .is_some_and(|m| m.avail_phys < HOST_PHYS_LOW_BYTES)
+}
+
+/// Lock-free (cached) available physical host RAM in bytes, if queryable.
+#[inline]
+pub(in crate::hle::d3d12x) fn cached_host_avail_phys() -> Option<u64> {
+    cached_host_memory_avail(Instant::now()).map(|m| m.avail_phys)
+}
+
+/// Lock-free check for non-local system-RAM caches (such as `D3D12_HEAP_TYPE_UPLOAD` texture
+/// staging buffers and their command allocators/lists) that live outside local VRAM: only trim
+/// them aggressively when combined OS residency (`local + non_local`) approaches the OS ceiling
+/// OR host available commit drops below `HARD_COMMIT_LOW_BYTES`, never merely because local VRAM
+/// exceeded its budget while gigabytes of non-local RAM and commit are free.
+#[inline]
+pub(in crate::hle::d3d12x) fn hard_total_pressure_active() -> bool {
+    if matches!(
+        hard_pressure_level(),
+        HardPressureLevel::TotalNearOsBudget | HardPressureLevel::Both
+    ) {
+        return true;
+    }
+    hard_reclaim_enabled()
+        && cached_host_memory_avail(Instant::now())
+            .is_some_and(|m| m.avail_commit < HARD_COMMIT_LOW_BYTES)
+}
+
+/// Update the lock-free hard-pressure state from a fresh DXGI `MemorySample`.
+pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -> HardPressureLevel {
+    let prev = HardPressureLevel::from_u8(HARD_PRESSURE_LEVEL.load(Ordering::Acquire));
+    let prev_total = matches!(prev, HardPressureLevel::TotalNearOsBudget | HardPressureLevel::Both);
+    let level = evaluate_hard_pressure_with_hysteresis(sample, config, hard_reclaim_enabled(), prev_total);
+    HARD_PRESSURE_LEVEL.store(level as u8, Ordering::Release);
+    if level.is_active() && !HARD_LOGGED_ACTIVE.swap(true, Ordering::AcqRel) {
+        crate::xlog_info!(
+            "D3D12.X: hard VRAM reclaim tier engaged ({}; local {} / {} MB, non-local {} / {} MB, total {} / {} MB)",
+            level.label(),
+            sample.local_usage >> 20,
+            sample.local_os_budget >> 20,
+            sample.non_local_usage >> 20,
+            sample.non_local_os_budget >> 20,
+            sample.total_usage() >> 20,
+            sample.total_os_budget() >> 20,
+        );
+    }
+    level
+}
+
+/// Feed a periodic DXGI segment observation (called only from `host.rs`'s 2 s background sampler
+/// thread, never from the present path) into both the lock-free hard-pressure state and
+/// `TRACKER.cached`, waking `ucl-local-reclaim` asynchronously (strictly respecting
+/// `RECLAIM_COOLDOWN` and never blocking on `TRACKER` via `try_lock`) when usage exceeds an active
+/// residency ceiling or OS hard-pressure threshold.
+pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segment>) -> bool {
+    let Some(local) = live_local else {
+        return hard_reclaim_active();
+    };
+    let sample = MemorySample {
+        local_usage: local.usage,
+        local_os_budget: local.budget,
+        non_local_usage: live_non_local.map_or(0, |s| s.usage),
+        non_local_os_budget: live_non_local.map_or(0, |s| s.budget),
+    };
+    let config = configured_config();
+    let level = update_hard_pressure(sample, config);
+    let dev = observe_device();
+    let now = Instant::now();
+    let wake = match TRACKER.try_lock() {
+        Ok(mut tracker) => {
+            tracker.observe_sample_and_check(now, sample, config, level, dev.is_none())
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            e.into_inner().observe_sample_and_check(now, sample, config, level, dev.is_none())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if let (Some(dev), Some((reason, wake_config))) = (dev, wake) {
+        signal_reclaim_worker(&dev, sample, 1, wake_config, Some(reason));
+    }
+    level.is_active()
+}
+
+/// Record lock-free telemetry for one hard-tier reclaim or trim pass.
+pub(in crate::hle::d3d12x) fn record_hard_reclaim(
+    count_trigger: bool,
+    pool_arena_bytes: u64,
+    view_at_count: u64,
+    view_at_bytes: u64,
+    sparse_bytes: u64,
+    staging_bytes: u64,
+) {
+    if count_trigger {
+        HARD_RECLAIM_TRIGGERS.fetch_add(1, Ordering::Relaxed);
+    }
+    if pool_arena_bytes > 0 {
+        HARD_POOL_ARENA_BYTES.fetch_add(pool_arena_bytes, Ordering::Relaxed);
+    }
+    if view_at_count > 0 {
+        HARD_VIEW_AT_COUNT.fetch_add(view_at_count, Ordering::Relaxed);
+    }
+    if view_at_bytes > 0 {
+        HARD_VIEW_AT_BYTES.fetch_add(view_at_bytes, Ordering::Relaxed);
+    }
+    if sparse_bytes > 0 {
+        HARD_SPARSE_BYTES.fetch_add(sparse_bytes, Ordering::Relaxed);
+    }
+    if staging_bytes > 0 {
+        HARD_STAGING_BYTES.fetch_add(staging_bytes, Ordering::Relaxed);
+    }
+}
+
+pub(in crate::hle::d3d12x) fn hard_reclaim_snapshot() -> HardReclaimSnapshot {
+    HardReclaimSnapshot {
+        triggers: HARD_RECLAIM_TRIGGERS.load(Ordering::Relaxed),
+        pool_arena_heaps_bytes: HARD_POOL_ARENA_BYTES.load(Ordering::Relaxed),
+        view_at_count: HARD_VIEW_AT_COUNT.load(Ordering::Relaxed),
+        view_at_bytes: HARD_VIEW_AT_BYTES.load(Ordering::Relaxed),
+        sparse_bytes: HARD_SPARSE_BYTES.load(Ordering::Relaxed),
+        staging_bytes: HARD_STAGING_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+/// Pure formatter for the periodic hard-reclaim telemetry line (`None` when disabled or never
+/// activated/used so healthy runs stay quiet).
+pub(super) fn format_hard_reclaim_status_line(
+    level: HardPressureLevel,
+    snap: HardReclaimSnapshot,
+    enabled: bool,
+) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    if !level.is_active()
+        && snap.triggers == 0
+        && snap.total_reclaimed_bytes() == 0
+        && snap.view_at_count == 0
+    {
+        return None;
+    }
+    Some(format!(
+        "hard VRAM reclaim ({}): triggers {}, pool/arena heaps {} MB, view-at {} ({} MB), sparse {} MB, staging/transient {} MB",
+        level.label(),
+        snap.triggers,
+        snap.pool_arena_heaps_bytes >> 20,
+        snap.view_at_count,
+        snap.view_at_bytes >> 20,
+        snap.sparse_bytes >> 20,
+        snap.staging_bytes >> 20,
+    ))
+}
+
+/// Periodic 2-second status line for the hard over-budget VRAM reclaim tier.
+pub fn hard_reclaim_status_line() -> Option<String> {
+    format_hard_reclaim_status_line(
+        hard_pressure_level(),
+        hard_reclaim_snapshot(),
+        hard_reclaim_enabled(),
+    )
+}
+
+/// Whether `UCL_LOCAL_BUDGET` or `UCL_RESIDENCY_HEADROOM_MB` is active.
+pub fn enabled() -> bool {
+    configured_config().is_active()
+}
+
+/// Whether any residency budget is active anywhere in the process (in tests, also true across
+/// spawned threads while another test thread holds an active `TestBudgetGuard`).
+pub(in crate::hle::d3d12x) fn any_active() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_BUDGET_OVERRIDE.with(|c| c.get()) {
+        return ov.is_active();
+    }
+    #[cfg(test)]
+    if TEST_BUDGET_ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    configured_config().is_active()
+}
+
+/// Pure single-ceiling decision: true when adding `alloc_bytes` to `usage_bytes` exceeds
+/// `budget_bytes`. A zero budget disables capping.
+pub(super) fn exceeds_budget(usage_bytes: u64, alloc_bytes: u64, budget_bytes: u64) -> bool {
+    budget_bytes > 0 && usage_bytes.saturating_add(alloc_bytes) > budget_bytes
+}
+
+/// Which residency ceiling was crossed by a pool-heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum RefusalReason {
+    Local {
+        local_usage: u64,
+        local_budget: u64,
+    },
+    TotalResidency {
+        local_usage: u64,
+        non_local_usage: u64,
+        total_usage: u64,
+        total_os_budget: u64,
+        headroom: u64,
+        effective_ceiling: u64,
+    },
+}
+
+impl RefusalReason {
+    pub(in crate::hle::d3d12x) fn describe(self, alloc_bytes: u64) -> String {
+        match self {
+            Self::Local { local_usage, local_budget } => format!(
+                "local budget: {} MB + {} MB > {} MB",
+                local_usage >> 20,
+                alloc_bytes >> 20,
+                local_budget >> 20,
+            ),
+            Self::TotalResidency {
+                local_usage,
+                non_local_usage,
+                total_usage,
+                total_os_budget,
+                headroom,
+                effective_ceiling,
+            } => format!(
+                "total residency ceiling: {} MB (local {} + non-local {}) + {} MB > {} MB (os budget {} MB - {} MB headroom)",
+                total_usage >> 20,
+                local_usage >> 20,
+                non_local_usage >> 20,
+                alloc_bytes >> 20,
+                effective_ceiling >> 20,
+                total_os_budget >> 20,
+                headroom >> 20,
+            ),
+        }
+    }
+
+    fn kind_label(self) -> &'static str {
+        match self {
+            Self::Local { .. } => "local budget",
+            Self::TotalResidency { .. } => "total residency",
+        }
+    }
+
+    fn ceiling_bytes(self) -> u64 {
+        match self {
+            Self::Local { local_budget, .. } => local_budget,
+            Self::TotalResidency { effective_ceiling, .. } => effective_ceiling,
+        }
+    }
+
+    fn freed_bytes(self, before: MemorySample, after: MemorySample) -> u64 {
+        match self {
+            Self::Local { .. } => before.local_usage.saturating_sub(after.local_usage),
+            Self::TotalResidency { .. } => before.total_usage().saturating_sub(after.total_usage()),
+        }
+    }
+}
+
+/// Project currently in-flight (pre-reserved, not yet committed) local allocations onto a
+/// `MemorySample` so both local and combined total-residency ceiling checks account for them.
+fn with_in_flight(mut sample: MemorySample, in_flight_bytes: u64) -> MemorySample {
+    sample.local_usage = sample.local_usage.saturating_add(in_flight_bytes);
+    sample
+}
+
+/// Proactive soft margin below the effective local ceiling where newly materialized cold sampled
+/// textures spill to `CUSTOM(L0)` non-local RAM (`UCL_LOCAL_SOFT_L0_MARGIN_MB`, default 192 MB;
+/// `0` disables proactive soft spilling).
+pub(super) fn soft_l0_margin_bytes() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_SOFT_L0_MARGIN_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static MARGIN: OnceLock<Option<u64>> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = std::env::var("UCL_LOCAL_SOFT_L0_MARGIN_MB").ok();
+        parse_soft_l0_margin(raw.as_deref())
+    })
+}
+
+/// Minimum available physical host RAM required before L0 spills (`UCL_LOCAL_SOFT_L0_HOST_FLOOR_MB`,
+/// default 256 MB; `0` disables).
+pub(super) fn soft_l0_host_floor_bytes() -> Option<u64> {
+    static FLOOR: OnceLock<Option<u64>> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let raw = std::env::var("UCL_LOCAL_SOFT_L0_HOST_FLOOR_MB").ok();
+        parse_soft_l0_host_floor(raw.as_deref())
+    })
+}
+
+/// Minimum available system commit required before L0 spills (`UCL_LOCAL_SOFT_L0_COMMIT_FLOOR_MB`,
+/// default 4096 MB; `0` disables).
+pub(super) fn soft_l0_commit_floor_bytes() -> Option<u64> {
+    static FLOOR: OnceLock<Option<u64>> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let raw = std::env::var("UCL_LOCAL_SOFT_L0_COMMIT_FLOOR_MB").ok();
+        parse_soft_l0_commit_floor(raw.as_deref())
+    })
+}
+
+/// Maximum live bytes of soft-spilled `CUSTOM(L0)` cold sampled textures (`UCL_LOCAL_SOFT_L0_CAP_MB`,
+/// default 512 MB; `0` disables).
+pub(super) fn soft_l0_cap_bytes() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("UCL_LOCAL_SOFT_L0_CAP_MB").ok();
+        parse_soft_l0_cap(raw.as_deref())
+    })
+}
+
+fn query_host_memory_avail() -> Option<HostMemoryAvail> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullAvailPhys > 0).then_some(HostMemoryAvail {
+        avail_phys: m.ullAvailPhys,
+        avail_commit: m.ullAvailPageFile,
+    })
+}
+
+fn cached_host_memory_avail(now: Instant) -> Option<HostMemoryAvail> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_HOST_MEM_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    if let Some((at, mem)) = TRACKER.lock().unwrap().cached_host_mem {
+        if now.saturating_duration_since(at) < HOST_RAM_CACHE_TTL {
+            return Some(mem);
+        }
+    }
+    let mem = query_host_memory_avail();
+    if let Some(m) = mem {
+        TRACKER.lock().unwrap().cached_host_mem = Some((now, m));
+    }
+    mem
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestHostMemGuard {
+    prev: Option<Option<HostMemoryAvail>>,
+}
+
+#[cfg(test)]
+impl Drop for TestHostMemGuard {
+    fn drop(&mut self) {
+        TEST_HOST_MEM_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override cached `GlobalMemoryStatusEx` host memory snapshot on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_host_memory_avail(mem: Option<HostMemoryAvail>) -> TestHostMemGuard {
+    let prev = TEST_HOST_MEM_OVERRIDE.with(|c| c.replace(Some(mem)));
+    TestHostMemGuard { prev }
+}
+
+/// Whether a newly materialized cold sampled texture should proactively spill to `CUSTOM(L0)`
+/// non-local RAM before local VRAM hits the hard ceiling and causes pool refusals.
+pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
+    dev: &ID3D12Device,
+    flags: D3D12_RESOURCE_FLAGS,
+    alloc_bytes: u64,
+) -> bool {
+    let config = configured_config();
+    if !config.is_active() || !l0_fallback_enabled() || !is_cold_l0_eligible(false, flags) {
+        return false;
+    }
+    let Some(soft_margin) = soft_l0_margin_bytes() else {
+        return false;
+    };
+    if device_is_uma(dev) {
+        return false;
+    }
+    let now = Instant::now();
+    let cached_state = {
+        let tracker = TRACKER.lock().unwrap();
+        match tracker.cached {
+            Some(c) if now.saturating_duration_since(c.at) < CACHE_TTL => {
+                Some((c.sample, tracker.in_flight_bytes, tracker.live_l0_bytes))
+            }
+            _ => None,
+        }
+    };
+    let (sample, in_flight, live_l0) = match cached_state {
+        Some(triple) => triple,
+        None => match query_memory_sample(dev) {
+            Some(s) => {
+                update_hard_pressure(s, config);
+                let mut tracker = TRACKER.lock().unwrap();
+                tracker.cached = Some(CachedSample { sample: s, at: now, estimated: false });
+                (s, tracker.in_flight_bytes, tracker.live_l0_bytes)
+            }
+            None => return false,
+        },
+    };
+    // Only evaluate & count L0 withhold guards when local usage actually enters the soft-L0 zone
+    // and combined OS residency still fits, so early loading stays silent.
+    let Some(local_ceiling) = effective_local_ceiling(sample, config) else {
+        return false;
+    };
+    let soft_ceiling = local_ceiling.saturating_sub(soft_margin);
+    if soft_ceiling == 0 {
+        return false;
+    }
+    let projected_local = sample
+        .local_usage
+        .saturating_add(in_flight)
+        .saturating_add(alloc_bytes);
+    if projected_local <= soft_ceiling || !total_residency_fits(sample, in_flight, alloc_bytes, config) {
+        return false;
+    }
+    let soft_cap = soft_l0_cap_bytes();
+    if !soft_l0_cap_allows(live_l0, alloc_bytes, soft_cap) {
+        note_l0_withheld(L0WithholdReason::Cap);
+        return false;
+    }
+    let host_floor = soft_l0_host_floor_bytes();
+    let commit_floor = soft_l0_commit_floor_bytes();
+    let host_mem = if host_floor.is_some() || commit_floor.is_some() {
+        cached_host_memory_avail(now)
+    } else {
+        None
+    };
+    if let Some(reason) = host_memory_withhold_reason(host_mem, alloc_bytes, host_floor, commit_floor) {
+        note_l0_withheld(reason);
+        return false;
+    }
+    should_soft_spill_to_l0(
+        sample,
+        in_flight,
+        alloc_bytes,
+        config,
+        Some(soft_margin),
+        true,
+        false,
+        false,
+        flags,
+        live_l0,
+        soft_cap,
+        host_mem,
+        host_floor,
+        commit_floor,
+    )
+}
+
+/// Effective local-segment ceiling in bytes for `sample` under `config`: combines an optional
+/// explicit `UCL_LOCAL_BUDGET=<MB>` with an optional dynamic `OS local.Budget - margin` clamp
+/// (`UCL_LOCAL_BUDGET=auto` or `UCL_LOCAL_OS_MARGIN_MB=<MB>`).
+pub(super) fn effective_local_ceiling(sample: MemorySample, config: BudgetConfig) -> Option<u64> {
+    let os_cap = config.local_os_margin_bytes.and_then(|margin| {
+        (sample.local_os_budget > 0)
+            .then(|| sample.local_os_budget.saturating_sub(margin))
+            .filter(|&c| c > 0)
+    });
+    match (config.local_bytes, os_cap) {
+        (Some(explicit), Some(os)) => Some(explicit.min(os)),
+        (Some(explicit), None) => Some(explicit),
+        (None, Some(os)) => Some(os),
+        (None, None) => None,
+    }
+}
+
+/// Pure combined decision checking both the optional local-segment ceiling (`UCL_LOCAL_BUDGET` /
+/// `UCL_LOCAL_OS_MARGIN_MB`) and the combined OS residency ceiling
+/// (`local.Budget + non_local.Budget - headroom`).
+pub(super) fn check_ceilings(
+    sample: MemorySample,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+) -> Option<RefusalReason> {
+    if let Some(local_budget) = effective_local_ceiling(sample, config) {
+        if exceeds_budget(sample.local_usage, alloc_bytes, local_budget) {
+            return Some(RefusalReason::Local { local_usage: sample.local_usage, local_budget });
+        }
+    }
+    if let Some(headroom) = config.total_headroom_bytes {
+        // Skip the combined local + non-local check unless both OS segment budgets are known
+        // (> 0). If `QueryVideoMemoryInfo(NON_LOCAL)` fails (recorded as 0) or a DXGI layer
+        // (e.g. vkd3d-proton/DXVK) reports `non_local.Budget == 0`, computing with 0 would compare
+        // `local` alone against `local.Budget - headroom` and falsely refuse pool heaps below
+        // `UCL_LOCAL_BUDGET`.
+        if sample.local_os_budget > 0 && sample.non_local_os_budget > 0 {
+            let total_os_budget = sample.total_os_budget();
+            let effective_ceiling = total_os_budget.saturating_sub(headroom);
+            let total_usage = sample.total_usage();
+            if exceeds_budget(total_usage, alloc_bytes, effective_ceiling) {
+                return Some(RefusalReason::TotalResidency {
+                    local_usage: sample.local_usage,
+                    non_local_usage: sample.non_local_usage,
+                    total_usage,
+                    total_os_budget,
+                    headroom,
+                    effective_ceiling,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Whether a completed reclaim pass freed enough room to wake pending remap/buffer retries:
+/// either the triggering `alloc_bytes` now fits under every active ceiling, or at least 1 byte
+/// was freed on the triggered metric and at least 1 byte fits below every active ceiling (strict
+/// `<`, avoiding spurious wakes on exact-ceiling ties or local-to-non-local spills with zero net
+/// bytes freed).
+pub(super) fn should_open_budget_retries(
+    before: MemorySample,
+    after: MemorySample,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    reason: RefusalReason,
+) -> bool {
+    check_ceilings(after, alloc_bytes, config).is_none()
+        || (reason.freed_bytes(before, after) > 0 && check_ceilings(after, 1, config).is_none())
+}
+
+/// Rate-limited log metadata returned when a refusal should emit a warning line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct RefusalLog {
+    pub(in crate::hle::d3d12x) refusals: u64,
+    pub(in crate::hle::d3d12x) suppressed: u64,
+}
+
+/// Decision returned before creating a new target-page or sparse pool heap.
+/// Reclaim NEVER runs inline from a gate; `request_reclaim` wakes `ucl-local-reclaim` instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum CheckDecision {
+    Allow,
+    Refuse {
+        before: MemorySample,
+        reason: RefusalReason,
+        refusals: u64,
+        log_refusal: Option<RefusalLog>,
+        request_reclaim: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedSample {
+    sample: MemorySample,
+    at: Instant,
+    /// True when `sample.local_usage` includes optimistic local bumps from `note_alloc` since the
+    /// last real DXGI query; if that bump crosses a ceiling, one confirmation query runs before
+    /// refusing.
+    estimated: bool,
+}
+
+/// Internal split so callers can perform the DXGI COM query without holding `TRACKER`'s mutex.
+enum CachedProbe {
+    Decided(CheckDecision),
+    NeedFreshQuery,
+}
+
+/// Clock-injectable residency-ceiling cache, async reclaim gate/cooldown, refusal rate-limiter,
+/// fallback counters (committed / arena), and 2 s telemetry formatter.
+pub(super) struct LocalBudgetTracker {
+    cached: Option<CachedSample>,
+    /// Bytes pre-reserved by live [`BudgetReservation`] guards for concurrent `CreateHeap` calls
+    /// currently in flight outside `TRACKER`. Included in projected local and total-residency
+    /// ceiling checks so concurrent threads cannot pass the gate simultaneously and overshoot.
+    in_flight_bytes: u64,
+    /// Monotonic wrapping byte sum passed to `note_alloc` / `commit_reservation`, used to avoid
+    /// overwriting concurrent commits with a stale pre-commit DXGI reading.
+    committed_bytes_seq: u64,
+    reclaim_pending: bool,
+    reclaim_in_flight: bool,
+    reclaim_blocked_at: Option<Instant>,
+    reclaimed_bytes: u64,
+    refusals: u64,
+    total_refusals: u64,
+    last_refusal_log: Option<Instant>,
+    suppressed_refusals: u64,
+    last_report_reclaimed: u64,
+    last_report_refusals: u64,
+    fallback_committed_count: u64,
+    fallback_committed_bytes: u64,
+    fallback_arena_count: u64,
+    fallback_arena_bytes: u64,
+    fallback_l0_count: u64,
+    fallback_l0_bytes: u64,
+    live_l0_bytes: u64,
+    live_l0_resources: Option<std::collections::HashMap<usize, u64>>,
+    cached_host_mem: Option<(Instant, HostMemoryAvail)>,
+    remap_refused_targets: u64,
+    remap_refused_attempts: u64,
+    buffer_tiles_refused_count: u64,
+}
+
+impl LocalBudgetTracker {
+    pub(super) const fn new() -> Self {
+        Self {
+            cached: None,
+            in_flight_bytes: 0,
+            committed_bytes_seq: 0,
+            reclaim_pending: false,
+            reclaim_in_flight: false,
+            reclaim_blocked_at: None,
+            reclaimed_bytes: 0,
+            refusals: 0,
+            total_refusals: 0,
+            last_refusal_log: None,
+            suppressed_refusals: 0,
+            last_report_reclaimed: 0,
+            last_report_refusals: 0,
+            fallback_committed_count: 0,
+            fallback_committed_bytes: 0,
+            fallback_arena_count: 0,
+            fallback_arena_bytes: 0,
+            fallback_l0_count: 0,
+            fallback_l0_bytes: 0,
+            live_l0_bytes: 0,
+            live_l0_resources: None,
+            cached_host_mem: None,
+            remap_refused_targets: 0,
+            remap_refused_attempts: 0,
+            buffer_tiles_refused_count: 0,
+        }
+    }
+
+    fn probe_cached(
+        &mut self,
+        now: Instant,
+        alloc_bytes: u64,
+        config: BudgetConfig,
+        suppress_reclaim: bool,
+    ) -> CachedProbe {
+        if !config.is_active() {
+            return CachedProbe::Decided(CheckDecision::Allow);
+        }
+        let Some(cached) = self.cached else {
+            return CachedProbe::NeedFreshQuery;
+        };
+        if now.saturating_duration_since(cached.at) >= CACHE_TTL {
+            return CachedProbe::NeedFreshQuery;
+        }
+        let effective = with_in_flight(cached.sample, self.in_flight_bytes);
+        let Some(reason) = check_ceilings(effective, alloc_bytes, config) else {
+            if !cached.estimated && !suppress_reclaim {
+                self.reclaim_blocked_at = None;
+            }
+            return CachedProbe::Decided(CheckDecision::Allow);
+        };
+        if cached.estimated {
+            // Confirm an optimistic `note_alloc` crossing with a real DXGI query before refusing.
+            return CachedProbe::NeedFreshQuery;
+        }
+        CachedProbe::Decided(self.decide_over_budget(now, cached.sample, reason, suppress_reclaim))
+    }
+
+    fn apply_fresh_sample_since(
+        &mut self,
+        now: Instant,
+        sample: Option<MemorySample>,
+        alloc_bytes: u64,
+        config: BudgetConfig,
+        suppress_reclaim: bool,
+        committed_before: u64,
+    ) -> CheckDecision {
+        let Some(mut sample) = sample else {
+            // Fail open when DXGI cannot report video-memory usage.
+            return CheckDecision::Allow;
+        };
+        let concurrent_committed = self.committed_bytes_seq.wrapping_sub(committed_before);
+        let estimated = concurrent_committed > 0;
+        if estimated {
+            sample.local_usage = sample.local_usage.saturating_add(concurrent_committed);
+        }
+        self.cached = Some(CachedSample { sample, at: now, estimated });
+        let effective = with_in_flight(sample, self.in_flight_bytes);
+        let Some(reason) = check_ceilings(effective, alloc_bytes, config) else {
+            if !estimated && !suppress_reclaim {
+                self.reclaim_blocked_at = None;
+            }
+            return CheckDecision::Allow;
+        };
+        self.decide_over_budget(now, sample, reason, suppress_reclaim)
+    }
+
+    fn decide_over_budget(
+        &mut self,
+        now: Instant,
+        before: MemorySample,
+        reason: RefusalReason,
+        suppress_reclaim: bool,
+    ) -> CheckDecision {
+        self.refusals = self.refusals.saturating_add(1);
+        if matches!(reason, RefusalReason::TotalResidency { .. }) {
+            self.total_refusals = self.total_refusals.saturating_add(1);
+        }
+        let should_log = self
+            .last_refusal_log
+            .is_none_or(|t| now.saturating_duration_since(t) >= REFUSAL_LOG_INTERVAL);
+        let log_refusal = if should_log {
+            let suppressed = std::mem::take(&mut self.suppressed_refusals);
+            self.last_refusal_log = Some(now);
+            Some(RefusalLog { refusals: self.refusals, suppressed })
+        } else {
+            self.suppressed_refusals = self.suppressed_refusals.saturating_add(1);
+            None
+        };
+        let in_cooldown = suppress_reclaim
+            || self.reclaim_pending
+            || self.reclaim_in_flight
+            || self
+                .reclaim_blocked_at
+                .is_some_and(|t| now.saturating_duration_since(t) < RECLAIM_COOLDOWN);
+        let request_reclaim = !in_cooldown;
+        if request_reclaim {
+            self.reclaim_pending = true;
+        }
+        CheckDecision::Refuse {
+            before,
+            reason,
+            refusals: self.refusals,
+            log_refusal,
+            request_reclaim,
+        }
+    }
+
+    /// Evaluate the local-only budget decision at `now`, querying DXGI at most once per `CACHE_TTL`.
+    #[cfg(test)]
+    pub(super) fn check(
+        &mut self,
+        now: Instant,
+        alloc_bytes: u64,
+        budget_bytes: u64,
+        query: impl FnOnce() -> Option<u64>,
+    ) -> CheckDecision {
+        let config = if budget_bytes == 0 { BudgetConfig::disabled() } else { BudgetConfig::local_only(budget_bytes) };
+        self.check_residency(now, alloc_bytes, config, || query().map(MemorySample::local_only))
+    }
+
+    /// Evaluate both local and total-residency ceilings at `now`, querying DXGI at most once per
+    /// `CACHE_TTL` (plus confirmation if optimistic `note_alloc` bumps crossed a ceiling).
+    #[cfg(test)]
+    pub(super) fn check_residency(
+        &mut self,
+        now: Instant,
+        alloc_bytes: u64,
+        config: BudgetConfig,
+        query: impl FnOnce() -> Option<MemorySample>,
+    ) -> CheckDecision {
+        match self.probe_cached(now, alloc_bytes, config, false) {
+            CachedProbe::Decided(d) => d,
+            CachedProbe::NeedFreshQuery => {
+                let seq = self.committed_bytes_seq;
+                self.apply_fresh_sample_since(now, query(), alloc_bytes, config, false, seq)
+            }
+        }
+    }
+
+    fn begin_reservation(&mut self, alloc_bytes: u64) {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(alloc_bytes);
+    }
+
+    pub(super) fn commit_reservation(&mut self, reserved_bytes: u64, actual_bytes: u64) {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(reserved_bytes);
+        self.note_alloc(actual_bytes);
+    }
+
+    pub(super) fn cancel_reservation(&mut self, reserved_bytes: u64) {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(reserved_bytes);
+    }
+
+    pub(super) fn in_flight_bytes(&self) -> u64 {
+        self.in_flight_bytes
+    }
+
+    /// Pure clock-injectable pre-reservation check for unit tests: when `prereserve` and `config`
+    /// are active and ceilings allow `alloc_bytes`, atomically adds `alloc_bytes` to
+    /// `in_flight_bytes`; when `prereserve` is `false`, evaluates ceilings without reserving.
+    #[cfg(test)]
+    pub(super) fn try_reserve_residency_with(
+        &mut self,
+        now: Instant,
+        alloc_bytes: u64,
+        config: BudgetConfig,
+        prereserve: bool,
+        query: impl FnOnce() -> Option<MemorySample>,
+    ) -> CheckDecision {
+        let decision = self.check_residency(now, alloc_bytes, config, query);
+        if prereserve && config.is_active() && matches!(decision, CheckDecision::Allow) {
+            self.begin_reservation(alloc_bytes);
+        }
+        decision
+    }
+
+    /// Pure clock-injectable pre-reservation check for unit tests with pre-reservation enabled.
+    #[cfg(test)]
+    pub(super) fn try_reserve_residency(
+        &mut self,
+        now: Instant,
+        alloc_bytes: u64,
+        config: BudgetConfig,
+        query: impl FnOnce() -> Option<MemorySample>,
+    ) -> CheckDecision {
+        self.try_reserve_residency_with(now, alloc_bytes, config, true, query)
+    }
+
+    fn mark_reclaim_started(&mut self) {
+        self.reclaim_pending = false;
+        self.reclaim_in_flight = true;
+    }
+
+    fn clear_reclaim_flags(&mut self) {
+        self.reclaim_pending = false;
+        self.reclaim_in_flight = false;
+    }
+
+    /// Record the fresh post-reclaim `MemorySample` accounting for any concurrent local commits
+    /// recorded since `committed_before`, update cumulative reclaimed bytes, and arm or clear the
+    /// reclaim cooldown depending on whether `alloc_bytes` now fits under all active ceilings.
+    /// Returns `(measured_freed_bytes, effective_after_sample)`.
+    pub(super) fn finish_reclaim_sample_since(
+        &mut self,
+        now: Instant,
+        before: MemorySample,
+        alloc_bytes: u64,
+        config: BudgetConfig,
+        reason: RefusalReason,
+        after_sample: Option<MemorySample>,
+        committed_before: u64,
+    ) -> (u64, Option<MemorySample>) {
+        self.reclaim_pending = false;
+        self.reclaim_in_flight = false;
+        let Some(mut after) = after_sample else {
+            self.reclaim_blocked_at = Some(now);
+            return (0, None);
+        };
+        let concurrent_committed = self.committed_bytes_seq.wrapping_sub(committed_before);
+        let estimated = concurrent_committed > 0;
+        if estimated {
+            after.local_usage = after.local_usage.saturating_add(concurrent_committed);
+        }
+        self.cached = Some(CachedSample { sample: after, at: now, estimated });
+        let freed = reason.freed_bytes(before, after);
+        self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(freed);
+        if check_ceilings(with_in_flight(after, self.in_flight_bytes), alloc_bytes, config).is_some() {
+            self.reclaim_blocked_at = Some(now);
+        } else {
+            self.reclaim_blocked_at = None;
+        }
+        (freed, Some(after))
+    }
+
+    /// Record the fresh post-reclaim `MemorySample`, update cumulative reclaimed bytes, and arm or
+    /// clear the reclaim cooldown depending on whether `alloc_bytes` now fits under all active
+    /// ceilings. Returns the measured freed bytes.
+    #[cfg(test)]
+    pub(super) fn finish_reclaim_sample(
+        &mut self,
+        now: Instant,
+        before: MemorySample,
+        alloc_bytes: u64,
+        config: BudgetConfig,
+        reason: RefusalReason,
+        after_sample: Option<MemorySample>,
+    ) -> u64 {
+        let seq = self.committed_bytes_seq;
+        self.finish_reclaim_sample_since(now, before, alloc_bytes, config, reason, after_sample, seq).0
+    }
+
+    /// Apply a fresh timer-poll usage reading to the cache while preserving any concurrent local
+    /// commits recorded since `committed_before` and without clearing `reclaim_blocked_at`.
+    pub(super) fn apply_poll_sample_since(
+        &mut self,
+        now: Instant,
+        sample: Option<MemorySample>,
+        committed_before: u64,
+    ) -> Option<MemorySample> {
+        let mut sample = sample?;
+        let concurrent_committed = self.committed_bytes_seq.wrapping_sub(committed_before);
+        let estimated = concurrent_committed > 0;
+        if estimated {
+            sample.local_usage = sample.local_usage.saturating_add(concurrent_committed);
+        }
+        self.cached = Some(CachedSample { sample, at: now, estimated });
+        Some(sample)
+    }
+
+    /// Apply a fresh timer-poll usage reading to the cache without clearing `reclaim_blocked_at`,
+    /// returning the observed sample so the worker can check each pending queue against its own size.
+    #[cfg(test)]
+    pub(super) fn apply_poll_sample(&mut self, now: Instant, sample: Option<MemorySample>) -> Option<MemorySample> {
+        let seq = self.committed_bytes_seq;
+        self.apply_poll_sample_since(now, sample, seq)
+    }
+
+    /// Optimistically account for a newly created local allocation inside the current 100 ms cache
+    /// window so back-to-back allocations cannot silently overshoot either ceiling before TTL expiry.
+    pub(super) fn note_alloc(&mut self, alloc_bytes: u64) {
+        self.committed_bytes_seq = self.committed_bytes_seq.wrapping_add(alloc_bytes);
+        if let Some(cached) = self.cached.as_mut() {
+            cached.sample.local_usage = cached.sample.local_usage.saturating_add(alloc_bytes);
+            cached.estimated = true;
+        }
+    }
+
+    /// Drop the cached DXGI sample so an immediate post-reclaim retry queries fresh video-memory
+    /// usage instead of reusing a pre-reclaim reading within `CACHE_TTL` (100 ms).
+    pub(super) fn invalidate_cache(&mut self) {
+        self.cached = None;
+    }
+
+    pub(super) fn note_fallback_committed(&mut self, bytes: u64) {
+        self.fallback_committed_count = self.fallback_committed_count.saturating_add(1);
+        self.fallback_committed_bytes = self.fallback_committed_bytes.saturating_add(bytes);
+        self.note_alloc(bytes);
+    }
+
+    pub(super) fn note_fallback_arena(&mut self, bytes: u64) {
+        self.fallback_arena_count = self.fallback_arena_count.saturating_add(1);
+        self.fallback_arena_bytes = self.fallback_arena_bytes.saturating_add(bytes);
+        self.note_alloc(bytes);
+    }
+
+    /// Record a committed-resource fallback placed on `CUSTOM(L0)` non-local RAM after a local
+    /// budget refusal: updates non-local estimated usage (never local usage) and counters.
+    pub(super) fn note_fallback_l0(&mut self, bytes: u64) {
+        self.fallback_l0_count = self.fallback_l0_count.saturating_add(1);
+        self.fallback_l0_bytes = self.fallback_l0_bytes.saturating_add(bytes);
+        if let Some(cached) = self.cached.as_mut() {
+            cached.sample.non_local_usage = cached.sample.non_local_usage.saturating_add(bytes);
+            cached.estimated = true;
+        }
+    }
+
+    /// Track a live `CUSTOM(L0)` resource so `UCL_LOCAL_SOFT_L0_CAP_MB` bounds resident L0 bytes
+    /// rather than cumulative lifetime allocations.
+    pub(super) fn note_live_l0(&mut self, key: usize, bytes: u64) {
+        if key == 0 || bytes == 0 {
+            return;
+        }
+        let map = self.live_l0_resources.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(prev) = map.insert(key, bytes) {
+            self.live_l0_bytes = self.live_l0_bytes.saturating_sub(prev);
+        }
+        self.live_l0_bytes = self.live_l0_bytes.saturating_add(bytes);
+    }
+
+    /// Release a tracked live `CUSTOM(L0)` resource when the texture is destroyed.
+    pub(super) fn release_live_l0(&mut self, key: usize) -> u64 {
+        if key == 0 {
+            return 0;
+        }
+        let Some(prev) = self.live_l0_resources.as_mut().and_then(|m| m.remove(&key)) else {
+            return 0;
+        };
+        self.live_l0_bytes = self.live_l0_bytes.saturating_sub(prev);
+        prev
+    }
+
+    #[cfg(test)]
+    pub(super) const fn live_l0_bytes(&self) -> u64 {
+        self.live_l0_bytes
+    }
+
+    /// Account for a non-failing internal `DEFAULT` allocation and return `(before, reason)` if
+    /// cached usage now exceeds an active ceiling and async reclaim is eligible to run.
+    pub(super) fn note_default_alloc_and_check(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        config: BudgetConfig,
+        suppress_reclaim: bool,
+    ) -> Option<(MemorySample, RefusalReason)> {
+        self.note_alloc(bytes);
+        let cached = self.cached.as_ref()?;
+        let reason = check_ceilings(cached.sample, self.in_flight_bytes, config)?;
+        if suppress_reclaim || self.reclaim_pending || self.reclaim_in_flight {
+            return None;
+        }
+        if let Some(blocked_at) = self.reclaim_blocked_at {
+            if now.saturating_duration_since(blocked_at) < RECLAIM_COOLDOWN {
+                return None;
+            }
+        }
+        self.reclaim_pending = true;
+        Some((cached.sample, reason))
+    }
+
+    /// Refresh `self.cached` from a periodic DXGI segment observation (e.g. `host.rs` every 2 s)
+    /// so `note_default_alloc_and_check` never checks a stale pre-spike cached reading, and return
+    /// `Some((reason, wake_config))` when usage exceeds an active residency ceiling (or hard OS
+    /// over-budget pressure) and async reclaim is eligible under `RECLAIM_COOLDOWN`.
+    pub(super) fn observe_sample_and_check(
+        &mut self,
+        now: Instant,
+        sample: MemorySample,
+        config: BudgetConfig,
+        hard_level: HardPressureLevel,
+        suppress_reclaim: bool,
+    ) -> Option<(RefusalReason, BudgetConfig)> {
+        self.cached = Some(CachedSample { sample, at: now, estimated: false });
+        let effective = with_in_flight(sample, self.in_flight_bytes);
+        let (reason, wake_config) = if let Some(r) = check_ceilings(effective, 0, config) {
+            (r, config)
+        } else {
+            match hard_level {
+                HardPressureLevel::None => {
+                    if !suppress_reclaim {
+                        self.reclaim_blocked_at = None;
+                    }
+                    return None;
+                }
+                HardPressureLevel::LocalOverOsBudget | HardPressureLevel::Both => {
+                    if sample.local_os_budget == 0 {
+                        return None;
+                    }
+                    let hard_cfg = BudgetConfig {
+                        local_bytes: Some(sample.local_os_budget),
+                        local_os_margin_bytes: None,
+                        total_headroom_bytes: (sample.non_local_os_budget > 0)
+                            .then(|| proactive_total_margin_bytes(config)),
+                    };
+                    (
+                        RefusalReason::Local {
+                            local_usage: effective.local_usage,
+                            local_budget: sample.local_os_budget,
+                        },
+                        hard_cfg,
+                    )
+                }
+                HardPressureLevel::TotalNearOsBudget => {
+                    if sample.local_os_budget == 0 || sample.non_local_os_budget == 0 {
+                        return None;
+                    }
+                    let total_os_budget = sample.total_os_budget();
+                    let headroom = proactive_total_margin_bytes(config);
+                    let effective_ceiling = total_os_budget.saturating_sub(headroom);
+                    if effective_ceiling == 0 || effective.total_usage() < effective_ceiling {
+                        return None;
+                    }
+                    let hard_cfg = BudgetConfig {
+                        local_bytes: config.local_bytes,
+                        local_os_margin_bytes: config.local_os_margin_bytes,
+                        total_headroom_bytes: Some(headroom),
+                    };
+                    (
+                        RefusalReason::TotalResidency {
+                            local_usage: effective.local_usage,
+                            non_local_usage: effective.non_local_usage,
+                            total_usage: effective.total_usage(),
+                            total_os_budget,
+                            headroom,
+                            effective_ceiling,
+                        },
+                        hard_cfg,
+                    )
+                }
+            }
+        };
+        if suppress_reclaim || self.reclaim_pending || self.reclaim_in_flight {
+            return None;
+        }
+        if let Some(blocked_at) = self.reclaim_blocked_at {
+            if now.saturating_duration_since(blocked_at) < RECLAIM_COOLDOWN {
+                return None;
+            }
+        }
+        self.reclaim_pending = true;
+        Some((reason, wake_config))
+    }
+
+    pub(super) fn note_remap_refused_attempt(&mut self) {
+        self.remap_refused_attempts = self.remap_refused_attempts.saturating_add(1);
+    }
+
+    pub(super) fn note_remap_refused_target(&mut self) {
+        self.remap_refused_targets = self.remap_refused_targets.saturating_add(1);
+    }
+
+    pub(super) fn note_buffer_tiles_refused(&mut self, tiles: u64) {
+        self.buffer_tiles_refused_count = self.buffer_tiles_refused_count.saturating_add(tiles);
+    }
+
+    /// Format the 2-second periodic residency-budget telemetry line (`None` before any local usage
+    /// is known, e.g. before the D3D12 device exists). Isolated `LocalBudgetTracker` tests use
+    /// zero global withhold counts; production `status_line` passes `l0_withheld_counts()`.
+    #[cfg(test)]
+    pub(super) fn status_line(
+        &mut self,
+        config: BudgetConfig,
+        live_local: Option<Segment>,
+        live_non_local: Option<Segment>,
+    ) -> Option<String> {
+        self.status_line_with_l0_withheld(config, live_local, live_non_local, (0, 0, 0))
+    }
+
+    pub(super) fn status_line_with_l0_withheld(
+        &mut self,
+        config: BudgetConfig,
+        live_local: Option<Segment>,
+        live_non_local: Option<Segment>,
+        l0_withheld: (u64, u64, u64),
+    ) -> Option<String> {
+        if !config.is_active() {
+            return None;
+        }
+        let (local_bytes, local_os_budget, non_local_bytes, non_local_os_budget) = match live_local {
+            Some(local) => (
+                local.usage,
+                local.budget,
+                live_non_local.map_or(0, |s| s.usage),
+                live_non_local.map_or(0, |s| s.budget),
+            ),
+            None => {
+                let c = self.cached?.sample;
+                (c.local_usage, c.local_os_budget, c.non_local_usage, c.non_local_os_budget)
+            }
+        };
+        let reclaimed_delta = self.reclaimed_bytes.saturating_sub(self.last_report_reclaimed);
+        let refusals_delta = self.refusals.saturating_sub(self.last_report_refusals);
+        self.last_report_reclaimed = self.reclaimed_bytes;
+        self.last_report_refusals = self.refusals;
+        let sample_for_label = MemorySample {
+            local_usage: local_bytes,
+            local_os_budget,
+            non_local_usage: non_local_bytes,
+            non_local_os_budget,
+        };
+        let budget_label = match (effective_local_ceiling(sample_for_label, config), config.local_os_margin_bytes) {
+            (Some(eff), Some(margin)) if local_os_budget > 0 => format!(
+                "{} MB (os {} - {} MB)",
+                eff >> 20,
+                local_os_budget >> 20,
+                margin >> 20,
+            ),
+            (Some(eff), _) => format!("{} MB", eff >> 20),
+            (None, Some(margin)) => format!("auto (os - {} MB)", margin >> 20),
+            (None, None) => "none".to_string(),
+        };
+        let total_suffix = match config.total_headroom_bytes {
+            Some(headroom) if local_os_budget > 0 && non_local_os_budget > 0 => {
+                let total_os_budget = local_os_budget.saturating_add(non_local_os_budget);
+                let ceiling = total_os_budget.saturating_sub(headroom);
+                if ceiling > 0 {
+                    let total_usage = local_bytes.saturating_add(non_local_bytes);
+                    format!(
+                        "; total {} / {} MB (non-local {} MB, os {} - {} MB, total refusals {})",
+                        total_usage >> 20,
+                        ceiling >> 20,
+                        non_local_bytes >> 20,
+                        total_os_budget >> 20,
+                        headroom >> 20,
+                        self.total_refusals,
+                    )
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        };
+        let mut l0_suffix = if self.fallback_l0_count > 0 {
+            if self.live_l0_bytes > 0 {
+                format!(
+                    ", l0 {} / {} MB ({} MB live)",
+                    self.fallback_l0_count,
+                    self.fallback_l0_bytes >> 20,
+                    self.live_l0_bytes >> 20,
+                )
+            } else {
+                format!(", l0 {} / {} MB", self.fallback_l0_count, self.fallback_l0_bytes >> 20)
+            }
+        } else {
+            String::new()
+        };
+        let (w_phys, w_commit, w_cap) = l0_withheld;
+        if (w_phys | w_commit | w_cap) > 0 {
+            l0_suffix.push_str(&format!(
+                ", l0_withheld(phys={w_phys}, commit={w_commit}, cap={w_cap})"
+            ));
+        }
+        Some(format!(
+            "local budget: local {} MB, budget {budget_label}, reclaimed {} MB (+{} MB), refusals {} (+{}); fallback committed {} / {} MB, arena {} / {} MB{l0_suffix}; refused remap {} ({} attempts), buffer tiles {}{total_suffix}",
+            local_bytes >> 20,
+            self.reclaimed_bytes >> 20,
+            reclaimed_delta >> 20,
+            self.refusals,
+            refusals_delta,
+            self.fallback_committed_count,
+            self.fallback_committed_bytes >> 20,
+            self.fallback_arena_count,
+            self.fallback_arena_bytes >> 20,
+            self.remap_refused_targets,
+            self.remap_refused_attempts,
+            self.buffer_tiles_refused_count,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn totals(&self) -> (u64, u64) {
+        (self.reclaimed_bytes, self.refusals)
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_residency_refusals(&self) -> u64 {
+        self.total_refusals
+    }
+}
+
+static TRACKER: Mutex<LocalBudgetTracker> = Mutex::new(LocalBudgetTracker::new());
+
+/// Monotonic counter incremented with `SeqCst` each time `ucl-local-reclaim` opens budget for
+/// pages-pool remaps (`placements` / `title_textures`), strictly BEFORE scanning those retry
+/// queues. Kept separate from `SPARSE_RECLAIM_OPEN_EPOCH` so sparse-only poll ticks (usage in
+/// `(budget - pages_heap, budget - sparse_heap]`) never wake pages-pool title retries.
+static RECLAIM_OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter incremented with `SeqCst` each time `ucl-local-reclaim` opens budget for
+/// sparse-pool owed buffer tiles, strictly BEFORE scanning `sparse::OWED_BUFFERS`.
+static SPARSE_RECLAIM_OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::hle::d3d12x) fn reclaim_open_epoch() -> u64 {
+    RECLAIM_OPEN_EPOCH.load(Ordering::SeqCst)
+}
+
+pub(in crate::hle::d3d12x) fn sparse_reclaim_open_epoch() -> u64 {
+    SPARSE_RECLAIM_OPEN_EPOCH.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn test_bump_reclaim_open_epoch() -> u64 {
+    RECLAIM_OPEN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn test_bump_sparse_reclaim_open_epoch() -> u64 {
+    SPARSE_RECLAIM_OPEN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+struct SendAdapter {
+    luid: (u32, i32),
+    adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter3,
+}
+// DXGI adapter COM interfaces are free-threaded.
+unsafe impl Send for SendAdapter {}
+
+static ADAPTER_CACHE: Mutex<Option<SendAdapter>> = Mutex::new(None);
+
+unsafe fn query_memory_sample(dev: &ID3D12Device) -> Option<MemorySample> {
+    #[cfg(test)]
+    {
+        let test_val = TEST_USAGE_QUERY.with(|q| q.borrow_mut().as_mut().map(|f| f()));
+        if let Some(val) = test_val {
+            return val;
+        }
+    }
+    use windows::Win32::Graphics::Dxgi::*;
+    let luid = dev.GetAdapterLuid();
+    let key = (luid.LowPart, luid.HighPart);
+    let adapter = {
+        let cached = ADAPTER_CACHE.lock().unwrap();
+        cached.as_ref().filter(|c| c.luid == key).map(|c| c.adapter.clone())
+    };
+    let adapter = match adapter {
+        Some(a) => a,
+        None => {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+            let a: IDXGIAdapter3 = factory.EnumAdapterByLuid(luid).ok()?;
+            *ADAPTER_CACHE.lock().unwrap() = Some(SendAdapter { luid: key, adapter: a.clone() });
+            a
+        }
+    };
+    let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).is_err() {
+        let mut cached = ADAPTER_CACHE.lock().unwrap();
+        if cached.as_ref().is_some_and(|c| c.luid == key) {
+            *cached = None;
+        }
+        return None;
+    }
+    let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    let (non_local_usage, non_local_os_budget) =
+        if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local).is_ok() {
+            (non_local.CurrentUsage, non_local.Budget)
+        } else {
+            (0, 0)
+        };
+    Some(MemorySample {
+        local_usage: local.CurrentUsage,
+        local_os_budget: local.Budget,
+        non_local_usage,
+        non_local_os_budget,
+    })
+}
+
+struct SendDevice(ID3D12Device);
+// D3D12 devices are free-threaded COM objects.
+unsafe impl Send for SendDevice {}
+
+static LAST_DEVICE_RAW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_DEVICE: Mutex<Option<SendDevice>> = Mutex::new(None);
+
+fn remember_device(dev: &ID3D12Device) {
+    let raw = dev.as_raw() as usize;
+    if raw == 0 || LAST_DEVICE_RAW.load(Ordering::Acquire) == raw {
+        return;
+    }
+    let old = {
+        let mut guard = LAST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        LAST_DEVICE_RAW.store(raw, Ordering::Release);
+        guard.replace(SendDevice(dev.clone()))
+    };
+    drop(old);
+}
+
+fn observe_device() -> Option<ID3D12Device> {
+    if LAST_DEVICE_RAW.load(Ordering::Acquire) != 0 {
+        if let Ok(guard) = LAST_DEVICE.try_lock() {
+            if let Some(dev) = guard.as_ref() {
+                return Some(dev.0.clone());
+            }
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let raw = super::super::real::device_raw();
+        if !raw.is_null() {
+            return unsafe { ID3D12Device::from_raw_borrowed(&raw).cloned() };
+        }
+    }
+    None
+}
+
+struct ReclaimRequest {
+    dev: SendDevice,
+    before: MemorySample,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    reason: RefusalReason,
+}
+
+struct PollTarget {
+    dev: SendDevice,
+    config: BudgetConfig,
+    /// Snapshot of `POLL_REFUSAL_SEQ` last observed by the worker (prevents disarming across a
+    /// concurrent refusal that took the `POLL_ARMED` fast path).
+    last_refusal_seq: u64,
+    /// Quiet poll ticks elapsed while `!any_pending_retries()` and `POLL_REFUSAL_SEQ` did not move.
+    idle_ticks: u8,
+}
+
+struct ReclaimSignalState {
+    req: Option<ReclaimRequest>,
+    poll: Option<PollTarget>,
+}
+
+struct ReclaimSignal {
+    state: Mutex<ReclaimSignalState>,
+    cv: Condvar,
+}
+
+static POLL_ARMED: AtomicBool = AtomicBool::new(false);
+static POLL_REFUSAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// True on `ucl-local-reclaim` while running timer-poll retries: `check()` must neither clear
+    /// `reclaim_blocked_at` nor request a new `reclaim_under_pressure` from a poll-driven retry.
+    static IN_POLL_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PollRetryGuard(bool);
+
+impl PollRetryGuard {
+    fn enter(active: bool) -> Self {
+        let prev = if active { IN_POLL_RETRY.with(|c| c.replace(true)) } else { IN_POLL_RETRY.with(|c| c.get()) };
+        Self(prev)
+    }
+}
+
+impl Drop for PollRetryGuard {
+    fn drop(&mut self) {
+        IN_POLL_RETRY.with(|c| c.set(self.0));
+    }
+}
+
+fn reclaim_signal() -> &'static ReclaimSignal {
+    static SIGNAL: OnceLock<ReclaimSignal> = OnceLock::new();
+    SIGNAL.get_or_init(|| ReclaimSignal {
+        state: Mutex::new(ReclaimSignalState { req: None, poll: None }),
+        cv: Condvar::new(),
+    })
+}
+
+fn any_pending_retries() -> bool {
+    super::super::placements::has_pending_remaps()
+        || super::super::title_textures::has_pending_remaps()
+        || super::super::sparse::has_owed_buffers()
+}
+
+#[cfg(test)]
+static TEST_OPEN_RETRIES_FINISHED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn test_open_retries_finished() -> u64 {
+    TEST_OPEN_RETRIES_FINISHED.load(Ordering::Acquire)
+}
+
+fn run_budget_open_retries(config: BudgetConfig, retry_pages: bool, retry_sparse: bool, from_poll: bool) {
+    let _poll_guard = PollRetryGuard::enter(from_poll);
+    #[cfg(test)]
+    let _worker_budget = {
+        let has_poll_hook = TEST_POLL_USAGE_HOOK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let query = has_poll_hook.then(|| {
+            Box::new(|| {
+                let g = TEST_POLL_USAGE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+                g.as_ref().and_then(|f| f())
+            }) as Box<dyn FnMut() -> Option<MemorySample>>
+        });
+        set_test_residency_budget(config, query)
+    };
+    #[cfg(not(test))]
+    let _ = config;
+    // Usage dropped below the ceilings for each kind: bump its Dekker epoch strictly BEFORE
+    // scanning its pending queue while holding zero UCL locks.
+    if retry_pages {
+        RECLAIM_OPEN_EPOCH.fetch_add(1, Ordering::SeqCst);
+        super::super::placements::retry_pending_remaps();
+        super::super::title_textures::retry_pending_remaps();
+    }
+    if retry_sparse {
+        SPARSE_RECLAIM_OPEN_EPOCH.fetch_add(1, Ordering::SeqCst);
+        super::super::sparse::retry_owed_buffers(true);
+    }
+    #[cfg(test)]
+    TEST_OPEN_RETRIES_FINISHED.fetch_add(1, Ordering::Release);
+}
+
+enum WorkerWake {
+    Request(ReclaimRequest),
+    Poll {
+        dev: SendDevice,
+        config: BudgetConfig,
+    },
+    Disarm,
+}
+
+fn ensure_reclaim_worker() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        match std::thread::Builder::new().name("ucl-local-reclaim".into()).spawn(reclaim_worker_loop) {
+            Ok(_) => true,
+            Err(e) => {
+                crate::xlog_warn!("D3D12.X: could not start ucl-local-reclaim thread ({e})");
+                false
+            }
+        }
+    })
+}
+
+fn reclaim_worker_loop() {
+    let sig = reclaim_signal();
+    let mut last_small_retry: Option<Instant> = None;
+    loop {
+        let mut dropped_poll: Option<PollTarget> = None;
+        let wake = {
+            let mut st = sig.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(req) = st.req.take() {
+                    break WorkerWake::Request(req);
+                }
+                if st.poll.is_some() {
+                    let seq_now = POLL_REFUSAL_SEQ.load(Ordering::Acquire);
+                    let has_pending = any_pending_retries();
+                    if has_pending {
+                        if let Some(p) = st.poll.as_mut() {
+                            p.last_refusal_seq = seq_now;
+                            p.idle_ticks = 0;
+                        }
+                    } else if let Some(p) = st.poll.as_mut() {
+                        if seq_now != p.last_refusal_seq {
+                            p.last_refusal_seq = seq_now;
+                            p.idle_ticks = 0;
+                        } else if p.idle_ticks >= 2 {
+                            // Dekker pair with `signal_reclaim_worker`: disarm `POLL_ARMED` before
+                            // re-checking `POLL_REFUSAL_SEQ` and pending queues so no concurrent
+                            // refusal taking the fast path can leave the worker asleep.
+                            POLL_ARMED.store(false, Ordering::SeqCst);
+                            let seq_after = POLL_REFUSAL_SEQ.load(Ordering::SeqCst);
+                            if seq_after != p.last_refusal_seq || any_pending_retries() {
+                                p.last_refusal_seq = seq_after;
+                                p.idle_ticks = 0;
+                                POLL_ARMED.store(true, Ordering::SeqCst);
+                            } else {
+                                dropped_poll = st.poll.take();
+                                break WorkerWake::Disarm;
+                            }
+                        }
+                    }
+                    let (guard, timeout) = sig
+                        .cv
+                        .wait_timeout(st, pending_poll_interval())
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    if let Some(req) = st.req.take() {
+                        break WorkerWake::Request(req);
+                    }
+                    if timeout.timed_out() {
+                        let seq_now = POLL_REFUSAL_SEQ.load(Ordering::Acquire);
+                        if any_pending_retries() {
+                            if let Some(p) = st.poll.as_mut() {
+                                p.last_refusal_seq = seq_now;
+                                p.idle_ticks = 0;
+                                break WorkerWake::Poll {
+                                    dev: SendDevice(p.dev.0.clone()),
+                                    config: p.config,
+                                };
+                            }
+                        } else if let Some(p) = st.poll.as_mut() {
+                            if seq_now != p.last_refusal_seq {
+                                p.last_refusal_seq = seq_now;
+                                p.idle_ticks = 0;
+                            } else {
+                                p.idle_ticks = p.idle_ticks.saturating_add(1);
+                            }
+                        }
+                    }
+                } else {
+                    POLL_ARMED.store(false, Ordering::SeqCst);
+                    st = sig.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        };
+
+        drop(dropped_poll);
+
+        match wake {
+            WorkerWake::Disarm => continue,
+            WorkerWake::Request(req) => {
+                TRACKER.lock().unwrap_or_else(|e| e.into_inner()).mark_reclaim_started();
+                struct InFlightGuard {
+                    active: bool,
+                }
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        if self.active {
+                            TRACKER.lock().unwrap_or_else(|e| e.into_inner()).clear_reclaim_flags();
+                        }
+                        #[cfg(test)]
+                        notify_test_reclaim_finished();
+                    }
+                }
+                let mut guard = InFlightGuard { active: true };
+
+                // Run with NO UCL locks held (never `PAGES`, `sparse::STATE`, `placements::REGISTRY`,
+                // `ARENAS`, `TEXTURES`, or any queue lease).
+                let (after, committed_before_query) = {
+                    #[cfg(test)]
+                    let hooked = {
+                        let hook = TEST_RECLAIM_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        hook.map(|h| {
+                            let seq = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
+                            (
+                                h.lock().unwrap_or_else(|e| e.into_inner())(std::thread::current().id(), req.before, req.alloc_bytes),
+                                seq,
+                            )
+                        })
+                    };
+                    #[cfg(not(test))]
+                    let hooked: Option<(Option<MemorySample>, u64)> = None;
+
+                    match hooked {
+                        Some(simulated) => simulated,
+                        None => unsafe {
+                            super::reclaim_under_pressure(&req.dev.0, req.dev.0.as_raw() as usize);
+                            let seq = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
+                            (query_memory_sample(&req.dev.0), seq)
+                        },
+                    }
+                };
+                let (freed, after_effective, in_flight) = {
+                    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                    let (freed, effective_after) = tracker.finish_reclaim_sample_since(
+                        Instant::now(),
+                        req.before,
+                        req.alloc_bytes,
+                        req.config,
+                        req.reason,
+                        after,
+                        committed_before_query,
+                    );
+                    (freed, effective_after, tracker.in_flight_bytes())
+                };
+                if let Some(after_sample) = after_effective {
+                    let _ = update_hard_pressure(after_sample, req.config);
+                }
+                guard.active = false;
+                let budget_open = after_effective.is_some_and(|after_sample| {
+                    should_open_budget_retries(
+                        req.before,
+                        with_in_flight(after_sample, in_flight),
+                        req.alloc_bytes,
+                        req.config,
+                        req.reason,
+                    )
+                });
+                let req_config = req.config;
+                if let Some(after_sample) = after_effective {
+                    crate::xlog_info!(
+                        "D3D12.X: residency reclaim ({}) freed {} MB (local {} -> {} MB, non-local {} -> {} MB, total {} -> {} MB, ceiling {} MB)",
+                        req.reason.kind_label(),
+                        freed >> 20,
+                        req.before.local_usage >> 20,
+                        after_sample.local_usage >> 20,
+                        req.before.non_local_usage >> 20,
+                        after_sample.non_local_usage >> 20,
+                        req.before.total_usage() >> 20,
+                        after_sample.total_usage() >> 20,
+                        req.reason.ceiling_bytes() >> 20,
+                    );
+                } else {
+                    crate::xlog_info!(
+                        "D3D12.X: residency reclaim ({}) finished; post-reclaim DXGI query unavailable (before local {} MB, non-local {} MB, ceiling {} MB)",
+                        req.reason.kind_label(),
+                        req.before.local_usage >> 20,
+                        req.before.non_local_usage >> 20,
+                        req.reason.ceiling_bytes() >> 20,
+                    );
+                }
+                // Release the cloned `ID3D12Device` before retrying deferred remaps or sleeping.
+                drop(req);
+                if budget_open {
+                    run_budget_open_retries(req_config, true, true, false);
+                } else if super::super::title_textures::has_small_pending_level_retries() {
+                    let free_tiles = super::pages_evictable_free_tiles();
+                    if free_tiles >= 4 {
+                        super::super::title_textures::retry_small_pending_level_retries(free_tiles);
+                        last_small_retry = Some(Instant::now());
+                    }
+                }
+                // `guard` drops here, notifying test waiters strictly after `finish_reclaim_sample` and
+                // post-reclaim retries complete.
+                drop(guard);
+            }
+            WorkerWake::Poll { dev, config } => {
+                // Lightweight sample-only check while pending retries exist so entries recover even
+                // if usage drops later with no further budget refusals. Never clears the reclaim
+                // cooldown and never triggers `reclaim_under_pressure`; each pending kind is
+                // checked against its own pool heap size and all active ceilings.
+                let committed_before_poll = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
+                let sample = {
+                    #[cfg(test)]
+                    let test_poll = {
+                        let polled = {
+                            let poll_hook = TEST_POLL_USAGE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+                            poll_hook.as_ref().map(|f| f())
+                        };
+                        if let Some(v) = polled {
+                            Some(v)
+                        } else if TEST_RECLAIM_HOOK.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            // Do not query live DXGI while a test reclaim hook is mocking usage.
+                            Some(None)
+                        } else {
+                            None
+                        }
+                    };
+                    #[cfg(not(test))]
+                    let test_poll: Option<Option<MemorySample>> = None;
+
+                    match test_poll {
+                        Some(v) => v,
+                        None => unsafe { query_memory_sample(&dev.0) },
+                    }
+                };
+                drop(dev);
+                let (observed, in_flight) = {
+                    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                    (tracker.apply_poll_sample_since(Instant::now(), sample, committed_before_poll), tracker.in_flight_bytes())
+                };
+                if let Some(sample) = observed {
+                    let _ = update_hard_pressure(sample, config);
+                }
+                // Fast atomic no-op when no pending-remap entry was retired or shadowed since the
+                // last poll; when stale entries exist, drop only those exact `(res, pgen)` pairs
+                // before checking whether any live pages-pool remap still needs retrying.
+                super::super::title_textures::prune_stale_pending_remaps();
+                let pages_pending = super::super::placements::has_pending_remaps()
+                    || super::super::title_textures::has_pending_remaps();
+                let sparse_pending = super::super::sparse::has_owed_buffers();
+                let (pages_fit, sparse_fit) = match observed {
+                    Some(sample) => {
+                        let effective = with_in_flight(sample, in_flight);
+                        (
+                            pages_pending && check_ceilings(effective, super::pages_pool_heap_bytes(), config).is_none(),
+                            sparse_pending && check_ceilings(effective, super::super::sparse::pool_heap_bytes(), config).is_none(),
+                        )
+                    }
+                    None => (false, false),
+                };
+                if pages_fit || sparse_fit {
+                    run_budget_open_retries(config, pages_fit, sparse_fit, true);
+                }
+                if !pages_fit
+                    && super::super::title_textures::has_small_pending_level_retries()
+                    && last_small_retry.is_none_or(|t| t.elapsed() >= RECLAIM_COOLDOWN)
+                {
+                    let free_tiles = super::pages_evictable_free_tiles();
+                    if free_tiles >= 4 {
+                        super::super::title_textures::retry_small_pending_level_retries(free_tiles);
+                        last_small_retry = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Arm `ucl-local-reclaim` for polling (and optionally queue an immediate reclaim pass) without
+/// blocking or running any reclaim work on the calling thread.
+fn signal_reclaim_worker(
+    dev: &ID3D12Device,
+    before: MemorySample,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    reclaim_reason: Option<RefusalReason>,
+) {
+    remember_device(dev);
+    let seq = POLL_REFUSAL_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    if reclaim_reason.is_none() && POLL_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    if !ensure_reclaim_worker() {
+        if reclaim_reason.is_some() {
+            TRACKER.lock().unwrap_or_else(|e| e.into_inner()).clear_reclaim_flags();
+        }
+        return;
+    }
+    let sig = reclaim_signal();
+    let (old_poll, old_req) = {
+        let mut st = sig.state.lock().unwrap_or_else(|e| e.into_inner());
+        let old_poll = st.poll.replace(PollTarget {
+            dev: SendDevice(dev.clone()),
+            config,
+            last_refusal_seq: seq,
+            idle_ticks: 0,
+        });
+        POLL_ARMED.store(true, Ordering::SeqCst);
+        let old_req = reclaim_reason.and_then(|reason| {
+            st.req.replace(ReclaimRequest {
+                dev: SendDevice(dev.clone()),
+                before,
+                alloc_bytes,
+                config,
+                reason,
+            })
+        });
+        sig.cv.notify_one();
+        (old_poll, old_req)
+    };
+    drop((old_poll, old_req));
+}
+
+/// Refusal details returned by [`reserve`] after asynchronously waking `ucl-local-reclaim` when
+/// appropriate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct BudgetRefusal {
+    pub(in crate::hle::d3d12x) reason: RefusalReason,
+    pub(in crate::hle::d3d12x) log_refusal: Option<RefusalLog>,
+}
+
+/// RAII pre-reservation of `reserved_bytes` against `TRACKER.in_flight_bytes` across an unlocked
+/// `CreateHeap` call (or post-alloc-only commit handle when `UCL_LOCAL_BUDGET_PRERESERVE=0`).
+///
+/// - Calling [`commit`](Self::commit) atomically decrements `in_flight_bytes` by any reserved size
+///   and records `actual_bytes` in the cached usage estimate in one `TRACKER` lock acquisition.
+/// - Dropping without committing (e.g. if `CreateHeap` fails, returns early, or unwinds) rolls
+///   back any pre-reserved `in_flight_bytes` automatically.
+#[must_use = "dropping BudgetReservation immediately releases the pre-reserved budget"]
+pub(in crate::hle::d3d12x) struct BudgetReservation {
+    reserved_bytes: u64,
+    record_on_commit: bool,
+}
+
+impl BudgetReservation {
+    const fn noop() -> Self {
+        Self { reserved_bytes: 0, record_on_commit: false }
+    }
+
+    const fn active(reserved_bytes: u64) -> Self {
+        Self { reserved_bytes, record_on_commit: true }
+    }
+
+    const fn post_alloc_only() -> Self {
+        Self { reserved_bytes: 0, record_on_commit: true }
+    }
+
+    /// Commit a completed allocation: decrements `in_flight_bytes` by any pre-reserved size and
+    /// notes `actual_bytes` in one `TRACKER` lock acquisition.
+    pub(in crate::hle::d3d12x) fn commit(mut self, actual_bytes: u64) {
+        if !self.record_on_commit {
+            return;
+        }
+        self.record_on_commit = false;
+        let reserved = self.reserved_bytes;
+        self.reserved_bytes = 0;
+        let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        if reserved > 0 {
+            tracker.commit_reservation(reserved, actual_bytes);
+        } else {
+            tracker.note_alloc(actual_bytes);
+        }
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            let reserved = self.reserved_bytes;
+            self.reserved_bytes = 0;
+            TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel_reservation(reserved);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn in_flight_bytes_for_test() -> u64 {
+    TRACKER.lock().unwrap_or_else(|e| e.into_inner()).in_flight_bytes()
+}
+
+unsafe fn evaluate_with_config(
+    dev: &ID3D12Device,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    reserve_on_allow: bool,
+) -> CheckDecision {
+    remember_device(dev);
+    let suppress_reclaim = IN_POLL_RETRY.with(|c| c.get());
+    let now = Instant::now();
+    let (decision, committed_before) = {
+        let mut tracker = TRACKER.lock().unwrap();
+        match tracker.probe_cached(now, alloc_bytes, config, suppress_reclaim) {
+            CachedProbe::Decided(d) => {
+                if reserve_on_allow && matches!(d, CheckDecision::Allow) {
+                    tracker.begin_reservation(alloc_bytes);
+                }
+                (Some(d), 0)
+            }
+            CachedProbe::NeedFreshQuery => (None, tracker.committed_bytes_seq),
+        }
+    };
+    let decision = match decision {
+        Some(d) => d,
+        None => {
+            let sample = query_memory_sample(dev);
+            if let Some(s) = sample {
+                let _ = update_hard_pressure(s, config);
+            }
+            let refreshed_at = Instant::now();
+            let mut tracker = TRACKER.lock().unwrap();
+            let d = tracker.apply_fresh_sample_since(
+                refreshed_at,
+                sample,
+                alloc_bytes,
+                config,
+                suppress_reclaim,
+                committed_before,
+            );
+            if reserve_on_allow && matches!(d, CheckDecision::Allow) {
+                tracker.begin_reservation(alloc_bytes);
+            }
+            d
+        }
+    };
+    if let CheckDecision::Refuse { before, reason, request_reclaim, .. } = decision {
+        let reclaim_reason = (request_reclaim && !suppress_reclaim).then_some(reason);
+        signal_reclaim_worker(dev, before, alloc_bytes, config, reclaim_reason);
+    }
+    decision
+}
+
+unsafe fn reserve_with(
+    dev: &ID3D12Device,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    prereserve: bool,
+) -> Result<BudgetReservation, BudgetRefusal> {
+    if !config.is_active() {
+        return Ok(BudgetReservation::noop());
+    }
+    match evaluate_with_config(dev, alloc_bytes, config, prereserve) {
+        CheckDecision::Allow => Ok(if prereserve {
+            BudgetReservation::active(alloc_bytes)
+        } else {
+            BudgetReservation::post_alloc_only()
+        }),
+        CheckDecision::Refuse { reason, log_refusal, .. } => Err(BudgetRefusal { reason, log_refusal }),
+    }
+}
+
+/// Atomically check active video-memory ceilings (including in-flight reservations unless
+/// `UCL_LOCAL_BUDGET_PRERESERVE=0`) and reserve `alloc_bytes` before calling `CreateHeap`.
+///
+/// When `UCL_LOCAL_BUDGET_PRERESERVE=0`, bypasses `in_flight_bytes` pre-reservation and falls back
+/// to the legacy ceiling check + post-alloc `note_alloc` on [`BudgetReservation::commit`].
+///
+/// Never holds `TRACKER`'s mutex across DXGI COM calls or `CreateHeap`, and never runs
+/// `reclaim_under_pressure` inline on the calling thread (wakes `ucl-local-reclaim` asynchronously
+/// on over-ceiling refusal).
+pub(in crate::hle::d3d12x) unsafe fn reserve(
+    dev: &ID3D12Device,
+    alloc_bytes: u64,
+) -> Result<BudgetReservation, BudgetRefusal> {
+    reserve_with(dev, alloc_bytes, configured_config(), prereserve_enabled())
+}
+
+/// Check active video-memory ceilings without reserving `in_flight_bytes` (kept for existing
+/// direct ceiling tests).
+#[cfg(test)]
+pub(in crate::hle::d3d12x) unsafe fn check(dev: &ID3D12Device, alloc_bytes: u64) -> CheckDecision {
+    let config = configured_config();
+    if !config.is_active() {
+        return CheckDecision::Allow;
+    }
+    evaluate_with_config(dev, alloc_bytes, config, false)
+}
+
+thread_local! {
+    /// Thread-local flag set when `place_on_pages_reason` refused a binding due to residency
+    /// ceilings, consumed by `vram::place` (arena fallback) or `device_x` (committed fallback)
+    /// for telemetry.
+    static BUDGET_REFUSED_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn clear_budget_refused_place() {
+    BUDGET_REFUSED_PLACE.with(|f| f.set(false));
+}
+
+pub(in crate::hle::d3d12x) fn mark_budget_refused_place() {
+    BUDGET_REFUSED_PLACE.with(|f| f.set(true));
+}
+
+pub(in crate::hle::d3d12x) fn take_budget_refused_place() -> bool {
+    BUDGET_REFUSED_PLACE.with(|f| f.replace(false))
+}
+
+/// Record a committed-resource allocation that ran as a fallback after a budget refusal.
+pub(in crate::hle::d3d12x) fn note_fallback_committed(bytes: u64) {
+    if !configured_config().is_active() {
+        return;
+    }
+    TRACKER.lock().unwrap().note_fallback_committed(bytes);
+}
+
+/// Record an arena placement that ran as a fallback after a budget refusal.
+pub(super) fn note_fallback_arena(bytes: u64) {
+    if !configured_config().is_active() {
+        return;
+    }
+    TRACKER.lock().unwrap().note_fallback_arena(bytes);
+}
+
+/// Clear the cached DXGI memory sample after synchronous `reclaim_under_pressure` so `< 100 ms`
+/// post-reclaim retries observe freed VRAM immediately.
+pub(super) fn invalidate_cache() {
+    TRACKER.lock().unwrap().invalidate_cache();
+}
+
+/// Record a committed-resource fallback placed on `CUSTOM(L0)` non-local RAM after a budget refusal.
+pub(in crate::hle::d3d12x) fn note_fallback_l0(bytes: u64) {
+    if !configured_config().is_active() {
+        return;
+    }
+    TRACKER.lock().unwrap().note_fallback_l0(bytes);
+}
+
+/// Register a live `CUSTOM(L0)` cold texture against `UCL_LOCAL_SOFT_L0_CAP_MB`.
+pub(in crate::hle::d3d12x) fn note_live_l0(key: usize, bytes: u64) {
+    if key == 0 || bytes == 0 || !configured_config().is_active() {
+        return;
+    }
+    let mut tracker = TRACKER.lock().unwrap();
+    tracker.note_live_l0(key, bytes);
+    LIVE_L0_BYTES.store(tracker.live_l0_bytes, Ordering::Release);
+}
+
+/// Release a tracked live `CUSTOM(L0)` cold texture on final resource destroy.
+pub(in crate::hle::d3d12x) fn release_live_l0(key: usize) {
+    if key == 0 || LIVE_L0_BYTES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut tracker = TRACKER.lock().unwrap();
+    if tracker.release_live_l0(key) > 0 {
+        LIVE_L0_BYTES.store(tracker.live_l0_bytes, Ordering::Release);
+    }
+}
+
+/// Total bytes currently held by live tracked `CUSTOM(L0)` cold textures (`memory_report`).
+#[inline]
+pub(in crate::hle::d3d12x) fn live_l0_bytes() -> u64 {
+    LIVE_L0_BYTES.load(Ordering::Acquire)
+}
+
+/// Account for a non-failing internal `DEFAULT` allocation (e.g. split scratch, indirect command
+/// storage, two-pass UAV buffers) in `local_budget`'s optimistic local-usage cache and wake
+/// `ucl-local-reclaim` asynchronously if cached usage is now over ceiling.
+pub(in crate::hle::d3d12x) unsafe fn note_default_alloc(dev: &ID3D12Device, bytes: u64) {
+    let config = configured_config();
+    if !config.is_active() || !all_default_enabled() || bytes == 0 {
+        return;
+    }
+    let suppress_reclaim = IN_POLL_RETRY.with(|c| c.get());
+    let wake = TRACKER
+        .lock()
+        .unwrap()
+        .note_default_alloc_and_check(Instant::now(), bytes, config, suppress_reclaim);
+    if let Some((before, reason)) = wake {
+        signal_reclaim_worker(dev, before, bytes, config, Some(reason));
+    }
+}
+
+/// Record a refused `vram::remap_if_unmapped` attempt under active residency capping.
+pub(super) fn note_remap_refused_attempt() {
+    if !configured_config().is_active() {
+        return;
+    }
+    TRACKER.lock().unwrap().note_remap_refused_attempt();
+}
+
+/// Record a distinct target or sampled texture whose remap was refused and queued for retry.
+pub(in crate::hle::d3d12x) fn note_remap_refused_target() {
+    if !configured_config().is_active() {
+        return;
+    }
+    TRACKER.lock().unwrap().note_remap_refused_target();
+}
+
+/// Record placed-buffer tiles refused under residency capping (or missed via a real `CreateHeap`
+/// failure while capping is active) and ensure the worker poll is armed so owed tiles retry even
+/// when no budget refusal preceded them.
+pub(in crate::hle::d3d12x) fn note_buffer_tiles_refused(dev: &ID3D12Device, tiles: u64) {
+    let config = configured_config();
+    if !config.is_active() || tiles == 0 {
+        return;
+    }
+    TRACKER.lock().unwrap().note_buffer_tiles_refused(tiles);
+    signal_reclaim_worker(
+        dev,
+        MemorySample::default(),
+        super::super::sparse::pool_heap_bytes(),
+        config,
+        None,
+    );
+}
+
+/// Periodic 2-second status line while local or total residency capping is active.
+pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>) -> Option<String> {
+    let config = configured_config();
+    if !config.is_active() {
+        return None;
+    }
+    TRACKER
+        .lock()
+        .unwrap()
+        .status_line_with_l0_withheld(config, live_local, live_non_local, l0_withheld_counts())
+}

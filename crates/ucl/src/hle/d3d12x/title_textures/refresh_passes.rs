@@ -1,0 +1,398 @@
+//! One refresh: the dirty regions, and the textures they make stale.
+use super::*;
+
+/// Diagnostic: where the written pages of the looks are, in 64 MiB pieces. The 12 with the most
+/// pages are logged every 4096 looks, each with its UMA window and that window's kind.
+fn note_dirty_regions(u: &crate::gpu::uma::Uma) {
+    static COUNTS: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    const PIECE: usize = 64 << 20;
+    DIRTY_BUF.with(|d| {
+        let d = d.borrow();
+        if d.is_empty() {
+            return;
+        }
+        let mut g = COUNTS.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        let (mut last, mut n) = (usize::MAX, 0u64);
+        for &p in d.iter() {
+            let b = p & !(PIECE - 1);
+            if b != last {
+                if n != 0 {
+                    *m.entry(last).or_insert(0) += n;
+                }
+                last = b;
+                n = 0;
+            }
+            n += 1;
+        }
+        if n != 0 {
+            *m.entry(last).or_insert(0) += n;
+        }
+    });
+    let looks = LOOKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if looks % 2048 == 0 {
+        let mut g = COUNTS.lock().unwrap();
+        if let Some(m) = g.as_mut() {
+            let total: u64 = m.values().sum();
+            let mut v: Vec<(usize, u64)> = m.iter().map(|(&a, &c)| (a, c)).collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            let top: Vec<String> = v
+                .iter()
+                .take(12)
+                .map(|&(a, c)| {
+                    let w = u.window_of(a);
+                    let kind = match w {
+                        Some(k) if u.is_committed_window(k) => "committed",
+                        Some(k) if u.is_view_window(k) => "GPU view",
+                        Some(_) => "sparse",
+                        None => "outside",
+                    };
+                    format!("{a:#x} ({kind}{}): {} %", w.map_or(String::new(), |k| format!(" window {k}")), c * 100 / total.max(1))
+                })
+                .collect();
+            crate::xlog_info!("D3D12.X: written pages of the last 2048 looks by 64 MiB piece ({total} pages in {} pieces): {}", v.len(), top.join(", "));
+            m.clear();
+        }
+    }
+}
+
+/// `refresh_parts`, then the title's queue waits for UCL's own uploads it has not waited for.
+/// `look`: take the pages written since the last look (not with `UCL_LOOK_SKIP`'s skipped ones);
+/// `sample`: the look's counters (`memory_report`).
+pub(super) unsafe fn refresh_once(
+    queue: *mut c_void,
+    look: bool,
+    mut sample: Option<&mut super::super::sparse::LookSample>,
+    tracked_writes: &[(usize, usize)],
+) -> (super::super::sparse::PreparationOutcome, Option<super::super::sparse::TrackedWriteGuard>) {
+    let (outcome, tracked_guard) = refresh_parts(queue, look, sample.as_deref_mut(), tracked_writes);
+    if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
+        let t_wait = sample.is_some().then(std::time::Instant::now);
+        wait_for_own_uploads(q);
+        if let (Some(sample), Some(t_wait)) = (sample, t_wait) {
+            super::super::sparse::note_look_own_uploads_wait(sample, t_wait.elapsed());
+        }
+    }
+    (outcome, tracked_guard)
+}
+
+unsafe fn refresh_parts(
+    queue: *mut c_void,
+    look: bool,
+    mut sample: Option<&mut super::super::sparse::LookSample>,
+    tracked_writes: &[(usize, usize)],
+) -> (super::super::sparse::PreparationOutcome, Option<super::super::sparse::TrackedWriteGuard>) {
+    // Reclaim GPU-completed upload jobs before inspecting `TEXTURES`: drops retained destination
+    // references outside `ON_QUEUE`/`FREE` so textures released by the title while an earlier
+    // upload was in flight are forgotten/unshadowed before this pass selects `Due`.
+    reclaim_completed_to_free();
+    let Some(u) = crate::gpu::uma::get() else { return (super::super::sparse::PreparationOutcome::Ready, None) };
+    let sparse = u.has_sparse();
+    if !sparse && CPU_TEXTURES_LEN.load(Ordering::Relaxed) == 0 {
+        return (super::super::sparse::PreparationOutcome::Ready, None);
+    }
+    let t_recheck = std::time::Instant::now();
+    recheck_gpu_view_sources();
+    retry_failed();
+    super::super::file_reads::take_finished();
+    let d_recheck = t_recheck.elapsed();
+    super::super::submit_cost::recheck(d_recheck);
+    let mut page = 0x1000u32;
+    let t_ranges = std::time::Instant::now();
+    LAST_SUBMIT.store(now_us(), Ordering::Relaxed);
+    // (frame before `began`, and both before ranges: memory new after that is not in this look)
+    let frame = super::super::present::activity().0;
+    let began = now_us();
+    let ranges = cached_watch_ranges(u, sample.is_some());
+    // (also of a submit without a look: memory that is new is walked from now on)
+    if hot_looks() {
+        start_walk(&ranges);
+    }
+    let d_ranges = t_ranges.elapsed();
+    super::super::submit_cost::ranges(d_ranges);
+    if let Some(sample) = sample.as_deref_mut() {
+        super::super::sparse::note_look_recheck_ranges(sample, d_recheck + d_ranges);
+    }
+    let watch_t0 = std::time::Instant::now();
+    let mut ahead = 0usize;
+    let mut measurement = sample.is_some().then(WatchMeasurement::default);
+    let dirty_len = DIRTY_BUF.with(|dcell| {
+        let mut dirty = dcell.borrow_mut();
+        dirty.clear();
+        // (with a look of its own: what the thread's piece in progress finds is there first)
+        let _one = look.then(|| ONE_LOOK.lock().unwrap_or_else(|e| e.into_inner()));
+        // (a submit without a look of its own takes these too: they are dirty by UCL's account)
+        take_known(&mut dirty);
+        {
+            let mut found = AHEAD.lock().unwrap();
+            ahead = found.len();
+            dirty.append(&mut found);
+        }
+        if !look {
+            dirty.sort_unstable();
+            dirty.dedup();
+            return dirty.len();
+        }
+        if super::super::look_stats::deep() {
+            // (the walk made a block hot since the look before began: written up to a walk pass
+            // ago, and only this look takes it)
+            let before = last_look().0;
+            super::super::look_stats::walk_stale(before != 0 && WALK_FOUND.load(Ordering::Acquire) >= before);
+            super::super::sparse::note_look();
+        }
+        note_look_began(began, frame);
+        WATCH_BUF.with(|wcell| {
+            let mut buf = wcell.borrow_mut();
+            if buf.len() < 16384 {
+                buf.resize(16384, std::ptr::null_mut());
+            }
+            if hot_looks() {
+                start_look_ahead();
+                take_hot(&ranges, &mut buf, &mut dirty, &mut page, measurement.as_mut());
+            } else {
+                for &(base, size) in ranges.iter() {
+                    take_written(base, size, &mut buf, &mut dirty, &mut page, measurement.as_mut());
+                }
+            }
+        });
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty.len()
+    });
+    if look {
+        super::super::sparse::note_watch(watch_t0.elapsed(), dirty_len);
+        note_dirty_regions(u);
+        DIRTY_BUF.with(|d| super::super::look_stats::look(&d.borrow(), ahead, watch_t0.elapsed(), CLOSED_AGO.with(|c| c.take())));
+        if let Some(measurement) = &measurement {
+            note_watch_measurement(&ranges, measurement);
+        }
+    }
+    if let Some(sample) = sample.as_deref_mut() {
+        super::super::sparse::note_watch_sample(
+            sample,
+            watch_t0.elapsed(),
+            dirty_len,
+            ranges.iter().fold(0usize, |bytes, range| bytes.saturating_add(range.1)),
+            ranges.len(),
+        );
+    }
+    if super::super::present::trace_frame() {
+        // every 600th look: what the CPU's view of a few textures holds now (does the title's
+        // data reach the address at all, and is the texture still kept in step?)
+        static LOOKS: AtomicU64 = AtomicU64::new(0);
+        if LOOKS.fetch_add(1, Ordering::Relaxed) % 600 == 599 {
+            let t = TEXTURES.lock().unwrap();
+            // 16 samples of 4 KiB over the whole texture (GFX10 keeps the small levels first,
+            // level 0 last)
+            let content = |e: &Entry| -> usize {
+                let size = e.tex.size() as usize;
+                // (a texture read through its pages: where they are kept)
+                let pages = if e.paged { page_map(e.va, size, false) } else { None };
+                let mut sample = [0u8; 4096];
+                (0..16usize)
+                    .map(|k| e.src + (size.saturating_sub(4096)) * k / 15)
+                    .map(|a| match &pages {
+                        Some(m) => {
+                            m.copy(a, &mut sample);
+                            sample.iter().filter(|&&b| b != 0).count()
+                        }
+                        None => with_title_bytes(a, 4096, |s| s.iter().filter(|&&b| b != 0).count()),
+                    })
+                    .sum()
+            };
+            let (mut with, mut without) = (0, 0);
+            let mut shown = 0;
+            for e in t.by_res.values().filter(|e| e.cpu_backed) {
+                let c = content(e);
+                if c > 0 { with += 1 } else { without += 1 }
+                if c > 0 && shown < 4 {
+                    shown += 1;
+                    crate::xlog_info!("frame trace: title texture at {:#x} ({} bytes) has data in memory ({c} of 65536 sampled bytes); GPU-written {}", e.va, e.tex.size(), e.gpu_written);
+                }
+            }
+            crate::xlog_info!("frame trace: title textures: {with} with data in memory, {without} all zero; {dirty_len} dirty pages this look");
+        }
+    }
+    // the title's own memory: what the CPU wrote goes to its video memory first
+    let mut tracked_guard = None;
+    if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
+        let (outcome, guard) = DIRTY_BUF.with(|dcell| {
+            let dirty = dcell.borrow();
+            super::super::bvh_want::written(&dirty, page as usize);
+            let mut outcome = super::super::sparse::PreparationOutcome::RetryRequired;
+            let mut guard = None;
+            for _ in 0..3 {
+                let (o, g) = super::super::sparse::before_execute_with_writes(q, &dirty, page as usize, sample.as_deref_mut(), tracked_writes);
+                outcome = o;
+                guard = g;
+                if outcome != super::super::sparse::PreparationOutcome::RetryRequired {
+                    break;
+                }
+                super::super::real::stop_if_device_removed();
+                std::thread::yield_now();
+            }
+            (outcome, guard)
+        });
+        if outcome != super::super::sparse::PreparationOutcome::Ready {
+            return (outcome, None);
+        }
+        tracked_guard = guard;
+        super::super::vram::before_execute(q);
+    }
+    // a write where a page the queue's page mappings show is kept is a write to the GPU-view pages
+    // that show it: the textures read through their pages find it by their own range (sparse had
+    // the real addresses above)
+    let t_mirrors = sample.is_some().then(std::time::Instant::now);
+    let dirty_len = if crate::hle::kernelx::mirrors::any_mapped() {
+        DIRTY_BUF.with(|dcell| {
+            let mut dirty = dcell.borrow_mut();
+            TWINS_BUF.with(|tcell| {
+                let mut twins = tcell.borrow_mut();
+                twins.clear();
+                crate::hle::kernelx::mirrors::views_of_written(&dirty, &mut twins);
+                dirty.extend_from_slice(&twins);
+            });
+            dirty.sort_unstable();
+            dirty.dedup();
+            dirty.len()
+        })
+    } else {
+        dirty_len
+    };
+    if let (Some(sample), Some(t_mirrors)) = (sample.as_deref_mut(), t_mirrors) {
+        super::super::sparse::note_look_mirrors(sample, t_mirrors.elapsed());
+    }
+    let recheck_frame = {
+        let (p, b) = super::super::present::counters();
+        p.max(b)
+    };
+    let t_stream_recheck = sample.is_some().then(std::time::Instant::now);
+    recheck_streamed_unwatched(&ranges, recheck_frame);
+    if let (Some(sample), Some(t_sr)) = (sample.as_deref_mut(), t_stream_recheck) {
+        super::super::sparse::note_look_recheck_ranges(sample, t_sr.elapsed());
+    }
+    if dirty_len == 0 && PENDING.load(Ordering::Relaxed) == 0 && AGAIN.lock().unwrap().is_empty() {
+        return (super::super::sparse::PreparationOutcome::Ready, tracked_guard);
+    }
+    let _cost = super::super::texture_cost::whole(super::super::texture_cost::Whole::Submit);
+    let target = upload_target(ID3D12CommandQueue::from_raw_borrowed(&queue));
+    // textures made since the last submit and those with a written page; a reference each
+    // while they are uploaded
+    let measure_selection = sample.is_some();
+    let (todo, selection_measurement): (Vec<Due>, _) = DIRTY_BUF.with(|dcell| {
+        let dirty = dcell.borrow();
+        let _table = super::super::texture_cost::part(super::super::texture_cost::Part::Table);
+        let wait_started = measure_selection.then(std::time::Instant::now);
+        let mut t = super::super::texture_cost::within(super::super::texture_cost::Part::TableWait, || TEXTURES.lock().unwrap());
+        let locked_at = wait_started.map(|_| std::time::Instant::now());
+        let (mut visited, mut dirty_tests, mut matches, mut retained) = (0usize, 0usize, 0usize, 0usize);
+        let mut names = t.touched_by(&dirty);
+        names.extend(std::mem::take(&mut t.pending_res));
+        let waiting = std::mem::take(&mut *AGAIN.lock().unwrap());
+        names.extend(waiting.iter().copied());
+        let mut later = std::collections::BTreeSet::new();
+        let mut todo = Vec::new();
+        for res in names {
+            let Some(e) = t.by_res.get_mut(&res) else { continue };
+            if e.unmapped {
+                // Tiles are still unmapped after a deferred budget refusal; clear `pending` now so
+                // the `PENDING == 0` early return stays intact while over budget (`retry_pending_remaps`
+                // re-marks `pending` and re-queues `pending_res` once tiles are mapped again).
+                if e.pending {
+                    e.pending = false;
+                    PENDING.fetch_sub(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            if measure_selection {
+                visited += 1;
+            }
+            let mut again = texture_upload::Change::None;
+            if waiting.contains(&res) && e.cpu_backed && !e.gpu_written {
+                let (queue, waited) = target.on(e.device);
+                match texture_upload::take_again(&e.known, queue, waited) {
+                    texture_upload::Again::Now(c) => again = c,
+                    texture_upload::Again::NotYet => drop(later.insert(res)),
+                    texture_upload::Again::Nothing => {}
+                }
+            }
+            if measure_selection && e.cpu_backed && !e.pending && !e.gpu_written {
+                dirty_tests += 1;
+            }
+            // (a GPU-owned texture is never uploaded: `texture_needs_upload`)
+            let wanted = texture_needs_upload(
+                e.cpu_backed,
+                e.pending || again != texture_upload::Change::None,
+                e.gpu_written,
+                || {
+                    let i = dirty.partition_point(|&p| p + page as usize <= e.src);
+                    dirty.get(i).is_some_and(|&p| p < e.src + e.tex.size() as usize)
+                },
+            );
+            if !wanted {
+                continue;
+            }
+            if measure_selection {
+                matches += 1;
+            }
+            let whole = e.pending;
+            if e.pending {
+                e.pending = false;
+                PENDING.fetch_sub(1, Ordering::Relaxed);
+            }
+            let p = res as *mut c_void;
+            // (its pages resolved once, for all reads of this upload)
+            let pages = if e.paged { super::super::texture_cost::within(super::super::texture_cost::Part::Pages, || page_map(e.va, e.tex.size() as usize, true)) } else { None };
+            if let Some(r) = ID3D12Resource::from_raw_borrowed(&p) {
+                let is_fallback = !e.placed && e.committed_reason.fallback_log_slot().is_some();
+                let due_device = e.device;
+                let due_src = e.src;
+                let due_tex = Arc::clone(&e.tex);
+                let due_states = e.states.clone();
+                let due_known = Arc::clone(&e.known);
+                let due_target = e.target;
+                let due_generation = e.generation;
+                let fallback_upload_diag = is_fallback.then(|| {
+                    !t.fallback_uploads.get(&res).is_some_and(|st| st.generation == due_generation && st.uploaded_nonzero)
+                });
+                todo.push(Due {
+                    res: r.clone(),
+                    device: due_device,
+                    src: due_src,
+                    tex: due_tex,
+                    states: due_states,
+                    known: due_known,
+                    whole,
+                    again,
+                    target: due_target,
+                    pages,
+                    generation: due_generation,
+                    fallback_upload_diag,
+                });
+                if measure_selection {
+                    retained += 1;
+                }
+            }
+        }
+        AGAIN.lock().unwrap().extend(later);
+        drop(t);
+        let finished_at = locked_at.map(|_| std::time::Instant::now());
+        let measurement = wait_started.zip(locked_at).zip(finished_at).map(|((started, locked), finished)| {
+            (locked.duration_since(started), finished.duration_since(locked), visited, dirty_tests, matches, retained)
+        });
+        (todo, measurement)
+    });
+    if let (Some(sample), Some((wait, hold, visited, dirty_tests, matches, retained))) = (sample.as_deref_mut(), selection_measurement) {
+        super::super::sparse::note_texture_selection(sample, wait, hold, visited, dirty_tests, matches, retained);
+    }
+    let t_tex = std::time::Instant::now();
+    super::super::texture_cost::within(super::super::texture_cost::Part::Samples, || seed_stream_recheck(&todo, &ranges, recheck_frame));
+    let t_upload = std::time::Instant::now();
+    DIRTY_BUF.with(|dcell| upload_all(todo, &dcell.borrow(), page as usize, ID3D12CommandQueue::from_raw_borrowed(&queue)));
+    super::super::submit_cost::textures(t_upload.elapsed());
+    if let Some(sample) = sample.as_deref_mut() {
+        super::super::sparse::note_look_texture_upload(sample, t_tex.elapsed());
+    }
+    (super::super::sparse::PreparationOutcome::Ready, tracked_guard)
+}

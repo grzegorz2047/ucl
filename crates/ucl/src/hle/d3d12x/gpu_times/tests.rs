@@ -1,0 +1,177 @@
+use super::*;
+
+#[test]
+fn the_switch_takes_frames_and_seconds() {
+    assert_eq!(parse("3"), Some(Config { frames: 3, after: Duration::ZERO }));
+    assert_eq!(parse(" 3 , 200 "), Some(Config { frames: 3, after: Duration::from_secs(200) }));
+    assert_eq!(parse("2,2.5"), Some(Config { frames: 2, after: Duration::from_millis(2500) }));
+    assert_eq!(parse("100"), Some(Config { frames: FRAMES_MOST, after: Duration::ZERO }), "16 frames at most");
+    for bad in ["0", "", "x", "3,x", "3,-1", "3,inf", "3,1,2", "-3"] {
+        assert_eq!(parse(bad), None, "{bad:?}");
+    }
+}
+
+/// A list takes its queries a block at a time; a call needs one query, a list's first call two.
+#[test]
+fn queries_come_in_blocks_until_the_heap_is_used_up() {
+    let mut runs = Vec::new();
+    let mut blocks = vec![Some(128), Some(512), None].into_iter();
+    let mut take = || blocks.next().unwrap();
+    let got: Vec<Option<u32>> = (0..2 * BLOCK + 1).map(|_| next_query(&mut runs, &mut take)).collect();
+    assert_eq!(got[0], Some(128));
+    assert_eq!(got[BLOCK as usize - 1], Some(128 + BLOCK - 1));
+    assert_eq!(got[BLOCK as usize], Some(512), "a new block");
+    assert_eq!(got[2 * BLOCK as usize - 1], Some(512 + BLOCK - 1));
+    assert_eq!(got[2 * BLOCK as usize], None, "the heap is used up");
+    assert_eq!(runs, vec![(128, BLOCK), (512, BLOCK)]);
+}
+
+fn op(kind: Kind, a: u64, size: [u32; 3]) -> Op {
+    Op { program: Program { kind, a, b: 0, pso: 0 }, size, indirect: false }
+}
+
+/// Stamps become ns by their queue's clock; programs add up over the frames and keep their
+/// longest call; stamps not written or out of order do not count.
+#[test]
+fn intervals_add_up_by_program_and_by_submit() {
+    let (cs, other) = (op(Kind::Compute, 0xc5, [80, 45, 1]), op(Kind::Graphics, 0x75, [3, 1, 0]));
+    let big = Op { size: [160, 90, 1], ..cs };
+    // 10 MHz: a tick is 100 ns
+    let frame = |present: u64, calls: Vec<(Op, u64, u64)>, more: Vec<(Op, u64, u64)>| FrameRead {
+        present,
+        wall: Duration::from_millis(200),
+        unmeasured: 0,
+        dropped: 0,
+        submits: vec![
+            SubmitRead { ty: D3D12_COMMAND_LIST_TYPE_DIRECT, hz: 10_000_000, lists: 2, bare: 1, calls },
+            SubmitRead { ty: D3D12_COMMAND_LIST_TYPE_COMPUTE, hz: 10_000_000, lists: 1, bare: 0, calls: more },
+        ],
+    };
+    let frames = vec![
+        // one query between two calls: [1000, 1100] [1100, 1400]
+        frame(10, vec![(cs, 1000, 1100), (big, 1100, 1400), (other, 1400, 1450)], vec![(cs, 2000, 2010), (cs, 0, 2020), (cs, 2030, 2025)]),
+        frame(11, vec![(cs, 5000, 5100)], vec![]),
+    ];
+    let (totals, sums) = summarize(&frames);
+    let t = &totals[&cs.program];
+    assert_eq!((t.calls, t.ns, t.max, t.size), (4, (100 + 300 + 10 + 100) * 100, 30_000, [160, 90, 1]));
+    assert_eq!(totals[&other.program].ns, 5_000);
+    let s = &sums[0];
+    assert_eq!((s.calls, s.ns, s.pending, s.bad, s.bare), (4, 46_000, 1, 1, 1));
+    assert_eq!(s.submits, vec![(D3D12_COMMAND_LIST_TYPE_DIRECT.0, 2, 3, 45_000), (D3D12_COMMAND_LIST_TYPE_COMPUTE.0, 1, 1, 1_000)]);
+    assert_eq!(s.span, Some((2010 - 1000) * 100), "first to last stamp");
+    assert_eq!(sums[1].ns, 10_000);
+    // a queue of another clock: no span across them
+    let mut odd = frame(12, vec![(cs, 1, 2)], vec![(cs, 1, 2)]);
+    odd.submits[1].hz = 1_000;
+    assert_eq!(summarize(&[odd]).1[0].span, None);
+}
+
+/// The table: by ms per frame, most first (ties: more calls); each row names the shader as
+/// the target dump does and the costliest call's size.
+#[test]
+fn the_table_ranks_programs_by_time() {
+    let mut t = HashMap::new();
+    let p = |kind: Kind, a: u64, pso: usize| Program { kind, a, b: if kind == Kind::Graphics { 0x99 } else { 0 }, pso };
+    let (x, y, z, w) = (p(Kind::Compute, 1, 0), p(Kind::Graphics, 2, 0), p(Kind::Mesh("GS"), 3, 0), p(Kind::Pc, 0, 0x40));
+    t.insert(x, Total { calls: 2, ns: 500, max: 400, size: [8, 4, 1], indirect: false });
+    t.insert(y, Total { calls: 9, ns: 900, max: 100, size: [3, 2, 0], indirect: false });
+    t.insert(z, Total { calls: 3, ns: 500, max: 200, size: [64, 0, 0], indirect: true });
+    t.insert(w, Total { calls: 1, ns: 50, max: 50, size: [1, 0, 0], indirect: true });
+    let order: Vec<Program> = ranked(&t, 10).into_iter().map(|r| r.0).collect();
+    assert_eq!(order, vec![y, z, x, w]);
+    assert_eq!(ranked(&t, 2).len(), 2);
+    let wave = |h: u64| (h == 1).then_some("wave64 split in halves");
+    assert_eq!(program_text(&x, &wave), format!("compute {}, wave64 split in halves", shader_text("cs", 1)));
+    assert!(shader_text("cs", 1).starts_with(&format!("cs {:016x} (dump hash 0000000000000001)", super::super::real::shader_key_of_hash(1))));
+    assert_eq!(program_text(&y, &wave), format!("graphics {}, {}", shader_text("vs", 2), shader_text("ps", 0x99)));
+    assert_eq!(program_text(&z, &wave), format!("mesh two-pass {}, no ps", shader_text("gs", 3)));
+    assert_eq!(program_text(&w, &wave), "PC pipeline 0x40");
+    assert_eq!(size_text(Kind::Compute, [8, 4, 1], false), "8x4x1 groups");
+    assert_eq!(size_text(Kind::Graphics, [3, 2, 0], false), "3 vertices or indices x 2 instances");
+    assert_eq!(size_text(Kind::Mesh("GS"), [64, 0, 0], true), "ExecuteIndirect, max count 64");
+    assert_eq!(size_text(Kind::MeshBatch, [12, 0, 0], false), "12 draws");
+    assert_eq!(program_text(&p(Kind::MeshBatch, 0, 0), &wave), "mesh two-pass compute passes of deferred draws (all programs)");
+    let c = Config { frames: 2, after: Duration::ZERO };
+    let frames = vec![FrameRead {
+        present: 7,
+        wall: Duration::from_millis(5),
+        unmeasured: 3,
+        dropped: 0,
+        submits: vec![SubmitRead { ty: D3D12_COMMAND_LIST_TYPE_DIRECT, hz: 1_000_000_000, lists: 1, bare: 0, calls: vec![(op(Kind::Compute, 1, [2, 1, 1]), 10, 2_000_010)] }],
+    }];
+    let l = lines(&frames, &c, false, 1 << 17, &wave);
+    assert!(l.iter().any(|s| s.contains("ran out: 3 call(s)")), "{l:#?}");
+    assert!(l.iter().any(|s| s.contains("#0 direct 1 lists 1 calls 2.000 ms")), "{l:#?}");
+    let row = l.last().unwrap();
+    assert!(row.starts_with(" 1.    2.000 ms/frame  compute cs ") && row.ends_with(": 1 calls (1.0/frame), longest 2.000 ms (2x1x1 groups)"), "{row}");
+}
+
+/// On a D3D12 device (WARP if no other): two dispatches on a list stamped as the switch
+/// stamps them get two intervals that share their middle query, both read back in order.
+#[test]
+fn two_dispatches_get_two_intervals() {
+    use crate::gpu::{fence, recomp::runner::skip_test};
+    use std::mem::transmute_copy;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::*;
+    if crate::gpu::recomp::dxc::location().is_err() {
+        skip_test("no DXC");
+        return;
+    }
+    let src = "[RootSignature(\"RootFlags(0)\")]\n[numthreads(64, 1, 1)]\nvoid main() {}\n";
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+        let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
+        let mut dev: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+            skip_test("no GPU");
+            return;
+        }
+        let dev = dev.unwrap();
+        let dxil = crate::gpu::recomp::dxc::compile(src, "main", "cs_6_0", &[]).unwrap();
+        let rs: ID3D12RootSignature = dev.CreateRootSignature(0, &dxil).unwrap();
+        let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as _, BytecodeLength: dxil.len() };
+        let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: transmute_copy(&rs), CS: cs, ..Default::default() }).unwrap();
+        let ty = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }).unwrap();
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, &pso).unwrap();
+        list.SetComputeRootSignature(&rs);
+        let heap = Heap::make(&dev, 4 * BLOCK).unwrap();
+        let raw = list.as_raw();
+        let mut r = Rec::default();
+        let c = op(Kind::Compute, 0xc5, [1024, 1, 1]);
+        for _ in 0..2 {
+            assert!(open(&heap, &mut r, raw, c));
+            list.Dispatch(1024, 1, 1);
+            assert!(shut(&heap, &mut r, raw));
+        }
+        assert_eq!(r.spans.len(), 2);
+        assert_eq!(r.spans[0].end, r.spans[1].start, "one query between the two calls");
+        assert_eq!(r.runs, vec![(0, 3)]);
+        assert_eq!(resolve(&heap, &mut r, raw), 0);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&done, 1).unwrap();
+        fence::wait(&done, 1, &dev, None, 10_000).unwrap();
+        let hz = frequency(queue.as_raw());
+        assert!(hz > 0);
+        let spans = r.closed.take().unwrap();
+        let read = FrameRead {
+            present: 1,
+            wall: Duration::ZERO,
+            unmeasured: 0,
+            dropped: 0,
+            submits: vec![SubmitRead { ty, hz, lists: 1, bare: 0, calls: spans.iter().map(|s| (s.op, heap.word(s.start), heap.word(s.end))).collect() }],
+        };
+        for s in &spans {
+            assert!(matches!(stamps(heap.word(s.start), heap.word(s.end)), Stamps::Span(_)), "{} {}", heap.word(s.start), heap.word(s.end));
+        }
+        let (totals, sums) = summarize(&[read]);
+        assert_eq!((sums[0].calls, sums[0].pending, sums[0].bad), (2, 0, 0));
+        assert_eq!(totals[&c.program].calls, 2);
+        println!("two dispatches: {} ns in all at {hz} Hz", totals[&c.program].ns);
+    }
+}

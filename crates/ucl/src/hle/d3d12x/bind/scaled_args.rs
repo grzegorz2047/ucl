@@ -1,0 +1,577 @@
+//! ExecuteIndirect arguments scaled on the GPU for two-pass draws, and the buffers they are written to.
+use super::*;
+
+/// The pass that rewrites a two-pass ExecuteIndirect's arguments, on UCL's ABI: u0 = `count`,
+/// `stride`, `offset` (of the DispatchMesh argument), `split`, `cap` (groups with a record), and
+/// where the commands are (u2) and go (u3), in bytes. Each command goes out twice, for the compute
+/// pass and then (at `count · stride`) for the mesh pass, with at most `cap` groups, all in X:
+/// both passes find a group's record by `gid.x` alone. With a count buffer (u0 dword 7 set: the
+/// count at dword 8's byte offset in u4), the commands past its count get no groups: they are run
+/// one by one (`two_pass_steps`), so without one. With dword 10 set, the vertices of a record, a
+/// Draw of as many instances as the command has groups follows for each (`TwoPassDraw::Vertices`),
+/// at 16 bytes each behind the mesh pass's commands.
+pub(in crate::hle::d3d12x) const SCALE_ARGS_HLSL: &str = r#"RWByteAddressBuffer io : register(u0);
+RWByteAddressBuffer fb : register(u1);
+RWByteAddressBuffer src : register(u2);
+RWByteAddressBuffer dst : register(u3);
+RWByteAddressBuffer cnt : register(u4);
+[numthreads(64, 1, 1)]
+void main(uint tid : SV_DispatchThreadID) {
+    uint count = io.Load(0), stride = io.Load(4), offset = io.Load(8), split = io.Load(12), cap = io.Load(16);
+    if (tid >= count) return;
+    uint live = io.Load(28) != 0u ? min(count, cnt.Load(io.Load(32))) : count;
+    uint s = io.Load(20) + tid * stride, d = io.Load(24) + tid * stride, m = d + count * stride;
+    for (uint i = 0u; i < stride; i += 4u) {
+        uint w = src.Load(s + i);
+        dst.Store(d + i, w);
+        dst.Store(m + i, w);
+    }
+    uint3 g = src.Load3(s + offset);
+    uint raw_n = 0u;
+    uint n = 0u;
+    if (tid < live && g.x != 0u && g.y != 0u && g.z != 0u) {
+        uint lim = 0xFFFFFFFDu;
+        raw_n = min(g.x, lim);
+        raw_n = g.y > lim / raw_n ? lim : raw_n * g.y;
+        raw_n = g.z > lim / raw_n ? lim : raw_n * g.z;
+        n = min(raw_n, cap);
+    }
+    uint fb_slot = io.Load(36);
+    if (fb_slot != 0u) {
+        uint prev;
+        if (raw_n > cap) {
+            fb.InterlockedAdd(0u, 1u);
+            fb.InterlockedAdd(4u, raw_n - cap);
+        }
+        fb.InterlockedMax((fb_slot + 1u) * 4u, raw_n + 1u, prev);
+    }
+    dst.Store3(d + offset, uint3(n, 1u, 1u));
+    dst.Store3(m + offset, uint3(n * split, 1u, 1u));
+    uint vertices = io.Load(40);
+    if (vertices != 0u) dst.Store4(io.Load(24) + 2u * count * stride + tid * 16u, uint4(vertices, n, 0u, 0u));
+}
+"#;
+
+/// D3D12_DRAW_ARGUMENTS
+pub(super) const DRAW_COMMAND_BYTES: u64 = 16;
+
+/// Insert-once per-key cache: runs `make` outside `cache`'s lock, keeps the first entry inserted
+/// for `key` (never overwriting or releasing a winning object already handed out to callers),
+/// drops any racing duplicate outside the lock, and returns a clone of the winning cached value.
+fn cache_get_or_try_insert<K, V, E>(
+    cache: &Mutex<Option<HashMap<K, V>>>,
+    key: K,
+    make: impl FnOnce() -> Result<V, E>,
+) -> Result<V, E>
+where
+    K: Eq + std::hash::Hash,
+    V: Clone,
+{
+    if let Some(hit) = cache.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let created = make()?;
+    let (winner, loser) = {
+        let mut g = cache.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => (e.get().clone(), Some(created)),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let winner = e.insert(created).clone();
+                (winner, None)
+            }
+        }
+    };
+    drop(loser);
+    Ok(winner)
+}
+
+/// The command signature of one Draw (`SCALE_ARGS_HLSL`'s last commands), made once a device.
+pub(super) unsafe fn draw_signature(dev: &ID3D12Device) -> Result<ID3D12CommandSignature, String> {
+    static CACHE: Mutex<Option<HashMap<usize, ID3D12CommandSignature>>> = Mutex::new(None);
+    let key = dev.as_raw() as usize;
+    cache_get_or_try_insert(&CACHE, key, || {
+        let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: DRAW_COMMAND_BYTES as u32, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
+        let mut sig: Option<ID3D12CommandSignature> = None;
+        dev.CreateCommandSignature(&desc, None, &mut sig).map_err(|e| format!("draw command signature: {e}"))?;
+        sig.ok_or_else(|| "draw command signature".to_owned())
+    })
+}
+
+pub(super) unsafe fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+    static CACHE: Mutex<Option<HashMap<usize, (ID3D12RootSignature, ID3D12PipelineState)>>> = Mutex::new(None);
+    let key = dev.as_raw() as usize;
+    cache_get_or_try_insert(&CACHE, key, || {
+        let dxil = crate::gpu::recomp::dxc::compile_cached(SCALE_ARGS_HLSL, "main", "cs_6_6")?.0;
+        let rs = crate::gpu::recomp::pso::abi_root_signature(dev, false)?;
+        let mut cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const c_void, BytecodeLength: dxil.len() },
+            ..Default::default()
+        };
+        let res_pso: Result<ID3D12PipelineState, _> = dev.CreateComputePipelineState(&cdesc);
+        std::mem::ManuallyDrop::drop(&mut cdesc.pRootSignature);
+        let pso = res_pso.map_err(|e| format!("scale pso create: {e}"))?;
+        super::super::dred::name(pso.as_raw() as usize, "ucl scale-args");
+        Ok((rs, pso))
+    })
+}
+
+/// Diagnostic addresses captured while preparing a two-pass argument rewrite (`UCL_DRED_EI=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ScaleInfo {
+    pub(super) src_va: u64,
+    pub(super) count_va: u64,
+    pub(super) consts_va: u64,
+    pub(super) dst_va: u64,
+    pub(super) scratch_id: u64,
+    pub(super) src_buf: (usize, u64),
+    pub(super) count_buf: Option<(usize, u64)>,
+}
+
+/// `bytes` of this recording's scratch blocks (COMMON between uses): the block, the offset, and
+/// its `gpu_history` id (`0` when `UCL_DRED_EI` is off). Past `SCRATCH_CAP` a recording gets no
+/// more.
+pub(super) unsafe fn scratch_args_with_id(this: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, u64, u64), String> {
+    let bytes = bytes.next_multiple_of(256);
+    if let Some(r) = with(this, |s| {
+        let (b, cap) = s.scratch.as_ref()?;
+        (s.scratch_used + bytes <= *cap).then(|| {
+            s.scratch_used += bytes;
+            (b.clone(), s.scratch_used - bytes, s.scratch_id)
+        })
+    }) {
+        return Ok(r);
+    }
+    let size = bytes.max(SCRATCH_BLOCK);
+    let remaining = SCRATCH_CAP.saturating_sub(with(this, |s| s.scratch_taken));
+    if size > remaining {
+        return Err(format!("its rewritten arguments are past {} MiB this recording", SCRATCH_CAP >> 20));
+    }
+    let cap = two_pass_cap();
+    let block = acquire_two_pass_buf_with_cap(dev, size, remaining, remaining, "two-pass argument scratch", cap, FENCE_WAIT_LIMIT)?
+        .ok_or_else(|| refuse_two_pass("two-pass argument scratch", size, cap, cap))?;
+    let b = block.res.clone();
+    let block_id = block.id;
+    let dred_ei = super::super::dred::dred_ei();
+    let (raw, id, block_bytes, va) = if dred_ei {
+        (block.res.as_raw() as usize, block_id, block.bytes, block.res.GetGPUVirtualAddress())
+    } else {
+        (0, 0, 0, 0)
+    };
+    let taken = with(this, |s| {
+        mark_two_pass_tracking(this, &mut s.res_untracked);
+        s.scratch_taken += block.bytes;
+        s.scratch_used = bytes;
+        s.scratch = Some((block.res.clone(), block.bytes));
+        s.scratch_id = block_id;
+        s.scratch_in_args = false;
+        s.res_retired.push(block);
+        dred_ei.then(|| (swap_hold(raw, id, block_bytes, va, this as usize, s.serial), s.serial))
+    });
+    if let Some((prev, serial)) = taken {
+        finish_take(prev, this as usize, serial);
+    }
+    track_two_pass_list(this as usize);
+    Ok((b, 0, block_id))
+}
+
+/// `bytes` of this recording's scratch blocks (COMMON between uses): the block and the offset.
+/// Past `SCRATCH_CAP` a recording gets no more.
+#[cfg(test)]
+pub(super) unsafe fn scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
+    let (b, off, _) = scratch_args_with_id(this, dev, bytes)?;
+    Ok((b, off))
+}
+
+/// The root UAVs of the pass that rewrites a two-pass ExecuteIndirect's arguments
+/// (`SCALE_ARGS_HLSL`), as (root slot, GPU address): every view its program declares gets one.
+///
+/// u1 holds feedback (`IndirectFeedback::gpu`) and u4 holds the count (`SCALE_ARGS_HLSL` reads
+/// them conditionally) – but the root signature was just set, so any left-out slot holds nothing
+/// and a driver prefetch from GPU address 0 removes the device on NVIDIA (0x887A0006). When
+/// absent, both name `consts`, which are always valid.
+pub(super) fn scale_views(consts: u64, fb: Option<u64>, src: u64, dst: u64, count: Option<u64>) -> [(u32, u64); 5] {
+    [(0, consts), (1, fb.unwrap_or(consts)), (2, src), (3, dst), (4, count.unwrap_or(consts))]
+}
+
+/// How many of the `max` commands of `stride` bytes an ExecuteIndirect may run lie in the `n` bytes
+/// behind its arguments' offset. With a count buffer the GPU runs the smaller of the count and the
+/// maximum: a title whose count fits its buffer gets the same draws from a maximum cut to the
+/// buffer. (The PC's runtime refuses such a maximum; that the console takes it is not proven.)
+pub(super) fn commands_in(n: usize, stride: u32, max: u32) -> u32 {
+    (n / (stride as usize).max(1)).min(max as usize) as u32
+}
+
+/// An ExecuteIndirect with a count buffer asked for `max` commands at most and its arguments' `n`
+/// bytes hold `fits`.
+pub(super) fn note_clamped_indirect(max: u32, fits: u32, n: usize) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let k = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if k <= 4 || k.is_power_of_two() {
+        crate::xlog_info!("D3D12.X: two-pass ExecuteIndirect: a maximum of {max} commands cut to the {fits} its argument buffer holds ({n} B, {k} such calls so far)");
+    }
+}
+
+/// Whether a skipped two-pass ExecuteIndirect is worth a line: the first 4 of a reason (`e` up to its
+/// figures in parentheses) and then each power of two, with their number.
+pub(super) fn indirect_skip_to_log(e: &str) -> Option<u64> {
+    static SEEN: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let reason = e.split(" (").next().unwrap_or(e);
+    let mut g = SEEN.lock().unwrap();
+    let n = g.entry(reason.to_owned()).or_default();
+    *n += 1;
+    (*n <= 4 || n.is_power_of_two()).then_some(*n)
+}
+
+/// Pure planner for `make_scaled_args_buffer` scoped input UAV barriers: collects the unique
+/// resource handles covering `src` (and optional `count`) ONLY when every range lies inside a UMA
+/// window, has zero overlapping placed VRAM resources, and has at most one overlapping console
+/// buffer (which is included alongside its window when UAV-capable). Returns `None` to fall back
+/// to global `UAV(NULL)` on any ambiguity, aliasing, or missing UMA window.
+fn plan_scaled_args_barriers(
+    enabled: bool,
+    src_win: Option<usize>,
+    src_placement_overlap: bool,
+    src_buf: Option<Result<Option<(usize, bool)>, ()>>,
+    has_count: bool,
+    count_win: Option<usize>,
+    count_placement_overlap: bool,
+    count_buf: Option<Result<Option<(usize, bool)>, ()>>,
+) -> Option<Vec<usize>> {
+    if !enabled || src_placement_overlap {
+        return None;
+    }
+    let w1 = src_win.filter(|&w| w != 0)?;
+    let b1 = src_buf?.ok()?;
+    let mut out = Vec::with_capacity(4);
+    out.push(w1);
+    if let Some((b, true)) = b1 {
+        if b != 0 && !out.contains(&b) {
+            out.push(b);
+        }
+    }
+    if has_count {
+        if count_placement_overlap {
+            return None;
+        }
+        let w2 = count_win.filter(|&w| w != 0)?;
+        let b2 = count_buf?.ok()?;
+        if !out.contains(&w2) {
+            out.push(w2);
+        }
+        if let Some((b, true)) = b2 {
+            if b != 0 && !out.contains(&b) {
+                out.push(b);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The arguments of `max` commands at UMA address `src`, rewritten for the two passes
+/// (`SCALE_ARGS_HLSL`) into a scratch block: the block (INDIRECT_ARGUMENT until the caller puts
+/// it back to COMMON; with `batch` it stays there until the next rewrite into it,
+/// `State::scratch_in_args`) and where the compute pass's commands are; the mesh pass's follow them,
+/// and Draws after those when `vertices` (of a record) is not 0.
+///
+/// They are read through the memory window over them, as translated shaders read memory, not
+/// through the title's buffer: its state on the PC is the title's and not known here. So is the
+/// count (`count`: its UMA address, when the title gave a count buffer).
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn make_scaled_args_buffer(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    src: usize,
+    count: Option<usize>,
+    max: u32,
+    stride: u32,
+    mesh_offset: u32,
+    split: u32,
+    cap: u32,
+    vertices: u32,
+    batch: bool,
+    fb_va: Option<u64>,
+    fb_slot: u32,
+) -> Result<(ID3D12Resource, u64, ScaleInfo), String> {
+    let (rewrite, dst, dst_off, info) = prepare_scaled_args(this, src, count, max, stride, mesh_offset, split, cap, vertices, fb_va, fb_slot)?;
+    // the title's writes of the arguments before this (`fresh_indirect_arguments`): when enabled
+    // and all console inputs (`src` and optional `count`) lie inside UMA window buffer(s) with no
+    // overlapping placed VRAM resource or multi-buffer alias, scope the UAV barrier(s) to those
+    // window (and optional unique UAV-capable console buffer) resource(s) and combine with `&dst`.
+    let before = if batch {
+        scratch_state(with(this, |s| s.scratch_in_args))
+    } else {
+        D3D12_RESOURCE_STATE_COMMON
+    };
+    let scoped_handles: Option<Vec<ID3D12Resource>> = if super::super::barrier_stats::scoped_indirect_barriers_enabled() {
+        let src_len = (max as usize).saturating_mul(stride as usize).max(4);
+        let probe_buf = |va: usize, len: usize| -> Option<Result<Option<(usize, bool)>, ()>> {
+            super::super::real::try_unique_console_buffer_at_va(va, len).map(|res| {
+                res.map(|opt| {
+                    opt.map(|raw| {
+                        let p = raw as *mut c_void;
+                        let uav = ID3D12Resource::from_raw_borrowed(&p)
+                            .is_some_and(|r| (r.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0);
+                        (raw, uav)
+                    })
+                })
+            })
+        };
+        let src_win = super::super::real::uma_window_buffer_gpu(src, src_len).map(|(r, _)| r);
+        let src_pl = super::super::placements::try_any_placement_overlaps_va(src, src_len).unwrap_or(true);
+        let src_buf = probe_buf(src, src_len);
+        let (cnt_win, cnt_pl, cnt_buf) = match count {
+            Some(c) => (
+                super::super::real::uma_window_buffer_gpu(c, 4).map(|(r, _)| r),
+                super::super::placements::try_any_placement_overlaps_va(c, 4).unwrap_or(true),
+                probe_buf(c, 4),
+            ),
+            None => (None, false, None),
+        };
+        plan_scaled_args_barriers(true, src_win, src_pl, src_buf, count.is_some(), cnt_win, cnt_pl, cnt_buf)
+            .and_then(|raws| {
+                let mut v = Vec::with_capacity(raws.len());
+                for raw in raws {
+                    let p = raw as *mut c_void;
+                    v.push(ID3D12Resource::from_raw_borrowed(&p).cloned()?);
+                }
+                (!v.is_empty()).then_some(v)
+            })
+    } else {
+        None
+    };
+    if let Some(res_list) = scoped_handles {
+        super::super::barrier_stats::note_uav_null_elided_scoped(1);
+        for res in &res_list[..res_list.len() - 1] {
+            emit_uav_barrier(list, Some(res));
+        }
+        emit_uav_and_transition(list, Some(res_list.last().unwrap()), &dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    } else if batch {
+        emit_uav_and_transition(list, None, &dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    } else {
+        emit_uav_barrier(list, None);
+        emit_transition(list, &dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    let (rs_raw, pso_raw) = (rewrite.rs as *mut c_void, rewrite.pso as *mut c_void);
+    list.SetComputeRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs_raw));
+    list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
+    for (slot, va) in rewrite.views {
+        list.SetComputeRootUnorderedAccessView(slot, va);
+    }
+    list.Dispatch(rewrite.groups, 1, 1);
+    emit_transition(list, &dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    if batch {
+        with(this, |s| s.scratch_in_args = true);
+    }
+    Ok((dst, dst_off, info))
+}
+
+/// The pass that rewrites an ExecuteIndirect's arguments as bound (`SCALE_ARGS_HLSL`): its root
+/// signature and pipeline (made once a device, kept), root views and groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rewrite {
+    pub(super) rs: usize,
+    pub(super) pso: usize,
+    pub(super) views: [(u32, u64); 5],
+    pub(super) groups: u32,
+}
+
+/// `make_scaled_args_buffer` up to what it records: the rewrite's constants in unified memory,
+/// its place in a scratch block, the block and the offset.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn prepare_scaled_args(
+    this: *mut c_void,
+    src: usize,
+    count: Option<usize>,
+    max: u32,
+    stride: u32,
+    mesh_offset: u32,
+    split: u32,
+    cap: u32,
+    vertices: u32,
+    fb_va: Option<u64>,
+    fb_slot: u32,
+) -> Result<(Rewrite, ID3D12Resource, u64, ScaleInfo), String> {
+    let dev = super::super::real::list_device(this).ok_or("no device")?;
+    let (rs, pso) = scale_indirect_pipeline(&dev)?;
+    let u = crate::gpu::uma::get().ok_or("no unified memory")?;
+    let commands = (max as u64).saturating_mul(stride as u64);
+    // only the GPU reads them: in a GPU view too, once its tiles are asked for
+    want_view(super::super::view_want::Path::MemoryOp, src as u64, commands);
+    let src_buf = super::super::real::uma_window_buffer_gpu(src, commands as usize).ok_or("the indirect arguments are not in one memory window")?;
+    let src_va = super::super::real::uma_va_of(src).ok_or("unified memory is not open on the GPU")?;
+    let (count_va, count_buf) = match count {
+        Some(p) => {
+            want_view(super::super::view_want::Path::MemoryOp, p as u64, 4);
+            let cb = super::super::real::uma_window_buffer_gpu(p, 4).ok_or("the indirect count is not in a memory window")?;
+            (Some(super::super::real::uma_va_of(p).ok_or("unified memory is not open on the GPU")?), Some(cb))
+        }
+        None => (None, None),
+    };
+    let draws = if vertices != 0 { max as u64 * DRAW_COMMAND_BYTES } else { 0 };
+    let (dst, dst_off, scratch_id) = scratch_args_with_id(this, &dev, commands.saturating_mul(2).saturating_add(draws))?;
+    let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot, vertices].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = with(this, |s| s.arena.take(u, consts.len(), 256, &mut s.uma)).ok_or("unified memory is full")?;
+    std::ptr::copy_nonoverlapping(consts.as_ptr(), p, consts.len());
+    let consts_va = super::super::real::uma_va_of(p as usize).ok_or("unified memory is not open on the GPU")?;
+    let dst_va = dst.GetGPUVirtualAddress() + dst_off;
+    let views = scale_views(consts_va, fb_va, src_va, dst_va, count_va);
+    let info = if super::super::dred::dred_ei() {
+        ScaleInfo { src_va, count_va: count_va.unwrap_or(0), consts_va, dst_va, scratch_id, src_buf, count_buf }
+    } else {
+        ScaleInfo::default()
+    };
+    // (the pair is the device's for good: `scale_indirect_pipeline` keeps it)
+    Ok((Rewrite { rs: rs.as_raw() as usize, pso: pso.as_raw() as usize, views, groups: max.div_ceil(64) }, dst, dst_off, info))
+}
+
+/// The state the scratch block of a recording is in before a rewrite: INDIRECT_ARGUMENT when the
+/// last two-pass ExecuteIndirect left it there (`two_pass_batch`), else COMMON. A block left in
+/// INDIRECT_ARGUMENT when the recording moves on to another, or closes, is a buffer: it decays to
+/// COMMON when its ExecuteCommandLists is done, before another recording can take it (`FREE_RES`
+/// takes back a recording's blocks at its allocator's reset).
+pub(super) fn scratch_state(in_args: bool) -> D3D12_RESOURCE_STATES {
+    if in_args {
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+    } else {
+        D3D12_RESOURCE_STATE_COMMON
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    struct Sentinel {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for Sentinel {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn cache_get_or_try_insert_never_overwrites_winner_under_concurrent_race() {
+        const THREADS: usize = 16;
+        static TEST_CACHE: Mutex<Option<HashMap<usize, Arc<Sentinel>>>> = Mutex::new(None);
+        let key = 0x5CA1_E001usize;
+        let start = Arc::new(Barrier::new(THREADS));
+        let created = Arc::new(Barrier::new(THREADS));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let start = start.clone();
+            let created = created.clone();
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let val = cache_get_or_try_insert(&TEST_CACHE, key, || {
+                    let s = Arc::new(Sentinel { dropped: Arc::new(AtomicBool::new(false)) });
+                    // Force all racing threads to have constructed distinct candidates before any
+                    // thread re-acquires the cache mutex.
+                    created.wait();
+                    Ok::<_, ()>(s)
+                })
+                .unwrap();
+                let ptr = Arc::as_ptr(&val) as usize;
+                let flag = val.dropped.clone();
+                // Drop local clone right away: only the cache entry keeps the winner alive.
+                drop(val);
+                (ptr, flag)
+            }));
+        }
+
+        let results: Vec<(usize, Arc<AtomicBool>)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winner_ptr = results[0].0;
+        for (idx, (ptr, flag)) in results.iter().enumerate() {
+            assert_eq!(*ptr, winner_ptr, "thread {idx} received a non-winning candidate (potential UAF)");
+            assert!(!flag.load(Ordering::SeqCst), "thread {idx} received a dropped winner");
+        }
+        // Clean up the test entry after assertions.
+        TEST_CACHE.lock().unwrap().as_mut().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn draw_signature_and_scale_pipeline_return_identical_com_pointers_across_threads() {
+        let _warp_guard = super::super::tests::lock_warp_tests();
+        let Ok(dev) = crate::gpu::recomp::runner::device() else {
+            crate::gpu::recomp::runner::skip_test("no SM 6.6 GPU");
+            return;
+        };
+        const THREADS: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let dev_raw = dev.as_raw() as usize;
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                unsafe {
+                    let raw = dev_raw as *mut c_void;
+                    let d = ID3D12Device::from_raw_borrowed(&raw).unwrap();
+                    let sig = draw_signature(d).unwrap();
+                    let (rs, pso) = scale_indirect_pipeline(d).unwrap();
+                    (sig.as_raw() as usize, rs.as_raw() as usize, pso.as_raw() as usize)
+                }
+            }));
+        }
+        let results: Vec<(usize, usize, usize)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first = results[0];
+        assert_ne!(first.0, 0);
+        assert_ne!(first.1, 0);
+        assert_ne!(first.2, 0);
+        for (i, r) in results.iter().enumerate() {
+            assert_eq!(*r, first, "thread {i} saw mismatched cached COM pointers");
+        }
+    }
+
+    #[test]
+    fn scaled_args_barrier_plan_falls_back_to_global_for_placed_or_aliased_ranges() {
+        // Clean UMA src + count in different windows, unique UAV console buffers -> deduplicated list.
+        assert_eq!(
+            plan_scaled_args_barriers(
+                true,
+                Some(0x10),
+                false,
+                Some(Ok(Some((0xA0, true)))),
+                true,
+                Some(0x20),
+                false,
+                Some(Ok(Some((0xA0, true)))),
+            ),
+            Some(vec![0x10, 0xA0, 0x20]),
+        );
+        // Overlapping placed VRAM resource on src or count -> global fallback (None).
+        assert_eq!(
+            plan_scaled_args_barriers(true, Some(0x10), true, Some(Ok(None)), false, None, false, None),
+            None
+        );
+        assert_eq!(
+            plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(None)), true, Some(0x20), true, Some(Ok(None))),
+            None
+        );
+        // Multiple aliased console buffers (`Err(())`) or lock contention (`None`) -> global fallback.
+        assert_eq!(
+            plan_scaled_args_barriers(true, Some(0x10), false, Some(Err(())), false, None, false, None),
+            None
+        );
+        assert_eq!(
+            plan_scaled_args_barriers(true, Some(0x10), false, None, false, None, false, None),
+            None
+        );
+        // Missing UMA window on src or count -> global fallback.
+        assert_eq!(
+            plan_scaled_args_barriers(true, None, false, Some(Ok(None)), false, None, false, None),
+            None
+        );
+        assert_eq!(
+            plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(None)), true, None, false, Some(Ok(None))),
+            None
+        );
+    }
+}

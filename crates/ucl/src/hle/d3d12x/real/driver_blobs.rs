@@ -1,0 +1,409 @@
+//! The driver's compiled forms of pipelines kept in memory, and the keys they are found by.
+use super::*;
+
+/// A bounded set of driver blobs plus capture/publication ownership for duplicate builders.
+pub(super) struct DriverBlobs<K> {
+    pub(super) blobs: Mutex<Option<(HashMap<K, std::sync::Arc<Vec<u8>>>, usize)>>,
+    keeping: Mutex<Option<(HashSet<K>, HashMap<K, std::sync::Weak<Vec<u8>>>)>>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
+    pub(super) const fn new() -> Self {
+        Self { blobs: Mutex::new(None), keeping: Mutex::new(None) }
+    }
+
+    fn get(&self, key: K) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.blobs.lock().unwrap().as_ref().and_then(|(map, _)| map.get(&key).cloned())
+    }
+
+    fn contains(&self, key: K) -> bool {
+        self.blobs.lock().unwrap().as_ref().is_some_and(|(map, _)| map.contains_key(&key))
+    }
+
+    fn reserve(&self, key: K) -> bool {
+        let blobs = self.blobs.lock().unwrap();
+        if blobs.as_ref().is_some_and(|(map, _)| map.contains_key(&key)) {
+            return false;
+        }
+        let mut guard = self.keeping.lock().unwrap();
+        let (active, persisted) = guard.get_or_insert_with(|| (HashSet::new(), HashMap::new()));
+        !persisted.contains_key(&key) && active.insert(key)
+    }
+
+    /// Admit the exact disk generation accepted by the driver without copying it. Holding both
+    /// locks excludes a builder reservation between the presence check and insertion.
+    pub(super) fn admit(&self, key: K, blob: std::sync::Arc<Vec<u8>>, limit: usize) -> bool {
+        let limit = resolved_driver_blob_ram_limit(limit);
+        let mut blobs = self.blobs.lock().unwrap();
+        let mut keeping = self.keeping.lock().unwrap();
+        let (active, persisted) = keeping.get_or_insert_with(|| (HashSet::new(), HashMap::new()));
+        if active.contains(&key) {
+            return false;
+        }
+        let (map, total) = blobs.get_or_insert_with(|| (HashMap::new(), 0));
+        if map.contains_key(&key) || blob.len() > limit.saturating_sub(*total) {
+            return false;
+        }
+        *total += blob.len();
+        persisted.insert(key, std::sync::Arc::downgrade(&blob));
+        map.insert(key, blob);
+        true
+    }
+
+    fn finish(&self, key: K, blob: Option<std::sync::Arc<Vec<u8>>>, limit: usize, persisted: bool) {
+        let limit = resolved_driver_blob_ram_limit(limit);
+        let mut generation = None;
+        if let Some(blob) = blob {
+            let mut guard = self.blobs.lock().unwrap();
+            let (map, total) = guard.get_or_insert_with(|| (HashMap::new(), 0));
+            if !map.contains_key(&key) && blob.len() <= limit.saturating_sub(*total) {
+                *total += blob.len();
+                map.insert(key, blob);
+                generation = map.get(&key).map(std::sync::Arc::downgrade);
+            }
+        }
+        let mut guard = self.keeping.lock().unwrap();
+        let (active, stored) = guard.as_mut().unwrap();
+        active.remove(&key);
+        if persisted {
+            stored.insert(key, generation.unwrap_or_default());
+        }
+    }
+
+    /// Remove only the generation that a rejected lookup actually used. A builder may have
+    /// published a replacement under the same key while that driver call was in flight.
+    fn forget_if(&self, key: K, expected: &std::sync::Arc<Vec<u8>>) -> bool {
+        let removed = if let Some((map, total)) = self.blobs.lock().unwrap().as_mut() {
+            if map.get(&key).is_some_and(|blob| std::sync::Arc::ptr_eq(blob, expected)) {
+                let blob = map.remove(&key).unwrap();
+                *total -= blob.len();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if removed {
+            if let Some((_, persisted)) = self.keeping.lock().unwrap().as_mut() {
+                if persisted.get(&key).and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|blob| std::sync::Arc::ptr_eq(&blob, expected))
+                {
+                    persisted.remove(&key);
+                }
+            }
+        }
+        removed
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn forget(&self, key: K) {
+        if let Some((map, total)) = self.blobs.lock().unwrap().as_mut() {
+            if let Some(blob) = map.remove(&key) {
+                *total -= blob.len();
+            }
+        }
+        if let Some((_, persisted)) = self.keeping.lock().unwrap().as_mut() {
+            persisted.remove(&key);
+        }
+    }
+}
+
+/// The driver's compiled form of translated compute programs (`GetCachedBlob`), keyed by
+/// (identity hash, root signature, domain or compute flags), up to `COMPUTE_BLOBS_MAX` bytes
+/// across ordinary compute and both two-pass PSOs.
+pub(super) static COMPUTE_BLOBS: DriverBlobs<(u64, usize, i32)> = DriverBlobs::new();
+pub(super) const COMPUTE_BLOBS_MAX: usize = 512 << 20;
+/// Cap each in-memory driver blob cache under Wine so unified-memory hosts do not retain
+/// hundreds of MiB of duplicated `GetCachedBlob` copies alongside live Vulkan pipelines.
+pub(super) const DRIVER_BLOBS_WINE_CAP: usize = 32 << 20;
+/// Host physical RAM threshold (16 GiB) at or below which native Windows scales in-memory
+/// driver blob caches down from `512 + 256 MiB` to `96 + 64 MiB`.
+pub(super) const DRIVER_BLOBS_LOW_RAM_BYTES: u64 = 16 << 30;
+pub(super) const COMPUTE_BLOBS_LOW_RAM_CAP: usize = 96 << 20;
+pub(super) const GRAPHICS_BLOBS_LOW_RAM_CAP: usize = 64 << 20;
+
+pub(super) fn driver_blob_ram_limit_for(
+    limit: usize,
+    under_wine: bool,
+    total_phys: Option<u64>,
+    env_mb: Option<&str>,
+) -> usize {
+    if let Some(mb) = env_mb.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&mb| mb > 0) {
+        return mb.clamp(1, 2048) << 20;
+    }
+    if under_wine {
+        return limit.min(DRIVER_BLOBS_WINE_CAP);
+    }
+    if total_phys.is_some_and(|ram| ram > 0 && ram <= DRIVER_BLOBS_LOW_RAM_BYTES) {
+        let cap = if limit >= COMPUTE_BLOBS_MAX {
+            COMPUTE_BLOBS_LOW_RAM_CAP
+        } else {
+            GRAPHICS_BLOBS_LOW_RAM_CAP
+        };
+        return limit.min(cap);
+    }
+    limit
+}
+
+fn resolved_driver_blob_ram_limit(limit: usize) -> usize {
+    static ENV_MB: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static TOTAL_PHYS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let env_mb = ENV_MB.get_or_init(|| std::env::var("UCL_DRIVER_BLOBS_MAX_MB").ok()).as_deref();
+    let total_phys = *TOTAL_PHYS.get_or_init(crate::ram_budget::total_physical);
+    driver_blob_ram_limit_for(limit, crate::util::under_wine(), total_phys, env_mb)
+}
+
+#[cfg(test)]
+pub(super) fn driver_blob_ram_limit(limit: usize, under_wine: bool) -> usize {
+    driver_blob_ram_limit_for(limit, under_wine, None, None)
+}
+/// smaller programs mostly compile in milliseconds: not kept in memory (a slow build only on
+/// disk: `keep_driver_blob_at`)
+pub(super) const COMPUTE_BLOB_MIN_DXIL: usize = 16 << 10;
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_blob_key(dxil: &[u8], rs: usize, flags: i32) -> (u64, usize, i32) {
+    compute_blob_key_for(dxil, rs, flags, 0)
+}
+
+pub(super) fn compute_blob_key_for(dxil: &[u8], rs: usize, flags: i32, node_mask: u32) -> (u64, usize, i32) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dxil.hash(&mut h);
+    node_mask.hash(&mut h);
+    (h.finish(), rs, flags)
+}
+
+pub(super) fn compute_blob(key: (u64, usize, i32)) -> Option<std::sync::Arc<Vec<u8>>> {
+    COMPUTE_BLOBS.get(key)
+}
+
+pub(super) fn has_compute_blob(key: (u64, usize, i32)) -> bool {
+    COMPUTE_BLOBS.contains(key)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn forget_compute_blob(key: (u64, usize, i32)) {
+    COMPUTE_BLOBS.forget(key);
+}
+
+pub(super) fn forget_compute_blob_if(key: (u64, usize, i32), expected: &std::sync::Arc<Vec<u8>>) -> bool {
+    COMPUTE_BLOBS.forget_if(key, expected)
+}
+
+#[cfg(test)]
+mod compute_blob_tests;
+
+/// Read `GetCachedBlob` from either an adopted or raw PC `ID3D12PipelineState`.
+pub(super) unsafe fn read_pso_cached_blob(pso: *mut c_void) -> Option<Vec<u8>> {
+    if pso.is_null() {
+        return None;
+    }
+    let blob = if is_adopted(pso) {
+        type GetBlob = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+        let get: GetBlob = std::mem::transmute(orig_fn(pso, slot_of(pso, "GetCachedBlob")));
+        let mut out = std::ptr::null_mut();
+        if get(pso, &mut out) < 0 || out.is_null() {
+            return None;
+        }
+        ID3DBlob::from_raw(out)
+    } else {
+        ID3D12PipelineState::from_raw_borrowed(&pso)?.GetCachedBlob().ok()?
+    };
+    let size = blob.GetBufferSize();
+    let data = blob.GetBufferPointer().cast::<u8>();
+    if size == 0 || data.is_null() {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(data, size).to_vec())
+}
+
+/// Offer the exact result and duration of one successful build to the bounded RAM cache and,
+/// when slow (`driver_cache::keep_threshold`), the disk cache. One same-key owner captures and
+/// publishes at a time: another completed builder cannot charge its duration to these bytes or
+/// overwrite them afterward. The captured blob comes back (for `warm_replay::accepted`).
+pub(super) fn keep_driver_blob<K: Copy + Eq + std::hash::Hash>(
+    cache: &DriverBlobs<K>, limit: usize, key: K, dxil_len: usize,
+    disk: Option<&std::path::Path>, took: std::time::Duration, read: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    keep_driver_blob_at(cache, limit, key, dxil_len, disk, took, driver_cache::keep_threshold(), read)
+}
+
+/// `keep_driver_blob` with a disk threshold of `min` (a compute pipeline's:
+/// `driver_cache::compute_keep_threshold`). A program under `COMPUTE_BLOB_MIN_DXIL` keeps no blob
+/// in memory, but its slow build still keeps one on disk: a small program without its file is
+/// compiled again in every run, at its first bind (a retail title's thread spent 228 ms in the
+/// driver on one of 4 KB). A preparation worker (`PREPARING`) builds each pipeline once, for the
+/// disk: every blob is kept there whatever its size and time, none in memory.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn keep_driver_blob_at<K: Copy + Eq + std::hash::Hash>(
+    cache: &DriverBlobs<K>, limit: usize, key: K, dxil_len: usize,
+    disk: Option<&std::path::Path>, took: std::time::Duration, min: std::time::Duration,
+    read: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    let preparing = PREPARING.load(Ordering::Relaxed);
+    let min = if preparing { std::time::Duration::ZERO } else { min };
+    let memory = !preparing && (dxil_len >= COMPUTE_BLOB_MIN_DXIL || driver_cache::keep_fixtures());
+    let to_disk = disk.is_some() && driver_cache::worth_keeping(took, min);
+    if !(memory || to_disk) || !cache.reserve(key) {
+        return None;
+    }
+    let keep_turn = disk.filter(|_| to_disk).and_then(|path| driver_cache::KeepTurn::new(path, took, min));
+    let Some(bytes) = read().filter(|bytes| !bytes.is_empty()) else {
+        cache.finish(key, None, limit, false);
+        return None;
+    };
+    let blob = std::sync::Arc::new(bytes);
+    // Publish to disk before exposing the blob through RAM: a concurrent consumer cannot reject
+    // this generation while its staging file is being renamed into place.
+    let persisted = keep_turn.as_ref().is_some_and(|turn| turn.store(&blob));
+    // (a blob for the disk only still releases the key, and marks it persisted when written)
+    cache.finish(key, memory.then(|| blob.clone()), limit, persisted);
+    Some(blob)
+}
+
+/// The driver's compiled form of translated graphics pipelines (`GetCachedBlob`),
+/// keyed by `(full_state_and_shader_hash, total_dxil_bytes, effective_root_signature)`, up to
+/// `GRAPHICS_BLOBS_MAX`. The root address scopes RAM entries to the device; persisted paths are
+/// already adapter-scoped and encode the root's static-sampler ABI in the state hash.
+pub(super) static GRAPHICS_BLOBS: DriverBlobs<(u64, usize, usize)> = DriverBlobs::new();
+pub(super) const GRAPHICS_BLOBS_MAX: usize = 256 << 20;
+
+pub(super) fn graphics_blob(key: (u64, usize, usize)) -> Option<std::sync::Arc<Vec<u8>>> {
+    GRAPHICS_BLOBS.get(key)
+}
+
+pub(super) fn forget_graphics_blob_if(key: (u64, usize, usize), expected: &std::sync::Arc<Vec<u8>>) -> bool {
+    GRAPHICS_BLOBS.forget_if(key, expected)
+}
+
+/// Deterministic FNV-1a digest of every field in a translated PC graphics PSO (shaders, static
+/// samplers, blend/rasterizer/depth-stencil state, input layout, render target / depth formats,
+/// sample desc, topology, flags) for in-memory and on-disk driver blob caching.
+pub(in crate::hle::d3d12x) unsafe fn graphics_blob_key(
+    copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    vs_dxil: &[u8],
+    ps_dxil: Option<&[u8]>,
+    gs_dxil: Option<&[u8]>,
+    samplers: &[crate::gpu::recomp::pso::StaticSampler],
+) -> (u64, usize) {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let feed_u64 = |h: &mut u64, v: u64| feed(h, &v.to_le_bytes());
+    let feed_u32 = |h: &mut u64, v: u32| feed(h, &v.to_le_bytes());
+    let feed_u8 = |h: &mut u64, v: u8| feed(h, &[v]);
+
+    feed_u64(&mut h, crate::gpu::shader::fnv64(vs_dxil));
+    feed_u64(&mut h, vs_dxil.len() as u64);
+    if let Some(ps) = ps_dxil {
+        feed_u64(&mut h, crate::gpu::shader::fnv64(ps));
+        feed_u64(&mut h, ps.len() as u64);
+    } else {
+        feed_u64(&mut h, 0);
+    }
+    if let Some(gs) = gs_dxil {
+        feed_u64(&mut h, crate::gpu::shader::fnv64(gs));
+        feed_u64(&mut h, gs.len() as u64);
+    } else {
+        feed_u64(&mut h, 0);
+    }
+    feed_u64(&mut h, samplers.len() as u64);
+    for (w, cmp) in samplers {
+        for &x in w {
+            feed_u32(&mut h, x);
+        }
+        feed_u8(&mut h, *cmp as u8);
+    }
+    // Hash BlendState, RasterizerState, and DepthStencilState field-by-field so struct
+    // padding bytes (e.g. D3D12_RENDER_TARGET_BLEND_DESC tail padding and the 2 bytes after
+    // DepthStencilState.StencilWriteMask) never cause nondeterministic cache keys.
+    let bs = &copy.BlendState;
+    feed_u32(&mut h, bs.AlphaToCoverageEnable.0 as u32);
+    feed_u32(&mut h, bs.IndependentBlendEnable.0 as u32);
+    for rt in &bs.RenderTarget {
+        feed_u32(&mut h, rt.BlendEnable.0 as u32);
+        feed_u32(&mut h, rt.LogicOpEnable.0 as u32);
+        feed_u32(&mut h, rt.SrcBlend.0 as u32);
+        feed_u32(&mut h, rt.DestBlend.0 as u32);
+        feed_u32(&mut h, rt.BlendOp.0 as u32);
+        feed_u32(&mut h, rt.SrcBlendAlpha.0 as u32);
+        feed_u32(&mut h, rt.DestBlendAlpha.0 as u32);
+        feed_u32(&mut h, rt.BlendOpAlpha.0 as u32);
+        feed_u32(&mut h, rt.LogicOp.0 as u32);
+        feed_u8(&mut h, rt.RenderTargetWriteMask);
+    }
+    feed_u32(&mut h, copy.SampleMask);
+    let rs = &copy.RasterizerState;
+    feed_u32(&mut h, rs.FillMode.0 as u32);
+    feed_u32(&mut h, rs.CullMode.0 as u32);
+    feed_u32(&mut h, rs.FrontCounterClockwise.0 as u32);
+    feed_u32(&mut h, rs.DepthBias as u32);
+    feed_u32(&mut h, rs.DepthBiasClamp.to_bits());
+    feed_u32(&mut h, rs.SlopeScaledDepthBias.to_bits());
+    feed_u32(&mut h, rs.DepthClipEnable.0 as u32);
+    feed_u32(&mut h, rs.MultisampleEnable.0 as u32);
+    feed_u32(&mut h, rs.AntialiasedLineEnable.0 as u32);
+    feed_u32(&mut h, rs.ForcedSampleCount);
+    feed_u32(&mut h, rs.ConservativeRaster.0 as u32);
+    let ds = &copy.DepthStencilState;
+    feed_u32(&mut h, ds.DepthEnable.0 as u32);
+    feed_u32(&mut h, ds.DepthWriteMask.0 as u32);
+    feed_u32(&mut h, ds.DepthFunc.0 as u32);
+    feed_u32(&mut h, ds.StencilEnable.0 as u32);
+    feed_u8(&mut h, ds.StencilReadMask);
+    feed_u8(&mut h, ds.StencilWriteMask);
+    for op in [&ds.FrontFace, &ds.BackFace] {
+        feed_u32(&mut h, op.StencilFailOp.0 as u32);
+        feed_u32(&mut h, op.StencilDepthFailOp.0 as u32);
+        feed_u32(&mut h, op.StencilPassOp.0 as u32);
+        feed_u32(&mut h, op.StencilFunc.0 as u32);
+    }
+    feed_u32(&mut h, copy.InputLayout.NumElements);
+    if copy.InputLayout.NumElements > 0 && !copy.InputLayout.pInputElementDescs.is_null() {
+        let elems = std::slice::from_raw_parts(copy.InputLayout.pInputElementDescs, copy.InputLayout.NumElements as usize);
+        for e in elems {
+            if !e.SemanticName.0.is_null() {
+                feed(&mut h, std::ffi::CStr::from_ptr(e.SemanticName.0 as *const std::ffi::c_char).to_bytes_with_nul());
+            } else {
+                feed(&mut h, &[0]);
+            }
+            feed_u32(&mut h, e.SemanticIndex);
+            feed_u32(&mut h, e.Format.0 as u32);
+            feed_u32(&mut h, e.InputSlot);
+            feed_u32(&mut h, e.AlignedByteOffset);
+            feed_u32(&mut h, e.InputSlotClass.0 as u32);
+            feed_u32(&mut h, e.InstanceDataStepRate);
+        }
+    }
+    feed_u32(&mut h, copy.IBStripCutValue.0 as u32);
+    feed_u32(&mut h, copy.PrimitiveTopologyType.0 as u32);
+    feed_u32(&mut h, copy.NumRenderTargets);
+    for f in &copy.RTVFormats {
+        feed_u32(&mut h, f.0 as u32);
+    }
+    feed_u32(&mut h, copy.DSVFormat.0 as u32);
+    feed_u32(&mut h, copy.SampleDesc.Count);
+    feed_u32(&mut h, copy.SampleDesc.Quality);
+    feed_u32(&mut h, copy.NodeMask);
+    feed_u32(&mut h, copy.Flags.0 as u32);
+    let total_bytes = vs_dxil.len() + ps_dxil.map_or(0, <[u8]>::len) + gs_dxil.map_or(0, <[u8]>::len);
+    (h, total_bytes)
+}
+
+/// Stream-output declarations contain pointer-backed arrays that are not represented in the
+/// graphics blob key. Keep those PSOs out of this cache rather than aliasing distinct layouts.
+pub(super) fn graphics_blob_cacheable(requested: bool, desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, gs_readable: bool) -> bool {
+    requested
+        && desc.StreamOutput.NumEntries == 0
+        && desc.StreamOutput.NumStrides == 0
+        && (desc.GS.BytecodeLength == 0 || gs_readable)
+}
+
+#[cfg(test)]
+mod graphics_blob_tests;

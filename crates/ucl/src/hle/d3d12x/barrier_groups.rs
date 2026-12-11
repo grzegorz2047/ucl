@@ -1,0 +1,662 @@
+//! Command list #146 `Barrier(groups)`: a title's enhanced barriers as the PC's transitions.
+//!
+//! A title that names layouts instead of states makes all its transitions through this call (a
+//! retail title's frame held 15 `ResourceBarrier` calls, its upscaler's, and thousands of these).
+//! Answered with a UAV barrier alone, the PC's textures stayed in the state they were made in:
+//! a render target was sampled without the driver ever taking it out of its compressed form, a
+//! depth buffer read as a texture was never expanded, and a depth buffer the title moved into
+//! unordered access never reached `depth_uav`, whose copies between a depth plane and its twin
+//! hang on that transition.
+//!
+//! Each texture barrier becomes a legacy transition between the states its layouts stand for
+//! (`state_of`), on the subresources it names, and goes the way a title's `ResourceBarrier`
+//! goes (`list_x::resource_barrier_x`). A layout says where a texture is; the access bits only
+//! say which uses the title makes of it there, so the states come from the layouts. A barrier to
+//! the undefined layout (the title is done with what the texture holds) moves nothing; one from
+//! it starts at the state the texture was last moved to here. Buffer and global barriers have no
+//! layout: the UAV barrier `list_x::uav_barrier_x` sends stands for them.
+//!
+//! `UCL_BARRIER_GROUPS=0` turns the transitions off (the UAV barrier stays).
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::sharded::Sharded;
+
+/// D3D12_BARRIER_LAYOUT_UNDEFINED
+const UNDEFINED: u32 = 0xFFFF_FFFF;
+/// D3D12_BARRIER_SYNC_SPLIT
+const SYNC_SPLIT: u32 = 0x8000_0000;
+/// D3D12_BARRIER_ACCESS_COMMON / NO_ACCESS / UNORDERED_ACCESS / all write bits
+const ACCESS_COMMON: u32 = 0;
+const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+const ACCESS_UNORDERED_ACCESS: u32 = 0x8;
+const ACCESS_WRITE_MASK: u32 =
+    0x4 | 0x8 | 0x10 | 0x200 | 0x800 | 0x1000 | 0x8000 | 0x2_0000 | 0x8_0000 | 0x20_0000;
+/// D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
+const ACCESS_DEPTH_READ: u32 = 0x40;
+
+#[inline]
+pub(super) fn sync_needs_barrier(sync_before: u32, sync_after: u32) -> bool {
+    sync_before != 0 && sync_after != 0 && sync_after != SYNC_SPLIT
+}
+
+#[inline]
+pub(super) fn access_may_write(access: u32) -> bool {
+    access != ACCESS_NO_ACCESS && (access == ACCESS_COMMON || (access & ACCESS_WRITE_MASK) != 0)
+}
+
+#[inline]
+pub(super) fn group_sync_access_needs_uav(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) -> bool {
+    sync_needs_barrier(sync_before, sync_after)
+        && (access_may_write(access_before) || access_may_write(access_after))
+}
+
+#[inline]
+fn layout_is_uav(layout: u32) -> bool {
+    matches!(layout, 3 | 20 | 26)
+}
+
+#[inline]
+fn layout_is_common(layout: u32) -> bool {
+    matches!(layout, 0 | 18 | 24 | 30)
+}
+/// D3D12_RESOURCE_STATE_*
+const RENDER_TARGET: u32 = 0x4;
+const UNORDERED_ACCESS: u32 = 0x8;
+const DEPTH_WRITE: u32 = 0x10;
+const DEPTH_READ: u32 = 0x20;
+const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+const COPY_DEST: u32 = 0x400;
+const COPY_SOURCE: u32 = 0x800;
+const RESOLVE_DEST: u32 = 0x1000;
+const RESOLVE_SOURCE: u32 = 0x2000;
+const SHADING_RATE_SOURCE: u32 = 0x100_0000;
+/// D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, END_ONLY
+const BEGIN_ONLY: u32 = 1;
+const END_ONLY: u32 = 2;
+
+/// Whether the title's barrier groups become transitions (`UCL_BARRIER_GROUPS`, on unless "0").
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("UCL_BARRIER_GROUPS").map_or(true, |v| v.trim() != "0");
+        if !on {
+            crate::xlog_info!("D3D12.X: UCL_BARRIER_GROUPS=0 – the title's barrier groups (#146) move no texture");
+        }
+        on
+    })
+}
+
+/// The state the PC has a texture in where the title has it in `layout` with `access`
+/// (`depth`: a depth buffer). None: the undefined layout, or one UCL does not know.
+pub(super) fn state_of(layout: u32, access: u32, depth: bool) -> Option<u32> {
+    // reading layouts take a depth buffer's read-only depth use with them
+    let read = |s: u32| if depth && (access & ACCESS_DEPTH_READ != 0 || access & 0x8000_0000 != 0) { s | DEPTH_READ } else { s };
+    Some(match layout {
+        // COMMON / PRESENT, and the queues' own
+        0 | 18 | 24 | 30 => 0,
+        // GENERIC_READ, DIRECT_QUEUE_GENERIC_READ, COMPUTE_QUEUE_GENERIC_READ,
+        // DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE
+        1 | 19 | 25 | 31 => read(SHADER_RESOURCE | COPY_SOURCE),
+        2 => RENDER_TARGET,
+        3 | 20 | 26 => UNORDERED_ACCESS,
+        4 => DEPTH_WRITE,
+        // (read by the depth test and by shaders at once)
+        5 => DEPTH_READ | SHADER_RESOURCE,
+        6 | 21 | 27 => read(SHADER_RESOURCE),
+        7 | 22 | 28 => COPY_SOURCE,
+        8 | 23 | 29 => COPY_DEST,
+        9 => RESOLVE_SOURCE,
+        10 => RESOLVE_DEST,
+        11 => SHADING_RATE_SOURCE,
+        _ => return None,
+    })
+}
+
+/// The subresources a barrier's range names in a texture of `mips` levels, `array` slices and
+/// `planes` planes: `range` is D3D12_BARRIER_SUBRESOURCE_RANGE (index or first level, levels,
+/// first slice, slices, first plane, planes; no levels: the first word is a subresource index).
+/// None: all of them.
+pub(super) fn subresources(range: [u32; 6], mips: u32, array: u32, planes: u32) -> Option<Vec<u32>> {
+    let [first_mip, n_mips, first_slice, n_slices, first_plane, n_planes] = range;
+    let (mips, array, planes) = (mips.max(1), array.max(1), planes.max(1));
+    if n_mips == 0 {
+        return (first_mip != u32::MAX && (mips * array * planes > 1)).then(|| vec![first_mip]);
+    }
+    // (slices and planes of 0 are one, as the PC reads the range)
+    let m = first_mip.min(mips)..first_mip.saturating_add(n_mips).min(mips);
+    let s = first_slice.min(array)..first_slice.saturating_add(n_slices.max(1)).min(array);
+    let p = first_plane.min(planes)..first_plane.saturating_add(n_planes.max(1)).min(planes);
+    let count = m.len() * s.len() * p.len();
+    if count == (mips * array * planes) as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for plane in p {
+        for slice in s.clone() {
+            for mip in m.clone() {
+                out.push(mip + slice * mips + plane * mips * array);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// One texture barrier as the words of a D3D12_TEXTURE_BARRIER the PC reads it by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Texture {
+    pub sync: (u32, u32),
+    pub access: (u32, u32),
+    pub layout: (u32, u32),
+    pub res: usize,
+    pub range: [u32; 6],
+}
+
+/// What a texture is like for `transitions_of`: (depth buffer, levels, slices, planes).
+pub(super) type Shape = (bool, u32, u32, u32);
+
+/// Per-plane tracked states: `[plane 0 (colour or depth), plane 1 (stencil)]`.
+pub(super) type PlaneStates = [Option<u32>; 2];
+
+/// Which planes (up to 2) a barrier's subresource range covers.
+fn touched_planes(range: [u32; 6], mips: u32, array: u32, planes: u32) -> [bool; 2] {
+    let [first_mip, n_mips, _, _, first_plane, n_planes] = range;
+    let (mips, array, planes) = (mips.max(1), array.max(1), planes.clamp(1, 2));
+    if n_mips == 0 {
+        if first_mip == u32::MAX {
+            return [true, planes > 1];
+        }
+        let plane = first_mip / (mips * array);
+        return [plane == 0, plane == 1 && planes > 1];
+    }
+    let p_end = first_plane.saturating_add(n_planes.max(1)).min(planes);
+    [first_plane == 0 && p_end > 0, first_plane <= 1 && p_end > 1 && planes > 1]
+}
+
+/// Restrict `range` to a single plane `plane` (0 or 1) of a multi-plane texture.
+fn range_for_plane(range: [u32; 6], mips: u32, array: u32, plane: u32) -> [u32; 6] {
+    let [first_mip, n_mips, first_slice, n_slices, _, _] = range;
+    if n_mips == 0 {
+        if first_mip == u32::MAX {
+            return [0, mips.max(1), 0, array.max(1), plane, 1];
+        }
+        return range;
+    }
+    [first_mip, n_mips, first_slice, n_slices, plane, 1]
+}
+
+/// The transitions (PC D3D12_RESOURCE_BARRIERs as words) of the title's texture barriers `b`:
+/// `shape` gives a texture's shape (None: not a texture UCL can ask), `last` the per-plane states
+/// a texture was last moved to here, and `moved` notes the per-plane state after a barrier.
+pub(super) fn transitions_of(
+    b: &[Texture],
+    shape: &mut dyn FnMut(usize) -> Option<Shape>,
+    last: &mut dyn FnMut(usize) -> PlaneStates,
+    moved: &mut dyn FnMut(usize, usize, u32, u32),
+) -> Vec<[u32; 8]> {
+    let mut out = Vec::with_capacity(b.len());
+    for t in b {
+        if t.res == 0 {
+            continue;
+        }
+        let Some((depth, mips, array, planes)) = shape(t.res) else { continue };
+        let stride = mips.max(1) * array.max(1);
+        let after = state_of(t.layout.1, t.access.1, depth);
+        let explicit_before = match t.layout.0 {
+            UNDEFINED => None,
+            l => state_of(l, t.access.0, depth),
+        };
+        if t.layout.1 != UNDEFINED && after.is_none() || t.layout.0 != UNDEFINED && explicit_before.is_none() {
+            unknown_layout(t.layout);
+            continue;
+        }
+        let touched = touched_planes(t.range, mips, array, planes);
+        // a barrier split over two lists: its first half ends in SYNC_SPLIT, its second starts there
+        let flags = if t.sync.1 == SYNC_SPLIT { BEGIN_ONLY } else if t.sync.0 == SYNC_SPLIT { END_ONLY } else { 0 };
+        let push_range = |out: &mut Vec<[u32; 8]>, range: [u32; 6], before: u32, after: u32| {
+            if before == after {
+                return;
+            }
+            let word = |sub: u32| [0, flags, t.res as u32, (t.res as u64 >> 32) as u32, sub, before, after, 0];
+            match subresources(range, mips, array, planes) {
+                None => out.push(word(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)),
+                Some(subs) => out.extend(subs.into_iter().map(word)),
+            }
+        };
+        if t.layout.0 != UNDEFINED {
+            let before = explicit_before.unwrap();
+            match after {
+                Some(a) => {
+                    for p in 0..2 {
+                        if touched[p] {
+                            moved(t.res, p, a, stride);
+                        }
+                    }
+                    push_range(&mut out, t.range, before, a);
+                }
+                // to the undefined layout: the texture stays where it is
+                None => {
+                    for p in 0..2 {
+                        if touched[p] {
+                            moved(t.res, p, before, stride);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // from the undefined layout: start from the last tracked state of each touched plane
+        let Some(a) = after else { continue };
+        let prev = last(t.res);
+        for p in 0..2 {
+            if touched[p] {
+                moved(t.res, p, a, stride);
+            }
+        }
+        match (touched[0], touched[1]) {
+            (true, true) if prev[0] == prev[1] => {
+                if let Some(before) = prev[0] {
+                    push_range(&mut out, t.range, before, a);
+                }
+            }
+            (true, true) => {
+                for p in 0..2 {
+                    if let Some(before) = prev[p] {
+                        push_range(&mut out, range_for_plane(t.range, mips, array, p as u32), before, a);
+                    }
+                }
+            }
+            (true, false) => {
+                if let Some(before) = prev[0] {
+                    push_range(&mut out, t.range, before, a);
+                }
+            }
+            (false, true) => {
+                if let Some(before) = prev[1] {
+                    push_range(&mut out, t.range, before, a);
+                }
+            }
+            (false, false) => {}
+        }
+    }
+    out
+}
+
+fn unknown_layout(layout: (u32, u32)) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        crate::xlog_warn!("D3D12.X: a barrier group's texture barrier between layouts {:#x} and {:#x}, one of which UCL does not know: the texture is not moved ({n} so far)", layout.0, layout.1);
+    }
+}
+
+/// Per-resource tracked states (plane 0 = colour/depth, plane 1 = stencil) and plane subresource stride.
+#[derive(Clone, Copy, Default)]
+struct Tracked {
+    states: PlaneStates,
+    plane_stride: u32,
+}
+
+/// The per-plane state each texture was last moved to by a barrier group (the title's recording order).
+static LAST: Sharded<Tracked> = Sharded::new();
+/// Texture barriers read, and transitions made of them.
+static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Keep `LAST` in sync when a legacy `ResourceBarrier` transitions a tracked texture (e.g. to
+/// `COMMON` before returning to enhanced barriers). No-op if the resource is not tracked.
+pub(super) fn note_legacy_state(res: usize, sub: u32, after: u32) {
+    if COUNTS[0].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let res = super::vram::castable_primary_raw_or_self(res);
+    let Some(mut cur) = LAST.get(res) else { return };
+    if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+        cur.states[0] = Some(after);
+        if cur.states[1].is_some() {
+            cur.states[1] = Some(after);
+        }
+    } else if cur.plane_stride > 0 {
+        let p = (sub / cur.plane_stride) as usize;
+        if p < 2 {
+            cur.states[p] = Some(after);
+        }
+    }
+    LAST.insert(res, cur);
+}
+
+/// The last reference of `res` goes (`real::res_release`).
+pub(super) fn forget(res: usize) {
+    if COUNTS[0].load(Ordering::Relaxed) != 0 {
+        LAST.remove(res);
+    }
+}
+
+/// `state` as a texture with the PC resource flags `flags` (D3D12_RESOURCE_FLAGS) can be in it on
+/// a direct list (`direct`) or a compute one: the reading states the texture or the list cannot
+/// have are left out of it. None: it cannot be there at all (a render target state of a texture
+/// that is none on the PC, a depth state on a compute list) – the PC refuses such a transition
+/// when the list closes, and the title stops on that.
+pub(super) fn legal(state: u32, flags: u32, direct: bool) -> Option<u32> {
+    const ALLOW_RENDER_TARGET: u32 = 0x1;
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
+    const DENY_SHADER_RESOURCE: u32 = 0x8;
+    let mut s = state;
+    if s & RENDER_TARGET != 0 && flags & ALLOW_RENDER_TARGET == 0 || s & UNORDERED_ACCESS != 0 && flags & ALLOW_UNORDERED_ACCESS == 0 || s & DEPTH_WRITE != 0 && flags & ALLOW_DEPTH_STENCIL == 0 {
+        return None;
+    }
+    if flags & ALLOW_DEPTH_STENCIL == 0 {
+        s &= !DEPTH_READ;
+    }
+    if flags & DENY_SHADER_RESOURCE != 0 {
+        s &= !SHADER_RESOURCE;
+    }
+    if !direct {
+        if s & (RENDER_TARGET | DEPTH_WRITE | DEPTH_READ | RESOLVE_DEST | RESOLVE_SOURCE | SHADING_RATE_SOURCE) != 0 {
+            return None;
+        }
+        // (PIXEL_SHADER_RESOURCE)
+        s &= !0x80;
+    }
+    Some(s)
+}
+
+/// What `transitions` asks of a texture once: its flags, its subresources, and its format.
+#[derive(Clone, Copy)]
+struct Asked {
+    flags: u32,
+    subresources: u32,
+    format: i32,
+}
+
+/// Result of inspecting a title's `#146 Barrier(n, groups)` call.
+pub(super) struct BarrierPlan {
+    pub(super) transitions: Vec<[u32; 8]>,
+    /// Texture handles requiring a same-state write-sync barrier (dropped by `transitions_of`
+    /// because `before == after`, e.g., `UAV -> UAV` or `COMMON -> COMMON` write sync).
+    pub(super) scoped_uav: Vec<usize>,
+    /// True when any `GLOBAL`/`BUFFER`/unknown/unreadable barrier group requires a global `UAV(NULL)`.
+    pub(super) need_global_uav: bool,
+    /// Diagnostic: `#146` call contained only `TEXTURE` barriers with no UAV/write-same-state needs.
+    pub(super) tex_only_no_uav: bool,
+    /// Diagnostic: `#146` call emitted at least one texture transition touching `UNORDERED_ACCESS`.
+    pub(super) has_texture_uav_transition: bool,
+}
+
+/// Inspect all `n` `D3D12_BARRIER_GROUP`s at `groups` (`GLOBAL`, `BUFFER`, and `TEXTURE`) and
+/// produce the legacy transitions, same-state texture UAV targets, and global-UAV requirement.
+pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) -> BarrierPlan {
+    let fallback = || BarrierPlan {
+        transitions: Vec::new(),
+        scoped_uav: Vec::new(),
+        need_global_uav: true,
+        tex_only_no_uav: false,
+        has_texture_uav_transition: false,
+    };
+    if !enabled() || n == 0 || groups.is_null() {
+        return fallback();
+    }
+    let count = (n as usize).min(256);
+    if !crate::gpu::shader::readable(groups as usize, count * std::mem::size_of::<D3D12_BARRIER_GROUP>()) {
+        return fallback();
+    }
+    let mut textures = Vec::new();
+    let mut scoped_uav: Vec<usize> = Vec::new();
+    let mut need_global_uav = false;
+    let mut all_textures_only = true;
+    let mut any_tex_uav_or_common = false;
+    let mut push_scoped = |res: usize| {
+        if res != 0 && !scoped_uav.contains(&res) {
+            scoped_uav.push(res);
+        }
+    };
+    for grp in std::slice::from_raw_parts(groups as *const D3D12_BARRIER_GROUP, count) {
+        let nb = (grp.NumBarriers as usize).min(4096);
+        if nb == 0 {
+            continue;
+        }
+        match grp.Type {
+            D3D12_BARRIER_TYPE_GLOBAL => {
+                all_textures_only = false;
+                let p = grp.Anonymous.pGlobalBarriers;
+                if p.is_null()
+                    || !crate::gpu::shader::readable(
+                        p as usize,
+                        nb * std::mem::size_of::<D3D12_GLOBAL_BARRIER>(),
+                    )
+                {
+                    need_global_uav = true;
+                    continue;
+                }
+                for gb in std::slice::from_raw_parts(p, nb) {
+                    if group_sync_access_needs_uav(
+                        gb.SyncBefore.0 as u32,
+                        gb.SyncAfter.0 as u32,
+                        gb.AccessBefore.0 as u32,
+                        gb.AccessAfter.0 as u32,
+                    ) {
+                        need_global_uav = true;
+                    }
+                }
+            }
+            D3D12_BARRIER_TYPE_BUFFER => {
+                all_textures_only = false;
+                let p = grp.Anonymous.pBufferBarriers;
+                if p.is_null()
+                    || !crate::gpu::shader::readable(
+                        p as usize,
+                        nb * std::mem::size_of::<D3D12_BUFFER_BARRIER>(),
+                    )
+                {
+                    need_global_uav = true;
+                    continue;
+                }
+                for bb in std::slice::from_raw_parts(p, nb) {
+                    if group_sync_access_needs_uav(
+                        bb.SyncBefore.0 as u32,
+                        bb.SyncAfter.0 as u32,
+                        bb.AccessBefore.0 as u32,
+                        bb.AccessAfter.0 as u32,
+                    ) {
+                        need_global_uav = true;
+                    }
+                }
+            }
+            D3D12_BARRIER_TYPE_TEXTURE => {
+                let p = grp.Anonymous.pTextureBarriers;
+                if p.is_null()
+                    || !crate::gpu::shader::readable(
+                        p as usize,
+                        nb * std::mem::size_of::<D3D12_TEXTURE_BARRIER>(),
+                    )
+                {
+                    need_global_uav = true;
+                    continue;
+                }
+                for tb in std::slice::from_raw_parts(p, nb) {
+                    let r = &tb.Subresources;
+                    let raw_res: usize = std::mem::transmute_copy(&tb.pResource);
+                    let res = super::vram::castable_primary_raw_or_self(raw_res);
+                    let sb = tb.SyncBefore.0 as u32;
+                    let sa = tb.SyncAfter.0 as u32;
+                    let ab = tb.AccessBefore.0 as u32;
+                    let aa = tb.AccessAfter.0 as u32;
+                    let raw_lb = tb.LayoutBefore.0 as u32;
+                    let la = tb.LayoutAfter.0 as u32;
+                    // State lives on the castable primary only; an alias's LayoutBefore does not carry
+                    // layout state, so resolve its before-state from the primary's tracked state.
+                    let layout_before = if raw_res != res { UNDEFINED } else { raw_lb };
+                    if (layout_before != UNDEFINED && state_of(layout_before, ab, true).is_none())
+                        || (la != UNDEFINED && state_of(la, aa, true).is_none())
+                    {
+                        need_global_uav = true;
+                    }
+                    let touches_uav_or_common = layout_is_uav(raw_lb)
+                        || layout_is_uav(la)
+                        || layout_is_common(raw_lb)
+                        || layout_is_common(la)
+                        || ab == ACCESS_COMMON
+                        || aa == ACCESS_COMMON
+                        || (ab | aa) & ACCESS_UNORDERED_ACCESS != 0;
+                    if touches_uav_or_common {
+                        any_tex_uav_or_common = true;
+                    }
+                    if group_sync_access_needs_uav(sb, sa, ab, aa) {
+                        let same_uav = (layout_is_uav(raw_lb) && layout_is_uav(la))
+                            || (layout_before == UNDEFINED
+                                && layout_is_uav(la)
+                                && LAST.get(res).is_some_and(|t| t.states[0] == Some(UNORDERED_ACCESS)))
+                            || (raw_lb == la && touches_uav_or_common);
+                        if same_uav {
+                            push_scoped(res);
+                        }
+                    }
+                    textures.push(Texture {
+                        sync: (sb, sa),
+                        access: (ab, aa),
+                        layout: (layout_before, la),
+                        res,
+                        range: [r.IndexOrFirstMipLevel, r.NumMipLevels, r.FirstArraySlice, r.NumArraySlices, r.FirstPlane, r.NumPlanes],
+                    });
+                }
+            }
+            _ => {
+                all_textures_only = false;
+                need_global_uav = true;
+            }
+        }
+    }
+    if textures.is_empty() {
+        return BarrierPlan {
+            transitions: Vec::new(),
+            scoped_uav,
+            need_global_uav,
+            tex_only_no_uav: false,
+            has_texture_uav_transition: false,
+        };
+    }
+    let mut asked: Vec<(usize, Asked)> = Vec::new();
+    let mut out = transitions_of(
+        &textures,
+        &mut |res| {
+            if !crate::gpu::shader::readable(res, 8) {
+                return None;
+            }
+            let r = res as *mut c_void;
+            let d = ID3D12Resource::from_raw_borrowed(&r)?.GetDesc();
+            if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+                return None;
+            }
+            let depth = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+            let array = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { d.DepthOrArraySize as u32 };
+            // (two planes: the depth-stencil formats R32G8X24 and R24G8 and their views)
+            let planes = if matches!(d.Format.0, 19..=22 | 44..=47) { 2 } else { 1 };
+            if !asked.iter().any(|a| a.0 == res) {
+                asked.push((res, Asked { flags: d.Flags.0 as u32, subresources: d.MipLevels as u32 * array * planes, format: d.Format.0 }));
+            }
+            Some((depth, d.MipLevels as u32, array, planes))
+        },
+        &mut |res| {
+            LAST.get(res).map_or_else(
+                || {
+                    let init = super::vram::castable_primary_initial_state(res);
+                    [init, None]
+                },
+                |t| t.states,
+            )
+        },
+        &mut |res, plane, state, stride| {
+            let mut cur = LAST.get(res).unwrap_or_default();
+            cur.states[plane] = Some(state);
+            cur.plane_stride = stride;
+            LAST.insert(res, cur);
+        },
+    );
+    out.retain_mut(|w| {
+        let res = (w[2] as u64 | (w[3] as u64) << 32) as usize;
+        let Some(a) = asked.iter().find(|a| a.0 == res).map(|a| a.1) else { return false };
+        if w[4] != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && w[4] >= a.subresources {
+            return refused(w, a, "a subresource the texture does not have");
+        }
+        // a depth buffer the PC gave no unordered access (`device_x::pc_resource_desc`) cannot
+        // be in UNORDERED_ACCESS: one `depth_uav` keeps is taken from there by
+        // `depth_uav::plan_barriers`, any other rests where that would park it
+        let depth_only = a.flags & 0x2 != 0 && a.flags & 0x4 == 0;
+        let kept = depth_only && super::depth_uav::kept(res);
+        for i in 5..7 {
+            if depth_only && w[i] == UNORDERED_ACCESS {
+                if !kept {
+                    w[i] = super::depth_uav::PARK;
+                }
+                continue;
+            }
+            match legal(w[i], a.flags, direct) {
+                Some(s) => w[i] = s,
+                None => return refused(w, a, if direct { "a state the PC's texture cannot be in" } else { "a state a compute list cannot move a texture to or from" }),
+            }
+        }
+        w[5] != w[6]
+    });
+    let read = COUNTS[0].fetch_add(textures.len() as u64, Ordering::Relaxed) + textures.len() as u64;
+    let made = COUNTS[1].fetch_add(out.len() as u64, Ordering::Relaxed) + out.len() as u64;
+    if (read - textures.len() as u64).leading_zeros() != read.leading_zeros() && read >= 1024 {
+        crate::xlog_info!("D3D12.X: barrier groups (#146): {read} texture barriers of the title so far, {made} transitions made of them, {} not made (the PC would refuse them)", REFUSED.load(Ordering::Relaxed));
+    }
+    if log_each() {
+        for w in &out {
+            let res = (w[2] as u64 | (w[3] as u64) << 32) as usize;
+            if let Some(a) = asked.iter().find(|a| a.0 == res).map(|a| a.1) {
+                static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u32, i32, u32, u32, u32, u32, bool)>>> = std::sync::Mutex::new(None);
+                let mut g = SEEN.lock().unwrap();
+                let seen = g.get_or_insert_with(Default::default);
+                if seen.len() < 400 && seen.insert((a.flags, a.format, w[4], w[5], w[6], w[1], direct)) {
+                    crate::xlog_info!("D3D12.X: barrier groups: a transition of a kind not seen before: texture {res:#x} (flags {:#x}, format {}, {} subresources), subresource {:#x}, {:#x} → {:#x}, flags {:#x}, on a {} list", a.flags, a.format, a.subresources, w[4], w[5], w[6], w[1], if direct { "direct" } else { "compute or copy" });
+                }
+            }
+        }
+    }
+    let has_texture_uav_transition = out.iter().any(|w| (w[5] | w[6]) & UNORDERED_ACCESS != 0);
+    let tex_only_no_uav = all_textures_only
+        && !need_global_uav
+        && scoped_uav.is_empty()
+        && !has_texture_uav_transition
+        && !any_tex_uav_or_common;
+    BarrierPlan {
+        transitions: out,
+        scoped_uav,
+        need_global_uav,
+        tex_only_no_uav,
+        has_texture_uav_transition,
+    }
+}
+
+/// Transitions not made: the PC would refuse them.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// A transition that is not made (false, for `retain_mut`).
+fn refused(w: &[u32; 8], a: Asked, why: &str) -> bool {
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        crate::xlog_warn!("D3D12.X: barrier groups: a transition of a texture (flags {:#x}, format {}, {} subresources) not made – {why}: subresource {:#x}, {:#x} → {:#x} ({n} so far)", a.flags, a.format, a.subresources, w[4], w[5], w[6]);
+    }
+    false
+}
+
+/// `UCL_BARRIER_LOG=1`: each kind of transition made, once.
+fn log_each() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_BARRIER_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,626 @@
+//! Minimal, allocation-light PE32+ (x64) parser.
+//!
+//! Works on two layouts:
+//! * `Layout::File`   – raw bytes of a file on disk (RVA → file offset via section table),
+//! * `Layout::Mapped` – an image already mapped in memory (RVA == offset).
+//!
+//! Everything is read with explicit little-endian accessors and bounds checks, so a
+//! malformed file produces a `PeError` instead of undefined behaviour.
+
+use std::fmt;
+
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+pub const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
+pub const IMAGE_FILE_DLL: u16 = 0x2000;
+
+pub const DIR_EXPORT: usize = 0;
+pub const DIR_IMPORT: usize = 1;
+pub const DIR_RESOURCE: usize = 2;
+pub const DIR_EXCEPTION: usize = 3;
+pub const DIR_BASERELOC: usize = 5;
+pub const DIR_TLS: usize = 9;
+pub const DIR_IAT: usize = 12;
+pub const DIR_DELAY_IMPORT: usize = 13;
+
+pub const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+pub const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
+pub const IMAGE_REL_BASED_DIR64: u16 = 10;
+
+pub const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+pub const SCN_MEM_READ: u32 = 0x4000_0000;
+pub const SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeError {
+    Truncated(&'static str),
+    BadMagic(&'static str),
+    NotX64(u16),
+    BadRva(u32),
+}
+
+impl fmt::Display for PeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeError::Truncated(w) => write!(f, "file truncated/corrupt ({w})"),
+            PeError::BadMagic(w) => write!(f, "invalid signature {w} (not a PE file)"),
+            PeError::NotX64(m) => write!(f, "architecture 0x{m:04x} is not x64 (0x8664)"),
+            PeError::BadRva(r) => write!(f, "RVA 0x{r:x} outside the image"),
+        }
+    }
+}
+
+impl std::error::Error for PeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    File,
+    Mapped,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DataDir {
+    pub rva: u32,
+    pub size: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Section {
+    pub name: String,
+    pub va: u32,
+    pub vsize: u32,
+    pub raw_ptr: u32,
+    pub raw_size: u32,
+    pub characteristics: u32,
+}
+
+impl Section {
+    /// Size the section occupies once mapped.
+    pub fn mapped_size(&self) -> u32 {
+        if self.vsize == 0 {
+            self.raw_size
+        } else {
+            self.vsize
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportName {
+    Name { hint: u16, name: String },
+    Ordinal(u16),
+}
+
+impl fmt::Display for ImportName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImportName::Name { name, .. } => write!(f, "{name}"),
+            ImportName::Ordinal(o) => write!(f, "#{o}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportEntry {
+    /// RVA of the IAT slot that receives the resolved address.
+    pub iat_rva: u32,
+    pub what: ImportName,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDll {
+    pub dll: String,
+    pub delay: bool,
+    pub entries: Vec<ImportEntry>,
+    /// Delay-load only: RVA of the HMODULE slot.
+    pub module_handle_rva: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reloc {
+    pub rva: u32,
+    pub kind: u16,
+}
+
+/// IMAGE_TLS_DIRECTORY64 – all address fields are absolute VAs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TlsDir {
+    pub start_raw: u64,
+    pub end_raw: u64,
+    pub address_of_index: u64,
+    pub address_of_callbacks: u64,
+    pub size_of_zero_fill: u32,
+    pub characteristics: u32,
+}
+
+impl TlsDir {
+    pub fn template_len(&self) -> u64 {
+        self.end_raw.saturating_sub(self.start_raw)
+    }
+    pub fn total_len(&self) -> u64 {
+        self.template_len() + self.size_of_zero_fill as u64
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportTarget {
+    Rva(u32),
+    Forwarder(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Exports {
+    pub dll_name: String,
+    pub ordinal_base: u32,
+    /// Function RVAs, indexed by (ordinal - base).
+    pub functions: Vec<u32>,
+    /// (name, index into `functions`)
+    pub names: Vec<(String, u16)>,
+    pub dir: DataDir,
+}
+
+impl Exports {
+    fn target(&self, rva: u32, fwd: Option<String>) -> Option<ExportTarget> {
+        if rva == 0 {
+            return None;
+        }
+        match fwd {
+            Some(s) => Some(ExportTarget::Forwarder(s)),
+            None => Some(ExportTarget::Rva(rva)),
+        }
+    }
+
+    pub fn by_name_raw(&self, name: &str) -> Option<u32> {
+        // names are sorted in valid PE files, but be tolerant of unsorted tables
+        self.names
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, idx)| self.functions.get(*idx as usize).copied())
+    }
+
+    pub fn by_ordinal_raw(&self, ordinal: u32) -> Option<u32> {
+        let idx = ordinal.checked_sub(self.ordinal_base)?;
+        self.functions.get(idx as usize).copied()
+    }
+
+    pub fn is_forwarder_rva(&self, rva: u32) -> bool {
+        self.dir
+            .rva
+            .checked_add(self.dir.size)
+            .is_some_and(|end| rva >= self.dir.rva && rva < end)
+    }
+}
+
+pub struct Pe<'a> {
+    data: &'a [u8],
+    layout: Layout,
+    pub machine: u16,
+    pub characteristics: u16,
+    pub image_base: u64,
+    pub size_of_image: u32,
+    pub size_of_headers: u32,
+    pub entry_rva: u32,
+    pub section_alignment: u32,
+    pub file_alignment: u32,
+    pub subsystem: u16,
+    pub dll_characteristics: u16,
+    pub stack_reserve: u64,
+    pub stack_commit: u64,
+    pub timestamp: u32,
+    pub sections: Vec<Section>,
+    pub dirs: [DataDir; 16],
+}
+
+fn rd_u16(d: &[u8], off: usize) -> Option<u16> {
+    d.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+fn rd_u32(d: &[u8], off: usize) -> Option<u32> {
+    d.get(off..off + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+fn rd_u64(d: &[u8], off: usize) -> Option<u64> {
+    d.get(off..off + 8).map(|b| {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        u64::from_le_bytes(a)
+    })
+}
+
+impl<'a> Pe<'a> {
+    pub fn parse(data: &'a [u8], layout: Layout) -> Result<Self, PeError> {
+        if rd_u16(data, 0).ok_or(PeError::Truncated("DOS"))? != 0x5A4D {
+            return Err(PeError::BadMagic("MZ"));
+        }
+        let nt = rd_u32(data, 0x3C).ok_or(PeError::Truncated("e_lfanew"))? as usize;
+        if rd_u32(data, nt).ok_or(PeError::Truncated("NT"))? != 0x0000_4550 {
+            return Err(PeError::BadMagic("PE"));
+        }
+        let coff = nt + 4;
+        let machine = rd_u16(data, coff).ok_or(PeError::Truncated("COFF"))?;
+        let nsec = rd_u16(data, coff + 2).ok_or(PeError::Truncated("COFF"))? as usize;
+        let timestamp = rd_u32(data, coff + 4).ok_or(PeError::Truncated("COFF"))?;
+        let opt_size = rd_u16(data, coff + 16).ok_or(PeError::Truncated("COFF"))? as usize;
+        let characteristics = rd_u16(data, coff + 18).ok_or(PeError::Truncated("COFF"))?;
+        let opt = coff + 20;
+        let magic = rd_u16(data, opt).ok_or(PeError::Truncated("optional header"))?;
+        if magic != 0x20B {
+            if machine != IMAGE_FILE_MACHINE_AMD64 {
+                return Err(PeError::NotX64(machine));
+            }
+            return Err(PeError::BadMagic("PE32+ (0x20B)"));
+        }
+        if machine != IMAGE_FILE_MACHINE_AMD64 {
+            return Err(PeError::NotX64(machine));
+        }
+        let t = |o: usize| PeError::Truncated(if o < 112 { "optional header" } else { "data directories" });
+        let entry_rva = rd_u32(data, opt + 16).ok_or(t(16))?;
+        let image_base = rd_u64(data, opt + 24).ok_or(t(24))?;
+        let section_alignment = rd_u32(data, opt + 32).ok_or(t(32))?;
+        let file_alignment = rd_u32(data, opt + 36).ok_or(t(36))?;
+        let size_of_image = rd_u32(data, opt + 56).ok_or(t(56))?;
+        let size_of_headers = rd_u32(data, opt + 60).ok_or(t(60))?;
+        let subsystem = rd_u16(data, opt + 68).ok_or(t(68))?;
+        let dll_characteristics = rd_u16(data, opt + 70).ok_or(t(70))?;
+        let stack_reserve = rd_u64(data, opt + 72).ok_or(t(72))?;
+        let stack_commit = rd_u64(data, opt + 80).ok_or(t(80))?;
+        let ndirs = (rd_u32(data, opt + 108).ok_or(t(108))? as usize).min(16);
+        let max_dirs = opt_size.saturating_sub(112) / 8;
+        let mut dirs = [DataDir::default(); 16];
+        for (i, d) in dirs.iter_mut().enumerate().take(ndirs.min(max_dirs)) {
+            let o = opt + 112 + i * 8;
+            d.rva = rd_u32(data, o).ok_or(t(112))?;
+            d.size = rd_u32(data, o + 4).ok_or(t(112))?;
+        }
+        let mut sections = Vec::with_capacity(nsec);
+        let sec0 = opt + opt_size;
+        for i in 0..nsec {
+            let o = sec0 + i * 40;
+            let raw_name = data.get(o..o + 8).ok_or(PeError::Truncated("section table"))?;
+            let end = raw_name.iter().position(|&c| c == 0).unwrap_or(8);
+            sections.push(Section {
+                name: String::from_utf8_lossy(&raw_name[..end]).into_owned(),
+                vsize: rd_u32(data, o + 8).ok_or(PeError::Truncated("section table"))?,
+                va: rd_u32(data, o + 12).ok_or(PeError::Truncated("section table"))?,
+                raw_size: rd_u32(data, o + 16).ok_or(PeError::Truncated("section table"))?,
+                raw_ptr: rd_u32(data, o + 20).ok_or(PeError::Truncated("section table"))?,
+                characteristics: rd_u32(data, o + 36).ok_or(PeError::Truncated("section table"))?,
+            });
+        }
+        Ok(Pe {
+            data,
+            layout,
+            machine,
+            characteristics,
+            image_base,
+            size_of_image,
+            size_of_headers,
+            entry_rva,
+            section_alignment,
+            file_alignment,
+            subsystem,
+            dll_characteristics,
+            stack_reserve,
+            stack_commit,
+            timestamp,
+            sections,
+            dirs,
+        })
+    }
+
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    pub fn is_dll(&self) -> bool {
+        self.characteristics & IMAGE_FILE_DLL != 0
+    }
+
+    pub fn has_relocs(&self) -> bool {
+        self.characteristics & IMAGE_FILE_RELOCS_STRIPPED == 0 && self.dirs[DIR_BASERELOC].size != 0
+    }
+
+    pub fn dir(&self, idx: usize) -> DataDir {
+        self.dirs[idx]
+    }
+
+    pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
+        match self.layout {
+            Layout::Mapped => {
+                if (rva as usize) < self.data.len() {
+                    Some(rva as usize)
+                } else {
+                    None
+                }
+            }
+            Layout::File => {
+                if rva < self.size_of_headers {
+                    return Some(rva as usize);
+                }
+                for s in &self.sections {
+                    let size = s.mapped_size().max(s.raw_size);
+                    if rva >= s.va && rva < s.va.saturating_add(size) {
+                        let delta = rva - s.va;
+                        if delta >= s.raw_size {
+                            return None; // in zero-filled tail, not present in file
+                        }
+                        return Some(s.raw_ptr as usize + delta as usize);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn rva_tail(&self, rva: u32) -> Option<&'a [u8]> {
+        match self.layout {
+            Layout::Mapped => self.data.get(rva as usize..),
+            Layout::File => {
+                if rva < self.size_of_headers {
+                    let off = rva as usize;
+                    let end = off.saturating_add((self.size_of_headers - rva) as usize).min(self.data.len());
+                    return self.data.get(off..end);
+                }
+                for s in &self.sections {
+                    let size = s.mapped_size().max(s.raw_size);
+                    if rva >= s.va && rva < s.va.saturating_add(size) {
+                        let delta = rva - s.va;
+                        if delta >= s.raw_size {
+                            return None; // in zero-filled tail, not present in file
+                        }
+                        let off = (s.raw_ptr as usize).checked_add(delta as usize)?;
+                        let end = off.saturating_add((s.raw_size - delta) as usize).min(self.data.len());
+                        return self.data.get(off..end);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub fn bytes_at(&self, rva: u32, len: usize) -> Option<&'a [u8]> {
+        self.rva_tail(rva)?.get(..len)
+    }
+
+    pub fn u16_at(&self, rva: u32) -> Option<u16> {
+        let b = self.bytes_at(rva, 2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+    pub fn u32_at(&self, rva: u32) -> Option<u32> {
+        let b = self.bytes_at(rva, 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    pub fn u64_at(&self, rva: u32) -> Option<u64> {
+        let b = self.bytes_at(rva, 8)?;
+        Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    pub fn cstr_at(&self, rva: u32) -> Option<String> {
+        let tail = self.rva_tail(rva)?;
+        let end = tail.iter().take(4096).position(|&c| c == 0)?;
+        Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+    }
+
+    /// Convert an absolute VA (as stored in TLS directory, etc.) to an RVA.
+    pub fn va_to_rva(&self, va: u64) -> Option<u32> {
+        let r = va.checked_sub(self.image_base)?;
+        u32::try_from(r).ok()
+    }
+
+    fn thunks(&self, int_rva: u32, iat_rva: u32) -> Result<Vec<ImportEntry>, PeError> {
+        let mut out = Vec::new();
+        let names_rva = if int_rva != 0 { int_rva } else { iat_rva };
+        for i in 0..65536u32 {
+            let slot = names_rva.checked_add(i * 8).ok_or(PeError::BadRva(names_rva))?;
+            let v = self.u64_at(slot).ok_or(PeError::BadRva(slot))?;
+            if v == 0 {
+                break;
+            }
+            let what = if v & (1u64 << 63) != 0 {
+                ImportName::Ordinal((v & 0xFFFF) as u16)
+            } else {
+                let hn = (v & 0x7FFF_FFFF) as u32;
+                let hint = self.u16_at(hn).ok_or(PeError::BadRva(hn))?;
+                let name = self.cstr_at(hn.wrapping_add(2)).ok_or(PeError::BadRva(hn))?;
+                ImportName::Name { hint, name }
+            };
+            out.push(ImportEntry { iat_rva: iat_rva.checked_add(i * 8).ok_or(PeError::BadRva(iat_rva))?, what });
+        }
+        Ok(out)
+    }
+
+    pub fn imports(&self) -> Result<Vec<ImportDll>, PeError> {
+        let d = self.dirs[DIR_IMPORT];
+        let mut out = Vec::new();
+        if d.rva == 0 || d.size == 0 {
+            return Ok(out);
+        }
+        for i in 0..4096u32 {
+            let o = d.rva.checked_add(i * 20).ok_or(PeError::BadRva(d.rva))?;
+            let g = |offset: u32| {
+                let rva = o.checked_add(offset).ok_or(PeError::BadRva(o))?;
+                self.u32_at(rva).ok_or(PeError::BadRva(rva))
+            };
+            let int_rva = g(0)?;
+            let name_rva = g(12)?;
+            let iat_rva = g(16)?;
+            if int_rva == 0 && name_rva == 0 && iat_rva == 0 {
+                break;
+            }
+            let dll = self.cstr_at(name_rva).ok_or(PeError::BadRva(name_rva))?;
+            let entries = self.thunks(int_rva, iat_rva)?;
+            out.push(ImportDll { dll, delay: false, entries, module_handle_rva: 0 });
+        }
+        Ok(out)
+    }
+
+    pub fn delay_imports(&self) -> Result<Vec<ImportDll>, PeError> {
+        let d = self.dirs[DIR_DELAY_IMPORT];
+        let mut out = Vec::new();
+        if d.rva == 0 || d.size == 0 {
+            return Ok(out);
+        }
+        for i in 0..4096u32 {
+            let o = d.rva.checked_add(i * 32).ok_or(PeError::BadRva(d.rva))?;
+            let g = |offset: u32| {
+                let rva = o.checked_add(offset).ok_or(PeError::BadRva(o))?;
+                self.u32_at(rva).ok_or(PeError::BadRva(rva))
+            };
+            let attrs = g(0)?;
+            let mut name_rva = g(4)?;
+            let mut hmod_rva = g(8)?;
+            let mut iat_rva = g(12)?;
+            let mut int_rva = g(16)?;
+            if name_rva == 0 && iat_rva == 0 {
+                break;
+            }
+            if attrs & 1 == 0 {
+                // very old VA-based descriptors
+                let fix = |v: u32| self.va_to_rva(v as u64).unwrap_or(v);
+                name_rva = fix(name_rva);
+                hmod_rva = fix(hmod_rva);
+                iat_rva = fix(iat_rva);
+                int_rva = fix(int_rva);
+            }
+            let dll = self.cstr_at(name_rva).ok_or(PeError::BadRva(name_rva))?;
+            let entries = self.thunks(int_rva, iat_rva)?;
+            out.push(ImportDll { dll, delay: true, entries, module_handle_rva: hmod_rva });
+        }
+        Ok(out)
+    }
+
+    pub fn relocations(&self) -> Result<Vec<Reloc>, PeError> {
+        let d = self.dirs[DIR_BASERELOC];
+        let mut out = Vec::new();
+        if d.rva == 0 || d.size == 0 {
+            return Ok(out);
+        }
+        // the block sizes come from the file: a block past the directory's end (or one whose
+        // offsets overflow) is a malformed image, not a panic or a 2^31-entry loop
+        let mut pos = 0u32;
+        while pos.saturating_add(8) <= d.size {
+            let at = d.rva.checked_add(pos).ok_or(PeError::BadRva(d.rva))?;
+            let page = self.u32_at(at).ok_or(PeError::BadRva(at))?;
+            let block_rva = at.checked_add(4).ok_or(PeError::BadRva(at))?;
+            let block = self.u32_at(block_rva).ok_or(PeError::BadRva(block_rva))?;
+            if block < 8 {
+                break;
+            }
+            if block > d.size - pos {
+                return Err(PeError::BadRva(at));
+            }
+            let n = (block - 8) / 2;
+            for i in 0..n {
+                let entry_rva = at.checked_add(8).and_then(|rva| rva.checked_add(i * 2))
+                    .ok_or(PeError::BadRva(at))?;
+                let e = self.u16_at(entry_rva).ok_or(PeError::BadRva(entry_rva))?;
+                let kind = e >> 12;
+                if kind == IMAGE_REL_BASED_ABSOLUTE {
+                    continue;
+                }
+                out.push(Reloc { rva: page.checked_add((e & 0x0FFF) as u32).ok_or(PeError::BadRva(at))?, kind });
+            }
+            pos += block;
+        }
+        Ok(out)
+    }
+
+    pub fn tls(&self) -> Result<Option<TlsDir>, PeError> {
+        let d = self.dirs[DIR_TLS];
+        if d.rva == 0 || d.size == 0 {
+            return Ok(None);
+        }
+        let field = |o: u32| d.rva.checked_add(o).ok_or(PeError::BadRva(d.rva));
+        let r = |o: u32| {
+            let rva = field(o)?;
+            self.u64_at(rva).ok_or(PeError::BadRva(rva))
+        };
+        Ok(Some(TlsDir {
+            start_raw: r(0)?,
+            end_raw: r(8)?,
+            address_of_index: r(16)?,
+            address_of_callbacks: r(24)?,
+            size_of_zero_fill: self.u32_at(field(32)?).ok_or(PeError::BadRva(d.rva))?,
+            characteristics: self.u32_at(field(36)?).ok_or(PeError::BadRva(d.rva))?,
+        }))
+    }
+
+    pub fn exports(&self) -> Result<Option<Exports>, PeError> {
+        let d = self.dirs[DIR_EXPORT];
+        if d.rva == 0 || d.size == 0 {
+            return Ok(None);
+        }
+        if d.size < 40 || d.rva.checked_add(d.size).is_none() {
+            return Err(PeError::BadRva(d.rva));
+        }
+        let g = |o: u32| {
+            let rva = d.rva.checked_add(o).ok_or(PeError::BadRva(d.rva))?;
+            self.u32_at(rva).ok_or(PeError::BadRva(rva))
+        };
+        let name_rva = g(12)?;
+        let base = g(16)?;
+        let nfunc = g(20)?.min(65536);
+        let nnames = g(24)?.min(65536);
+        let afunc = g(28)?;
+        let anames = g(32)?;
+        let aords = g(36)?;
+        let mut functions = Vec::with_capacity(nfunc as usize);
+        for i in 0..nfunc {
+            let rva = i.checked_mul(4).and_then(|o| afunc.checked_add(o)).ok_or(PeError::BadRva(afunc))?;
+            functions.push(self.u32_at(rva).ok_or(PeError::BadRva(rva))?);
+        }
+        let mut names = Vec::with_capacity(nnames as usize);
+        for i in 0..nnames {
+            let nr_rva = i.checked_mul(4).and_then(|o| anames.checked_add(o)).ok_or(PeError::BadRva(anames))?;
+            let ord_rva = i.checked_mul(2).and_then(|o| aords.checked_add(o)).ok_or(PeError::BadRva(aords))?;
+            let nr = self.u32_at(nr_rva).ok_or(PeError::BadRva(nr_rva))?;
+            let idx = self.u16_at(ord_rva).ok_or(PeError::BadRva(ord_rva))?;
+            if let Some(n) = self.cstr_at(nr) {
+                names.push((n, idx));
+            }
+        }
+        Ok(Some(Exports {
+            dll_name: self.cstr_at(name_rva).unwrap_or_default(),
+            ordinal_base: base,
+            functions,
+            names,
+            dir: d,
+        }))
+    }
+
+    /// Resolve an export to an RVA or a forwarder string ("DLL.Func" / "DLL.#12").
+    pub fn export_target(&self, ex: &Exports, rva: u32) -> Option<ExportTarget> {
+        let fwd = if ex.is_forwarder_rva(rva) { self.cstr_at(rva) } else { None };
+        ex.target(rva, fwd)
+    }
+}
+
+/// Owned export table with forwarders already decoded – safe to keep after the
+/// source bytes are gone.
+#[derive(Debug, Clone, Default)]
+pub struct OwnedExports {
+    pub by_name: std::collections::HashMap<String, ExportTarget>,
+    pub by_ordinal: std::collections::HashMap<u32, ExportTarget>,
+}
+
+impl OwnedExports {
+    pub fn from_pe(pe: &Pe<'_>) -> Result<Self, PeError> {
+        let mut out = OwnedExports::default();
+        if let Some(ex) = pe.exports()? {
+            for (i, &rva) in ex.functions.iter().enumerate() {
+                if let Some(t) = pe.export_target(&ex, rva) {
+                    out.by_ordinal.insert(ex.ordinal_base + i as u32, t);
+                }
+            }
+            for (name, idx) in &ex.names {
+                if let Some(&rva) = ex.functions.get(*idx as usize) {
+                    if let Some(t) = pe.export_target(&ex, rva) {
+                        out.by_name.insert(name.clone(), t);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests;

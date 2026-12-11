@@ -1,0 +1,1787 @@
+//! Defer unsatisfied cross-queue GPU `ID3D12CommandQueue::Wait` calls (`UCL_DEFER_UNSATISFIED_WAITS`,
+//! default on for non-PS5 adapters and default off on the PS5 RADV-under-Wine adapter; explicit
+//! `0`/`1` overrides on both) until a matching `Signal(>= value)` has actually been submitted to
+//! D3D12 (or already completed / signaled on the CPU).
+//!
+//! Why: on NVIDIA WDDM drivers under VRAM/residency pressure, handing the driver a GPU `queue.Wait`
+//! whose producer `Signal` has not been submitted yet can wedge the producer's own command recording
+//! / allocation destruction path (`NtGdiDdDDIDestroyAllocation2`) before the producer ever reaches
+//! its `Signal`. Holding the unsatisfied `Wait` — together with every subsequent op on the same
+//! consumer queue in strict FIFO order — keeps the driver free of unsatisfied GPU waits while
+//! preserving exact D3D12 submission semantics.
+//!
+//! Concurrency & lock-hierarchy invariants:
+//! * `STATE` never nests any UCL subsystem lock (`queue_submit`, `SYNC_GRAPH`, `PROGRESS`,
+//!   `QUEUE_IDS`, `PRESENTER`, `vram::PAGES`, `sparse::STATE`, `LISTS`) and is never held across
+//!   D3D12 queue submissions, DXGI `Present`, or COM object drops. (`real::fence_completed` reads
+//!   the D3D12 fence value, taking only the leaf `real::EXTS` table for adopted fences.)
+//! * Flushing runs exclusively on the dedicated condvar-driven `ucl-defer-flush` worker thread
+//!   (spawned lazily on the first deferred wait; zero polling and zero sleeps on title threads),
+//!   so internal callers that invoke `native_queue_signal` while holding subsystem locks
+//!   (`vram::PAGES`, `sparse::STATE`, `present::PRESENTER`, etc.) only update `STATE` and notify
+//!   `FLUSH_CV` — never executing D3D12 submissions, `IDXGISwapChain3::Present`, or COM drops
+//!   inline under caller locks.
+//! * `SendQueue` references are released asynchronously via `present::drop_later`, so neither
+//!   callers nor `ucl-defer-flush` ever trigger synchronous `quiesce_queue` / cache invalidation.
+//! * While a queue `q` is present in `STATE.queues`, caller threads (holding `queue_submit::with(q)`)
+//!   never touch D3D12 directly on `q` — they only append to `q.ops`. At most one flusher (`q.flushing`)
+//!   drains ready prefix ops in strict FIFO order via `raw_native_queue_*_unlocked`, removing `q`
+//!   under `STATE` only after its last native D3D12 call has returned and `q.ops` is empty.
+
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::core::{IUnknown, Interface};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGISwapChain3, DXGI_PRESENT};
+
+/// Resolved process-wide policy state in [`ENABLED_STATE`].
+const STATE_UNINIT: u8 = 0;
+const STATE_OFF: u8 = 1;
+const STATE_ON: u8 = 2;
+
+/// Latched once in [`init_for_adapter`] when the D3D12 device is created so the hot path in
+/// [`enabled`] pays only two relaxed/acquire atomic loads without latching before the adapter is
+/// known.
+static ENABLED_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
+
+/// Threshold past which a continuously held deferred queue logs a one-time diagnostic (once per
+/// hold episode) so multi-second holds can be cross-referenced with cold PSO build timestamps.
+const LONG_HOLD_LOG_THRESHOLD: Duration = Duration::from_secs(5);
+
+/// Process shutdown flag set before `end_title` suspends other threads so `drain_gpu` never
+/// contends on `STATE` if a suspended thread owned it.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Set once `ucl-defer-flush` is spawned so off-path callers (`UCL_DEFER_UNSATISFIED_WAITS=0`)
+/// skip even the TLS check in [`wrapper_teardown_on_cl_release`].
+static FLUSHER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Number of queues currently present in `STATE.queues` (O(1) lock-free fast path).
+static HELD_QUEUE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of distinct PC command list pointers currently queued or executing inside a deferred
+/// `Execute` op (O(1) lock-free fast path for `is_list_deferred`).
+static DEFERRED_LIST_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Telemetry counters.
+static DEFERRED_WAITS: AtomicU64 = AtomicU64::new(0);
+static RELEASED_WAITS: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_OPS: AtomicU64 = AtomicU64::new(0);
+static FLUSHED_OPS: AtomicU64 = AtomicU64::new(0);
+static GPU_SIGNAL_NOTIFIES: AtomicU64 = AtomicU64::new(0);
+static CPU_SIGNAL_RELEASES: AtomicU64 = AtomicU64::new(0);
+static PRESENT_DROPS: AtomicU64 = AtomicU64::new(0);
+static RAW_LIST_WAITS: AtomicU64 = AtomicU64::new(0);
+static RAW_LIST_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Longest completed hold duration (in microseconds) observed in the current 2 s window and
+/// overall since process startup.
+static WINDOW_PEAK_HOLD_US: AtomicU64 = AtomicU64::new(0);
+static OVERALL_PEAK_HOLD_US: AtomicU64 = AtomicU64::new(0);
+/// Number of long-hold (`>= 5 s`) diagnostic lines emitted (at most once per hold episode).
+static LONG_HOLD_LOGS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// True on `ucl-defer-flush` while releasing deferred `ID3D12CommandList` references so
+    /// `real::cl_release` tears down any owning `title_list` wrapper even when deferral was
+    /// enabled only via a per-thread test guard on the submitting thread.
+    static DROPPING_DEFERRED_LISTS: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scoped per-thread override so unit tests exercise deferred_queue (and wake `ucl-defer-flush`,
+    /// which drains `STATE.queues` without consulting `enabled()`) without ever toggling deferral
+    /// on unrelated parallel test threads.
+    static TEST_THREAD_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+struct SendQueue(ID3D12CommandQueue);
+// SAFETY: `ID3D12CommandQueue` COM AddRef/Release is thread-safe; native queue calls on a held
+// queue are serialized exclusively by `QueueBacklog::flushing`.
+unsafe impl Send for SendQueue {}
+
+struct SendFence(ID3D12Fence);
+// SAFETY: `ID3D12Fence` COM methods (`GetCompletedValue`, `Signal`, AddRef/Release) are thread-safe.
+unsafe impl Send for SendFence {}
+
+struct SendCommandList(ID3D12CommandList);
+// SAFETY: Deferred command lists are closed and untouched until executed; AddRef/Release is atomic.
+unsafe impl Send for SendCommandList {}
+
+struct SendSwapChain(IDXGISwapChain3);
+// SAFETY: `present.rs` calls atomic `try_begin_present` before any DXGI access, preventing
+// concurrent `IDXGISwapChain3` use while a deferred `Present` is queued or executing.
+unsafe impl Send for SendSwapChain {}
+
+enum DeferredOp {
+    Wait {
+        fence: SendFence,
+        value: u64,
+        armed_at: Instant,
+        first_armed_at: Instant,
+        last_progress_at: Instant,
+        last_completions: u64,
+        held_cap_dumped: bool,
+        stuck_logged: bool,
+    },
+    Execute {
+        lists: Vec<SendCommandList>,
+        raw_ptrs: Vec<usize>,
+    },
+    Signal {
+        fence: SendFence,
+        value: u64,
+    },
+    Present {
+        sc: SendSwapChain,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LongHoldState {
+    started_at: Instant,
+    started_uptime_s: f64,
+    logged: bool,
+}
+
+impl LongHoldState {
+    fn new(started_at: Instant, started_uptime_s: f64) -> Self {
+        Self { started_at, started_uptime_s, logged: false }
+    }
+
+    /// Returns `Some(elapsed)` at most once per hold episode once `now - started_at >= threshold`.
+    fn check_trigger(&mut self, now: Instant, threshold: Duration) -> Option<Duration> {
+        if self.logged {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed >= threshold {
+            self.logged = true;
+            Some(elapsed)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LongHoldSnapshot {
+    q_raw: usize,
+    started_uptime_s: f64,
+    elapsed_ms: u128,
+    ops_len: usize,
+    wait_fence: usize,
+    wait_value: u64,
+    done: Option<u64>,
+    gpu_sub: u64,
+    title_held: Option<bool>,
+    flushing: bool,
+}
+
+fn format_long_hold_log(snap: &LongHoldSnapshot, qid: Option<usize>) -> String {
+    let q_label = match qid {
+        Some(id) => format!("q{id} ({:#x})", snap.q_raw),
+        None => format!("queue {:#x}", snap.q_raw),
+    };
+    let wait_s = if snap.wait_fence != 0 {
+        match snap.done {
+            Some(done) => format!(
+                "waiting on fence {:#x} >= {:#x} (done {done:#x}, gpu_sub {:#x})",
+                snap.wait_fence, snap.wait_value, snap.gpu_sub
+            ),
+            None => format!(
+                "last wait fence {:#x} >= {:#x}",
+                snap.wait_fence, snap.wait_value
+            ),
+        }
+    } else {
+        "no active wait".to_string()
+    };
+    let state_s = match (snap.title_held, snap.flushing) {
+        (Some(th), true) => format!("; flushing, title_held={th}"),
+        (Some(th), false) => format!("; title_held={th}"),
+        (None, true) => "; releasing".to_string(),
+        (None, false) => String::new(),
+    };
+    format!(
+        "D3D12.X: deferred-queue long hold (>= {} ms): {q_label} started at t={:.3}s, held {} ms ({} ops), {wait_s}{state_s}",
+        LONG_HOLD_LOG_THRESHOLD.as_millis(),
+        snap.started_uptime_s,
+        snap.elapsed_ms,
+        snap.ops_len,
+    )
+}
+
+fn emit_long_hold_log(snap: &LongHoldSnapshot, qid: Option<usize>) {
+    LONG_HOLD_LOGS.fetch_add(1, Ordering::Relaxed);
+    crate::xlog_warn!("{}", format_long_hold_log(snap, qid));
+}
+
+struct QueueBacklog {
+    queue: SendQueue,
+    flushing: bool,
+    ops: VecDeque<DeferredOp>,
+    queued_presents: usize,
+    hold: LongHoldState,
+    peak_ops: usize,
+    last_wait_fence: usize,
+    last_wait_value: u64,
+}
+
+impl QueueBacklog {
+    fn push_op(&mut self, op: DeferredOp) {
+        self.ops.push_back(op);
+        self.peak_ops = self.peak_ops.max(self.ops.len());
+    }
+
+    fn take_release_long_hold(&mut self, q_raw: usize, now: Instant) -> Option<LongHoldSnapshot> {
+        let elapsed = self.hold.check_trigger(now, LONG_HOLD_LOG_THRESHOLD)?;
+        Some(LongHoldSnapshot {
+            q_raw,
+            started_uptime_s: self.hold.started_uptime_s,
+            elapsed_ms: elapsed.as_millis(),
+            ops_len: self.peak_ops,
+            wait_fence: self.last_wait_fence,
+            wait_value: self.last_wait_value,
+            done: None,
+            gpu_sub: 0,
+            title_held: None,
+            flushing: true,
+        })
+    }
+}
+
+struct SubmittedFence {
+    /// Holds a strong COM reference while `max_val` is in flight so D3D12 cannot free and reuse
+    /// the raw pointer address for a fresh fence with a lower value.
+    fence: SendFence,
+    max_val: u64,
+}
+
+#[derive(Default)]
+struct DeferredState {
+    /// Driver-submitted watermark: raw `ID3D12Fence` pointer -> highest value whose native
+    /// `ID3D12CommandQueue::Signal` has returned `S_OK`. Pruned once `fence_completed >= max_val`.
+    gpu_submitted: HashMap<usize, SubmittedFence>,
+    /// Queues with pending deferred ops or actively draining on `ucl-defer-flush`.
+    queues: HashMap<usize, QueueBacklog>,
+    /// Raw PC command list pointer -> number of queued or currently-executing `DeferredOp::Execute`
+    /// batches referencing that list.
+    deferred_lists: HashMap<usize, usize>,
+    /// Raw queue pointer -> count of `DeferredOp::Present` currently inside `IDXGISwapChain3::Present`.
+    running_presents: HashMap<usize, usize>,
+}
+
+static STATE: LazyLock<Mutex<DeferredState>> = LazyLock::new(|| Mutex::new(DeferredState::default()));
+/// Signaled whenever at least one unflushed held queue becomes ready to drain (wakes `ucl-defer-flush`).
+static FLUSH_CV: LazyLock<Condvar> = LazyLock::new(Condvar::new);
+/// Signaled when a deferred command list finishes executing, a running `Present` returns, or a
+/// held queue finishes draining completely.
+static DONE_CV: LazyLock<Condvar> = LazyLock::new(Condvar::new);
+
+/// Release a `SendQueue` off the calling thread via `present::drop_later` so neither internal
+/// locked callers nor `ucl-defer-flush` ever run synchronous `quiesce_queue` / cache invalidation.
+fn drop_queue_later(q: SendQueue) {
+    super::present::drop_later(vec![q.0]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnableReason {
+    /// Explicit `UCL_DEFER_UNSATISFIED_WAITS` environment override (`0`/`1`).
+    EnvOverride,
+    /// Unset/empty env var on a non-PS5 adapter (default on).
+    DefaultNonPs5,
+    /// Unset/empty env var on the PS5 RADV-under-Wine adapter (default off).
+    DefaultPs5,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EnableDecision {
+    enabled: bool,
+    reason: EnableReason,
+}
+
+fn parse_env_override(env: Option<&str>) -> Option<bool> {
+    let raw = env.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw == "1" || raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("on") {
+        Some(true)
+    } else if raw == "0" || raw.eq_ignore_ascii_case("false") || raw.eq_ignore_ascii_case("off") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn decide_enabled(env: Option<&str>, ps5: bool) -> EnableDecision {
+    match parse_env_override(env) {
+        Some(enabled) => EnableDecision { enabled, reason: EnableReason::EnvOverride },
+        None if ps5 => EnableDecision { enabled: false, reason: EnableReason::DefaultPs5 },
+        None => EnableDecision { enabled: true, reason: EnableReason::DefaultNonPs5 },
+    }
+}
+
+/// Resolve `UCL_DEFER_UNSATISFIED_WAITS` for `(under_wine, adapter)` reusing
+/// [`super::vram::adapter_is_ps5`].
+fn decide_for_adapter(env: Option<&str>, under_wine: bool, adapter: &str) -> EnableDecision {
+    let ps5 = under_wine && super::vram::adapter_is_ps5(adapter);
+    decide_enabled(env, ps5)
+}
+
+fn format_startup_log(decision: EnableDecision, adapter: &str) -> String {
+    let adapter_s = if adapter.is_empty() { "unknown" } else { adapter };
+    match (decision.enabled, decision.reason) {
+        (true, EnableReason::EnvOverride) => format!(
+            "D3D12.X: UCL_DEFER_UNSATISFIED_WAITS=1 (env override; adapter '{adapter_s}') – unsatisfied GPU queue.Wait calls are held until their producer Signal is submitted"
+        ),
+        (false, EnableReason::EnvOverride) => format!(
+            "D3D12.X: UCL_DEFER_UNSATISFIED_WAITS=0 (env override; adapter '{adapter_s}') – deferred queue waits disabled"
+        ),
+        (true, EnableReason::DefaultNonPs5) => format!(
+            "D3D12.X: UCL_DEFER_UNSATISFIED_WAITS=1 (default on for non-PS5 adapter '{adapter_s}'; UCL_DEFER_UNSATISFIED_WAITS=0 disables) – unsatisfied GPU queue.Wait calls are held until their producer Signal is submitted"
+        ),
+        (false, EnableReason::DefaultPs5) => format!(
+            "D3D12.X: UCL_DEFER_UNSATISFIED_WAITS=0 (default off on PS5 adapter '{adapter_s}'; UCL_DEFER_UNSATISFIED_WAITS=1 enables) – deferred queue waits disabled"
+        ),
+        (true, EnableReason::DefaultPs5) | (false, EnableReason::DefaultNonPs5) => format!(
+            "D3D12.X: UCL_DEFER_UNSATISFIED_WAITS={} (adapter '{adapter_s}')",
+            u8::from(decision.enabled)
+        ),
+    }
+}
+
+/// Latch `UCL_DEFER_UNSATISFIED_WAITS` once the process-wide D3D12 adapter name is known and log
+/// the chosen setting and reason once at startup.
+pub(super) fn init_for_adapter(adapter: &str) {
+    let env = std::env::var("UCL_DEFER_UNSATISFIED_WAITS").ok();
+    let decision = decide_for_adapter(env.as_deref(), crate::util::under_wine(), adapter);
+    let next = if decision.enabled { STATE_ON } else { STATE_OFF };
+    if ENABLED_STATE
+        .compare_exchange(STATE_UNINIT, next, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        crate::xlog_info!("{}", format_startup_log(decision, adapter));
+    }
+}
+
+#[cold]
+fn explicit_env_override_before_init() -> bool {
+    static EXPLICIT_ENV: OnceLock<Option<bool>> = OnceLock::new();
+    (*EXPLICIT_ENV.get_or_init(|| {
+        parse_env_override(std::env::var("UCL_DEFER_UNSATISFIED_WAITS").ok().as_deref())
+    }))
+    .unwrap_or(false)
+}
+
+/// Whether `UCL_DEFER_UNSATISFIED_WAITS` is active: default on for non-PS5 adapters, default off
+/// on the PS5 RADV-under-Wine adapter (`vram::adapter_is_ps5`), with explicit `0`/`1` overriding
+/// both. Does not prematurely latch before [`init_for_adapter`] knows the adapter.
+#[inline]
+pub(crate) fn enabled() -> bool {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        if let Some(v) = TEST_THREAD_OVERRIDE.with(Cell::get) {
+            return v;
+        }
+    }
+    match ENABLED_STATE.load(Ordering::Acquire) {
+        STATE_ON => true,
+        STATE_OFF => false,
+        _ => explicit_env_override_before_init(),
+    }
+}
+
+/// Whether `real::cl_release` must check `title_list` primary->wrapper teardown on this thread.
+/// Always `false` when `UCL_DEFER_UNSATISFIED_WAITS=0`, preserving strict zero-extra-lock
+/// off-path parity on every PC command-list `Release` (including UCL's own lists).
+#[inline]
+pub(crate) fn wrapper_teardown_on_cl_release() -> bool {
+    enabled() || (FLUSHER_STARTED.load(Ordering::Acquire) && DROPPING_DEFERRED_LISTS.with(Cell::get))
+}
+
+fn with_deferred_list_drop<R>(f: impl FnOnce() -> R) -> R {
+    struct DropFlagGuard(bool);
+    impl Drop for DropFlagGuard {
+        fn drop(&mut self) {
+            DROPPING_DEFERRED_LISTS.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = DropFlagGuard(DROPPING_DEFERRED_LISTS.with(|c| c.replace(true)));
+    f()
+}
+
+fn record_hold_duration(dur: Duration) {
+    let us = dur.as_micros().min(u64::MAX as u128) as u64;
+    if us > 0 {
+        WINDOW_PEAK_HOLD_US.fetch_max(us, Ordering::Relaxed);
+        OVERALL_PEAK_HOLD_US.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
+/// Outcome of [`wait_list_executed`] on raw command-list reset paths (`cl_reset`,
+/// `reset_pc_inner`, and `kickoff_x` without a standby).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    /// List was not deferred (or deferral is disabled); no wait occurred.
+    NotDeferred,
+    /// List was deferred; caller blocked until `ucl-defer-flush` executed it.
+    Waited,
+    /// List was still deferred when `timeout` elapsed.
+    Timeout,
+}
+
+/// Disable deferral before `end_title` suspends other threads so shutdown `drain_gpu` never
+/// contends on a lock held by a suspended thread.
+pub(crate) fn begin_shutdown() {
+    SHUTDOWN.store(true, Ordering::Release);
+    FLUSH_CV.notify_all();
+    DONE_CV.notify_all();
+}
+
+/// Whether at least one queue currently has deferred work waiting or draining.
+#[inline]
+pub(crate) fn has_held_queues() -> bool {
+    HELD_QUEUE_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Whether `queue_raw` is currently held in the deferred queue table.
+pub(crate) fn is_queue_held(queue_raw: usize) -> bool {
+    if !enabled() || queue_raw == 0 || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.queues.contains_key(&queue_raw)
+}
+
+/// Wait up to `timeout` until `queue_raw` is no longer present in `STATE.queues`.
+/// Returns `true` if `queue_raw` is unheld.
+pub(crate) fn wait_queue_unheld(queue_raw: usize, timeout: Duration) -> bool {
+    if !enabled() || queue_raw == 0 || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    while s.queues.contains_key(&queue_raw) {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let (next, res) = DONE_CV.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
+        s = next;
+        if res.timed_out() && s.queues.contains_key(&queue_raw) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether PC command list `list_raw` is still sitting un-executed (or currently being submitted)
+/// inside a deferred `ExecuteCommandLists` batch.
+pub(crate) fn is_list_deferred(list_raw: usize) -> bool {
+    if !enabled() || list_raw == 0 || DEFERRED_LIST_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.deferred_lists.contains_key(&list_raw)
+}
+
+/// Wait up to `timeout` for a raw (unwrapped) PC command list to finish its deferred native
+/// `ExecuteCommandLists` before calling native `ID3D12GraphicsCommandList::Reset`.
+///
+/// Counts every actual deferred wait (once per call that observes `list_raw` deferred) and every
+/// timeout (`WaitOutcome::Timeout`) in lock-free telemetry atomics exposed on the 2 s status line.
+pub(crate) fn wait_list_executed(list_raw: usize, timeout: Duration) -> WaitOutcome {
+    if !enabled() || list_raw == 0 || DEFERRED_LIST_COUNT.load(Ordering::Acquire) == 0 {
+        return WaitOutcome::NotDeferred;
+    }
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.deferred_lists.contains_key(&list_raw) {
+        return WaitOutcome::NotDeferred;
+    }
+    RAW_LIST_WAITS.fetch_add(1, Ordering::Relaxed);
+    let deadline = Instant::now() + timeout;
+    while s.deferred_lists.contains_key(&list_raw) {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            RAW_LIST_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            return WaitOutcome::Timeout;
+        };
+        let (next, res) = DONE_CV.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
+        s = next;
+        if res.timed_out() && s.deferred_lists.contains_key(&list_raw) {
+            RAW_LIST_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            return WaitOutcome::Timeout;
+        }
+    }
+    WaitOutcome::Waited
+}
+
+/// Atomically wait for any actively executing deferred `Present` on `queue_raw` to return from
+/// DXGI and drop its swap-chain ref, then check under the same `STATE` lock whether another
+/// `Present` is still queued behind an unsatisfied wait on `queue_raw`.
+///
+/// Returns `true` iff no deferred `Present` is running or queued on `queue_raw` so the caller
+/// (holding `present::PRESENTER`) may safely touch `IDXGISwapChain3` without TOCTOU races or
+/// stale `GetCurrentBackBufferIndex()` queries. When returning `false`, records the dropped
+/// Present in `PRESENT_DROPS` for the 2 s status line.
+pub(crate) fn try_begin_present(queue_raw: usize) -> bool {
+    if !enabled() || queue_raw == 0 {
+        return true;
+    }
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if s.running_presents.get(&queue_raw).copied().unwrap_or(0) > 0 {
+            s = DONE_CV.wait(s).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let allowed = s.queues.get(&queue_raw).is_none_or(|b| b.queued_presents == 0);
+        if !allowed {
+            PRESENT_DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+        return allowed;
+    }
+}
+
+/// Cancel any still-queued `DeferredOp::Present` entries on `queue_raw` and wait for any running
+/// one to finish, releasing all `IDXGISwapChain3` clones before swap-chain replacement/destruction.
+pub(crate) fn cancel_queued_presents_and_wait(queue_raw: usize) {
+    if !enabled() || queue_raw == 0 {
+        return;
+    }
+    let dropped_sc: Vec<SendSwapChain> = {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if let Some(b) = s.queues.get_mut(&queue_raw) {
+            let mut kept = VecDeque::with_capacity(b.ops.len());
+            while let Some(op) = b.ops.pop_front() {
+                match op {
+                    DeferredOp::Present { sc } => out.push(sc),
+                    other => kept.push_back(other),
+                }
+            }
+            b.ops = kept;
+            b.queued_presents = 0;
+        }
+        out
+    };
+    drop(dropped_sc);
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    while s.running_presents.get(&queue_raw).copied().unwrap_or(0) > 0 {
+        s = DONE_CV.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Remove a fence from `gpu_submitted` (e.g. when a `Write64` cell discards its old fence).
+pub(crate) fn forget_fence(fence_raw: usize) {
+    if !enabled() || fence_raw == 0 {
+        return;
+    }
+    let removed = {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.gpu_submitted.remove(&fence_raw)
+    };
+    drop(removed);
+}
+
+/// Pure predicate deciding whether a `Wait(value)` may go to D3D12 immediately without deferral.
+#[inline]
+fn wait_is_satisfied(value: u64, submitted_max: u64, completed: u64) -> bool {
+    value == 0 || submitted_max >= value || completed >= value
+}
+
+fn is_wait_satisfied_locked(state: &DeferredState, fence: &ID3D12Fence, value: u64) -> bool {
+    if value == 0 {
+        return true;
+    }
+    let ptr = fence.as_raw() as usize;
+    let sub = state.gpu_submitted.get(&ptr).map_or(0, |e| e.max_val);
+    if sub >= value {
+        return true;
+    }
+    let done = unsafe { super::real::fence_completed(fence) };
+    wait_is_satisfied(value, sub, done)
+}
+
+fn is_front_ready_locked(state: &DeferredState, backlog: &QueueBacklog) -> bool {
+    match backlog.ops.front() {
+        None => true,
+        Some(DeferredOp::Wait { fence, value, .. }) => is_wait_satisfied_locked(state, &fence.0, *value),
+        Some(DeferredOp::Execute { .. } | DeferredOp::Signal { .. } | DeferredOp::Present { .. }) => true,
+    }
+}
+
+fn any_unflushed_queue_ready_locked(state: &DeferredState) -> bool {
+    state.queues.values().any(|b| !b.flushing && is_front_ready_locked(state, b))
+}
+
+fn push_op_locked(state: &mut DeferredState, queue: &ID3D12CommandQueue, op: DeferredOp) {
+    let q_raw = queue.as_raw() as usize;
+    let is_present = matches!(op, DeferredOp::Present { .. });
+    let (held_since, wait_info) = match &op {
+        DeferredOp::Wait { fence, value, first_armed_at, .. } => {
+            (*first_armed_at, Some((fence.0.as_raw() as usize, *value)))
+        }
+        _ => (Instant::now(), None),
+    };
+    let backlog = state.queues.entry(q_raw).or_insert_with(|| QueueBacklog {
+        queue: SendQueue(queue.clone()),
+        flushing: false,
+        ops: VecDeque::new(),
+        queued_presents: 0,
+        hold: LongHoldState::new(held_since, crate::log::uptime()),
+        peak_ops: 0,
+        last_wait_fence: 0,
+        last_wait_value: 0,
+    });
+    if let Some((f_ptr, f_val)) = wait_info {
+        if backlog.last_wait_fence == 0 {
+            backlog.last_wait_fence = f_ptr;
+            backlog.last_wait_value = f_val;
+        }
+    }
+    if is_present {
+        backlog.queued_presents += 1;
+    }
+    backlog.push_op(op);
+    HELD_QUEUE_COUNT.store(state.queues.len(), Ordering::Release);
+    DEFERRED_OPS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn record_gpu_signal_locked(
+    state: &mut DeferredState,
+    fence: &ID3D12Fence,
+    value: u64,
+    dropped_fences: &mut Vec<SendFence>,
+) -> bool {
+    if value == 0 {
+        return false;
+    }
+    let ptr = fence.as_raw() as usize;
+    let completed = unsafe { super::real::fence_completed(fence) };
+    if completed < value {
+        match state.gpu_submitted.entry(ptr) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if value > o.get().max_val {
+                    o.get_mut().max_val = value;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(SubmittedFence { fence: SendFence(fence.clone()), max_val: value });
+            }
+        }
+    } else if state.gpu_submitted.get(&ptr).is_some_and(|old| old.max_val <= value) {
+        if let Some(removed) = state.gpu_submitted.remove(&ptr) {
+            dropped_fences.push(removed.fence);
+        }
+    }
+    if state.gpu_submitted.len() >= 16 {
+        prune_completed_fences_locked(state, dropped_fences);
+    }
+    let ready = any_unflushed_queue_ready_locked(state);
+    if ready {
+        GPU_SIGNAL_NOTIFIES.fetch_add(1, Ordering::Relaxed);
+        FLUSH_CV.notify_one();
+    }
+    ready
+}
+
+fn prune_completed_fences_locked(state: &mut DeferredState, dropped_fences: &mut Vec<SendFence>) {
+    let done_keys: Vec<usize> = state
+        .gpu_submitted
+        .iter()
+        .filter_map(|(&k, e)| {
+            let done = unsafe { super::real::fence_completed(&e.fence.0) };
+            (done >= e.max_val).then_some(k)
+        })
+        .collect();
+    for k in done_keys {
+        if let Some(removed) = state.gpu_submitted.remove(&k) {
+            dropped_fences.push(removed.fence);
+        }
+    }
+}
+
+/// Lazily spawn the dedicated condvar-driven `ucl-defer-flush` thread on the first deferred wait.
+fn ensure_flusher_started() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        FLUSHER_STARTED.store(true, Ordering::Release);
+        let _ = std::thread::Builder::new()
+            .name("ucl-defer-flush".into())
+            .spawn(flusher_main);
+    });
+}
+
+fn flusher_main() {
+    loop {
+        if SHUTDOWN.load(Ordering::Acquire) {
+            return;
+        }
+        let next_queue: Option<(usize, SendQueue)> = {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if SHUTDOWN.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(q_raw) = s.queues.iter().find_map(|(&q_raw, b)| {
+                    (!b.flushing && is_front_ready_locked(&s, b)).then_some(q_raw)
+                }) {
+                    let b = s.queues.get_mut(&q_raw).unwrap();
+                    b.flushing = true;
+                    break Some((q_raw, SendQueue(b.queue.0.clone())));
+                }
+                s = FLUSH_CV.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if let Some((q_raw, q_holder)) = next_queue {
+            drain_single_queue(q_raw, &q_holder.0);
+            drop_queue_later(q_holder);
+        }
+    }
+}
+
+/// Whether `queue` and `fence` belong to the same `ID3D12Device`. Cross-device waits are invalid
+/// in D3D12 and must reach `native_wait` immediately so the driver returns its error instead of
+/// deferring forever. Called strictly outside `STATE`.
+unsafe fn same_device(queue: &ID3D12CommandQueue, fence: &ID3D12Fence) -> bool {
+    let mut q_dev: Option<ID3D12Device> = None;
+    let mut f_dev: Option<ID3D12Device> = None;
+    if queue.GetDevice(&mut q_dev).is_err() || fence.GetDevice(&mut f_dev).is_err() {
+        return false;
+    }
+    let (Some(q_dev), Some(f_dev)) = (q_dev, f_dev) else {
+        return false;
+    };
+    if q_dev.as_raw() == f_dev.as_raw() {
+        return true;
+    }
+    match (q_dev.cast::<IUnknown>(), f_dev.cast::<IUnknown>()) {
+        (Ok(a), Ok(b)) => a.as_raw() == b.as_raw(),
+        _ => false,
+    }
+}
+
+/// Submit a GPU `ID3D12CommandQueue::Wait(fence, value)` through the deferral layer.
+///
+/// Caller must already hold `queue`'s `queue_submit` lease. When disabled, runs `native_wait`
+/// directly with zero lock overhead. When enabled, atomically checks whether `queue` already has
+/// deferred work or whether `(fence, value)` is unsatisfied; if so, enqueues `DeferredOp::Wait`
+/// in strict FIFO order and returns `Ok(())`.
+pub(crate) unsafe fn submit_wait(
+    queue: &ID3D12CommandQueue,
+    fence: &ID3D12Fence,
+    value: u64,
+    native_wait: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if !enabled() {
+        return native_wait();
+    }
+    let q_raw = queue.as_raw() as usize;
+    let needs_defer = {
+        let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.queues.contains_key(&q_raw) || !is_wait_satisfied_locked(&s, fence, value)
+    };
+    if !needs_defer {
+        return native_wait();
+    }
+    if !same_device(queue, fence) {
+        return native_wait();
+    }
+    let deferred = {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let already_held = s.queues.contains_key(&q_raw);
+        if !already_held && is_wait_satisfied_locked(&s, fence, value) {
+            false
+        } else {
+            let now = Instant::now();
+            let completions = super::pso_async::compile_progress_snapshot();
+            let op = DeferredOp::Wait {
+                fence: SendFence(fence.clone()),
+                value,
+                armed_at: now,
+                first_armed_at: now,
+                last_progress_at: now,
+                last_completions: completions,
+                held_cap_dumped: false,
+                stuck_logged: false,
+            };
+            push_op_locked(&mut s, queue, op);
+            DEFERRED_WAITS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    };
+    if deferred {
+        ensure_flusher_started();
+        super::list_x::wake_sync_watchdog_for_deferred();
+        return Ok(());
+    }
+    native_wait()
+}
+
+/// Raw-pointer convenience wrapper around [`submit_wait`] for title `queue_dispatch` slot 15.
+pub(crate) unsafe fn submit_wait_raw(
+    queue_raw: *mut c_void,
+    fence_raw: *mut c_void,
+    value: u64,
+    native_wait: impl FnOnce() -> i32,
+) -> i32 {
+    if !enabled() {
+        return native_wait();
+    }
+    let (Some(q), Some(f)) = (ID3D12CommandQueue::from_raw_borrowed(&queue_raw), ID3D12Fence::from_raw_borrowed(&fence_raw)) else {
+        return native_wait();
+    };
+    match submit_wait(q, f, value, || windows::core::HRESULT(native_wait()).ok()) {
+        Ok(()) => 0,
+        Err(e) => e.code().0,
+    }
+}
+
+/// Submit an `ExecuteCommandLists` batch through the deferral layer.
+///
+/// Caller must already hold `queue_raw`'s `queue_submit` lease. When `queue_raw` has no deferred
+/// backlog, calls `native_exec` directly. When `queue_raw` is held, clones strong `ID3D12CommandList`
+/// refs and appends `DeferredOp::Execute` in exact FIFO order.
+pub(crate) unsafe fn submit_execute_raw(
+    queue_raw: *mut c_void,
+    lists: &[*mut c_void],
+    native_exec: impl FnOnce(),
+) {
+    if !enabled() || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 || lists.is_empty() {
+        native_exec();
+        return;
+    }
+    let q_raw = queue_raw as usize;
+    let deferred = {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if s.queues.contains_key(&q_raw) {
+            let mut cloned = Vec::with_capacity(lists.len());
+            let mut raw_ptrs = Vec::with_capacity(lists.len());
+            for &p in lists {
+                if let Some(cl) = ID3D12CommandList::from_raw_borrowed(&p) {
+                    cloned.push(SendCommandList(cl.clone()));
+                    raw_ptrs.push(p as usize);
+                }
+            }
+            if !cloned.is_empty() {
+                let backlog = s.queues.get_mut(&q_raw).unwrap();
+                backlog.push_op(DeferredOp::Execute {
+                    lists: cloned,
+                    raw_ptrs: raw_ptrs.clone(),
+                });
+                for ptr in raw_ptrs {
+                    *s.deferred_lists.entry(ptr).or_insert(0) += 1;
+                }
+                DEFERRED_LIST_COUNT.store(s.deferred_lists.len(), Ordering::Release);
+                DEFERRED_OPS.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if !deferred {
+        native_exec();
+    }
+}
+
+/// Typed convenience wrapper around [`submit_execute_raw`] for `real::native_queue_execute`.
+pub(crate) unsafe fn submit_execute(
+    queue: &ID3D12CommandQueue,
+    list: &ID3D12CommandList,
+    native_exec: impl FnOnce(),
+) {
+    submit_execute_raw(queue.as_raw(), &[list.as_raw()], native_exec);
+}
+
+/// Submit a GPU `ID3D12CommandQueue::Signal(fence, value)` through the deferral layer.
+///
+/// Caller must already hold `queue`'s `queue_submit` lease. If `queue` is held, appends
+/// `DeferredOp::Signal` in FIFO order without advancing `gpu_submitted` yet (so downstream waits
+/// on `fence` also defer cleanly). If `queue` is not held, runs `native_sig` and records
+/// `gpu_submitted`, notifying `ucl-defer-flush` immediately via `FLUSH_CV` (never running D3D12
+/// work or COM drops inline under any caller subsystem lock).
+pub(crate) unsafe fn submit_signal(
+    queue: &ID3D12CommandQueue,
+    fence: &ID3D12Fence,
+    value: u64,
+    native_sig: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if !enabled() {
+        return native_sig();
+    }
+    let q_raw = queue.as_raw() as usize;
+    if HELD_QUEUE_COUNT.load(Ordering::Acquire) > 0 {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(backlog) = s.queues.get_mut(&q_raw) {
+            backlog.push_op(DeferredOp::Signal {
+                fence: SendFence(fence.clone()),
+                value,
+            });
+            DEFERRED_OPS.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+    }
+    let res = native_sig();
+    if res.is_ok() {
+        note_gpu_signal_submitted(fence, value);
+    }
+    res
+}
+
+/// Raw-pointer convenience wrapper around [`submit_signal`] for title `Signal` / `SignalX`.
+pub(crate) unsafe fn submit_signal_raw(
+    queue_raw: *mut c_void,
+    fence_raw: *mut c_void,
+    value: u64,
+    native_sig: impl FnOnce() -> i32,
+) -> i32 {
+    if !enabled() {
+        return native_sig();
+    }
+    let (Some(q), Some(f)) = (ID3D12CommandQueue::from_raw_borrowed(&queue_raw), ID3D12Fence::from_raw_borrowed(&fence_raw)) else {
+        return native_sig();
+    };
+    match submit_signal(q, f, value, || windows::core::HRESULT(native_sig()).ok()) {
+        Ok(()) => 0,
+        Err(e) => e.code().0,
+    }
+}
+
+/// If `queue` is currently held, enqueue `DeferredOp::Present(sc)` in strict FIFO order right
+/// after `present.rs`'s backbuffer copy and fence signal, returning `true`. Otherwise returns
+/// `false` so the caller runs `sc.Present` directly outside the queue lease.
+///
+/// Caller must hold `queue`'s `queue_submit` lease (shared with the preceding copy/signal).
+pub(crate) fn enqueue_present_if_held(queue: &ID3D12CommandQueue, sc: &IDXGISwapChain3) -> bool {
+    if !enabled() || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let q_raw = queue.as_raw() as usize;
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(backlog) = s.queues.get_mut(&q_raw) {
+        backlog.push_op(DeferredOp::Present { sc: SendSwapChain(sc.clone()) });
+        backlog.queued_presents += 1;
+        DEFERRED_OPS.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Record that a native GPU `Signal(fence, value)` has returned `S_OK` from D3D12 and wake
+/// `ucl-defer-flush` if any held queue became ready.
+pub(crate) unsafe fn note_gpu_signal_submitted(fence: &ID3D12Fence, value: u64) {
+    if !enabled() || value == 0 {
+        return;
+    }
+    let mut dropped_fences = Vec::new();
+    {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = record_gpu_signal_locked(&mut s, fence, value, &mut dropped_fences);
+    }
+    drop(dropped_fences);
+}
+
+/// Record that a CPU `ID3D12Fence::Signal(value)` (title call, cycle-break, non-monotonic rescue,
+/// or watchdog release) has completed on `fence_raw` and immediately wake `ucl-defer-flush` if
+/// any held queue became ready.
+pub(crate) fn note_cpu_signal(fence_raw: usize, value: u64) {
+    if !enabled() || fence_raw == 0 || value == 0 {
+        return;
+    }
+    let mut dropped_fences = Vec::new();
+    {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if s.gpu_submitted.get(&fence_raw).is_some_and(|old| old.max_val <= value) {
+            if let Some(removed) = s.gpu_submitted.remove(&fence_raw) {
+                dropped_fences.push(removed.fence);
+            }
+        }
+        if any_unflushed_queue_ready_locked(&s) {
+            CPU_SIGNAL_RELEASES.fetch_add(1, Ordering::Relaxed);
+            FLUSH_CV.notify_one();
+        }
+    }
+    drop(dropped_fences);
+}
+
+fn drain_single_queue(q_raw: usize, queue: &ID3D12CommandQueue) {
+    struct QueueFlushGuard {
+        q_raw: usize,
+        armed: bool,
+    }
+    impl Drop for QueueFlushGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut removed_queue: Option<SendQueue> = None;
+                let mut long_hold: Option<LongHoldSnapshot> = None;
+                {
+                    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    let is_empty = s.queues.get(&self.q_raw).is_some_and(|b| b.ops.is_empty());
+                    if is_empty {
+                        if let Some(mut removed) = s.queues.remove(&self.q_raw) {
+                            let now = Instant::now();
+                            record_hold_duration(now.saturating_duration_since(removed.hold.started_at));
+                            long_hold = removed.take_release_long_hold(self.q_raw, now);
+                            HELD_QUEUE_COUNT.store(s.queues.len(), Ordering::Release);
+                            DONE_CV.notify_all();
+                            removed_queue = Some(removed.queue);
+                        }
+                    } else {
+                        if let Some(b) = s.queues.get_mut(&self.q_raw) {
+                            b.flushing = false;
+                        }
+                        if s.queues.get(&self.q_raw).is_some_and(|b| is_front_ready_locked(&s, b)) {
+                            FLUSH_CV.notify_one();
+                        }
+                    }
+                }
+                if let Some(snap) = long_hold {
+                    emit_long_hold_log(&snap, None);
+                }
+                if let Some(q) = removed_queue {
+                    drop_queue_later(q);
+                }
+            }
+        }
+    }
+    let mut q_guard = QueueFlushGuard { q_raw, armed: true };
+
+    loop {
+        let mut removed_queue: Option<SendQueue> = None;
+        let mut long_hold: Option<LongHoldSnapshot> = None;
+        let op: Option<DeferredOp> = {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let action = match s.queues.get(&q_raw) {
+                None => 0u8,
+                Some(b) if b.ops.is_empty() => 1u8,
+                Some(b) if is_front_ready_locked(&s, b) => 2u8,
+                Some(_) => 3u8,
+            };
+            match action {
+                0 => {
+                    q_guard.armed = false;
+                    return;
+                }
+                1 => {
+                    if let Some(mut removed) = s.queues.remove(&q_raw) {
+                        let now = Instant::now();
+                        record_hold_duration(now.saturating_duration_since(removed.hold.started_at));
+                        long_hold = removed.take_release_long_hold(q_raw, now);
+                        removed_queue = Some(removed.queue);
+                    }
+                    HELD_QUEUE_COUNT.store(s.queues.len(), Ordering::Release);
+                    DONE_CV.notify_all();
+                    q_guard.armed = false;
+                    None
+                }
+                2 => {
+                    let b = s.queues.get_mut(&q_raw).unwrap();
+                    let op = b.ops.pop_front().unwrap();
+                    match &op {
+                        DeferredOp::Wait { fence, value, .. } => {
+                            b.last_wait_fence = fence.0.as_raw() as usize;
+                            b.last_wait_value = *value;
+                        }
+                        DeferredOp::Present { .. } => {
+                            b.queued_presents = b.queued_presents.saturating_sub(1);
+                            *s.running_presents.entry(q_raw).or_insert(0) += 1;
+                        }
+                        _ => {}
+                    }
+                    Some(op)
+                }
+                _ => {
+                    if let Some(b) = s.queues.get_mut(&q_raw) {
+                        b.flushing = false;
+                    }
+                    q_guard.armed = false;
+                    None
+                }
+            }
+        };
+        if let Some(snap) = long_hold {
+            emit_long_hold_log(&snap, None);
+        }
+        if let Some(q) = removed_queue {
+            drop_queue_later(q);
+        }
+        let Some(op) = op else {
+            return;
+        };
+        execute_deferred_op(q_raw, queue, op);
+    }
+}
+
+fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp) {
+    match op {
+        DeferredOp::Wait { fence, value, first_armed_at, .. } => {
+            record_hold_duration(first_armed_at.elapsed());
+            let done = unsafe { super::real::fence_completed(&fence.0) };
+            if done < value {
+                if let Err(e) = unsafe { super::real::raw_native_queue_wait_unlocked(queue, &fence.0, value) } {
+                    static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
+                    let n = ERR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 4 || n.is_power_of_two() {
+                        crate::xlog_warn!(
+                            "D3D12.X: deferred queue.Wait({:#x}, {value:#x}) failed ({e}; #{n})",
+                            fence.0.as_raw() as usize
+                        );
+                    }
+                }
+            }
+            RELEASED_WAITS.fetch_add(1, Ordering::Relaxed);
+            FLUSHED_OPS.fetch_add(1, Ordering::Relaxed);
+            drop(fence);
+        }
+        DeferredOp::Execute { lists, raw_ptrs } => {
+            struct DeferredListsGuard {
+                raw_ptrs: Vec<usize>,
+            }
+            impl Drop for DeferredListsGuard {
+                fn drop(&mut self) {
+                    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    for &ptr in &self.raw_ptrs {
+                        if let Some(count) = s.deferred_lists.get_mut(&ptr) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                s.deferred_lists.remove(&ptr);
+                            }
+                        }
+                    }
+                    DEFERRED_LIST_COUNT.store(s.deferred_lists.len(), Ordering::Release);
+                    DONE_CV.notify_all();
+                }
+            }
+            let _lists_guard = DeferredListsGuard { raw_ptrs };
+            let raw: Vec<*mut c_void> = lists.iter().map(|l| l.0.as_raw()).collect();
+            unsafe {
+                let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
+                super::real::raw_native_queue_execute_unlocked(queue, &raw);
+            }
+            FLUSHED_OPS.fetch_add(1, Ordering::Relaxed);
+            with_deferred_list_drop(|| drop(lists));
+        }
+        DeferredOp::Signal { fence, value } => {
+            let res = unsafe { super::real::raw_native_queue_signal_unlocked(queue, &fence.0, value) };
+            FLUSHED_OPS.fetch_add(1, Ordering::Relaxed);
+            match res {
+                Ok(()) => {
+                    let mut dropped_fences = Vec::new();
+                    {
+                        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = record_gpu_signal_locked(&mut s, &fence.0, value, &mut dropped_fences);
+                    }
+                    drop(dropped_fences);
+                }
+                Err(e) => {
+                    static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
+                    let n = ERR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 4 || n.is_power_of_two() {
+                        crate::xlog_warn!(
+                            "D3D12.X: deferred queue.Signal({:#x}, {value:#x}) failed ({e}; #{n})",
+                            fence.0.as_raw() as usize
+                        );
+                    }
+                }
+            }
+            drop(fence);
+        }
+        DeferredOp::Present { sc } => {
+            struct RunningPresentGuard {
+                q_raw: usize,
+            }
+            impl Drop for RunningPresentGuard {
+                fn drop(&mut self) {
+                    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(count) = s.running_presents.get_mut(&self.q_raw) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            s.running_presents.remove(&self.q_raw);
+                        }
+                    }
+                    DONE_CV.notify_all();
+                }
+            }
+            let _present_guard = RunningPresentGuard { q_raw };
+            let res = unsafe {
+                let _in_driver = super::watch::in_driver(super::watch::Call::Present);
+                sc.0.Present(0, DXGI_PRESENT(0)).ok()
+            };
+            if let Err(e) = res {
+                static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
+                let n = ERR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || n.is_power_of_two() {
+                    crate::xlog_warn!("D3D12.X: deferred present failed ({e}; #{n})");
+                }
+            }
+            FLUSHED_OPS.fetch_add(1, Ordering::Relaxed);
+            // Release the `IDXGISwapChain3` clone BEFORE `RunningPresentGuard` notifies `DONE_CV`
+            // so swap-chain resize/replacement observes the dropped ref immediately.
+            drop(sc);
+        }
+    }
+}
+
+/// Diagnostic edges for `ucl-sync-watch` / `edges_of` / `log_sync_state`.
+/// Snapshots raw data under `STATE.try_lock()` and resolves `queue_id` strictly outside `STATE`.
+pub(crate) fn held_edges(queue_id: impl Fn(usize) -> usize) -> Vec<String> {
+    if !enabled() || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    enum FrontSnap {
+        Wait { ptr: usize, value: u64, done: u64, sub: u64, age_ms: u128 },
+        Execute(usize),
+        Signal(usize, u64),
+        Present,
+        Empty,
+    }
+    let snaps: Vec<(usize, usize, bool, FrontSnap)> = {
+        let Ok(s) = STATE.try_lock() else {
+            return vec!["(deferred queues locked)".into()];
+        };
+        s.queues
+            .iter()
+            .map(|(&q_raw, b)| {
+                let front = match b.ops.front() {
+                    Some(DeferredOp::Wait { fence, value, first_armed_at, .. }) => {
+                        let ptr = fence.0.as_raw() as usize;
+                        let sub = s.gpu_submitted.get(&ptr).map_or(0, |e| e.max_val);
+                        let done = unsafe { super::real::fence_completed(&fence.0) };
+                        FrontSnap::Wait { ptr, value: *value, done, sub, age_ms: first_armed_at.elapsed().as_millis() }
+                    }
+                    Some(DeferredOp::Execute { lists, .. }) => FrontSnap::Execute(lists.len()),
+                    Some(DeferredOp::Signal { fence, value }) => FrontSnap::Signal(fence.0.as_raw() as usize, *value),
+                    Some(DeferredOp::Present { .. }) => FrontSnap::Present,
+                    None => FrontSnap::Empty,
+                };
+                (q_raw, b.ops.len(), b.flushing, front)
+            })
+            .collect()
+    };
+    let mut rows = Vec::with_capacity(snaps.len());
+    for (q_raw, ops_len, flushing, front) in snaps {
+        let qid = queue_id(q_raw);
+        let front_s = match front {
+            FrontSnap::Wait { ptr, value, done, sub, age_ms } => {
+                format!("front Wait fence {ptr:#x} >= {value:#x} (done {done:#x}, gpu_sub {sub:#x}, {age_ms} ms)")
+            }
+            FrontSnap::Execute(n) => format!("front Execute ({n} lists)"),
+            FrontSnap::Signal(ptr, v) => format!("front Signal {ptr:#x} = {v:#x}"),
+            FrontSnap::Present => "front Present".into(),
+            FrontSnap::Empty => "draining".into(),
+        };
+        rows.push(format!(
+            "q{qid} deferred ({ops_len} ops{}, {front_s})",
+            if flushing { ", flushing" } else { "" }
+        ));
+    }
+    rows.sort();
+    rows
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredWaitStep {
+    dump_held_cap: bool,
+    stuck: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deferred_wait_watchdog_step(
+    armed_at: &mut Instant,
+    first_armed_at: Instant,
+    last_progress_at: &mut Instant,
+    last_completions: &mut u64,
+    held_cap_dumped: &mut bool,
+    stuck_logged: &mut bool,
+    held: bool,
+    now: Instant,
+    timeout: Duration,
+    held_cap: Duration,
+    held_ceiling: Duration,
+    completions: u64,
+) -> DeferredWaitStep {
+    let mut dump_held_cap = false;
+    if held {
+        if completions > *last_completions {
+            *last_completions = completions;
+            *last_progress_at = now;
+        }
+        if now.saturating_duration_since(*last_progress_at) < held_cap
+            && now.saturating_duration_since(first_armed_at) < held_ceiling
+        {
+            *armed_at = now;
+            return DeferredWaitStep { dump_held_cap: false, stuck: false };
+        } else if !*held_cap_dumped {
+            *held_cap_dumped = true;
+            dump_held_cap = true;
+        }
+    }
+    let stuck = if !*stuck_logged && now.saturating_duration_since(*armed_at) >= timeout {
+        *stuck_logged = true;
+        true
+    } else {
+        false
+    };
+    DeferredWaitStep { dump_held_cap, stuck }
+}
+
+/// Called periodically by `ucl-sync-watch` to wake `ucl-defer-flush` for any held queue whose
+/// front became ready (including externally completed fences, `gpu_submitted` watermarks, or
+/// non-`Wait`/empty fronts), to emit a one-time diagnostic once any hold passes
+/// [`LONG_HOLD_LOG_THRESHOLD`] (even when `title_held` is true), and to report held queues stuck
+/// past `timeout` (respecting `title_held` while compile completions keep advancing within
+/// `held_cap`, up to `held_ceiling`). Resolves `queue_id` and logs strictly outside `STATE`.
+pub(crate) fn poll_watchdog(
+    timeout: Duration,
+    held: bool,
+    held_cap: Duration,
+    held_ceiling: Duration,
+    completions: u64,
+    queue_id: impl Fn(usize) -> usize,
+    edges_summary: impl FnOnce() -> String,
+) {
+    poll_watchdog_at(
+        Instant::now(),
+        timeout,
+        held,
+        held_cap,
+        held_ceiling,
+        completions,
+        queue_id,
+        edges_summary,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_watchdog_at(
+    now: Instant,
+    timeout: Duration,
+    held: bool,
+    held_cap: Duration,
+    held_ceiling: Duration,
+    completions: u64,
+    queue_id: impl Fn(usize) -> usize,
+    edges_summary: impl FnOnce() -> String,
+) {
+    if !enabled() || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    type WaitSnap = (usize, u128, usize, usize, u64, u64);
+    let (long_holds, held_cap_snaps, stuck_snaps): (Vec<LongHoldSnapshot>, Vec<WaitSnap>, Vec<WaitSnap>) = {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let ready_keys: Vec<usize> = s
+            .queues
+            .iter()
+            .filter_map(|(&q_raw, b)| (!b.flushing && is_front_ready_locked(&s, b)).then_some(q_raw))
+            .collect();
+        if !ready_keys.is_empty() {
+            FLUSH_CV.notify_one();
+        }
+        let mut long_holds = Vec::new();
+        let mut held_cap_snaps = Vec::new();
+        let mut stuck = Vec::new();
+        let DeferredState { ref mut queues, ref gpu_submitted, .. } = *s;
+        for (&q_raw, b) in queues.iter_mut() {
+            if let Some(elapsed) = b.hold.check_trigger(now, LONG_HOLD_LOG_THRESHOLD) {
+                let (wait_fence, wait_value, done, gpu_sub) = match b.ops.front() {
+                    Some(DeferredOp::Wait { fence, value, .. }) => {
+                        let ptr = fence.0.as_raw() as usize;
+                        let done = unsafe { super::real::fence_completed(&fence.0) };
+                        let sub = gpu_submitted.get(&ptr).map_or(0, |e| e.max_val);
+                        (ptr, *value, Some(done), sub)
+                    }
+                    _ => (b.last_wait_fence, b.last_wait_value, None, 0),
+                };
+                long_holds.push(LongHoldSnapshot {
+                    q_raw,
+                    started_uptime_s: b.hold.started_uptime_s,
+                    elapsed_ms: elapsed.as_millis(),
+                    ops_len: b.ops.len(),
+                    wait_fence,
+                    wait_value,
+                    done,
+                    gpu_sub,
+                    title_held: Some(held),
+                    flushing: b.flushing,
+                });
+            }
+            if b.flushing || ready_keys.contains(&q_raw) {
+                continue;
+            }
+            let ops_len = b.ops.len();
+            if let Some(DeferredOp::Wait {
+                fence,
+                value,
+                armed_at,
+                first_armed_at,
+                last_progress_at,
+                last_completions,
+                held_cap_dumped,
+                stuck_logged,
+            }) = b.ops.front_mut()
+            {
+                let step = deferred_wait_watchdog_step(
+                    armed_at,
+                    *first_armed_at,
+                    last_progress_at,
+                    last_completions,
+                    held_cap_dumped,
+                    stuck_logged,
+                    held,
+                    now,
+                    timeout,
+                    held_cap,
+                    held_ceiling,
+                    completions,
+                );
+                if step.dump_held_cap || step.stuck {
+                    let ptr = fence.0.as_raw() as usize;
+                    let done = unsafe { super::real::fence_completed(&fence.0) };
+                    let snap = (
+                        q_raw,
+                        now.saturating_duration_since(*first_armed_at).as_millis(),
+                        ops_len,
+                        ptr,
+                        *value,
+                        done,
+                    );
+                    if step.dump_held_cap {
+                        held_cap_snaps.push(snap);
+                    }
+                    if step.stuck {
+                        stuck.push(snap);
+                    }
+                }
+            }
+        }
+        (long_holds, held_cap_snaps, stuck)
+    };
+    for snap in long_holds {
+        let qid = queue_id(snap.q_raw);
+        emit_long_hold_log(&snap, Some(qid));
+    }
+    if !held_cap_snaps.is_empty() || !stuck_snaps.is_empty() {
+        let edges = edges_summary();
+        let compiles = super::pso_async::watchdog_compile_summary();
+        for (q_raw, age_ms, ops_len, ptr, value, done) in held_cap_snaps {
+            crate::xlog_warn!(
+                "D3D12.X: deferred GPU queue wait held past {} ms no-progress cap / {} ms ceiling (stopping armed_at reset): q{} held {age_ms} ms ({ops_len} ops) waiting on fence {ptr:#x} >= {value:#x} (done {done:#x}); wait edges: {edges}; compiles: {compiles}",
+                held_cap.as_millis(),
+                held_ceiling.as_millis(),
+                queue_id(q_raw),
+            );
+        }
+        for (q_raw, age_ms, ops_len, ptr, value, done) in stuck_snaps {
+            crate::xlog_warn!(
+                "D3D12.X: deferred GPU queue wait stuck past {} ms: q{} held {age_ms} ms ({ops_len} ops) waiting on fence {ptr:#x} >= {value:#x} (done {done:#x}); wait edges: {edges}; compiles: {compiles}",
+                timeout.as_millis(),
+                queue_id(q_raw),
+            );
+        }
+    }
+}
+
+/// Snapshot of monotonic telemetry counters for 2 s status-line delta reporting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TelemetrySnapshot {
+    deferred_waits: u64,
+    released_waits: u64,
+    deferred_ops: u64,
+    flushed_ops: u64,
+    gpu_notifies: u64,
+    cpu_releases: u64,
+    present_drops: u64,
+    raw_list_waits: u64,
+    raw_list_wait_timeouts: u64,
+}
+
+impl TelemetrySnapshot {
+    const ZERO: Self = Self {
+        deferred_waits: 0,
+        released_waits: 0,
+        deferred_ops: 0,
+        flushed_ops: 0,
+        gpu_notifies: 0,
+        cpu_releases: 0,
+        present_drops: 0,
+        raw_list_waits: 0,
+        raw_list_wait_timeouts: 0,
+    };
+
+    fn load() -> Self {
+        Self {
+            deferred_waits: DEFERRED_WAITS.load(Ordering::Relaxed),
+            released_waits: RELEASED_WAITS.load(Ordering::Relaxed),
+            deferred_ops: DEFERRED_OPS.load(Ordering::Relaxed),
+            flushed_ops: FLUSHED_OPS.load(Ordering::Relaxed),
+            gpu_notifies: GPU_SIGNAL_NOTIFIES.load(Ordering::Relaxed),
+            cpu_releases: CPU_SIGNAL_RELEASES.load(Ordering::Relaxed),
+            present_drops: PRESENT_DROPS.load(Ordering::Relaxed),
+            raw_list_waits: RAW_LIST_WAITS.load(Ordering::Relaxed),
+            raw_list_wait_timeouts: RAW_LIST_WAIT_TIMEOUTS.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Per-window delta tracker for the 2 s status line.
+struct StatusTracker {
+    prev: TelemetrySnapshot,
+    peak_hold_overall: Duration,
+}
+
+impl StatusTracker {
+    const fn new() -> Self {
+        Self {
+            prev: TelemetrySnapshot::ZERO,
+            peak_hold_overall: Duration::ZERO,
+        }
+    }
+
+    fn sample(
+        &mut self,
+        cur: TelemetrySnapshot,
+        held_now: usize,
+        active_oldest_hold: Duration,
+        window_completed_peak_hold: Duration,
+    ) -> Option<String> {
+        let d_waits = cur.deferred_waits.saturating_sub(self.prev.deferred_waits);
+        let d_released = cur.released_waits.saturating_sub(self.prev.released_waits);
+        let d_ops = cur.deferred_ops.saturating_sub(self.prev.deferred_ops);
+        let d_flushed = cur.flushed_ops.saturating_sub(self.prev.flushed_ops);
+        let d_gpu_notifies = cur.gpu_notifies.saturating_sub(self.prev.gpu_notifies);
+        let d_cpu_releases = cur.cpu_releases.saturating_sub(self.prev.cpu_releases);
+        let d_present_drops = cur.present_drops.saturating_sub(self.prev.present_drops);
+        let d_raw_waits = cur.raw_list_waits.saturating_sub(self.prev.raw_list_waits);
+        let d_raw_timeouts = cur.raw_list_wait_timeouts.saturating_sub(self.prev.raw_list_wait_timeouts);
+
+        let window_peak_hold = window_completed_peak_hold.max(active_oldest_hold);
+        if window_peak_hold > self.peak_hold_overall {
+            self.peak_hold_overall = window_peak_hold;
+        }
+        self.prev = cur;
+
+        let has_activity = held_now > 0
+            || d_waits > 0
+            || d_released > 0
+            || d_ops > 0
+            || d_flushed > 0
+            || d_gpu_notifies > 0
+            || d_cpu_releases > 0
+            || d_present_drops > 0
+            || d_raw_waits > 0
+            || d_raw_timeouts > 0
+            || !window_peak_hold.is_zero();
+        if !has_activity {
+            return None;
+        }
+
+        Some(format!(
+            "D3D12.X: deferred-queue (2 s): waits +{d_waits} ({}) held / +{d_released} ({}) released, ops +{d_ops} ({}) deferred / +{d_flushed} ({}) flushed, wakes +{d_gpu_notifies} ({}) gpu / +{d_cpu_releases} ({}) cpu; held now {held_now} (oldest {} ms, peak {} ms window / {} ms max); presents dropped +{d_present_drops} ({}); raw list waits +{d_raw_waits} ({}) (+{d_raw_timeouts} ({}) timeout)",
+            cur.deferred_waits,
+            cur.released_waits,
+            cur.deferred_ops,
+            cur.flushed_ops,
+            cur.gpu_notifies,
+            cur.cpu_releases,
+            active_oldest_hold.as_millis(),
+            window_peak_hold.as_millis(),
+            self.peak_hold_overall.as_millis(),
+            cur.present_drops,
+            cur.raw_list_waits,
+            cur.raw_list_wait_timeouts,
+        ))
+    }
+}
+
+/// Strict leaf lock for 2 s status-line delta rollover (never nested with `STATE` or any
+/// subsystem lock).
+static STATUS_TRACKER: Mutex<StatusTracker> = Mutex::new(StatusTracker::new());
+
+fn live_held_state(now: Instant) -> (usize, Duration) {
+    if HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
+        return (0, Duration::ZERO);
+    }
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let held_now = s.queues.len();
+    let oldest = s
+        .queues
+        .values()
+        .map(|b| now.saturating_duration_since(b.hold.started_at))
+        .max()
+        .unwrap_or(Duration::ZERO);
+    (held_now, oldest)
+}
+
+/// 2-second status line reporting deferred-queue deltas, cumulative totals, live held-queue count
+/// and longest hold duration, dropped Presents (`try_begin_present == false`), and raw-path
+/// `wait_list_executed` waits/timeouts.
+///
+/// Returns `None` when `UCL_DEFER_UNSATISFIED_WAITS=0` or when no queues are held and no activity
+/// occurred during this window. Never acquires `PRESENTER`, `vram::PAGES`, `sparse::STATE`, or
+/// any non-leaf lock.
+pub(crate) fn status_line() -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    let now = Instant::now();
+    let (held_now, active_oldest_hold) = live_held_state(now);
+    let active_oldest_us = active_oldest_hold.as_micros().min(u64::MAX as u128) as u64;
+    if active_oldest_us > 0 {
+        OVERALL_PEAK_HOLD_US.fetch_max(active_oldest_us, Ordering::Relaxed);
+    }
+    // Keep window peak reset and counter snapshot strictly serialized under the leaf
+    // `STATUS_TRACKER` lock (after `live_held_state` has already released `STATE`).
+    let mut tracker = STATUS_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    let window_completed_peak_us = WINDOW_PEAK_HOLD_US.swap(0, Ordering::AcqRel);
+    let snap = TelemetrySnapshot::load();
+    tracker.sample(
+        snap,
+        held_now,
+        active_oldest_hold,
+        Duration::from_micros(window_completed_peak_us),
+    )
+}
+
+/// Diagnostic summary counters for status/sync logs.
+pub(crate) fn stats_summary() -> String {
+    if !enabled() {
+        return "off".into();
+    }
+    format!(
+        "held_queues={}, deferred_waits={}, released_waits={}, deferred_ops={}, flushed_ops={}, gpu_notifies={}, cpu_releases={}, peak_hold_ms={}, present_drops={}, raw_list_waits={}, raw_list_timeouts={}",
+        HELD_QUEUE_COUNT.load(Ordering::Relaxed),
+        DEFERRED_WAITS.load(Ordering::Relaxed),
+        RELEASED_WAITS.load(Ordering::Relaxed),
+        DEFERRED_OPS.load(Ordering::Relaxed),
+        FLUSHED_OPS.load(Ordering::Relaxed),
+        GPU_SIGNAL_NOTIFIES.load(Ordering::Relaxed),
+        CPU_SIGNAL_RELEASES.load(Ordering::Relaxed),
+        OVERALL_PEAK_HOLD_US.load(Ordering::Relaxed) / 1000,
+        PRESENT_DROPS.load(Ordering::Relaxed),
+        RAW_LIST_WAITS.load(Ordering::Relaxed),
+        RAW_LIST_WAIT_TIMEOUTS.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+
+    /// Scoped per-thread override (`enable` / `disable`) so `deferred_queue` tests never mutate
+    /// deferral state on unrelated parallel test threads. Spawned helper threads inside a test
+    /// that call `deferred_queue` entry points take their own `ThreadEnableGuard::enable()`;
+    /// `ucl-defer-flush` drains any queued backlog without consulting `enabled()`.
+    pub(crate) struct ThreadEnableGuard(Option<bool>);
+
+    impl ThreadEnableGuard {
+        pub(crate) fn enable() -> Self {
+            let prev = TEST_THREAD_OVERRIDE.with(|c| c.replace(Some(true)));
+            Self(prev)
+        }
+
+        pub(crate) fn disable() -> Self {
+            let prev = TEST_THREAD_OVERRIDE.with(|c| c.replace(Some(false)));
+            Self(prev)
+        }
+    }
+
+    impl Drop for ThreadEnableGuard {
+        fn drop(&mut self) {
+            TEST_THREAD_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn queued_op_count(queue_raw: usize) -> usize {
+        let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.queues.get(&queue_raw).map_or(0, |b| b.ops.len())
+    }
+
+    pub(crate) fn has_queued_present(queue_raw: usize) -> bool {
+        let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.queues.get(&queue_raw).is_some_and(|b| b.queued_presents > 0)
+    }
+
+    pub(crate) fn set_queued_presents(queue_raw: usize, count: usize) {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = s.queues.get_mut(&queue_raw) {
+            b.queued_presents = count;
+        }
+    }
+
+    /// Scoped RAII guard inserting a synthetic raw list address into `STATE.deferred_lists`
+    /// so unit tests can exercise `wait_list_executed` wait/timeout telemetry without GPU work.
+    pub(crate) struct DeferredListGuard {
+        list_raw: usize,
+        armed: bool,
+    }
+
+    impl DeferredListGuard {
+        pub(crate) fn insert(list_raw: usize) -> Self {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *s.deferred_lists.entry(list_raw).or_insert(0) += 1;
+            DEFERRED_LIST_COUNT.store(s.deferred_lists.len(), Ordering::Release);
+            Self { list_raw, armed: true }
+        }
+
+        pub(crate) fn release(mut self) {
+            self.clear();
+        }
+
+        fn clear(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.armed = false;
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = s.deferred_lists.get_mut(&self.list_raw) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    s.deferred_lists.remove(&self.list_raw);
+                }
+            }
+            DEFERRED_LIST_COUNT.store(s.deferred_lists.len(), Ordering::Release);
+            DONE_CV.notify_all();
+        }
+    }
+
+    impl Drop for DeferredListGuard {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    pub(crate) fn prune_completed() {
+        let mut dropped = Vec::new();
+        {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            prune_completed_fences_locked(&mut s, &mut dropped);
+        }
+        drop(dropped);
+    }
+
+    pub(crate) fn forget_queue(queue_raw: usize) {
+        let removed = {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let r = s.queues.remove(&queue_raw);
+            HELD_QUEUE_COUNT.store(s.queues.len(), Ordering::Release);
+            DONE_CV.notify_all();
+            r
+        };
+        if let Some(b) = removed {
+            drop_queue_later(b.queue);
+            with_deferred_list_drop(|| drop(b.ops));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

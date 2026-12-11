@@ -1,0 +1,382 @@
+//! Graphics pipelines: CreateGraphicsPipelineState and the build from console shaders.
+use super::*;
+
+pub(super) struct GraphicsPsoBuild {
+    pub(super) hr: HRESULT,
+    pub(super) built_in_driver: std::time::Duration,
+    pub(super) reused: bool,
+    pub(super) cache_eligible: bool,
+}
+
+pub(super) fn create_graphics_pso_cached(
+    copy: &mut D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    cached: Option<&[u8]>,
+    rect_gs: bool,
+    mut on_stale_cache: impl FnMut(HRESULT),
+    mut run: impl FnMut(&str, bool, &mut dyn FnMut() -> HRESULT) -> (HRESULT, std::time::Duration),
+    mut create: impl FnMut(&D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> HRESULT,
+) -> GraphicsPsoBuild {
+    if let Some(b) = cached {
+        copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr() as *const c_void, CachedBlobSizeInBytes: b.len() };
+        // Do not strip `rect_gs` while a cached blob is still attached: a stale blob must be
+        // discarded first so the uncached retry compiles with `copy.GS` intact.
+        let (hr, in_driver) = run("graphics", true, &mut || create(copy));
+        if hr >= 0 {
+            return GraphicsPsoBuild { hr, built_in_driver: in_driver, reused: true, cache_eligible: false };
+        }
+        on_stale_cache(hr);
+        copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+        let (retried, took) = run("graphics retry", false, &mut || retry_without_rect_gs(copy, rect_gs, &mut create));
+        let dropped_rect_gs = rect_gs && copy.GS.pShaderBytecode.is_null();
+        return GraphicsPsoBuild {
+            hr: retried,
+            built_in_driver: took,
+            reused: false,
+            cache_eligible: retried >= 0 && !dropped_rect_gs,
+        };
+    }
+    let (hr, in_driver) = run("graphics", false, &mut || retry_without_rect_gs(copy, rect_gs, &mut create));
+    let dropped_rect_gs = rect_gs && copy.GS.pShaderBytecode.is_null();
+    GraphicsPsoBuild {
+        hr,
+        built_in_driver: in_driver,
+        reused: false,
+        cache_eligible: hr >= 0 && !dropped_rect_gs,
+    }
+}
+
+pub(super) unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, cacheable: bool) -> Option<HRESULT> {
+    with_switch_fallback(|| translated_graphics_pso_once(this, f, desc, riid, ppv, cacheable, false))
+}
+
+pub(super) unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, cacheable: bool, depth_bounds: bool) -> Option<HRESULT> {
+    use crate::gpu::recomp::pso::{console_to_dxil_for, is_console, Stage};
+    if !crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>()) {
+        return None;
+    }
+    let d = &*(desc as *const D3D12_GRAPHICS_PIPELINE_STATE_DESC);
+    let vs = shader_bytes(&d.VS)?;
+    if !is_console(vs) {
+        return None;
+    }
+    if shader_bytes(&d.HS).is_some() || shader_bytes(&d.DS).is_some() {
+        note_translation_error("PSO with HS/DS – not supported yet".into());
+        return None;
+    }
+    // made when first used (`pso_async::lazy`): not even translated now (covers both VS+PS and GS)
+    if super::super::pso_async::lazy() && crate::gpu::recomp::dxc::defer() {
+        return None;
+    }
+    if let Some(gs) = shader_bytes(&d.GS).filter(|g| is_console(g)) {
+        let _ = f;
+        return Some(translated_gs_pso(this, d, vs, gs, riid, ppv));
+    }
+    // a GPU that can run 32-lane waves may run a wave64 VS / PS in waves of 32 (the driver
+    // picks; RDNA2 does for pixel shaders): the lanes 32..63 it reads come from `upper_lanes`
+    // (split_wave64)
+    let split = graphics_wave32(this);
+    super::gfx_export_audit::audit_console_vs(vs);
+    let vs_started = std::time::Instant::now();
+    let vs_c = match console_to_dxil_for(vs, Stage::Vertex, 0, split) {
+        Ok(b) => b,
+        Err(e) => {
+            note_translation_error(format!("VS: {e}"));
+            return None;
+        }
+    };
+    let mut samplers = vs_c.samplers;
+    let vs_samplers = samplers.len();
+    let vs_dxil = vs_c.dxil;
+    let ps_started = std::time::Instant::now();
+    let vs_took = ps_started - vs_started;
+    let rt32 = rt32_mask_d3d12(d.NumRenderTargets, &d.RTVFormats);
+    let ps_dxil = match shader_bytes(&d.PS) {
+        Some(p) if is_console(p) => {
+            super::gfx_export_audit::audit_console_ps(p, d.NumRenderTargets, &d.RTVFormats);
+            match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, 0, split, rt32) {
+                Ok(b) => {
+                    samplers.extend(b.samplers);
+                    Some(b.dxil)
+                }
+                Err(e) => {
+                    note_translation_error(format!("PS: {e}"));
+                    return None;
+                }
+            }
+        }
+        Some(p) => Some(p.to_vec()),
+        None => None,
+    };
+    let ps_took = ps_started.elapsed();
+    let rs = abi_rs_for_stages(this, &samplers, vs_samplers)?;
+    let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(d);
+    copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
+    copy.VS = bytecode(&vs_dxil);
+    copy.PS = ps_dxil.as_deref().map(bytecode).unwrap_or_default();
+    copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+    // a rect list pipeline: the fourth corner of each rect comes from a generated GS; without
+    // it each rect is drawn as the triangle of its three vertices
+    let rect_gs = if d.PrimitiveTopologyType.0 == RECT_LIST_TYPE && copy.GS.pShaderBytecode.is_null() {
+        rect_list_gs(vs, shader_bytes(&d.PS)).map_err(|e| note_translation_error(format!("rect list drawn as triangles: {e}"))).ok()
+    } else {
+        None
+    };
+    if let Some(gs) = &rect_gs {
+        copy.GS = bytecode(gs);
+    }
+    pc_topology_type(&mut copy);
+    let ps_hash = shader_bytes(&d.PS).map_or(0, crate::gpu::shader::fnv64);
+    if debug_pso_switch("UCL_DEBUG_NO_STENCIL", ps_hash) {
+        copy.DepthStencilState.StencilEnable = false.into();
+    }
+    if debug_pso_switch("UCL_DEBUG_NO_CULL", ps_hash) {
+        copy.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    }
+    let final_gs = shader_bytes(&copy.GS);
+    let bytes = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len) + final_gs.map_or(0, <[u8]>::len);
+    let disk_key = depth_bounds_key(graphics_blob_key(&copy, &vs_dxil, ps_dxil.as_deref(), final_gs, &samplers), depth_bounds);
+    let gkey = (disk_key.0, disk_key.1, rs as usize);
+    let cacheable = graphics_blob_cacheable(cacheable, &copy, final_gs.is_some());
+    let library_name = driver_cache::graphics_name(disk_key.0, disk_key.1);
+    let library_pso = if !cacheable || ppv.is_null() {
+        None
+    } else if depth_bounds {
+        let stream = depth_bounds_stream(&copy);
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as _ };
+        crate::shaders::pipeline_library::load_stream(&library_name, &desc)
+    } else {
+        crate::shaders::pipeline_library::load_graphics(&library_name, &copy)
+    };
+    let origin = driver_cache::current_blob_origin();
+    let scope = driver_cache_scope(this);
+    let mut cached = (cacheable && library_pso.is_none()).then(|| graphics_blob(gkey)).flatten();
+    // (no file without a known host/runtime/adapter/driver scope; the root signature's memory
+    // windows are not in the description)
+    let disk = cacheable.then(|| {
+        driver_cache::graphics_path_for_scope(disk_key, scope, crate::gpu::recomp::pso::mem_windows())
+    }).flatten();
+    let from_disk = cacheable && library_pso.is_none() && cached.is_none();
+    let mut loaded = None;
+    if from_disk {
+        loaded = disk.as_deref().and_then(|p| driver_cache::load_scoped(p, scope));
+        cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
+    }
+    if from_disk && cached.is_none() {
+        driver_cache::note_cold_miss(origin);
+    }
+    let rejected_generation = cached.clone();
+    // (for the driver compile log of this pipeline only)
+    GRAPHICS_STAGES.with(|s| s.set(Some((vs_took, ps_took))));
+    let mem_start = cached.is_some().then(memory_avail_mb).flatten();
+    let blob_kind = if depth_bounds { "graphics-stream-db" } else { "graphics" };
+    let build = if let Some(pso) = library_pso {
+        *ppv = adopt_library_pso(pso);
+        GraphicsPsoBuild { hr: S_OK, built_in_driver: std::time::Duration::ZERO, reused: false, cache_eligible: false }
+    } else { create_graphics_pso_cached(
+        &mut copy,
+        cached.as_deref().map(Vec::as_slice),
+        rect_gs.is_some(),
+        |stale_hr| {
+            if let Some(expected) = rejected_generation.as_ref() {
+                forget_graphics_blob_if(gkey, expected);
+            }
+            if from_disk {
+                driver_cache::note_result(stale_hr, loaded.take(), origin, blob_kind, disk_key.0, scope);
+            }
+        },
+        |label, has_cached, f| driver_compile_identified(label, bytes, gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached, f),
+        |c| if depth_bounds {
+            let stream = depth_bounds_stream(c);
+            let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as _ };
+            let create: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
+            finish_pso(this, create, &desc as *const _ as _, riid, ppv)
+        } else { finish_pso(this, f, c as *const _ as *const c_void, riid, ppv) },
+    ) };
+    GRAPHICS_STAGES.with(|s| s.set(None));
+    let hr = build.hr;
+    if build.reused {
+        if let Some(blob) = cached.as_ref() {
+            driver_cache::note_blob_build(
+                "graphics",
+                Some(ps_hash),
+                bytes,
+                hr,
+                build.built_in_driver,
+                blob,
+                mem_start,
+                || (!ppv.is_null()).then(|| read_pso_cached_blob(*ppv)).flatten(),
+            );
+            crate::shaders::warm_replay::accepted(disk.as_deref(), blob);
+        }
+    }
+    if cacheable && build.cache_eligible {
+        let kept = keep_driver_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, gkey, bytes, disk.as_deref(), build.built_in_driver,
+            || read_pso_cached_blob(*ppv)).or_else(|| graphics_blob(gkey));
+        if let (Some(p), Some(b)) = (disk.as_deref(), kept) {
+            crate::shaders::warm_replay::accepted(Some(p), &b);
+        }
+    } else if build.reused && from_disk {
+        GRAPHICS_BLOBS.admit(gkey, cached.as_ref().unwrap().clone(), GRAPHICS_BLOBS_MAX);
+        driver_cache::note_result(hr, loaded.take(), origin, blob_kind, disk_key.0, scope);
+    }
+    if cacheable && hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
+            if let Err(e) = crate::shaders::pipeline_library::store(driver_cache::graphics_name(gkey.0, gkey.1), pso) {
+                note_translation_error(e);
+                return Some(E_INVALIDARG);
+            }
+        }
+    }
+    if hr < 0 {
+        note_translation_error(format!(
+            "the driver rejected the PSO with the translated shaders ({hr:#x}; topology type {}, {} render targets, DSV format {}, HS {}, GS {})",
+            copy.PrimitiveTopologyType.0,
+            copy.NumRenderTargets,
+            copy.DSVFormat.0,
+            !copy.HS.pShaderBytecode.is_null(),
+            !copy.GS.pShaderBytecode.is_null()
+        ));
+        return None;
+    }
+    let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
+    note_live_pso(*ppv as usize, NativePsoKind::Graphics, bytes);
+    note_pso_rs(*ppv, rs);
+    super::super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("ps", shader_bytes(&d.PS))]);
+    TRANSLATED_GRAPHICS.insert(*ppv as usize, ());
+    note_rect_list_gs(*ppv as usize, &copy, rect_gs.is_some());
+    if (super::super::gpu_profile::on() || super::super::gpu_times::enabled() || super::super::tiny_uav_probe::follow_enabled()) && !super::super::present::trace_frame() {
+        let ps = shader_bytes(&d.PS).map_or(0, crate::gpu::shader::fnv64);
+        PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(vs), ps));
+    }
+    if super::super::present::trace_frame() {
+        let ps = shader_bytes(&d.PS).map_or(0, crate::gpu::shader::fnv64);
+        PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(vs), ps));
+        // the input layout (semantic index, format, slot, offset) – what the vertices are read as
+        let il = &d.InputLayout;
+        let elems: Vec<String> = if il.NumElements > 0 && !il.pInputElementDescs.is_null() {
+            std::slice::from_raw_parts(il.pInputElementDescs, il.NumElements as usize)
+                .iter()
+                .map(|e| format!("{}{} fmt {} slot {} @{}", e.SemanticName.to_string().unwrap_or_default(), e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset as i32))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        PSO_LAYOUTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, elems.join(", "));
+        static N: AtomicU64 = AtomicU64::new(0);
+        // (with `UCL_TRACE_FORMATS`, only pipelines that draw into a target of those formats: a
+        // title's menus make the first 400 long before the ones looked for)
+        let formats = super::super::bind::trace_formats();
+        let wanted = formats.is_empty()
+            || d.RTVFormats[..d.NumRenderTargets.min(8) as usize].iter().any(|f| formats.contains(&f.0))
+            || super::super::bind::trace_dsv_formats().contains(&d.DSVFormat.0);
+        if wanted && N.fetch_add(1, Ordering::Relaxed) < 1500 {
+            let b = &d.BlendState.RenderTarget[0];
+            let z = &d.DepthStencilState;
+            crate::xlog_info!(
+                "frame trace: PSO vs {:016x} ps {ps:016x}: RTs {} {:?} DSV {} samples {}, depth (enable {}, write {}, func {}), stencil {}, blend0 (enable {}, src {} dst {} op {}, alpha src {} dst {}, mask {:#x}), cull {} fill {} depth clip {}, sample mask {:#x}",
+                crate::gpu::shader::fnv64(vs),
+                d.NumRenderTargets,
+                &d.RTVFormats[..d.NumRenderTargets.min(8) as usize].iter().map(|f| f.0).collect::<Vec<_>>(),
+                d.DSVFormat.0,
+                d.SampleDesc.Count,
+                z.DepthEnable.as_bool(),
+                z.DepthWriteMask.0,
+                z.DepthFunc.0,
+                z.StencilEnable.as_bool(),
+                b.BlendEnable.as_bool(),
+                b.SrcBlend.0,
+                b.DestBlend.0,
+                b.BlendOp.0,
+                b.SrcBlendAlpha.0,
+                b.DestBlendAlpha.0,
+                b.RenderTargetWriteMask,
+                d.RasterizerState.CullMode.0,
+                d.RasterizerState.FillMode.0,
+                d.RasterizerState.DepthClipEnable.as_bool(),
+                d.SampleMask
+            );
+            if z.StencilEnable.as_bool() {
+                let f = |o: &D3D12_DEPTH_STENCILOP_DESC| (o.StencilFunc.0, o.StencilPassOp.0, o.StencilFailOp.0, o.StencilDepthFailOp.0);
+                crate::xlog_info!(
+                    "frame trace: … its stencil: read mask {:#x} write mask {:#x}, front (func, pass, fail, depth fail) {:?}, back {:?}",
+                    z.StencilReadMask,
+                    z.StencilWriteMask,
+                    f(&z.FrontFace),
+                    f(&z.BackFace)
+                );
+            }
+        }
+    }
+    if n < 5 || n % 1000 == 0 {
+        crate::xlog_info!("D3D12.X: graphics PSO from translated console shaders (#{})", n + 1);
+    }
+    Some(hr)
+}
+
+pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_graphics_pso(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _cost = crate::hle::api_cost::time(crate::hle::api_cost::Call::Pipeline);
+    let hr = graphics_pso(this, desc, riid, ppv, false, true);
+    note_pipeline_for_dump(this, desc, ppv, hr);
+    hr
+}
+
+/// `UCL_DUMP_TARGETS`: pipeline `*ppv` was made from the graphics desc `desc` – its shaders,
+/// blend state and formats, for the pipelines a dumped target lists (`targets::note_pipeline`).
+pub(super) unsafe fn note_pipeline_for_dump(this: *mut c_void, desc: *const c_void, ppv: *mut *mut c_void, hr: HRESULT) {
+    if !(super::super::targets::enabled() || super::super::capture::enabled()) || hr < 0 || ppv.is_null() || (*ppv).is_null() || !crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>()) {
+        return;
+    }
+    let d = &*(desc as *const D3D12_GRAPHICS_PIPELINE_STATE_DESC);
+    // (in `own_graphics`' order: the set's key is the one `pso_async` and `used-pipelines.txt` know)
+    let stages: Vec<(&'static str, &[u8])> = [("vs", &d.VS), ("ps", &d.PS), ("ds", &d.DS), ("hs", &d.HS), ("gs", &d.GS)].into_iter().filter_map(|(s, b)| shader_bytes(b).map(|b| (s, b))).collect();
+    super::super::targets::note_pipeline(*ppv as usize, &stages, &d.BlendState.RenderTarget[0], &d.RTVFormats[..d.NumRenderTargets.min(8) as usize], graphics_wave32(this));
+    super::super::targets::note_pipeline_depth_stencil(*ppv as usize, &d.DepthStencilState, d.DSVFormat.0);
+    super::super::capture::note_graphics(*ppv as usize, d, &stages, graphics_wave32(this));
+}
+
+/// `dev_create_graphics_pso`; `stream`: the desc is a pipeline stream's (`stream_pipeline`).
+pub(super) unsafe fn graphics_pso(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, stream: bool, cacheable: bool) -> HRESULT {
+    super::super::null::capture_graphics_desc(desc as *const u8);
+    let f: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreateGraphicsPipelineState")));
+    let (translated, missed) = if super::super::pso_async::enabled() { attempt(|| translated_graphics_pso(this, f, desc, riid, ppv, cacheable)) } else { (translated_graphics_pso(this, f, desc, riid, ppv, cacheable), false) };
+    if missed {
+        let build = if cacheable { build_graphics } else { build_graphics_uncacheable };
+        if let Some(hr) = own_graphics(desc).and_then(|o| go_background(this, f, desc, riid, ppv, false, o, standin_graphics, graphics_key, build)) {
+            return hr;
+        }
+        if let Some(hr) = translated_graphics_pso(this, f, desc, riid, ppv, cacheable) {
+            return hr;
+        }
+    } else if let Some(hr) = translated {
+        return hr;
+    }
+    let pc = untranslated_stream_desc(desc, stream);
+    let hr = finish_pso(this, f, pc.as_ref().map_or(desc, |g| g as *const _ as *const c_void), riid, ppv);
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        note_live_pso(*ppv as usize, NativePsoKind::Other, 0);
+    }
+    if hr >= 0 || !crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>()) {
+        return hr;
+    }
+    let d = dummy();
+    let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(desc as *const D3D12_GRAPHICS_PIPELINE_STATE_DESC);
+    copy.VS = bytecode(&d.vs);
+    copy.PS = bytecode(&d.ps);
+    copy.DS = D3D12_SHADER_BYTECODE::default();
+    copy.HS = D3D12_SHADER_BYTECODE::default();
+    copy.GS = D3D12_SHADER_BYTECODE::default();
+    copy.StreamOutput = std::mem::zeroed();
+    copy.InputLayout = D3D12_INPUT_LAYOUT_DESC::default();
+    copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+    pc_topology_type(&mut copy);
+    let hr2 = finish_pso(this, f, &copy as *const _ as *const c_void, riid, ppv);
+    if hr2 >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        note_live_pso(*ppv as usize, NativePsoKind::Other, d.vs.len() + d.ps.len());
+    }
+    note_fallback("graphics PSO", hr, hr2 >= 0);
+    if hr2 >= 0 {
+        hr2
+    } else {
+        hr
+    }
+}

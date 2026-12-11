@@ -1,0 +1,582 @@
+//! How long a bind waits for a pipeline that is being built, and what it goes on with.
+use super::*;
+
+/// `resolve`, waiting for a pipeline still being built on a foreground worker.
+pub fn resolve_wait(pso: usize) -> usize {
+    resolve_wait_budgets(pso, wait_budget(), gfx_wait_budget(), cs_wait_budget())
+}
+
+/// The pipeline to bind and whether that exact choice was a stand-in for an unfinished build.
+/// The answer stays true if a successful build ends after this bind chose its stand-in.
+pub fn resolve_wait_bound(pso: usize) -> (usize, bool) {
+    let Some(p) = entry(pso) else { return (pso, false) };
+    let bound = resolve_wait_budgets(pso, wait_budget(), gfx_wait_budget(), cs_wait_budget());
+    (bound, p.bound_unbuilt(pso, bound))
+}
+
+/// `resolve_wait_bound` with one `budget` for the pipeline (None: until it is built).
+#[cfg(test)]
+pub(super) fn resolve_wait_bound_for(pso: usize, budget: Option<std::time::Duration>) -> (usize, bool) {
+    let Some(p) = entry(pso) else { return (pso, false) };
+    let bound = resolve_wait_for(pso, budget);
+    (bound, p.bound_unbuilt(pso, bound))
+}
+
+/// `resolve_wait` with the budget of every pipeline (`UCL_PSO_WAIT_MS`), the one of graphics
+/// pipelines (`UCL_GFX_PSO_WAIT_MS`) and the one of compute pipelines (`UCL_CS_PSO_WAIT_MS`).
+pub(super) fn resolve_wait_budgets(pso: usize, all: Option<std::time::Duration>, gfx: Option<std::time::Duration>, cs: Option<std::time::Duration>) -> usize {
+    let Some(p) = entry(pso) else {
+        super::super::pso_manifest::note_ready_compute(pso);
+        return pso;
+    };
+    p.note_use();
+    resolve_wait_pending_budgets(&p, pso, all, gfx, cs)
+}
+
+/// `resolve_wait_pending` applying the per-kind wait budgets (`UCL_PSO_WAIT_MS`, per-second
+/// `UCL_GFX_PSO_WAIT_MS` via `gfx_wait_left`/`gfx_wait_spent`, and `UCL_CS_PSO_WAIT_MS`) directly
+/// to an already-retained `Pending` without re-consulting `PENDING`.
+pub(super) fn resolve_wait_pending_budgets(
+    p: &Arc<Pending>,
+    pso: usize,
+    all: Option<std::time::Duration>,
+    gfx: Option<std::time::Duration>,
+    cs: Option<std::time::Duration>,
+) -> usize {
+    match gfx.filter(|_| !p.compute) {
+        // the graphics budget is a thread's for a second, not one for each pipeline
+        Some(budget) => {
+            let start = std::time::Instant::now();
+            let r = resolve_wait_pending(p, pso, Some(gfx_wait_left(budget, start)));
+            gfx_wait_spent(start.elapsed());
+            r
+        }
+        None => resolve_wait_pending(p, pso, budget_for(p.compute, all, gfx, cs)),
+    }
+}
+
+thread_local! {
+    /// What this thread may still wait for graphics pipelines (`gfx_wait_left`): the
+    /// milliseconds left, and when they were last counted.
+    static GFX_WAIT: std::cell::Cell<(f64, Option<std::time::Instant>)> = const { std::cell::Cell::new((0.0, None)) };
+}
+
+/// How long this thread may wait for a graphics pipeline at `now`, with `budget` to spend in a
+/// second: what is left of it (it fills again at `budget` a second, to `budget` at most).
+///
+/// The budget is not one for each pipeline: the first frames of a title's world bind hundreds
+/// of pipelines never used before, one draw after another on one thread. With 500 ms for each,
+/// a retail title's thread stood still 500 ms more than 500 times in a row on a cold cache and
+/// showed no frame for minutes, although every one of those pipelines was being built
+/// meanwhile. With a share of the thread's time instead, the wait is spent on the first ones
+/// (and on any that is built within milliseconds: a pipeline made from a kept blob), the
+/// thread goes on, and the rest draw once they are built.
+pub(super) fn gfx_wait_left(budget: std::time::Duration, now: std::time::Instant) -> std::time::Duration {
+    GFX_WAIT.with(|w| {
+        let (left, at) = w.get();
+        let full = budget.as_secs_f64() * 1000.0;
+        let left = match at {
+            None => full,
+            Some(at) => (left + now.saturating_duration_since(at).as_secs_f64() * full).min(full),
+        };
+        w.set((left, Some(now)));
+        std::time::Duration::from_secs_f64(left / 1000.0)
+    })
+}
+
+/// This thread waited `waited` for a graphics pipeline (`gfx_wait_left`).
+pub(super) fn gfx_wait_spent(waited: std::time::Duration) {
+    GFX_WAIT.with(|w| {
+        let (left, at) = w.get();
+        w.set(((left - waited.as_secs_f64() * 1000.0).max(0.0), at));
+    })
+}
+
+/// How long a bind waits for a pipeline of this kind: a compute one by `cs` if there is one, else
+/// by `all` (a skipped dispatch leaves out data for later work: `cs_wait_budget`), a graphics one
+/// by `gfx` if there is one.
+pub(super) fn budget_for(compute: bool, all: Option<std::time::Duration>, gfx: Option<std::time::Duration>, cs: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    if compute { cs.or(all) } else { gfx.or(all) }
+}
+
+/// `resolve_wait`, waiting at most `budget` (None: until the pipeline is built).
+#[cfg(test)]
+pub(super) fn resolve_wait_for(pso: usize, budget: Option<std::time::Duration>) -> usize {
+    let Some(p) = entry(pso) else {
+        super::super::pso_manifest::note_ready_compute(pso);
+        return pso;
+    };
+    p.note_use();
+    resolve_wait_pending(&p, pso, budget)
+}
+
+pub(super) fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<std::time::Duration>) -> usize {
+    if let real @ 1.. = p.build.real.load(Ordering::Acquire) {
+        return real;
+    }
+    if p.is_spared_now() {
+        return resolve_spared(p, pso);
+    }
+    if let Some(budget) = budget {
+        return resolve_within(p, pso, budget);
+    }
+    if *p.build.done.lock().unwrap() {
+        return built_or(p, pso);
+    }
+    // (the title's thread is held from here until the pipeline is built)
+    let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
+    let mut wait = Wait::new(p);
+    // Mark it wanted before an unsent build is queued: the worker and its DXC/driver
+    // admission see demand from their first instruction. An already queued build is
+    // promoted by `want`.
+    p.build.want();
+    schedule(&p.build, Priority::Blocking, false, None);
+    wait.until_done(None);
+    built_or(p, pso)
+}
+
+/// `p`'s real pipeline once built, else `pso` (its stand-in).
+fn built_or(p: &Pending, pso: usize) -> usize {
+    match p.build.real.load(Ordering::Acquire) {
+        0 => p.stand(pso),
+        r => r,
+    }
+}
+
+/// A wait of one of the title's threads for a pipeline still being built: the title is held
+/// (`title_held`), the time is counted (`api_cost::Call::PipelineWait`, the pipeline line), and
+/// the first wait for a pipeline that passes 1 s is logged with the thread and the pipeline's
+/// kind – a draw or dispatch of the title stands still meanwhile.
+pub(super) struct Wait<'a> {
+    p: &'a Pending,
+    start: std::time::Instant,
+    active_id: u64,
+    at_submit: bool,
+    /// this wait logged that it passed 1 s
+    logged: bool,
+    _held: Held,
+    _cost: crate::hle::api_cost::Timer,
+}
+
+/// A wait this long is logged (once a build).
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl<'a> Wait<'a> {
+    fn new(p: &'a Pending) -> Wait<'a> {
+        let start = std::time::Instant::now();
+        let active_id = begin_active_wait(start);
+        let at_submit = is_at_submit();
+        if at_submit {
+            SUBMITS_HELD.fetch_add(1, Ordering::AcqRel);
+        }
+        Wait {
+            p,
+            start,
+            active_id,
+            at_submit,
+            logged: false,
+            _held: Held::new(),
+            _cost: crate::hle::api_cost::time(crate::hle::api_cost::Call::PipelineWait),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.p.compute { "compute" } else { "graphics" }
+    }
+
+    /// Until the pipeline is built (true) or `budget` from the start of the wait is over
+    /// (false; None: no budget).
+    fn until_done(&mut self, budget: Option<std::time::Duration>) -> bool {
+        let build = &self.p.build;
+        loop {
+            let waited = self.start.elapsed();
+            if waited >= LONG_WAIT && !build.warned.swap(true, Ordering::Relaxed) {
+                self.logged = true;
+                crate::xlog_warn!(
+                    "D3D12.X: thread {} has waited {} ms for a {} pipeline still being built (its draw or dispatch stands still)",
+                    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+                    waited.as_millis(),
+                    self.kind()
+                );
+            }
+            let mut step = budget.map(|b| b.saturating_sub(waited));
+            if !build.warned.load(Ordering::Relaxed) {
+                let to_long = LONG_WAIT.saturating_sub(waited);
+                step = Some(step.map_or(to_long, |s| s.min(to_long)));
+            }
+            let done = build.done.lock().unwrap();
+            let done = match step {
+                None => build.cv.wait_while(done, |d| !*d).unwrap(),
+                Some(s) => build.cv.wait_timeout_while(done, s, |d| !*d).unwrap().0,
+            };
+            if *done {
+                return true;
+            }
+            drop(done);
+            if budget.is_some_and(|b| self.start.elapsed() >= b) {
+                return false;
+            }
+        }
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let waited = self.start.elapsed();
+        let waited_us = waited.as_micros().min(u64::MAX as u128) as u64;
+        end_active_wait(self.active_id, waited_us);
+        if self.at_submit {
+            SUBMITS_HELD.fetch_sub(1, Ordering::AcqRel);
+            SUBMIT_WAITS.fetch_add(1, Ordering::Relaxed);
+            SUBMIT_WAIT_US.fetch_add(waited_us, Ordering::Relaxed);
+        }
+        if self.logged || (waited >= LONG_WAIT && !self.p.build.warned.swap(true, Ordering::Relaxed)) {
+            crate::xlog_warn!(
+                "D3D12.X: thread {} waited {} ms for a {} pipeline being built",
+                unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+                waited.as_millis(),
+                self.kind()
+            );
+        }
+    }
+}
+
+/// How long a bind waits for a pipeline still being built (`UCL_PSO_WAIT_MS`; unset or 0: until
+/// it is built). A retail game's foreground worker can spend over 30 s in the driver on the
+/// biggest translated programs; the waiting title thread remains held for that time.
+pub(super) fn wait_budget() -> Option<std::time::Duration> {
+    static B: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *B.get_or_init(|| budget_of(std::env::var("UCL_PSO_WAIT_MS").ok().as_deref()))
+}
+
+/// Whether binds have an explicit time bound. A dispatch is then recorded immediately instead of
+/// deferred to the submit, where it would only wait for the same bound.
+pub(in crate::hle::d3d12x) fn waits_bounded() -> bool {
+    wait_budget().is_some()
+}
+
+/// Default per-second thread wait budget for unbuilt graphics pipelines during `Gameplay` (16 ms)
+/// so cold graphics compiles never stall frame submission for seconds while still allowing fast
+/// blob loads to land synchronously. During `Idle` and `BulkCompile`, the default waits normally
+/// (`None`) so once-only loading/LUT/atlas/UI draws are never permanently skipped.
+pub(super) const DEFAULT_GFX_WAIT_MS: u64 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GfxWaitSetting {
+    /// Unset / empty / invalid: apply `DEFAULT_GFX_WAIT_MS` (16 ms/s) only in `Gameplay`, and
+    /// wait normally (`None`) during `Idle` and `BulkCompile`.
+    DefaultPhaseAware,
+    /// Explicit `UCL_GFX_PSO_WAIT_MS=0`, `unbounded`, or `off`: unbounded wait in all phases.
+    Unbounded,
+    /// Explicit `UCL_GFX_PSO_WAIT_MS=<N>` (`N > 0`): honor `N ms/s` in all phases.
+    Fixed(std::time::Duration),
+}
+
+pub(super) fn parse_gfx_wait_setting(raw: Option<&str>) -> GfxWaitSetting {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return GfxWaitSetting::DefaultPhaseAware;
+    };
+    if v.eq_ignore_ascii_case("unbounded") || v.eq_ignore_ascii_case("off") {
+        return GfxWaitSetting::Unbounded;
+    }
+    match v.parse::<u64>() {
+        Ok(0) => GfxWaitSetting::Unbounded,
+        Ok(ms) => GfxWaitSetting::Fixed(std::time::Duration::from_millis(ms)),
+        Err(_) => GfxWaitSetting::DefaultPhaseAware,
+    }
+}
+
+pub(super) fn effective_gfx_wait_budget(
+    setting: GfxWaitSetting,
+    phase: CompilePhase,
+) -> Option<std::time::Duration> {
+    match setting {
+        GfxWaitSetting::DefaultPhaseAware => {
+            (phase == CompilePhase::Gameplay)
+                .then(|| std::time::Duration::from_millis(DEFAULT_GFX_WAIT_MS))
+        }
+        GfxWaitSetting::Unbounded => None,
+        GfxWaitSetting::Fixed(d) => Some(d),
+    }
+}
+
+fn gfx_wait_setting() -> GfxWaitSetting {
+    static S: OnceLock<GfxWaitSetting> = OnceLock::new();
+    *S.get_or_init(|| parse_gfx_wait_setting(std::env::var("UCL_GFX_PSO_WAIT_MS").ok().as_deref()))
+}
+
+/// How long a thread's draws wait in a second for graphics pipelines still being built
+/// (`UCL_GFX_PSO_WAIT_MS`, default 16 ms in `Gameplay` and unbounded in `Idle`/`BulkCompile`;
+/// explicit `N > 0` applies in all phases; `0`/`unbounded`/`off` disables the bound in all phases).
+pub(super) fn gfx_wait_budget() -> Option<std::time::Duration> {
+    effective_gfx_wait_budget(gfx_wait_setting(), current_compile_phase())
+}
+
+/// Default per-second wait budget for unbuilt compute pipelines during `Gameplay` (16 ms) so
+/// slow driver compiles cannot stall a gameplay frame for 14+ s, while keeping `Idle` and
+/// `BulkCompile` unbounded so once-only loading/baked compute passes never skip.
+pub(super) const DEFAULT_CS_WAIT_MS: u64 = 16;
+
+fn cs_wait_setting() -> GfxWaitSetting {
+    static S: OnceLock<GfxWaitSetting> = OnceLock::new();
+    *S.get_or_init(|| parse_gfx_wait_setting(std::env::var("UCL_CS_PSO_WAIT_MS").ok().as_deref()))
+}
+
+pub(super) fn effective_cs_wait_budget(
+    setting: GfxWaitSetting,
+    phase: CompilePhase,
+) -> Option<std::time::Duration> {
+    match setting {
+        GfxWaitSetting::DefaultPhaseAware => {
+            (phase == CompilePhase::Gameplay)
+                .then(|| std::time::Duration::from_millis(DEFAULT_CS_WAIT_MS))
+        }
+        GfxWaitSetting::Unbounded => None,
+        GfxWaitSetting::Fixed(d) => Some(d),
+    }
+}
+
+/// How long a bind waits for a compute pipeline still being built (`UCL_CS_PSO_WAIT_MS`, default
+/// 16 ms in `Gameplay` and unbounded in `Idle`/`BulkCompile`; explicit `N > 0` applies in all
+/// phases; `0`/`unbounded`/`off` disables the bound in all phases). The bind's thread never builds
+/// the pipeline itself: the build goes to the workers (`resolve_within`), and past the budget the
+/// pipeline's dispatches are skipped until it is built (`indirect_guard` zeroes out-of-range
+/// indirect counts).
+pub(super) fn cs_wait_budget() -> Option<std::time::Duration> {
+    effective_cs_wait_budget(cs_wait_setting(), current_compile_phase())
+}
+
+/// A compute pipeline's dispatches go on without it while it is built (`UCL_CS_PSO_WAIT_MS`):
+/// what builds one on a title's thread hands it to a thread of its own instead
+/// (`real::dispatch_chain::whole_ready`).
+pub(in crate::hle::d3d12x) fn cs_goes_on() -> bool {
+    cs_wait_budget().is_some()
+}
+
+/// A budget in milliseconds from the environment (unset, 0 or not a number: none).
+pub(super) fn budget_of(v: Option<&str>) -> Option<std::time::Duration> {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map(std::time::Duration::from_millis)
+}
+
+/// `resolve_wait` for at most `budget`: the build goes to the workers (not this thread), and a
+/// pipeline not built by then is `late` – it and later binds of it get the stand-in (their
+/// draws and dispatches are skipped) until a worker has built it. Its build is no longer wanted
+/// (`Build::unwant`), but it was used: it goes before the builds ahead of first use.
+pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Duration) -> usize {
+    if *p.build.done.lock().unwrap() {
+        return built_or(p, pso);
+    }
+    schedule(&p.build, Priority::BoundSoon, false, None);
+    if p.late.load(Ordering::Acquire) {
+        // (a submit that counted itself ahead, `want`, before another wait made it late: it
+        // waits no more either)
+        p.build.unwant_ahead();
+        if !p.compute {
+            let _ = note_gfx_standin_draw();
+        }
+        return p.stand(pso);
+    }
+    // (the title's thread is held from here until the pipeline is built or the budget is over)
+    let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
+    let mut wait = Wait::new(p);
+    p.build.want();
+    if wait.until_done(Some(budget)) {
+        return built_or(p, pso);
+    }
+    drop(wait);
+    p.late.store(true, Ordering::Release);
+    p.build.late.store(true, Ordering::Release);
+    p.build.leave();
+    p.build.unwant_ahead();
+    if !p.compute {
+        let total = note_gfx_standin_draw();
+        let hash = gfx_standin_hash(p);
+        let phase = current_compile_phase().as_str();
+        if first_gfx_standin(hash) {
+            crate::xlog_info!(
+                "D3D12.X: graphics pipeline {:016x} fell back to stand-in after {} ms [phase={phase}] ({total} stand-in draws so far)",
+                hash,
+                budget.as_millis()
+            );
+        }
+        return p.stand(pso);
+    }
+    if p.compute && p.build.record != 0 && cs_wait_budget().is_some() {
+        if first_late(p.build.record) {
+            crate::xlog_warn!("D3D12.X: compute pipeline of record {:016x} not built after {} ms: its dispatches are skipped until it is", p.build.record, budget.as_millis());
+        }
+        return p.stand(pso);
+    }
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 16 || n.is_power_of_two() {
+        crate::xlog_warn!("D3D12.X: a pipeline still being built after {} ms: its binds go on without it until it is built ({} so far)", budget.as_millis(), n + 1);
+    }
+    p.stand(pso)
+}
+
+/// Bounded one-time rescue wait for a compute PSO that has been skipped across many gameplay
+/// frames. Promotes it to `Blocking` (pulling it out of `Backlog::spared` if needed), waits up to
+/// `budget`, and leaves cleanly on timeout so the frame cannot freeze indefinitely.
+pub(super) fn rescue_wait_once(p: &Arc<Pending>, budget: std::time::Duration) -> bool {
+    if *p.build.done.lock().unwrap() {
+        return true;
+    }
+    let started = std::time::Instant::now();
+    let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
+    let mut wait = Wait::new(p);
+    p.build.want();
+    schedule(&p.build, Priority::Blocking, false, None);
+    let needs_enqueue = p.build.queued.lock().unwrap().is_none()
+        && p.build.job.try_lock().is_ok_and(|g| g.is_some());
+    if needs_enqueue {
+        workers::enqueue_foreground(&p.build);
+        p.build.promote(Priority::Blocking);
+    }
+    let built = wait.until_done(Some(budget));
+    drop(wait);
+    if !built {
+        p.build.leave();
+    }
+    crate::xlog_info!(
+        "D3D12.X: compute PSO {:016x} skipped across {} gameplay frames — one-time rescue wait {} ms (built={built})",
+        gfx_standin_hash(p),
+        p.build.cs_skip_frames.load(Ordering::Relaxed),
+        started.elapsed().as_millis(),
+    );
+    built
+}
+
+/// Stable identifier for logging the first stand-in fallback of a graphics pipeline.
+pub(super) fn gfx_standin_hash(p: &Pending) -> u64 {
+    if p.key != 0 {
+        p.key
+    } else if p.build.record != 0 {
+        p.build.record
+    } else {
+        Arc::as_ptr(&p.build) as usize as u64
+    }
+}
+
+/// Stable identifier of a pending stand-in pipeline for per-pipeline skip diagnostics.
+pub(in crate::hle::d3d12x) fn standin_hash(pso: usize) -> Option<u64> {
+    entry(pso).map(|p| gfx_standin_hash(&p))
+}
+
+/// Whether `hash` is logging its first stand-in graphics fallback.
+pub(super) fn first_gfx_standin(hash: u64) -> bool {
+    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(hash)
+}
+
+/// The first late compute pipeline of console program `record` (`resolve_within`): its line is
+/// written once a program, which a title makes with several root signatures.
+pub(super) fn first_late(record: u64) -> bool {
+    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(record)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImageSkipSetting {
+    /// Unset / empty: mark image-only compute pipelines at creation time (`image_skip() == true`)
+    /// and skip them only during `Gameplay`; during `Idle` and `BulkCompile`, wait normally so
+    /// once-only baked image passes never miss.
+    DefaultPhaseAware,
+    /// Explicit `UCL_PSO_IMAGE_SKIP=1` / `true` / `on`: skip in all phases.
+    AlwaysOn,
+    /// Explicit `UCL_PSO_IMAGE_SKIP=0` / `false` / `off`: disable in all phases.
+    AlwaysOff,
+}
+
+/// Parse `UCL_PSO_IMAGE_SKIP`: unset -> phase-aware default (`Gameplay` only);
+/// `"1"`/`"true"`/`"on"` -> all phases; `"0"`/`"false"`/`"off"` -> disabled in all phases.
+pub(super) fn parse_image_skip_setting(raw: Option<&str>) -> ImageSkipSetting {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ImageSkipSetting::DefaultPhaseAware;
+    };
+    if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
+        ImageSkipSetting::AlwaysOff
+    } else if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+        ImageSkipSetting::AlwaysOn
+    } else {
+        ImageSkipSetting::DefaultPhaseAware
+    }
+}
+
+pub(super) fn effective_image_skip(setting: ImageSkipSetting, phase: CompilePhase) -> bool {
+    match setting {
+        ImageSkipSetting::DefaultPhaseAware => phase == CompilePhase::Gameplay,
+        ImageSkipSetting::AlwaysOn => true,
+        ImageSkipSetting::AlwaysOff => false,
+    }
+}
+
+fn image_skip_setting() -> ImageSkipSetting {
+    static S: OnceLock<ImageSkipSetting> = OnceLock::new();
+    *S.get_or_init(|| parse_image_skip_setting(std::env::var("UCL_PSO_IMAGE_SKIP").ok().as_deref()))
+}
+
+/// Creation-time check for `UCL_PSO_IMAGE_SKIP`: returns `true` unless explicitly disabled
+/// (`0`/`false`/`off`), so big image-only compute pipelines (`gpu::effects::big_and_image_only`)
+/// created during loading are tagged (`p.spared = true`) and skip if bound during `Gameplay`,
+/// while waiting normally during `Idle`/`BulkCompile`.
+pub fn image_skip() -> bool {
+    image_skip_setting() != ImageSkipSetting::AlwaysOff
+}
+
+/// Bind/resolve-time check: whether a tagged `p.spared` pipeline skips in the current phase.
+pub(super) fn image_skip_active_now() -> bool {
+    effective_image_skip(image_skip_setting(), current_compile_phase())
+}
+
+/// Whether `record` is being logged as a skipped image-only compute program for the first time.
+pub(super) fn first_spared_record(record: u64) -> bool {
+    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    record != 0 && SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(record)
+}
+
+/// Log every unique skipped image-only compute record hash once, plus power-of-two total skips.
+pub(super) fn should_log_spared_skip(first_record: bool, total: usize) -> bool {
+    first_record || total.is_power_of_two()
+}
+
+/// The compute pipeline behind stand-in `standin` writes nothing but images: binds go on
+/// without it while it is built (`resolve_spared`). Told before the title has the stand-in.
+pub fn image_only(standin: usize) {
+    if let Some(p) = entry(standin) {
+        p.spared.store(true, Ordering::Release);
+    }
+}
+
+/// `resolve_wait` for a pipeline binds do not wait for (`image_only`): the real one once built,
+/// else the stand-in, with the build sent to the workers. Nobody waits, so the build is not
+/// `wanted`: a big one takes its turn among the driver's compiles and waits for free commit.
+fn resolve_spared(p: &Arc<Pending>, pso: usize) -> usize {
+    match p.build.real.load(Ordering::Acquire) {
+        0 => {
+            p.build.unwant_ahead();
+            if !p.build.sent.swap(true, Ordering::AcqRel) {
+                send_spared(&p.build, preload_backlog());
+            }
+            p.build.spared.store(true, Ordering::Release);
+            p.build.late.store(true, Ordering::Release);
+            if !*p.build.done.lock().unwrap() {
+                let skips = note_image_skip();
+                if !p.late.swap(true, Ordering::AcqRel) {
+                    static N: AtomicUsize = AtomicUsize::new(0);
+                    let total = N.fetch_add(1, Ordering::Relaxed) + 1;
+                    let record = p.build.record;
+                    let first_record = first_spared_record(record);
+                    if should_log_spared_skip(first_record, total) {
+                        crate::xlog_info!(
+                            "D3D12.X: image-only compute pipeline record {:016x} still being built: its dispatches are left out until it is ({total} pipelines, {skips} skips so far)",
+                            record
+                        );
+                    }
+                }
+            }
+            p.stand(pso)
+        }
+        r => r,
+    }
+}

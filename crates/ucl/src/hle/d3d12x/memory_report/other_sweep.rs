@@ -1,0 +1,544 @@
+//! Non-intrusive process memory attribution for the `other` commit bucket:
+//! - queries ONLY the process-lifetime default Win32 heap (`GetProcessHeap()`) via `HeapSummary()`
+//!   (brief internal heap lock, no `HeapWalk`; private handles from `GetProcessHeaps()` are never
+//!   passed to `HeapSummary()` because another thread can concurrently `HeapDestroy()` them, and
+//!   are used strictly as raw integer addresses to count heaps and tag `[heap-root]` VA bases);
+//! - performs one metadata-only `VirtualQuery` sweep over user-mode VA (zero page reads), summing
+//!   committed and reserved memory by `Type` (`MEM_PRIVATE`, `MEM_MAPPED`, `MEM_IMAGE`),
+//!   attributing known UCL/title buckets (`UMA`, `sparse`, `kernelx` GPU-fallback / CPU-plain /
+//!   physical pool), and reporting the top unknown private (and large mapped) allocation bases.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::c_void;
+
+use windows_sys::Win32::System::Memory::{
+    GetProcessHeap, GetProcessHeaps, HEAP_SUMMARY, HeapSummary, MEMORY_BASIC_INFORMATION,
+    MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE,
+    PAGE_WRITECOPY, VirtualQuery,
+};
+use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+const TOP_UNKNOWN_LIMIT: usize = 20;
+const TOP_MAPPED_LIMIT: usize = 5;
+const MIN_REPORTED_MAPPED_BYTES: u64 = 16 << 20;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapSummaryEntry {
+    pub handle: usize,
+    pub allocated: u64,
+    pub committed: u64,
+    pub reserved: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeapSummaryReport {
+    pub heap_count: usize,
+    pub default_heap: Option<HeapSummaryEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocationBaseSummary {
+    pub alloc_base: usize,
+    pub committed: u64,
+    pub reserved: u64,
+    pub regions: u32,
+    pub dominant_protect: u32,
+    pub is_heap_root: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OtherMemorySweep {
+    pub elapsed_ms: u64,
+    pub va_commit_private: u64,
+    pub va_commit_mapped: u64,
+    pub va_commit_image: u64,
+    pub va_commit_other: u64,
+    pub va_reserve_private: u64,
+    pub va_reserve_mapped: u64,
+    pub va_reserve_image: u64,
+    pub uma_committed: u64,
+    pub uma_sparse: u64,
+    pub uma_other_aperture: u64,
+    pub kernelx_gpu_fallback: u64,
+    pub kernelx_cpu_plain: u64,
+    pub kernelx_phys_pool: u64,
+    pub unknown_private: u64,
+    pub unknown_priv_rw: u64,
+    pub unknown_priv_rw_wc: u64,
+    pub unknown_priv_rx: u64,
+    pub unknown_priv_ro: u64,
+    pub unknown_priv_other: u64,
+    pub unknown_private_base_count: usize,
+    pub top_unknown_bases: Vec<AllocationBaseSummary>,
+    pub top_mapped_bases: Vec<AllocationBaseSummary>,
+    pub heaps: HeapSummaryReport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RawVaRegion {
+    pub base: usize,
+    pub alloc_base: usize,
+    pub size: usize,
+    pub state: u32,
+    pub mem_type: u32,
+    pub protect: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct KnownRanges {
+    pub uma_committed: Vec<(usize, usize)>,
+    pub uma_sparse: Vec<(usize, usize)>,
+    pub uma_aperture: Vec<(usize, usize)>,
+    pub kernelx_gpu_fallback: Vec<(usize, usize)>,
+    pub kernelx_cpu_plain: Vec<(usize, usize)>,
+    pub kernelx_phys_pool: Vec<(usize, usize)>,
+}
+
+/// Normalize `(base, len)` ranges into sorted, non-overlapping `[start, end)` half-open intervals.
+fn merge_intervals(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(_, len)| len > 0)
+        .map(|&(base, len)| (base, base.saturating_add(len)))
+        .filter(|&(s, e)| s < e)
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+/// Split `intervals` against sorted disjoint `mask`, returning `(overlap_bytes, remainder_intervals)`.
+fn split_against_mask(intervals: &[(usize, usize)], mask: &[(usize, usize)]) -> (u64, Vec<(usize, usize)>) {
+    if intervals.is_empty() || mask.is_empty() {
+        return (0, intervals.to_vec());
+    }
+    let mut overlap = 0u64;
+    let mut remainder = Vec::with_capacity(intervals.len());
+    for &(start, end) in intervals {
+        let mut cur = start;
+        let idx = mask.partition_point(|&(_, m_end)| m_end <= start);
+        for &(m_start, m_end) in &mask[idx..] {
+            if m_start >= end {
+                break;
+            }
+            if m_start > cur {
+                remainder.push((cur, m_start));
+            }
+            let ov_start = cur.max(m_start);
+            let ov_end = end.min(m_end);
+            if ov_end > ov_start {
+                overlap = overlap.saturating_add((ov_end - ov_start) as u64);
+            }
+            cur = cur.max(ov_end);
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            remainder.push((cur, end));
+        }
+    }
+    (overlap, remainder)
+}
+
+#[derive(Default)]
+struct BaseAccumulator {
+    committed: u64,
+    regions: u32,
+    largest_slice: u64,
+    dominant_protect: u32,
+}
+
+impl BaseAccumulator {
+    fn add_committed(&mut self, bytes: u64, protect: u32) {
+        self.committed = self.committed.saturating_add(bytes);
+        self.regions = self.regions.saturating_add(1);
+        if bytes >= self.largest_slice {
+            self.largest_slice = bytes;
+            self.dominant_protect = protect;
+        }
+    }
+}
+
+fn add_unknown_priv_by_prot(sweep: &mut OtherMemorySweep, protect: u32, bytes: u64) {
+    let base = protect & 0xFF;
+    let mods = protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    match (base, mods) {
+        (PAGE_READWRITE, 0) => {
+            sweep.unknown_priv_rw = sweep.unknown_priv_rw.saturating_add(bytes);
+        }
+        (PAGE_READWRITE, PAGE_WRITECOMBINE) => {
+            sweep.unknown_priv_rw_wc = sweep.unknown_priv_rw_wc.saturating_add(bytes);
+        }
+        (
+            PAGE_EXECUTE
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY,
+            0,
+        ) => {
+            sweep.unknown_priv_rx = sweep.unknown_priv_rx.saturating_add(bytes);
+        }
+        (PAGE_READONLY, 0) => {
+            sweep.unknown_priv_ro = sweep.unknown_priv_ro.saturating_add(bytes);
+        }
+        _ => {
+            sweep.unknown_priv_other = sweep.unknown_priv_other.saturating_add(bytes);
+        }
+    }
+}
+
+pub(super) fn classify_va_regions(
+    regions: &[RawVaRegion],
+    known: &KnownRanges,
+    heap_roots: &HashSet<usize>,
+) -> OtherMemorySweep {
+    let uma_committed_iv = merge_intervals(&known.uma_committed);
+    let uma_sparse_iv = merge_intervals(&known.uma_sparse);
+    let uma_aperture_iv = merge_intervals(&known.uma_aperture);
+    let gpu_fb_iv = merge_intervals(&known.kernelx_gpu_fallback);
+    let cpu_plain_iv = merge_intervals(&known.kernelx_cpu_plain);
+    let phys_pool_iv = merge_intervals(&known.kernelx_phys_pool);
+
+    let mut sweep = OtherMemorySweep::default();
+    let mut unknown_by_base: BTreeMap<usize, BaseAccumulator> = BTreeMap::new();
+    let mut priv_reserve_by_base: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut mapped_by_base: BTreeMap<usize, BaseAccumulator> = BTreeMap::new();
+    let mut mapped_reserve_by_base: BTreeMap<usize, u64> = BTreeMap::new();
+
+    for &reg in regions {
+        if reg.size == 0 {
+            continue;
+        }
+        let bytes = reg.size as u64;
+        if reg.state == MEM_RESERVE {
+            match reg.mem_type {
+                MEM_PRIVATE => {
+                    sweep.va_reserve_private = sweep.va_reserve_private.saturating_add(bytes);
+                    *priv_reserve_by_base.entry(reg.alloc_base).or_default() += bytes;
+                }
+                MEM_MAPPED => {
+                    sweep.va_reserve_mapped = sweep.va_reserve_mapped.saturating_add(bytes);
+                    *mapped_reserve_by_base.entry(reg.alloc_base).or_default() += bytes;
+                }
+                MEM_IMAGE => {
+                    sweep.va_reserve_image = sweep.va_reserve_image.saturating_add(bytes);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if reg.state != MEM_COMMIT {
+            continue;
+        }
+        match reg.mem_type {
+            MEM_PRIVATE => {
+                sweep.va_commit_private = sweep.va_commit_private.saturating_add(bytes);
+                let end = reg.base.saturating_add(reg.size);
+                let rem = vec![(reg.base, end)];
+                let (ov, rem) = split_against_mask(&rem, &uma_committed_iv);
+                sweep.uma_committed = sweep.uma_committed.saturating_add(ov);
+                let (ov, rem) = split_against_mask(&rem, &uma_sparse_iv);
+                sweep.uma_sparse = sweep.uma_sparse.saturating_add(ov);
+                let (ov, rem) = split_against_mask(&rem, &uma_aperture_iv);
+                sweep.uma_other_aperture = sweep.uma_other_aperture.saturating_add(ov);
+                let (ov, rem) = split_against_mask(&rem, &gpu_fb_iv);
+                sweep.kernelx_gpu_fallback = sweep.kernelx_gpu_fallback.saturating_add(ov);
+                let (ov, rem) = split_against_mask(&rem, &cpu_plain_iv);
+                sweep.kernelx_cpu_plain = sweep.kernelx_cpu_plain.saturating_add(ov);
+                let (ov, rem) = split_against_mask(&rem, &phys_pool_iv);
+                sweep.kernelx_phys_pool = sweep.kernelx_phys_pool.saturating_add(ov);
+
+                let unknown_bytes: u64 = rem.iter().map(|&(s, e)| (e - s) as u64).sum();
+                if unknown_bytes > 0 {
+                    sweep.unknown_private = sweep.unknown_private.saturating_add(unknown_bytes);
+                    add_unknown_priv_by_prot(&mut sweep, reg.protect, unknown_bytes);
+                    unknown_by_base
+                        .entry(reg.alloc_base)
+                        .or_default()
+                        .add_committed(unknown_bytes, reg.protect);
+                }
+            }
+            MEM_MAPPED => {
+                sweep.va_commit_mapped = sweep.va_commit_mapped.saturating_add(bytes);
+                mapped_by_base
+                    .entry(reg.alloc_base)
+                    .or_default()
+                    .add_committed(bytes, reg.protect);
+            }
+            MEM_IMAGE => {
+                sweep.va_commit_image = sweep.va_commit_image.saturating_add(bytes);
+            }
+            _ => {
+                sweep.va_commit_other = sweep.va_commit_other.saturating_add(bytes);
+            }
+        }
+    }
+
+    sweep.unknown_private_base_count = unknown_by_base.len();
+    let mut top_unknown: Vec<AllocationBaseSummary> = unknown_by_base
+        .into_iter()
+        .map(|(alloc_base, acc)| AllocationBaseSummary {
+            alloc_base,
+            committed: acc.committed,
+            reserved: priv_reserve_by_base.get(&alloc_base).copied().unwrap_or(0),
+            regions: acc.regions,
+            dominant_protect: acc.dominant_protect,
+            is_heap_root: heap_roots.contains(&alloc_base),
+        })
+        .collect();
+    top_unknown.sort_unstable_by(|a, b| {
+        b.committed
+            .cmp(&a.committed)
+            .then_with(|| b.reserved.cmp(&a.reserved))
+            .then_with(|| a.alloc_base.cmp(&b.alloc_base))
+    });
+    top_unknown.truncate(TOP_UNKNOWN_LIMIT);
+    sweep.top_unknown_bases = top_unknown;
+
+    let mut top_mapped: Vec<AllocationBaseSummary> = mapped_by_base
+        .into_iter()
+        .filter(|(_, acc)| acc.committed >= MIN_REPORTED_MAPPED_BYTES)
+        .map(|(alloc_base, acc)| AllocationBaseSummary {
+            alloc_base,
+            committed: acc.committed,
+            reserved: mapped_reserve_by_base.get(&alloc_base).copied().unwrap_or(0),
+            regions: acc.regions,
+            dominant_protect: acc.dominant_protect,
+            is_heap_root: false,
+        })
+        .collect();
+    top_mapped.sort_unstable_by(|a, b| {
+        b.committed
+            .cmp(&a.committed)
+            .then_with(|| a.alloc_base.cmp(&b.alloc_base))
+    });
+    top_mapped.truncate(TOP_MAPPED_LIMIT);
+    sweep.top_mapped_bases = top_mapped;
+
+    sweep
+}
+
+/// Query `HeapSummary` ONLY on the process-lifetime default heap (`GetProcessHeap()`) to avoid
+/// passing concurrently destroyed private heap handles from `GetProcessHeaps()` into Win32 heap
+/// APIs. `GetProcessHeaps()` is still called strictly to count heaps and record raw handle
+/// addresses for non-dereferencing `[heap-root]` VA annotation.
+fn capture_heap_summaries() -> (HeapSummaryReport, HashSet<usize>) {
+    let mut report = HeapSummaryReport::default();
+    let mut handles_set = HashSet::new();
+    unsafe {
+        let default_h = GetProcessHeap();
+        if !default_h.is_null() {
+            let h_addr = default_h as usize;
+            handles_set.insert(h_addr);
+            let mut summary = HEAP_SUMMARY {
+                cb: std::mem::size_of::<HEAP_SUMMARY>() as u32,
+                ..Default::default()
+            };
+            if HeapSummary(default_h, 0, &mut summary) != 0 {
+                report.default_heap = Some(HeapSummaryEntry {
+                    handle: h_addr,
+                    allocated: summary.cbAllocated as u64,
+                    committed: summary.cbCommitted as u64,
+                    reserved: summary.cbReserved as u64,
+                });
+            }
+        }
+        let needed = GetProcessHeaps(0, std::ptr::null_mut());
+        if needed > 0 {
+            let mut handles: Vec<*mut c_void> = vec![std::ptr::null_mut(); needed as usize + 16];
+            let count = GetProcessHeaps(handles.len() as u32, handles.as_mut_ptr()) as usize;
+            let actual = count.min(handles.len());
+            report.heap_count = actual;
+            for &h in &handles[..actual] {
+                if !h.is_null() {
+                    handles_set.insert(h as usize);
+                }
+            }
+        } else if !default_h.is_null() {
+            report.heap_count = 1;
+        }
+    }
+    (report, handles_set)
+}
+
+/// Walk the entire user-mode VA space with `VirtualQuery` (metadata only, zero memory reads).
+fn snapshot_va_regions() -> Vec<RawVaRegion> {
+    let mut out = Vec::with_capacity(2048);
+    unsafe {
+        let mut si: SYSTEM_INFO = std::mem::zeroed();
+        GetSystemInfo(&mut si);
+        let mut addr = si.lpMinimumApplicationAddress as usize;
+        let max_addr = match si.lpMaximumApplicationAddress as usize {
+            0 => 0x0000_7FFF_FFFF_FFFFusize,
+            v => v,
+        };
+        while addr < max_addr {
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of_val(&mbi)) == 0
+                || mbi.RegionSize == 0
+            {
+                break;
+            }
+            let base = mbi.BaseAddress as usize;
+            let Some(next) = base.checked_add(mbi.RegionSize) else {
+                break;
+            };
+            if mbi.State == MEM_COMMIT || mbi.State == MEM_RESERVE {
+                out.push(RawVaRegion {
+                    base,
+                    alloc_base: mbi.AllocationBase as usize,
+                    size: mbi.RegionSize,
+                    state: mbi.State,
+                    mem_type: mbi.Type,
+                    protect: mbi.Protect,
+                });
+            }
+            if next <= addr {
+                break;
+            }
+            addr = next;
+        }
+    }
+    out
+}
+
+fn snapshot_known_ranges() -> KnownRanges {
+    let mut known = KnownRanges::default();
+    if let Some(u) = crate::gpu::uma::existing() {
+        known.uma_committed = u.committed_ranges();
+        known.uma_sparse = u.sparse_window_ranges();
+        known.uma_aperture = vec![u.span()];
+    }
+    let kx: crate::hle::kernelx::TitleMemoryBuckets = crate::hle::kernelx::title_memory_buckets();
+    known.kernelx_gpu_fallback = kx.gpu_fallback;
+    known.kernelx_cpu_plain = kx.cpu_plain;
+    known.kernelx_phys_pool = kx.phys_pool;
+    known
+}
+
+/// Capture one non-intrusive default-heap `HeapSummary` + `VirtualQuery` attribution snapshot.
+/// Never initializes UMA, never calls `HeapWalk`, never dereferences private `GetProcessHeaps()`
+/// handles, and never reads process pages.
+pub fn capture() -> OtherMemorySweep {
+    let t0 = std::time::Instant::now();
+    let (heaps, heap_roots) = capture_heap_summaries();
+    let known = snapshot_known_ranges();
+    let regions = snapshot_va_regions();
+    let mut sweep = classify_va_regions(&regions, &known, &heap_roots);
+    sweep.heaps = heaps;
+    sweep.elapsed_ms = t0.elapsed().as_millis() as u64;
+    sweep
+}
+
+fn format_protect(protect: u32) -> String {
+    let base = match protect & 0xFF {
+        PAGE_NOACCESS => "NA",
+        PAGE_READONLY => "RO",
+        PAGE_READWRITE => "RW",
+        PAGE_WRITECOPY => "WC_COPY",
+        PAGE_EXECUTE => "X",
+        PAGE_EXECUTE_READ => "RX",
+        PAGE_EXECUTE_READWRITE => "RWX",
+        PAGE_EXECUTE_WRITECOPY => "XWC",
+        _ => "?",
+    };
+    let mut out = String::from(base);
+    if protect & PAGE_GUARD != 0 {
+        out.push_str("+G");
+    }
+    if protect & PAGE_NOCACHE != 0 {
+        out.push_str("+NC");
+    }
+    if protect & PAGE_WRITECOMBINE != 0 {
+        out.push_str("+WC");
+    }
+    out
+}
+
+impl OtherMemorySweep {
+    pub fn total_va_committed(&self) -> u64 {
+        self.va_commit_private
+            .saturating_add(self.va_commit_mapped)
+            .saturating_add(self.va_commit_image)
+            .saturating_add(self.va_commit_other)
+    }
+
+    pub fn format_lines(&self, tag: &str) -> Vec<String> {
+        let mb = |b: u64| b >> 20;
+        let mut lines = Vec::with_capacity(2 + self.top_unknown_bases.len() + self.top_mapped_bases.len());
+        let default_str = match self.heaps.default_heap {
+            Some(d) => format!(
+                "{:#x} alloc {} MB, commit {} MB, reserve {} MB",
+                d.handle,
+                mb(d.allocated),
+                mb(d.committed),
+                mb(d.reserved),
+            ),
+            None => "unavailable".to_string(),
+        };
+        lines.push(format!(
+            "other-mem sweep ({tag}, {} ms): va_commit {} MB (private {} MB, mapped {} MB, image {} MB; priv_reserve {} MB); private_owners(uma {} MB, sparse {} MB, uma_other {} MB, gpu_fallback {} MB, cpu_plain {} MB, phys_pool {} MB, unknown_private {} MB across {} bases); default_heap({default_str}; total_heaps {})",
+            self.elapsed_ms,
+            mb(self.total_va_committed()),
+            mb(self.va_commit_private),
+            mb(self.va_commit_mapped),
+            mb(self.va_commit_image),
+            mb(self.va_reserve_private),
+            mb(self.uma_committed),
+            mb(self.uma_sparse),
+            mb(self.uma_other_aperture),
+            mb(self.kernelx_gpu_fallback),
+            mb(self.kernelx_cpu_plain),
+            mb(self.kernelx_phys_pool),
+            mb(self.unknown_private),
+            self.unknown_private_base_count,
+            self.heaps.heap_count,
+        ));
+        lines.push(format!(
+            "other-mem sweep ({tag}) unknown_priv_by_prot: RW {} MB, RW+WC {} MB, RX {} MB, RO {} MB, other {} MB",
+            mb(self.unknown_priv_rw),
+            mb(self.unknown_priv_rw_wc),
+            mb(self.unknown_priv_rx),
+            mb(self.unknown_priv_ro),
+            mb(self.unknown_priv_other),
+        ));
+        for (i, b) in self.top_unknown_bases.iter().enumerate() {
+            let heap_tag = if b.is_heap_root { " [heap-root]" } else { "" };
+            lines.push(format!(
+                "other-mem sweep ({tag}) unknown priv #{}: base={:#x} commit={} MB res={} MB regions={} prot={} ({:#x}){heap_tag}",
+                i + 1,
+                b.alloc_base,
+                mb(b.committed),
+                mb(b.reserved),
+                b.regions,
+                format_protect(b.dominant_protect),
+                b.dominant_protect,
+            ));
+        }
+        for (i, b) in self.top_mapped_bases.iter().enumerate() {
+            lines.push(format!(
+                "other-mem sweep ({tag}) large mapped #{}: base={:#x} commit={} MB res={} MB regions={} prot={} ({:#x})",
+                i + 1,
+                b.alloc_base,
+                mb(b.committed),
+                mb(b.reserved),
+                b.regions,
+                format_protect(b.dominant_protect),
+                b.dominant_protect,
+            ));
+        }
+        lines
+    }
+}
