@@ -728,7 +728,7 @@ unsafe fn plane_copies_on(list: *mut c_void, copies: &[super::super::depth_uav::
 }
 
 /// Restore title graphics/pipeline state after internal `D24Convert` helper passes and invalidate
-/// viewport/scissor dedup cache bits since the helper wrote native RS state directly.
+/// viewport/scissor/topology dedup cache bits since the helper wrote native RS/IA state directly.
 pub(super) unsafe fn restore_after_d24_convert(list: *mut c_void, touched_pso: bool, touched_gfx: bool) {
     if !touched_pso && !touched_gfx {
         return;
@@ -741,7 +741,7 @@ pub(super) unsafe fn restore_after_d24_convert(list: *mut c_void, touched_pso: b
                 s.using_fallback_pso = false;
             }
             if touched_gfx {
-                s.bindings.fixed_dedup_valid &= !(DEDUP_VIEWPORTS | DEDUP_SCISSORS);
+                s.bindings.fixed_dedup_valid &= !(DEDUP_VIEWPORTS | DEDUP_SCISSORS | DEDUP_TOPOLOGY);
             }
             (
                 (touched_pso && s.bound_pso != 0).then_some(s.bound_pso),
@@ -1102,16 +1102,110 @@ unsafe fn copy_texture_region_realigned(this: *mut c_void, d: &D3D12_TEXTURE_COP
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelfSubresourceCopy {
+    /// Different resource, different subresource, null resource, or placed footprint.
+    No,
+    /// Exact identity copy (same resource, same subresource, and destination origin
+    /// matches source origin: `(x, y, z) == (0, 0, 0)` when `bx` is null, or
+    /// `(x, y, z) == (bx.left, bx.top, bx.front)` when `bx` is non-null).
+    IdentityNoop,
+    /// Same resource and same subresource, but shifted origin (`(x, y, z) != src origin`).
+    /// Real work on console — must NOT be silently dropped.
+    Shifted,
+}
+
+pub(super) static SELF_COPY_NOOP: AtomicU64 = AtomicU64::new(0);
+pub(super) static SELF_COPY_SHIFTED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) unsafe fn classify_self_subresource_copy(
+    dst: &D3D12_TEXTURE_COPY_LOCATION,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: &D3D12_TEXTURE_COPY_LOCATION,
+    bx: Option<&D3D12_BOX>,
+) -> SelfSubresourceCopy {
+    if dst.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+        || src.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+    {
+        return SelfSubresourceCopy::No;
+    }
+    let dst_res: usize = transmute_copy(&dst.pResource);
+    let src_res: usize = transmute_copy(&src.pResource);
+    if dst_res == 0 || dst_res != src_res || dst.Anonymous.SubresourceIndex != src.Anonymous.SubresourceIndex {
+        return SelfSubresourceCopy::No;
+    }
+    let src_origin = match bx {
+        None => (0, 0, 0),
+        Some(b) => (b.left, b.top, b.front),
+    };
+    if (x, y, z) == src_origin {
+        SelfSubresourceCopy::IdentityNoop
+    } else {
+        SelfSubresourceCopy::Shifted
+    }
+}
+
+fn note_self_subresource_copy(
+    kind: SelfSubresourceCopy,
+    sub: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    bx: Option<&D3D12_BOX>,
+) {
+    match kind {
+        SelfSubresourceCopy::IdentityNoop => {
+            if SELF_COPY_NOOP.fetch_add(1, Ordering::Relaxed) == 0 {
+                crate::xlog_info!(
+                    "D3D12.X: CopyTextureRegion identity self-subresource copy skipped (sub {sub}, at=({x},{y},{z}))"
+                );
+            }
+        }
+        SelfSubresourceCopy::Shifted => {
+            if SELF_COPY_SHIFTED.fetch_add(1, Ordering::Relaxed) == 0 {
+                let (sx, sy, sz) = bx.map_or((0, 0, 0), |b| (b.left, b.top, b.front));
+                crate::xlog_warn!(
+                    "D3D12.X: CopyTextureRegion same-subresource shifted copy (sub {sub}, dst=({x},{y},{z}), src_origin=({sx},{sy},{sz})) — forwarding"
+                );
+            }
+        }
+        SelfSubresourceCopy::No => {}
+    }
+}
+
+/// Whether `ClearDepthStencilView` specifies at least one D3D12 clear flag (depth=1 or stencil=2).
+pub(super) const fn has_dsv_clear_flags(flags: u32) -> bool {
+    flags & ((D3D12_CLEAR_FLAG_DEPTH.0 | D3D12_CLEAR_FLAG_STENCIL.0) as u32) != 0
+}
+
 /// CopyTextureRegion(dst, x, y, z, src, box) (PC #16; DMA list #12)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
-    let _c = super::super::capture::op(this, || {
+    let bx_ref = bx.as_ref();
+    let (self_copy, self_sub) = match (dst.as_ref(), src.as_ref()) {
+        (Some(d), Some(s)) => {
+            let kind = classify_self_subresource_copy(d, x, y, z, s, bx_ref);
+            let sub = if kind != SelfSubresourceCopy::No { d.Anonymous.SubresourceIndex } else { 0 };
+            (kind, sub)
+        }
+        _ => (SelfSubresourceCopy::No, 0),
+    };
+    let is_identity_noop = self_copy == SelfSubresourceCopy::IdentityNoop;
+    let capture = super::super::capture::op(this, || {
         use super::super::capture as c;
-        let b = bx.as_ref().map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back]);
-        Some(c::Op::Copy { kind: "texture_region", dst: c::location(dst), src: c::location(src), at: [x, y, z], bx: b, bytes: None, refused: dst.is_null() || src.is_null() })
+        let b = bx_ref.map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back]);
+        Some(c::Op::Copy { kind: "texture_region", dst: c::location(dst), src: c::location(src), at: [x, y, z], bx: b, bytes: None, refused: dst.is_null() || src.is_null() || is_identity_noop })
     });
+    if self_copy != SelfSubresourceCopy::No {
+        note_self_subresource_copy(self_copy, self_sub, x, y, z, bx_ref);
+        if is_identity_noop {
+            return;
+        }
+    }
     if let Some(d) = dst.as_ref() {
         let r: usize = transmute_copy(&d.pResource);
         super::super::present::note_use(r, super::super::present::USE_COPY);
@@ -1256,6 +1350,17 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this:
             }
         }
     }
+    if self_copy == SelfSubresourceCopy::No {
+        let post = classify_self_subresource_copy(&d, x, y, z, &s, bx_ref);
+        if post != SelfSubresourceCopy::No {
+            note_self_subresource_copy(post, d.Anonymous.SubresourceIndex, x, y, z, bx_ref);
+            if post == SelfSubresourceCopy::IdentityNoop {
+                capture.amend(|op| if let super::super::capture::Op::Copy { refused, .. } = op { *refused = true });
+                std::mem::forget((d, s)); // borrowed resource pointers
+                return;
+            }
+        }
+    }
     if copy_texture_region_realigned(this, &d, x, y, z, &s, bx) {
         std::mem::forget((d, s)); // borrowed resource pointers
         return;
@@ -1270,10 +1375,13 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_flags_x
     copy_texture_region_x(this, dst, x, y, z, src, bx)
 }
 
-const PC_CLEAR_DEPTH_STENCIL_VIEW: usize = 47;
+pub(super) const PC_CLEAR_DEPTH_STENCIL_VIEW: usize = 47;
 
 /// command list #51 ClearDepthStencilView(dsv, flags, depth, stencil, rects, rect list) (PC #47)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn clear_depth_stencil_x(this: *mut c_void, dsv: usize, flags: u32, depth: f32, stencil: u8, n: u32, rects: *const windows::Win32::Foundation::RECT) {
+    if !has_dsv_clear_flags(flags) {
+        return;
+    }
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Clear);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let _c = super::super::capture::op(this, || Some(super::super::capture::clear("dsv", dsv as u64, None, [depth.to_bits(), stencil as u32, 0, 0], flags, n)));
@@ -1486,10 +1594,14 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut 
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let self_copy = dst != 0 && dst == src;
     let _c = super::super::capture::op(this, || {
         use super::super::capture as c;
-        Some(c::Op::Copy { kind: "resource", dst: c::buffer(dst, 0), src: c::buffer(src, 0), at: [0; 3], bx: None, bytes: None, refused: false })
+        Some(c::Op::Copy { kind: "resource", dst: c::buffer(dst, 0), src: c::buffer(src, 0), at: [0; 3], bx: None, bytes: None, refused: self_copy })
     });
+    if self_copy {
+        return;
+    }
     super::super::present::note_use(dst, super::super::present::USE_COPY);
     note_texture_write(this as usize, dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
     super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(dst));
@@ -1511,6 +1623,9 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut 
         super::super::vram::note_copy_source_read(src, None);
         let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::Copy);
         let pc_src = super::super::vram::materialize_deferred_raw_or_self(src, false, super::super::vram::MaterializeWhy::Copy);
+        if pc_dst != 0 && pc_dst == pc_src {
+            return;
+        }
         return pc::<unsafe extern "system" fn(*mut c_void, usize, usize)>(this, PC_COPY_RESOURCE)(this, pc_dst, pc_src);
     }
     let n = real::console_buffer(dst).or(real::console_buffer(src)).map_or(0, |b| b.1 as u64);

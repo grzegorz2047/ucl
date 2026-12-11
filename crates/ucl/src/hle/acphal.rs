@@ -878,6 +878,7 @@ pub unsafe extern "system" fn XApuDisconnect(handle: *mut c_void) -> HRESULT {
     if x.ready != 0 {
         CloseHandle(x.ready as _);
     }
+    let _ = crate::hle::thread_priority::revert_xapu_audio_mmcss();
     S_OK
 }
 
@@ -891,6 +892,10 @@ pub unsafe extern "system" fn XApuEnqueueCommand(handle: *mut c_void, command: *
     }
     let x = &*(handle as *const XApu);
     let c = std::ptr::read_unaligned(command);
+    if c.kind == XAPU_PROCESS {
+        // Opt-in MMCSS "Audio" only after verifying a single dedicated XAPU_PROCESS caller thread.
+        crate::hle::thread_priority::ensure_xapu_audio_mmcss();
+    }
     if trace_command("xapu", c.kind) {
         let (kind, stream, seq, opts, ctx) = (c.kind, c.stream, c.sequence, c.options, c.context);
         crate::xlog_info!("apu-trace: xapu command {kind:#x} stream {stream} seq {seq} options {opts:#x} context {ctx:p}: {}", hex(command as *const c_void, command_len(kind)));

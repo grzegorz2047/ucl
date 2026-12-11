@@ -564,6 +564,7 @@ pub(super) fn start_global_view_worker() -> bool {
         std::thread::Builder::new()
             .name("ucl-view-drops".into())
             .spawn(move || {
+                crate::hle::thread_priority::boost_xcl_frame_thread("ucl-view-drops");
                 run_view_drop_worker(&STATE, &coord);
             })
     };

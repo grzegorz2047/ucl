@@ -1252,18 +1252,24 @@ impl Late {
         queues: impl Fn() -> S + Send + 'static,
         mut drain_recycled: impl FnMut() + Send + 'static,
     ) {
-        let _ = std::thread::Builder::new().name("ucl-late-release".into()).spawn(move || loop {
-            std::thread::sleep(TICK);
-            #[cfg(test)]
-            if PAUSE_RELEASE_THREAD.load(Ordering::SeqCst) {
-                continue;
+        let _ = std::thread::Builder::new().name("ucl-late-release".into()).spawn(move || {
+            crate::hle::thread_priority::boost_xcl_frame_thread("ucl-late-release");
+            loop {
+                std::thread::sleep(TICK);
+                #[cfg(test)]
+                if PAUSE_RELEASE_THREAD.load(Ordering::SeqCst) {
+                    continue;
+                }
+                unsafe { self.release_finished(None) };
             }
-            unsafe { self.release_finished(None) };
         });
-        let _ = std::thread::Builder::new().name("ucl-late-seal".into()).spawn(move || loop {
-            std::thread::sleep(TICK);
-            unsafe {
-                let _ = self.seal_tick_with(&queues, &mut drain_recycled);
+        let _ = std::thread::Builder::new().name("ucl-late-seal".into()).spawn(move || {
+            crate::hle::thread_priority::boost_xcl_frame_thread("ucl-late-seal");
+            loop {
+                std::thread::sleep(TICK);
+                unsafe {
+                    let _ = self.seal_tick_with(&queues, &mut drain_recycled);
+                }
             }
         });
     }

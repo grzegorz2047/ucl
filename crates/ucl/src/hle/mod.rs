@@ -25,6 +25,7 @@ pub mod mfplat;
 pub mod netoff;
 pub mod opus;
 pub mod playstation;
+pub mod thread_priority;
 pub mod user;
 pub mod wasapi;
 pub mod xaudio2;

@@ -158,10 +158,13 @@ fn event() -> usize {
     static E: OnceLock<usize> = OnceLock::new();
     *E.get_or_init(|| unsafe {
         let e = th::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize;
-        let spawned = std::thread::Builder::new().name("ucl-fences".into()).spawn(move || loop {
-            th::WaitForSingleObject(e as _, th::INFINITE);
-            super::title_textures::poll_fence_downloads();
-            table().refresh();
+        let spawned = std::thread::Builder::new().name("ucl-fences".into()).spawn(move || {
+            crate::hle::thread_priority::boost_xcl_frame_thread("ucl-fences");
+            loop {
+                th::WaitForSingleObject(e as _, th::INFINITE);
+                super::title_textures::poll_fence_downloads();
+                table().refresh();
+            }
         });
         if let Err(err) = spawned {
             crate::xlog_error!("D3D12.X: no thread for the fences' completed values: {err}");

@@ -1252,35 +1252,38 @@ pub unsafe fn settle_readbacks_within(ms: u64) -> bool {
 pub(super) fn start_readback_thread() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("ucl-sparse-readback".into()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_micros(500));
-            if RB_PENDING.load(Ordering::Acquire) == 0 {
-                continue;
-            }
-            // (`UCL_SUBMIT_LOCK_FIRST=1`: a submit waits for the lock: not now)
-            if submit_lock_first() && SUBMITS_WAITING.load(Ordering::Acquire) > 0 {
-                continue;
-            }
-            let Some(rb) = readbacks_arc() else { continue };
-            if unsafe { !has_unpopped_finished_jobs(&rb) } {
-                continue;
-            }
-            if submit_lock_first() && SUBMITS_WAITING.load(Ordering::Acquire) > 0 {
-                continue;
-            }
-            let excess = {
-                if let Ok(mut g) = STATE.try_lock() {
-                    let _held = holding(Holder::ReadbackThread);
-                    if let Some(s) = g.as_mut().filter(|s| Arc::ptr_eq(&s.readbacks, &rb)) {
-                        unsafe { s.land_finished_readbacks() }
+        let _ = std::thread::Builder::new().name("ucl-sparse-readback".into()).spawn(|| {
+            crate::hle::thread_priority::boost_xcl_frame_thread("ucl-sparse-readback");
+            loop {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+                if RB_PENDING.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                // (`UCL_SUBMIT_LOCK_FIRST=1`: a submit waits for the lock: not now)
+                if submit_lock_first() && SUBMITS_WAITING.load(Ordering::Acquire) > 0 {
+                    continue;
+                }
+                let Some(rb) = readbacks_arc() else { continue };
+                if unsafe { !has_unpopped_finished_jobs(&rb) } {
+                    continue;
+                }
+                if submit_lock_first() && SUBMITS_WAITING.load(Ordering::Acquire) > 0 {
+                    continue;
+                }
+                let excess = {
+                    if let Ok(mut g) = STATE.try_lock() {
+                        let _held = holding(Holder::ReadbackThread);
+                        if let Some(s) = g.as_mut().filter(|s| Arc::ptr_eq(&s.readbacks, &rb)) {
+                            unsafe { s.land_finished_readbacks() }
+                        } else {
+                            Vec::new()
+                        }
                     } else {
                         Vec::new()
                     }
-                } else {
-                    Vec::new()
-                }
-            };
-            drop(excess);
+                };
+                drop(excess);
+            }
         });
     });
 }

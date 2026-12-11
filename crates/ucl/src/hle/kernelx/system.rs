@@ -198,6 +198,14 @@ pub unsafe extern "system" fn SetThreadAffinityMask(h: HANDLE, mask: usize) -> u
     thr::SetThreadAffinityMask(h, fitted_affinity(mask, "SetThreadAffinityMask"))
 }
 
+/// Title `SetThreadPriority`: transparent passthrough by default; when `UCL_CLAMP_TIME_CRITICAL`
+/// is enabled (`1`/`on`/`true`), clamps `THREAD_PRIORITY_TIME_CRITICAL` (`15`) down to
+/// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) so title worker threads cannot starve DWM/UCL/OS threads.
+pub unsafe extern "system" fn SetThreadPriority(h: HANDLE, priority: i32) -> BOOL {
+    let effective = keep_last_error(|| crate::hle::thread_priority::sanitize_title_thread_priority(priority));
+    thr::SetThreadPriority(h, effective)
+}
+
 pub unsafe extern "system" fn SetThreadGroupAffinity(h: HANDLE, a: *const GROUP_AFFINITY, prev: *mut GROUP_AFFINITY) -> BOOL {
     if a.is_null() || (*a).Group != 0 {
         return thr::SetThreadGroupAffinity(h, a, prev);

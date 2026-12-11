@@ -720,6 +720,7 @@ fn ensure_flusher_started() {
 }
 
 fn flusher_main() {
+    crate::hle::thread_priority::boost_xcl_frame_thread("ucl-defer-flush");
     loop {
         if SHUTDOWN.load(Ordering::Acquire) {
             return;

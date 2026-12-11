@@ -228,3 +228,33 @@ fn memory_status_import_matcher_handles_expected_symbols() {
     let after = crate::hle::kernelx::memory_query_snapshot().global_memory_status_ex.calls;
     assert!(after > before, "wrapped GetProcAddress(GlobalMemoryStatusEx) must increment query counter");
 }
+
+#[test]
+fn set_thread_priority_routes_through_kernelx() {
+    let name = |s: &str| ImportName::Name { hint: 0, name: s.into() };
+    let sym = name("SetThreadPriority");
+    for dll in [
+        "kernelx.dll",
+        "kernel32.dll",
+        "kernelbase.dll",
+        "kernel32legacy.dll",
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+    ] {
+        let (addr, src) = resolve_inner(dll, &sym, 0);
+        assert_eq!(
+            addr,
+            crate::hle::kernelx::SetThreadPriority as usize,
+            "{dll}!SetThreadPriority must resolve to kernelx HLE"
+        );
+        assert!(
+            matches!(src, Source::Hle(ref m) if m == crate::hle::KERNELX),
+            "{dll}!SetThreadPriority: {src:?}"
+        );
+    }
+    let k32 = load_library("kernel32.dll").expect("LoadLibrary(kernel32.dll)");
+    assert_eq!(
+        get_proc_address(k32, &sym),
+        Some(crate::hle::kernelx::SetThreadPriority as usize),
+        "GetProcAddress(kernel32.dll, SetThreadPriority) must prefer kernelx override"
+    );
+}

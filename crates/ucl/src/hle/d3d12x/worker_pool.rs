@@ -56,6 +56,7 @@ struct Pool {
 static ONE: Mutex<()> = Mutex::new(());
 
 fn worker(s: Arc<Shared>) {
+    crate::hle::thread_priority::boost_xcl_frame_thread("ucl-copy");
     let mut seen = 0u64;
     loop {
         let (f, items, start) = {

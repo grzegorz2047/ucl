@@ -214,3 +214,179 @@ fn xapu_connect_returns_oom_and_cleans_up_on_failure() {
         assert_eq!(mbi.State, MEM_FREE, "data buffer must be released when event creation fails");
     }
 }
+
+#[test]
+fn xapu_process_registers_audio_mmcss_only_after_exclusive_streak() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const FAKE_HANDLE: usize = 0x5A00;
+    const STREAK: u32 = crate::hle::thread_priority::XAPU_MMCSS_EXCLUSIVE_STREAK;
+    static SET_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static REVERT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_REVERT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn fake_set(_task: *const u16, _idx: *mut u32) -> *mut c_void {
+        SET_CALLS.fetch_add(1, Ordering::Relaxed);
+        FAKE_HANDLE as *mut c_void
+    }
+    unsafe extern "system" fn fake_revert(handle: *mut c_void) -> i32 {
+        LAST_REVERT.store(handle as usize, Ordering::Relaxed);
+        REVERT_CALLS.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+
+    fn connect_input() -> XApuConnectInput {
+        XApuConnectInput {
+            process: 1,
+            streams: 2,
+            commands_per_stream: 4,
+            data_bytes: 0,
+            frames_per_output: 256,
+            options: 0,
+        }
+    }
+
+    fn process_cmd(seq: u32) -> XApuProcess {
+        XApuProcess {
+            id: XApuCommand { kind: XAPU_PROCESS, stream: 0, sequence: seq, options: 0, context: std::ptr::null_mut() },
+            ramp: 0.0,
+            pitch: 1.0,
+            first_frame: 0,
+            frames: 0,
+            input_bytes: 0,
+            input: std::ptr::null_mut(),
+            output_bytes: 0,
+            output: std::ptr::null_mut(),
+        }
+    }
+
+    SET_CALLS.store(0, Ordering::Relaxed);
+    REVERT_CALLS.store(0, Ordering::Relaxed);
+    LAST_REVERT.store(0, Ordering::Relaxed);
+
+    // 1. Disabled default: full streak of XAPU_PROCESS calls must not register MMCSS.
+    std::thread::spawn(move || unsafe {
+        let _g = crate::hle::thread_priority::TestAudioMmcssGuard::enter(
+            false,
+            Some(Some((fake_set, fake_revert))),
+        );
+        let input = connect_input();
+        let mut out = XApuConnectOutput { data: std::ptr::null_mut(), ready: std::ptr::null_mut() };
+        let mut h = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut out, &mut h), S_OK);
+        let mut n = 0;
+        for seq in 1..=STREAK {
+            let p = process_cmd(seq);
+            assert_eq!(XApuEnqueueCommand(h, &p as *const _ as *const XApuCommand, &mut n), S_OK);
+        }
+        assert_eq!(XApuDisconnect(h), S_OK);
+        assert_eq!(SET_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(REVERT_CALLS.load(Ordering::Relaxed), 0);
+    })
+    .join()
+    .unwrap();
+
+    // 2. Enabled single-caller: Connect/Activate and calls 1..64 do NOT register; call 64 registers
+    //    once; call 65 does not re-register; Disconnect reverts.
+    std::thread::spawn(move || unsafe {
+        let _g = crate::hle::thread_priority::TestAudioMmcssGuard::enter(
+            true,
+            Some(Some((fake_set, fake_revert))),
+        );
+        let input = connect_input();
+        let mut out = XApuConnectOutput { data: std::ptr::null_mut(), ready: std::ptr::null_mut() };
+        let mut h = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut out, &mut h), S_OK);
+        assert_eq!(SET_CALLS.load(Ordering::Relaxed), 0, "XApuConnect must not register MMCSS");
+
+        let act = XApuActivate {
+            id: XApuCommand { kind: XAPU_ACTIVATE, stream: 0, sequence: 1, options: 0, context: std::ptr::null_mut() },
+            channels: 2,
+        };
+        let mut n = 0;
+        assert_eq!(XApuEnqueueCommand(h, &act as *const _ as *const XApuCommand, &mut n), S_OK);
+        assert_eq!(SET_CALLS.load(Ordering::Relaxed), 0, "XAPU_ACTIVATE must not register MMCSS");
+
+        for seq in 1..STREAK {
+            let p = process_cmd(seq);
+            assert_eq!(XApuEnqueueCommand(h, &p as *const _ as *const XApuCommand, &mut n), S_OK);
+        }
+        assert_eq!(SET_CALLS.load(Ordering::Relaxed), 0, "must not register before 64 exclusive calls");
+
+        let p64 = process_cmd(STREAK);
+        assert_eq!(XApuEnqueueCommand(h, &p64 as *const _ as *const XApuCommand, &mut n), S_OK);
+        assert_eq!(SET_CALLS.load(Ordering::Relaxed), 1, "64th exclusive XAPU_PROCESS must register once");
+        assert_eq!(REVERT_CALLS.load(Ordering::Relaxed), 0);
+
+        let p65 = process_cmd(STREAK + 1);
+        assert_eq!(XApuEnqueueCommand(h, &p65 as *const _ as *const XApuCommand, &mut n), S_OK);
+        assert_eq!(SET_CALLS.load(Ordering::Relaxed), 1, "subsequent XAPU_PROCESS must not re-register");
+
+        assert_eq!(XApuDisconnect(h), S_OK);
+        assert_eq!(REVERT_CALLS.load(Ordering::Relaxed), 1, "XApuDisconnect must revert MMCSS");
+        assert_eq!(LAST_REVERT.load(Ordering::Relaxed), FAKE_HANDLE);
+    })
+    .join()
+    .unwrap();
+
+    // 3. Enabled multi-caller: once a second thread invokes XAPU_PROCESS, the promoted thread
+    //    reverts cleanly on its very next XAPU_PROCESS call.
+    SET_CALLS.store(0, Ordering::Relaxed);
+    REVERT_CALLS.store(0, Ordering::Relaxed);
+    LAST_REVERT.store(0, Ordering::Relaxed);
+    let shared_tracker = Arc::new(Mutex::new(crate::hle::thread_priority::XapuCallerTracker::new()));
+    let (tx_promoted, rx_promoted) = std::sync::mpsc::channel::<()>();
+    let (tx_second_done, rx_second_done) = std::sync::mpsc::channel::<()>();
+
+    let input = connect_input();
+    let mut out = XApuConnectOutput { data: std::ptr::null_mut(), ready: std::ptr::null_mut() };
+    let mut h_ptr = std::ptr::null_mut();
+    assert_eq!(unsafe { XApuConnect(&input, &mut out, &mut h_ptr) }, S_OK);
+    let h_raw = h_ptr as usize;
+
+    let t1_tracker = Arc::clone(&shared_tracker);
+    let t1 = std::thread::spawn(move || unsafe {
+        let _g = crate::hle::thread_priority::TestAudioMmcssGuard::enter_with_tracker(
+            true,
+            Some(Some((fake_set, fake_revert))),
+            t1_tracker,
+        );
+        let h = h_raw as *mut c_void;
+        let mut n = 0;
+        for seq in 1..=STREAK {
+            let p = process_cmd(seq);
+            assert_eq!(XApuEnqueueCommand(h, &p as *const _ as *const XApuCommand, &mut n), S_OK);
+        }
+        assert_eq!(SET_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(REVERT_CALLS.load(Ordering::Relaxed), 0);
+        tx_promoted.send(()).unwrap();
+        rx_second_done.recv().unwrap();
+
+        let p_after = process_cmd(STREAK + 1);
+        assert_eq!(XApuEnqueueCommand(h, &p_after as *const _ as *const XApuCommand, &mut n), S_OK);
+        assert_eq!(REVERT_CALLS.load(Ordering::Relaxed), 1, "promoted thread must revert on next call");
+        assert_eq!(LAST_REVERT.load(Ordering::Relaxed), FAKE_HANDLE);
+    });
+
+    let t2_tracker = Arc::clone(&shared_tracker);
+    let t2 = std::thread::spawn(move || unsafe {
+        let _g = crate::hle::thread_priority::TestAudioMmcssGuard::enter_with_tracker(
+            true,
+            Some(Some((fake_set, fake_revert))),
+            t2_tracker,
+        );
+        let h = h_raw as *mut c_void;
+        let mut n = 0;
+        rx_promoted.recv().unwrap();
+        let p = process_cmd(999);
+        assert_eq!(XApuEnqueueCommand(h, &p as *const _ as *const XApuCommand, &mut n), S_OK);
+        assert_eq!(SET_CALLS.load(Ordering::Relaxed), 1, "second thread must never register");
+        tx_second_done.send(()).unwrap();
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+    assert_eq!(unsafe { XApuDisconnect(h_raw as *mut c_void) }, S_OK);
+    assert_eq!(REVERT_CALLS.load(Ordering::Relaxed), 1);
+}

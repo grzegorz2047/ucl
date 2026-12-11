@@ -1780,3 +1780,444 @@ fn native_depth_bias_cache_probes_qi_once_follows_vtable_swap_and_handles_tearof
     on_release(adopted_key);
     unsafe { super::super::super::alloc_pool::forget(alloc_adopted) };
 }
+
+#[test]
+fn copy_self_subresource_and_empty_dsv_clear_guards() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum GuardCall {
+        CopyTex(usize, u32, [u32; 3], usize, u32, Option<[u32; 6]>),
+        CopyRes(usize, usize),
+        ClearDsv(usize, u32),
+    }
+
+    #[repr(C)]
+    struct FakeGuardList {
+        vt: *const usize,
+        calls: Mutex<Vec<GuardCall>>,
+    }
+
+    unsafe extern "system" fn fake_copy_tex(
+        this: *mut c_void,
+        dst: *const D3D12_TEXTURE_COPY_LOCATION,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: *const D3D12_TEXTURE_COPY_LOCATION,
+        bx: *const D3D12_BOX,
+    ) {
+        let d = &*dst;
+        let s = &*src;
+        let dr: usize = transmute_copy(&d.pResource);
+        let sr: usize = transmute_copy(&s.pResource);
+        let dsub = if d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX { d.Anonymous.SubresourceIndex } else { u32::MAX };
+        let ssub = if s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX { s.Anonymous.SubresourceIndex } else { u32::MAX };
+        let b = bx.as_ref().map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back]);
+        (*(this as *const FakeGuardList))
+            .calls
+            .lock()
+            .unwrap()
+            .push(GuardCall::CopyTex(dr, dsub, [x, y, z], sr, ssub, b));
+    }
+
+    unsafe extern "system" fn fake_copy_res(this: *mut c_void, dst: usize, src: usize) {
+        (*(this as *const FakeGuardList)).calls.lock().unwrap().push(GuardCall::CopyRes(dst, src));
+    }
+
+    unsafe extern "system" fn fake_clear_dsv(
+        this: *mut c_void,
+        dsv: usize,
+        flags: u32,
+        _depth: f32,
+        _stencil: u8,
+        _n: u32,
+        _rects: *const windows::Win32::Foundation::RECT,
+    ) {
+        (*(this as *const FakeGuardList)).calls.lock().unwrap().push(GuardCall::ClearDsv(dsv, flags));
+    }
+
+    let sub_loc = |res: usize, sub: u32| -> ManuallyDrop<D3D12_TEXTURE_COPY_LOCATION> {
+        ManuallyDrop::new(D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { transmute_copy(&res) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        })
+    };
+    let placed_loc = |res: usize| -> ManuallyDrop<D3D12_TEXTURE_COPY_LOCATION> {
+        ManuallyDrop::new(D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { transmute_copy(&res) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 64,
+                        Height: 64,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        })
+    };
+
+    // Pure predicate checks.
+    assert!(!has_dsv_clear_flags(0));
+    assert!(!has_dsv_clear_flags(0x4));
+    assert!(!has_dsv_clear_flags(0xFFFF_FFFC));
+    assert!(has_dsv_clear_flags(1));
+    assert!(has_dsv_clear_flags(2));
+    assert!(has_dsv_clear_flags(3));
+    assert!(has_dsv_clear_flags(0x8000_0001));
+
+    let a_sub2 = sub_loc(0x1111_0000, 2);
+    let a_sub3 = sub_loc(0x1111_0000, 3);
+    let b_sub2 = sub_loc(0x2222_0000, 2);
+    let null_sub0 = sub_loc(0, 0);
+    let a_placed = placed_loc(0x1111_0000);
+    let src_box = D3D12_BOX { left: 16, top: 32, front: 0, right: 64, bottom: 96, back: 1 };
+    unsafe {
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 0, 0, 0, &a_sub2, None), SelfSubresourceCopy::IdentityNoop);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 16, 0, 0, &a_sub2, None), SelfSubresourceCopy::Shifted);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 0, 1, 0, &a_sub2, None), SelfSubresourceCopy::Shifted);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 0, 0, 1, &a_sub2, None), SelfSubresourceCopy::Shifted);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 16, 32, 0, &a_sub2, Some(&src_box)), SelfSubresourceCopy::IdentityNoop);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 0, 0, 0, &a_sub2, Some(&src_box)), SelfSubresourceCopy::Shifted);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 16, 32, 1, &a_sub2, Some(&src_box)), SelfSubresourceCopy::Shifted);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 0, 0, 0, &a_sub3, None), SelfSubresourceCopy::No);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 0, 0, 0, &b_sub2, None), SelfSubresourceCopy::No);
+        assert_eq!(classify_self_subresource_copy(&null_sub0, 0, 0, 0, &null_sub0, None), SelfSubresourceCopy::No);
+        assert_eq!(classify_self_subresource_copy(&a_sub2, 0, 0, 0, &a_placed, None), SelfSubresourceCopy::No);
+        assert_eq!(classify_self_subresource_copy(&a_placed, 0, 0, 0, &a_sub2, None), SelfSubresourceCopy::No);
+        assert_eq!(classify_self_subresource_copy(&a_placed, 0, 0, 0, &a_placed, None), SelfSubresourceCopy::No);
+    }
+
+    // End-to-end forwarding through fake COM vtable.
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_COPY_TEXTURE_REGION] = fake_copy_tex as usize;
+    orig_vt[PC_COPY_RESOURCE] = fake_copy_res as usize;
+    orig_vt[PC_CLEAR_DEPTH_STENCIL_VIEW] = fake_clear_dsv as usize;
+    let mut ext_vt = [0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+
+    let fake = Box::new(FakeGuardList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        calls: Mutex::new(Vec::new()),
+    });
+    let list_ptr = &*fake as *const FakeGuardList as *mut c_void;
+    let list_key = list_ptr as usize;
+    let take_calls = || std::mem::take(&mut *fake.calls.lock().unwrap());
+
+    unsafe {
+        on_create(list_ptr, 0x200, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let noop_before = SELF_COPY_NOOP.load(Ordering::Relaxed);
+        let shifted_before = SELF_COPY_SHIFTED.load(Ordering::Relaxed);
+
+        // Identity self-subresource CopyTextureRegion (both null box at (0,0,0) and matching
+        // box origin (16,32,0)) is skipped and increments SELF_COPY_NOOP.
+        copy_texture_region_x(list_ptr, &*a_sub2, 0, 0, 0, &*a_sub2, std::ptr::null());
+        copy_texture_region_x(list_ptr, &*a_sub2, 16, 32, 0, &*a_sub2, &src_box);
+        assert!(take_calls().is_empty(), "identity self-subresource copy must be skipped");
+        assert_eq!(SELF_COPY_NOOP.load(Ordering::Relaxed) - noop_before, 2);
+        assert_eq!(SELF_COPY_SHIFTED.load(Ordering::Relaxed) - shifted_before, 0);
+
+        // Shifted same-subresource CopyTextureRegion (both null box at (8,0,0) and box
+        // (16,32,0..64,96,1) at (0,0,0)) forwards to native PC CopyTextureRegion and
+        // increments SELF_COPY_SHIFTED.
+        copy_texture_region_x(list_ptr, &*a_sub2, 8, 0, 0, &*a_sub2, std::ptr::null());
+        copy_texture_region_x(list_ptr, &*a_sub2, 0, 0, 0, &*a_sub2, &src_box);
+        assert_eq!(
+            take_calls(),
+            vec![
+                GuardCall::CopyTex(0x1111_0000, 2, [8, 0, 0], 0x1111_0000, 2, None),
+                GuardCall::CopyTex(0x1111_0000, 2, [0, 0, 0], 0x1111_0000, 2, Some([16, 32, 0, 64, 96, 1])),
+            ],
+            "shifted same-subresource copy must forward to native CopyTextureRegion"
+        );
+        assert_eq!(SELF_COPY_NOOP.load(Ordering::Relaxed) - noop_before, 2);
+        assert_eq!(SELF_COPY_SHIFTED.load(Ordering::Relaxed) - shifted_before, 2);
+
+        // Distinct subresources, distinct resources, and placed-footprint copies forward
+        // without touching either self-copy counter.
+        copy_texture_region_x(list_ptr, &*a_sub2, 0, 0, 0, &*a_sub3, std::ptr::null());
+        copy_texture_region_x(list_ptr, &*a_sub2, 0, 0, 0, &*b_sub2, std::ptr::null());
+        copy_texture_region_x(list_ptr, &*a_sub2, 0, 0, 0, &*a_placed, std::ptr::null());
+        assert_eq!(
+            take_calls(),
+            vec![
+                GuardCall::CopyTex(0x1111_0000, 2, [0, 0, 0], 0x1111_0000, 3, None),
+                GuardCall::CopyTex(0x1111_0000, 2, [0, 0, 0], 0x2222_0000, 2, None),
+                GuardCall::CopyTex(0x1111_0000, 2, [0, 0, 0], 0x1111_0000, u32::MAX, None),
+            ]
+        );
+        assert_eq!(SELF_COPY_NOOP.load(Ordering::Relaxed) - noop_before, 2);
+        assert_eq!(SELF_COPY_SHIFTED.load(Ordering::Relaxed) - shifted_before, 2);
+
+        // Self CopyResource is skipped; distinct resources forward.
+        copy_resource_x(list_ptr, 0x3333_0000, 0x3333_0000);
+        assert!(take_calls().is_empty(), "self CopyResource must be skipped");
+        copy_resource_x(list_ptr, 0x3333_0000, 0x4444_0000);
+        assert_eq!(take_calls(), vec![GuardCall::CopyRes(0x3333_0000, 0x4444_0000)]);
+
+        // ClearDepthStencilView skips flags with neither DEPTH(1) nor STENCIL(2), forwards valid flags.
+        clear_depth_stencil_x(list_ptr, 0x5555_0000, 0, 1.0, 0, 0, std::ptr::null());
+        clear_depth_stencil_x(list_ptr, 0x5555_0000, 0x4, 1.0, 0, 0, std::ptr::null());
+        assert!(take_calls().is_empty(), "DSV clear without DEPTH/STENCIL flags must be skipped");
+
+        clear_depth_stencil_x(list_ptr, 0x5555_0000, 1, 1.0, 0, 0, std::ptr::null());
+        clear_depth_stencil_x(list_ptr, 0x5555_0000, 2, 0.0, 7, 0, std::ptr::null());
+        clear_depth_stencil_x(list_ptr, 0x5555_0000, 3, 0.5, 9, 0, std::ptr::null());
+        assert_eq!(
+            take_calls(),
+            vec![
+                GuardCall::ClearDsv(0x5555_0000, 1),
+                GuardCall::ClearDsv(0x5555_0000, 2),
+                GuardCall::ClearDsv(0x5555_0000, 3),
+            ]
+        );
+    }
+    on_release(list_key);
+    unsafe { super::super::super::alloc_pool::forget(0x200) };
+}
+
+#[test]
+fn topology_dedup_rect_list_and_lifecycle_invalidation() {
+    #[repr(C)]
+    struct FakeTopoList {
+        vt: *const usize,
+        calls: Mutex<Vec<u32>>,
+    }
+
+    unsafe extern "system" fn fake_get_type(_this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+    unsafe extern "system" fn fake_reset_ok(_this: *mut c_void, _alloc: usize, _pso: usize) -> i32 {
+        0
+    }
+    unsafe extern "system" fn fake_topology(this: *mut c_void, t: u32) {
+        (*(this as *const FakeTopoList)).calls.lock().unwrap().push(t);
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+    orig_vt[PC_RESET] = fake_reset_ok as usize;
+    orig_vt[PC_IA_SET_PRIMITIVE_TOPOLOGY] = fake_topology as usize;
+    let mut ext_vt = [0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+
+    let fake = Box::new(FakeTopoList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        calls: Mutex::new(Vec::new()),
+    });
+    let list_ptr = &*fake as *const FakeTopoList as *mut c_void;
+    let list_key = list_ptr as usize;
+    let alloc_a = 0x5533_0001usize;
+    let alloc_b = 0x5533_0002usize;
+    let take_calls = || std::mem::take(&mut *fake.calls.lock().unwrap());
+
+    unsafe {
+        on_create(list_ptr, alloc_a, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+        // 1. Topology dedup + RECT_LIST shares PC TRIANGLELIST(4) while still updating rect_list.
+        ia_set_topology_x(list_ptr, 4);
+        ia_set_topology_x(list_ptr, 4);
+        ia_set_topology_x(list_ptr, RECT_LIST);
+        let mut rect_flag = false;
+        with_bindings(list_ptr, |b| rect_flag = b.rect_list);
+        assert!(rect_flag, "RECT_LIST must set rect_list even when PC topology is already TRIANGLELIST");
+        ia_set_topology_x(list_ptr, 4);
+        with_bindings(list_ptr, |b| rect_flag = b.rect_list);
+        assert!(!rect_flag, "switching from RECT_LIST back to TRIANGLELIST must clear rect_list");
+        ia_set_topology_x(list_ptr, 5);
+        ia_set_topology_x(list_ptr, 5);
+        apply_topology(list_ptr, 5);
+        assert_eq!(take_calls(), vec![4, 5]);
+
+        // 2. ClearState invalidates DEDUP_TOPOLOGY.
+        on_clear_state(list_ptr, 0);
+        ia_set_topology_x(list_ptr, 5);
+        ia_set_topology_x(list_ptr, 5);
+        assert_eq!(take_calls(), vec![5], "on_clear_state must invalidate DEDUP_TOPOLOGY");
+
+        // 3. PC Reset invalidates DEDUP_TOPOLOGY.
+        on_pc_reset(list_ptr);
+        ia_set_topology_x(list_ptr, 5);
+        ia_set_topology_x(list_ptr, 5);
+        assert_eq!(take_calls(), vec![5], "on_pc_reset must invalidate DEDUP_TOPOLOGY");
+
+        // 4. ExecuteBundle invalidates fixed_dedup_valid (including DEDUP_TOPOLOGY) while keeping
+        //    heaps and cached bindings intact for KickoffX restoration.
+        with_bindings(list_ptr, |b| b.heaps = vec![0xABCD_0000]);
+        on_execute_bundle(list_key, 0xDEAD_9999);
+        {
+            let g = LISTS.lock().unwrap();
+            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+            assert_eq!(s.bindings.fixed_dedup_valid, 0);
+            assert_eq!(s.bindings.heaps, vec![0xABCD_0000]);
+            assert_eq!(s.bindings.topology, Some(5));
+        }
+        ia_set_topology_x(list_ptr, 5);
+        ia_set_topology_x(list_ptr, 5);
+        assert_eq!(take_calls(), vec![5], "on_execute_bundle must invalidate DEDUP_TOPOLOGY");
+
+        // 5. clear_segment_state invalidates DEDUP_TOPOLOGY.
+        clear_segment_state(list_key);
+        ia_set_topology_x(list_ptr, 5);
+        ia_set_topology_x(list_ptr, 5);
+        assert_eq!(take_calls(), vec![5], "clear_segment_state must invalidate DEDUP_TOPOLOGY");
+
+        // 6. reset_pc_inner invalidates DEDUP_TOPOLOGY.
+        assert_eq!(reset_pc_inner(list_ptr, alloc_b, 0), 0);
+        ia_set_topology_x(list_ptr, 5);
+        ia_set_topology_x(list_ptr, 5);
+        assert_eq!(take_calls(), vec![5], "reset_pc_inner must invalidate DEDUP_TOPOLOGY");
+
+        // 7. restore_bindings re-emits cached topology intact.
+        let snapshot = {
+            let mut b_copy = Bindings::default();
+            with_bindings(list_ptr, |b| {
+                b.heaps.clear();
+                b_copy = b.clone();
+            });
+            b_copy
+        };
+        restore_bindings(list_ptr, &snapshot, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(take_calls(), vec![5], "restore_bindings must re-emit cached topology");
+    }
+
+    on_release(list_key);
+    super::super::super::bind::remove_state_for_test(list_ptr);
+    super::super::super::alloc_pool::forget_list(list_key);
+    unsafe {
+        super::super::super::alloc_pool::forget(alloc_a);
+        super::super::super::alloc_pool::forget(alloc_b);
+    }
+}
+
+#[test]
+fn d24_convert_helper_draw_invalidates_topology_dedup_and_bundle_triangle_list() {
+    #[repr(C)]
+    struct FakeTopoD24List {
+        vt: *const usize,
+        events: Mutex<Vec<u32>>,
+        rt_calls: AtomicUsize,
+    }
+
+    unsafe extern "system" fn fake_topology(this: *mut c_void, t: u32) {
+        (*(this as *const FakeTopoD24List)).events.lock().unwrap().push(t);
+    }
+
+    unsafe extern "system" fn fake_render_targets(
+        this: *mut c_void,
+        _n: u32,
+        _rts: *const usize,
+        _single: i32,
+        _dsv: *const usize,
+    ) {
+        (*(this as *const FakeTopoD24List)).rt_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_IA_SET_PRIMITIVE_TOPOLOGY] = fake_topology as usize;
+    orig_vt[PC_OM_SET_RENDER_TARGETS] = fake_render_targets as usize;
+    let mut ext_vt = [0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+
+    let fake = Box::new(FakeTopoD24List {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        events: Mutex::new(Vec::new()),
+        rt_calls: AtomicUsize::new(0),
+    });
+    let list_ptr = &*fake as *const FakeTopoD24List as *mut c_void;
+    let list_key = list_ptr as usize;
+    let alloc = 0x5544_0001usize;
+    let take_events = || std::mem::take(&mut *fake.events.lock().unwrap());
+
+    unsafe {
+        on_create(list_ptr, alloc, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+        // 1. Title sets TRIANGLESTRIP (5), repeat dedups; helper draws with native
+        //    TRIANGLELIST (4) and restores via restore_after_d24_convert.
+        ia_set_topology_x(list_ptr, 5);
+        ia_set_topology_x(list_ptr, 5);
+        assert_eq!(take_events(), vec![5], "identical topology must deduplicate");
+
+        pc::<unsafe extern "system" fn(*mut c_void, u32)>(list_ptr, PC_IA_SET_PRIMITIVE_TOPOLOGY)(list_ptr, 4);
+        restore_after_d24_convert(list_ptr, false, true);
+
+        {
+            let g = LISTS.lock().unwrap();
+            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+            assert_eq!(
+                s.bindings.fixed_dedup_valid & DEDUP_TOPOLOGY,
+                0,
+                "restore_after_d24_convert must clear DEDUP_TOPOLOGY"
+            );
+        }
+        assert_eq!(
+            take_events(),
+            vec![4, 5],
+            "helper native set_topo(4) followed by restore_after_d24_convert must restore title topology 5"
+        );
+        assert_eq!(fake.rt_calls.load(Ordering::Relaxed), 1);
+
+        // Title's next identical ia_set_topology_x(5) must forward to native vtable, then dedup.
+        ia_set_topology_x(list_ptr, 5);
+        ia_set_topology_x(list_ptr, 5);
+        assert_eq!(
+            take_events(),
+            vec![5],
+            "first identical topology after restore_after_d24_convert must forward, repeat must dedup"
+        );
+
+        // 2. Unprimed list (no prior title topology) after helper native set_topo(4) + restore:
+        //    title's first ia_set_topology_x(4) must still forward to native vtable.
+        on_pc_reset(list_ptr);
+        pc::<unsafe extern "system" fn(*mut c_void, u32)>(list_ptr, PC_IA_SET_PRIMITIVE_TOPOLOGY)(list_ptr, 4);
+        restore_after_d24_convert(list_ptr, false, true);
+        assert_eq!(take_events(), vec![4], "unprimed list must not emit a restore topology call");
+        ia_set_topology_x(list_ptr, 4);
+        ia_set_topology_x(list_ptr, 4);
+        assert_eq!(
+            take_events(),
+            vec![4],
+            "title topology after unprimed helper draw must forward once, then dedup"
+        );
+
+        // 3. Post-ExecuteBundle with_triangle_list safety: after ia_set_topology_x(4) and
+        //    on_execute_bundle, cached topology is still Some(4) but DEDUP_TOPOLOGY is cleared,
+        //    so with_triangle_list must re-emit TRIANGLELIST (4) before the draw.
+        ia_set_topology_x(list_ptr, 4);
+        assert!(take_events().is_empty(), "topology 4 is already valid and deduplicated");
+        with_triangle_list(list_ptr, || fake.events.lock().unwrap().push(1000));
+        assert_eq!(
+            take_events(),
+            vec![1000],
+            "valid cached TRIANGLELIST must skip redundant set_topo before draw"
+        );
+
+        on_execute_bundle(list_key, 0xDEAD_8888);
+        {
+            let g = LISTS.lock().unwrap();
+            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+            assert_eq!(s.bindings.topology, Some(4));
+            assert_eq!(s.bindings.fixed_dedup_valid & DEDUP_TOPOLOGY, 0);
+        }
+        with_triangle_list(list_ptr, || fake.events.lock().unwrap().push(1000));
+        assert_eq!(
+            take_events(),
+            vec![4, 1000],
+            "post-bundle with_triangle_list must re-emit TRIANGLELIST (4) when DEDUP_TOPOLOGY is clear"
+        );
+    }
+
+    on_release(list_key);
+    super::super::super::bind::remove_state_for_test(list_ptr);
+    super::super::super::alloc_pool::forget_list(list_key);
+    unsafe {
+        super::super::super::alloc_pool::forget(alloc);
+    }
+}

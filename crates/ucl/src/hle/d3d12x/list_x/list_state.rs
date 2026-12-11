@@ -550,7 +550,8 @@ pub(in crate::hle::d3d12x) fn resolve_and_record_pipeline_wait(list: usize, pso:
 
 /// Snapshot bundle descriptor, PSO-generation, and `depth_uav` companion use before the bundle may
 /// be reset, and invalidate fixed-function state deduplication on `parent` because bundles may
-/// update dynamic output-merger state (blend factor, stencil ref) that persists after `ExecuteBundle`.
+/// update dynamic IA / OM / rasterizer state (topology, blend factor, stencil ref) that persists
+/// after `ExecuteBundle`.
 pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     let track_descriptors = super::super::vram::srv_tracking_enabled();
     let mut g = LISTS.lock().unwrap();
@@ -656,6 +657,7 @@ pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, a
     if list.is_null() {
         return;
     }
+    crate::hle::thread_priority::boost_title_record_thread();
     let key = list as usize;
     // (of a list that was here before and whose release was not seen: the GPU may still use it)
     release_copy_scratch(key);
@@ -827,6 +829,7 @@ pub(in crate::hle::d3d12x) unsafe fn reset_pc(this: *mut c_void, alloc: usize, p
 }
 
 pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
+    crate::hle::thread_priority::boost_title_record_thread();
     // A failed native Reset leaves the old recording alive. Do not discard its tracked state or
     // transfer its allocations until the driver accepts the new recording.
     let ext = *(this as *const usize);

@@ -440,16 +440,19 @@ pub(super) fn pending_soon() {
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("ucl-tile-maps".into()).spawn(|| loop {
-            {
-                let mut g = PENDING_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
-                while !PENDING.load(Ordering::Acquire) {
-                    g = PENDING_WAKE.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        let _ = std::thread::Builder::new().name("ucl-tile-maps".into()).spawn(|| {
+            crate::hle::thread_priority::boost_xcl_frame_thread("ucl-tile-maps");
+            loop {
+                {
+                    let mut g = PENDING_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !PENDING.load(Ordering::Acquire) {
+                        g = PENDING_WAKE.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            if PENDING.load(Ordering::Acquire) {
-                send_pending();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                if PENDING.load(Ordering::Acquire) {
+                    send_pending();
+                }
             }
         });
     });

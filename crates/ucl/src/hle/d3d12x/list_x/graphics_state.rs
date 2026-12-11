@@ -112,6 +112,7 @@ pub(super) const DEDUP_SCISSORS: u8 = 1 << 1;
 const DEDUP_BLEND: u8 = 1 << 2;
 const DEDUP_STENCIL: u8 = 1 << 3;
 const DEDUP_DEPTH_BOUNDS: u8 = 1 << 4;
+pub(super) const DEDUP_TOPOLOGY: u8 = 1 << 5;
 
 const ZERO_VIEWPORT: D3D12_VIEWPORT = D3D12_VIEWPORT {
     TopLeftX: 0.0,
@@ -489,12 +490,21 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_topology_x(this: *mu
 
 pub(in crate::hle::d3d12x) unsafe fn apply_topology(this: *mut c_void, t: u32) {
     let rect = t == RECT_LIST;
-    let t = if t == RECT_LIST { windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32 } else { t };
+    let pc_t = if rect { windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32 } else { t };
+    let mut redundant = false;
     with_bindings(this, |b| {
-        b.topology = Some(t);
+        if (b.fixed_dedup_valid & DEDUP_TOPOLOGY) != 0 && b.topology == Some(pc_t) {
+            redundant = true;
+        } else {
+            b.topology = Some(pc_t);
+            b.fixed_dedup_valid |= DEDUP_TOPOLOGY;
+        }
         b.rect_list = rect;
     });
-    pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_IA_SET_PRIMITIVE_TOPOLOGY)(this, t)
+    if redundant {
+        return;
+    }
+    pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_IA_SET_PRIMITIVE_TOPOLOGY)(this, pc_t)
 }
 
 /// Current bound primitive topology (PC enum value) and whether the title originally set
@@ -633,8 +643,12 @@ pub(in crate::hle::d3d12x) unsafe fn with_triangle_list(this: *mut c_void, draw:
     let set = pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_IA_SET_PRIMITIVE_TOPOLOGY);
     let triangles = windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32;
     let mut title = None;
-    with_bindings(this, |b| title = b.topology);
-    if title != Some(triangles) {
+    let mut valid = false;
+    with_bindings(this, |b| {
+        title = b.topology;
+        valid = (b.fixed_dedup_valid & DEDUP_TOPOLOGY) != 0;
+    });
+    if !(valid && title == Some(triangles)) {
         set(this, triangles);
     }
     draw();
@@ -1321,6 +1335,7 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
         }
         s.take_native_generations()
     };
+    crate::hle::thread_priority::boost_title_record_thread();
     drop(old_generations);
 }
 

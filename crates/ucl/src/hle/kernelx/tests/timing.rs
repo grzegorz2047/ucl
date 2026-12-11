@@ -156,3 +156,42 @@ fn tracing_keeps_the_last_error() {
         assert_eq!(fnd::GetLastError(), fnd::ERROR_NOT_ENOUGH_MEMORY);
     }
 }
+
+#[test]
+fn set_thread_priority_clamps_time_critical_when_enabled() {
+    std::thread::spawn(|| unsafe {
+        let me = thr::GetCurrentThread();
+
+        // Enabled: TIME_CRITICAL (15) clamps to ABOVE_NORMAL (1); other levels are unchanged.
+        {
+            let _g = crate::hle::thread_priority::TestClampPriorityGuard::enter(true);
+            assert_ne!(SetThreadPriority(me, thr::THREAD_PRIORITY_TIME_CRITICAL), 0);
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_ABOVE_NORMAL);
+
+            assert_ne!(SetThreadPriority(me, thr::THREAD_PRIORITY_HIGHEST), 0);
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_HIGHEST);
+
+            assert_ne!(SetThreadPriority(me, thr::THREAD_PRIORITY_BELOW_NORMAL), 0);
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_BELOW_NORMAL);
+
+            assert_ne!(SetThreadPriority(me, thr::THREAD_PRIORITY_NORMAL), 0);
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_NORMAL);
+        }
+
+        // Disabled (default): transparent passthrough and LastError is preserved on success.
+        {
+            let _g = crate::hle::thread_priority::TestClampPriorityGuard::enter(false);
+            fnd::SetLastError(fnd::ERROR_NOT_ENOUGH_MEMORY);
+            assert_ne!(SetThreadPriority(me, thr::THREAD_PRIORITY_ABOVE_NORMAL), 0);
+            assert_eq!(fnd::GetLastError(), fnd::ERROR_NOT_ENOUGH_MEMORY);
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_ABOVE_NORMAL);
+
+            if SetThreadPriority(me, thr::THREAD_PRIORITY_TIME_CRITICAL) != 0 {
+                assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_TIME_CRITICAL);
+            }
+            let _ = SetThreadPriority(me, thr::THREAD_PRIORITY_NORMAL);
+        }
+    })
+    .join()
+    .unwrap();
+}

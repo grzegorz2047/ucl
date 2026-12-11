@@ -64,6 +64,7 @@ pub(super) fn start_look_ahead() {
     STARTED.call_once(|| {
         crate::xlog_info!("D3D12.X: UCL_LOOK_AHEAD: a thread takes the written pages every {} ms between the submits", pause.as_millis());
         let _ = std::thread::Builder::new().name("ucl-look-ahead".into()).spawn(move || {
+            crate::hle::thread_priority::boost_xcl_frame_thread("ucl-look-ahead");
             let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); 16384];
             let (mut rounds, mut pages, mut us, mut longest) = (0u64, 0u64, 0u64, 0u64);
             loop {
@@ -144,6 +145,7 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
 /// The walk: all watched memory in steps of 64 MiB, without taking the written pages (they stay
 /// reported until a look takes them); a block with a written page is hot from then on.
 unsafe fn walk() {
+    crate::hle::thread_priority::boost_xcl_frame_thread("ucl-watch-walk");
     const STEP: usize = 32 << 20;
     let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); 8192];
     let mut found: Vec<usize> = Vec::new();
