@@ -174,6 +174,7 @@ impl LoadFailure {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct ValidatedLocalBytes {
     pub(super) compute: Option<Arc<[u8]>>,
     pub(super) graphics: Option<Arc<[u8]>>,
