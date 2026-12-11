@@ -20,14 +20,121 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::console_list::{self, Layout, Param};
 use crate::gpu::recomp::pso::TwoPassDraw;
 
+const INLINE_ROOT_CONSTANTS: usize = 16;
+
+#[derive(Clone)]
+enum RootWords {
+    Inline { words: [u32; INLINE_ROOT_CONSTANTS], len: u8 },
+    Heap(Vec<u32>),
+}
+
+impl RootWords {
+    #[inline]
+    fn from_slice(src: &[u32]) -> Self {
+        if src.len() <= INLINE_ROOT_CONSTANTS {
+            let mut words = [0u32; INLINE_ROOT_CONSTANTS];
+            words[..src.len()].copy_from_slice(src);
+            Self::Inline { words, len: src.len() as u8 }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { words, len } => &words[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u32 {
+        self.as_slice().as_ptr()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+}
+
 #[derive(Clone)]
 enum PcGfxOp {
     Table(u32, u64),
     Constant(u32, u32, u32),
-    Constants(u32, Vec<u32>, u32),
+    Constants(u32, RootWords, u32),
     Cbv(u32, u64),
     Srv(u32, u64),
     Uav(u32, u64),
+}
+
+/// Cached UMA argument-table slot for the current recording's spilled root arguments (`args[inline..]`).
+/// Reused across consecutive draws/stages/dispatches whenever `inline`, `args.len()`, and the spilled
+/// bytes are unchanged since the previous bind on the same command list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedTable {
+    inline: usize,
+    args_len: usize,
+    table_at: usize,
+}
+
+/// Cached `want_root_views` result for the current root arguments, view generation, and `view_want::Path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedWant {
+    vw_gen: (u64, u64),
+    path: u8,
+}
+
+/// Stack-backed collector for root-view GPU addresses gathered under a bind-state lock so
+/// `view_want::want` always runs after releasing the lock.
+enum SmallU64<const N: usize> {
+    Inline { items: [u64; N], len: usize },
+    Heap(Vec<u64>),
+}
+
+impl<const N: usize> SmallU64<N> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline { items: [0; N], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, value: u64) {
+        match self {
+            Self::Inline { items, len } => {
+                if *len < N {
+                    items[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut heap = Vec::with_capacity(N * 2);
+                    heap.extend_from_slice(&items[..*len]);
+                    heap.push(value);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(heap) => heap.push(value),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(heap) => heap.as_slice(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +161,13 @@ struct State {
     uma: Vec<usize>,
     /// where the next draw's io and argument table go (blocks in `uma`)
     arena: crate::gpu::uma::Arena,
+    /// cached UMA table slots (`args[inline..]`) for compute, graphics ABI, and two-pass MS stages
+    cached_table: Option<CachedTable>,
+    cached_table_gfx: Option<CachedTable>,
+    cached_table_ms: Option<CachedTable>,
+    /// cached `want_root_views` generation/path marks for compute and graphics root descriptors
+    cached_want: Option<CachedWant>,
+    cached_want_gfx: Option<CachedWant>,
     /// a heap of views is bound (`list_x::ensure_view_heap`), and what that call said (the shared
     /// view heap is bound: `list_x::note_shared_view_heap_use`)
     heap_bound: bool,
@@ -116,6 +230,7 @@ pub(super) use free_buffers::{drain_free_res, release_allocator_res};
 mod bind_states;
 use bind_states::*;
 pub use bind_states::activity;
+pub(super) use bind_states::{clear_uav_dirty, is_uav_dirty, mark_uav_dirty};
 #[cfg(feature = "pipeline-resolution-bench")]
 pub use bind_states::BindStateBench;
 
@@ -149,6 +264,7 @@ fn install_reset(
         let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
         s.ei_refs.clear();
         s.arena = Default::default();
+        s.invalidate_root_caches();
         s.heap_bound = false;
         s.pso = initial_pso;
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
@@ -182,9 +298,95 @@ fn install_reset(
     console_list::hold_until_reset(old, blocks);
     retire_recording_res_for(list as usize, old_serial, old, res_bufs, res_marks, res_untracked);
     drop(old_resolution);
+    mark_uav_dirty(list);
 }
 
 impl State {
+    #[inline]
+    fn invalidate_compute_caches(&mut self) {
+        self.cached_table = None;
+        self.cached_want = None;
+    }
+
+    #[inline]
+    fn invalidate_gfx_caches(&mut self) {
+        self.cached_table_gfx = None;
+        self.cached_table_ms = None;
+        self.cached_want_gfx = None;
+    }
+
+    #[inline]
+    fn invalidate_root_caches(&mut self) {
+        self.invalidate_compute_caches();
+        self.invalidate_gfx_caches();
+    }
+
+    fn put_arg_bytes(&mut self, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
+        let (layout, args) = if gfx { (&self.layout_gfx, &mut self.args_gfx) } else { (&self.layout, &mut self.args) };
+        let Some((at, limit, is_descriptor)) = layout.as_ref().and_then(|l| l.params.get(i as usize)).and_then(|p| match *p {
+            Param::Constants { at, count } => {
+                let end = (at as usize).checked_add((count as usize).checked_mul(4)?)?;
+                let start = (at as usize).checked_add((offset as usize).checked_mul(4)?)?;
+                Some((start, end, false))
+            }
+            Param::Descriptor { at } => Some((at as usize, (at as usize).checked_add(8)?, true)),
+            Param::Table { at } => Some((at as usize, (at as usize).checked_add(4)?, false)),
+        }) else {
+            return;
+        };
+        let Some(end) = at.checked_add(bytes.len()) else {
+            return;
+        };
+        let write_end = end.min(limit);
+        if write_end > at {
+            if let Some(t) = args.get_mut(at..write_end) {
+                let src = &bytes[..write_end - at];
+                if t == src {
+                    return;
+                }
+                t.copy_from_slice(src);
+                if gfx {
+                    if is_descriptor {
+                        self.cached_want_gfx = None;
+                    }
+                    if self.cached_table_gfx.is_some_and(|c| write_end > c.inline) {
+                        self.cached_table_gfx = None;
+                    }
+                    if self.cached_table_ms.is_some_and(|c| write_end > c.inline) {
+                        self.cached_table_ms = None;
+                    }
+                } else {
+                    if is_descriptor {
+                        self.cached_want = None;
+                    }
+                    if self.cached_table.is_some_and(|c| write_end > c.inline) {
+                        self.cached_table = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn put_arg_words(&mut self, gfx: bool, i: u32, offset: u32, words: &[u32]) {
+        if words.is_empty() {
+            return;
+        }
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `words` is a valid slice of initialized `u32`s whose byte length fits in `isize::MAX`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+            };
+            self.put_arg_bytes(gfx, i, offset, bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for (k, &w) in words.iter().enumerate() {
+                self.put_arg_bytes(gfx, i, offset.saturating_add(k as u32), &w.to_le_bytes());
+            }
+        }
+    }
+
     /// The deferred draws of a recording that ends without them (a Reset without a Close, a
     /// list let go): dropped, and the buffer of their records for the caller to hold.
     fn end_batch(&mut self) -> Option<TwoPassBuf> {
@@ -257,6 +459,7 @@ fn install_clear_state(
 ) {
     let old_resolution = with(list, |s| {
         s.heap_bound = false;
+        s.invalidate_root_caches();
         s.pso = pso;
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
         s.layout = None;
@@ -328,6 +531,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
         s.ei_refs.clear();
         s.arena = Default::default();
+        s.invalidate_root_caches();
         s.heap_bound = false;
         // the two-pass record buffers and argument scratch of `to`'s previous recording, as in
         // `reset`: the GPU may still read them, so the new one takes fresh ones
@@ -352,6 +556,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
     unmark_deferring(to);
     console_list::hold_until_reset(old, blocks);
     retire_recording_res_for(to as usize, old_serial, old, res_bufs, res_marks, res_untracked);
+    mark_uav_dirty(to);
     PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps }
 }
 
@@ -372,14 +577,81 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.pc_gfx_ops = pc_gfx_ops;
         s.pso = pso;
         s.heaps = heaps;
+        s.invalidate_root_caches();
         std::mem::replace(&mut s.resolution, resolution)
     };
+    entry.uav_dirty.store(true, Ordering::Release);
     drop(old_resolution);
 }
 
 /// The title changed what descriptor heaps the list has: they are looked at again.
 pub(super) fn heaps_changed(list: *mut c_void) {
     with(list, |s| s.heap_bound = false);
+}
+
+/// Invalidate per-recording caches and reset `uav_dirty` to `true` when `list` resets on PC
+/// without necessarily creating a brand-new `BindEntry`.
+pub(super) fn invalidate_caches_if_present(list: *mut c_void) {
+    with_if_present(list, |s| {
+        s.heap_bound = false;
+        s.invalidate_root_caches();
+    });
+    mark_uav_dirty(list);
+}
+
+/// Invalidate cached root argument tables / view wants on `Close` without inserting a `BindEntry`.
+pub(super) fn invalidate_root_caches_if_present(list: *mut c_void) {
+    with_if_present(list, |s| s.invalidate_root_caches());
+}
+
+/// Ensure the shared view/sampler descriptor heaps are bound on `this`, caching the result on
+/// `State::heap_bound` until `heaps_changed` / reset / clear-state / split invalidates it.
+unsafe fn ensure_view_heap_cached(this: *mut c_void) -> bool {
+    if let Some(shared) = with(this, |s| s.heap_bound.then_some(s.shared_view_bound)) {
+        return shared;
+    }
+    let shared = super::list_x::ensure_view_heap(this);
+    with(this, |s| {
+        s.heap_bound = true;
+        s.shared_view_bound = shared;
+    });
+    shared
+}
+
+/// Collect root-view GPU addresses from `s` into `out` (to be passed to `view_want::want` after
+/// releasing the bind-state lock) unless already checked for the current root args, view
+/// generation, and `path`. Call only after all fallible arena allocations for the bind succeed.
+fn collect_want_views_locked(
+    s: &mut State,
+    gfx: bool,
+    span: (u64, u64),
+    vw_gen: (u64, u64),
+    path: super::view_want::Path,
+    out: &mut SmallU64<16>,
+) {
+    if span.1 == 0 {
+        return;
+    }
+    let target = CachedWant { vw_gen, path: path as u8 };
+    let already = if gfx { s.cached_want_gfx } else { s.cached_want } == Some(target);
+    if already {
+        return;
+    }
+    if gfx {
+        if let Some(l) = s.layout_gfx.as_deref() {
+            for (va, _) in root_views_wanted(l, &s.args_gfx, span) {
+                out.push(va);
+            }
+        }
+        s.cached_want_gfx = Some(target);
+    } else {
+        if let Some(l) = s.layout.as_deref() {
+            for (va, _) in root_views_wanted(l, &s.args, span) {
+                out.push(va);
+            }
+        }
+        s.cached_want = Some(target);
+    }
 }
 
 pub(super) fn inherit_for_split(from: *mut c_void, to: *mut c_void, allocator: usize) {
@@ -487,8 +759,14 @@ pub(super) fn dispatch_dropped() {
 
 /// `to` goes on in the arena `from` took its pieces from (`from` takes no more).
 pub(super) fn pass_arena(from: *mut c_void, to: *mut c_void) {
-    let arena = with(from, |s| std::mem::take(&mut s.arena));
-    with(to, |s| s.arena = arena);
+    let arena = with(from, |s| {
+        s.invalidate_root_caches();
+        std::mem::take(&mut s.arena)
+    });
+    with(to, |s| {
+        s.invalidate_root_caches();
+        s.arena = arena;
+    });
 }
 
 /// Read-only snapshot of two-pass state still kept on `list` (`UCL_DRED_EI=1` KickoffX diagnostic):
@@ -565,35 +843,9 @@ pub(super) fn set_heaps(list: *mut c_void, heaps: &[usize]) {
     with(list, |s| s.heaps = bases);
 }
 
-/// bytes of parameter `i` at constant `offset` (of the compute or the graphics arguments)
-fn put_in(list: *mut c_void, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
-    with(list, |s| {
-        let (layout, args) = if gfx { (&s.layout_gfx, &mut s.args_gfx) } else { (&s.layout, &mut s.args) };
-        let Some((at, limit)) = layout.as_ref().and_then(|l| l.params.get(i as usize)).and_then(|p| match *p {
-            Param::Constants { at, count } => {
-                let end = (at as usize).checked_add((count as usize).checked_mul(4)?)?;
-                let start = (at as usize).checked_add((offset as usize).checked_mul(4)?)?;
-                Some((start, end))
-            }
-            Param::Descriptor { at } => Some((at as usize, (at as usize).checked_add(8)?)),
-            Param::Table { at } => Some((at as usize, (at as usize).checked_add(4)?)),
-        }) else {
-            return;
-        };
-        let Some(end) = at.checked_add(bytes.len()) else {
-            return;
-        };
-        let write_end = end.min(limit);
-        if write_end > at {
-            if let Some(t) = args.get_mut(at..write_end) {
-                t.copy_from_slice(&bytes[..write_end - at]);
-            }
-        }
-    })
-}
-
+/// bytes of compute parameter `i` at constant `offset`
 fn put(list: *mut c_void, i: u32, offset: u32, bytes: &[u8]) {
-    put_in(list, false, i, offset, bytes)
+    with(list, |s| s.put_arg_bytes(false, i, offset, bytes));
 }
 
 /// #34 SetGraphicsRootSignature (PC #30)
@@ -606,7 +858,10 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
         // the same root signature again keeps the bound arguments (D3D12: only a different
         // one invalidates them)
         if !console_list::same_layout(&s.layout_gfx, &layout) {
-            s.args_gfx = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+            let size = layout.as_ref().map_or(0, |l| l.size as usize);
+            s.args_gfx.clear();
+            s.args_gfx.resize(size, 0);
+            s.invalidate_gfx_caches();
         }
         s.layout_gfx = layout;
         s.rs_gfx = rs as usize;
@@ -618,8 +873,9 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
 pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void, i: u32, handle: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
-    put_in(this, true, i, 0, &(handle as u32).to_le_bytes());
+    let bytes = (handle as u32).to_le_bytes();
     with(this, |s| {
+        s.put_arg_bytes(true, i, 0, &bytes);
         s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Table(idx, _) if *idx == i));
         s.pc_gfx_ops.push(PcGfxOp::Table(i, handle));
     });
@@ -629,8 +885,11 @@ pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void, 
 pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_void, i: u32, value: u32, offset: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
-    put_in(this, true, i, offset, &value.to_le_bytes());
-    with(this, |s| s.pc_gfx_ops.push(PcGfxOp::Constant(i, value, offset)));
+    let bytes = value.to_le_bytes();
+    with(this, |s| {
+        s.put_arg_bytes(true, i, offset, &bytes);
+        s.pc_gfx_ops.push(PcGfxOp::Constant(i, value, offset));
+    });
 }
 
 /// #40 SetGraphicsRoot32BitConstants (PC #36)
@@ -639,10 +898,11 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     if !data.is_null() {
         let slice = std::slice::from_raw_parts(data, n as usize);
-        let bytes: Vec<u8> = slice.iter().flat_map(|w| w.to_le_bytes()).collect();
-        put_in(this, true, i, offset, &bytes);
-        let words = slice.to_vec();
-        with(this, |s| s.pc_gfx_ops.push(PcGfxOp::Constants(i, words, offset)));
+        let words = RootWords::from_slice(slice);
+        with(this, |s| {
+            s.put_arg_words(true, i, offset, slice);
+            s.pc_gfx_ops.push(PcGfxOp::Constants(i, words, offset));
+        });
     }
 }
 
@@ -651,8 +911,9 @@ pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i:
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
-    put_in(this, true, i, 0, &va.to_le_bytes());
+    let bytes = va.to_le_bytes();
     with(this, |s| {
+        s.put_arg_bytes(true, i, 0, &bytes);
         s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Cbv(idx, _) if *idx == i));
         s.pc_gfx_ops.push(PcGfxOp::Cbv(i, va));
     });
@@ -663,8 +924,9 @@ pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i:
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
-    put_in(this, true, i, 0, &va.to_le_bytes());
+    let bytes = va.to_le_bytes();
     with(this, |s| {
+        s.put_arg_bytes(true, i, 0, &bytes);
         s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Srv(idx, _) if *idx == i));
         s.pc_gfx_ops.push(PcGfxOp::Srv(i, va));
     });
@@ -676,8 +938,9 @@ pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i:
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
     super::sparse::note_gpu_write_range(va as usize, 1);
-    put_in(this, true, i, 0, &va.to_le_bytes());
+    let bytes = va.to_le_bytes();
     with(this, |s| {
+        s.put_arg_bytes(true, i, 0, &bytes);
         s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Uav(idx, _) if *idx == i));
         s.pc_gfx_ops.push(PcGfxOp::Uav(i, va));
     });
@@ -978,6 +1241,7 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
         super::list_x::note_quad_mask_draw(this, pso, false, vertices, instances);
         let bound_pso = with(this, |s| s.pso);
         let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
+        mark_uav_dirty(this);
         if !draw_rects(this, &list, pso, vertices, instances, first_vertex, first_instance) {
             super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
             list.DrawInstanced(vertices, instances, first_vertex, first_instance);
@@ -1042,6 +1306,7 @@ pub(super) unsafe fn emit_prepared_indexed_draw(
     note_small_or_rect_draw(this, resolved_pso, true, indices, instances);
     super::list_x::note_quad_mask_draw(this, resolved_pso, true, indices, instances);
     let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [indices, instances, 0]);
+    mark_uav_dirty(this);
     list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
     super::gpu_profile::end(this, t);
     if super::tiny_uav_probe::follow_recording() {
@@ -1177,7 +1442,10 @@ pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_voi
     let layout = console_list::layout_of(rs as usize);
     with(this, |s| {
         if !console_list::same_layout(&s.layout, &layout) {
-            s.args = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+            let size = layout.as_ref().map_or(0, |l| l.size as usize);
+            s.args.clear();
+            s.args.resize(size, 0);
+            s.invalidate_compute_caches();
         }
         s.layout = layout;
     });
@@ -1202,8 +1470,8 @@ pub(super) unsafe extern "system" fn set_compute_root_constants(this: *mut c_voi
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     if !data.is_null() {
-        let bytes: Vec<u8> = std::slice::from_raw_parts(data, n as usize).iter().flat_map(|w| w.to_le_bytes()).collect();
-        put(this, i, offset, &bytes);
+        let slice = std::slice::from_raw_parts(data, n as usize);
+        with(this, |s| s.put_arg_words(false, i, offset, slice));
     }
 }
 

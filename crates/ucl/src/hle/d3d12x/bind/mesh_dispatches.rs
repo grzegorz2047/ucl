@@ -36,7 +36,7 @@ pub(super) unsafe fn bind_title_root_signature(this: *mut c_void, list: &ID3D12G
     if let Some(r) = ID3D12RootSignature::from_raw_borrowed(&rs_ptr) {
         resolve_pc_graphics_ops(&mut ops, this as usize, rs)?;
         if ops.iter().any(|op| matches!(op, PcGfxOp::Table(_, _))) {
-            super::super::list_x::ensure_view_heap(this);
+            ensure_view_heap_cached(this);
         }
         list.SetGraphicsRootSignature(r);
         replay_pc_graphics_ops(list, ops);
@@ -130,7 +130,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
             let staged = if slices > 1 {
                 // A half-buffer layout is selected only when the requested group count fits.
                 debug_assert_eq!(records, Records::Whole);
-                super::super::list_x::ensure_view_heap(this);
+                ensure_view_heap_cached(this);
                 let mesh = prepare_two_pass_stage(this, pso, &tp, res_va, false, 0)?;
                 let compute = (0..slices)
                     .map(|slice| prepare_two_pass_stage(this, pso, &tp, res_va, true, slice * n))
@@ -164,6 +164,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
                 } else {
                     let _ = bind_two_pass_stage(this, list, pso, &tp, va, compute)?;
                 }
+                mark_uav_dirty(this);
                 if compute {
                     list.Dispatch(count, 1, 1);
                 } else if tp.draw == TwoPassDraw::Vertices {
@@ -216,6 +217,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
     mesh_work(this, super::super::targets::PC);
     count(DRAWS_PC);
     super::super::watch::note(raw_pso, super::super::watch::PC_MESH, [x, y, z]);
+    mark_uav_dirty(this);
     pc_dm(this, x, y, z);
 }
 

@@ -758,6 +758,7 @@ fn cache_flushes_are_uav_barriers() {
             flush_pipeline_x(list, 1, 0, 0);
         }
         assert_eq!(fake.barriers.lock().unwrap().len(), 4);
+        super::super::super::bind::forget(list);
     }
 }
 

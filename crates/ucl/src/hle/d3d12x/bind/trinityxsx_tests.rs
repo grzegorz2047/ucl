@@ -23,7 +23,7 @@ fn recorded(list: *mut c_void) -> Vec<PcCall> {
             .map(|op| match op {
                 PcGfxOp::Table(i, h) => PcCall::Table(*i, *h),
                 PcGfxOp::Constant(i, v, o) => PcCall::Constant(*i, *v, *o),
-                PcGfxOp::Constants(i, w, o) => PcCall::Constants(*i, w.clone(), *o),
+                PcGfxOp::Constants(i, w, o) => PcCall::Constants(*i, w.as_slice().to_vec(), *o),
                 PcGfxOp::Cbv(i, va) => PcCall::Cbv(*i, *va),
                 PcGfxOp::Srv(i, va) => PcCall::Srv(*i, *va),
                 PcGfxOp::Uav(i, va) => PcCall::Uav(*i, *va),
@@ -343,4 +343,93 @@ fn replay_rejects_unbacked_nonzero_root_cbv_srv_and_uav_individually() {
         assert!(!unsafe { pc.replay() }, "kind {kind}: unbacked non-zero root view must skip the draw");
         assert!(pc.calls().is_empty(), "kind {kind}: skipped draw must not mutate the native list");
     }
+}
+
+#[test]
+fn root_words_stays_inline_up_to_16_and_spills_to_heap_preserving_single_lock_ops() {
+    let rs = 0x00AB_0022_0000_0F50usize;
+    let pc = PcList::new();
+    let inline_words: Vec<u32> = (1..=INLINE_ROOT_CONSTANTS as u32).collect();
+    let spilled_words: Vec<u32> = (100..100 + INLINE_ROOT_CONSTANTS as u32 + 4).collect();
+    let layout = Layout {
+        params: vec![
+            Param::Constants { at: 0, count: 24 },
+            Param::Table { at: 96 },
+            Param::Descriptor { at: 100 },
+        ],
+        size: 108,
+        inline: 48,
+        inline_gfx: 32,
+        heaps: [false; 2],
+        inline_ms: 32,
+    };
+    let table_list = TestList::new();
+    with(table_list.ptr(), |s| {
+        s.layout_gfx = Some(Arc::new(Layout {
+            params: vec![Param::Table { at: 0 }],
+            size: 4,
+            inline: 4,
+            inline_gfx: 4,
+            heaps: [false; 2],
+            inline_ms: 4,
+        }));
+        s.args_gfx = vec![0u8; 4];
+    });
+    unsafe {
+        set_graphics_root_table(table_list.ptr(), 0, 0x1234_5678);
+    }
+    with(table_list.ptr(), |s| {
+        assert_eq!(u32::from_le_bytes(s.args_gfx[0..4].try_into().unwrap()), 0x1234_5678);
+        assert_eq!(s.pc_gfx_ops.len(), 1);
+    });
+
+    unsafe {
+        set_graphics_root_signature(pc.ptr(), rs as *mut c_void);
+    }
+    with(pc.ptr(), |s| {
+        s.layout_gfx = Some(Arc::new(layout));
+        s.args_gfx = vec![0u8; 108];
+    });
+    unsafe {
+        set_graphics_root_constants(pc.ptr(), 0, inline_words.len() as u32, inline_words.as_ptr(), 0);
+        set_graphics_root_constants(pc.ptr(), 0, spilled_words.len() as u32, spilled_words.as_ptr(), 4);
+        set_graphics_root_cbv(pc.ptr(), 2, 0);
+    }
+    with(pc.ptr(), |s| {
+        assert_eq!(s.pc_gfx_ops.len(), 3);
+        match &s.pc_gfx_ops[0] {
+            PcGfxOp::Constants(0, w, 0) => {
+                assert!(w.is_inline(), "16 constants must stay inline");
+                assert_eq!(w.as_slice(), inline_words.as_slice());
+            }
+            _ => panic!("expected inline Constants op at index 0"),
+        }
+        match &s.pc_gfx_ops[1] {
+            PcGfxOp::Constants(0, w, 4) => {
+                assert!(!w.is_inline(), "20 constants must spill to heap");
+                assert_eq!(w.as_slice(), spilled_words.as_slice());
+            }
+            _ => panic!("expected spilled Constants op at index 1"),
+        }
+        // Verify single-lock put_arg_words / put_arg_bytes wrote exact little-endian args_gfx.
+        for (k, &expected) in inline_words[..4].iter().enumerate() {
+            let got = u32::from_le_bytes(s.args_gfx[k * 4..k * 4 + 4].try_into().unwrap());
+            assert_eq!(got, expected);
+        }
+        for (k, &expected) in spilled_words.iter().enumerate() {
+            let at = (4 + k) * 4;
+            let got = u32::from_le_bytes(s.args_gfx[at..at + 4].try_into().unwrap());
+            assert_eq!(got, expected);
+        }
+    });
+    assert!(unsafe { pc.replay() });
+    assert_eq!(
+        pc.calls(),
+        vec![
+            PcCall::Rs(rs),
+            PcCall::Constants(0, inline_words, 0),
+            PcCall::Constants(0, spilled_words, 4),
+            PcCall::Cbv(2, 0),
+        ]
+    );
 }

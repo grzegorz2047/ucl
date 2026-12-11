@@ -88,6 +88,7 @@ unsafe fn execute_indirect_snapshot(
         }
     }
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::ExecuteIndirect);
+    mark_uav_dirty(this);
     let Some((pso, bound_unbuilt)) = resolve_indirect_pipeline(this as usize, raw_pso, resolution) else {
         ei_work(this, dispatches, super::super::targets::SKIPPED);
         count_indirect_skip(dispatches);

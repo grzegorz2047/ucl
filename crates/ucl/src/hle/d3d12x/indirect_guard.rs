@@ -571,6 +571,7 @@ pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, 
     l.SetComputeRootUnorderedAccessView(2, g.out_va);
     l.SetComputeRootUnorderedAccessView(3, g.seen_va);
     l.SetComputeRootUnorderedAccessView(4, shown);
+    super::bind::mark_uav_dirty(list);
     l.Dispatch(1, 1, 1);
     report(&g);
     Some(Checked { guard: g, slot })

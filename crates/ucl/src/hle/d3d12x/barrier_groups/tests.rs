@@ -604,3 +604,36 @@ fn tex_desc_cache_aborts_stale_insert_on_concurrent_forget_and_handles_uncacheab
 
     forget(ptr);
 }
+
+#[test]
+fn small_buf_stays_inline_through_limit_spills_and_retains_in_place() {
+    let mut buf: SmallBuf<u32, INLINE_PLAN_ITEMS> = SmallBuf::new();
+    assert!(buf.is_inline());
+    for i in 0..INLINE_PLAN_ITEMS as u32 {
+        buf.push(i + 1);
+        assert!(buf.is_inline());
+    }
+    assert_eq!(buf.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // `retain_mut` on inline variant compacts and mutates in place.
+    buf.retain_mut(|x| {
+        *x *= 10;
+        *x % 20 == 0
+    });
+    assert!(buf.is_inline());
+    assert_eq!(buf.as_slice(), &[20, 40, 60, 80]);
+
+    // Pushing past INLINE_PLAN_ITEMS spills cleanly to Heap preserving all items.
+    buf.extend([100, 120, 140, 160, 180]);
+    assert!(!buf.is_inline());
+    assert_eq!(buf.as_slice(), &[20, 40, 60, 80, 100, 120, 140, 160, 180]);
+
+    buf.retain_mut(|x| {
+        *x /= 10;
+        *x >= 10
+    });
+    assert_eq!(buf.as_slice(), &[10, 12, 14, 16, 18]);
+
+    let pre_heap: SmallBuf<u32, INLINE_PLAN_ITEMS> = SmallBuf::with_capacity(INLINE_PLAN_ITEMS + 1);
+    assert!(!pre_heap.is_inline());
+}

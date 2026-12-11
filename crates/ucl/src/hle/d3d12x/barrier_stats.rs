@@ -84,6 +84,56 @@ pub(super) fn scoped_barriers_enabled() -> bool {
     scoped_barriers_mode() == ScopedBarriersMode::Full
 }
 
+/// Parse `UCL_ELIDE_CLEAN_UAV_BARRIERS` (default ON; `"0"`, `"false"`, or `"off"` disables).
+pub(super) fn parse_elide_clean_uav_barriers(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ELIDE_CLEAN_UAV_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct ElideCleanUavBarriersGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for ElideCleanUavBarriersGuard {
+    fn drop(&mut self) {
+        TEST_ELIDE_CLEAN_UAV_BARRIERS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_elide_clean_uav_barriers_for_test(val: bool) -> ElideCleanUavBarriersGuard {
+    let prev = TEST_ELIDE_CLEAN_UAV_BARRIERS.with(|c| c.replace(Some(val)));
+    ElideCleanUavBarriersGuard(prev)
+}
+
+/// Whether repeat global `UAV(NULL)` barriers on a command list with no intervening GPU work
+/// since its previous global `UAV(NULL)` barrier are elided (`UCL_ELIDE_CLEAN_UAV_BARRIERS`,
+/// default ON; `"0"` disables). A fresh/reset/split list always starts dirty (fail-closed) so
+/// its first `UAV(NULL)` is never elided.
+pub(super) fn elide_clean_uav_barriers_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ELIDE_CLEAN_UAV_BARRIERS.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_elide_clean_uav_barriers(
+            std::env::var("UCL_ELIDE_CLEAN_UAV_BARRIERS").ok().as_deref(),
+        );
+        if !on {
+            crate::xlog_info!("D3D12.X: UCL_ELIDE_CLEAN_UAV_BARRIERS=0 – keeping repeat global UAV(NULL) barriers on clean command lists");
+        }
+        on
+    })
+}
+
 /// Whether UCL's own internal indirect-argument barriers (`indirect_guard`, `clamp`, and
 /// `make_scaled_args_buffer`) scope their `UAV` barrier to the specific UMA memory window /
 /// buffer resource(s) they read instead of emitting a global `UAV(NULL)`
@@ -189,6 +239,7 @@ static SLOT146_TEX_ONLY_NO_UAV: AtomicU64 = AtomicU64::new(0);
 static SLOT146_DOUBLE_UAV_NULL: AtomicU64 = AtomicU64::new(0);
 static LEGACY_UAV_TRANS_TEX_ONLY: AtomicU64 = AtomicU64::new(0);
 static UAV_NULL_ELIDED_SCOPED: AtomicU64 = AtomicU64::new(0);
+static UAV_NULL_ELIDED_CLEAN: AtomicU64 = AtomicU64::new(0);
 
 // Coarse per-frame CPU phase accumulators (microseconds, updated only at submit/present edges).
 static CPU_SUBMITS: AtomicU64 = AtomicU64::new(0);
@@ -279,6 +330,18 @@ pub(super) fn note_uav_null_elided_scoped(n: u64) {
 }
 
 #[inline]
+pub(super) fn note_uav_null_elided_clean(n: u64) {
+    if n > 0 {
+        UAV_NULL_ELIDED_CLEAN.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn uav_null_elided_clean_total() -> u64 {
+    UAV_NULL_ELIDED_CLEAN.load(Ordering::Relaxed)
+}
+
+#[inline]
 pub(super) fn note_submit_total(d: Duration) {
     CPU_SUBMITS.fetch_add(1, Ordering::Relaxed);
     CPU_SUBMIT_TOTAL_US.fetch_add(to_us(d), Ordering::Relaxed);
@@ -336,6 +399,7 @@ struct Snap {
     w_dbl: u64,
     w_leg_tex: u64,
     elided_sc: u64,
+    elided_clean: u64,
     submits: u64,
     sub_tot: u64,
     sub_pso: u64,
@@ -376,6 +440,7 @@ impl Snap {
             w_dbl: SLOT146_DOUBLE_UAV_NULL.load(Ordering::Relaxed),
             w_leg_tex: LEGACY_UAV_TRANS_TEX_ONLY.load(Ordering::Relaxed),
             elided_sc: UAV_NULL_ELIDED_SCOPED.load(Ordering::Relaxed),
+            elided_clean: UAV_NULL_ELIDED_CLEAN.load(Ordering::Relaxed),
             submits: CPU_SUBMITS.load(Ordering::Relaxed),
             sub_tot: CPU_SUBMIT_TOTAL_US.load(Ordering::Relaxed),
             sub_pso: CPU_SUBMIT_DEFER_PSO_US.load(Ordering::Relaxed),
@@ -413,6 +478,7 @@ impl Snap {
             w_dbl: self.w_dbl.saturating_sub(prev.w_dbl),
             w_leg_tex: self.w_leg_tex.saturating_sub(prev.w_leg_tex),
             elided_sc: self.elided_sc.saturating_sub(prev.elided_sc),
+            elided_clean: self.elided_clean.saturating_sub(prev.elided_clean),
             submits: self.submits.saturating_sub(prev.submits),
             sub_tot: self.sub_tot.saturating_sub(prev.sub_tot),
             sub_pso: self.sub_pso.saturating_sub(prev.sub_pso),
@@ -557,10 +623,10 @@ pub(super) fn on_present(frames: u64) {
             };
             let f = df as f64;
             let tot = d.uav_null_total();
-            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 {
+            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 || d.elided_clean > 0 {
                 let flush = d.flush_r + d.flush_p;
                 crate::xlog_info!(
-                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | scoped={:.0} (title={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0}",
+                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | scoped={:.0} (title={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0} elided_clean={:.0}",
                     f / dt,
                     tot as f64 / f,
                     d.s146 as f64 / f,
@@ -583,6 +649,7 @@ pub(super) fn on_present(frames: u64) {
                     d.w_dbl as f64 / f,
                     d.w_leg_tex as f64 / f,
                     d.elided_sc as f64 / f,
+                    d.elided_clean as f64 / f,
                 );
             }
             if d.submits > 0 || d.pres > 0 {
@@ -663,5 +730,25 @@ mod slow_frame_tests {
         };
         let clamped_line = format_slow_frame_line(7, 1200.0, clamped);
         assert!(clamped_line.contains("refresh=1000.0 [ref_lock=600.0 ref_tex=500.0 ref_sparse=0.0 ref_look=0.0 ref_other=0.0]"));
+    }
+
+    #[test]
+    fn elide_clean_uav_barriers_defaults_on_and_parses_disable_tokens() {
+        assert!(parse_elide_clean_uav_barriers(None));
+        assert!(parse_elide_clean_uav_barriers(Some("")));
+        assert!(parse_elide_clean_uav_barriers(Some("1")));
+        assert!(parse_elide_clean_uav_barriers(Some("true")));
+        assert!(!parse_elide_clean_uav_barriers(Some("0")));
+        assert!(!parse_elide_clean_uav_barriers(Some(" 0 ")));
+        assert!(!parse_elide_clean_uav_barriers(Some("false")));
+        assert!(!parse_elide_clean_uav_barriers(Some("OFF")));
+
+        let _off = set_elide_clean_uav_barriers_for_test(false);
+        assert!(!elide_clean_uav_barriers_enabled());
+        {
+            let _on = set_elide_clean_uav_barriers_for_test(true);
+            assert!(elide_clean_uav_barriers_enabled());
+        }
+        assert!(!elide_clean_uav_barriers_enabled());
     }
 }

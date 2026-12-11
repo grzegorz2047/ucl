@@ -293,6 +293,7 @@ unsafe fn translated_dispatch(
     // (one span for a split program's whole chain of dispatches, cut into slabs from the folded
     // groups; the span names the console's)
     let t = super::super::gpu_profile::begin(this, pso, super::super::gpu_profile::Kind::Dispatch, [x, y, z]);
+    mark_uav_dirty(this);
     let ran = match &whole {
         Some(whole) => {
             super::super::real::bind_pipeline_exact(this, original, whole.as_raw() as usize);

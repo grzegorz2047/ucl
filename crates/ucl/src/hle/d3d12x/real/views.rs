@@ -273,6 +273,101 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_sampler_x(this: 
     super::super::console_heap::write(&slot, &[0, 0, 0, slot.index & 0xFFF]);
 }
 
+const INLINE_COPY_RUNS: usize = 4;
+const INLINE_COPY_SRC_INDICES: usize = 16;
+
+enum InlineRuns {
+    Inline { items: [(super::super::console_heap::Slot, super::super::console_heap::Slot, u32); INLINE_COPY_RUNS], len: usize },
+    Heap(Vec<(super::super::console_heap::Slot, super::super::console_heap::Slot, u32)>),
+}
+
+impl InlineRuns {
+    #[inline]
+    fn new(seed_d: super::super::console_heap::Slot, seed_s: super::super::console_heap::Slot) -> Self {
+        Self::Inline { items: [(seed_d, seed_s, 0); INLINE_COPY_RUNS], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, value: (super::super::console_heap::Slot, super::super::console_heap::Slot, u32)) {
+        match self {
+            Self::Inline { items, len } => {
+                if *len < INLINE_COPY_RUNS {
+                    items[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_COPY_RUNS * 2);
+                    v.extend_from_slice(&items[..*len]);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(super::super::console_heap::Slot, super::super::console_heap::Slot, u32)] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Walk destination and source descriptor ranges in lockstep without allocating, invoking
+/// `visit(chunk_len, dst_handle, src_handle)` for each maximal contiguous aligned chunk.
+fn walk_descriptor_copy_ranges(
+    dsts: &[u64],
+    dsizes: Option<&[u32]>,
+    srcs: &[u64],
+    ssizes: Option<&[u32]>,
+    step: u64,
+    mut visit: impl FnMut(u32, u64, u64),
+) {
+    let mut di = 0usize;
+    let mut d_off = 0u32;
+    let mut si = 0usize;
+    let mut s_off = 0u32;
+    loop {
+        let d_len = loop {
+            if di >= dsts.len() {
+                return;
+            }
+            let len = dsizes.map_or(1, |s| s[di]);
+            if d_off < len {
+                break len;
+            }
+            di += 1;
+            d_off = 0;
+        };
+        let s_len = loop {
+            if si >= srcs.len() {
+                return;
+            }
+            let len = ssizes.map_or(1, |s| s[si]);
+            if s_off < len {
+                break len;
+            }
+            si += 1;
+            s_off = 0;
+        };
+        let chunk = (d_len - d_off).min(s_len - s_off);
+        let d_addr = dsts[di].wrapping_add(d_off as u64 * step);
+        let s_addr = srcs[si].wrapping_add(s_off as u64 * step);
+        visit(chunk, d_addr, s_addr);
+        d_off += chunk;
+        if d_off == d_len {
+            di += 1;
+            d_off = 0;
+        }
+        s_off += chunk;
+        if s_off == s_len {
+            si += 1;
+            s_off = 0;
+        }
+    }
+}
+
 /// Copy `n` console slots from `src` to `dst` (both in console heaps of one kind): the PC
 /// descriptors (2 per view slot) and the slots. False: not two console ranges.
 unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: u32) -> bool {
@@ -286,10 +381,11 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     let n = n.min(d0.remaining).min(s0.remaining);
     // Where the slots' own descriptors lie one after the other: a run ends with a page of either
     // view heap. Found before the write gate, as a page may have to be made.
-    let mut runs = vec![(d0, s0, n)];
-    if !d0.sampler {
+    let mut runs = InlineRuns::new(d0, s0);
+    if d0.sampler {
+        runs.push((d0, s0, n));
+    } else {
         let (mut done, mut at) = (0, Some((d0, s0)));
-        runs.clear();
         while let Some((d, s)) = at {
             let run = super::super::console_heap::own_run(&d).min(super::super::console_heap::own_run(&s)).min(n - done);
             runs.push((d, s, run));
@@ -297,7 +393,7 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
             at = if done < n { slot(dst + done as u64 * step).zip(slot(src + done as u64 * step)) } else { None };
         }
     }
-    let n = runs.iter().map(|r| r.2).sum::<u32>();
+    let n = runs.as_slice().iter().map(|r| r.2).sum::<u32>();
     let _tracked_write_lock = (!d0.sampler).then(super::super::vram::lock_tracked_srv_write).flatten();
     let ty = pc_heap_type(ty);
     // Capture source shared-heap indices, resource names, and retirement generations under
@@ -305,12 +401,22 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     // publishes into the shared heap (`shared_srv != 0`). Keep registration even when all source
     // slots are non-shared staging slots (`None`) so a placeholder retired between `publish_range`
     // and `republish_copied_srv` is still caught.
-    let has_shared_dst = !d0.sampler && runs.iter().any(|&(d, _, _)| d.shared_srv != 0);
+    let has_shared_dst = !d0.sampler && runs.as_slice().iter().any(|&(d, _, _)| d.shared_srv != 0);
     let mut sources = if !has_shared_dst {
         super::super::console_heap::CopySources::empty()
+    } else if (n as usize) <= INLINE_COPY_SRC_INDICES {
+        let mut src_indices = [None; INLINE_COPY_SRC_INDICES];
+        let mut idx = 0usize;
+        for &(_, s, run) in runs.as_slice() {
+            for j in 0..run {
+                src_indices[idx] = (s.shared_srv != 0).then_some(s.index + 2 * j);
+                idx += 1;
+            }
+        }
+        super::super::console_heap::capture_copy_sources(&src_indices[..idx])
     } else {
         let mut src_indices = Vec::with_capacity(n as usize);
-        for &(_, s, run) in &runs {
+        for &(_, s, run) in runs.as_slice() {
             for j in 0..run {
                 src_indices.push((s.shared_srv != 0).then_some(s.index + 2 * j));
             }
@@ -318,7 +424,7 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
         super::super::console_heap::capture_copy_sources(&src_indices)
     };
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
-    for (d, s, run) in &runs {
+    for (d, s, run) in runs.as_slice() {
         f(this, if d.sampler { *run } else { 2 * run }, d.pc_srv, s.pc_srv, ty);
     }
     let tracking = !d0.sampler && super::super::vram::srv_tracking_enabled();
@@ -440,21 +546,20 @@ pub(super) unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, n
         let f: F = std::mem::transmute(orig_fn(this, 23));
         return f(this, nd, dsts, dsizes, ns, srcs, ssizes, ty);
     }
-    // every descriptor as (dst, src) handle, ranges walked in step
+    if ns == 0 {
+        return;
+    }
+    // Walk destination and source ranges in lockstep without heap allocation, batching contiguous runs.
     let step = if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32 { SAMPLER_SLOT } else { SLOT } as u64;
-    let expand = |starts: *const u64, sizes: *const u32, n: u32| -> Vec<u64> {
-        (0..n as usize).flat_map(|r| {
-            let (h, len) = (*starts.add(r), if sizes.is_null() { 1 } else { *sizes.add(r) });
-            (0..len as u64).map(move |k| h + k * step)
-        })
-        .collect()
-    };
-    let (d, s) = (expand(dsts, dsizes, nd), expand(srcs, ssizes, ns));
-    for (a, b) in d.iter().zip(s.iter()) {
-        if !copy_console_slots(this, 1, *a, *b, ty) {
+    let dst_slice = std::slice::from_raw_parts(dsts, nd as usize);
+    let dsize_slice = (!dsizes.is_null()).then(|| std::slice::from_raw_parts(dsizes, nd as usize));
+    let src_slice = std::slice::from_raw_parts(srcs, ns as usize);
+    let ssize_slice = (!ssizes.is_null()).then(|| std::slice::from_raw_parts(ssizes, ns as usize));
+    walk_descriptor_copy_ranges(dst_slice, dsize_slice, src_slice, ssize_slice, step, |chunk, d_addr, s_addr| {
+        if !copy_console_slots(this, chunk, d_addr, s_addr, ty) {
             note_mixed_copy();
         }
-    }
+    });
 }
 
 /// Default UAV dimension for a texture resource when `CreateUnorderedAccessView` receives a NULL desc.
@@ -1615,3 +1720,49 @@ mod view_at_key_tests;
 
 #[cfg(test)]
 mod view_at_tests;
+
+#[cfg(test)]
+mod descriptor_range_walk_tests {
+    use super::walk_descriptor_copy_ranges;
+
+    #[test]
+    fn walk_descriptor_copy_ranges_batches_contiguous_chunks_without_alloc() {
+        let step = 32u64;
+
+        // 1. Mismatched range splits: dst [5] vs src [2, 3].
+        let mut out = Vec::new();
+        walk_descriptor_copy_ranges(
+            &[0x1000],
+            Some(&[5]),
+            &[0x2000, 0x3000],
+            Some(&[2, 3]),
+            step,
+            |n, d, s| out.push((n, d, s)),
+        );
+        assert_eq!(out, vec![(2, 0x1000, 0x2000), (3, 0x1000 + 2 * step, 0x3000)]);
+
+        // 2. Null size arrays default every range to length 1.
+        out.clear();
+        walk_descriptor_copy_ranges(&[0x100, 0x200, 0x300], None, &[0x400, 0x500], None, step, |n, d, s| {
+            out.push((n, d, s))
+        });
+        assert_eq!(out, vec![(1, 0x100, 0x400), (1, 0x200, 0x500)]);
+
+        // 3. Zero-length ranges are skipped cleanly without stalling or misaligning offsets.
+        out.clear();
+        walk_descriptor_copy_ranges(
+            &[0x1000, 0x2000, 0x3000],
+            Some(&[0, 4, 0]),
+            &[0x4000, 0x5000, 0x6000, 0x7000],
+            Some(&[0, 1, 0, 5]),
+            step,
+            |n, d, s| out.push((n, d, s)),
+        );
+        assert_eq!(out, vec![(1, 0x2000, 0x5000), (3, 0x2000 + step, 0x7000)]);
+
+        // 4. Empty slices invoke callback zero times.
+        out.clear();
+        walk_descriptor_copy_ranges(&[], None, &[0x100], Some(&[2]), step, |n, d, s| out.push((n, d, s)));
+        assert!(out.is_empty());
+    }
+}

@@ -90,6 +90,7 @@ pub(super) unsafe fn set_abi_roots(list: &ID3D12GraphicsCommandList, b: &Bound, 
 /// arguments the console's way – compute or graphics) and the argument table in unified
 /// memory, u1 res, u2… the memory windows; then the pipeline. The list's arguments and its
 /// pieces of unified memory are taken under one lock.
+#[cfg(test)]
 pub(super) struct PreparedAbiState {
     pub(super) layout: Option<Arc<Layout>>,
     pub(super) args: Vec<u8>,
@@ -98,9 +99,9 @@ pub(super) struct PreparedAbiState {
     pub(super) io_at: usize,
     pub(super) res_at: usize,
     pub(super) allocator: usize,
-    heaps: [u32; 2],
 }
 
+#[cfg(test)]
 pub(super) fn prepare_abi_state(
     this: *mut c_void,
     u: &crate::gpu::uma::Uma,
@@ -128,7 +129,7 @@ pub(super) fn prepare_abi_state(
         let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
         let io_at = state.arena.take(u, io_bytes, 256, &mut state.uma).ok_or_else(|| full(io_bytes))? as usize;
         let res_at = state.arena.take(u, 256, 256, &mut state.uma).ok_or_else(|| full(256))? as usize;
-        Ok(PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator: state.allocator, heaps: state.heaps })
+        Ok(PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator: state.allocator })
     })
 }
 
@@ -140,13 +141,16 @@ pub(super) fn prepared_abi_io(
     layout: Option<&Layout>, args: &[u8], table_at: usize, gfx: bool,
     user_sgprs: Option<u32>, uma_base: usize, heaps: [u32; 2], limits: [u32; 3],
     groups: Option<[u32; 3]>, group_limit: u32,
-) -> Vec<u32> {
-    let mut io = match layout {
-        Some(layout) if gfx => console_list::with_heaps(layout, None, console_list::user_data_gfx(layout, args, table_at as u64), heaps),
-        Some(layout) => console_list::with_heaps(layout, user_sgprs, console_list::user_data_for(layout, user_sgprs, args, table_at as u64), heaps),
-        None => vec![table_at as u32, (table_at >> 32) as u32],
-    };
-    io.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
+) -> [u32; crate::gpu::recomp::KERNEL_SGPRS] {
+    let mut io = [0u32; crate::gpu::recomp::KERNEL_SGPRS];
+    match layout {
+        Some(layout) if gfx => console_list::fill_user_data_gfx(layout, args, table_at as u64, heaps, &mut io),
+        Some(layout) => console_list::fill_user_data_for(layout, user_sgprs, args, table_at as u64, heaps, &mut io),
+        None => {
+            io[0] = table_at as u32;
+            io[1] = (table_at >> 32) as u32;
+        }
+    }
     io[crate::gpu::recomp::IO_UMA_BASE_HI] = (uma_base >> 32) as u32;
     if let Some(groups) = groups.filter(|_| dispatch_loop_budget_wanted()) {
         io[crate::gpu::recomp::IO_LOOP_BUDGET] = crate::gpu::recomp::dispatch_loop_budget(groups);
@@ -209,34 +213,104 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
         return Err("stopped after exact native bind for test".into());
     }
     // the shared view and sampler heaps: once a recording until the title sets heaps again
-    // (`heaps_changed`), and whether the shared view heap is among them
-    let cached = with(this, |s| s.heap_bound.then_some(s.shared_view_bound));
-    let shared_view_bound = match cached {
-        Some(shared) => shared,
-        None => {
-            let shared = super::super::list_x::ensure_view_heap(this);
-            with(this, |s| {
-                s.heap_bound = true;
-                s.shared_view_bound = shared;
-            });
-            shared
+    // (`heaps_changed`), folded into the same bind-state lock on the hot path
+    let Some(u) = crate::gpu::uma::get() else {
+        ensure_view_heap_cached(this);
+        return Err("no unified memory".into());
+    };
+    let first = match first_window(super::super::real::uma_window_va(0), u.shadowed()) {
+        Ok(v) => v,
+        Err(e) => {
+            ensure_view_heap_cached(this);
+            return Err(e);
         }
     };
-    let u = crate::gpu::uma::get().ok_or("no unified memory")?;
-    let first = first_window(super::super::real::uma_window_va(0), u.shadowed())?;
     // a compute shader takes no more arguments from registers than it has (`inline_for`)
     let user_sgprs = if gfx { None } else { super::super::real::pso_user_sgprs_exact(pso) };
-    let prepared = prepare_abi_state(this, u, gfx, user_sgprs)?;
-    let PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator, heaps } = prepared;
-    check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootAbi, this as usize, pso);
-    want_root_views(layout.as_deref(), &args, super::super::view_want::Path::RootView);
-    if super::super::placements::any_superseded() {
-        note_superseded_in_tables(u, layout.as_deref(), &args);
+    let span = view_span();
+    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let check_va = super::super::va_checks::on();
+    let any_superseded = super::super::placements::any_superseded();
+    let full = |asked: usize| {
+        note_arena_full(u, asked);
+        "unified memory is full".to_string()
+    };
+    let mut wanted_views = SmallU64::<16>::new();
+    let run_locked = |s: &mut State, set_heap: Option<bool>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, usize, bool, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+        if let Some(shared) = set_heap {
+            s.heap_bound = true;
+            s.shared_view_bound = shared;
+        }
+        if !s.heap_bound {
+            return Ok(None);
+        }
+        let shared_view_bound = s.shared_view_bound;
+        let args_len = if gfx { s.args_gfx.len() } else { s.args.len() };
+        let inline = if gfx {
+            s.layout_gfx.as_ref().map_or(0, |l| l.inline_gfx as usize)
+        } else {
+            s.layout.as_ref().map_or(0, |l| console_list::inline_for(l, user_sgprs) as usize)
+        }
+        .min(args_len);
+        let cached = if gfx { s.cached_table_gfx } else { s.cached_table };
+        let table_at = match cached {
+            Some(c) if c.inline == inline && c.args_len == args_len => c.table_at,
+            _ => {
+                let table_bytes = (args_len - inline).max(16);
+                let p = s.arena.take(u, table_bytes, 256, &mut s.uma).ok_or_else(|| full(table_bytes))?;
+                let spill = if gfx { &s.args_gfx[inline..] } else { &s.args[inline..] };
+                if !spill.is_empty() {
+                    std::ptr::copy_nonoverlapping(spill.as_ptr(), p, spill.len());
+                }
+                let addr = p as usize;
+                let entry = Some(CachedTable { inline, args_len, table_at: addr });
+                if gfx {
+                    s.cached_table_gfx = entry;
+                } else {
+                    s.cached_table = entry;
+                }
+                addr
+            }
+        };
+        let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
+        let io_at = s.arena.take(u, io_bytes, 256, &mut s.uma).ok_or_else(|| full(io_bytes))? as usize;
+        let res_at = s.arena.take(u, 256, 256, &mut s.uma).ok_or_else(|| full(256))? as usize;
+        let io = if gfx {
+            prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
+        } else {
+            prepared_abi_io(s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
+        };
+        write_abi_io(&io, io_at as *mut u8);
+        std::ptr::write_bytes(res_at as *mut u8, 0, 256);
+        collect_want_views_locked(s, gfx, span, vw_gen, super::super::view_want::Path::RootView, out_views);
+        let diag = (check_va || any_superseded).then(|| {
+            if gfx {
+                (s.layout_gfx.clone(), s.args_gfx.clone())
+            } else {
+                (s.layout.clone(), s.args.clone())
+            }
+        });
+        Ok(Some((io_at, res_at, s.allocator, shared_view_bound, diag)))
+    };
+    let (io_at, res_at, allocator, shared_view_bound, diag) =
+        match with(this, |s| run_locked(s, None, &mut wanted_views))? {
+            Some(res) => res,
+            None => {
+                let shared = super::super::list_x::ensure_view_heap(this);
+                with(this, |s| run_locked(s, Some(shared), &mut wanted_views))?.unwrap()
+            }
+        };
+    if let Some((layout, args)) = diag {
+        if check_va {
+            check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootAbi, this as usize, pso);
+        }
+        if any_superseded {
+            note_superseded_in_tables(u, layout.as_deref(), &args);
+        }
     }
-    std::ptr::copy_nonoverlapping(args[inline..].as_ptr(), table_at as *mut u8, args.len() - inline);
-    let io = prepared_abi_io(layout.as_deref(), &args, table_at, gfx, user_sgprs, u.base(), heaps, limits, groups, group_limit);
-    write_abi_io(&io, io_at as *mut u8);
-    std::ptr::write_bytes(res_at as *mut u8, 0, 256);
+    for &va in wanted_views.as_slice() {
+        super::super::view_want::want(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES);
+    }
     let abi_site = if gfx { super::super::va_checks::Site::AbiGfx } else { super::super::va_checks::Site::AbiCompute };
     let va = |p: usize| match super::super::real::uma_va_of(p) {
         Some(v) => v,
@@ -329,7 +403,7 @@ mod abi_io_tests {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        assert_eq!(got, io);
+        assert_eq!(got.as_slice(), &io[..]);
         assert_eq!(got[6], 0xDEAD_BEEF);
         assert_eq!(got[IO_UMA_BASE_HI], 0x0000_0042);
         assert_eq!(got[IO_GROUP_LIMIT], 65_535);
