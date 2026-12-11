@@ -6299,7 +6299,7 @@ mod int_minmax_tests {
         assert!(dis.contains("load i32"), "array alloca load must survive opt_local_allocas:\n{dis}");
         assert!(dis.contains("@dx.op.waveGetLaneIndex"), "waveGetLaneIndex call must stay live:\n{dis}");
         assert_eq!(
-            dis.matches("@dx.op.barrier(").count(),
+            dis.matches("call void @dx.op.barrier(").count(),
             1,
             "second GROUP_SYNC across thread-local array alloca + ReadOnly waveGetLaneIndex must be eliminated:\n{dis}"
         );
@@ -6321,7 +6321,7 @@ mod int_minmax_tests {
         validate::validate(&dxil2).expect("validate uav-store barrier keep");
         let dis2 = validate::disassemble(&dxil2).expect("disasm uav-store barrier keep");
         assert_eq!(
-            dis2.matches("@dx.op.barrier(").count(),
+            dis2.matches("call void @dx.op.barrier(").count(),
             2,
             "second GROUP_SYNC across UAV store must NOT be eliminated:\n{dis2}"
         );
