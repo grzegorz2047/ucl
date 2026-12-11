@@ -508,8 +508,15 @@ pub fn host_main(boot_path: &Path) -> i32 {
         if let Err(e) = sampler {
             crate::xlog_warn!("D3D12.X: could not start the activity/pressure sampler: {e}");
         }
-        if crate::hle::d3d12x::memory_report::enabled() {
-            let scanner = std::thread::Builder::new().name("ucl-zero-scan".into()).spawn(|| {
+    }
+    // Background zero-page memory scanner (`UCL_TRACE_ZERO_SCAN=off|window|full`, default `off`).
+    // Decoupled from `UCL_ACTIVITY` so performance/diagnostic runs never pay background
+    // `ReadProcessMemory` page-fault overhead unless explicitly requested.
+    match zero_scan_mode() {
+        ZeroScanMode::Off => {}
+        mode @ (ZeroScanMode::Window | ZeroScanMode::Full) => {
+            let window_only = mode == ZeroScanMode::Window;
+            let scanner = std::thread::Builder::new().name("ucl-zero-scan".into()).spawn(move || {
                 while crate::gpu::uma::get().is_none() {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
@@ -520,8 +527,6 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 // Run a handful of low-frequency background zero-page scans (menu, late menu,
                 // streaming onset, then every 30 s) to measure committed-but-all-zero memory
                 // separately for GPU-visible and CPU-only regions.
-                // `UCL_TRACE_ZERO_SCAN=window`: only the title's memory in the coherent windows.
-                let window_only = std::env::var("UCL_TRACE_ZERO_SCAN").is_ok_and(|v| v.trim() == "window");
                 let mut scan_num: u32 = 0;
                 loop {
                     let wait_secs = match scan_num {
@@ -917,6 +922,31 @@ pub mod bench {
             std::process::exit(0);
         });
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZeroScanMode {
+    Off,
+    Window,
+    Full,
+}
+
+fn parse_zero_scan_mode(val: Option<&str>) -> ZeroScanMode {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("0") | Some("off") | Some("false") | Some("no") => ZeroScanMode::Off,
+        Some("window") => ZeroScanMode::Window,
+        Some("full") | Some("1") | Some("on") | Some("true") | Some("yes") => ZeroScanMode::Full,
+        Some(other) => {
+            crate::xlog_warn!(
+                "UCL_TRACE_ZERO_SCAN={other:?} unrecognized (expected off|window|full); disabling zero-scan"
+            );
+            ZeroScanMode::Off
+        }
+    }
+}
+
+fn zero_scan_mode() -> ZeroScanMode {
+    parse_zero_scan_mode(std::env::var("UCL_TRACE_ZERO_SCAN").ok().as_deref())
 }
 
 #[cfg(test)]

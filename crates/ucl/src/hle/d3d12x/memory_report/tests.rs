@@ -621,3 +621,13 @@ fn other_mem_sweep_breaks_down_unknown_private_by_protection() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn parse_activity_env_treats_explicit_zero_and_off_as_disabled() {
+    for off in [None, Some(""), Some("  "), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no")] {
+        assert!(!parse_activity_env(off), "expected disabled for {off:?}");
+    }
+    for on in [Some("1"), Some(" 1 "), Some("true"), Some("yes"), Some("on")] {
+        assert!(parse_activity_env(on), "expected enabled for {on:?}");
+    }
+}

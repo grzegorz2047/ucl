@@ -55,3 +55,15 @@ fn process_memory_breakdown_formats_owners_ws_and_page_fault_rate() {
     assert!(line.contains("commit_owners(UMA 3400 MB [used 900 peak 1450], sparse_cpu 700 MB, d3d12_heaps 6500 MB [local 4800, non_local_other 1700], other 5400 MB)"), "{line}");
     assert!(line.contains("live_psos 1500 (120.0 MiB DXIL), retained 1200 (unused_60f 200, unused_600f 80)"), "{line}");
 }
+
+#[test]
+fn parse_zero_scan_mode_defaults_off_and_recognizes_window_and_full() {
+    for off in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("bogus")] {
+        assert_eq!(parse_zero_scan_mode(off), ZeroScanMode::Off, "expected Off for {off:?}");
+    }
+    assert_eq!(parse_zero_scan_mode(Some("window")), ZeroScanMode::Window);
+    assert_eq!(parse_zero_scan_mode(Some(" WINDOW ")), ZeroScanMode::Window);
+    for full in [Some("full"), Some("FULL"), Some("1"), Some("on"), Some("true"), Some("yes")] {
+        assert_eq!(parse_zero_scan_mode(full), ZeroScanMode::Full, "expected Full for {full:?}");
+    }
+}

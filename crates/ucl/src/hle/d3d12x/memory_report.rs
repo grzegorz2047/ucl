@@ -1,8 +1,17 @@
 //! Process and adapter memory against their budgets, split into UCL-owned parts (#2697).
 
+/// Parse `UCL_ACTIVITY`: absent, empty, or explicit off values (`0`, `off`, `false`, `no`)
+/// disable activity diagnostics; any other non-empty value (such as `1`) enables them.
+pub fn parse_activity_env(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        None | Some("") => false,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
 pub fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("UCL_ACTIVITY").is_some())
+    *ENABLED.get_or_init(|| parse_activity_env(std::env::var("UCL_ACTIVITY").ok().as_deref()))
 }
 
 static TILE_TELEMETRY_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
