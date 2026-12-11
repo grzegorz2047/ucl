@@ -165,17 +165,31 @@ pub(in crate::hle::d3d12x) struct PendingRemapLifetimeGuard(
 );
 
 /// Maximum console texture byte size eligible for small-texture retry on `ucl-local-reclaim`
-/// passes whenever free evictable tiles already sit in `TilePool` (256 KiB = 4 tiles).
+/// passes whenever free tiles already sit in `TilePool` (256 KiB = 4 tiles).
 /// Covers small UI glyph atlases, icons, and 1D/2D LUTs that otherwise stay unmapped indefinitely
 /// when local VRAM hovers above `UCL_LOCAL_BUDGET` even though `TilePool` has free tiles.
 pub(super) const SMALL_LEVEL_RETRY_MAX_BYTES: usize = 256 << 10;
 
+/// Maximum refused level-paged textures drained per retry wave so a budget-open edge never floods
+/// the next frame's upload round with hundreds of simultaneous refusals or stalls.
+pub(super) const LEVEL_RETRY_MAX_PER_WAVE: usize = 32;
+
+/// Maximum total tile footprint (512 * 64 KiB = 32 MiB) drained per full budget-open retry wave
+/// (always admitting at least one highest-priority entry so arbitrarily large textures still retry).
+pub(super) const LEVEL_RETRY_MAX_TILES_PER_WAVE: usize = 512;
+
+/// Estimated tile budget charged for recovering the coarsest packed mip tail (1 * 64 KiB tile)
+/// of a large `unmapped_coarse` (`finest_mapped_mip() == None`) texture out of existing free tiles.
+pub(super) const COARSE_TAIL_FREE_TILE_ESTIMATE: usize = 1;
+
 /// Entry in `PENDING_LEVEL_RETRIES`: resource registration generation, small-retry eligibility,
+/// coarsest-unmapped priority (`finest_mapped_mip() == None`, solid black until coarse mips map),
 /// tile count (`ceil(size_bytes / 64 KiB)`, min 1), and monotonic insertion sequence for FIFO drain.
 #[derive(Clone, Copy)]
 struct PendingLevelRetry {
     generation: u64,
     small: bool,
+    unmapped_coarse: bool,
     tiles: usize,
     seq: u64,
 }
@@ -191,18 +205,22 @@ static LEVEL_RETRY_REQUEUED: AtomicU64 = AtomicU64::new(0);
 static SMALL_LEVEL_RETRY_REQUEUED: AtomicU64 = AtomicU64::new(0);
 
 fn sync_pending_level_retry_lens(pl: &BTreeMap<usize, PendingLevelRetry>) {
-    let small_count = pl.values().filter(|e| e.small).count();
-    PENDING_SMALL_LEVEL_RETRIES_LEN.store(small_count, Ordering::SeqCst);
+    let priority_count = pl.values().filter(|e| e.small || e.unmapped_coarse).count();
+    PENDING_SMALL_LEVEL_RETRIES_LEN.store(priority_count, Ordering::SeqCst);
     PENDING_LEVEL_RETRIES_LEN.store(pl.len(), Ordering::SeqCst);
 }
 
-/// Fast atomic check for whether any small (`<= 256 KiB`) refused level-paged texture awaits retry.
+/// Fast atomic check for whether any small (`<= 256 KiB`) or coarsest-unmapped (`finest_mapped_mip() == None`)
+/// refused level-paged texture awaits free-tile retry.
 pub(in crate::hle::d3d12x) fn has_small_pending_level_retries() -> bool {
     PENDING_SMALL_LEVEL_RETRIES_LEN.load(Ordering::Acquire) != 0
 }
 
 pub(super) fn level_pages_retry_on(val: Option<&str>) -> bool {
-    val.is_some_and(|v| v.trim() == "1")
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -236,15 +254,21 @@ impl Drop for TestLevelPagesRetryGuard {
 }
 
 /// Whether `level_pages` textures whose `vram::map_levels_checked` hits `BindOutcome::RefusedBudget`
-/// are queued for retry on the next `ucl-local-reclaim` open edge (`UCL_LEVEL_PAGES_RETRY=1`,
-/// default off).
+/// are queued for bounded prioritized retry on `ucl-local-reclaim` open edges and free-tile passes
+/// (`UCL_LEVEL_PAGES_RETRY`, default ON; set `=0`/`false`/`off` to opt out).
 pub(super) fn level_pages_retry_enabled() -> bool {
     #[cfg(test)]
     if let Some(overridden) = TEST_LEVEL_PAGES_RETRY.with(|c| c.get()) {
         return overridden;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| level_pages_retry_on(std::env::var("UCL_LEVEL_PAGES_RETRY").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let on = level_pages_retry_on(std::env::var("UCL_LEVEL_PAGES_RETRY").ok().as_deref());
+        if !on {
+            crate::xlog_info!("D3D12.X: UCL_LEVEL_PAGES_RETRY=0 - refused level-pages retry disabled");
+        }
+        on
+    })
 }
 
 #[cfg(test)]
@@ -256,11 +280,18 @@ pub(in crate::hle::d3d12x) fn level_retry_counts_for_test() -> (u64, u64) {
 }
 
 /// Record a `level_pages` texture whose `map_levels_checked` hit `BindOutcome::RefusedBudget` so
-/// the next `ucl-local-reclaim` budget-open edge (or any reclaim/poll pass with free evictable
-/// pool tiles for small `<= 256 KiB` textures) re-queues it for upload instead of leaving those
-/// levels permanently unmapped (zeros). Dekker-paired with `RECLAIM_OPEN_EPOCH` (`epoch_before`
-/// captured before `map_levels_checked`). No-op when `UCL_LEVEL_PAGES_RETRY` is off.
-pub(super) fn note_level_map_refused(res: usize, generation: u64, size_bytes: usize, epoch_before: u64) {
+/// the next `ucl-local-reclaim` budget-open edge (or any reclaim/poll pass with free pool tiles
+/// for coarsest-unmapped `unmapped_coarse` or small `<= 256 KiB` textures) re-queues it for upload
+/// instead of leaving those levels permanently unmapped (zeros). Dekker-paired with
+/// `RECLAIM_OPEN_EPOCH` (`epoch_before` captured before `map_levels_checked`). No-op when
+/// `UCL_LEVEL_PAGES_RETRY` is off.
+pub(super) fn note_level_map_refused_with_priority(
+    res: usize,
+    generation: u64,
+    size_bytes: usize,
+    epoch_before: u64,
+    unmapped_coarse: bool,
+) {
     if !level_pages_retry_enabled() {
         return;
     }
@@ -269,7 +300,7 @@ pub(super) fn note_level_map_refused(res: usize, generation: u64, size_bytes: us
     let seq = LEVEL_RETRY_SEQ.fetch_add(1, Ordering::Relaxed);
     {
         let mut pl = PENDING_LEVEL_RETRIES.lock().unwrap();
-        pl.insert(res, PendingLevelRetry { generation, small, tiles, seq });
+        pl.insert(res, PendingLevelRetry { generation, small, unmapped_coarse, tiles, seq });
         sync_pending_level_retry_lens(&pl);
     }
     LEVEL_RETRY_QUEUED.fetch_add(1, Ordering::Relaxed);
@@ -278,9 +309,67 @@ pub(super) fn note_level_map_refused(res: usize, generation: u64, size_bytes: us
     }
 }
 
-/// Re-queue all live CPU-backed `level_pages` textures whose earlier `map_levels_checked` was
-/// refused by `UCL_LOCAL_BUDGET`. Called on `ucl-local-reclaim`'s `retry_pages` open edge
-/// (holding zero UCL locks); never nests `PENDING_LEVEL_RETRIES` and `TEXTURES`.
+#[cfg(test)]
+pub(super) fn note_level_map_refused(res: usize, generation: u64, size_bytes: usize, epoch_before: u64) {
+    note_level_map_refused_with_priority(res, generation, size_bytes, epoch_before, false);
+}
+
+/// Drain a bounded, prioritized wave from `pl` without touching `TEXTURES`:
+/// - When `free_tile_only` is `false` (budget-open edge): orders `unmapped_coarse` (solid black,
+///   `finest_mapped_mip() == None`) first, then `small` (`<= 256 KiB`), then large partial-mip
+///   refinements, FIFO within each tier; stops at `max_entries` or `tile_budget` (always admitting
+///   at least one entry so oversized textures still make forward progress).
+/// - When `free_tile_only` is `true` (over-budget free-tile recovery): considers only
+///   `unmapped_coarse` (charged at most `COARSE_TAIL_FREE_TILE_ESTIMATE` tiles so large black
+///   textures immediately recover coarse mips out of free tiles) and `small` textures, strictly
+///   bounded by `max_entries` and `tile_budget`.
+fn drain_level_retry_wave(
+    pl: &mut BTreeMap<usize, PendingLevelRetry>,
+    max_entries: usize,
+    tile_budget: usize,
+    free_tile_only: bool,
+) -> Vec<(usize, u64)> {
+    if pl.is_empty() || max_entries == 0 || (free_tile_only && tile_budget == 0) {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(bool, bool, u64, usize, u64, usize)> = pl
+        .iter()
+        .filter_map(|(&r, e)| {
+            if free_tile_only && !(e.unmapped_coarse || e.small) {
+                return None;
+            }
+            let cost = if free_tile_only && e.unmapped_coarse {
+                e.tiles.min(COARSE_TAIL_FREE_TILE_ESTIMATE)
+            } else {
+                e.tiles
+            };
+            Some((!e.unmapped_coarse, !e.small, e.seq, r, e.generation, cost))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|&(not_coarse, not_small, seq, ..)| (not_coarse, not_small, seq));
+    let mut used_tiles = 0usize;
+    let mut drained = Vec::new();
+    for (_, _, _, r, g, cost) in candidates {
+        if drained.len() >= max_entries {
+            break;
+        }
+        let exceeds = used_tiles.saturating_add(cost) > tile_budget;
+        if exceeds && (free_tile_only || !drained.is_empty()) {
+            break;
+        }
+        used_tiles = used_tiles.saturating_add(cost);
+        pl.remove(&r);
+        drained.push((r, g));
+    }
+    drained
+}
+
+/// Re-queue a bounded, prioritized wave of live CPU-backed `level_pages` textures whose earlier
+/// `map_levels_checked` was refused by `UCL_LOCAL_BUDGET` (coarsest-unmapped `finest_mapped_mip()
+/// == None` first, then small textures, then large partial-mip refinements). Remaining entries stay
+/// queued so `ucl-local-reclaim`'s poll loop drains subsequent waves only while budget stays open.
+/// Called on `ucl-local-reclaim`'s `retry_pages` open edge (holding zero UCL locks); never nests
+/// `PENDING_LEVEL_RETRIES` and `TEXTURES`.
 pub(super) fn retry_pending_level_retries() {
     if PENDING_LEVEL_RETRIES_LEN.load(Ordering::SeqCst) == 0 {
         return;
@@ -291,11 +380,13 @@ pub(super) fn retry_pending_level_retries() {
             sync_pending_level_retry_lens(&pl);
             return;
         }
-        let drained: Vec<(usize, u64)> = pl.iter().map(|(&r, e)| (r, e.generation)).collect();
-        pl.clear();
+        let drained = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, LEVEL_RETRY_MAX_TILES_PER_WAVE, false);
         sync_pending_level_retry_lens(&pl);
         drained
     };
+    if due.is_empty() {
+        return;
+    }
     let added = requeue_generations(&mut TEXTURES.lock().unwrap(), &due);
     if !added.is_empty() {
         let n = added.len();
@@ -311,32 +402,19 @@ pub(super) fn retry_pending_level_retries() {
     }
 }
 
-/// Re-queue ONLY small (`<= 256 KiB`) live CPU-backed `level_pages` textures in oldest-first
-/// order until the sum of their tile needs (`ceil(size_bytes / 64 KiB)`) reaches `tile_budget`,
-/// without waiting for local VRAM usage to drop below `UCL_LOCAL_BUDGET`. Remaining small entries
-/// and all large (`> 256 KiB`) textures stay queued until free tiles or a full `reclaim-open`
-/// edge arrives. Never nests `PENDING_LEVEL_RETRIES` and `TEXTURES`.
+/// Re-queue coarsest-unmapped (`finest_mapped_mip() == None`) and small (`<= 256 KiB`) live
+/// CPU-backed `level_pages` textures in priority + oldest-first order until their estimated tile
+/// needs reach `tile_budget` (and at most `LEVEL_RETRY_MAX_PER_WAVE` entries), without waiting for
+/// local VRAM usage to drop below `UCL_LOCAL_BUDGET`. Remaining entries and all large partial-mip
+/// textures stay queued until free tiles or a full `reclaim-open` edge arrives. Never nests
+/// `PENDING_LEVEL_RETRIES` and `TEXTURES`.
 pub(in crate::hle::d3d12x) fn retry_small_pending_level_retries(tile_budget: usize) -> usize {
     if tile_budget == 0 || PENDING_SMALL_LEVEL_RETRIES_LEN.load(Ordering::SeqCst) == 0 {
         return 0;
     }
     let due: Vec<(usize, u64)> = {
         let mut pl = PENDING_LEVEL_RETRIES.lock().unwrap();
-        let mut small_entries: Vec<(u64, usize, u64, usize)> = pl
-            .iter()
-            .filter_map(|(&r, e)| e.small.then_some((e.seq, r, e.generation, e.tiles)))
-            .collect();
-        small_entries.sort_unstable_by_key(|&(seq, ..)| seq);
-        let mut used_tiles = 0usize;
-        let mut drained = Vec::new();
-        for (_, r, g, tiles) in small_entries {
-            if used_tiles.saturating_add(tiles) > tile_budget {
-                break;
-            }
-            used_tiles += tiles;
-            pl.remove(&r);
-            drained.push((r, g));
-        }
+        let drained = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, tile_budget, true);
         sync_pending_level_retry_lens(&pl);
         drained
     };
@@ -354,7 +432,7 @@ pub(in crate::hle::d3d12x) fn retry_small_pending_level_retries(tile_budget: usi
         if prev_small == 0 || small_total <= 8 || prev_small.ilog2() != small_total.ilog2() {
             let queued = LEVEL_RETRY_QUEUED.load(Ordering::Relaxed);
             crate::xlog_info!(
-                "D3D12.X: level pages retry: requeued {n} small textures ({small_total} small / {total} total requeued, {queued} refusals queued)"
+                "D3D12.X: level pages retry: requeued {n} priority/small textures ({small_total} priority / {total} total requeued, {queued} refusals queued)"
             );
         }
     }
@@ -944,5 +1022,85 @@ pub(in crate::hle::d3d12x) fn apply_transition(states: &mut Vec<D3D12_RESOURCE_S
     states[k] = after;
     if states.iter().all(|&s| s == after) {
         states.truncate(1);
+    }
+}
+
+#[cfg(test)]
+mod level_retry_wave_tests {
+    use super::*;
+
+    fn mk(generation: u64, small: bool, unmapped_coarse: bool, tiles: usize, seq: u64) -> PendingLevelRetry {
+        PendingLevelRetry { generation, small, unmapped_coarse, tiles, seq }
+    }
+
+    #[test]
+    fn drain_wave_prioritizes_unmapped_coarse_then_small_then_large_fifo() {
+        let mut pl = BTreeMap::new();
+        // Insert in ascending key order with older large partials before newer unmapped_coarse
+        // entries so priority tiering is proven independent of BTreeMap key and seq order.
+        pl.insert(0x1000, mk(1, false, false, 16, 1)); // large partial (oldest seq)
+        pl.insert(0x2000, mk(2, true, false, 2, 2)); // small partial
+        pl.insert(0x3000, mk(3, false, true, 64, 5)); // large unmapped_coarse (newer)
+        pl.insert(0x4000, mk(4, true, true, 4, 4)); // small unmapped_coarse (older coarse)
+        pl.insert(0x5000, mk(5, false, true, 32, 3)); // large unmapped_coarse (oldest coarse)
+
+        // Note: key ordering tuple is (!unmapped_coarse, !small, seq), so:
+        // 1. unmapped_coarse && small: 0x4000 (seq 4)
+        // 2. unmapped_coarse && !small: 0x5000 (seq 3), 0x3000 (seq 5)
+        // 3. !unmapped_coarse && small: 0x2000 (seq 2)
+        // 4. !unmapped_coarse && !small: 0x1000 (seq 1)
+        let wave1 = drain_level_retry_wave(&mut pl, 3, 512, false);
+        assert_eq!(wave1, vec![(0x4000, 4), (0x5000, 5), (0x3000, 3)]);
+        assert_eq!(pl.len(), 2);
+
+        let wave2 = drain_level_retry_wave(&mut pl, 3, 512, false);
+        assert_eq!(wave2, vec![(0x2000, 2), (0x1000, 1)]);
+        assert!(pl.is_empty());
+    }
+
+    #[test]
+    fn drain_wave_rate_limits_entries_and_tiles_with_oversized_progress() {
+        let mut pl = BTreeMap::new();
+        // First candidate exceeds tile_budget (600 > 512): full budget-open wave must still
+        // admit 1 entry for forward progress and stop before admitting a second entry.
+        pl.insert(0xA000, mk(10, false, true, 600, 1));
+        pl.insert(0xB000, mk(11, true, false, 1, 2));
+        let wave = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, LEVEL_RETRY_MAX_TILES_PER_WAVE, false);
+        assert_eq!(wave, vec![(0xA000, 10)]);
+        assert_eq!(pl.len(), 1);
+
+        // Enforce LEVEL_RETRY_MAX_PER_WAVE cap across many 1-tile entries.
+        pl.clear();
+        for i in 0..(LEVEL_RETRY_MAX_PER_WAVE + 10) {
+            pl.insert(0x1_0000 + i * 0x10, mk(i as u64 + 1, true, false, 1, i as u64));
+        }
+        let capped = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, LEVEL_RETRY_MAX_TILES_PER_WAVE, false);
+        assert_eq!(capped.len(), LEVEL_RETRY_MAX_PER_WAVE);
+        assert_eq!(pl.len(), 10);
+    }
+
+    #[test]
+    fn free_tile_wave_recovers_large_and_small_unmapped_coarse_before_small_partials() {
+        let mut pl = BTreeMap::new();
+        pl.insert(0x100, mk(1, false, false, 64, 1)); // large partial: must NOT drain in free_tile_only
+        pl.insert(0x200, mk(2, true, false, 2, 2)); // small partial: 2 tiles
+        pl.insert(0x300, mk(3, false, true, 128, 3)); // large black texture: charged 1 tile for packed tail
+        pl.insert(0x400, mk(4, true, true, 4, 4)); // small black texture: also charged 1 tile for packed tail
+
+        // With 2 free tiles, both black textures (small 0x400 + large 0x300) recover their coarse
+        // tail immediately while the small partial and large partial wait.
+        let drained = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, 2, true);
+        assert_eq!(drained, vec![(0x400, 4), (0x300, 3)]);
+        assert_eq!(pl.len(), 2);
+        assert!(pl.contains_key(&0x100));
+        assert!(pl.contains_key(&0x200));
+
+        // With 1 free tile, the 2-tile small partial waits (strict free_tile_only tile budget).
+        assert!(drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, 1, true).is_empty());
+        // With 2 free tiles, the 2-tile small partial drains; large partial remains queued.
+        let drained2 = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, 2, true);
+        assert_eq!(drained2, vec![(0x200, 2)]);
+        assert_eq!(pl.len(), 1);
+        assert!(pl.contains_key(&0x100));
     }
 }

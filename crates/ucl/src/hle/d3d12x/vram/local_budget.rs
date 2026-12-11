@@ -593,6 +593,7 @@ impl HardReclaimSnapshot {
 }
 
 static HARD_PRESSURE_LEVEL: AtomicU8 = AtomicU8::new(0);
+static LOCAL_OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 static NON_LOCAL_LOW_HEADROOM: AtomicBool = AtomicBool::new(false);
 static HARD_LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HARD_RECLAIM_TRIGGERS: AtomicU64 = AtomicU64::new(0);
@@ -704,6 +705,9 @@ thread_local! {
     /// Per-thread override for `hard_reclaim_active()` so parallel unit tests never race on the
     /// process-wide `HARD_PRESSURE_LEVEL` atomic.
     static TEST_HARD_PRESSURE_OVERRIDE: std::cell::Cell<Option<HardPressureLevel>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `local_over_budget_active()` so parallel unit tests never race on
+    /// the process-wide `LOCAL_OVER_BUDGET` atomic.
+    static TEST_LOCAL_OVER_BUDGET_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `all_default_enabled()` (`UCL_LOCAL_BUDGET_ALL_DEFAULT`).
     static TEST_ALL_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `l0_fallback_enabled()` (`UCL_LOCAL_BUDGET_L0_FALLBACK`).
@@ -776,6 +780,25 @@ pub(in crate::hle::d3d12x) fn set_test_hard_pressure_level(
 ) -> TestHardPressureGuard {
     let prev = TEST_HARD_PRESSURE_OVERRIDE.with(|c| c.replace(Some(level)));
     TestHardPressureGuard { prev }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestLocalOverBudgetGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestLocalOverBudgetGuard {
+    fn drop(&mut self) {
+        TEST_LOCAL_OVER_BUDGET_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `local_over_budget_active()` on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_local_over_budget(active: bool) -> TestLocalOverBudgetGuard {
+    let prev = TEST_LOCAL_OVER_BUDGET_OVERRIDE.with(|c| c.replace(Some(active)));
+    TestLocalOverBudgetGuard { prev }
 }
 
 #[cfg(test)]
@@ -906,6 +929,7 @@ pub(in crate::hle::d3d12x) fn set_test_budget(
 pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     *TRACKER.lock().unwrap() = LocalBudgetTracker::new();
     HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
+    LOCAL_OVER_BUDGET.store(false, Ordering::Release);
     NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
     HARD_LOGGED_ACTIVE.store(false, Ordering::Release);
     HARD_RECLAIM_TRIGGERS.store(0, Ordering::Release);
@@ -1439,12 +1463,31 @@ pub(in crate::hle::d3d12x) fn non_local_headroom_low() -> bool {
     NON_LOCAL_LOW_HEADROOM.load(Ordering::Acquire)
 }
 
+/// Pure check whether `sample.local_usage` strictly exceeds the configured effective local
+/// ceiling (`UCL_LOCAL_BUDGET` / `UCL_LOCAL_BUDGET=auto`), even before crossing OS `local.Budget`.
+pub(super) fn evaluate_local_over_budget(sample: MemorySample, config: BudgetConfig) -> bool {
+    effective_local_ceiling(sample, config).is_some_and(|ceiling| sample.local_usage > ceiling)
+}
+
+/// Lock-free check whether adapter local usage currently exceeds the configured effective
+/// `UCL_LOCAL_BUDGET` ceiling so periodic reclaim drops spare pool heaps (`keep_spare = 0`) and
+/// expires idle pages gently BEFORE crossing OS `local.Budget` where Windows WDDM starts paging.
+#[inline]
+pub(in crate::hle::d3d12x) fn local_over_budget_active() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_LOCAL_OVER_BUDGET_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    LOCAL_OVER_BUDGET.load(Ordering::Acquire)
+}
+
 /// Update the lock-free hard-pressure state from a fresh DXGI `MemorySample`.
 pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -> HardPressureLevel {
     let prev = HardPressureLevel::from_u8(HARD_PRESSURE_LEVEL.load(Ordering::Acquire));
     let prev_total = matches!(prev, HardPressureLevel::TotalNearOsBudget | HardPressureLevel::Both);
     let level = evaluate_hard_pressure_with_hysteresis(sample, config, hard_reclaim_enabled(), prev_total);
     HARD_PRESSURE_LEVEL.store(level as u8, Ordering::Release);
+    LOCAL_OVER_BUDGET.store(evaluate_local_over_budget(sample, config), Ordering::Release);
     let non_local_low = sample.non_local_os_budget > 0
         && sample.non_local_os_budget.saturating_sub(sample.non_local_usage)
             < super::NON_LOCAL_STAGING_KEEP_HEADROOM;
@@ -3455,8 +3498,9 @@ fn reclaim_worker_loop() {
                     run_budget_open_retries(req_config, true, true, false);
                 } else if super::super::title_textures::has_small_pending_level_retries() {
                     let free_tiles = super::pages_evictable_free_tiles();
-                    if free_tiles >= 4 {
-                        super::super::title_textures::retry_small_pending_level_retries(free_tiles);
+                    if free_tiles > 0
+                        && super::super::title_textures::retry_small_pending_level_retries(free_tiles) > 0
+                    {
                         last_small_retry = Some(Instant::now());
                     }
                 }
@@ -3531,8 +3575,9 @@ fn reclaim_worker_loop() {
                     && last_small_retry.is_none_or(|t| t.elapsed() >= RECLAIM_COOLDOWN)
                 {
                     let free_tiles = super::pages_evictable_free_tiles();
-                    if free_tiles >= 4 {
-                        super::super::title_textures::retry_small_pending_level_retries(free_tiles);
+                    if free_tiles > 0
+                        && super::super::title_textures::retry_small_pending_level_retries(free_tiles) > 0
+                    {
                         last_small_retry = Some(Instant::now());
                     }
                 }
@@ -3903,4 +3948,92 @@ pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>)
         .lock()
         .unwrap()
         .status_line_with_l0_withheld(config, live_local, live_non_local, l0_withheld_counts())
+}
+
+#[cfg(test)]
+mod over_budget_policy_tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_local_over_budget_triggers_between_local_budget_and_os_budget() {
+        let cfg = BudgetConfig {
+            local_bytes: Some(5034 << 20),
+            local_os_margin_bytes: Some(192 << 20),
+            total_headroom_bytes: Some(512 << 20),
+        };
+        let os_local = 5226u64 << 20;
+        let os_non_local = 7500u64 << 20;
+
+        // At or below effective local ceiling (5034 MB): not over budget.
+        let at_budget = MemorySample {
+            local_usage: 5034 << 20,
+            local_os_budget: os_local,
+            non_local_usage: 2000 << 20,
+            non_local_os_budget: os_non_local,
+        };
+        assert!(!evaluate_local_over_budget(at_budget, cfg));
+
+        // Between local_budget (5034 MB) and os_budget (5226 MB): local_over_budget triggers
+        // proactively BEFORE hard_pressure_level crosses os_budget!
+        let proactive_band = MemorySample {
+            local_usage: 5100 << 20,
+            local_os_budget: os_local,
+            non_local_usage: 2000 << 20,
+            non_local_os_budget: os_non_local,
+        };
+        assert!(evaluate_local_over_budget(proactive_band, cfg));
+        assert_eq!(
+            evaluate_hard_pressure_with_hysteresis(proactive_band, cfg, true, false),
+            HardPressureLevel::None
+        );
+
+        // Above os_budget (5271 MB > 5226 MB): both local_over_budget and hard pressure are active.
+        let over_os = MemorySample {
+            local_usage: 5271 << 20,
+            local_os_budget: os_local,
+            non_local_usage: 2000 << 20,
+            non_local_os_budget: os_non_local,
+        };
+        assert!(evaluate_local_over_budget(over_os, cfg));
+        assert_eq!(
+            evaluate_hard_pressure_with_hysteresis(over_os, cfg, true, false),
+            HardPressureLevel::LocalOverOsBudget
+        );
+
+        // Default soft L0 cap remains 512 MiB to keep 16 GiB host RAM safe.
+        assert_eq!(DEFAULT_SOFT_L0_CAP_MB, 512);
+        assert_eq!(parse_soft_l0_cap(None), Some(512 << 20));
+    }
+
+    #[test]
+    fn update_hard_pressure_updates_local_over_budget_flag_and_thread_guard_overrides() {
+        let _vram = super::super::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global = test_global_lock();
+        reset_global_tracker_for_test();
+        let cfg = BudgetConfig {
+            local_bytes: Some(5034 << 20),
+            local_os_margin_bytes: None,
+            total_headroom_bytes: Some(512 << 20),
+        };
+        let band = MemorySample {
+            local_usage: 5100 << 20,
+            local_os_budget: 5226 << 20,
+            non_local_usage: 1000 << 20,
+            non_local_os_budget: 7500 << 20,
+        };
+        assert_eq!(update_hard_pressure(band, cfg), HardPressureLevel::None);
+        assert!(local_over_budget_active());
+
+        // Thread-local guard overrides without clobbering the process-wide atomic.
+        {
+            let _off = set_test_local_over_budget(false);
+            assert!(!local_over_budget_active());
+        }
+        assert!(local_over_budget_active());
+
+        let under = MemorySample { local_usage: 4900 << 20, ..band };
+        assert_eq!(update_hard_pressure(under, cfg), HardPressureLevel::None);
+        assert!(!local_over_budget_active());
+        reset_global_tracker_for_test();
+    }
 }

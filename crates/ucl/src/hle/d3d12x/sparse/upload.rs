@@ -196,9 +196,11 @@ pub(super) fn batch_hash_plan_would_overflow(current: usize, bytes: usize) -> bo
     bytes / CHUNK > MAX_BATCH_HASH_UPDATES.saturating_sub(current)
 }
 
-/// Plan changed 64-byte chunk runs in a 4 KiB page without publishing their hashes. The hashes
-/// become `sent` only after the corresponding upload has a durable queue-fence receipt.
-/// This keeps the fresh-zero-page fast path allocation-free.
+/// Plan exact changed 64-byte chunk runs in a 4 KiB page without publishing their hashes.
+/// Clean 64-byte chunks are NEVER bridged because they may hold GPU-written bytes (counters,
+/// indirect arguments, UAV outputs) that must not be overwritten with stale CPU bytes.
+/// Adjacent dirty chunks are coalesced in registers before pushing to `out`, and the `slot == None`
+/// zero-page fast path skips all zero chunks with a cheap bitwise OR reduction before hashing.
 #[inline]
 pub(super) fn scan_page(
     page: &[u8],
@@ -206,37 +208,43 @@ pub(super) fn scan_page(
     slot: &Option<Box<[u64; CHUNKS]>>,
     out: &mut Vec<(usize, usize)>,
 ) {
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
     if let Some(sent) = slot.as_deref() {
         for (k, c) in page.chunks_exact(CHUNK).enumerate() {
-            let h = chunk_hash(c);
-            if h == sent[k] {
-                continue;
+            if chunk_hash(c) != sent[k] {
+                if run_len == 0 {
+                    run_start = pg + k * CHUNK;
+                }
+                run_len += CHUNK;
+            } else if run_len != 0 {
+                push_run(out, run_start, run_len);
+                run_len = 0;
             }
-            push_run(out, pg + k * CHUNK, CHUNK);
+        }
+        if run_len != 0 {
+            push_run(out, run_start, run_len);
         }
         return;
     }
-    // Page has never had non-zero data sent: skip zero chunks with a cheap OR-reduction and
-    // allocate the hash array only if at least one chunk is non-zero.
-    let mut chunks = page.chunks_exact(CHUNK).enumerate();
-    while let Some((k, c)) = chunks.next() {
+    // Page has never had non-zero data sent: skip EVERY zero chunk with a cheap OR-reduction
+    // (avoiding `hash_words` on trailing zero chunks after the first non-zero chunk too).
+    for (k, c) in page.chunks_exact(CHUNK).enumerate() {
         let w = read_chunk_words(c);
-        if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0 {
-            continue;
-        }
-        let h = hash_words(w);
-        if h == ZERO_HASH {
-            continue;
-        }
-        push_run(out, pg + k * CHUNK, CHUNK);
-        for (k2, c2) in chunks {
-            let h2 = chunk_hash(c2);
-            if h2 == ZERO_HASH {
-                continue;
+        let dirty = (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) != 0
+            && hash_words(w) != ZERO_HASH;
+        if dirty {
+            if run_len == 0 {
+                run_start = pg + k * CHUNK;
             }
-            push_run(out, pg + k2 * CHUNK, CHUNK);
+            run_len += CHUNK;
+        } else if run_len != 0 {
+            push_run(out, run_start, run_len);
+            run_len = 0;
         }
-        break;
+    }
+    if run_len != 0 {
+        push_run(out, run_start, run_len);
     }
 }
 
@@ -269,13 +277,17 @@ pub(super) fn publish_hash_updates(mapped: &mut FxHashMap<usize, TileEntry>, upd
                     page_end += 1;
                 }
                 if entry.holes & (1u16 << index) == 0 {
+                    let slice = &updates[j..page_end];
                     let slot = &mut entry.sent[index];
-                    for update in &updates[j..page_end] {
-                        let chunk = (update.at - page) / CHUNK;
-                        if update.hash == ZERO_HASH && slot.is_none() {
-                            continue;
+                    if let Some(arr) = slot.as_deref_mut() {
+                        for update in slice {
+                            arr[(update.at - page) / CHUNK] = update.hash;
                         }
-                        slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = update.hash;
+                    } else if let Some(first_nz) = slice.iter().position(|u| u.hash != ZERO_HASH) {
+                        let arr = slot.get_or_insert_with(|| Box::new(ZERO_HASHES));
+                        for update in &slice[first_nz..] {
+                            arr[(update.at - page) / CHUNK] = update.hash;
+                        }
                     }
                 }
                 j = page_end;
@@ -1295,7 +1307,8 @@ impl State {
         super::super::scatter::pieces_into(&scratch.small, SCATTER_CHUNKS, &mut scratch.pieces, |r| {
             Some((r.window, r.win_base, r.at, r.len))
         });
-        let UploadScratch { small, pieces, jobs, uavs, .. } = scratch;
+        let UploadScratch { small, pieces, jobs, uavs, places, .. } = scratch;
+        jobs.reserve(small.len());
         let mut bound = None;
         let ring = super::super::sparse_submit_ring::on();
         for piece in pieces.iter() {
@@ -1332,18 +1345,31 @@ impl State {
             if ring {
                 self.slots[slot_idx].tally.dispatch();
             }
-            let mut place = p.add(off) as *mut u32;
+            // Build the chunk offset table contiguously in L1-cached scratch and blast it into
+            // write-combined staging memory in one `copy_nonoverlapping` burst instead of
+            // interleaving per-u32 WC writes with cacheable `jobs`/`tally` mutations.
+            places.clear();
+            places.reserve(piece.chunks);
             let mut data = off + super::super::scatter::Scatter::data_at(piece.chunks);
             for r in &small[piece.runs.clone()] {
-                for k in 0..r.len / CHUNK {
-                    place.write((r.at - piece.base + k * CHUNK) as u32);
-                    place = place.add(1);
+                let rel = (r.at - piece.base) as u32;
+                let chunks = r.len / CHUNK;
+                for k in 0..chunks {
+                    places.push(rel + (k * CHUNK) as u32);
                 }
                 jobs.push(UploadCopyJob { at: r.at, src: r.cpu_src, off: data, n: r.len });
                 if ring {
                     self.slots[slot_idx].tally.write(r.win_base, r.at, r.len);
                 }
                 data += r.len;
+            }
+            debug_assert_eq!(places.len(), piece.chunks);
+            if !places.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    places.as_ptr().cast::<u8>(),
+                    p.add(off),
+                    places.len() * std::mem::size_of::<u32>(),
+                );
             }
             let (base, buf) = &self.windows[piece.window];
             pass.dispatch(&list, piece.chunks, ring_va + off as u64, buf.GetGPUVirtualAddress() + (piece.base - base) as u64);
@@ -1472,8 +1498,8 @@ unsafe impl Sync for SharedPages<'_> {}
 /// `out` as window addresses, in their order. How the work was shared with the workers, if it was.
 pub(super) unsafe fn scan_pages(pages: &[PageSlot], out: &mut Vec<(usize, usize)>) -> Option<super::super::worker_pool::Shares> {
     /// pages a worker takes at a time, and the number from which the work is shared
-    const PIECE: usize = 64;
-    const SHARE_FROM: usize = 256;
+    const PIECE: usize = 32;
+    const SHARE_FROM: usize = 128;
     let scan = |p: &PageSlot, out: &mut Vec<(usize, usize)>| {
         let bytes = std::slice::from_raw_parts(p.cpu as *const u8, PAGE);
         scan_page(bytes, p.win, &mut *p.slot, out);
@@ -1488,16 +1514,24 @@ pub(super) unsafe fn scan_pages(pages: &[PageSlot], out: &mut Vec<(usize, usize)
     let work = |k: usize| {
         // (the whole struct, not its field: that is what is Sync)
         let shared = &shared;
-        let mut mine = Vec::new();
-        for p in &shared.0[k * PIECE..((k + 1) * PIECE).min(shared.0.len())] {
+        let slice = &shared.0[k * PIECE..((k + 1) * PIECE).min(shared.0.len())];
+        let mut mine = Vec::with_capacity(slice.len());
+        for p in slice {
             scan(p, &mut mine);
         }
         *outs[k].lock().unwrap_or_else(|e| e.into_inner()) = mine;
     };
     let shares = super::super::worker_pool::run(pieces, &work);
-    for o in outs {
-        for (addr, len) in o.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            push_run(out, addr, len);
+    let pieces_out: Vec<Vec<(usize, usize)>> = outs
+        .into_iter()
+        .map(|o| o.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    let total_runs: usize = pieces_out.iter().map(Vec::len).sum();
+    out.reserve(total_runs);
+    for mine in pieces_out {
+        if let Some((&first, rest)) = mine.split_first() {
+            push_run(out, first.0, first.1);
+            out.extend_from_slice(rest);
         }
     }
     Some(shares)
@@ -1519,6 +1553,7 @@ pub(super) struct UploadScratch {
     pieces: Vec<super::super::scatter::Piece>,
     jobs: Vec<UploadCopyJob>,
     uavs: Vec<usize>,
+    places: Vec<u32>,
 }
 
 impl UploadScratch {
@@ -1528,6 +1563,7 @@ impl UploadScratch {
         self.pieces.clear();
         self.jobs.clear();
         self.uavs.clear();
+        self.places.clear();
     }
 }
 
@@ -1708,8 +1744,8 @@ unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut 
 /// Hash aligned chunks and copy them from the title's memory into the staging ring in one single-read
 /// pass, shared with the worker threads when there are enough bytes or runs.
 unsafe fn run_copies_and_hash(jobs: &mut Vec<UploadCopyJob>, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
-    const SHARE_FROM_BYTES: usize = 128 << 10;
-    const SHARE_FROM_JOBS: usize = 128;
+    const SHARE_FROM_BYTES: usize = 64 << 10;
+    const SHARE_FROM_JOBS: usize = 64;
     let total: usize = jobs.iter().map(|j| j.n).sum();
     if (total < SHARE_FROM_BYTES && jobs.len() < SHARE_FROM_JOBS) || jobs.len() < 2 {
         updates.reserve(total / CHUNK);
@@ -1718,8 +1754,8 @@ unsafe fn run_copies_and_hash(jobs: &mut Vec<UploadCopyJob>, staging: *mut u8, u
         }
     } else {
         // pieces balanced by bytes and job count, in the order of the jobs
-        let target_bytes = (total / 16).max(32 << 10);
-        let target_jobs = (jobs.len() / 16).max(32);
+        let target_bytes = (total / 8).max(16 << 10);
+        let target_jobs = (jobs.len() / 8).max(16);
         let mut pieces: Vec<(usize, usize)> = Vec::new();
         let (mut from, mut bytes, mut count) = (0usize, 0usize, 0usize);
         for (k, j) in jobs.iter().enumerate() {
@@ -1845,5 +1881,150 @@ mod upload_hash_tests {
                 HashUpdate { at: 0x10_0000 + CHUNK, hash: chunk_hash(&expected[CHUNK..2 * CHUNK]) }
             );
         }
+    }
+
+    #[test]
+    fn scan_page_preserves_exact_64b_coherence_never_bridging_clean_gaps() {
+        let base = 0x40_0000usize;
+        // Case 1: `slot == None` (never sent non-zero) with dirty chunks 0, 2, 3, 63 separated by
+        // clean 64-byte and 128-byte zero chunks (which may hold GPU-written data!).
+        let mut page = vec![0u8; PAGE];
+        page[0] = 0x11;
+        page[2 * CHUNK + 7] = 0x22;
+        page[3 * CHUNK + 63] = 0x33;
+        page[63 * CHUNK] = 0x44;
+
+        let slot: Option<Box<[u64; CHUNKS]>> = None;
+        let mut out = Vec::new();
+        scan_page(&page, base, &slot, &mut out);
+        assert!(slot.is_none(), "scan_page must not allocate sent hashes before submission");
+        // Chunks 2 and 3 coalesce into 128 B; clean chunk 1 (64 B gap) and trailing zero chunks
+        // 4..63 MUST NOT be bridged or uploaded!
+        assert_eq!(
+            out,
+            vec![
+                (base, CHUNK),
+                (base + 2 * CHUNK, 2 * CHUNK),
+                (base + 63 * CHUNK, CHUNK),
+            ]
+        );
+
+        // Case 2: `slot == Some(sent)` matching `page`, then mutate chunks 1 and 3 (leaving
+        // chunk 2 clean between them, e.g. GPU-written counter). Clean chunk 2 must NOT be bridged.
+        let mut sent = Box::new(ZERO_HASHES);
+        for (k, c) in page.chunks_exact(CHUNK).enumerate() {
+            sent[k] = chunk_hash(c);
+        }
+        let slot = Some(sent);
+        out.clear();
+        scan_page(&page, base, &slot, &mut out);
+        assert!(out.is_empty(), "unchanged page must emit zero runs");
+
+        page[1 * CHUNK + 4] = 0xAA;
+        page[3 * CHUNK + 8] = 0xBB;
+        page[4 * CHUNK + 12] = 0xCC;
+        scan_page(&page, base, &slot, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (base + 1 * CHUNK, CHUNK),
+                (base + 3 * CHUNK, 2 * CHUNK),
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_pages_parallel_matches_serial_with_cross_piece_boundary_coalescing() {
+        // 160 pages (> SHARE_FROM = 128) crossing multiple 32-page worker piece boundaries (31->32,
+        // 63->64, 95->96, 127->128) with contiguous dirty tail+head chunks across piece boundaries.
+        const NUM_PAGES: usize = 160;
+        let mut mem = vec![0u8; NUM_PAGES * PAGE];
+        for p in 0..NUM_PAGES {
+            let off = p * PAGE;
+            if p % 32 == 31 || p % 32 == 0 {
+                // Make last chunk of page 31 and first chunk of page 32 both dirty so parallel
+                // piece merge MUST coalesce them into one contiguous 128-byte run!
+                mem[off + (CHUNKS - 1) * CHUNK] = (p + 1) as u8;
+                mem[off] = (p + 7) as u8;
+            } else if p % 5 == 0 {
+                mem[off + 2 * CHUNK] = 0x55;
+                mem[off + 4 * CHUNK] = 0x66; // 64 B clean gap at chunk 3 must stay unbridged
+            }
+        }
+        let win_base = 0x8000_0000usize;
+        let mut slots_par: Vec<Option<Box<[u64; CHUNKS]>>> = (0..NUM_PAGES).map(|_| None).collect();
+        let mut slots_ser: Vec<Option<Box<[u64; CHUNKS]>>> = (0..NUM_PAGES).map(|_| None).collect();
+        // Pre-populate half of the slots as `Some(ZERO_HASHES)` to exercise both `scan_page` arms.
+        for p in (0..NUM_PAGES).step_by(2) {
+            slots_par[p] = Some(Box::new(ZERO_HASHES));
+            slots_ser[p] = Some(Box::new(ZERO_HASHES));
+        }
+        let page_slots: Vec<PageSlot> = (0..NUM_PAGES)
+            .map(|p| PageSlot {
+                cpu: unsafe { mem.as_ptr().add(p * PAGE) } as usize,
+                win: win_base + p * PAGE,
+                slot: &mut slots_par[p] as *mut _,
+            })
+            .collect();
+
+        let mut par_runs = Vec::new();
+        let shares = unsafe { scan_pages(&page_slots, &mut par_runs) };
+        assert!(shares.is_some(), "160 pages must engage parallel scan_pages");
+
+        let mut ser_runs = Vec::new();
+        for p in 0..NUM_PAGES {
+            scan_page(&mem[p * PAGE..(p + 1) * PAGE], win_base + p * PAGE, &slots_ser[p], &mut ser_runs);
+        }
+        assert_eq!(par_runs, ser_runs, "parallel scan_pages must be bit-identical to serial");
+        // Verify cross-piece boundary (page 31 last chunk + page 32 first chunk) actually coalesced!
+        let boundary = win_base + 32 * PAGE - CHUNK;
+        assert!(
+            par_runs.iter().any(|&(a, n)| a == boundary && n == 2 * CHUNK),
+            "contiguous dirty chunks across piece boundary 31->32 must coalesce"
+        );
+    }
+
+    #[test]
+    fn publish_hash_updates_keeps_zero_slots_unallocated_and_publishes_mixed_and_existing_slots() {
+        let tile = 0x100_0000usize;
+        let mut mapped: FxHashMap<usize, TileEntry> = FxHashMap::default();
+        mapped.insert(
+            tile,
+            TileEntry {
+                pool: (0, 0),
+                holes: 0,
+                not_rw: 0,
+                sent: std::array::from_fn(|_| None),
+                src: 0,
+                gen: 0,
+                gpu_written: false,
+                not_before: 0,
+            },
+        );
+        // Page 0: all ZERO_HASH updates on `None` slot -> must remain `None` (no Box allocation).
+        // Page 1: leading ZERO_HASH followed by non-zero hash on `None` slot -> allocates & sets exact chunk.
+        // Page 2: pre-allocated `Some` slot -> updates in place including writing ZERO_HASH back.
+        let mut p2 = Box::new(ZERO_HASHES);
+        p2[5] = 0x1234;
+        mapped.get_mut(&tile).unwrap().sent[2] = Some(p2);
+
+        let updates = [
+            HashUpdate { at: tile, hash: ZERO_HASH },
+            HashUpdate { at: tile + CHUNK, hash: ZERO_HASH },
+            HashUpdate { at: tile + PAGE, hash: ZERO_HASH },
+            HashUpdate { at: tile + PAGE + 3 * CHUNK, hash: 0xDEAD_BEEF },
+            HashUpdate { at: tile + 2 * PAGE + 5 * CHUNK, hash: ZERO_HASH },
+            HashUpdate { at: tile + 2 * PAGE + 6 * CHUNK, hash: 0xCAFE_BABE },
+        ];
+        publish_hash_updates(&mut mapped, &updates);
+
+        let entry = &mapped[&tile];
+        assert!(entry.sent[0].is_none(), "zero-only updates must not allocate sent array");
+        let s1 = entry.sent[1].as_deref().expect("page 1 must allocate on non-zero hash");
+        assert_eq!(s1[0], ZERO_HASH);
+        assert_eq!(s1[3], 0xDEAD_BEEF);
+        let s2 = entry.sent[2].as_deref().expect("page 2 stays allocated");
+        assert_eq!(s2[5], ZERO_HASH);
+        assert_eq!(s2[6], 0xCAFE_BABE);
     }
 }

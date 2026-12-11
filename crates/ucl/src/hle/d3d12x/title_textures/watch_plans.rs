@@ -71,15 +71,22 @@ pub(super) fn plan_watch_ranges(regions: &[(usize, usize)], mut wanted: Vec<(usi
     exact.into_iter().map(|s| (s.start, s.end - s.start)).collect()
 }
 
-/// The parts of `wanted` (start, end) inside `regions` (base, size), merged (gaps under
-/// `WATCH_GAP` too) and sorted, as (base, size) – each within one region (a write-watch call
-/// covers one allocation).
-pub(super) fn watch_ranges(regions: &[(usize, usize)], mut wanted: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+/// The parts of `wanted` (start, end) inside `regions` (base, size), merged (gaps up to `gap`
+/// too) and sorted, as (base, size) – each strictly within one region (a write-watch call covers
+/// one OS allocation).
+pub(super) fn watch_ranges_with_gap(
+    regions: &[(usize, usize)],
+    mut wanted: Vec<(usize, usize)>,
+    gap: usize,
+) -> Vec<(usize, usize)> {
     wanted.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (a, b) in wanted {
+        if a >= b {
+            continue;
+        }
         match merged.last_mut() {
-            Some(last) if a <= last.1.saturating_add(WATCH_GAP) => last.1 = last.1.max(b),
+            Some(last) if a <= last.1.saturating_add(gap) => last.1 = last.1.max(b),
             _ => merged.push((a, b)),
         }
     }
@@ -87,7 +94,7 @@ pub(super) fn watch_ranges(regions: &[(usize, usize)], mut wanted: Vec<(usize, u
     // a pass over all of them – both lists run to thousands while a game streams)
     let mut out = Vec::new();
     for &(base, size) in regions {
-        let end = base + size;
+        let Some(end) = base.checked_add(size).filter(|&end| end > base) else { continue };
         let first = merged.partition_point(|&(_, b)| b <= base);
         for &(a, b) in merged[first..].iter().take_while(|&&(a, _)| a < end) {
             let (lo, hi) = (a.max(base), b.min(end));
@@ -98,4 +105,46 @@ pub(super) fn watch_ranges(regions: &[(usize, usize)], mut wanted: Vec<(usize, u
     }
     out.sort_unstable();
     out
+}
+
+/// The parts of `wanted` (start, end) inside `regions` (base, size), merged (gaps under
+/// `WATCH_GAP` too) and sorted, as (base, size) – each within one region (a write-watch call
+/// covers one allocation).
+pub(super) fn watch_ranges(regions: &[(usize, usize)], wanted: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    watch_ranges_with_gap(regions, wanted, WATCH_GAP)
+}
+
+#[cfg(test)]
+mod watch_gap_tests {
+    use super::*;
+
+    #[test]
+    fn watch_ranges_with_gap_ignores_empty_and_overflow_spans_and_clips_to_regions() {
+        let m = 1usize << 20;
+        // Include an empty region and an overflowing region alongside two valid allocations.
+        let regions = [
+            (0x100 * m, 0),
+            (usize::MAX - 0x1000, 0x4000),
+            (100 * m, 64 * m),
+            (164 * m, 64 * m),
+        ];
+        // Include empty/inverted wanted spans plus two spans 12 MiB apart inside region 1 and one
+        // span just 2 MiB away inside region 2 (must NEVER cross the allocation boundary!).
+        let wanted = vec![
+            (110 * m, 110 * m),
+            (120 * m, 115 * m),
+            (100 * m, 102 * m),
+            (114 * m, 116 * m),
+            (162 * m, 164 * m),
+            (166 * m, 168 * m),
+        ];
+        // With 8 MiB gap: 100..102 and 114..116 stay split (12 MiB > 8 MiB); 162..164 and 166..168
+        // merge into 162..168 in `merged` and then clip cleanly at the 164M allocation boundary!
+        let r8 = watch_ranges_with_gap(&regions, wanted.clone(), 8 * m);
+        assert_eq!(r8, vec![(100 * m, 2 * m), (114 * m, 2 * m), (162 * m, 2 * m), (164 * m, 4 * m)]);
+
+        // With 16 MiB gap: 100..102 and 114..116 merge inside region 1 while region boundary stays intact.
+        let r16 = watch_ranges_with_gap(&regions, wanted, 16 * m);
+        assert_eq!(r16, vec![(100 * m, 16 * m), (162 * m, 2 * m), (164 * m, 4 * m)]);
+    }
 }

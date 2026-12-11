@@ -446,15 +446,18 @@ fn a_gpu_written_texture_keeps_its_level_pages_over_zero_memory() {
 }
 
 #[test]
-fn level_pages_retry_switch_defaults_off_and_gates_queuing() {
+fn level_pages_retry_switch_defaults_on_and_gates_queuing() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(!level_pages_retry_on(None));
-    assert!(!level_pages_retry_on(Some("")));
-    assert!(!level_pages_retry_on(Some("0")));
-    assert!(!level_pages_retry_on(Some("false")));
-    assert!(!level_pages_retry_on(Some("off")));
+    assert!(level_pages_retry_on(None));
+    assert!(level_pages_retry_on(Some("")));
     assert!(level_pages_retry_on(Some("1")));
     assert!(level_pages_retry_on(Some(" 1 ")));
+    assert!(!level_pages_retry_on(Some("0")));
+    assert!(!level_pages_retry_on(Some(" 0 ")));
+    assert!(!level_pages_retry_on(Some("false")));
+    assert!(!level_pages_retry_on(Some("FALSE")));
+    assert!(!level_pages_retry_on(Some("off")));
+    assert!(!level_pages_retry_on(Some("OFF")));
 
     clear_pending_level_retries_for_test();
     let _off = TestLevelPagesRetryGuard::disable();
@@ -835,6 +838,35 @@ fn small_retry_drains_oldest_entries_bounded_by_free_tile_budget() {
     for &k in &keys[4..] {
         assert!(is_level_retry_pending_for_test(k), "newer entry {k:#x} beyond tile budget must stay queued");
     }
+
+    clear_pending_level_retries_for_test();
+}
+
+#[test]
+fn unmapped_coarse_texture_drains_on_single_free_tile_ahead_of_large_partial() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _retry = TestLevelPagesRetryGuard::enable();
+    clear_pending_level_retries_for_test();
+    let epoch = super::super::super::vram::local_budget_reclaim_open_epoch();
+
+    // Queue a large partial texture (coarse already resident) and a large coarsest-unmapped
+    // texture (`unmapped_coarse == true`, solid black until its packed tail maps).
+    let partial_res = 0xFACE_0001usize;
+    let black_res = 0xFACE_0002usize;
+    note_level_map_refused_with_priority(partial_res, 1, 4 << 20, epoch, false);
+    assert!(!has_small_pending_level_retries());
+
+    note_level_map_refused_with_priority(black_res, 2, 4 << 20, epoch, true);
+    assert!(has_small_pending_level_retries());
+    assert_eq!(pending_level_retries_len_for_test(), 2);
+
+    // Even a single free tile recovers the coarsest-unmapped texture immediately while the large
+    // partial texture stays queued for a full budget-open edge.
+    let _ = retry_small_pending_level_retries(1);
+    assert!(!has_small_pending_level_retries());
+    assert!(!is_level_retry_pending_for_test(black_res));
+    assert!(is_level_retry_pending_for_test(partial_res));
+    assert_eq!(pending_level_retries_len_for_test(), 1);
 
     clear_pending_level_retries_for_test();
 }

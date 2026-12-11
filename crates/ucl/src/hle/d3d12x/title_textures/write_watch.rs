@@ -76,23 +76,41 @@ fn split_reset_write_watch() -> bool {
     })
 }
 
-/// Coalesce reported dirty page addresses into minimal contiguous `(start, bytes)` runs for
-/// `ResetWriteWatch`.
-pub(super) fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Vec<(usize, usize)> {
+/// Visit minimal contiguous `(start, bytes)` runs of reported dirty pages without allocating.
+pub(super) fn for_each_coalesced_page_run(
+    pages: &[*mut c_void],
+    page_bytes: usize,
+    mut visit: impl FnMut(usize, usize),
+) {
     if pages.is_empty() || page_bytes == 0 {
-        return Vec::new();
+        return;
     }
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut cur: Option<(usize, usize)> = None;
     for &p in pages {
         let addr = p as usize;
-        match runs.last_mut() {
-            Some((start, len)) if start.saturating_add(*len) == addr => {
-                *len = len.saturating_add(page_bytes);
+        match cur {
+            Some((start, len)) if start.saturating_add(len) == addr => {
+                cur = Some((start, len.saturating_add(page_bytes)));
             }
-            Some((start, len)) if addr >= *start && addr < start.saturating_add(*len) => {}
-            _ => runs.push((addr, page_bytes)),
+            Some((start, len)) if addr >= start && addr < start.saturating_add(len) => {}
+            Some((start, len)) => {
+                visit(start, len);
+                cur = Some((addr, page_bytes));
+            }
+            None => cur = Some((addr, page_bytes)),
         }
     }
+    if let Some((start, len)) = cur {
+        visit(start, len);
+    }
+}
+
+/// Coalesce reported dirty page addresses into minimal contiguous `(start, bytes)` runs for
+/// `ResetWriteWatch`.
+#[cfg(test)]
+pub(super) fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    for_each_coalesced_page_run(pages, page_bytes, |start, len| runs.push((start, len)));
     runs
 }
 
@@ -116,9 +134,9 @@ pub(super) unsafe fn take_written_with_reset_mode(
         let failed = GetWriteWatch(watch_flags, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, page) != 0;
         if !failed && split_reset && n > 0 {
             let page_bytes = (*page as usize).max(0x1000);
-            for (run_start, run_len) in coalesce_page_runs(&buf[..n], page_bytes) {
+            for_each_coalesced_page_run(&buf[..n], page_bytes, |run_start, run_len| {
                 let _ = ResetWriteWatch(run_start as *const c_void, run_len);
-            }
+            });
         }
         if let Some(t) = t {
             let took = t.elapsed();
@@ -182,5 +200,33 @@ pub(super) fn note_watch_measurement(ranges: &[(usize, usize)], measurement: &Wa
             "write-watch trace: {} looks, {} MB wanted + {} MB gaps (last: tex={} MB, sparse={} MB, mirrors={} MB / {} MB all), {} planned / {} actual calls, {} us in GetWriteWatch",
             totals[0], totals[1] >> 20, totals[2] >> 20, tex_bytes >> 20, sparse_bytes >> 20, mirror_bytes >> 20, mirror_all_bytes >> 20, totals[3], totals[4], totals[5] / 1000
         );
+    }
+}
+
+#[cfg(test)]
+mod coalesce_page_run_tests {
+    use super::*;
+
+    #[test]
+    fn for_each_coalesced_page_run_matches_minimal_contiguous_runs_without_losing_pages() {
+        let p = |addr: usize| addr as *mut c_void;
+        let mut empty = Vec::new();
+        for_each_coalesced_page_run(&[], 0x1000, |a, n| empty.push((a, n)));
+        assert!(empty.is_empty());
+
+        let mut zero_page = Vec::new();
+        for_each_coalesced_page_run(&[p(0x10000)], 0, |a, n| zero_page.push((a, n)));
+        assert!(zero_page.is_empty());
+
+        let pages = [
+            p(0x20000),
+            p(0x20000), // duplicate
+            p(0x21000),
+            p(0x22000),
+            p(0x21000), // inside current run
+            p(0x25000), // gap
+            p(0x26000),
+        ];
+        assert_eq!(coalesce_page_runs(&pages, 0x1000), vec![(0x20000, 0x3000), (0x25000, 0x2000)]);
     }
 }

@@ -32,13 +32,15 @@ const DEFAULT_IDLE_MS: u64 = 5000;
 pub(super) const SWEEP_BATCH_LIMIT: usize = 128;
 /// Elevated periodic sweep batch cap when hard over-budget VRAM reclaim is active.
 pub(super) const PERIODIC_HARD_SWEEP_BATCH_LIMIT: usize = 512;
-/// Shortened periodic idle threshold (ms) under hard over-budget VRAM pressure.
-pub(super) const PERIODIC_HARD_IDLE_MS: u64 = 500;
+/// Shortened periodic idle threshold (ms) under hard over-budget VRAM pressure (1000 ms floor
+/// avoids ripping out visible textures during slow 1-2 FPS frames).
+pub(super) const PERIODIC_HARD_IDLE_MS: u64 = 1000;
 /// Minimum presented frames a `view_at` resource must remain untouched before normal periodic
-/// sweep releases it (prevents active-frame texture thrash when frames take > 0.5-1 s).
-pub(super) const PERIODIC_MIN_IDLE_FRAMES: u64 = 8;
-/// Minimum presented frames a `view_at` resource must remain untouched under hard VRAM pressure.
-pub(super) const HARD_MIN_IDLE_FRAMES: u64 = 4;
+/// sweep releases it (prevents active-frame texture thrash across slow frames and camera turns).
+pub(super) const PERIODIC_MIN_IDLE_FRAMES: u64 = 24;
+/// Minimum presented frames a `view_at` resource must remain untouched under hard VRAM pressure
+/// (prevents blanking visible textures to zeroed recreations during slow frames).
+pub(super) const HARD_MIN_IDLE_FRAMES: u64 = 16;
 /// Wall-clock ceiling (seconds) after which stale resources still sweep even if presents are paused
 /// (e.g. during a long loading screen).
 pub(super) const FRAME_FLOOR_WALL_CEILING: Duration = Duration::from_secs(30);
@@ -61,6 +63,14 @@ pub(super) fn effective_periodic_sweep_policy(base_idle: Duration, hard_active: 
     } else {
         (base_idle, SWEEP_BATCH_LIMIT)
     }
+}
+
+/// Resolve the idle cutoff for `sweep_under_pressure`: enforce a floor of
+/// `PERIODIC_HARD_IDLE_MS` (1000 ms) so short `vram::HARD_IDLE` (250 ms) callers cannot evict
+/// recently used `view_at` textures during slow frames, while still honoring an explicitly
+/// shorter `UCL_VIEW_AT_IDLE_MS` override.
+pub(super) fn effective_pressure_sweep_idle(base_idle: Duration, requested_idle: Duration) -> Duration {
+    base_idle.min(requested_idle.max(Duration::from_millis(PERIODIC_HARD_IDLE_MS)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1741,7 +1751,7 @@ pub(in crate::hle::d3d12x) fn sweep_under_pressure(idle: Duration, max_batch: us
     if !active() || max_batch == 0 {
         return (0, 0);
     }
-    let effective_idle = idle_duration().min(idle);
+    let effective_idle = effective_pressure_sweep_idle(idle_duration(), idle);
     let now_frame = super::super::super::present::presents();
     sweep_at_with_named_check_limit_frames(
         Instant::now(),
@@ -2045,4 +2055,37 @@ pub(super) fn test_assert_registry_invariants() {
 pub(super) fn test_reset_registry() {
     let mut made = MADE.lock().unwrap();
     *made = None;
+}
+
+#[cfg(test)]
+mod pressure_thrash_protection_tests {
+    use super::*;
+
+    #[test]
+    fn pressure_sweep_idle_enforces_1000ms_floor_unless_base_is_shorter() {
+        let default_base = Duration::from_millis(DEFAULT_IDLE_MS);
+        // Short 250 ms caller (`vram::HARD_IDLE`) is raised to PERIODIC_HARD_IDLE_MS (1000 ms).
+        assert_eq!(
+            effective_pressure_sweep_idle(default_base, Duration::from_millis(250)),
+            Duration::from_millis(PERIODIC_HARD_IDLE_MS)
+        );
+        // Longer requested idle stays capped at base_idle.
+        assert_eq!(
+            effective_pressure_sweep_idle(default_base, Duration::from_millis(2000)),
+            Duration::from_millis(2000)
+        );
+        assert_eq!(
+            effective_pressure_sweep_idle(default_base, Duration::from_millis(10_000)),
+            default_base
+        );
+        // Explicit shorter UCL_VIEW_AT_IDLE_MS override is still honored.
+        let explicit_short = Duration::from_millis(300);
+        assert_eq!(
+            effective_pressure_sweep_idle(explicit_short, Duration::from_millis(250)),
+            explicit_short
+        );
+        assert!(PERIODIC_HARD_IDLE_MS >= 1000);
+        assert!(HARD_MIN_IDLE_FRAMES >= 16);
+        assert!(PERIODIC_MIN_IDLE_FRAMES >= 24);
+    }
 }
