@@ -33,6 +33,19 @@ pub(super) fn submit_lock_first() -> bool {
     *ON.get_or_init(|| std::env::var("UCL_SUBMIT_LOCK_FIRST").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `UCL_SPARSE_SEAL_LEGACY=1` (default off): mirror each legacy submit attempt into
+/// `State::coordination` (`seal_legacy` / `obsolete`) for parity diagnostics. Off by default in
+/// production because the legacy upload path is authoritative and the parity ledger otherwise
+/// allocates, locks, and grows `ClaimFrontier::records` on every submit with no production effect.
+pub(super) fn seal_legacy_enabled_for(env: Option<&str>) -> bool {
+    env.is_some_and(|v| v.trim() == "1")
+}
+
+fn seal_legacy_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| seal_legacy_enabled_for(std::env::var("UCL_SPARSE_SEAL_LEGACY").ok().as_deref()))
+}
+
 /// The state's lock for a submit's after stage and ranges: `lock_first` with
 /// `UCL_SUBMIT_LOCK_FIRST=1`, else `lock_state` as before.
 pub(super) fn lock_for_submit() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -207,10 +220,6 @@ impl State {
             let found: Vec<usize> = own.iter().copied().filter(|p| dirty.binary_search(p).is_ok()).collect();
             (own.len(), found)
         });
-        // Snapshot the exact-generation coordination owners while this State is authoritative. The
-        // Arc-backed ledgers may later be used after STATE is released without borrowing replacement
-        // state; this parity stage still leaves the legacy upload path authoritative.
-        let coordination = s.coordination.clone();
         // (copies back done before the tiles change below: a page that stops being a hole there
         // would take what the GPU had in it)
         let excess = s.land_finished_readbacks();
@@ -421,21 +430,26 @@ impl State {
         PHASES[1].fetch_add((t_scan_end - t_locked).as_micros() as u64, Ordering::Relaxed);
         PHASES[3].fetch_add((zero_runs.len() + dirty_runs.len()) as u64, Ordering::Relaxed);
         let t_scanned = t_started.map(|_| t_scan_end);
-        // Dual-journal exactly what the legacy attempt is about to consume. This sealed batch is a
-        // parity record only: the established upload path remains authoritative and retires it as
+        // Opt-in diagnostic parity record (`UCL_SPARSE_SEAL_LEGACY=1`, default off in production):
+        // the established upload path remains authoritative and retires any sealed parity batch as
         // obsolete after publishing its own retry state.
-        let legacy_batch = coordination
-            .seal_legacy(q as u64, &zero_runs, &retry_pages, &dirty_runs)
-            .ok()
-            .flatten();
         // Owned planning remains preparatory only (main #2962): capturing and revalidating source
         // hashes both require title-memory reads under STATE. Do not activate it until capture can
         // be made genuinely lock-free and measured on a title workload.
-        let state_generation = s.generation;
-        let mapping_epoch = s.mapping_epoch;
-        let mut legacy_parity = legacy_batch.map(|lease| LegacyParityUpload::Lease {
-            lease, state_generation, mapping_epoch,
-        });
+        let mut legacy_parity = if seal_legacy_enabled() {
+            let legacy_batch = s
+                .coordination
+                .seal_legacy(q as u64, &zero_runs, &retry_pages, &dirty_runs)
+                .ok()
+                .flatten();
+            let state_generation = s.generation;
+            let mapping_epoch = s.mapping_epoch;
+            legacy_batch.map(|lease| LegacyParityUpload::Lease {
+                lease, state_generation, mapping_epoch,
+            })
+        } else {
+            None
+        };
         if let Some(parity) = legacy_parity.as_ref() {
             match parity.revalidate(s.generation, s.mapping_epoch, |page| s.upload_page_observation(page)) {
                 // "Ready" accepts only the legacy attempt. The parity lease stays pending until that

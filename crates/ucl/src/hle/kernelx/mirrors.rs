@@ -241,84 +241,97 @@ impl Pages {
         if self.shown.get(&g).is_some_and(|e| e.page == page && e.at == at) {
             return false;
         }
-        self.unlink(g);
+        let mut gen_changed = self.unlink(g);
         self.seq += 1;
         let seq = self.seq;
         if page != 0 {
             self.by_page.entry(page).or_default().push(g);
         }
-        self.link_at(at, g);
+        gen_changed |= self.link_at(at, g);
         self.log.insert(seq, g);
         self.shown.insert(g, Shown { page, at, tile, call, seq });
+        // Publish `MAPPED` before bumping `SHOWN_GEN` (both Release, paired with Acquire loads in
+        // `shown_gen()` and `shown_blocks*()`), so a reader observing a new `mirror_gen` on a
+        // 0 -> 1 transition cannot see `MAPPED == 0` and cache an empty `MirrorWatchPart`.
         MAPPED.store(self.shown.len(), Ordering::Release);
+        if gen_changed {
+            SHOWN_GEN.fetch_add(1, Ordering::Release);
+        }
         CHANGE_SEQ.store(seq, Ordering::Release);
         true
     }
 
     /// `g` leaves the record (its view went).
     fn unset(&mut self, g: usize) {
-        self.unlink(g);
+        let gen_changed = self.unlink(g);
         self.shown.remove(&g);
         MAPPED.store(self.shown.len(), Ordering::Release);
+        if gen_changed {
+            SHOWN_GEN.fetch_add(1, Ordering::Release);
+        }
     }
 
-    /// `g`'s entry out of the indexes and the log (it stays in `shown`).
-    fn unlink(&mut self, g: usize) {
-        let Some(e) = self.shown.get(&g).copied() else { return };
+    /// `g`'s entry out of the indexes and the log (it stays in `shown`). Returns whether 2 MiB
+    /// block or `(gpu_view_block, place_block)` pair membership changed.
+    fn unlink(&mut self, g: usize) -> bool {
+        let Some(e) = self.shown.get(&g).copied() else { return false };
         if let Some(v) = self.by_page.get_mut(&e.page) {
             v.retain(|&x| x != g);
             if v.is_empty() {
                 self.by_page.remove(&e.page);
             }
         }
-        self.unlink_at(e.at, g);
+        let gen_changed = self.unlink_at(e.at, g);
         self.log.remove(&e.seq);
+        gen_changed
     }
 
-    /// `g` is kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_blocks`.
-    fn link_at(&mut self, at: usize, g: usize) {
-        if at != 0 {
-            self.by_at.insert((at, g));
-            let at_blk = at >> WATCH_BLOCK_SHIFT;
-            let n = self.blocks.entry(at_blk).or_insert(0);
-            *n += 1;
-            let mut changed = *n == 1;
-            let pn = self.pair_blocks.entry((g >> WATCH_BLOCK_SHIFT, at_blk)).or_insert(0);
-            *pn += 1;
-            if *pn == 1 {
+    /// `g` is kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_blocks`. Returns whether
+    /// `blocks` or `pair_blocks` gained a new entry so the caller can bump `SHOWN_GEN` after
+    /// `self.shown` and `MAPPED` are published.
+    fn link_at(&mut self, at: usize, g: usize) -> bool {
+        if at == 0 {
+            return false;
+        }
+        self.by_at.insert((at, g));
+        let at_blk = at >> WATCH_BLOCK_SHIFT;
+        let n = self.blocks.entry(at_blk).or_insert(0);
+        *n += 1;
+        let mut changed = *n == 1;
+        let pn = self.pair_blocks.entry((g >> WATCH_BLOCK_SHIFT, at_blk)).or_insert(0);
+        *pn += 1;
+        if *pn == 1 {
+            changed = true;
+        }
+        changed
+    }
+
+    /// `g` is no longer kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_blocks`. Returns
+    /// whether `blocks` or `pair_blocks` lost its last entry so the caller can bump `SHOWN_GEN`
+    /// after `self.shown` and `MAPPED` are updated.
+    fn unlink_at(&mut self, at: usize, g: usize) -> bool {
+        if at == 0 {
+            return false;
+        }
+        self.by_at.remove(&(at, g));
+        let at_blk = at >> WATCH_BLOCK_SHIFT;
+        let mut changed = false;
+        if let Some(n) = self.blocks.get_mut(&at_blk) {
+            *n -= 1;
+            if *n == 0 {
+                self.blocks.remove(&at_blk);
                 changed = true;
             }
-            if changed {
-                SHOWN_GEN.fetch_add(1, Ordering::Release);
+        }
+        let pair = (g >> WATCH_BLOCK_SHIFT, at_blk);
+        if let Some(pn) = self.pair_blocks.get_mut(&pair) {
+            *pn -= 1;
+            if *pn == 0 {
+                self.pair_blocks.remove(&pair);
+                changed = true;
             }
         }
-    }
-
-    /// `g` is no longer kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_blocks`.
-    fn unlink_at(&mut self, at: usize, g: usize) {
-        if at != 0 {
-            self.by_at.remove(&(at, g));
-            let at_blk = at >> WATCH_BLOCK_SHIFT;
-            let mut changed = false;
-            if let Some(n) = self.blocks.get_mut(&at_blk) {
-                *n -= 1;
-                if *n == 0 {
-                    self.blocks.remove(&at_blk);
-                    changed = true;
-                }
-            }
-            let pair = (g >> WATCH_BLOCK_SHIFT, at_blk);
-            if let Some(pn) = self.pair_blocks.get_mut(&pair) {
-                *pn -= 1;
-                if *pn == 0 {
-                    self.pair_blocks.remove(&pair);
-                    changed = true;
-                }
-            }
-            if changed {
-                SHOWN_GEN.fetch_add(1, Ordering::Release);
-            }
-        }
+        changed
     }
 
     /// The page `g` shows is kept at `at` now (0: nowhere), with `tile` for it. A move
@@ -326,8 +339,8 @@ impl Pages {
     /// what `g` shows: its bytes appear or go.
     fn place(&mut self, g: usize, at: usize, tile: bool, changed: Option<u64>) {
         let Some(mut e) = self.shown.get(&g).copied() else { return };
-        self.unlink_at(e.at, g);
-        self.link_at(at, g);
+        let mut gen_changed = self.unlink_at(e.at, g);
+        gen_changed |= self.link_at(at, g);
         (e.at, e.tile) = (at, tile);
         if let Some(call) = changed {
             self.log.remove(&e.seq);
@@ -337,6 +350,9 @@ impl Pages {
             CHANGE_SEQ.store(e.seq, Ordering::Release);
         }
         self.shown.insert(g, e);
+        if gen_changed {
+            SHOWN_GEN.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -809,5 +825,44 @@ mod shown_pages_tests {
                 p.unset(base + i * PAGE);
             }
         }
+    }
+
+    #[test]
+    fn set_place_and_unset_publish_mapped_and_shown_gen_consistently() {
+        let gpu = 0x5_9000_0000usize;
+        let place1 = 0x5_A000_0000usize;
+        let place2 = 0x5_A200_0000usize;
+        let gpu_blk = gpu >> WATCH_BLOCK_SHIFT;
+
+        let gen0 = shown_gen();
+        {
+            let mut p = write_pages();
+            assert!(p.set(gpu, 100, place1, false, 1));
+        }
+        let gen1 = shown_gen();
+        assert!(gen1 > gen0, "set must bump SHOWN_GEN after publishing MAPPED");
+        assert!(any_mapped());
+        let (blocks1, all1) = shown_blocks_for_gpu_blocks(&[gpu_blk]);
+        assert!(blocks1.contains(&(place1, place1 + WATCH_BLOCK)));
+        assert!(all1 >= WATCH_BLOCK);
+
+        {
+            let mut p = write_pages();
+            p.place(gpu, place2, false, None);
+        }
+        let gen2 = shown_gen();
+        assert!(gen2 > gen1, "place across 2 MiB blocks must bump SHOWN_GEN");
+        let (blocks2, _) = shown_blocks_for_gpu_blocks(&[gpu_blk]);
+        assert!(!blocks2.contains(&(place1, place1 + WATCH_BLOCK)));
+        assert!(blocks2.contains(&(place2, place2 + WATCH_BLOCK)));
+
+        {
+            let mut p = write_pages();
+            p.unset(gpu);
+        }
+        let gen3 = shown_gen();
+        assert!(gen3 > gen2, "unset of last page in block must bump SHOWN_GEN");
+        let (blocks3, _) = shown_blocks_for_gpu_blocks(&[gpu_blk]);
+        assert!(!blocks3.contains(&(place2, place2 + WATCH_BLOCK)));
     }
 }

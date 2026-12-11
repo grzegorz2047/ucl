@@ -449,3 +449,282 @@ fn unlink_uses_recorded_in_view_map_even_if_view_window_state_changes() {
     assert!(table.view_coarse.is_empty(), "retire_range must unlink active entry from view_coarse");
     assert!(table.coarse.is_empty());
 }
+
+#[test]
+fn watch_cache_sub_generations_reuse_unchanged_parts_and_match_full_rebuild() {
+    use std::cell::Cell;
+
+    const BLK: usize = 1 << SRC_COARSE_SHIFT;
+    let cache = Mutex::new(WatchCache::new());
+    let uma_regions = vec![(0x1_0000_0000usize, 512 << 20)];
+    let mut res_list = vec![(0x4_0000_0000usize, 64 << 20)];
+    let mut tex_blocks = vec![
+        0x1_0000_0000 >> SRC_COARSE_SHIFT,
+        (0x1_0000_0000 + BLK) >> SRC_COARSE_SHIFT,
+        (0x1_0000_0000 + 20 * BLK) >> SRC_COARSE_SHIFT,
+    ];
+    let mut mirror_raw = vec![(0x4_0000_0000, 0x4_0000_0000 + BLK)];
+    let mut sparse_list = vec![(0x1_0000_0000 + 40 * BLK, 0x1_0000_0000 + 40 * BLK + 0x1_0000)];
+
+    let (res_calls, tex_calls, mirror_calls, sparse_calls) =
+        (Cell::new(0usize), Cell::new(0usize), Cell::new(0usize), Cell::new(0usize));
+
+    let full_expected = |uma: &[(usize, usize)],
+                         res: &[(usize, usize)],
+                         t_blks: &[usize],
+                         m_raw: &[(usize, usize)],
+                         sp: &[(usize, usize)]| {
+        let mut regions = uma.to_vec();
+        regions.extend_from_slice(res);
+        let mut wanted = Vec::new();
+        for &b in t_blks {
+            wanted.push((b << SRC_COARSE_SHIFT, (b + 1) << SRC_COARSE_SHIFT));
+        }
+        wanted.extend_from_slice(sp);
+        wanted.extend_from_slice(m_raw);
+        watch_ranges(&regions, wanted)
+    };
+
+    let run = |key: WatchKey,
+               res_list: &[(usize, usize)],
+               tex_blocks: &[usize],
+               mirror_raw: &[(usize, usize)],
+               sparse_list: &[(usize, usize)]| {
+        resolve_watch_ranges(
+            &cache,
+            key,
+            false,
+            || uma_regions.clone(),
+            || {
+                res_calls.set(res_calls.get() + 1);
+                res_list.to_vec()
+            },
+            || {
+                tex_calls.set(tex_calls.get() + 1);
+                let wanted = merge_touching_spans(
+                    tex_blocks.iter().map(|&b| (b << SRC_COARSE_SHIFT, (b + 1) << SRC_COARSE_SHIFT)),
+                );
+                let bytes = wanted.iter().fold(0usize, |acc, &(a, b)| acc.saturating_add(b - a));
+                TexWatchPart {
+                    wanted,
+                    bytes,
+                    mirror_gpu_blocks: tex_blocks.to_vec(),
+                    view_block_count: 0,
+                }
+            },
+            |_, _| {
+                mirror_calls.set(mirror_calls.get() + 1);
+                let wanted = merge_touching_spans(mirror_raw.iter().copied());
+                let bytes = wanted.iter().fold(0usize, |acc, &(a, b)| acc.saturating_add(b - a));
+                MirrorWatchPart { wanted, bytes, all_bytes: bytes }
+            },
+            || {
+                sparse_calls.set(sparse_calls.get() + 1);
+                let wanted = sparse_list.to_vec();
+                let bytes = wanted.iter().fold(0usize, |acc, &(a, b)| acc.saturating_add(b - a));
+                SparseWatchPart { wanted, bytes }
+            },
+        )
+    };
+
+    let mut key = WatchKey { sparse_gen: 1, tex_gen: 1, res_gen: 1, mirror_gen: 1 };
+    let (r1, p1) = run(key, &res_list, &tex_blocks, &mirror_raw, &sparse_list);
+    assert!(p1.is_some());
+    assert_eq!((res_calls.get(), tex_calls.get(), mirror_calls.get(), sparse_calls.get()), (1, 1, 1, 1));
+    assert_eq!(*r1, full_expected(&uma_regions, &res_list, &tex_blocks, &mirror_raw, &sparse_list));
+
+    // Exact hit reuses cached Arc with zero sub-part fetches.
+    let (r2, p2) = run(key, &res_list, &tex_blocks, &mirror_raw, &sparse_list);
+    assert!(p2.is_none());
+    assert!(Arc::ptr_eq(&r1, &r2));
+    assert_eq!((res_calls.get(), tex_calls.get(), mirror_calls.get(), sparse_calls.get()), (1, 1, 1, 1));
+
+    // Bumping only sparse_gen reuses cached tex, mirror, and reservation parts.
+    key.sparse_gen = 2;
+    sparse_list.push((0x1_0000_0000 + 80 * BLK, 0x1_0000_0000 + 80 * BLK + 0x1_0000));
+    let (r3, p3) = run(key, &res_list, &tex_blocks, &mirror_raw, &sparse_list);
+    assert!(p3.is_some());
+    assert_eq!((res_calls.get(), tex_calls.get(), mirror_calls.get(), sparse_calls.get()), (1, 1, 1, 2));
+    assert_eq!(*r3, full_expected(&uma_regions, &res_list, &tex_blocks, &mirror_raw, &sparse_list));
+
+    // A sparse-only bump whose merged output is unchanged preserves the Arc pointer for `hot_runs`.
+    key.sparse_gen = 3;
+    sparse_list.push((0x1_0000_0000 + 0x1_0000, 0x1_0000_0000 + 0x2_0000));
+    let (r4, _) = run(key, &res_list, &tex_blocks, &mirror_raw, &sparse_list);
+    assert!(Arc::ptr_eq(&r3, &r4));
+    assert_eq!((res_calls.get(), tex_calls.get(), mirror_calls.get(), sparse_calls.get()), (1, 1, 1, 3));
+    assert_eq!(*r4, full_expected(&uma_regions, &res_list, &tex_blocks, &mirror_raw, &sparse_list));
+
+    // Bumping only mirror_gen refreshes mirror only (reusing tex, sparse, res).
+    key.mirror_gen = 2;
+    mirror_raw.push((0x4_0000_0000 + 16 * BLK, 0x4_0000_0000 + 17 * BLK));
+    let (r5, _) = run(key, &res_list, &tex_blocks, &mirror_raw, &sparse_list);
+    assert_eq!((res_calls.get(), tex_calls.get(), mirror_calls.get(), sparse_calls.get()), (1, 1, 2, 3));
+    assert_eq!(*r5, full_expected(&uma_regions, &res_list, &tex_blocks, &mirror_raw, &sparse_list));
+
+    // Bumping only tex_gen refreshes tex AND mirror (mirror depends on tex's GPU block set),
+    // while reusing sparse and res.
+    key.tex_gen = 2;
+    tex_blocks.push((0x1_0000_0000 + 120 * BLK) >> SRC_COARSE_SHIFT);
+    let (r6, _) = run(key, &res_list, &tex_blocks, &mirror_raw, &sparse_list);
+    assert_eq!((res_calls.get(), tex_calls.get(), mirror_calls.get(), sparse_calls.get()), (1, 2, 3, 3));
+    assert_eq!(*r6, full_expected(&uma_regions, &res_list, &tex_blocks, &mirror_raw, &sparse_list));
+
+    // Bumping only res_gen refreshes reservations only.
+    key.res_gen = 2;
+    res_list.push((0x5_0000_0000, 16 << 20));
+    let (r7, _) = run(key, &res_list, &tex_blocks, &mirror_raw, &sparse_list);
+    assert_eq!((res_calls.get(), tex_calls.get(), mirror_calls.get(), sparse_calls.get()), (2, 2, 3, 3));
+    assert_eq!(*r7, full_expected(&uma_regions, &res_list, &tex_blocks, &mirror_raw, &sparse_list));
+}
+
+#[test]
+fn watch_cache_exact_plan_runs_only_on_diagnostic_tick() {
+    use std::cell::Cell;
+
+    let cache = Mutex::new(WatchCache::new());
+    let base = 0x2_0000_0000usize;
+    let uma_regions = vec![(base, 64 << 20)];
+    // Two 1 MiB spans separated by a 4 MiB gap (<= WATCH_GAP = 8 MiB): merged scan is 6 MiB,
+    // exact wanted is 2 MiB, excess gap is 4 MiB.
+    let sparse_wanted = vec![(base, base + (1 << 20)), (base + (5 << 20), base + (6 << 20))];
+    let fetches = Cell::new(0usize);
+    let key = WatchKey { sparse_gen: 1, tex_gen: 1, res_gen: 1, mirror_gen: 1 };
+
+    let call = |k: WatchKey, exact_diag: bool, sparse: &[(usize, usize)]| {
+        let sparse_bytes = sparse.iter().fold(0usize, |acc, &(a, b)| acc.saturating_add(b - a));
+        resolve_watch_ranges(
+            &cache,
+            k,
+            exact_diag,
+            || uma_regions.clone(),
+            Vec::new,
+            || {
+                fetches.set(fetches.get() + 1);
+                TexWatchPart { wanted: Vec::new(), bytes: 0, mirror_gpu_blocks: Vec::new(), view_block_count: 0 }
+            },
+            |_, _| MirrorWatchPart { wanted: Vec::new(), bytes: 0, all_bytes: 0 },
+            || SparseWatchPart { wanted: sparse.to_vec(), bytes: sparse_bytes },
+        )
+    };
+
+    let mut watch_plan = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+
+    // Initial non-diagnostic cache miss skips exact zero-gap planning (exact == None).
+    let (r1, plan1) = call(key, false, &sparse_wanted);
+    assert_eq!(*r1, vec![(base, 6 << 20)]);
+    let plan1 = plan1.expect("initial miss returns a plan update");
+    assert_eq!(plan1.scanned_bytes, 6 << 20);
+    assert_eq!(plan1.exact, None);
+    apply_watch_plan_update(&mut watch_plan, plan1);
+    assert_eq!((watch_plan.0, watch_plan.1), (6 << 20, 0));
+    assert_eq!(fetches.get(), 1);
+
+    // Non-diagnostic hit does not rebuild or modify WATCH_PLAN.
+    let (r2, plan2) = call(key, false, &sparse_wanted);
+    assert!(plan2.is_none() && Arc::ptr_eq(&r1, &r2));
+
+    // Diagnostic log tick computes exact wanted + excess gap without re-fetching sub-parts.
+    let (r3, plan3) = call(key, true, &sparse_wanted);
+    assert!(Arc::ptr_eq(&r1, &r3));
+    assert_eq!(fetches.get(), 1);
+    let plan3 = plan3.expect("diagnostic tick must compute exact plan once");
+    assert_eq!(plan3.scanned_bytes, 6 << 20);
+    assert_eq!(plan3.exact, Some((2 << 20, 4 << 20)));
+    apply_watch_plan_update(&mut watch_plan, plan3);
+    assert_eq!((watch_plan.0, watch_plan.1), (2 << 20, 4 << 20));
+
+    // Subsequent diagnostic tick on the same already-measured key is a fast hit.
+    let (r4, plan4) = call(key, true, &sparse_wanted);
+    assert!(plan4.is_none() && Arc::ptr_eq(&r1, &r4));
+
+    // A later non-diagnostic cache miss must NOT zero the previously measured excess_bytes.
+    let key2 = WatchKey { sparse_gen: 2, ..key };
+    let sparse_wanted2 = vec![
+        (base, base + (1 << 20)),
+        (base + (5 << 20), base + (6 << 20)),
+        (base + (15 << 20), base + (16 << 20)),
+    ];
+    let (r5, plan5) = call(key2, false, &sparse_wanted2);
+    assert_eq!(*r5, vec![(base, 6 << 20), (base + (15 << 20), 1 << 20)]);
+    let plan5 = plan5.expect("non-diagnostic miss on newer key returns plan update");
+    assert_eq!(plan5.scanned_bytes, 7 << 20);
+    assert_eq!(plan5.exact, None);
+    apply_watch_plan_update(&mut watch_plan, plan5);
+    assert_eq!(watch_plan.1, 4 << 20, "non-diagnostic miss must preserve prior excess_bytes");
+    assert_eq!(watch_plan.0, 3 << 20, "wanted + preserved excess must equal scanned_bytes");
+    assert_eq!(watch_plan.3, 3 << 20, "sparse_bytes must refresh on non-diagnostic miss");
+
+    // If scanned_bytes shrinks below prior excess_bytes on a non-diagnostic miss, excess clamps cleanly.
+    let key3 = WatchKey { sparse_gen: 3, ..key };
+    let sparse_wanted3 = vec![(base, base + (1 << 20))];
+    let (r6, plan6) = call(key3, false, &sparse_wanted3);
+    assert_eq!(*r6, vec![(base, 1 << 20)]);
+    apply_watch_plan_update(&mut watch_plan, plan6.expect("newer key returns plan update"));
+    assert_eq!((watch_plan.0, watch_plan.1), (0, 1 << 20));
+
+    // A stale-key rebuild must not return a plan update that could overwrite newer WATCH_PLAN state.
+    let (_, stale_plan) = call(key, false, &sparse_wanted);
+    assert!(stale_plan.is_none());
+}
+
+#[test]
+fn hot_gap_default_and_override_cover_all_hot_blocks() {
+    assert_eq!(DEFAULT_HOT_GAP_MB, 64);
+    assert_eq!(hot_gap_for(None), 64 << 20);
+    assert_eq!(hot_gap_for(Some("")), 64 << 20);
+    assert_eq!(hot_gap_for(Some("8")), 8 << 20);
+    assert_eq!(hot_gap_for(Some("0")), 0);
+
+    let base = 0x1_0000_0000usize;
+    let ranges = Arc::new(vec![(base, 128 << 20), (base + (128 << 20), 16 << 20)]);
+    let keep = std::time::Duration::from_millis(1500);
+    let t0 = std::time::Instant::now();
+    let mut hb = HotBlocks::default();
+    // Seed `known` at `t0`, then advance past `keep` so only explicitly hot blocks remain.
+    let _ = hot_runs_in(&mut hb, &ranges, t0, keep, hot_gap_for(None));
+    let t1 = t0 + std::time::Duration::from_millis(2000);
+    let hot_offsets_mb = [0usize, 4, 44, 54, 126, 128];
+    for mb in hot_offsets_mb {
+        hb.hot.insert(base + (mb << 20), t1);
+    }
+
+    // Default 64 MiB gap bridges the 38 MiB gap [6 MiB, 44 MiB), splits the 70 MiB gap
+    // [56 MiB, 126 MiB), and never bridges across the allocation boundary at 128 MiB.
+    let (default_runs, count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(None));
+    assert_eq!(count, hot_offsets_mb.len());
+    assert_eq!(
+        default_runs,
+        vec![
+            (base, 56 << 20),
+            (base + (126 << 20), 2 << 20),
+            (base + (128 << 20), 2 << 20),
+        ]
+    );
+
+    // Opt-in `UCL_WATCH_GAP_MB=8` keeps 0+4 MiB (2 MiB gap) and 44+54 MiB (8 MiB gap) merged
+    // without bridging the 38 MiB cold gap [6 MiB, 44 MiB), while covering every hot block.
+    let (tight_runs, tight_count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(Some("8")));
+    assert_eq!(tight_count, hot_offsets_mb.len());
+    assert_eq!(
+        tight_runs,
+        vec![
+            (base, 6 << 20),
+            (base + (44 << 20), 12 << 20),
+            (base + (126 << 20), 2 << 20),
+            (base + (128 << 20), 2 << 20),
+        ]
+    );
+    for runs in [&default_runs, &tight_runs] {
+        for mb in hot_offsets_mb {
+            let lo = base + (mb << 20);
+            let hi = lo + HOT_BLOCK;
+            assert!(
+                runs.iter().any(|&(r_base, r_len)| r_base <= lo && hi <= r_base + r_len),
+                "hot block at +{mb} MiB was missed: {runs:x?}"
+            );
+        }
+    }
+    let cold_mid = base + (24 << 20);
+    assert!(!tight_runs.iter().any(|&(r_base, r_len)| r_base <= cold_mid && cold_mid < r_base + r_len));
+}

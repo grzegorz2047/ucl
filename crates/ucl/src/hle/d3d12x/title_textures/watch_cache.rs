@@ -1,15 +1,172 @@
 //! The write-watched ranges of the textures, kept between submits.
 use super::*;
 
-/// What the watched ranges are made of, as generations.
-fn watch_key() -> (u64, u64, u64, u64) {
-    (super::super::sparse::mapped_gen(), COARSE_GEN.load(Ordering::Acquire), crate::hle::kernelx::graphics_reservations_gen(), crate::hle::kernelx::mirrors::shown_gen())
+/// What the watched ranges are made of, as independent generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WatchKey {
+    pub(super) sparse_gen: u64,
+    pub(super) tex_gen: u64,
+    pub(super) res_gen: u64,
+    pub(super) mirror_gen: u64,
+}
+
+fn watch_key() -> WatchKey {
+    WatchKey {
+        sparse_gen: super::super::sparse::mapped_gen(),
+        tex_gen: COARSE_GEN.load(Ordering::Acquire),
+        res_gen: crate::hle::kernelx::graphics_reservations_gen(),
+        mirror_gen: crate::hle::kernelx::mirrors::shown_gen(),
+    }
+}
+
+/// Cached texture wanted spans + mirror GPU block indices, valid while `COARSE_GEN` is unchanged.
+pub(super) struct TexWatchPart {
+    pub(super) wanted: Vec<(usize, usize)>,
+    pub(super) bytes: usize,
+    pub(super) mirror_gpu_blocks: Vec<usize>,
+    pub(super) view_block_count: usize,
+}
+
+/// Cached mirror place blocks, valid while `(COARSE_GEN, mirrors::shown_gen)` are unchanged.
+pub(super) struct MirrorWatchPart {
+    pub(super) wanted: Vec<(usize, usize)>,
+    pub(super) bytes: usize,
+    pub(super) all_bytes: usize,
+}
+
+/// Cached sparse wanted spans, valid while `sparse::mapped_gen` is unchanged.
+pub(super) struct SparseWatchPart {
+    pub(super) wanted: Vec<(usize, usize)>,
+    pub(super) bytes: usize,
+}
+
+/// Cached watch ranges split by independent sub-generations so a sparse-only generation bump
+/// reuses cached texture, mirror, and reservation snapshots without re-locking `TEXTURES`,
+/// `mirrors::PAGES`, or `GRAPHICS_RESERVATIONS`.
+pub(super) struct WatchCache {
+    ranges: Option<(WatchKey, Arc<Vec<(usize, usize)>>, bool)>,
+    tex: Option<(u64, Arc<TexWatchPart>)>,
+    mirror: Option<((u64, u64), Arc<MirrorWatchPart>)>,
+    sparse: Option<(u64, Arc<SparseWatchPart>)>,
+    res: Option<(u64, Arc<Vec<(usize, usize)>>)>,
+}
+
+struct WatchCacheLookup {
+    hit: Option<Arc<Vec<(usize, usize)>>>,
+    tex: Option<Arc<TexWatchPart>>,
+    mirror: Option<Arc<MirrorWatchPart>>,
+    sparse: Option<Arc<SparseWatchPart>>,
+    res: Option<Arc<Vec<(usize, usize)>>>,
+}
+
+impl WatchCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            ranges: None,
+            tex: None,
+            mirror: None,
+            sparse: None,
+            res: None,
+        }
+    }
+
+    fn lookup(&self, key: WatchKey, exact_diag: bool) -> WatchCacheLookup {
+        if let Some((k, ref ranges, exact_measured)) = self.ranges {
+            if k == key && (!exact_diag || exact_measured) {
+                return WatchCacheLookup {
+                    hit: Some(Arc::clone(ranges)),
+                    tex: None,
+                    mirror: None,
+                    sparse: None,
+                    res: None,
+                };
+            }
+        }
+        WatchCacheLookup {
+            hit: None,
+            tex: self.tex.as_ref().filter(|(g, _)| *g == key.tex_gen).map(|(_, p)| Arc::clone(p)),
+            mirror: self
+                .mirror
+                .as_ref()
+                .filter(|(g, _)| *g == (key.tex_gen, key.mirror_gen))
+                .map(|(_, p)| Arc::clone(p)),
+            sparse: self.sparse.as_ref().filter(|(g, _)| *g == key.sparse_gen).map(|(_, p)| Arc::clone(p)),
+            res: self.res.as_ref().filter(|(g, _)| *g == key.res_gen).map(|(_, p)| Arc::clone(p)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store(
+        &mut self,
+        key: WatchKey,
+        tex: Arc<TexWatchPart>,
+        mirror: Arc<MirrorWatchPart>,
+        sparse: Arc<SparseWatchPart>,
+        res: Arc<Vec<(usize, usize)>>,
+        computed: Vec<(usize, usize)>,
+        exact_measured: bool,
+    ) -> (Arc<Vec<(usize, usize)>>, bool) {
+        if self.tex.as_ref().is_none_or(|(g, _)| *g < key.tex_gen) {
+            self.tex = Some((key.tex_gen, tex));
+        }
+        if self.mirror.as_ref().is_none_or(|(g, _)| *g < (key.tex_gen, key.mirror_gen)) {
+            self.mirror = Some(((key.tex_gen, key.mirror_gen), mirror));
+        }
+        if self.sparse.as_ref().is_none_or(|(g, _)| *g < key.sparse_gen) {
+            self.sparse = Some((key.sparse_gen, sparse));
+        }
+        if self.res.as_ref().is_none_or(|(g, _)| *g < key.res_gen) {
+            self.res = Some((key.res_gen, res));
+        }
+        // (ranges that came out the same stay the same object: `hot_runs` keeps its blocks by it)
+        let keep_existing_key = self.ranges.as_ref().is_some_and(|(old_k, _, old_exact)| {
+            old_k.sparse_gen > key.sparse_gen
+                || old_k.tex_gen > key.tex_gen
+                || old_k.res_gen > key.res_gen
+                || old_k.mirror_gen > key.mirror_gen
+                || (*old_k == key && *old_exact && !exact_measured)
+        });
+        if keep_existing_key {
+            let arc = match self.ranges.as_ref() {
+                Some((_, old, _)) if **old == computed => Arc::clone(old),
+                _ => Arc::new(computed),
+            };
+            return (arc, false);
+        }
+        let arc = match self.ranges.take() {
+            Some((_, old, _)) if *old == computed => old,
+            _ => Arc::new(computed),
+        };
+        self.ranges = Some((key, Arc::clone(&arc), exact_measured));
+        (arc, true)
+    }
+}
+
+/// Merge adjacent/overlapping sorted `(start, end)` spans with zero gap: preserves the exact
+/// covered point set for both `watch_ranges` and exact `plan_watch_ranges`, while shrinking
+/// thousands of contiguous 2 MiB blocks into a handful of intervals.
+pub(super) fn merge_touching_spans(spans: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in spans {
+        if a >= b {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
+}
+
+fn span_bytes(spans: &[(usize, usize)]) -> usize {
+    spans.iter().fold(0usize, |acc, &(a, b)| acc.saturating_add(b.saturating_sub(a)))
 }
 
 /// The ranges the last look used, and whether they are still all there is.
 pub(super) fn last_watch_ranges() -> Option<(Arc<Vec<(usize, usize)>>, bool)> {
     let g = WATCH_CACHE.lock().unwrap();
-    g.as_ref().map(|(k, ranges)| (Arc::clone(ranges), *k == watch_key()))
+    g.ranges.as_ref().map(|(k, ranges, _)| (Arc::clone(ranges), *k == watch_key()))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -45,81 +202,162 @@ pub(super) fn texture_needs_upload(
 /// `(wanted_bytes, excess_bytes, tex_coarse_bytes, sparse_bytes, mirror_watched_bytes, mirror_all_bytes)`.
 pub(super) static WATCH_PLAN: Mutex<(usize, usize, usize, usize, usize, usize)> = Mutex::new((0, 0, 0, 0, 0, 0));
 
+/// Plan metrics returned by a `resolve_watch_ranges` rebuild for `WATCH_PLAN`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WatchPlanUpdate {
+    pub(super) scanned_bytes: usize,
+    /// Exact `(wanted_bytes, excess_bytes)` when `exact_diag` ran `plan_watch_ranges`, or `None`
+    /// on non-diagnostic cache misses so callers preserve the previous exact `excess_bytes`
+    /// estimate instead of zeroing cumulative gap accounting.
+    pub(super) exact: Option<(usize, usize)>,
+    pub(super) tex_bytes: usize,
+    pub(super) sparse_bytes: usize,
+    pub(super) mirror_bytes: usize,
+    pub(super) mirror_all_bytes: usize,
+}
+
+/// Apply a `WatchPlanUpdate` to `WATCH_PLAN`. Exact diagnostic ticks replace both `wanted_bytes`
+/// and `excess_bytes`; non-diagnostic cache misses preserve the previous `excess_bytes` (clamped
+/// to `scanned_bytes`) while refreshing `wanted_bytes` and per-source byte totals so cumulative
+/// gap accounting is never zeroed between power-of-two diagnostic log ticks.
+pub(super) fn apply_watch_plan_update(
+    plan: &mut (usize, usize, usize, usize, usize, usize),
+    update: WatchPlanUpdate,
+) {
+    let (wanted_bytes, excess_bytes) = match update.exact {
+        Some((wanted, excess)) => (wanted, excess),
+        None => {
+            let excess = plan.1.min(update.scanned_bytes);
+            (update.scanned_bytes.saturating_sub(excess), excess)
+        }
+    };
+    *plan = (
+        wanted_bytes,
+        excess_bytes,
+        update.tex_bytes,
+        update.sparse_bytes,
+        update.mirror_bytes,
+        update.mirror_all_bytes,
+    );
+}
+
 const _: () = assert!(SRC_COARSE_SHIFT == crate::hle::kernelx::mirrors::WATCH_BLOCK_SHIFT);
+
+/// Resolve watched ranges against `cache` by sub-generation, never holding `cache` while calling
+/// any fetch callback. Returns `(ranges, Some(plan_update))` when the cache stores the rebuild,
+/// or `(ranges, None)` on hit or stale rebuild.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_watch_ranges(
+    cache: &Mutex<WatchCache>,
+    key: WatchKey,
+    exact_diag: bool,
+    uma_regions: impl FnOnce() -> Vec<(usize, usize)>,
+    fetch_res: impl FnOnce() -> Vec<(usize, usize)>,
+    fetch_tex: impl FnOnce() -> TexWatchPart,
+    fetch_mirror: impl FnOnce(&[usize], usize) -> MirrorWatchPart,
+    fetch_sparse: impl FnOnce() -> SparseWatchPart,
+) -> (Arc<Vec<(usize, usize)>>, Option<WatchPlanUpdate>) {
+    let cached = cache.lock().unwrap().lookup(key, exact_diag);
+    if let Some(hit) = cached.hit {
+        return (hit, None);
+    }
+    let res = cached.res.unwrap_or_else(|| Arc::new(fetch_res()));
+    let tex = cached.tex.unwrap_or_else(|| Arc::new(fetch_tex()));
+    let mirror = cached
+        .mirror
+        .unwrap_or_else(|| Arc::new(fetch_mirror(&tex.mirror_gpu_blocks, tex.view_block_count)));
+    let sparse = cached.sparse.unwrap_or_else(|| Arc::new(fetch_sparse()));
+
+    let mut regions = uma_regions();
+    regions.extend_from_slice(&res);
+    let mut wanted = Vec::with_capacity(tex.wanted.len() + sparse.wanted.len() + mirror.wanted.len());
+    wanted.extend_from_slice(&tex.wanted);
+    wanted.extend_from_slice(&sparse.wanted);
+    wanted.extend_from_slice(&mirror.wanted);
+
+    // Only clone `wanted` and run the exact zero-gap planner on rare power-of-two diagnostic log
+    // ticks; hot cache misses run `watch_ranges` once with zero extra clone/sort.
+    let exact = exact_diag.then(|| plan_watch_ranges(&regions, wanted.clone(), usize::MAX));
+    let computed = watch_ranges(&regions, wanted);
+    let scanned_bytes = computed.iter().fold(0usize, |bytes, &(_, n)| bytes.saturating_add(n));
+    let exact_split = exact.as_ref().map(|exact| {
+        let wanted_bytes = exact.iter().fold(0usize, |bytes, &(_, n)| bytes.saturating_add(n));
+        (wanted_bytes, scanned_bytes.saturating_sub(wanted_bytes))
+    });
+    let plan = WatchPlanUpdate {
+        scanned_bytes,
+        exact: exact_split,
+        tex_bytes: tex.bytes,
+        sparse_bytes: sparse.bytes,
+        mirror_bytes: mirror.bytes,
+        mirror_all_bytes: mirror.all_bytes,
+    };
+    let (arc, stored) = cache.lock().unwrap().store(key, tex, mirror, sparse, res, computed, exact_diag);
+    (arc, stored.then_some(plan))
+}
 
 pub(super) fn cached_watch_ranges(u: &crate::gpu::uma::Uma, measure: bool) -> Arc<Vec<(usize, usize)>> {
     let key = watch_key();
-    {
-        let g = WATCH_CACHE.lock().unwrap();
-        if let Some((k, ref ranges)) = *g {
-            if k == key {
-                return Arc::clone(ranges);
+    let exact_diag = measure && next_watch_trace_logs();
+    let (ranges, plan) = resolve_watch_ranges(
+        &WATCH_CACHE,
+        key,
+        exact_diag,
+        || u.watch_regions(),
+        crate::hle::kernelx::graphics_reservations,
+        || {
+            // (by 2 MiB blocks, not by texture: a title has tens of thousands, and their sources
+            // change every submit while it loads; GPU-owned targets are excluded from `coarse`,
+            // while paged view-window textures live in `view_coarse` so they stay out of
+            // `tex_wanted` yet still keep their backing CPU mirror pool blocks watched)
+            let (tex_wanted, mirror_gpu_blocks, view_block_count) = {
+                let t = TEXTURES.lock().unwrap();
+                let wanted = merge_touching_spans(
+                    t.coarse.keys().map(|&b| (b << SRC_COARSE_SHIFT, (b + 1) << SRC_COARSE_SHIFT)),
+                );
+                let mirror_blocks = t.mirror_gpu_blocks();
+                let view_blocks = t.view_coarse.len();
+                (wanted, mirror_blocks, view_blocks)
+            };
+            let bytes = span_bytes(&tex_wanted);
+            TexWatchPart {
+                wanted: tex_wanted,
+                bytes,
+                mirror_gpu_blocks,
+                view_block_count,
             }
-        }
-    }
-    // Recompute the watched ranges (CPU-backed textures kept in step + mapped sparse tiles clipped
-    // to write-watched regions) only when the set of textures, tiles, or reservations changed.
-    let mut regions = u.watch_regions();
-    regions.extend(crate::hle::kernelx::graphics_reservations());
-    // (by 2 MiB blocks, not by texture: a title has tens of thousands, and their sources change
-    // every submit while it loads; GPU-owned targets are excluded from `coarse`, while paged
-    // view-window textures live in `view_coarse` so they stay out of `tex_wanted` yet still keep
-    // their backing CPU mirror pool blocks watched)
-    let (tex_coarse_blocks, mirror_gpu_blocks, view_block_count) = {
-        let t = TEXTURES.lock().unwrap();
-        let coarse: Vec<usize> = t.coarse.keys().copied().collect();
-        let mirror_blocks = t.mirror_gpu_blocks();
-        let view_blocks = t.view_coarse.len();
-        (coarse, mirror_blocks, view_blocks)
-    };
-    let tex_wanted: Vec<(usize, usize)> = tex_coarse_blocks
-        .iter()
-        .map(|&b| (b << SRC_COARSE_SHIFT, (b + 1) << SRC_COARSE_SHIFT))
-        .collect();
-    let sparse_wanted = super::super::sparse::mapped_ranges();
-    // Only watch 2 MiB mirror CPU-backing blocks whose GPU-view page overlaps a live CPU-backed
-    // texture block (both normal `coarse` and UMA view-window `view_coarse`; `sparse::mapped_ranges()`
-    // already watches the real CPU addresses backing mapped sparse tiles over GPU views).
-    let (mirror_wanted, mirror_all_bytes) =
-        crate::hle::kernelx::mirrors::shown_blocks_for_gpu_blocks(&mirror_gpu_blocks);
-    if mirror_all_bytes > 0 && view_block_count > 0 && mirror_wanted.is_empty() {
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            crate::xlog_warn!(
-                "write-watch guard: mirror watch filtered to 0 MB of {} MB all while {} view-window texture block(s) are live",
-                mirror_all_bytes >> 20,
-                view_block_count
-            );
-        }
-    }
-    let span_sum = |v: &[(usize, usize)]| v.iter().fold(0usize, |acc, &(a, b)| acc.saturating_add(b.saturating_sub(a)));
-    let (tex_bytes, sparse_bytes, mirror_bytes) = if measure {
-        (span_sum(&tex_wanted), span_sum(&sparse_wanted), span_sum(&mirror_wanted))
-    } else {
-        (0, 0, 0)
-    };
-    let mut wanted = Vec::with_capacity(tex_wanted.len() + sparse_wanted.len() + mirror_wanted.len());
-    wanted.extend(tex_wanted);
-    wanted.extend(sparse_wanted);
-    wanted.extend(mirror_wanted);
-    let exact = measure.then(|| plan_watch_ranges(&regions, wanted.clone(), usize::MAX));
-    let computed = watch_ranges(&regions, wanted);
-    let wanted_bytes = exact.as_ref().map_or(0, |exact| exact.iter().fold(0usize, |bytes, &(_, n)| bytes.saturating_add(n)));
-    let scanned_bytes = computed.iter().fold(0usize, |bytes, &(_, n)| bytes.saturating_add(n));
-    let mut g = WATCH_CACHE.lock().unwrap();
-    *WATCH_PLAN.lock().unwrap() = (
-        wanted_bytes,
-        scanned_bytes.saturating_sub(wanted_bytes),
-        tex_bytes,
-        sparse_bytes,
-        mirror_bytes,
-        mirror_all_bytes,
+        },
+        |mirror_gpu_blocks, view_block_count| {
+            // Only watch 2 MiB mirror CPU-backing blocks whose GPU-view page overlaps a live
+            // CPU-backed texture block (both normal `coarse` and UMA view-window `view_coarse`;
+            // `sparse::mapped_ranges()` already watches the real CPU addresses backing mapped
+            // sparse tiles over GPU views).
+            let (mirror_raw, all_bytes) =
+                crate::hle::kernelx::mirrors::shown_blocks_for_gpu_blocks(mirror_gpu_blocks);
+            if all_bytes > 0 && view_block_count > 0 && mirror_raw.is_empty() {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    crate::xlog_warn!(
+                        "write-watch guard: mirror watch filtered to 0 MB of {} MB all while {} view-window texture block(s) are live",
+                        all_bytes >> 20,
+                        view_block_count
+                    );
+                }
+            }
+            let wanted = merge_touching_spans(mirror_raw);
+            let bytes = span_bytes(&wanted);
+            MirrorWatchPart { wanted, bytes, all_bytes }
+        },
+        || {
+            let wanted = super::super::sparse::mapped_ranges();
+            let bytes = span_bytes(&wanted);
+            SparseWatchPart { wanted, bytes }
+        },
     );
-    // (ranges that came out the same stay the same object: `hot_runs` keeps its blocks by it)
-    let computed = match g.take() {
-        Some((_, old)) if *old == computed => old,
-        _ => Arc::new(computed),
-    };
-    *g = Some((key, Arc::clone(&computed)));
-    computed
+    if measure {
+        if let Some(plan) = plan {
+            apply_watch_plan_update(&mut WATCH_PLAN.lock().unwrap(), plan);
+        }
+    }
+    ranges
 }

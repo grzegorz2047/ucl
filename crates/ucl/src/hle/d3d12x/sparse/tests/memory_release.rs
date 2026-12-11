@@ -116,6 +116,7 @@ fn a_pool_retired_a_moment_ago_is_taken_back() {
             waited_link_epoch: FxHashMap::default(),
             runs: BTreeMap::new(),
             scratch_runs: Vec::new(),
+            upload_scratch: UploadScratch::default(),
             own_pages: Vec::new(),
             mirrors: FxHashMap::default(),
             mirror_src: FxHashMap::default(),

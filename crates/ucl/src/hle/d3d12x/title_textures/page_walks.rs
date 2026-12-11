@@ -158,54 +158,85 @@ unsafe fn walk() {
         // (`UCL_LOOK_STATS=2`: how long a pass takes – how long a write to a block no look takes
         // may wait to be found)
         let pass = super::super::look_stats::deep().then(std::time::Instant::now);
-        for &(base, size) in ranges.iter() {
-            let end = base + size;
-            let mut at = base;
-            while at < end {
-                let stop = (at + STEP).min(end);
-                let mut from = at;
-                while LOOKING.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-                while from < stop {
-                    let (mut n, mut page) = (buf.len(), 0u32);
-                    if GetWriteWatch(0, from as *const c_void, stop - from, buf.as_mut_ptr(), &mut n, &mut page) != 0 || n == 0 {
-                        break;
-                    }
-                    let mut last = usize::MAX;
-                    for &p in &buf[..n] {
-                        let b = p as usize & !(HOT_BLOCK - 1);
-                        if b != last {
-                            found.push(b);
-                            last = b;
-                        }
-                    }
-                    if n < buf.len() {
-                        break;
-                    }
-                    // go on after the block of the last page reported
-                    from = (buf[n - 1] as usize & !(HOT_BLOCK - 1)) + HOT_BLOCK;
-                }
-                if !found.is_empty() {
-                    let now = std::time::Instant::now();
-                    let mut g = HOT.lock().unwrap();
-                    let h = g.get_or_insert_with(HotBlocks::default);
-                    for b in found.drain(..) {
-                        if let std::collections::btree_map::Entry::Vacant(v) = h.hot.entry(b) {
-                            v.insert(now);
-                            HOT_STATS[3].fetch_add(1, Ordering::Relaxed);
-                            WALK_FOUND.fetch_max(now_us(), Ordering::Release);
-                        }
-                    }
-                }
-                at = stop;
+        // Skip blocks that are already freshly hot (per-submit `take_hot` scans them directly)
+        // while keeping 100% coverage of all cold blocks and blocks within `walk_hot_margin` of
+        // cooling. When `keep < 500 ms`, `fresh_hot_blocks` returns `None` and we bypass skipping
+        // to scan every watched range.
+        let cold_owned;
+        let scan_ranges: &[(usize, usize)] = match fresh_hot_blocks(std::time::Instant::now()) {
+            Some(hot_fresh) if !hot_fresh.is_empty() => {
+                cold_owned = cold_walk_ranges(&ranges, &hot_fresh);
+                &cold_owned[..]
             }
-        }
+            _ => &ranges[..],
+        };
+        scan_walk_ranges(scan_ranges, STEP, &mut buf, &mut found, true, |blocks| {
+            let now = std::time::Instant::now();
+            let mut g = HOT.lock().unwrap();
+            let h = g.get_or_insert_with(HotBlocks::default);
+            let promoted = promote_walk_blocks(h, blocks, now);
+            if promoted > 0 {
+                HOT_STATS[3].fetch_add(promoted, Ordering::Relaxed);
+                WALK_FOUND.fetch_max(now_us(), Ordering::Release);
+            }
+        });
         if let Some(pass) = pass {
             super::super::look_stats::walk_pass(pass.elapsed());
         }
         // a pass takes the process's memory lock some hundred times (a call each); the pause keeps
         // the thread from holding up the title's own calls
         std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+/// Peek `cold_ranges` in `step`-byte chunks using `GetWriteWatch(0)` (without resetting OS dirty
+/// bits) and pass each step's written 2 MiB block bases to `on_found`.
+pub(super) unsafe fn scan_walk_ranges(
+    cold_ranges: &[(usize, usize)],
+    step: usize,
+    buf: &mut [*mut c_void],
+    found: &mut Vec<usize>,
+    yield_while_looking: bool,
+    mut on_found: impl FnMut(&[usize]),
+) {
+    for &(base, size) in cold_ranges {
+        let end = base.saturating_add(size);
+        let mut at = base;
+        while at < end {
+            let stop = at.saturating_add(step).min(end);
+            let mut from = at;
+            if yield_while_looking {
+                while LOOKING.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+            while from < stop {
+                let (mut n, mut page) = (buf.len(), 0u32);
+                if GetWriteWatch(0, from as *const c_void, stop - from, buf.as_mut_ptr(), &mut n, &mut page) != 0 || n == 0 {
+                    break;
+                }
+                let mut last = usize::MAX;
+                for &p in &buf[..n] {
+                    let b = p as usize & !(HOT_BLOCK - 1);
+                    if b != last {
+                        found.push(b);
+                        last = b;
+                    }
+                }
+                if n < buf.len() {
+                    break;
+                }
+                // go on after the block of the last page reported
+                let Some(next) = (buf[n - 1] as usize & !(HOT_BLOCK - 1)).checked_add(HOT_BLOCK) else {
+                    break;
+                };
+                from = next;
+            }
+            if !found.is_empty() {
+                on_found(found);
+                found.clear();
+            }
+            at = stop;
+        }
     }
 }

@@ -416,3 +416,168 @@ fn benchmark_write_watch_calls_against_gap_bytes() {
         VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
     }
 }
+
+#[test]
+fn cold_walk_ranges_subtracts_fresh_hot_blocks_and_covers_entire_watched_span() {
+    let base0 = 0x2_0000_0000usize;
+    let base1 = 0x3_0000_0000usize;
+    // Range 0 starts mid-block (+64 KiB) and spans 6 blocks; range 1 spans 3 blocks.
+    let ranges = vec![
+        (base0 + 0x1_0000, 6 * HOT_BLOCK - 0x2_0000),
+        (base1, 3 * HOT_BLOCK),
+    ];
+    let hot = vec![
+        base0,                     // overlaps start of range 0 partially
+        base0 + 2 * HOT_BLOCK,     // interior block
+        base0 + 3 * HOT_BLOCK,     // adjacent interior block
+        base0 + 5 * HOT_BLOCK,     // overlaps end of range 0 partially
+        base1 + HOT_BLOCK,         // middle of range 1
+    ];
+    let cold = cold_walk_ranges(&ranges, &hot);
+    assert_eq!(
+        cold,
+        vec![
+            (base0 + HOT_BLOCK, HOT_BLOCK),
+            (base0 + 4 * HOT_BLOCK, HOT_BLOCK),
+            (base1, HOT_BLOCK),
+            (base1 + 2 * HOT_BLOCK, HOT_BLOCK),
+        ]
+    );
+    // Every page of every watched range is covered by either `hot` or `cold` (zero blind spots),
+    // and every cold span stays inside a single input allocation.
+    for &(r_base, r_len) in &ranges {
+        let mut pg = r_base;
+        while pg < r_base + r_len {
+            let in_hot = hot.iter().any(|&b| b <= pg && pg < b + HOT_BLOCK);
+            let in_cold = cold.iter().any(|&(c_base, c_len)| c_base <= pg && pg < c_base + c_len);
+            assert!(in_hot ^ in_cold, "page {pg:#x} coverage mismatch: hot={in_hot}, cold={in_cold}");
+            pg += 0x1_0000;
+        }
+    }
+    for &(c_base, c_len) in &cold {
+        assert!(
+            c_len > 0 && ranges.iter().any(|&(r_base, r_len)| r_base <= c_base && c_base + c_len <= r_base + r_len),
+            "cold span {c_base:#x}+{c_len:#x} left its allocation"
+        );
+    }
+    assert_eq!(cold_walk_ranges(&ranges, &[]), ranges);
+}
+
+/// Cold-block write coverage test: skipping freshly-hot blocks in `ucl-watch-walk` while keeping
+/// all cold blocks and near-expiry margin blocks scanned guarantees a CPU write to a cold block
+/// (or a block on the verge of cooling) is promoted without clearing its OS dirty bit and is
+/// captured by the next submit's `hot_runs` + `take_written` with zero stale miss.
+#[test]
+fn cold_block_write_is_discovered_by_walk_and_taken_by_submit_without_miss() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    unsafe {
+        let alloc = VirtualAlloc(
+            std::ptr::null(),
+            4 * HOT_BLOCK,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(alloc, 0);
+        let base0 = (alloc + HOT_BLOCK - 1) & !(HOT_BLOCK - 1);
+        let (b0, b1, b2) = (base0, base0 + HOT_BLOCK, base0 + 2 * HOT_BLOCK);
+        let ranges = Arc::new(vec![(base0, 3 * HOT_BLOCK)]);
+
+        let mut buf = vec![std::ptr::null_mut::<c_void>(); 256];
+        let (mut dirty, mut page) = (Vec::new(), 0x1000u32);
+        // Clear any initial write-watch state on the fresh allocation.
+        assert!(take_written(base0, 3 * HOT_BLOCK, &mut buf, &mut dirty, &mut page, None));
+        dirty.clear();
+
+        let keep = std::time::Duration::from_millis(1500);
+        let t0 = std::time::Instant::now();
+        let mut hb = HotBlocks::default();
+        // Seed `known` with all three blocks at `t0`.
+        let _ = hot_runs_in(&mut hb, &ranges, t0, keep, hot_gap_for(None));
+
+        // At `t_walk = t0 + 2000ms`:
+        // - `b0` was written 100ms ago -> freshly hot (skipped by walk, scanned by submit)
+        // - `b1` was written 1400ms ago -> within 500ms cooling margin (scanned by walk AND submit)
+        // - `b2` was last written at `t0` (2000ms ago) -> cold (expired by submit, scanned by walk)
+        let t_walk = t0 + std::time::Duration::from_millis(2000);
+        hb.hot.insert(b0, t0 + std::time::Duration::from_millis(1900));
+        hb.hot.insert(b1, t0 + std::time::Duration::from_millis(600));
+        let _ = hot_runs_in(&mut hb, &ranges, t_walk, keep, hot_gap_for(None));
+        assert!(hb.hot.contains_key(&b0) && hb.hot.contains_key(&b1) && !hb.hot.contains_key(&b2));
+
+        // CPU writes to all three blocks: freshly hot `b0`, cooling-margin `b1`, and cold `b2`.
+        let (p0, p1, p2) = (b0 + 0x1000, b1 + 0x2000, b2 + 0x3000);
+        (p0 as *mut u8).write_volatile(0xA1);
+        (p1 as *mut u8).write_volatile(0xB2);
+        (p2 as *mut u8).write_volatile(0xC3);
+
+        // One walk pass skips only freshly-hot `b0`, scanning `b1` and cold `b2` without reset.
+        let hot_fresh = fresh_hot_blocks_in(&hb, t_walk, keep).expect("keep >= 500 ms enables hot-block skip");
+        assert_eq!(hot_fresh, vec![b0]);
+        let cold = cold_walk_ranges(&ranges, &hot_fresh);
+        assert_eq!(cold, vec![(b1, 2 * HOT_BLOCK)]);
+
+        let mut found = Vec::new();
+        let mut promoted = 0u64;
+        scan_walk_ranges(&cold, 32 << 20, &mut buf, &mut found, false, |blocks| {
+            promoted += promote_walk_blocks(&mut hb, blocks, t_walk);
+        });
+        assert_eq!(promoted, 1, "walk must promote cold block b2");
+        assert!(hb.hot.contains_key(&b2), "cold block b2 must now be hot");
+        assert_eq!(hb.hot.get(&b1).copied(), Some(t_walk), "cooling-margin block b1 must refresh before expiry");
+
+        // Submit runs 150ms later (past b1's original expiry): ALL THREE writes must be taken.
+        let t_submit = t_walk + std::time::Duration::from_millis(150);
+        let (runs, _) = hot_runs_in(&mut hb, &ranges, t_submit, keep, hot_gap_for(None));
+        for &(base, size) in &runs {
+            assert!(take_written(base, size, &mut buf, &mut dirty, &mut page, None));
+        }
+        dirty.sort_unstable();
+        assert_eq!(dirty, vec![p0, p1, p2], "every hot, cooling-margin, and cold write must be captured");
+
+        // All write-watch bits were atomically reset by the submit look.
+        dirty.clear();
+        assert!(take_written(base0, 3 * HOT_BLOCK, &mut buf, &mut dirty, &mut page, None));
+        assert!(dirty.is_empty());
+
+        VirtualFree(alloc as *mut c_void, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn walk_hot_margin_bypasses_short_keep_and_clamps_normal_keep() {
+    use std::time::Duration;
+
+    // Below 500 ms, hot-block skipping in `walk()` must be bypassed completely.
+    assert_eq!(walk_hot_margin(Duration::from_millis(20)), None);
+    assert_eq!(walk_hot_margin(Duration::from_millis(250)), None);
+    assert_eq!(walk_hot_margin(Duration::from_millis(499)), None);
+
+    // At >= 500 ms, margin is `(keep / 3).clamp(250ms, 500ms)`.
+    assert_eq!(walk_hot_margin(Duration::from_millis(500)), Some(Duration::from_millis(250)));
+    assert_eq!(walk_hot_margin(Duration::from_millis(750)), Some(Duration::from_millis(250)));
+    assert_eq!(walk_hot_margin(Duration::from_millis(900)), Some(Duration::from_millis(300)));
+    assert_eq!(walk_hot_margin(Duration::from_millis(1200)), Some(Duration::from_millis(400)));
+    assert_eq!(walk_hot_margin(Duration::from_millis(1500)), Some(Duration::from_millis(500)));
+    assert_eq!(walk_hot_margin(Duration::from_millis(3000)), Some(Duration::from_millis(500)));
+
+    let t0 = std::time::Instant::now();
+    let now = t0 + Duration::from_millis(2000);
+    let base = 0x4_0000_0000usize;
+    let mut hb = HotBlocks::default();
+    hb.hot.insert(base, t0 + Duration::from_millis(1990)); // age 10 ms
+    hb.hot.insert(base + HOT_BLOCK, t0 + Duration::from_millis(1001)); // age 999 ms
+    hb.hot.insert(base + 2 * HOT_BLOCK, t0 + Duration::from_millis(1000)); // age 1000 ms (at 500 ms margin edge)
+    hb.hot.insert(base + 3 * HOT_BLOCK, t0 + Duration::from_millis(900)); // age 1100 ms (in 500 ms cooling margin)
+
+    // Short keep (< 500 ms) bypasses hot-block skipping even for a 10 ms-old block.
+    assert_eq!(fresh_hot_blocks_in(&hb, now, Duration::from_millis(400)), None);
+    assert_eq!(fresh_hot_blocks_in(&hb, now, Duration::from_millis(499)), None);
+
+    // Default keep = 1500 ms -> margin 500 ms -> fresh_limit 1000 ms.
+    assert_eq!(
+        fresh_hot_blocks_in(&hb, now, Duration::from_millis(1500)),
+        Some(vec![base, base + HOT_BLOCK]),
+        "only blocks strictly younger than keep - margin (1000 ms) may be skipped by walk"
+    );
+}

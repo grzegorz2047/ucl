@@ -818,3 +818,13 @@ fn coordinated_receipts_publish_exact_out_of_order_fence_prefix() {
     assert_eq!(reservations.complete(first_receipt), Ok(0));
     assert_eq!(reservations.complete(second_receipt), Ok(128));
 }
+
+#[test]
+fn seal_legacy_is_gated_off_by_default_and_opt_in_via_env() {
+    assert!(!seal_legacy_enabled_for(None), "seal_legacy parity path must default off in production");
+    assert!(!seal_legacy_enabled_for(Some("")));
+    assert!(!seal_legacy_enabled_for(Some("0")));
+    assert!(!seal_legacy_enabled_for(Some("false")));
+    assert!(seal_legacy_enabled_for(Some("1")));
+    assert!(seal_legacy_enabled_for(Some(" 1 ")));
+}

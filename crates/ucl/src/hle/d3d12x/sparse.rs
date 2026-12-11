@@ -452,6 +452,8 @@ struct State {
     runs: BTreeMap<usize, usize>,
     /// reusable buffer for dirty runs in `before_execute` (avoids per-submit heap alloc)
     scratch_runs: Vec<(usize, usize)>,
+    /// reusable scratch buffers for `upload_dirty` / `scatter_small` (avoids per-submit heap allocs)
+    upload_scratch: UploadScratch,
     /// `UCL_LOOK_STATS=2`: the title's pages UCL wrote itself since the last look (copies back
     /// landed, immediates stored; `OWN_PAGES_MAX` at most), for `look_stats::own_writes`
     own_pages: Vec<usize>,
@@ -830,6 +832,7 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         waited_link_epoch: FxHashMap::default(),
         runs: BTreeMap::new(),
         scratch_runs: Vec::new(),
+        upload_scratch: UploadScratch::default(),
         own_pages: Vec::new(),
         mirrors: FxHashMap::default(),
         mirror_src: FxHashMap::default(),

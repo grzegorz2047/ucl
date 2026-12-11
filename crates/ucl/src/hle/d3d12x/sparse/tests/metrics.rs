@@ -262,6 +262,7 @@ fn a_copy_back_does_not_wait_for_the_title_queue() {
             waited_link_epoch: FxHashMap::default(),
             runs: BTreeMap::new(),
             scratch_runs: Vec::new(),
+            upload_scratch: UploadScratch::default(),
             own_pages: Vec::new(),
             mirrors: FxHashMap::default(),
             mirror_src: FxHashMap::default(),

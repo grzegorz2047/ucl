@@ -247,19 +247,36 @@ pub(super) fn append_hash_updates(at: usize, bytes: &[u8], updates: &mut Vec<Has
 }
 
 pub(super) fn publish_hash_updates(mapped: &mut FxHashMap<usize, TileEntry>, updates: &[HashUpdate]) {
-    for update in updates {
-        let tile = update.at & !(TILE - 1);
-        let Some(entry) = mapped.get_mut(&tile) else { continue };
-        let page = update.at & !(PAGE - 1);
-        let index = (page - tile) / PAGE;
-        let chunk = (update.at - page) / CHUNK;
-        if entry.holes & (1u16 << index) != 0 {
-            continue;
+    let mut i = 0;
+    while i < updates.len() {
+        let tile = updates[i].at & !(TILE - 1);
+        let mut end = i + 1;
+        while end < updates.len() && (updates[end].at & !(TILE - 1)) == tile {
+            end += 1;
         }
-        if update.hash == ZERO_HASH && entry.sent[index].is_none() {
-            continue;
+        if let Some(entry) = mapped.get_mut(&tile) {
+            let mut j = i;
+            while j < end {
+                let page = updates[j].at & !(PAGE - 1);
+                let index = (page - tile) / PAGE;
+                let mut page_end = j + 1;
+                while page_end < end && (updates[page_end].at & !(PAGE - 1)) == page {
+                    page_end += 1;
+                }
+                if entry.holes & (1u16 << index) == 0 {
+                    let slot = &mut entry.sent[index];
+                    for update in &updates[j..page_end] {
+                        let chunk = (update.at - page) / CHUNK;
+                        if update.hash == ZERO_HASH && slot.is_none() {
+                            continue;
+                        }
+                        slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = update.hash;
+                    }
+                }
+                j = page_end;
+            }
         }
-        entry.sent[index].get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = update.hash;
+        i = end;
     }
 }
 
@@ -1056,6 +1073,19 @@ impl State {
         let Some(p) = self.staging_ptr() else {
             return UploadStep::Done(PreparationOutcome::RetryRequired);
         };
+        let mut scratch = std::mem::take(&mut self.upload_scratch);
+        let step = self.upload_dirty_with_scratch(runs, p, &mut scratch);
+        scratch.clear();
+        self.upload_scratch = scratch;
+        step
+    }
+
+    unsafe fn upload_dirty_with_scratch(
+        &mut self,
+        runs: &[(usize, usize)],
+        p: *mut u8,
+        scratch: &mut UploadScratch,
+    ) -> UploadStep {
         // the open upload: its slot, where its ring bytes start, and the hashes it publishes once
         // submitted (`submit_upload`); a submitted one's vector is used again
         let mut batch: Option<PreparedDirtyBatch> = None;
@@ -1063,21 +1093,26 @@ impl State {
         // the copies into the ring (window address, CPU source address, ring offset, bytes):
         // hashed and copied in one L1-hot pass right before their slot is submitted (`submit_upload`)
         let mut last_wi: Option<usize> = None;
-        let mut jobs: Vec<UploadCopyJob> = Vec::new();
-        // the many small ones first, together (the windows the open slot's dispatches write are
-        // UAVs in it until their first copy)
-        let mut uavs: Vec<usize> = Vec::new();
+        scratch.jobs.clear();
+        scratch.uavs.clear();
         let ring = super::super::sparse_submit_ring::on();
-        let single = match self.scatter_small(runs, p, &mut batch, &mut recycled_batch, &mut jobs, &mut uavs) {
-            Ok(single) => single,
+        let scattered = match self.scatter_small(runs, p, &mut batch, &mut recycled_batch, scratch) {
+            Ok(scattered) => scattered,
             Err(step) => return step,
         };
-        for &(a, n) in single.as_deref().unwrap_or(runs) {
+        let UploadScratch { single, jobs, uavs, .. } = scratch;
+        let rem: &[(usize, usize)] = if scattered { &single[..] } else { runs };
+        for &(a, n) in rem {
             let mut done = 0usize;
             while done < n {
                 let cur = a + done;
                 let wi = match last_wi {
-                    Some(i) if cur >= self.windows[i].0 && cur < self.windows[i].0 + crate::gpu::uma::WINDOW => i,
+                    Some(i)
+                        if cur >= self.windows[i].0
+                            && cur < self.windows[i].0 + self.window_sizes.get(i).copied().unwrap_or(crate::gpu::uma::WINDOW) =>
+                    {
+                        i
+                    }
                     _ => match self.window_index(cur) {
                         Some(i) => {
                             last_wi = Some(i);
@@ -1092,10 +1127,11 @@ impl State {
                     },
                 };
                 let b = self.windows[wi].0;
-                let to_win_end = (b + crate::gpu::uma::WINDOW) - cur;
+                let win_len = self.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
+                let to_win_end = (b + win_len) - cur;
                 let (src, len) = self.cpu_span(cur, (n - done).min(to_win_end));
-                let copy = prepare_dirty_copy(cur, len, b, crate::gpu::uma::WINDOW, self.ring_write, STAGING);
-                if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, &mut recycled_batch, &mut jobs) {
+                let copy = prepare_dirty_copy(cur, len, b, win_len, self.ring_write, STAGING);
+                if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, &mut recycled_batch, jobs) {
                     return step;
                 }
                 let slot_idx = match batch.as_ref() {
@@ -1135,7 +1171,7 @@ impl State {
             }
         }
         if let Some(batch) = batch {
-            if let Err(outcome) = self.submit_upload(batch, &mut jobs, p, false) {
+            if let Err(outcome) = self.submit_upload(batch, jobs, p, false) {
                 return UploadStep::Done(outcome);
             }
         }
@@ -1215,35 +1251,49 @@ impl State {
     }
 
     /// Record the small ones of `runs` as dispatches (`scatter`) that put many of them in their
-    /// places at once, in the open upload (`batch`, opened here if none is): the runs left for a
-    /// copy each (None: all of them). `uavs` are the windows the open slot's dispatches write.
-    /// Err: what the caller returns (a ticket to wait for, or the outcome of a failed submit).
-    #[allow(clippy::too_many_arguments)]
+    /// places at once, in the open upload (`batch`, opened here if none is). Returns `Ok(true)` if
+    /// small runs were scattered (leaving remaining runs in `scratch.single`) or `Ok(false)` when
+    /// all runs stay on the copy path. `scratch.uavs` tracks windows written by the open slot's
+    /// dispatches.
     unsafe fn scatter_small(
         &mut self,
         runs: &[(usize, usize)],
         p: *mut u8,
         batch: &mut Option<PreparedDirtyBatch>,
         recycled: &mut Option<PreparedDirtyBatch>,
-        jobs: &mut Vec<UploadCopyJob>,
-        uavs: &mut Vec<usize>,
-    ) -> Result<Option<Vec<(usize, usize)>>, UploadStep> {
+        scratch: &mut UploadScratch,
+    ) -> Result<bool, UploadStep> {
         if runs.len() < SCATTER_FROM || !super::super::scatter::on() {
-            return Ok(None);
+            return Ok(false);
         }
-        // (a run that ends in the next window is cut where the window ends, by the copies; one
-        // whose CPU bytes are not in one piece is cut where they break, by the copies too)
-        let small = |&(a, n): &(usize, usize)| n < SCATTER_RUN && a % CHUNK == 0 && n % CHUNK == 0 && self.window_index(a).is_some_and(|w| a + n <= self.windows[w].0 + crate::gpu::uma::WINDOW) && self.cpu_span(a, n).1 == n;
-        let (small, single): (Vec<_>, Vec<_>) = runs.iter().copied().partition(small);
-        if small.len() < SCATTER_FROM {
-            return Ok(None);
+        // Resolve `(window, win_base, cpu_src)` once per run into reused scratch vectors instead of
+        // repeating `window_index` and `cpu_span` across partition, piece planning, and emission.
+        partition_small_runs_with(
+            runs,
+            self.windows.len(),
+            |i| {
+                (
+                    self.windows[i].0,
+                    self.window_sizes.get(i).copied().unwrap_or(crate::gpu::uma::WINDOW),
+                )
+            },
+            self.mirrors.is_empty(),
+            |t| self.mapped.get(&t).map_or(t, |e| e.cpu(t)),
+            &mut scratch.small,
+            &mut scratch.single,
+        );
+        if scratch.small.len() < SCATTER_FROM {
+            return Ok(false);
         }
-        let Some(pass) = super::super::scatter::of(&self.dev) else { return Ok(None) };
-        let Some(ring_va) = self.staging.as_ref().map(|s| s.0.GetGPUVirtualAddress()) else { return Ok(None) };
-        let pieces = super::super::scatter::pieces(&small, SCATTER_CHUNKS, |a| self.window_index(a).map(|w| (w, self.windows[w].0)));
+        let Some(pass) = super::super::scatter::of(&self.dev) else { return Ok(false) };
+        let Some(ring_va) = self.staging.as_ref().map(|s| s.0.GetGPUVirtualAddress()) else { return Ok(false) };
+        super::super::scatter::pieces_into(&scratch.small, SCATTER_CHUNKS, &mut scratch.pieces, |r| {
+            Some((r.window, r.win_base, r.at, r.len))
+        });
+        let UploadScratch { small, pieces, jobs, uavs, .. } = scratch;
         let mut bound = None;
         let ring = super::super::sparse_submit_ring::on();
-        for piece in &pieces {
+        for piece in pieces.iter() {
             // the table of the piece and its chunks in one part of the ring
             let bytes = super::super::scatter::Scatter::bytes(piece.chunks);
             let mut at = self.ring_write.next_multiple_of(RING_ALIGN as u64);
@@ -1279,17 +1329,16 @@ impl State {
             }
             let mut place = p.add(off) as *mut u32;
             let mut data = off + super::super::scatter::Scatter::data_at(piece.chunks);
-            for &(a, n) in &small[piece.runs.clone()] {
-                for k in 0..n / CHUNK {
-                    place.write((a - piece.base + k * CHUNK) as u32);
+            for r in &small[piece.runs.clone()] {
+                for k in 0..r.len / CHUNK {
+                    place.write((r.at - piece.base + k * CHUNK) as u32);
                     place = place.add(1);
                 }
-                let src = self.cpu_span(a, n).0;
-                jobs.push(UploadCopyJob { at: a, src, off: data, n });
+                jobs.push(UploadCopyJob { at: r.at, src: r.cpu_src, off: data, n: r.len });
                 if ring {
-                    self.slots[slot_idx].tally.write(self.windows[piece.window].0, a, n);
+                    self.slots[slot_idx].tally.write(r.win_base, r.at, r.len);
                 }
-                data += n;
+                data += r.len;
             }
             let (base, buf) = &self.windows[piece.window];
             pass.dispatch(&list, piece.chunks, ring_va + off as u64, buf.GetGPUVirtualAddress() + (piece.base - base) as u64);
@@ -1300,7 +1349,7 @@ impl State {
             SCATTERED[0].fetch_add(1, Ordering::Relaxed);
         }
         SCATTERED[1].fetch_add(small.len() as u64, Ordering::Relaxed);
-        Ok(Some(single))
+        Ok(true)
     }
 }
 
@@ -1449,6 +1498,114 @@ pub(super) unsafe fn scan_pages(pages: &[PageSlot], out: &mut Vec<(usize, usize)
     Some(shares)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SmallRun {
+    pub(super) at: usize,
+    pub(super) len: usize,
+    pub(super) window: usize,
+    pub(super) win_base: usize,
+    pub(super) cpu_src: usize,
+}
+
+#[derive(Default)]
+pub(super) struct UploadScratch {
+    small: Vec<SmallRun>,
+    single: Vec<(usize, usize)>,
+    pieces: Vec<super::super::scatter::Piece>,
+    jobs: Vec<UploadCopyJob>,
+    uavs: Vec<usize>,
+}
+
+impl UploadScratch {
+    fn clear(&mut self) {
+        self.small.clear();
+        self.single.clear();
+        self.pieces.clear();
+        self.jobs.clear();
+        self.uavs.clear();
+    }
+}
+
+/// Partition `runs` into scatter-eligible `small` runs (with `(window, win_base, cpu_src)` resolved
+/// in a single cached pass) and `single` copy runs, reusing both output buffers.
+#[inline]
+pub(super) fn partition_small_runs_with(
+    runs: &[(usize, usize)],
+    window_count: usize,
+    window_bounds: impl Fn(usize) -> (usize, usize),
+    mirrors_empty: bool,
+    mut tile_cpu: impl FnMut(usize) -> usize,
+    small: &mut Vec<SmallRun>,
+    single: &mut Vec<(usize, usize)>,
+) {
+    small.clear();
+    single.clear();
+    let mut last_wi: Option<(usize, usize, usize)> = None;
+    let mut last_tile: Option<(usize, usize)> = None;
+    let find_window = |a: usize, last: &mut Option<(usize, usize, usize)>| -> Option<(usize, usize, usize)> {
+        if let Some((i, b, end)) = *last {
+            if a >= b && a < end {
+                return Some((i, b, end));
+            }
+        }
+        for i in 0..window_count {
+            let (b, len) = window_bounds(i);
+            let end = b.saturating_add(len);
+            if a >= b && a < end {
+                *last = Some((i, b, end));
+                return Some((i, b, end));
+            }
+        }
+        None
+    };
+    let mut lookup_tile = |t: usize| -> usize {
+        if let Some((lt, ls)) = last_tile {
+            if lt == t {
+                return ls;
+            }
+        }
+        let s = tile_cpu(t);
+        last_tile = Some((t, s));
+        s
+    };
+    for &(a, n) in runs {
+        // (a run that ends in the next window is cut where the window ends, by the copies; one
+        // whose CPU bytes are not in one piece is cut where they break, by the copies too)
+        if n > 0 && n < SCATTER_RUN && a % CHUNK == 0 && n % CHUNK == 0 {
+            if let Some((w, win_base, win_end)) = find_window(a, &mut last_wi) {
+                if a.saturating_add(n) <= win_end {
+                    if mirrors_empty {
+                        small.push(SmallRun { at: a, len: n, window: w, win_base, cpu_src: a });
+                        continue;
+                    }
+                    let t0 = a & !(TILE - 1);
+                    let s0 = lookup_tile(t0);
+                    let mut end = (t0 + TILE).min(a + n);
+                    let mut contiguous = true;
+                    while end < a + n {
+                        if s0.checked_add(end - t0) != Some(lookup_tile(end)) {
+                            contiguous = false;
+                            break;
+                        }
+                        end = (end + TILE).min(a + n);
+                    }
+                    if contiguous {
+                        small.push(SmallRun {
+                            at: a,
+                            len: n,
+                            window: w,
+                            win_base,
+                            cpu_src: s0 + (a - t0),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        single.push((a, n));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct UploadCopyJob {
     at: usize,
@@ -1457,41 +1614,100 @@ struct UploadCopyJob {
     n: usize,
 }
 
-/// Hash aligned `CHUNK`s from `job.src` and immediately copy each L1-hot stripe into `staging`
-/// (strictly hashing before copying so any racing CPU write cannot be silently skipped, and never
-/// reading back from write-combined `staging` memory).
-#[inline]
-unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
-    const STRIPE: usize = 16 << 10;
-    let mut pos = 0usize;
-    while pos < job.n {
-        let mut end = (pos + STRIPE).min(job.n);
-        if end < job.n {
-            let aligned_at = (job.at + end) & !(CHUNK - 1);
-            if aligned_at > job.at + pos {
-                end = aligned_at - job.at;
-            }
+const _: () = assert!(CHUNK == 8 * std::mem::size_of::<u64>());
+
+/// Read one `CHUNK` (64 bytes) from `src` with volatile loads, hash those exact bytes, and write
+/// the exact same bytes to `dst`. Using `read_volatile` prevents LLVM from optimizing away the
+/// local snapshot and reloading `src` twice under concurrent CPU writes, guaranteeing
+/// `hashed bytes === copied bytes` without reading back from write-combined memory.
+///
+/// # Safety
+/// `src` must be valid for reading `CHUNK` bytes, `dst` must be valid for writing `CHUNK` bytes,
+/// and `[src, src + CHUNK)` must not overlap `[dst, dst + CHUNK)`.
+#[inline(always)]
+unsafe fn copy_and_hash_chunk(src: *const u8, dst: *mut u8) -> u64 {
+    if (src as usize) & (std::mem::align_of::<u64>() - 1) == 0 {
+        // SAFETY: `src` is 8-byte aligned and valid for `CHUNK == 8 * size_of::<u64>()` bytes.
+        let p = src.cast::<u64>();
+        let words = [
+            std::ptr::read_volatile(p.add(0)),
+            std::ptr::read_volatile(p.add(1)),
+            std::ptr::read_volatile(p.add(2)),
+            std::ptr::read_volatile(p.add(3)),
+            std::ptr::read_volatile(p.add(4)),
+            std::ptr::read_volatile(p.add(5)),
+            std::ptr::read_volatile(p.add(6)),
+            std::ptr::read_volatile(p.add(7)),
+        ];
+        let hash = hash_words([
+            u64::from_le(words[0]),
+            u64::from_le(words[1]),
+            u64::from_le(words[2]),
+            u64::from_le(words[3]),
+            u64::from_le(words[4]),
+            u64::from_le(words[5]),
+            u64::from_le(words[6]),
+            u64::from_le(words[7]),
+        ]);
+        // SAFETY: `words` holds the exact `CHUNK` native-order bytes loaded from `src`, and `dst`
+        // is valid for writing `CHUNK` non-overlapping bytes.
+        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), dst, CHUNK);
+        hash
+    } else {
+        let mut raw = [0u8; CHUNK];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            // SAFETY: `src` is valid for `CHUNK` bytes and `u8` has alignment 1.
+            *slot = std::ptr::read_volatile(src.add(i));
         }
-        let s_at = job.at + pos;
-        let mut c = s_at.next_multiple_of(CHUNK);
-        let hi = (job.at + end) & !(CHUNK - 1);
-        while c < hi {
-            let bytes = std::slice::from_raw_parts((job.src + (c - job.at)) as *const u8, CHUNK);
-            updates.push(HashUpdate { at: c, hash: chunk_hash(bytes) });
-            c += CHUNK;
-        }
-        std::ptr::copy_nonoverlapping((job.src + pos) as *const u8, staging.add(job.off + pos), end - pos);
-        pos = end;
+        let hash = chunk_hash(&raw);
+        // SAFETY: `raw` holds `CHUNK` initialized bytes and `dst` is valid for writing `CHUNK`
+        // non-overlapping bytes.
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), dst, CHUNK);
+        hash
     }
 }
 
-/// Hash aligned chunks and copy them from the title's memory into the staging ring in one L1-hot
+/// Read each aligned `CHUNK` once via volatile loads, hash those exact bytes, and write the same
+/// bytes into write-combined `staging` (guaranteeing `hashed bytes === copied bytes` even under a
+/// concurrent title CPU store, without reading back from write-combined memory). Partial chunks at
+/// either end are copied directly without publishing hashes.
+#[inline]
+unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+    if job.n == 0 {
+        return;
+    }
+    let first = job.at.next_multiple_of(CHUNK);
+    let hi = (job.at + job.n) & !(CHUNK - 1);
+    if first >= hi {
+        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.off), job.n);
+        return;
+    }
+    let head = first - job.at;
+    if head > 0 {
+        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.off), head);
+    }
+    let mut c = first;
+    let mut off = head;
+    while c < hi {
+        let hash = copy_and_hash_chunk((job.src + off) as *const u8, staging.add(job.off + off));
+        updates.push(HashUpdate { at: c, hash });
+        c += CHUNK;
+        off += CHUNK;
+    }
+    let tail = job.n - off;
+    if tail > 0 {
+        std::ptr::copy_nonoverlapping((job.src + off) as *const u8, staging.add(job.off + off), tail);
+    }
+}
+
+/// Hash aligned chunks and copy them from the title's memory into the staging ring in one single-read
 /// pass, shared with the worker threads when there are enough bytes or runs.
 unsafe fn run_copies_and_hash(jobs: &mut Vec<UploadCopyJob>, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
     const SHARE_FROM_BYTES: usize = 128 << 10;
     const SHARE_FROM_JOBS: usize = 128;
     let total: usize = jobs.iter().map(|j| j.n).sum();
     if (total < SHARE_FROM_BYTES && jobs.len() < SHARE_FROM_JOBS) || jobs.len() < 2 {
+        updates.reserve(total / CHUNK);
         for &job in jobs.iter() {
             copy_and_hash_job(job, staging, updates);
         }
@@ -1522,12 +1738,15 @@ unsafe fn run_copies_and_hash(jobs: &mut Vec<UploadCopyJob>, staging: *mut u8, u
         let outs: Vec<Mutex<Vec<HashUpdate>>> = (0..pieces.len()).map(|_| Mutex::new(Vec::new())).collect();
         super::super::worker_pool::run(pieces.len(), &|k| {
             let st = &st;
-            let mut mine = Vec::new();
-            for &job in &list[pieces[k].0..pieces[k].1] {
+            let piece_jobs = &list[pieces[k].0..pieces[k].1];
+            let piece_bytes: usize = piece_jobs.iter().map(|j| j.n).sum();
+            let mut mine = Vec::with_capacity(piece_bytes / CHUNK);
+            for &job in piece_jobs {
                 unsafe { copy_and_hash_job(job, st.0, &mut mine) };
             }
             *outs[k].lock().unwrap_or_else(|e| e.into_inner()) = mine;
         });
+        updates.reserve(total / CHUNK);
         for o in outs {
             updates.extend(o.into_inner().unwrap_or_else(|e| e.into_inner()));
         }
@@ -1590,6 +1809,36 @@ mod upload_hash_tests {
         assert_eq!(actual_updates.len(), expected_updates.len());
         for (a, e) in actual_updates.iter().zip(expected_updates.iter()) {
             assert_eq!((a.at, a.hash), (e.at, e.hash));
+        }
+    }
+
+    #[test]
+    fn copy_and_hash_job_handles_aligned_and_unaligned_src_identically() {
+        let mut backing = vec![0u8; 4 * CHUNK + 16];
+        for (i, b) in backing.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(73) ^ 0x5A) as u8;
+        }
+        // Exercise every alignment residue mod 8 (0 = aligned u64 volatile path, 1..8 = u8 fallback).
+        for align_off in 0..8usize {
+            let mut staging = vec![0xCCu8; 2 * CHUNK];
+            let mut updates = Vec::new();
+            let job = UploadCopyJob {
+                at: 0x10_0000,
+                src: unsafe { backing.as_ptr().add(align_off) } as usize,
+                off: 0,
+                n: 2 * CHUNK,
+            };
+            unsafe {
+                copy_and_hash_job(job, staging.as_mut_ptr(), &mut updates);
+            }
+            let expected = &backing[align_off..align_off + 2 * CHUNK];
+            assert_eq!(staging.as_slice(), expected, "staging mismatch at alignment offset {align_off}");
+            assert_eq!(updates.len(), 2);
+            assert_eq!(updates[0], HashUpdate { at: 0x10_0000, hash: chunk_hash(&expected[..CHUNK]) });
+            assert_eq!(
+                updates[1],
+                HashUpdate { at: 0x10_0000 + CHUNK, hash: chunk_hash(&expected[CHUNK..2 * CHUNK]) }
+            );
         }
     }
 }

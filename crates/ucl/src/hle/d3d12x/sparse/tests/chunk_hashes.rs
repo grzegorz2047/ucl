@@ -227,3 +227,175 @@ fn ring_planner_handles_wrap_and_large_chunks() {
     assert_eq!((a, n), (cap as u64, 4096));
     assert_eq!(a as usize % cap, 0);
 }
+
+#[test]
+fn publish_hash_updates_grouped_matches_per_entry_across_interleaved_and_multi_tile() {
+    fn reference_publish(mapped: &mut FxHashMap<usize, TileEntry>, updates: &[HashUpdate]) {
+        for update in updates {
+            let tile = update.at & !(TILE - 1);
+            let Some(entry) = mapped.get_mut(&tile) else { continue };
+            let page = update.at & !(PAGE - 1);
+            let index = (page - tile) / PAGE;
+            let chunk = (update.at - page) / CHUNK;
+            if entry.holes & (1u16 << index) != 0 {
+                continue;
+            }
+            if update.hash == ZERO_HASH && entry.sent[index].is_none() {
+                continue;
+            }
+            entry.sent[index].get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = update.hash;
+        }
+    }
+
+    let (tile_a, tile_b, tile_c, tile_d) = (0x10_0000usize, 0x11_0000usize, 0x12_0000usize, 0x13_0000usize);
+    let make_map = || {
+        let mut m = FxHashMap::default();
+        m.insert(tile_a, TileEntry::with_holes((0, 0), 0));
+        // Page 1 of tile B is an uncommitted hole.
+        m.insert(tile_b, TileEntry::with_holes((0, 1), 1u16 << 1));
+        // Tile C intentionally unmapped.
+        let mut d = TileEntry::with_holes((0, 2), 0);
+        let mut pre = Box::new(ZERO_HASHES);
+        pre[3] = 0xDEAD_BEEF_CAFE_0001;
+        d.sent[0] = Some(pre);
+        m.insert(tile_d, d);
+        m
+    };
+
+    let updates = vec![
+        // Contiguous run inside tile A page 0 (including ZERO_HASH on empty page 3 -> no alloc).
+        HashUpdate { at: tile_a + 0 * CHUNK, hash: 0x1111 },
+        HashUpdate { at: tile_a + 1 * CHUNK, hash: 0x2222 },
+        HashUpdate { at: tile_a + 2 * CHUNK, hash: ZERO_HASH },
+        HashUpdate { at: tile_a + 3 * PAGE + 4 * CHUNK, hash: ZERO_HASH },
+        // Same tile, next page.
+        HashUpdate { at: tile_a + PAGE + 7 * CHUNK, hash: 0x3333 },
+        // Interleave to tile B: hole page 1 must be skipped; page 2 applied.
+        HashUpdate { at: tile_b + PAGE + 0 * CHUNK, hash: 0x4444 },
+        HashUpdate { at: tile_b + PAGE + 1 * CHUNK, hash: 0x5555 },
+        HashUpdate { at: tile_b + 2 * PAGE + 5 * CHUNK, hash: 0x6666 },
+        // Contiguous unmapped tile C skipped cleanly.
+        HashUpdate { at: tile_c, hash: 0x7777 },
+        HashUpdate { at: tile_c + CHUNK, hash: 0x8888 },
+        // Revisit tile A and overwrite chunk 1.
+        HashUpdate { at: tile_a + 1 * CHUNK, hash: 0x9999 },
+        // Tile D: ZERO_HASH clears pre-allocated chunk 3, while ZERO_HASH on None page 1 skips alloc.
+        HashUpdate { at: tile_d + 3 * CHUNK, hash: ZERO_HASH },
+        HashUpdate { at: tile_d + PAGE + 2 * CHUNK, hash: ZERO_HASH },
+    ];
+
+    let mut actual = make_map();
+    let mut expected = make_map();
+    publish_hash_updates(&mut actual, &updates);
+    reference_publish(&mut expected, &updates);
+
+    assert_eq!(actual.len(), expected.len());
+    for tile in [tile_a, tile_b, tile_d] {
+        for p in 0..PAGES_PER_TILE {
+            assert_eq!(
+                actual[&tile].sent[p].as_deref(),
+                expected[&tile].sent[p].as_deref(),
+                "mismatch at tile {tile:#x} page {p}"
+            );
+        }
+    }
+    assert!(actual[&tile_a].sent[3].is_none(), "ZERO_HASH on empty slot must not allocate");
+    assert!(actual[&tile_b].sent[1].is_none(), "hole page must never allocate or publish");
+    assert!(actual[&tile_d].sent[1].is_none(), "ZERO_HASH on empty slot in tile D must not allocate");
+    assert_eq!(actual[&tile_d].sent[0].as_ref().unwrap()[3], ZERO_HASH);
+}
+
+#[test]
+fn partition_small_runs_resolves_once_and_reuses_scratch_across_windows_and_mirrors() {
+    use std::cell::Cell;
+
+    let w0 = 0x1_0000_0000usize;
+    let w1 = 0x2_0000_0000usize;
+    let windows = [(w0, crate::gpu::uma::WINDOW), (w1, 1 << 20)];
+    let t0 = w0 + 0x10_0000;
+    let t1 = t0 + TILE;
+    let t2 = t1 + TILE;
+    let cpu0 = 0x8_0000_0000usize;
+    let cpu2 = 0x9_0000_0000usize; // discontiguous jump after t1
+
+    let tile_lookups = Cell::new(0usize);
+    let tile_cpu = |t: usize| {
+        tile_lookups.set(tile_lookups.get() + 1);
+        if t == t0 {
+            cpu0
+        } else if t == t1 {
+            cpu0 + TILE
+        } else if t == t2 {
+            cpu2
+        } else {
+            t
+        }
+    };
+
+    let runs = vec![
+        // Three runs in the same mirrored tile t0 -> cached single tile_cpu lookup.
+        (t0 + 0x000, CHUNK),
+        (t0 + 0x100, 2 * CHUNK),
+        (t0 + 0x400, CHUNK),
+        // Crosses t0 -> t1 (contiguous mirror CPU backing) -> scatter-eligible.
+        (t1 - CHUNK, 2 * CHUNK),
+        // Crosses t1 -> t2 (discontiguous mirror CPU backing) -> falls back to single copy.
+        (t2 - CHUNK, 2 * CHUNK),
+        // Large run (>= SCATTER_RUN) -> single copy.
+        (w0 + 0x40_0000, SCATTER_RUN),
+        // Unaligned run -> single copy.
+        (w0 + 0x50_0000 + 16, CHUNK),
+        // Small run inside shrunk window 1 -> scatter-eligible with window=1.
+        (w1 + 0x2000, 3 * CHUNK),
+        // Run crossing end of shrunk window 1 -> single copy.
+        (w1 + (1 << 20) - CHUNK, 2 * CHUNK),
+    ];
+
+    let mut small = Vec::new();
+    let mut single = Vec::new();
+    partition_small_runs_with(&runs, windows.len(), |i| windows[i], false, &tile_cpu, &mut small, &mut single);
+
+    assert_eq!(
+        small,
+        vec![
+            SmallRun { at: t0 + 0x000, len: CHUNK, window: 0, win_base: w0, cpu_src: cpu0 },
+            SmallRun { at: t0 + 0x100, len: 2 * CHUNK, window: 0, win_base: w0, cpu_src: cpu0 + 0x100 },
+            SmallRun { at: t0 + 0x400, len: CHUNK, window: 0, win_base: w0, cpu_src: cpu0 + 0x400 },
+            SmallRun { at: t1 - CHUNK, len: 2 * CHUNK, window: 0, win_base: w0, cpu_src: cpu0 + TILE - CHUNK },
+            SmallRun { at: w1 + 0x2000, len: 3 * CHUNK, window: 1, win_base: w1, cpu_src: w1 + 0x2000 },
+        ]
+    );
+    assert_eq!(
+        single,
+        vec![
+            (t2 - CHUNK, 2 * CHUNK),
+            (w0 + 0x40_0000, SCATTER_RUN),
+            (w0 + 0x50_0000 + 16, CHUNK),
+            (w1 + (1 << 20) - CHUNK, 2 * CHUNK),
+        ]
+    );
+    // 4 distinct tiles queried across 5 runs in t0/t1/t2/w1 (cached across the 3 runs in t0 + t0->t1).
+    assert_eq!(tile_lookups.get(), 4, "consecutive runs in the same tile must reuse cached tile lookup");
+
+    // Verify `scatter::pieces_into` matches `scatter::pieces` on the resolved small runs.
+    let mut pieces = Vec::new();
+    super::super::super::scatter::pieces_into(&small, SCATTER_CHUNKS, &mut pieces, |r| {
+        Some((r.window, r.win_base, r.at, r.len))
+    });
+    let plain_small: Vec<(usize, usize)> = small.iter().map(|r| (r.at, r.len)).collect();
+    let expected_pieces = super::super::super::scatter::pieces(&plain_small, SCATTER_CHUNKS, |a| {
+        windows.iter().enumerate().find_map(|(i, &(b, l))| (a >= b && a < b + l).then_some((i, b)))
+    });
+    assert_eq!(pieces, expected_pieces);
+
+    // Second pass with mirrors_empty=true reuses existing Vec allocations and makes zero tile lookups.
+    let small_ptr = small.as_ptr();
+    let single_ptr = single.as_ptr();
+    tile_lookups.set(0);
+    partition_small_runs_with(&runs[..3], windows.len(), |i| windows[i], true, &tile_cpu, &mut small, &mut single);
+    assert_eq!(tile_lookups.get(), 0);
+    assert_eq!(small.as_ptr(), small_ptr, "small scratch Vec must be reused without realloc");
+    assert_eq!(single.as_ptr(), single_ptr, "single scratch Vec must be reused without realloc");
+    assert_eq!(small.len(), 3);
+    assert!(single.is_empty());
+}

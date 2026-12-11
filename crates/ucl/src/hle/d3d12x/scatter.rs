@@ -148,15 +148,20 @@ pub(super) struct Piece {
     pub chunks: usize,
 }
 
-/// Cut `runs` (address, bytes; whole chunks, in the order of their addresses) into pieces of one
-/// window and `SPAN` bytes of it and of at most `most` chunks each. `window(a)`: the window `a` is
-/// in, with its first address (None: the run is left out).
-pub(super) fn pieces(runs: &[(usize, usize)], most: usize, window: impl Fn(usize) -> Option<(usize, usize)>) -> Vec<Piece> {
+/// Cut `runs` into pieces of one window and `SPAN` bytes of it and of at most `most` chunks each,
+/// reusing `out`'s allocation. `item(run)` yields `Some((window, win_base, at, len))` or `None` to
+/// skip the run.
+pub(super) fn pieces_into<T>(
+    runs: &[T],
+    most: usize,
+    out: &mut Vec<Piece>,
+    mut item: impl FnMut(&T) -> Option<(usize, usize, usize, usize)>,
+) {
     /// (far under the 4 GiB a byte offset of a shader reaches)
     const SPAN: usize = 1 << 30;
-    let mut out: Vec<Piece> = Vec::new();
-    for (k, &(a, n)) in runs.iter().enumerate() {
-        let Some((w, start)) = window(a) else { continue };
+    out.clear();
+    for (k, run) in runs.iter().enumerate() {
+        let Some((w, start, a, n)) = item(run) else { continue };
         let base = start + (a - start) / SPAN * SPAN;
         let chunks = n / CHUNK;
         match out.last_mut() {
@@ -167,6 +172,15 @@ pub(super) fn pieces(runs: &[(usize, usize)], most: usize, window: impl Fn(usize
             _ => out.push(Piece { window: w, base, runs: k..k + 1, chunks }),
         }
     }
+}
+
+/// Cut `runs` (address, bytes; whole chunks, in the order of their addresses) into pieces of one
+/// window and `SPAN` bytes of it and of at most `most` chunks each. `window(a)`: the window `a` is
+/// in, with its first address (None: the run is left out).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn pieces(runs: &[(usize, usize)], most: usize, window: impl Fn(usize) -> Option<(usize, usize)>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    pieces_into(runs, most, &mut out, |&(a, n)| window(a).map(|(w, start)| (w, start, a, n)));
     out
 }
 

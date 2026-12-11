@@ -154,8 +154,16 @@ pub(super) unsafe fn take_written(
     take_written_with_reset_mode(base, size, buf, dirty, page, measurement, split_reset_write_watch())
 }
 
+static WATCH_TRACE_TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether the upcoming `note_watch_measurement` call lands on its power-of-two diagnostic log
+/// tick (looks 1, 2, 4, 8, ...), used to avoid cloning `wanted` and running `plan_watch_ranges`
+/// on every hot `watch_cache` miss when `UCL_ACTIVITY=1`.
+pub(super) fn next_watch_trace_logs() -> bool {
+    WATCH_TRACE_TOTALS[0].load(Ordering::Relaxed).saturating_add(1).is_power_of_two()
+}
+
 pub(super) fn note_watch_measurement(ranges: &[(usize, usize)], measurement: &WatchMeasurement) {
-    static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     let (wanted_bytes, excess_bytes, tex_bytes, sparse_bytes, mirror_bytes, mirror_all_bytes) = *WATCH_PLAN.lock().unwrap();
     let values = [
         1,
@@ -167,7 +175,7 @@ pub(super) fn note_watch_measurement(ranges: &[(usize, usize)], measurement: &Wa
     ];
     let mut totals = [0u64; 6];
     for (i, value) in values.into_iter().enumerate() {
-        totals[i] = TOTALS[i].fetch_add(value, Ordering::Relaxed).saturating_add(value);
+        totals[i] = WATCH_TRACE_TOTALS[i].fetch_add(value, Ordering::Relaxed).saturating_add(value);
     }
     if totals[0].is_power_of_two() {
         crate::xlog_info!(
