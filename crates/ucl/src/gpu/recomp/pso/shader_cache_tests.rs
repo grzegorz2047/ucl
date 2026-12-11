@@ -756,9 +756,19 @@ fn console_geometry_caches_its_compute_pass_in_memory_and_on_disk() {
 
 #[test]
 fn shader_cache_bypasses_debug_overrides() {
-    for name in ["UCL_RECOMP_NO_STRUCTURED", "UCL_RECOMP_WHY", "UCL_X64_ALL_MASKS", "UCL_WAVE64_SPIN", "UCL_SAFE_BARRIER", "UCL_DXIL_NO_OPT"] {
+    for name in [
+        "UCL_RECOMP_NO_STRUCTURED",
+        "UCL_RECOMP_WHY",
+        "UCL_X64_ALL_MASKS",
+        "UCL_WAVE64_SPIN",
+        "UCL_SAFE_BARRIER",
+        "UCL_DXIL_NO_OPT",
+        "UCL_DXIL_OPT_V2",
+        "UCL_WATERFALL_COLLAPSE",
+    ] {
         assert!(!cache_allowed(Stage::Compute, |v| v == name));
         assert!(!cache_allowed(Stage::Mesh, |v| v == name));
+        assert!(!cache_allowed(Stage::Geometry, |v| v == name));
         assert!(!cache_allowed(Stage::Vertex, |v| v == name));
         assert!(!cache_allowed(Stage::Pixel, |v| v == name));
     }

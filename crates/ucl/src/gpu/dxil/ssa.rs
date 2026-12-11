@@ -9,31 +9,10 @@
 //! A read that reaches a block without predecessors asks the caller for the
 //! variable's initial value (the kernel loads it from `io` in the entry block).
 
-use std::collections::HashMap;
-
-use super::module::{Block, Ty, Value};
+use super::module::{Block, FxHashMap, Ty, Value};
 use super::shader::Shader;
 
-/// Multiplicative hash for the small integer keys of the definition maps (SipHash
-/// dominated the reads of long programs).
-#[derive(Default, Clone, Copy)]
-struct VarHasher(u64);
-
-impl std::hash::Hasher for VarHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-        }
-    }
-    fn write_u32(&mut self, v: u32) {
-        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-}
-
-type VarMap = HashMap<u32, Value, std::hash::BuildHasherDefault<VarHasher>>;
+type VarMap = FxHashMap<u32, Value>;
 
 #[derive(Default)]
 struct SBlock {
@@ -61,7 +40,7 @@ pub struct Ssa {
     ty: Ty,
     /// (block, variable) of the sealed joins whose operands are being read, with the
     /// phi created if a read came back around to the join (a loop)
-    visiting: HashMap<(u32, u32), Option<Value>>,
+    visiting: FxHashMap<(u32, u32), Option<Value>>,
     /// open write logs (innermost last)
     logs: Vec<Vec<u32>>,
 }
@@ -69,7 +48,7 @@ pub struct Ssa {
 impl Ssa {
     /// All variables have type `ty`.
     pub fn new(ty: Ty) -> Ssa {
-        Ssa { blocks: Vec::new(), ty, visiting: HashMap::new(), logs: Vec::new() }
+        Ssa { blocks: Vec::new(), ty, visiting: FxHashMap::default(), logs: Vec::new() }
     }
 
     fn at(&mut self, b: Block) -> &mut SBlock {

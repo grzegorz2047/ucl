@@ -226,8 +226,16 @@ impl Lw {
             if ca == Some(0.0) || cb == Some(0.0) {
                 return self.fc(0.0);
             }
-            if ca.is_some_and(|x| x.is_finite() && x != 0.0) || cb.is_some_and(|x| x.is_finite() && x != 0.0) {
+            if self.s.m.can_elide_mul_legacy_guard(a, b) {
                 return self.fmul(a, b);
+            }
+            let ra = self.s.m.float_range_f32(a, 4);
+            let rb = self.s.m.float_range_f32(b, 4);
+            if ra.is_nonzero() || rb.is_nonzero() {
+                let z = self.fc(0.0);
+                let c = self.fcmp(Pred::FOEq, if ra.is_nonzero() { b } else { a }, z);
+                let p = self.fmul(a, b);
+                return self.sel(c, z, p);
             }
         }
         let z = self.fc(0.0);
@@ -251,8 +259,18 @@ impl Lw {
             if ca == Some(0.0) || cb == Some(0.0) {
                 return c;
             }
-            if ca.is_some_and(|x| x.is_finite() && x != 0.0) || cb.is_some_and(|x| x.is_finite() && x != 0.0) {
+            if self.s.m.can_elide_fma_legacy_guard(a, b, c) {
                 return self.fmad(a, b, c);
+            }
+            let same = self.s.m.same_f32_value(a, b);
+            let ra = self.s.m.float_range_f32(a, 4);
+            let rb = self.s.m.float_range_f32(b, 4);
+            if same || ra.is_nonzero() || rb.is_nonzero() {
+                let z = self.fc(0.0);
+                let check = if same || rb.is_nonzero() { a } else { b };
+                let cnd = self.fcmp(Pred::FOEq, check, z);
+                let m = self.fmad(a, b, c);
+                return self.sel(cnd, c, m);
             }
         }
         let z = self.fc(0.0);

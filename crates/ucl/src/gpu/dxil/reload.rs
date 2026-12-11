@@ -502,4 +502,81 @@ mod tests {
         let r = runner::run_with(&k.dxil, &st, &mem, &[], &[]).expect("GPU run");
         assert_eq!((r.sgpr[4], r.sgpr[12], r.sgpr[13]), (0x10, mem[0], mem[4]));
     }
+
+    #[test]
+    fn pixel_vertex_and_mesh_shaders_deduplicate_repeated_s_loads() {
+        use super::super::{kernel, validate};
+        use crate::gpu::dxbc::SigElement;
+        use crate::gpu::recomp::{MsInterface, PsInterface, VsInterface};
+
+        let enc = |(n, e, f): I| rdna2::encode(n, e, f, None).unwrap();
+        let ld0: I = ("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 12), ("SBASE", 2), ("OFFSET", 0x40), ("SOFFSET", 125)]);
+        let ld1: I = ("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 2), ("OFFSET", 0x40), ("SOFFSET", 125)]);
+        let add: I = ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 12), ("VSRC1", 10)]);
+        let add2: I = ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 16), ("VSRC1", 10)]);
+        let store: I = ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 10), ("SADDR", 125)]);
+        let exp_ps: I = ("EXP", "ENC_EXP", &[
+            ("EN", 0xF), ("TGT", 0), ("COMPR", 0), ("DONE", 1), ("VM", 1),
+            ("VSRC0", 10), ("VSRC1", 10), ("VSRC2", 10), ("VSRC3", 10),
+        ]);
+        let exp_pos: I = ("EXP", "ENC_EXP", &[
+            ("EN", 0xF), ("TGT", 12), ("COMPR", 0), ("DONE", 1), ("VM", 0),
+            ("VSRC0", 10), ("VSRC1", 10), ("VSRC2", 10), ("VSRC3", 10),
+        ]);
+        let ko = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+
+        let count_loads = |dxil: &[u8]| {
+            validate::validate(dxil).expect("valid DXIL");
+            let dis = validate::disassemble(dxil).expect("disassemble");
+            dis.lines().filter(|l| l.contains("@dx.op.rawBufferLoad") && l.contains(" = call ")).count()
+        };
+
+        // Pixel shader with real SV_Target0 so EXP TGT=0 keeps the loaded values live.
+        let psi = PsInterface {
+            inputs: vec![],
+            outputs: vec![SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                system_value: 64,
+                component_type: 3,
+                register: 0,
+                mask: 0xF,
+                rw_mask: 0xF,
+                stream: 0,
+            }],
+            input_ena: 0,
+            attrs: None,
+        };
+        let ps_once: Vec<u8> = [ld0, add, exp_ps, END].iter().flat_map(|&i| enc(i)).collect();
+        let ps_dup: Vec<u8> = [ld0, add, ld1, add2, exp_ps, END].iter().flat_map(|&i| enc(i)).collect();
+        let ps_store: Vec<u8> = [ld0, add, store, ld1, add2, exp_ps, END].iter().flat_map(|&i| enc(i)).collect();
+        let n_ps_once = count_loads(&kernel::translate_pixel(&ps_once, ko, &psi).unwrap().dxil);
+        let n_ps_dup = count_loads(&kernel::translate_pixel(&ps_dup, ko, &psi).unwrap().dxil);
+        let n_ps_store = count_loads(&kernel::translate_pixel(&ps_store, ko, &psi).unwrap().dxil);
+        assert!(n_ps_once >= 1, "PS baseline must keep live s_load_dwordx4 (got {n_ps_once})");
+        assert_eq!(n_ps_dup, n_ps_once, "Pixel shader repeated s_load_dwordx4 must deduplicate");
+        assert_eq!(n_ps_store, n_ps_once + 1, "Pixel shader store must invalidate available s_load");
+
+        // Vertex shader: repeated s_load_dwordx4 deduplicates.
+        let vs_once: Vec<u8> = [ld0, add, exp_pos, END].iter().flat_map(|&i| enc(i)).collect();
+        let vs_dup: Vec<u8> = [ld0, add, ld1, add2, exp_pos, END].iter().flat_map(|&i| enc(i)).collect();
+        let n_vs_once = count_loads(&kernel::translate_vertex(&vs_once, ko, &VsInterface::default()).unwrap().dxil);
+        let n_vs_dup = count_loads(&kernel::translate_vertex(&vs_dup, ko, &VsInterface::default()).unwrap().dxil);
+        assert!(n_vs_once >= 1, "VS baseline must keep live s_load_dwordx4 (got {n_vs_once})");
+        assert_eq!(n_vs_dup, n_vs_once, "Vertex shader repeated s_load_dwordx4 must deduplicate");
+
+        // Mesh shader (Wave32 + split Wave64): repeated s_load_dwordx4 deduplicates.
+        let ms32 = MsInterface { outputs: vec![], threads: 32, max_vertices: 32, max_primitives: 32, params: None };
+        let n_ms_once = count_loads(&kernel::translate_mesh(&vs_once, ko, &ms32).unwrap().dxil);
+        let n_ms_dup = count_loads(&kernel::translate_mesh(&vs_dup, ko, &ms32).unwrap().dxil);
+        assert!(n_ms_once >= 1, "MS baseline must keep live s_load_dwordx4 (got {n_ms_once})");
+        assert_eq!(n_ms_dup, n_ms_once, "Mesh shader repeated s_load_dwordx4 must deduplicate");
+
+        let ko_split = kernel::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let ms64 = MsInterface { outputs: vec![], threads: 64, max_vertices: 64, max_primitives: 64, params: None };
+        let n_ms64_once = count_loads(&kernel::translate_mesh(&vs_once, ko_split, &ms64).unwrap().dxil);
+        let n_ms64_dup = count_loads(&kernel::translate_mesh(&vs_dup, ko_split, &ms64).unwrap().dxil);
+        assert!(n_ms64_once >= 1, "Split Wave64 MS baseline must keep live s_load_dwordx4 (got {n_ms64_once})");
+        assert_eq!(n_ms64_dup, n_ms64_once, "Split Wave64 Mesh shader repeated s_load_dwordx4 must deduplicate");
+    }
 }

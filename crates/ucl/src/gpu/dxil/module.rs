@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use super::bitstream::{signed, AbbrevOp, BitWriter};
 
 mod opt;
+pub(in crate::gpu::dxil) use opt::FxHashMap;
 #[cfg(test)]
 pub(crate) use opt::NO_SELECT_FOLD;
 pub(super) mod split;
@@ -261,11 +262,11 @@ pub(super) struct FlatRead {
 pub struct Module {
     pub(super) flat_reads: Vec<FlatRead>,
     types: Vec<TypeDef>,
-    type_ids: HashMap<TypeDef, Ty>,
+    type_ids: FxHashMap<TypeDef, Ty>,
     consts: Vec<ConstDef>,
-    const_ids: HashMap<ConstDef, u32>,
+    const_ids: FxHashMap<ConstDef, u32>,
     funcs: Vec<FuncDecl>,
-    func_ids: HashMap<String, u32>,
+    func_ids: FxHashMap<String, u32>,
     globals: Vec<GlobalDef>,
     insts: Vec<InstDef>,
     def_block: Vec<Block>,
@@ -275,7 +276,7 @@ pub struct Module {
     insert_before_term: bool,
     md: Vec<MdDef>,
     named_md: Vec<(String, Vec<Md>)>,
-    md_strings: HashMap<String, Md>,
+    md_strings: FxHashMap<String, Md>,
     /// The first misuse of the builder (see [`Module::error`]); later ones are dropped.
     error: std::cell::RefCell<Option<String>>,
 }
@@ -291,11 +292,11 @@ impl Module {
     pub fn new() -> Self {
         Module {
             types: Vec::new(),
-            type_ids: HashMap::new(),
+            type_ids: FxHashMap::default(),
             consts: Vec::new(),
-            const_ids: HashMap::new(),
+            const_ids: FxHashMap::default(),
             funcs: Vec::new(),
-            func_ids: HashMap::new(),
+            func_ids: FxHashMap::default(),
             globals: Vec::new(),
             insts: Vec::new(),
             def_block: Vec::new(),
@@ -306,7 +307,7 @@ impl Module {
             insert_before_term: false,
             md: Vec::new(),
             named_md: Vec::new(),
-            md_strings: HashMap::new(),
+            md_strings: FxHashMap::default(),
             error: std::cell::RefCell::new(None),
         }
     }

@@ -1395,8 +1395,10 @@ impl Lw {
         });
         let [(ok0, slot0), (ok1, slot1)] = cases;
         let slot = self.sel(carry, slot1, slot0);
-        // SMEM (`s_load_*` / `s_buffer_load_*`) addresses are SGPR-only and wave-uniform by ISA.
-        let m = self.s.heap_raw_buffer_uav_with_uniform(slot, coherent, !self.uniform_mem_handles);
+        // SMEM (`s_load_*` / `s_buffer_load_*`) addresses are SGPR-only and wave-uniform by ISA,
+        // except when collapsed waterfalls seed per-lane SGPR values into the shader.
+        let nonuniform = !self.uniform_mem_handles || !self.waterfall_seeds.is_empty();
+        let m = self.s.heap_raw_buffer_uav_with_uniform(slot, coherent, nonuniform);
         let mut vals = Vec::with_capacity(count as usize);
         for (at, mask) in self.dword_chunks(aligned, count) {
             vals.extend(self.s.raw_load(m, at, mask));
@@ -1463,7 +1465,7 @@ impl Lw {
                 self.scalar_flat_read(hi, carry, base_aligned, count, lim, coherent)
             } else {
                 let prev_unif = self.cur_win_uniform;
-                self.cur_win_uniform = true;
+                self.cur_win_uniform = self.waterfall_seeds.is_empty();
                 let raw = self.mem_ld_chunks(base_aligned, count);
                 self.cur_win_uniform = prev_unif;
                 let raw = if self.windowed() { self.rodata_loads(base_aligned, raw) } else { raw };
@@ -1496,7 +1498,7 @@ impl Lw {
             let a = self.add(a, soff);
             let base_aligned = self.andc(a, !3);
             let prev_unif = self.cur_win_uniform;
-            self.cur_win_uniform = true;
+            self.cur_win_uniform = self.waterfall_seeds.is_empty();
             let raw = self.mem_ld_chunks(base_aligned, count);
             self.cur_win_uniform = prev_unif;
             // (constant data in the code)

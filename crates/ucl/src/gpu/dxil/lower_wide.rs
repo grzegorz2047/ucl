@@ -704,10 +704,42 @@ impl Lw {
         Ok(())
     }
 
-    /// `f32_to_f16_rm(f, 0)`: binary32 → binary16, round to nearest even (software).
+    /// `f32_to_f16_rm(f, 0)`: binary32 → binary16, bit-exact round to nearest even (IEEE 754).
+    /// Uses ~21 DXIL ops instead of the dynamic-mode 4-way software expansion (~70 ops):
+    /// - Subnormals & zero (`|f| < 2^-14`): `bits(|f| + 0.5f) & 0x07FF` rounds directly at
+    ///   ULP `2^-24` via hardware RNE `fadd` (zero double-rounding, unaffected by f32 FTZ since
+    ///   `2^-25 >> 2^-126`, carrying cleanly to `0x0400` at the `2^-14 - 2^-25` tie).
+    /// - Normals (`2^-14 <= |f| < 65536`): `(ax - 0x37FF_F001 + ((ax >> 13) & 1)) >> 13`
+    ///   re-biases 127→15 and adds the RNE midpoint bias (carrying `65520.0` cleanly to `0x7C00`).
+    /// - Overflow / Inf / NaN (`ax >= 0x4780_0000`): `0x7C00` or quiet NaN `0x7E00 | payload`.
     pub fn f32_to_f16_rne(&mut self, f: Value) -> Value {
-        let z = self.c(0);
-        self.f32_to_f16_rm(f, z)
+        let x = self.bits(f);
+        let sign = self.lshrc(x, 16);
+        let sign = self.andc(sign, 0x8000);
+        let ax = self.andc(x, 0x7FFF_FFFF);
+        let sh13 = self.lshrc(ax, 13);
+
+        let af = self.f(ax);
+        let half = self.fc(0.5);
+        let sub_f = self.fadd(af, half);
+        let sub_b = self.bits(sub_f);
+        let sub = self.andc(sub_b, 0x07FF);
+
+        let lsb = self.andc(sh13, 1);
+        let biased = self.addc(ax, (-0x37FF_F001i32) as u32);
+        let rounded = self.add(biased, lsb);
+        let norm = self.lshrc(rounded, 13);
+
+        let is_sub = self.cmpc(Pred::ULt, ax, 0x3880_0000);
+        let fin = self.sel(is_sub, sub, norm);
+
+        let is_ovf = self.cmpc(Pred::UGe, ax, 0x4780_0000);
+        let not_nan = self.cmpc(Pred::ULe, ax, 0x7F80_0000);
+        let pl = self.andc(sh13, 0x1FF);
+        let nanv = self.orc(pl, 0x7E00);
+        let spec = self.selc(not_nan, 0x7C00, nanv);
+        let mag = self.sel(is_ovf, spec, fin);
+        self.or(sign, mag)
     }
 
     /// `f32_to_f16_rm`: binary32 → binary16 under MODE[3:2] `rm` (0 RNE, 1 +inf, 2 -inf, 3 RTZ).

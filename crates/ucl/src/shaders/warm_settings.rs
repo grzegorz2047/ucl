@@ -22,6 +22,7 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_WAVE64_SPIN" | "UCL_WT" | "UCL_X64_ALL_MASKS" |
         "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
         "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
+        || matches!(name, "UCL_DXIL_OPT_V2" | "UCL_WATERFALL_COLLAPSE")
 }
 
 pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
@@ -73,4 +74,27 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
     }
     settings.sort();
     warm_blobs::digest(&settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dxil_opt_v2_and_waterfall_collapse_are_semantic_pipeline_settings() {
+        assert!(semantic_pipeline_setting("UCL_DXIL_OPT_V2"));
+        assert!(semantic_pipeline_setting("UCL_WATERFALL_COLLAPSE"));
+        let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let plain = key(&[("UCL_DIRECT_DXIL", "1")]);
+        assert_ne!(
+            plain,
+            key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_DXIL_OPT_V2", "0")]),
+            "UCL_DXIL_OPT_V2=0 must partition warm-library settings key"
+        );
+        assert_ne!(
+            plain,
+            key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WATERFALL_COLLAPSE", "0")]),
+            "UCL_WATERFALL_COLLAPSE=0 must partition warm-library settings key"
+        );
+    }
 }

@@ -581,7 +581,7 @@ fn translate_on_this_thread(
         _ => None,
     };
     let kernel = matches!(entry, Entry::Kernel);
-    let follow_loads = matches!(entry, Entry::Kernel | Entry::Compute(_));
+    let follow_loads = !matches!(entry, Entry::Geometry(_));
     let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
     if gfx {
         let upper = crate::gpu::recomp::upper_lanes::analyze_for(&cfg.insts, o.wave64);
@@ -811,8 +811,8 @@ fn translate_on_this_thread(
         None
     };
     lw.xdead_exit = (compute || is_mesh).then_some(exit);
-    // scalar loads the program repeats keep their first values (compute programs and kernels:
-    // the other stages enter their code by edges the CFG does not hold)
+    // scalar loads the program repeats keep their first values (all single-entry stages;
+    // two-phase split Geometry enters GS blocks via `switch` outside the CFG)
     let reloads = if follow_loads { super::reload::analyze_with_seeds(&cfg, &lw.waterfall_seeds) } else { Default::default() };
     let mut gs_entry: Option<usize> = None;
     if let Some(p) = &plan {

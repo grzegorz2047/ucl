@@ -1399,6 +1399,9 @@ fn cache_allowed(stage: Stage, present: impl Fn(&str) -> bool) -> bool {
             ]
             .iter()
             .any(|name| present(name)))
+        && !["UCL_DXIL_OPT_V2", "UCL_WATERFALL_COLLAPSE"]
+            .iter()
+            .any(|name| present(name))
 }
 
 /// User SGPRs of a console compute shader (COMPUTE_PGM_RSRC2 in FSPX or FSSM):

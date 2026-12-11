@@ -17,6 +17,10 @@
 //! fallthrough:
 //!   s_mov_b32           exec, s[save]              ; (or overwrites exec without reading it)
 //! ```
+//! Also recognizes RDNA2 `V_CMPX_EQ_{U32,I32,U64,I64}` waterfalls (common in Pixel Shaders),
+//! where `V_CMPX` narrows `EXEC` in place with either an in-loop `s_mov s[iter], exec` +
+//! `s_andn2/s_xor exec, s[iter], exec` footer, or a pre-loop `s_rem` proven equal to `EXEC`
+//! on every non-backedge entry + 2-instruction `s_andn2/s_xor` + `s_mov` footer.
 //! Because UCL's Direct DXIL backend represents SGPRs as per-lane SSA values and
 //! already lowers heap memory windows, textures, and samplers with
 //! `NonUniformResourceIndex`, a pure read-only waterfall loop whose seeded and
@@ -411,6 +415,38 @@ fn match_vcmp_eq_64(d: &Decoded, s_base: u64, v_base: u64, wave64: bool) -> Opti
     is_valid_mask_reg(dst, wave64).then_some(dst)
 }
 
+/// Match `V_CMPX_EQ_{U32,I32}` comparing 32-bit SGPR `s` and 32-bit VGPR `v`
+/// (writes `EXEC` directly without modifying any general SGPR or `VCC`).
+fn match_vcmpx_eq_32(d: &Decoded, s: u64, v: u64) -> bool {
+    if !matches!(d.inst.name, "V_CMPX_EQ_U32" | "V_CMPX_EQ_I32") || d.variant != Variant::Plain || vop3_has_mods(d) {
+        return false;
+    }
+    let Some(s0) = field(d, "SRC0") else { return false };
+    let is_vopc = d.enc.name == "ENC_VOPC";
+    let Some(s1) = (if is_vopc { field(d, "VSRC1") } else { field(d, "SRC1") }) else { return false };
+    if is_vopc {
+        s0 == s && s1 == v
+    } else {
+        (s0 == s && s1 == 256 + v) || (s1 == s && s0 == 256 + v)
+    }
+}
+
+/// Match `V_CMPX_EQ_{U64,I64}` comparing 64-bit SGPR pair `s_base..s_base+1` and
+/// 64-bit VGPR pair `v_base..v_base+1`.
+fn match_vcmpx_eq_64(d: &Decoded, s_base: u64, v_base: u64) -> bool {
+    if !matches!(d.inst.name, "V_CMPX_EQ_U64" | "V_CMPX_EQ_I64") || d.variant != Variant::Plain || vop3_has_mods(d) {
+        return false;
+    }
+    let Some(s0) = field(d, "SRC0") else { return false };
+    let is_vopc = d.enc.name == "ENC_VOPC";
+    let Some(s1) = (if is_vopc { field(d, "VSRC1") } else { field(d, "SRC1") }) else { return false };
+    if is_vopc {
+        s0 == s_base && s1 == v_base
+    } else {
+        (s0 == s_base && s1 == 256 + v_base) || (s1 == s_base && s0 == 256 + v_base)
+    }
+}
+
 /// True when `fallthrough` unconditionally overwrites `EXEC` without reading `EXEC` before
 /// any instruction that observes `EXEC` (e.g. `s_mov_b32/b64 exec, s[save]`, an enclosing
 /// outer waterfall's `s_andn2_b32/b64 exec, s[iter1], s[mask1]`, or an `s_load_dword*`/pure
@@ -456,22 +492,34 @@ fn fallthrough_overwrites_exec(cfg: &Cfg, fallthrough: usize, wave64: bool) -> b
     false
 }
 
+enum HeaderKind {
+    /// Classic `V_CMP_EQ_*` + optional `S_AND` + `S_AND_SAVEEXEC` waterfall header.
+    SaveExec { mask_reg: u64, iter_reg: u64 },
+    /// RDNA2 `V_CMPX_EQ_*` waterfall header (narrows `EXEC` in place without `S_AND_SAVEEXEC`).
+    /// `saved_in_header` is `Some(s_iter)` when `S_MOV s_iter, exec` appears before the first
+    /// `V_CMPX_EQ_*` inside the loop; `None` when a pre-loop `s_rem` tracks remaining lanes.
+    Cmpx { saved_in_header: Option<u64> },
+}
+
 struct ParsedHeader {
-    /// Index in `active` where the body begins (first instruction after `S_AND_SAVEEXEC`).
+    /// Index in `active` where the body begins.
     body_start: usize,
     /// `(sgpr, vgpr)` pairs read via `V_READFIRSTLANE_B32` and equality-checked.
     rfls: Vec<(u64, u64)>,
-    /// Final combined mask register fed into `S_AND_SAVEEXEC`.
-    mask_reg: u64,
-    /// Saved-exec iteration register written by `S_AND_SAVEEXEC`.
-    iter_reg: u64,
-    /// All scalar temp registers clobbered by header compares / `s_and` / `s_and_saveexec`
-    /// (excluding `rfls` SGPRs, which are seeded).
+    /// Header variant (`S_AND_SAVEEXEC` vs `V_CMPX_EQ_*`).
+    kind: HeaderKind,
+    /// All scalar temp registers clobbered by header compares / `s_and` / `s_and_saveexec` /
+    /// `s_mov s_iter, exec` (excluding `rfls` SGPRs, which are seeded).
     header_temps: HashSet<u64>,
+}
+
+fn spans_overlap(a: u64, wa: u64, b: u64, wb: u64) -> bool {
+    a < b + wb && b < a + wa
 }
 
 fn parse_header(cfg: &Cfg, active: &[usize], wave64: bool) -> Option<ParsedHeader> {
     let mask_w = if wave64 { 2 } else { 1 };
+    let mov_name = if wave64 { "S_MOV_B64" } else { "S_MOV_B32" };
     let s_and_name = if wave64 { "S_AND_B64" } else { "S_AND_B32" };
     let saveexec_name = if wave64 { "S_AND_SAVEEXEC_B64" } else { "S_AND_SAVEEXEC_B32" };
 
@@ -479,30 +527,88 @@ fn parse_header(cfg: &Cfg, active: &[usize], wave64: bool) -> Option<ParsedHeade
     let mut covered: Vec<bool> = Vec::new();
     let mut pending_masks: Vec<u64> = Vec::new();
     let mut header_temps: HashSet<u64> = HashSet::new();
+    let mut used_vcmp = false;
+    let mut used_cmpx = false;
+    let mut saved_in_header: Option<u64> = None;
+    let mut best_cmpx: Option<ParsedHeader> = None;
 
     let overlaps_rfls = |rfls: &[(u64, u64)], base: u64, w: u64| {
         rfls.iter().any(|&(s, _)| s >= base && s < base + w)
     };
     let overlaps_pending = |pending: &[u64], base: u64, w: u64| {
-        pending.iter().any(|&p| base < p + mask_w && base + w > p)
+        pending.iter().any(|&p| spans_overlap(base, w, p, mask_w))
     };
 
     for (pos, &idx) in active.iter().enumerate() {
         let d = &cfg.insts[idx];
-        if d.inst.name == "V_READFIRSTLANE_B32" && d.variant == Variant::Plain {
+        if d.inst.name == "V_READFIRSTLANE_B32" && d.variant == Variant::Plain && !vop3_has_mods(d) {
             if rfls.len() >= 8 {
-                return None;
+                return best_cmpx;
             }
-            let (sd, src) = (field(d, "VDST")?, field(d, "SRC0")?);
+            let Some((sd, src)) = field(d, "VDST").zip(field(d, "SRC0")) else { return best_cmpx };
             if sd >= 104 || src < 256 {
-                return None;
+                return best_cmpx;
             }
-            if rfls.iter().any(|&(s, _)| s == sd) || overlaps_pending(&pending_masks, sd, 1) {
-                return None;
+            if rfls.iter().any(|&(s, _)| s == sd)
+                || overlaps_pending(&pending_masks, sd, 1)
+                || saved_in_header.is_some_and(|si| spans_overlap(sd, 1, si, mask_w))
+            {
+                return best_cmpx;
             }
             rfls.push((sd, src - 256));
             covered.push(false);
-        } else if matches!(d.inst.name, "V_CMP_EQ_U32" | "V_CMP_EQ_I32") {
+        } else if d.inst.name == mov_name && field(d, "SSRC0") == Some(EXEC_LO) && !used_vcmp && !used_cmpx && saved_in_header.is_none() {
+            let Some(sd) = field(d, "SDST") else { return None };
+            if sd >= 104 || (wave64 && sd + 1 >= 104) || overlaps_rfls(&rfls, sd, mask_w) {
+                return None;
+            }
+            saved_in_header = Some(sd);
+            header_temps.extend(reg_span(sd, mask_w));
+        } else if matches!(d.inst.name, "V_CMPX_EQ_U32" | "V_CMPX_EQ_I32") && !used_vcmp {
+            let mut matched = None;
+            for (k, &(s, v)) in rfls.iter().enumerate() {
+                if !covered[k] && match_vcmpx_eq_32(d, s, v) {
+                    matched = Some(k);
+                    break;
+                }
+            }
+            let Some(k) = matched else { return best_cmpx };
+            covered[k] = true;
+            used_cmpx = true;
+            if covered.iter().all(|&c| c) {
+                best_cmpx = Some(ParsedHeader {
+                    body_start: pos + 1,
+                    rfls: rfls.clone(),
+                    kind: HeaderKind::Cmpx { saved_in_header },
+                    header_temps: header_temps.clone(),
+                });
+            }
+        } else if matches!(d.inst.name, "V_CMPX_EQ_U64" | "V_CMPX_EQ_I64") && !used_vcmp {
+            let mut matched = None;
+            'outer_x: for (k0, &(s0, v0)) in rfls.iter().enumerate() {
+                if covered[k0] {
+                    continue;
+                }
+                for (k1, &(s1, v1)) in rfls.iter().enumerate() {
+                    if k1 != k0 && !covered[k1] && s1 == s0 + 1 && v1 == v0 + 1 && match_vcmpx_eq_64(d, s0, v0) {
+                        matched = Some((k0, k1));
+                        break 'outer_x;
+                    }
+                }
+            }
+            let Some((k0, k1)) = matched else { return best_cmpx };
+            covered[k0] = true;
+            covered[k1] = true;
+            used_cmpx = true;
+            if covered.iter().all(|&c| c) {
+                best_cmpx = Some(ParsedHeader {
+                    body_start: pos + 1,
+                    rfls: rfls.clone(),
+                    kind: HeaderKind::Cmpx { saved_in_header },
+                    header_temps: header_temps.clone(),
+                });
+            }
+        } else if matches!(d.inst.name, "V_CMP_EQ_U32" | "V_CMP_EQ_I32") && !used_cmpx && saved_in_header.is_none() {
             let mut matched = None;
             for (k, &(s, v)) in rfls.iter().enumerate() {
                 if !covered[k] {
@@ -517,9 +623,10 @@ fn parse_header(cfg: &Cfg, active: &[usize], wave64: bool) -> Option<ParsedHeade
                 return None;
             }
             covered[k] = true;
+            used_vcmp = true;
             pending_masks.push(dst);
             header_temps.extend(reg_span(dst, mask_w));
-        } else if matches!(d.inst.name, "V_CMP_EQ_U64" | "V_CMP_EQ_I64") {
+        } else if matches!(d.inst.name, "V_CMP_EQ_U64" | "V_CMP_EQ_I64") && !used_cmpx && saved_in_header.is_none() {
             let mut matched = None;
             'outer: for (k0, &(s0, v0)) in rfls.iter().enumerate() {
                 if covered[k0] {
@@ -540,9 +647,10 @@ fn parse_header(cfg: &Cfg, active: &[usize], wave64: bool) -> Option<ParsedHeade
             }
             covered[k0] = true;
             covered[k1] = true;
+            used_vcmp = true;
             pending_masks.push(dst);
             header_temps.extend(reg_span(dst, mask_w));
-        } else if d.inst.name == s_and_name {
+        } else if d.inst.name == s_and_name && !used_cmpx && saved_in_header.is_none() {
             let (dst, a0, a1) = (field(d, "SDST")?, field(d, "SSRC0")?, field(d, "SSRC1")?);
             if !is_valid_mask_reg(dst, wave64) || a0 == a1 {
                 return None;
@@ -557,7 +665,7 @@ fn parse_header(cfg: &Cfg, active: &[usize], wave64: bool) -> Option<ParsedHeade
             }
             pending_masks.push(dst);
             header_temps.extend(reg_span(dst, mask_w));
-        } else if d.inst.name == saveexec_name {
+        } else if d.inst.name == saveexec_name && !used_cmpx && saved_in_header.is_none() {
             if rfls.is_empty() || !covered.iter().all(|&c| c) || pending_masks.len() != 1 {
                 return None;
             }
@@ -573,43 +681,241 @@ fn parse_header(cfg: &Cfg, active: &[usize], wave64: bool) -> Option<ParsedHeade
             return Some(ParsedHeader {
                 body_start: pos + 1,
                 rfls,
-                mask_reg,
-                iter_reg,
+                kind: HeaderKind::SaveExec { mask_reg, iter_reg },
                 header_temps,
             });
         } else {
-            return None;
+            return best_cmpx;
         }
     }
-    None
+    best_cmpx
 }
 
-/// Match loop footer clearing completed lanes from `EXEC`:
-/// - `S_XOR_{B32,B64} exec, exec, s[iter]` (either operand order), OR
-/// - `S_ANDN2_{B32,B64} exec, s[iter], exec`, OR
-/// - `S_ANDN2_{B32,B64} exec, s[iter], s[mask]`.
-/// Returns `Some(uses_mask_reg)`.
-fn match_footer(d: &Decoded, iter_reg: u64, mask_reg: u64, wave64: bool) -> Option<bool> {
-    if field(d, "SDST") != Some(EXEC_LO) {
-        return None;
+struct MatchedFooter {
+    /// Exclusive end index of the raw body in `active`.
+    body_end: usize,
+    /// SGPRs that `body` must not write (footer inputs).
+    protected: HashSet<u64>,
+    /// Additional SGPRs treated as unread header temps & clobbered live-outs (e.g. `s_rem`).
+    extra_temps: Vec<u64>,
+    /// For pre-loop `V_CMPX` (`saved_in_header == None`), the `s_rem` register that must be
+    /// proven equal to `EXEC` on every non-backedge entry into the loop block.
+    needs_entry_eq: Option<u64>,
+}
+
+/// Match `S_ANDN2 dst, rem, exec` or `S_XOR dst, rem, exec` (either operand order for `S_XOR`).
+fn match_sub_exec(d: &Decoded, dst: u64, rem: u64, wave64: bool) -> bool {
+    if field(d, "SDST") != Some(dst) {
+        return false;
     }
-    let (x0, x1) = (field(d, "SSRC0")?, field(d, "SSRC1")?);
+    let Some((x0, x1)) = field(d, "SSRC0").zip(field(d, "SSRC1")) else { return false };
     let xor_name = if wave64 { "S_XOR_B64" } else { "S_XOR_B32" };
     let andn2_name = if wave64 { "S_ANDN2_B64" } else { "S_ANDN2_B32" };
-    let mask_w = if wave64 { 2 } else { 1 };
     if d.inst.name == xor_name {
-        if (x0 == EXEC_LO && x1 == iter_reg) || (x1 == EXEC_LO && x0 == iter_reg) {
-            return Some(false);
+        (x0 == EXEC_LO && x1 == rem) || (x1 == EXEC_LO && x0 == rem)
+    } else {
+        d.inst.name == andn2_name && x0 == rem && x1 == EXEC_LO
+    }
+}
+
+/// Match loop footer clearing completed lanes from `EXEC` for either `SaveExec` or `Cmpx` headers.
+fn match_loop_footer(cfg: &Cfg, active: &[usize], hdr: &ParsedHeader, rfl_sgprs: &HashSet<u64>, wave64: bool) -> Option<MatchedFooter> {
+    let mask_w = if wave64 { 2 } else { 1 };
+    let mov_name = if wave64 { "S_MOV_B64" } else { "S_MOV_B32" };
+    let andn2_name = if wave64 { "S_ANDN2_B64" } else { "S_ANDN2_B32" };
+    match hdr.kind {
+        HeaderKind::SaveExec { mask_reg, iter_reg } => {
+            if hdr.body_start >= active.len() - 1 {
+                return None;
+            }
+            let d = &cfg.insts[*active.last()?];
+            let uses_mask = if match_sub_exec(d, EXEC_LO, iter_reg, wave64) {
+                false
+            } else if d.inst.name == andn2_name
+                && field(d, "SDST") == Some(EXEC_LO)
+                && field(d, "SSRC0") == Some(iter_reg)
+                && field(d, "SSRC1") == Some(mask_reg)
+                && !spans_overlap(iter_reg, mask_w, mask_reg, mask_w)
+            {
+                true
+            } else {
+                return None;
+            };
+            let mut protected: HashSet<u64> = reg_span(iter_reg, mask_w).collect();
+            if uses_mask {
+                protected.extend(reg_span(mask_reg, mask_w));
+            }
+            Some(MatchedFooter {
+                body_end: active.len() - 1,
+                protected,
+                extra_temps: Vec::new(),
+                needs_entry_eq: None,
+            })
         }
-    } else if d.inst.name == andn2_name && x0 == iter_reg {
-        if x1 == EXEC_LO {
-            return Some(false);
+        HeaderKind::Cmpx { saved_in_header: Some(s_iter) } => {
+            if hdr.body_start >= active.len() - 1 {
+                return None;
+            }
+            let d = &cfg.insts[*active.last()?];
+            if !match_sub_exec(d, EXEC_LO, s_iter, wave64) {
+                return None;
+            }
+            Some(MatchedFooter {
+                body_end: active.len() - 1,
+                protected: reg_span(s_iter, mask_w).collect(),
+                extra_temps: Vec::new(),
+                needs_entry_eq: None,
+            })
         }
-        if x1 == mask_reg && (iter_reg + mask_w <= mask_reg || mask_reg + mask_w <= iter_reg) {
-            return Some(true);
+        HeaderKind::Cmpx { saved_in_header: None } => {
+            // Two-instruction footer:
+            //   Form 2a: `s_andn2/s_xor s_rem, s_rem, exec; s_mov exec, s_rem`
+            //   Form 2b: `s_andn2/s_xor exec, s_rem, exec; s_mov s_rem, exec`
+            if active.len() < hdr.body_start + 3 {
+                return None;
+            }
+            let f0 = &cfg.insts[active[active.len() - 2]];
+            let f1 = &cfg.insts[active[active.len() - 1]];
+            if f1.inst.name != mov_name {
+                return None;
+            }
+            let (m_dst, m_src) = (field(f1, "SDST")?, field(f1, "SSRC0")?);
+            let s_rem = if m_dst == EXEC_LO && m_src < 104 && (!wave64 || m_src + 1 < 104) && match_sub_exec(f0, m_src, m_src, wave64) {
+                m_src
+            } else if m_src == EXEC_LO && m_dst < 104 && (!wave64 || m_dst + 1 < 104) && match_sub_exec(f0, EXEC_LO, m_dst, wave64) {
+                m_dst
+            } else {
+                return None;
+            };
+            if reg_span(s_rem, mask_w).any(|r| rfl_sgprs.contains(&r)) {
+                return None;
+            }
+            let span: Vec<u64> = reg_span(s_rem, mask_w).collect();
+            Some(MatchedFooter {
+                body_end: active.len() - 2,
+                protected: span.iter().copied().collect(),
+                extra_temps: span,
+                needs_entry_eq: Some(s_rem),
+            })
         }
     }
-    None
+}
+
+/// Conservatively prove that `s_rem == EXEC` on every non-backedge entry into loop block `b`
+/// by tracking `(rem_cur, exec_cur)` backward through `S_MOV_{B32,B64}` copy chains across
+/// predecessor blocks (bounded worklist; handles linear chains and `if/else` diamonds).
+fn entry_reg_equals_exec(cfg: &Cfg, seeds: &WaterfallSeeds, b: usize, s_rem: u64, wave64: bool) -> bool {
+    let Some(&entry) = cfg.rpo.first() else {
+        return false;
+    };
+    if b == entry {
+        return false;
+    }
+    let ext_preds: Vec<usize> = cfg.blocks[b].preds.iter().copied().filter(|&p| p != b).collect();
+    if ext_preds.is_empty() {
+        return false;
+    }
+    let mask_w = if wave64 { 2 } else { 1 };
+    let mov_name = if wave64 { "S_MOV_B64" } else { "S_MOV_B32" };
+    let is_copy_reg = |r: u64| r == EXEC_LO || (r < 104 && (!wave64 || r + 1 < 104));
+
+    let mut seen: HashSet<(usize, u64, u64)> = HashSet::new();
+    let mut work: Vec<(usize, u64, u64)> = Vec::new();
+    for p in ext_preds {
+        let st = (p, s_rem, EXEC_LO);
+        if seen.insert(st) {
+            work.push(st);
+        }
+    }
+
+    let mut visits = 0usize;
+    'work: while let Some((cur, mut rem_cur, mut exec_cur)) = work.pop() {
+        visits += 1;
+        if visits > 16 {
+            return false;
+        }
+        for &idx in cfg.blocks[cur].insts.iter().rev() {
+            let d = &cfg.insts[idx];
+            if !is_noop(d.inst.name) {
+                if d.inst.name == mov_name {
+                    let dst = field(d, "SDST");
+                    let src = field(d, "SSRC0");
+                    if dst == Some(rem_cur) {
+                        if spans_overlap(rem_cur, mask_w, exec_cur, mask_w) {
+                            return false;
+                        }
+                        match src {
+                            Some(s) if is_copy_reg(s) => {
+                                rem_cur = s;
+                                if rem_cur == exec_cur {
+                                    continue 'work;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    } else if dst == Some(exec_cur) {
+                        if spans_overlap(exec_cur, mask_w, rem_cur, mask_w) {
+                            return false;
+                        }
+                        match src {
+                            Some(s) if is_copy_reg(s) => {
+                                exec_cur = s;
+                                if rem_cur == exec_cur {
+                                    continue 'work;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    } else if let Some(dw) = dst {
+                        if spans_overlap(dw, mask_w, rem_cur, mask_w) || spans_overlap(dw, mask_w, exec_cur, mask_w) {
+                            return false;
+                        }
+                    }
+                } else {
+                    if d.inst.name.starts_with("S_MOVREL") {
+                        return false;
+                    }
+                    if d.inst.name.starts_with("S_CMOV") {
+                        let w = if d.inst.name.ends_with("B64") { 2 } else { 1 };
+                        if let Some(dw) = field(d, "SDST") {
+                            if spans_overlap(dw, w, rem_cur, mask_w) || spans_overlap(dw, w, exec_cur, mask_w) {
+                                return false;
+                            }
+                        }
+                    }
+                    let (_, defs) = scalar_uses_defs(d, wave64);
+                    if defs
+                        .iter()
+                        .any(|&w| spans_overlap(w, 1, rem_cur, mask_w) || spans_overlap(w, 1, exec_cur, mask_w))
+                    {
+                        return false;
+                    }
+                }
+            }
+            // `seeds` attached to `d.pc` execute immediately BEFORE `d`.
+            if let Some(list) = seeds.get(&d.pc) {
+                if list
+                    .iter()
+                    .any(|&(sb, _)| spans_overlap(sb, 1, rem_cur, mask_w) || spans_overlap(sb, 1, exec_cur, mask_w))
+                {
+                    return false;
+                }
+            }
+        }
+        if cur == entry || cfg.blocks[cur].preds.is_empty() {
+            return false;
+        }
+        for &prev in &cfg.blocks[cur].preds {
+            if prev == b {
+                return false;
+            }
+            let st = (prev, rem_cur, exec_cur);
+            if seen.insert(st) {
+                work.push(st);
+            }
+        }
+    }
+    true
 }
 
 fn is_pure_salu_for_body(name: &str) -> bool {
@@ -631,9 +937,11 @@ fn is_pure_salu_for_body(name: &str) -> bool {
             | "S_LSHR_B64"
             | "S_ASHR_I64"
             | "S_AND_B32"
+            | "S_ANDN2_B32"
             | "S_OR_B32"
             | "S_XOR_B32"
             | "S_AND_B64"
+            | "S_ANDN2_B64"
             | "S_OR_B64"
             | "S_XOR_B64"
             | "S_MUL_I32"
@@ -748,7 +1056,7 @@ fn strip_noop_exec_save_restore(
     (out, stripped_regs)
 }
 
-fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: bool, _split: bool) -> HashSet<usize> {
+fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: bool) -> HashSet<usize> {
     // Fast path: skip scalar liveness analysis when no reachable block is an
     // `S_CBRANCH_EXECNZ` self-loop.
     let has_candidate = cfg.rpo.iter().any(|&b| {
@@ -768,7 +1076,6 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
     }
 
     let live_in = scalar_live_in(cfg, seeds, wave64);
-    let mask_w = if wave64 { 2 } else { 1 };
     let mut collapsed_blocks: Vec<(usize, usize, Vec<usize>, Vec<(u64, u64)>)> = Vec::new();
 
     for &b in &cfg.rpo {
@@ -789,22 +1096,25 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
             .copied()
             .filter(|&i| !is_noop(cfg.insts[i].inst.name))
             .collect();
-        // Minimum: 1 rfl + 1 v_cmp + 1 s_and_saveexec + 1 body op + 1 footer = 5.
+        // Minimum: 1 rfl + 1 v_cmpx + 1 body op + 2 footer ops (or +1 in-header save +1 footer) >= 5.
         if active.len() < 5 {
             continue;
         }
 
         let Some(hdr) = parse_header(cfg, &active, wave64) else { continue };
-        let Some(footer_uses_mask) = match_footer(&cfg.insts[*active.last().unwrap()], hdr.iter_reg, hdr.mask_reg, wave64) else {
+        let rfl_sgprs: HashSet<u64> = hdr.rfls.iter().map(|&(s, _)| s).collect();
+        let Some(ftr) = match_loop_footer(cfg, &active, &hdr, &rfl_sgprs, wave64) else {
             continue;
         };
-        if hdr.body_start >= active.len() - 1 {
-            continue;
+        if let Some(s_rem) = ftr.needs_entry_eq {
+            if !entry_reg_equals_exec(cfg, seeds, b, s_rem, wave64) {
+                continue;
+            }
         }
-        let raw_body = &active[hdr.body_start..active.len() - 1];
+        let raw_body = &active[hdr.body_start..ftr.body_end];
 
-        let rfl_sgprs: HashSet<u64> = hdr.rfls.iter().map(|&(s, _)| s).collect();
         let mut header_forbidden = hdr.header_temps.clone();
+        header_forbidden.extend(&ftr.extra_temps);
         header_forbidden.extend(&rfl_sgprs);
         let out_live = live_in[fallthrough];
         let (body, stripped_exec_saves) = strip_noop_exec_save_restore(cfg, raw_body, seeds, wave64, &header_forbidden, out_live);
@@ -829,16 +1139,15 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
         let mut tainted: HashSet<u64> = rfl_sgprs.clone();
         let mut scc_defined_in_body = false;
         let mut clobbered: HashSet<u64> = hdr.header_temps.clone();
+        clobbered.extend(&ftr.extra_temps);
         clobbered.extend(&rfl_sgprs);
         clobbered.extend(&stripped_exec_saves);
         clobbered.insert(SCC_REG);
         let mut vgprs_written_in_body: HashSet<u64> = HashSet::new();
-        // Registers still holding unread header-temp values (cleared if overwritten in body).
+        // Registers still holding unread header-temp / `s_rem` values (cleared if overwritten in body).
         let mut live_header_temps: HashSet<u64> = hdr.header_temps.clone();
-        let mut protected_footer: HashSet<u64> = reg_span(hdr.iter_reg, mask_w).collect();
-        if footer_uses_mask {
-            protected_footer.extend(reg_span(hdr.mask_reg, mask_w));
-        }
+        live_header_temps.extend(&ftr.extra_temps);
+        let protected_footer = ftr.protected;
 
         let mut has_mem_read = false;
         let mut body_ok = true;
@@ -1078,7 +1387,7 @@ fn merge_trivial_jumps(cfg: &mut Cfg, touched: &mut HashSet<usize>, no_merge_pc:
 /// returning per-PC `(sgpr, vgpr)` seeds to inject right before each collapsed body's first
 /// instruction. `no_merge_pc` pins a block boundary (such as split-Wave64 `gs_start`) that
 /// `merge_trivial_jumps` must not merge across.
-pub fn collapse(cfg: &mut Cfg, wave64: bool, split: bool, no_merge_pc: Option<u64>) -> WaterfallSeeds {
+pub fn collapse(cfg: &mut Cfg, wave64: bool, _split: bool, no_merge_pc: Option<u64>) -> WaterfallSeeds {
     #[cfg(test)]
     if NO_WATERFALL_COLLAPSE.with(|c| c.get()) {
         return BTreeMap::new();
@@ -1089,7 +1398,7 @@ pub fn collapse(cfg: &mut Cfg, wave64: bool, split: bool, no_merge_pc: Option<u6
     let mut seeds = BTreeMap::new();
     // Fixed-point over loop nesting depth (capped at 4 passes).
     for _ in 0..4 {
-        let mut collapsed = collapse_self_loops_once(cfg, &mut seeds, wave64, split);
+        let mut collapsed = collapse_self_loops_once(cfg, &mut seeds, wave64);
         if collapsed.is_empty() {
             break;
         }
@@ -1973,6 +2282,565 @@ mod tests {
             for l in 0..32usize {
                 assert_eq!(r_compact.vgpr[l][10], r_plain.vgpr[l][10], "compact vs plain v10 path={sel_path} lane={l}");
             }
+        }
+    }
+
+    #[test]
+    fn collapses_vcmpx_idiom_v1_and_v2_wave32_and_wave64() {
+        use super::super::{kernel, validate};
+        use crate::gpu::recomp::PsInterface;
+
+        // 1. Idiom V1: `s_mov s_iter, exec` in header + `v_cmpx_eq_u32` + 1-inst `s_andn2 exec, s_iter, exec`.
+        let mut c_v1 = Vec::new();
+        c_v1.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        let lp = c_v1.len();
+        c_v1.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 126)]));
+        c_v1.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c_v1.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        let body_pc = c_v1.len() as u64;
+        c_v1.extend(enc("S_LOAD_DWORDX8", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c_v1.extend(enc("IMAGE_SAMPLE_LZ", "ENC_MIMG", &[
+            ("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 2), ("DMASK", 0xF), ("DIM", 1),
+        ]));
+        c_v1.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+        let bp = c_v1.len();
+        let rel = ((lp as isize) - ((bp + 4) as isize)) / 4;
+        c_v1.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel as i16) as u16 as u64)]));
+        c_v1.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c_v1.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg = Cfg::build(&c_v1).unwrap();
+        let seeds = collapse(&mut cfg, false, false, None);
+        assert_eq!(seeds.get(&body_pc), Some(&vec![(12, 4)]), "Idiom V1 V_CMPX should collapse");
+        assert!(cfg.headers.is_empty());
+
+        // 2. Idiom V2 Form 2a (`s_andn2 s_rem, s_rem, exec; s_mov exec, s_rem`) across a Wave32 PS
+        //    with `s_wqm_b32`, transitive copy chain, and an `if/else` diamond before the loop!
+        let mut c_ps = Vec::new();
+        c_ps.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        c_ps.extend(enc("S_WQM_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]));
+        c_ps.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 126)]));
+        c_ps.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 31)])); // transitive s_rem = s31 = exec
+        // Diamond branch (`s_cbranch_scc1`) that does NOT modify s32 or exec.
+        let br_dia = c_ps.len();
+        c_ps.extend(enc("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0)]));
+        c_ps.extend(enc("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 256 + 4), ("VSRC1", 5)]));
+        let jmp_dia = c_ps.len();
+        c_ps.extend(enc("S_BRANCH", "ENC_SOPP", &[("SIMM16", 0)]));
+        let else_pc = c_ps.len();
+        let rel_else = ((else_pc as isize) - ((br_dia + 4) as isize)) / 4;
+        c_ps[br_dia..br_dia + 4].copy_from_slice(&enc("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", (rel_else as i16) as u16 as u64)]));
+        c_ps.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 256 + 5)]));
+        let join_pc = c_ps.len();
+        let rel_join = ((join_pc as isize) - ((jmp_dia + 4) as isize)) / 4;
+        c_ps[jmp_dia..jmp_dia + 4].copy_from_slice(&enc("S_BRANCH", "ENC_SOPP", &[("SIMM16", (rel_join as i16) as u16 as u64)]));
+        let lp = c_ps.len();
+        c_ps.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c_ps.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        c_ps.extend(enc("S_LOAD_DWORDX8", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c_ps.extend(enc("IMAGE_SAMPLE", "ENC_MIMG", &[
+            ("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 2), ("DMASK", 0xF), ("DIM", 1),
+        ]));
+        c_ps.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 32), ("SSRC0", 32), ("SSRC1", 126)]));
+        c_ps.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 32)]));
+        let bp = c_ps.len();
+        let rel = ((lp as isize) - ((bp + 4) as isize)) / 4;
+        c_ps.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel as i16) as u16 as u64)]));
+        c_ps.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c_ps.extend(enc("EXP", "ENC_EXP", &[
+            ("EN", 0xF), ("TGT", 0), ("COMPR", 0), ("DONE", 1), ("VM", 1),
+            ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13),
+        ]));
+        c_ps.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let ko = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let k = kernel::translate_pixel(&c_ps, ko, &PsInterface::default()).expect("translate Wave32 PS V_CMPX waterfall");
+        validate::validate(&k.dxil).expect("validate Wave32 PS V_CMPX waterfall");
+        let dis = validate::disassemble(&k.dxil).expect("disasm Wave32 PS V_CMPX waterfall");
+        assert!(dis.contains("createHandleFromHeap"), "expected bindless heap handle:\n{dis}");
+        assert!(dis.contains("dx.op.sample.f32("), "expected implicit-LOD sample:\n{dis}");
+        assert!(!dis.contains("dx.op.waveReadLaneAt"), "collapsed V_CMPX PS must not emit waveReadLaneAt:\n{dis}");
+        assert!(!dis.contains("dx.op.waveActiveBallot"), "collapsed V_CMPX PS must drop waveActiveBallot:\n{dis}");
+        assert!(!dis.contains("dx.op.quadReadLaneAt"), "collapsed V_CMPX PS must drop quadReadLaneAt:\n{dis}");
+        assert!(!dis.contains("dx.op.quadOp"), "collapsed V_CMPX PS must drop quadOp:\n{dis}");
+
+        // 3. Wave64 Idiom V2 Form 2b (`s_andn2_b64 exec, s_rem, exec; s_mov_b64 s_rem, exec`)
+        //    with `V_CMPX_EQ_U64` + multi-dword `V_CMPX_EQ_U32`.
+        let mut c_w64 = Vec::new();
+        c_w64.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        c_w64.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 30)]));
+        c_w64.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        let lp64 = c_w64.len();
+        c_w64.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 4)]));
+        c_w64.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 256 + 5)]));
+        c_w64.extend(enc("V_CMPX_EQ_U64", "ENC_VOPC", &[("SRC0", 8), ("VSRC1", 4)]));
+        c_w64.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 256 + 6)]));
+        c_w64.extend(enc("V_CMPX_EQ_U32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 256 + 6), ("SRC1", 10)]));
+        let b64_pc = c_w64.len() as u64;
+        c_w64.extend(enc("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 12), ("ADDR", 0), ("SADDR", 8), ("OFFSET", 0)]));
+        c_w64.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 10), ("OFFSET", 0)]));
+        c_w64.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 13), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+        c_w64.extend(enc("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 32), ("SSRC1", 126)]));
+        c_w64.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]));
+        let bp64 = c_w64.len();
+        let rel64 = ((lp64 as isize) - ((bp64 + 4) as isize)) / 4;
+        c_w64.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel64 as i16) as u16 as u64)]));
+        c_w64.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c_w64.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg64 = Cfg::build(&c_w64).unwrap();
+        let seeds64 = collapse(&mut cfg64, true, false, None);
+        assert_eq!(seeds64.get(&b64_pc), Some(&vec![(8, 4), (9, 5), (10, 6)]), "Wave64 V_CMPX_EQ_U64 + VOP3 V_CMPX_EQ_U32 Form 2b should collapse");
+        assert!(cfg64.headers.is_empty());
+    }
+
+    #[test]
+    fn refuses_unsafe_vcmpx_waterfalls() {
+        let build_v2 = |pre: Vec<u8>, body_extra: Vec<u8>, post_extra: Vec<u8>| {
+            let mut code = Vec::new();
+            code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+            code.extend(pre);
+            let lp = code.len();
+            code.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+            code.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+            code.extend(body_extra);
+            code.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+            code.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+            code.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 32), ("SSRC0", 32), ("SSRC1", 126)]));
+            code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 32)]));
+            let bp = code.len();
+            let rel = ((lp as isize) - ((bp + 4) as isize)) / 4;
+            code.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel as i16) as u16 as u64)]));
+            code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+            code.extend(post_extra);
+            code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+            code
+        };
+
+        // Sanity positive baseline: `s_mov s32, exec` collapses.
+        let ok = build_v2(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]), Vec::new(), Vec::new());
+        let mut cfg = Cfg::build(&ok).unwrap();
+        assert!(!collapse(&mut cfg, false, false, None).is_empty(), "baseline V2 should collapse");
+
+        // (1) Missing `s_rem = exec` initialization.
+        let c1 = build_v2(Vec::new(), Vec::new(), Vec::new());
+        let mut cfg = Cfg::build(&c1).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse when s_rem not proven equal to exec");
+
+        // (2) `s_rem` clobbered by `s_cmov_b32` after `s_mov s32, exec`.
+        let mut pre2 = enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]);
+        pre2.extend(enc("S_CMOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 128)]));
+        let c2 = build_v2(pre2, Vec::new(), Vec::new());
+        let mut cfg = Cfg::build(&c2).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse when s_cmov may modify s_rem");
+
+        // (2b) `s_movreld_b32` (indirect SGPR write via M0) after `s_mov s32, exec`.
+        let mut pre2b = enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]);
+        pre2b.extend(enc("S_MOVRELD_B32", "ENC_SOP1", &[("SDST", 20), ("SSRC0", 128)]));
+        let c2b = build_v2(pre2b, Vec::new(), Vec::new());
+        let mut cfg = Cfg::build(&c2b).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse when s_movreld may clobber s_rem");
+
+        // (3) `exec` narrowed by `v_cmpx_eq_u32` after `s_mov s32, exec`.
+        let mut pre3 = enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]);
+        pre3.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 6)]));
+        let c3 = build_v2(pre3, Vec::new(), Vec::new());
+        let mut cfg = Cfg::build(&c3).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse when exec changes after s_mov s_rem, exec");
+
+        // (4) `s_rem` initialized on only ONE of two diamond predecessors.
+        let mut c4 = Vec::new();
+        c4.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        let br4 = c4.len();
+        c4.extend(enc("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0)]));
+        c4.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]));
+        let lp4 = c4.len();
+        let rel4 = ((lp4 as isize) - ((br4 + 4) as isize)) / 4;
+        c4[br4..br4 + 4].copy_from_slice(&enc("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", (rel4 as i16) as u16 as u64)]));
+        c4.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c4.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        c4.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c4.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+        c4.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 32), ("SSRC0", 32), ("SSRC1", 126)]));
+        c4.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 32)]));
+        let bp4 = c4.len();
+        let rel_l4 = ((lp4 as isize) - ((bp4 + 4) as isize)) / 4;
+        c4.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel_l4 as i16) as u16 as u64)]));
+        c4.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c4.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg = Cfg::build(&c4).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse when s_rem = exec holds on only one predecessor");
+
+        // (5) `s_rem` live out at fallthrough.
+        let c5 = build_v2(
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]),
+            Vec::new(),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 15), ("SRC0", 32)]),
+        );
+        let mut cfg = Cfg::build(&c5).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse when s_rem is live out");
+
+        // (6) Body reads `s_rem` or overwrites `s_rem`.
+        let c6a = build_v2(
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 15), ("SRC0", 32)]),
+            Vec::new(),
+        );
+        let mut cfg = Cfg::build(&c6a).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse when body reads s_rem");
+        let c6b = build_v2(
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]),
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 128)]),
+            Vec::new(),
+        );
+        let mut cfg = Cfg::build(&c6b).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse when body writes s_rem");
+
+        // (7) `s_mov s_iter, exec` AFTER `v_cmpx_eq_u32` (invalid Idiom V1).
+        let mut c7 = Vec::new();
+        c7.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        let lp7 = c7.len();
+        c7.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c7.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        c7.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 126)]));
+        c7.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c7.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+        c7.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+        let bp7 = c7.len();
+        let rel7 = ((lp7 as isize) - ((bp7 + 4) as isize)) / 4;
+        c7.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel7 as i16) as u16 as u64)]));
+        c7.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c7.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg = Cfg::build(&c7).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse s_mov s_iter, exec after v_cmpx");
+
+        // (7b) `s_mov s_iter, exec` BETWEEN two `v_cmpx_eq_u32` compares (invalid Idiom V1:
+        //      saves already-narrowed EXEC after first `v_cmpx`, then second `v_cmpx` finishes header).
+        let mut c7b = Vec::new();
+        c7b.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        let lp7b = c7b.len();
+        c7b.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c7b.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        c7b.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 126)]));
+        c7b.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 13), ("SRC0", 256 + 5)]));
+        c7b.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 13), ("VSRC1", 5)]));
+        c7b.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c7b.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+        c7b.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+        let bp7b = c7b.len();
+        let rel7b = ((lp7b as isize) - ((bp7b + 4) as isize)) / 4;
+        c7b.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel7b as i16) as u16 as u64)]));
+        c7b.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c7b.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg = Cfg::build(&c7b).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse s_mov s_iter, exec between two v_cmpx compares");
+
+        // (8) Loop at shader entry block (even with an external backedge setting s_rem = exec).
+        let mut c8 = Vec::new();
+        c8.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c8.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        c8.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c8.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+        c8.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 32), ("SSRC0", 32), ("SSRC1", 126)]));
+        c8.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 32)]));
+        let bp8 = c8.len();
+        let rel8 = (0isize - ((bp8 + 4) as isize)) / 4;
+        c8.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel8 as i16) as u16 as u64)]));
+        c8.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c8.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]));
+        let back8 = c8.len();
+        let rel_back8 = (0isize - ((back8 + 4) as isize)) / 4;
+        c8.extend(enc("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", (rel_back8 as i16) as u16 as u64)]));
+        c8.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg = Cfg::build(&c8).unwrap();
+        assert!(collapse(&mut cfg, false, false, None).is_empty(), "must refuse V2 loop at shader entry block");
+
+        // (9) Wave64 partial overlap in `entry_reg_equals_exec` (`s[10:11]` vs `s[11:12]`).
+        let mut c9 = Vec::new();
+        c9.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        c9.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 11), ("SSRC0", 20)]));
+        c9.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 20)])); // clobbers s11!
+        c9.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 10)]));
+        c9.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 11)])); // exec = (s11=s21, s12=s21) != s[20:21]!
+        let lp9 = c9.len();
+        c9.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c9.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        c9.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c9.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+        c9.extend(enc("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 32), ("SSRC0", 32), ("SSRC1", 126)]));
+        c9.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 32)]));
+        let bp9 = c9.len();
+        let rel9 = ((lp9 as isize) - ((bp9 + 4) as isize)) / 4;
+        c9.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel9 as i16) as u16 as u64)]));
+        c9.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c9.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg = Cfg::build(&c9).unwrap();
+        assert!(collapse(&mut cfg, true, false, None).is_empty(), "must refuse Wave64 overlapping s[10:11]/s[11:12] copy chain");
+
+        // (9b) Wave64 partial overlap on `dst == exec_cur` (`s[11:12]` clobbers `s11` of `s[10:11]`).
+        let mut c9b = Vec::new();
+        c9b.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        c9b.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 20)]));
+        c9b.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 11), ("SSRC0", 20)])); // clobbers s11!
+        c9b.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 10)]));
+        c9b.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 11)]));
+        let lp9b = c9b.len();
+        c9b.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c9b.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        c9b.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c9b.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+        c9b.extend(enc("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 32), ("SSRC0", 32), ("SSRC1", 126)]));
+        c9b.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 32)]));
+        let bp9b = c9b.len();
+        let rel9b = ((lp9b as isize) - ((bp9b + 4) as isize)) / 4;
+        c9b.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel9b as i16) as u16 as u64)]));
+        c9b.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c9b.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg = Cfg::build(&c9b).unwrap();
+        assert!(collapse(&mut cfg, true, false, None).is_empty(), "must refuse Wave64 overlapping exec_cur copy chain");
+
+        // (9c) Wave64 partial-overlap clobber of `s_rem` high half (`s[33:34]` overwrites `s33`).
+        let mut c9c = Vec::new();
+        c9c.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        c9c.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 126)]));
+        c9c.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 33), ("SSRC0", 20)])); // clobbers s33!
+        let lp9c = c9c.len();
+        c9c.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        c9c.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        c9c.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        c9c.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128)]));
+        c9c.extend(enc("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 32), ("SSRC0", 32), ("SSRC1", 126)]));
+        c9c.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 32)]));
+        let bp9c = c9c.len();
+        let rel9c = ((lp9c as isize) - ((bp9c + 4) as isize)) / 4;
+        c9c.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel9c as i16) as u16 as u64)]));
+        c9c.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        c9c.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let mut cfg = Cfg::build(&c9c).unwrap();
+        assert!(collapse(&mut cfg, true, false, None).is_empty(), "must refuse Wave64 partial clobber of s_rem high half");
+    }
+
+    /// Live RTX GPU differential proof for all three `V_CMPX` waterfall idioms (Idiom V1,
+    /// Idiom V2 Form 2a with transitive `s_mov` copy chain, and Idiom V2 Form 2b) executed
+    /// back-to-back with inactive lanes and divergent per-lane bindless `V#` descriptors.
+    #[test]
+    fn gpu_collapsed_vcmpx_waterfalls_match_uncollapsed() {
+        use super::super::{kernel, validate};
+        use crate::gpu::recomp::runner;
+
+        let mut code = Vec::new();
+        code.extend(enc("V_CMP_NE_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 6)]));
+        code.extend(enc("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 28), ("SSRC0", 106)]));
+
+        // Loop 1 (Idiom V1): `s_mov s31, exec` in header + `v_cmpx_eq_u32` + `s_andn2 exec, s31, exec` -> `v10`.
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        let lp1 = code.len();
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 126)]));
+        code.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 4)]));
+        code.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 4)]));
+        code.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        code.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[
+            ("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("OFFEN", 1),
+        ]));
+        code.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+        let bp1 = code.len();
+        let rel1 = ((lp1 as isize) - ((bp1 + 4) as isize)) / 4;
+        code.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel1 as i16) as u16 as u64)]));
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+
+        // Loop 2 (Idiom V2 Form 2a): transitive `s_mov s32, s30` (where `exec = s30`) +
+        // `v_cmpx_eq_u32` + `s_andn2 s32, s32, exec; s_mov exec, s32` -> `v11`.
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 30)]));
+        let lp2 = code.len();
+        code.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 5)]));
+        code.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 5)]));
+        code.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        code.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[
+            ("VDATA", 11), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("OFFEN", 1),
+        ]));
+        code.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 32), ("SSRC0", 32), ("SSRC1", 126)]));
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 32)]));
+        let bp2 = code.len();
+        let rel2 = ((lp2 as isize) - ((bp2 + 4) as isize)) / 4;
+        code.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel2 as i16) as u16 as u64)]));
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+
+        // Loop 3 (Idiom V2 Form 2b): `s_mov s33, exec` + `v_cmpx_eq_u32` +
+        // `s_andn2 exec, s33, exec; s_mov s33, exec` -> `v12`.
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 33), ("SSRC0", 126)]));
+        let lp3 = code.len();
+        code.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 7)]));
+        code.extend(enc("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 7)]));
+        code.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("SOFFSET", 12), ("OFFSET", 0)]));
+        code.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[
+            ("VDATA", 12), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("OFFEN", 1),
+        ]));
+        code.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 33), ("SSRC1", 126)]));
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 33), ("SSRC0", 126)]));
+        let bp3 = code.len();
+        let rel3 = ((lp3 as isize) - ((bp3 + 4) as isize)) / 4;
+        code.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel3 as i16) as u16 as u64)]));
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 28)]));
+        code.extend(enc_lit("S_MOV_B32", "ENC_SOP1", &[("SDST", 106), ("SSRC0", 255)], 0));
+        code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let ko = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let dxil_fast = kernel::translate(&code, ko).expect("translate collapsed V_CMPX waterfalls");
+        validate::validate(&dxil_fast).expect("validate collapsed V_CMPX waterfalls");
+        let dis_fast = validate::disassemble(&dxil_fast).expect("disasm collapsed V_CMPX waterfalls");
+        assert!(!dis_fast.contains("dx.op.waveReadLaneAt"), "all 3 V_CMPX waterfalls must collapse:\n{dis_fast}");
+
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                NO_WATERFALL_COLLAPSE.with(|c| c.set(false));
+            }
+        }
+        NO_WATERFALL_COLLAPSE.with(|c| c.set(true));
+        let _guard = ResetFlag;
+        let dxil_ref = kernel::translate(&code, ko).expect("translate uncollapsed V_CMPX waterfalls");
+        drop(_guard);
+        validate::validate(&dxil_ref).expect("validate uncollapsed V_CMPX waterfalls");
+        let dis_ref = validate::disassemble(&dxil_ref).expect("disasm uncollapsed V_CMPX waterfalls");
+        assert_eq!(
+            dis_ref.matches("call i32 @dx.op.waveReadLaneAt.i32(").count(),
+            3,
+            "uncollapsed reference must keep all 3 V_CMPX loops:\n{dis_ref}"
+        );
+
+        if !matches!(runner::wave32_supported(), Ok(true)) {
+            runner::skip_test("no wave32");
+            return;
+        }
+
+        let mut mem = vec![0u32; 0x100];
+        for k in 0..8u32 {
+            let desc_dw = (k * 4) as usize;
+            let buf_base = 0x100u32 + k * 0x40;
+            mem[desc_dw] = buf_base;
+            mem[desc_dw + 2] = 64;
+            for w in 0..16u32 {
+                mem[(buf_base / 4 + w) as usize] = 0xE000_0000 | (k << 8) | w;
+            }
+        }
+
+        let mut st = runner::KernelState::default();
+        for l in 0..32usize {
+            let active = (l % 6) != 2;
+            st.vgpr[l][6] = u32::from(active);
+            st.vgpr[l][0] = ((l % 16) as u32) * 4;
+            st.vgpr[l][4] = if active { ((l % 8) as u32) * 16 } else { 0xDEAD_0000 };
+            st.vgpr[l][5] = if active { (((l * 3 + 1) % 8) as u32) * 16 } else { 0xBEEF_0000 };
+            st.vgpr[l][7] = if active { (((l * 5 + 3) % 8) as u32) * 16 } else { 0xCAFE_0000 };
+            st.vgpr[l][10] = 0x1010_0000 + l as u32;
+            st.vgpr[l][11] = 0x2020_0000 + l as u32;
+            st.vgpr[l][12] = 0x3030_0000 + l as u32;
+        }
+
+        let r_fast = runner::run(&dxil_fast, &st, &mem).expect("GPU run collapsed V_CMPX waterfalls");
+        let r_ref = runner::run(&dxil_ref, &st, &mem).expect("GPU run uncollapsed V_CMPX waterfalls");
+        for l in 0..32usize {
+            let active = (l % 6) != 2;
+            let w = (l % 16) as u32;
+            let w10 = if active { 0xE000_0000 | (((l % 8) as u32) << 8) | w } else { 0x1010_0000 + l as u32 };
+            let w11 = if active { 0xE000_0000 | ((((l * 3 + 1) % 8) as u32) << 8) | w } else { 0x2020_0000 + l as u32 };
+            let w12 = if active { 0xE000_0000 | ((((l * 5 + 3) % 8) as u32) << 8) | w } else { 0x3030_0000 + l as u32 };
+            assert_eq!(r_fast.vgpr[l][10], w10, "V1 v10 lane {l}");
+            assert_eq!(r_fast.vgpr[l][11], w11, "V2a v11 lane {l}");
+            assert_eq!(r_fast.vgpr[l][12], w12, "V2b v12 lane {l}");
+            assert_eq!(r_fast.vgpr[l][10], r_ref.vgpr[l][10], "fast vs ref V1 lane {l}");
+            assert_eq!(r_fast.vgpr[l][11], r_ref.vgpr[l][11], "fast vs ref V2a lane {l}");
+            assert_eq!(r_fast.vgpr[l][12], r_ref.vgpr[l][12], "fast vs ref V2b lane {l}");
+        }
+    }
+
+    #[test]
+    fn collapsed_waterfall_smem_forces_nonuniform_heap_handles() {
+        use super::super::{kernel, validate};
+        use crate::gpu::recomp::{HEAP_FLAT, HEAP_WINDOWS};
+
+        struct ResetFlag(bool);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                NO_WATERFALL_COLLAPSE.with(|c| c.set(self.0));
+            }
+        }
+
+        let build = |smem_op: &str, sbase: u64| -> Vec<u8> {
+            let mut code = Vec::new();
+            code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+            let lp = code.len();
+            code.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 0)]));
+            code.extend(enc("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 0)]));
+            code.extend(enc("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 106)]));
+            code.extend(enc(
+                smem_op,
+                "ENC_SMEM",
+                &[("SDATA", 16), ("SBASE", sbase), ("SOFFSET", 12), ("OFFSET", 0)],
+            ));
+            code.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 16)]));
+            code.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+            let bp = code.len();
+            let rel = ((lp as isize) - ((bp + 4) as isize)) / 4;
+            code.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel as i16) as u16 as u64)]));
+            code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+            code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+            code
+        };
+
+        let s_load_code = build("S_LOAD_DWORD", 1);
+        let s_buf_code = build("S_BUFFER_LOAD_DWORD", 0);
+        let _unif = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(true);
+
+        let count_handles = |dis: &str| -> (usize, usize) {
+            let nonunif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 true)"))
+                .count();
+            let unif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 false)"))
+                .count();
+            (nonunif, unif)
+        };
+
+        for (label, code, mem_windows) in [
+            ("s_load_flat", &s_load_code, 4 | HEAP_WINDOWS | HEAP_FLAT),
+            ("s_load_guarded", &s_load_code, 4 | HEAP_WINDOWS),
+            ("s_buffer_load_flat", &s_buf_code, 4 | HEAP_WINDOWS | HEAP_FLAT),
+            ("s_buffer_load_guarded", &s_buf_code, 4 | HEAP_WINDOWS),
+        ] {
+            let ko = kernel::KernelOptions { wave64: false, split: false, mem_windows, sampler_base: 0 };
+
+            let prev = NO_WATERFALL_COLLAPSE.with(|c| c.replace(false));
+            let _reset_c = ResetFlag(prev);
+            let dxil_collapsed = kernel::translate(code, ko).expect("translate collapsed SMEM waterfall");
+            drop(_reset_c);
+            validate::validate(&dxil_collapsed).expect("validate collapsed SMEM waterfall");
+            let dis_collapsed = validate::disassemble(&dxil_collapsed).expect("disasm collapsed SMEM waterfall");
+            assert!(
+                !dis_collapsed.contains("dx.op.waveReadLaneAt"),
+                "{label}: expected waterfall loop to collapse:\n{dis_collapsed}"
+            );
+            let (nonunif_c, unif_c) = count_handles(&dis_collapsed);
+            assert!(
+                nonunif_c >= 1 && unif_c == 0,
+                "{label}: collapsed waterfall SMEM must force nonUniform=true (nonunif={nonunif_c}, unif={unif_c}):\n{dis_collapsed}"
+            );
+
+            let prev = NO_WATERFALL_COLLAPSE.with(|c| c.replace(true));
+            let _reset_r = ResetFlag(prev);
+            let dxil_ref = kernel::translate(code, ko).expect("translate uncollapsed SMEM waterfall");
+            drop(_reset_r);
+            validate::validate(&dxil_ref).expect("validate uncollapsed SMEM waterfall");
+            let dis_ref = validate::disassemble(&dxil_ref).expect("disasm uncollapsed SMEM waterfall");
+            assert!(
+                dis_ref.contains("dx.op.waveReadLaneAt"),
+                "{label}: uncollapsed reference must keep waterfall loop:\n{dis_ref}"
+            );
+            let (nonunif_r, unif_r) = count_handles(&dis_ref);
+            assert!(
+                unif_r >= 1 && nonunif_r == 0,
+                "{label}: uncollapsed SMEM should keep uniform heap handle (nonunif={nonunif_r}, unif={unif_r}):\n{dis_ref}"
+            );
         }
     }
 }
