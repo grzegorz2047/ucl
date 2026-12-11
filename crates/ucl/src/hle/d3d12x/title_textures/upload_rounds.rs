@@ -281,6 +281,7 @@ pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, ti
                             size,
                             epoch_before,
                             mapped.unmapped_coarse,
+                            mapped.coarsest_tiles,
                         );
                     }
                     changed = with_fresh_levels(changed, &mapped.fresh, &d.tex);

@@ -129,26 +129,32 @@ pub(super) fn hot_runs_in_allocs(
             let end = base.saturating_add(size);
             let mut b = base & !(HOT_BLOCK - 1);
             while b < end {
-                match last_pushed {
-                    Some(prev) if b == prev => {}
-                    Some(prev) if b < prev => {
-                        unsorted = true;
-                        if h.known.binary_search(&b).is_err() {
-                            h.hot.insert(b, now);
+                if !unsorted {
+                    match last_pushed {
+                        Some(prev) if b == prev => {}
+                        Some(prev) if b < prev => {
+                            unsorted = true;
+                            if h.known.binary_search(&b).is_err() {
+                                h.hot.insert(b, now);
+                            }
+                            h.known_scratch.push(b);
                         }
-                        h.known_scratch.push(b);
-                        last_pushed = Some(b);
+                        _ => {
+                            while old_idx < h.known.len() && h.known[old_idx] < b {
+                                old_idx += 1;
+                            }
+                            if h.known.get(old_idx).copied() != Some(b) {
+                                h.hot.insert(b, now);
+                            }
+                            h.known_scratch.push(b);
+                            last_pushed = Some(b);
+                        }
                     }
-                    _ => {
-                        while old_idx < h.known.len() && h.known[old_idx] < b {
-                            old_idx += 1;
-                        }
-                        if h.known.get(old_idx).copied() != Some(b) {
-                            h.hot.insert(b, now);
-                        }
-                        h.known_scratch.push(b);
-                        last_pushed = Some(b);
+                } else {
+                    if h.known.binary_search(&b).is_err() {
+                        h.hot.insert(b, now);
                     }
+                    h.known_scratch.push(b);
                 }
                 match b.checked_add(HOT_BLOCK) {
                     Some(next) => b = next,
@@ -164,17 +170,27 @@ pub(super) fn hot_runs_in_allocs(
         h.ranges = Some(Arc::clone(ranges));
     }
     h.hot.retain(|_, t| now.saturating_duration_since(*t) < keep);
+    // `watch_ranges` always yields sorted ranges in production (zero-allocation fast path), but
+    // defend against unsorted callers so `range_cursor` can never skip ranges or underflow `hi - last.0`.
+    let sorted_ranges: std::borrow::Cow<'_, [(usize, usize)]> =
+        if ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+            std::borrow::Cow::Borrowed(ranges.as_slice())
+        } else {
+            let mut v = ranges.as_ref().clone();
+            v.sort_unstable();
+            std::borrow::Cow::Owned(v)
+        };
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut range_cursor = 0usize;
     for (&b, _) in h.hot.iter() {
         let b_end = b.saturating_add(HOT_BLOCK);
-        while range_cursor < ranges.len()
-            && ranges[range_cursor].0.saturating_add(ranges[range_cursor].1) <= b
+        while range_cursor < sorted_ranges.len()
+            && sorted_ranges[range_cursor].0.saturating_add(sorted_ranges[range_cursor].1) <= b
         {
             range_cursor += 1;
         }
         let mut j = range_cursor;
-        while let Some(&(base, size)) = ranges.get(j) {
+        while let Some(&(base, size)) = sorted_ranges.get(j) {
             if base >= b_end {
                 break;
             }
@@ -185,10 +201,11 @@ pub(super) fn hot_runs_in_allocs(
                     // across `WATCH_GAP`-split watched ranges in the same `VirtualAlloc` allocation:
                     // a call waits on the OS memory lock and costs more than walking a cold gap
                     Some(last)
-                        if lo.saturating_sub(last.0.saturating_add(last.1)) <= gap
+                        if lo >= last.0
+                            && lo.saturating_sub(last.0.saturating_add(last.1)) <= gap
                             && (last.0 >= base || same_alloc(alloc_regions, last.0, hi)) =>
                     {
-                        last.1 = hi - last.0;
+                        last.1 = last.1.max(hi - last.0);
                     }
                     _ => runs.push((lo, hi - lo)),
                 }
@@ -212,6 +229,16 @@ pub(super) fn hot_runs_in(
     hot_runs_in_allocs(h, ranges, &[], now, keep, gap)
 }
 
+/// Monotonically install a fresh `(res_gen, allocs)` snapshot into `h`: ignores any older
+/// `res_gen` produced by a slower concurrent reader while allowing same-generation refreshes
+/// (e.g., when `Uma::watch_regions()` changes driver watch segments under an unchanged `res_gen`).
+fn update_alloc_regions_monotonic(h: &mut HotBlocks, res_gen: u64, allocs: Vec<(usize, usize)>) {
+    if h.alloc_regions_gen.is_none_or(|cur| res_gen >= cur) {
+        h.alloc_regions_gen = Some(res_gen);
+        h.alloc_regions = allocs;
+    }
+}
+
 /// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
 /// write-watch call covers one allocation), and how many blocks are hot.
 pub(super) fn hot_runs(ranges: &Arc<Vec<(usize, usize)>>, now: std::time::Instant) -> (Vec<(usize, usize)>, usize) {
@@ -232,14 +259,16 @@ pub(super) fn hot_runs(ranges: &Arc<Vec<(usize, usize)>>, now: std::time::Instan
         }
     }
     // Fetch underlying allocation bounds strictly outside `HOT.lock()` so `HOT` stays a leaf lock.
+    // `Uma::watch_regions()` already incorporates any per-window driver watch segments.
     let mut allocs = crate::gpu::uma::get().map_or_else(Vec::new, |u| u.watch_regions());
     allocs.extend(crate::hle::kernelx::graphics_reservations());
     allocs.sort_unstable();
     let mut g = HOT.lock().unwrap();
     let h = g.get_or_insert_with(HotBlocks::default);
-    h.alloc_regions_gen = Some(res_gen);
-    let out = hot_runs_in_allocs(h, ranges, &allocs, now, keep, gap);
-    h.alloc_regions = allocs;
+    update_alloc_regions_monotonic(h, res_gen, allocs);
+    let active = std::mem::take(&mut h.alloc_regions);
+    let out = hot_runs_in_allocs(h, ranges, &active, now, keep, gap);
+    h.alloc_regions = active;
     out
 }
 
@@ -403,6 +432,7 @@ mod hot_alloc_coalesce_tests {
     fn known_block_diff_marks_only_new_blocks_hot_without_missing_unsorted_ranges() {
         let m = 1usize << 20;
         let t0 = std::time::Instant::now();
+        let t_mid = t0 + std::time::Duration::from_millis(500); // t0 blocks still hot
         let t1 = t0 + std::time::Duration::from_secs(2); // expires t0 blocks (keep = 1.5 s)
         let keep = std::time::Duration::from_millis(1500);
         let mut hb = HotBlocks::default();
@@ -411,11 +441,47 @@ mod hot_alloc_coalesce_tests {
         let (_, n1) = hot_runs_in_allocs(&mut hb, &r1, &[(100 * m, 64 * m)], t0, keep, 64 * m);
         assert_eq!(n1, 2);
 
-        // Add new block 106M (and pass unsorted order to exercise the fallback sort/dedup path).
+        // Unsorted ranges with BOTH old still-hot blocks (100M, 102M) and a new block (106M):
+        // must keep 100M & 102M timestamps at t0 (NOT refresh 102M via stale old_idx!) and must
+        // cover ALL three blocks via sorted `range_cursor` without dropping (100M, 4M).
         let r2 = Arc::new(vec![(106 * m, 2 * m), (100 * m, 4 * m)]);
-        let (runs2, n2) = hot_runs_in_allocs(&mut hb, &r2, &[(100 * m, 64 * m)], t1, keep, 64 * m);
-        // Old blocks 100M and 102M expired at t1; ONLY newly added block 106M starts hot!
-        assert_eq!(n2, 1);
-        assert_eq!(runs2, vec![(106 * m, 2 * m)]);
+        let (runs_mid, n_mid) = hot_runs_in_allocs(&mut hb, &r2, &[(100 * m, 64 * m)], t_mid, keep, 0);
+        assert_eq!(n_mid, 3);
+        assert_eq!(runs_mid, vec![(100 * m, 4 * m), (106 * m, 2 * m)]);
+        assert_eq!(hb.hot.get(&(100 * m)), Some(&t0));
+        assert_eq!(hb.hot.get(&(102 * m)), Some(&t0));
+        assert_eq!(hb.hot.get(&(106 * m)), Some(&t_mid));
+
+        // Now advance past t0 + keep (at t1 = t0 + 2s, t_mid + 1.5s == t1 so t_mid expires too;
+        // check with an unsorted r3 at t1 that adds 110M while old blocks 100M, 102M, 106M expire).
+        let r3 = Arc::new(vec![(110 * m, 2 * m), (100 * m, 4 * m), (106 * m, 2 * m)]);
+        let (runs3, n3) = hot_runs_in_allocs(&mut hb, &r3, &[(100 * m, 64 * m)], t1, keep, 64 * m);
+        assert_eq!(n3, 1);
+        assert_eq!(runs3, vec![(110 * m, 2 * m)]);
+        assert_eq!(hb.known, vec![100 * m, 102 * m, 106 * m, 110 * m]);
+    }
+
+    #[test]
+    fn alloc_regions_monotonic_guard_rejects_stale_generation_overwrite() {
+        let m = 1usize << 20;
+        let mut hb = HotBlocks::default();
+        update_alloc_regions_monotonic(&mut hb, 5, vec![(100 * m, 64 * m)]);
+        assert_eq!(hb.alloc_regions_gen, Some(5));
+        assert_eq!(hb.alloc_regions, vec![(100 * m, 64 * m)]);
+
+        // Newer generation replaces snapshot.
+        update_alloc_regions_monotonic(&mut hb, 7, vec![(100 * m, 64 * m), (200 * m, 64 * m)]);
+        assert_eq!(hb.alloc_regions_gen, Some(7));
+        assert_eq!(hb.alloc_regions.len(), 2);
+
+        // Stale generation (6 < 7) must NOT clobber newer snapshot.
+        update_alloc_regions_monotonic(&mut hb, 6, vec![(100 * m, 64 * m)]);
+        assert_eq!(hb.alloc_regions_gen, Some(7));
+        assert_eq!(hb.alloc_regions.len(), 2);
+
+        // Same generation (7 == 7) refreshes watch segments cleanly.
+        update_alloc_regions_monotonic(&mut hb, 7, vec![(100 * m, 32 * m), (132 * m, 32 * m), (200 * m, 64 * m)]);
+        assert_eq!(hb.alloc_regions_gen, Some(7));
+        assert_eq!(hb.alloc_regions.len(), 3);
     }
 }

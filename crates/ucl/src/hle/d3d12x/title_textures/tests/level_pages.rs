@@ -849,22 +849,42 @@ fn unmapped_coarse_texture_drains_on_single_free_tile_ahead_of_large_partial() {
     clear_pending_level_retries_for_test();
     let epoch = super::super::super::vram::local_budget_reclaim_open_epoch();
 
-    // Queue a large partial texture (coarse already resident) and a large coarsest-unmapped
-    // texture (`unmapped_coarse == true`, solid black until its packed tail maps).
+    // Queue a large partial texture (coarse already resident), a 6-tile whole-resource cubemap
+    // (`unmapped_coarse == true, coarsest_tiles == 6`), and a 1-tile packed-tail mipmapped texture.
     let partial_res = 0xFACE_0001usize;
-    let black_res = 0xFACE_0002usize;
-    note_level_map_refused_with_priority(partial_res, 1, 4 << 20, epoch, false);
+    let cube_res = 0xFACE_0002usize;
+    let black_res = 0xFACE_0003usize;
+    note_level_map_refused_with_priority(partial_res, 1, 4 << 20, epoch, false, 0);
     assert!(!has_small_pending_level_retries());
+    assert!(!has_small_pending_level_retries_fitting(1));
 
-    note_level_map_refused_with_priority(black_res, 2, 4 << 20, epoch, true);
+    // 6-tile cubemap requires 6 free tiles: fitting check must reject 1..5 free tiles so
+    // ucl-local-reclaim never loops on too-few free tiles.
+    note_level_map_refused_with_priority(cube_res, 2, 384 << 10, epoch, true, 6);
     assert!(has_small_pending_level_retries());
-    assert_eq!(pending_level_retries_len_for_test(), 2);
+    assert!(!has_small_pending_level_retries_fitting(1));
+    assert!(!has_small_pending_level_retries_fitting(5));
+    assert!(has_small_pending_level_retries_fitting(6));
+    assert_eq!(retry_small_pending_level_retries(1), 0);
+    assert!(is_level_retry_pending_for_test(cube_res));
 
-    // Even a single free tile recovers the coarsest-unmapped texture immediately while the large
-    // partial texture stays queued for a full budget-open edge.
+    // Adding a 1-tile packed-tail black texture lowers the lock-free min cost to 1 so a single
+    // free tile recovers `black_res` without touching `cube_res` or `partial_res`.
+    note_level_map_refused_with_priority(black_res, 3, 4 << 20, epoch, true, 1);
+    assert!(has_small_pending_level_retries_fitting(1));
+    assert_eq!(pending_level_retries_len_for_test(), 3);
+
     let _ = retry_small_pending_level_retries(1);
-    assert!(!has_small_pending_level_retries());
     assert!(!is_level_retry_pending_for_test(black_res));
+    assert!(is_level_retry_pending_for_test(cube_res));
+    assert!(is_level_retry_pending_for_test(partial_res));
+    assert!(!has_small_pending_level_retries_fitting(1));
+    assert!(has_small_pending_level_retries_fitting(6));
+
+    // Once 6 free tiles exist, `cube_res` drains cleanly while `partial_res` stays queued.
+    let _ = retry_small_pending_level_retries(6);
+    assert!(!has_small_pending_level_retries());
+    assert!(!is_level_retry_pending_for_test(cube_res));
     assert!(is_level_retry_pending_for_test(partial_res));
     assert_eq!(pending_level_retries_len_for_test(), 1);
 

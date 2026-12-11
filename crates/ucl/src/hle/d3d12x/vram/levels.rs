@@ -1753,13 +1753,15 @@ pub(super) unsafe fn level_tiling(dev: &ID3D12Device, res: &ID3D12Resource, mips
 }
 
 /// Result of [`map_levels_checked`]: the mip levels newly given pages, whether any requested,
-/// non-trimmed level group was refused by `UCL_LOCAL_BUDGET` / total residency ceilings, and
-/// whether zero mip groups remain mapped after refusal (`finest_mapped_mip() == None`).
+/// non-trimmed level group was refused by `UCL_LOCAL_BUDGET` / total residency ceilings, whether
+/// zero mip groups remain mapped after refusal (`finest_mapped_mip() == None`), and the exact tile
+/// count of the coarsest refused group needed to move past `finest_mapped_mip() == None`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::hle::d3d12x) struct MapLevelsOutcome {
     pub(in crate::hle::d3d12x) fresh: Vec<u32>,
     pub(in crate::hle::d3d12x) refused_budget: bool,
     pub(in crate::hle::d3d12x) unmapped_coarse: bool,
+    pub(in crate::hle::d3d12x) coarsest_tiles: usize,
 }
 
 /// The levels `levels` of `res` (None: all of them) get their pages if they have none yet: a
@@ -1788,9 +1790,9 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
     };
     let res = deferred_real.as_ref().unwrap_or(res);
     let key = res.as_raw() as usize;
-    let (fresh, refused_budget, unmapped_coarse, pending_prio) = {
+    let (fresh, refused_budget, unmapped_coarse, coarsest_tiles, pending_prio) = {
         let mut g = lock_pages();
-        let mut result: Option<(Vec<u32>, bool, bool, Option<(ID3D12Device, Vec<(ID3D12Heap, super::super::residency_priority::ResidencyTier)>)>)> = None;
+        let mut result: Option<(Vec<u32>, bool, bool, usize, Option<(ID3D12Device, Vec<(ID3D12Heap, super::super::residency_priority::ResidencyTier)>)>)> = None;
         for (&dev_key, pages) in g.iter_mut() {
             let Some(pages) = pages.as_mut() else { continue };
             let Some(t) = pages.targets.get_mut(&key) else { continue };
@@ -1806,12 +1808,12 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 }
             }
             if !t.mapped {
-                result = Some((Vec::new(), false, false, None));
+                result = Some((Vec::new(), false, false, 0, None));
                 break;
             }
             let (lv_gpu_written, todo) = {
                 let Some(lv) = t.levels.as_mut() else {
-                    result = Some((Vec::new(), false, false, None));
+                    result = Some((Vec::new(), false, false, 0, None));
                     break;
                 };
                 let mut wanted: Vec<usize> = match levels {
@@ -1864,7 +1866,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 (lv.gpu_written, todo)
             };
             if todo.is_empty() {
-                result = Some((Vec::new(), false, false, None));
+                result = Some((Vec::new(), false, false, 0, None));
                 break;
             }
             // Map coarsest mip groups first (packed mip tail -> coarse -> mip 0) so under tight
@@ -1876,18 +1878,20 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             let raw_va = pages.alias_meta.get(&key).map_or(va, |m| m.raw_va);
             let d = dev_key as *mut c_void;
             let Some(dev) = ID3D12Device::from_raw_borrowed(&d) else {
-                result = Some((Vec::new(), false, false, None));
+                result = Some((Vec::new(), false, false, 0, None));
                 break;
             };
             let evictable = !gpu_write && !lv_gpu_written && super::super::residency_priority::enabled();
             let mut fresh = Vec::new();
             let mut refused_budget = false;
+            let mut refused_group_tiles = 0usize;
             let mut target_gone = false;
             for (k, sub, first, n, levels) in todo {
                 let (used, used_extra) = match pages.bind_range_with_raw(dev, res, raw_va, va, console_bytes, total, sub, first as usize..(first + n) as usize, evictable) {
                     BindOutcome::Bound(used, used_extra) => (used, used_extra),
                     BindOutcome::RefusedBudget => {
                         refused_budget = true;
+                        refused_group_tiles = n as usize;
                         // `todo` is ordered coarsest -> finest; once a coarser mip hits local
                         // budget refusal, larger finer mips will also refuse, so break early to
                         // avoid hammering `local_budget::reserve` across the rest of the chain.
@@ -1926,6 +1930,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             }
             fresh.sort_unstable();
             let mut unmapped_coarse = false;
+            let mut coarsest_tiles = 0usize;
             if !target_gone {
                 if let Some(t) = pages.targets.get_mut(&key) {
                     if let Some(l) = t.levels.as_mut() {
@@ -1933,6 +1938,13 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                             let finest = l.finest_mapped_mip();
                             if refused_budget {
                                 unmapped_coarse = finest.is_none();
+                                if unmapped_coarse {
+                                    coarsest_tiles = if refused_group_tiles > 0 {
+                                        refused_group_tiles
+                                    } else {
+                                        l.groups.last().map_or(1, |g| g.2 as usize).max(1)
+                                    };
+                                }
                                 if let Some(fm) = finest {
                                     l.set_refused_min_mip(fm);
                                 }
@@ -1952,15 +1964,15 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             }
             let pending = pages.take_pending_priorities();
             let prio = (!pending.is_empty()).then(|| (dev.clone(), pending));
-            result = Some((fresh, refused_budget, unmapped_coarse, prio));
+            result = Some((fresh, refused_budget, unmapped_coarse, coarsest_tiles, prio));
             break;
         }
-        result.unwrap_or_else(|| (Vec::new(), false, false, None))
+        result.unwrap_or_else(|| (Vec::new(), false, false, 0, None))
     };
     if let Some((dev, pending)) = pending_prio {
         super::super::residency_priority::apply_heaps(&dev, &pending);
     }
-    MapLevelsOutcome { fresh, refused_budget, unmapped_coarse }
+    MapLevelsOutcome { fresh, refused_budget, unmapped_coarse, coarsest_tiles }
 }
 
 /// The levels `zero` of `res` hold no texels now: the title took the memory from under them, as
