@@ -10,6 +10,7 @@ static ALLOC: alloc_guard::Global = alloc_guard::GLOBAL;
 #[macro_use]
 pub mod log;
 pub mod alloc_guard;
+pub mod child_job;
 pub mod manifest;
 pub(crate) mod cli;
 pub mod config;

@@ -200,12 +200,19 @@ fn run_graphics(path: &Path, count: usize, windows: u32, parallel: usize, progre
     if std::env::var("UCL_ADAPTER").unwrap_or_default().trim().is_empty() && !progress.adapter.is_empty() {
         command.env("UCL_ADAPTER", &progress.adapter);
     }
+    let job = crate::child_job::KillOnCloseJob::new();
     let mut child = match command.arg("shaders").arg(path).arg("--graphics-records")
         .arg("--windows").arg(windows.to_string()).env("UCL_PIPELINE_THREADS", parallel.to_string())
         .env("UCL_PIPELINE_LIBRARY_OUT", path.with_file_name("graphics.plib.pending"))
         .spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            if let Some(ref job) = job {
+                let _ = job.assign_child(&child);
+            }
+            child
+        }
         Err(e) if super::spawn_unsupported(&e) => {
+            drop(job);
             super::set_in_process_only(true);
             crate::xlog_info!("Pipeline preparation: child worker processes are unsupported on this host – building corpus graphics pipelines in-process");
             return super::run_graphics_job_in_process(path, count, windows, parallel, progress);

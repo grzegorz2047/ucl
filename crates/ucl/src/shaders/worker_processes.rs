@@ -445,6 +445,7 @@ where
         if progress.cancel.load(Ordering::Relaxed) {
             return (true, 0, false, outputs);
         }
+        let job = crate::child_job::KillOnCloseJob::new();
         let mut active: Vec<Option<ActiveSlot<'_>>> = (0..concurrency).map(|_| None).collect();
         let mut schedule = PoolSchedule::new(total_chunks);
 
@@ -454,6 +455,9 @@ where
             };
             match spawn_chunk(chunk_idx).spawn() {
                 Ok(mut child) => {
+                    if let Some(ref job) = job {
+                        let _ = job.assign_child(&child);
+                    }
                     schedule.note_initial_spawn(true, false);
                     let reader = child.stderr.take().map(|err| {
                         spawn_stderr_reader(s, err, &pool_progress, slot, chunk_records[chunk_idx])
@@ -530,6 +534,9 @@ where
                     if let Some(chunk_idx) = schedule.next_refill_chunk(progress.cancel.load(Ordering::Relaxed)) {
                         match spawn_chunk(chunk_idx).spawn() {
                             Ok(mut child) => {
+                                if let Some(ref job) = job {
+                                    let _ = job.assign_child(&child);
+                                }
                                 let reader = child.stderr.take().map(|err| {
                                     spawn_stderr_reader(s, err, &pool_progress, slot, chunk_records[chunk_idx])
                                 });

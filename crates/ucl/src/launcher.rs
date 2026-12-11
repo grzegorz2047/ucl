@@ -477,17 +477,20 @@ fn run_host_here(cmdline: &str, cwd: &Path, boot_path: &Path) -> Result<u32, Str
 }
 
 fn spawn_host(cmdline: &str, cwd: &Path, boot_path: &Path, menu: bool) -> Result<u32, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, WaitForSingleObject, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+        CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, ResumeThread,
+        TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, INFINITE, PROCESS_INFORMATION,
+        PROCESS_SYNCHRONIZE, STARTUPINFOW,
     };
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE};
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     // An inheritable, synchronize-only handle identifies this exact launcher even after PID reuse.
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 1, GetCurrentProcessId()) };
     if handle.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
     let parent = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // Keep the host and all its descendant workers tied to this launcher's lifetime.
+    let job = crate::child_job::KillOnCloseJob::new();
     std::env::set_var("UCL_PREPARATION_PARENT", (parent.as_raw_handle() as usize).to_string());
     if menu { std::env::set_var("UCL_PREPARATION_MENU", "1"); }
     std::env::set_var("UCL_HOST", boot_path);
@@ -498,13 +501,14 @@ fn spawn_host(cmdline: &str, cwd: &Path, boot_path: &Path, menu: bool) -> Result
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        // Start suspended so the host cannot fork grandchildren before job assignment.
         let ok = CreateProcessW(
             app.as_ptr(),
             cmd.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             1,
-            0,
+            CREATE_SUSPENDED,
             std::ptr::null(),
             dir.as_ptr(),
             &si,
@@ -517,11 +521,22 @@ fn spawn_host(cmdline: &str, cwd: &Path, boot_path: &Path, menu: bool) -> Result
         if ok == 0 {
             return Err(format!("CreateProcessW: error {error}"));
         }
+        if let Some(ref job) = job {
+            let _ = job.assign_handle(pi.hProcess);
+        }
+        if ResumeThread(pi.hThread) == u32::MAX {
+            let resume_error = GetLastError();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return Err(format!("ResumeThread: error {resume_error}"));
+        }
         WaitForSingleObject(pi.hProcess, INFINITE);
         let mut code = 0u32;
         GetExitCodeProcess(pi.hProcess, &mut code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        drop(job);
         Ok(code)
     }
 }
