@@ -4,13 +4,11 @@ use super::*;
 unsafe fn emit_uav_barrier_pc(this: *mut c_void, origin: super::super::barrier_stats::UavNullOrigin) {
     super::super::barrier_stats::note_uav_null(origin);
     super::super::barrier_stats::note_pc_barrier_batch(0, 0);
-    let b = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
-        },
-    };
+    // Zero-initialize the entire 32-byte `D3D12_RESOURCE_BARRIER` union so trailing union bytes
+    // past `D3D12_RESOURCE_UAV_BARRIER` are deterministic zeros rather than stack garbage.
+    let mut b: D3D12_RESOURCE_BARRIER = std::mem::zeroed();
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
     pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)>(this, PC_RESOURCE_BARRIER)(this, 1, &b);
     super::super::bind::clear_uav_dirty(this);
 }

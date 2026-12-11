@@ -485,6 +485,10 @@ fn readback_now_releases_state_and_upload_gate_and_handles_sent_rev_conflict() {
         assert!(!VirtualAlloc(base as *const c_void, 2 * TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
         s.commit_range(base, 2 * TILE);
         s.flush_pending();
+        let initial_zeros = zero_runs(std::mem::take(&mut s.to_zero));
+        if !initial_zeros.is_empty() {
+            assert!(matches!(s.upload_zeros(&initial_zeros), UploadStep::Done(PreparationOutcome::Ready)));
+        }
         std::ptr::write_bytes(base as *mut u8, 0, 2 * TILE);
         assert!(s.wait_for(s.value));
 
@@ -601,7 +605,8 @@ fn readback_now_releases_state_and_upload_gate_and_handles_sent_rev_conflict() {
         let tile1_rest = std::slice::from_raw_parts((base + TILE + CHUNK) as *const u8, 192);
         assert!(
             tile1_rest.iter().all(|&b| b == 0xBB),
-            "tile 1 untouched chunks must still land via bounded sent_rev conflict fallback"
+            "tile 1 untouched chunks must still land via bounded sent_rev conflict fallback (got first 8: {:02x?})",
+            &tile1_rest[..8]
         );
 
         let rb_pool_len = state.lock().unwrap().as_ref().unwrap().readbacks.lock().unwrap().rb_pool.len();
@@ -647,6 +652,10 @@ fn readback_now_multibatch_drains_to_zero_before_later_batch() {
         assert!(!VirtualAlloc(base as *const c_void, 2 * TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
         s.commit_range(base, 2 * TILE);
         s.flush_pending();
+        let initial_zeros = zero_runs(std::mem::take(&mut s.to_zero));
+        if !initial_zeros.is_empty() {
+            assert!(matches!(s.upload_zeros(&initial_zeros), UploadStep::Done(PreparationOutcome::Ready)));
+        }
         std::ptr::write_bytes(base as *mut u8, 0, 2 * TILE);
         assert!(s.wait_for(s.value));
 

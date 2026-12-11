@@ -2079,17 +2079,6 @@ pub(in crate::hle::d3d12x) fn note_castable_primary_subresource_state(
     }
 }
 
-/// Keep a non-aliased primary's state up to date as transitions run on it before any alias is
-/// created, delegating to [`note_castable_primary_subresource_state`] for all subresources.
-pub(in crate::hle::d3d12x) fn note_castable_primary_state(resource: usize, after: u32) {
-    note_castable_primary_subresource_state(
-        resource,
-        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-        0,
-        after,
-    );
-}
-
 /// Detect same-batch conflict: a single barrier call transitioning the same castable primary to
 /// `UNORDERED_ACCESS` and to a shader-resource read state (logs once per primary).
 pub(in crate::hle::d3d12x) fn note_same_batch_uav_srv_conflict(primary_raw: usize) {
