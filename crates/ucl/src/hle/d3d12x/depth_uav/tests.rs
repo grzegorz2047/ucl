@@ -1108,7 +1108,7 @@ fn gpu_agility_1621_native_depth_uav_live_roundtrip() {
                 },
             }];
             cmd.ResourceBarrier(&bs);
-            std::mem::ManuallyDrop::drop(&mut bs[0].Anonymous.Transition.pResource);
+            std::mem::ManuallyDrop::drop(&mut (*bs[0].Anonymous.Transition).pResource);
         };
         let emit_uav_barrier = |res: &ID3D12Resource| {
             let mut bs = [D3D12_RESOURCE_BARRIER {
@@ -1121,7 +1121,7 @@ fn gpu_agility_1621_native_depth_uav_live_roundtrip() {
                 },
             }];
             cmd.ResourceBarrier(&bs);
-            std::mem::ManuallyDrop::drop(&mut bs[0].Anonymous.UAV.pResource);
+            std::mem::ManuallyDrop::drop(&mut (*bs[0].Anonymous.UAV).pResource);
         };
 
         // 1. Committed R32_TYPELESS (D32_FLOAT) + DSV + R32_FLOAT & R32_UINT UAVs + barrier roundtrip.
