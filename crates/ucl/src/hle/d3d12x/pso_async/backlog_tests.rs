@@ -829,13 +829,38 @@ fn skip_promotion_slot_releases_when_build_starts_and_skip_frames_dedup_per_fram
 }
 
 #[test]
-fn preload_headroom_allows_early_menu_small_private_dip_and_stops_above_8gb() {
+fn preload_headroom_allows_large_menu_private_when_commit_healthy_and_enforces_ceilings() {
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
     let min_avail = used::PRELOAD_MIN_AVAIL_PHYS;
+    assert_eq!(min_avail, 384 * MB);
 
-    // Reproduces run21b-coh3400-a t=8.867s: process_private=5,161 MB (< 8 GiB), sys_commit=55%,
-    // transient Windows standby-cache dip avail_phys=322 MB (>= 256 MB floor) -> MUST continue preloading.
+    // Large title on a 16 GiB host during menu/loading (`process_private` 9.8–14 GiB,
+    // `avail_phys` 403 MiB >= 384 MiB, `sys_commit` < 85% and `avail_commit` >= 4 GiB):
+    // MUST continue preloading instead of stalling at 8 GiB private.
+    assert!(
+        used::preload_headroom_ok_with_private(
+            Some(403 * MB),
+            Some(9800 * MB),
+            28 * GB,
+            48 * GB,
+            min_avail,
+        ),
+        "9.8 GiB private with 403 MiB avail_phys and 20 GiB free commit must continue preloading"
+    );
+    assert!(
+        used::preload_headroom_ok_with_private(
+            Some(min_avail),
+            Some(14 * GB),
+            39 * GB,
+            48 * GB,
+            min_avail,
+        ),
+        "14 GiB private at 384 MiB avail_phys with 9 GiB free commit (<85%) must continue preloading"
+    );
+
+    // Early menu small private process (< 8 GiB, < 80% commit, >= 4 GiB free commit) still
+    // tolerates transient standby-cache avail_phys dips down to 256 MiB.
     assert!(
         used::preload_headroom_ok_with_private(
             Some(322 * MB),
@@ -859,38 +884,52 @@ fn preload_headroom_allows_early_menu_small_private_dip_and_stops_above_8gb() {
         "avail_phys below 256 MiB floor must pause preloads"
     );
 
-    // Once process_private reaches 8 GiB (gameplay), normal 1.5 GiB avail_phys threshold applies.
+    // Once process_private >= 8 GiB, dips below PRELOAD_MIN_AVAIL_PHYS (384 MiB) must pause.
     assert!(
         !used::preload_headroom_ok_with_private(
-            Some(1024 * MB),
+            Some(320 * MB),
             Some(8 * GB),
             26 * GB,
             48 * GB,
             min_avail,
         ),
-        "process_private >= 8 GiB must require full PRELOAD_MIN_AVAIL_PHYS"
-    );
-    assert!(
-        used::preload_headroom_ok_with_private(
-            Some(min_avail),
-            Some(9 * GB),
-            39 * GB,
-            48 * GB,
-            min_avail,
-        ),
-        "sufficient avail_phys and <85% commit still allows preloads above 8 GiB private"
+        "process_private >= 8 GiB must require full PRELOAD_MIN_AVAIL_PHYS (384 MiB)"
     );
 
-    // Menu exception cuts off at 80% sys_commit; hard cap cuts off at 85% sys_commit.
+    // Explicit `UCL_PRELOAD_MIN_AVAIL_MB` override (e.g. 1536 MiB) is still honored above 8 GiB private.
     assert!(
         !used::preload_headroom_ok_with_private(
-            Some(512 * MB),
+            Some(1024 * MB),
+            Some(9 * GB),
+            26 * GB,
+            48 * GB,
+            1536 * MB,
+        ),
+        "explicit min_avail_phys override must still be respected"
+    );
+
+    // Free commit below 4 GiB pauses preloads even when commit % < 85% and avail_phys is high.
+    assert!(
+        !used::preload_headroom_ok_with_private(
+            Some(4 * GB),
+            Some(5 * GB),
+            13 * GB,
+            16 * GB,
+            min_avail,
+        ),
+        "avail_commit < 4 GiB must pause preloads to prevent commit exhaustion"
+    );
+
+    // Menu small-private dip exception cuts off at 80% sys_commit; hard cap cuts off at 85%.
+    assert!(
+        !used::preload_headroom_ok_with_private(
+            Some(320 * MB),
             Some(5 * GB),
             80 * GB,
             100 * GB,
             min_avail,
         ),
-        "menu small-private rule must stop at >=80% sys_commit"
+        "menu small-private dip rule must stop at >=80% sys_commit"
     );
     assert!(
         !used::preload_headroom_ok_with_private(
@@ -902,4 +941,11 @@ fn preload_headroom_allows_early_menu_small_private_dip_and_stops_above_8gb() {
         ),
         "hard >=85% sys_commit cap always pauses preloads"
     );
+
+    // Speculative `UCL_PSO_AHEAD` headroom uses the same 384 MiB phys / 4 GiB commit / 85% gates.
+    assert!(used::ahead_headroom_ok_for(Some(403 * MB), 28 * GB, 48 * GB));
+    assert!(!used::ahead_headroom_ok_for(Some(383 * MB), 28 * GB, 48 * GB));
+    assert!(!used::ahead_headroom_ok_for(Some(4 * GB), 13 * GB, 16 * GB));
+    assert!(!used::ahead_headroom_ok_for(Some(4 * GB), 85 * GB, 100 * GB));
+    assert!(used::ahead_headroom_ok_for(None, 28 * GB, 48 * GB));
 }

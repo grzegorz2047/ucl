@@ -78,10 +78,16 @@ fn bulk_phase_expands_wanted_huge_slots_bounded_by_commit_headroom_and_ram_tier(
 #[test]
 fn cached_blob_slots_expand_in_bulk_phase_and_step_down_under_memory_pressure() {
     const MIB: u64 = 1 << 20;
-    // Gameplay / Idle scales with live memory headroom: (4, 5) ample, (3, 4) moderate, (1, 2) tight.
+    // Gameplay / Idle scales with live memory headroom:
+    // - ample (>= 2 GiB phys, >= 6 GiB commit): (4, 5)
+    // - moderate (>= 512 MiB phys, >= 4 GiB commit): (3, 4) — including 16 GiB hosts starting at 1.99 GiB
+    // - tight (< 512 MiB phys or < 4 GiB commit or unknown): (1, 2)
     assert_eq!(cached_blob_slots_for_phase(false, 16, Some(8 * GIB), Some(20 * GIB)), (4, 5));
-    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(1600 * MIB), Some(4 * GIB)), (3, 4));
-    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(900 * MIB), Some(14 * GIB)), (1, 2));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(1990 * MIB), Some(15 * GIB)), (3, 4));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(900 * MIB), Some(14 * GIB)), (3, 4));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(512 * MIB), Some(4 * GIB)), (3, 4));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(511 * MIB), Some(14 * GIB)), (1, 2));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(1600 * MIB), Some(3 * GIB)), (1, 2));
     assert_eq!(cached_blob_slots_for_phase(false, 16, None, None), (1, 2));
 
     // BulkCompile with ample physical RAM (>= 2 GiB) and commit (>= 6 GiB):
@@ -89,21 +95,47 @@ fn cached_blob_slots_expand_in_bulk_phase_and_step_down_under_memory_pressure() 
     assert_eq!(cached_blob_slots_for_phase(true, 16, Some(2 * GIB), Some(8 * GIB)), (6, 8));
     assert_eq!(cached_blob_slots_for_phase(true, 12, Some(3 * GIB), Some(10 * GIB)), (4, 6));
 
-    // Moderate headroom (>= 1.5 GiB phys, >= 2 GiB commit) steps down to (4, 5).
+    // Moderate headroom (>= 512 MiB phys, >= 4 GiB commit) steps down to (4, 5) in BulkCompile.
     assert_eq!(cached_blob_slots_for_phase(true, 16, Some(1600 * MIB), Some(4 * GIB)), (4, 5));
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(512 * MIB), Some(4 * GIB)), (4, 5));
 
-    // Low RAM (< 1.5 GiB phys) or tight commit (< 2 GiB) or unknown tightens to (1, 2) to prevent
-    // driver-global lock convoys under memory pressure.
-    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(1024 * MIB), Some(14 * GIB)), (1, 2));
-    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(4 * GIB), Some(1 * GIB)), (1, 2));
+    // Low RAM (< 512 MiB phys) or tight commit (< 4 GiB) or unknown tightens to (1, 2) to prevent
+    // driver-global lock convoys under genuine memory pressure.
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(500 * MIB), Some(14 * GIB)), (1, 2));
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(4 * GIB), Some(3 * GIB)), (1, 2));
     assert_eq!(cached_blob_slots_for_phase(true, 16, None, None), (1, 2));
 
-    // 2 GiB / 3 GiB hysteresis latches throttle below 2 GiB and releases only at >= 3 GiB.
-    assert!(update_cached_blob_ram_throttle(false, Some(1900 * MIB), Some(10 * GIB)));
-    assert!(update_cached_blob_ram_throttle(false, Some(4 * GIB), Some(1900 * MIB)));
-    assert!(update_cached_blob_ram_throttle(true, Some(2500 * MIB), Some(10 * GIB)));
-    assert!(!update_cached_blob_ram_throttle(true, Some(3 * GIB), Some(3 * GIB)));
+    // 512/768 MiB phys + 4/5 GiB commit hysteresis: 16 GiB hosts at 1.99 GiB phys / 10 GiB commit
+    // stay unthrottled; throttle latches below 512 MiB phys or 4 GiB commit and releases only once
+    // both recover to >= 768 MiB phys and >= 5 GiB commit.
+    assert!(!update_cached_blob_ram_throttle(false, Some(1990 * MIB), Some(10 * GIB)));
+    assert!(!update_cached_blob_ram_throttle(false, Some(512 * MIB), Some(4 * GIB)));
+    assert!(update_cached_blob_ram_throttle(false, Some(511 * MIB), Some(10 * GIB)));
+    assert!(update_cached_blob_ram_throttle(false, Some(4 * GIB), Some(3900 * MIB)));
+    assert!(update_cached_blob_ram_throttle(true, Some(700 * MIB), Some(10 * GIB)));
+    assert!(update_cached_blob_ram_throttle(true, Some(2 * GIB), Some(4500 * MIB)));
+    assert!(!update_cached_blob_ram_throttle(true, Some(768 * MIB), Some(5 * GIB)));
     assert_eq!(cached_blob_slots_with_throttle(true, 16, Some(2500 * MIB), Some(10 * GIB), true), (1, 2));
+
+    // Throttle cause telemetry separately attributes RAM hysteresis vs hard VRAM reclaim.
+    assert_eq!(CachedBlobThrottleCause::from_flags(false, false), CachedBlobThrottleCause::None);
+    assert_eq!(CachedBlobThrottleCause::from_flags(true, false), CachedBlobThrottleCause::RamHysteresis);
+    assert_eq!(CachedBlobThrottleCause::from_flags(false, true), CachedBlobThrottleCause::HardReclaim);
+    assert_eq!(CachedBlobThrottleCause::from_flags(true, true), CachedBlobThrottleCause::RamAndHardReclaim);
+    let tracker = CachedBlobThrottleTracker::new();
+    tracker.record_admission();
+    assert_eq!(tracker.observe(CachedBlobThrottleCause::RamHysteresis), Some(CachedBlobThrottleCause::None));
+    assert_eq!(tracker.observe(CachedBlobThrottleCause::RamHysteresis), None);
+    tracker.record_admission();
+    assert_eq!(tracker.observe(CachedBlobThrottleCause::RamAndHardReclaim), Some(CachedBlobThrottleCause::RamHysteresis));
+    tracker.record_admission();
+    assert_eq!(tracker.observe(CachedBlobThrottleCause::HardReclaim), Some(CachedBlobThrottleCause::RamAndHardReclaim));
+    tracker.record_admission();
+    assert_eq!(tracker.observe(CachedBlobThrottleCause::None), Some(CachedBlobThrottleCause::HardReclaim));
+    let summary = tracker.format_summary();
+    assert!(summary.contains("cached-blob throttle=none"), "{summary}");
+    assert!(summary.contains("ram_hysteresis_hits=1, hard_reclaim_hits=1"), "{summary}");
+    assert!(summary.contains("admitted ok=1, ram=1, hard=1, both=1"), "{summary}");
 
     // Effective cap disables the +1 blocked emergency overflow when `allow_blocked_overflow` is
     // false (throttled `SlotsMode::CachedBlob`), while preserving it for unthrottled/cold lanes.

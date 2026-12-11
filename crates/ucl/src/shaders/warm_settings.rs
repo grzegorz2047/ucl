@@ -52,7 +52,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "UCL_HOST" | "UCL_DATA_ROOT" | "UCL_ADAPTER" | "UCL_DXIL_CACHE" | "UCL_UMA_MB" |
             "UCL_PRECOMPILE_PARENT" | "UCL_PREPARATION_PARENT" | "UCL_PREPARATION_MENU" |
             "UCL_PRECOMPILE_SLICE" | "UCL_PRECOMPILE_COVERAGE_MAP" | "UCL_PRECOMPILE_COVERAGE_DIR" |
-            "UCL_DXC_THREADS" | "UCL_PIPELINE_THREADS" | "UCL_PREPARE_WORKERS" | "UCL_PIPELINE_LIBRARY_OUT" | "UCL_PREPARE" |
+            "UCL_DXC_THREADS" | "UCL_PIPELINE_THREADS" | "UCL_PREPARE_WORKERS" | "UCL_PREPARE_OUTER_WORKERS" | "UCL_PIPELINE_LIBRARY_OUT" | "UCL_PREPARE" |
             "UCL_HUGE_PSO_CONCURRENCY" | "UCL_PSO_AHEAD" | "UCL_PSO_PRELOAD" |
             "UCL_PREPARE_HISTORY_PRESENT" | "UCL_PREPARE_HISTORY_SECONDS" |
             "UCL_PREPARE_GRAPHICS" | "UCL_PREPARE_ALL_LIVE" | "UCL_RUN_SECONDS" | "UCL_PRESS_AT" |
@@ -62,7 +62,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
             // and its log
             "UCL_PSO_WAIT_MS" | "UCL_GFX_PSO_WAIT_MS" |
-            "UCL_HUGE_PSO_WANTED_CONCURRENCY" | "UCL_PSO_DISK_CACHE_MIN_MS" | "UCL_PREPARE_CACHE_ONLY" |
+            "UCL_HUGE_PSO_WANTED_CONCURRENCY" | "UCL_PSO_DISK_CACHE_MIN_MS" | "UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS" | "UCL_PREPARE_CACHE_ONLY" |
             "UCL_PREPARE_STRICT" | "UCL_PREPARE_GFX_CHUNK" | "UCL_PREPARE_COMPUTE_CHUNKS" |
             "UCL_GPU_WAIT_TIMEOUT_MS" | "UCL_WAIT_TIMEOUT_MS" | "UCL_DUMP_TARGETS" | "UCL_DUMP_AFTER_S" |
             "UCL_THREAD_DUMP_AT" | "UCL_NETWORK" | "UCL_DRED" | "UCL_PLACE_RETIRE" | "UCL_PLACE_CHECK")
@@ -96,5 +96,19 @@ mod tests {
             key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WATERFALL_COLLAPSE", "0")]),
             "UCL_WATERFALL_COLLAPSE=0 must partition warm-library settings key"
         );
+    }
+
+    #[test]
+    fn outer_workers_and_compute_disk_cache_min_ms_are_cache_neutral() {
+        let v2 = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let v1 = |entries: &[(&str, &str)]| legacy_warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let base = [("UCL_DIRECT_DXIL", "1")];
+        let extra = [
+            ("UCL_DIRECT_DXIL", "1"),
+            ("UCL_PREPARE_OUTER_WORKERS", "4"),
+            ("UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS", "5"),
+        ];
+        assert_eq!(v2(&base), v2(&extra));
+        assert_eq!(v1(&base), v1(&extra));
     }
 }

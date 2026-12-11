@@ -119,13 +119,17 @@ pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, re
         workers,
     );
     let chunk_counts = compute_slice_counts(records, total_chunks);
+    let child_pipeline_threads = effective_worker_pipeline_threads(
+        std::env::var("UCL_PIPELINE_THREADS").ok().as_deref(),
+    );
     let t0 = std::time::Instant::now();
     crate::xlog_info!(
-        "Shader preparation: compute pipelines in {workers} worker processes ({total_chunks} chunks){}",
+        "Shader preparation: compute pipelines in {workers} worker processes ({total_chunks} chunks, pipeline_threads={child_pipeline_threads}/worker){}",
         if used_only { ", those an earlier run used" } else { "" },
     );
     let (cancelled, failed, all_unsupported, outputs) = in_worker_pool(workers, &chunk_counts, progress, |chunk_idx| {
         let mut c = pipeline_worker_command(&me, pack, windows, used_only, &format!("{chunk_idx}/{total_chunks}"), series_s, strict);
+        c.env("UCL_PREPARE_OUTER_WORKERS", workers.max(1).to_string());
         if let Some((file, dir)) = &map { c.env(COVERAGE_MAP, &file.0).env(COVERAGE_DIR, dir); }
         if std::env::var_os("UCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("UCL_ADAPTER", &progress.adapter); }
         c
@@ -166,10 +170,24 @@ pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, re
     Ok(summary)
 }
 
+fn has_env_usize(name: &str) -> bool {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some()
+}
+
+/// Effective per-worker `UCL_PIPELINE_THREADS` for multi-worker preparation children: defaults to
+/// `1` (so `workers` processes bound cross-process driver compiles to `workers` total) unless the
+/// user explicitly sets a numeric `UCL_PIPELINE_THREADS`.
+pub(super) fn effective_worker_pipeline_threads(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(1, |n| n.max(1))
+}
+
 /// Compute pipeline worker `slice` (`i/n`) of `pack`, with the console profile: the worker reads
 /// that profile's used-pipeline list (`used_pipelines_name`).
 pub(super) fn pipeline_worker_command(me: &Path, pack: &Path, windows: u32, used_only: bool, slice: &str, series_s: bool, strict: bool) -> std::process::Command {
-    let mut c = worker_command(me);
+    let outer_workers = precompile_slice(false, Some(slice)).map_or(1, |(_, total)| total.max(1));
+    let mut c = worker_command_for_workers(me, outer_workers);
     c.arg("shaders").arg(pack).args(["--precompile", "--only", "cs", "--pipelines", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
     if used_only { c.arg("--used-only"); }
     c.env("UCL_PRECOMPILE_SLICE", slice);
@@ -179,17 +197,25 @@ pub(super) fn pipeline_worker_command(me: &Path, pack: &Path, windows: u32, used
 }
 
 /// A preparation worker: this program, not a host and not a launcher's child, a builder that
-/// ends when this process does.
-pub(super) fn worker_command(me: &Path) -> std::process::Command {
+/// ends when this process does. Injects `UCL_PREPARE_OUTER_WORKERS` and bounded defaults for
+/// `UCL_DXC_THREADS` (`2`) and `UCL_PIPELINE_THREADS` (`1`) unless validly overridden by user env.
+pub(super) fn worker_command_for_workers(me: &Path, outer_workers: usize) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut c = std::process::Command::new(me);
     for gone in ["UCL_HOST", "UCL_PREPARATION_PARENT", "UCL_PREPARATION_MENU", "UCL_RUN_SECONDS", COVERAGE_MAP, COVERAGE_DIR] { c.env_remove(gone); }
     c.env("UCL_PRECOMPILE_PARENT", std::process::id().to_string());
-    if std::env::var_os("UCL_DXC_THREADS").is_none() { c.env("UCL_DXC_THREADS", "2"); }
-    if std::env::var_os("UCL_PIPELINE_THREADS").is_none() { c.env("UCL_PIPELINE_THREADS", "1"); }
+    c.env("UCL_PREPARE_OUTER_WORKERS", outer_workers.max(1).to_string());
+    if !has_env_usize("UCL_DXC_THREADS") { c.env("UCL_DXC_THREADS", "2"); }
+    if !has_env_usize("UCL_PIPELINE_THREADS") { c.env("UCL_PIPELINE_THREADS", "1"); }
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
     c
+}
+
+/// A preparation worker with single-worker defaults (callers spawning a pool should prefer
+/// `worker_command_for_workers` so `UCL_PREPARE_OUTER_WORKERS` reflects actual concurrency).
+pub(super) fn worker_command(me: &Path) -> std::process::Command {
+    worker_command_for_workers(me, 1)
 }
 
 /// Tracks monotonic record progress across dynamically recycled worker pool slots.

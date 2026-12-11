@@ -2893,9 +2893,11 @@ pub fn driver_cache_stats() -> (u64, u64, u64) {
     driver_cache::counts()
 }
 
-/// Cumulative cached-blob load latency buckets and slow-blob hash verification summary.
+/// Cumulative cached-blob load latency buckets, slow-blob hash verification, and RAM-hysteresis
+/// vs hard-reclaim throttle attribution summary.
 pub(super) fn driver_blob_build_summary() -> (u64, String) {
-    driver_cache::blob_build_summary_with_total()
+    let (total, summary) = driver_cache::blob_build_summary_with_total();
+    (total, format!("{summary}; {}", compile_slots::cached_blob_throttle_summary()))
 }
 
 /// Cumulative driver-blob accepted / per-HRESULT refused / cold-miss telemetry summary.

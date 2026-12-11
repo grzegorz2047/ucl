@@ -596,40 +596,174 @@ pub(super) fn cached_pso_concurrency(raw: Option<&str>) -> (usize, usize) {
     }
 }
 
-/// Hysteresis state for `CACHED_BLOB_COMPILES` slots beyond 2: once available physical RAM or
-/// free commit drops below `2 GiB`, extra slots pause until both recover to `>= 3 GiB`.
+/// Hysteresis state for `CACHED_BLOB_COMPILES` slots beyond 2: once available physical RAM drops
+/// below `512 MiB` or free commit drops below `4 GiB`, extra slots pause until physical RAM
+/// recovers to `>= 768 MiB` AND free commit recovers to `>= 5 GiB`.
 static CACHED_BLOB_RAM_THROTTLED: AtomicBool = AtomicBool::new(false);
+
+/// Separate cause classification for `CACHED_BLOB_COMPILES` `(1, 2)` throttling so logs and
+/// periodic telemetry directly distinguish RAM/commit hysteresis from hard VRAM reclaim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CachedBlobThrottleCause {
+    None,
+    RamHysteresis,
+    HardReclaim,
+    RamAndHardReclaim,
+}
+
+impl CachedBlobThrottleCause {
+    pub(super) const fn from_flags(ram_throttled: bool, hard_reclaim: bool) -> Self {
+        match (ram_throttled, hard_reclaim) {
+            (false, false) => Self::None,
+            (true, false) => Self::RamHysteresis,
+            (false, true) => Self::HardReclaim,
+            (true, true) => Self::RamAndHardReclaim,
+        }
+    }
+
+    pub(super) const fn is_throttled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) const fn has_ram_hysteresis(self) -> bool {
+        matches!(self, Self::RamHysteresis | Self::RamAndHardReclaim)
+    }
+
+    pub(super) const fn has_hard_reclaim(self) -> bool {
+        matches!(self, Self::HardReclaim | Self::RamAndHardReclaim)
+    }
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::RamHysteresis => "ram-hysteresis",
+            Self::HardReclaim => "hard-reclaim",
+            Self::RamAndHardReclaim => "ram-hysteresis+hard-reclaim",
+        }
+    }
+
+    const fn as_u32(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::RamHysteresis => 1,
+            Self::HardReclaim => 2,
+            Self::RamAndHardReclaim => 3,
+        }
+    }
+
+    const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::RamHysteresis,
+            2 => Self::HardReclaim,
+            3 => Self::RamAndHardReclaim,
+            _ => Self::None,
+        }
+    }
+}
+
+pub(super) struct CachedBlobThrottleTracker {
+    cause: AtomicU32,
+    ram_hysteresis_hits: AtomicU64,
+    hard_reclaim_hits: AtomicU64,
+    admitted_unthrottled: AtomicU64,
+    admitted_ram_throttled: AtomicU64,
+    admitted_hard_reclaim: AtomicU64,
+    admitted_both: AtomicU64,
+}
+
+impl CachedBlobThrottleTracker {
+    pub(super) const fn new() -> Self {
+        Self {
+            cause: AtomicU32::new(0),
+            ram_hysteresis_hits: AtomicU64::new(0),
+            hard_reclaim_hits: AtomicU64::new(0),
+            admitted_unthrottled: AtomicU64::new(0),
+            admitted_ram_throttled: AtomicU64::new(0),
+            admitted_hard_reclaim: AtomicU64::new(0),
+            admitted_both: AtomicU64::new(0),
+        }
+    }
+
+    /// Update the active cause and return `Some(prev)` whenever the throttle cause transitions.
+    pub(super) fn observe(&self, next: CachedBlobThrottleCause) -> Option<CachedBlobThrottleCause> {
+        let prev = CachedBlobThrottleCause::from_u32(self.cause.swap(next.as_u32(), Ordering::AcqRel));
+        if prev == next {
+            return None;
+        }
+        if next.has_ram_hysteresis() && !prev.has_ram_hysteresis() {
+            self.ram_hysteresis_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        if next.has_hard_reclaim() && !prev.has_hard_reclaim() {
+            self.hard_reclaim_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(prev)
+    }
+
+    /// Attribute one admitted `<256 KB` cached-blob driver call to the active throttle cause.
+    pub(super) fn record_admission(&self) {
+        match CachedBlobThrottleCause::from_u32(self.cause.load(Ordering::Acquire)) {
+            CachedBlobThrottleCause::None => self.admitted_unthrottled.fetch_add(1, Ordering::Relaxed),
+            CachedBlobThrottleCause::RamHysteresis => self.admitted_ram_throttled.fetch_add(1, Ordering::Relaxed),
+            CachedBlobThrottleCause::HardReclaim => self.admitted_hard_reclaim.fetch_add(1, Ordering::Relaxed),
+            CachedBlobThrottleCause::RamAndHardReclaim => self.admitted_both.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    pub(super) fn format_summary(&self) -> String {
+        let cause = CachedBlobThrottleCause::from_u32(self.cause.load(Ordering::Acquire)).as_str();
+        let ram_hits = self.ram_hysteresis_hits.load(Ordering::Relaxed);
+        let hard_hits = self.hard_reclaim_hits.load(Ordering::Relaxed);
+        let ok = self.admitted_unthrottled.load(Ordering::Relaxed);
+        let ram = self.admitted_ram_throttled.load(Ordering::Relaxed);
+        let hard = self.admitted_hard_reclaim.load(Ordering::Relaxed);
+        let both = self.admitted_both.load(Ordering::Relaxed);
+        format!(
+            "cached-blob throttle={cause} (ram_hysteresis_hits={ram_hits}, hard_reclaim_hits={hard_hits}; admitted ok={ok}, ram={ram}, hard={hard}, both={both})"
+        )
+    }
+}
+
+static CACHED_BLOB_THROTTLE: CachedBlobThrottleTracker = CachedBlobThrottleTracker::new();
+
+pub(super) fn cached_blob_throttle_summary() -> String {
+    CACHED_BLOB_THROTTLE.format_summary()
+}
 
 pub(super) fn update_cached_blob_ram_throttle(
     currently_throttled: bool,
     avail_phys: Option<u64>,
     commit_free: Option<u64>,
 ) -> bool {
+    const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
-    const LOW: u64 = 2 * GIB;
-    const HIGH: u64 = 3 * GIB;
-    let below_low = avail_phys.is_some_and(|p| p < LOW) || commit_free.is_some_and(|c| c < LOW);
+    const PHYS_LOW: u64 = 512 * MIB;
+    const PHYS_HIGH: u64 = 768 * MIB;
+    const COMMIT_LOW: u64 = 4 * GIB;
+    const COMMIT_HIGH: u64 = 5 * GIB;
+    let below_low = avail_phys.is_some_and(|p| p < PHYS_LOW) || commit_free.is_some_and(|c| c < COMMIT_LOW);
     if below_low {
         return true;
     }
     if currently_throttled {
-        let recovered = avail_phys.is_none_or(|p| p >= HIGH) && commit_free.is_none_or(|c| c >= HIGH);
+        let recovered = avail_phys.is_none_or(|p| p >= PHYS_HIGH) && commit_free.is_none_or(|c| c >= COMMIT_HIGH);
         !recovered
     } else {
         false
     }
 }
 
-/// Phase- and memory-adaptive concurrency for cached driver-blob loads when
+/// Phase- and memory-adaptive concurrency for small (`<256 KB`) cached driver-blob loads when
 /// `UCL_CACHED_PSO_CONCURRENCY` is unset:
 /// - throttled to `(1, 2)` (with `+1` blocked emergency overflow disabled) whenever the
-///   2 GiB / 3 GiB physical-RAM + commit hysteresis or hard VRAM pressure is active
-///   (`ram_throttled == true`) or memory is tight/unknown, avoiding driver-global lock convoys;
-/// - during `BulkCompile`: `(min(cores/2 - 2, 6), min(cores/2, 8))` when memory is ample,
-///   `(min(max_bg, 4), min(max_wanted, 5))` when moderate, `(1, 2)` under tight RAM/commit;
+///   `512/768 MiB` physical-RAM + `4/5 GiB` commit hysteresis or hard VRAM pressure is active
+///   (`ram_throttled == true`) or memory is below `512 MiB` phys / `4 GiB` commit / unknown;
+/// - during `BulkCompile`: `(min(cores/2 - 2, 6), min(cores/2, 8))` when memory is ample
+///   (`>= 2 GiB` phys and `>= 6 GiB` commit), `(min(max_bg, 4), min(max_wanted, 5))` when
+///   moderate (`>= 512 MiB` phys and `>= 4 GiB` commit), `(1, 2)` under tight RAM/commit;
 /// - outside `BulkCompile` (`Gameplay` / `Idle`): `(min(max_bg, 4), min(max_wanted, 5))` when
-///   memory is ample (allowing menu preloads and world-entry blob waves to drain at full speed),
-///   `(min(max_bg, 3), min(max_wanted, 4))` when moderate, and `(1, 2)` under tight RAM/commit.
+///   memory is ample, `(min(max_bg, 3), min(max_wanted, 4))` when moderate (`>= 512 MiB` phys
+///   and `>= 4 GiB` commit — letting 16 GiB hosts drain cached-blob waves at 3–4 concurrency),
+///   and `(1, 2)` under tight RAM/commit.
 #[cfg(test)]
 pub(super) fn cached_blob_slots_for_phase(
     bulk: bool,
@@ -664,8 +798,8 @@ pub(super) fn cached_blob_slots_with_throttle(
             (max_bg.min(4), max_wanted.min(5))
         };
     }
-    let moderate = commit_free.is_some_and(|c| c >= 2 * GIB)
-        && avail_phys.is_some_and(|p| p >= 1536 * MIB);
+    let moderate = commit_free.is_some_and(|c| c >= 4 * GIB)
+        && avail_phys.is_some_and(|p| p >= 512 * MIB);
     if moderate {
         return if bulk {
             (max_bg.min(4), max_wanted.min(5))
@@ -727,13 +861,37 @@ fn cached_blob_compiles_state() -> (usize, usize, bool) {
     if ram_throttled != prev {
         CACHED_BLOB_RAM_THROTTLED.store(ram_throttled, Ordering::Relaxed);
     }
+    let hard_reclaim = super::super::vram::hard_reclaim_active();
+    let cause = CachedBlobThrottleCause::from_flags(ram_throttled, hard_reclaim);
     #[cfg(test)]
-    let throttled = TEST_CACHED_BLOB_THROTTLED
-        .with(|c| c.get())
-        .unwrap_or_else(|| ram_throttled || super::super::vram::hard_reclaim_active());
+    let test_override = TEST_CACHED_BLOB_THROTTLED.with(|c| c.get());
+    #[cfg(test)]
+    let throttled = test_override.unwrap_or_else(|| cause.is_throttled());
     #[cfg(not(test))]
-    let throttled = ram_throttled || super::super::vram::hard_reclaim_active();
+    let throttled = cause.is_throttled();
     let (most, wanted_most) = cached_blob_slots_with_throttle(bulk, cores, avail_phys, commit_free, throttled);
+    #[cfg(test)]
+    let record_live = test_override.is_none();
+    #[cfg(not(test))]
+    let record_live = true;
+    if record_live {
+        if let Some(prev_cause) = CACHED_BLOB_THROTTLE.observe(cause) {
+            if !cfg!(test) {
+                crate::xlog_info!(
+                    "D3D12.X: cached-blob throttle {} -> {} (slots=({}, {}), ram_hysteresis={}, hard_reclaim={}, avail_phys={} MB, avail_commit={} MB, bulk={})",
+                    prev_cause.as_str(),
+                    cause.as_str(),
+                    most,
+                    wanted_most,
+                    ram_throttled,
+                    hard_reclaim,
+                    avail_phys.map_or(0, |b| b >> 20),
+                    commit_free.map_or(0, |b| b >> 20),
+                    bulk,
+                );
+            }
+        }
+    }
     (most, wanted_most, throttled)
 }
 
@@ -803,14 +961,16 @@ pub(super) fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool,
     let _slot = gated.then(|| {
         let _waiting = (!cached_gated).then(|| DRIVER_BUILDS.waiting());
         if cached_gated {
-            big_compile_turn_with_priority(
+            let guard = big_compile_turn_with_priority(
                 &CACHED_BLOB_COMPILES,
                 || true,
                 super::super::pso_async::build_is_blocked,
                 super::super::pso_async::build_is_wanted,
                 super::super::pso_async::build_is_ahead,
                 super::super::pso_async::build_yields_to_urgent,
-            )
+            );
+            CACHED_BLOB_THROTTLE.record_admission();
+            guard
         } else if medium {
             big_compile_turn_with_priority(
                 &MEDIUM_COMPILES,

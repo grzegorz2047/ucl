@@ -830,7 +830,7 @@ impl Pending {
     }
 
     fn note_use_at(&self, frame: u64) {
-        self.build.used.store(true, Ordering::Relaxed);
+        self.build.used.store(true, Ordering::Release);
         if super::memory_report::enabled() || self.build.recipe.is_some() {
             let _writer = self.build.eviction_timestamp_writer();
             self.build.last_use_frame.fetch_max(frame, Ordering::Relaxed);

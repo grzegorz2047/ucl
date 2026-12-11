@@ -636,3 +636,188 @@ fn normal_workers_run_below_normal_and_boost_when_wanted() {
     // Ensure `_on` drops before `_restore_global` runs so restore executes with override OFF.
     drop(_on);
 }
+
+#[test]
+fn paused_preloads_bounded_weak_set_preserves_rank_order_and_drops_dead_entries() {
+    let make_paused = |id: usize, order: &Arc<Mutex<Vec<usize>>>, runs: &Arc<AtomicUsize>| {
+        let order = order.clone();
+        let runs = runs.clone();
+        let b = Arc::new(Build::new(
+            Box::new(move || {
+                runs.fetch_add(1, Ordering::AcqRel);
+                order.lock().unwrap().push(id);
+                id + 0x100
+            }),
+            false,
+        ));
+        b.paused_preload.store(true, Ordering::Release);
+        b
+    };
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let runs_5 = Arc::new(AtomicUsize::new(0));
+    let runs_10 = Arc::new(AtomicUsize::new(0));
+    let runs_20 = Arc::new(AtomicUsize::new(0));
+    let runs_25 = Arc::new(AtomicUsize::new(0));
+    let runs_30 = Arc::new(AtomicUsize::new(0));
+
+    let b5 = make_paused(5, &order, &runs_5);
+    let b10 = make_paused(10, &order, &runs_10);
+    let b20 = make_paused(20, &order, &runs_20);
+    let b25 = make_paused(25, &order, &runs_25);
+    let b30 = make_paused(30, &order, &runs_30);
+
+    let paused = Mutex::new(PausedPreloads::default());
+    {
+        let mut p = paused.lock().unwrap();
+        p.push_bounded(Some(30), &b30, 3);
+        p.push_bounded(Some(10), &b10, 3);
+        p.push_bounded(Some(20), &b20, 3);
+        // Inserting rank 5 over cap=3 must evict highest-rank 30 and retain 5, 10, 20.
+        p.push_bounded(Some(5), &b5, 3);
+        assert_eq!(p.len(), 3);
+
+        // Releasing rank 10 drops its `Arc<Build>`; pushing rank 25 reclaims the dead weak entry
+        // instead of evicting rank 20.
+        drop(b10);
+        p.push_bounded(Some(25), &b25, 3);
+        assert_eq!(p.len(), 3);
+    }
+
+    // Under unhealthy headroom (`headroom_ok == false`), nothing re-enqueues and entries remain intact.
+    b20.wanted.store(true, Ordering::Release);
+    let q = BuildQueue::new();
+    assert_eq!(resume_paused_preloads_on(&q, &paused, 8, false), 0);
+    assert_eq!(paused.lock().unwrap().len(), 3);
+
+    // Concurrently demanded build (rank 20) must be skipped by resumption so demand runs once.
+    let resumed = resume_paused_preloads_on(&q, &paused, 8, true);
+    assert_eq!(resumed, 2, "only live, undemanded ranks 5 and 25 should re-enqueue");
+    assert!(paused.lock().unwrap().is_empty());
+
+    // Drain the isolated queue: resumed builds must execute in ascending rank order [5, 25].
+    while q.try_run_one_between(Priority::Speculative, Priority::Preload) {}
+    assert_eq!(*order.lock().unwrap(), [5, 25]);
+    assert_eq!(runs_5.load(Ordering::Acquire), 1);
+    assert_eq!(runs_25.load(Ordering::Acquire), 1);
+    assert_eq!(runs_10.load(Ordering::Acquire), 0);
+    assert_eq!(runs_20.load(Ordering::Acquire), 0);
+    assert_eq!(runs_30.load(Ordering::Acquire), 0);
+
+    // Orphaning a paused build lets `prune_paused_preloads_on` clear it cleanly.
+    let orphan_runs = Arc::new(AtomicUsize::new(0));
+    let b_orphan = make_paused(99, &order, &orphan_runs);
+    paused.lock().unwrap().push_bounded(Some(99), &b_orphan, 4);
+    assert!(prune_paused_preloads_on(&paused, true));
+    b_orphan.orphan.store(true, Ordering::Release);
+    assert!(!prune_paused_preloads_on(&paused, true));
+    assert!(paused.lock().unwrap().is_empty());
+}
+
+#[test]
+fn preload_pressure_pauses_drains_and_resumes_independently_while_demand_promotes_once() {
+    use std::time::{Duration, Instant};
+
+    let _sat = WORKER_SATURATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct ResetPreloadPressure;
+    impl Drop for ResetPreloadPressure {
+        fn drop(&mut self) {
+            used::set_force_preload_headroom_off(false);
+        }
+    }
+    let _reset = ResetPreloadPressure;
+
+    let wait_until = |pred: &dyn Fn() -> bool, msg: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pred() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pred(), "{msg}");
+    };
+    let make_build = |val: usize, counter: &Arc<AtomicUsize>| {
+        let counter = counter.clone();
+        Arc::new(Build::new(
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+                val
+            }),
+            false,
+        ))
+    };
+
+    let c_want = Arc::new(AtomicUsize::new(0));
+    let c_bound = Arc::new(AtomicUsize::new(0));
+    let c_orphan = Arc::new(AtomicUsize::new(0));
+    let c_auto_lo = Arc::new(AtomicUsize::new(0));
+    let c_auto_hi = Arc::new(AtomicUsize::new(0));
+
+    let b_want = make_build(0x5101, &c_want);
+    let b_bound = make_build(0x5102, &c_bound);
+    let b_orphan = make_build(0x5103, &c_orphan);
+    let b_auto_lo = make_build(0x5104, &c_auto_lo);
+    let b_auto_hi = make_build(0x5105, &c_auto_hi);
+    let orphan_weak = Arc::downgrade(&b_orphan);
+
+    // (a) Under memory pressure, preload workers drain all ranked jobs from `queue()` into the
+    // bounded weak paused set without building any of them.
+    used::set_force_preload_headroom_off(true);
+    schedule(&b_want, Priority::Preload, true, Some(10));
+    schedule(&b_bound, Priority::Preload, true, Some(11));
+    schedule(&b_orphan, Priority::Preload, true, Some(12));
+    schedule(&b_auto_hi, Priority::Preload, true, Some(30));
+    schedule(&b_auto_lo, Priority::Preload, true, Some(20));
+
+    wait_until(
+        &|| {
+            [&b_want, &b_bound, &b_orphan, &b_auto_lo, &b_auto_hi].iter().all(|b| {
+                b.paused_preload.load(Ordering::Acquire)
+                    && !b.sent.load(Ordering::Acquire)
+                    && b.queued.lock().unwrap().is_none()
+            })
+        },
+        "all ranked preloads must drain out of BuildQueue into paused state under pressure",
+    );
+    assert!(has_paused_preloads(), "paused preloads must be retained as weak entries");
+    assert_eq!(c_want.load(Ordering::Acquire), 0);
+    assert_eq!(c_bound.load(Ordering::Acquire), 0);
+    assert_eq!(c_orphan.load(Ordering::Acquire), 0);
+    assert_eq!(c_auto_lo.load(Ordering::Acquire), 0);
+    assert_eq!(c_auto_hi.load(Ordering::Acquire), 0);
+
+    // Dropping a released pipeline while paused frees its `Build` immediately (`Weak` does not pin).
+    drop(b_orphan);
+    assert!(orphan_weak.upgrade().is_none(), "paused set must not retain strong Arc<Build>");
+
+    // (b) Demand (`Build::want` and `BoundSoon`) bypasses preload pause immediately and runs once.
+    b_want.want();
+    schedule(&b_bound, Priority::BoundSoon, false, None);
+    b_bound.promote(Priority::BoundSoon);
+    wait_until(
+        &|| b_want.completed.load(Ordering::Acquire) && b_bound.completed.load(Ordering::Acquire),
+        "demand builds must bypass preload pause immediately",
+    );
+    b_want.leave();
+    assert_eq!(b_want.real.load(Ordering::Acquire), 0x5101);
+    assert_eq!(b_bound.real.load(Ordering::Acquire), 0x5102);
+    assert_eq!(c_want.load(Ordering::Acquire), 1, "wanted paused preload must build exactly once");
+    assert_eq!(c_bound.load(Ordering::Acquire), 1, "bound paused preload must build exactly once");
+    assert_eq!(c_auto_lo.load(Ordering::Acquire), 0, "undemanded preloads remain paused");
+    assert_eq!(c_auto_hi.load(Ordering::Acquire), 0, "undemanded preloads remain paused");
+
+    // (c) Restoring healthy headroom resumes remaining paused preloads automatically via the
+    // preload worker's periodic poll — with ZERO draws, ZERO demand, and ZERO new submits.
+    used::set_force_preload_headroom_off(false);
+    wait_until(
+        &|| b_auto_lo.completed.load(Ordering::Acquire) && b_auto_hi.completed.load(Ordering::Acquire),
+        "paused ranked preloads must auto-resume on healthy headroom without any demand arriving",
+    );
+    assert_eq!(b_auto_lo.real.load(Ordering::Acquire), 0x5104);
+    assert_eq!(b_auto_hi.real.load(Ordering::Acquire), 0x5105);
+    assert_eq!(c_auto_lo.load(Ordering::Acquire), 1, "resumed preload must build exactly once");
+    assert_eq!(c_auto_hi.load(Ordering::Acquire), 1, "resumed preload must build exactly once");
+    assert_eq!(c_want.load(Ordering::Acquire), 1, "already-demanded build must not re-run on resume");
+    assert_eq!(c_bound.load(Ordering::Acquire), 1, "already-bound build must not re-run on resume");
+    assert_eq!(c_orphan.load(Ordering::Acquire), 0, "released build must never run");
+    assert!(!b_auto_lo.paused_preload.load(Ordering::Acquire));
+    assert!(!b_auto_hi.paused_preload.load(Ordering::Acquire));
+}

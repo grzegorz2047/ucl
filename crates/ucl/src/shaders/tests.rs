@@ -227,16 +227,34 @@ fn used_only_keeps_the_compute_programs_an_earlier_run_used() {
 
 #[test]
 fn pipeline_worker_command_forwards_console_profile() {
-    let get_env = |series_s, strict, key: &str| {
-        let cmd = super::pipeline_worker_command(Path::new("ucl.exe"), Path::new("shaders.rpf"), 4, false, "0/2", series_s, strict);
+    let get_env = |cmd: &std::process::Command, key: &str| {
         cmd.get_envs()
             .find_map(|(k, v)| (k == std::ffi::OsStr::new(key)).then(|| v.map(|s| s.to_string_lossy().into_owned())))
             .flatten()
     };
-    assert_eq!(get_env(true, false, "UCL_DEVICE_TYPE").as_deref(), Some("lockhart"));
-    assert_eq!(get_env(false, false, "UCL_DEVICE_TYPE").as_deref(), Some("anaconda"));
-    assert_eq!(get_env(false, false, "UCL_PREPARE_STRICT").as_deref(), Some("0"));
-    assert_eq!(get_env(false, true, "UCL_PREPARE_STRICT").as_deref(), Some("1"));
+    let get_compute_env = |series_s, strict, key: &str| {
+        let cmd = super::pipeline_worker_command(Path::new("ucl.exe"), Path::new("shaders.rpf"), 4, false, "0/2", series_s, strict);
+        get_env(&cmd, key)
+    };
+    assert_eq!(get_compute_env(true, false, "UCL_DEVICE_TYPE").as_deref(), Some("lockhart"));
+    assert_eq!(get_compute_env(false, false, "UCL_DEVICE_TYPE").as_deref(), Some("anaconda"));
+    assert_eq!(get_compute_env(false, false, "UCL_PREPARE_STRICT").as_deref(), Some("0"));
+    assert_eq!(get_compute_env(false, true, "UCL_PREPARE_STRICT").as_deref(), Some("1"));
+    assert_eq!(get_compute_env(false, false, "UCL_PREPARE_OUTER_WORKERS").as_deref(), Some("2"));
+
+    // Phase 3 graphics worker command propagates outer-worker count and bounded defaults too.
+    let gfx = super::graphics_worker_command(Path::new("ucl.exe"), Path::new("chunk.bin"), 4, 4, "auto");
+    assert_eq!(get_env(&gfx, "UCL_PREPARE_OUTER_WORKERS").as_deref(), Some("4"));
+    if std::env::var("UCL_PIPELINE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_none() {
+        assert_eq!(get_compute_env(false, false, "UCL_PIPELINE_THREADS").as_deref(), Some("1"));
+        assert_eq!(get_env(&gfx, "UCL_PIPELINE_THREADS").as_deref(), Some("1"));
+    }
+
+    assert_eq!(super::effective_worker_pipeline_threads(None), 1);
+    assert_eq!(super::effective_worker_pipeline_threads(Some("")), 1);
+    assert_eq!(super::effective_worker_pipeline_threads(Some("bad")), 1);
+    assert_eq!(super::effective_worker_pipeline_threads(Some("0")), 1);
+    assert_eq!(super::effective_worker_pipeline_threads(Some(" 3 ")), 3);
 }
 
 use super::*;

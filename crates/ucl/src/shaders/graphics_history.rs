@@ -143,6 +143,27 @@ pub(super) fn graphics_lpt_chunks(ordered: &[usize], chunk_size: usize) -> Vec<V
         .collect()
 }
 
+/// Build the child command for one Phase 3 graphics worker chunk, propagating
+/// `UCL_PREPARE_OUTER_WORKERS` and bounded `UCL_PIPELINE_THREADS=1` (unless overridden by user).
+pub(super) fn graphics_worker_command(
+    me: &Path,
+    job: &Path,
+    windows: u32,
+    workers: usize,
+    adapter: &str,
+) -> std::process::Command {
+    let mut c = worker_command_for_workers(me, workers);
+    c.arg("shaders")
+        .arg(job)
+        .args(["--graphics-records", "--windows"])
+        .arg((windows & !recomp::HEAP_WINDOWS).to_string());
+    // (the title's adapter: its blobs are the ones it takes)
+    if std::env::var_os("UCL_ADAPTER").is_none() && !adapter.is_empty() {
+        c.env("UCL_ADAPTER", adapter);
+    }
+    c
+}
+
 pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<PhaseSummary, String> {
     let t0 = std::time::Instant::now();
     let path = gfx_records::path();
@@ -240,17 +261,16 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
     }
     let total_chunks = chunk_counts.len();
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let child_pipeline_threads = effective_worker_pipeline_threads(
+        std::env::var("UCL_PIPELINE_THREADS").ok().as_deref(),
+    );
     crate::xlog_info!(
-        "Shader preparation: the {} graphics pipelines earlier runs used, in {workers} worker processes ({total_chunks} chunks of up to {chunk_size})",
+        "Shader preparation: the {} graphics pipelines earlier runs used, in {workers} worker processes ({total_chunks} chunks of up to {chunk_size}, pipeline_threads={child_pipeline_threads}/worker)",
         ordered.len(),
     );
     progress.graphics.store(true, Ordering::Relaxed);
     let (cancelled, failed, all_unsupported, outputs) = in_worker_pool(workers, &chunk_counts, progress, |chunk_idx| {
-        let mut c = worker_command(&me);
-        c.arg("shaders").arg(&temp_files.0[chunk_idx]).args(["--graphics-records", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
-        // (the title's adapter: its blobs are the ones it takes)
-        if std::env::var_os("UCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("UCL_ADAPTER", &progress.adapter); }
-        c
+        graphics_worker_command(&me, &temp_files.0[chunk_idx], windows, workers, &progress.adapter)
     });
     progress.graphics.store(false, Ordering::Relaxed);
     drop(temp_files);
