@@ -579,6 +579,7 @@ fn readback_now_releases_state_and_upload_gate_and_handles_sent_rev_conflict() {
             base,
             2 * TILE,
             READBACK_STAGING,
+            5000,
             &mut uploads,
             &mut timing,
             Some(&hook),
@@ -716,7 +717,7 @@ fn readback_now_multibatch_drains_to_zero_before_later_batch() {
 
         // Force 2 batches (`batch_cap = TILE`) across the `2 * TILE` range.
         let (excess, pending_prio) =
-            readback_now_locked_on(&state, base, 2 * TILE, TILE, &mut uploads, &mut timing, Some(&hook));
+            readback_now_locked_on(&state, base, 2 * TILE, TILE, 5000, &mut uploads, &mut timing, Some(&hook));
         let _times = timing.finish();
         drop(uploads.take());
         drop(excess);
@@ -852,6 +853,7 @@ fn readback_now_alias_physical_tile_invalidates_stale_snapshot() {
             base,
             TILE,
             READBACK_STAGING,
+            5000,
             &mut uploads,
             &mut timing,
             Some(&hook),
@@ -866,5 +868,164 @@ fn readback_now_alias_physical_tile_invalidates_stale_snapshot() {
             page0.iter().all(|&b| b == 0x55),
             "alias_physical_tile monotonic sent_rev must invalidate stale 0xAA snapshot and preserve 0x55"
         );
+    }
+}
+
+/// When `readback_now_locked_on` times out after `Signal(v_copy)` succeeded (`done < v_copy`),
+/// the in-flight `RbJob` is parked in `retired_rb_jobs` (never leaked or reused early), reaped
+/// cleanly once `fence >= v_copy` without ever landing stale bytes into CPU memory, and bounded
+/// by `RETIRED_RB_CAP_BYTES` with synchronous fallback when at capacity.
+#[test]
+fn readback_now_timeout_retires_job_and_reaps_after_late_completion() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let (base, mut s) = test_state_with_reserved(1);
+        assert!(!VirtualAlloc(base as *const c_void, TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
+        s.commit_range(base, TILE);
+        s.flush_pending();
+        std::ptr::write_bytes(base as *mut u8, 0, TILE);
+        assert!(s.wait_for(s.value));
+
+        // Seed VRAM with 0xAA while CPU memory stays 0x00.
+        let mut up: Option<ID3D12Resource> = None;
+        let mut d = buffer_desc(TILE as u64);
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        s.dev
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut up,
+            )
+            .expect("upload buffer");
+        let up = up.expect("upload buffer");
+        let mut p: *mut c_void = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).expect("Map");
+        std::ptr::write_bytes(p as *mut u8, 0xAA, TILE);
+        up.Unmap(0, None);
+
+        let alloc: ID3D12CommandAllocator = s.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList =
+            s.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+        let win_res = s.windows[0].1.clone();
+        list.CopyBufferRegion(&win_res, 0, &up, 0, TILE as u64);
+        list.Close().expect("close");
+        s.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        assert!(s.signal());
+        assert!(s.wait_for(s.value));
+
+        // Hold `s.queue` behind `gate_fence` so `readback_now_locked_on`'s GPU copy + Signal
+        // stay pending past its 25 ms test wait timeout. Declare `_cleanup` before `_unblock` so
+        // an early panic signals `gate_fence` before `_cleanup` waits on `s.queue`.
+        let gate_fence: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("gate fence");
+        s.queue.Wait(&gate_fence, 1).expect("gate wait");
+
+        let rb = Arc::clone(&s.readbacks);
+        let state = Arc::new(Mutex::new(Some(s)));
+        struct Cleanup {
+            state: Arc<Mutex<Option<State>>>,
+            base: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut old = self.state.lock().unwrap().take();
+                if let Some(s) = old.as_mut() {
+                    unsafe {
+                        let _ = s.wait_for(s.value);
+                    }
+                }
+                drop(old);
+                unsafe {
+                    let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _cleanup = Cleanup { state: Arc::clone(&state), base };
+        let _unblock = SignalOnDrop(gate_fence.clone(), 1);
+
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(true);
+        let (excess, pending_prio) = readback_now_locked_on(
+            &state,
+            base,
+            TILE,
+            READBACK_STAGING,
+            25,
+            &mut uploads,
+            &mut timing,
+            None,
+        );
+        let _times = timing.finish();
+        drop(uploads.take());
+        drop(excess);
+        apply_pending_priorities(pending_prio);
+
+        // Timed-out job is parked in `retired_rb_jobs` (not reused early), and CPU stays 0x00.
+        let retired_val = {
+            let rq = rb.lock().unwrap();
+            assert_eq!(rq.retired_rb_jobs.len(), 1, "timed-out job must be parked in retired_rb_jobs");
+            assert!(rq.retired_rb_bytes >= TILE, "retired_rb_bytes must track parked job capacity");
+            assert!(rq.rb_pool.is_empty(), "in-flight retired job must not enter rb_pool early");
+            rq.retired_rb_jobs[0].fence_val
+        };
+        let early_excess = state.lock().unwrap().as_mut().unwrap().reap_retired_rb_jobs();
+        drop(early_excess);
+        {
+            let rq = rb.lock().unwrap();
+            assert_eq!(rq.retired_rb_jobs.len(), 1, "reap before fence completion must keep job parked");
+            assert!(rq.retired_rb_bytes >= TILE);
+        }
+        let page0 = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(page0.iter().all(|&b| b == 0x00), "timed-out readback must not land partial bytes");
+
+        // Unblock the GPU queue; once `fence >= retired_val`, `reap_retired_rb_jobs` reclaims it
+        // cleanly into `rb_pool` without copying stale bytes back to CPU memory.
+        gate_fence.Signal(1).expect("signal gate");
+        assert!(state.lock().unwrap().as_mut().unwrap().wait_for(retired_val));
+        let late_excess = state.lock().unwrap().as_mut().unwrap().reap_retired_rb_jobs();
+        drop(late_excess);
+        {
+            let rq = rb.lock().unwrap();
+            assert!(rq.retired_rb_jobs.is_empty(), "completed retired job must be reclaimed");
+            assert_eq!(rq.retired_rb_bytes, 0, "retired_rb_bytes must return to 0 after reap");
+            assert_eq!(rq.rb_pool.len(), 1, "reclaimed retired job must return to rb_pool");
+        }
+        let page0_after = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(
+            page0_after.iter().all(|&b| b == 0x00),
+            "reaping a retired job must never copy stale bytes into CPU memory"
+        );
+
+        // Verify `RETIRED_RB_CAP_BYTES` forces synchronous fallback instead of unbounded allocation.
+        rb.lock().unwrap().retired_rb_bytes = RETIRED_RB_CAP_BYTES;
+        let released_hook_ran = AtomicBool::new(false);
+        let cap_hook = |_batch: usize| {
+            released_hook_ran.store(true, Ordering::Release);
+        };
+        let (mut uploads2, mut timing2) = UploadGateTiming::acquire(true);
+        let (excess2, pending_prio2) = readback_now_locked_on(
+            &state,
+            base,
+            TILE,
+            READBACK_STAGING,
+            5000,
+            &mut uploads2,
+            &mut timing2,
+            Some(&cap_hook),
+        );
+        let _times2 = timing2.finish();
+        drop(uploads2.take());
+        drop(excess2);
+        apply_pending_priorities(pending_prio2);
+        rb.lock().unwrap().retired_rb_bytes = 0;
+
+        assert!(
+            !released_hook_ran.load(Ordering::Acquire),
+            "retired_rb_bytes >= RETIRED_RB_CAP_BYTES must fall back to synchronous readback_ranges"
+        );
+        let page0_sync = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(page0_sync.iter().all(|&b| b == 0xAA), "synchronous cap fallback must still land VRAM bytes");
     }
 }

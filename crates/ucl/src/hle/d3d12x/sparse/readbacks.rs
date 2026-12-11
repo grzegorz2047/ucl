@@ -65,6 +65,26 @@ pub(super) struct ImmJob {
 
 unsafe impl Send for ImmJob {}
 
+/// Maximum total staging bytes allowed across timed-out direct `readback_now` jobs awaiting
+/// late GPU fence completion before new `readback_now` calls fall back synchronously.
+pub(super) const RETIRED_RB_CAP_BYTES: usize = READBACK_STAGING * 4;
+
+/// A direct `readback_now` `RbJob` whose `Signal(fence_val)` succeeded on `State::queue` before
+/// its CPU wait timed out. Kept alive until `fence >= fence_val` (and not `u64::MAX` device-lost)
+/// so the GPU never accesses a freed/reset allocator or staging buffer, then recycled or dropped
+/// without ever copying its stale bytes into CPU memory.
+pub(super) struct RetiredRbJob {
+    pub(super) job: RbJob,
+    pub(super) fence: ID3D12Fence,
+    pub(super) fence_val: u64,
+    #[allow(dead_code)] // Retained for state-generation diagnostics/auditing.
+    pub(super) generation: u64,
+    pub(super) bytes: usize,
+}
+
+// D3D12 objects and mapped staging pointers are free-threaded; mutated under ReadbackQueue lock.
+unsafe impl Send for RetiredRbJob {}
+
 /// Async readback job queues and buffer pool under a pure leaf lock separate from `STATE`.
 ///
 /// Strict 2-level DAG lock order (mathematically deadlock-free):
@@ -81,6 +101,10 @@ pub(super) struct ReadbackQueue {
     /// submitted copies back, oldest first, and finished ones to reuse
     pub(super) rb_jobs: VecDeque<RbJob>,
     pub(super) rb_pool: Vec<RbJob>,
+    /// Timed-out direct `readback_now` jobs awaiting late GPU fence completion before reuse/drop.
+    pub(super) retired_rb_jobs: Vec<RetiredRbJob>,
+    /// Total staging bytes currently parked in `retired_rb_jobs`.
+    pub(super) retired_rb_bytes: usize,
     /// immediates of the title's submissions, oldest first, and the count that orders them
     /// with `rb_jobs`
     pub(super) imm_jobs: VecDeque<ImmJob>,
@@ -109,6 +133,8 @@ impl ReadbackQueue {
             rbq_done,
             rb_jobs: VecDeque::new(),
             rb_pool: Vec::new(),
+            retired_rb_jobs: Vec::new(),
+            retired_rb_bytes: 0,
             imm_jobs: VecDeque::new(),
             job_seq: 0,
             submitting: 0,
@@ -154,6 +180,56 @@ impl ReadbackQueue {
                 && job.copies.iter().any(|&(va, _, _, _)| (va & !(TILE - 1)) == w)
         })
     }
+
+    /// Park a timed-out direct `readback_now` job whose `Signal(fence_val)` succeeded until the
+    /// GPU fence catches up. Returns any prior `job.fences` so the caller drops them outside lock.
+    pub(super) fn push_retired_rb_job(
+        &mut self,
+        mut job: RbJob,
+        fence: ID3D12Fence,
+        fence_val: u64,
+        generation: u64,
+    ) -> Option<(ID3D12Fence, ID3D12Fence)> {
+        job.copies.clear();
+        let old_fences = job.fences.take();
+        job.rb_v = 0;
+        job.done_v = 0;
+        job.seq = 0;
+        job.ran_link_epoch = 0;
+        let bytes = job.cap;
+        self.retired_rb_bytes = self.retired_rb_bytes.saturating_add(bytes);
+        self.retired_rb_jobs.push(RetiredRbJob { job, fence, fence_val, generation, bytes });
+        old_fences
+    }
+
+    /// Reclaim every `RetiredRbJob` whose fence reached `fence_val` (excluding `u64::MAX`
+    /// device-lost). Finished jobs are recycled into `rb_pool` (up to cap 32) or returned in
+    /// `excess_jobs` together with retired `ID3D12Fence` handles to drop strictly outside lock.
+    /// Never copies stale readback bytes back into CPU memory.
+    pub(super) unsafe fn reap_retired_rb_jobs(&mut self) -> (Vec<RbJob>, Vec<ID3D12Fence>) {
+        if self.retired_rb_jobs.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut excess_jobs = Vec::new();
+        let mut retired_fences = Vec::new();
+        let mut i = 0;
+        while i < self.retired_rb_jobs.len() {
+            let done = super::super::real::fence_completed(&self.retired_rb_jobs[i].fence);
+            if done != u64::MAX && done >= self.retired_rb_jobs[i].fence_val {
+                let retired = self.retired_rb_jobs.swap_remove(i);
+                self.retired_rb_bytes = self.retired_rb_bytes.saturating_sub(retired.bytes);
+                retired_fences.push(retired.fence);
+                if self.rb_pool.len() < 32 {
+                    self.rb_pool.push(retired.job);
+                } else {
+                    excess_jobs.push(retired.job);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        (excess_jobs, retired_fences)
+    }
 }
 
 /// Keeps a submission's tracked sparse-write tiles and submit link epoch visible in
@@ -177,6 +253,15 @@ impl Drop for ReadbackQueue {
         if left > 0 {
             RB_PENDING.fetch_sub(left, Ordering::Release);
         }
+        // Any retired direct readback job whose GPU fence has not yet completed (or whose device
+        // was removed) must not drop its allocator/staging buffer while GPU work may reference it.
+        for retired in self.retired_rb_jobs.drain(..) {
+            let done = unsafe { super::super::real::fence_completed(&retired.fence) };
+            if done == u64::MAX || done < retired.fence_val {
+                std::mem::forget(retired.job);
+            }
+        }
+        self.retired_rb_bytes = 0;
     }
 }
 
@@ -527,12 +612,22 @@ impl State {
         take_or_alloc_rb_job(&self.dev, &self.readbacks, need, ty)
     }
 
+    /// Reclaim completed timed-out direct `readback_now` jobs into `rb_pool`, returning any excess
+    /// `RbJob`s above pool cap to drop outside locks.
+    #[cfg(test)]
+    pub(super) unsafe fn reap_retired_rb_jobs(&mut self) -> Vec<RbJob> {
+        let (excess, fences) = self.readbacks.lock().unwrap().reap_retired_rb_jobs();
+        drop(fences);
+        excess
+    }
+
     /// Pop every finished `imm_job` and `rb_job` from `self.readbacks` in strict ascending `seq`
     /// order, land them into CPU memory under `&mut self` (`STATE`), recycle finished `RbJob`s up
     /// to cap 32, and return any excess `RbJob`s so the caller drops them outside all locks.
     pub(super) unsafe fn land_finished_readbacks(&mut self) -> Vec<RbJob> {
-        let ready: Vec<ReadyJob> = {
+        let (ready, mut excess, reaped_fences): (Vec<ReadyJob>, Vec<RbJob>, Vec<ID3D12Fence>) = {
             let mut rq = self.readbacks.lock().unwrap();
+            let (reaped_excess, reaped_fences) = rq.reap_retired_rb_jobs();
             let rbq_done = rq.rbq_done.clone();
             let mut out = Vec::new();
             let mut i = 0;
@@ -568,10 +663,11 @@ impl State {
             if !out.is_empty() {
                 rq.landing += out.len();
             }
-            out
+            (out, reaped_excess, reaped_fences)
         };
+        drop(reaped_fences);
         if ready.is_empty() {
-            return Vec::new();
+            return excess;
         }
         let landed_n = ready.len();
         let mut recycled: Vec<RbJob> = Vec::new();
@@ -654,7 +750,6 @@ impl State {
                 }
             }
         }
-        let mut excess = Vec::new();
         let done_now = landed_n - late_jobs;
         if done_now > 0 || !recycled.is_empty() {
             let mut rq = self.readbacks.lock().unwrap();
@@ -833,13 +928,25 @@ impl State {
 }
 
 /// Pop a pooled `RbJob` of at least `need` bytes for `ty` under the leaf `readbacks` lock, or
-/// allocate a new one on `dev` outside both `STATE` and `readbacks`.
+/// allocate a new one on `dev` outside both `STATE` and `readbacks`. Reaps any finished timed-out
+/// retired direct readback jobs before checking the pool and drops COM handles outside lock.
 pub(super) unsafe fn take_or_alloc_rb_job(dev: &ID3D12Device, readbacks: &SharedReadbacks, need: usize, ty: D3D12_COMMAND_LIST_TYPE) -> Option<RbJob> {
-    {
+    let (found, excess, fences) = {
         let mut rq = readbacks.lock().unwrap();
-        if let Some(i) = rq.rb_pool.iter().enumerate().filter(|(_, j)| j.cap >= need && j.ty == ty).min_by_key(|(_, j)| j.cap).map(|(i, _)| i) {
-            return Some(rq.rb_pool.swap_remove(i));
-        }
+        let (excess, fences) = rq.reap_retired_rb_jobs();
+        let found = rq
+            .rb_pool
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.cap >= need && j.ty == ty)
+            .min_by_key(|(_, j)| j.cap)
+            .map(|(i, _)| rq.rb_pool.swap_remove(i));
+        (found, excess, fences)
+    };
+    drop(fences);
+    drop(excess);
+    if let Some(job) = found {
+        return Some(job);
     }
     let cap = need.max(64 << 10).next_power_of_two().min(READBACK_STAGING);
     let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).ok()?;
@@ -1697,6 +1804,7 @@ pub(super) unsafe fn readback_now_locked(
         va,
         len,
         READBACK_STAGING,
+        5000,
         uploads,
         timing,
         #[cfg(test)]
@@ -1704,11 +1812,13 @@ pub(super) unsafe fn readback_now_locked(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn readback_now_locked_on(
     state_lock: &Mutex<Option<State>>,
     va: usize,
     len: usize,
     batch_cap: usize,
+    wait_timeout_ms: u32,
     uploads: &mut Option<UploadGuard>,
     timing: &mut UploadGateTiming,
     #[cfg(test)] before_wait: Option<BeforeReadbackWaitHook<'_>>,
@@ -1866,6 +1976,25 @@ pub(super) unsafe fn readback_now_locked_on(
             return (excess, pending_prio);
         }
         let fallback_len = next_cursor.min(batch_end) - cursor;
+        // Bound total staging bytes parked in timed-out retired direct readback jobs: reap any
+        // newly completed ones first, and fall back synchronously if still at or above the cap.
+        let (retired_over_cap, reaped_excess, reaped_fences) = {
+            let mut rq = s.readbacks.lock().unwrap();
+            let (reaped_excess, reaped_fences) = rq.reap_retired_rb_jobs();
+            (rq.retired_rb_bytes >= RETIRED_RB_CAP_BYTES, reaped_excess, reaped_fences)
+        };
+        drop(reaped_fences);
+        excess.extend(reaped_excess);
+        if retired_over_cap {
+            excess.extend(s.readback_ranges(&[(cursor, fallback_len)], false));
+            cursor = next_cursor;
+            if cursor < end {
+                reuse_guard = Some((g, held));
+                continue 'prepare;
+            }
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        }
         let Some(job) = take_or_alloc_rb_job(&s.dev, &s.readbacks, used, D3D12_COMMAND_LIST_TYPE_DIRECT) else {
             excess.extend(s.readback_ranges(&[(cursor, fallback_len)], false));
             cursor = next_cursor;
@@ -1972,27 +2101,49 @@ pub(super) unsafe fn readback_now_locked_on(
             if let Some(hook) = before_wait {
                 hook(cur_batch);
             }
-            crate::gpu::fence::wait(&fence, v_copy, &dev, None, 5000)
+            crate::gpu::fence::wait(&fence, v_copy, &dev, None, wait_timeout_ms)
         });
-        let completed = match wait_res {
-            Ok(()) => true,
+        enum DirectWaitOutcome {
+            Completed,
+            TimedOut,
+            Failed,
+        }
+        let outcome = match wait_res {
+            Ok(()) => DirectWaitOutcome::Completed,
             Err(crate::gpu::fence::FenceError::Timeout(ms)) => {
                 let done_v = super::super::real::fence_completed(&fence);
-                if done_v >= v_copy && done_v != u64::MAX {
-                    true
+                if done_v == u64::MAX {
+                    crate::xlog_warn!("sparse: direct readback fence {v_copy} observed device removal after {ms} ms");
+                    DirectWaitOutcome::Failed
+                } else if done_v >= v_copy {
+                    DirectWaitOutcome::Completed
                 } else {
-                    crate::xlog_warn!("sparse: direct readback fence {v_copy} still pending after {ms} ms (at {done_v})");
-                    false
+                    crate::xlog_warn!(
+                        "sparse: direct readback fence {v_copy} still pending after {ms} ms (at {done_v}) – retiring job for later reap"
+                    );
+                    DirectWaitOutcome::TimedOut
                 }
             }
             Err(e) => {
                 crate::xlog_warn!("sparse: direct readback fence {v_copy} failed: {e}");
-                false
+                DirectWaitOutcome::Failed
             }
         };
-        if !completed {
-            std::mem::forget(job);
-            return (excess, None);
+        match outcome {
+            DirectWaitOutcome::Completed => {}
+            DirectWaitOutcome::TimedOut => {
+                // `Signal(v_copy)` succeeded and the device is still alive: park `job` in
+                // `retired_rb_jobs` so `reap_retired_rb_jobs` reclaims its staging buffer,
+                // allocator, and list once `fence >= v_copy` without ever landing stale bytes.
+                let old_fences = readbacks.lock().unwrap().push_retired_rb_job(job, fence, v_copy, gen_state);
+                drop(old_fences);
+                return (excess, None);
+            }
+            DirectWaitOutcome::Failed => {
+                // Device removed or fence wait failed: never free or recycle an unverified job.
+                std::mem::forget(job);
+                return (excess, None);
+            }
         }
         let mut g = if is_global { lock_state() } else { state_lock.lock().unwrap() };
         let held = is_global.then(|| holding(Holder::CpuRead));
@@ -2051,13 +2202,18 @@ pub(super) fn rejournal_zeros(to_zero: &mut BTreeSet<(usize, usize)>, runs: Vec<
 }
 
 /// Drop all idle recycled `RbJob`s (readback staging buffers + command allocators/lists) from
-/// `rb` strictly outside `ReadbackQueue` and without acquiring `STATE`. Returns bytes freed.
+/// `rb` strictly outside `ReadbackQueue` and without acquiring `STATE`. Reaps any finished
+/// timed-out direct readback jobs first so their buffers are freed under memory pressure too.
+/// Returns bytes freed.
 pub(super) fn drain_rb_pool_in(rb: &SharedReadbacks) -> usize {
-    let drained: Vec<RbJob> = {
+    let (drained, reaped_excess, reaped_fences): (Vec<RbJob>, Vec<RbJob>, Vec<ID3D12Fence>) = {
         let mut rq = rb.lock().unwrap();
-        std::mem::take(&mut rq.rb_pool)
+        let (reaped_excess, reaped_fences) = unsafe { rq.reap_retired_rb_jobs() };
+        (std::mem::take(&mut rq.rb_pool), reaped_excess, reaped_fences)
     };
-    let bytes: usize = drained.iter().map(|j| j.cap).sum();
+    let bytes: usize = drained.iter().chain(&reaped_excess).map(|j| j.cap).sum();
+    drop(reaped_fences);
+    drop(reaped_excess);
     drop(drained);
     bytes
 }
