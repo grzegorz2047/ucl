@@ -873,7 +873,10 @@ fn native_depth_uav_resolve_returns_native_view_without_allocating_twins() {
                 assert_eq!(v.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2D);
                 assert_eq!(unsafe { v.Anonymous.Texture2D.PlaneSlice }, 0);
             }
-            _ => panic!("expected Resolve::Native for R32_TYPELESS view {view_in:?}"),
+            _ => panic!(
+                "expected Resolve::Native for R32_TYPELESS view {:?}",
+                view_in.map(|v| (v.Format.0, v.ViewDimension.0))
+            ),
         }
     }
 

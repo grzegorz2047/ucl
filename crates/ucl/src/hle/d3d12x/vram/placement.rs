@@ -126,6 +126,24 @@ fn log_sampled_fallback(
     );
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn place_on_pages(
+    dev: &ID3D12Device,
+    this: *mut c_void,
+    va: usize,
+    desc: &D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const c_void,
+    console_bytes: Option<u64>,
+    require_aligned: bool,
+    lazy: bool,
+    riid: *const windows_sys::core::GUID,
+    ppv: *mut *mut c_void,
+) -> Option<HRESULT> {
+    place_on_pages_reason(dev, this, va, desc, state, clear, console_bytes, require_aligned, lazy, riid, ppv).ok()
+}
+
 /// A texture at `va` as a reserved resource on the title's shared 64 KiB pages
 /// (`console_bytes`: its size on the console; tiles past the owned page boundaries are shared by
 /// `(va, tile_index)` so repeated placements at the same address do not leak). Err: why it could not be.
