@@ -3,6 +3,7 @@
 //! D3D12 retains the pointer passed to `CreatePipelineLibrary`, so a reopened library must own
 //! its serialized bytes for at least as long as the COM object.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::{HSTRING, Interface, Result};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -28,8 +29,141 @@ struct Active {
 
 static ACTIVE: std::sync::OnceLock<Active> = std::sync::OnceLock::new();
 
+#[derive(Clone, Copy)]
+enum LookupKind {
+    Compute,
+    Graphics,
+    Stream,
+}
+
+struct Telemetry {
+    total_hits: AtomicU64,
+    compute_hits: AtomicU64,
+    compute_misses: AtomicU64,
+    graphics_hits: AtomicU64,
+    graphics_misses: AtomicU64,
+    stream_hits: AtomicU64,
+    stream_misses: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TelemetrySnapshot {
+    pub(super) compute_hits: u64,
+    pub(super) compute_misses: u64,
+    pub(super) graphics_hits: u64,
+    pub(super) graphics_misses: u64,
+    pub(super) stream_hits: u64,
+    pub(super) stream_misses: u64,
+}
+
+impl TelemetrySnapshot {
+    pub(super) const fn hits(self) -> u64 {
+        self.compute_hits + self.graphics_hits + self.stream_hits
+    }
+
+    pub(super) const fn misses(self) -> u64 {
+        self.compute_misses + self.graphics_misses + self.stream_misses
+    }
+
+    pub(super) const fn total(self) -> u64 {
+        self.hits() + self.misses()
+    }
+
+    pub(super) fn format_line(self, loose_blob_loads: u64) -> String {
+        format!(
+            "pipeline-library: hits={} (compute={}, graphics={}, stream={}), misses={} (compute={}, graphics={}, stream={}), loose_blob_loads={loose_blob_loads}",
+            self.hits(),
+            self.compute_hits,
+            self.graphics_hits,
+            self.stream_hits,
+            self.misses(),
+            self.compute_misses,
+            self.graphics_misses,
+            self.stream_misses,
+        )
+    }
+}
+
+impl Telemetry {
+    const fn new() -> Self {
+        Self {
+            total_hits: AtomicU64::new(0),
+            compute_hits: AtomicU64::new(0),
+            compute_misses: AtomicU64::new(0),
+            graphics_hits: AtomicU64::new(0),
+            graphics_misses: AtomicU64::new(0),
+            stream_hits: AtomicU64::new(0),
+            stream_misses: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, kind: LookupKind, hit: bool) {
+        let counter = match (kind, hit) {
+            (LookupKind::Compute, true) => &self.compute_hits,
+            (LookupKind::Compute, false) => &self.compute_misses,
+            (LookupKind::Graphics, true) => &self.graphics_hits,
+            (LookupKind::Graphics, false) => &self.graphics_misses,
+            (LookupKind::Stream, true) => &self.stream_hits,
+            (LookupKind::Stream, false) => &self.stream_misses,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if hit {
+            let total_hits = self.total_hits.fetch_add(1, Ordering::Relaxed) + 1;
+            if total_hits == 1 || (total_hits >= 64 && total_hits.is_power_of_two()) {
+                let loose = crate::hle::d3d12x::real::driver_cache_stats().0;
+                crate::xlog_info!("D3D12.X: {}", self.snapshot().format_line(loose));
+            }
+        }
+    }
+
+    fn snapshot(&self) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            compute_hits: self.compute_hits.load(Ordering::Relaxed),
+            compute_misses: self.compute_misses.load(Ordering::Relaxed),
+            graphics_hits: self.graphics_hits.load(Ordering::Relaxed),
+            graphics_misses: self.graphics_misses.load(Ordering::Relaxed),
+            stream_hits: self.stream_hits.load(Ordering::Relaxed),
+            stream_misses: self.stream_misses.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static TELEMETRY: Telemetry = Telemetry::new();
+
+pub(crate) fn telemetry_summary() -> (u64, Option<String>) {
+    if ACTIVE.get().is_none() {
+        return (0, None);
+    }
+    let snap = TELEMETRY.snapshot();
+    let total = snap.total();
+    if total == 0 {
+        return (0, None);
+    }
+    let loose = crate::hle::d3d12x::real::driver_cache_stats().0;
+    (total, Some(snap.format_line(loose)))
+}
+
+pub(crate) fn log_telemetry_summary() {
+    if let (_, Some(line)) = telemetry_summary() {
+        crate::xlog_info!("D3D12.X: final {line}");
+    }
+}
+
+pub(super) fn install_active(graphics: Option<NativeLibrary>, compute: Option<NativeLibrary>) -> bool {
+    ACTIVE
+        .set(Active {
+            graphics,
+            compute,
+            names: std::array::from_fn(|_| std::sync::Mutex::new(())),
+        })
+        .is_ok()
+}
+
 pub(crate) fn activate(device: &ID3D12Device) -> std::result::Result<(), String> {
-    let Some(ready) = super::warm_library::take_ready() else { return Ok(()) };
+    let Some(ready) = super::warm_library::take_ready() else {
+        super::local_pipeline_library::activate_best_effort(device);
+        return Ok(());
+    };
     let driver = crate::hle::d3d12x::real::preparation_driver_cache_scope(device)
         .digest()
         .ok_or("Pipeline library: runtime driver cache scope is unavailable")?;
@@ -43,17 +177,24 @@ pub(crate) fn activate(device: &ID3D12Device) -> std::result::Result<(), String>
     if let Some((path, bytes)) = ready.migration {
         write_atomic(&path, &bytes).map_err(|e| format!("Pipeline library: writing migrated receipt: {e}"))?;
     }
-    if ACTIVE.set(Active { graphics, compute, names: std::array::from_fn(|_| std::sync::Mutex::new(())) }).is_ok() {
+    if install_active(graphics, compute) {
         crate::xlog_info!("Pipeline library: activated prepared PSOs for lazy runtime loading");
     }
     Ok(())
 }
 
-fn with_name<T>(name: &str, f: impl FnOnce(&Active) -> Option<windows::core::Result<T>>) -> Option<T> {
+fn with_name<T>(
+    name: &str,
+    kind: LookupKind,
+    f: impl FnOnce(&Active) -> Option<T>,
+) -> Option<T> {
     let active = ACTIVE.get()?;
     let slot = crate::gpu::shader::fnv64(name.as_bytes()) as usize % active.names.len();
-    let _same_name = active.names[slot].lock().unwrap();
-    f(active)?.ok()
+    let same_name = active.names[slot].lock().unwrap();
+    let hit = f(active);
+    drop(same_name);
+    TELEMETRY.record(kind, hit.is_some());
+    hit
 }
 
 fn from_previous<T>(name: &str, f: impl FnOnce(&NativeLibrary) -> windows::core::Result<T>) -> Option<T> {
@@ -68,18 +209,36 @@ fn from_previous<T>(name: &str, f: impl FnOnce(&NativeLibrary) -> windows::core:
 }
 
 pub(crate) fn load_compute(name: &str, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Option<ID3D12PipelineState> {
-    from_previous(name, |library| library.load_compute(name, desc))
-        .or_else(|| with_name(name, |active| active.compute.as_ref().map(|library| library.load_compute(name, desc))))
+    from_previous(name, |library| library.load_compute(name, desc)).or_else(|| {
+        with_name(name, LookupKind::Compute, |active| {
+            active
+                .compute
+                .as_ref()
+                .and_then(|library| library.load_compute(name, desc).ok())
+                .or_else(|| {
+                    active
+                        .graphics
+                        .as_ref()
+                        .and_then(|library| library.load_compute(name, desc).ok())
+                })
+        })
+    })
 }
 
 pub(crate) fn load_graphics(name: &str, desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Option<ID3D12PipelineState> {
-    from_previous(name, |library| library.load_graphics(name, desc))
-        .or_else(|| with_name(name, |active| active.graphics.as_ref().map(|library| library.load_graphics(name, desc))))
+    from_previous(name, |library| library.load_graphics(name, desc)).or_else(|| {
+        with_name(name, LookupKind::Graphics, |active| {
+            active.graphics.as_ref().and_then(|library| library.load_graphics(name, desc).ok())
+        })
+    })
 }
 
 pub(crate) fn load_stream(name: &str, desc: &D3D12_PIPELINE_STATE_STREAM_DESC) -> Option<ID3D12PipelineState> {
-    from_previous(name, |library| library.load_stream(name, desc))
-        .or_else(|| with_name(name, |active| active.graphics.as_ref().map(|library| library.load_stream(name, desc))))
+    from_previous(name, |library| library.load_stream(name, desc)).or_else(|| {
+        with_name(name, LookupKind::Stream, |active| {
+            active.graphics.as_ref().and_then(|library| library.load_stream(name, desc).ok())
+        })
+    })
 }
 
 pub(crate) fn building() -> bool { BUILD.lock().unwrap().is_some() }
@@ -113,6 +272,57 @@ pub(crate) fn store(name: String, pipeline: &ID3D12PipelineState) -> std::result
 
 pub(crate) fn abort() { *BUILD.lock().unwrap() = None; }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FinishStats {
+    pub(super) count: usize,
+    pub(super) imported: usize,
+    pub(super) bytes: u64,
+}
+
+pub(super) fn current_serialized_size() -> usize {
+    BUILD.lock().unwrap().as_ref().map_or(0, |b| b.library.serialized_size())
+}
+
+pub(super) fn contains_building_name(name: &str) -> bool {
+    BUILD.lock().unwrap().as_ref().is_some_and(|b| b.names.contains(name))
+}
+
+pub(super) fn finish_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::result::Result<Option<FinishStats>, String> {
+    let builder = BUILD.lock().unwrap().take().ok_or("No pipeline library build is active")?;
+    let count = builder.names.len();
+    if count == 0 {
+        return Ok(None);
+    }
+    let imported = builder.imported.intersection(&builder.names).count();
+    let estimated = builder.library.serialized_size() as u64;
+    if estimated == 0 {
+        return Ok(None);
+    }
+    if estimated > max_bytes {
+        return Err(format!(
+            "Serialized pipeline library ({:.1} MiB) exceeds cap ({:.1} MiB)",
+            estimated as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0),
+        ));
+    }
+    let bytes = builder.library.serialize().map_err(|e| format!("Serializing pipeline library: {e}"))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "Serialized pipeline library ({:.1} MiB) exceeds cap ({:.1} MiB)",
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0),
+        ));
+    }
+    write_atomic(path, &bytes).map_err(|e| format!("Publishing {}: {e}", path.display()))?;
+    Ok(Some(FinishStats { count, imported, bytes: bytes.len() as u64 }))
+}
+
 pub(crate) fn finish(path: &std::path::Path) -> std::result::Result<usize, String> {
     let builder = BUILD.lock().unwrap().take().ok_or("No pipeline library build is active")?;
     let count = builder.names.len();
@@ -123,13 +333,28 @@ pub(crate) fn finish(path: &std::path::Path) -> std::result::Result<usize, Strin
     Ok(count)
 }
 
+pub(crate) fn move_atomic(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+    if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let (temporary, mut file) = loop {
         let candidate = path.with_extension(format!("tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
@@ -142,12 +367,7 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        let from: Vec<u16> = temporary.as_os_str().encode_wide().chain([0]).collect();
-        let to: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        move_atomic(&temporary, path)
     })();
     if result.is_err() { let _ = std::fs::remove_file(temporary); }
     result
@@ -231,8 +451,12 @@ impl NativeLibrary {
         unsafe { self.library.LoadPipeline(&HSTRING::from(name), desc) }
     }
 
+    pub(crate) fn serialized_size(&self) -> usize {
+        unsafe { self.library.GetSerializedSize() }
+    }
+
     pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; unsafe { self.library.GetSerializedSize() }];
+        let mut bytes = vec![0; self.serialized_size()];
         unsafe { self.library.Serialize(&mut bytes)? };
         Ok(bytes)
     }

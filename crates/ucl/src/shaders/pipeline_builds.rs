@@ -150,6 +150,53 @@ pub(super) fn prepare_chain_fallback_roots(
     }
 }
 
+/// Exact pipeline-library entry name for a compute pipeline, matching runtime
+/// `compute_pso::compute_container_scoped` and `two_pass::finish_two_pass`.
+pub(super) fn compute_library_name(
+    dxil: &[u8],
+    flags: i32,
+    node_mask: u32,
+    root: PipelineRoot,
+    samplers: &[recomp::pso::StaticSampler],
+) -> String {
+    use crate::hle::d3d12x::real::driver_cache;
+    match root {
+        PipelineRoot::Whole => driver_cache::name_for_root_node(dxil, flags, false, samplers, node_mask),
+        PipelineRoot::DirectChain => driver_cache::name_for_chain_root_node(
+            dxil,
+            flags,
+            driver_cache::ChainRoot::DirectConstants,
+            samplers,
+            node_mask,
+        ),
+        PipelineRoot::IndirectChain => driver_cache::name_for_chain_root_node(
+            dxil,
+            flags,
+            driver_cache::ChainRoot::IndirectCbv,
+            samplers,
+            node_mask,
+        ),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ComputeConsolidateCounts {
+    pub(super) from_blob: usize,
+    pub(super) skipped_missing: usize,
+    pub(super) skipped_refused: usize,
+    pub(super) capped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsolidateOutcome {
+    StoredImported,
+    StoredFromBlob,
+    Duplicate,
+    MissingBlob,
+    RefusedBlob,
+    Capped,
+}
+
 // D3D12 devices and root signatures are free-threaded
 unsafe impl Sync for Pipelines {}
 
@@ -345,6 +392,223 @@ impl Pipelines {
         }
     }
 
+    fn get_or_create_root_signature(
+        &self,
+        root: PipelineRoot,
+        samplers: &[recomp::pso::StaticSampler],
+        sampler_words: &[u32],
+    ) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12RootSignature, String> {
+        let key = (root, sampler_words.to_vec());
+        let mut g = self.signatures.lock().unwrap();
+        if let Some(rs) = g.get(&key) {
+            return Ok(rs.clone());
+        }
+        let created = match root {
+            PipelineRoot::Whole => recomp::pso::abi_root_signature_with(&self.dev, true, samplers),
+            PipelineRoot::DirectChain => recomp::pso::dispatch_chain_root_signature(&self.dev, samplers),
+            PipelineRoot::IndirectChain => recomp::pso::dispatch_chain_indirect_root_signature(&self.dev, samplers),
+        };
+        match created {
+            Ok(rs) => {
+                g.insert(key, rs.clone());
+                Ok(rs)
+            }
+            Err(e) => {
+                if unsafe { self.dev.GetDeviceRemovedReason() }.is_err() {
+                    self.device_lost.store(true, Ordering::Release);
+                }
+                Err(format!("Creating compute root signature: {e}"))
+            }
+        }
+    }
+
+    /// Pack a single already-cached compute PSO (from `previous` `.plib` or an on-disk scoped
+    /// driver blob) into the active `pipeline_library` builder without ever issuing an uncached
+    /// cold driver compile.
+    fn consolidate_cached_compute_one(
+        &self,
+        dxil: &[u8],
+        samplers: &[recomp::pso::StaticSampler],
+        root: PipelineRoot,
+        soft_limit_bytes: u64,
+    ) -> Result<ConsolidateOutcome, String> {
+        use crate::hle::d3d12x::real::driver_cache;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        struct OwnedComputeDesc(D3D12_COMPUTE_PIPELINE_STATE_DESC);
+        impl Drop for OwnedComputeDesc {
+            fn drop(&mut self) {
+                drop(unsafe { std::mem::ManuallyDrop::take(&mut self.0.pRootSignature) });
+            }
+        }
+
+        if self.device_lost.load(Ordering::Acquire) {
+            let reason = unsafe { self.dev.GetDeviceRemovedReason() }
+                .err()
+                .map_or_else(|| "D3D12 device removed".to_string(), |e| e.to_string());
+            return Err(format!("D3D12 device removed: {reason}"));
+        }
+        let library_name = compute_library_name(dxil, 0, 0, root, samplers);
+        if pipeline_library::contains_building_name(&library_name) {
+            return Ok(ConsolidateOutcome::Duplicate);
+        }
+        if pipeline_library::current_serialized_size() as u64 >= soft_limit_bytes {
+            return Ok(ConsolidateOutcome::Capped);
+        }
+        let sampler_words: Vec<u32> = samplers
+            .iter()
+            .flat_map(|(w, cmp)| w.iter().copied().chain([*cmp as u32]))
+            .collect();
+        let rs = self.get_or_create_root_signature(root, samplers, &sampler_words)?;
+        let mut desc = OwnedComputeDesc(D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr().cast(),
+                BytecodeLength: dxil.len(),
+            },
+            ..Default::default()
+        });
+        if let Some(pso) = pipeline_library::load_compute(&library_name, &desc.0) {
+            pipeline_library::store(library_name, &pso)?;
+            drop(pso);
+            return Ok(ConsolidateOutcome::StoredImported);
+        }
+        let path = match root {
+            PipelineRoot::Whole => driver_cache::path_for_root(dxil, 0, false, samplers, self.scope),
+            PipelineRoot::DirectChain => driver_cache::path_for_chain_root_node(
+                dxil,
+                0,
+                driver_cache::ChainRoot::DirectConstants,
+                samplers,
+                0,
+                self.scope,
+            ),
+            PipelineRoot::IndirectChain => driver_cache::path_for_chain_root_node(
+                dxil,
+                0,
+                driver_cache::ChainRoot::IndirectCbv,
+                samplers,
+                0,
+                self.scope,
+            ),
+        };
+        let Some(loaded) = path.as_deref().and_then(|p| driver_cache::load_scoped(p, self.scope)) else {
+            return Ok(ConsolidateOutcome::MissingBlob);
+        };
+        let blob = loaded.shared();
+        desc.0.CachedPSO = D3D12_CACHED_PIPELINE_STATE {
+            pCachedBlob: blob.as_ptr().cast(),
+            CachedBlobSizeInBytes: blob.len(),
+        };
+        match unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc.0) } {
+            Ok(pso) => {
+                pipeline_library::store(library_name, &pso)?;
+                drop(pso);
+                Ok(ConsolidateOutcome::StoredFromBlob)
+            }
+            Err(_) => {
+                if unsafe { self.dev.GetDeviceRemovedReason() }.is_err() {
+                    self.device_lost.store(true, Ordering::Release);
+                }
+                Ok(ConsolidateOutcome::RefusedBlob)
+            }
+        }
+    }
+
+    /// Pack a compiled compute program's already-cached whole form (or, when no whole blob is
+    /// available for a split program, its already-cached chain forms) into the active local
+    /// pipeline library. Never issues an uncached cold compile.
+    pub(super) fn consolidate_compiled_compute(
+        &self,
+        program: &recomp::pso::Compiled,
+        prewarm_indirect: bool,
+        soft_limit_bytes: u64,
+        counts: &mut ComputeConsolidateCounts,
+    ) -> Result<(), String> {
+        let whole = self.consolidate_cached_compute_one(
+            &program.dxil,
+            &program.samplers,
+            PipelineRoot::Whole,
+            soft_limit_bytes,
+        )?;
+        match whole {
+            ConsolidateOutcome::StoredImported | ConsolidateOutcome::Duplicate => return Ok(()),
+            ConsolidateOutcome::StoredFromBlob => {
+                counts.from_blob += 1;
+                return Ok(());
+            }
+            ConsolidateOutcome::Capped => {
+                counts.capped = true;
+                return Ok(());
+            }
+            ConsolidateOutcome::MissingBlob | ConsolidateOutcome::RefusedBlob => {}
+        }
+        let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else {
+            match whole {
+                ConsolidateOutcome::MissingBlob => counts.skipped_missing += 1,
+                ConsolidateOutcome::RefusedBlob => counts.skipped_refused += 1,
+                _ => {}
+            }
+            return Ok(());
+        };
+        let direct_whole = self.consolidate_cached_compute_one(
+            &program.dxil,
+            &program.samplers,
+            PipelineRoot::DirectChain,
+            soft_limit_bytes,
+        )?;
+        match direct_whole {
+            ConsolidateOutcome::StoredImported | ConsolidateOutcome::Duplicate => return Ok(()),
+            ConsolidateOutcome::StoredFromBlob => {
+                counts.from_blob += 1;
+                return Ok(());
+            }
+            ConsolidateOutcome::Capped => {
+                counts.capped = true;
+                return Ok(());
+            }
+            ConsolidateOutcome::MissingBlob | ConsolidateOutcome::RefusedBlob => {}
+        }
+        for &root in split_piece_roots(prewarm_indirect) {
+            if root == PipelineRoot::IndirectChain {
+                match self.consolidate_cached_compute_one(
+                    &program.dxil,
+                    &program.samplers,
+                    PipelineRoot::IndirectChain,
+                    soft_limit_bytes,
+                )? {
+                    ConsolidateOutcome::StoredFromBlob => counts.from_blob += 1,
+                    ConsolidateOutcome::Capped => {
+                        counts.capped = true;
+                        return Ok(());
+                    }
+                    ConsolidateOutcome::StoredImported
+                    | ConsolidateOutcome::Duplicate
+                    | ConsolidateOutcome::MissingBlob
+                    | ConsolidateOutcome::RefusedBlob => {}
+                }
+            }
+            for piece in &chain.pieces {
+                match self.consolidate_cached_compute_one(
+                    piece,
+                    &program.samplers,
+                    root,
+                    soft_limit_bytes,
+                )? {
+                    ConsolidateOutcome::StoredFromBlob => counts.from_blob += 1,
+                    ConsolidateOutcome::StoredImported | ConsolidateOutcome::Duplicate => {}
+                    ConsolidateOutcome::MissingBlob => counts.skipped_missing += 1,
+                    ConsolidateOutcome::RefusedBlob => counts.skipped_refused += 1,
+                    ConsolidateOutcome::Capped => {
+                        counts.capped = true;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn make_one(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot, path_override: Option<PathBuf>) {
         let _ = self.make_required(dxil, samplers, root, path_override, false);
     }
@@ -364,30 +628,11 @@ impl Pipelines {
             .collect();
         let key = (root, sampler_words.clone());
         let layout = self.warm_blobs.as_ref().map(|_| warm_blobs::digest(&key));
-        let rs = {
-            let mut g = self.signatures.lock().unwrap();
-            match g.get(&key) {
-                Some(rs) => rs.clone(),
-                None => {
-                    let created = match root {
-                        PipelineRoot::Whole => recomp::pso::abi_root_signature_with(&self.dev, true, samplers),
-                        PipelineRoot::DirectChain => recomp::pso::dispatch_chain_root_signature(&self.dev, samplers),
-                        PipelineRoot::IndirectChain => recomp::pso::dispatch_chain_indirect_root_signature(&self.dev, samplers),
-                    };
-                    match created {
-                        Ok(rs) => {
-                            g.insert(key, rs.clone());
-                            rs
-                        }
-                        Err(e) => {
-                            if unsafe { self.dev.GetDeviceRemovedReason() }.is_err() {
-                                self.device_lost.store(true, Ordering::Release);
-                            }
-                            self.refused.fetch_add(1, Ordering::Relaxed);
-                            return Err(format!("Creating compute root signature: {e}"));
-                        }
-                    }
-                }
+        let rs = match self.get_or_create_root_signature(root, samplers, &sampler_words) {
+            Ok(rs) => rs,
+            Err(e) => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
             }
         };
         let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -396,15 +641,7 @@ impl Pipelines {
             ..Default::default()
         };
         use crate::hle::d3d12x::real::driver_cache;
-        let library_name = match root {
-            PipelineRoot::Whole => driver_cache::name_for_root(dxil, desc.Flags.0, false, samplers),
-            PipelineRoot::DirectChain => driver_cache::name_for_chain_root_node(
-                dxil, desc.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, desc.NodeMask,
-            ),
-            PipelineRoot::IndirectChain => driver_cache::name_for_chain_root_node(
-                dxil, desc.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, desc.NodeMask,
-            ),
-        };
+        let library_name = compute_library_name(dxil, desc.Flags.0, desc.NodeMask, root, samplers);
         let path = path_override.or_else(|| {
             #[cfg(test)]
             if let Some(dir) = self.cache_dir.as_deref() {

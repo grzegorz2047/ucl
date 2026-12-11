@@ -2751,6 +2751,7 @@ pub(super) use fences::fence_completed;
 pub fn end_title(code: u32) -> ! {
     // (with every other thread suspended below, nobody could write it any more)
     super::gpu_history::wait_for_report();
+    crate::shaders::pipeline_library::log_telemetry_summary();
     unsafe {
         // a last resort: the process ends within 15 s whatever happens below (a suspended
         // thread may hold a lock the drain needs)
@@ -2964,8 +2965,14 @@ pub fn driver_cache_stats() -> (u64, u64, u64) {
 /// Cumulative cached-blob load latency buckets, slow-blob hash verification, and RAM-hysteresis
 /// vs hard-reclaim throttle attribution summary.
 pub(super) fn driver_blob_build_summary() -> (u64, String) {
-    let (total, summary) = driver_cache::blob_build_summary_with_total();
-    (total, format!("{summary}; {}", compile_slots::cached_blob_throttle_summary()))
+    let (blob_total, summary) = driver_cache::blob_build_summary_with_total();
+    let (plib_total, plib_summary) = crate::shaders::pipeline_library::telemetry_summary();
+    let total = blob_total.saturating_add(plib_total);
+    let throttle = compile_slots::cached_blob_throttle_summary();
+    match plib_summary {
+        Some(plib) => (total, format!("{summary}; {throttle}; {plib}")),
+        None => (total, format!("{summary}; {throttle}")),
+    }
 }
 
 /// Cumulative driver-blob accepted / per-HRESULT refused / cold-miss telemetry summary.
