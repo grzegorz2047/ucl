@@ -112,6 +112,7 @@ impl LocalCompatibility {
 pub(super) struct LocalComponent {
     pub(super) bytes: u64,
     pub(super) count: usize,
+    pub(super) hash: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +212,13 @@ fn read_validated_component(
             "{label} library changed during read ({} bytes read, expected {})",
             bytes.len(),
             comp.bytes,
+        )));
+    }
+    let actual_hash = shader::fnv64(&bytes);
+    if actual_hash != comp.hash {
+        return Err(LoadFailure::Fallback(format!(
+            "{label} library content digest mismatch ({actual_hash:016x} on disk, receipt expected {:016x})",
+            comp.hash,
         )));
     }
     Ok(bytes.into())
@@ -383,7 +391,6 @@ struct ComputeCandidate {
     rank: usize,
     key: u64,
     kind: ComputeCandidateKind,
-    prewarm_indirect: bool,
 }
 
 fn classify_compute_candidate(blob: &[u8]) -> Option<ComputeCandidateKind> {
@@ -428,7 +435,6 @@ fn collect_compute_candidates(
         .join(crate::hle::d3d12x::pso_async::used_pipelines_name());
     let ranked = parse_ranked_keys(&std::fs::read_to_string(&used_path).unwrap_or_default());
     let used_only = progress.only.is_some() && !ranked.is_empty();
-    let indirect = crate::hle::d3d12x::real::earlier_indirect_split_records();
     let found: Mutex<Vec<ComputeCandidate>> = Mutex::new(Vec::new());
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
 
@@ -492,15 +498,12 @@ fn collect_compute_candidates(
                         if mesh_only && kind != ComputeCandidateKind::MeshCompute {
                             continue;
                         }
-                        let prewarm_indirect = kind == ComputeCandidateKind::Compute
-                            && indirect.contains(&rec_hash);
                         local.push(ComputeCandidate {
                             input_idx,
                             rec_idx,
                             rank,
                             key: rec_hash,
                             kind,
-                            prewarm_indirect,
                         });
                     }
                     if !local.is_empty() {
@@ -608,7 +611,7 @@ fn source_fingerprint(
     prepare_graphics: bool,
     max_bytes: u64,
 ) -> u64 {
-    let mut compute_keys: Vec<(u64, u8, bool)> = compute
+    let mut compute_keys: Vec<(u64, u8)> = compute
         .iter()
         .map(|c| {
             (
@@ -617,7 +620,6 @@ fn source_fingerprint(
                     ComputeCandidateKind::Compute => 1u8,
                     ComputeCandidateKind::MeshCompute => 2u8,
                 },
-                c.prewarm_indirect,
             )
         })
         .collect();
@@ -638,6 +640,30 @@ fn file_matches_component(path: &Path, comp: &LocalComponent, max_bytes: u64) ->
         && comp.count > 0
         && comp.bytes <= max_bytes
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == comp.bytes)
+}
+
+fn file_matches_component_verified(path: &Path, comp: &LocalComponent, max_bytes: u64) -> bool {
+    if !file_matches_component(path, comp, max_bytes) {
+        return false;
+    }
+    std::fs::read(path)
+        .is_ok_and(|bytes| bytes.len() as u64 == comp.bytes && shader::fnv64(&bytes) == comp.hash)
+}
+
+fn verified_existing_component(
+    existing: Option<&LocalReceipt>,
+    compat: &LocalCompatibility,
+    compute: bool,
+    path: &Path,
+    max_bytes: u64,
+) -> Option<LocalComponent> {
+    let receipt = existing.filter(|r| r.version == RECEIPT_VERSION && &r.compatibility == compat)?;
+    let comp = if compute {
+        receipt.compute.as_ref()?
+    } else {
+        receipt.graphics.as_ref()?
+    };
+    file_matches_component_verified(path, comp, max_bytes).then(|| comp.clone())
 }
 
 fn existing_receipt_is_valid(dir: &Path, receipt: &LocalReceipt, max_bytes: u64) -> bool {
@@ -666,12 +692,219 @@ fn existing_receipt_is_valid(dir: &Path, receipt: &LocalReceipt, max_bytes: u64)
     c_ok && g_ok
 }
 
+const UNSUPPORTED_ERR: &str = "adapter does not support ID3D12PipelineLibrary";
+const DRIVER_CACHE_DISABLED_ERR: &str = "driver blob disk cache is disabled for this adapter";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PassResult {
+    NotRequested,
+    Built(FinishStats),
+    Empty,
+    FailedOrOvershot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ComponentAction {
+    PublishPending(LocalComponent),
+    KeepExisting(LocalComponent),
+    Remove,
+    LeaveUntouched,
+}
+
+impl ComponentAction {
+    fn component(&self) -> Option<&LocalComponent> {
+        match self {
+            Self::PublishPending(c) | Self::KeepExisting(c) => Some(c),
+            Self::Remove | Self::LeaveUntouched => None,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::PublishPending(_))
+    }
+}
+
+pub(super) struct PublishInputs {
+    pub(super) compat: LocalCompatibility,
+    pub(super) max_bytes: u64,
+    pub(super) fingerprint: u64,
+    pub(super) preserve_graphics_if_not_requested: bool,
+    pub(super) history_load_failed: bool,
+    pub(super) compute_pass: PassResult,
+    pub(super) graphics_pass: PassResult,
+    pub(super) existing_compute: Option<LocalComponent>,
+    pub(super) existing_graphics: Option<LocalComponent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PublishPlan {
+    pub(super) compute: ComponentAction,
+    pub(super) graphics: ComponentAction,
+    pub(super) receipt: Option<LocalReceipt>,
+}
+
+fn action_for_pass(
+    pass: PassResult,
+    existing: Option<LocalComponent>,
+    preserve_if_not_requested: bool,
+) -> ComponentAction {
+    match pass {
+        PassResult::Built(s) => ComponentAction::PublishPending(LocalComponent {
+            bytes: s.bytes,
+            count: s.count,
+            hash: s.hash,
+        }),
+        PassResult::FailedOrOvershot | PassResult::Empty => {
+            existing.map_or(ComponentAction::LeaveUntouched, ComponentAction::KeepExisting)
+        }
+        PassResult::NotRequested => {
+            if preserve_if_not_requested {
+                existing.map_or(ComponentAction::LeaveUntouched, ComponentAction::KeepExisting)
+            } else {
+                ComponentAction::Remove
+            }
+        }
+    }
+}
+
+pub(super) fn plan_publish(inputs: PublishInputs) -> PublishPlan {
+    let mut compute = action_for_pass(inputs.compute_pass, inputs.existing_compute, false);
+    let mut graphics = action_for_pass(
+        inputs.graphics_pass,
+        inputs.existing_graphics,
+        inputs.preserve_graphics_if_not_requested,
+    );
+
+    // Never touch disk or overwrite an existing receipt if neither pass produced a new `.plib`.
+    if !compute.is_pending() && !graphics.is_pending() {
+        return PublishPlan {
+            compute: ComponentAction::LeaveUntouched,
+            graphics: ComponentAction::LeaveUntouched,
+            receipt: None,
+        };
+    }
+
+    // Enforce combined cap: if a newly built component plus a preserved existing component
+    // exceeds `max_bytes`, drop the preserved component from the receipt (leaving its file
+    // untouched on disk) rather than publishing an over-cap receipt or deleting it.
+    let mut cap_downgraded = false;
+    let c_bytes = compute.component().map_or(0u64, |c| c.bytes);
+    let g_bytes = graphics.component().map_or(0u64, |g| g.bytes);
+    let total_overflow = c_bytes
+        .checked_add(g_bytes)
+        .is_none_or(|total| total > inputs.max_bytes);
+    if total_overflow {
+        let c_pending_fits = matches!(
+            &compute,
+            ComponentAction::PublishPending(c) if c.bytes <= inputs.max_bytes
+        );
+        let g_pending_fits = matches!(
+            &graphics,
+            ComponentAction::PublishPending(g) if g.bytes <= inputs.max_bytes
+        );
+        let c_keep = matches!(compute, ComponentAction::KeepExisting(_));
+        let g_keep = matches!(graphics, ComponentAction::KeepExisting(_));
+        if c_pending_fits && g_keep {
+            graphics = ComponentAction::LeaveUntouched;
+            cap_downgraded = true;
+        } else if c_keep && g_pending_fits {
+            compute = ComponentAction::LeaveUntouched;
+            cap_downgraded = true;
+        } else {
+            return PublishPlan {
+                compute: ComponentAction::LeaveUntouched,
+                graphics: ComponentAction::LeaveUntouched,
+                receipt: None,
+            };
+        }
+    }
+
+    let compute_comp = compute.component().cloned();
+    let graphics_comp = graphics.component().cloned();
+    if compute_comp.is_none() && graphics_comp.is_none() {
+        return PublishPlan {
+            compute: ComponentAction::LeaveUntouched,
+            graphics: ComponentAction::LeaveUntouched,
+            receipt: None,
+        };
+    }
+
+    let all_passes_complete = !inputs.history_load_failed
+        && !cap_downgraded
+        && matches!(inputs.compute_pass, PassResult::Built(_) | PassResult::NotRequested)
+        && matches!(inputs.graphics_pass, PassResult::Built(_) | PassResult::NotRequested);
+
+    let receipt = LocalReceipt {
+        version: RECEIPT_VERSION,
+        compatibility: inputs.compat,
+        compute: compute_comp,
+        graphics: graphics_comp,
+        source_fingerprint: all_passes_complete.then_some(inputs.fingerprint),
+    };
+
+    PublishPlan {
+        compute,
+        graphics,
+        receipt: Some(receipt),
+    }
+}
+
+fn apply_component_action(
+    pending: &Path,
+    final_path: &Path,
+    action: &ComponentAction,
+) -> Result<(), String> {
+    match action {
+        ComponentAction::PublishPending(_) => pipeline_library::move_atomic(pending, final_path)
+            .map_err(|e| format!("failed to publish {}: {e}", final_path.display())),
+        ComponentAction::Remove => {
+            let _ = std::fs::remove_file(final_path);
+            Ok(())
+        }
+        ComponentAction::KeepExisting(_) | ComponentAction::LeaveUntouched => Ok(()),
+    }
+}
+
+pub(super) fn apply_publish(
+    dir: &Path,
+    compute_pending: &Path,
+    graphics_pending: &Path,
+    plan: &PublishPlan,
+) -> Result<(), String> {
+    let Some(receipt) = plan.receipt.as_ref() else {
+        return Ok(());
+    };
+    apply_component_action(compute_pending, &dir.join(COMPUTE_FILE), &plan.compute)?;
+    apply_component_action(graphics_pending, &dir.join(GRAPHICS_FILE), &plan.graphics)?;
+    write_receipt_atomic(dir, receipt)
+}
+
 struct PipelineLibraryGuard(bool);
 impl Drop for PipelineLibraryGuard {
     fn drop(&mut self) {
         if self.0 {
             pipeline_library::abort();
         }
+    }
+}
+
+/// Owns the active graphics pipeline-library guard and temporary `PreparedDevice`.
+///
+/// Rust drops struct fields in declaration order, so `lib_guard` always runs
+/// `pipeline_library::abort()` (releasing all `NativeLibrary` COM references) BEFORE
+/// `PreparedDevice::drop` tears down the temporary D3D12 device.
+struct GraphicsSession {
+    lib_guard: PipelineLibraryGuard,
+    device: crate::hle::d3d12x::real::PreparedDevice,
+}
+
+impl GraphicsSession {
+    fn raw(&self) -> usize {
+        self.device.raw()
+    }
+
+    fn disarm_library(&mut self) {
+        self.lib_guard.0 = false;
     }
 }
 
@@ -693,7 +926,7 @@ impl Drop for PendingCleanup {
 
 struct ComputePassOutcome {
     driver: u64,
-    stats: Option<FinishStats>,
+    pass: PassResult,
     counts: ComputeConsolidateCounts,
 }
 
@@ -711,8 +944,14 @@ fn consolidate_compute_pass(
     progress: &LaunchPreparation,
 ) -> Result<ComputePassOutcome, String> {
     let pipelines = Pipelines::for_adapter(adapter)?;
+    // Re-check after `Pipelines::for_adapter` calls `driver_cache::note_vendor(vendor)`:
+    // when Phases 2/3 ran in worker subprocesses, the parent process has not yet recorded
+    // the adapter vendor (e.g. vendors where disk blob caching defaults to off).
+    if !crate::hle::d3d12x::real::driver_cache::enabled() {
+        return Err(DRIVER_CACHE_DISABLED_ERR.into());
+    }
     if !NativeLibrary::supported(&pipelines.dev) {
-        return Err("adapter does not support ID3D12PipelineLibrary".into());
+        return Err(UNSUPPORTED_ERR.into());
     }
     let driver = pipelines
         .scope
@@ -726,12 +965,10 @@ fn consolidate_compute_pass(
         .map(|_| dir.join(COMPUTE_FILE));
 
     let began = pipeline_library::begin(&pipelines.dev, prev_compute.as_deref())?;
+    let mut lib_guard = PipelineLibraryGuard(began);
     if !began {
-        return Err("adapter does not support ID3D12PipelineLibrary".into());
+        return Err(UNSUPPORTED_ERR.into());
     }
-    // `lib_guard` is declared after `pipelines` so `abort()` drops any `NativeLibrary`
-    // references before `pipelines.dev` is released.
-    let mut lib_guard = PipelineLibraryGuard(true);
     let split = recomp::pso::wave32_only_for_device(&pipelines.dev);
     let soft_limit = soft_budget_limit(compute_budget);
     let mut counts = ComputeConsolidateCounts::default();
@@ -763,14 +1000,13 @@ fn consolidate_compute_pass(
         }
         if let Err(e) = pipelines.consolidate_compiled_compute(
             &compiled,
-            cand.prewarm_indirect,
             soft_limit,
             &mut counts,
         ) {
             crate::xlog_warn!("Local pipeline library: compute consolidation stopped early ({e})");
             return Ok(ComputePassOutcome {
                 driver,
-                stats: None,
+                pass: PassResult::FailedOrOvershot,
                 counts,
             });
         }
@@ -780,25 +1016,26 @@ fn consolidate_compute_pass(
     }
 
     lib_guard.0 = false;
-    let stats = match pipeline_library::finish_bounded(pending_path, compute_budget) {
-        Ok(stats) => stats,
+    let pass = match pipeline_library::finish_bounded(pending_path, compute_budget) {
+        Ok(Some(stats)) => PassResult::Built(stats),
+        Ok(None) => PassResult::Empty,
         Err(e) => {
             crate::xlog_warn!("Local pipeline library: compute library skipped ({e})");
-            None
+            PassResult::FailedOrOvershot
         }
     };
     drop(lib_guard);
     drop(pipelines);
     Ok(ComputePassOutcome {
         driver,
-        stats,
+        pass,
         counts,
     })
 }
 
 struct GraphicsPassOutcome {
     driver: u64,
-    stats: Option<FinishStats>,
+    pass: PassResult,
     replayed_ok: usize,
     replayed_failed: usize,
     capped: bool,
@@ -823,8 +1060,14 @@ fn consolidate_graphics_pass(
     recomp::pso::set_title_windows(windows);
 
     let pipelines = Pipelines::for_adapter(adapter)?;
+    // Re-check after `Pipelines::for_adapter` calls `driver_cache::note_vendor(vendor)` so we
+    // never fall into single-threaded cold graphics compiles when disk caching is off for the
+    // selected vendor.
+    if !real::driver_cache::enabled() {
+        return Err(DRIVER_CACHE_DISABLED_ERR.into());
+    }
     if !NativeLibrary::supported(&pipelines.dev) {
-        return Err("adapter does not support ID3D12PipelineLibrary".into());
+        return Err(UNSUPPORTED_ERR.into());
     }
     let driver = pipelines
         .scope
@@ -842,16 +1085,18 @@ fn consolidate_graphics_pass(
         .filter(|g| file_matches_component(&dir.join(GRAPHICS_FILE), g, max_bytes))
         .map(|_| dir.join(GRAPHICS_FILE));
 
+    // `pipeline_library::begin` must run before `PreparedDevice::new` because `PreparedDevice::new`
+    // adopts the device (hooking `CreatePipelineLibrary` with an HLE wrapper vtable). `lib_guard`
+    // is bound immediately on the next line (zero panic leak window), then paired with `device`
+    // inside `GraphicsSession` so `abort()` always runs before `PreparedDevice::drop`.
     let began = pipeline_library::begin(&pipelines.dev, prev_graphics.as_deref())?;
+    let lib_guard = PipelineLibraryGuard(began);
     if !began {
-        return Err("adapter does not support ID3D12PipelineLibrary".into());
+        return Err(UNSUPPORTED_ERR.into());
     }
-    // Declare `device` before `lib_guard` so `lib_guard` drops first (releasing all
-    // `NativeLibrary` references via `pipeline_library::abort`) before `PreparedDevice::drop`
-    // tears down the temporary D3D12 device.
     let device = real::PreparedDevice::new(pipelines.dev);
-    let mut lib_guard = PipelineLibraryGuard(true);
-    let device_raw = device.raw();
+    let mut session = GraphicsSession { lib_guard, device };
+    let device_raw = session.raw();
     let soft_limit = soft_budget_limit(graphics_budget);
     let mut replayed_ok = 0usize;
     let mut replayed_failed = 0usize;
@@ -888,19 +1133,19 @@ fn consolidate_graphics_pass(
         }
     }
 
-    lib_guard.0 = false;
-    let stats = match pipeline_library::finish_bounded(pending_path, graphics_budget) {
-        Ok(stats) => stats,
+    session.disarm_library();
+    let pass = match pipeline_library::finish_bounded(pending_path, graphics_budget) {
+        Ok(Some(stats)) => PassResult::Built(stats),
+        Ok(None) => PassResult::Empty,
         Err(e) => {
             crate::xlog_warn!("Local pipeline library: graphics library skipped ({e})");
-            None
+            PassResult::FailedOrOvershot
         }
     };
-    drop(lib_guard);
-    drop(device);
+    drop(session);
     Ok(GraphicsPassOutcome {
         driver,
-        stats,
+        pass,
         replayed_ok,
         replayed_failed,
         capped,
@@ -942,6 +1187,7 @@ pub(super) fn consolidate_best_effort(
     if progress.cancel.load(Ordering::Relaxed) {
         return;
     }
+    let mut history_load_failed = false;
     let graphics_history = if prepare_graphics {
         match load_local_graphics_history(inputs, progress) {
             Ok(h) => h,
@@ -949,6 +1195,7 @@ pub(super) fn consolidate_best_effort(
                 crate::xlog_warn!(
                     "Local pipeline library: could not load graphics history for consolidation ({e})"
                 );
+                history_load_failed = true;
                 LoadedGraphicsHistory::default()
             }
         }
@@ -958,7 +1205,7 @@ pub(super) fn consolidate_best_effort(
     if progress.cancel.load(Ordering::Relaxed) {
         return;
     }
-    if compute_candidates.is_empty() && graphics_history.buildable.is_empty() {
+    if compute_candidates.is_empty() && graphics_history.buildable.is_empty() && !history_load_failed {
         crate::xlog_info!(
             "Local pipeline library: no local compute or graphics pipelines to consolidate"
         );
@@ -972,7 +1219,7 @@ pub(super) fn consolidate_best_effort(
         max_bytes,
     );
     let existing = warm_replay::read_receipt::<LocalReceipt>(&dir.join(RECEIPT_FILE));
-    if !freshly_compiled {
+    if !freshly_compiled && !history_load_failed {
         if let (Some(existing_receipt), Some(adapter_driver)) = (
             existing.as_ref(),
             crate::hle::d3d12x::real::preparation_driver_cache_scope_for_adapter(&progress.adapter)
@@ -1007,7 +1254,7 @@ pub(super) fn consolidate_best_effort(
     let has_graphics = prepare_graphics && !graphics_history.buildable.is_empty();
     let compute_budget = compute_budget_bytes(max_bytes, has_graphics);
     let mut driver: Option<u64> = None;
-    let mut compute_stats: Option<FinishStats> = None;
+    let mut compute_pass = PassResult::NotRequested;
     let mut compute_counts = ComputeConsolidateCounts::default();
 
     if !compute_candidates.is_empty() {
@@ -1029,17 +1276,19 @@ pub(super) fn consolidate_best_effort(
         match res {
             Ok(outcome) => {
                 driver = Some(outcome.driver);
-                compute_stats = outcome.stats;
+                compute_pass = outcome.pass;
                 compute_counts = outcome.counts;
             }
             Err(e) => {
                 if progress.cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                crate::xlog_warn!("Local pipeline library: compute consolidation failed ({e})");
-                if e.contains("does not support ID3D12PipelineLibrary") {
+                if e == DRIVER_CACHE_DISABLED_ERR || e == UNSUPPORTED_ERR {
+                    crate::xlog_info!("Local pipeline library: skipping consolidation ({e})");
                     return;
                 }
+                crate::xlog_warn!("Local pipeline library: compute consolidation failed ({e})");
+                compute_pass = PassResult::FailedOrOvershot;
             }
         }
     }
@@ -1048,9 +1297,33 @@ pub(super) fn consolidate_best_effort(
         return;
     }
 
-    let compute_bytes = compute_stats.map_or(0u64, |s| s.bytes);
-    let graphics_budget = max_bytes.saturating_sub(compute_bytes);
-    let mut graphics_stats: Option<FinishStats> = None;
+    let known_driver = driver.or_else(|| {
+        crate::hle::d3d12x::real::preparation_driver_cache_scope_for_adapter(&progress.adapter)
+            .digest()
+    });
+    let mut existing_compute =
+        if matches!(compute_pass, PassResult::FailedOrOvershot | PassResult::Empty) {
+            known_driver.and_then(|d| {
+                verified_existing_component(
+                    existing.as_ref(),
+                    &LocalCompatibility::current(d, windows),
+                    true,
+                    &dir.join(COMPUTE_FILE),
+                    max_bytes,
+                )
+            })
+        } else {
+            None
+        };
+    let reserved_compute_bytes = match compute_pass {
+        PassResult::Built(s) => s.bytes,
+        PassResult::FailedOrOvershot | PassResult::Empty => {
+            existing_compute.as_ref().map_or(0u64, |c| c.bytes)
+        }
+        PassResult::NotRequested => 0u64,
+    };
+    let graphics_budget = max_bytes.saturating_sub(reserved_compute_bytes);
+    let mut graphics_pass = PassResult::NotRequested;
     let mut gfx_replayed_ok = 0usize;
     let mut gfx_replayed_failed = 0usize;
     let mut gfx_capped = false;
@@ -1059,9 +1332,10 @@ pub(super) fn consolidate_best_effort(
         if graphics_budget == 0 {
             crate::xlog_warn!(
                 "Local pipeline library: no remaining byte budget for graphics library after compute ({:.1} MiB / cap {:.1} MiB)",
-                compute_bytes as f64 / (1024.0 * 1024.0),
+                reserved_compute_bytes as f64 / (1024.0 * 1024.0),
                 max_bytes as f64 / (1024.0 * 1024.0),
             );
+            graphics_pass = PassResult::FailedOrOvershot;
         } else {
             let existing_ref = existing.as_ref();
             let res = on_worker_stack("ucl-local-plib-gfx", || {
@@ -1081,7 +1355,7 @@ pub(super) fn consolidate_best_effort(
             match res {
                 Ok(outcome) => {
                     driver.get_or_insert(outcome.driver);
-                    graphics_stats = outcome.stats;
+                    graphics_pass = outcome.pass;
                     gfx_replayed_ok = outcome.replayed_ok;
                     gfx_replayed_failed = outcome.replayed_failed;
                     gfx_capped = outcome.capped;
@@ -1090,7 +1364,12 @@ pub(super) fn consolidate_best_effort(
                     if progress.cancel.load(Ordering::Relaxed) {
                         return;
                     }
+                    if e == DRIVER_CACHE_DISABLED_ERR || e == UNSUPPORTED_ERR {
+                        crate::xlog_info!("Local pipeline library: skipping consolidation ({e})");
+                        return;
+                    }
                     crate::xlog_warn!("Local pipeline library: graphics consolidation failed ({e})");
+                    graphics_pass = PassResult::FailedOrOvershot;
                 }
             }
         }
@@ -1108,33 +1387,47 @@ pub(super) fn consolidate_best_effort(
         return;
     };
     let compat = LocalCompatibility::current(driver, windows);
-
-    let compute_component = compute_stats.map(|s| LocalComponent {
-        bytes: s.bytes,
-        count: s.count,
-    });
-    let preserved_graphics = if !prepare_graphics && graphics_stats.is_none() {
-        existing
-            .as_ref()
-            .filter(|r| r.version == RECEIPT_VERSION && r.compatibility == compat)
-            .and_then(|r| r.graphics.clone())
-            .filter(|g| {
-                file_matches_component(&dir.join(GRAPHICS_FILE), g, max_bytes)
-                    && compute_bytes.saturating_add(g.bytes) <= max_bytes
-            })
+    if existing_compute.is_none()
+        && matches!(compute_pass, PassResult::FailedOrOvershot | PassResult::Empty)
+    {
+        existing_compute = verified_existing_component(
+            existing.as_ref(),
+            &compat,
+            true,
+            &dir.join(COMPUTE_FILE),
+            max_bytes,
+        );
+    }
+    let preserve_graphics = !prepare_graphics || history_load_failed;
+    let existing_graphics = if matches!(graphics_pass, PassResult::FailedOrOvershot | PassResult::Empty)
+        || (matches!(graphics_pass, PassResult::NotRequested) && preserve_graphics)
+    {
+        verified_existing_component(
+            existing.as_ref(),
+            &compat,
+            false,
+            &dir.join(GRAPHICS_FILE),
+            max_bytes,
+        )
     } else {
         None
     };
-    let graphics_component = graphics_stats
-        .map(|s| LocalComponent {
-            bytes: s.bytes,
-            count: s.count,
-        })
-        .or(preserved_graphics);
 
-    if compute_component.is_none() && graphics_component.is_none() {
+    let plan = plan_publish(PublishInputs {
+        compat,
+        max_bytes,
+        fingerprint,
+        preserve_graphics_if_not_requested: preserve_graphics,
+        history_load_failed,
+        compute_pass,
+        graphics_pass,
+        existing_compute,
+        existing_graphics,
+    });
+
+    let Some(receipt) = plan.receipt.as_ref() else {
         crate::xlog_info!(
-            "Local pipeline library: consolidation produced no entries (compute skipped_missing={} skipped_refused={}, graphics ok={} failed={}, {} ms)",
+            "Local pipeline library: no new library published (compute skipped_missing={} skipped_refused={}, graphics ok={} failed={}, {} ms)",
             compute_counts.skipped_missing,
             compute_counts.skipped_refused,
             gfx_replayed_ok,
@@ -1142,66 +1435,35 @@ pub(super) fn consolidate_best_effort(
             started.elapsed().as_millis(),
         );
         return;
+    };
+
+    if let Err(e) = apply_publish(&dir, &compute_pending, &graphics_pending, &plan) {
+        crate::xlog_warn!("Local pipeline library: publish failed ({e})");
+        return;
     }
 
-    let total_bytes = compute_component
+    let total_bytes = receipt
+        .compute
         .as_ref()
         .map_or(0u64, |c| c.bytes)
-        .saturating_add(graphics_component.as_ref().map_or(0u64, |g| g.bytes));
-    if total_bytes > max_bytes {
-        crate::xlog_warn!(
-            "Local pipeline library: combined size ({:.1} MiB) exceeds UCL_LOCAL_PIPELINE_LIBRARY_MB cap ({:.1} MiB) — skipping publish",
-            total_bytes as f64 / (1024.0 * 1024.0),
-            max_bytes as f64 / (1024.0 * 1024.0),
-        );
-        return;
-    }
-
-    let compute_final = dir.join(COMPUTE_FILE);
-    let graphics_final = dir.join(GRAPHICS_FILE);
-    if compute_stats.is_some() {
-        if let Err(e) = pipeline_library::move_atomic(&compute_pending, &compute_final) {
-            crate::xlog_warn!(
-                "Local pipeline library: failed to publish {}: {e}",
-                compute_final.display()
-            );
-            return;
-        }
-    } else if compute_component.is_none() {
-        let _ = std::fs::remove_file(&compute_final);
-    }
-    if graphics_stats.is_some() {
-        if let Err(e) = pipeline_library::move_atomic(&graphics_pending, &graphics_final) {
-            crate::xlog_warn!(
-                "Local pipeline library: failed to publish {}: {e}",
-                graphics_final.display()
-            );
-            return;
-        }
-    } else if graphics_component.is_none() {
-        let _ = std::fs::remove_file(&graphics_final);
-    }
-
-    let receipt = LocalReceipt {
-        version: RECEIPT_VERSION,
-        compatibility: compat,
-        compute: compute_component,
-        graphics: graphics_component,
-        source_fingerprint: Some(fingerprint),
+        .saturating_add(receipt.graphics.as_ref().map_or(0u64, |g| g.bytes));
+    let (c_stored, c_imported, c_bytes) = match (compute_pass, &receipt.compute) {
+        (PassResult::Built(s), _) => (s.count, s.imported, s.bytes),
+        (_, Some(c)) => (c.count, c.count, c.bytes),
+        (_, None) => (0, 0, 0),
     };
-    if let Err(e) = write_receipt_atomic(&dir, &receipt) {
-        crate::xlog_warn!("Local pipeline library: failed to write receipt ({e})");
-        return;
-    }
-
-    let (c_stored, c_imported, c_bytes) = compute_stats.map_or((0, 0, 0), |s| (s.count, s.imported, s.bytes));
-    let (g_stored, g_imported, g_bytes) = match (&graphics_stats, &receipt.graphics) {
-        (Some(s), _) => (s.count, s.imported, s.bytes),
-        (None, Some(g)) => (g.count, g.count, g.bytes),
-        (None, None) => (0, 0, 0),
+    let (g_stored, g_imported, g_bytes) = match (graphics_pass, &receipt.graphics) {
+        (PassResult::Built(s), _) => (s.count, s.imported, s.bytes),
+        (_, Some(g)) => (g.count, g.count, g.bytes),
+        (_, None) => (0, 0, 0),
+    };
+    let completeness = if receipt.source_fingerprint.is_some() {
+        ""
+    } else {
+        ", incomplete (will retry next prepare)"
     };
     crate::xlog_info!(
-        "Local pipeline library: consolidated in {} ms — compute: {c_stored} stored ({c_imported} imported, {} from blob, {} missing, {} refused, {:.1} MiB{}), graphics: {g_stored} stored ({g_imported} imported, {gfx_replayed_ok} ok, {gfx_replayed_failed} failed, {:.1} MiB{}), total {:.1} MiB / cap {:.1} MiB ({})",
+        "Local pipeline library: consolidated in {} ms — compute: {c_stored} stored ({c_imported} imported, {} from blob, {} missing, {} refused, {:.1} MiB{}), graphics: {g_stored} stored ({g_imported} imported, {gfx_replayed_ok} ok, {gfx_replayed_failed} failed, {:.1} MiB{}), total {:.1} MiB / cap {:.1} MiB{completeness} ({})",
         started.elapsed().as_millis(),
         compute_counts.from_blob,
         compute_counts.skipped_missing,

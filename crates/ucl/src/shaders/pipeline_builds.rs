@@ -516,12 +516,12 @@ impl Pipelines {
     }
 
     /// Pack a compiled compute program's already-cached whole form (or, when no whole blob is
-    /// available for a split program, its already-cached chain forms) into the active local
-    /// pipeline library. Never issues an uncached cold compile.
+    /// available for a split program, its already-cached `DirectChain` forms) into the active
+    /// local pipeline library. Never issues an uncached cold compile, and skips unqueried
+    /// `IndirectChain` entries so `.plib` budget goes strictly to runtime-queried PSOs.
     pub(super) fn consolidate_compiled_compute(
         &self,
         program: &recomp::pso::Compiled,
-        prewarm_indirect: bool,
         soft_limit_bytes: u64,
         counts: &mut ComputeConsolidateCounts,
     ) -> Result<(), String> {
@@ -569,40 +569,20 @@ impl Pipelines {
             }
             ConsolidateOutcome::MissingBlob | ConsolidateOutcome::RefusedBlob => {}
         }
-        for &root in split_piece_roots(prewarm_indirect) {
-            if root == PipelineRoot::IndirectChain {
-                match self.consolidate_cached_compute_one(
-                    &program.dxil,
-                    &program.samplers,
-                    PipelineRoot::IndirectChain,
-                    soft_limit_bytes,
-                )? {
-                    ConsolidateOutcome::StoredFromBlob => counts.from_blob += 1,
-                    ConsolidateOutcome::Capped => {
-                        counts.capped = true;
-                        return Ok(());
-                    }
-                    ConsolidateOutcome::StoredImported
-                    | ConsolidateOutcome::Duplicate
-                    | ConsolidateOutcome::MissingBlob
-                    | ConsolidateOutcome::RefusedBlob => {}
-                }
-            }
-            for piece in &chain.pieces {
-                match self.consolidate_cached_compute_one(
-                    piece,
-                    &program.samplers,
-                    root,
-                    soft_limit_bytes,
-                )? {
-                    ConsolidateOutcome::StoredFromBlob => counts.from_blob += 1,
-                    ConsolidateOutcome::StoredImported | ConsolidateOutcome::Duplicate => {}
-                    ConsolidateOutcome::MissingBlob => counts.skipped_missing += 1,
-                    ConsolidateOutcome::RefusedBlob => counts.skipped_refused += 1,
-                    ConsolidateOutcome::Capped => {
-                        counts.capped = true;
-                        return Ok(());
-                    }
+        for piece in &chain.pieces {
+            match self.consolidate_cached_compute_one(
+                piece,
+                &program.samplers,
+                PipelineRoot::DirectChain,
+                soft_limit_bytes,
+            )? {
+                ConsolidateOutcome::StoredFromBlob => counts.from_blob += 1,
+                ConsolidateOutcome::StoredImported | ConsolidateOutcome::Duplicate => {}
+                ConsolidateOutcome::MissingBlob => counts.skipped_missing += 1,
+                ConsolidateOutcome::RefusedBlob => counts.skipped_refused += 1,
+                ConsolidateOutcome::Capped => {
+                    counts.capped = true;
+                    return Ok(());
                 }
             }
         }

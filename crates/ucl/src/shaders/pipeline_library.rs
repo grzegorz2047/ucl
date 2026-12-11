@@ -277,6 +277,7 @@ pub(super) struct FinishStats {
     pub(super) count: usize,
     pub(super) imported: usize,
     pub(super) bytes: u64,
+    pub(super) hash: u64,
 }
 
 pub(super) fn current_serialized_size() -> usize {
@@ -291,13 +292,16 @@ pub(super) fn finish_bounded(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> std::result::Result<Option<FinishStats>, String> {
-    let builder = BUILD.lock().unwrap().take().ok_or("No pipeline library build is active")?;
-    let count = builder.names.len();
+    let Builder { library, previous, names, imported } =
+        BUILD.lock().unwrap().take().ok_or("No pipeline library build is active")?;
+    let count = names.len();
     if count == 0 {
         return Ok(None);
     }
-    let imported = builder.imported.intersection(&builder.names).count();
-    let estimated = builder.library.serialized_size() as u64;
+    let imported_count = imported.intersection(&names).count();
+    drop(names);
+    drop(imported);
+    let estimated = library.serialized_size() as u64;
     if estimated == 0 {
         return Ok(None);
     }
@@ -308,7 +312,11 @@ pub(super) fn finish_bounded(
             max_bytes as f64 / (1024.0 * 1024.0),
         ));
     }
-    let bytes = builder.library.serialize().map_err(|e| format!("Serializing pipeline library: {e}"))?;
+    // Drop the previous library and its backing serialized buffer before allocating the new
+    // serialization buffer so old and new `.plib` buffers do not coexist at 2x peak RAM.
+    drop(previous);
+    let bytes = library.serialize().map_err(|e| format!("Serializing pipeline library: {e}"))?;
+    drop(library);
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -319,8 +327,14 @@ pub(super) fn finish_bounded(
             max_bytes as f64 / (1024.0 * 1024.0),
         ));
     }
+    let hash = crate::gpu::shader::fnv64(&bytes);
     write_atomic(path, &bytes).map_err(|e| format!("Publishing {}: {e}", path.display()))?;
-    Ok(Some(FinishStats { count, imported, bytes: bytes.len() as u64 }))
+    Ok(Some(FinishStats {
+        count,
+        imported: imported_count,
+        bytes: bytes.len() as u64,
+        hash,
+    }))
 }
 
 pub(crate) fn finish(path: &std::path::Path) -> std::result::Result<usize, String> {
@@ -333,6 +347,29 @@ pub(crate) fn finish(path: &std::path::Path) -> std::result::Result<usize, Strin
     Ok(count)
 }
 
+fn is_transient_move_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+pub(super) fn retry_transient_move<F: FnMut() -> std::io::Result<()>>(
+    mut op: F,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 5;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+    for attempt in 0..MAX_ATTEMPTS {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt + 1 < MAX_ATTEMPTS && is_transient_move_error(&e) => {
+                sleep(RETRY_DELAY);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 pub(crate) fn move_atomic(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -343,10 +380,16 @@ pub(crate) fn move_atomic(from: &std::path::Path, to: &std::path::Path) -> std::
     }
     let from_w: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
     let to_w: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
-    if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    retry_transient_move(
+        || {
+            if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+        std::thread::sleep,
+    )
 }
 
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {

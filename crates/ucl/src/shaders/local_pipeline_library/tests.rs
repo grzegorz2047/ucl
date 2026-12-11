@@ -76,16 +76,20 @@ fn receipt_round_trips_and_invalidates_on_every_mismatch_and_cap() {
         windows: 4,
         driver: 0xDEAD_BEEF_CAFE_BABE,
     };
+    let compute_hash = shader::fnv64(&compute_bytes);
+    let graphics_hash = shader::fnv64(&graphics_bytes);
     let receipt = LocalReceipt {
         version: RECEIPT_VERSION,
         compatibility: base_compat.clone(),
         compute: Some(LocalComponent {
             bytes: compute_bytes.len() as u64,
             count: 17,
+            hash: compute_hash,
         }),
         graphics: Some(LocalComponent {
             bytes: graphics_bytes.len() as u64,
             count: 42,
+            hash: graphics_hash,
         }),
         source_fingerprint: Some(0x1234_5678),
     };
@@ -156,6 +160,29 @@ fn receipt_round_trips_and_invalidates_on_every_mismatch_and_cap() {
     );
     std::fs::write(dir.join(COMPUTE_FILE), &compute_bytes).unwrap();
 
+    // Same-size content replacement (e.g. mid-publish crash or stale file) invalidates cleanly via hash.
+    let mut tampered_compute = compute_bytes.clone();
+    tampered_compute[0] ^= 0xFF;
+    std::fs::write(dir.join(COMPUTE_FILE), &tampered_compute).unwrap();
+    let err = validate_and_load_bytes(dir, &base_compat, total).unwrap_err();
+    assert!(
+        matches!(err, LoadFailure::Fallback(_)) && err.reason().contains("digest mismatch"),
+        "unexpected compute digest mismatch reason: {}",
+        err.reason(),
+    );
+    std::fs::write(dir.join(COMPUTE_FILE), &compute_bytes).unwrap();
+
+    let mut tampered_graphics = graphics_bytes.clone();
+    tampered_graphics[tampered_graphics.len() - 1] ^= 0x01;
+    std::fs::write(dir.join(GRAPHICS_FILE), &tampered_graphics).unwrap();
+    let err = validate_and_load_bytes(dir, &base_compat, total).unwrap_err();
+    assert!(
+        matches!(err, LoadFailure::Fallback(_)) && err.reason().contains("digest mismatch"),
+        "unexpected graphics digest mismatch reason: {}",
+        err.reason(),
+    );
+    std::fs::write(dir.join(GRAPHICS_FILE), &graphics_bytes).unwrap();
+
     // Missing .plib file invalidates cleanly.
     std::fs::remove_file(dir.join(GRAPHICS_FILE)).unwrap();
     let err = validate_and_load_bytes(dir, &base_compat, total).unwrap_err();
@@ -195,6 +222,258 @@ fn receipt_round_trips_and_invalidates_on_every_mismatch_and_cap() {
         validate_and_load_bytes(dir, &base_compat, total),
         Err(LoadFailure::Absent(_)),
     ));
+}
+
+#[test]
+fn publish_plan_preserves_prior_library_and_omits_fingerprint_on_failure_or_overshoot() {
+    let compat = LocalCompatibility {
+        layout: 0x1001,
+        translation: 0x2002,
+        settings: 0x3003,
+        windows: 4,
+        driver: 0x4004,
+    };
+    let old_compute_bytes = vec![0x11u8; 2048];
+    let old_graphics_bytes = vec![0x22u8; 4096];
+    let new_compute_bytes = vec![0x33u8; 3072];
+    let new_graphics_bytes = vec![0x44u8; 5120];
+    let old_compute = LocalComponent {
+        bytes: old_compute_bytes.len() as u64,
+        count: 10,
+        hash: shader::fnv64(&old_compute_bytes),
+    };
+    let old_graphics = LocalComponent {
+        bytes: old_graphics_bytes.len() as u64,
+        count: 20,
+        hash: shader::fnv64(&old_graphics_bytes),
+    };
+    let new_compute_stats = FinishStats {
+        count: 12,
+        imported: 8,
+        bytes: new_compute_bytes.len() as u64,
+        hash: shader::fnv64(&new_compute_bytes),
+    };
+    let new_graphics_stats = FinishStats {
+        count: 25,
+        imported: 15,
+        bytes: new_graphics_bytes.len() as u64,
+        hash: shader::fnv64(&new_graphics_bytes),
+    };
+    let cap = 16 * 1024u64;
+    let fp = 0xABCD_EF01_2345_6789;
+
+    // 1. Both passes succeed -> both published and source_fingerprint stamped.
+    let full = plan_publish(PublishInputs {
+        compat: compat.clone(),
+        max_bytes: cap,
+        fingerprint: fp,
+        preserve_graphics_if_not_requested: false,
+        history_load_failed: false,
+        compute_pass: PassResult::Built(new_compute_stats),
+        graphics_pass: PassResult::Built(new_graphics_stats),
+        existing_compute: Some(old_compute.clone()),
+        existing_graphics: Some(old_graphics.clone()),
+    });
+    assert!(matches!(full.compute, ComponentAction::PublishPending(_)));
+    assert!(matches!(full.graphics, ComponentAction::PublishPending(_)));
+    let full_receipt = full.receipt.as_ref().expect("full receipt");
+    assert_eq!(full_receipt.source_fingerprint, Some(fp));
+    assert_eq!(full_receipt.compute.as_ref().unwrap().hash, new_compute_stats.hash);
+    assert_eq!(full_receipt.graphics.as_ref().unwrap().hash, new_graphics_stats.hash);
+
+    // 2. Compute succeeds, graphics fails/overshoots, prior valid graphics exists and fits cap:
+    //    prior local-graphics.plib MUST be preserved on disk and in the receipt, while
+    //    source_fingerprint MUST be None so the next prepare retries graphics.
+    let temp = TempDir::new("preserve-gfx");
+    let dir = temp.path();
+    let compute_pending = dir.join("local-compute.plib.pending");
+    let graphics_pending = dir.join("local-graphics.plib.pending");
+    std::fs::write(dir.join(COMPUTE_FILE), &old_compute_bytes).unwrap();
+    std::fs::write(dir.join(GRAPHICS_FILE), &old_graphics_bytes).unwrap();
+    std::fs::write(&compute_pending, &new_compute_bytes).unwrap();
+
+    let partial_gfx_fail = plan_publish(PublishInputs {
+        compat: compat.clone(),
+        max_bytes: cap,
+        fingerprint: fp,
+        preserve_graphics_if_not_requested: false,
+        history_load_failed: false,
+        compute_pass: PassResult::Built(new_compute_stats),
+        graphics_pass: PassResult::FailedOrOvershot,
+        existing_compute: Some(old_compute.clone()),
+        existing_graphics: Some(old_graphics.clone()),
+    });
+    assert!(matches!(partial_gfx_fail.compute, ComponentAction::PublishPending(_)));
+    assert_eq!(partial_gfx_fail.graphics, ComponentAction::KeepExisting(old_graphics.clone()));
+    let partial_receipt = partial_gfx_fail.receipt.as_ref().expect("partial receipt");
+    assert_eq!(partial_receipt.source_fingerprint, None);
+    assert_eq!(partial_receipt.graphics, Some(old_graphics.clone()));
+
+    apply_publish(dir, &compute_pending, &graphics_pending, &partial_gfx_fail)
+        .expect("apply partial publish");
+    let loaded = validate_and_load_bytes(dir, &compat, cap)
+        .expect("new compute + preserved graphics must both validate");
+    assert_eq!(loaded.compute.as_deref(), Some(new_compute_bytes.as_slice()));
+    assert_eq!(loaded.graphics.as_deref(), Some(old_graphics_bytes.as_slice()));
+    let saved = warm_replay::read_receipt::<LocalReceipt>(&dir.join(RECEIPT_FILE)).unwrap();
+    assert_eq!(saved.source_fingerprint, None);
+
+    // 3. Compute succeeds, graphics fails/overshoots, NO prior graphics:
+    //    source_fingerprint MUST still be None so graphics is never locked out permanently.
+    let no_prior_gfx = plan_publish(PublishInputs {
+        compat: compat.clone(),
+        max_bytes: cap,
+        fingerprint: fp,
+        preserve_graphics_if_not_requested: false,
+        history_load_failed: false,
+        compute_pass: PassResult::Built(new_compute_stats),
+        graphics_pass: PassResult::FailedOrOvershot,
+        existing_compute: None,
+        existing_graphics: None,
+    });
+    assert_eq!(no_prior_gfx.graphics, ComponentAction::LeaveUntouched);
+    let no_prior_receipt = no_prior_gfx.receipt.expect("compute-only receipt");
+    assert_eq!(no_prior_receipt.graphics, None);
+    assert_eq!(no_prior_receipt.source_fingerprint, None);
+
+    // 4. Compute fails/overshoots, graphics succeeds, prior valid compute exists and fits cap:
+    //    prior local-compute.plib MUST be preserved and source_fingerprint MUST be None.
+    let partial_cs_fail = plan_publish(PublishInputs {
+        compat: compat.clone(),
+        max_bytes: cap,
+        fingerprint: fp,
+        preserve_graphics_if_not_requested: false,
+        history_load_failed: false,
+        compute_pass: PassResult::FailedOrOvershot,
+        graphics_pass: PassResult::Built(new_graphics_stats),
+        existing_compute: Some(old_compute.clone()),
+        existing_graphics: Some(old_graphics.clone()),
+    });
+    assert_eq!(partial_cs_fail.compute, ComponentAction::KeepExisting(old_compute.clone()));
+    assert!(matches!(partial_cs_fail.graphics, ComponentAction::PublishPending(_)));
+    let cs_fail_receipt = partial_cs_fail.receipt.expect("preserved compute + new graphics");
+    assert_eq!(cs_fail_receipt.compute, Some(old_compute.clone()));
+    assert_eq!(cs_fail_receipt.source_fingerprint, None);
+
+    // 5. Neither pass built a new library (both failed/overshot) -> leave disk untouched, no receipt overwrite.
+    let both_failed = plan_publish(PublishInputs {
+        compat: compat.clone(),
+        max_bytes: cap,
+        fingerprint: fp,
+        preserve_graphics_if_not_requested: false,
+        history_load_failed: false,
+        compute_pass: PassResult::FailedOrOvershot,
+        graphics_pass: PassResult::FailedOrOvershot,
+        existing_compute: Some(old_compute.clone()),
+        existing_graphics: Some(old_graphics.clone()),
+    });
+    assert_eq!(both_failed.compute, ComponentAction::LeaveUntouched);
+    assert_eq!(both_failed.graphics, ComponentAction::LeaveUntouched);
+    assert_eq!(both_failed.receipt, None);
+
+    // 6. New compute + preserved prior graphics exceeds cap -> drop prior graphics from receipt
+    //    without deleting its file, and omit source_fingerprint.
+    let tight_cap = new_compute_stats.bytes + 512;
+    let cap_conflict = plan_publish(PublishInputs {
+        compat: compat.clone(),
+        max_bytes: tight_cap,
+        fingerprint: fp,
+        preserve_graphics_if_not_requested: false,
+        history_load_failed: false,
+        compute_pass: PassResult::Built(new_compute_stats),
+        graphics_pass: PassResult::FailedOrOvershot,
+        existing_compute: None,
+        existing_graphics: Some(old_graphics.clone()),
+    });
+    assert!(matches!(cap_conflict.compute, ComponentAction::PublishPending(_)));
+    assert_eq!(cap_conflict.graphics, ComponentAction::LeaveUntouched);
+    let cap_receipt = cap_conflict.receipt.expect("bounded compute receipt");
+    assert_eq!(cap_receipt.graphics, None);
+    assert_eq!(cap_receipt.source_fingerprint, None);
+
+    // 7. Graphics history load failure preserves prior graphics and omits source_fingerprint.
+    let history_err = plan_publish(PublishInputs {
+        compat: compat.clone(),
+        max_bytes: cap,
+        fingerprint: fp,
+        preserve_graphics_if_not_requested: true,
+        history_load_failed: true,
+        compute_pass: PassResult::Built(new_compute_stats),
+        graphics_pass: PassResult::NotRequested,
+        existing_compute: None,
+        existing_graphics: Some(old_graphics.clone()),
+    });
+    assert_eq!(history_err.graphics, ComponentAction::KeepExisting(old_graphics.clone()));
+    assert_eq!(history_err.receipt.expect("receipt").source_fingerprint, None);
+
+    // 8. Intentional UCL_PREPARE_GRAPHICS=0 preserves prior graphics AND stamps source_fingerprint.
+    let skip_gfx = plan_publish(PublishInputs {
+        compat,
+        max_bytes: cap,
+        fingerprint: fp,
+        preserve_graphics_if_not_requested: true,
+        history_load_failed: false,
+        compute_pass: PassResult::Built(new_compute_stats),
+        graphics_pass: PassResult::NotRequested,
+        existing_compute: None,
+        existing_graphics: Some(old_graphics.clone()),
+    });
+    assert_eq!(skip_gfx.graphics, ComponentAction::KeepExisting(old_graphics));
+    assert_eq!(skip_gfx.receipt.expect("receipt").source_fingerprint, Some(fp));
+}
+
+#[test]
+fn move_atomic_retries_transient_sharing_and_access_errors() {
+    // 1. Recovers on the 5th attempt after transient sharing/access/lock errors.
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let res = pipeline_library::retry_transient_move(
+        || {
+            attempts += 1;
+            match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(32)), // ERROR_SHARING_VIOLATION
+                2 => Err(std::io::Error::from_raw_os_error(5)),  // ERROR_ACCESS_DENIED
+                3 => Err(std::io::Error::from_raw_os_error(33)), // ERROR_LOCK_VIOLATION
+                4 => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "busy")),
+                _ => Ok(()),
+            }
+        },
+        |d| sleeps.push(d),
+    );
+    assert!(res.is_ok());
+    assert_eq!(attempts, 5);
+    assert_eq!(sleeps.len(), 4);
+    assert!(sleeps.iter().all(|&d| d == std::time::Duration::from_millis(20)));
+
+    // 2. Gives up after 5 attempts on persistent sharing violation.
+    let mut persistent_attempts = 0usize;
+    let mut persistent_sleeps = 0usize;
+    let err = pipeline_library::retry_transient_move(
+        || {
+            persistent_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        },
+        |_| persistent_sleeps += 1,
+    )
+    .unwrap_err();
+    assert_eq!(persistent_attempts, 5);
+    assert_eq!(persistent_sleeps, 4);
+    assert_eq!(err.raw_os_error(), Some(32));
+
+    // 3. Fails immediately with zero retries on non-transient errors.
+    let mut immediate_attempts = 0usize;
+    let mut immediate_sleeps = 0usize;
+    let err = pipeline_library::retry_transient_move(
+        || {
+            immediate_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(2)) // ERROR_FILE_NOT_FOUND
+        },
+        |_| immediate_sleeps += 1,
+    )
+    .unwrap_err();
+    assert_eq!(immediate_attempts, 1);
+    assert_eq!(immediate_sleeps, 0);
+    assert_eq!(err.raw_os_error(), Some(2));
 }
 
 #[test]
@@ -351,6 +630,10 @@ void main() { output.Store(0, 77); }
     assert_eq!(stats.count, 1);
     assert_eq!(stats.imported, 0);
     assert!(stats.bytes > 0);
+    assert_eq!(
+        stats.hash,
+        shader::fnv64(&std::fs::read(&compute_path).expect("read serialized compute library")),
+    );
 
     // Incremental pass with previous library imports the exact stored entry.
     assert!(
@@ -365,6 +648,10 @@ void main() { output.Store(0, 77); }
         .expect("non-empty incremental stats");
     assert_eq!(stats2.count, 1);
     assert_eq!(stats2.imported, 1);
+    assert_eq!(
+        stats2.hash,
+        shader::fnv64(&std::fs::read(&compute_path).expect("read incremental compute library")),
+    );
 
     let receipt = LocalReceipt {
         version: RECEIPT_VERSION,
@@ -372,6 +659,7 @@ void main() { output.Store(0, 77); }
         compute: Some(LocalComponent {
             bytes: stats2.bytes,
             count: stats2.count,
+            hash: stats2.hash,
         }),
         graphics: None,
         source_fingerprint: None,
