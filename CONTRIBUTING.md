@@ -1,17 +1,15 @@
 # Contributing to UCL
 
-Thanks for helping. UCL gets far more pull requests than one maintainer can read carefully, so
-these rules exist to make every PR **cheap to review and safe to merge**. A PR that ignores them
-may be closed without a review, however good the code is.
+Thanks for helping. These rules exist to make every pull request **cheap to review and safe to merge**.
+A PR that ignores them may be closed without a review, however good the code is.
 
 AI tools are welcome (see [AI-assisted contributions](#ai-assisted-contributions)). The rules are
 the same for code written by hand and by an agent.
 
 ## What a PR needs to be merged
 
-UCL gets more pull requests in an hour than anyone can test by hand, most of them written with AI
-tools. So a PR is merged only when it shows that it was tested and that it breaks nothing. These are
-checked before anything else; a PR that does not meet them waits (or is closed after a week).
+A PR is merged only when it shows that it was tested and that it breaks nothing. These are
+checked before anything else:
 
 1. **Both required checks are green:** `CI` (build and tests on Windows, no GPU) and `PR checks`
    (the description: the sections below, and the regression runs when they are needed).
@@ -31,9 +29,8 @@ checked before anything else; a PR that does not meet them waits (or is closed a
    removing other labels preserves the description check result. After a push or another event
    that reruns the description check, review the updated PR, then remove and reapply the label
    if the diff is still test-only.
-4. **No regression on the maintainer's run.** The maintainer merges in batches: the whole suite and a
-   retail title run again on the merged tree, on an AMD RDNA4 GPU. A PR that breaks either is taken
-   out of the batch and gets a comment with what failed.
+4. **No regression on the maintainer's run.** Before merging, the whole suite and a retail title are
+   run again on the merged tree. A PR that breaks either is held back with a comment showing what failed.
 5. **No game data.** No file of a game package (archives, executables, video, audio banks, textures,
    `MicrosoftGame.config`, dumps) and no binary outside `tests/data/` or over 1 MB; `.gitignore` keeps
    the usual ones out and the check refuses the rest.
@@ -44,11 +41,9 @@ A test result that was not produced by a real run on the hardware named gets the
 
 ## Before you start
 
-1. **Search open PRs, issues, and triage threads first.** Check the current roadmap
-   ([#1833](https://github.com/grzegorz2047/ucl/issues/1833)), the duplicate tracker
-   ([#1607](https://github.com/grzegorz2047/ucl/issues/1607)), and open PRs. Several PRs have solved the
-   same problem at once and all but one were closed. If someone is already on it, review or test
-   their PR instead.
+1. **Search open PRs and issues first.** Check existing [issues](https://github.com/grzegorz2047/ucl/issues)
+   and [pull requests](https://github.com/grzegorz2047/ucl/pulls) before starting. If someone is already
+   working on the same problem, review or test their PR instead.
 2. **Say what you are doing.** For anything bigger than a small fix, comment on the issue (or open
    one) with the plan in two or three lines before writing it. That avoids duplicate work and wasted
    effort on a direction the maintainer would not take.
@@ -145,7 +140,7 @@ and pure renames need no test.
   `gpu::recomp::runner::skip_test("no GPU" | "no DXC" | "no wave64" | "no mesh shaders")` and return.
   Never mark a test `#[ignore]` only so that it passes.
 - **Tests on game data** read files the contributor owns through the `UCL_SAMPLE_*` variables
-  (see README / `scripts/test.ps1`), and pass without doing anything when the variable is not set.
+  (see `scripts/test.ps1`), and pass without doing anything when the variable is not set.
   **Never commit game data**, console SDK headers or binaries, or output dumped from a game.
 - **Recompiler instructions** get a per-instruction GPU test compared against an expected result,
   like the existing ones.
@@ -173,17 +168,13 @@ UCL is **GPL-3.0-or-later**.
 
 ## Docs
 
-- `README.md` tells users what works. Update it when your change makes something work (or stop
-  working) for them.
-- `HANDOFF.md` and `docs/specs/` are the maintainer's design and status notes. Do not rewrite them in
-  a feature PR; if your change makes a statement in them wrong, point that out in the PR description.
+- Keep `AGENTS.md`, `CONTRIBUTING.md`, `TESTING.md`, `THIRD_PARTY.md`, and `SECURITY.md` in sync
+  when changing workflows, dependencies, or user-visible behaviour.
 - Everything in the repository (code, comments, commit messages, docs) is in English.
 
 ## Reviews and test reports
 
-- **Test results on your GPU** go to [#42](https://github.com/grzegorz2047/ucl/issues/42), not a new issue.
-- **Testing or merge-checking someone else's PR:** follow [`TESTING.md`](TESTING.md) and the
-  official merge queue ([#3041](https://github.com/grzegorz2047/ucl/issues/3041)). Post the exact
+- **Testing or merge-checking someone else's PR:** follow [`TESTING.md`](TESTING.md). Post the
   `merge-check` format with the exact commit tested and a clear `safe to merge` or `not yet`
   verdict. Post one comment and edit it when you rerun the tests; do not post a new comment for
   every run.

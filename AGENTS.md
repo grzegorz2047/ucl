@@ -6,19 +6,20 @@ start. This file is the short version, plus what an agent needs to know about ru
 
 ## The project
 
-UCL runs Xbox Series X|S (GDK) game files on Windows without CPU emulation: the game's x64 code runs
-natively, UCL stands in for the console libraries (`kernelx`, XGameRuntime, D3D12.X, …), and the
-console's RDNA2 GPU code is recompiled to HLSL → DXIL. Rust workspace: `crates/ucl` (the runtime and
-the `ucl` CLI), `tests/testtitle` + `tests/testgamedll` (our own console title for e2e tests).
+UCL runs Xbox Series X|S (GDK) game files on Windows (and Wine / vkd3d-proton, including PS5 via
+TrinityXSX) without CPU emulation: the game's x64 code runs natively, UCL stands in for the console
+libraries (`kernelx`, XGameRuntime, D3D12.X, DirectStorage, …), and the console's RDNA2 GPU code is
+recompiled to Direct DXIL or HLSL → DXIL. Rust workspace:
+- `crates/ucl` — runtime, `ucl` CLI (including `--in-process` and `library` modes), and `ucl-bench-compare`
+- `library/` — bundled TrinityXSX library UI (compiled into `ucl` via `#[path = "../../../library/..."]`)
+- `tests/testtitle` + `tests/testgamedll` — console test title for end-to-end tests
 
-- What works and how to use it: `README.md`
-- Design: `docs/specs/2026-11-20-ucl-design.md`
-- Status, measurements and findings: `HANDOFF.md` (long; search it rather than reading it all)
-- Testing and merge-checking PRs: `TESTING.md`
-- Current priorities and triage on GitHub:
-  - Roadmap / current goal: [#1833](https://github.com/grzegorz2047/ucl/issues/1833)
-  - Duplicate PR tracker and tested batches: [#1607](https://github.com/grzegorz2047/ucl/issues/1607)
-  - Official merge queue (`merge-check` workflow): [#3041](https://github.com/grzegorz2047/ucl/issues/3041)
+Key repository docs:
+- Contributor & PR rules: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- PR testing and merge-checking playbook: [`TESTING.md`](TESTING.md)
+- Third-party provenance and license compatibility: [`THIRD_PARTY.md`](THIRD_PARTY.md)
+- Security reporting: [`SECURITY.md`](SECURITY.md)
+- Issues and open PRs: <https://github.com/grzegorz2047/ucl/issues>
 
 ## Build and test
 
@@ -58,11 +59,11 @@ test counts by hand.
   dependency changes the task does not need. Mention other problems you notice instead of fixing them.
 - **Never run `cargo fmt` on files or the crate**: the tree is not `rustfmt`-clean. Format only the
   lines you change.
-- Before starting, check whether an open PR, issue, or duplicate group in `#1607` already covers the work
+- Before starting, check whether an open PR or issue already covers the work
   (`gh pr list -R grzegorz2047/ucl --search "<keywords>"`), and tell the user if one does.
 - Follow the code around you: reuse existing helpers and the module's patterns instead of adding layers.
-- When your change makes something work (or stop working) for users, update `README.md`. If it makes
-  a statement in `HANDOFF.md` or `docs/specs/` wrong, say so in the PR description instead of editing them.
+- Keep repository docs (`AGENTS.md`, `CONTRIBUTING.md`, `TESTING.md`, `THIRD_PARTY.md`) accurate when
+  changing workflows, dependencies, or user-visible behaviour.
 
 ### Splitting the work
 - **One logical change per PR, under ~400 changed lines** (generated files and test data excluded).
@@ -98,7 +99,6 @@ test counts by hand.
   GPL-3.0-compatible.
 - Edit generated files (`*_spec.rs`, generated tables) by hand: change the generator in `scripts/` and
   rerun it.
-- Rewrite `HANDOFF.md` or `docs/specs/` as part of a feature change.
 - Push, open PRs, or post issues, reviews or comments on GitHub unless the user asks in this session.
 - Report results you did not produce. A test report on a PR is fine: name the exact commit, the
   hardware, the commands and their counts, and the tool and model that wrote it. A review
@@ -125,7 +125,7 @@ When the user asks you to test, verify, or merge-check a PR (for example `"test 
    (never test on a stale base or dirty tree).
 3. Run the required build/tests for that tier, report exact pass/fail/ignored/`SKIPPED` counts, and
    read the **entire diff** for correctness, scope, and regressions.
-4. Format your result using the exact `#3041` `merge-check` block in `TESTING.md` with an explicit
+4. Format your result using the `merge-check` block in `TESTING.md` with an explicit
    bottom-line verdict (`verdict: safe to merge` or `verdict: not yet: <reason>`) and plain-English
    reasoning — never dump raw test counts without a verdict.
 5. Do not post the comment to GitHub unless the user explicitly asks you to post it in this session.

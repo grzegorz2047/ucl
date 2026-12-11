@@ -1,21 +1,15 @@
 # Testing and Merge-Checking Pull Requests
 
-This guide is for contributors and AI agents asked to test or review a pull request (e.g., `"test #1234"` or `"test <PR URL>"`). Its goal is to turn every test run into a clear, `#3041`-compatible verdict so maintainers do not have to guess whether a PR is ready from raw test counts alone.
-
-- **Current focus and blockers:** [#1833](https://github.com/grzegorz2047/ucl/issues/1833)
-- **Duplicate PR tracker and batches:** [#1607](https://github.com/grzegorz2047/ucl/issues/1607)
-- **Official merge queue:** [#3041](https://github.com/grzegorz2047/ucl/issues/3041)
+This guide is for contributors and AI agents asked to test or review a pull request (e.g., `"test #12"` or `"test <PR URL>"`). Its goal is to turn every test run into a clear `merge-check` verdict so maintainers do not have to guess whether a PR is ready from raw test counts alone.
 
 ## 1. Pick a PR (if none was given)
 
-1. Open [#3041](https://github.com/grzegorz2047/ucl/issues/3041) and pick the highest-ranked PR marked `free` (or with 1 check if you have a different GPU vendor, e.g. NVIDIA vs AMD).
-2. Or check the live machine-readable testing queue (gate-passing PRs still needing testers):
-   `https://raw.githubusercontent.com/grzegorz2047/ucl/testing-feed/queue.json`
-3. Before spending time testing, verify the PR is not a draft, has no merge conflicts, has green `Build and test (Windows, no GPU)` + `PR description` checks, and is not already superseded in [#1607](https://github.com/grzegorz2047/ucl/issues/1607).
+1. Check open [pull requests](https://github.com/grzegorz2047/ucl/pulls) and pick one that still needs verification (especially on a different GPU vendor, e.g. NVIDIA vs AMD).
+2. Before spending time testing, verify the PR is not a draft, has no merge conflicts, and has green `Build and test (Windows, no GPU)` + `PR description` checks.
 
 ## 2. Claim the PR (when doing a merge-check)
 
-If you intend to post a full `merge-check`, check that the PR's current head does not already have two active claims/checks (a third check is useful only when the first two disagree or for a GPU vendor neither tested). Post on **the PR** (not on #3041):
+If you intend to post a full `merge-check`, check that the PR's current head does not already have two active claims/checks (a third check is useful only when the first two disagree or for a GPU vendor neither tested). Post on the PR:
 
 ```text
 merge-check claim
@@ -33,7 +27,7 @@ Do **not** run a long shader precompile or full world-load session for every PR.
 | **Tier 0** | Docs, scripts, CI workflows, or test-only diffs | Diff review + relevant script tests (`python -m unittest ...`) or `cargo test` for touched test targets. No retail game run needed. |
 | **Tier 1** | Recompiler/ISA/DXIL logic, HLE (`kernelx`, `XGameRuntime`, `VFS`, `PE loader`, `DirectStorage`), CLI/tooling | Clean merge onto current base + `cargo build --workspace` + full `cargo test --workspace --no-fail-fast -- --test-threads=4` (report exact counts and `SKIPPED` GPU tests) + full diff review. |
 | **Tier 2** | `D3D12.X` runtime, memory/VRAM/sparse heaps, command lists, sync/barriers | Everything in **Tier 1** + a 60 s `scripts/smoke.ps1 -Game <folder>` comparison on the base commit vs. the merged PR tree (if you own a retail title). If you cannot run a retail title, say so explicitly under `review:` / `performance:` and note what remains untested. |
-| **Tier 3** | Shader prep/caching/PSO libraries, mesh/graphics rendering, world-load blockers (`#1833`) | Everything in **Tier 2** + targeted verification of the changed path (e.g., world-load / FPS / peak commit / visual check on the target GPU: wave32 NVIDIA or wave64 AMD). |
+| **Tier 3** | Shader prep/caching/PSO libraries, mesh/graphics rendering, world-load blockers | Everything in **Tier 2** + targeted verification of the changed path (e.g., world-load / FPS / peak commit / visual check on the target GPU: wave32 NVIDIA or wave64 AMD). |
 
 ## 4. Run the merge-check locally
 
@@ -54,9 +48,9 @@ cargo test --workspace --no-fail-fast -- --test-threads=4
 - Read the **entire diff** (`git diff origin/<base>..pr-<PR>`) before calling a PR safe: check scope (under ~400 lines unless justified), hidden behavior changes, UB/lifetime/sync bugs, license/provenance rules, and whether tests actually cover the claimed fix.
 - Clean up your temporary worktree when done (`git worktree remove ..\wt-check-<PR>`).
 
-## 5. Post the exact `#3041` `merge-check` format
+## 5. Post the `merge-check` format
 
-The `#3041` queue parser reads the first line (`merge-check`), the `head:` commit SHA, and the `verdict:` line (`safe to merge` or `not yet`). **Always include a clear human-readable verdict and why** — never post raw test counts alone.
+Keep the first line (`merge-check`), the `head:` commit SHA, and the `verdict:` line (`safe to merge` or `not yet`). **Always include a clear human-readable verdict and why** — never post raw test counts alone.
 
 ```text
 merge-check
