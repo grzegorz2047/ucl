@@ -66,3 +66,5 @@ mod round_tests;
 mod geometry_tests;
 #[cfg(test)]
 mod select_tests;
+#[cfg(test)]
+mod nv_visuals_tests;

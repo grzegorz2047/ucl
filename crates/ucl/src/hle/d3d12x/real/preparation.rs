@@ -11,7 +11,10 @@ pub(super) static PREPARING: std::sync::atomic::AtomicBool = std::sync::atomic::
 pub(crate) fn prepare_device(device: ID3D12Device) -> usize {
     PREPARING.store(true, Ordering::Relaxed);
     let raw = device.into_raw();
-    unsafe { adopt(raw, Kind::Device) };
+    unsafe {
+        adopt(raw, Kind::Device);
+        preprime_abi_roots(raw);
+    }
     raw as usize
 }
 
@@ -28,7 +31,10 @@ impl PreparedDevice {
     pub(crate) fn new(device: ID3D12Device) -> Self {
         let prev_preparing = PREPARING.swap(true, Ordering::AcqRel);
         let raw = device.into_raw();
-        unsafe { adopt(raw, Kind::Device) };
+        unsafe {
+            adopt(raw, Kind::Device);
+            preprime_abi_roots(raw);
+        }
         Self { raw: raw as usize, prev_preparing }
     }
 

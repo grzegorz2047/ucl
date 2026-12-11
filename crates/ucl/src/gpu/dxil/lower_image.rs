@@ -18,6 +18,51 @@ use crate::gpu::rdna2::{self, Decoded};
 pub(crate) const VIEW_HEAP_MAX_SRV: u32 = crate::hle::d3d12x::console_heap::GLOBAL_MAX - 1;
 /// D3D12 shader-visible sampler heap limit (`2048` samplers: `0..=2047`).
 const SAMPLER_HEAP_MASK: u32 = 0x7FF;
+/// Spatial UV bias numerator (`1/512` texel) for non-truncating constant point `SampleLevel`
+/// lookups on 2D / 2DArray textures to avoid NVIDIA non-PoT shadow-atlas texel boundary drift.
+const POINT_SAMPLE_BIAS_NUM: f32 = 1.0 / 512.0;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override for `point_sample_bias_enabled` (propagated to `ucl-dxil-translate`).
+    pub(crate) static POINT_SAMPLE_BIAS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `UCL_POINT_SAMPLE_BIAS=0` disables the non-PoT point `SampleLevel` UV bias workaround.
+pub(crate) fn point_sample_bias_for(env: Option<&str>) -> bool {
+    !matches!(env.map(str::trim), Some("0"))
+}
+
+pub(crate) fn point_sample_bias_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = POINT_SAMPLE_BIAS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    point_sample_bias_for(std::env::var("UCL_POINT_SAMPLE_BIAS").ok().as_deref())
+}
+
+/// True when constant RDNA2 S# `w` is a normalized point XY sampler whose `TRUNC_COORD` bit
+/// (`SQ_IMG_SAMP_WORD0` bit 27) is clear.
+///
+/// - `w[0]` bit 27 (`TRUNC_COORD`): when clear, console point sampling rounds rather than
+///   truncating; non-PoT shadow-atlas texel boundaries can round down by 1 texel on NVIDIA
+///   unless biased by `+(1/512)/mip_size`. When set, D3D12 truncation already matches.
+/// - `w[0]` bit 15 (`FORCE_UNORMALIZED`): skip unnormalized-coordinate samplers.
+/// - `w[2]` `[21:20]` (`XY_MAG_FILTER`), `[23:22]` (`XY_MIN_FILTER`): point when bit 0 is clear
+///   (`0` = point, `2` = aniso point; `1` = bilinear, `3` = aniso bilinear).
+pub(crate) fn needs_point_sample_level_bias(w: [u32; 4]) -> bool {
+    let trunc_coord = (w[0] >> 27) & 1 != 0;
+    let force_unorm = (w[0] >> 15) & 1 != 0;
+    let mag = (w[2] >> 20) & 3;
+    let min = (w[2] >> 22) & 3;
+    (mag & 1) == 0 && (min & 1) == 0 && !trunc_coord && !force_unorm
+}
+
+/// True when constant RDNA2 S# `w` has `MIP_FILTER == NONE` (`SQ_IMG_SAMP_WORD2` `[27:26] == 0`),
+/// in which case hardware always samples mip 0 regardless of explicit `lod`.
+pub(crate) fn point_sample_mip_filter_none(w: [u32; 4]) -> bool {
+    ((w[2] >> 26) & 3) == 0
+}
 
 impl Lw {
     /// True when a T# carries a valid UCL image descriptor whose SRV (`tw0`) and paired
@@ -1274,6 +1319,20 @@ impl Lw {
                 let spatial: Vec<Value> = coords[..kind.grads().min(coords.len())].to_vec();
                 let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, true);
                 let smp: Sampler = lw.mimg_sampler(d.pc, has_c, s3);
+                let floor = |lw: &mut Lw, l: Value| match cl {
+                    Some(c) => lw.fmax(l, c),
+                    None => l,
+                };
+                let static_sampler = lw.static_samplers.get(&d.pc).copied();
+                let point_bias = !gather
+                    && cmp.is_none()
+                    && grads.is_none()
+                    && matches!(dim, 1 | 5)
+                    && (lod.is_some() || !ps || (bias.is_none() && has_lz))
+                    && point_sample_bias_enabled()
+                    && static_sampler.is_some_and(needs_point_sample_level_bias);
+                let point_bias_mip_none = static_sampler.is_some_and(point_sample_mip_filter_none);
+                let mut cached_mip_wh: Option<(Value, Value)> = None;
                 if let Some(o) = ovgpr {
                     // texel offset / size of the sampled mip (0 for lz / gather; else the LOD given, else 0)
                     let level = match (&lod, has_lz || gather) {
@@ -1303,6 +1362,13 @@ impl Lw {
                         4 => (lw.s.m.extract(dims, 0), one, one),
                         _ => (lw.s.m.extract(dims, 0), lw.s.m.extract(dims, 1), one),
                     };
+                    if point_bias
+                        && bias.is_none()
+                        && cl.is_none()
+                        && (!point_bias_mip_none || lw.s.m.const_u64(level) == Some(0))
+                    {
+                        cached_mip_wh = Some((lw.umax(w, one), lw.umax(hh, one)));
+                    }
                     let mut ofs = Vec::new();
                     for (sh, size) in [(26u32, w), (18, hh), (10, dd)] {
                         let x = lw.shlc(o, sh);
@@ -1318,6 +1384,48 @@ impl Lw {
                         *c = lw.fadd(*c, ofs[k]);
                     }
                 }
+                if point_bias {
+                    let (w, hh) = match cached_mip_wh {
+                        Some(wh) => wh,
+                        None => {
+                            let level = if point_bias_mip_none {
+                                lw.c(0)
+                            } else {
+                                let bias_lod = match (&lod, &bias) {
+                                    (Some(l), _) => Some(*l),
+                                    (None, Some(b)) => Some(floor(lw, *b)),
+                                    (None, None) => cl.map(|c| {
+                                        let z = lw.fc(0.0);
+                                        lw.fmax(z, c)
+                                    }),
+                                };
+                                match bias_lod {
+                                    Some(l) if lw.s.m.const_f32(l) != Some(0.0) => {
+                                        let r = lw.un(op::ROUND_NE, l);
+                                        let z = lw.fc(0.0);
+                                        let r = lw.fmax(r, z);
+                                        lw.ftoui(r)
+                                    }
+                                    _ => lw.c(0),
+                                }
+                            };
+                            let dims = lw.s.get_dimensions(tex.handle, Some(level));
+                            let one = lw.c(1);
+                            let w = lw.s.m.extract(dims, 0);
+                            let hh = lw.s.m.extract(dims, 1);
+                            (lw.umax(w, one), lw.umax(hh, one))
+                        }
+                    };
+                    // Add +(1/512)/mip_size to spatial UV coordinates so non-PoT point
+                    // SampleLevel texel boundaries cannot round down by 1 texel on NVIDIA.
+                    let eps = lw.fc(POINT_SAMPLE_BIAS_NUM);
+                    let wf = lw.uitof(w);
+                    let hf = lw.uitof(hh);
+                    let du = lw.fdiv(eps, wf);
+                    let dv = lw.fdiv(eps, hf);
+                    coords[0] = lw.fadd(coords[0], du);
+                    coords[1] = lw.fadd(coords[1], dv);
+                }
                 // array layers are rounded; cube coordinates become a direction and a cube index
                 let coord: Vec<Value> = match dim {
                     3 => {
@@ -1328,10 +1436,6 @@ impl Lw {
                     4 => vec![coords[0], lw.un(op::ROUND_NE, coords[1])],
                     5 => vec![coords[0], coords[1], lw.un(op::ROUND_NE, coords[2])],
                     _ => coords.clone(),
-                };
-                let floor = |lw: &mut Lw, l: Value| match cl {
-                    Some(c) => lw.fmax(l, c),
-                    None => l,
                 };
                 let r: [Value; 4] = if gather {
                     if comps.len() != 1 {

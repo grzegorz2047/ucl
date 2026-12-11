@@ -282,6 +282,8 @@ fn key(hash: u64) -> ShaderKey {
         windows: 1,
         split_wave64: false,
         rt32_mask: 0,
+        nv_user_zero: false,
+        exact_rcp: false,
         cache_dir: "cache".into(),
     }
 }
@@ -1080,4 +1082,52 @@ fn x64_lds_mask_demand_salts_only_direct_compute_shaders() {
     assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Vertex, true, false, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Pixel, true, false, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_all_flags(0, Stage::Compute, true, false, false, false, true), 0);
+}
+
+#[test]
+fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
+    let base = 0x1234_5678_9abc_def0u64;
+    // Disk translated identity: partitioned for Vertex / Pixel when nv_user_zero is active,
+    // unchanged for Compute / Mesh / Geometry (and when disabled or base == 0).
+    for gfx in [Stage::Vertex, Stage::Pixel] {
+        assert_eq!(translated::graphics_ident(base, gfx, false), base);
+        let nv = translated::graphics_ident(base, gfx, true);
+        assert_ne!(nv, base, "{gfx:?}: NVIDIA user-zero must partition disk cache identity");
+        assert_ne!(nv, 0);
+        assert_eq!(translated::graphics_ident(0, gfx, true), 0);
+    }
+    for non_gfx in [Stage::Compute, Stage::Mesh, Stage::Geometry] {
+        assert_eq!(translated::graphics_ident(base, non_gfx, true), base, "{non_gfx:?} must stay shared");
+        assert_eq!(translated::graphics_ident(base, non_gfx, false), base);
+    }
+
+    // In-memory ShaderKey distinguishes nv_user_zero and exact_rcp cleanly.
+    let key_off = ShaderKey {
+        hash: 7,
+        stage: Stage::Pixel,
+        sampler_base: 0,
+        windows: 4,
+        split_wave64: false,
+        rt32_mask: 0,
+        nv_user_zero: false,
+        exact_rcp: false,
+        cache_dir: PathBuf::from("cache"),
+    };
+    let key_on = ShaderKey { nv_user_zero: true, ..key_off.clone() };
+    assert_ne!(key_off, key_on);
+    let key_rcp = ShaderKey { exact_rcp: true, ..key_off.clone() };
+    assert_ne!(key_off, key_rcp);
+
+    // Disk translated identity partitions non-FP64 / disabled exact_rcp entries across all stages,
+    // while preserving the default identity when exact_rcp is enabled (NVIDIA / unit tests).
+    assert_eq!(translated::exact_rcp_ident(base, true), base);
+    let no_rcp = translated::exact_rcp_ident(base, false);
+    assert_ne!(no_rcp, base);
+    assert_ne!(no_rcp, 0);
+    assert_eq!(translated::exact_rcp_ident(0, false), 0);
+
+    // Diagnostic kill switches disable disk caching so modified translations never pollute it.
+    assert!(cache_allowed(Stage::Pixel, |_| false));
+    assert!(!cache_allowed(Stage::Pixel, |name| name == "UCL_POINT_SAMPLE_BIAS"));
+    assert!(!cache_allowed(Stage::Compute, |name| name == "UCL_EXACT_RCP"));
 }

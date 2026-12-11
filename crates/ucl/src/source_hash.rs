@@ -48,6 +48,7 @@ pub const PER_LANE_SOURCES: &[&str] = &[
 pub const PREPARATION_LAYOUT_SOURCES: &[&str] = &[
     "src/hle/d3d12x/real/two_pass_identity.rs", // driver-blob identities for both mesh passes
     "src/hle/d3d12x/gfx_records.rs",  // normalized recipe fields and reconstruction
+    "src/hle/d3d12x/real/driver_cache.rs", // driver-blob generation and cache scope
 ];
 
 /// The direct DXIL translator's sources (`UCL_DIRECT_DXIL`, `src/gpu/dxil`), part of only its own

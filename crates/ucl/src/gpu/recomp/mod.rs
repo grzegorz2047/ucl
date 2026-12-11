@@ -519,6 +519,10 @@ const _: () = assert!(IO_THREAD_LIMIT[1] == IO_THREAD_LIMIT[0] + 1 && IO_THREAD_
 
 /// First console mesh group in this dispatch slice. Record indices always start at zero.
 pub const IO_MESH_GROUP_BASE: usize = 118;
+/// Host-zeroed io slot (trap-temp range, always 0) used on NVIDIA graphics stages to make
+/// user-data `io` byte offsets runtime-dynamic so the driver compiler cannot mis-hoist or
+/// fold constant-offset loads across mesh->PS handoff.
+pub const IO_USER_ZERO: usize = 119;
 
 impl GsInterface {
     /// bytes of one ES vertex in LDS (ESGS item: 16 per ES output register)

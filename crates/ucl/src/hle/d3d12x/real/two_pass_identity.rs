@@ -180,7 +180,7 @@ unsafe fn hash_depth_stencil(h: &mut Fnv64, ty: u32, p: &[u8]) -> Option<()> {
 /// struct padding). Shader pointers in the stream must refer to live shader bytecode. Returns `None` if an unsupported, duplicate, or unknown subobject is active.
 unsafe fn stream_key(
     stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], schema: u32,
-    kind: u32, driver_id: u64, mem_windows: u32,
+    kind: u32, driver_id: u64, mem_windows: u32, generation: u32,
 ) -> Option<(u64, usize)> {
     let mut subs = stream_subobjects(stream)?;
     let total = subs.iter().map(|(ty, payload)| {
@@ -196,6 +196,7 @@ unsafe fn stream_key(
     }
     let mut h = Fnv64::new();
     h.u32(schema);
+    h.u32(generation);
     h.u32(kind);
     h.u32(TWO_PASS_ABI_RS_TAG);
     h.u32(mem_windows);
@@ -269,18 +270,37 @@ unsafe fn stream_key(
 }
 
 pub(super) unsafe fn two_pass_stream_key(stream: &[u8], ps_samplers: &[crate::gpu::recomp::pso::StaticSampler], driver_id: u64, mem_windows: u32) -> Option<(u64, usize)> {
-    stream_key(stream, ps_samplers, TWO_PASS_CACHE_SCHEMA, 1, driver_id, mem_windows)
+    two_pass_stream_key_for_gen(stream, ps_samplers, driver_id, mem_windows, super::driver_cache::GENERATION)
+}
+
+unsafe fn two_pass_stream_key_for_gen(
+    stream: &[u8], ps_samplers: &[crate::gpu::recomp::pso::StaticSampler], driver_id: u64, mem_windows: u32, generation: u32,
+) -> Option<(u64, usize)> {
+    stream_key(stream, ps_samplers, TWO_PASS_CACHE_SCHEMA, 1, driver_id, mem_windows, generation)
 }
 
 /// Canonical identity for a translated native graphics stream. The distinct schema/kind prevents
 /// its driver blobs from aliasing either legacy graphics descriptors or two-pass mesh streams.
 pub(super) unsafe fn graphics_stream_key(stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], mem_windows: u32) -> Option<(u64, usize)> {
-    stream_key(stream, samplers, GRAPHICS_STREAM_CACHE_SCHEMA, 3, 0, mem_windows)
+    graphics_stream_key_for_gen(stream, samplers, mem_windows, super::driver_cache::GENERATION)
+}
+
+unsafe fn graphics_stream_key_for_gen(
+    stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], mem_windows: u32, generation: u32,
+) -> Option<(u64, usize)> {
+    stream_key(stream, samplers, GRAPHICS_STREAM_CACHE_SCHEMA, 3, 0, mem_windows, generation)
 }
 
 pub(super) fn two_pass_cs_key(cs: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], driver_id: u64, mem_windows: u32) -> u64 {
+    two_pass_cs_key_for_gen(cs, samplers, driver_id, mem_windows, super::driver_cache::GENERATION)
+}
+
+fn two_pass_cs_key_for_gen(
+    cs: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], driver_id: u64, mem_windows: u32, generation: u32,
+) -> u64 {
     let mut h = Fnv64::new();
     h.u32(TWO_PASS_CACHE_SCHEMA);
+    h.u32(generation);
     h.u32(2); // compute-pass kind
     h.u32(TWO_PASS_ABI_RS_TAG);
     h.u32(mem_windows);
@@ -490,5 +510,39 @@ mod tests {
         assert_ne!(k0, two_pass_cs_key(&cs, &[([0, 1, 2, 3], true)], 1, 1));
         assert_ne!(k0, two_pass_cs_key(&cs, &[], 2, 1));
         assert_ne!(k0, two_pass_cs_key(&[11u8; 64], &[], 1, 1));
+    }
+
+    #[test]
+    fn two_pass_and_graphics_stream_keys_change_with_generation() {
+        let generation = super::super::driver_cache::GENERATION;
+        let ms = [1u8, 2, 3, 4];
+        let mut s = StreamOut::default();
+        s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, &ms);
+        let mut g = StreamOut::default();
+        g.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &ms);
+        unsafe {
+            assert_eq!(
+                two_pass_stream_key(&s.0, &[], 1, 4),
+                two_pass_stream_key_for_gen(&s.0, &[], 1, 4, generation),
+            );
+            assert_ne!(
+                two_pass_stream_key_for_gen(&s.0, &[], 1, 4, generation),
+                two_pass_stream_key_for_gen(&s.0, &[], 1, 4, generation + 1),
+            );
+            assert_eq!(
+                graphics_stream_key(&g.0, &[], 4),
+                graphics_stream_key_for_gen(&g.0, &[], 4, generation),
+            );
+            assert_ne!(
+                graphics_stream_key_for_gen(&g.0, &[], 4, generation),
+                graphics_stream_key_for_gen(&g.0, &[], 4, generation + 1),
+            );
+        }
+        let cs = [10u8; 64];
+        assert_eq!(two_pass_cs_key(&cs, &[], 1, 4), two_pass_cs_key_for_gen(&cs, &[], 1, 4, generation));
+        assert_ne!(
+            two_pass_cs_key_for_gen(&cs, &[], 1, 4, generation),
+            two_pass_cs_key_for_gen(&cs, &[], 1, 4, generation + 1),
+        );
     }
 }

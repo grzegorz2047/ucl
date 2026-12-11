@@ -108,6 +108,53 @@ pub fn compact_nest_tag() -> Option<String> {
     super::compact::nest_mode().cache_tag()
 }
 
+/// PCI vendor ID for NVIDIA GPUs.
+pub(super) const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+static TARGET_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override for `nv_user_zero_enabled` (propagated to `ucl-dxil-translate`).
+    pub(crate) static NV_USER_ZERO_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Records the active D3D12 adapter's PCI vendor ID so vendor-gated DXIL workarounds
+/// activate safely per adapter and partition translated cache keys.
+pub fn note_target_vendor(vendor: u32) {
+    TARGET_VENDOR.store(vendor, std::sync::atomic::Ordering::Release);
+}
+
+/// Last recorded target adapter PCI vendor ID (0 if unknown / unit test default).
+pub fn target_vendor() -> u32 {
+    TARGET_VENDOR.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Pure policy check for the NVIDIA graphics `IO_USER_ZERO` constant-offset workaround:
+/// - `UCL_NV_USER_ZERO_WORKAROUND=0` disables it even on NVIDIA.
+/// - `UCL_NV_USER_ZERO_WORKAROUND=1` forces it on (diagnostics / testing).
+/// - Unset / other enables it strictly when `vendor == 0x10DE` (NVIDIA).
+pub(crate) fn nv_user_zero_for(vendor: u32, env: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => vendor == NVIDIA_VENDOR_ID,
+    }
+}
+
+/// Whether the NVIDIA graphics `IO_USER_ZERO` workaround is active for the current process.
+pub fn nv_user_zero_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = NV_USER_ZERO_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    nv_user_zero_for(target_vendor(), std::env::var("UCL_NV_USER_ZERO_WORKAROUND").ok().as_deref())
+}
+
+/// Whether targeted FP64 `v_rcp_f32` lowering (`exact_rcp`) is active for the current process.
+pub fn exact_rcp_enabled() -> bool {
+    super::lower_valu::exact_rcp_enabled()
+}
+
 /// `translate_full` in the compact form (`compact = true`) or the plain one.
 #[cfg(test)]
 pub fn translate_full_as(code: &[u8], o: KernelOptions, compact: bool) -> Result<Kernel, String> {
@@ -445,6 +492,12 @@ fn translate_entry_with(
     let x64_lds_mask_demand_test = crate::gpu::recomp::emit::x64_lds_mask_demand_test_override();
     #[cfg(test)]
     let x64_pure_lane_w32_test = crate::gpu::recomp::emit::x64_pure_lane_w32_test_override();
+    #[cfg(test)]
+    let nv_user_zero_override = NV_USER_ZERO_OVERRIDE.with(|c| c.get());
+    #[cfg(test)]
+    let point_sample_bias_override = super::lower_image::POINT_SAMPLE_BIAS_OVERRIDE.with(|c| c.get());
+    #[cfg(test)]
+    let exact_rcp_override = super::lower_valu::EXACT_RCP_OVERRIDE.with(|c| c.get());
     std::thread::Builder::new()
         .name("ucl-dxil-translate".into())
         .stack_size(256 << 20)
@@ -465,6 +518,12 @@ fn translate_entry_with(
             let _lds_mask_guard = x64_lds_mask_demand_test.map(crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test);
             #[cfg(test)]
             let _pure_lane_guard = x64_pure_lane_w32_test.map(crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test);
+            #[cfg(test)]
+            NV_USER_ZERO_OVERRIDE.with(|c| c.set(nv_user_zero_override));
+            #[cfg(test)]
+            super::lower_image::POINT_SAMPLE_BIAS_OVERRIDE.with(|c| c.set(point_sample_bias_override));
+            #[cfg(test)]
+            super::lower_valu::EXACT_RCP_OVERRIDE.with(|c| c.set(exact_rcp_override));
             translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
         })
         .map_err(|e| format!("translator thread: {e}"))?
@@ -579,6 +638,9 @@ fn translate_on_this_thread(
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
     lw.waterfall_seeds = waterfall_seeds;
+    if super::lower_valu::exact_rcp_enabled() {
+        lw.exact_rcp_pcs = super::lower_valu::find_exact_rcp_pcs(&cfg);
+    }
     // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
     // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
     // `ucl_rodata` is dead code (~15% IR bloat on large wave32 compute shaders).
@@ -954,7 +1016,17 @@ impl Lw {
         let mut lw = Lw {
             s,
             ssa: Ssa::new(i32),
-            init: Init { io: Some(io), compute: None, vgpr_base: None, entry: Block(0), touched: BTreeSet::new(), slots: HashMap::new(), mem: None },
+            init: Init {
+                io: Some(io),
+                compute: None,
+                vgpr_base: None,
+                entry: Block(0),
+                touched: BTreeSet::new(),
+                slots: HashMap::new(),
+                mem: None,
+                nv_user_zero: gfx && nv_user_zero_enabled(),
+                user_zero_val: None,
+            },
             wave64: o.wave64,
             split,
             lane: z,
@@ -983,6 +1055,7 @@ impl Lw {
             ntmp: 0,
             scratch: None,
             static_samplers: Default::default(),
+            exact_rcp_pcs: Default::default(),
             static_used: Vec::new(),
             sampler_base: o.sampler_base,
             dyn_rm: false,

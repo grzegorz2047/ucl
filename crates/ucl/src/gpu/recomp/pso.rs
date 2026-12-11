@@ -50,6 +50,7 @@ pub(crate) struct ComputePolicyKey {
     pub direct_piece_limit: usize,
     pub per_lane: bool,
     pub disabled_dxil_optimizations: u8,
+    pub exact_rcp: bool,
 }
 
 pub(crate) fn compute_policy_key_for_shader(shader: &[u8]) -> ComputePolicyKey {
@@ -115,6 +116,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
             .iter()
             .enumerate()
             .fold(0, |bits, (i, name)| bits | ((skip(name) as u8) << i)),
+        exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
     }
 }
 
@@ -314,6 +316,8 @@ fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_w
     if !cache_allowed(stage, |name| std::env::var_os(name).is_some()) || cs_subs(blob, stage).is_some() {
         return compile_one().map(|(c, _)| c);
     }
+    let nv_user_zero = matches!(stage, Stage::Vertex | Stage::Pixel) && crate::gpu::dxil::kernel::nv_user_zero_enabled();
+    let exact_rcp = crate::gpu::dxil::kernel::exact_rcp_enabled();
     let key = ShaderKey {
         hash: crate::gpu::shader::fnv64(blob),
         stage,
@@ -321,6 +325,8 @@ fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_w
         windows,
         split_wave64,
         rt32_mask,
+        nv_user_zero,
+        exact_rcp,
         cache_dir: dxc::cache_dir(),
     };
     // with `UCL_DIRECT_DXIL` the disk entries live under their own identity (backend tag,
@@ -715,6 +721,28 @@ mod translated {
         cached_for(dir, blob, stage, sampler_base, windows, split, 0, translate)
     }
 
+    /// Partitions translated disk cache identities for graphics stages when the NVIDIA
+    /// `IO_USER_ZERO` workaround is active so NVIDIA and non-NVIDIA DXIL never cross-pollute.
+    /// Compute, mesh, and geometry stages are unaffected.
+    pub(super) fn graphics_ident(ident: u64, stage: Stage, nv_user_zero: bool) -> u64 {
+        if ident != 0 && nv_user_zero && matches!(stage, Stage::Vertex | Stage::Pixel) {
+            identity_for(&format!("{ident:016x}"), "ucl-nv-user-zero-1")
+        } else {
+            ident
+        }
+    }
+
+    /// Partitions translated disk cache identities when FP64 `exact_rcp` is disabled
+    /// (e.g. non-NVIDIA adapters without `UCL_EXACT_RCP=1`) so non-FP64 and FP64 DXIL
+    /// entries never cross-pollute across adapters sharing a `translated/v2` cache.
+    pub(super) fn exact_rcp_ident(ident: u64, exact_rcp: bool) -> u64 {
+        if ident != 0 && !exact_rcp {
+            identity_for(&format!("{ident:016x}"), "ucl-exact-rcp-0")
+        } else {
+            ident
+        }
+    }
+
     pub(super) fn cached_for(
         dir: &Path,
         blob: &[u8],
@@ -725,7 +753,11 @@ mod translated {
         rt32_mask: u8,
         translate: impl FnOnce() -> Result<(Compiled, bool), String>,
     ) -> Result<Compiled, String> {
-        cached_rerouted_for(dir, identity(), direct_output(), blob, stage, sampler_base, windows, split, rt32_mask, translate)
+        let nv_user_zero = matches!(stage, Stage::Vertex | Stage::Pixel)
+            && crate::gpu::dxil::kernel::nv_user_zero_enabled();
+        let exact_rcp = crate::gpu::dxil::kernel::exact_rcp_enabled();
+        let ident = exact_rcp_ident(graphics_ident(identity(), stage, nv_user_zero), exact_rcp);
+        cached_rerouted_for(dir, ident, direct_output(), blob, stage, sampler_base, windows, split, rt32_mask, translate)
     }
 
     /// What the direct translator's output depends on besides the HLSL path's identity: its
@@ -1170,6 +1202,8 @@ struct ShaderKey {
     windows: u32,
     split_wave64: bool,
     rt32_mask: u8,
+    nv_user_zero: bool,
+    exact_rcp: bool,
     cache_dir: PathBuf,
 }
 
@@ -1344,7 +1378,16 @@ fn cached_shader(
 }
 
 fn cache_allowed(stage: Stage, present: impl Fn(&str) -> bool) -> bool {
-    !["UCL_RECOMP_NO_STRUCTURED", "UCL_RECOMP_WHY", "UCL_X64_ALL_MASKS", "UCL_WAVE64_SPIN", "UCL_SAFE_BARRIER", "UCL_DXIL_NO_OPT"]
+    ![
+        "UCL_RECOMP_NO_STRUCTURED",
+        "UCL_RECOMP_WHY",
+        "UCL_X64_ALL_MASKS",
+        "UCL_WAVE64_SPIN",
+        "UCL_SAFE_BARRIER",
+        "UCL_DXIL_NO_OPT",
+        "UCL_POINT_SAMPLE_BIAS",
+        "UCL_EXACT_RCP",
+    ]
         .iter()
         .any(|name| present(name))
         && (stage != Stage::Pixel
@@ -1720,6 +1763,8 @@ fn console_mesh_cs_with(
             windows,
             split_wave64: split,
             rt32_mask: 0,
+            nv_user_zero: false,
+            exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             cache_dir: cache_dir.to_path_buf(),
         };
         let from_disk = || translated::cached_for(cache_dir, blob, Stage::Mesh, 0, windows, split, 0, || compile_one().map(|c| (c, false)));
@@ -1864,6 +1909,8 @@ fn console_geometry_cs_with(
             windows,
             split_wave64,
             rt32_mask: 0,
+            nv_user_zero: false,
+            exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             cache_dir: cache_dir.to_path_buf(),
         };
         let from_disk = || translated::cached_for(cache_dir, &blob, Stage::Geometry, 0, windows, split_wave64, 0, || compile_one().map(|c| (c, false)));

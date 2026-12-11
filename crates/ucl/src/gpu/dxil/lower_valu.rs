@@ -14,6 +14,179 @@ pub enum Src {
     Pair(Value, Value),
 }
 
+/// Bounded forward def-use limits for identifying `v_rcp_f32` instructions feeding
+/// float-to-integer rounding ops (e.g. coarse SSR tile indexing).
+const EXACT_RCP_MAX_DEPTH: u8 = 4;
+const EXACT_RCP_MAX_WORK: usize = 32;
+const EXACT_RCP_MAX_SCAN: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override for `exact_rcp_enabled` (propagated to `ucl-dxil-translate`).
+    pub(crate) static EXACT_RCP_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Policy check for targeted exact `1.0 / x` lowering (`fpext -> fdiv double -> fptrunc`)
+/// on rounding-fed `v_rcp_f32` instructions:
+/// - `UCL_EXACT_RCP=0` disables it unconditionally.
+/// - `UCL_EXACT_RCP=1` forces it on unconditionally.
+/// - Unset / other enables it when `vendor == 0` (unknown / unit-test default) or
+///   `vendor == 0x10DE` (NVIDIA), and disables it on non-NVIDIA adapters (e.g. Intel / AMD)
+///   where `Feature::Doubles | Feature::DoubleExtensions` may be unsupported or unnecessary.
+pub(crate) fn exact_rcp_for(vendor: u32, env: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => vendor == 0 || vendor == super::kernel::NVIDIA_VENDOR_ID,
+    }
+}
+
+pub(crate) fn exact_rcp_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = EXACT_RCP_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    exact_rcp_for(super::kernel::target_vendor(), std::env::var("UCL_EXACT_RCP").ok().as_deref())
+}
+
+fn is_rcp_rounding_op(name: &str) -> bool {
+    matches!(
+        name,
+        "V_FLOOR_F32"
+            | "V_CEIL_F32"
+            | "V_TRUNC_F32"
+            | "V_RNDNE_F32"
+            | "V_FRACT_F32"
+            | "V_CVT_I32_F32"
+            | "V_CVT_U32_F32"
+            | "V_CVT_RPI_I32_F32"
+            | "V_CVT_FLR_I32_F32"
+    )
+}
+
+fn is_rcp_passthrough_op(name: &str) -> bool {
+    matches!(
+        name,
+        "V_MOV_B32"
+            | "V_CNDMASK_B32"
+            | "V_AND_B32"
+            | "V_XOR_B32"
+            | "V_MIN_F32"
+            | "V_MAX_F32"
+            | "V_MED3_F32"
+            | "V_MUL_F32"
+            | "V_MUL_LEGACY_F32"
+            | "V_ADD_F32"
+            | "V_SUB_F32"
+            | "V_SUBREV_F32"
+            | "V_FMA_F32"
+            | "V_FMAC_F32"
+            | "V_FMAAK_F32"
+            | "V_FMAMK_F32"
+            | "V_FMA_LEGACY_F32"
+            | "V_FMAC_LEGACY_F32"
+            | "V_MAD_F32"
+            | "V_MAC_F32"
+            | "V_MADAK_F32"
+            | "V_MADMK_F32"
+            | "V_MAD_LEGACY_F32"
+    )
+}
+
+/// Bounded forward VGPR def-use walk starting immediately after a `v_rcp_f32` writing
+/// `start_vgpr`. Returns `true` only if the value (through at most `EXACT_RCP_MAX_DEPTH`
+/// moves/sign-ops/linear float ops) reaches a float-to-integer rounding op.
+fn rcp_feeds_round(cfg: &super::cfg::Cfg, start_block: usize, start_pos: usize, start_vgpr: u64) -> bool {
+    let mut work = std::collections::VecDeque::new();
+    let mut visited = std::collections::HashSet::new();
+    work.push_back((start_block, start_pos, start_vgpr, 0u8));
+    visited.insert((start_block, start_pos, start_vgpr));
+    let mut pops = 0usize;
+    let mut scanned = 0usize;
+    while let Some((blk_idx, pos, v, depth)) = work.pop_front() {
+        if pops >= EXACT_RCP_MAX_WORK || scanned >= EXACT_RCP_MAX_SCAN {
+            break;
+        }
+        pops += 1;
+        let blk = &cfg.blocks[blk_idx];
+        let mut cur_v = v;
+        let mut cur_depth = depth;
+        let mut killed = false;
+        for idx in pos..blk.insts.len() {
+            if scanned >= EXACT_RCP_MAX_SCAN {
+                killed = true;
+                break;
+            }
+            scanned += 1;
+            let d = &cfg.insts[blk.insts[idx]];
+            if d.inst.name.contains("MOVREL") {
+                killed = true;
+                break;
+            }
+            let (reads, writes) = rdna2::vgpr_uses(d);
+            let read_cur = reads.contains(&cur_v);
+            let wrote_cur = writes.contains(&cur_v);
+            if read_cur {
+                if is_rcp_rounding_op(d.inst.name) {
+                    return true;
+                }
+                if is_rcp_passthrough_op(d.inst.name) && cur_depth < EXACT_RCP_MAX_DEPTH && writes.len() == 1 {
+                    let dst = writes[0];
+                    if dst < 256 {
+                        if dst == cur_v {
+                            cur_depth += 1;
+                            continue;
+                        }
+                        if visited.insert((blk_idx, idx + 1, dst)) {
+                            work.push_back((blk_idx, idx + 1, dst, cur_depth + 1));
+                        }
+                    }
+                }
+            }
+            if wrote_cur {
+                killed = true;
+                break;
+            }
+        }
+        if !killed {
+            match blk.term {
+                super::cfg::Term::Jump(t) => {
+                    if visited.insert((t, 0, cur_v)) {
+                        work.push_back((t, 0, cur_v, cur_depth));
+                    }
+                }
+                super::cfg::Term::Cond(_, t, f) => {
+                    for next in [t, f] {
+                        if visited.insert((next, 0, cur_v)) {
+                            work.push_back((next, 0, cur_v, cur_depth));
+                        }
+                    }
+                }
+                super::cfg::Term::End => {}
+            }
+        }
+    }
+    false
+}
+
+/// Identifies `v_rcp_f32` / `v_rcp_iflag_f32` PCs in `cfg` whose result feeds a rounding op.
+pub(crate) fn find_exact_rcp_pcs(cfg: &super::cfg::Cfg) -> std::collections::HashSet<u64> {
+    let mut out = std::collections::HashSet::new();
+    for &b in &cfg.rpo {
+        let blk = &cfg.blocks[b];
+        for (pos, &inst_idx) in blk.insts.iter().enumerate() {
+            let d = &cfg.insts[inst_idx];
+            if matches!(d.inst.name, "V_RCP_F32" | "V_RCP_IFLAG_F32") {
+                let (_, writes) = rdna2::vgpr_uses(d);
+                if writes.len() == 1 && writes[0] < 256 && rcp_feeds_round(cfg, b, pos + 1, writes[0]) {
+                    out.insert(d.pc);
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Src {
     pub fn w(self) -> Value {
         match self {
@@ -85,6 +258,21 @@ impl Lw {
             u = self.xor(u, k);
         }
         u
+    }
+
+    /// Correctly-rounded IEEE-754 `1.0f / x` via exact `fpext` -> `fdiv double` -> `fptrunc`.
+    /// For every `f32` input (`±0`, `±inf`, `NaN`, subnormals, and normals), `1.0 / (double)x`
+    /// has 29 extra significand bits and cannot double-round on a binary reciprocal, preventing
+    /// drivers from substituting an approximate `rcp` when the value feeds an integer rounding op.
+    fn exact_rcp_f32(&mut self, x: Value) -> Value {
+        self.s.require(super::shader::Feature::Doubles);
+        self.s.require(super::shader::Feature::DoubleExtensions);
+        let f64t = self.f64ty();
+        let f32t = self.s.m.f32();
+        let xd = self.s.m.cast(super::module::CastOp::FPExt, x, f64t);
+        let one = self.dc(1.0);
+        let qd = self.fdiv(one, xd);
+        self.s.m.cast(super::module::CastOp::FPTrunc, qd, f32t)
     }
 
     /// Float result with output modifiers, as dword bits.
@@ -590,8 +778,12 @@ impl Lw {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 let x = fs!(0);
-                let one = self.fc(1.0);
-                fr!(self.fdiv(one, x))
+                if self.exact_rcp_pcs.contains(&d.pc) {
+                    fr!(self.exact_rcp_f32(x))
+                } else {
+                    let one = self.fc(1.0);
+                    fr!(self.fdiv(one, x))
+                }
             }
             "v_rsq_f32" => fr!({
                 let x = fs!(0);

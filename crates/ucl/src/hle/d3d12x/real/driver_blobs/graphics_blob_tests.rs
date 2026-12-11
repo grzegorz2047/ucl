@@ -305,3 +305,14 @@ fn native_stream_retries_only_cached_blob_refusals() {
         assert_eq!((calls, evictions), (2, 1));
     }
 }
+
+#[test]
+fn graphics_blob_key_changes_with_generation() {
+    let d = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+    let generation = driver_cache::GENERATION;
+    unsafe {
+        let cur = graphics_blob_key(&d, b"vs", Some(b"ps"), None, &[]);
+        assert_eq!(cur, graphics_blob_key_for_gen(&d, b"vs", Some(b"ps"), None, &[], generation));
+        assert_ne!(cur, graphics_blob_key_for_gen(&d, b"vs", Some(b"ps"), None, &[], generation + 1));
+    }
+}

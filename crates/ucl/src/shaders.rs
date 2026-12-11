@@ -72,6 +72,9 @@ fn warm_settings_ignore_waits_watchdogs_and_traces_but_keep_pipeline_switches() 
     assert_eq!(plain, key(&all));
     assert_ne!(plain, key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_PAGE_ALIAS", "1")]), "page alias stays in the key");
     assert_ne!(plain, key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_TWO_PASS_DRAW", "vertices")]), "what a two-pass pipeline is made of stays in the key");
+    assert_ne!(plain, key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_NV_USER_ZERO_WORKAROUND", "0")]), "NV user-zero switch stays in the key");
+    assert_ne!(plain, key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_POINT_SAMPLE_BIAS", "0")]), "point sample bias switch stays in the key");
+    assert_ne!(plain, key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_EXACT_RCP", "0")]), "exact rcp switch stays in the key");
     assert_eq!(plain, key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_TRACEX", "1")]), "unknown diagnostics stay cache-neutral until reviewed");
 }
 

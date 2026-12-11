@@ -187,6 +187,10 @@ fn the_hashed_sources_lex_cleanly() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files: Vec<std::path::PathBuf> =
         [TRANSLATOR_SOURCES, PER_LANE_SOURCES, PREPARATION_LAYOUT_SOURCES].concat().iter().map(|f| root.join(f)).collect();
+    assert!(
+        PREPARATION_LAYOUT_SOURCES.contains(&"src/hle/d3d12x/real/driver_cache.rs"),
+        "driver_cache.rs must be hashed in PREPARATION_LAYOUT_SOURCES so generation bumps invalidate .plib receipts"
+    );
     let listed = files.len();
     direct_sources(&root.join("src/gpu/dxil"), &mut files);
     assert!(files.len() > listed + 10, "the direct DXIL sources were not found");

@@ -33,14 +33,15 @@ impl Lw {
             return v;
         }
         let io = self.init.io.expect("io");
-        let off = self.c(crate::gpu::recomp::IO_UMA_BASE_HI as u32 * 4);
         let cur = self.cur();
         let entry = self.init.entry;
         let v = if cur == entry {
+            let off = self.init.io_offset_in_entry(&mut self.s, crate::gpu::recomp::IO_UMA_BASE_HI as u32 * 4);
             self.s.raw_load(io, off, 1)[0]
         } else {
             let prev = self.s.m.set_insert_before_term(true);
             self.s.m.set_block(entry);
+            let off = self.init.io_offset_in_entry(&mut self.s, crate::gpu::recomp::IO_UMA_BASE_HI as u32 * 4);
             let v = self.s.raw_load(io, off, 1)[0];
             self.s.m.set_block(cur);
             self.s.m.set_insert_before_term(prev);

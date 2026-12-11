@@ -144,7 +144,7 @@ fn a_file_is_named_after_its_dxil_and_flags() {
 fn a_graphics_file_follows_its_key_adapter_driver_and_windows() {
     let (key, driver) = ((0x0123_4567_89ab_cdef, 0x4_0000), 0x10de_2b85);
     let h = graphics_file_hash(key, driver, 16);
-    assert_eq!(h, 0x366d_c4de_0ace_48bd, "the hash of a run before");
+    assert_eq!(h, 0xe746_89e3_e546_4244, "the hash of a run before (GENERATION={GENERATION})");
     assert_ne!(h, graphics_file_hash((key.0 ^ 1, key.1), driver, 16), "another description or DXIL");
     assert_ne!(h, graphics_file_hash((key.0, key.1 + 1), driver, 16), "another DXIL size");
     assert_ne!(h, graphics_file_hash(key, driver + 1, 16), "another adapter or driver");
@@ -364,6 +364,39 @@ fn classify_blob_hash_distinguishes_same_diff_and_unreadable() {
     assert_eq!(
         classify_blob_hash(supplied, None),
         BlobHashCheck::Unreadable { supplied_len: supplied.len(), supplied_hash: expected_hash }
+    );
+}
+
+#[test]
+fn driver_cache_names_and_graphics_hashes_change_with_generation() {
+    let sampler = ([2 | (2 << 3) | (2 << 6), 0x00FF_F000, 1 << 26, 0], false);
+    let scope = DriverCacheScope::WindowsD3d12 { adapter_driver: 0x10de_2b85, agility_sdk: Some(614) };
+    let digest = scope.digest().expect("known scope digest");
+    for (samplers, ext) in [(&[][..], "pso"), (&[sampler][..], "pso"), (&[][..], "chain.pso"), (&[sampler][..], "indirect-chain.pso")] {
+        let cur = name_for_root_node_with_ext_gen(b"same dxil", 0, samplers, 0, ext, GENERATION);
+        let next = name_for_root_node_with_ext_gen(b"same dxil", 0, samplers, 0, ext, GENERATION + 1);
+        assert_ne!(cur, next, "bumping GENERATION must change driver-blob filename ({ext})");
+        assert!(cur.starts_with(&format!("g{:x}-", GENERATION)));
+        assert!(cur.ends_with(&format!(".{ext}")));
+
+        let scoped_cur = name_for_root_node_with_ext_and_scope_gen(b"same dxil", 0, samplers, 0, ext, Some(digest), GENERATION);
+        let scoped_next = name_for_root_node_with_ext_and_scope_gen(b"same dxil", 0, samplers, 0, ext, Some(digest), GENERATION + 1);
+        assert_ne!(scoped_cur, scoped_next, "bumping GENERATION must change scoped driver-blob filename ({ext})");
+        assert!(scoped_cur.starts_with(&format!("g{:x}-", GENERATION)));
+        assert!(scoped_cur.ends_with(&format!("-s{digest:016x}.{ext}")));
+    }
+
+    let g_cur = graphics_name_for_gen(0x1234_5678, 0x400, GENERATION);
+    let g_next = graphics_name_for_gen(0x1234_5678, 0x400, GENERATION + 1);
+    assert_eq!(g_cur, graphics_name(0x1234_5678, 0x400));
+    assert!(g_cur.starts_with(&format!("gfx-g{:x}-", GENERATION)));
+    assert_ne!(g_cur, g_next);
+
+    let (key, driver) = ((0x0123_4567_89ab_cdef, 0x4_0000), 0x10de_2b85);
+    assert_eq!(graphics_file_hash(key, driver, 16), graphics_file_hash_for_gen(key, driver, 16, GENERATION));
+    assert_ne!(
+        graphics_file_hash_for_gen(key, driver, 16, GENERATION),
+        graphics_file_hash_for_gen(key, driver, 16, GENERATION + 1),
     );
 }
 

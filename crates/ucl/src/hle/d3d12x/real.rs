@@ -213,6 +213,7 @@ pub(super) use submission_timing::{gpu_timing_on, note_gpu_completion_receipt, n
 mod abi_roots;
 use abi_roots::*;
 pub use abi_roots::{abi_root_signature, abi_rs_cached};
+pub(crate) use abi_roots::canonical_preprime_samplers;
 
 mod compute_pso;
 use compute_pso::*;
@@ -452,6 +453,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
             }
         }
         driver_cache::note_vendor(vendor);
+        crate::gpu::dxil::kernel::note_target_vendor(vendor);
         ADAPTER_VENDOR.store(vendor, Ordering::Release);
         if debug {
             // the debug layer's messages into UCL's log (they otherwise go to a debugger only)
@@ -477,6 +479,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         let raw = device.into_raw(); // one reference kept for the process lifetime
         adopt(raw, Kind::Device);
         DEVICE.store(raw as usize, Ordering::Release);
+        abi_roots::preprime_abi_roots(raw);
         // a thread looks for the removal too: a title whose threads all wait (for pipelines
         // being built, for a fence) submits and presents nothing, and the report of the faulting
         // address would never be written. It also times the calls into the driver; a thread of

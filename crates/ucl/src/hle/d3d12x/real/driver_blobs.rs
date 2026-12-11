@@ -168,8 +168,15 @@ fn compute_blob_key(dxil: &[u8], rs: usize, flags: i32) -> (u64, usize, i32) {
 }
 
 pub(super) fn compute_blob_key_for(dxil: &[u8], rs: usize, flags: i32, node_mask: u32) -> (u64, usize, i32) {
+    compute_blob_key_for_gen(dxil, rs, flags, node_mask, driver_cache::GENERATION)
+}
+
+pub(super) fn compute_blob_key_for_gen(
+    dxil: &[u8], rs: usize, flags: i32, node_mask: u32, generation: u32,
+) -> (u64, usize, i32) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    generation.hash(&mut h);
     dxil.hash(&mut h);
     node_mask.hash(&mut h);
     (h.finish(), rs, flags)
@@ -288,6 +295,17 @@ pub(in crate::hle::d3d12x) unsafe fn graphics_blob_key(
     gs_dxil: Option<&[u8]>,
     samplers: &[crate::gpu::recomp::pso::StaticSampler],
 ) -> (u64, usize) {
+    graphics_blob_key_for_gen(copy, vs_dxil, ps_dxil, gs_dxil, samplers, driver_cache::GENERATION)
+}
+
+pub(super) unsafe fn graphics_blob_key_for_gen(
+    copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    vs_dxil: &[u8],
+    ps_dxil: Option<&[u8]>,
+    gs_dxil: Option<&[u8]>,
+    samplers: &[crate::gpu::recomp::pso::StaticSampler],
+    generation: u32,
+) -> (u64, usize) {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let feed = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -299,6 +317,7 @@ pub(in crate::hle::d3d12x) unsafe fn graphics_blob_key(
     let feed_u32 = |h: &mut u64, v: u32| feed(h, &v.to_le_bytes());
     let feed_u8 = |h: &mut u64, v: u8| feed(h, &[v]);
 
+    feed_u32(&mut h, generation);
     feed_u64(&mut h, crate::gpu::shader::fnv64(vs_dxil));
     feed_u64(&mut h, vs_dxil.len() as u64);
     if let Some(ps) = ps_dxil {

@@ -588,6 +588,7 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
                     key.extend(to.filter(|&r| r <= 126).map(|r| (l >> r) as u64 & 3));
                 }
                 key.push(lw.ps_masks.get(&d.pc).map_or(0, |&f| f as u64 + 1));
+                key.push(lw.exact_rcp_pcs.contains(&d.pc) as u64);
                 if d.inst.name == "S_GETPC_B64" {
                     key.push(if param_pc { d.pc.wrapping_sub(blk.pc) } else { d.pc });
                 }

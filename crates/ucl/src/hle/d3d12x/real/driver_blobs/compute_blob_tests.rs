@@ -192,3 +192,12 @@ fn driver_blob_ram_limit_scales_for_16gib_ram_wine_and_env_override() {
     assert_eq!(driver_blob_ram_limit_for(COMPUTE_BLOBS_MAX, false, Some(16 * GIB), Some("0")), COMPUTE_BLOBS_LOW_RAM_CAP);
     assert_eq!(driver_blob_ram_limit_for(COMPUTE_BLOBS_MAX, false, Some(16 * GIB), Some("bad")), COMPUTE_BLOBS_LOW_RAM_CAP);
 }
+
+#[test]
+fn compute_blob_key_changes_with_generation() {
+    let dxil = b"compute-dxil-payload";
+    let generation = super::driver_cache::GENERATION;
+    let cur = super::compute_blob_key_for(dxil, 0x1000, 0, 0);
+    assert_eq!(cur, super::compute_blob_key_for_gen(dxil, 0x1000, 0, 0, generation));
+    assert_ne!(cur, super::compute_blob_key_for_gen(dxil, 0x1000, 0, 0, generation + 1));
+}

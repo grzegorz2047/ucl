@@ -44,7 +44,7 @@ fn rt32_mask_formats_and_cache_key() {
     assert!(rt1.to_string_lossy().ends_with("_rt32_02.bin"));
 
     let cache = Mutex::new(ShaderCache::new(1 << 20));
-    let k0 = ShaderKey { hash: 99, stage: Stage::Pixel, sampler_base: 0, windows: 1, split_wave64: false, rt32_mask: 0, cache_dir: "cache".into() };
+    let k0 = ShaderKey { hash: 99, stage: Stage::Pixel, sampler_base: 0, windows: 1, split_wave64: false, rt32_mask: 0, nv_user_zero: false, exact_rcp: false, cache_dir: "cache".into() };
     let k1 = ShaderKey { rt32_mask: 1 << 1, ..k0.clone() };
     let mk = |m: u8| Compiled { dispatch_chain: None, dxil: vec![m; 68], samplers: Vec::new(), dispatch_remap: None };
     let a = cached_shader(&cache, k0, blob, || Ok(mk(1))).unwrap();

@@ -94,9 +94,35 @@ pub struct Init {
     /// the compact form: each register's local variable, and the block that loads them now
     pub slots: HashMap<u32, Value>,
     pub mem: Option<Block>,
+    /// NVIDIA graphics workaround: add runtime-loaded zero dword (`IO_USER_ZERO`) to
+    /// constant `io` byte offsets so the driver cannot mis-fold user-data loads across MS->PS.
+    pub nv_user_zero: bool,
+    /// Cached `io[IO_USER_ZERO]` value loaded once in `entry` when `nv_user_zero` is active.
+    pub user_zero_val: Option<Value>,
 }
 
 impl Init {
+    /// Byte offset into `io` emitted while positioned in `self.entry`. When `nv_user_zero` is
+    /// active (NVIDIA graphics stages), adds the host-zeroed `IO_USER_ZERO` dword loaded once
+    /// in `self.entry` so the offset is opaque to the driver's constant-load folder.
+    pub(super) fn io_offset_in_entry(&mut self, s: &mut Shader, byte_off: u32) -> Value {
+        let base = s.m.i32c(byte_off);
+        if !self.nv_user_zero {
+            return base;
+        }
+        let zero = match self.user_zero_val {
+            Some(v) => v,
+            None => {
+                let io = self.io.expect("io");
+                let zoff = s.m.i32c((crate::gpu::recomp::IO_USER_ZERO as u32) * 4);
+                let v = s.raw_load(io, zoff, 1)[0];
+                self.user_zero_val = Some(v);
+                v
+            }
+        };
+        s.m.bin(BinOp::Add, base, zero)
+    }
+
     pub fn load(&mut self, s: &mut Shader, var: u32) -> Value {
         let Some(b) = self.mem else { return self.first(s, var) };
         let p = self.slot(s, var);
@@ -160,7 +186,7 @@ impl Init {
         self.touched.insert(var);
         let io = self.io.expect("io");
         let v = if var < VAR_VGPR {
-            let off = s.m.i32c(var * 4);
+            let off = self.io_offset_in_entry(s, var * 4);
             s.raw_load(io, off, 1)[0]
         } else {
             let base = self.vgpr_base.expect("vgpr base");
@@ -195,6 +221,8 @@ mod init_tests {
             touched: BTreeSet::new(),
             slots: HashMap::new(),
             mem: None,
+            nv_user_zero: false,
+            user_zero_val: None,
         };
         (s, init)
     }
@@ -213,6 +241,53 @@ mod init_tests {
         let _ = init.slot(&mut s, VAR_BUDGET);
         s.m.ret();
         s.try_finish([1, 1, 1], None).expect("compact register slot after an entry branch");
+    }
+
+    #[test]
+    fn nv_user_zero_loads_dynamic_zero_slot_once_in_entry_and_adds_to_offsets() {
+        use crate::gpu::dxil::module::{BinOp, InstInfo, Value};
+        use crate::gpu::recomp::IO_USER_ZERO;
+
+        let zero_off = (IO_USER_ZERO as u64) * 4;
+        let count_zero_loads = |s: &Shader, entry| -> usize {
+            s.m.block_insts(entry)
+                .iter()
+                .filter(|&&i| match s.m.inst_info(i) {
+                    InstInfo::Call(name, args) if name.starts_with("dx.op.rawBufferLoad") => {
+                        args.iter().any(|&a| s.m.const_u64(a) == Some(zero_off))
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        let has_add_with_const = |s: &Shader, entry, want: u64, other: Value| -> bool {
+            s.m.block_insts(entry).iter().any(|&i| {
+                s.m.bin_of(Value::Inst(i)).is_some_and(|(op, a, b)| {
+                    op == BinOp::Add
+                        && ((s.m.const_u64(a) == Some(want) && b == other)
+                            || (s.m.const_u64(b) == Some(want) && a == other))
+                })
+            })
+        };
+
+        let (mut s_on, mut init_on) = after_terminated_entry();
+        init_on.nv_user_zero = true;
+        let _ = init_on.first(&mut s_on, 8);
+        let z = init_on.user_zero_val.expect("IO_USER_ZERO must be loaded and cached");
+        let _ = init_on.first(&mut s_on, 12);
+        assert_eq!(init_on.user_zero_val, Some(z), "subsequent SGPR loads must reuse cached IO_USER_ZERO");
+        assert_eq!(count_zero_loads(&s_on, init_on.entry), 1, "IO_USER_ZERO must be loaded only once");
+        assert!(has_add_with_const(&s_on, init_on.entry, 32, z));
+        assert!(has_add_with_const(&s_on, init_on.entry, 48, z));
+        s_on.m.ret();
+        s_on.try_finish([1, 1, 1], None).expect("nv_user_zero shader must finish cleanly");
+
+        let (mut s_off, mut init_off) = after_terminated_entry();
+        let _ = init_off.first(&mut s_off, 8);
+        assert!(init_off.user_zero_val.is_none());
+        assert_eq!(count_zero_loads(&s_off, init_off.entry), 0);
+        s_off.m.ret();
+        s_off.try_finish([1, 1, 1], None).expect("plain shader must finish cleanly");
     }
 }
 
@@ -301,6 +376,9 @@ pub struct Lw {
     /// MIMG instructions (pc) whose S# is built from constants in the code: the HLSL
     /// kernel binds those as static samplers
     pub static_samplers: std::collections::BTreeMap<u64, [u32; 4]>,
+    /// PCs of `v_rcp_f32` / `v_rcp_iflag_f32` instructions whose result feeds an integer
+    /// rounding op within a bounded forward def-use walk (`lower_valu::find_exact_rcp_pcs`).
+    pub exact_rcp_pcs: std::collections::HashSet<u64>,
     /// the program writes a non-default MODE[3:2] and has f16 rounding ops (no f64 ones):
     /// f16 results round in software under `VAR_FP16_RM` (the recompiler's `dynamic_f16_rm`)
     pub dyn_rm: bool,

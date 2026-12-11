@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Bumpable cache generation tag mixed into driver-blob file names, graphics file hashes,
+/// and in-memory driver-blob keys so warm cache runs can never mismatch static-sampler
+/// indices or ABI layout across runs or code changes.
+pub const GENERATION: u32 = 1;
+
 /// builds shorter than this are not worth a file (lowered from 50 ms -> 15 ms so repeat
 /// 30-48 ms graphics PSOs persist across runs instead of cold-compiling under load)
 const KEEP: std::time::Duration = std::time::Duration::from_millis(15);
@@ -609,13 +614,26 @@ pub fn scoped_name_for_chain_root_node(
 fn name_for_root_node_with_ext(
     dxil: &[u8], flags: i32, samplers: &[StaticSampler], node_mask: u32, ext: &str,
 ) -> String {
-    name_for_root_node_with_ext_and_scope(dxil, flags, samplers, node_mask, ext, None)
+    name_for_root_node_with_ext_gen(dxil, flags, samplers, node_mask, ext, GENERATION)
+}
+
+pub(crate) fn name_for_root_node_with_ext_gen(
+    dxil: &[u8], flags: i32, samplers: &[StaticSampler], node_mask: u32, ext: &str, generation: u32,
+) -> String {
+    name_for_root_node_with_ext_and_scope_gen(dxil, flags, samplers, node_mask, ext, None, generation)
 }
 
 fn name_for_root_node_with_ext_and_scope(
     dxil: &[u8], flags: i32, samplers: &[StaticSampler], node_mask: u32, ext: &str, scope_digest: Option<u64>,
 ) -> String {
-    let mut base = format!("{:016x}-{:x}-{:x}", crate::gpu::shader::fnv64(dxil), dxil.len(), flags);
+    name_for_root_node_with_ext_and_scope_gen(dxil, flags, samplers, node_mask, ext, scope_digest, GENERATION)
+}
+
+fn name_for_root_node_with_ext_and_scope_gen(
+    dxil: &[u8], flags: i32, samplers: &[StaticSampler], node_mask: u32, ext: &str,
+    scope_digest: Option<u64>, generation: u32,
+) -> String {
+    let mut base = format!("g{:x}-{:016x}-{:x}-{:x}", generation, crate::gpu::shader::fnv64(dxil), dxil.len(), flags);
     let node_mask = super::canonical_node_mask(node_mask);
     if node_mask != 0 {
         base += &format!("-n{node_mask:x}");
@@ -634,9 +652,14 @@ fn name_for_root_node_with_ext_and_scope(
     format!("{base}.{ext}")
 }
 
-/// The file of a translated graphics pipeline keyed by its full state + shader digest.
+/// The file of a translated graphics pipeline keyed by its full state + shader digest
+/// and current driver-blob `GENERATION`.
 pub fn graphics_name(hash: u64, bytes: usize) -> String {
-    format!("gfx-{hash:016x}-{bytes:x}.pso")
+    graphics_name_for_gen(hash, bytes, GENERATION)
+}
+
+pub(crate) fn graphics_name_for_gen(hash: u64, bytes: usize, generation: u32) -> String {
+    format!("gfx-g{generation:x}-{hash:016x}-{bytes:x}.pso")
 }
 
 fn env_setting() -> Option<bool> {
@@ -724,8 +747,13 @@ const GRAPHICS_FILE_SCHEMA: u32 = 2;
 /// root signature (`pso::mem_windows`), which the description does not hold. A file named
 /// after the description alone was the blob of whichever adapter wrote it last.
 pub fn graphics_file_hash(key: (u64, usize), driver: u64, windows: u32) -> u64 {
-    let mut b = Vec::with_capacity(32);
+    graphics_file_hash_for_gen(key, driver, windows, GENERATION)
+}
+
+pub(crate) fn graphics_file_hash_for_gen(key: (u64, usize), driver: u64, windows: u32, generation: u32) -> u64 {
+    let mut b = Vec::with_capacity(36);
     b.extend_from_slice(&GRAPHICS_FILE_SCHEMA.to_le_bytes());
+    b.extend_from_slice(&generation.to_le_bytes());
     b.extend_from_slice(&key.0.to_le_bytes());
     b.extend_from_slice(&(key.1 as u64).to_le_bytes());
     b.extend_from_slice(&driver.to_le_bytes());

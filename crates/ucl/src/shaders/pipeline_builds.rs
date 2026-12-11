@@ -108,13 +108,24 @@ impl Pipelines {
                 (created.device, created.vendor)
             };
             crate::hle::d3d12x::real::driver_cache::note_vendor(vendor);
+            crate::gpu::dxil::kernel::note_target_vendor(vendor);
             let scope = crate::hle::d3d12x::real::preparation_driver_cache_scope(&dev);
+            let mut signatures = std::collections::HashMap::new();
+            if let Ok(rs) = recomp::pso::abi_root_signature_with(&dev, true, &[]) {
+                signatures.insert((PipelineRoot::Whole, Vec::new()), rs);
+            }
+            for &sampler in crate::hle::d3d12x::real::canonical_preprime_samplers() {
+                let words: Vec<u32> = sampler.0.iter().copied().chain([sampler.1 as u32]).collect();
+                if let Ok(rs) = recomp::pso::abi_root_signature_with(&dev, true, &[sampler]) {
+                    signatures.insert((PipelineRoot::Whole, words), rs);
+                }
+            }
             let most = pipeline_threads();
             let max_dxil = pipeline_cap_kb(std::env::var("UCL_PIPELINE_MAX_KB").ok().as_deref()).saturating_mul(1024);
             Ok(Pipelines {
                 dev,
                 scope,
-                signatures: Mutex::new(Default::default()),
+                signatures: Mutex::new(signatures),
                 warm_blobs: None,
                 #[cfg(test)]
                 native_creates: AtomicUsize::new(0),

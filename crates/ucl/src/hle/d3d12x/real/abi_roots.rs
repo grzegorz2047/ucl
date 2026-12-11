@@ -62,6 +62,66 @@ pub(super) unsafe fn abi_rs_for_stages(this: *mut c_void, samplers: &[crate::gpu
     }
 }
 
+/// Build a canonical RDNA2 `S#` + comparison pair for deterministic static-sampler pre-priming.
+/// Bit layout matches `crate::gpu::desc::sampler_d3d12`.
+const fn canonical_rdna2_sampler(
+    addr: u32,
+    aniso_log2: u32,
+    cmp_func: u32,
+    mag: u32,
+    min: u32,
+    mip: u32,
+    border: u32,
+    comparison: bool,
+) -> crate::gpu::recomp::pso::StaticSampler {
+    let a = addr & 7;
+    let w0 = a | (a << 3) | (a << 6) | ((aniso_log2 & 7) << 9) | ((cmp_func & 7) << 12);
+    let w1 = 0x00FF_F000; // MinLOD = 0.0, MaxLOD = 4095/256
+    let w2 = ((mag & 3) << 20) | ((min & 3) << 22) | ((mip & 3) << 26);
+    let w3 = (border & 3) << 30;
+    ([w0, w1, w2, w3], comparison)
+}
+
+/// Fixed deterministic table of canonical static samplers pre-primed at device init so the
+/// driver assigns identical internal static-sampler slots across cold and warm-cache runs.
+const CANONICAL_PREPRIME_SAMPLERS: [crate::gpu::recomp::pso::StaticSampler; 12] = [
+    canonical_rdna2_sampler(2, 0, 0, 0, 0, 1, 0, false), // 0: Point Clamp
+    canonical_rdna2_sampler(0, 0, 0, 0, 0, 1, 0, false), // 1: Point Wrap
+    canonical_rdna2_sampler(6, 0, 0, 0, 0, 1, 0, false), // 2: Point Border Transparent Black
+    canonical_rdna2_sampler(2, 0, 0, 1, 1, 2, 0, false), // 3: Linear Clamp
+    canonical_rdna2_sampler(0, 0, 0, 1, 1, 2, 0, false), // 4: Linear Wrap
+    canonical_rdna2_sampler(1, 0, 0, 1, 1, 2, 0, false), // 5: Linear Mirror
+    canonical_rdna2_sampler(6, 0, 0, 1, 1, 2, 0, false), // 6: Linear Border Transparent Black
+    canonical_rdna2_sampler(6, 0, 0, 1, 1, 2, 2, false), // 7: Linear Border Opaque White
+    canonical_rdna2_sampler(2, 0, 0, 1, 1, 1, 0, false), // 8: Bilinear Point-Mip Clamp
+    canonical_rdna2_sampler(2, 0, 3, 1, 1, 2, 0, true),  // 9: Comparison Linear Clamp <=
+    canonical_rdna2_sampler(2, 0, 6, 1, 1, 2, 0, true),  // 10: Comparison Linear Clamp >=
+    canonical_rdna2_sampler(0, 4, 0, 3, 3, 2, 0, false), // 11: Anisotropic 16x Wrap
+];
+
+/// Fixed deterministic order of canonical static samplers pre-primed on each backend device.
+pub(crate) fn canonical_preprime_samplers() -> &'static [crate::gpu::recomp::pso::StaticSampler] {
+    &CANONICAL_PREPRIME_SAMPLERS
+}
+
+/// Pre-prime the plain ABI root signature and every canonical static-sampler ABI root signature
+/// in a fixed deterministic order on `this` before title or background PSO threads race.
+/// Idempotent and non-fatal: returns the number of primed root signatures.
+pub(super) unsafe fn preprime_abi_roots(this: *mut c_void) -> usize {
+    if this.is_null() {
+        return 0;
+    }
+    super::super::title_textures::own_work(|| {
+        let mut primed = usize::from(abi_rs_raw(this).is_some());
+        for &sampler in canonical_preprime_samplers() {
+            if abi_rs_for(this, &[sampler]).is_some() {
+                primed += 1;
+            }
+        }
+        primed
+    })
+}
+
 /// UCL ABI root signature, created once per backend device.
 unsafe fn abi_rs_raw(this: *mut c_void) -> Option<*mut c_void> {
     let dev_raw = this as usize;
@@ -89,5 +149,48 @@ unsafe fn abi_rs_raw(this: *mut c_void) -> Option<*mut c_void> {
             note_translation_error(format!("UCL ABI root signature: {e}"));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_preprime_samplers_are_deterministic_distinct_and_valid_d3d12() {
+        let a = canonical_preprime_samplers();
+        let b = canonical_preprime_samplers();
+        assert_eq!(a.len(), 12);
+        assert_eq!(a, b, "pre-priming order must be fixed and deterministic");
+
+        let mut raw_seen = std::collections::HashSet::new();
+        let mut desc_seen = std::collections::HashSet::new();
+        for (idx, sampler) in a.iter().enumerate() {
+            assert!(raw_seen.insert(*sampler), "duplicate raw static sampler at index {idx}");
+            let d = crate::gpu::recomp::pso::static_sampler_desc(idx as u32, sampler);
+            assert_eq!(d.ShaderRegister, idx as u32);
+            assert_eq!(d.RegisterSpace, 1);
+            assert!((1..=16).contains(&d.MaxAnisotropy), "invalid anisotropy {} at {idx}", d.MaxAnisotropy);
+            assert!(d.MinLOD <= d.MaxLOD, "MinLOD > MaxLOD at {idx}");
+            assert!((1..=8).contains(&d.ComparisonFunc.0), "invalid ComparisonFunc {} at {idx}", d.ComparisonFunc.0);
+            let key = (
+                d.Filter.0,
+                d.AddressU.0,
+                d.AddressV.0,
+                d.AddressW.0,
+                d.MipLODBias.to_bits(),
+                d.MaxAnisotropy,
+                d.ComparisonFunc.0,
+                d.BorderColor.0,
+                d.MinLOD.to_bits(),
+                d.MaxLOD.to_bits(),
+            );
+            assert!(desc_seen.insert(key), "duplicate D3D12 static sampler desc at index {idx}");
+        }
+    }
+
+    #[test]
+    fn preprime_abi_roots_ignores_null_device() {
+        assert_eq!(unsafe { preprime_abi_roots(std::ptr::null_mut()) }, 0);
     }
 }
