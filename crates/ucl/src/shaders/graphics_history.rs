@@ -83,6 +83,66 @@ pub(super) fn prepare_history_graphics(
     Ok(())
 }
 
+/// Deterministic LPT (largest-processing-time first) ordering over `buildable` graphics record
+/// indices: largest total referenced shader byte length descending, with deterministic tie-break
+/// by ascending original record index.
+pub(super) fn graphics_lpt_order(
+    buildable: &[usize],
+    records: &[(Vec<u8>, GraphicsHistoryRecord)],
+    shaders: &HashMap<u64, Vec<u8>>,
+) -> Vec<usize> {
+    let mut keyed: Vec<(usize, usize)> = buildable
+        .iter()
+        .copied()
+        .map(|idx| {
+            let bytes: usize = records[idx]
+                .1
+                .identity()
+                .1
+                .iter()
+                .filter(|&&k| k != 0)
+                .map(|k| shaders.get(k).map_or(0, Vec::len))
+                .sum();
+            (idx, bytes)
+        })
+        .collect();
+    keyed.sort_by(|&(ia, ba), &(ib, bb)| bb.cmp(&ba).then_with(|| ia.cmp(&ib)));
+    keyed.into_iter().map(|(idx, _)| idx).collect()
+}
+
+/// Chunk size for Phase 3 graphics worker recycling (`UCL_PREPARE_GFX_CHUNK`).
+/// - `total == 0`: `0`.
+/// - `0`: legacy 1 static job per worker (`total.div_ceil(workers).max(1)`).
+/// - `N > 0`: `N.clamp(1, total)`.
+/// - Unset: `96` capped at `total.div_ceil(workers).max(1)` so small runs still parallelize
+///   across all `workers` while large runs recycle worker heaps every 96 graphics pipelines.
+pub(super) fn graphics_chunk_size(env_val: Option<&str>, total: usize, workers: usize) -> usize {
+    const DEFAULT_GFX_CHUNK: usize = 96;
+    if total == 0 {
+        return 0;
+    }
+    let legacy = total.div_ceil(workers.max(1)).max(1);
+    if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(n) = raw.parse::<usize>() {
+            return if n == 0 { legacy } else { n.clamp(1, total) };
+        }
+    }
+    DEFAULT_GFX_CHUNK.min(legacy).max(1)
+}
+
+/// Distribute LPT-ordered graphics record indices round-robin across `total_chunks` chunks
+/// (`total_chunks = ordered.len().div_ceil(chunk_size)`), so the heaviest pipelines spread
+/// evenly across every chunk and worker instead of concentrating in chunk 0.
+pub(super) fn graphics_lpt_chunks(ordered: &[usize], chunk_size: usize) -> Vec<Vec<usize>> {
+    if ordered.is_empty() || chunk_size == 0 {
+        return Vec::new();
+    }
+    let total_chunks = ordered.len().div_ceil(chunk_size);
+    (0..total_chunks)
+        .map(|c| ordered.iter().copied().skip(c).step_by(total_chunks).collect())
+        .collect()
+}
+
 pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<PhaseSummary, String> {
     let t0 = std::time::Instant::now();
     let path = gfx_records::path();
@@ -135,54 +195,78 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
     if buildable.is_empty() {
         return Ok(PhaseSummary { skipped: missing, ..Default::default() });
     }
+    let ordered = graphics_lpt_order(&buildable, &records, &shaders);
     if in_process_only() {
-        let mut summary = build_graphics_in_process(&records, &buildable, &shaders, windows, progress, t0)?;
+        let mut summary = build_graphics_in_process(&records, &ordered, &shaders, windows, progress, t0)?;
         summary.skipped += missing;
         return Ok(summary);
     }
-    let workers = workers.clamp(1, buildable.len());
-    // each worker's part, with the shaders it needs (removed when they are done)
-    let mut jobs = Vec::new();
-    for i in 0..workers {
-        let path = std::env::temp_dir().join(format!("ucl-prepare-{}-{i}.bin", std::process::id()));
+    let workers = workers.clamp(1, ordered.len());
+    let chunk_size = graphics_chunk_size(
+        std::env::var("UCL_PREPARE_GFX_CHUNK").ok().as_deref(),
+        ordered.len(),
+        workers,
+    );
+    struct TempFilesGuard(Vec<PathBuf>);
+    impl Drop for TempFilesGuard {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    // each chunk's job file, with the shaders it needs (cleaned up unconditionally on Drop)
+    let mut temp_files = TempFilesGuard(Vec::new());
+    let mut chunk_counts = Vec::new();
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let chunks = graphics_lpt_chunks(&ordered, chunk_size);
+    for (chunk_idx, part) in chunks.iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("ucl-prepare-{pid}-{nonce}-{chunk_idx}.bin"));
         let _ = std::fs::remove_file(&path);
+        temp_files.0.push(path.clone());
         let mut w = gfx_records::Writer::open(&path, u64::MAX).map_err(|e| format!("{}: {e}", path.display()))?;
-        let part: Vec<usize> = buildable.iter().copied().skip(i).step_by(workers).collect();
         let mut keys = HashSet::new();
-        for &k in &part {
+        for &k in part {
             w.add(&records[k].0).map_err(|e| format!("{}: {e}", path.display()))?;
             keys.extend(records[k].1.identity().1.iter().copied().filter(|&key| key != 0));
         }
         for key in keys {
             w.add(&gfx_records::shader_entry(key, &shaders[&key])).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        jobs.push((path, part.len()));
+        chunk_counts.push(part.len());
     }
+    let total_chunks = chunk_counts.len();
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    crate::xlog_info!("Shader preparation: the {} graphics pipelines earlier runs used, in {workers} worker processes", buildable.len());
+    crate::xlog_info!(
+        "Shader preparation: the {} graphics pipelines earlier runs used, in {workers} worker processes ({total_chunks} chunks of up to {chunk_size})",
+        ordered.len(),
+    );
     progress.graphics.store(true, Ordering::Relaxed);
-    let (cancelled, failed, all_unsupported, outputs) = in_workers(workers, buildable.len(), progress, |i| {
+    let (cancelled, failed, all_unsupported, outputs) = in_worker_pool(workers, &chunk_counts, progress, |chunk_idx| {
         let mut c = worker_command(&me);
-        c.arg("shaders").arg(&jobs[i].0).args(["--graphics-records", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
+        c.arg("shaders").arg(&temp_files.0[chunk_idx]).args(["--graphics-records", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
         // (the title's adapter: its blobs are the ones it takes)
         if std::env::var_os("UCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("UCL_ADAPTER", &progress.adapter); }
         c
     });
     progress.graphics.store(false, Ordering::Relaxed);
-    for (path, _) in &jobs { let _ = std::fs::remove_file(path); }
+    drop(temp_files);
     if cancelled { return Err("Shader preparation cancelled".into()); }
     if all_unsupported {
         set_in_process_only(true);
         crate::xlog_info!("Shader preparation: child worker processes are unsupported on this host – building graphics pipelines in-process");
-        let mut summary = build_graphics_in_process(&records, &buildable, &shaders, windows, progress, t0)?;
+        let mut summary = build_graphics_in_process(&records, &ordered, &shaders, windows, progress, t0)?;
         summary.skipped += missing;
         return Ok(summary);
     }
     let sum = outputs.iter().filter_map(|o| graphics_summary(&o.summary)).fold([0usize; 4], |a, b| std::array::from_fn(|k| a[k] + b[k]));
     let verified: usize = outputs.iter().map(|o| o.verified).sum();
-    if failed != 0 || sum[1] != 0 || sum[0] != buildable.len() {
-        return Err(format!("Graphics preparation incomplete: {} of {} confirmed, {} refused, {failed} workers failed",
-            sum[0], buildable.len(), sum[1]));
+    if failed != 0 || sum[1] != 0 || sum[0] != ordered.len() {
+        return Err(format!("Graphics preparation incomplete: {} of {} confirmed, {} refused, {failed} worker chunk(s) failed",
+            sum[0], ordered.len(), sum[1]));
     }
     let (compiled, reused) = graphics_compiled_reused(sum[0], verified, sum[2], sum[3]);
     crate::xlog_info!(

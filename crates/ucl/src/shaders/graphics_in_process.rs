@@ -34,7 +34,7 @@ pub(super) fn build_graphics_in_process(
         let cache = recomp::dxc::cache_dir();
         let book = warm_replay::native_key(&pipelines.dev).and_then(|key| {
             let known = warm_replay::driver_files(&cache.join("driver")).unwrap_or_default();
-            warm_replay::Index::open(&cache, &known, warm_blobs::digest(&(key, &recipe_keys)), gfx_windows)
+            warm_replay::Index::open(&cache, &known, key, gfx_windows)
         });
         let device = real::PreparedDevice::new(pipelines.dev);
         let device_raw = device.raw();
@@ -165,7 +165,7 @@ pub(in crate) fn run_graphics_job_in_process(
     let cache = recomp::dxc::cache_dir();
     let book = warm_replay::native_key(&pipelines.dev).and_then(|key| {
         let known = warm_replay::driver_files(&cache.join("driver")).unwrap_or_default();
-        warm_replay::Index::open(&cache, &known, warm_blobs::digest(&(key, &recipe_keys)), windows)
+        warm_replay::Index::open(&cache, &known, key, windows)
     });
     pipeline_library::begin(&pipelines.dev, Some(&library_path.with_extension("")))?;
     // Declare `device` before `lib_guard` so `lib_guard` drops first (releasing any `NativeLibrary`

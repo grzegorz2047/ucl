@@ -9,10 +9,102 @@ use std::sync::Mutex;
 
 /// Interrupted writes or a damaged index fall back to ordinary preparation.
 pub(crate) fn read_receipt<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
-    let (checksum, payload) = bytes.split_at_checked(8)?;
-    if checksum != crate::gpu::shader::fnv64(payload).to_le_bytes() { return None; }
-    serde_json::from_slice(payload).ok()
+    read_receipt_checked(path).ok().flatten()
+}
+
+fn is_transient_io_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Read and verify a checksummed JSON receipt, distinguishing missing or corrupt files
+/// (`Ok(None)`) from I/O errors (`Err(e)`) so callers do not overwrite valid on-disk state
+/// after a transient sharing/permission error.
+fn read_receipt_checked<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some((checksum, payload)) = bytes.split_at_checked(8) else {
+        return Ok(None);
+    };
+    if checksum != crate::gpu::shader::fnv64(payload).to_le_bytes() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(payload).ok())
+}
+
+fn read_receipt_with_retry<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    const BACKOFF_MS: [u64; 4] = [10, 20, 35, 50];
+    for attempt in 0..=BACKOFF_MS.len() {
+        match read_receipt_checked(path) {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < BACKOFF_MS.len() && is_transient_io_error(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+}
+
+fn write_receipt_atomic<T: Serialize>(path: &Path, receipt: &T) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    let bytes = receipt_bytes(receipt)
+        .ok_or_else(|| std::io::Error::other("could not serialize verified recipe index"))?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "{}.{pid}.{seq}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("receipt"),
+    ));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    const BACKOFF_MS: [u64; 4] = [10, 20, 35, 50];
+    let mut last_err = None;
+    for attempt in 0..=BACKOFF_MS.len() {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < BACKOFF_MS.len() && is_transient_io_error(&e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("could not replace verified recipe index")))
 }
 
 pub(crate) fn write_receipt<T: Serialize>(path: &Path, receipt: &T) -> bool {
@@ -77,20 +169,40 @@ pub(crate) fn accepted(path: Option<&Path>, bytes: &[u8]) {
     });
 }
 
+const CHECKPOINT_BATCH: usize = 32;
+
+struct IndexState {
+    entries: Recipes,
+    pending: Recipes,
+    failed_at: usize,
+}
+
 pub(super) struct Index {
     path: PathBuf,
-    entries: Recipes,
-    new: Mutex<Recipes>,
+    state: Mutex<IndexState>,
 }
 
 impl Index {
     pub(super) fn open(dir: &Path, known: &Inventory, key: u64, windows: u32) -> Option<Self> {
-        let path = dir.join(format!("warm-recipes-v2-{key:016x}-{windows:02x}.bin"));
-        let mut entries: Recipes = read_receipt(&path).unwrap_or_default();
+        let path = dir.join(format!("warm-recipes-v3-{key:016x}-{windows:02x}.bin"));
+        let _shared_lock = open_lock_file(&path).ok().and_then(|f| f.lock_shared().ok().map(|()| f));
+        let mut entries: Recipes = read_receipt_with_retry(&path).ok().flatten().unwrap_or_default();
+        drop(_shared_lock);
         entries.retain(|_, files| !files.is_empty() && files.iter().all(|f| known.get(&f.name) == Some(&f.stamp)));
-        Some(Self { path, entries, new: Default::default() })
+        Some(Self {
+            path,
+            state: Mutex::new(IndexState {
+                entries,
+                pending: Recipes::new(),
+                failed_at: 0,
+            }),
+        })
     }
-    pub(super) fn can_defer(&self, hash: u64) -> bool { self.entries.contains_key(&hash) }
+
+    pub(super) fn can_defer(&self, hash: u64) -> bool {
+        self.state.lock().unwrap().entries.contains_key(&hash)
+    }
+
     pub(super) fn add(&self, hash: u64, files: Vec<File>, mesh: bool) {
         let complete = if mesh {
             let is_gfx = |name: &str| name.starts_with("gfx-") || name.starts_with("tp-ms-");
@@ -100,15 +212,49 @@ impl Index {
         } else {
             files.len() == 1 && files[0].name.starts_with("gfx-")
         };
-        if complete { self.new.lock().unwrap().insert(hash, files); }
-    }
-    pub(super) fn save(mut self) {
-        let new = self.new.into_inner().unwrap();
-        if new.is_empty() { return; }
-        self.entries.extend(new);
-        if !write_receipt(&self.path, &self.entries) {
-            crate::xlog_warn!("PSO preparation: could not save the verified recipe index");
+        if !complete {
+            return;
         }
+        let mut state = self.state.lock().unwrap();
+        state.entries.insert(hash, files.clone());
+        state.pending.insert(hash, files);
+        if state.pending.len() >= state.failed_at + CHECKPOINT_BATCH {
+            self.flush(&mut state);
+        }
+    }
+
+    pub(super) fn save(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.pending.is_empty() {
+            self.flush(&mut state);
+        }
+    }
+
+    fn flush(&self, state: &mut IndexState) {
+        if let Err(e) = self.merge_and_save(state) {
+            state.failed_at = state.pending.len();
+            crate::xlog_warn!("PSO preparation: could not save the verified recipe index: {e}");
+        }
+    }
+
+    fn merge_and_save(&self, state: &mut IndexState) -> std::io::Result<()> {
+        // Lock a separate file: atomic replacement changes the receipt's file identity.
+        let lock = open_lock_file(&self.path)?;
+        lock.lock()?;
+        let mut merged: Recipes = read_receipt_with_retry(&self.path)?.unwrap_or_default();
+        // Union disk_entries ∪ state.entries ∪ state.pending: preserve already-known validated
+        // entries even if disk was missing/corrupt, prefer freshly observed disk entries over
+        // older local entries, and let this worker's newly verified pending entries win.
+        for (&k, v) in &state.entries {
+            merged.entry(k).or_insert_with(|| v.clone());
+        }
+        for (&k, v) in &state.pending {
+            merged.insert(k, v.clone());
+        }
+        write_receipt_atomic(&self.path, &merged)?;
+        state.pending.clear();
+        state.failed_at = 0;
+        Ok(())
     }
 }
 

@@ -61,8 +61,49 @@ pub(super) struct WorkerOutput {
     pub(super) verified: usize,
 }
 
-/// The compute pipelines of `pack` built by `workers` processes of this program, each on its own
-/// slice of the records (`UCL_PRECOMPILE_SLICE`). A failed worker prevents guest entry.
+/// Number of dynamic work-stealing slices (`UCL_PRECOMPILE_SLICE=i/N`) for Phase 2 compute
+/// pipeline preparation (`UCL_PREPARE_COMPUTE_CHUNKS`).
+/// - `0`: legacy 1 static slice per worker.
+/// - `N > 0`: `N` clamped to `[workers, 64]` (and `<= records`).
+/// - Unset: `(workers * 4).min(32)` when `workers > 1 && records >= 256` so each worker exits
+///   and returns driver compiler memory to the OS between chunks while dynamically balancing load.
+pub(super) fn compute_chunk_count(env_val: Option<&str>, records: usize, workers: usize) -> usize {
+    let workers = workers.max(1);
+    if records == 0 {
+        return 0;
+    }
+    let max_chunks = records.min(64).max(1);
+    let min_chunks = workers.min(max_chunks);
+    if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(n) = raw.parse::<usize>() {
+            return if n == 0 {
+                workers.min(records)
+            } else {
+                n.clamp(min_chunks, max_chunks)
+            };
+        }
+    }
+    if workers > 1 && records >= 256 {
+        workers.saturating_mul(4).min(32).max(workers).min(records)
+    } else {
+        workers.min(records)
+    }
+}
+
+/// Exact number of records visited by each slice `i/total_chunks` (`pos % total_chunks == i`
+/// for `pos in 0..records`). The sum of all counts always equals `records`.
+pub(super) fn compute_slice_counts(records: usize, total_chunks: usize) -> Vec<usize> {
+    if total_chunks == 0 {
+        return Vec::new();
+    }
+    (0..total_chunks)
+        .map(|i| if i < records { (records - 1 - i) / total_chunks + 1 } else { 0 })
+        .collect()
+}
+
+/// The compute pipelines of `pack` built by `workers` processes of this program, dynamically
+/// stealing smaller slices (`UCL_PRECOMPILE_SLICE`) so driver compiler memory is recycled between
+/// chunks. A failed chunk prevents guest entry.
 pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, records: usize, progress: &LaunchPreparation,
                         coverage: Option<&ComputeCoverage>, strict: bool) -> Result<PhaseSummary, WorkerError> {
     let me = std::env::current_exe().map_err(|e| WorkerError::Failed(e.to_string()))?;
@@ -72,17 +113,26 @@ pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, re
     // shaders are limited to those an earlier run used (`LaunchPreparation::only`; the title
     // builds another when it first uses it)
     let used_only = progress.only.is_some() && !crate::hle::d3d12x::pso_async::earlier_used_keys().is_empty();
+    let total_chunks = compute_chunk_count(
+        std::env::var("UCL_PREPARE_COMPUTE_CHUNKS").ok().as_deref(),
+        records,
+        workers,
+    );
+    let chunk_counts = compute_slice_counts(records, total_chunks);
     let t0 = std::time::Instant::now();
-    crate::xlog_info!("Shader preparation: compute pipelines in {workers} worker processes{}", if used_only { ", those an earlier run used" } else { "" });
-    let (cancelled, failed, all_unsupported, outputs) = in_workers(workers, records, progress, |i| {
-        let mut c = pipeline_worker_command(&me, pack, windows, used_only, &format!("{i}/{workers}"), series_s, strict);
+    crate::xlog_info!(
+        "Shader preparation: compute pipelines in {workers} worker processes ({total_chunks} chunks){}",
+        if used_only { ", those an earlier run used" } else { "" },
+    );
+    let (cancelled, failed, all_unsupported, outputs) = in_worker_pool(workers, &chunk_counts, progress, |chunk_idx| {
+        let mut c = pipeline_worker_command(&me, pack, windows, used_only, &format!("{chunk_idx}/{total_chunks}"), series_s, strict);
         if let Some((file, dir)) = &map { c.env(COVERAGE_MAP, &file.0).env(COVERAGE_DIR, dir); }
         if std::env::var_os("UCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("UCL_ADAPTER", &progress.adapter); }
         c
     });
     if cancelled { return Err(WorkerError::Failed("Shader preparation cancelled".into())); }
     if all_unsupported { return Err(WorkerError::Unsupported); }
-    if failed != 0 { return Err(WorkerError::Failed(format!("{failed} of {workers} compute pipeline workers failed"))); }
+    if failed != 0 { return Err(WorkerError::Failed(format!("{failed} of {total_chunks} compute pipeline chunks failed"))); }
     let mut summary = PhaseSummary::default();
     for out in outputs {
         if let Some([compiled, reused, skipped, failed_records]) = compute_summary(&out.summary) {
@@ -142,81 +192,326 @@ pub(super) fn worker_command(me: &Path) -> std::process::Command {
     c
 }
 
-/// `workers` worker processes (`command(i)`), their progress lines (`progress_count`, each of its
-/// own part) the count of `records` in all on the screen while they run: whether preparation was
-/// cancelled (they are ended then), how many failed, and the summary/diagnostic lines each wrote
-/// (`graphics_summary` / `compute_summary`).
-pub(super) fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut command: impl FnMut(usize) -> std::process::Command) -> (bool, usize, bool, Vec<WorkerOutput>) {
-    use std::io::BufRead;
-    // the workers' pass has its own count on the screen: the records they have passed
-    let (done_before, total_before) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
-    progress.done.store(0, Ordering::Relaxed);
-    progress.total.store(records, Ordering::Relaxed);
-    progress.workers.store(workers, Ordering::Relaxed);
-    let counts: Vec<AtomicUsize> = (0..workers).map(|_| AtomicUsize::new(0)).collect();
-    let outputs: Vec<Mutex<WorkerOutput>> = (0..workers).map(|_| Mutex::new(WorkerOutput::default())).collect();
-    let mut children = Vec::new();
-    let mut unsupported_spawns = 0usize;
-    for i in 0..workers {
-        match command(i).spawn() {
-            Ok(child) => children.push((i, child)),
-            Err(e) => {
-                if spawn_unsupported(&e) {
-                    unsupported_spawns += 1;
-                }
-                crate::xlog_warn!("Shader preparation: worker {i} did not start: {e}");
+/// Tracks monotonic record progress across dynamically recycled worker pool slots.
+/// Each active slot holds the in-flight count of its current chunk; on completion the slot
+/// counter is cleared before adding the chunk's record count to `completed`, and `advance`
+/// applies a monotonic high-water floor clamped to `total`.
+pub(super) struct PoolProgress {
+    total: usize,
+    completed: AtomicUsize,
+    high_water: AtomicUsize,
+    slots: Vec<AtomicUsize>,
+}
+
+impl PoolProgress {
+    pub(super) fn new(slots: usize, total: usize) -> Self {
+        Self {
+            total,
+            completed: AtomicUsize::new(0),
+            high_water: AtomicUsize::new(0),
+            slots: (0..slots).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    pub(super) fn record_slot_progress(&self, slot: usize, count: usize, chunk_records: usize) {
+        self.slots[slot].store(count.min(chunk_records), Ordering::Release);
+    }
+
+    pub(super) fn finish_chunk(&self, slot: usize, chunk_records: usize) {
+        self.slots[slot].store(0, Ordering::Release);
+        self.completed.fetch_add(chunk_records, Ordering::AcqRel);
+    }
+
+    pub(super) fn advance(&self) -> usize {
+        let active: usize = self.slots.iter().map(|c| c.load(Ordering::Acquire)).sum();
+        let raw = self.completed.load(Ordering::Acquire).saturating_add(active).min(self.total);
+        self.high_water.fetch_max(raw, Ordering::AcqRel).max(raw)
+    }
+}
+
+/// Pure chunk-dispatch state machine for `in_worker_pool`: stops launching new queued chunks
+/// once a fatal worker failure or cancellation occurs while allowing already-running children
+/// to drain cleanly.
+pub(super) struct PoolSchedule {
+    total_chunks: usize,
+    next_chunk: usize,
+    failed: usize,
+    started_any: bool,
+    initial_attempts: usize,
+    unsupported_spawns: usize,
+}
+
+impl PoolSchedule {
+    pub(super) fn new(total_chunks: usize) -> Self {
+        Self {
+            total_chunks,
+            next_chunk: 0,
+            failed: 0,
+            started_any: false,
+            initial_attempts: 0,
+            unsupported_spawns: 0,
+        }
+    }
+
+    pub(super) fn next_initial_chunk(&mut self, cancelled: bool) -> Option<usize> {
+        if cancelled || self.next_chunk >= self.total_chunks {
+            return None;
+        }
+        let idx = self.next_chunk;
+        self.next_chunk += 1;
+        self.initial_attempts += 1;
+        Some(idx)
+    }
+
+    pub(super) fn note_initial_spawn(&mut self, started: bool, unsupported: bool) {
+        if started {
+            self.started_any = true;
+        } else {
+            self.failed += 1;
+            if unsupported {
+                self.unsupported_spawns += 1;
             }
         }
     }
-    let all_unsupported = children.is_empty() && workers > 0 && unsupported_spawns == workers;
-    let cancelled = std::thread::scope(|s| {
-        for (i, child) in children.iter_mut() {
-            let Some(err) = child.stderr.take() else { continue };
-            let (count, output) = (&counts[*i], &outputs[*i]);
-            s.spawn(move || {
-                // (a builder ends its progress lines with a line feed; others pass by)
-                let mut r = std::io::BufReader::new(err);
-                let mut buf = Vec::new();
-                while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-                    for part in String::from_utf8_lossy(&buf).split(['\r', '\n']) {
-                        if let Some(d) = progress_count(part) { count.store(d, Ordering::Relaxed); }
-                        if graphics_summary(part).is_some() || compute_summary(part).is_some() {
-                            output.lock().unwrap().summary = part.to_string();
-                        } else if let Some(first) = compute_first_error(part) {
-                            let mut guard = output.lock().unwrap();
-                            if guard.first_error.is_none() {
-                                guard.first_error = Some(first.to_string());
-                            }
-                        } else if let Some(verified) = graphics_verified_count(part) {
-                            output.lock().unwrap().verified = verified;
+
+    /// Outcome after the initial wave if zero workers started: `Some((cancelled, all_unsupported))`.
+    /// Cancellation takes precedence over `all_unsupported` so a cancelled run never flips
+    /// `IN_PROCESS_ONLY` or falls back to in-process D3D12 preparation.
+    pub(super) fn initial_wave_stop(&self, cancelled: bool) -> Option<(bool, bool)> {
+        if self.started_any {
+            return None;
+        }
+        if cancelled {
+            return Some((true, false));
+        }
+        let all_unsupported =
+            self.initial_attempts > 0 && self.unsupported_spawns == self.initial_attempts;
+        Some((false, all_unsupported))
+    }
+
+    pub(super) fn note_chunk_failed(&mut self) {
+        self.failed += 1;
+    }
+
+    pub(super) fn next_refill_chunk(&mut self, cancelled: bool) -> Option<usize> {
+        if cancelled || self.failed > 0 || self.next_chunk >= self.total_chunks {
+            return None;
+        }
+        let idx = self.next_chunk;
+        self.next_chunk += 1;
+        Some(idx)
+    }
+
+    pub(super) fn is_done(&self, any_running: bool) -> bool {
+        !any_running && (self.failed > 0 || self.next_chunk >= self.total_chunks)
+    }
+
+    pub(super) fn failed(&self) -> usize {
+        self.failed
+    }
+}
+
+struct ActiveSlot<'scope> {
+    chunk_idx: usize,
+    child: std::process::Child,
+    reader: Option<std::thread::ScopedJoinHandle<'scope, WorkerOutput>>,
+}
+
+fn spawn_stderr_reader<'scope, 'env: 'scope>(
+    s: &'scope std::thread::Scope<'scope, 'env>,
+    err: std::process::ChildStderr,
+    pool_progress: &'scope PoolProgress,
+    slot: usize,
+    chunk_len: usize,
+) -> std::thread::ScopedJoinHandle<'scope, WorkerOutput> {
+    use std::io::BufRead;
+    s.spawn(move || {
+        let mut output = WorkerOutput::default();
+        // (a builder ends its progress lines with a line feed; others pass by)
+        let mut r = std::io::BufReader::new(err);
+        let mut buf = Vec::new();
+        while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+            for part in String::from_utf8_lossy(&buf).split(['\r', '\n']) {
+                if let Some(d) = progress_count(part) {
+                    pool_progress.record_slot_progress(slot, d, chunk_len);
+                }
+                if graphics_summary(part).is_some() || compute_summary(part).is_some() {
+                    output.summary = part.to_string();
+                } else if let Some(first) = compute_first_error(part) {
+                    if output.first_error.is_none() {
+                        output.first_error = Some(first.to_string());
+                    }
+                } else if let Some(verified) = graphics_verified_count(part) {
+                    output.verified = verified;
+                }
+            }
+            buf.clear();
+        }
+        output
+    })
+}
+
+/// Run `chunk_records.len()` worker chunks across at most `workers` concurrent child processes
+/// (`spawn_chunk(chunk_idx)`). Whenever a child exits, its stderr reader is joined, its chunk's
+/// record count is folded monotonically into `progress.done`, and the next queued chunk is
+/// launched immediately into the freed slot — recycling driver compiler memory on every chunk
+/// exit while dynamically balancing straggler chunks.
+pub(super) fn in_worker_pool<F>(
+    workers: usize,
+    chunk_records: &[usize],
+    progress: &LaunchPreparation,
+    mut spawn_chunk: F,
+) -> (bool, usize, bool, Vec<WorkerOutput>)
+where
+    F: FnMut(usize) -> std::process::Command,
+{
+    let total_chunks = chunk_records.len();
+    if total_chunks == 0 {
+        return (false, 0, false, Vec::new());
+    }
+    let concurrency = workers.clamp(1, total_chunks);
+    let total_records: usize = chunk_records.iter().sum();
+
+    struct ProgressRestore<'a> {
+        progress: &'a LaunchPreparation,
+        done_before: usize,
+        total_before: usize,
+    }
+    impl Drop for ProgressRestore<'_> {
+        fn drop(&mut self) {
+            self.progress.workers.store(0, Ordering::Relaxed);
+            self.progress.total.store(self.total_before, Ordering::Relaxed);
+            self.progress.done.store(self.done_before, Ordering::Relaxed);
+        }
+    }
+
+    let _restore = ProgressRestore {
+        progress,
+        done_before: progress.done.load(Ordering::Relaxed),
+        total_before: progress.total.load(Ordering::Relaxed),
+    };
+    progress.done.store(0, Ordering::Relaxed);
+    progress.total.store(total_records, Ordering::Relaxed);
+    progress.workers.store(concurrency, Ordering::Relaxed);
+
+    let pool_progress = PoolProgress::new(concurrency, total_records);
+    std::thread::scope(|s| {
+        let mut outputs: Vec<WorkerOutput> = (0..total_chunks).map(|_| WorkerOutput::default()).collect();
+        if progress.cancel.load(Ordering::Relaxed) {
+            return (true, 0, false, outputs);
+        }
+        let mut active: Vec<Option<ActiveSlot<'_>>> = (0..concurrency).map(|_| None).collect();
+        let mut schedule = PoolSchedule::new(total_chunks);
+
+        for slot in 0..concurrency {
+            let Some(chunk_idx) = schedule.next_initial_chunk(progress.cancel.load(Ordering::Relaxed)) else {
+                break;
+            };
+            match spawn_chunk(chunk_idx).spawn() {
+                Ok(mut child) => {
+                    schedule.note_initial_spawn(true, false);
+                    let reader = child.stderr.take().map(|err| {
+                        spawn_stderr_reader(s, err, &pool_progress, slot, chunk_records[chunk_idx])
+                    });
+                    active[slot] = Some(ActiveSlot { chunk_idx, child, reader });
+                }
+                Err(e) => {
+                    schedule.note_initial_spawn(false, spawn_unsupported(&e));
+                    pool_progress.finish_chunk(slot, chunk_records[chunk_idx]);
+                    crate::xlog_warn!("Shader preparation: worker chunk {chunk_idx} did not start: {e}");
+                }
+            }
+        }
+
+        if let Some((cancelled, all_unsupported)) = schedule.initial_wave_stop(progress.cancel.load(Ordering::Relaxed)) {
+            return (cancelled, schedule.failed(), all_unsupported, outputs);
+        }
+
+        let cancelled = loop {
+            progress.done.fetch_max(pool_progress.advance(), Ordering::Relaxed);
+            if progress.cancel.load(Ordering::Relaxed) {
+                for slot_opt in active.iter_mut() {
+                    if let Some(mut running) = slot_opt.take() {
+                        let _ = running.child.kill();
+                        let _ = running.child.wait();
+                        if let Some(reader) = running.reader {
+                            outputs[running.chunk_idx] = reader.join().unwrap_or_default();
                         }
                     }
-                    buf.clear();
                 }
-            });
-        }
-        loop {
-            // (a worker counts the records of its own slice)
-            let d: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
-            progress.done.store(d.min(records), Ordering::Relaxed);
-            if progress.cancel.load(Ordering::Relaxed) {
-                for (_, child) in children.iter_mut() { let _ = child.kill(); }
-                return true;
+                break true;
             }
-            if children.iter_mut().all(|(_, child)| !matches!(child.try_wait(), Ok(None))) { return false; }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    });
-    let mut failed = workers - children.len();
-    for (i, child) in children.iter_mut() {
-        match child.wait() {
-            Ok(st) if st.success() => {}
-            Ok(st) => { failed += 1; crate::xlog_warn!("Shader preparation: worker {i} ended with {st}"); }
-            Err(e) => { failed += 1; crate::xlog_warn!("Shader preparation: worker {i}: {e}"); }
-        }
-    }
-    progress.workers.store(0, Ordering::Relaxed);
-    progress.total.store(total_before, Ordering::Relaxed);
-    progress.done.store(done_before, Ordering::Relaxed);
-    (cancelled, failed, all_unsupported, outputs.into_iter().map(|s| s.into_inner().unwrap()).collect())
+
+            let mut any_running = false;
+            let mut progress_made = false;
+            for slot in 0..concurrency {
+                let finished_status = match active[slot].as_mut() {
+                    Some(running) => match running.child.try_wait() {
+                        Ok(None) => {
+                            any_running = true;
+                            None
+                        }
+                        Ok(Some(status)) => Some(Ok(status)),
+                        Err(e) => Some(Err(e)),
+                    },
+                    None => None,
+                };
+
+                if let Some(wait_result) = finished_status {
+                    let mut running = active[slot].take().unwrap();
+                    let chunk_idx = running.chunk_idx;
+                    match wait_result {
+                        Ok(st) if st.success() => {}
+                        Ok(st) => {
+                            schedule.note_chunk_failed();
+                            crate::xlog_warn!("Shader preparation: worker chunk {chunk_idx} ended with {st}");
+                        }
+                        Err(e) => {
+                            let _ = running.child.kill();
+                            let _ = running.child.wait();
+                            schedule.note_chunk_failed();
+                            crate::xlog_warn!("Shader preparation: worker chunk {chunk_idx}: {e}");
+                        }
+                    }
+                    if let Some(reader) = running.reader {
+                        outputs[chunk_idx] = reader.join().unwrap_or_default();
+                    }
+                    pool_progress.finish_chunk(slot, chunk_records[chunk_idx]);
+                    progress.done.fetch_max(pool_progress.advance(), Ordering::Relaxed);
+                    progress_made = true;
+                }
+
+                if active[slot].is_none() {
+                    if let Some(chunk_idx) = schedule.next_refill_chunk(progress.cancel.load(Ordering::Relaxed)) {
+                        match spawn_chunk(chunk_idx).spawn() {
+                            Ok(mut child) => {
+                                let reader = child.stderr.take().map(|err| {
+                                    spawn_stderr_reader(s, err, &pool_progress, slot, chunk_records[chunk_idx])
+                                });
+                                active[slot] = Some(ActiveSlot { chunk_idx, child, reader });
+                                any_running = true;
+                            }
+                            Err(e) => {
+                                schedule.note_chunk_failed();
+                                pool_progress.finish_chunk(slot, chunk_records[chunk_idx]);
+                                progress.done.fetch_max(pool_progress.advance(), Ordering::Relaxed);
+                                crate::xlog_warn!("Shader preparation: worker chunk {chunk_idx} did not start: {e}");
+                                progress_made = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if schedule.is_done(any_running) {
+                progress.done.fetch_max(pool_progress.advance(), Ordering::Relaxed);
+                break false;
+            }
+            if !progress_made {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        };
+
+        (cancelled, schedule.failed(), false, outputs)
+    })
 }

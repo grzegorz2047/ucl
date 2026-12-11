@@ -814,3 +814,112 @@ fn multi_worker_pack_summary_reports_independent_phase_counts_for_shared_failure
     assert!(line.contains("translate[compiled=20 reused=30 skipped=0 failed=1 (first: cs_0: translation error)]"), "{line}");
     assert!(line.contains("compute[compiled=4 reused=10 skipped=0 failed=1 (first: cs_0: translation error)]"), "{line}");
 }
+
+#[test]
+fn worker_pool_progress_stays_monotonic_across_dynamic_chunk_handoffs() {
+    let chunks = [96usize, 96, 96, 96, 16];
+    let total: usize = chunks.iter().sum();
+    assert_eq!(total, 400);
+    let pool = PoolProgress::new(2, total);
+    let mut last = 0usize;
+    let mut check = |expected: usize| {
+        let now = pool.advance();
+        assert!(now >= last, "worker pool progress regressed: {now} < {last}");
+        assert_eq!(now, expected);
+        last = now;
+    };
+
+    check(0);
+    // Initial two chunks running concurrently on slot 0 and slot 1.
+    pool.record_slot_progress(0, 40, chunks[0]);
+    check(40);
+    pool.record_slot_progress(1, 15, chunks[1]);
+    check(55);
+    pool.record_slot_progress(0, 90, chunks[0]);
+    check(105);
+    pool.record_slot_progress(1, 30, chunks[1]);
+    check(120);
+
+    // Over-reporting past a chunk's own record count is clamped to that chunk.
+    pool.record_slot_progress(0, 999, chunks[0]);
+    check(126);
+
+    // Slot 0 completes chunk 0 and steals chunk 2 without any progress dip.
+    pool.finish_chunk(0, chunks[0]);
+    check(126);
+    pool.record_slot_progress(0, 1, chunks[2]);
+    check(127);
+
+    // Even a noisy/regressing child line cannot pull the monotonic high-water mark backward.
+    pool.record_slot_progress(1, 10, chunks[1]);
+    check(127);
+    pool.record_slot_progress(1, 50, chunks[1]);
+    check(147);
+
+    // Fast slot 0 completes chunk 2 (without printing 96/96), then steals chunks 3 and 4 while
+    // straggler slot 1 is still on chunk 1.
+    pool.finish_chunk(0, chunks[2]);
+    check(242);
+    pool.record_slot_progress(0, 96, chunks[3]);
+    check(338);
+    pool.finish_chunk(0, chunks[3]);
+    check(338);
+    pool.record_slot_progress(0, 16, chunks[4]);
+    check(354);
+    pool.finish_chunk(0, chunks[4]);
+    check(354);
+
+    // Straggler slot 1 finishes chunk 1 last; progress reaches total and stays clamped there.
+    pool.finish_chunk(1, chunks[1]);
+    check(400);
+    pool.record_slot_progress(1, 50, 50);
+    check(400);
+}
+
+#[test]
+fn worker_pool_schedule_handles_cancel_precedence_and_stops_dispatch_on_failure() {
+    // Cancel after an unsupported spawn must report cancelled (not all_unsupported).
+    let mut cancelled_after_unsupported = PoolSchedule::new(8);
+    assert_eq!(cancelled_after_unsupported.next_initial_chunk(false), Some(0));
+    cancelled_after_unsupported.note_initial_spawn(false, true);
+    assert_eq!(cancelled_after_unsupported.next_initial_chunk(true), None);
+    assert_eq!(cancelled_after_unsupported.initial_wave_stop(true), Some((true, false)));
+    assert_eq!(cancelled_after_unsupported.failed(), 1);
+
+    // Without cancellation, all-unsupported initial spawns trigger in-process fallback.
+    let mut unsupported = PoolSchedule::new(8);
+    assert_eq!(unsupported.next_initial_chunk(false), Some(0));
+    unsupported.note_initial_spawn(false, true);
+    assert_eq!(unsupported.next_initial_chunk(false), Some(1));
+    unsupported.note_initial_spawn(false, true);
+    assert_eq!(unsupported.initial_wave_stop(false), Some((false, true)));
+    assert_eq!(unsupported.failed(), 2);
+
+    // Fatal chunk failure stops dispatching remaining queued chunks while draining active slots.
+    let mut stop = PoolSchedule::new(10);
+    assert_eq!(stop.next_initial_chunk(false), Some(0));
+    stop.note_initial_spawn(true, false);
+    assert_eq!(stop.next_initial_chunk(false), Some(1));
+    stop.note_initial_spawn(true, false);
+    assert_eq!(stop.initial_wave_stop(false), None);
+    assert_eq!(stop.next_refill_chunk(false), Some(2));
+    stop.note_chunk_failed();
+    assert_eq!(stop.next_refill_chunk(false), None);
+    assert!(!stop.is_done(true));
+    assert!(stop.is_done(false));
+    assert_eq!(stop.failed(), 1);
+
+    // Normal run dispatches every chunk and completes once all active slots finish.
+    let mut ok = PoolSchedule::new(4);
+    for expected in 0..2 {
+        assert_eq!(ok.next_initial_chunk(false), Some(expected));
+        ok.note_initial_spawn(true, false);
+    }
+    assert_eq!(ok.initial_wave_stop(false), None);
+    assert_eq!(ok.next_refill_chunk(false), Some(2));
+    assert_eq!(ok.next_refill_chunk(false), Some(3));
+    assert_eq!(ok.next_refill_chunk(false), None);
+    assert!(!ok.is_done(true));
+    assert!(ok.is_done(false));
+    assert_eq!(ok.failed(), 0);
+}
