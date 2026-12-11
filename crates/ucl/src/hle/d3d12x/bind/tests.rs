@@ -296,13 +296,16 @@ struct TestQueue(ID3D12CommandQueue);
 
 impl TestQueue {
     unsafe fn new(dev: &ID3D12Device) -> Self {
-        Self(
-            dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        let q: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ..Default::default()
             })
-            .unwrap(),
-        )
+            .unwrap();
+        let raw = q.as_raw() as usize;
+        // Drop any stale per-queue fence cached by an earlier unadopted test queue that freed this address.
+        super::super::alloc_pool::forget_queue(super::super::present::QueueId::for_test(raw));
+        Self(q)
     }
 }
 

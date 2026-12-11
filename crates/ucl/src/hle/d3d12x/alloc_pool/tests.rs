@@ -1164,6 +1164,13 @@ fn a_reset_that_puts_the_allocator_aside_keeps_what_the_gpu_still_reads() {
             return crate::gpu::recomp::runner::skip_test("no GPU");
         };
         let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        struct ForgetQueueGuard(usize);
+        impl Drop for ForgetQueueGuard {
+            fn drop(&mut self) {
+                forget_queue(super::super::present::QueueId::for_test(self.0));
+            }
+        }
+        let _forget_q = ForgetQueueGuard(queue.as_raw() as usize);
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
         let a = alloc.as_raw();
         if !super::super::real::is_adopted(a) {
@@ -1218,6 +1225,13 @@ fn a_recording_outlives_the_reset_of_the_titles_allocator() {
             return crate::gpu::recomp::runner::skip_test("no GPU");
         };
         let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        struct ForgetQueueGuard(usize);
+        impl Drop for ForgetQueueGuard {
+            fn drop(&mut self) {
+                forget_queue(super::super::present::QueueId::for_test(self.0));
+            }
+        }
+        let _forget_q = ForgetQueueGuard(queue.as_raw() as usize);
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
         let a = alloc.as_raw();
         if !super::super::real::is_adopted(a) {
