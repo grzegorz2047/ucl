@@ -4,10 +4,11 @@
 # the workspace builds, the unit / integration tests pass, and the recompiler's HLSL compiles
 # with the runner's DXC (Windows SDK).
 #
-# Left out: the test title's end-to-end run (`test_title_runs_and_game_folder_is_untouched`).
-# The runner has no System32\xgameruntime.dll (Gaming Services) and only the Microsoft Basic
-# Render Driver (4-lane waves): the launcher warns about both, which that test treats as a
-# failure. It still runs in `scripts/test.ps1` on a PC.
+# Left out: the test title's end-to-end runs (`test_title_runs_and_game_folder_is_untouched` and
+# `test_title_runs_in_the_launchers_process`). The runner has no System32\xgameruntime.dll (Gaming
+# Services) and only the Microsoft Basic Render Driver (4-lane waves, no sparse VRAM): the test
+# title's real-GPU / sparse / xmem checks fail there, and the launcher warns about both. Both tests
+# still run in `scripts/test.ps1` on a PC.
 name: CI
 
 on:
@@ -52,4 +53,4 @@ jobs:
 
       - name: Build and test
         shell: pwsh
-        run: ./scripts/test.ps1 --nocapture --skip test_title_runs_and_game_folder_is_untouched
+        run: ./scripts/test.ps1 --nocapture --skip test_title_runs_and_game_folder_is_untouched --skip test_title_runs_in_the_launchers_process
