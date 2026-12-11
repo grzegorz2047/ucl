@@ -73,6 +73,29 @@ fn a_piece_that_panics_fails_and_the_others_are_built() {
     assert_eq!(build_pieces(jobs, 0), [1, 0, 3, 0, 5, 0, 7, 0]);
 }
 
+#[test]
+fn blocking_workers_and_piece_order_favor_latency() {
+    // Keep 2 dedicated blocking workers on native Windows (1 under Wine) to preserve 16 GiB RAM
+    // stack/compile-slot headroom while verifying front-first LPT piece pop order.
+    assert_eq!(workers::blocking_workers(false), 2);
+    assert_eq!(workers::blocking_workers(true), 1);
+
+    // Passing `largest = 1 << 40` forces single-worker execution (`width == 1`) so
+    // `Pieces::build_one` deterministically pops index `0` first (honoring LPT order).
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let jobs: Vec<Job> = (0..5usize)
+        .map(|i| {
+            let order = order.clone();
+            Box::new(move || {
+                order.lock().unwrap().push(i);
+                i + 10
+            }) as Job
+        })
+        .collect();
+    assert_eq!(build_pieces(jobs, 1usize << 40), [10, 11, 12, 13, 14]);
+    assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3, 4]);
+}
+
 /// Work from the backlog as its workers do (a translated one goes back for its build): the
 /// record and step of each piece, in order.
 fn drain(b: &mut Backlog, ahead: bool, builds: bool) -> Vec<(u64, &'static str)> {

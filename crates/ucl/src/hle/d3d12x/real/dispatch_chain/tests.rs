@@ -5,6 +5,13 @@ fn indirect_used_records_parse_unique_nonzero_hex() {
     assert_eq!(parse_used("1\n0000000000000002\ninvalid\n0\n1\n"), [1, 2].into());
 }
 
+#[test]
+fn lpt_piece_order_puts_largest_dxil_first_with_stable_ties() {
+    assert_eq!(lpt_piece_order(&[10_000, 90_000, 20_000, 90_000, 5_000]), [1, 3, 2, 0, 4]);
+    assert_eq!(lpt_piece_order(&[4096, 4096, 4096]), [0, 1, 2]);
+    assert!(lpt_piece_order(&[]).is_empty());
+}
+
 const MB: u64 = 1 << 20;
 
 /// Serializes GPU tests in this module that share Windows D3D12's process-wide singleton

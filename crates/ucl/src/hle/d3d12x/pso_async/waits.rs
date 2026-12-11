@@ -48,7 +48,8 @@ pub(super) fn resolve_wait_pending_budgets(
         Some(budget) => {
             let start = std::time::Instant::now();
             let r = resolve_wait_pending(p, pso, Some(gfx_wait_left(budget, start)));
-            gfx_wait_spent(start.elapsed());
+            let end = std::time::Instant::now();
+            gfx_wait_spent_at(end.saturating_duration_since(start), end);
             r
         }
         None => resolve_wait_pending(p, pso, budget_for(p.compute, all, gfx, cs)),
@@ -60,6 +61,12 @@ thread_local! {
     /// milliseconds left, and when they were last counted.
     static GFX_WAIT: std::cell::Cell<(f64, Option<std::time::Instant>)> = const { std::cell::Cell::new((0.0, None)) };
 }
+
+/// Minimum remaining budget returned as a non-zero wait by `gfx_wait_left`: sub-millisecond
+/// micro-refills between back-to-back draws would otherwise round up to a 1–15.6 ms OS sleep on
+/// Windows and churn `want()`/`leave()` on every draw in a cold burst. Fractional refills still
+/// accumulate in `GFX_WAIT` until they reach this threshold (or `budget` when `budget < 1 ms`).
+const MIN_GFX_WAIT_MS: f64 = 1.0;
 
 /// How long this thread may wait for a graphics pipeline at `now`, with `budget` to spend in a
 /// second: what is left of it (it fills again at `budget` a second, to `budget` at most).
@@ -80,15 +87,30 @@ pub(super) fn gfx_wait_left(budget: std::time::Duration, now: std::time::Instant
             Some(at) => (left + now.saturating_duration_since(at).as_secs_f64() * full).min(full),
         };
         w.set((left, Some(now)));
-        std::time::Duration::from_secs_f64(left / 1000.0)
+        if left < full.min(MIN_GFX_WAIT_MS) {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs_f64(left / 1000.0)
+        }
     })
 }
 
-/// This thread waited `waited` for a graphics pipeline (`gfx_wait_left`).
+/// This thread waited `waited` for a graphics pipeline (`gfx_wait_left`), without advancing the
+/// refill clock (used by tests that control `now` explicitly).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn gfx_wait_spent(waited: std::time::Duration) {
     GFX_WAIT.with(|w| {
         let (left, at) = w.get();
         w.set(((left - waited.as_secs_f64() * 1000.0).max(0.0), at));
+    })
+}
+
+/// This thread waited `waited` ending at `end` (`gfx_wait_left`): advances the refill clock to
+/// `end` so time spent blocked waiting does not immediately refill the leaky bucket.
+pub(super) fn gfx_wait_spent_at(waited: std::time::Duration, end: std::time::Instant) {
+    GFX_WAIT.with(|w| {
+        let (left, _) = w.get();
+        w.set(((left - waited.as_secs_f64() * 1000.0).max(0.0), Some(end)));
     })
 }
 
@@ -366,7 +388,8 @@ pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Du
     if *p.build.done.lock().unwrap() {
         return built_or(p, pso);
     }
-    schedule(&p.build, Priority::BoundSoon, false, None);
+    let priority = if budget.is_zero() { Priority::Foreground } else { Priority::BoundSoon };
+    schedule(&p.build, priority, false, None);
     if p.late.load(Ordering::Acquire) {
         // (a submit that counted itself ahead, `want`, before another wait made it late: it
         // waits no more either)
@@ -375,6 +398,15 @@ pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Du
             let _ = note_gfx_standin_draw();
         }
         return p.stand(pso);
+    }
+    if budget.is_zero() {
+        // Leaky-bucket budget already exhausted: mark late and promote into `Priority::Foreground`
+        // without blocking or churning `Wait::new` / `want()` / `leave()`.
+        p.build.promote(Priority::Foreground);
+        p.late.store(true, Ordering::Release);
+        p.build.late.store(true, Ordering::Release);
+        p.build.unwant_ahead();
+        return finish_late_standin(p, pso, budget);
     }
     // (the title's thread is held from here until the pipeline is built or the budget is over)
     let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
@@ -388,6 +420,10 @@ pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Du
     p.build.late.store(true, Ordering::Release);
     p.build.leave();
     p.build.unwant_ahead();
+    finish_late_standin(p, pso, budget)
+}
+
+fn finish_late_standin(p: &Arc<Pending>, pso: usize, budget: std::time::Duration) -> usize {
     if !p.compute {
         let total = note_gfx_standin_draw();
         let hash = gfx_standin_hash(p);

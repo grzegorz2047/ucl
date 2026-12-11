@@ -1792,3 +1792,66 @@ fn late_used_compute_does_not_yield_to_urgent_and_enter_driver_guard_tracks_nest
     assert!(!build_yields_to_urgent());
     assert!(with_late_build(build_yields_to_urgent));
 }
+
+#[test]
+fn gfx_wait_floor_and_zero_budget_fast_path_avoid_micro_waits() {
+    use std::time::{Duration, Instant};
+
+    // 1. Sub-millisecond micro-refills stay clamped to `Duration::ZERO` until they accumulate
+    //    to `MIN_GFX_WAIT_MS` (1 ms), and `gfx_wait_spent_at` advances the refill clock to `end`.
+    std::thread::spawn(|| {
+        let budget = Duration::from_millis(100);
+        let t0 = Instant::now();
+        assert_eq!(gfx_wait_left(budget, t0), budget);
+        let t_end = t0 + Duration::from_millis(100);
+        gfx_wait_spent_at(Duration::from_millis(100), t_end);
+        assert_eq!(
+            gfx_wait_left(budget, t_end),
+            Duration::ZERO,
+            "time spent waiting must not refill the leaky bucket"
+        );
+        // 5 ms elapsed at 100 ms/s = 0.5 ms refill (< 1 ms floor -> ZERO, still accumulates).
+        assert_eq!(
+            gfx_wait_left(budget, t_end + Duration::from_millis(5)),
+            Duration::ZERO,
+            "sub-ms micro-refill must return Duration::ZERO"
+        );
+        // Another 6 ms elapsed (+0.6 ms -> 1.1 ms accumulated >= 1 ms floor).
+        let ready = gfx_wait_left(budget, t_end + Duration::from_millis(11));
+        assert!(
+            ready >= Duration::from_millis(1) && ready <= Duration::from_millis(2),
+            "accumulated refill above 1 ms floor must be returned: {ready:?}"
+        );
+    })
+    .join()
+    .unwrap();
+
+    // 2. Zero-budget fast path in `resolve_within` marks `late` and schedules the build without
+    //    blocking or churning `want()` / `leave()`.
+    let standin = 0x7E57_F00Dusize;
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    submit_lazy(
+        standin,
+        false,
+        Box::new(move || {
+            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            0x7172
+        }),
+        0,
+    );
+    let p = entry(standin).unwrap();
+    let t = Instant::now();
+    assert_eq!(resolve_within(&p, standin, Duration::ZERO), standin);
+    assert!(t.elapsed() < Duration::from_millis(50), "zero-budget fast path must not sleep");
+    assert!(p.late.load(Ordering::Acquire) && p.build.late.load(Ordering::Acquire));
+    assert_eq!(p.build.demand.lock().unwrap().waiters, 0);
+    assert!(!p.build.blocks());
+    drop(go_tx);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while is_pending(standin) && Instant::now() < deadline {
+        let _ = resolve(standin);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = released(standin);
+}

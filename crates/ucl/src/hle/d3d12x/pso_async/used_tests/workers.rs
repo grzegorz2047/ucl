@@ -394,3 +394,245 @@ fn pso_worker_target_caps_defaults_and_honors_explicit_override() {
     assert_eq!(parse_pso_threads(Some(" 12 "), 16), 12);
     assert_eq!(parse_pso_threads(Some("999"), 16), 64);
 }
+
+/// `UCL_PSO_NORMAL_BELOW_NORMAL` defaults OFF (`NORMAL` pool workers remain at
+/// `THREAD_PRIORITY_NORMAL`), and when enabled (`1`/`on`/`true`), `NORMAL` pool workers run
+/// background builds at `THREAD_PRIORITY_BELOW_NORMAL`, dynamically boost to
+/// `THREAD_PRIORITY_NORMAL` when a title thread wants the in-flight build (avoiding priority
+/// inversion), demote on `leave()`, and restore `THREAD_PRIORITY_BELOW_NORMAL` in
+/// `RunningBuild::drop` even if the build finishes while still wanted.
+#[test]
+fn normal_workers_run_below_normal_and_boost_when_wanted() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        THREAD_PRIORITY_NORMAL,
+    };
+    let _sat = WORKER_SATURATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 0. Env parser defaults OFF and accepts 1 / on / true.
+    assert!(!parse_normal_below_normal(None));
+    assert!(!parse_normal_below_normal(Some("")));
+    assert!(!parse_normal_below_normal(Some("0")));
+    assert!(!parse_normal_below_normal(Some("off")));
+    assert!(!parse_normal_below_normal(Some("false")));
+    assert!(parse_normal_below_normal(Some("1")));
+    assert!(parse_normal_below_normal(Some(" 1\n")));
+    assert!(parse_normal_below_normal(Some("on")));
+    assert!(parse_normal_below_normal(Some("ON")));
+    assert!(parse_normal_below_normal(Some("true")));
+    assert!(parse_normal_below_normal(Some("TRUE")));
+
+    // Helper: spawn a fresh isolated `WorkerBand` bound to `&NORMAL` and observe its OS priority
+    // without depending on any pre-existing global workers.
+    let probe_fresh_normal_band_prio = |prefix: &'static str| -> i32 {
+        let band: &'static WorkerBand = Box::leak(Box::new(WorkerBand::new(
+            Priority::BoundSoon,
+            Priority::Blocking,
+            prefix,
+            Some(&NORMAL),
+            false,
+        )));
+        let q = BuildQueue::new();
+        assert_eq!(band.ensure_with_stack(&q, 1, 1, None, None), 1);
+        let (tx, rx) = mpsc::channel();
+        let h = q
+            .submit(Priority::BoundSoon, Box::new(move || {
+                tx.send(unsafe { GetThreadPriority(GetCurrentThread()) }).unwrap();
+            }))
+            .unwrap();
+        let prio = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("fresh band worker ran");
+        assert_eq!(h.wait(), super::super::super::build_queue::JobStatus::Complete);
+        q.shutdown();
+        prio
+    };
+
+    struct OpenGate(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for OpenGate {
+        fn drop(&mut self) {
+            *self.0 .0.lock().unwrap() = true;
+            self.0 .1.notify_all();
+        }
+    }
+
+    let n = normal_target();
+    let saturate_normal_pool = || -> Vec<i32> {
+        let (all_tx, all_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let open = OpenGate(gate.clone());
+        let mut checks = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (tx, g) = (all_tx.clone(), gate.clone());
+            let b = Arc::new(Build::new(
+                Box::new(move || {
+                    tx.send(unsafe { GetThreadPriority(GetCurrentThread()) }).unwrap();
+                    let mut open = g.0.lock().unwrap();
+                    while !*open {
+                        open = g.1.wait(open).unwrap();
+                    }
+                    0xCAFE
+                }),
+                false,
+            ));
+            schedule(&b, Priority::BoundSoon, false, None);
+            checks.push(b);
+        }
+        let mut observed = Vec::with_capacity(n);
+        for _ in 0..n {
+            observed.push(
+                all_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("all NORMAL workers checked"),
+            );
+        }
+        drop(open);
+        for b in checks {
+            let mut d = b.done.lock().unwrap();
+            while !*d {
+                d = b.cv.wait(d).unwrap();
+            }
+        }
+        observed
+    };
+
+    // 1. Disabled (default OFF): fresh NORMAL WorkerBand and global NORMAL builds stay NORMAL
+    //    both during and after RunningBuild::drop.
+    {
+        let _off = NormalBelowNormalOverride::set(false);
+        assert_eq!(
+            probe_fresh_normal_band_prio("ucl-pso-prio-off-"),
+            THREAD_PRIORITY_NORMAL,
+            "fresh NORMAL WorkerBand must stay THREAD_PRIORITY_NORMAL when UCL_PSO_NORMAL_BELOW_NORMAL is off"
+        );
+        start_normal_workers();
+        let (tx, rx) = mpsc::channel();
+        let off_build = Arc::new(Build::new(
+            Box::new(move || {
+                tx.send(unsafe { GetThreadPriority(GetCurrentThread()) }).unwrap();
+                0xABCD
+            }),
+            false,
+        ));
+        schedule(&off_build, Priority::BoundSoon, false, None);
+        let prio = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("off build ran");
+        assert_eq!(prio, THREAD_PRIORITY_NORMAL, "default-OFF NORMAL build must stay THREAD_PRIORITY_NORMAL");
+        let mut d = off_build.done.lock().unwrap();
+        while !*d {
+            d = off_build.cv.wait(d).unwrap();
+        }
+        drop(d);
+        for p in saturate_normal_pool() {
+            assert_eq!(p, THREAD_PRIORITY_NORMAL, "default-OFF RunningBuild::drop must not demote NORMAL workers");
+        }
+    }
+
+    // RAII cleanup: restore global NORMAL pool workers back to THREAD_PRIORITY_NORMAL on exit/unwind.
+    struct RestoreGlobalNormal {
+        n: usize,
+    }
+    impl Drop for RestoreGlobalNormal {
+        fn drop(&mut self) {
+            let _off = NormalBelowNormalOverride::set(false);
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let open = OpenGate(gate.clone());
+            let (tx_all, rx_all) = mpsc::channel();
+            let mut builds = Vec::with_capacity(self.n);
+            for _ in 0..self.n {
+                let (tx, g) = (tx_all.clone(), gate.clone());
+                let b = Arc::new(Build::new(
+                    Box::new(move || {
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+                        let _ = tx.send(());
+                        let mut open = g.0.lock().unwrap();
+                        while !*open {
+                            open = g.1.wait(open).unwrap();
+                        }
+                        0xC0DE
+                    }),
+                    false,
+                ));
+                schedule(&b, Priority::BoundSoon, false, None);
+                builds.push(b);
+            }
+            for _ in 0..self.n {
+                let _ = rx_all.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            drop(open);
+            for b in builds {
+                let mut d = b.done.lock().unwrap();
+                while !*d {
+                    d = b.cv.wait(d).unwrap();
+                }
+            }
+        }
+    }
+    let _restore_global = RestoreGlobalNormal { n };
+
+    // 2. Enabled (`UCL_PSO_NORMAL_BELOW_NORMAL=1`): fresh NORMAL WorkerBand starts BELOW_NORMAL,
+    //    and in-flight NORMAL builds boost on want(), demote on leave(), and restore on drop.
+    let _on = NormalBelowNormalOverride::set(true);
+    assert_eq!(
+        probe_fresh_normal_band_prio("ucl-pso-prio-on-"),
+        THREAD_PRIORITY_BELOW_NORMAL,
+        "fresh NORMAL WorkerBand must start at THREAD_PRIORITY_BELOW_NORMAL when enabled"
+    );
+
+    // Prime all global NORMAL workers (any worker spawned while OFF drops to BELOW_NORMAL via
+    // RunningBuild::drop; freshly spawned workers start at BELOW_NORMAL via WorkerBand).
+    let _ = saturate_normal_pool();
+
+    let (phase_tx, phase_rx) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
+    let build = Arc::new(Build::new(
+        Box::new(move || {
+            let initial = unsafe { GetThreadPriority(GetCurrentThread()) };
+            phase_tx.send(initial).unwrap();
+            step_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+
+            let promoted = unsafe { GetThreadPriority(GetCurrentThread()) };
+            phase_tx.send(promoted).unwrap();
+            step_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+
+            let demoted = unsafe { GetThreadPriority(GetCurrentThread()) };
+            phase_tx.send(demoted).unwrap();
+            step_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+
+            let re_promoted = unsafe { GetThreadPriority(GetCurrentThread()) };
+            phase_tx.send(re_promoted).unwrap();
+            0xBEEF
+        }),
+        false,
+    ));
+    schedule(&build, Priority::BoundSoon, false, None);
+    let initial = phase_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("normal worker started build");
+    assert_eq!(initial, THREAD_PRIORITY_BELOW_NORMAL, "unwanted NORMAL worker build must run below normal");
+
+    // Promote in-flight via `want()`: worker must immediately boost to THREAD_PRIORITY_NORMAL.
+    build.want();
+    step_tx.send(()).unwrap();
+    let promoted = phase_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("promoted observation");
+    assert_eq!(promoted, THREAD_PRIORITY_NORMAL, "wanted build on NORMAL worker must boost to normal priority");
+
+    // Demote in-flight via `leave()`: worker must return to THREAD_PRIORITY_BELOW_NORMAL.
+    build.leave();
+    step_tx.send(()).unwrap();
+    let demoted = phase_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("demoted observation");
+    assert_eq!(demoted, THREAD_PRIORITY_BELOW_NORMAL, "leaving want must restore NORMAL worker to below normal");
+
+    // Re-promote and let `run_build` finish while still wanted so `RunningBuild::drop` must restore.
+    build.want();
+    step_tx.send(()).unwrap();
+    let re_promoted = phase_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("re-promoted observation");
+    assert_eq!(re_promoted, THREAD_PRIORITY_NORMAL);
+
+    let mut done = build.done.lock().unwrap();
+    while !*done {
+        done = build.cv.wait(done).unwrap();
+    }
+    drop(done);
+    build.leave();
+
+    // Saturate every `NORMAL` worker simultaneously so the exact worker that ran `build` is checked.
+    for prio in saturate_normal_pool() {
+        assert_eq!(prio, THREAD_PRIORITY_BELOW_NORMAL, "every NORMAL worker must restore to below-normal after wanted build");
+    }
+    // Ensure `_on` drops before `_restore_global` runs so restore executes with override OFF.
+    drop(_on);
+}

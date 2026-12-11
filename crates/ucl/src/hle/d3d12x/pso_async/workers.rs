@@ -13,6 +13,65 @@ pub(super) fn blocking_workers(wine: bool) -> usize {
     if wine { 1 } else { 2 }
 }
 
+/// Parse `UCL_PSO_NORMAL_BELOW_NORMAL` (default OFF: `"1"` / `"on"` / `"true"` enables
+/// below-normal OS priority on background `NORMAL` pool workers with dynamic `want()` boost).
+pub(super) fn parse_normal_below_normal(v: Option<&str>) -> bool {
+    v.is_some_and(|s| {
+        let s = s.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
+}
+
+#[cfg(test)]
+static TEST_NORMAL_BELOW_NORMAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(super) struct NormalBelowNormalOverride(u8);
+
+#[cfg(test)]
+impl NormalBelowNormalOverride {
+    pub(super) fn set(enabled: bool) -> Self {
+        let prev = TEST_NORMAL_BELOW_NORMAL.swap(if enabled { 2 } else { 1 }, Ordering::AcqRel);
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for NormalBelowNormalOverride {
+    fn drop(&mut self) {
+        TEST_NORMAL_BELOW_NORMAL.store(self.0, Ordering::Release);
+    }
+}
+
+/// Whether opt-in `UCL_PSO_NORMAL_BELOW_NORMAL=1` is enabled (default OFF).
+pub(super) fn normal_below_normal_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_NORMAL_BELOW_NORMAL.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_normal_below_normal(std::env::var("UCL_PSO_NORMAL_BELOW_NORMAL").ok().as_deref())
+    })
+}
+
+/// Run background (`NORMAL`) pipeline workers below normal OS priority when
+/// `UCL_PSO_NORMAL_BELOW_NORMAL=1` so title render threads and dedicated `RESERVED` blocking-PSO
+/// workers preempt background split-compute compiles. Wanted / blocking builds on `NORMAL`
+/// workers are dynamically boosted to `THREAD_PRIORITY_NORMAL`.
+pub(super) fn set_normal_worker_priority() {
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+pub(super) fn is_normal_pool() -> bool {
+    POOL.get().is_some_and(|pool| std::ptr::eq(pool, &NORMAL))
+}
+
 /// Default idle retirement timeout for PSO worker threads (`UCL_PSO_WORKER_IDLE_SECS`,
 /// default 30 s; 0 disables idle retirement and keeps workers alive for process lifetime).
 pub(super) const DEFAULT_WORKER_IDLE_SECS: u64 = 30;
@@ -206,6 +265,9 @@ impl WorkerBand {
                     PRELOAD_WORKER.set(true);
                 }
                 if let Some(pool) = self.pool {
+                    if std::ptr::eq(pool, &NORMAL) && normal_below_normal_enabled() {
+                        set_normal_worker_priority();
+                    }
                     POOL.set(Some(pool));
                 }
                 struct LiveGuard {
@@ -327,17 +389,17 @@ pub(super) fn on_queue_wake(priority: Priority, pending: [usize; Priority::COUNT
         }
         return;
     }
-    let normal_want = pending[Priority::BoundSoon.index()]
-        + pending[Priority::Foreground.index()]
-        + pending[Priority::Blocking.index()];
-    if normal_want > 0 {
-        let _ = NORMAL_BAND.ensure(q, normal_want, normal_target(), timeout);
-    }
     if priority == Priority::Blocking {
         let reserved_want = pending[Priority::Blocking.index()];
         if reserved_want > 0 {
             let _ = RESERVED_BAND.ensure(q, reserved_want, reserved_target(), timeout);
         }
+    }
+    let normal_want = pending[Priority::BoundSoon.index()]
+        + pending[Priority::Foreground.index()]
+        + pending[Priority::Blocking.index()];
+    if normal_want > 0 {
+        let _ = NORMAL_BAND.ensure(q, normal_want, normal_target(), timeout);
     }
 }
 
@@ -439,6 +501,9 @@ impl Pool {
         }
         let spawned = std::thread::Builder::new().name(format!("ucl-pso-{}{k}", self.name)).stack_size(WORKER_STACK).spawn(move || {
             disable_ecoqos_for_worker_thread();
+            if std::ptr::eq(self, &NORMAL) && normal_below_normal_enabled() {
+                set_normal_worker_priority();
+            }
             POOL.set(Some(self));
             let mut retired = false;
             worker.run_while(|| {
@@ -479,7 +544,7 @@ fn run_reserved_rebuild(build: Arc<Build>, recipe: Recipe) {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
         }
     }
-    let _running = RunningBuild { build: &build, preload };
+    let _running = RunningBuild { build: &build, preload, normal_pool: false };
     let _ = rebuild_reserved(&build, &recipe);
 }
 
@@ -770,6 +835,41 @@ impl Pieces {
     }
 }
 
+/// Registers a `NORMAL`-pool helper thread on `parent.demand.helper_threads` so wanted/blocking
+/// piece builds run at `THREAD_PRIORITY_NORMAL` (including mid-piece promotion) and restore to
+/// `THREAD_PRIORITY_BELOW_NORMAL` on exit.
+struct HelperPriorityGuard<'a> {
+    parent: &'a Build,
+    tid: u32,
+}
+
+impl<'a> HelperPriorityGuard<'a> {
+    fn enter(parent: Option<&'a Arc<Build>>) -> Option<Self> {
+        if !is_normal_pool() || !normal_below_normal_enabled() {
+            return None;
+        }
+        let parent = parent?;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+        let tid = unsafe { GetCurrentThreadId() };
+        let mut d = parent.demand.lock().unwrap();
+        d.helper_threads.push(tid);
+        if parent.wanted.load(Ordering::Acquire) {
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+        }
+        Some(Self { parent, tid })
+    }
+}
+
+impl Drop for HelperPriorityGuard<'_> {
+    fn drop(&mut self) {
+        let mut d = self.parent.demand.lock().unwrap();
+        if let Some(pos) = d.helper_threads.iter().position(|&t| t == self.tid) {
+            d.helper_threads.swap_remove(pos);
+        }
+        set_normal_worker_priority();
+    }
+}
+
 /// A worker's help with `pieces`, until none is left or a build one of the title's threads stands
 /// still for is queued: then this goes back to the queue behind it.
 pub(super) fn queue_helper(q: &'static BuildQueue, pieces: Arc<Pieces>) {
@@ -777,6 +877,7 @@ pub(super) fn queue_helper(q: &'static BuildQueue, pieces: Arc<Pieces>) {
     let work = Box::new(move || {
         let before = BUILDING.with(|b| b.replace(pieces.parent.clone()));
         let restore = RestoreBuilding(before);
+        let _prio = HelperPriorityGuard::enter(pieces.parent.as_ref());
         while pieces.build_one() {
             // (a reserved worker goes when nobody stands still for this program any more)
             let reserved = POOL.get().is_some_and(|pool| std::ptr::eq(pool, &RESERVED));
@@ -785,6 +886,7 @@ pub(super) fn queue_helper(q: &'static BuildQueue, pieces: Arc<Pieces>) {
                 break;
             }
         }
+        drop(_prio);
         drop(restore);
         if pieces.any_left() {
             queue_helper(q, pieces);
@@ -820,8 +922,10 @@ pub(in crate::hle::d3d12x) fn build_pieces(jobs: Vec<Job>, largest: usize) -> Ve
         });
     }
     let (built, recv) = mpsc::channel();
+    // Reverse on push so `Pieces::build_one` (`Vec::pop`) starts index `0` first, matching
+    // `build_scoped` and honoring LPT (largest-piece-first) ordering from `dispatch_chain::build`.
     let pieces = Arc::new(Pieces {
-        jobs: Mutex::new(jobs.into_iter().enumerate().collect()),
+        jobs: Mutex::new(jobs.into_iter().enumerate().rev().collect()),
         built,
         parent: BUILDING.with(|b| b.borrow().clone()),
     });

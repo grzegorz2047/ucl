@@ -957,6 +957,15 @@ pub(super) unsafe fn build_cached_whole(
     }
 }
 
+/// Longest-Processing-Time-first (LPT) piece order: indices sorted by descending DXIL byte
+/// length (ties broken by original index) so the heaviest driver compile starts first and
+/// overlaps with smaller pieces instead of adding tail latency at the end.
+pub(super) fn lpt_piece_order(lengths: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by(|&a, &b| lengths[b].cmp(&lengths[a]).then_with(|| a.cmp(&b)));
+    order
+}
+
 pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
     iid: *const GUID, result: *mut *mut c_void, record: u64, whole: &[u8], samplers: &[pso::StaticSampler],
     plan: Arc<DispatchChain>) -> Option<usize> {
@@ -966,16 +975,23 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
     let rs = signature.as_raw() as usize;
     let builder = Arc::new(PipelineBuilder { device: dev.clone(), create, signature, samplers: samplers.to_vec(),
         flags: desc.Flags, node: desc.NodeMask, record, mode: ComputeBuild::DirectChain, scope: driver_cache_scope(this) });
-    let jobs = (0..plan.pieces.len()).map(|i| {
+    let lengths: Vec<usize> = plan.pieces.iter().map(Vec::len).collect();
+    let order = lpt_piece_order(&lengths);
+    let jobs = order.iter().map(|&orig_i| {
         let plan = plan.clone();
         let builder = builder.clone();
-        let iid = if i == 0 { *iid } else { pc_iid(Kind::PipelineState) };
-        Box::new(move || builder.pipeline(&plan.pieces[i], &iid).map_or(0, |(p, _, _)| p.into_raw() as usize)) as super::super::pso_async::Job
+        let iid = if orig_i == 0 { *iid } else { pc_iid(Kind::PipelineState) };
+        Box::new(move || builder.pipeline(&plan.pieces[orig_i], &iid).map_or(0, |(p, _, _)| p.into_raw() as usize)) as super::super::pso_async::Job
     }).collect();
-    // Take ownership of every success, including when a different piece failed.
-    let largest = plan.pieces.iter().map(Vec::len).max().unwrap_or(0);
-    let built: Vec<_> = super::super::pso_async::build_pieces(jobs, largest).into_iter()
-        .map(|p| (p != 0).then(|| ID3D12PipelineState::from_raw(p as *mut c_void))).collect();
+    // Take ownership of every success (in original piece order), including when a different piece failed.
+    let largest = lengths.iter().copied().max().unwrap_or(0);
+    let raw_built = super::super::pso_async::build_pieces(jobs, largest);
+    let mut built: Vec<Option<ID3D12PipelineState>> = (0..plan.pieces.len()).map(|_| None).collect();
+    for (&orig_i, p) in order.iter().zip(raw_built) {
+        if p != 0 {
+            built[orig_i] = Some(ID3D12PipelineState::from_raw(p as *mut c_void));
+        }
+    }
     let mut pieces = built.into_iter().collect::<Option<Vec<_>>>()?.into_iter();
     let first = pieces.next()?;
     let chain = Arc::new(Chain {

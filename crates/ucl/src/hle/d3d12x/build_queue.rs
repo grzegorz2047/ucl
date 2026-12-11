@@ -266,13 +266,13 @@ impl Inner {
     }
 
     fn wake(&self, priority: Priority, pending: [usize; Priority::COUNT]) {
+        if priority == Priority::Blocking {
+            self.blocking_changed.notify_one();
+        }
         if priority <= Priority::Preload {
             self.preload_changed.notify_one();
         } else {
             self.foreground_changed.notify_one();
-        }
-        if priority == Priority::Blocking {
-            self.blocking_changed.notify_one();
         }
         self.all_changed.notify_one();
         if let Some(on_wake) = &self.on_wake {

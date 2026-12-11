@@ -227,7 +227,7 @@ impl Drop for Build {
 mod eviction_queue;
 use eviction_queue::*;
 
-/// Who waits for the pipeline, and the preload worker building it.
+/// Who waits for the pipeline, and the lower-priority workers currently building it.
 #[derive(Default)]
 struct Demand {
     /// binds waiting for it: a wait that ran out of its budget leaves (`Build::unwant`), one
@@ -238,6 +238,10 @@ struct Demand {
     ahead: bool,
     /// thread id of the preload worker (lowest priority) building it, 0 = none
     preload_thread: u32,
+    /// thread id of the `NORMAL` pool worker (below-normal priority) building it, 0 = none
+    normal_thread: u32,
+    /// thread ids of `NORMAL` pool helpers (`queue_helper`) currently building pieces for it
+    helper_threads: Vec<u32>,
 }
 
 thread_local! {
@@ -386,19 +390,23 @@ pub(super) fn build_parks() {
 struct RunningBuild<'a> {
     build: &'a Build,
     preload: bool,
+    normal_pool: bool,
 }
 
 impl Drop for RunningBuild<'_> {
     fn drop(&mut self) {
-        if self.preload {
+        if self.preload || self.normal_pool {
             // (under the lock: `want` does not raise this thread after it)
             let mut demand = self.build.demand.lock().unwrap();
-            demand.preload_thread = 0;
-            if self.build.wanted.load(Ordering::Acquire) {
+            if self.preload {
+                demand.preload_thread = 0;
                 unsafe {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                 }
+            } else {
+                demand.normal_thread = 0;
+                workers::set_normal_worker_priority();
             }
         }
         BUILDING.with(|b| *b.borrow_mut() = None);
@@ -434,23 +442,31 @@ fn run_job(job: Job) -> usize {
     }
 }
 
-/// A worker's pipeline build (`preload`: by one of the lowest-priority workers).
+/// A worker's pipeline build (`preload`: lowest-priority worker; `normal_pool`: opt-in
+/// below-normal `NORMAL` worker when `UCL_PSO_NORMAL_BELOW_NORMAL=1` — both boost to
+/// `THREAD_PRIORITY_NORMAL` while `build.wanted` is true).
 fn run_build(build: &Arc<Build>, job: Job) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL};
     // Free the queued skip-promotion slot immediately once a worker starts building this PSO,
     // while keeping its `wanted` demand active until `complete()` / `Drop`.
     build.release_skip_promotion_slot();
     let preload = PRELOAD_WORKER.get();
+    let normal_pool = !preload && workers::is_normal_pool() && workers::normal_below_normal_enabled();
     BUILDING.with(|b| *b.borrow_mut() = Some(build.clone()));
-    if preload {
+    if preload || normal_pool {
         let mut d = build.demand.lock().unwrap();
-        d.preload_thread = unsafe { GetCurrentThreadId() };
+        let tid = unsafe { GetCurrentThreadId() };
+        if preload {
+            d.preload_thread = tid;
+        } else {
+            d.normal_thread = tid;
+        }
         if build.wanted.load(Ordering::Acquire) {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
         }
     }
     let real = {
-        let _running = RunningBuild { build, preload };
+        let _running = RunningBuild { build, preload, normal_pool };
         run_timed_job(build, job)
     };
     complete(build, real);
@@ -724,12 +740,12 @@ impl Build {
         d.waiters += 1;
         if d.waiters == 1 {
             self.wanted.store(true, Ordering::Release);
-            Self::set_priority(d, windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
+            Self::set_priority(d, true);
         }
     }
 
     /// A bind that waited for it ran out of its budget and goes on without it: when nobody else
-    /// waits, the build is no longer wanted – back at the lowest priority on a preload worker and
+    /// waits, the build is no longer wanted – back at its worker's background priority and
     /// behind the huge-pipeline gate as an unwanted one (`real::big_compile_turn`): it waits for
     /// free commit and for the unwanted slots, where a wanted build skips the commit wait and has
     /// more slots, and many of those at once ran the process out of commit. (A job already
@@ -739,7 +755,7 @@ impl Build {
         d.waiters = d.waiters.saturating_sub(1);
         if d.waiters == 0 {
             self.wanted.store(false, Ordering::Release);
-            Self::set_priority(&d, windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST);
+            Self::set_priority(&d, false);
         }
     }
 
@@ -752,20 +768,33 @@ impl Build {
         }
     }
 
-    /// The preload worker building it, if one does, at `priority` (under the `demand` lock: the
-    /// worker does not end its build meanwhile).
-    fn set_priority(d: &Demand, priority: windows_sys::Win32::System::Threading::THREAD_PRIORITY) {
+    /// Adjust every lower-priority worker currently building this pipeline (preload worker,
+    /// `NORMAL` pool worker, and any `NORMAL` piece helpers) to `THREAD_PRIORITY_NORMAL` while
+    /// wanted, or back to each pool's background priority when unwanted (under the `demand` lock:
+    /// workers do not end their build meanwhile).
+    fn set_priority(d: &Demand, wanted: bool) {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_SET_LIMITED_INFORMATION};
-        if d.preload_thread == 0 {
-            return;
-        }
-        unsafe {
-            let h = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, d.preload_thread);
-            if !h.is_null() {
-                SetThreadPriority(h, priority);
-                CloseHandle(h);
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
+        };
+        let apply = |tid: u32, priority: THREAD_PRIORITY| {
+            if tid == 0 {
+                return;
             }
+            unsafe {
+                let h = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, tid);
+                if !h.is_null() {
+                    SetThreadPriority(h, priority);
+                    CloseHandle(h);
+                }
+            }
+        };
+        apply(d.preload_thread, if wanted { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_LOWEST });
+        let normal_prio = if wanted { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+        apply(d.normal_thread, normal_prio);
+        for &tid in &d.helper_threads {
+            apply(tid, normal_prio);
         }
     }
 }
