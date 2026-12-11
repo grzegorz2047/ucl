@@ -1442,17 +1442,24 @@ pub(super) unsafe fn pin_queue_for_internal_work(raw: usize) -> Option<ID3D12Com
 #[allow(dead_code)] // Stage B API: wired to queue Release in a later unit.
 pub(super) unsafe fn begin_queue_retirement(raw: usize) -> Option<(QueueId, ID3D12CommandQueue)> {
     let this = raw as *mut c_void;
-    let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::real::orig_fn(this, 1));
-    let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::real::orig_fn(this, 2));
     loop {
         let mut queues = QUEUES.lock().unwrap();
         if !queues.entries.iter().any(|entry| entry.id.raw == raw && matches!(&entry.state, QueueState::Active)) {
             return None;
         }
+        // Resolve native AddRef/Release only while `QUEUES` holds an `Active` owner for `raw`,
+        // guaranteeing `this` is live; an untracked or already-swept queue whose transient
+        // Release observed refcount 1 may already have been destroyed on another thread.
+        let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::real::native_fn(this, 1));
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::real::native_fn(this, 2));
         let refs_with_probe = add_ref(this);
         let retirement = queues.begin_retiring_if(raw, |_| refs_with_probe == 2);
         drop(queues);
-        let refs = release(this);
+        let refs = super::queue_submit::release(raw, || release(this));
+        if refs == 0 {
+            super::list_x::on_queue_release(raw);
+            return retirement;
+        }
         if retirement.is_some() || refs != 1 {
             return retirement;
         }

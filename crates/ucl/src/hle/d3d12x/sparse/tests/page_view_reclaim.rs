@@ -1093,6 +1093,9 @@ fn first_live_view_wakes_parked_global_worker_for_failed_registry() {
             return crate::gpu::recomp::runner::skip_test("no view windows");
         }
         let dev = test_device();
+        if software(&dev) {
+            return crate::gpu::recomp::runner::skip_test("no sparse state");
+        }
         let _refresh = super::super::super::title_textures::hold_refresh_for_test();
         let (maker, _ctrl) = super::super::super::page_view::fake::FakeViewMaker::new();
         *TEST_INIT_VIEW_MAKER.lock().unwrap() = Some(Box::new(maker));

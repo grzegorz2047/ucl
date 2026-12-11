@@ -1066,3 +1066,10 @@ fn wine_gdi_updates_suppressed_only_after_swapchain_or_present() {
     assert!(suppress_gdi_updates(false, 1, true));
     assert!(suppress_gdi_updates(true, 10, true));
 }
+
+#[test]
+fn begin_queue_retirement_ignores_untracked_raw_without_deref() {
+    // Must check `QUEUES` before touching `raw`'s vtable so a transient Release(1) on an
+    // untracked or already-swept queue never dereferences a freed COM pointer.
+    assert!(unsafe { begin_queue_retirement(0x10) }.is_none());
+}

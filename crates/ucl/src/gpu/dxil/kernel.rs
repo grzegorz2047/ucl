@@ -385,29 +385,33 @@ fn uniform_mem_handles_marks_smem_uniform_and_dedups_st_part_handles() {
 
     // Real GPU execution check on HEAP_WINDOWS (dispatch_on binds ResourceDescriptorHeap[MEM_HEAP_BASE..]):
     // s[0:1] = 0; S_LOAD_DWORD reads mem[4] (0x5A), then each lane k writes 0x5A into byte 1 of mem[k].
-    if let Ok(dev) = crate::gpu::recomp::runner::device() {
-        use windows::Win32::Graphics::Direct3D12::*;
-        let rs = crate::gpu::recomp::pso::abi_root_signature(&dev, false).expect("abi rs");
-        let make_pso = |dxil: &[u8]| -> ID3D12PipelineState {
-            unsafe {
-                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as _, BytecodeLength: dxil.len() },
-                    ..Default::default()
-                };
-                let pso = dev.CreateComputePipelineState(&desc).expect("CreateComputePipelineState");
-                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                pso
-            }
-        };
-        let mut init_mem = vec![0u32; 64];
-        init_mem[0] = 0xDDCC_BBAA;
-        init_mem[4] = 0x0000_005A;
-        let base_out = crate::gpu::recomp::runner::dispatch_on(&dev, &make_pso(&base_k.dxil), &rs, [1, 1, 1], &[0, 0], &init_mem).expect("GPU run base");
-        let opt_out = crate::gpu::recomp::runner::dispatch_on(&dev, &make_pso(&opt_k.dxil), &rs, [1, 1, 1], &[0, 0], &init_mem).expect("GPU run opt");
-        assert_eq!(opt_out[0], 0xDDCC_5AAA, "lane 0 st_part must update only byte 1 from SMEM value");
-        assert_eq!(opt_out[1], 0x0000_5A00, "lane 1 st_part must update byte 1 of mem[1]");
-        assert_eq!(opt_out[..32], base_out[..32], "opt and base GPU outputs must match bit-for-bit across all 32 lanes");
+    if crate::gpu::recomp::runner::wave32_supported() == Ok(true) {
+        if let Ok(dev) = crate::gpu::recomp::runner::device() {
+            use windows::Win32::Graphics::Direct3D12::*;
+            let rs = crate::gpu::recomp::pso::abi_root_signature(&dev, false).expect("abi rs");
+            let make_pso = |dxil: &[u8]| -> ID3D12PipelineState {
+                unsafe {
+                    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as _, BytecodeLength: dxil.len() },
+                        ..Default::default()
+                    };
+                    let pso = dev.CreateComputePipelineState(&desc).expect("CreateComputePipelineState");
+                    std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+                    pso
+                }
+            };
+            let mut init_mem = vec![0u32; 64];
+            init_mem[0] = 0xDDCC_BBAA;
+            init_mem[4] = 0x0000_005A;
+            let base_out = crate::gpu::recomp::runner::dispatch_on(&dev, &make_pso(&base_k.dxil), &rs, [1, 1, 1], &[0, 0], &init_mem).expect("GPU run base");
+            let opt_out = crate::gpu::recomp::runner::dispatch_on(&dev, &make_pso(&opt_k.dxil), &rs, [1, 1, 1], &[0, 0], &init_mem).expect("GPU run opt");
+            assert_eq!(opt_out[0], 0xDDCC_5AAA, "lane 0 st_part must update only byte 1 from SMEM value");
+            assert_eq!(opt_out[1], 0x0000_5A00, "lane 1 st_part must update byte 1 of mem[1]");
+            assert_eq!(opt_out[..32], base_out[..32], "opt and base GPU outputs must match bit-for-bit across all 32 lanes");
+        }
+    } else {
+        crate::gpu::recomp::runner::skip_test("no wave32 GPU");
     }
 }
 

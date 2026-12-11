@@ -11,13 +11,11 @@ use windows::Win32::System::Threading::{CreateEventA, WaitForSingleObject, INFIN
 /// R = 256 (1.0), G = 128 (0.5), B = 64 (0.25).
 const PACKED_RGB9E5_1_05_025: u32 = (16 << 27) | (64 << 18) | (128 << 9) | 256;
 
-/// Fetch native PC `ID3D12Device` vtable entry `slot` (bypassing UCL console hooks when `adopted`).
-unsafe fn raw_dev_slot(dev: &ID3D12Device, slot: usize, adopted: bool) -> usize {
-    if adopted {
-        super::super::super::real::orig_fn(dev.as_raw(), slot)
-    } else {
-        (*(dev.as_raw() as *const *const usize)).add(slot).read()
-    }
+/// Fetch native PC `ID3D12Device` vtable entry `slot` (always bypassing UCL console hooks
+/// whether `dev` has been adopted or not, including when another test adopted the process
+/// singleton `ID3D12Device` for this adapter).
+unsafe fn raw_dev_slot(dev: &ID3D12Device, slot: usize, _adopted: bool) -> usize {
+    super::super::super::real::native_fn(dev.as_raw(), slot)
 }
 
 unsafe fn raw_create_queue(dev: &ID3D12Device, desc: &D3D12_COMMAND_QUEUE_DESC, adopted: bool) -> ID3D12CommandQueue {
@@ -457,6 +455,10 @@ fn gpu_probe_rgb9e5_aliasing_r32_uint_store_and_srgb_typeless() {
         let enc_lit = |n: &str, e: &str, f: &[(&str, u64)], lit: u32| rdna2::encode(n, e, f, Some(lit)).unwrap();
         let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 12, tgid: [false; 3], tg_size: false, tid_components: 1 };
         let kopts = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let wave32 = runner::wave32_supported() == Ok(true);
+        if !wave32 {
+            runner::skip_test("no wave32 GPU");
+        }
         for (tag, dim_code, tex_dim, fmt, gfx_fmt, bpp, val) in [
             ("R32_UINT_2D", 1u64, runner::TexDim::D2, DXGI_FORMAT_R32_UINT, 20u32, 4u32, PACKED_RGB9E5_1_05_025),
             ("R32_UINT_3D", 2u64, runner::TexDim::D3, DXGI_FORMAT_R32_UINT, 20u32, 4u32, PACKED_RGB9E5_1_05_025),
@@ -479,28 +481,30 @@ fn gpu_probe_rgb9e5_aliasing_r32_uint_store_and_srgb_typeless() {
             code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
             let k = kernel::translate_compute(&code, kopts, &cs).expect(tag);
             validate::validate(&k.dxil).expect(tag);
-            let mut sgprs = vec![0u32; 12];
-            let ity = if dim_code == 2 { ImageType::D3 } else { ImageType::D2 };
-            sgprs[4..12].copy_from_slice(&ucl_image_for_uav_view(0, gfx_fmt, ity, 4, 4, if dim_code == 2 { 4 } else { 1 }, 1));
-            let depth = if dim_code == 2 { 4 } else { 1 };
-            let tex = [runner::TestTexture {
-                dim: tex_dim,
-                format: fmt,
-                width: 4,
-                height: 4,
-                depth,
-                texel_bytes: bpp,
-                data: vec![0u8; (4 * 4 * depth * bpp) as usize],
-                uav: true,
-            }];
-            let out = runner::dispatch_with_textures(&k.dxil, [1, 1, 1], &sgprs, &[0u32; 4], &tex).expect(tag);
-            eprintln!("PROBE [DXIL IMAGE_STORE dmask:0xf {tag}]: wrote={val:#x} readback={:#x}", out[0]);
-            if tag == "R8_UNORM_2D" {
-                // 0.5f quantized to UNORM8 = 128/255 ≈ 0.5019608 (0x3f008081) or 127/255 ≈ 0.4980392 (0x3efefeff)
-                let f = f32::from_bits(out[0]);
-                assert!((f - 0.5).abs() < 0.01, "{tag}: expected ~0.5, got {f} ({:#x})", out[0]);
-            } else {
-                assert_eq!(out[0], val, "{tag}: IMAGE_STORE dmask:0xf must write bit-exact value");
+            if wave32 {
+                let mut sgprs = vec![0u32; 12];
+                let ity = if dim_code == 2 { ImageType::D3 } else { ImageType::D2 };
+                sgprs[4..12].copy_from_slice(&ucl_image_for_uav_view(0, gfx_fmt, ity, 4, 4, if dim_code == 2 { 4 } else { 1 }, 1));
+                let depth = if dim_code == 2 { 4 } else { 1 };
+                let tex = [runner::TestTexture {
+                    dim: tex_dim,
+                    format: fmt,
+                    width: 4,
+                    height: 4,
+                    depth,
+                    texel_bytes: bpp,
+                    data: vec![0u8; (4 * 4 * depth * bpp) as usize],
+                    uav: true,
+                }];
+                let out = runner::dispatch_with_textures(&k.dxil, [1, 1, 1], &sgprs, &[0u32; 4], &tex).expect(tag);
+                eprintln!("PROBE [DXIL IMAGE_STORE dmask:0xf {tag}]: wrote={val:#x} readback={:#x}", out[0]);
+                if tag == "R8_UNORM_2D" {
+                    // 0.5f quantized to UNORM8 = 128/255 ≈ 0.5019608 (0x3f008081) or 127/255 ≈ 0.4980392 (0x3efefeff)
+                    let f = f32::from_bits(out[0]);
+                    assert!((f - 0.5).abs() < 0.01, "{tag}: expected ~0.5, got {f} ({:#x})", out[0]);
+                } else {
+                    assert_eq!(out[0], val, "{tag}: IMAGE_STORE dmask:0xf must write bit-exact value");
+                }
             }
         }
 
