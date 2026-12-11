@@ -207,8 +207,8 @@ fn a_kept_blob_is_read_back_and_a_refused_one_is_dropped() {
     let p = dir.join("driver").join(name(b"program", 0));
     assert_eq!(load_bytes(&p), None, "nothing kept yet");
     assert!(!write(&p, &[]), "an empty blob is not kept");
-    keep(&p, &[1, 2, 3], std::time::Duration::from_millis(10));
-    assert_eq!(load_bytes(&p), None, "a build of milliseconds is not kept");
+    keep(&p, &[1, 2, 3], std::time::Duration::from_millis(2));
+    assert_eq!(load_bytes(&p), None, "a build below COMPUTE_KEEP is not kept");
     keep(&p, &[1, 2, 3], std::time::Duration::from_secs(1));
     assert_eq!(load_bytes(&p).as_deref(), Some(&[1u8, 2, 3][..]));
     // no half file under the temporary name
@@ -289,21 +289,30 @@ fn a_cache_symlink_never_disposes_its_target() {
     assert_eq!(std::fs::read(&target).unwrap(), b"not the cache entry");
 }
 
-/// A compute build of 20 ms or more keeps its file; other pipelines use 15 ms. The
-/// `UCL_PSO_DISK_CACHE_MIN_MS` switch chooses for both.
+/// A compute build of 5 ms or more keeps its file; other pipelines use 15 ms.
+/// `UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS` overrides compute alone, taking precedence over
+/// `UCL_PSO_DISK_CACHE_MIN_MS`.
 #[test]
 fn a_compute_build_of_a_tenth_of_a_second_keeps_its_file() {
     let ms = std::time::Duration::from_millis;
-    assert_eq!(keep_threshold_of(None, COMPUTE_KEEP), ms(20));
+    assert_eq!(keep_threshold_of(None, COMPUTE_KEEP), ms(5));
     assert_eq!(keep_threshold_of(None, KEEP), ms(15));
     assert_eq!(keep_threshold_of(Some(" 100 "), COMPUTE_KEEP), ms(100));
     assert_eq!(keep_threshold_of(Some("0"), KEEP), ms(0));
-    assert_eq!(keep_threshold_of(Some("soon"), COMPUTE_KEEP), ms(20));
+    assert_eq!(keep_threshold_of(Some("soon"), COMPUTE_KEEP), ms(5));
+    assert_eq!(compute_keep_threshold_of(None, None, COMPUTE_KEEP), ms(5));
+    assert_eq!(compute_keep_threshold_of(None, Some("12"), COMPUTE_KEEP), ms(12));
+    assert_eq!(compute_keep_threshold_of(Some(" 8 "), Some("12"), COMPUTE_KEEP), ms(8));
+    assert_eq!(compute_keep_threshold_of(Some("bad"), Some("12"), COMPUTE_KEEP), ms(12));
+    assert_eq!(compute_keep_threshold_of(Some("bad"), Some("bad"), COMPUTE_KEEP), ms(5));
+    assert_eq!(compute_keep_threshold_of(Some("0"), Some("20"), COMPUTE_KEEP), ms(0));
     let dir = std::env::temp_dir().join(format!("ucl-driver-cache-compute-{}", std::process::id()));
     let _directory = Directory(dir.clone());
     let p = dir.join("driver").join(name(b"small program", 0));
-    keep(&p, &[4, 5, 6], ms(100));
-    assert_eq!(load_bytes(&p).as_deref(), Some(&[4u8, 5, 6][..]), "a 100 ms compute build is kept");
+    keep(&p, &[4, 5, 6], ms(4));
+    assert_eq!(load_bytes(&p), None, "a 4 ms compute build stays below COMPUTE_KEEP");
+    keep(&p, &[4, 5, 6], ms(5));
+    assert_eq!(load_bytes(&p).as_deref(), Some(&[4u8, 5, 6][..]), "a 5 ms compute build is kept");
 }
 
 #[test]

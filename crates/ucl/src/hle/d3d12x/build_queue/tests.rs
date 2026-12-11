@@ -362,3 +362,64 @@ fn idle_worker_retires_after_timeout_and_wake_callback_tracks_pending_counts() {
     assert!(q.try_run_one_between(Priority::BoundSoon, Priority::Blocking));
     assert_eq!(j3.wait(), JobStatus::Complete);
 }
+
+#[test]
+fn idle_poll_defers_retirement_while_paused_and_resumes_without_external_wake() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    let q = Arc::new(BuildQueue::new());
+    let paused = Arc::new(AtomicBool::new(true));
+    let resumed_submitted = Arc::new(AtomicBool::new(false));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let retired = Arc::new(AtomicUsize::new(0));
+
+    let q_poll = q.clone();
+    let paused_poll = paused.clone();
+    let resumed_poll = resumed_submitted.clone();
+    let ran_poll = ran.clone();
+    let retired_cb = retired.clone();
+
+    let worker = q.worker_between(Priority::Speculative, Priority::Preload);
+    let thread = std::thread::spawn(move || {
+        worker.run_until_idle_with_poll(
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            move || {
+                if paused_poll.load(Ordering::Acquire) {
+                    return true;
+                }
+                if !resumed_poll.swap(true, Ordering::AcqRel) {
+                    let ran = ran_poll.clone();
+                    let _ = q_poll.submit_ranked(
+                        Priority::Preload,
+                        Some(0),
+                        Box::new(move || {
+                            ran.fetch_add(1, Ordering::AcqRel);
+                        }),
+                    );
+                    return true;
+                }
+                false
+            },
+            || {},
+            || {},
+            move || {
+                retired_cb.fetch_add(1, Ordering::AcqRel);
+                true
+            },
+        );
+    });
+
+    // Stay paused well past the 30 ms idle timeout: worker must stay alive instead of retiring.
+    std::thread::sleep(Duration::from_millis(90));
+    assert_eq!(retired.load(Ordering::Acquire), 0, "paused work must defer worker retirement");
+    assert_eq!(ran.load(Ordering::Acquire), 0);
+
+    // Clear pause without calling submit/wake from outside: worker's own poll must resume work
+    // and then retire cleanly once drained.
+    paused.store(false, Ordering::Release);
+    thread.join().unwrap();
+    assert_eq!(ran.load(Ordering::Acquire), 1, "resumed job must execute via idle poll");
+    assert_eq!(retired.load(Ordering::Acquire), 1, "worker must retire once paused work drains");
+}

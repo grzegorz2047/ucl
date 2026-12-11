@@ -69,6 +69,52 @@ pub(super) fn default_pipeline_threads(cores: usize, memory_gb: Option<u64>) -> 
     cores.min(by_memory).clamp(1, 32)
 }
 
+/// Default per-process driver pipeline-compile thread count across `outer_workers` concurrent
+/// preparation processes. Single-process callers (`outer_workers <= 1`) use
+/// `default_pipeline_threads`; multi-worker preparation splits the cross-process budget across
+/// `outer_workers` and caps each worker to `1..=4` so multiple worker processes cannot multiply
+/// into `outer_workers * (RAM_GB / 2)` concurrent driver compiles on 16 GiB hosts.
+pub(super) fn default_pipeline_threads_for_workers(
+    cores: usize,
+    memory_gb: Option<u64>,
+    outer_workers: usize,
+) -> usize {
+    let total = default_pipeline_threads(cores, memory_gb);
+    if outer_workers > 1 {
+        (total / outer_workers).clamp(1, 4)
+    } else {
+        total
+    }
+}
+
+/// Infer the number of concurrent preparation worker processes from environment hints so direct
+/// callers or sliced workers without an explicit `UCL_PIPELINE_THREADS` still stay bounded.
+pub(super) fn inferred_outer_workers(
+    outer_workers_env: Option<&str>,
+    slice_env: Option<&str>,
+    prepare_workers_env: Option<&str>,
+    has_parent: bool,
+) -> usize {
+    if let Some(n) = outer_workers_env
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n;
+    }
+    if has_parent || slice_env.is_some() {
+        if let Some(n) = prepare_workers_env
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+        {
+            return n;
+        }
+    }
+    if let Some((_, total)) = precompile_slice(false, slice_env) {
+        return total.max(1);
+    }
+    if has_parent { 2 } else { 1 }
+}
+
 pub(super) fn pipeline_threads() -> usize {
     if let Some(threads) = std::env::var("UCL_PIPELINE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
         return threads.max(1);
@@ -78,7 +124,30 @@ pub(super) fn pipeline_threads() -> usize {
     let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     let memory_gb = (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.ullTotalPhys >> 30);
-    default_pipeline_threads(cores, memory_gb)
+    let outer_workers = inferred_outer_workers(
+        std::env::var("UCL_PREPARE_OUTER_WORKERS").ok().as_deref(),
+        std::env::var("UCL_PRECOMPILE_SLICE").ok().as_deref(),
+        std::env::var("UCL_PREPARE_WORKERS").ok().as_deref(),
+        std::env::var_os("UCL_PRECOMPILE_PARENT").is_some(),
+    );
+    default_pipeline_threads_for_workers(cores, memory_gb, outer_workers)
+}
+
+/// Dispatch-chain piece roots that `prepare_compiled_compute` prepares after attempting
+/// `PipelineRoot::Whole`. Never re-compiles `program.dxil` under `DirectChain`/`IndirectChain`:
+/// when `Whole` succeeded and persisted on disk, the runtime loads `CachedWhole` directly;
+/// when `Whole` failed or could not persist on disk, compiling the chain pieces alone avoids
+/// compiling the whole DXIL a second time under a chain root.
+pub(super) fn prepare_chain_fallback_roots(
+    whole_ok: bool,
+    whole_on_disk: bool,
+    prewarm_indirect: bool,
+) -> &'static [PipelineRoot] {
+    if chain_needed(whole_ok, whole_on_disk) {
+        split_piece_roots(prewarm_indirect)
+    } else {
+        &[]
+    }
 }
 
 // D3D12 devices and root signatures are free-threaded
@@ -193,24 +262,21 @@ impl Pipelines {
     }
 
     pub(super) fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, prewarm_indirect: bool) -> Result<(), String> {
-        let make = |dxil: &[u8], root| {
-            self.make_required(dxil, &program.samplers, root, None, true)
-        };
-        let whole = make(&program.dxil, PipelineRoot::Whole);
+        let whole = self.make_required(&program.dxil, &program.samplers, PipelineRoot::Whole, None, true);
         let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return whole };
         let on_disk = whole.is_ok() && self.whole_blob_path(&program.dxil, &program.samplers).is_some_and(|p| p.is_file());
-        if !chain_needed(whole.is_ok(), on_disk) {
+        let fallback_roots = prepare_chain_fallback_roots(whole.is_ok(), on_disk, prewarm_indirect);
+        if fallback_roots.is_empty() {
             return Ok(());
         }
         if let Err(e) = &whole {
             crate::xlog_info!("Shader preparation: {e}; the program's dispatch chain is prepared instead");
         }
-        for &root in split_piece_roots(prewarm_indirect) {
+        // Build only the dispatch-chain pieces on fallback; do NOT compile `&program.dxil` a
+        // second time under `DirectChain` / `IndirectChain` after `PipelineRoot::Whole` was
+        // already attempted above.
+        for &root in fallback_roots {
             self.make_chain_pieces_required(&chain.pieces, &program.samplers, root)?;
-            // (a whole refused or over the cap under the ABI root is that under a chain root too)
-            if whole.is_ok() {
-                make(&program.dxil, root)?;
-            }
         }
         Ok(())
     }

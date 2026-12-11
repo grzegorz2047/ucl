@@ -439,6 +439,42 @@ impl Inner {
         }
     }
 
+    fn take_with_poll(
+        &self,
+        low: Priority,
+        high: Priority,
+        poll_interval: std::time::Duration,
+        on_idle_poll: &mut impl FnMut() -> bool,
+    ) -> Option<(Work, Arc<Completion>)> {
+        let changed = self.changed(low, high);
+        loop {
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(job) = self.take_ready(&mut state, low, high) {
+                    drop(state);
+                    return Some(job.publish_queue_wait());
+                }
+                if state.stopped {
+                    return None;
+                }
+            }
+            let keep_polling = on_idle_poll();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = self.take_ready(&mut state, low, high) {
+                drop(state);
+                return Some(job.publish_queue_wait());
+            }
+            if state.stopped {
+                return None;
+            }
+            if keep_polling {
+                let _ = changed.wait_timeout(state, poll_interval).unwrap_or_else(|e| e.into_inner());
+            } else {
+                let _ = changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
     fn take_until_idle(
         &self,
         low: Priority,
@@ -469,6 +505,60 @@ impl Inner {
             }
             let remaining = idle_timeout - elapsed;
             state = changed.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    fn take_until_idle_with_poll(
+        &self,
+        low: Priority,
+        high: Priority,
+        idle_timeout: std::time::Duration,
+        poll_interval: std::time::Duration,
+        on_idle_poll: &mut impl FnMut() -> bool,
+        on_take: &mut impl FnMut(),
+        try_retire: &mut impl FnMut() -> bool,
+    ) -> Option<(Work, Arc<Completion>)> {
+        let changed = self.changed(low, high);
+        let mut idle_since = std::time::Instant::now();
+        loop {
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(job) = self.take_ready(&mut state, low, high) {
+                    on_take();
+                    drop(state);
+                    return Some(job.publish_queue_wait());
+                }
+                if state.stopped {
+                    return None;
+                }
+            }
+            // Run the external poll outside `self.state` so memory probes or re-submissions
+            // never contend with title-thread queue operations.
+            let keep_polling = on_idle_poll();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = self.take_ready(&mut state, low, high) {
+                on_take();
+                drop(state);
+                return Some(job.publish_queue_wait());
+            }
+            if state.stopped {
+                return None;
+            }
+            if keep_polling {
+                idle_since = std::time::Instant::now();
+                let _ = changed.wait_timeout(state, poll_interval).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let elapsed = idle_since.elapsed();
+            if elapsed >= idle_timeout {
+                if try_retire() {
+                    return None;
+                }
+                idle_since = std::time::Instant::now();
+                continue;
+            }
+            let remaining = idle_timeout - elapsed;
+            let _ = changed.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -684,6 +774,29 @@ impl Worker {
         }
     }
 
+    /// Like `run_tracked`, periodically calling `on_idle_poll` outside the queue lock whenever no
+    /// ready work is queued. While `on_idle_poll` returns `true`, the worker wakes at most every
+    /// `poll_interval` so externally paused work can resume independently of new submissions.
+    pub(super) fn run_tracked_with_poll(
+        self,
+        poll_interval: std::time::Duration,
+        mut on_idle_poll: impl FnMut() -> bool,
+        mut on_take: impl FnMut(),
+        mut on_done: impl FnMut(),
+    ) {
+        struct DoneGuard<'a, F: FnMut()>(&'a mut F);
+        impl<F: FnMut()> Drop for DoneGuard<'_, F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        while let Some(job) = self.inner.take_with_poll(self.low, self.high, poll_interval, &mut on_idle_poll) {
+            on_take();
+            let _done = DoneGuard(&mut on_done);
+            run(job);
+        }
+    }
+
     /// Run until `keep_running` closes, checking it while idle without stopping the queue.
     pub(super) fn run_while(self, mut keep_running: impl FnMut() -> bool) {
         while let Some(job) = self.inner.take_while(self.low, self.high, &mut keep_running) {
@@ -711,6 +824,39 @@ impl Worker {
             self.low,
             self.high,
             idle_timeout,
+            &mut on_take,
+            &mut try_retire,
+        ) {
+            let _done = DoneGuard(&mut on_done);
+            run(job);
+        }
+    }
+
+    /// Like `run_until_idle`, additionally calling `on_idle_poll` outside the queue lock whenever
+    /// the band has no ready work. While `on_idle_poll` returns `true` (externally paused work is
+    /// waiting to resume), idle retirement is deferred and the worker re-polls every
+    /// `poll_interval`.
+    pub(super) fn run_until_idle_with_poll(
+        self,
+        idle_timeout: std::time::Duration,
+        poll_interval: std::time::Duration,
+        mut on_idle_poll: impl FnMut() -> bool,
+        mut on_take: impl FnMut(),
+        mut on_done: impl FnMut(),
+        mut try_retire: impl FnMut() -> bool,
+    ) {
+        struct DoneGuard<'a, F: FnMut()>(&'a mut F);
+        impl<F: FnMut()> Drop for DoneGuard<'_, F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        while let Some(job) = self.inner.take_until_idle_with_poll(
+            self.low,
+            self.high,
+            idle_timeout,
+            poll_interval,
+            &mut on_idle_poll,
             &mut on_take,
             &mut try_retire,
         ) {

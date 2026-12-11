@@ -284,16 +284,39 @@ impl WorkerBand {
                 let mut guard = LiveGuard { band: self, retired: false };
                 let mut retired_info: Option<(u64, usize)> = None;
                 if let Some(timeout) = idle_timeout {
-                    worker.run_until_idle(
-                        timeout,
+                    if self.preload {
+                        worker.run_until_idle_with_poll(
+                            timeout,
+                            PRELOAD_POLL_INTERVAL,
+                            || poll_paused_preloads(queue()),
+                            || self.note_busy_start(),
+                            || self.note_busy_end(),
+                            || {
+                                let (total, remaining) = self.retire_one();
+                                guard.retired = true;
+                                retired_info = Some((total, remaining));
+                                true
+                            },
+                        );
+                    } else {
+                        worker.run_until_idle(
+                            timeout,
+                            || self.note_busy_start(),
+                            || self.note_busy_end(),
+                            || {
+                                let (total, remaining) = self.retire_one();
+                                guard.retired = true;
+                                retired_info = Some((total, remaining));
+                                true
+                            },
+                        );
+                    }
+                } else if self.preload {
+                    worker.run_tracked_with_poll(
+                        PRELOAD_POLL_INTERVAL,
+                        || poll_paused_preloads(queue()),
                         || self.note_busy_start(),
                         || self.note_busy_end(),
-                        || {
-                            let (total, remaining) = self.retire_one();
-                            guard.retired = true;
-                            retired_info = Some((total, remaining));
-                            true
-                        },
                     );
                 } else {
                     worker.run_tracked(|| self.note_busy_start(), || self.note_busy_end());
@@ -626,6 +649,275 @@ fn request_rehydrate(pso: usize) -> RehydrateRequest {
     request_rehydrate_on(pending.build.clone(), queue())
 }
 
+/// Bounded weak-reference holding set for ranked preloads paused under memory pressure.
+/// Retaining `Weak<Build>` keyed by `(rank, seq)` avoids pinning released pipelines in RAM while
+/// keeping earliest-needed (lowest-rank) builds resumable in ascending rank order once headroom
+/// recovers.
+pub(super) const PAUSED_PRELOAD_CAP: usize = 4096;
+const PAUSED_PRELOAD_RESUME_BATCH: usize = 32;
+const PRELOAD_POLL_INTERVAL: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(10)
+} else {
+    std::time::Duration::from_millis(250)
+};
+const PAUSED_PRELOAD_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default)]
+pub(super) struct PausedPreloads {
+    entries: std::collections::BTreeMap<(usize, u64), Weak<Build>>,
+    seq: u64,
+    last_prune: Option<std::time::Instant>,
+}
+
+impl PausedPreloads {
+    pub(super) fn push_bounded(&mut self, rank: Option<usize>, build: &Arc<Build>, cap: usize) {
+        if cap == 0 {
+            return;
+        }
+        let rank_key = rank.unwrap_or(usize::MAX);
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert((rank_key, seq), Arc::downgrade(build));
+        if self.entries.len() > cap {
+            // Reclaim dead weak references first without upgrading (never drops a `Build` under lock).
+            self.entries.retain(|_, w| w.strong_count() > 0);
+            while self.entries.len() > cap {
+                // Evict the highest-rank (least urgent) entries so early boot/menu ranks survive.
+                let _ = self.entries.pop_last();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Pop up to `max_batch` live paused builds in ascending rank order. Returns
+    /// `(resumable, discarded_refs)` so callers drop `discarded_refs` strictly AFTER unlocking
+    /// `PausedPreloads`.
+    pub(super) fn drain_resumable(
+        &mut self,
+        max_batch: usize,
+    ) -> (Vec<(Option<usize>, Arc<Build>)>, Vec<Arc<Build>>) {
+        let mut resumable = Vec::new();
+        let mut discarded = Vec::new();
+        while resumable.len() < max_batch {
+            let Some(((rank_key, _), weak)) = self.entries.pop_first() else {
+                break;
+            };
+            let Some(build) = weak.upgrade() else {
+                continue;
+            };
+            let still_paused = !build.completed.load(Ordering::Acquire)
+                && !build.orphan.load(Ordering::Acquire)
+                && !build.wanted.load(Ordering::Acquire)
+                && !build.blocks()
+                && !build.by_submit.load(Ordering::Acquire)
+                && !build.used.load(Ordering::Acquire)
+                && build.paused_preload.load(Ordering::Acquire);
+            if still_paused {
+                let rank = (rank_key != usize::MAX).then_some(rank_key);
+                resumable.push((rank, build));
+            } else {
+                discarded.push(build);
+            }
+        }
+        (resumable, discarded)
+    }
+}
+
+pub(super) fn paused_preloads() -> &'static Mutex<PausedPreloads> {
+    static PAUSED: OnceLock<Mutex<PausedPreloads>> = OnceLock::new();
+    PAUSED.get_or_init(|| Mutex::new(PausedPreloads::default()))
+}
+
+pub(super) fn has_paused_preloads() -> bool {
+    !paused_preloads().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Remove dead, completed, orphaned, or already-demanded weak references from `paused`, dropping
+/// any upgraded `Arc<Build>` handles strictly AFTER releasing the `paused` mutex.
+pub(super) fn prune_paused_preloads_on(paused: &Mutex<PausedPreloads>, force: bool) -> bool {
+    let mut dropped: Vec<Arc<Build>> = Vec::new();
+    let non_empty = {
+        let mut p = paused.lock().unwrap_or_else(|e| e.into_inner());
+        if p.entries.is_empty() {
+            return false;
+        }
+        let should_prune = force
+            || cfg!(test)
+            || p.last_prune.is_none_or(|at| at.elapsed() >= PAUSED_PRELOAD_PRUNE_INTERVAL);
+        if should_prune {
+            p.last_prune = Some(std::time::Instant::now());
+            p.entries.retain(|_, weak| {
+                if weak.strong_count() == 0 {
+                    return false;
+                }
+                let Some(b) = weak.upgrade() else {
+                    return false;
+                };
+                let keep = !b.completed.load(Ordering::Acquire)
+                    && !b.orphan.load(Ordering::Acquire)
+                    && !b.wanted.load(Ordering::Acquire)
+                    && !b.blocks()
+                    && !b.by_submit.load(Ordering::Acquire)
+                    && !b.used.load(Ordering::Acquire)
+                    && b.paused_preload.load(Ordering::Acquire);
+                dropped.push(b);
+                keep
+            });
+        }
+        !p.entries.is_empty()
+    };
+    drop(dropped);
+    non_empty
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PauseOutcome {
+    /// Paused into the bounded weak set (`sent == false`, `paused_preload == true`,
+    /// `QUEUED_BUILDS` released `QUEUE_ACTIVE -> QUEUE_IDLE`).
+    Paused,
+    /// A lock-free spared demand path (`resolve_spared` / spared `resolve_pending`) claimed
+    /// `sent = true` across the Dekker window and now owns running `send_spared`.
+    ClaimedByDemand,
+    /// Demand or terminal state arrived and this worker retained/reclaimed ownership (`sent == true`)
+    /// so it must execute `build_queued` immediately.
+    BuildNow,
+}
+
+fn pause_blocked_by_demand_or_terminal(b: &Build) -> bool {
+    b.wanted.load(Ordering::SeqCst)
+        || b.blocks()
+        || b.by_submit.load(Ordering::SeqCst)
+        || b.used.load(Ordering::SeqCst)
+        || b.completed.load(Ordering::Acquire)
+        || b.orphan.load(Ordering::Acquire)
+}
+
+/// Attempt to pause a ranked preload under memory pressure into `paused_set` using a `SeqCst`
+/// Dekker handoff against lock-free `resolve_spared` / spared `resolve_pending`
+/// (`used.store(true, SeqCst)` -> `sent.swap(true, SeqCst)`), while releasing `QUEUED_BUILDS`
+/// (`QUEUE_ACTIVE -> QUEUE_IDLE`) so paused or cap-evicted preloads never pin `CompilePhase::Idle`.
+pub(super) fn try_pause_preload_with(
+    queued_build: &Arc<Build>,
+    preload_rank: Option<usize>,
+    paused_set: &Mutex<PausedPreloads>,
+    cap: usize,
+    after_clear_sent: impl FnOnce(),
+) -> PauseOutcome {
+    let mut queued = queued_build.queued.lock().unwrap();
+    if pause_blocked_by_demand_or_terminal(queued_build) {
+        return PauseOutcome::BuildNow;
+    }
+    let released_queue = queued_build.note_paused_queued();
+    // Dekker store: publish `sent = false` before re-checking `used` / demand with `SeqCst`.
+    queued_build.sent.store(false, Ordering::SeqCst);
+    after_clear_sent();
+    if pause_blocked_by_demand_or_terminal(queued_build) {
+        // Demand or terminal state arrived across the pause window. Reclaim `sent` if no
+        // lock-free claimant (`resolve_spared` / spared `resolve_pending`) already took it.
+        if !queued_build.sent.swap(true, Ordering::SeqCst) {
+            if released_queue {
+                queued_build.note_queued();
+            }
+            return PauseOutcome::BuildNow;
+        }
+        // A lock-free claimant won `sent = true` and is dispatching `send_spared`.
+        queued.take();
+        return PauseOutcome::ClaimedByDemand;
+    }
+    queued.take();
+    queued_build.paused_preload.store(true, Ordering::Release);
+    drop(queued);
+    {
+        let mut paused = paused_set.lock().unwrap_or_else(|e| e.into_inner());
+        paused.push_bounded(preload_rank, queued_build, cap);
+    }
+    PauseOutcome::Paused
+}
+
+fn try_pause_preload(queued_build: &Arc<Build>, preload_rank: Option<usize>) -> PauseOutcome {
+    try_pause_preload_with(
+        queued_build,
+        preload_rank,
+        paused_preloads(),
+        PAUSED_PRELOAD_CAP,
+        || {},
+    )
+}
+
+fn requeue_paused_preload(q: &BuildQueue, build: &Arc<Build>, rank: Option<usize>) -> bool {
+    let mut queued = build.queued.lock().unwrap();
+    if build.completed.load(Ordering::Acquire)
+        || build.orphan.load(Ordering::Acquire)
+        || build.wanted.load(Ordering::SeqCst)
+        || build.blocks()
+        || build.by_submit.load(Ordering::SeqCst)
+        || build.used.load(Ordering::SeqCst)
+        || !build.paused_preload.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    if !build.sent.swap(true, Ordering::SeqCst) {
+        build.paused_preload.store(false, Ordering::Release);
+        *queued = submit_job(q, build, Priority::Preload, true, rank);
+        if queued.is_some() {
+            build.note_queued();
+            return true;
+        }
+        build.sent.store(false, Ordering::SeqCst);
+        build.paused_preload.store(true, Ordering::Release);
+    }
+    false
+}
+
+/// Re-enqueue up to `max_batch` paused ranked preloads onto `q` in ascending rank order once
+/// memory headroom is healthy (`headroom_ok == true`). Skips dead, completed, orphaned, or
+/// concurrently demanded builds so demand (`Build::want` / `resolve`) promotes exactly once
+/// without duplicate builds.
+pub(super) fn resume_paused_preloads_on(
+    q: &BuildQueue,
+    paused: &Mutex<PausedPreloads>,
+    max_batch: usize,
+    headroom_ok: bool,
+) -> usize {
+    if max_batch == 0 || !headroom_ok {
+        return 0;
+    }
+    let (batch, discarded) = {
+        let mut p = paused.lock().unwrap_or_else(|e| e.into_inner());
+        p.drain_resumable(max_batch)
+    };
+    drop(discarded);
+    let mut resumed = 0usize;
+    for (rank, build) in batch {
+        if requeue_paused_preload(q, &build, rank) {
+            resumed += 1;
+        }
+    }
+    resumed
+}
+
+/// Periodic idle poll for `PRELOAD_BAND` workers: runs outside the `BuildQueue` lock so paused
+/// ranked preloads automatically resume on healthy memory samples even when zero draws or demand
+/// builds arrive. Returns `true` while paused work still requires keeping a preload worker alive.
+fn poll_paused_preloads(q: &BuildQueue) -> bool {
+    let paused = paused_preloads();
+    if used::preload_memory_headroom_ok() {
+        if resume_paused_preloads_on(q, paused, PAUSED_PRELOAD_RESUME_BATCH, true) > 0 {
+            return true;
+        }
+        return !paused.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    }
+    prune_paused_preloads_on(paused, false)
+}
+
 fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: bool, preload_rank: Option<usize>) -> Option<JobHandle> {
     static PRELOAD_BUILT: AtomicUsize = AtomicUsize::new(0);
     static PRELOAD_START_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -635,16 +927,20 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
     let queued_build = build.clone();
     q.submit_ranked(priority, preload_rank, Box::new(move || {
         let on_preload_worker = PRELOAD_WORKER.get();
-        if preload && on_preload_worker && !queued_build.wanted.load(Ordering::Acquire) {
+        if preload
+            && on_preload_worker
+            && !queued_build.wanted.load(Ordering::Acquire)
+            && !queued_build.used.load(Ordering::Acquire)
+        {
             if !used::preload_memory_headroom_ok() && !PRELOAD_WAS_PAUSED.load(Ordering::Acquire) {
                 // Tolerate brief OS `avail_phys` dips (up to 3 s) on the healthy->low transition
-                // before dropping the preload back to lazy state so a transient standby-cache
-                // spike cannot evaporate the preload queue; once paused under sustained pressure,
-                // remaining jobs drain immediately without sleeping 3 s each.
+                // before moving ranked preloads to the bounded weak paused set; once paused under
+                // sustained pressure, remaining jobs drain immediately without sleeping 3 s each.
                 if !cfg!(test) {
                     for _ in 0..12 {
                         if queued_build.wanted.load(Ordering::Acquire)
                             || queued_build.blocks()
+                            || queued_build.used.load(Ordering::Acquire)
                             || queued_build.orphan.load(Ordering::Acquire)
                             || used::preload_memory_headroom_ok()
                         {
@@ -655,23 +951,19 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                 }
             }
             if !used::preload_memory_headroom_ok() {
-                let mut queued = queued_build.queued.lock().unwrap();
-                if !queued_build.wanted.load(Ordering::Acquire)
-                    && !queued_build.blocks()
-                    && !queued_build.by_submit.load(Ordering::Acquire)
-                {
-                    queued.take();
-                    queued_build.paused_preload.store(true, Ordering::Release);
-                    queued_build.sent.store(false, Ordering::Release);
-                    drop(queued);
-                    PRELOAD_WAS_PAUSED.store(true, Ordering::Release);
-                    if !PRELOAD_PAUSED_LOGGED.swap(true, Ordering::AcqRel) {
-                        used::log_preload_memory_snapshot(
-                            "paused by memory headroom",
-                            PRELOAD_BUILT.load(Ordering::Relaxed),
-                        );
+                match try_pause_preload(&queued_build, preload_rank) {
+                    PauseOutcome::Paused => {
+                        PRELOAD_WAS_PAUSED.store(true, Ordering::Release);
+                        if !PRELOAD_PAUSED_LOGGED.swap(true, Ordering::AcqRel) {
+                            used::log_preload_memory_snapshot(
+                                "paused by memory headroom",
+                                PRELOAD_BUILT.load(Ordering::Relaxed),
+                            );
+                        }
+                        return;
                     }
-                    return;
+                    PauseOutcome::ClaimedByDemand => return,
+                    PauseOutcome::BuildNow => {}
                 }
             }
             if !PRELOAD_START_LOGGED.swap(true, Ordering::AcqRel) {
@@ -682,13 +974,17 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
         if built && preload && on_preload_worker {
             note_built_ahead();
             let n = PRELOAD_BUILT.fetch_add(1, Ordering::Relaxed) + 1;
-            if PRELOAD_WAS_PAUSED.swap(false, Ordering::AcqRel) {
+            if PRELOAD_WAS_PAUSED.load(Ordering::Acquire)
+                && used::preload_memory_headroom_ok()
+                && PRELOAD_WAS_PAUSED.swap(false, Ordering::AcqRel)
+            {
                 PRELOAD_PAUSED_LOGGED.store(false, Ordering::Release);
                 used::log_preload_memory_snapshot("resumed", n);
             } else if n % 256 == 0 {
                 used::log_preload_memory_snapshot("checkpoint", n);
             } else if n >= 16
                 && !queue().has_ranked_preloads_queued()
+                && !has_paused_preloads()
                 && !PRELOAD_DRAIN_LOGGED.swap(true, Ordering::AcqRel)
             {
                 used::log_preload_memory_snapshot("drained", n);
@@ -726,7 +1022,7 @@ pub(super) fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, pr
     }
     let mut queued = build.queued.lock().unwrap();
     let mut refused = false;
-    if !build.sent.swap(true, Ordering::AcqRel) {
+    if !build.sent.swap(true, Ordering::SeqCst) {
         build.paused_preload.store(false, Ordering::Release);
         let priority = if build.blocks() {
             Priority::Blocking
@@ -759,7 +1055,7 @@ pub(super) fn fail_unrunnable_build(build: &Arc<Build>) {
     }
 }
 
-fn build_queued(build: &Arc<Build>) -> bool {
+pub(super) fn build_queued(build: &Arc<Build>) -> bool {
     // (released by the title meanwhile)
     if build.orphan.load(Ordering::Acquire) {
         drop_unstarted_job(build);

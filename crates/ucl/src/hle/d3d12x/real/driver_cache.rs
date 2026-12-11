@@ -14,10 +14,11 @@ pub const GENERATION: u32 = 1;
 /// builds shorter than this are not worth a file (lowered from 50 ms -> 15 ms so repeat
 /// 30-48 ms graphics PSOs persist across runs instead of cold-compiling under load)
 const KEEP: std::time::Duration = std::time::Duration::from_millis(15);
-/// … of a compute pipeline: one not kept is compiled again in every run, at its first bind,
-/// often on one of the title's threads (a retail title's thread spent 228 ms on a 4 KB
-/// program that no file was kept for)
-const COMPUTE_KEEP: std::time::Duration = std::time::Duration::from_millis(20);
+/// … of a compute pipeline: lowered from 20 ms -> 5 ms (conservative floor avoiding disk churn
+/// on trivial 1–4 ms compiles while persisting 5–19 ms compute PSOs that otherwise cold-miss on
+/// warm launches and stall under load; overridable via `UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS` or
+/// `UCL_PSO_DISK_CACHE_MIN_MS`).
+const COMPUTE_KEEP: std::time::Duration = std::time::Duration::from_millis(5);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static STALE: AtomicU64 = AtomicU64::new(0);
 static STORED: AtomicU64 = AtomicU64::new(0);
@@ -774,11 +775,29 @@ pub(super) fn keep_threshold() -> std::time::Duration {
     *MIN.get_or_init(|| keep_threshold_of(std::env::var("UCL_PSO_DISK_CACHE_MIN_MS").ok().as_deref(), KEEP))
 }
 
-/// Compute builds shorter than this keep no file (`COMPUTE_KEEP`; `UCL_PSO_DISK_CACHE_MIN_MS`
-/// to choose, as for the others).
+/// Compute builds shorter than this keep no file (`COMPUTE_KEEP` = 5 ms).
+/// `UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS` overrides compute alone; otherwise falls back to
+/// `UCL_PSO_DISK_CACHE_MIN_MS`, then `COMPUTE_KEEP`.
 pub(super) fn compute_keep_threshold() -> std::time::Duration {
     static MIN: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| keep_threshold_of(std::env::var("UCL_PSO_DISK_CACHE_MIN_MS").ok().as_deref(), COMPUTE_KEEP))
+    *MIN.get_or_init(|| {
+        compute_keep_threshold_of(
+            std::env::var("UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS").ok().as_deref(),
+            std::env::var("UCL_PSO_DISK_CACHE_MIN_MS").ok().as_deref(),
+            COMPUTE_KEEP,
+        )
+    })
+}
+
+fn compute_keep_threshold_of(
+    compute_override: Option<&str>,
+    shared_override: Option<&str>,
+    default: std::time::Duration,
+) -> std::time::Duration {
+    compute_override
+        .and_then(|v| v.trim().parse().ok())
+        .or_else(|| shared_override.and_then(|v| v.trim().parse().ok()))
+        .map_or(default, std::time::Duration::from_millis)
 }
 
 /// A threshold in milliseconds from the environment (unset or not a number: `default`).

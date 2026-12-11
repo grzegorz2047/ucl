@@ -1,4 +1,7 @@
-use super::{default_pipeline_threads, pipeline_cap_kb};
+use super::{
+    default_pipeline_threads, default_pipeline_threads_for_workers, inferred_outer_workers,
+    pipeline_cap_kb, prepare_chain_fallback_roots, PipelineRoot,
+};
 
 #[test]
 fn the_cap_is_8_mib_unless_set_and_off_at_zero() {
@@ -16,6 +19,34 @@ fn driver_threads_follow_the_core_and_memory_limits() {
     assert_eq!(default_pipeline_threads(8, None), 4);
     assert_eq!(default_pipeline_threads(64, Some(512)), 32);
     assert_eq!(default_pipeline_threads(4, Some(1)), 1);
+}
+
+#[test]
+fn multi_worker_pipeline_threads_bound_cross_process_concurrency() {
+    // Single process matches `default_pipeline_threads`.
+    assert_eq!(default_pipeline_threads_for_workers(24, Some(16), 1), 8);
+    assert_eq!(default_pipeline_threads_for_workers(24, Some(128), 1), 24);
+
+    // Multi-worker splits `min(cores, RAM_GB / 2)` across `outer_workers` and caps each worker
+    // to `1..=4` so 16 GiB hosts never multiply into 14–24 concurrent driver compiles.
+    assert_eq!(default_pipeline_threads_for_workers(16, Some(16), 2), 4);
+    assert_eq!(default_pipeline_threads_for_workers(16, Some(15), 2), 3);
+    assert_eq!(default_pipeline_threads_for_workers(16, Some(16), 4), 2);
+    assert_eq!(default_pipeline_threads_for_workers(16, Some(15), 4), 1);
+    assert_eq!(default_pipeline_threads_for_workers(16, Some(16), 8), 1);
+    assert_eq!(default_pipeline_threads_for_workers(8, Some(64), 4), 2);
+    assert_eq!(default_pipeline_threads_for_workers(24, Some(128), 2), 4);
+    assert_eq!(default_pipeline_threads_for_workers(24, Some(128), 8), 3);
+    assert_eq!(default_pipeline_threads_for_workers(8, None, 2), 2);
+    assert_eq!(default_pipeline_threads_for_workers(8, None, 4), 1);
+
+    // Outer-worker inference prefers explicit `UCL_PREPARE_OUTER_WORKERS`, then
+    // `UCL_PREPARE_WORKERS` when in a child/slice, then slice denominator, then 2 for children.
+    assert_eq!(inferred_outer_workers(Some("4"), Some("0/16"), Some("8"), true), 4);
+    assert_eq!(inferred_outer_workers(None, Some("0/16"), Some("4"), true), 4);
+    assert_eq!(inferred_outer_workers(None, Some("1/4"), None, false), 4);
+    assert_eq!(inferred_outer_workers(None, None, None, true), 2);
+    assert_eq!(inferred_outer_workers(None, None, Some("8"), false), 1);
 }
 
 #[test]
@@ -256,6 +287,15 @@ fn a_split_programs_chain_is_prepared_only_without_its_whole() {
     assert!(chain_needed(true, false), "built but not kept: the runtime would not find it");
     assert!(chain_needed(false, false), "refused or over the cap");
     assert!(chain_needed(false, true), "a blob the build did not take");
+
+    assert!(prepare_chain_fallback_roots(true, true, false).is_empty());
+    assert!(prepare_chain_fallback_roots(true, true, true).is_empty());
+    assert_eq!(prepare_chain_fallback_roots(true, false, false), &[PipelineRoot::DirectChain]);
+    assert_eq!(
+        prepare_chain_fallback_roots(true, false, true),
+        &[PipelineRoot::DirectChain, PipelineRoot::IndirectChain],
+    );
+    assert_eq!(prepare_chain_fallback_roots(false, false, false), &[PipelineRoot::DirectChain]);
 }
 
 /// Startup preparation (`prepare_compiled_compute`) of a split program builds its whole once,
@@ -349,4 +389,25 @@ fn startup_preparation_builds_a_split_programs_whole_and_no_chain() {
     ];
     want.sort();
     assert_eq!(blobs(&capped.0), want, "the pieces only");
+
+    // When `Whole` succeeds without a persisted disk blob (`Unknown` scope -> `on_disk == false`),
+    // fallback prepares only the chain pieces and NEVER compiles `&program.dxil` a second time
+    // under `DirectChain` or `IndirectChain`.
+    pipelines.max_dxil = 0;
+    pipelines.cache_dir = None;
+    pipelines.scope = driver_cache::DriverCacheScope::Unknown;
+    pipelines.native_creates.store(0, super::Ordering::Relaxed);
+    pipelines.prepare_compiled_compute(&compiled, false).expect("prepared direct chain fallback");
+    assert_eq!(
+        pipelines.native_creates.load(super::Ordering::Relaxed),
+        3,
+        "must compile Whole once + 2 DirectChain pieces (not Whole twice)",
+    );
+    pipelines.native_creates.store(0, super::Ordering::Relaxed);
+    pipelines.prepare_compiled_compute(&compiled, true).expect("prepared direct+indirect chain fallback");
+    assert_eq!(
+        pipelines.native_creates.load(super::Ordering::Relaxed),
+        5,
+        "must compile Whole once + 2 DirectChain + 2 IndirectChain pieces (not Whole 3x)",
+    );
 }

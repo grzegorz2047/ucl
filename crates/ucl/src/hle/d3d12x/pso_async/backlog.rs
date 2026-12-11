@@ -283,10 +283,11 @@ pub(super) fn ahead_cap_of(v: Option<&str>) -> usize {
     ahead_cap_for(v, false)
 }
 
-/// Commit that must be free for building ahead pipelines no earlier run used: the 6 GB DXC's
-/// compiles keep free for a running title (`dxc::wait_for_memory`) and 2 GB more. Below it they
-/// wait in the backlog (pipelines of an earlier run are built as before).
-const AHEAD_FREE: u64 = 8 << 30;
+/// Commit that must be free for building ahead pipelines no earlier run used (`4 GiB`, matching
+/// the ranked-preload commit floor so large titles on 16 GiB hosts with ample commit do not
+/// starve build-ahead while still protecting against commit exhaustion). Below it they wait in
+/// the backlog.
+const AHEAD_FREE: u64 = 4 << 30;
 
 /// Default cap on speculative unused entries (`compute` + `warm` + `cold`) admitted to the
 /// `UCL_PSO_AHEAD` backlog so enabling build-ahead never queues tens of thousands of unused
@@ -316,7 +317,7 @@ pub(super) fn ahead_room() -> bool {
     ahead_room_for(
         ahead_cap() > 0,
         || super::super::real::big_compile_commit_free(AHEAD_FREE) && used::ahead_phys_headroom_ok(),
-        || queue().has_ranked_preloads_queued(),
+        || queue().has_ranked_preloads_queued() || workers::has_paused_preloads(),
     )
 }
 
@@ -539,6 +540,7 @@ pub(super) fn send_ahead_ranked(build: &Arc<Build>, rank: usize) {
 /// (`UCL_PSO_PRELOAD=0`): to those workers.
 pub(super) fn send_spared(build: &Arc<Build>, q: Option<&Preload>) {
     build.spared.store(true, Ordering::Release);
+    build.paused_preload.store(false, Ordering::Release);
     let Some(q) = q else {
         // (`schedule` sends only a build not sent yet)
         build.sent.store(false, Ordering::Release);

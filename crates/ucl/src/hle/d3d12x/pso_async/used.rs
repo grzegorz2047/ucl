@@ -11,20 +11,25 @@ use super::super::used_journal::Journal;
 /// blend/depth/RTV state variants and consuming hundreds of MiB of unified VRAM at startup.
 pub(super) const WINE_PRELOAD_CAP: usize = 256;
 
-/// Default minimum available physical RAM required to keep admitting/running background ranked
-/// preloads (`1.5 GiB`, overridable via `UCL_PRELOAD_MIN_AVAIL_MB`), allowing menu preloads on
-/// 16 GiB hosts while still pausing before pushing the host into hard paging.
-pub(super) const PRELOAD_MIN_AVAIL_PHYS: u64 = 1536 << 20;
-/// Early-menu private-commit ceiling (`8 GiB`) below which ranked preloads tolerate lower OS
-/// `avail_phys` (down to `PRELOAD_FLOOR_AVAIL_PHYS`) as long as system commit is below
-/// `PRELOAD_MENU_MAX_COMMIT_PCT`, avoiding false preload aborts from Windows standby-cache dips.
+/// Default minimum available physical RAM required to keep running background ranked
+/// preloads (`384 MiB`, overridable via `UCL_PRELOAD_MIN_AVAIL_MB`). On 16 GiB hosts running
+/// large titles, `process_private` naturally reaches 10–14 GiB during menu/loading while system
+/// commit headroom is still 15–22 GiB; gating primarily on commit headroom (`< 85%` and
+/// `>= 4 GiB` free) plus this physical floor prevents false preload stalls without risking OOM.
+pub(super) const PRELOAD_MIN_AVAIL_PHYS: u64 = 384 << 20;
+/// Minimum free system commit (`4 GiB`) required to keep running background ranked preloads or
+/// speculative `UCL_PSO_AHEAD` backlog builds.
+pub(super) const PRELOAD_MIN_AVAIL_COMMIT: u64 = 4 << 30;
+/// Early-menu private-commit ceiling (`8 GiB`) below which ranked preloads tolerate brief OS
+/// `avail_phys` dips down to `PRELOAD_FLOOR_AVAIL_PHYS` (`256 MiB`) as long as system commit is
+/// below `PRELOAD_MENU_MAX_COMMIT_PCT` (`80%`) and free commit is at least `PRELOAD_MIN_AVAIL_COMMIT`.
 pub(super) const PRELOAD_SAFE_PRIVATE_BYTES: u64 = 8 << 30;
 pub(super) const PRELOAD_FLOOR_AVAIL_PHYS: u64 = 256 << 20;
 pub(super) const PRELOAD_MENU_MAX_COMMIT_PCT: u64 = 80;
 /// Maximum system commit percentage allowed for background ranked preloads (`85%`).
 pub(super) const PRELOAD_MAX_COMMIT_PCT: u64 = 85;
-/// Minimum available physical RAM required to run speculative `UCL_PSO_AHEAD` backlog builds (`1.5 GiB`).
-pub(super) const AHEAD_MIN_AVAIL_PHYS: u64 = 1536 << 20;
+/// Minimum available physical RAM required to run speculative `UCL_PSO_AHEAD` backlog builds (`384 MiB`).
+pub(super) const AHEAD_MIN_AVAIL_PHYS: u64 = 384 << 20;
 
 fn configured_preload_min_avail_phys() -> u64 {
     static MIN_BYTES: OnceLock<u64> = OnceLock::new();
@@ -47,10 +52,15 @@ pub(super) fn preload_headroom_ok_with_min(
     preload_headroom_ok_with_private(avail_phys, None, commit_used, commit_limit, min_avail_phys)
 }
 
-/// Pure headroom predicate for ranked PSO preloads accounting for early-menu process private size:
-/// while the host process itself is still small (`< PRELOAD_SAFE_PRIVATE_BYTES`) and total system
-/// commit is comfortable (`< 80%`), transient OS `avail_phys` dips down to `PRELOAD_FLOOR_AVAIL_PHYS`
-/// do not falsely abort ranked menu preloads.
+/// Pure headroom predicate for ranked PSO preloads:
+/// - Always enforces system commit ceilings (`commit_pct < 85%` AND `avail_commit >= 4 GiB` when
+///   `commit_limit > 0`) so preloads cannot exhaust commit or push the host into OOM.
+/// - Permits preloads whenever `avail_phys >= min_avail_phys` (`384 MiB` by default, or
+///   `UCL_PRELOAD_MIN_AVAIL_MB`), regardless of `process_private`, so 10–14 GiB titles on 16 GiB
+///   hosts continue preloading cleanly during menu/loading while commit headroom is abundant.
+/// - While the host process itself is still small (`< PRELOAD_SAFE_PRIVATE_BYTES`) and total system
+///   commit is comfortable (`< 80%`), transient OS `avail_phys` dips down to
+///   `PRELOAD_FLOOR_AVAIL_PHYS` (`256 MiB`) also do not pause ranked menu preloads.
 pub(super) fn preload_headroom_ok_with_private(
     avail_phys: Option<u64>,
     process_private: Option<u64>,
@@ -58,8 +68,13 @@ pub(super) fn preload_headroom_ok_with_private(
     commit_limit: u64,
     min_avail_phys: u64,
 ) -> bool {
-    if commit_limit > 0 && commit_used.saturating_mul(100) >= commit_limit.saturating_mul(PRELOAD_MAX_COMMIT_PCT) {
-        return false;
+    if commit_limit > 0 {
+        let commit_free = commit_limit.saturating_sub(commit_used);
+        if commit_used.saturating_mul(100) >= commit_limit.saturating_mul(PRELOAD_MAX_COMMIT_PCT)
+            || commit_free < PRELOAD_MIN_AVAIL_COMMIT
+        {
+            return false;
+        }
     }
     let Some(avail) = avail_phys else {
         return true;
@@ -72,6 +87,25 @@ pub(super) fn preload_headroom_ok_with_private(
     process_private.is_some_and(|p| p < PRELOAD_SAFE_PRIVATE_BYTES)
         && avail >= PRELOAD_FLOOR_AVAIL_PHYS
         && menu_commit_ok
+}
+
+/// Pure headroom predicate for speculative `UCL_PSO_AHEAD` backlog builds: enforces the same
+/// system commit ceilings (`commit_pct < 85%`, `avail_commit >= 4 GiB`) and physical floor
+/// (`avail_phys >= AHEAD_MIN_AVAIL_PHYS`).
+pub(super) fn ahead_headroom_ok_for(
+    avail_phys: Option<u64>,
+    commit_used: u64,
+    commit_limit: u64,
+) -> bool {
+    if commit_limit > 0 {
+        let commit_free = commit_limit.saturating_sub(commit_used);
+        if commit_used.saturating_mul(100) >= commit_limit.saturating_mul(PRELOAD_MAX_COMMIT_PCT)
+            || commit_free < PRELOAD_MIN_AVAIL_COMMIT
+        {
+            return false;
+        }
+    }
+    avail_phys.is_none_or(|p| p >= AHEAD_MIN_AVAIL_PHYS)
 }
 
 /// Pure headroom predicate for ranked PSO preloads using the default floor (`PRELOAD_MIN_AVAIL_PHYS`).
@@ -141,12 +175,14 @@ pub(super) fn preload_memory_headroom_ok() -> bool {
     }
 }
 
-/// Whether live available physical RAM allows speculative `UCL_PSO_AHEAD` backlog builds.
+/// Whether live host RAM and system commit headroom allow speculative `UCL_PSO_AHEAD` backlog builds.
 pub(super) fn ahead_phys_headroom_ok() -> bool {
     if cfg!(test) {
         return true;
     }
-    cached_host_memory().is_none_or(|(avail_phys, _, _)| avail_phys >= AHEAD_MIN_AVAIL_PHYS)
+    cached_host_memory().is_none_or(|(avail_phys, commit_used, commit_limit)| {
+        ahead_headroom_ok_for(Some(avail_phys), commit_used, commit_limit)
+    })
 }
 
 /// Log process private commit + host memory headroom at ranked-preload phase transitions so runs
@@ -166,9 +202,9 @@ pub(super) fn log_preload_memory_snapshot(stage: &str, built: usize) {
 
 /// Default cap on earlier-run preloaded pipelines on Windows (`UCL_PSO_PRELOAD_CAP`).
 /// Strictly bounded by `RankedPreloadBudget` + exact `used-graphics-pipelines.bin` recipes AND
-/// live host memory headroom (`avail_phys >= 2.5 GiB`, `sys_commit < 85%`) so previously used
-/// pipelines preload at the menu while RAM is abundant (~30 ms/blob) without ever pushing a
-/// 16 GiB host into hard paging.
+/// live host memory headroom (`sys_commit < 85%`, `avail_commit >= 4 GiB`, `avail_phys >= 384 MiB`)
+/// so previously used pipelines preload at the menu while commit headroom is abundant (~30 ms/blob)
+/// without ever exhausting system commit or pushing a 16 GiB host into OOM.
 pub(super) const WINDOWS_PRELOAD_CAP: usize = 2048;
 
 /// Rank-ordered preload budget precomputed from `used-pipelines.txt` and
