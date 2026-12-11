@@ -1571,14 +1571,33 @@ unsafe fn dev_create_uav_inner(
         synth.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(afmt as i32);
         match rd.Dimension {
             D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
-                synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                if rd.DepthOrArraySize > 1 {
+                    synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                    synth.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: rd.DepthOrArraySize as u32,
+                    };
+                } else {
+                    synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                }
             }
             D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
                 synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
                 synth.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: u32::MAX };
             }
             _ => {
-                synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                if rd.DepthOrArraySize > 1 {
+                    synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    synth.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: rd.DepthOrArraySize as u32,
+                        PlaneSlice: 0,
+                    };
+                } else {
+                    synth.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                }
             }
         }
         copy = Some(synth);

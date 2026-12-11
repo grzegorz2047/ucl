@@ -529,7 +529,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                         (st, ps, tr, start)
                     });
                 let direct = direct_cached.unwrap();
-                match super::super::vram::reconcile_castable_transition_with_target(
+                match super::super::vram::reconcile_castable_transition_expanded_with_target(
                     target,
                     b[4],
                     b[5],
@@ -540,7 +540,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                     castable_pending_splits,
                     castable_transitions,
                 ) {
-                    super::super::vram::CastableBarrierAction::Unchanged => {
+                    super::super::vram::CastableBarrierExpandedAction::Unchanged => {
                         if b[5] == b[6] {
                             continue;
                         }
@@ -559,10 +559,10 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                                 }
                             }
                         }
-                        super::super::vram::note_castable_primary_state(orig_res, b[6]);
+                        super::super::vram::note_castable_primary_subresource_state(orig_res, b[4], b[1], b[6]);
                         super::super::barrier_groups::note_legacy_state(orig_res, b[4], b[6]);
                     }
-                    super::super::vram::CastableBarrierAction::Skip { need_uav_flush } => {
+                    super::super::vram::CastableBarrierExpandedAction::Skip { need_uav_flush } => {
                         uav_transition |= need_uav_flush;
                         let p = super::super::vram::castable_primary_raw_or_self(orig_res);
                         let seen = castable_batch_flags.get_or_insert_with(HashMap::new).entry(p).or_insert(0);
@@ -572,7 +572,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                         }
                         continue;
                     }
-                    super::super::vram::CastableBarrierAction::Emit {
+                    super::super::vram::CastableBarrierExpandedAction::Emit {
                         primary_raw,
                         before: new_before,
                         after: new_after,
@@ -589,6 +589,25 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                             super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
                         }
                         super::super::barrier_groups::note_legacy_state(primary_raw, b[4], new_after);
+                    }
+                    super::super::vram::CastableBarrierExpandedAction::EmitMany {
+                        primary_raw,
+                        transitions,
+                        need_uav_flush,
+                    } => {
+                        uav_transition |= need_uav_flush;
+                        let seen = castable_batch_flags.get_or_insert_with(HashMap::new).entry(primary_raw).or_insert(0);
+                        let lo = primary_raw as u32;
+                        let hi = (primary_raw as u64 >> 32) as u32;
+                        for (sub, new_before, new_after) in transitions {
+                            *seen |= new_after & (UNORDERED_ACCESS | 0xC0);
+                            if (*seen & UNORDERED_ACCESS) != 0 && (*seen & 0xC0) != 0 {
+                                super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
+                            }
+                            out.push([0, b[1], lo, hi, sub, new_before, new_after, 0]);
+                            super::super::barrier_groups::note_legacy_state(primary_raw, sub, new_after);
+                        }
+                        continue;
                     }
                 }
             } else {
@@ -611,7 +630,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                         }
                     }
                 }
-                super::super::vram::note_castable_primary_state(orig_res, b[6]);
+                super::super::vram::note_castable_primary_subresource_state(orig_res, b[4], b[1], b[6]);
                 super::super::barrier_groups::note_legacy_state(orig_res, b[4], b[6]);
             }
         }

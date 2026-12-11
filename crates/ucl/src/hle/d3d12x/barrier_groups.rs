@@ -367,11 +367,22 @@ fn range_for_plane(range: [u32; 6], mips: u32, array: u32, plane: u32) -> [u32; 
 /// The transitions (PC D3D12_RESOURCE_BARRIERs as words) of the title's texture barriers `b`:
 /// `shape` gives a texture's shape (None: not a texture UCL can ask), `last` the per-plane states
 /// a texture was last moved to here, and `moved` notes the per-plane state after a barrier.
+#[cfg(test)]
 pub(super) fn transitions_of(
     b: &[Texture],
     shape: &mut dyn FnMut(usize) -> Option<Shape>,
     last: &mut dyn FnMut(usize) -> PlaneStates,
     moved: &mut dyn FnMut(usize, usize, u32, u32),
+) -> SmallBuf<[u32; 8], INLINE_PLAN_ITEMS> {
+    transitions_of_with_noop(b, shape, last, moved, &mut |_| false)
+}
+
+fn transitions_of_with_noop(
+    b: &[Texture],
+    shape: &mut dyn FnMut(usize) -> Option<Shape>,
+    last: &mut dyn FnMut(usize) -> PlaneStates,
+    moved: &mut dyn FnMut(usize, usize, u32, u32),
+    keep_noop: &mut dyn FnMut(usize) -> bool,
 ) -> SmallBuf<[u32; 8], INLINE_PLAN_ITEMS> {
     let mut out = SmallBuf::with_capacity(b.len());
     for t in b {
@@ -392,8 +403,9 @@ pub(super) fn transitions_of(
         let touched = touched_planes(t.range, mips, array, planes);
         // a barrier split over two lists: its first half ends in SYNC_SPLIT, its second starts there
         let flags = if t.sync.1 == SYNC_SPLIT { BEGIN_ONLY } else if t.sync.0 == SYNC_SPLIT { END_ONLY } else { 0 };
+        let force_keep_noop = keep_noop(t.res);
         let push_range = |out: &mut SmallBuf<[u32; 8], INLINE_PLAN_ITEMS>, range: [u32; 6], before: u32, after: u32| {
-            if before == after {
+            if before == after && !force_keep_noop {
                 return;
             }
             let word = |sub: u32| [0, flags, t.res as u32, (t.res as u64 >> 32) as u32, sub, before, after, 0];
@@ -881,7 +893,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         };
     }
     let mut asked: SmallBuf<(usize, Asked), INLINE_PLAN_ITEMS> = SmallBuf::new();
-    let mut out = transitions_of(
+    let mut out = transitions_of_with_noop(
         &textures,
         &mut |res| {
             let desc = resolve_tex_desc(
@@ -915,6 +927,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             cur.plane_stride = stride;
             LAST.insert(res, cur);
         },
+        &mut |res| super::vram::is_multisub_castable_alias(res),
     );
     out.retain_mut(|w| {
         let res = (w[2] as u64 | (w[3] as u64) << 32) as usize;
@@ -922,6 +935,12 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         if w[4] != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && w[4] >= a.subresources {
             return refused(w, a, "a subresource the texture does not have");
         }
+        // Multi-subresource castable aliases track exact per-subresource states in
+        // `vram::castable_alias`; single-plane `LAST` must neither falsely drop them on
+        // `before == after` nor reject a compute transition when another subresource sits in a
+        // direct-only state (`reconcile_castable_transition_expanded_with_target` resolves the
+        // true per-subresource `before` state downstream in `copies.rs`).
+        let multisub_castable = super::vram::is_multisub_castable_alias(res);
         // a depth buffer the PC gave no unordered access (`device_x::pc_resource_desc`) cannot
         // be in UNORDERED_ACCESS: one `depth_uav` keeps is taken from there by
         // `depth_uav::plan_barriers`, any other rests where that would park it
@@ -936,10 +955,11 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             }
             match legal(w[i], a.flags, direct) {
                 Some(s) => w[i] = s,
+                None if i == 5 && multisub_castable => w[i] = 0,
                 None => return refused(w, a, if direct { "a state the PC's texture cannot be in" } else { "a state a compute list cannot move a texture to or from" }),
             }
         }
-        w[5] != w[6]
+        w[5] != w[6] || multisub_castable
     });
     let read = COUNTS[0].fetch_add(textures.len() as u64, Ordering::Relaxed) + textures.len() as u64;
     let made = COUNTS[1].fetch_add(out.len() as u64, Ordering::Relaxed) + out.len() as u64;
