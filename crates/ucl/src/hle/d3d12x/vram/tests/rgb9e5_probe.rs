@@ -2193,7 +2193,7 @@ fn gpu_vram_castable_single_resource_end_to_end() {
                 );
                 drop(after);
 
-                // Multi-subresource refusal & MipLevels==0 normalization (Finding #3 + smaller #2).
+                // Multi-subresource eligibility & MipLevels==0 normalization (capped at MAX_CASTABLE_SUBRESOURCES).
                 let desc_m0 = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     Width: 64,
@@ -2205,7 +2205,10 @@ fn gpu_vram_castable_single_resource_end_to_end() {
                     Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     ..Default::default()
                 };
-                assert!(!castable_primary_eligible(&dev, &desc_m0), "MipLevels==0 on 64x64 has 7 mips and must be excluded");
+                assert!(castable_primary_eligible(&dev, &desc_m0), "MipLevels==0 on 64x64 has 7 mips (<= cap) and must be eligible");
+                let mut desc_over = desc_m0;
+                desc_over.DepthOrArraySize = 64; // 7 mips * 64 slices = 448 > MAX_CASTABLE_SUBRESOURCES (256)
+                assert!(!castable_primary_eligible(&dev, &desc_over), "448 subresources exceeds cap and must be excluded");
                 let mut desc_m1 = desc_m0;
                 desc_m1.MipLevels = 1;
                 assert!(castable_primary_eligible(&dev, &desc_m1), "single-subresource 64x64 must be eligible");
@@ -2391,4 +2394,826 @@ fn castable_initial_state_promotes_non_compute_legal_to_common() {
         castable_initial_state_and_layout(0x8C0, rt_uav),
         Some((0, D3D12_BARRIER_LAYOUT_COMMON, true))
     );
+}
+
+fn make_transition_barrier(
+    res: &ID3D12Resource,
+    sub: u32,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Subresource: sub,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+fn make_uav_barrier(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+            }),
+        },
+    }
+}
+
+unsafe fn release_barriers(barriers: &mut [D3D12_RESOURCE_BARRIER]) {
+    for b in barriers {
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.Transition).pResource);
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Per-pixel multi-mip coordinate-gradient probe verifying EVERY texel across ALL `mips` levels
+/// written via per-mip `R32_UINT` UAV reads back bit-exact via a full-chain `R9G9B9E5_SHAREDEXP`
+/// `Texture2D` SRV (`src.Load(int3(x, y, mip))`).
+unsafe fn probe_alias_multimip_gradient(
+    dev: &ID3D12Device,
+    label: &str,
+    w: u64,
+    h: u32,
+    mips: u16,
+    uav_res: &ID3D12Resource,
+    srv_res: &ID3D12Resource,
+) -> (u32, Vec<(u32, u32, u32, u32, u32, u32)>) {
+    let rs = make_root_sig_2_table(dev, false);
+    let mut pso_writes = Vec::with_capacity(mips as usize);
+    let mut pso_reads = Vec::with_capacity(mips as usize);
+    let mut total_texels = 0u64;
+    for m in 0..mips as u32 {
+        let mw = ((w >> m).max(1)) as u32;
+        let mh = (h >> m).max(1);
+        total_texels += mw as u64 * mh as u64;
+        let hlsl_write = format!(
+            "RWTexture2D<uint> dst : register(u0);
+             [numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {{
+                 if (id.x < {mw}u && id.y < {mh}u) {{
+                     uint r = ((id.x + {m}u * 37u) & 255u) + 1u;
+                     uint g = ((id.y + {m}u * 53u) & 255u) + 1u;
+                     uint b = (((id.x >> 8) & 15u) + (({m}u & 3u) << 4)) + 1u;
+                     dst[id.xy] = (16u << 27) | (b << 18) | (g << 9) | r;
+                 }}
+             }}"
+        );
+        let hlsl_read = format!(
+            "Texture2D<float4> src : register(t0);
+             RWStructuredBuffer<uint> outbuf : register(u1);
+             [numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {{
+                 if (id.x < {mw}u && id.y < {mh}u) {{
+                     float4 v = src.Load(int3(id.x, id.y, {m}));
+                     uint gr = (uint)round(v.x * 256.0f);
+                     uint gg = (uint)round(v.y * 256.0f);
+                     uint gb = (uint)round(v.z * 256.0f);
+                     uint er = ((id.x + {m}u * 37u) & 255u) + 1u;
+                     uint eg = ((id.y + {m}u * 53u) & 255u) + 1u;
+                     uint eb = (((id.x >> 8) & 15u) + (({m}u & 3u) << 4)) + 1u;
+                     if (gr != er || gg != eg || gb != eb) {{
+                         uint idx;
+                         InterlockedAdd(outbuf[0], 1u, idx);
+                         if (idx < 8u) {{
+                             uint base = 1u + idx * 6u;
+                             outbuf[base + 0] = id.x; outbuf[base + 1] = id.y; outbuf[base + 2] = {m}u;
+                             outbuf[base + 3] = gr;   outbuf[base + 4] = gg;   outbuf[base + 5] = gb;
+                         }}
+                     }}
+                 }}
+             }}"
+        );
+        let dxil_w = dxc::compile(&hlsl_write, "main", "cs_6_0", &[]).expect("compile mip write");
+        let dxil_r = dxc::compile(&hlsl_read, "main", "cs_6_0", &[]).expect("compile mip read");
+        pso_writes.push(make_pso(dev, &rs, &dxil_w, false));
+        pso_reads.push(make_pso(dev, &rs, &dxil_r, false));
+    }
+
+    let out_words = 1 + 8 * 6;
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: (out_words * 4) as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let out_gpu = raw_create_committed(
+        dev,
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        &buf_desc,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        false,
+    );
+    let up_desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..buf_desc };
+    let zero_up = raw_create_committed(
+        dev,
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+        &up_desc,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        false,
+    );
+    let mut zptr: *mut c_void = std::ptr::null_mut();
+    zero_up.Map(0, None, Some(&mut zptr)).expect("map zero");
+    std::ptr::write_bytes(zptr as *mut u8, 0, out_words * 4);
+    zero_up.Unmap(0, None);
+    let out_rb = raw_create_committed(
+        dev,
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+        &up_desc,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        false,
+    );
+
+    let heap = raw_create_heap(
+        dev,
+        &D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3 * mips as u32,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        },
+        false,
+    );
+    let step = raw_desc_stride(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, false);
+    let h0 = heap.GetCPUDescriptorHandleForHeapStart();
+    let g0 = heap.GetGPUDescriptorHandleForHeapStart();
+
+    let mut uav_out = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        ..Default::default()
+    };
+    uav_out.Anonymous.Buffer = D3D12_BUFFER_UAV {
+        FirstElement: 0,
+        NumElements: out_words as u32,
+        StructureByteStride: 4,
+        ..Default::default()
+    };
+    let srv_full = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: mips as u32,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    for m in 0..mips as usize {
+        let base = h0.ptr + (3 * m) * step;
+        let uav_mip = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: m as u32, PlaneSlice: 0 },
+            },
+        };
+        raw_create_uav(dev, uav_res, &uav_mip, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base }, false);
+        raw_create_uav(dev, &out_gpu, &uav_out, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + step }, false);
+        raw_create_srv(dev, srv_res, &srv_full, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + 2 * step }, false);
+    }
+
+    let q = raw_create_queue(dev, &D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }, false);
+    let alloc = raw_create_allocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, false);
+    let list = raw_create_list(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, false);
+
+    list.CopyResource(&out_gpu, &zero_up);
+    let mut b_zero = [make_transition_barrier(
+        &out_gpu,
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    )];
+    list.ResourceBarrier(&b_zero);
+    release_barriers(&mut b_zero);
+
+    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+    list.SetComputeRootSignature(&rs);
+
+    // Per-mip UAV write -> per-mip transition UAV -> NON_PIXEL_SHADER_RESOURCE.
+    for m in 0..mips as u32 {
+        let mw = ((w >> m).max(1)) as u32;
+        let mh = (h >> m).max(1);
+        let mut to_uav = [make_transition_barrier(
+            uav_res,
+            m,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )];
+        list.ResourceBarrier(&to_uav);
+        release_barriers(&mut to_uav);
+
+        list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: g0.ptr + (3 * m as u64) * step as u64 });
+        list.SetPipelineState(&pso_writes[m as usize]);
+        list.Dispatch(mw.div_ceil(8), mh.div_ceil(8), 1);
+
+        let mut to_srv = [
+            make_uav_barrier(uav_res),
+            make_transition_barrier(
+                srv_res,
+                m,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+        ];
+        list.ResourceBarrier(&to_srv);
+        release_barriers(&mut to_srv);
+    }
+
+    // Read every pixel of every mip through the single full-chain R9G9B9E5_SHAREDEXP SRV.
+    for m in 0..mips as u32 {
+        let mw = ((w >> m).max(1)) as u32;
+        let mh = (h >> m).max(1);
+        list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: g0.ptr + (3 * m as u64) * step as u64 });
+        list.SetPipelineState(&pso_reads[m as usize]);
+        list.Dispatch(mw.div_ceil(8), mh.div_ceil(8), 1);
+    }
+
+    let mut b_out = [
+        make_transition_barrier(
+            &out_gpu,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        ),
+        make_transition_barrier(
+            srv_res,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+        ),
+    ];
+    list.ResourceBarrier(&b_out);
+    release_barriers(&mut b_out);
+    list.CopyResource(&out_rb, &out_gpu);
+    run_and_wait(dev, &q, &list);
+
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    out_rb.Map(0, None, Some(&mut ptr)).expect("map out");
+    let mut raw = vec![0u32; out_words];
+    std::ptr::copy_nonoverlapping(ptr as *const u32, raw.as_mut_ptr(), out_words);
+    out_rb.Unmap(0, None);
+    let mismatches = raw[0];
+    let mut samples = Vec::new();
+    for i in 0..mismatches.min(8) as usize {
+        let b = 1 + i * 6;
+        samples.push((raw[b], raw[b + 1], raw[b + 2], raw[b + 3], raw[b + 4], raw[b + 5]));
+    }
+    eprintln!("GRADIENT_MIP [{label}] ({w}x{h} mips={mips}): mismatches={mismatches}/{total_texels} samples={samples:?}");
+    (mismatches, samples)
+}
+
+/// Per-pixel cubemap/2D-array coordinate-gradient probe verifying EVERY texel across ALL `faces`
+/// slices written via `RWTexture2DArray<uint>` (`R32_UINT` UAV) reads back bit-exact via
+/// `Texture2DArray<float4>` (`R9G9B9E5_SHAREDEXP` SRV).
+unsafe fn probe_alias_cubemap_gradient(
+    dev: &ID3D12Device,
+    label: &str,
+    w: u64,
+    h: u32,
+    faces: u16,
+    uav_res: &ID3D12Resource,
+    srv_res: &ID3D12Resource,
+) -> (u32, Vec<(u32, u32, u32, u32, u32, u32)>) {
+    let rs = make_root_sig_2_table(dev, false);
+    let hlsl_write = format!(
+        "RWTexture2DArray<uint> dst : register(u0);
+         [numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {{
+             if (id.x < {w}u && id.y < {h}u && id.z < {faces}u) {{
+                 uint r = ((id.x + id.z * 29u) & 255u) + 1u;
+                 uint g = ((id.y + id.z * 43u) & 255u) + 1u;
+                 uint b = ((id.z & 7u) * 32u + ((id.x ^ id.y) & 31u)) + 1u;
+                 dst[id] = (16u << 27) | (b << 18) | (g << 9) | r;
+             }}
+         }}"
+    );
+    let hlsl_read = format!(
+        "Texture2DArray<float4> src : register(t0);
+         RWStructuredBuffer<uint> outbuf : register(u1);
+         [numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {{
+             if (id.x < {w}u && id.y < {h}u && id.z < {faces}u) {{
+                 float4 v = src.Load(int4(id.x, id.y, id.z, 0));
+                 uint gr = (uint)round(v.x * 256.0f);
+                 uint gg = (uint)round(v.y * 256.0f);
+                 uint gb = (uint)round(v.z * 256.0f);
+                 uint er = ((id.x + id.z * 29u) & 255u) + 1u;
+                 uint eg = ((id.y + id.z * 43u) & 255u) + 1u;
+                 uint eb = ((id.z & 7u) * 32u + ((id.x ^ id.y) & 31u)) + 1u;
+                 if (gr != er || gg != eg || gb != eb) {{
+                     uint idx;
+                     InterlockedAdd(outbuf[0], 1u, idx);
+                     if (idx < 8u) {{
+                         uint base = 1u + idx * 6u;
+                         outbuf[base + 0] = id.x; outbuf[base + 1] = id.y; outbuf[base + 2] = id.z;
+                         outbuf[base + 3] = gr;   outbuf[base + 4] = gg;   outbuf[base + 5] = gb;
+                     }}
+                 }}
+             }}
+         }}"
+    );
+    let dxil_w = dxc::compile(&hlsl_write, "main", "cs_6_0", &[]).expect("compile cube write");
+    let dxil_r = dxc::compile(&hlsl_read, "main", "cs_6_0", &[]).expect("compile cube read");
+    let pso_w = make_pso(dev, &rs, &dxil_w, false);
+    let pso_r = make_pso(dev, &rs, &dxil_r, false);
+
+    let out_words = 1 + 8 * 6;
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: (out_words * 4) as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let out_gpu = raw_create_committed(
+        dev,
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        &buf_desc,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        false,
+    );
+    let up_desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..buf_desc };
+    let zero_up = raw_create_committed(
+        dev,
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+        &up_desc,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        false,
+    );
+    let mut zptr: *mut c_void = std::ptr::null_mut();
+    zero_up.Map(0, None, Some(&mut zptr)).expect("map zero");
+    std::ptr::write_bytes(zptr as *mut u8, 0, out_words * 4);
+    zero_up.Unmap(0, None);
+    let out_rb = raw_create_committed(
+        dev,
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+        &up_desc,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        false,
+    );
+
+    let heap = raw_create_heap(
+        dev,
+        &D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        },
+        false,
+    );
+    let step = raw_desc_stride(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, false);
+    let h0 = heap.GetCPUDescriptorHandleForHeapStart();
+    let h1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h0.ptr + step };
+    let h2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h0.ptr + 2 * step };
+
+    let uav0 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                MipSlice: 0,
+                FirstArraySlice: 0,
+                ArraySize: faces as u32,
+                PlaneSlice: 0,
+            },
+        },
+    };
+    raw_create_uav(dev, uav_res, &uav0, h0, false);
+
+    let mut uav1 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        ..Default::default()
+    };
+    uav1.Anonymous.Buffer = D3D12_BUFFER_UAV {
+        FirstElement: 0,
+        NumElements: out_words as u32,
+        StructureByteStride: 4,
+        ..Default::default()
+    };
+    raw_create_uav(dev, &out_gpu, &uav1, h1, false);
+
+    let srv0 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                FirstArraySlice: 0,
+                ArraySize: faces as u32,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    raw_create_srv(dev, srv_res, &srv0, h2, false);
+
+    let q = raw_create_queue(dev, &D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }, false);
+    let alloc = raw_create_allocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, false);
+    let list = raw_create_list(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, false);
+
+    list.CopyResource(&out_gpu, &zero_up);
+    let mut pre: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(1 + faces as usize);
+    pre.push(make_transition_barrier(
+        &out_gpu,
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ));
+    for f in 0..faces as u32 {
+        pre.push(make_transition_barrier(
+            uav_res,
+            f,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        ));
+    }
+    list.ResourceBarrier(&pre);
+    release_barriers(&mut pre);
+
+    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+    list.SetComputeRootSignature(&rs);
+    list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+    list.SetPipelineState(&pso_w);
+    list.Dispatch((w as u32).div_ceil(8), h.div_ceil(8), faces as u32);
+
+    let mut mid: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(1 + faces as usize);
+    mid.push(make_uav_barrier(uav_res));
+    for f in 0..faces as u32 {
+        mid.push(make_transition_barrier(
+            srv_res,
+            f,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        ));
+    }
+    list.ResourceBarrier(&mid);
+    release_barriers(&mut mid);
+
+    list.SetPipelineState(&pso_r);
+    list.Dispatch((w as u32).div_ceil(8), h.div_ceil(8), faces as u32);
+
+    let mut post = [
+        make_transition_barrier(
+            &out_gpu,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        ),
+        make_transition_barrier(
+            srv_res,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+        ),
+    ];
+    list.ResourceBarrier(&post);
+    release_barriers(&mut post);
+    list.CopyResource(&out_rb, &out_gpu);
+    run_and_wait(dev, &q, &list);
+
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    out_rb.Map(0, None, Some(&mut ptr)).expect("map out");
+    let mut raw = vec![0u32; out_words];
+    std::ptr::copy_nonoverlapping(ptr as *const u32, raw.as_mut_ptr(), out_words);
+    out_rb.Unmap(0, None);
+    let mismatches = raw[0];
+    let mut samples = Vec::new();
+    for i in 0..mismatches.min(8) as usize {
+        let b = 1 + i * 6;
+        samples.push((raw[b], raw[b + 1], raw[b + 2], raw[b + 3], raw[b + 4], raw[b + 5]));
+    }
+    eprintln!(
+        "GRADIENT_CUBE [{label}] ({w}x{h}x{faces}): mismatches={mismatches}/{} samples={samples:?}",
+        w * h as u64 * faces as u64
+    );
+    (mismatches, samples)
+}
+
+/// Live GPU regression test for multi-subresource single-resource castable aliasing:
+/// - 2D 2048x120x1 mips=4 `R32_UINT` UAV -> `R9G9B9E5_SHAREDEXP` SRV across ALL 4 mips;
+/// - 2D 128x128x6 and 64x64x6 cubemaps `R32_UINT` UAV -> `R9G9B9E5_SHAREDEXP` SRV across ALL 6 faces;
+/// - Per-subresource + `ALL_SUBRESOURCES` barrier reconciliation, split-subresource Direct `Close()`
+///   compute-legality normalization on a real COMPUTE command list, and real GPU execution of a
+///   per-subresource submit-time fixup batch.
+#[test]
+fn gpu_vram_castable_multisub_mip4_and_cubemap_end_to_end() {
+    if runner::adapter().is_err() || dxc::location().is_err() {
+        runner::skip_test("no GPU or DXC");
+        return;
+    }
+    let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let runner_luid = unsafe { runner::device().expect("runner device").GetAdapterLuid() };
+    let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 =
+        unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1() }.expect("dxgi factory");
+    let adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter =
+        unsafe { factory.EnumAdapterByLuid(runner_luid) }.expect("enum adapter by luid");
+    let mut dev: Option<ID3D12Device> = None;
+    if unsafe { D3D12CreateDevice(&adapter, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_err() {
+        return;
+    }
+    let dev = dev.unwrap();
+    if !tier2(&dev) || !unsafe { relaxed_format_casting_supported(&dev) } {
+        return;
+    }
+    unsafe {
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+    }
+    let dev_raw = dev.as_raw();
+    let iid = &ID3D12Resource::IID as *const _ as *const windows_sys::core::GUID;
+
+    let make_x_desc = |w: u64, h: u32, array: u16, mips: u16, fmt: DXGI_FORMAT, flags: u32| -> [u8; 0x38] {
+        let mut x = [0u8; 0x38];
+        x[0..4].copy_from_slice(&(D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32).to_le_bytes());
+        x[0x10..0x18].copy_from_slice(&w.to_le_bytes());
+        x[0x18..0x1C].copy_from_slice(&h.to_le_bytes());
+        x[0x1C..0x1E].copy_from_slice(&array.to_le_bytes());
+        x[0x1E..0x20].copy_from_slice(&mips.to_le_bytes());
+        x[0x20..0x24].copy_from_slice(&(fmt.0 as u32).to_le_bytes());
+        x[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        x[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+        x
+    };
+
+    unsafe {
+        let sync_pages = |dev: &ID3D12Device| {
+            let q = raw_create_queue(dev, &D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }, true);
+            before_execute(&q);
+            let fence: ID3D12Fence = super::super::super::title_textures::own_work(|| dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)).expect("sync fence");
+            let ev = CreateEventA(None, false, false, None).expect("sync ev");
+            q.Signal(&fence, 1).expect("sync sig");
+            fence.SetEventOnCompletion(1, ev).expect("sync evc");
+            WaitForSingleObject(ev, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(ev);
+        };
+
+        // 1. Multi-mip 2048x120x1 mips=4 radiance/GI atlas (R32_UINT UAV -> R9G9B9E5_SHAREDEXP SRV).
+        {
+            let va = 0x7300_0000usize;
+            let x_uav = make_x_desc(2048, 120, 1, 4, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32);
+            let x_srv = make_x_desc(2048, 120, 1, 4, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 0);
+            let (mut raw_uav, mut raw_srv) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let hr_u = super::super::super::device_x::create_placed_resource_x(
+                dev_raw, va as u64, x_uav.as_ptr(), D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), iid, &mut raw_uav,
+            );
+            assert!(hr_u >= 0 && !raw_uav.is_null(), "2048x120 mips=4 UAV create failed {hr_u:#x}");
+            let uav = ID3D12Resource::from_raw(raw_uav);
+
+            let hr_s = super::super::super::device_x::create_placed_resource_x(
+                dev_raw, va as u64, x_srv.as_ptr(), D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), iid, &mut raw_srv,
+            );
+            assert!(hr_s >= 0 && !raw_srv.is_null(), "2048x120 mips=4 SRV alias create failed {hr_s:#x}");
+            let srv_alias = ID3D12Resource::from_raw(raw_srv);
+            let ukey = uav.as_raw() as usize;
+            let skey = srv_alias.as_raw() as usize;
+
+            let got = srv_alias.GetDesc();
+            assert_eq!((got.Width, got.Height, got.DepthOrArraySize, got.MipLevels), (2048, 120, 1, 4));
+            assert_eq!(got.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+            assert_eq!(castable_primary_raw_or_self(skey), ukey);
+            let real_srv = materialized_resource(skey).expect("4-mip alias must resolve to primary");
+            assert_eq!(real_srv.as_raw(), uav.as_raw());
+
+            // Verify NULL & UNKNOWN-format SRV descriptors succeed on the 4-mip castable alias.
+            let view_h = raw_create_heap(
+                &dev,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                },
+                true,
+            );
+            let inc = raw_desc_stride(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, true);
+            let b0 = view_h.GetCPUDescriptorHandleForHeapStart();
+            super::super::super::real::dev_create_srv_x(dev_raw, srv_alias.as_raw(), std::ptr::null(), b0.ptr as u64);
+            let unk_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 4, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            super::super::super::real::dev_create_srv_x(dev_raw, srv_alias.as_raw(), &unk_srv, (b0.ptr + inc) as u64);
+            assert!(dev.GetDeviceRemovedReason().is_ok(), "4-mip alias SRVs must succeed");
+
+            sync_pages(&dev);
+            let (mismatches, _) = probe_alias_multimip_gradient(&dev, "PROD_2D_2048x120_MIP4", 2048, 120, 4, &uav, &real_srv);
+            assert_eq!(mismatches, 0, "2048x120 mips=4 single-resource castable alias must have 0 mismatches across all 4 mips");
+
+            // Real GPU submit-time per-subresource fixup test:
+            // List A transitions mip 0: COMMON -> UAV (leaving mips 1..3 in COMMON);
+            // List B was recorded in parallel expecting ALL_SUBRESOURCES: COMMON -> NPSR.
+            // `prepare_castable_submit_batch` must interleave a fixup transitioning mip 0: UAV -> COMMON
+            // right between List A and List B, executing cleanly on the real GPU.
+            let q = raw_create_queue(&dev, &D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }, true);
+            let alloc_a = raw_create_allocator(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+            let alloc_b = raw_create_allocator(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+            let list_a = raw_create_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc_a, true);
+            let list_b = raw_create_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc_b, true);
+            let mut ba = [make_transition_barrier(&uav, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+            list_a.ResourceBarrier(&ba);
+            release_barriers(&mut ba);
+            list_a.Close().unwrap();
+            let mut bb = [make_transition_barrier(
+                &uav,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )];
+            list_b.ResourceBarrier(&bb);
+            release_barriers(&mut bb);
+            list_b.Close().unwrap();
+
+            let (prim_arc, _, _) = castable_barrier_target(ukey).expect("4-mip primary tracked");
+            prim_arc.store_record_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0);
+            prim_arc.store_exec_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0);
+            let (mut st_a, mut sp_a, mut tr_a) = (HashMap::new(), HashMap::new(), Vec::new());
+            let (mut st_b, mut sp_b, mut tr_b) = (HashMap::new(), HashMap::new(), Vec::new());
+            let _ = reconcile_castable_transition(ukey, 0, 0, 8, 0, true, &mut st_a, &mut sp_a, &mut tr_a);
+            prim_arc.store_record_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0);
+            let _ = reconcile_castable_transition(skey, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x40, 0, true, &mut st_b, &mut sp_b, &mut tr_b);
+            let orig = [list_a.as_raw(), list_b.as_raw()];
+            let batch = prepare_castable_submit_batch(q.as_raw(), &orig, &[tr_a, tr_b]);
+            let exec_slice = batch.lists_to_execute(&orig);
+            assert_eq!(exec_slice.len(), 3, "split-subresource fixup must be inserted between list A and list B");
+            assert_eq!(exec_slice[0], orig[0]);
+            assert_eq!(exec_slice[2], orig[1]);
+            let cmd_lists: Vec<Option<ID3D12CommandList>> = exec_slice
+                .iter()
+                .map(|p| ID3D12CommandList::from_raw_borrowed(p).cloned())
+                .collect();
+            q.ExecuteCommandLists(&cmd_lists);
+            batch.commit_and_retire(q.as_raw());
+            let fence: ID3D12Fence = super::super::super::title_textures::own_work(|| dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)).unwrap();
+            q.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            assert!(dev.GetDeviceRemovedReason().is_ok(), "multi-mip fixup batch must succeed on GPU");
+            for m in 0..4u32 {
+                assert_eq!(prim_arc.load_exec_state(m), 0x40, "mip {m} exec_state must reach NPSR");
+            }
+            drop(real_srv);
+            drop(srv_alias);
+            drop(uav);
+        }
+
+        // 2. Cubemaps 128x128x6 and 64x64x6 (R32_UINT UAV -> R9G9B9E5_SHAREDEXP SRV across all 6 faces).
+        for (label, va, side, flags) in [
+            (
+                "PROD_CUBE_128x128x6",
+                0x7340_0000usize,
+                128u64,
+                (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) as u32,
+            ),
+            (
+                "PROD_CUBE_64x64x6",
+                0x7360_0000usize,
+                64u64,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32,
+            ),
+        ] {
+            let x_uav = make_x_desc(side, side as u32, 6, 1, DXGI_FORMAT_R32_UINT, flags);
+            let x_srv = make_x_desc(side, side as u32, 6, 1, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 0);
+            let (mut raw_uav, mut raw_srv) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let hr_u = super::super::super::device_x::create_placed_resource_x(
+                dev_raw, va as u64, x_uav.as_ptr(), D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), iid, &mut raw_uav,
+            );
+            assert!(hr_u >= 0 && !raw_uav.is_null(), "{label}: UAV create failed {hr_u:#x}");
+            let uav = ID3D12Resource::from_raw(raw_uav);
+
+            let hr_s = super::super::super::device_x::create_placed_resource_x(
+                dev_raw, va as u64, x_srv.as_ptr(), D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), iid, &mut raw_srv,
+            );
+            assert!(hr_s >= 0 && !raw_srv.is_null(), "{label}: alias create failed {hr_s:#x}");
+            let srv_alias = ID3D12Resource::from_raw(raw_srv);
+            let ukey = uav.as_raw() as usize;
+            let skey = srv_alias.as_raw() as usize;
+
+            let got = srv_alias.GetDesc();
+            assert_eq!((got.Width, got.Height, got.DepthOrArraySize, got.MipLevels), (side, side as u32, 6, 1), "{label}: alias desc");
+            assert_eq!(got.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, "{label}: alias format");
+            assert_eq!(castable_primary_raw_or_self(skey), ukey);
+            let real_srv = materialized_resource(skey).expect("cubemap alias must resolve to primary");
+            assert_eq!(real_srv.as_raw(), uav.as_raw());
+
+            // Verify NULL, TEXTURE2DARRAY, and TEXTURECUBE SRV views on the alias handle.
+            let view_h = raw_create_heap(
+                &dev,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 3,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                },
+                true,
+            );
+            let inc = raw_desc_stride(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, true);
+            let b0 = view_h.GetCPUDescriptorHandleForHeapStart();
+            super::super::super::real::dev_create_srv_x(dev_raw, srv_alias.as_raw(), std::ptr::null(), b0.ptr as u64);
+            let arr_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: 6,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            super::super::super::real::dev_create_srv_x(dev_raw, srv_alias.as_raw(), &arr_srv, (b0.ptr + inc) as u64);
+            let cube_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: 1, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            super::super::super::real::dev_create_srv_x(dev_raw, srv_alias.as_raw(), &cube_srv, (b0.ptr + 2 * inc) as u64);
+            assert!(dev.GetDeviceRemovedReason().is_ok(), "{label}: cubemap alias SRVs must succeed");
+
+            sync_pages(&dev);
+            let (mismatches, _) = probe_alias_cubemap_gradient(&dev, label, side, side as u32, 6, &uav, &real_srv);
+            assert_eq!(mismatches, 0, "{label}: cubemap single-resource castable alias must have 0 mismatches across all 6 faces");
+
+            // On the RT|UAV 128x128x6 cubemap, verify split Direct Close -> Compute Close() succeeds on real GPU!
+            if side == 128 {
+                let (mut d_st, mut d_sp, mut d_tr) = (HashMap::new(), HashMap::new(), Vec::new());
+                let _ = reconcile_castable_transition(ukey, 0, 0, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
+                let _ = reconcile_castable_transition(skey, 1, 0, 0xC0, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
+                let _ = reconcile_castable_transition(ukey, 2, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
+                let close_barriers = finalize_castable_direct_close(&mut d_st, &d_sp, &mut d_tr);
+                assert_eq!(close_barriers.len(), 2, "split cubemap Direct Close must emit 2 per-face rest barriers");
+
+                let c_alloc = raw_create_allocator(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+                let c_list = raw_create_list(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, &c_alloc, true);
+                let (mut c_st, mut c_sp, mut c_tr) = (HashMap::new(), HashMap::new(), Vec::new());
+                let c_act = reconcile_castable_transition(
+                    skey,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    0x8,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32,
+                    0,
+                    false,
+                    &mut c_st,
+                    &mut c_sp,
+                    &mut c_tr,
+                );
+                let CastableBarrierAction::Emit { before, after, .. } = c_act else {
+                    panic!("expected compute Emit after cubemap Direct Close");
+                };
+                let mut cb = [make_transition_barrier(
+                    &uav,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATES(after as i32),
+                )];
+                c_list.ResourceBarrier(&cb);
+                release_barriers(&mut cb);
+                assert!(c_list.Close().is_ok(), "cubemap compute list Close() must succeed without E_INVALIDARG");
+            }
+
+            drop(real_srv);
+            drop(srv_alias);
+            drop(uav);
+        }
+    }
 }

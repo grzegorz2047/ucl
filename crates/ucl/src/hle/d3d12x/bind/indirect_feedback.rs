@@ -27,10 +27,11 @@ pub(super) fn indirect_record_need(record_bytes: u64, split: u32) -> u64 {
 }
 
 /// Minimum record-buffer slice reserved for a deferred `UCL_TWO_PASS_BATCH=2` indirect draw:
-/// 4 MiB fits 16 draws inside a 64 MiB shared batch buffer (~94% barrier reduction, ~3× the
-/// steady-state average batch length) while holding hundreds-to-thousands of meshlet groups even
-/// when a previously frustum-culled PSO (`hint = Some(0)`) suddenly becomes visible again.
-pub(super) const BATCH_INDIRECT_MIN: u64 = 4 << 20;
+/// 8 MiB fits 8 draws inside a 64 MiB shared batch buffer (~87.5% barrier reduction, ~1.5× the
+/// steady-state average batch length) at zero extra VRAM while doubling group headroom (e.g.
+/// 176+ groups for 46.5 KiB records) when a previously frustum-culled (`hint = Some(0)`) or
+/// small-hint PSO suddenly spikes in visibility.
+pub(super) const BATCH_INDIRECT_MIN: u64 = 8 << 20;
 
 /// Record bytes sized from async GPU `SCALE_ARGS_HLSL` feedback (`hint_groups`): `None` (cold)
 /// keeps the full `indirect_record_need` (no cold-start clamping); `Some(0)` takes
@@ -48,7 +49,7 @@ pub(super) fn indirect_record_need_hint(record_bytes: u64, split: u32, hint_grou
 /// batch record buffer: unlike unbatched `records_for_draw` (which hands out the full 32 MiB
 /// shared buffer), a deferred slice caps `SCALE_ARGS_HLSL` strictly to its region size, so
 /// shrinking to `RECORD_MIN` (256 KiB) on `Some(0)` or `2×` on small hints clamps and drops live
-/// meshlet groups. Reserve at least `BATCH_INDIRECT_MIN` (2 MiB) and `4×` the historical peak,
+/// meshlet groups. Reserve at least `BATCH_INDIRECT_MIN` (8 MiB) and `4×` the historical peak,
 /// capped at `indirect_record_need(record_bytes, split).min(batch_cap)`.
 pub(super) fn indirect_record_need_batch(record_bytes: u64, split: u32, hint_groups: Option<u32>, batch_cap: u64) -> u64 {
     let max_need = indirect_record_need(record_bytes, split).min(batch_cap);
@@ -62,7 +63,10 @@ pub(super) fn indirect_record_need_batch(record_bytes: u64, split: u32, hint_gro
 const FEEDBACK_HEADER_U32S: usize = 2;
 const FEEDBACK_SLOTS: usize = 4096;
 const FEEDBACK_BYTES: u64 = ((FEEDBACK_HEADER_U32S + FEEDBACK_SLOTS) as u64) * 4;
-pub(super) const FEEDBACK_WINDOW_MS: u128 = 250;
+/// Warm async feedback readback cadence (64 ms ≈ 2–4 frames at 30–60 FPS): fast enough that a
+/// sudden visibility spike learns its new `peak_ever` within a few frames instead of clamping
+/// across 8–15 consecutive frames, while still throttling warm 16 KiB copybacks.
+pub(super) const FEEDBACK_WINDOW_MS: u128 = 64;
 /// Most time a due feedback copyback defers behind another direct queue before expiring stale
 /// CPU hints on dirty slots; the GPU readback/clear still waits for all foreign queue marks
 /// to complete so the copy list never races with an in-flight feedback writer.
@@ -261,8 +265,24 @@ impl IndirectFeedback {
             if clamped_groups > 0 {
                 note_two_pass_add(TP_INDIRECT_GROUPS_DROPPED, clamped_groups);
             }
-            for (slot, &encoded) in self.slots.iter_mut().zip(&vals[FEEDBACK_HEADER_U32S..]) {
+            for (slot_idx, (slot, &encoded)) in self.slots.iter_mut().zip(&vals[FEEDBACK_HEADER_U32S..]).enumerate() {
+                let cap = slot.in_flight_cap;
                 slot.apply_window(encoded);
+                if encoded > 1 && cap != u32::MAX && (encoded - 1) > cap {
+                    static CLAMP_LOG: AtomicU64 = AtomicU64::new(0);
+                    let k = CLAMP_LOG.fetch_add(1, Ordering::Relaxed) + 1;
+                    if k <= 4 || k.is_power_of_two() {
+                        crate::xlog_info!(
+                            "D3D12.X: two-pass ExecuteIndirect clamped slot {}: raw_n={} > cap={} (window clamped_cmds={}, dropped_groups={}, {} clamp events so far)",
+                            slot_idx + 1,
+                            encoded - 1,
+                            cap,
+                            clamped_cmds,
+                            clamped_groups,
+                            k,
+                        );
+                    }
+                }
             }
             let empty = D3D12_RANGE { Begin: 0, End: 0 };
             self.readback.Unmap(0, Some(&empty));
@@ -374,7 +394,7 @@ pub(super) fn mark_indirect_feedback_used(dev_key: usize, fb_slot: u32, cap: u32
 }
 
 /// Consume completed async `IndirectFeedback` copies and trigger the next pre-recorded
-/// readback+clear on `queue` when a cold slot finished or 250 ms passed.
+/// readback+clear on `queue` when a cold slot finished or `FEEDBACK_WINDOW_MS` passed.
 pub(in crate::hle::d3d12x) unsafe fn poll_two_pass_feedback(queue: *mut c_void) {
     if !FEEDBACK_ACTIVE.load(Ordering::Acquire) || queue.is_null() {
         return;
@@ -402,5 +422,31 @@ pub(in crate::hle::d3d12x) unsafe fn poll_two_pass_feedback(queue: *mut c_void) 
                 fb.removed = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_indirect_min_8mib_and_fast_feedback_window() {
+        let mib = 1u64 << 20;
+        assert_eq!(BATCH_INDIRECT_MIN, 8 * mib);
+        assert_eq!(FEEDBACK_WINDOW_MS, 64);
+        // For a 47,632 B meshlet record, the 8 MiB floor guarantees >= 176 groups even when a
+        // previously culled (`Some(0)`) or small-hint (`Some(16)`) PSO suddenly becomes visible.
+        let rec = 47_632u64;
+        let cap = 64 * mib;
+        let culled = indirect_record_need_batch(rec, 1, Some(0), cap);
+        assert_eq!(culled, 8 * mib);
+        assert!(record_groups(culled, rec, 1) >= 176);
+        let small = indirect_record_need_batch(rec, 1, Some(16), cap);
+        assert_eq!(small, 8 * mib);
+        // Above the 8 MiB floor, 4x headroom still scales smoothly up to INDIRECT_RECORDS (32 MiB).
+        let medium = indirect_record_need_batch(rec, 1, Some(80), cap);
+        assert_eq!(medium, 80 * 4 * rec);
+        assert!(medium > 8 * mib && medium < 32 * mib);
+        assert_eq!(indirect_record_need_batch(rec, 1, Some(500), cap), 32 * mib);
     }
 }

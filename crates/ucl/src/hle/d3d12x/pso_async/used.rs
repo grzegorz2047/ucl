@@ -665,3 +665,82 @@ pub fn earlier_run_used(key: u64) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_preload_cap_defaults_to_2048_and_env_override_scales_ranked_budget() {
+        assert_eq!(WINDOWS_PRELOAD_CAP, 2048);
+        assert_eq!(WINE_PRELOAD_CAP, 256);
+        assert_eq!(preload_cap_for(None, false), 2048);
+        assert_eq!(preload_cap_for(None, true), 256);
+        assert_eq!(preload_cap_for(Some("4096"), false), 4096);
+        assert_eq!(preload_cap_for(Some(" 4096 "), false), 4096);
+        assert_eq!(preload_cap_for(Some("invalid"), false), WINDOWS_PRELOAD_CAP);
+        assert_eq!(preload_cap_for(Some(""), false), WINDOWS_PRELOAD_CAP);
+
+        let total_sets = 2501usize;
+        let earlier: HashMap<u64, usize> = (0..total_sets)
+            .map(|rank| (0x1_0000u64 + rank as u64, rank))
+            .collect();
+        let recipes_by_key: HashMap<u64, Vec<u64>> = HashMap::new();
+
+        // Default Windows cap (2048): admits ranks 0..2048 and rank-skips 2048..2501 (453 sets).
+        let cap_default = preload_cap_for(None, false);
+        let budget_default = RankedPreloadBudget::build(&earlier, &recipes_by_key, cap_default);
+        let (keys_d, recipes_d, total_d) = (Mutex::new(HashSet::new()), Mutex::new(HashSet::new()), AtomicUsize::new(0));
+        let mut admitted_d = 0usize;
+        let mut skipped_d = 0usize;
+        for rank in 0..total_sets {
+            let key = 0x1_0000u64 + rank as u64;
+            match decide_preload_for(
+                false,
+                false,
+                true,
+                key,
+                0,
+                false,
+                false,
+                cap_default,
+                Some(&budget_default),
+                &keys_d,
+                &recipes_d,
+                &total_d,
+            ) {
+                PreloadDecision::Admitted => admitted_d += 1,
+                PreloadDecision::SkippedRank => skipped_d += 1,
+                other => panic!("unexpected decision for rank {rank}: {other:?}"),
+            }
+        }
+        assert_eq!(admitted_d, 2048);
+        assert_eq!(skipped_d, 453);
+
+        // UCL_PSO_PRELOAD_CAP=4096 override cleanly admits all 2501 sets on Windows.
+        let cap_4096 = preload_cap_for(Some("4096"), false);
+        let budget_4096 = RankedPreloadBudget::build(&earlier, &recipes_by_key, cap_4096);
+        let (keys_hi, recipes_hi, total_hi) = (Mutex::new(HashSet::new()), Mutex::new(HashSet::new()), AtomicUsize::new(0));
+        for rank in 0..total_sets {
+            let key = 0x1_0000u64 + rank as u64;
+            assert_eq!(
+                decide_preload_for(
+                    false,
+                    false,
+                    true,
+                    key,
+                    0,
+                    false,
+                    false,
+                    cap_4096,
+                    Some(&budget_4096),
+                    &keys_hi,
+                    &recipes_hi,
+                    &total_hi,
+                ),
+                PreloadDecision::Admitted,
+                "rank {rank} must be admitted under UCL_PSO_PRELOAD_CAP=4096"
+            );
+        }
+    }
+}
