@@ -979,7 +979,9 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                     };
                     super::super::residency_priority::set_resource(dev, &r, tier);
                     let (fb_bytes, l0_bytes) = if used_l0 || budget_refused_bind || local_res.is_some() {
-                        let info = within(Part::Driver, || dev.GetResourceAllocationInfo(0, &[desc])).SizeInBytes;
+                        let mut actual_desc = r.GetDesc();
+                        actual_desc.Alignment = desc.Alignment;
+                        let info = within(Part::Driver, || dev.GetResourceAllocationInfo(0, &[actual_desc])).SizeInBytes;
                         let bytes = if info != 0 && info != u64::MAX { info } else { deferred_bytes };
                         if used_l0 {
                             local_budget::note_fallback_l0(bytes);

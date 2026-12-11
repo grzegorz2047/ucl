@@ -9,6 +9,7 @@
 
 #![allow(non_snake_case)]
 
+pub mod agility_features;
 mod alloc_pool;
 pub use alloc_pool::AllocatorSubmitStats;
 mod barrier_groups;

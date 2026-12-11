@@ -470,6 +470,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         probe_stream_caps(&device);
         crate::shaders::pipeline_library::activate(&device)?;
         probe_logic_op(&device);
+        super::agility_features::init_for_device(&device);
         // (`UCL_TRACE_DRIVER_EXCEPTIONS`, `UCL_DRIVER_REMOVAL_DUMP`: ahead of a vectored handler the driver added with the device)
         crate::eh::driver_exceptions::front();
         // (`UCL_NV_SHADER_HEAP`: a thread that finds the NVIDIA driver's shader code heaps now)
@@ -1660,7 +1661,10 @@ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, pro
         let pc_flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
         super::device_x::pc_initial_state_for_desc(orig_flags, pc_flags, state as u32)
     });
-    let hr = dev_create_committed_resource(this, props, flags, desc, st as usize, clear, riid, ppv);
+    let hr = match pc_full.as_ref() {
+        Some(d) => dev_create_committed_resource_maybe_tight(this, props, flags, d, st as usize, clear, riid, ppv),
+        None => dev_create_committed_resource(this, props, flags, desc, st as usize, clear, riid, ppv),
+    };
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         if let Some(d) = pc_full.as_ref() {
             let x = (console_desc as *const [u8; 0x38]).read_unaligned();
@@ -2297,7 +2301,7 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
     // heap's kind; the console's aliasing of that one placement is lost.
     let is_texture = u32::from_le_bytes(x[0..4].try_into().unwrap()) != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
     let hr3 = match heap_desc {
-        Some(h) if hr2 < 0 && is_texture => Some(dev_create_committed_resource(this, &h.Properties as *const _ as usize, 0, d.as_ptr() as usize, st as usize, clear_d, riid, ppv)),
+        Some(h) if hr2 < 0 && is_texture => Some(dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, st as usize, clear_d, riid, ppv)),
         _ => None,
     };
     static N: AtomicU64 = AtomicU64::new(0);
@@ -2349,12 +2353,12 @@ unsafe fn own_memory_if_larger_on_the_pc(this: *mut c_void, heap: usize, offset:
     let st = super::device_x::pc_initial_state(u32::from_le_bytes(x[0x30..0x34].try_into().unwrap()), state as u32);
     let mut clear_buf = [0u8; 24];
     let clear = super::device_x::pc_clear_for_desc(clear as *const c_void, u32::from_le_bytes(d[0x20..0x24].try_into().unwrap()), &mut clear_buf) as usize;
-    let mut hr = dev_create_committed_resource(this, &h.Properties as *const _ as usize, 0, d.as_ptr() as usize, st as usize, clear, riid, ppv);
+    let mut hr = dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, st as usize, clear, riid, ppv);
     let mut made_in = st;
     if hr < 0 && st != 0 {
         // as in the past-the-end fallback: a state the PC refuses for this desc (e.g. UAV
         // without the UAV flag) – COMMON rather than falling back to the overlapping placement
-        hr = dev_create_committed_resource(this, &h.Properties as *const _ as usize, 0, d.as_ptr() as usize, 0, clear, riid, ppv);
+        hr = dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, 0, clear, riid, ppv);
         made_in = 0;
     }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
@@ -2468,9 +2472,48 @@ pub(super) unsafe fn native_create_reserved_resource(
     }
 }
 
-/// Unadopted native `ID3D12Device::CreateCommittedResource` on an explicit heap (e.g. `DEFAULT`
-/// or `CUSTOM(L0)` fallback when `local_budget` refuses local VRAM).
-pub(super) unsafe fn native_create_committed_resource_in(
+/// Create an adopted committed resource, opting into `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`
+/// (`0x400`) when supported and eligible under Agility SDK 1.618+ / 1.621.0, and falling back
+/// seamlessly without the flag if the runtime/driver returns `E_INVALIDARG`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn dev_create_committed_resource_maybe_tight(
+    this: *mut c_void,
+    props: usize,
+    heap_flags: usize,
+    desc: &[u8; 0x38],
+    state: usize,
+    clear: usize,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if (heap_flags & (D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0 as usize)) == 0 {
+        let pc_desc: D3D12_RESOURCE_DESC =
+            std::ptr::read_unaligned(desc.as_ptr() as *const D3D12_RESOURCE_DESC);
+        if let Some(tight_desc) = super::agility_features::tight_aligned_desc_if_eligible(&pc_desc) {
+            let hr = dev_create_committed_resource(
+                this,
+                props,
+                heap_flags,
+                &tight_desc as *const _ as usize,
+                state,
+                clear,
+                riid,
+                ppv,
+            );
+            if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+                super::agility_features::record_tight_aligned_committed(&pc_desc);
+                return hr;
+            }
+            if hr != E_INVALIDARG {
+                return hr;
+            }
+            super::agility_features::record_tight_aligned_fallback();
+        }
+    }
+    dev_create_committed_resource(this, props, heap_flags, desc.as_ptr() as usize, state, clear, riid, ppv)
+}
+
+unsafe fn native_create_committed_resource_raw(
     dev: &ID3D12Device,
     heap: &D3D12_HEAP_PROPERTIES,
     desc: &D3D12_RESOURCE_DESC,
@@ -2502,6 +2545,31 @@ pub(super) unsafe fn native_create_committed_resource_in(
         Ok(()) => res.ok_or(windows_sys::Win32::Foundation::E_FAIL),
         Err(e) => Err(e.code().0),
     }
+}
+
+/// Unadopted native `ID3D12Device::CreateCommittedResource` on an explicit heap (e.g. `DEFAULT`
+/// or `CUSTOM(L0)` fallback when `local_budget` refuses local VRAM), applying
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` when supported and eligible with seamless
+/// `E_INVALIDARG` fallback.
+pub(super) unsafe fn native_create_committed_resource_in(
+    dev: &ID3D12Device,
+    heap: &D3D12_HEAP_PROPERTIES,
+    desc: &D3D12_RESOURCE_DESC,
+    state: u32,
+) -> Result<ID3D12Resource, HRESULT> {
+    if let Some(tight_desc) = super::agility_features::tight_aligned_desc_if_eligible(desc) {
+        match native_create_committed_resource_raw(dev, heap, &tight_desc, state) {
+            Ok(res) => {
+                super::agility_features::record_tight_aligned_committed(desc);
+                return Ok(res);
+            }
+            Err(hr) if hr == E_INVALIDARG => {
+                super::agility_features::record_tight_aligned_fallback();
+            }
+            Err(hr) => return Err(hr),
+        }
+    }
+    native_create_committed_resource_raw(dev, heap, desc, state)
 }
 
 /// Unadopted native `ID3D12Device::CreateCommittedResource` on `DEFAULT` heap.
