@@ -178,7 +178,9 @@ try {
         $timing.baseline.submissions -ne 20 -or $timing.candidate.submissions -ne 24 -or
         $timing.delta.submissions -ne 4 -or $timing.delta.slowest_submission_ms -ne -1.25 -or
         $timing.delta.slowest_submission_lists -ne -1 -or $timing.delta.submission_total_ns -ne -2000000 -or
-        $timing.delta.submission_mean_ms -ne -0.25 -or $timing.delta.submission_p95_upper_ms -ne 2.097152 -or
+        $timing.delta.submission_mean_ms -ne -0.25 -or
+        $null -eq $timing.delta.submission_p95_upper_ms -or
+        [Math]::Abs([double]$timing.delta.submission_p95_upper_ms - 2.097152) -gt 1e-9 -or
         $json.runs[0].submission_timing_histogram_log2_ns.baseline[20] -ne 20 -or
         $json.runs[0].submission_timing_histogram_log2_ns.candidate[21] -ne 6) {
         throw 'submission timing counters, status, or deltas are wrong'
