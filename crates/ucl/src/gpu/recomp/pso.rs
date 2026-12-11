@@ -1194,7 +1194,7 @@ pub fn console_to_hlsl(blob: &[u8], stage: Stage) -> Result<(String, &'static st
 /// has ~2 800 unique shaders across ~58 000 PSOs, so a 128-entry cap thrashed RAM to disk).
 const SHADER_CACHE_MAX_ENTRIES: usize = 4096;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ShaderKey {
     hash: u64,
     stage: Stage,

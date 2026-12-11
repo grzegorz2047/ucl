@@ -243,7 +243,7 @@ impl FloatRange {
 /// GVN/CSE lookup key. Carries an explicit `non_uniform_handle` partition bit so
 /// `UNIFORM_INDEX` and `NON_UNIFORM_INDEX` resource handles (and their annotations)
 /// can never alias in GVN tables.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CseKey {
     op: Op,
     ty: Ty,

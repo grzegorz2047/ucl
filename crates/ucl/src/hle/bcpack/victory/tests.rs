@@ -106,15 +106,16 @@ fn all_bc_fixtures_and_packers_match_baseline() {
         ("bc7-16-1", 7, 16 * 8, 0x013a7ec1ceec8b71),
         ("bc7-8192-3", 7, 8192 * 8, 0x0b54870998ec2325),
     ];
+    let mut scratch = Vec::new();
     for (stem, mode, out_len, want_hash) in cases {
         let src = std::fs::read(dir.join(format!("{stem}.bin"))).unwrap();
         let mut dst = vec![0u8; out_len];
-        decode(mode, &src, &mut dst, tables).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        decode_with_scratch(mode, &src, &mut dst, tables, &mut scratch).unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert_eq!(fnv1a(&dst), want_hash, "{stem} output diverged from baseline");
     }
     let bad_src = std::fs::read(dir.join("bc7-700-2.bin")).unwrap();
     let mut bad_dst = vec![0u8; 700 * 8];
-    assert_eq!(decode(7, &bad_src, &mut bad_dst, tables), Err(Error("unused BC7 control code")));
+    assert_eq!(decode_with_scratch(7, &bad_src, &mut bad_dst, tables, &mut scratch), Err(Error("unused BC7 control code")));
 
     // Verify fixed-size bc1_color/bc4_alpha and every BC6H mode 1..=14 / BC7 mode 0..=7.
     let ep6 = [19u8, 45, 7, 29, 12, 31];
