@@ -255,6 +255,17 @@ fn pipeline_worker_command_forwards_console_profile() {
     assert_eq!(super::effective_worker_pipeline_threads(Some("bad")), 1);
     assert_eq!(super::effective_worker_pipeline_threads(Some("0")), 1);
     assert_eq!(super::effective_worker_pipeline_threads(Some(" 3 ")), 3);
+
+    // Trimmed positive env overrides are written normalized into child commands so child parsers
+    // without `.trim()` honor whitespace-padded values, while invalid/zero values normalize cleanly.
+    let padded = super::worker_command_with_thread_envs(Path::new("ucl.exe"), 4, Some(" 3 "), Some(" 2 "));
+    assert_eq!(get_env(&padded, "UCL_PREPARE_OUTER_WORKERS").as_deref(), Some("4"));
+    assert_eq!(get_env(&padded, "UCL_DXC_THREADS").as_deref(), Some("3"));
+    assert_eq!(get_env(&padded, "UCL_PIPELINE_THREADS").as_deref(), Some("2"));
+
+    let fallback = super::worker_command_with_thread_envs(Path::new("ucl.exe"), 2, Some(" bad "), Some(" 0 "));
+    assert_eq!(get_env(&fallback, "UCL_DXC_THREADS").as_deref(), Some("2"));
+    assert_eq!(get_env(&fallback, "UCL_PIPELINE_THREADS").as_deref(), Some("1"));
 }
 
 use super::*;

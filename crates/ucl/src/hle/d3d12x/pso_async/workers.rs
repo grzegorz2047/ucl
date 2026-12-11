@@ -778,26 +778,100 @@ pub(super) fn prune_paused_preloads_on(paused: &Mutex<PausedPreloads>, force: bo
     non_empty
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PauseOutcome {
+    /// Paused into the bounded weak set (`sent == false`, `paused_preload == true`,
+    /// `QUEUED_BUILDS` released `QUEUE_ACTIVE -> QUEUE_IDLE`).
+    Paused,
+    /// A lock-free spared demand path (`resolve_spared` / spared `resolve_pending`) claimed
+    /// `sent = true` across the Dekker window and now owns running `send_spared`.
+    ClaimedByDemand,
+    /// Demand or terminal state arrived and this worker retained/reclaimed ownership (`sent == true`)
+    /// so it must execute `build_queued` immediately.
+    BuildNow,
+}
+
+fn pause_blocked_by_demand_or_terminal(b: &Build) -> bool {
+    b.wanted.load(Ordering::SeqCst)
+        || b.blocks()
+        || b.by_submit.load(Ordering::SeqCst)
+        || b.used.load(Ordering::SeqCst)
+        || b.completed.load(Ordering::Acquire)
+        || b.orphan.load(Ordering::Acquire)
+}
+
+/// Attempt to pause a ranked preload under memory pressure into `paused_set` using a `SeqCst`
+/// Dekker handoff against lock-free `resolve_spared` / spared `resolve_pending`
+/// (`used.store(true, SeqCst)` -> `sent.swap(true, SeqCst)`), while releasing `QUEUED_BUILDS`
+/// (`QUEUE_ACTIVE -> QUEUE_IDLE`) so paused or cap-evicted preloads never pin `CompilePhase::Idle`.
+pub(super) fn try_pause_preload_with(
+    queued_build: &Arc<Build>,
+    preload_rank: Option<usize>,
+    paused_set: &Mutex<PausedPreloads>,
+    cap: usize,
+    after_clear_sent: impl FnOnce(),
+) -> PauseOutcome {
+    let mut queued = queued_build.queued.lock().unwrap();
+    if pause_blocked_by_demand_or_terminal(queued_build) {
+        return PauseOutcome::BuildNow;
+    }
+    let released_queue = queued_build.note_paused_queued();
+    // Dekker store: publish `sent = false` before re-checking `used` / demand with `SeqCst`.
+    queued_build.sent.store(false, Ordering::SeqCst);
+    after_clear_sent();
+    if pause_blocked_by_demand_or_terminal(queued_build) {
+        // Demand or terminal state arrived across the pause window. Reclaim `sent` if no
+        // lock-free claimant (`resolve_spared` / spared `resolve_pending`) already took it.
+        if !queued_build.sent.swap(true, Ordering::SeqCst) {
+            if released_queue {
+                queued_build.note_queued();
+            }
+            return PauseOutcome::BuildNow;
+        }
+        // A lock-free claimant won `sent = true` and is dispatching `send_spared`.
+        queued.take();
+        return PauseOutcome::ClaimedByDemand;
+    }
+    queued.take();
+    queued_build.paused_preload.store(true, Ordering::Release);
+    drop(queued);
+    {
+        let mut paused = paused_set.lock().unwrap_or_else(|e| e.into_inner());
+        paused.push_bounded(preload_rank, queued_build, cap);
+    }
+    PauseOutcome::Paused
+}
+
+fn try_pause_preload(queued_build: &Arc<Build>, preload_rank: Option<usize>) -> PauseOutcome {
+    try_pause_preload_with(
+        queued_build,
+        preload_rank,
+        paused_preloads(),
+        PAUSED_PRELOAD_CAP,
+        || {},
+    )
+}
+
 fn requeue_paused_preload(q: &BuildQueue, build: &Arc<Build>, rank: Option<usize>) -> bool {
     let mut queued = build.queued.lock().unwrap();
     if build.completed.load(Ordering::Acquire)
         || build.orphan.load(Ordering::Acquire)
-        || build.wanted.load(Ordering::Acquire)
+        || build.wanted.load(Ordering::SeqCst)
         || build.blocks()
-        || build.by_submit.load(Ordering::Acquire)
-        || build.used.load(Ordering::Acquire)
+        || build.by_submit.load(Ordering::SeqCst)
+        || build.used.load(Ordering::SeqCst)
         || !build.paused_preload.load(Ordering::Acquire)
     {
         return false;
     }
-    if !build.sent.swap(true, Ordering::AcqRel) {
+    if !build.sent.swap(true, Ordering::SeqCst) {
         build.paused_preload.store(false, Ordering::Release);
         *queued = submit_job(q, build, Priority::Preload, true, rank);
         if queued.is_some() {
             build.note_queued();
             return true;
         }
-        build.sent.store(false, Ordering::Release);
+        build.sent.store(false, Ordering::SeqCst);
         build.paused_preload.store(true, Ordering::Release);
     }
     false
@@ -877,30 +951,19 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                 }
             }
             if !used::preload_memory_headroom_ok() {
-                let mut queued = queued_build.queued.lock().unwrap();
-                if !queued_build.wanted.load(Ordering::Acquire)
-                    && !queued_build.blocks()
-                    && !queued_build.by_submit.load(Ordering::Acquire)
-                    && !queued_build.used.load(Ordering::Acquire)
-                    && !queued_build.completed.load(Ordering::Acquire)
-                    && !queued_build.orphan.load(Ordering::Acquire)
-                {
-                    queued.take();
-                    queued_build.paused_preload.store(true, Ordering::Release);
-                    queued_build.sent.store(false, Ordering::Release);
-                    drop(queued);
-                    {
-                        let mut paused = paused_preloads().lock().unwrap_or_else(|e| e.into_inner());
-                        paused.push_bounded(preload_rank, &queued_build, PAUSED_PRELOAD_CAP);
+                match try_pause_preload(&queued_build, preload_rank) {
+                    PauseOutcome::Paused => {
+                        PRELOAD_WAS_PAUSED.store(true, Ordering::Release);
+                        if !PRELOAD_PAUSED_LOGGED.swap(true, Ordering::AcqRel) {
+                            used::log_preload_memory_snapshot(
+                                "paused by memory headroom",
+                                PRELOAD_BUILT.load(Ordering::Relaxed),
+                            );
+                        }
+                        return;
                     }
-                    PRELOAD_WAS_PAUSED.store(true, Ordering::Release);
-                    if !PRELOAD_PAUSED_LOGGED.swap(true, Ordering::AcqRel) {
-                        used::log_preload_memory_snapshot(
-                            "paused by memory headroom",
-                            PRELOAD_BUILT.load(Ordering::Relaxed),
-                        );
-                    }
-                    return;
+                    PauseOutcome::ClaimedByDemand => return,
+                    PauseOutcome::BuildNow => {}
                 }
             }
             if !PRELOAD_START_LOGGED.swap(true, Ordering::AcqRel) {
@@ -911,7 +974,10 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
         if built && preload && on_preload_worker {
             note_built_ahead();
             let n = PRELOAD_BUILT.fetch_add(1, Ordering::Relaxed) + 1;
-            if PRELOAD_WAS_PAUSED.swap(false, Ordering::AcqRel) {
+            if PRELOAD_WAS_PAUSED.load(Ordering::Acquire)
+                && used::preload_memory_headroom_ok()
+                && PRELOAD_WAS_PAUSED.swap(false, Ordering::AcqRel)
+            {
                 PRELOAD_PAUSED_LOGGED.store(false, Ordering::Release);
                 used::log_preload_memory_snapshot("resumed", n);
             } else if n % 256 == 0 {
@@ -956,7 +1022,7 @@ pub(super) fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, pr
     }
     let mut queued = build.queued.lock().unwrap();
     let mut refused = false;
-    if !build.sent.swap(true, Ordering::AcqRel) {
+    if !build.sent.swap(true, Ordering::SeqCst) {
         build.paused_preload.store(false, Ordering::Release);
         let priority = if build.blocks() {
             Priority::Blocking
@@ -989,7 +1055,7 @@ pub(super) fn fail_unrunnable_build(build: &Arc<Build>) {
     }
 }
 
-fn build_queued(build: &Arc<Build>) -> bool {
+pub(super) fn build_queued(build: &Arc<Build>) -> bool {
     // (released by the title meanwhile)
     if build.orphan.load(Ordering::Acquire) {
         drop_unstarted_job(build);

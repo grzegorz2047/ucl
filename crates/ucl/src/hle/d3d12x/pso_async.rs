@@ -635,21 +635,45 @@ impl Build {
         self
     }
 
-    fn note_queued(&self) {
+    fn note_queued_in(&self, counter: &AtomicUsize) {
         if self.tracked.load(Ordering::Acquire) {
             // Publish the count before ACTIVE: completion may run as soon as the queue accepts
             // the job and must never subtract an entry which has not been added yet.
-            QUEUED_BUILDS.fetch_add(1, Ordering::Relaxed);
+            counter.fetch_add(1, Ordering::Relaxed);
             if !mark_queued(&self.queue_state) {
-                QUEUED_BUILDS.fetch_sub(1, Ordering::Relaxed);
+                counter.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
 
-    fn finish_queued(&self) {
-        if mark_queue_done(&self.queue_state) {
-            QUEUED_BUILDS.fetch_sub(1, Ordering::Relaxed);
+    fn note_queued(&self) {
+        self.note_queued_in(&QUEUED_BUILDS);
+    }
+
+    /// Release this build's `QUEUED_BUILDS` slot (`QUEUE_ACTIVE -> QUEUE_IDLE`) when a ranked
+    /// preload is paused under memory pressure, so paused or cap-evicted preloads never pin
+    /// `CompilePhase::Idle`. Returns `true` iff this call transitioned `ACTIVE -> IDLE`.
+    fn note_paused_queued_in(&self, counter: &AtomicUsize) -> bool {
+        if mark_queue_idle(&self.queue_state) {
+            counter.fetch_sub(1, Ordering::Relaxed);
+            true
+        } else {
+            false
         }
+    }
+
+    fn note_paused_queued(&self) -> bool {
+        self.note_paused_queued_in(&QUEUED_BUILDS)
+    }
+
+    fn finish_queued_in(&self, counter: &AtomicUsize) {
+        if mark_queue_done(&self.queue_state) {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn finish_queued(&self) {
+        self.finish_queued_in(&QUEUED_BUILDS);
     }
 
     /// Publish terminal state after the caller has installed the result while holding `done`.
@@ -820,6 +844,10 @@ fn mark_queued(state: &AtomicU8) -> bool {
     state.compare_exchange(QUEUE_IDLE, QUEUE_ACTIVE, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
+fn mark_queue_idle(state: &AtomicU8) -> bool {
+    state.compare_exchange(QUEUE_ACTIVE, QUEUE_IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
 fn mark_queue_done(state: &AtomicU8) -> bool {
     state.swap(QUEUE_DONE, Ordering::AcqRel) == QUEUE_ACTIVE
 }
@@ -830,7 +858,10 @@ impl Pending {
     }
 
     fn note_use_at(&self, frame: u64) {
-        self.build.used.store(true, Ordering::Release);
+        // SeqCst Dekker handoff with preload pause (`workers::try_pause_preload_with`): publish
+        // `used = true` before any lock-free `sent.swap(true, SeqCst)` in spared `resolve_pending`
+        // or `resolve_spared`.
+        self.build.used.store(true, Ordering::SeqCst);
         if super::memory_report::enabled() || self.build.recipe.is_some() {
             let _writer = self.build.eviction_timestamp_writer();
             self.build.last_use_frame.fetch_max(frame, Ordering::Relaxed);
@@ -1714,7 +1745,7 @@ fn resolve_pending(p: &Pending, pso: usize) -> usize {
             // pipeline, its dispatch does)
             let stand = p.stand(pso);
             if p.is_spared_now() {
-                if !p.build.sent.swap(true, Ordering::AcqRel) {
+                if !p.build.sent.swap(true, Ordering::SeqCst) {
                     send_spared(&p.build, preload_backlog());
                 }
             } else {

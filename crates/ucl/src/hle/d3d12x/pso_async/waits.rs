@@ -591,7 +591,11 @@ fn resolve_spared(p: &Arc<Pending>, pso: usize) -> usize {
     match p.build.real.load(Ordering::Acquire) {
         0 => {
             p.build.unwant_ahead();
-            if !p.build.sent.swap(true, Ordering::AcqRel) {
+            // SeqCst Dekker handoff with preload pause (`workers::try_pause_preload_with`):
+            // publish `used = true` before claiming `sent` so a pausing preload worker cannot
+            // clear `sent` after we observed `true` without seeing `used = true` and building it.
+            p.build.used.store(true, Ordering::SeqCst);
+            if !p.build.sent.swap(true, Ordering::SeqCst) {
                 send_spared(&p.build, preload_backlog());
             }
             p.build.spared.store(true, Ordering::Release);

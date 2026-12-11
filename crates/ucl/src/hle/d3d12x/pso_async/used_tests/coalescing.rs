@@ -84,24 +84,45 @@ fn a_busy_pending_shard_does_not_hold_an_unrelated_lookup() {
 #[test]
 fn queued_count_state_is_once_only_and_completion_wins_races() {
     let state = AtomicU8::new(QUEUE_IDLE);
+    assert!(!mark_queue_idle(&state));
     assert!(mark_queued(&state));
     assert!(!mark_queued(&state));
+    // Pausing returns ACTIVE -> IDLE cleanly so resumption can re-activate without leaking.
+    assert!(mark_queue_idle(&state));
+    assert!(!mark_queue_idle(&state));
+    assert!(mark_queued(&state));
     assert!(mark_queue_done(&state));
     assert!(!mark_queue_done(&state));
+    assert!(!mark_queue_idle(&state));
     assert!(!mark_queued(&state));
 
     let completed_first = AtomicU8::new(QUEUE_IDLE);
     assert!(!mark_queue_done(&completed_first));
+    assert!(!mark_queue_idle(&completed_first));
     assert!(!mark_queued(&completed_first));
 
+    let counter = AtomicUsize::new(0);
     let build = Build::new(Box::new(|| 0), false);
-    build.note_queued();
+    build.note_queued_in(&counter);
     assert_eq!(build.queue_state.load(Ordering::Relaxed), QUEUE_IDLE, "auxiliary builds are not reported as title pipelines");
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
     build.tracked.store(true, Ordering::Release);
-    build.note_queued();
+    build.note_queued_in(&counter);
     assert_eq!(build.queue_state.load(Ordering::Relaxed), QUEUE_ACTIVE);
-    build.finish_queued();
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    assert!(build.note_paused_queued_in(&counter));
+    assert_eq!(build.queue_state.load(Ordering::Relaxed), QUEUE_IDLE);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    assert!(!build.note_paused_queued_in(&counter));
+    build.note_queued_in(&counter);
+    assert_eq!(build.queue_state.load(Ordering::Relaxed), QUEUE_ACTIVE);
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    build.finish_queued_in(&counter);
     assert_eq!(build.queue_state.load(Ordering::Relaxed), QUEUE_DONE);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    assert!(!build.note_paused_queued_in(&counter));
+    build.note_queued_in(&counter);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
 }
 
 #[test]

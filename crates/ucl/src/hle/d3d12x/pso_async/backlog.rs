@@ -540,6 +540,7 @@ pub(super) fn send_ahead_ranked(build: &Arc<Build>, rank: usize) {
 /// (`UCL_PSO_PRELOAD=0`): to those workers.
 pub(super) fn send_spared(build: &Arc<Build>, q: Option<&Preload>) {
     build.spared.store(true, Ordering::Release);
+    build.paused_preload.store(false, Ordering::Release);
     let Some(q) = q else {
         // (`schedule` sends only a build not sent yet)
         build.sent.store(false, Ordering::Release);

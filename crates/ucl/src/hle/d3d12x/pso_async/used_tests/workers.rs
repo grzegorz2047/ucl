@@ -821,3 +821,197 @@ fn preload_pressure_pauses_drains_and_resumes_independently_while_demand_promote
     assert!(!b_auto_lo.paused_preload.load(Ordering::Acquire));
     assert!(!b_auto_hi.paused_preload.load(Ordering::Acquire));
 }
+
+#[test]
+fn preload_pause_dekker_handoff_never_strands_spared_demand() {
+    let make_tracked = |val: usize, runs: &Arc<AtomicUsize>| {
+        let runs = runs.clone();
+        let b = Arc::new(Build::new(
+            Box::new(move || {
+                runs.fetch_add(1, Ordering::AcqRel);
+                val
+            }),
+            false,
+        ));
+        b.tracked.store(true, Ordering::Release);
+        b.sent.store(true, Ordering::SeqCst);
+        b.note_queued();
+        b
+    };
+
+    // Case A: lock-free spared path observed old `sent == true` (skipping `send_spared`) and
+    // published `used = true` before the worker finished clearing `sent`. The Dekker re-check
+    // must reclaim `sent = true`, restore `QUEUE_ACTIVE`, skip `PausedPreloads`, and return
+    // `BuildNow` so this worker builds it once immediately.
+    let paused = Mutex::new(PausedPreloads::default());
+    let runs_a = Arc::new(AtomicUsize::new(0));
+    let b_a = make_tracked(0x6101, &runs_a);
+    let outcome_a = try_pause_preload_with(&b_a, Some(7), &paused, 16, || {
+        b_a.used.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(outcome_a, PauseOutcome::BuildNow);
+    assert!(b_a.sent.load(Ordering::Acquire));
+    assert!(!b_a.paused_preload.load(Ordering::Acquire));
+    assert!(paused.lock().unwrap().is_empty());
+    assert_eq!(b_a.queue_state.load(Ordering::Acquire), QUEUE_ACTIVE);
+    assert!(build_queued(&b_a));
+    assert_eq!(runs_a.load(Ordering::Acquire), 1);
+    assert_eq!(b_a.real.load(Ordering::Acquire), 0x6101);
+    assert_eq!(b_a.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+
+    // Case B: lock-free spared path ran after `sent.store(false, SeqCst)` and won `sent = true`.
+    // The worker must return `ClaimedByDemand`, leave `paused_preload == false` and
+    // `queue_state == QUEUE_IDLE`, and NOT push to `PausedPreloads` or double-build.
+    let runs_b = Arc::new(AtomicUsize::new(0));
+    let b_b = make_tracked(0x6102, &runs_b);
+    let mut claimant_won = false;
+    let outcome_b = try_pause_preload_with(&b_b, Some(8), &paused, 16, || {
+        b_b.used.store(true, Ordering::SeqCst);
+        claimant_won = !b_b.sent.swap(true, Ordering::SeqCst);
+    });
+    assert!(claimant_won);
+    assert_eq!(outcome_b, PauseOutcome::ClaimedByDemand);
+    assert!(b_b.sent.load(Ordering::Acquire));
+    assert!(!b_b.paused_preload.load(Ordering::Acquire));
+    assert!(paused.lock().unwrap().is_empty());
+    assert_eq!(b_b.queue_state.load(Ordering::Acquire), QUEUE_IDLE);
+    assert!(build_queued(&b_b), "spared claimant runs the build once");
+    assert_eq!(runs_b.load(Ordering::Acquire), 1);
+    assert_eq!(b_b.real.load(Ordering::Acquire), 0x6102);
+    assert_eq!(b_b.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+
+    // Case C: concurrent race between preload pause and lock-free `resolve_spared` sequence.
+    // Every build must execute exactly once — never stranded and never double-built.
+    for i in 0..32usize {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let b = make_tracked(0x6200 + i, &runs);
+        let local_paused = Arc::new(Mutex::new(PausedPreloads::default()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let b_w = b.clone();
+        let paused_w = local_paused.clone();
+        let bar_w = barrier.clone();
+        let worker = std::thread::spawn(move || {
+            bar_w.wait();
+            if try_pause_preload_with(&b_w, Some(i), &paused_w, 16, || {}) == PauseOutcome::BuildNow {
+                let _ = build_queued(&b_w);
+            }
+        });
+
+        let b_t = b.clone();
+        let bar_t = barrier.clone();
+        let title = std::thread::spawn(move || {
+            bar_t.wait();
+            b_t.used.store(true, Ordering::SeqCst);
+            if !b_t.sent.swap(true, Ordering::SeqCst) {
+                let _ = build_queued(&b_t);
+            }
+        });
+
+        worker.join().unwrap();
+        title.join().unwrap();
+        assert_eq!(runs.load(Ordering::Acquire), 1, "iter {i}: spared race must build exactly once");
+        assert!(b.completed.load(Ordering::Acquire), "iter {i}: build must never strand");
+        assert_eq!(b.real.load(Ordering::Acquire), 0x6200 + i);
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+        assert!(!prune_paused_preloads_on(&local_paused, true), "iter {i}: paused set must not retain completed/used build");
+    }
+}
+
+#[test]
+fn paused_and_evicted_preloads_release_queued_builds_count() {
+    let paused = Mutex::new(PausedPreloads::default());
+    let q = BuildQueue::new();
+
+    // 1. Exact counter accounting on an isolated counter (`note_queued_in` / `note_paused_queued_in`
+    // / `finish_queued_in`, which `QUEUED_BUILDS` delegates to directly): 6 scheduled -> 6 paused
+    // (`0` active, including 4 cap-evicted that are never resumed) -> 2 resumed (`2`) -> 2 finished (`0`).
+    let isolated_counter = AtomicUsize::new(0);
+    let tracked_builds: Vec<Arc<Build>> = (0..6usize)
+        .map(|i| {
+            let b = Arc::new(Build::new(Box::new(move || 0x7100 + i), false));
+            b.tracked.store(true, Ordering::Release);
+            b.note_queued_in(&isolated_counter);
+            assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_ACTIVE);
+            b
+        })
+        .collect();
+    assert_eq!(isolated_counter.load(Ordering::Acquire), 6);
+    for b in &tracked_builds {
+        assert!(b.note_paused_queued_in(&isolated_counter));
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_IDLE);
+    }
+    assert_eq!(isolated_counter.load(Ordering::Acquire), 0, "pausing must release all active counts");
+    // Completing/orphaning evicted builds while paused must not double-decrement or underflow.
+    for b in &tracked_builds[2..] {
+        b.finish_queued_in(&isolated_counter);
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+    }
+    assert_eq!(isolated_counter.load(Ordering::Acquire), 0);
+    // Resuming the 2 retained builds re-increments, and completing them returns cleanly to 0.
+    for b in &tracked_builds[..2] {
+        b.note_queued_in(&isolated_counter);
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_ACTIVE);
+    }
+    assert_eq!(isolated_counter.load(Ordering::Acquire), 2);
+    for b in &tracked_builds[..2] {
+        b.finish_queued_in(&isolated_counter);
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+    }
+    assert_eq!(isolated_counter.load(Ordering::Acquire), 0);
+
+    // 2. End-to-end `try_pause_preload_with` -> cap eviction -> `resume_paused_preloads_on` ->
+    // `build_queued`: verifies the real pause/resume pipeline drives `QUEUE_ACTIVE -> QUEUE_IDLE`
+    // (updating global `QUEUED_BUILDS`) for both retained and evicted builds, re-activates on
+    // resume, and transitions to `QUEUE_DONE` on completion.
+    let builds: Vec<Arc<Build>> = (0..6usize)
+        .map(|i| {
+            let b = Arc::new(Build::new(Box::new(move || 0x7000 + i), false));
+            b.tracked.store(true, Ordering::Release);
+            b.sent.store(true, Ordering::SeqCst);
+            b.note_queued();
+            assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_ACTIVE);
+            b
+        })
+        .collect();
+    assert!(
+        QUEUED_BUILDS.load(Ordering::Acquire) >= builds.len(),
+        "scheduled tracked preloads must contribute to QUEUED_BUILDS",
+    );
+
+    for (rank, b) in builds.iter().enumerate() {
+        assert_eq!(
+            try_pause_preload_with(b, Some(rank), &paused, 2, || {}),
+            PauseOutcome::Paused,
+        );
+        assert_eq!(
+            b.queue_state.load(Ordering::Acquire),
+            QUEUE_IDLE,
+            "paused preload rank {rank} must release QUEUE_ACTIVE -> QUEUE_IDLE",
+        );
+    }
+    assert_eq!(paused.lock().unwrap().len(), 2, "cap=2 must keep lowest 2 ranks and evict 4");
+
+    // Dropping/orphaning evicted builds without binding them never underflows or leaks QUEUED_BUILDS.
+    let mut retained = builds;
+    let evicted = retained.split_off(2);
+    for b in evicted {
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_IDLE);
+        b.finish_queued();
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+    }
+
+    // Resuming the 2 retained paused preloads re-activates `QUEUE_ACTIVE`, and completing them
+    // cleanly transitions to `QUEUE_DONE` and decrements back.
+    let resumed = resume_paused_preloads_on(&q, &paused, 8, true);
+    assert_eq!(resumed, 2);
+    for b in &retained {
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_ACTIVE);
+    }
+    while q.try_run_one_between(Priority::Speculative, Priority::Preload) {}
+    for (i, b) in retained.iter().enumerate() {
+        assert!(b.completed.load(Ordering::Acquire));
+        assert_eq!(b.real.load(Ordering::Acquire), 0x7000 + i);
+        assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+    }
+}
