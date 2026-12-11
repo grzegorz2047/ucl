@@ -1400,6 +1400,7 @@ fn batch_needs_parallel_decompress_filters_plain_memory_and_bcpack_batches() {
     let mut mem_desc = [0u8; 0x18];
     mem_desc[0..4].copy_from_slice(&1u32.to_le_bytes()); // memory source
     mem_desc[8..10].copy_from_slice(&64u16.to_le_bytes());
+    mem_desc[10] = 2; // DSTORAGE_PRIORITY_REALTIME required for memory-source queues
     let mut mem_raw = null_mut();
     assert_eq!(
         unsafe { factory_create_queue(null_mut(), mem_desc.as_ptr(), &IID_QUEUE, &mut mem_raw) },
