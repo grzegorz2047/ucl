@@ -369,27 +369,38 @@ fn cpu_fence_signal_releases_held_consumer_queue_promptly() {
             queues: vec![q1.as_raw() as usize],
         };
 
-        // Run 3 sequential rounds so a rare 50 ms watchdog tick landing in the 2 us window between
-        // `f_cpu.Signal` and `note_cpu_signal` on one round cannot flake `CPU_SIGNAL_RELEASES`.
-        let before = CPU_SIGNAL_RELEASES.load(Ordering::Relaxed);
+        let q1_raw = q1.as_raw() as usize;
+        let f_cpu_raw = f_cpu.as_raw() as usize;
+
+        // Rounds 1..=2 arm `HoldFlushUntilCpuSignalGuard` across `f_cpu.Signal` -> `note_cpu_signal`
+        // so neither `ucl-sync-watchdog` (woken immediately by `submit_wait`) nor unrelated parallel
+        // GPU signal calls can claim `q1` during that unlocked gap and steal `CPU_SIGNAL_RELEASES`.
+        // The guard is released atomically inside `note_cpu_signal` under `STATE` (so its `Drop` is
+        // a no-op and `wait_queue_unheld` still proves `note_cpu_signal` directly woke the flusher).
+        // Round 3 runs completely unguarded to exercise the raw production sequence end-to-end.
         for round in 1..=3u64 {
             let target = round * 5;
             crate::hle::d3d12x::real::native_queue_wait(&q1, &f_cpu, target).expect("q1 wait");
             crate::hle::d3d12x::real::native_queue_execute(&q1, &cl);
             crate::hle::d3d12x::real::native_queue_signal(&q1, &f_done, round).expect("q1 signal");
-            assert!(is_queue_held(q1.as_raw() as usize));
+            assert!(is_queue_held(q1_raw));
+
+            let _hold = (round <= 2).then(|| test_hooks::HoldFlushUntilCpuSignalGuard::arm(q1_raw, f_cpu_raw));
 
             // Release via CPU fence.Signal + note_cpu_signal (cycle-break / title CPU signal path).
             f_cpu.Signal(target).expect("CPU fence.Signal");
-            note_cpu_signal(f_cpu.as_raw() as usize, target);
+            let before = CPU_SIGNAL_RELEASES.load(Ordering::Relaxed);
+            note_cpu_signal(f_cpu_raw, target);
+            if round <= 2 {
+                assert!(
+                    CPU_SIGNAL_RELEASES.load(Ordering::Relaxed) > before,
+                    "CPU signal releasing a held queue must record release and wake flusher (round {round})"
+                );
+            }
 
-            assert!(wait_queue_unheld(q1.as_raw() as usize, Duration::from_secs(5)), "CPU signal must flush consumer queue");
+            assert!(wait_queue_unheld(q1_raw, Duration::from_secs(5)), "CPU signal must flush consumer queue");
             assert!(wait_fence_until(&f_done, round, Duration::from_secs(5)), "consumer work must complete after CPU signal");
         }
-        assert!(
-            CPU_SIGNAL_RELEASES.load(Ordering::Relaxed) > before,
-            "CPU signal releasing a held queue must record release and wake flusher"
-        );
     }
 }
 

@@ -277,6 +277,25 @@ struct DeferredState {
     deferred_lists: HashMap<usize, usize>,
     /// Raw queue pointer -> count of `DeferredOp::Present` currently inside `IDXGISwapChain3::Present`.
     running_presents: HashMap<usize, usize>,
+    /// Test-only `(queue_raw, fence_raw)` pairs held back from `ucl-defer-flush`, `poll_watchdog`,
+    /// and unrelated signal wakes until `note_cpu_signal(fence_raw, _)` acquires `STATE`.
+    #[cfg(test)]
+    flush_hold: Vec<(usize, usize)>,
+}
+
+impl DeferredState {
+    #[inline]
+    fn is_queue_flush_held(&self, q_raw: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.flush_hold.iter().any(|&(q, _)| q == q_raw)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = q_raw;
+            false
+        }
+    }
 }
 
 static STATE: LazyLock<Mutex<DeferredState>> = LazyLock::new(|| Mutex::new(DeferredState::default()));
@@ -618,7 +637,10 @@ fn is_front_ready_locked(state: &DeferredState, backlog: &QueueBacklog) -> bool 
 }
 
 fn any_unflushed_queue_ready_locked(state: &DeferredState) -> bool {
-    state.queues.values().any(|b| !b.flushing && is_front_ready_locked(state, b))
+    state
+        .queues
+        .iter()
+        .any(|(&q_raw, b)| !state.is_queue_flush_held(q_raw) && !b.flushing && is_front_ready_locked(state, b))
 }
 
 fn push_op_locked(state: &mut DeferredState, queue: &ID3D12CommandQueue, op: DeferredOp) {
@@ -732,7 +754,7 @@ fn flusher_main() {
                     return;
                 }
                 if let Some(q_raw) = s.queues.iter().find_map(|(&q_raw, b)| {
-                    (!b.flushing && is_front_ready_locked(&s, b)).then_some(q_raw)
+                    (!s.is_queue_flush_held(q_raw) && !b.flushing && is_front_ready_locked(&s, b)).then_some(q_raw)
                 }) {
                     let b = s.queues.get_mut(&q_raw).unwrap();
                     b.flushing = true;
@@ -1001,6 +1023,8 @@ pub(crate) fn note_cpu_signal(fence_raw: usize, value: u64) {
     let mut dropped_fences = Vec::new();
     {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        s.flush_hold.retain(|&(_, f)| f != fence_raw);
         if s.gpu_submitted.get(&fence_raw).is_some_and(|old| old.max_val <= value) {
             if let Some(removed) = s.gpu_submitted.remove(&fence_raw) {
                 dropped_fences.push(removed.fence);
@@ -1382,7 +1406,9 @@ fn poll_watchdog_at(
         let ready_keys: Vec<usize> = s
             .queues
             .iter()
-            .filter_map(|(&q_raw, b)| (!b.flushing && is_front_ready_locked(&s, b)).then_some(q_raw))
+            .filter_map(|(&q_raw, b)| {
+                (!s.is_queue_flush_held(q_raw) && !b.flushing && is_front_ready_locked(&s, b)).then_some(q_raw)
+            })
             .collect();
         if !ready_keys.is_empty() {
             FLUSH_CV.notify_one();
@@ -1769,9 +1795,43 @@ pub(crate) mod test_hooks {
         drop(dropped);
     }
 
+    /// Scoped test guard holding `queue_raw` back from `ucl-defer-flush`, `poll_watchdog`, and
+    /// unrelated `record_gpu_signal_locked` wakes until `note_cpu_signal(fence_raw, _)` acquires
+    /// `STATE` (or this guard drops on panic). Eliminates the unlocked window between
+    /// `ID3D12Fence::Signal` and `note_cpu_signal` without notifying `FLUSH_CV` on the happy
+    /// path, so `wait_queue_unheld` still proves `note_cpu_signal` directly woke the flusher.
+    pub(crate) struct HoldFlushUntilCpuSignalGuard {
+        queue_raw: usize,
+        fence_raw: usize,
+    }
+
+    impl HoldFlushUntilCpuSignalGuard {
+        pub(crate) fn arm(queue_raw: usize, fence_raw: usize) -> Self {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                s.queues.get(&queue_raw).is_some_and(|b| !b.flushing),
+                "queue {queue_raw:#x} must be held and not yet flushing when arming CPU-signal hold"
+            );
+            s.flush_hold.push((queue_raw, fence_raw));
+            Self { queue_raw, fence_raw }
+        }
+    }
+
+    impl Drop for HoldFlushUntilCpuSignalGuard {
+        fn drop(&mut self) {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let before = s.flush_hold.len();
+            s.flush_hold.retain(|&entry| entry != (self.queue_raw, self.fence_raw));
+            if s.flush_hold.len() != before && any_unflushed_queue_ready_locked(&s) {
+                FLUSH_CV.notify_one();
+            }
+        }
+    }
+
     pub(crate) fn forget_queue(queue_raw: usize) {
         let removed = {
             let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            s.flush_hold.retain(|&(q, _)| q != queue_raw);
             let r = s.queues.remove(&queue_raw);
             HELD_QUEUE_COUNT.store(s.queues.len(), Ordering::Release);
             DONE_CV.notify_all();
