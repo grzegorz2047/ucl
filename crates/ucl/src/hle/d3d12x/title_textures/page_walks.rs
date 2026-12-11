@@ -23,12 +23,23 @@ pub(super) static ONE_LOOK: Mutex<()> = Mutex::new(());
 pub(super) static LAST_SUBMIT: AtomicU64 = AtomicU64::new(0);
 
 /// The written pages of `[at, at + len)` taken into `ahead`: how many.
+#[cfg(test)]
 pub(super) unsafe fn take_piece(at: usize, len: usize, buf: &mut [*mut c_void], ahead: &Mutex<Vec<usize>>) -> usize {
+    take_piece_in(at, len, &[], buf, ahead)
+}
+
+unsafe fn take_piece_in(
+    at: usize,
+    len: usize,
+    ranges: &[(usize, usize)],
+    buf: &mut [*mut c_void],
+    ahead: &Mutex<Vec<usize>>,
+) -> usize {
     let (mut found, mut page) = (Vec::new(), 0x1000u32);
     {
         let _one = ONE_LOOK.lock().unwrap_or_else(|e| e.into_inner());
         LOOKING.store(true, Ordering::Release);
-        take_written(at, len, buf, &mut found, &mut page, None);
+        take_written_with_fallback(at, len, ranges, buf, &mut found, &mut page, None);
         LOOKING.store(false, Ordering::Release);
         ahead.lock().unwrap().extend_from_slice(&found);
     }
@@ -47,7 +58,7 @@ unsafe fn take_round(buf: &mut [*mut c_void]) -> usize {
     let mut n = 0;
     for (base, size) in hot_runs(&ranges, std::time::Instant::now()).0 {
         for at in (base..base + size).step_by(PIECE) {
-            n += take_piece(at, PIECE.min(base + size - at), buf, &AHEAD);
+            n += take_piece_in(at, PIECE.min(base + size - at), ranges.as_slice(), buf, &AHEAD);
         }
     }
     // (memory new since the last look: that one's ranges are made again by the next submit's, and
@@ -104,7 +115,7 @@ pub(super) unsafe fn take_hot(
     let first = dirty.len();
     LOOKING.store(true, Ordering::Release);
     for &(base, size) in &runs {
-        take_written(base, size, buf, dirty, page, measurement.as_deref_mut());
+        take_written_with_fallback(base, size, ranges.as_slice(), buf, dirty, page, measurement.as_deref_mut());
     }
     LOOKING.store(false, Ordering::Release);
     keep_hot(&dirty[first..], now);

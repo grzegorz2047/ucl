@@ -1663,8 +1663,8 @@ fn frame_floor_prevents_low_fps_active_texture_thrash_and_honors_wall_ceiling() 
     );
     reg.by_key.get_mut(&key).unwrap().last_hit_frame = 100;
 
-    // 1 s elapsed (>= 500 ms hard_idle), but only 2 frames presented (< HARD_MIN_IDLE_FRAMES = 4):
-    // active-frame texture at ~1 FPS must NOT be swept.
+    // 2 s elapsed (>= 1000 ms hard_idle), but fewer than HARD_MIN_IDLE_FRAMES (16) frames presented:
+    // active-frame texture at ~1-2 FPS must NOT be swept.
     let t_low_fps = t0 + Duration::from_secs(2);
     assert!(
         !ViewAtRegistry::releasable_with_frames(&reg.by_key[&key], t_low_fps, hard_idle, 102, HARD_MIN_IDLE_FRAMES),
@@ -1673,6 +1673,11 @@ fn frame_floor_prevents_low_fps_active_texture_thrash_and_honors_wall_ceiling() 
     assert!(
         reg.peek_releasable_with_frames(t_low_fps, hard_idle, 102, HARD_MIN_IDLE_FRAMES, 16).is_empty(),
         "peek must skip entries below min_idle_frames"
+    );
+    let one_short = 100 + HARD_MIN_IDLE_FRAMES - 1;
+    assert!(
+        reg.peek_releasable_with_frames(t_low_fps, hard_idle, one_short, HARD_MIN_IDLE_FRAMES, 16).is_empty(),
+        "entry must remain protected until full HARD_MIN_IDLE_FRAMES have elapsed"
     );
 
     // Loading-screen fallback: presents stalled at frame 100, below 30 s wall ceiling stays live,
@@ -1697,10 +1702,11 @@ fn frame_floor_prevents_low_fps_active_texture_thrash_and_honors_wall_ceiling() 
     );
     assert_eq!(wall_ready.len(), 1, "wall ceiling must allow stale sweep when presents pause");
 
-    // Once HARD_MIN_IDLE_FRAMES (4) frames have elapsed, normal sweep commits cleanly.
-    let ready = reg.peek_releasable_with_frames(t_low_fps, hard_idle, 104, HARD_MIN_IDLE_FRAMES, 16);
+    // Once HARD_MIN_IDLE_FRAMES (16) frames have elapsed, normal sweep commits cleanly.
+    let ready_frame = 100 + HARD_MIN_IDLE_FRAMES;
+    let ready = reg.peek_releasable_with_frames(t_low_fps, hard_idle, ready_frame, HARD_MIN_IDLE_FRAMES, 16);
     assert_eq!(ready.len(), 1);
-    let swept = reg.commit_releasable_with_frames(t_low_fps, hard_idle, 104, HARD_MIN_IDLE_FRAMES, &ready, &[]);
+    let swept = reg.commit_releasable_with_frames(t_low_fps, hard_idle, ready_frame, HARD_MIN_IDLE_FRAMES, &ready, &[]);
     assert_eq!(swept.iter().map(|s| s.res).collect::<Vec<_>>(), vec![res]);
 
     // Pre-Present loading screen (`now_frame == 0`): frame floor is inactive and wall-clock idle applies.

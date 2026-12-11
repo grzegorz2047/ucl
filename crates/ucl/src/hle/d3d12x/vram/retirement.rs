@@ -895,7 +895,81 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_for(this: *mut c_voi
     reclaim_under_pressure(dev, dev.as_raw() as usize);
 }
 
-/// Periodic `before_execute` reclaim parameters resolved from hard over-budget pressure state.
+/// Gentle idle-page / periodic-reclaim window when adapter local usage exceeds `UCL_LOCAL_BUDGET`
+/// (`local_over_budget_active`) BEFORE crossing OS `local.Budget` (`hard_reclaim_active`).
+pub(super) const SOFT_OVER_BUDGET_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+/// Minimum idle age passed to `sweep_view_at_under_pressure` during pressure reclaim (1000 ms) so
+/// recently used visible `view_at` textures are not ripped out during slow 1-2 FPS frames.
+pub(super) const VIEW_AT_PRESSURE_IDLE: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Synchronous wait budgets for [`reclaim_under_pressure_scoped`].
+///
+/// On hot `local-only` budget-refusal reclaim (`!scope.trims_non_local()`), keep waits tightly
+/// bounded (fast non-blocking `late_release` reap + brief fence polls + asynchronous heap
+/// retirement) so slow GPU frames never burn hundreds of milliseconds on reclaim stalls. Reserve
+/// the full 100-200 ms blocking waits for genuine OOM / combined-residency / host-RAM pressure
+/// (`scope.trims_non_local()` / `ReclaimScope::ALL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReclaimWaitBudgets {
+    pub(super) reclaim_views: std::time::Duration,
+    pub(super) reclaim_views_max_wall: std::time::Duration,
+    pub(super) mip_trim_queue_wait: std::time::Duration,
+    pub(super) pre_late_release: std::time::Duration,
+    pub(super) held_unmaps: std::time::Duration,
+    pub(super) pages_fence: std::time::Duration,
+    pub(super) queues_idle: std::time::Duration,
+    pub(super) retire_wait: Option<std::time::Duration>,
+    pub(super) post_late_release: std::time::Duration,
+    pub(super) total_cap: Option<std::time::Duration>,
+    pub(super) view_at_batch: usize,
+}
+
+pub(super) const fn reclaim_wait_budgets(scope: ReclaimScope) -> ReclaimWaitBudgets {
+    if scope.trims_non_local() {
+        ReclaimWaitBudgets {
+            reclaim_views: std::time::Duration::from_millis(100),
+            reclaim_views_max_wall: std::time::Duration::from_millis(400),
+            mip_trim_queue_wait: std::time::Duration::from_millis(100),
+            pre_late_release: std::time::Duration::from_millis(200),
+            held_unmaps: std::time::Duration::from_millis(100),
+            pages_fence: std::time::Duration::from_millis(100),
+            queues_idle: std::time::Duration::from_millis(150),
+            retire_wait: Some(std::time::Duration::from_millis(200)),
+            post_late_release: std::time::Duration::from_millis(200),
+            total_cap: None,
+            view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH,
+        }
+    } else {
+        ReclaimWaitBudgets {
+            reclaim_views: std::time::Duration::from_millis(5),
+            reclaim_views_max_wall: std::time::Duration::from_millis(5),
+            mip_trim_queue_wait: std::time::Duration::from_millis(10),
+            pre_late_release: std::time::Duration::ZERO,
+            held_unmaps: std::time::Duration::from_millis(5),
+            pages_fence: std::time::Duration::from_millis(10),
+            queues_idle: std::time::Duration::from_millis(15),
+            retire_wait: None,
+            post_late_release: std::time::Duration::ZERO,
+            total_cap: Some(std::time::Duration::from_millis(45)),
+            view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 4,
+        }
+    }
+}
+
+/// Clamp one reclaim step's wait duration against an optional shared pass `deadline`.
+pub(super) fn bounded_step_wait(
+    step: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    match deadline {
+        Some(dl) => step.min(dl.saturating_duration_since(now)),
+        None => step,
+    }
+}
+
+/// Periodic `before_execute` reclaim parameters resolved from hard over-budget and local-budget
+/// pressure state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PeriodicReclaimPolicy {
     pub(super) interval: std::time::Duration,
@@ -904,15 +978,29 @@ pub(super) struct PeriodicReclaimPolicy {
 }
 
 /// Pure policy resolver for `before_execute`:
-/// - under hard over-budget VRAM pressure (`hard_active`), reclaim every `HARD_IDLE` (250 ms),
-///   expire idle pages and arenas after `HARD_IDLE` (250 ms), and drop ALL empty pool heaps
-///   (`keep_spare = 0`) instead of holding warm spare reserve slabs over OS VRAM budget;
+/// - under hard over-budget VRAM pressure (`hard_active`, e.g. `local > os_budget` or total near
+///   OS wall), reclaim every `HARD_IDLE` (250 ms), expire idle pages and arenas after `HARD_IDLE`,
+///   and drop ALL empty pool heaps (`keep_spare = 0`);
+/// - when local usage exceeds `UCL_LOCAL_BUDGET` (`over_local_budget`) before crossing OS
+///   `local.Budget`, proactively reclaim every `SOFT_OVER_BUDGET_IDLE` (500 ms), expire idle pages
+///   and arenas after `SOFT_OVER_BUDGET_IDLE`, and drop empty spare pool heaps (`keep_spare = 0`)
+///   so headroom recovers before Windows WDDM begins PCIe paging;
 /// - otherwise keep the steady-state 1 s interval, `IDLE` (2 s), and `default_keep_spare`.
-pub(super) fn periodic_reclaim_policy(hard_active: bool, default_keep_spare: usize) -> PeriodicReclaimPolicy {
+pub(super) fn periodic_reclaim_policy_for(
+    hard_active: bool,
+    over_local_budget: bool,
+    default_keep_spare: usize,
+) -> PeriodicReclaimPolicy {
     if hard_active {
         PeriodicReclaimPolicy {
             interval: HARD_IDLE,
             idle_age: HARD_IDLE,
+            keep_spare: 0,
+        }
+    } else if over_local_budget {
+        PeriodicReclaimPolicy {
+            interval: SOFT_OVER_BUDGET_IDLE,
+            idle_age: SOFT_OVER_BUDGET_IDLE,
             keep_spare: 0,
         }
     } else {
@@ -922,6 +1010,12 @@ pub(super) fn periodic_reclaim_policy(hard_active: bool, default_keep_spare: usi
             keep_spare: default_keep_spare,
         }
     }
+}
+
+/// Legacy 2-arg wrapper preserved for existing unit tests (`over_local_budget = false`).
+#[cfg(test)]
+pub(super) fn periodic_reclaim_policy(hard_active: bool, default_keep_spare: usize) -> PeriodicReclaimPolicy {
+    periodic_reclaim_policy_for(hard_active, false, default_keep_spare)
 }
 
 /// Synchronous VRAM OOM recovery path: runs [`reclaim_under_pressure_scoped`] with
@@ -951,13 +1045,24 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
     let _reclaim = part(Part::Reclaim);
     let hard = local_budget::hard_reclaim_enabled();
     let reclaim_non_local = scope.trims_non_local();
+    let budgets = reclaim_wait_budgets(scope);
+    let total_deadline = budgets.total_cap.map(|cap| std::time::Instant::now() + cap);
     // Wake the dedicated failed-retirement retry worker right at the start of OOM recovery so any
-    // pending retry overlaps Steps 0-2 (~300-400 ms of waits) and can unblock Steps 3-4 of this
-    // same call. Never runs native driver retries inline on the OOM thread.
+    // pending retry overlaps Steps 0-2 and can unblock Steps 3-4 of this same call. Never runs
+    // native driver retries inline on the OOM thread.
     super::super::present::wake_failed_queue_retry();
     // Reclaim retired page-view memory before VRAM's own waits: on the console the driver's heaps
-    // and Wine's page views draw from the same direct-memory pool.
-    let _ = super::super::sparse::reclaim_views(std::time::Duration::from_millis(100));
+    // and Wine's page views draw from the same direct-memory pool. On hot local-only pressure,
+    // pass an explicit `max_wall` via `reclaim_views_timed` so pre-`STATE` waiting cannot stall
+    // for the default 400 ms hard cap.
+    if reclaim_non_local {
+        let _ = super::super::sparse::reclaim_views(budgets.reclaim_views);
+    } else {
+        let now = std::time::Instant::now();
+        let rv_limit = bounded_step_wait(budgets.reclaim_views, total_deadline, now);
+        let rv_wall = bounded_step_wait(budgets.reclaim_views_max_wall, total_deadline, now);
+        let _ = super::super::sparse::reclaim_views_timed(rv_limit, rv_wall);
+    }
     // 0. Drop idle pooled reserved resources to free kernel VM map entries (retaining a warm slice
     //    on local-only pressure so streaming warm reuse is not defeated).
     drain_recycled();
@@ -985,11 +1090,13 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
 
     // 0b. Under the hard reclaim tier, sweep cold unreferenced `view_at` textures BEFORE
     // `late_release::flush_wait` and BEFORE `barrier_cutoff` so their pages enter `Pages::idle`
-    // and their empty pool heaps / committed backing can be reclaimed in this same pass.
+    // and their empty pool heaps / committed backing can be reclaimed in this same pass. Uses
+    // `VIEW_AT_PRESSURE_IDLE` (1000 ms) rather than `HARD_IDLE` (250 ms) to avoid thrashing
+    // visible textures during slow frames.
     let (view_at_swept, view_at_bytes) = if scope.local && hard {
         super::super::real::sweep_view_at_under_pressure(
-            HARD_IDLE,
-            super::super::real::VIEW_AT_HARD_SWEEP_BATCH,
+            VIEW_AT_PRESSURE_IDLE,
+            budgets.view_at_batch,
         )
     } else {
         (0, 0)
@@ -998,17 +1105,22 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
     // 0c. Trim unread / pressure-clamped finest mips from lazy-level sampled textures BEFORE
     // `barrier_cutoff` so their released tiles are stamped `<= barrier_cutoff` and Step 3's GPU
     // queue barrier + Step 4's `force_reclaim_before_class(barrier_cutoff)` can seal any emptied
-    // pool heaps in this same pass. When candidates exist, `trim_levels_under_pressure` drains
-    // active device queues first before submitting `UpdateTileMappings` on live resources.
+    // pool heaps in this same pass. When candidates exist, `trim_levels_under_pressure_with_wait`
+    // drains active device queues first before submitting `UpdateTileMappings` on live resources.
     let (mip_trim_textures, mip_trim_tiles) = if scope.local {
-        trim_levels_under_pressure(dev, dev_key)
+        let mip_wait = bounded_step_wait(budgets.mip_trim_queue_wait, total_deadline, std::time::Instant::now());
+        trim_levels_under_pressure_with_wait(dev, dev_key, mip_wait)
     } else {
         (0, 0)
     };
     let mip_trim_bytes = mip_trim_tiles.saturating_mul(PAGE as u64);
 
-    // 1. Drain completed late releases (and wait briefly for recently released resources/heaps).
-    super::super::late_release::flush_wait(std::time::Duration::from_millis(200));
+    // 1. Drain completed late releases (non-blocking reap on local-only; brief wait on full OOM).
+    super::super::late_release::flush_wait(bounded_step_wait(
+        budgets.pre_late_release,
+        total_deadline,
+        std::time::Instant::now(),
+    ));
 
     let mut detached_bytes = 0u64;
     let (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached) = if scope.local {
@@ -1025,7 +1137,8 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
                     .unwrap_or_default()
             };
         if !unmap_wait_marks.is_empty() {
-            let _ = wait_fences(&unmap_wait_marks, std::time::Duration::from_millis(100));
+            let unmap_wait = bounded_step_wait(budgets.held_unmaps, total_deadline, std::time::Instant::now());
+            let _ = wait_fences(&unmap_wait_marks, unmap_wait);
             let observed = held_unmap_completions(dev_key);
             let done = {
                 let mut g = PAGES.lock().unwrap();
@@ -1053,18 +1166,23 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
             g.get(&dev_key).and_then(Option::as_ref).map(|p| (p.fence.clone(), p.value))
         };
         let pages_done = match &pages_mark {
-            Some(mark) => wait_fences(std::slice::from_ref(mark), std::time::Duration::from_millis(100)),
+            Some(mark) => wait_fences(
+                std::slice::from_ref(mark),
+                bounded_step_wait(budgets.pages_fence, total_deadline, std::time::Instant::now()),
+            ),
             None => true,
         };
         #[cfg(test)]
         run_test_before_reclaim_step3_hook();
         // If a failed queue still exists after Steps 0-2 freed resources, nudge the retry worker again.
         super::super::present::wake_failed_queue_retry();
-        let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, std::time::Duration::from_millis(150));
+        let queue_wait = bounded_step_wait(budgets.queues_idle, total_deadline, std::time::Instant::now());
+        let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, queue_wait);
 
         // 4-5. Take a Ready snapshot before detaching empty `Pages` pool heaps (`keep_spare = 0`) and
         //      idle arenas, reconcile against `QUEUES` state generation after detachment, seal (or
-        //      roll back on failure), wait for retirement fences, and actually Release() them.
+        //      roll back on failure), wait for retirement fences on OOM (`retire_wait`), and reap
+        //      completed heaps into `late_release`.
         let (sealed_ok, pool_heaps_detached, arenas_detached) = detach_and_retire(
             dev,
             dev_key,
@@ -1077,7 +1195,13 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
                         let heaps = if pages_done && queues_done {
                             pages.force_reclaim_before_class(barrier_cutoff)
                         } else {
-                            let fallback_idle = if hard { HARD_IDLE } else { IDLE };
+                            let fallback_idle = if hard {
+                                HARD_IDLE
+                            } else if local_budget::local_over_budget_active() {
+                                SOFT_OVER_BUDGET_IDLE
+                            } else {
+                                IDLE
+                            };
                             pages.sweep_and_reclaim_with_policy(std::time::Instant::now(), fallback_idle, 0)
                         };
                         let mark = (!heaps.is_empty()).then(|| (pages.fence.clone(), pages.value));
@@ -1093,9 +1217,15 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
                     .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)));
                 (RetireCandidates { pools, arenas }, mark)
             },
-            Some(std::time::Duration::from_millis(200)),
+            budgets
+                .retire_wait
+                .map(|w| bounded_step_wait(w, total_deadline, std::time::Instant::now())),
         );
-        super::super::late_release::flush_wait(std::time::Duration::from_millis(200));
+        super::super::late_release::flush_wait(bounded_step_wait(
+            budgets.post_late_release,
+            total_deadline,
+            std::time::Instant::now(),
+        ));
         (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached)
     } else {
         (std::time::Instant::now(), false, false, true, 0, 0)
@@ -1291,7 +1421,8 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         measured.unmap_poll = started.elapsed();
     }
     let hard = local_budget::hard_reclaim_active();
-    let policy = periodic_reclaim_policy(hard, keep_spare_pools());
+    let over_local = local_budget::local_over_budget_active();
+    let policy = periodic_reclaim_policy_for(hard, over_local, keep_spare_pools());
     let mut synced_gen = 0u64;
     let mut do_reclaim = false;
     let mut completed_unmaps = Vec::new();
@@ -1498,5 +1629,99 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     }
     if measure {
         record_before_execute_timing(measured);
+    }
+}
+
+#[cfg(test)]
+mod reclaim_policy_tests {
+    use super::*;
+
+    #[test]
+    fn local_only_reclaim_uses_bounded_non_stalling_waits_while_oom_keeps_full_waits() {
+        let local_scope = ReclaimScope { local: true, non_local: false, host_ram: false };
+        let local_only = reclaim_wait_budgets(local_scope);
+        assert!(!local_scope.trims_non_local());
+        assert_eq!(local_only.reclaim_views, std::time::Duration::from_millis(5));
+        assert_eq!(local_only.reclaim_views_max_wall, std::time::Duration::from_millis(5));
+        assert_eq!(local_only.total_cap, Some(std::time::Duration::from_millis(45)));
+        assert_eq!(local_only.pre_late_release, std::time::Duration::ZERO);
+        assert_eq!(local_only.post_late_release, std::time::Duration::ZERO);
+        assert_eq!(local_only.retire_wait, None);
+        assert!(local_only.queues_idle <= std::time::Duration::from_millis(20));
+        assert!(local_only.mip_trim_queue_wait <= std::time::Duration::from_millis(20));
+        assert!(local_only.view_at_batch < crate::hle::d3d12x::real::VIEW_AT_HARD_SWEEP_BATCH);
+        let total_local_wait = local_only.reclaim_views_max_wall
+            + local_only.mip_trim_queue_wait
+            + local_only.pre_late_release
+            + local_only.held_unmaps
+            + local_only.pages_fence
+            + local_only.queues_idle
+            + local_only.post_late_release;
+        assert!(total_local_wait <= local_only.total_cap.unwrap());
+
+        // Full OOM (`ReclaimScope::ALL`) and combined/host-RAM scopes keep full blocking waits.
+        for scope in [
+            ReclaimScope::ALL,
+            ReclaimScope { local: true, non_local: true, host_ram: false },
+            ReclaimScope { local: true, non_local: false, host_ram: true },
+        ] {
+            let full = reclaim_wait_budgets(scope);
+            assert!(scope.trims_non_local());
+            assert_eq!(full.reclaim_views, std::time::Duration::from_millis(100));
+            assert_eq!(full.reclaim_views_max_wall, std::time::Duration::from_millis(400));
+            assert_eq!(full.total_cap, None);
+            assert_eq!(full.pre_late_release, std::time::Duration::from_millis(200));
+            assert_eq!(full.queues_idle, std::time::Duration::from_millis(150));
+            assert_eq!(full.retire_wait, Some(std::time::Duration::from_millis(200)));
+            assert_eq!(full.post_late_release, std::time::Duration::from_millis(200));
+            assert_eq!(full.view_at_batch, crate::hle::d3d12x::real::VIEW_AT_HARD_SWEEP_BATCH);
+        }
+
+        // `view_at` pressure idle floor stays >= 1000 ms to avoid ripping out live visible textures.
+        assert!(VIEW_AT_PRESSURE_IDLE >= std::time::Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn bounded_step_wait_enforces_shared_local_only_deadline_cap() {
+        let t0 = std::time::Instant::now();
+        let cap = std::time::Duration::from_millis(45);
+        let dl = Some(t0 + cap);
+        let step = std::time::Duration::from_millis(15);
+
+        // No shared cap (OOM / non-local scope): step wait is untouched.
+        assert_eq!(bounded_step_wait(step, None, t0 + std::time::Duration::from_secs(10)), step);
+        // Plenty of budget remaining (40 ms left): returns full 15 ms step.
+        assert_eq!(bounded_step_wait(step, dl, t0 + std::time::Duration::from_millis(5)), step);
+        // Near deadline (8 ms left): trims step down to 8 ms.
+        assert_eq!(
+            bounded_step_wait(step, dl, t0 + std::time::Duration::from_millis(37)),
+            std::time::Duration::from_millis(8)
+        );
+        // Past deadline: clamps to zero so no subsequent step can stall.
+        assert_eq!(
+            bounded_step_wait(step, dl, t0 + std::time::Duration::from_millis(50)),
+            std::time::Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn periodic_reclaim_policy_triggers_proactively_over_local_budget_before_os_budget() {
+        let normal = periodic_reclaim_policy_for(false, false, 2);
+        assert_eq!(normal.interval, std::time::Duration::from_secs(1));
+        assert_eq!(normal.idle_age, IDLE);
+        assert_eq!(normal.keep_spare, 2);
+
+        // Over `UCL_LOCAL_BUDGET` (e.g. 5034 MB) before crossing OS `local.Budget` (5226 MB):
+        // drop spare empty pool heaps immediately (`keep_spare = 0`) and gently expire idle pages.
+        let over_local = periodic_reclaim_policy_for(false, true, 2);
+        assert_eq!(over_local.interval, SOFT_OVER_BUDGET_IDLE);
+        assert_eq!(over_local.idle_age, SOFT_OVER_BUDGET_IDLE);
+        assert_eq!(over_local.keep_spare, 0);
+
+        // Hard over-budget (`local > os_budget` or total near OS wall) takes precedence with 250 ms.
+        let hard = periodic_reclaim_policy_for(true, true, 2);
+        assert_eq!(hard.interval, HARD_IDLE);
+        assert_eq!(hard.idle_age, HARD_IDLE);
+        assert_eq!(hard.keep_spare, 0);
     }
 }

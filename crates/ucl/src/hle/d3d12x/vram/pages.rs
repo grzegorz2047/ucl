@@ -119,14 +119,25 @@ impl TilePool {
         }
     }
 
-    /// Free tiles currently available in live evictable (sampled-texture) pool heaps.
-    pub(super) fn evictable_free_tiles(&self) -> usize {
+    /// Free tiles currently available in live pool heaps matching `evictable` class (`true` for
+    /// `UCL_RESIDENCY_PRIORITY=1` evictable sampled-texture pools, `false` for default-priority
+    /// pools used when `UCL_RESIDENCY_PRIORITY=0`).
+    pub(super) fn free_tiles_for_class(&self, evictable: bool) -> usize {
         self.free_by_heap
             .iter()
             .enumerate()
-            .filter(|&(h, _)| self.live.get(h).copied().unwrap_or(false) && self.heap_evictable.get(h).copied().unwrap_or(false))
+            .filter(|&(h, _)| {
+                self.live.get(h).copied().unwrap_or(false)
+                    && self.heap_evictable.get(h).copied().unwrap_or(false) == evictable
+            })
             .map(|(_, tiles)| tiles.len())
             .sum()
+    }
+
+    /// Free tiles currently available in live evictable (sampled-texture) pool heaps.
+    #[cfg(test)]
+    pub(super) fn evictable_free_tiles(&self) -> usize {
+        self.free_tiles_for_class(true)
     }
 
     pub(super) fn return_tiles(&mut self, tiles: &[Tile]) {
@@ -960,6 +971,9 @@ impl Pages {
     /// reclaims all completely empty pool heaps (`keep_spare = 0`), preserving each heap's class.
     pub(super) fn force_reclaim_before_class(&mut self, cutoff: std::time::Instant) -> Vec<ReclaimedPoolHeap> {
         sweep_idle_before(&mut self.idle, &mut self.pages, &mut self.extra_pages, &mut self.pool.cooling, cutoff);
+        if !self.gpu_pages.is_empty() {
+            self.gpu_pages.retain(|k| self.pages.contains_key(k));
+        }
         self.pool.drain_cooling_before(cutoff);
         self.reclaim_empty_heaps_with_class(0)
     }
@@ -1283,7 +1297,16 @@ impl Pages {
             owned_pages(raw_va, console_bytes, total as usize).map_or(first, |(rf, _)| rf)
         };
         let now = std::time::Instant::now();
-        within(Part::Sweep, || self.sweep(now));
+        let idle_age = if local_budget::hard_reclaim_active() {
+            HARD_IDLE
+        } else if local_budget::local_over_budget_active() {
+            SOFT_OVER_BUDGET_IDLE
+        } else {
+            IDLE
+        };
+        within(Part::Sweep, || {
+            let _ = self.sweep_with_idle(now, idle_age);
+        });
 
         // Resolve `MapTitlePhysicalPages` aliases (`Away::title`) and `CopyPageMappingsBatchX`
         // GPU-view mappings to each physical page's immutable home address so transient
@@ -1597,12 +1620,17 @@ pub(in crate::hle::d3d12x) fn mapped_tiles_for(device: usize, resource: usize) -
     target_tiles(p, target)
 }
 
-/// Total free 64 KiB tiles currently ready across all live evictable (sampled-texture) `TilePool`
-/// heaps. Used by `ucl-local-reclaim` to retry small (`<= 256 KiB`) refused level-paged textures
-/// directly out of existing free tiles without allocating a new pool heap.
+/// Total free 64 KiB tiles currently ready across live `TilePool` heaps of the allocation class
+/// used by sampled `level_pages` textures (`evictable = residency_priority::enabled()`).
+/// Used by `ucl-local-reclaim` to retry coarsest-unmapped and small (`<= 256 KiB`) refused
+/// level-paged textures directly out of existing free tiles without allocating a new pool heap.
 pub(super) fn pages_evictable_free_tiles() -> usize {
+    let want_evictable = super::super::residency_priority::enabled();
     let g = PAGES.lock().unwrap();
-    g.values().flatten().map(|p| p.pool.evictable_free_tiles()).sum()
+    g.values()
+        .flatten()
+        .map(|p| p.pool.free_tiles_for_class(want_evictable))
+        .sum()
 }
 
 /// Map every tile of a standalone reserved texture (`res`) 1:1 onto a fresh dedicated `DEFAULT`
@@ -1859,4 +1887,31 @@ pub fn page_bytes() -> (usize, usize) {
     g.values().flatten().fold((0, 0), |(used, pools), p| {
         (used + (p.pages.len() + p.extra_pages.len()) * PAGE, pools + p.pools.len() * p.pool_pages as usize * PAGE)
     })
+}
+
+#[cfg(test)]
+mod tile_pool_class_tests {
+    use super::*;
+
+    #[test]
+    fn free_tiles_for_class_tracks_default_and_evictable_pools_and_ignores_reclaimed_heaps() {
+        let mut pool = TilePool::new();
+        // Heap 0: default class (`evictable = false`, used when `UCL_RESIDENCY_PRIORITY=0`), 16 tiles.
+        pool.add_heap_at(0, 16, false);
+        // Heap 1: evictable class (`evictable = true`, used when `UCL_RESIDENCY_PRIORITY=1`), 8 tiles.
+        pool.add_heap_at(1, 8, true);
+        // Heap 2: another default-class empty heap, 16 tiles.
+        pool.add_heap_at(2, 16, false);
+
+        assert_eq!(pool.free_tiles_for_class(false), 32);
+        assert_eq!(pool.free_tiles_for_class(true), 8);
+        assert_eq!(pool.evictable_free_tiles(), 8);
+
+        // Reclaim empty default heaps with keep_spare = 1 (reclaims heap 2, keeps heap 0 and heap 1).
+        let reclaimed = pool.reclaim_empty_heaps(1, 16);
+        assert_eq!(reclaimed, vec![2]);
+        assert_eq!(pool.free_tiles_for_class(false), 16);
+        assert_eq!(pool.free_tiles_for_class(true), 8);
+        assert_eq!(pool.evictable_free_tiles(), 8);
+    }
 }

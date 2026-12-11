@@ -446,15 +446,18 @@ fn a_gpu_written_texture_keeps_its_level_pages_over_zero_memory() {
 }
 
 #[test]
-fn level_pages_retry_switch_defaults_off_and_gates_queuing() {
+fn level_pages_retry_switch_defaults_on_and_gates_queuing() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(!level_pages_retry_on(None));
-    assert!(!level_pages_retry_on(Some("")));
-    assert!(!level_pages_retry_on(Some("0")));
-    assert!(!level_pages_retry_on(Some("false")));
-    assert!(!level_pages_retry_on(Some("off")));
+    assert!(level_pages_retry_on(None));
+    assert!(level_pages_retry_on(Some("")));
     assert!(level_pages_retry_on(Some("1")));
     assert!(level_pages_retry_on(Some(" 1 ")));
+    assert!(!level_pages_retry_on(Some("0")));
+    assert!(!level_pages_retry_on(Some(" 0 ")));
+    assert!(!level_pages_retry_on(Some("false")));
+    assert!(!level_pages_retry_on(Some("FALSE")));
+    assert!(!level_pages_retry_on(Some("off")));
+    assert!(!level_pages_retry_on(Some("OFF")));
 
     clear_pending_level_retries_for_test();
     let _off = TestLevelPagesRetryGuard::disable();
@@ -835,6 +838,55 @@ fn small_retry_drains_oldest_entries_bounded_by_free_tile_budget() {
     for &k in &keys[4..] {
         assert!(is_level_retry_pending_for_test(k), "newer entry {k:#x} beyond tile budget must stay queued");
     }
+
+    clear_pending_level_retries_for_test();
+}
+
+#[test]
+fn unmapped_coarse_texture_drains_on_single_free_tile_ahead_of_large_partial() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _retry = TestLevelPagesRetryGuard::enable();
+    clear_pending_level_retries_for_test();
+    let epoch = super::super::super::vram::local_budget_reclaim_open_epoch();
+
+    // Queue a large partial texture (coarse already resident), a 6-tile whole-resource cubemap
+    // (`unmapped_coarse == true, coarsest_tiles == 6`), and a 1-tile packed-tail mipmapped texture.
+    let partial_res = 0xFACE_0001usize;
+    let cube_res = 0xFACE_0002usize;
+    let black_res = 0xFACE_0003usize;
+    note_level_map_refused_with_priority(partial_res, 1, 4 << 20, epoch, false, 0);
+    assert!(!has_small_pending_level_retries());
+    assert!(!has_small_pending_level_retries_fitting(1));
+
+    // 6-tile cubemap requires 6 free tiles: fitting check must reject 1..5 free tiles so
+    // ucl-local-reclaim never loops on too-few free tiles.
+    note_level_map_refused_with_priority(cube_res, 2, 384 << 10, epoch, true, 6);
+    assert!(has_small_pending_level_retries());
+    assert!(!has_small_pending_level_retries_fitting(1));
+    assert!(!has_small_pending_level_retries_fitting(5));
+    assert!(has_small_pending_level_retries_fitting(6));
+    assert_eq!(retry_small_pending_level_retries(1), 0);
+    assert!(is_level_retry_pending_for_test(cube_res));
+
+    // Adding a 1-tile packed-tail black texture lowers the lock-free min cost to 1 so a single
+    // free tile recovers `black_res` without touching `cube_res` or `partial_res`.
+    note_level_map_refused_with_priority(black_res, 3, 4 << 20, epoch, true, 1);
+    assert!(has_small_pending_level_retries_fitting(1));
+    assert_eq!(pending_level_retries_len_for_test(), 3);
+
+    let _ = retry_small_pending_level_retries(1);
+    assert!(!is_level_retry_pending_for_test(black_res));
+    assert!(is_level_retry_pending_for_test(cube_res));
+    assert!(is_level_retry_pending_for_test(partial_res));
+    assert!(!has_small_pending_level_retries_fitting(1));
+    assert!(has_small_pending_level_retries_fitting(6));
+
+    // Once 6 free tiles exist, `cube_res` drains cleanly while `partial_res` stays queued.
+    let _ = retry_small_pending_level_retries(6);
+    assert!(!has_small_pending_level_retries());
+    assert!(!is_level_retry_pending_for_test(cube_res));
+    assert!(is_level_retry_pending_for_test(partial_res));
+    assert_eq!(pending_level_retries_len_for_test(), 1);
 
     clear_pending_level_retries_for_test();
 }

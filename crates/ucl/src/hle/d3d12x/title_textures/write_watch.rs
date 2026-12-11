@@ -76,23 +76,41 @@ fn split_reset_write_watch() -> bool {
     })
 }
 
-/// Coalesce reported dirty page addresses into minimal contiguous `(start, bytes)` runs for
-/// `ResetWriteWatch`.
-pub(super) fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Vec<(usize, usize)> {
+/// Visit minimal contiguous `(start, bytes)` runs of reported dirty pages without allocating.
+pub(super) fn for_each_coalesced_page_run(
+    pages: &[*mut c_void],
+    page_bytes: usize,
+    mut visit: impl FnMut(usize, usize),
+) {
     if pages.is_empty() || page_bytes == 0 {
-        return Vec::new();
+        return;
     }
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut cur: Option<(usize, usize)> = None;
     for &p in pages {
         let addr = p as usize;
-        match runs.last_mut() {
-            Some((start, len)) if start.saturating_add(*len) == addr => {
-                *len = len.saturating_add(page_bytes);
+        match cur {
+            Some((start, len)) if start.saturating_add(len) == addr => {
+                cur = Some((start, len.saturating_add(page_bytes)));
             }
-            Some((start, len)) if addr >= *start && addr < start.saturating_add(*len) => {}
-            _ => runs.push((addr, page_bytes)),
+            Some((start, len)) if addr >= start && addr < start.saturating_add(len) => {}
+            Some((start, len)) => {
+                visit(start, len);
+                cur = Some((addr, page_bytes));
+            }
+            None => cur = Some((addr, page_bytes)),
         }
     }
+    if let Some((start, len)) = cur {
+        visit(start, len);
+    }
+}
+
+/// Coalesce reported dirty page addresses into minimal contiguous `(start, bytes)` runs for
+/// `ResetWriteWatch`.
+#[cfg(test)]
+pub(super) fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    for_each_coalesced_page_run(pages, page_bytes, |start, len| runs.push((start, len)));
     runs
 }
 
@@ -116,9 +134,9 @@ pub(super) unsafe fn take_written_with_reset_mode(
         let failed = GetWriteWatch(watch_flags, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, page) != 0;
         if !failed && split_reset && n > 0 {
             let page_bytes = (*page as usize).max(0x1000);
-            for (run_start, run_len) in coalesce_page_runs(&buf[..n], page_bytes) {
+            for_each_coalesced_page_run(&buf[..n], page_bytes, |run_start, run_len| {
                 let _ = ResetWriteWatch(run_start as *const c_void, run_len);
-            }
+            });
         }
         if let Some(t) = t {
             let took = t.elapsed();
@@ -154,6 +172,65 @@ pub(super) unsafe fn take_written(
     take_written_with_reset_mode(base, size, buf, dirty, page, measurement, split_reset_write_watch())
 }
 
+/// Scan a (possibly coalesced) hot run `(base, size)` via `scan_span`. If the coalesced call
+/// fails (`false`), fall back to scanning every overlapping clipped sub-range from the original
+/// watched `ranges` individually so a single failing bridged gap can never drop dirty pages on
+/// either side (preserving any pages already collected before failure). Skips redundant retry when
+/// the failed span was already a single un-bridged exact entry of `ranges`.
+pub(super) fn scan_coalesced_or_fallback(
+    base: usize,
+    size: usize,
+    ranges: &[(usize, usize)],
+    mut scan_span: impl FnMut(usize, usize) -> bool,
+) -> bool {
+    if scan_span(base, size) {
+        return true;
+    }
+    let Some(end) = base.checked_add(size) else { return false };
+    let mut slices: Vec<(usize, usize)> = Vec::new();
+    for &(r_base, r_size) in ranges {
+        if r_size == 0 {
+            continue;
+        }
+        let r_end = r_base.saturating_add(r_size);
+        if r_end <= base || r_base >= end {
+            continue;
+        }
+        let lo = base.max(r_base);
+        let hi = end.min(r_end);
+        if lo < hi {
+            slices.push((lo, hi - lo));
+        }
+    }
+    if slices.is_empty() || (slices.len() == 1 && slices[0] == (base, size)) {
+        return false;
+    }
+    let mut all_ok = true;
+    for (lo, len) in slices {
+        if !scan_span(lo, len) {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
+/// Take written pages for a hot run `(base, size)` that may bridge intra-allocation `WATCH_GAP`
+/// cold gaps, falling back to the underlying individual `ranges` slices if `GetWriteWatch` fails
+/// on the bridged span.
+pub(super) unsafe fn take_written_with_fallback(
+    base: usize,
+    size: usize,
+    ranges: &[(usize, usize)],
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    mut measurement: Option<&mut WatchMeasurement>,
+) -> bool {
+    scan_coalesced_or_fallback(base, size, ranges, |lo, len| unsafe {
+        take_written(lo, len, buf, dirty, page, measurement.as_deref_mut())
+    })
+}
+
 static WATCH_TRACE_TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Whether the upcoming `note_watch_measurement` call lands on its power-of-two diagnostic log
@@ -182,5 +259,73 @@ pub(super) fn note_watch_measurement(ranges: &[(usize, usize)], measurement: &Wa
             "write-watch trace: {} looks, {} MB wanted + {} MB gaps (last: tex={} MB, sparse={} MB, mirrors={} MB / {} MB all), {} planned / {} actual calls, {} us in GetWriteWatch",
             totals[0], totals[1] >> 20, totals[2] >> 20, tex_bytes >> 20, sparse_bytes >> 20, mirror_bytes >> 20, mirror_all_bytes >> 20, totals[3], totals[4], totals[5] / 1000
         );
+    }
+}
+
+#[cfg(test)]
+mod coalesce_page_run_tests {
+    use super::*;
+
+    #[test]
+    fn for_each_coalesced_page_run_matches_minimal_contiguous_runs_without_losing_pages() {
+        let p = |addr: usize| addr as *mut c_void;
+        let mut empty = Vec::new();
+        for_each_coalesced_page_run(&[], 0x1000, |a, n| empty.push((a, n)));
+        assert!(empty.is_empty());
+
+        let mut zero_page = Vec::new();
+        for_each_coalesced_page_run(&[p(0x10000)], 0, |a, n| zero_page.push((a, n)));
+        assert!(zero_page.is_empty());
+
+        let pages = [
+            p(0x20000),
+            p(0x20000), // duplicate
+            p(0x21000),
+            p(0x22000),
+            p(0x21000), // inside current run
+            p(0x25000), // gap
+            p(0x26000),
+        ];
+        assert_eq!(coalesce_page_runs(&pages, 0x1000), vec![(0x20000, 0x3000), (0x25000, 0x2000)]);
+    }
+
+    #[test]
+    fn coalesced_span_failure_falls_back_to_individual_subranges_capturing_both_sides() {
+        let m = 1usize << 20;
+        // Two watched ranges separated by a 12 MiB gap, coalesced into a 16 MiB bridged hot run.
+        let ranges = [(1000 * m, 2 * m), (1014 * m, 2 * m), (1100 * m, 2 * m)];
+        let bridged = (1000 * m, 16 * m);
+
+        let mut calls = Vec::new();
+        let mut dirty = Vec::new();
+        let ok = scan_coalesced_or_fallback(bridged.0, bridged.1, &ranges, |lo, len| {
+            calls.push((lo, len));
+            if (lo, len) == bridged {
+                // Simulate a partial pre-failure page already collected, then GetWriteWatch error.
+                dirty.push(1000 * m);
+                false
+            } else if (lo, len) == (1000 * m, 2 * m) {
+                dirty.push(1000 * m + 0x1000);
+                true
+            } else if (lo, len) == (1014 * m, 2 * m) {
+                dirty.push(1014 * m + 0x2000);
+                true
+            } else {
+                false
+            }
+        });
+        assert!(ok);
+        assert_eq!(calls, vec![bridged, (1000 * m, 2 * m), (1014 * m, 2 * m)]);
+        // Both sides of the bridged gap AND the pre-failure page must be preserved.
+        assert_eq!(dirty, vec![1000 * m, 1000 * m + 0x1000, 1014 * m + 0x2000]);
+
+        // An un-bridged exact single range failure must NOT wastefully retry itself.
+        let mut exact_calls = 0usize;
+        let ok_exact = scan_coalesced_or_fallback(1000 * m, 2 * m, &ranges, |_, _| {
+            exact_calls += 1;
+            false
+        });
+        assert!(!ok_exact);
+        assert_eq!(exact_calls, 1);
     }
 }

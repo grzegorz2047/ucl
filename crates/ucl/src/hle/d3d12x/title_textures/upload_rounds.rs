@@ -275,7 +275,14 @@ pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, ti
                     };
                     let mapped = map_levels_found_checked(&upload_res, f);
                     if retry && mapped.refused_budget {
-                        note_level_map_refused(title_key, d.generation, size, epoch_before);
+                        note_level_map_refused_with_priority(
+                            title_key,
+                            d.generation,
+                            size,
+                            epoch_before,
+                            mapped.unmapped_coarse,
+                            mapped.coarsest_tiles,
+                        );
                     }
                     changed = with_fresh_levels(changed, &mapped.fresh, &d.tex);
                 }
