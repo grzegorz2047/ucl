@@ -713,3 +713,88 @@ fn view_write_notices_cover_post_after_move_unmapped_links_and_query_or_buffer_c
         VirtualFree(w_base as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE);
     }
 }
+
+/// `ViewBatch` coarse VA bounds (`overlaps`, `recompute_bounds` after partial drain), adaptive
+/// `collect_view_write_notes` iteration for small vs large `merged` ranges, and exact parity
+/// between `window_tiles_for_sorted` and `window_tiles_for`.
+#[test]
+fn collect_view_write_notes_batch_bounds_adaptive_walk_and_sorted_window_tiles() {
+    unsafe {
+        let Some(mut v) = Views::new(6) else {
+            return crate::gpu::recomp::runner::skip_test("no reserved buffers");
+        };
+        let _ctrl = v.attach_fake();
+        v.commit(0, 4);
+        let (w0, c0) = (v.w, v.c);
+        let (w1, c1) = (v.w + TILE, v.c + TILE);
+        let (w2, c2) = (v.w + 2 * TILE, v.c + 2 * TILE);
+        let (w3, c3) = (v.w + 3 * TILE, v.c + 3 * TILE);
+
+        // Live view on w0, leaving view on w1, and a gone batch holding both w2 and w3.
+        let _ = v.insert_live_view(w0, c0);
+        let _ = v.insert_live_view(w1, c1);
+        let _ = v.insert_live_view(w2, c2);
+        let _ = v.insert_live_view(w3, c3);
+        v.s.drop_mirror(w2);
+        v.s.drop_mirror(w3);
+        assert_eq!(v.s.flush_views(), 2);
+        let u_gone = v.s.value;
+        assert!(v.s.wait_for(u_gone));
+        v.s.drop_mirror(w1);
+
+        {
+            let pv = v.s.page_views.as_ref().unwrap();
+            assert_eq!(pv.gone.len(), 1);
+            let b = &pv.gone[0];
+            assert_eq!(b.min_w, w2);
+            assert_eq!(b.max_w_end, w3 + TILE);
+            assert!(b.overlaps(w2, w2 + 64));
+            assert!(b.overlaps(w3 + 64, w3 + 128));
+            assert!(!b.overlaps(w0, w2));
+            assert!(!b.overlaps(w3 + TILE, w3 + 2 * TILE));
+        }
+
+        // Disjoint write range outside all active views and gone batches emits zero notes.
+        let disjoint_w = v.w + 5 * TILE;
+        assert!(v.s.collect_view_write_notes(&[(disjoint_w + 0x40, 0x80)], 0).is_empty());
+
+        // Small range (tile-walk branch: merged_tiles <= active_len).
+        let mut small = v.s.collect_view_write_notes(&[(w0 + 0x100, 0x80), (w2 + 0x200, 0x40)], u_gone - 1);
+        small.sort_unstable();
+        assert_eq!(small, vec![(w0 + 0x100, c0 + 0x100, 0x80), (w2 + 0x200, c2 + 0x200, 0x40)]);
+
+        // Large range spanning 16 tiles (adaptive map-walk branch: merged_tiles > active_len).
+        let large_range = [(w0 + 0x80, 16 * TILE)];
+        let mut large = v.s.collect_view_write_notes(&large_range, u_gone - 1);
+        large.sort_unstable();
+        let mut expected = vec![
+            (w0 + 0x80, c0 + 0x80, TILE - 0x80),
+            (w1, c1, TILE),
+            (w2, c2, TILE),
+            (w3, c3, TILE),
+        ];
+        expected.sort_unstable();
+        assert_eq!(large, expected, "large-range adaptive map walk must match exact overlapping views");
+
+        // Partial batch drain updates bounds cleanly via `recompute_bounds`.
+        {
+            let pv = v.s.page_views.as_mut().unwrap();
+            let b = &mut pv.gone[0];
+            b.views.retain(|&(w, _)| w != w3);
+            b.recompute_bounds();
+            assert_eq!(b.min_w, w2);
+            assert_eq!(b.max_w_end, w2 + TILE);
+            assert!(!b.overlaps(w3, w3 + TILE));
+        }
+        assert!(v.s.collect_view_write_notes(&[(w3 + 0x40, 0x40)], u_gone - 1).is_empty());
+
+        // `window_tiles_for_sorted` matches `window_tiles_for` including multiple ranges in one tile.
+        let sorted_ranges = [
+            (w0 + 0x10, 0x40),
+            (w0 + 0x200, 0x80),
+            (w1 + 0xF000, 0x2000),
+            (w3 + 0x100, 0x40),
+        ];
+        assert_eq!(v.s.window_tiles_for_sorted(&sorted_ranges), v.s.window_tiles_for(&sorted_ranges));
+    }
+}

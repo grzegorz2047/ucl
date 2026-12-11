@@ -260,6 +260,7 @@ pub(super) fn publish_hash_updates(mapped: &mut FxHashMap<usize, TileEntry>, upd
             end += 1;
         }
         if let Some(entry) = mapped.get_mut(&tile) {
+            let mut changed = false;
             let mut j = i;
             while j < end {
                 let page = updates[j].at & !(PAGE - 1);
@@ -276,9 +277,13 @@ pub(super) fn publish_hash_updates(mapped: &mut FxHashMap<usize, TileEntry>, upd
                             continue;
                         }
                         slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = update.hash;
+                        changed = true;
                     }
                 }
                 j = page_end;
+            }
+            if changed {
+                entry.bump_sent_rev();
             }
         }
         i = end;
@@ -814,6 +819,7 @@ impl State {
                     entry.sent[(p - t) / PAGE] = None;
                     p += PAGE;
                 }
+                entry.bump_sent_rev();
             }
             pg = tile_end;
         }
@@ -832,6 +838,7 @@ impl State {
             let tile_end = (t + TILE).min(end);
             if let Some(entry) = self.mapped.get_mut(&t) {
                 let cpu = entry.cpu(t);
+                let mut changed = false;
                 let mut p = pg;
                 while p < tile_end {
                     let idx = (p - t) / PAGE;
@@ -843,8 +850,14 @@ impl State {
                         for k in lo..hi {
                             sent[k] = chunk_hash(&bytes[k * CHUNK..(k + 1) * CHUNK]);
                         }
+                        if lo < hi {
+                            changed = true;
+                        }
                     }
                     p += PAGE;
+                }
+                if changed {
+                    entry.bump_sent_rev();
                 }
             }
             pg = tile_end;

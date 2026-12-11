@@ -19,13 +19,13 @@ fn view_worker_wait_policy_matches_all_states() {
         let mut pv = PageViews::new(Box::new(maker));
         pv.stopped = true;
         // Unasked batch while `stopped == true`: `has_active_gone()` treats `gone` as empty.
-        pv.gone.push_back(ViewBatch {
-            views: vec![(0x10000, View { c: 0x20000, at: 0x30000, offset: 0x10000, epoch: 1 })],
-            unmapped: 1,
-            reshown: 0,
-            behind: Behind::new((fence.clone(), 1), None),
-            since: std::time::Instant::now(),
-        });
+        pv.gone.push_back(ViewBatch::new(
+            vec![(0x10000, View { c: 0x20000, at: 0x30000, offset: 0x10000, epoch: 1 })],
+            1,
+            0,
+            Behind::new((fence.clone(), 1), None),
+            std::time::Instant::now(),
+        ));
         assert!(!pv.has_active_gone(), "stopped state with only unasked batches must treat gone as empty");
         assert_eq!(
             view_worker_wait(false, false, false, pv.has_active_gone(), false),

@@ -472,3 +472,157 @@ fn drain_rb_pool_drops_idle_jobs_without_locking_state() {
         drop(leftover);
     }
 }
+
+/// `readback_now_locked_on` releases BOTH `STATE` and `UPLOAD_GATE` across its GPU fence wait,
+/// lands unmodified tiles directly from the pooled `RbJob`, detects a concurrent `sent_rev`
+/// upload conflict on another tile without clobbering newer CPU bytes, and recycles the `RbJob`.
+#[test]
+fn readback_now_releases_state_and_upload_gate_and_handles_sent_rev_conflict() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let (base, mut s) = test_state_with_reserved(2);
+        assert!(!VirtualAlloc(base as *const c_void, 2 * TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
+        s.commit_range(base, 2 * TILE);
+        s.flush_pending();
+        std::ptr::write_bytes(base as *mut u8, 0, 2 * TILE);
+        assert!(s.wait_for(s.value));
+
+        // Seed VRAM directly (bypassing CPU memory / `sent`) with 0xAA in tile 0 and 0xBB in tile 1.
+        let mut up: Option<ID3D12Resource> = None;
+        let mut d = buffer_desc((2 * TILE) as u64);
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        s.dev
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut up,
+            )
+            .expect("upload buffer");
+        let up = up.expect("upload buffer");
+        let mut p: *mut c_void = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).expect("Map");
+        std::ptr::write_bytes(p as *mut u8, 0xAA, TILE);
+        std::ptr::write_bytes((p as *mut u8).add(TILE), 0xBB, TILE);
+        up.Unmap(0, None);
+
+        let alloc: ID3D12CommandAllocator = s.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList =
+            s.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+        let win_res = s.windows[0].1.clone();
+        list.CopyBufferRegion(&win_res, 0, &up, 0, (2 * TILE) as u64);
+        list.Close().expect("close");
+        s.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        assert!(s.signal());
+        assert!(s.wait_for(s.value));
+
+        let state = Arc::new(Mutex::new(Some(s)));
+        struct Cleanup {
+            state: Arc<Mutex<Option<State>>>,
+            base: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut old = self.state.lock().unwrap().take();
+                if let Some(s) = old.as_mut() {
+                    unsafe {
+                        let _ = s.wait_for(s.value);
+                    }
+                }
+                drop(old);
+                unsafe {
+                    let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _cleanup = Cleanup { state: Arc::clone(&state), base };
+
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(true);
+        let hook_ran = AtomicBool::new(false);
+        let state_ref = &state;
+        let hook = || {
+            hook_ran.store(true, Ordering::Release);
+            // Prove `UPLOAD_GATE` is genuinely released during the GPU fence wait.
+            let t0 = std::time::Instant::now();
+            let mut got_gate = false;
+            while t0.elapsed() < std::time::Duration::from_millis(500) {
+                if let Ok(gate_guard) = UPLOAD_GATE.try_lock() {
+                    got_gate = true;
+                    drop(gate_guard);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(got_gate, "UPLOAD_GATE remained held during readback_now GPU wait");
+
+            // Prove `STATE` is genuinely released, then simulate a concurrent upload to tile 1
+            // that bumps `sent_rev` and updates the first 64-byte chunk to 0x77.
+            let mut g = state_ref
+                .try_lock()
+                .expect("STATE remained held during readback_now GPU wait");
+            let s = g.as_mut().unwrap();
+            let rev0 = s.mapped[&base].sent_rev;
+            let rev1 = s.mapped[&(base + TILE)].sent_rev;
+            std::ptr::write_bytes((base + TILE) as *mut u8, 0x77, CHUNK);
+            let step = s.upload_dirty(&[(base + TILE, CHUNK)]);
+            assert!(matches!(step, UploadStep::Done(PreparationOutcome::Ready)));
+            assert!(s.wait_for(s.value));
+            assert_eq!(s.mapped[&base].sent_rev, rev0, "untouched tile 0 must keep its sent_rev");
+            assert_ne!(s.mapped[&(base + TILE)].sent_rev, rev1, "uploaded tile 1 must bump sent_rev");
+        };
+
+        let (excess, pending_prio) =
+            readback_now_locked_on(&state, base, 2 * TILE, &mut uploads, &mut timing, Some(&hook));
+        let _times = timing.finish();
+        drop(uploads.take());
+        drop(excess);
+        apply_pending_priorities(pending_prio);
+
+        assert!(hook_ran.load(Ordering::Acquire), "before_wait hook must run inside released wait");
+        let tile0 = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(tile0.iter().all(|&b| b == 0xAA), "tile 0 must land GPU bytes directly from pooled RbJob");
+
+        let tile1_chunk0 = std::slice::from_raw_parts((base + TILE) as *const u8, CHUNK);
+        assert!(
+            tile1_chunk0.iter().all(|&b| b == 0x77),
+            "tile 1 newer concurrent upload must never be clobbered by older readback bytes"
+        );
+        let tile1_rest = std::slice::from_raw_parts((base + TILE + CHUNK) as *const u8, 192);
+        assert!(
+            tile1_rest.iter().all(|&b| b == 0xBB),
+            "tile 1 untouched chunks must still land via bounded sent_rev conflict fallback"
+        );
+
+        let rb_pool_len = state.lock().unwrap().as_ref().unwrap().readbacks.lock().unwrap().rb_pool.len();
+        assert!(rb_pool_len >= 1, "pooled RbJob must be recycled back to rb_pool");
+    }
+}
+
+/// `push_non_zero_pending_subranges` excludes only pages currently queued in `to_zero` so a
+/// bounded `sent_rev` conflict fallback never reads back stale pre-clear VRAM over a pending clear.
+#[test]
+fn push_non_zero_pending_subranges_skips_only_pending_clear_pages() {
+    let tile = 0x4000_0000usize;
+    let mut to_zero: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+
+    // Empty `to_zero`: fast path keeps the whole range intact.
+    let mut out = Vec::new();
+    push_non_zero_pending_subranges(&to_zero, tile + 0x100, 3 * PAGE, &mut out);
+    assert_eq!(out, vec![(tile + 0x100, 3 * PAGE)]);
+
+    // Pending clear on page 1 splits `[tile, tile + 3 * PAGE)` into pages 0 and 2.
+    to_zero.insert((tile + PAGE, PAGE));
+    out.clear();
+    push_non_zero_pending_subranges(&to_zero, tile, 3 * PAGE, &mut out);
+    assert_eq!(out, vec![(tile, PAGE), (tile + 2 * PAGE, PAGE)]);
+
+    // Whole-tile pending clear omits the entire tile.
+    to_zero.clear();
+    to_zero.insert((tile, TILE));
+    out.clear();
+    push_non_zero_pending_subranges(&to_zero, tile, TILE, &mut out);
+    assert!(out.is_empty());
+}

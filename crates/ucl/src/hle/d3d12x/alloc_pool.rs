@@ -106,11 +106,18 @@ struct LastSubmit {
 struct QueueFence {
     fence: ID3D12Fence,
     next_value: AtomicU64,
+    #[cfg(test)]
+    is_test_fake: bool,
 }
 
 impl QueueFence {
     fn new(fence: ID3D12Fence) -> Self {
-        Self { fence, next_value: AtomicU64::new(0) }
+        Self {
+            fence,
+            next_value: AtomicU64::new(0),
+            #[cfg(test)]
+            is_test_fake: false,
+        }
     }
 }
 
@@ -746,6 +753,85 @@ impl SubmissionReceipt {
     pub(super) fn is_complete(&self) -> bool {
         self.completed_value() >= self.value
     }
+
+    /// Block until this receipt completes (or the device is lost) or `deadline` elapses, using
+    /// `ID3D12Fence::SetEventOnCompletion` instead of sleep-polling.
+    pub(super) fn wait_until(&self, deadline: std::time::Instant) -> bool {
+        if self.is_complete() {
+            return true;
+        }
+        #[cfg(test)]
+        if self.marker.is_test_fake {
+            while !self.is_complete() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            return true;
+        }
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return self.is_complete();
+        };
+        if rem.is_zero() {
+            return self.is_complete();
+        }
+        unsafe {
+            let Ok(ev) = windows::Win32::System::Threading::CreateEventW(None, false, false, None) else {
+                while !self.is_complete() {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(250));
+                }
+                return true;
+            };
+            struct CloseEvent(windows::Win32::Foundation::HANDLE);
+            impl Drop for CloseEvent {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                    }
+                }
+            }
+            let _guard = CloseEvent(ev);
+            if self.marker.fence.SetEventOnCompletion(self.value, ev).is_err() {
+                return self.is_complete();
+            }
+            if self.is_complete() {
+                return true;
+            }
+            let ms = rem.as_millis().clamp(1, u32::MAX as u128) as u32;
+            let _wait_stall = crate::stall::span(crate::stall::StallKind::GpuWait);
+            let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, ms);
+            self.is_complete()
+        }
+    }
+}
+
+/// Wait until every `SubmissionReceipt` in `receipts` completes (or device is lost) before
+/// `deadline`, collapsing multiple receipts on the same queue fence to their highest target value.
+pub(super) fn wait_all_receipts_until(receipts: &[SubmissionReceipt], deadline: std::time::Instant) -> bool {
+    let mut highest: Vec<&SubmissionReceipt> = Vec::new();
+    for r in receipts {
+        if r.is_complete() {
+            continue;
+        }
+        let id = r.fence_identity();
+        if let Some(slot) = highest.iter_mut().find(|cur| cur.fence_identity() == id) {
+            if r.target_value() > slot.target_value() {
+                *slot = r;
+            }
+        } else {
+            highest.push(r);
+        }
+    }
+    for r in highest {
+        if !r.wait_until(deadline) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Best-effort exact queue progress for diagnostics that own no submitted resources. The caller
@@ -784,7 +870,8 @@ pub(super) fn submission_receipt_for_test(completed: u64, value: u64) -> (Submis
     let object = object as *mut Fence;
     let completed = unsafe { &(*object).completed };
     let fence = unsafe { ID3D12Fence::from_raw(object.cast()) };
-    (SubmissionReceipt { marker: Arc::new(QueueFence::new(fence)), value }, completed)
+    let marker = Arc::new(QueueFence { fence, next_value: AtomicU64::new(0), is_test_fake: true });
+    (SubmissionReceipt { marker, value }, completed)
 }
 
 /// Result of a receipt-requesting submission. Once execution begins, failure to mark it cannot

@@ -645,6 +645,7 @@ impl State {
     /// Sorted unique window-tile addresses touched by `ranges`.
     pub(super) fn window_tiles_for(&self, ranges: &[(usize, usize)]) -> Vec<usize> {
         let mut tiles = Vec::new();
+        let mut last_wi: Option<usize> = None;
         for &(a, n) in ranges {
             if n == 0 {
                 continue;
@@ -652,7 +653,7 @@ impl State {
             let end = a.saturating_add(n);
             let mut cur = a & !(TILE - 1);
             while cur < end {
-                if self.window_index(cur).is_some() {
+                if self.window_index_cached(cur, &mut last_wi).is_some() {
                     tiles.push(cur);
                 }
                 let Some(next) = cur.checked_add(TILE) else { break };
@@ -661,6 +662,28 @@ impl State {
         }
         tiles.sort_unstable();
         tiles.dedup();
+        tiles
+    }
+
+    /// Sorted unique window-tile addresses touched by already-sorted, non-overlapping `merged`
+    /// ranges (avoids per-submit sort and dedup).
+    pub(super) fn window_tiles_for_sorted(&self, merged: &[(usize, usize)]) -> Vec<usize> {
+        let mut tiles = Vec::new();
+        let mut last_wi: Option<usize> = None;
+        for &(a, n) in merged {
+            if n == 0 {
+                continue;
+            }
+            let end = a.saturating_add(n);
+            let mut cur = a & !(TILE - 1);
+            while cur < end {
+                if self.window_index_cached(cur, &mut last_wi).is_some() && tiles.last() != Some(&cur) {
+                    tiles.push(cur);
+                }
+                let Some(next) = cur.checked_add(TILE) else { break };
+                cur = next;
+            }
+        }
         tiles
     }
 

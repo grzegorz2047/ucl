@@ -101,8 +101,18 @@ impl PendingWait {
         if self.is_satisfied() {
             return true;
         }
+        let uma = crate::gpu::uma::get();
+        let in_coherent = matches!(self.width, 4 | 8)
+            && uma.is_some_and(|u| u.in_committed_window(self.va as usize, self.width as usize));
         for _ in 0..512 {
             std::hint::spin_loop();
+            if self.is_satisfied() {
+                return true;
+            }
+        }
+        if !in_coherent {
+            // Land any already-finished GPU sparse copy-back before paying a timer sleep.
+            super::super::sparse::settle_readbacks();
             if self.is_satisfied() {
                 return true;
             }
@@ -115,8 +125,10 @@ impl PendingWait {
                 Duration::from_millis(1)
             };
             std::thread::sleep(step);
-            // a value a list wrote into a sparse window reaches this memory with its copy back
-            super::super::sparse::settle_readbacks();
+            if !in_coherent {
+                // a value a list wrote into a sparse window reaches this memory with its copy back
+                super::super::sparse::settle_readbacks();
+            }
             if self.is_satisfied() {
                 return true;
             }
@@ -276,6 +288,11 @@ impl SyncGraph {
 pub(super) static SYNC_GRAPH: Mutex<Option<SyncGraph>> = Mutex::new(None);
 
 pub(super) static ARMED_GPU_WAITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free check for whether any cross-queue `Write64 -> Wait64` GPU wait is currently armed.
+pub(in crate::hle::d3d12x) fn has_armed_gpu_waits() -> bool {
+    ARMED_GPU_WAITS.load(Ordering::Acquire) > 0
+}
 
 /// Remove any `armed_waits` and `submitted_signals` already satisfied on the GPU (or if the device
 /// was removed). Returns the fence's current completed value (or `0` if no fence exists yet).

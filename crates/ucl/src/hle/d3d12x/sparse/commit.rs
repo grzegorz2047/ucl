@@ -113,16 +113,22 @@ pub(super) fn decommit_tiles(
         let tile_end = t.saturating_add(TILE).min(end);
         if let Some(entry) = mapped.get_mut(&t) {
             let mut newly_holed = 0u16;
+            let mut cleared_sent = false;
             let mut p = pg;
             while p < tile_end {
                 let idx = (p - t) / PAGE;
-                entry.sent[idx] = None;
+                if entry.sent[idx].take().is_some() {
+                    cleared_sent = true;
+                }
                 let bit = 1u16 << idx;
                 if entry.holes & bit == 0 {
                     entry.holes |= bit;
                     newly_holed |= bit;
                 }
                 p += PAGE;
+            }
+            if newly_holed != 0 || cleared_sent {
+                entry.bump_sent_rev();
             }
             if newly_holed != 0 && entry.src != 0 {
                 entry.gen = next_gen();
@@ -558,16 +564,23 @@ impl State {
             let t = pg & !(TILE - 1);
             let tile_end = t.saturating_add(TILE).min(end);
             if let Some(entry) = self.mapped.get_mut(&t) {
+                let mut holes_cleared = false;
                 let mut p = pg;
                 while p < tile_end {
                     let bit = 1u16 << ((p - t) / PAGE);
-                    entry.holes &= !bit;
+                    if entry.holes & bit != 0 {
+                        entry.holes &= !bit;
+                        holes_cleared = true;
+                    }
                     if writable {
                         entry.not_rw &= !bit;
                     } else {
                         entry.not_rw |= bit;
                     }
                     p += PAGE;
+                }
+                if holes_cleared {
+                    entry.bump_sent_rev();
                 }
             }
             if tile_end <= pg {

@@ -1055,3 +1055,161 @@ fn srv_rewrite_exponential_backoff_and_present_frame_end_drain() {
         Duration::ZERO
     );
 }
+
+#[test]
+fn present_drain_backoff_and_prune_untracked_pending_rewrites() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    // 1. PresentX drain exponential backoff (`2 s -> 4 s -> 8 s`, capped at 8 s).
+    assert_eq!(effective_present_drain_cooldown(0), Duration::from_millis(2000));
+    assert_eq!(effective_present_drain_cooldown(1), Duration::from_millis(4000));
+    assert_eq!(effective_present_drain_cooldown(2), Duration::from_millis(8000));
+    assert_eq!(effective_present_drain_cooldown(5), Duration::from_millis(8000));
+
+    let t0 = Instant::now();
+    let mut state = EscalateBackoff::default();
+    let aged = Some(Duration::from_millis(DEFAULT_PRESENT_REWRITE_ESCALATE_MS));
+    assert_eq!(
+        select_present_rewrite_wait_limit_with_backoff(t0, Some(Duration::from_millis(500)), false, DEFAULT_REWRITE_ESCALATE_MS, &mut state),
+        Duration::ZERO
+    );
+    assert_eq!(
+        select_present_rewrite_wait_limit_with_backoff(t0, aged, false, DEFAULT_REWRITE_ESCALATE_MS, &mut state),
+        PRESENT_REWRITE_WAIT
+    );
+    state.consecutive_timeouts = 1;
+    assert_eq!(
+        select_present_rewrite_wait_limit_with_backoff(t0 + Duration::from_millis(2000), aged, false, DEFAULT_REWRITE_ESCALATE_MS, &mut state),
+        Duration::ZERO
+    );
+    let t1 = t0 + Duration::from_millis(4000);
+    assert_eq!(
+        select_present_rewrite_wait_limit_with_backoff(t1, aged, false, DEFAULT_REWRITE_ESCALATE_MS, &mut state),
+        PRESENT_REWRITE_WAIT
+    );
+    state.consecutive_timeouts = 0;
+    assert_eq!(
+        select_present_rewrite_wait_limit_with_backoff(t1 + Duration::from_millis(2000), aged, false, DEFAULT_REWRITE_ESCALATE_MS, &mut state),
+        PRESENT_REWRITE_WAIT
+    );
+    assert_eq!(
+        select_present_rewrite_wait_limit_with_backoff(t1 + Duration::from_secs(10), aged, false, 0, &mut state),
+        Duration::ZERO
+    );
+    assert_eq!(
+        select_present_rewrite_wait_limit_with_backoff(t1, None, true, DEFAULT_REWRITE_ESCALATE_MS, &mut state),
+        FULL_REWRITE_WAIT
+    );
+
+    // 2. Pruning dead and aged-untracked entries in `PENDING_DEFERRED_REWRITES` without GPU wait.
+    let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let res_dead = 0x710C_0101usize;
+    let res_untracked_old = 0x710C_0102usize;
+    let res_untracked_fresh = 0x710C_0103usize;
+    let res_tracked_old = 0x710C_0104usize;
+    let test_slot = SrvSlot { heap_generation: 9901, slot: 7 };
+
+    struct Cleanup {
+        keys: [usize; 4],
+        slot: SrvSlot,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(m) = DEFERRED.lock().unwrap().as_mut() {
+                for &k in &self.keys {
+                    if m.remove(&k).is_some() {
+                        DEFERRED_LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if let Some(t) = TRACKED_SRVS.lock().unwrap().as_mut() {
+                t.remove_slot(&self.slot);
+            }
+            if let Some(p) = PENDING_DEFERRED_REWRITES.lock().unwrap().as_mut() {
+                for &k in &self.keys {
+                    p.remove(&k);
+                }
+                if p.is_empty() {
+                    PENDING_DEFERRED_REWRITES_ANY.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup {
+        keys: [res_dead, res_untracked_old, res_untracked_fresh, res_tracked_old],
+        slot: test_slot,
+    };
+
+    let make_entry = || DeferredEntry {
+        dev_key: 0x710C,
+        va: 0x1000_0000,
+        desc: D3D12_RESOURCE_DESC::default(),
+        initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        console_bytes: Some(64 << 10),
+        placeholder_array: 1,
+        prefer_committed: false,
+        is_castable_alias: false,
+        deferred_bytes: 64 << 10,
+        committed_bytes: 0,
+        materialized: None,
+        materialized_reserved: false,
+        materialized_l0: false,
+        texels: None,
+        touch_mask: 0,
+        min_srv_mip: None,
+        whole_upload_due: false,
+    };
+    {
+        let mut d = DEFERRED.lock().unwrap();
+        let m = d.get_or_insert_with(HashMap::new);
+        for k in [res_untracked_old, res_untracked_fresh, res_tracked_old] {
+            m.insert(k, make_entry());
+            DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    {
+        let mut t = TRACKED_SRVS.lock().unwrap();
+        t.get_or_insert_with(TrackedSrvs::default).write(
+            test_slot,
+            Some(TrackedSrv {
+                generation: 0,
+                device: 1,
+                resource: res_tracked_old,
+                pc_srv: 0x500,
+                shared_srv: 0x501,
+                index: 5,
+                desc: None,
+                words: [0; 8],
+            }),
+        );
+    }
+
+    let now = Instant::now();
+    {
+        let mut p = PENDING_DEFERRED_REWRITES.lock().unwrap();
+        let m = p.get_or_insert_with(HashMap::new);
+        m.insert(res_dead, now - Duration::from_millis(10));
+        m.insert(res_untracked_old, now - Duration::from_millis(200));
+        m.insert(res_untracked_fresh, now);
+        m.insert(res_tracked_old, now - Duration::from_millis(500));
+        PENDING_DEFERRED_REWRITES_ANY.store(true, Ordering::Release);
+    }
+
+    let oldest = prune_pending_deferred_rewrites_and_oldest(now).expect("tracked + fresh entries must remain");
+    assert!(oldest >= Duration::from_millis(500), "oldest remaining age must reflect res_tracked_old");
+    {
+        let p = PENDING_DEFERRED_REWRITES.lock().unwrap();
+        let m = p.as_ref().unwrap();
+        assert!(!m.contains_key(&res_dead), "dead deferred entry must be pruned");
+        assert!(!m.contains_key(&res_untracked_old), "aged entry with 0 tracked SRVs must be pruned");
+        assert!(m.contains_key(&res_untracked_fresh), "fresh entry inside grace window must be kept");
+        assert!(m.contains_key(&res_tracked_old), "aged entry with live tracked SRV must be kept");
+    }
+
+    // Once the last tracked SRV is cleared and the fresh entry passes grace, pruning empties the map.
+    TRACKED_SRVS.lock().unwrap().as_mut().unwrap().remove_slot(&test_slot);
+    let later = now + Duration::from_millis(200);
+    assert!(prune_pending_deferred_rewrites_and_oldest(later).is_none());
+    assert!(!PENDING_DEFERRED_REWRITES_ANY.load(Ordering::Acquire));
+}

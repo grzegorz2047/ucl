@@ -884,6 +884,7 @@ impl State {
             Some(e) if whole => {
                 e.src = to;
                 e.holes = 0;
+                e.bump_sent_rev();
             }
             Some(_) => {
                 self.park(w);
@@ -1081,11 +1082,14 @@ impl State {
                     self.counts.rechecks += bits.count_ones() as u64;
                     let committed = bits & !h;
                     if let Some(e) = self.mapped.get_mut(&w) {
-                        e.holes &= !committed;
-                        for i in 0..PAGES_PER_TILE {
-                            if committed & (1u16 << i) != 0 {
-                                e.sent[i] = None;
+                        if committed != 0 {
+                            e.holes &= !committed;
+                            for i in 0..PAGES_PER_TILE {
+                                if committed & (1u16 << i) != 0 {
+                                    e.sent[i] = None;
+                                }
                             }
+                            e.bump_sent_rev();
                         }
                     }
                 }

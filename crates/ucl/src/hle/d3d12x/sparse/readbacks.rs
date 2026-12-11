@@ -297,6 +297,7 @@ enum ReadyJob {
     Rb(RbJob),
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct RbChunk {
     pub(super) win: usize,
     pub(super) va: usize,
@@ -420,8 +421,11 @@ impl State {
                     let source = std::slice::from_raw_parts(p.add(src_off), step);
                     let page = std::slice::from_raw_parts_mut((here + (pg - t)) as *mut u8, PAGE);
                     let wrote = land_page(&mut entry.sent[idx], page, at - pg, source, gpu_written);
-                    if wrote && self.own_pages.len() < OWN_PAGES_MAX && super::super::look_stats::deep() {
-                        self.own_pages.push(here + (pg - t));
+                    if wrote {
+                        entry.bump_sent_rev();
+                        if self.own_pages.len() < OWN_PAGES_MAX && super::super::look_stats::deep() {
+                            self.own_pages.push(here + (pg - t));
+                        }
                     }
                 }
             } else if note_dropped {
@@ -716,6 +720,8 @@ impl State {
         let mut pending: Vec<(usize, usize, usize, u32)> = Vec::new(); // (va, rb_off, chunk, gen of its tile)
         let mut used = 0usize;
         let mut open = false;
+        let mut cur_copy: Option<(usize, usize, usize, usize)> = None; // coalesced (wi, va, off, len)
+        let mut last_wi: Option<usize> = None;
         let flush_and_copy = |s: &mut State, open: &mut bool, pending: &mut Vec<(usize, usize, usize, u32)>, used: &mut usize, p: *mut u8| -> bool {
             if *open {
                 *open = false;
@@ -724,8 +730,9 @@ impl State {
                 if super::super::sparse_submit_ring::on() {
                     // (before the execute, as `submit_slot`'s: the ranges it reads)
                     let mut tally = super::super::sparse_submit_ring::Tally::default();
+                    let mut tally_wi: Option<usize> = None;
                     for &(va, _, len, _) in pending.iter() {
-                        if let Some(wi) = s.window_index(va) {
+                        if let Some(wi) = s.window_index_cached(va, &mut tally_wi) {
                             tally.copy(s.windows[wi].0, va, len);
                         }
                     }
@@ -758,8 +765,9 @@ impl State {
             while done < n {
                 let cur = a + done;
                 let tile = cur & !(TILE - 1);
-                let Some(wi) = self.window_index(cur) else { break };
+                let Some(wi) = self.window_index_cached(cur, &mut last_wi) else { break };
                 let b = self.windows[wi].0;
+                let win_len = self.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
                 let to_tile_end = (tile + TILE) - cur;
                 // (a tile with no video memory has nothing to copy back: the GPU's writes there went
                 // nowhere, and a tile it got now would hold what another address left in it)
@@ -777,11 +785,15 @@ impl State {
                     continue;
                 }
                 if used == READBACK_STAGING {
+                    if let Some((cwi, cva, coff, clen)) = cur_copy.take() {
+                        let cbase = self.windows[cwi].0;
+                        self.rb_list.CopyBufferRegion(&rb, coff as u64, &self.windows[cwi].1, (cva - cbase) as u64, clen as u64);
+                    }
                     if !flush_and_copy(self, &mut open, &mut pending, &mut used, p) {
                         return excess;
                     }
                 }
-                let to_win_end = (b + crate::gpu::uma::WINDOW) - cur;
+                let to_win_end = (b + win_len) - cur;
                 let chunk = (n - done).min(READBACK_STAGING - used).min(to_tile_end).min(to_win_end);
                 if !open {
                     if !self.wait_for(self.rb_last_fence)
@@ -792,11 +804,26 @@ impl State {
                     }
                     open = true;
                 }
-                self.rb_list.CopyBufferRegion(&rb, used as u64, &self.windows[wi].1, (cur - b) as u64, chunk as u64);
+                match cur_copy {
+                    Some((cwi, cva, coff, clen)) if cwi == wi && cva + clen == cur && coff + clen == used => {
+                        cur_copy = Some((cwi, cva, coff, clen + chunk));
+                    }
+                    prev => {
+                        if let Some((cwi, cva, coff, clen)) = prev {
+                            let cbase = self.windows[cwi].0;
+                            self.rb_list.CopyBufferRegion(&rb, coff as u64, &self.windows[cwi].1, (cva - cbase) as u64, clen as u64);
+                        }
+                        cur_copy = Some((wi, cur, used, chunk));
+                    }
+                }
                 pending.push((cur, used, chunk, gen));
                 used += chunk;
                 done += chunk;
             }
+        }
+        if let Some((cwi, cva, coff, clen)) = cur_copy.take() {
+            let cbase = self.windows[cwi].0;
+            self.rb_list.CopyBufferRegion(&rb, coff as u64, &self.windows[cwi].1, (cva - cbase) as u64, clen as u64);
         }
         if open {
             let _ = flush_and_copy(self, &mut open, &mut pending, &mut used, p);
@@ -1028,11 +1055,24 @@ pub(super) unsafe fn submit_async_readback_inner(
             let _ = job.alloc.Reset();
             let _ = super::super::submit_markers::reset_ucl_list(&sub.dev, &job.list, &job.alloc, "sparse-imm-rb");
             let mut off = 0usize;
-            for c in batch {
-                let (base, ref res) = windows[c.win];
-                job.list.CopyBufferRegion(&job.buf, off as u64, res, (c.va - base) as u64, c.len as u64);
-                job.copies.push((c.va, off, c.len, c.gen));
-                off += c.len;
+            let mut ci = 0usize;
+            while ci < batch.len() {
+                let first = batch[ci];
+                let first_off = off;
+                let mut run_len = first.len;
+                job.copies.push((first.va, off, first.len, first.gen));
+                off += first.len;
+                let mut cj = ci + 1;
+                while cj < batch.len() && batch[cj].win == first.win && batch[cj].va == first.va + run_len {
+                    let c = batch[cj];
+                    job.copies.push((c.va, off, c.len, c.gen));
+                    run_len += c.len;
+                    off += c.len;
+                    cj += 1;
+                }
+                let (base, ref res) = windows[first.win];
+                job.list.CopyBufferRegion(&job.buf, first_off as u64, res, (first.va - base) as u64, run_len as u64);
+                ci = cj;
             }
             // (the PC slot in the queue's ordered turn, `real::native_queue_execute`)
             #[cfg(test)]
@@ -1116,16 +1156,13 @@ pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State
     // across `ExecuteCommandLists` and `readback_after_execute`, so no concurrent wait on `queue`
     // can advance `RAN_BEHIND` in between.
     let ran_behind_entry = ran_behind_for(queue.as_raw() as usize);
-    // (the `STATE` stage takes the upload gate first, as every uploader does: its rare synchronous
-    // copy back uses the upload ring; the recording of an async copy back goes on outside both)
-    let measure = is_global && super::super::memory_report::enabled();
-    let (mut uploads, timing) = if is_global {
-        let (guard, timing) = UploadGateTiming::acquire(measure);
-        (guard, Some(timing))
-    } else {
-        (None, None)
-    };
-    let (plan, excess) = {
+    let queue_held = super::super::deferred_queue::is_queue_held(queue.as_raw() as usize);
+    // Fast path: async readback preparation (`s.rbq.is_some() || queue_held`) never touches the
+    // upload ring, slots, or `s.queue`, so it only takes `STATE` and never contends on
+    // `UPLOAD_GATE`. Only the rare synchronous `rbq.is_none()` fallback drops `STATE` and
+    // re-acquires in strict `UPLOAD_GATE -> STATE` order.
+    let mut need_sync_gate = false;
+    let (mut plan, mut excess) = {
         let t0 = (is_global && super::super::look_stats::deep()).then(std::time::Instant::now);
         let mut g = if is_global { lock_for_submit() } else { state_lock.lock().unwrap() };
         let _held = is_global.then(|| holding(Holder::After));
@@ -1133,15 +1170,42 @@ pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State
             HELD.add(HELD_AFTER_WAIT, t0.elapsed().as_micros() as u64);
         }
         let Some(s) = g.as_mut() else { return };
-        let (ran_behind, ran_link_epoch) = ran_behind_entry
-            .filter(|&(gen, _, _)| gen == s.generation)
-            .map_or((0, 0), |(_, v, epoch)| (v, epoch));
-        s.prepare_after_execute(queue, ranges, imms, ran_behind, ran_link_epoch)
+        if is_global && s.rbq.is_none() && !queue_held {
+            need_sync_gate = true;
+            (None, Vec::new())
+        } else {
+            let (ran_behind, ran_link_epoch) = ran_behind_entry
+                .filter(|&(gen, _, _)| gen == s.generation)
+                .map_or((0, 0), |(_, v, epoch)| (v, epoch));
+            s.prepare_after_execute(queue, ranges, imms, ran_behind, ran_link_epoch)
+        }
     };
-    let times = timing.map(UploadGateTiming::finish);
-    drop(uploads.take());
-    if let Some(times) = times.filter(|_| measure) {
-        note_readback_gate(times);
+    if need_sync_gate {
+        let measure = super::super::memory_report::enabled();
+        let (mut uploads, timing) = UploadGateTiming::acquire(measure);
+        let (sync_plan, sync_excess) = {
+            let t0 = super::super::look_stats::deep().then(std::time::Instant::now);
+            let mut g = lock_for_submit();
+            let _held = holding(Holder::After);
+            if let Some(t0) = t0 {
+                HELD.add(HELD_AFTER_WAIT, t0.elapsed().as_micros() as u64);
+            }
+            if let Some(s) = g.as_mut() {
+                let (ran_behind, ran_link_epoch) = ran_behind_entry
+                    .filter(|&(gen, _, _)| gen == s.generation)
+                    .map_or((0, 0), |(_, v, epoch)| (v, epoch));
+                s.prepare_after_execute(queue, ranges, imms, ran_behind, ran_link_epoch)
+            } else {
+                (None, Vec::new())
+            }
+        };
+        let times = timing.finish();
+        drop(uploads.take());
+        if measure {
+            note_readback_gate(times);
+        }
+        plan = sync_plan;
+        excess = sync_excess;
     }
     drop(excess);
     if let Some(plan) = plan {
@@ -1300,43 +1364,61 @@ impl State {
         ran_link_epoch: u64,
     ) -> (Option<AsyncReadbackPlan>, Vec<RbJob>) {
         let s = self;
-        let mut filtered: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, n)| n > 0 && s.window_index(a).is_some()).collect();
+        let mut last_wi: Option<usize> = None;
+        let mut filtered: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for &(a, n) in ranges {
+            if n > 0 && s.window_index_cached(a, &mut last_wi).is_some() {
+                filtered.push((a, n));
+            }
+        }
+        let merge_ranges = |raw: &mut Vec<(usize, usize)>| -> Vec<(usize, usize)> {
+            raw.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+            for &(a, n) in raw.iter() {
+                match out.last_mut() {
+                    Some(last) if a <= last.0.saturating_add(last.1) => {
+                        let end = last.0.saturating_add(last.1).max(a.saturating_add(n));
+                        last.1 = end - last.0;
+                    }
+                    _ => out.push((a, n)),
+                }
+            }
+            out
+        };
+        let mut merged = merge_ranges(&mut filtered);
         // Immediates are stored by UCL when the lists are done. One that another write of these
         // lists overlaps comes back with the copy when that copy actually runs, and falls back to
         // `imm` if the copy is skipped (no entry, LAZY, or `ran_behind < not_before`). Without an
         // async readback queue, all immediates go through the synchronous copy path.
         let mut pending_imm: Vec<(bool, usize, u64, u8)> = Vec::new();
+        let mut imm_ranges: Vec<(usize, usize)> = Vec::new();
         let mut has_overlap_imm = false;
         let queue_held = super::super::deferred_queue::is_queue_held(queue.as_raw() as usize);
         let use_async_rb = s.rbq.is_some() || queue_held;
         for &(a, v, n) in imms {
             let len = (n & 0x7f) as usize;
-            if len == 0 || s.window_index(a).is_none() {
+            if len == 0 || s.window_index_cached(a, &mut last_wi).is_none() {
                 continue;
             }
             if !use_async_rb {
-                filtered.push((a, len));
-            } else if ranges.iter().any(|&(ra, rn)| rn > 0 && a < ra + rn && ra < a + len) {
-                filtered.push((a, len));
-                pending_imm.push((true, a, v, n));
-                has_overlap_imm = true;
+                imm_ranges.push((a, len));
             } else {
-                pending_imm.push((false, a, v, n));
-            }
-        }
-        if filtered.is_empty() && pending_imm.is_empty() {
-            return (None, Vec::new());
-        }
-        filtered.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(filtered.len());
-        for (a, n) in filtered {
-            match merged.last_mut() {
-                Some(last) if a <= last.0.saturating_add(last.1) => {
-                    let end = (last.0 + last.1).max(a + n);
-                    last.1 = end - last.0;
+                let k = merged.partition_point(|&(ra, rn)| ra.saturating_add(rn) <= a);
+                if merged.get(k).is_some_and(|&(ra, _)| ra < a.saturating_add(len)) {
+                    imm_ranges.push((a, len));
+                    pending_imm.push((true, a, v, n));
+                    has_overlap_imm = true;
+                } else {
+                    pending_imm.push((false, a, v, n));
                 }
-                _ => merged.push((a, n)),
             }
+        }
+        if !imm_ranges.is_empty() {
+            merged.extend(imm_ranges);
+            merged = merge_ranges(&mut merged);
+        }
+        if merged.is_empty() && pending_imm.is_empty() {
+            return (None, Vec::new());
         }
         // Collect page-view write notices BEFORE deciding pool-tile copies (independently of
         // `mapped` or `ran_behind < not_before`), so a submit that wrote into a view later
@@ -1344,7 +1426,17 @@ impl State {
         let notes = s.collect_view_write_notes(&merged, ran_behind);
         if use_async_rb {
             let mut windows: Vec<(usize, ID3D12Resource)> = Vec::new();
-            let mut win_slot: Vec<usize> = vec![usize::MAX; s.windows.len()];
+            let mut win_slot_inline = [usize::MAX; 16];
+            let mut win_slot_heap: Vec<usize> = if s.windows.len() > win_slot_inline.len() {
+                vec![usize::MAX; s.windows.len()]
+            } else {
+                Vec::new()
+            };
+            let win_slot: &mut [usize] = if win_slot_heap.is_empty() {
+                &mut win_slot_inline[..s.windows.len()]
+            } else {
+                &mut win_slot_heap[..]
+            };
             let mut batches: Vec<Vec<RbChunk>> = Vec::new();
             let mut copied_tiles: FxHashSet<usize> = FxHashSet::default();
             let mut used = 0usize;
@@ -1353,7 +1445,7 @@ impl State {
                 while at < n {
                     let cur = a + at;
                     let tile = cur & !(TILE - 1);
-                    let Some(wi) = s.window_index(cur) else { break };
+                    let Some(wi) = s.window_index_cached(cur, &mut last_wi) else { break };
                     let to_tile_end = (tile + TILE) - cur;
                     // (a tile with no video memory has nothing to copy back, like one not mapped)
                     let Some((gen, not_before, is_view)) = s.mapped.get(&tile).filter(|e| e.pool != LAZY).map(|e| (e.gen, e.not_before, e.src != 0)) else {
@@ -1381,7 +1473,8 @@ impl State {
                         win_slot[wi] = idx;
                         idx
                     };
-                    let to_win_end = (s.windows[wi].0 + crate::gpu::uma::WINDOW) - cur;
+                    let win_len = s.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
+                    let to_win_end = (s.windows[wi].0 + win_len) - cur;
                     let chunk = (n - at).min(READBACK_STAGING - used).min(to_tile_end).min(to_win_end);
                     batches.last_mut().expect("batch").push(RbChunk { win: lwi, va: cur, len: chunk, gen });
                     if has_overlap_imm {
@@ -1419,12 +1512,14 @@ impl State {
                 imm.push((a, v, n, gen, link, in_pool, cur_epoch));
             }
             let write_tiles = if s.page_views.is_some() {
-                s.window_tiles_for(&merged)
+                s.window_tiles_for_sorted(&merged)
             } else {
                 Vec::new()
             };
             let extra_write_tiles: Vec<usize> = if write_tiles.is_empty() {
                 Vec::new()
+            } else if notes.is_empty() && batches.is_empty() {
+                write_tiles.clone()
             } else {
                 let mut covered: FxHashSet<usize> = FxHashSet::default();
                 for &(w_va, _, _) in &notes {
@@ -1519,15 +1614,107 @@ pub unsafe fn readback_now(va: usize, len: usize) {
     }
 }
 
+/// `UCL_SPARSE_SYNC_READBACK_HOLD=1`: keep `STATE` and `UPLOAD_GATE` held across direct
+/// `readback_now` GPU fence waits (opt-out switch for comparison/debugging).
+fn sync_readback_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_SPARSE_SYNC_READBACK_HOLD").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[derive(Clone, Copy)]
+struct DirectRbChunk {
+    win: usize,
+    win_base: usize,
+    va: usize,
+    off: usize,
+    len: usize,
+    gen: u32,
+    pool: (u32, u32),
+    sent_rev: u32,
+}
+
+fn recycle_rb_job(readbacks: &SharedReadbacks, mut job: RbJob, excess: &mut Vec<RbJob>) {
+    job.copies.clear();
+    let old_fences = job.fences.take();
+    job.rb_v = 0;
+    job.done_v = 0;
+    job.seq = 0;
+    job.ran_link_epoch = 0;
+    {
+        let mut rq = readbacks.lock().unwrap();
+        if rq.rb_pool.len() < 32 {
+            rq.rb_pool.push(job);
+        } else {
+            excess.push(job);
+        }
+    }
+    drop(old_fences);
+}
+
+/// Append all sub-ranges of `[va, va + len)` (inside one 64 KiB tile) that do not overlap a
+/// pending `to_zero` clear, so a bounded conflict fallback never reads back stale pre-clear VRAM.
+fn push_non_zero_pending_subranges(
+    to_zero: &BTreeSet<(usize, usize)>,
+    va: usize,
+    len: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let tile = va & !(TILE - 1);
+    if to_zero.range((tile, 0)..(tile + TILE, 0)).next().is_none() {
+        out.push((va, len));
+        return;
+    }
+    let end = va + len;
+    let mut at = va;
+    while at < end {
+        let pg = at & !(PAGE - 1);
+        let step = (pg + PAGE).min(end) - at;
+        let pending_zero = to_zero
+            .range((tile, 0)..(tile + TILE, 0))
+            .any(|&(za, zn)| za < at + step && at < za.saturating_add(zn));
+        if !pending_zero {
+            if let Some(last) = out.last_mut().filter(|last| last.0 + last.1 == at) {
+                last.1 += step;
+            } else {
+                out.push((at, step));
+            }
+        }
+        at += step;
+    }
+}
+
+#[cfg(test)]
+pub(super) type BeforeReadbackWaitHook<'a> = &'a dyn Fn();
+
 /// `readback_now` with the upload gate held. Returns any excess recycled `RbJob`s and newly
 /// allocated sparse pool heaps awaiting unlocked `SetResidencyPriority` for the caller to process
 /// outside `STATE`, `UPLOAD_GATE`, and `UPLOAD_STATE_LIFETIME`.
 pub(super) unsafe fn readback_now_locked(
     va: usize, len: usize, uploads: &mut Option<UploadGuard>, timing: &mut UploadGateTiming,
 ) -> (Vec<RbJob>, Option<(ID3D12Device, Vec<ID3D12Heap>)>) {
+    readback_now_locked_on(
+        &STATE,
+        va,
+        len,
+        uploads,
+        timing,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(super) unsafe fn readback_now_locked_on(
+    state_lock: &Mutex<Option<State>>,
+    va: usize,
+    len: usize,
+    uploads: &mut Option<UploadGuard>,
+    timing: &mut UploadGateTiming,
+    #[cfg(test)] before_wait: Option<BeforeReadbackWaitHook<'_>>,
+) -> (Vec<RbJob>, Option<(ID3D12Device, Vec<ID3D12Heap>)>) {
+    let is_global = std::ptr::eq(state_lock, &STATE);
     'prepare: loop {
-    let mut g = lock_state();
-    let held = holding(Holder::CpuRead);
+    let mut g = if is_global { lock_state() } else { state_lock.lock().unwrap() };
+    let held = is_global.then(|| holding(Holder::CpuRead));
     let Some(s) = g.as_mut() else { return (Vec::new(), None) };
     if s.window_index(va).is_none() {
         return (Vec::new(), None);
@@ -1600,11 +1787,211 @@ pub(super) unsafe fn readback_now_locked(
             }
         }
     }
+    if sync_readback_hold() {
+        // Opt-out path: keep STATE and UPLOAD_GATE held across synchronous copy-back.
+        let excess = s.finish_readback_now(va, len);
+        let pending_prio = s.take_pending_priority_heaps();
+        return (excess, pending_prio);
+    }
     // (the range is what the CPU reads, not what the GPU wrote: a changed chunk keeps its bytes;
     // notify any page views in range so `title_textures::KNOWN` observes direct GPU writes)
-    let excess = s.finish_readback_now(va, len);
-    let pending_prio = s.take_pending_priority_heaps();
-    return (excess, pending_prio);
+    s.notify_views_in_range(va, len);
+    s.flush_pending();
+    let mut excess = s.land_finished_readbacks();
+    let mut done = 0usize;
+    let mut batch_guard = Some((g, held));
+    while done < len {
+        let (mut g, held) = batch_guard.take().unwrap_or_else(|| {
+            let g = if is_global { lock_state() } else { state_lock.lock().unwrap() };
+            let held = is_global.then(|| holding(Holder::CpuRead));
+            (g, held)
+        });
+        let Some(s) = g.as_mut() else {
+            return (excess, None);
+        };
+        if done > 0 {
+            s.flush_pending();
+            excess.extend(s.land_finished_readbacks());
+        }
+        let batch_start_done = done;
+        let mut chunks: Vec<DirectRbChunk> = Vec::new();
+        let mut used = 0usize;
+        let mut last_wi: Option<usize> = None;
+        while done < len && used < READBACK_STAGING {
+            let cur = va + done;
+            let tile = cur & !(TILE - 1);
+            let Some(wi) = s.window_index_cached(cur, &mut last_wi) else {
+                done = len;
+                break;
+            };
+            let b = s.windows[wi].0;
+            let win_len = s.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
+            let to_tile_end = (tile + TILE) - cur;
+            let Some(entry) = s.mapped.get(&tile).filter(|e| e.pool != LAZY) else {
+                done += (len - done).min(to_tile_end);
+                continue;
+            };
+            let to_win_end = (b + win_len) - cur;
+            let chunk = (len - done).min(READBACK_STAGING - used).min(to_tile_end).min(to_win_end);
+            chunks.push(DirectRbChunk {
+                win: wi,
+                win_base: b,
+                va: cur,
+                off: used,
+                len: chunk,
+                gen: entry.gen,
+                pool: entry.pool,
+                sent_rev: entry.sent_rev,
+            });
+            used += chunk;
+            done += chunk;
+        }
+        if chunks.is_empty() {
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        }
+        let Some(job) = take_or_alloc_rb_job(&s.dev, &s.readbacks, used, D3D12_COMMAND_LIST_TYPE_DIRECT) else {
+            excess.extend(s.readback_ranges(&[(va + batch_start_done, len - batch_start_done)], false));
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        };
+        if job.alloc.Reset().is_err()
+            || super::super::submit_markers::reset_ucl_list(&s.dev, &job.list, &job.alloc, "sparse-readback").is_err()
+        {
+            recycle_rb_job(&s.readbacks, job, &mut excess);
+            excess.extend(s.readback_ranges(&[(va + batch_start_done, len - batch_start_done)], false));
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        }
+        // Coalesce contiguous same-window chunks into single CopyBufferRegion commands while
+        // keeping per-tile revision metadata in `chunks` for exact validation on land.
+        let mut ci = 0usize;
+        while ci < chunks.len() {
+            let first = chunks[ci];
+            let mut run_len = first.len;
+            let mut cj = ci + 1;
+            while cj < chunks.len()
+                && chunks[cj].win == first.win
+                && chunks[cj].va == first.va + run_len
+                && chunks[cj].off == first.off + run_len
+            {
+                run_len += chunks[cj].len;
+                cj += 1;
+            }
+            job.list.CopyBufferRegion(
+                &job.buf,
+                first.off as u64,
+                &s.windows[first.win].1,
+                (first.va - first.win_base) as u64,
+                run_len as u64,
+            );
+            ci = cj;
+        }
+        let list = match super::super::submit_markers::close_ucl_list(&job.list, super::super::submit_markers::OpKind::Copy) {
+            Ok(()) => job.list.cast::<ID3D12CommandList>().ok(),
+            Err(_) => None,
+        };
+        let Some(list) = list else {
+            recycle_rb_job(&s.readbacks, job, &mut excess);
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        };
+        if super::super::sparse_submit_ring::on() {
+            let mut tally = super::super::sparse_submit_ring::Tally::default();
+            for c in &chunks {
+                tally.copy(c.win_base, c.va, c.len);
+            }
+            s.note_list(super::super::sparse_submit_ring::Kind::Readback, super::super::sparse_submit_ring::NO_SLOT, &mut tally, s.value + 1);
+        }
+        super::super::title_textures::own_work(|| {
+            super::super::real::native_queue_execute(&s.queue, &list);
+        });
+        if !s.signal() {
+            // The command list was already submitted without a completion fence; never free or
+            // recycle its allocator or staging buffer while the GPU may still access them.
+            std::mem::forget(job);
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        }
+        let v_copy = s.value;
+        let gen_state = s.generation;
+        let fence = s.fence.clone();
+        let dev = s.dev.clone();
+        let readbacks = Arc::clone(&s.readbacks);
+        let pending_prio = s.take_pending_priority_heaps();
+        // Release both `STATE` and `UPLOAD_GATE` across the GPU fence wait. Because `s.value` was
+        // already incremented after submitting our copy on `s.queue`, any concurrent submission
+        // orders behind `v_copy`, and per-tile `(gen, pool, not_before, sent_rev)` checks prevent
+        // ABA/clobbering on reacquire.
+        drop(held);
+        drop(g);
+        let wait_res = timing.with_released(uploads, || {
+            apply_pending_priorities(pending_prio);
+            #[cfg(test)]
+            if let Some(hook) = before_wait {
+                hook();
+            }
+            crate::gpu::fence::wait(&fence, v_copy, &dev, None, 5000)
+        });
+        let completed = match wait_res {
+            Ok(()) => true,
+            Err(crate::gpu::fence::FenceError::Timeout(ms)) => {
+                let done_v = super::super::real::fence_completed(&fence);
+                if done_v >= v_copy && done_v != u64::MAX {
+                    true
+                } else {
+                    crate::xlog_warn!("sparse: direct readback fence {v_copy} still pending after {ms} ms (at {done_v})");
+                    false
+                }
+            }
+            Err(e) => {
+                crate::xlog_warn!("sparse: direct readback fence {v_copy} failed: {e}");
+                false
+            }
+        };
+        if !completed {
+            std::mem::forget(job);
+            return (excess, None);
+        }
+        let mut g = if is_global { lock_state() } else { state_lock.lock().unwrap() };
+        let held = is_global.then(|| holding(Holder::CpuRead));
+        let Some(s) = g.as_mut() else {
+            recycle_rb_job(&readbacks, job, &mut excess);
+            return (excess, None);
+        };
+        if s.generation != gen_state || s.fence.as_raw() != fence.as_raw() {
+            recycle_rb_job(&readbacks, job, &mut excess);
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        }
+        s.reclaim_ring();
+        let mut retry_ranges: Vec<(usize, usize)> = Vec::new();
+        for c in &chunks {
+            let tile = c.va & !(TILE - 1);
+            let Some(entry) = s.mapped.get(&tile).filter(|e| e.pool != LAZY) else {
+                continue;
+            };
+            if entry.gen != c.gen || entry.pool != c.pool || entry.not_before > v_copy {
+                continue;
+            }
+            if entry.sent_rev != c.sent_rev {
+                push_non_zero_pending_subranges(&s.to_zero, c.va, c.len, &mut retry_ranges);
+                continue;
+            }
+            s.copy_back(job.ptr, c.va, c.off, c.len, c.gen, false);
+        }
+        recycle_rb_job(&s.readbacks, job, &mut excess);
+        if !retry_ranges.is_empty() {
+            excess.extend(s.readback_ranges(&retry_ranges, false));
+        }
+        if done < len {
+            batch_guard = Some((g, held));
+        } else {
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        }
+    }
+    return (excess, None);
     }
 }
 

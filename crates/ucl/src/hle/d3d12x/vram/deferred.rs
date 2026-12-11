@@ -117,7 +117,46 @@ pub(super) const MAX_ESCALATE_BACKOFF_SHIFT: u32 = 3;
 /// Age threshold before the once-per-frame `PresentX` flush escalates from a zero-wait probe to a
 /// bounded `PRESENT_REWRITE_WAIT` so slow GPU frames never starve SRV rewrites indefinitely.
 pub(super) const DEFAULT_PRESENT_REWRITE_ESCALATE_MS: u64 = 1500;
-pub(super) const PRESENT_REWRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// Bounded event-driven quiescent drain window at `PresentX` (sufficient for a slow 3D GPU frame
+/// tail to retire cleanly under the writer-fair drain gate instead of timing out repeatedly).
+pub(super) const PRESENT_REWRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Base minimum interval between escalated `PresentX` quiescent drains (`2 s -> 4 s -> 8 s` on
+/// consecutive timeouts, resetting on any quiet flush).
+pub(super) const PRESENT_DRAIN_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(2000);
+pub(super) const MAX_PRESENT_BACKOFF_SHIFT: u32 = 2;
+/// Window during which a recent `PresentX` keeps mid-frame submits strictly zero-wait so aged
+/// rewrites drain once per frame boundary instead of stalling mid-frame submits.
+const PRESENT_ACTIVE_WINDOW_MS: u64 = 5000;
+/// Grace age before pruning a pending rewrite target whose tracked SRVs have all been overwritten
+/// or freed, guarding against a concurrent `CreateShaderResourceView` / `CopyDescriptors`.
+const PRUNE_UNTRACKED_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// `UCL_SRV_REWRITE_NO_DRAIN_GATE=1`: disable the writer-fair drain gate during bounded quiescent
+/// SRV rewrite waits (opt-out switch for comparison/debugging).
+fn srv_rewrite_drain_gate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("UCL_SRV_REWRITE_NO_DRAIN_GATE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `UCL_SRV_REWRITE_MIDFRAME_WAIT=1`: allow mid-frame submits to run bounded escalated quiescence
+/// waits even when `PresentX` frame-boundary drains are active.
+fn midframe_rewrite_wait_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_SRV_REWRITE_MIDFRAME_WAIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn srv_rewrite_clock_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Timestamp (`srv_rewrite_clock_ms()`) of the most recent `PresentX` flush (`0` = none yet).
+static LAST_PRESENT_FLUSH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn present_drain_active(now_ms: u64) -> bool {
+    let last = LAST_PRESENT_FLUSH_MS.load(std::sync::atomic::Ordering::Acquire);
+    last != 0 && now_ms.saturating_sub(last) < PRESENT_ACTIVE_WINDOW_MS
+}
 
 /// `UCL_SRV_REWRITE_FULL_WAIT=1`: wait up to `FULL_REWRITE_WAIT` for shared-view quiescence at
 /// every flush (for comparison against the default zero-wait + age-escalated quiescence check).
@@ -154,6 +193,45 @@ static ESCALATE_STATE: Mutex<EscalateBackoff> = Mutex::new(EscalateBackoff {
     last_escalated: None,
     consecutive_timeouts: 0,
 });
+
+/// Adaptive cooldown for escalated `PresentX` drains (`2 s -> 4 s -> 8 s`).
+pub(super) fn effective_present_drain_cooldown(consecutive_timeouts: u32) -> std::time::Duration {
+    let shift = consecutive_timeouts.min(MAX_PRESENT_BACKOFF_SHIFT);
+    std::time::Duration::from_millis((PRESENT_DRAIN_COOLDOWN.as_millis() as u64).saturating_mul(1u64 << shift))
+}
+
+/// Last timestamp and consecutive-timeout backoff state for escalated `PresentX` drains (leaf lock).
+static PRESENT_ESCALATE_STATE: Mutex<EscalateBackoff> = Mutex::new(EscalateBackoff {
+    last_escalated: None,
+    consecutive_timeouts: 0,
+});
+
+/// Choose the quiescence wait limit for a `PresentX` deferred SRV rewrite drain with adaptive
+/// exponential backoff after consecutive timeouts.
+pub(super) fn select_present_rewrite_wait_limit_with_backoff(
+    now: std::time::Instant,
+    oldest_age: Option<std::time::Duration>,
+    full_wait: bool,
+    escalate_ms: u64,
+    state: &mut EscalateBackoff,
+) -> std::time::Duration {
+    if full_wait {
+        return FULL_REWRITE_WAIT;
+    }
+    if escalate_ms == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let threshold = std::time::Duration::from_millis(DEFAULT_PRESENT_REWRITE_ESCALATE_MS.max(escalate_ms));
+    if !oldest_age.is_some_and(|age| age >= threshold) {
+        return std::time::Duration::ZERO;
+    }
+    let cooldown = effective_present_drain_cooldown(state.consecutive_timeouts);
+    if state.last_escalated.is_some_and(|prev| now.saturating_duration_since(prev) < cooldown) {
+        return std::time::Duration::ZERO;
+    }
+    state.last_escalated = Some(now);
+    PRESENT_REWRITE_WAIT
+}
 
 /// Choose the quiescence wait limit for a mid-frame deferred SRV rewrite flush with adaptive
 /// exponential backoff after consecutive escalated timeouts.
@@ -200,6 +278,7 @@ pub(super) fn select_rewrite_wait_limit(
 }
 
 /// Choose the quiescence wait limit for the once-per-frame `PresentX` deferred SRV rewrite drain.
+#[cfg(test)]
 pub(super) fn select_present_rewrite_wait_limit(
     oldest_age: Option<std::time::Duration>,
     full_wait: bool,
@@ -1075,7 +1154,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|t| t.by_slot.values().any(|s| s.resource == placeholder_raw));
+                .is_some_and(|t| t.has_resource(placeholder_raw));
             (candidate_res.clone(), true, meta, has_srvs)
         }
     };
@@ -1187,39 +1266,103 @@ fn note_rewrite_age<'a>(since: impl Iterator<Item = &'a std::time::Instant>) {
     }
 }
 
+/// Prune entries in `PENDING_DEFERRED_REWRITES` that are either no longer live in `DEFERRED` or
+/// past `PRUNE_UNTRACKED_GRACE` with zero remaining tracked SRVs in `TRACKED_SRVS.by_resource`,
+/// returning the oldest remaining pending texture age (or `None` when empty). Never nests locks.
+pub(super) fn prune_pending_deferred_rewrites_and_oldest(now: std::time::Instant) -> Option<std::time::Duration> {
+    let snapshot: Vec<(usize, std::time::Instant)> = {
+        let pending = PENDING_DEFERRED_REWRITES.lock().unwrap();
+        let Some(map) = pending.as_ref() else {
+            PENDING_DEFERRED_REWRITES_ANY.store(false, std::sync::atomic::Ordering::Release);
+            return None;
+        };
+        if map.is_empty() {
+            PENDING_DEFERRED_REWRITES_ANY.store(false, std::sync::atomic::Ordering::Release);
+            return None;
+        }
+        map.iter().map(|(&r, &t)| (r, t)).collect()
+    };
+    let mut dead: Vec<(usize, std::time::Instant)> = Vec::new();
+    {
+        let d = DEFERRED.lock().unwrap();
+        for &(res, since) in &snapshot {
+            if !d.as_ref().is_some_and(|m| m.contains_key(&res)) {
+                dead.push((res, since));
+            }
+        }
+    }
+    {
+        let tracked = TRACKED_SRVS.lock().unwrap();
+        if let Some(tracked) = tracked.as_ref() {
+            for &(res, since) in &snapshot {
+                if now.saturating_duration_since(since) >= PRUNE_UNTRACKED_GRACE
+                    && !tracked.has_resource(res)
+                    && !dead.iter().any(|&(r, _)| r == res)
+                {
+                    dead.push((res, since));
+                }
+            }
+        }
+    }
+    if dead.is_empty() {
+        return snapshot.iter().map(|&(_, since)| now.saturating_duration_since(since)).max();
+    }
+    let mut pending = PENDING_DEFERRED_REWRITES.lock().unwrap();
+    let Some(map) = pending.as_mut() else {
+        PENDING_DEFERRED_REWRITES_ANY.store(false, std::sync::atomic::Ordering::Release);
+        return None;
+    };
+    for (res, snap_since) in dead {
+        if map.get(&res).is_some_and(|&cur| cur <= snap_since) {
+            map.remove(&res);
+        }
+    }
+    if map.is_empty() {
+        PENDING_DEFERRED_REWRITES_ANY.store(false, std::sync::atomic::Ordering::Release);
+        None
+    } else {
+        map.values().min().map(|&since| now.saturating_duration_since(since))
+    }
+}
+
 /// Rewrite all tracked SRV slots belonging to recently materialized deferred textures once all
-/// in-flight GPU submissions touching the shared view heap have retired. Freshly materialized
-/// textures use a non-blocking zero-wait check; once a pending texture waits at least
-/// `UCL_SRV_REWRITE_ESCALATE_MS` (default 500 ms; 0 disables), escalate at most once per
-/// `ESCALATE_COOLDOWN` to a bounded `ESCALATED_REWRITE_WAIT` (`UCL_SRV_REWRITE_FULL_WAIT=1`
-/// waits up to 200 ms on every flush). Called once per title submission (`prepare_title_submission`,
-/// after its texture uploads) before its command lists execute.
+/// in-flight GPU submissions touching the shared view heap have retired. While `PresentX`
+/// frame-boundary drains are active (or while a queue is held in `deferred_queue` / an armed
+/// cross-queue GPU wait is pending), mid-frame submits perform only a non-blocking zero-wait
+/// probe; before the first `PresentX` (or with `UCL_SRV_REWRITE_MIDFRAME_WAIT=1`), aged pending
+/// textures escalate with exponential backoff (`UCL_SRV_REWRITE_FULL_WAIT=1` waits up to 200 ms).
+/// Called once per title submission (`prepare_title_submission`, after its texture uploads).
 pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites() {
     if !PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let limit = if full_rewrite_waits() {
+    let now = std::time::Instant::now();
+    let Some(oldest_age) = prune_pending_deferred_rewrites_and_oldest(now) else {
+        return;
+    };
+    let blocked_by_sync =
+        super::super::deferred_queue::has_held_queues() || super::super::list_x::has_armed_gpu_waits();
+    let limit = if blocked_by_sync {
+        std::time::Duration::ZERO
+    } else if full_rewrite_waits() {
         FULL_REWRITE_WAIT
+    } else if present_drain_active(srv_rewrite_clock_ms()) && !midframe_rewrite_wait_forced() {
+        std::time::Duration::ZERO
     } else {
         let escalate_ms = rewrite_escalate_ms();
         if escalate_ms == 0 {
             std::time::Duration::ZERO
         } else {
-            let now = std::time::Instant::now();
-            let oldest_age = PENDING_DEFERRED_REWRITES
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|m| m.values().min().copied())
-                .map(|since| now.saturating_duration_since(since));
             let mut state = ESCALATE_STATE.lock().unwrap();
-            select_rewrite_wait_limit_with_backoff(now, oldest_age, false, escalate_ms, &mut state)
+            select_rewrite_wait_limit_with_backoff(now, Some(oldest_age), false, escalate_ms, &mut state)
         }
     };
-    let res = flush_deferred_srv_rewrites_with_limit(limit);
+    let gate = !limit.is_zero() && !blocked_by_sync && srv_rewrite_drain_gate_enabled();
+    let res = flush_deferred_srv_rewrites_with_limit(limit, gate);
     match res {
         Ok(_) => {
             ESCALATE_STATE.lock().unwrap().consecutive_timeouts = 0;
+            PRESENT_ESCALATE_STATE.lock().unwrap().consecutive_timeouts = 0;
         }
         Err(QuiesceError::TimedOut) if !limit.is_zero() => {
             let mut state = ESCALATE_STATE.lock().unwrap();
@@ -1230,27 +1373,51 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites() {
 }
 
 /// Frame-end deferred SRV rewrite drain called once per `PresentX`: probes with zero wait while
-/// pending textures are fresh, and uses a bounded `PRESENT_REWRITE_WAIT` once the oldest pending
-/// texture exceeds `DEFAULT_PRESENT_REWRITE_ESCALATE_MS` so slow frames never starve rewrites.
+/// pending textures are fresh, and uses an event-driven writer-fair bounded `PRESENT_REWRITE_WAIT`
+/// drain (with backoff on timeout) once the oldest pending texture exceeds
+/// `DEFAULT_PRESENT_REWRITE_ESCALATE_MS` so slow GPU frames never starve SRV rewrites.
 pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
+    LAST_PRESENT_FLUSH_MS.store(srv_rewrite_clock_ms(), std::sync::atomic::Ordering::Release);
     if !PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     let now = std::time::Instant::now();
-    let oldest_age = PENDING_DEFERRED_REWRITES
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.values().min().copied())
-        .map(|since| now.saturating_duration_since(since));
-    let limit = select_present_rewrite_wait_limit(oldest_age, full_rewrite_waits(), rewrite_escalate_ms());
-    if flush_deferred_srv_rewrites_with_limit(limit).is_ok() {
-        ESCALATE_STATE.lock().unwrap().consecutive_timeouts = 0;
+    let Some(oldest_age) = prune_pending_deferred_rewrites_and_oldest(now) else {
+        return;
+    };
+    let blocked_by_sync =
+        super::super::deferred_queue::has_held_queues() || super::super::list_x::has_armed_gpu_waits();
+    let limit = if blocked_by_sync {
+        std::time::Duration::ZERO
+    } else {
+        let mut state = PRESENT_ESCALATE_STATE.lock().unwrap();
+        select_present_rewrite_wait_limit_with_backoff(
+            now,
+            Some(oldest_age),
+            full_rewrite_waits(),
+            rewrite_escalate_ms(),
+            &mut state,
+        )
+    };
+    let gate = !limit.is_zero() && !blocked_by_sync && srv_rewrite_drain_gate_enabled();
+    match flush_deferred_srv_rewrites_with_limit(limit, gate) {
+        Ok(_) => {
+            ESCALATE_STATE.lock().unwrap().consecutive_timeouts = 0;
+            PRESENT_ESCALATE_STATE.lock().unwrap().consecutive_timeouts = 0;
+        }
+        Err(QuiesceError::TimedOut) if !limit.is_zero() => {
+            let mut state = PRESENT_ESCALATE_STATE.lock().unwrap();
+            state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1).min(MAX_PRESENT_BACKOFF_SHIFT);
+        }
+        _ => {}
     }
 }
 
-unsafe fn flush_deferred_srv_rewrites_with_limit(limit: std::time::Duration) -> Result<u64, QuiesceError> {
-    flush_deferred_srv_rewrites_with(limit, |targets, remove_after| {
+unsafe fn flush_deferred_srv_rewrites_with_limit(
+    limit: std::time::Duration,
+    gate_new_reserves: bool,
+) -> Result<u64, QuiesceError> {
+    flush_deferred_srv_rewrites_with_gate(limit, gate_new_reserves, |targets, remove_after| {
         // Re-scan under quiescence in case `CopyDescriptors` copied a pending slot before
         // this flush ran; iterate once more if any slot raced before `TRACKED_SRV_WRITES`.
         let mut total_rewritten = 0u64;
@@ -1260,16 +1427,7 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(limit: std::time::Duration) -> 
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|tracked| {
-                    tracked
-                        .by_slot
-                        .iter()
-                        .filter(|(&slot, entry)| {
-                            targets.contains_key(&entry.resource) && !done_pairs.contains(&(slot, entry.generation))
-                        })
-                        .map(|(&slot, entry)| (slot, entry.generation))
-                        .collect()
-                })
+                .map(|tracked| tracked.collect_candidates_for_resources(targets, &done_pairs))
                 .unwrap_or_default();
             if candidates.is_empty() {
                 break;
@@ -1281,8 +1439,12 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(limit: std::time::Duration) -> 
                 remove_after,
                 |mutations| {
                     let mut count = 0u64;
+                    let mut real_cache: HashMap<usize, Option<ID3D12Resource>> = HashMap::new();
                     for m in mutations {
-                        let Some(real_res) = materialized_resource(m.entry.resource) else { continue };
+                        let real_res = real_cache
+                            .entry(m.entry.resource)
+                            .or_insert_with(|| materialized_resource(m.entry.resource));
+                        let Some(real_res) = real_res.as_ref() else { continue };
                         let mut rewritten_desc = m.entry.desc;
                         if let Some(clamped) = clamp_srv_for_trimmed_target(
                             real_res.as_raw() as usize,
@@ -1306,11 +1468,7 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(limit: std::time::Duration) -> 
             .unwrap_or(0);
             if !remove_after || super::super::real::view_at_release_active() {
                 if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_ref() {
-                    for (&slot, entry) in &tracked.by_slot {
-                        if targets.contains_key(&entry.resource) {
-                            done_pairs.insert((slot, entry.generation));
-                        }
-                    }
+                    tracked.mark_done_pairs_for_resources(targets, &mut done_pairs);
                 }
             }
             total_rewritten += rewritten;
@@ -1322,8 +1480,17 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(limit: std::time::Duration) -> 
     })
 }
 
+#[cfg(test)]
 pub(super) unsafe fn flush_deferred_srv_rewrites_with(
     limit: std::time::Duration,
+    rewrite: impl FnOnce(&HashMap<usize, std::time::Instant>, bool) -> u64,
+) -> Result<u64, QuiesceError> {
+    flush_deferred_srv_rewrites_with_gate(limit, false, rewrite)
+}
+
+pub(super) unsafe fn flush_deferred_srv_rewrites_with_gate(
+    limit: std::time::Duration,
+    gate_new_reserves: bool,
     rewrite: impl FnOnce(&HashMap<usize, std::time::Instant>, bool) -> u64,
 ) -> Result<u64, QuiesceError> {
     if !PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Acquire) {
@@ -1340,10 +1507,18 @@ pub(super) unsafe fn flush_deferred_srv_rewrites_with(
     }
     let remove_after = !budget_evict_enabled();
     let started = std::time::Instant::now();
-    let res = with_quiescent_epochs_wait(
+    let res = with_quiescent_epochs_wait_with(
         srv_tracking_enabled(),
         &SHARED_VIEW_EPOCHS,
+        Some(&SHARED_VIEW_EPOCHS_CV),
         super::super::alloc_pool::SubmissionReceipt::is_complete,
+        super::super::alloc_pool::wait_all_receipts_until,
+        gate_new_reserves,
+        || {
+            gate_new_reserves
+                && (super::super::deferred_queue::has_held_queues()
+                    || super::super::list_x::has_armed_gpu_waits())
+        },
         limit,
         || rewrite(&targets, remove_after),
     );
