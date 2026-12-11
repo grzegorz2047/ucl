@@ -239,6 +239,29 @@ fn committed_uma_wait_uses_coherent_atomic_observation() {
 }
 
 #[test]
+fn wait_needs_sparse_settle_respects_shadowed_and_unshadowed_uma() {
+    let uma = crate::gpu::uma::Uma::for_runtime(16 << 20).expect("runtime UMA");
+    let va = uma.alloc(0x1000, 8).expect("coherent wait cell") as usize;
+
+    // Unshadowed committed UMA is directly coherent with GPU writes (no sparse readback needed).
+    assert!(!uma.shadowed());
+    assert!(!wait_needs_sparse_settle(va as u64, 4, Some(&uma)));
+    assert!(!wait_needs_sparse_settle(va as u64, 8, Some(&uma)));
+
+    // Missing UMA or non-UMA addresses conservatively settle readbacks.
+    assert!(wait_needs_sparse_settle(va as u64, 8, None));
+    assert!(wait_needs_sparse_settle(0x1234_0000, 8, Some(&uma)));
+
+    // On shadowed UMA, committed windows are backed by GPU copies and require sparse readbacks.
+    uma.set_shadowed();
+    assert!(uma.shadowed());
+    assert!(wait_needs_sparse_settle(va as u64, 4, Some(&uma)));
+    assert!(wait_needs_sparse_settle(va as u64, 8, Some(&uma)));
+
+    assert!(uma.free(va));
+}
+
+#[test]
 fn an_unreadable_wait_cell_is_not_completion() {
     let wait = PendingWait {
         va: 0x10,

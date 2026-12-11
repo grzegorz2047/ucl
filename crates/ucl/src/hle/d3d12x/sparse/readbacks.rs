@@ -1156,11 +1156,11 @@ pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State
     // across `ExecuteCommandLists` and `readback_after_execute`, so no concurrent wait on `queue`
     // can advance `RAN_BEHIND` in between.
     let ran_behind_entry = ran_behind_for(queue.as_raw() as usize);
-    let queue_held = super::super::deferred_queue::is_queue_held(queue.as_raw() as usize);
-    // Fast path: async readback preparation (`s.rbq.is_some() || queue_held`) never touches the
-    // upload ring, slots, or `s.queue`, so it only takes `STATE` and never contends on
-    // `UPLOAD_GATE`. Only the rare synchronous `rbq.is_none()` fallback drops `STATE` and
-    // re-acquires in strict `UPLOAD_GATE -> STATE` order.
+    // Fast path: when `s.rbq.is_some()`, `prepare_after_execute` always takes the async path and
+    // never touches the upload ring, slots, or `s.queue`, so it only takes `STATE` and never
+    // contends on `UPLOAD_GATE`. When `s.rbq.is_none()`, drop `STATE` and re-acquire in strict
+    // `UPLOAD_GATE -> STATE` order (never gating on transient `is_queue_held`, which can flip to
+    // `false` concurrently on `ucl-defer-flush`).
     let mut need_sync_gate = false;
     let (mut plan, mut excess) = {
         let t0 = (is_global && super::super::look_stats::deep()).then(std::time::Instant::now);
@@ -1170,7 +1170,7 @@ pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State
             HELD.add(HELD_AFTER_WAIT, t0.elapsed().as_micros() as u64);
         }
         let Some(s) = g.as_mut() else { return };
-        if is_global && s.rbq.is_none() && !queue_held {
+        if is_global && s.rbq.is_none() {
             need_sync_gate = true;
             (None, Vec::new())
         } else {
@@ -1630,7 +1630,7 @@ struct DirectRbChunk {
     len: usize,
     gen: u32,
     pool: (u32, u32),
-    sent_rev: u32,
+    sent_rev: u64,
 }
 
 fn recycle_rb_job(readbacks: &SharedReadbacks, mut job: RbJob, excess: &mut Vec<RbJob>) {
@@ -1684,7 +1684,7 @@ fn push_non_zero_pending_subranges(
 }
 
 #[cfg(test)]
-pub(super) type BeforeReadbackWaitHook<'a> = &'a dyn Fn();
+pub(super) type BeforeReadbackWaitHook<'a> = &'a dyn Fn(usize);
 
 /// `readback_now` with the upload gate held. Returns any excess recycled `RbJob`s and newly
 /// allocated sparse pool heaps awaiting unlocked `SetResidencyPriority` for the caller to process
@@ -1696,6 +1696,7 @@ pub(super) unsafe fn readback_now_locked(
         &STATE,
         va,
         len,
+        READBACK_STAGING,
         uploads,
         timing,
         #[cfg(test)]
@@ -1707,101 +1708,24 @@ pub(super) unsafe fn readback_now_locked_on(
     state_lock: &Mutex<Option<State>>,
     va: usize,
     len: usize,
+    batch_cap: usize,
     uploads: &mut Option<UploadGuard>,
     timing: &mut UploadGateTiming,
     #[cfg(test)] before_wait: Option<BeforeReadbackWaitHook<'_>>,
 ) -> (Vec<RbJob>, Option<(ID3D12Device, Vec<ID3D12Heap>)>) {
     let is_global = std::ptr::eq(state_lock, &STATE);
+    let batch_cap = batch_cap.clamp(1, READBACK_STAGING);
+    let mut cursor = va;
+    let end = va.saturating_add(len);
+    let mut excess: Vec<RbJob> = Vec::new();
+    let mut reuse_guard = None;
+    #[cfg(test)]
+    let mut batch_idx = 0usize;
     'prepare: loop {
-    let mut g = if is_global { lock_state() } else { state_lock.lock().unwrap() };
-    let held = is_global.then(|| holding(Holder::CpuRead));
-    let Some(s) = g.as_mut() else { return (Vec::new(), None) };
-    if s.window_index(va).is_none() {
-        return (Vec::new(), None);
-    }
-    let zeroed = zero_runs(std::mem::take(&mut s.to_zero));
-    if !zeroed.is_empty() {
-        for &(a, n) in &zeroed {
-            s.clear_sent_range(a, n);
+        if cursor >= end {
+            return (excess, None);
         }
-        match s.upload_zeros(&zeroed) {
-            UploadStep::Done(PreparationOutcome::Ready) => {}
-            UploadStep::Wait(ticket) => {
-                // Publish the clear retry journal before another uploader can take the gate. It
-                // may consume it while this thread waits; after reacquiring, restart from state.
-                rejournal_zeros(&mut s.to_zero, zeroed);
-                drop(held);
-                drop(g);
-                if !timing.with_released(uploads, || wait_upload_released(ticket)) { return (Vec::new(), None) }
-                continue 'prepare;
-            }
-            UploadStep::Done(_) => {
-                rejournal_zeros(&mut s.to_zero, zeroed);
-                return (Vec::new(), None);
-            }
-        }
-    }
-    // Preserve any unsubmitted CPU writes on pages overlapping `[va, va + len)` (read at the
-    // tile's CPU address: a mirrored tile shows another CPU view)
-    let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
-    let mut pg = va & !(PAGE - 1);
-    let end = va + len;
-    while pg < end {
-        let t = pg & !(TILE - 1);
-        let tile_end = (t + TILE).min(end);
-        if let Some(entry) = s.mapped.get_mut(&t).filter(|e| !crate::hle::kernelx::lazy::sparse_is_marked(e.cpu(t))) {
-            // (a tile whose page is committed on first use and still not holds no CPU writes)
-            let cpu = entry.cpu(t);
-            let mut p = pg;
-            while p < tile_end {
-                let idx = (p - t) / PAGE;
-                if entry.holes & (1u16 << idx) == 0 {
-                    let bytes = std::slice::from_raw_parts((cpu + (p - t)) as *const u8, PAGE);
-                    scan_page(bytes, p, &entry.sent[idx], &mut dirty_runs);
-                }
-                p += PAGE;
-            }
-        }
-        pg = tile_end;
-    }
-    if !dirty_runs.is_empty() {
-        match s.upload_dirty(&dirty_runs) {
-            UploadStep::Done(PreparationOutcome::Ready) => {}
-            UploadStep::Wait(ticket) => {
-                // Dirty bytes were only observed, not removed from a journal. Another uploader
-                // may send them while this thread waits; restart and rescan current hashes.
-                let pending_prio = s.take_pending_priority_heaps();
-                drop(held);
-                drop(g);
-                if !timing.with_released(uploads, || {
-                    apply_pending_priorities(pending_prio);
-                    wait_upload_released(ticket)
-                }) {
-                    return (Vec::new(), None);
-                }
-                continue 'prepare;
-            }
-            UploadStep::Done(_) => {
-                let pending_prio = s.take_pending_priority_heaps();
-                return (Vec::new(), pending_prio);
-            }
-        }
-    }
-    if sync_readback_hold() {
-        // Opt-out path: keep STATE and UPLOAD_GATE held across synchronous copy-back.
-        let excess = s.finish_readback_now(va, len);
-        let pending_prio = s.take_pending_priority_heaps();
-        return (excess, pending_prio);
-    }
-    // (the range is what the CPU reads, not what the GPU wrote: a changed chunk keeps its bytes;
-    // notify any page views in range so `title_textures::KNOWN` observes direct GPU writes)
-    s.notify_views_in_range(va, len);
-    s.flush_pending();
-    let mut excess = s.land_finished_readbacks();
-    let mut done = 0usize;
-    let mut batch_guard = Some((g, held));
-    while done < len {
-        let (mut g, held) = batch_guard.take().unwrap_or_else(|| {
+        let (mut g, held) = reuse_guard.take().unwrap_or_else(|| {
             let g = if is_global { lock_state() } else { state_lock.lock().unwrap() };
             let held = is_global.then(|| holding(Holder::CpuRead));
             (g, held)
@@ -1809,30 +1733,115 @@ pub(super) unsafe fn readback_now_locked_on(
         let Some(s) = g.as_mut() else {
             return (excess, None);
         };
-        if done > 0 {
-            s.flush_pending();
-            excess.extend(s.land_finished_readbacks());
+        if s.window_index(cursor).is_none() {
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
         }
-        let batch_start_done = done;
+        // Drain pending tile clears on every batch (including batches that follow a released-lock
+        // GPU wait) so newly recommitted or reused pool tiles never read back stale VRAM bytes.
+        let zeroed = zero_runs(std::mem::take(&mut s.to_zero));
+        if !zeroed.is_empty() {
+            for &(a, n) in &zeroed {
+                s.clear_sent_range(a, n);
+            }
+            match s.upload_zeros(&zeroed) {
+                UploadStep::Done(PreparationOutcome::Ready) => {}
+                UploadStep::Wait(ticket) => {
+                    // Publish the clear retry journal before another uploader can take the gate. It
+                    // may consume it while this thread waits; after reacquiring, restart from state.
+                    rejournal_zeros(&mut s.to_zero, zeroed);
+                    drop(held);
+                    drop(g);
+                    if !timing.with_released(uploads, || wait_upload_released(ticket)) {
+                        return (excess, None);
+                    }
+                    continue 'prepare;
+                }
+                UploadStep::Done(_) => {
+                    rejournal_zeros(&mut s.to_zero, zeroed);
+                    let pending_prio = s.take_pending_priority_heaps();
+                    return (excess, pending_prio);
+                }
+            }
+        }
+        let sync_hold = sync_readback_hold();
+        let batch_end = if sync_hold { end } else { cursor.saturating_add(batch_cap).min(end) };
+        // Preserve any unsubmitted CPU writes on pages overlapping `[cursor, batch_end)` (read at
+        // the tile's CPU address: a mirrored tile shows another CPU view).
+        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let mut pg = cursor & !(PAGE - 1);
+        while pg < batch_end {
+            let t = pg & !(TILE - 1);
+            let tile_end = (t + TILE).min(batch_end);
+            if let Some(entry) = s.mapped.get_mut(&t).filter(|e| !crate::hle::kernelx::lazy::sparse_is_marked(e.cpu(t))) {
+                // (a tile whose page is committed on first use and still not holds no CPU writes)
+                let cpu = entry.cpu(t);
+                let mut p = pg;
+                while p < tile_end {
+                    let idx = (p - t) / PAGE;
+                    if entry.holes & (1u16 << idx) == 0 {
+                        let bytes = std::slice::from_raw_parts((cpu + (p - t)) as *const u8, PAGE);
+                        scan_page(bytes, p, &entry.sent[idx], &mut dirty_runs);
+                    }
+                    p += PAGE;
+                }
+            }
+            pg = tile_end;
+        }
+        if !dirty_runs.is_empty() {
+            match s.upload_dirty(&dirty_runs) {
+                UploadStep::Done(PreparationOutcome::Ready) => {}
+                UploadStep::Wait(ticket) => {
+                    // Dirty bytes were only observed, not removed from a journal. Another uploader
+                    // may send them while this thread waits; restart and rescan current hashes.
+                    let pending_prio = s.take_pending_priority_heaps();
+                    drop(held);
+                    drop(g);
+                    if !timing.with_released(uploads, || {
+                        apply_pending_priorities(pending_prio);
+                        wait_upload_released(ticket)
+                    }) {
+                        return (excess, None);
+                    }
+                    continue 'prepare;
+                }
+                UploadStep::Done(_) => {
+                    let pending_prio = s.take_pending_priority_heaps();
+                    return (excess, pending_prio);
+                }
+            }
+        }
+        if sync_hold {
+            // Opt-out path: keep STATE and UPLOAD_GATE held across synchronous copy-back.
+            excess.extend(s.finish_readback_now(cursor, end - cursor));
+            let pending_prio = s.take_pending_priority_heaps();
+            return (excess, pending_prio);
+        }
+        // (the range is what the CPU reads, not what the GPU wrote: a changed chunk keeps its bytes;
+        // notify any page views in this batch's range so `title_textures::KNOWN` observes direct GPU writes)
+        s.notify_views_in_range(cursor, batch_end - cursor);
+        s.flush_pending();
+        excess.extend(s.land_finished_readbacks());
+
         let mut chunks: Vec<DirectRbChunk> = Vec::new();
         let mut used = 0usize;
+        let mut cur = cursor;
         let mut last_wi: Option<usize> = None;
-        while done < len && used < READBACK_STAGING {
-            let cur = va + done;
+        while cur < batch_end && used < batch_cap {
             let tile = cur & !(TILE - 1);
             let Some(wi) = s.window_index_cached(cur, &mut last_wi) else {
-                done = len;
+                cur = end;
                 break;
             };
             let b = s.windows[wi].0;
             let win_len = s.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
             let to_tile_end = (tile + TILE) - cur;
             let Some(entry) = s.mapped.get(&tile).filter(|e| e.pool != LAZY) else {
-                done += (len - done).min(to_tile_end);
+                cur = cur.saturating_add((batch_end - cur).min(to_tile_end));
                 continue;
             };
             let to_win_end = (b + win_len) - cur;
-            let chunk = (len - done).min(READBACK_STAGING - used).min(to_tile_end).min(to_win_end);
+            let chunk = (batch_end - cur).min(batch_cap - used).min(to_tile_end).min(to_win_end);
             chunks.push(DirectRbChunk {
                 win: wi,
                 win_base: b,
@@ -1844,22 +1853,40 @@ pub(super) unsafe fn readback_now_locked_on(
                 sent_rev: entry.sent_rev,
             });
             used += chunk;
-            done += chunk;
+            cur += chunk;
         }
+        let next_cursor = cur;
         if chunks.is_empty() {
+            cursor = next_cursor;
+            if cursor < end {
+                reuse_guard = Some((g, held));
+                continue 'prepare;
+            }
             let pending_prio = s.take_pending_priority_heaps();
             return (excess, pending_prio);
         }
+        let fallback_len = next_cursor.min(batch_end) - cursor;
         let Some(job) = take_or_alloc_rb_job(&s.dev, &s.readbacks, used, D3D12_COMMAND_LIST_TYPE_DIRECT) else {
-            excess.extend(s.readback_ranges(&[(va + batch_start_done, len - batch_start_done)], false));
+            excess.extend(s.readback_ranges(&[(cursor, fallback_len)], false));
+            cursor = next_cursor;
+            if cursor < end {
+                reuse_guard = Some((g, held));
+                continue 'prepare;
+            }
             let pending_prio = s.take_pending_priority_heaps();
             return (excess, pending_prio);
         };
         if job.alloc.Reset().is_err()
             || super::super::submit_markers::reset_ucl_list(&s.dev, &job.list, &job.alloc, "sparse-readback").is_err()
         {
-            recycle_rb_job(&s.readbacks, job, &mut excess);
-            excess.extend(s.readback_ranges(&[(va + batch_start_done, len - batch_start_done)], false));
+            // Do not recycle a job whose allocator/list failed to reset; drop outside locks.
+            excess.push(job);
+            excess.extend(s.readback_ranges(&[(cursor, fallback_len)], false));
+            cursor = next_cursor;
+            if cursor < end {
+                reuse_guard = Some((g, held));
+                continue 'prepare;
+            }
             let pending_prio = s.take_pending_priority_heaps();
             return (excess, pending_prio);
         }
@@ -1892,7 +1919,15 @@ pub(super) unsafe fn readback_now_locked_on(
             Err(_) => None,
         };
         let Some(list) = list else {
-            recycle_rb_job(&s.readbacks, job, &mut excess);
+            // An unclosed recording list must never be recycled (future `alloc.Reset()` would
+            // fail); drop it outside locks and finish this batch synchronously.
+            excess.push(job);
+            excess.extend(s.readback_ranges(&[(cursor, fallback_len)], false));
+            cursor = next_cursor;
+            if cursor < end {
+                reuse_guard = Some((g, held));
+                continue 'prepare;
+            }
             let pending_prio = s.take_pending_priority_heaps();
             return (excess, pending_prio);
         };
@@ -1919,6 +1954,12 @@ pub(super) unsafe fn readback_now_locked_on(
         let dev = s.dev.clone();
         let readbacks = Arc::clone(&s.readbacks);
         let pending_prio = s.take_pending_priority_heaps();
+        #[cfg(test)]
+        let cur_batch = batch_idx;
+        #[cfg(test)]
+        {
+            batch_idx += 1;
+        }
         // Release both `STATE` and `UPLOAD_GATE` across the GPU fence wait. Because `s.value` was
         // already incremented after submitting our copy on `s.queue`, any concurrent submission
         // orders behind `v_copy`, and per-tile `(gen, pool, not_before, sent_rev)` checks prevent
@@ -1929,7 +1970,7 @@ pub(super) unsafe fn readback_now_locked_on(
             apply_pending_priorities(pending_prio);
             #[cfg(test)]
             if let Some(hook) = before_wait {
-                hook();
+                hook(cur_batch);
             }
             crate::gpu::fence::wait(&fence, v_copy, &dev, None, 5000)
         });
@@ -1984,14 +2025,13 @@ pub(super) unsafe fn readback_now_locked_on(
         if !retry_ranges.is_empty() {
             excess.extend(s.readback_ranges(&retry_ranges, false));
         }
-        if done < len {
-            batch_guard = Some((g, held));
-        } else {
-            let pending_prio = s.take_pending_priority_heaps();
-            return (excess, pending_prio);
+        cursor = next_cursor;
+        if cursor < end {
+            reuse_guard = Some((g, held));
+            continue 'prepare;
         }
-    }
-    return (excess, None);
+        let pending_prio = s.take_pending_priority_heaps();
+        return (excess, pending_prio);
     }
 }
 

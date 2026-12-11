@@ -43,6 +43,18 @@ pub(super) enum PendingWaitObservation {
     Invalid,
 }
 
+/// Whether a CPU poll of `[va, va + width)` may depend on `sparse::settle_readbacks()`.
+/// Unshadowed committed UMA memory is directly coherent with GPU writes; shadowed UMA and
+/// sparse/mirrored ranges require settling GPU copy-backs.
+#[inline]
+pub(super) fn wait_needs_sparse_settle(va: u64, width: u8, uma: Option<&crate::gpu::uma::Uma>) -> bool {
+    if !matches!(width, 4 | 8) {
+        return true;
+    }
+    let addr = va as usize;
+    !uma.is_some_and(|u| u.in_committed_window(addr, width as usize) && !u.shadowed() && !u.is_gpu_copy(addr))
+}
+
 impl PendingWait {
     pub(super) unsafe fn read_value(&self) -> Option<u64> {
         self.read_value_with_uma(crate::gpu::uma::get())
@@ -101,16 +113,14 @@ impl PendingWait {
         if self.is_satisfied() {
             return true;
         }
-        let uma = crate::gpu::uma::get();
-        let in_coherent = matches!(self.width, 4 | 8)
-            && uma.is_some_and(|u| u.in_committed_window(self.va as usize, self.width as usize));
+        let needs_settle = wait_needs_sparse_settle(self.va, self.width, crate::gpu::uma::get());
         for _ in 0..512 {
             std::hint::spin_loop();
             if self.is_satisfied() {
                 return true;
             }
         }
-        if !in_coherent {
+        if needs_settle {
             // Land any already-finished GPU sparse copy-back before paying a timer sleep.
             super::super::sparse::settle_readbacks();
             if self.is_satisfied() {
@@ -125,7 +135,7 @@ impl PendingWait {
                 Duration::from_millis(1)
             };
             std::thread::sleep(step);
-            if !in_coherent {
+            if needs_settle {
                 // a value a list wrote into a sparse window reaches this memory with its copy back
                 super::super::sparse::settle_readbacks();
             }

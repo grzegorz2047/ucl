@@ -801,7 +801,7 @@ impl SubmissionReceipt {
             if self.is_complete() {
                 return true;
             }
-            let ms = rem.as_millis().clamp(1, u32::MAX as u128) as u32;
+            let ms = rem.as_millis().clamp(1, (u32::MAX - 1) as u128) as u32;
             let _wait_stall = crate::stall::span(crate::stall::StallKind::GpuWait);
             let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, ms);
             self.is_complete()

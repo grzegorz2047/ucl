@@ -274,6 +274,7 @@ pub(super) fn publish_hash_updates(mapped: &mut FxHashMap<usize, TileEntry>, upd
                     for update in &updates[j..page_end] {
                         let chunk = (update.at - page) / CHUNK;
                         if update.hash == ZERO_HASH && slot.is_none() {
+                            changed = true;
                             continue;
                         }
                         slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = update.hash;

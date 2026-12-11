@@ -121,9 +121,10 @@ struct TileEntry {
     /// another lands nowhere: the memory it was for is gone (decommitted and committed again, or
     /// another CPU view shown). 0: a tile of the window's own, whose memory is its address's
     gen: u32,
-    /// Monotonic per-tile revision bumped whenever `sent`, `holes`, or mirror backing changes so a
-    /// released-lock `readback_now` can detect concurrent uploads/clears/readbacks before landing.
-    sent_rev: u32,
+    /// Monotonic non-zero per-tile revision updated on tile creation and whenever `sent`, `holes`,
+    /// or mirror backing changes so a released-lock `readback_now` detects concurrent uploads,
+    /// clears, readbacks, or `alias_physical_tile` reuse before landing.
+    sent_rev: u64,
     /// `UCL_ACTIVITY=1` telemetry: whether any tracked GPU write operation or write-capable view
     /// (UAV/RTV/DSV/copy-dest/memory-op/immediate/root UAV) targeted this tile.
     gpu_written: bool,
@@ -306,14 +307,24 @@ fn next_gen() -> u32 {
     TILE_GEN.fetch_add(1, Ordering::Relaxed) % u32::MAX + 1
 }
 
+/// Strictly monotonic non-zero revision for `TileEntry::sent_rev` so every new/re-aliased tile
+/// entry and every mutation of `sent`, `holes`, or mirror backing gets a fresh identity that
+/// cannot collide with an in-flight released-lock `readback_now` snapshot.
+static TILE_SENT_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_sent_rev() -> u64 {
+    TILE_SENT_REV.fetch_add(1, Ordering::Relaxed)
+}
+
 impl TileEntry {
     fn with_holes(pool: (u32, u32), holes: u16) -> Self {
-        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, sent_rev: 0, gpu_written: false, not_before: 0 }
+        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, sent_rev: next_sent_rev(), gpu_written: false, not_before: 0 }
     }
 
     #[inline]
     fn bump_sent_rev(&mut self) {
-        self.sent_rev = self.sent_rev.wrapping_add(1);
+        self.sent_rev = next_sent_rev();
     }
 
     /// The CPU address of the tile at `t` (this entry's tile)
