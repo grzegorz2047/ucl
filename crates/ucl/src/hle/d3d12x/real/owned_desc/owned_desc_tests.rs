@@ -276,3 +276,35 @@ fn own_stream_rejects_active_stream_output_and_unreadable_layout_or_view_pointer
         assert_eq!(vi.Flags, D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING);
     }
 }
+
+#[test]
+fn own_stream_rejects_null_nonzero_shader_and_unaligned_tail() {
+    let vs = [1u8, 2, 3, 4];
+    let try_raw = |buf: &[u8]| unsafe {
+        let d = [buf.len(), buf.as_ptr() as usize];
+        own_stream(d.as_ptr().cast())
+    };
+
+    // Corrupt shader bytecode (null pointer with non-zero length) must fail closed.
+    let mut null_nonzero = StreamOut::default();
+    null_nonzero.put(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+        &D3D12_SHADER_BYTECODE { pShaderBytecode: std::ptr::null(), BytecodeLength: 16 },
+    );
+    assert!(try_raw(&null_nonzero.0).is_none());
+
+    // Trailing 4 garbage bytes after a valid 24-byte VS subobject must be rejected.
+    let mut with_trailer = StreamOut::default();
+    with_trailer.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+    assert!(try_raw(&with_trailer.0).is_some());
+    with_trailer.0.extend_from_slice(&[0u8; 4]);
+    assert!(try_raw(&with_trailer.0).is_none());
+
+    // Unpadded final subobject: SAMPLE_DESC (17) is 4-byte type + 8-byte payload = 12 bytes,
+    // which requires 4 bytes of 8-byte alignment tail (16 bytes total) to match known_subobjects_checked.
+    let mut sample_desc = [0u8; 16];
+    sample_desc[0..4].copy_from_slice(&(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC.0 as u32).to_le_bytes());
+    sample_desc[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert!(try_raw(&sample_desc[..12]).is_none());
+    assert!(try_raw(&sample_desc[..16]).is_some());
+}

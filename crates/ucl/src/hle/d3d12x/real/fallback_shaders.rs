@@ -153,7 +153,8 @@ pub(super) unsafe fn fallback_stream(desc: *const u8) -> Option<(Vec<u8>, [usize
             }
             14 if psize >= 4 => {
                 let t = i32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
-                if !(1..=4).contains(&t) {
+                // Line 146 clears HS (4), so PATCH (4) is also invalid on stand-ins and becomes TRIANGLE.
+                if !(1..=3).contains(&t) {
                     buf[at..at + 4].copy_from_slice(&D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0.to_le_bytes());
                 }
             }

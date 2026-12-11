@@ -429,14 +429,18 @@ pub(super) unsafe fn record_graphics_stream(stream: &[u8]) -> Option<Vec<u8>> {
                     note_graphics_stream_unrecordable("HS/DS not supported");
                     return None;
                 }
-                if payload.iter().all(|&b| b == 0) {
+                if payload.len() >= std::mem::size_of::<D3D12_SHADER_BYTECODE>()
+                    && read_sub::<D3D12_SHADER_BYTECODE>(payload).BytecodeLength == 0
+                {
                     raw_subs.push((ty, &[]));
                 }
             }
             5 => {
                 if let Some(code) = payload_shader(payload) {
                     stage_blobs[4] = Some(code);
-                } else if payload.iter().all(|&b| b == 0) {
+                } else if payload.len() >= std::mem::size_of::<D3D12_SHADER_BYTECODE>()
+                    && read_sub::<D3D12_SHADER_BYTECODE>(payload).BytecodeLength == 0
+                {
                     raw_subs.push((ty, &[]));
                 }
             }
@@ -740,5 +744,152 @@ mod tests {
         assert!(unsafe { record_graphics_stream(&unrec.0) }.is_none());
         let (_, _, after_unrec) = graphics_stream_miss_counts();
         assert!(after_unrec > before_unrec, "unrecordable graphics stream must be counted");
+    }
+
+    #[test]
+    fn graphics_stream_zero_len_non_null_inactive_shaders_match_live_async_and_replay() {
+        let vs = crate::gpu::xbox::tests::sample(
+            1,
+            &[crate::gpu::xbox::tests::fssm(&crate::gpu::xbox::tests::CODE, &[])],
+        );
+        let ps = crate::gpu::xbox::tests::sample(
+            0,
+            &[crate::gpu::xbox::tests::fssm(&crate::gpu::xbox::tests::CODE, &[(5, 1)])],
+        );
+        let stale_empty = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: 0x6000usize as *const c_void,
+            BytecodeLength: 0,
+        };
+        let mut live = StreamOut::default();
+        live.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        live.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, &stale_empty);
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &stale_empty);
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, &stale_empty);
+        live.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+            &D3D12_DEPTH_STENCIL_DESC1 {
+                DepthEnable: true.into(),
+                DepthBoundsTestEnable: true.into(),
+                ..Default::default()
+            },
+        );
+
+        let caps = StreamCaps { depth_bounds: true, independent_stencil_masks: true, view_instancing: true };
+        let (live_subs, live_ok) = known_subobjects_checked(&live.0);
+        assert!(live_ok);
+        let rew_live = unsafe {
+            rewrite_graphics_stream_with_caps(&live_subs, 0x2000usize as *mut c_void, b"PC VS", Some(b"PC PS"), None, false, false, caps)
+        };
+        let rew_live_subs = stream_subobjects(&rew_live.0).expect("rewritten live subobjects");
+        for ty in [3u32, 4, 5] {
+            let (_, p) = rew_live_subs.iter().find(|(t, _)| *t == ty).expect("empty stage preserved");
+            assert!(p.iter().all(|&b| b == 0), "rewrite must clear stale pointer on zero-len stage {ty}");
+        }
+        let key_live = unsafe { two_pass_identity::graphics_stream_key(&rew_live.0, &[], 4) }.expect("live key");
+
+        // Direct key invariance on un-rewritten stream: (non-null, 0) == (null, 0).
+        let mut zero_empty = StreamOut::default();
+        zero_empty.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, b"PC VS");
+        zero_empty.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, b"PC PS");
+        zero_empty.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, &D3D12_SHADER_BYTECODE::default());
+        zero_empty.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &D3D12_SHADER_BYTECODE::default());
+        zero_empty.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, &D3D12_SHADER_BYTECODE::default());
+        let mut stale_raw = StreamOut::default();
+        stale_raw.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, b"PC VS");
+        stale_raw.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, b"PC PS");
+        stale_raw.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, &stale_empty);
+        stale_raw.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &stale_empty);
+        stale_raw.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, &stale_empty);
+        assert_eq!(
+            unsafe { two_pass_identity::graphics_stream_key(&stale_raw.0, &[], 4) },
+            unsafe { two_pass_identity::graphics_stream_key(&zero_empty.0, &[], 4) },
+        );
+
+        // Async-owned path and Tag 5 record/replay (from both raw and owned streams) must all match.
+        let desc = [live.0.len(), live.0.as_ptr() as usize];
+        let owned = unsafe { own_stream(desc.as_ptr().cast()) }.expect("own_stream succeeds");
+        let owned_buf = unsafe {
+            let raw = owned.ptr() as *const usize;
+            std::slice::from_raw_parts(*raw.add(1) as *const u8, *raw)
+        };
+        let (owned_subs, owned_ok) = known_subobjects_checked(owned_buf);
+        assert!(owned_ok);
+        let rew_async = unsafe {
+            rewrite_graphics_stream_with_caps(&owned_subs, 0x3000usize as *mut c_void, b"PC VS", Some(b"PC PS"), None, false, false, caps)
+        };
+        let key_async = unsafe { two_pass_identity::graphics_stream_key(&rew_async.0, &[], 4) }.expect("async key");
+        assert_eq!(key_live, key_async);
+
+        let raw_payload = unsafe { record_graphics_stream(&live.0) }.expect("raw record");
+        let owned_payload = unsafe { owned.record(0, &[]) }.expect("owned record");
+        assert_eq!(raw_payload, owned_payload);
+        let Some(crate::hle::d3d12x::gfx_records::Entry::GraphicsStream(rec)) =
+            crate::hle::d3d12x::gfx_records::decode(&owned_payload)
+        else {
+            panic!("expected Entry::GraphicsStream");
+        };
+        let replay = build_graphics_stream_from_record(&rec, &vs, Some(&ps), None).expect("rebuild stream");
+        let (replay_subs, replay_ok) = known_subobjects_checked(&replay.0);
+        assert!(replay_ok);
+        let rew_replay = unsafe {
+            rewrite_graphics_stream_with_caps(&replay_subs, 0x4000usize as *mut c_void, b"PC VS", Some(b"PC PS"), None, false, false, caps)
+        };
+        let key_replay = unsafe { two_pass_identity::graphics_stream_key(&rew_replay.0, &[], 4) }.expect("replay key");
+        assert_eq!(key_live, key_replay);
+    }
+
+    #[test]
+    fn graphics_stream_ps_before_vs_matches_owned_shaders_key_and_tag5_record() {
+        let vs = crate::gpu::xbox::tests::sample(
+            1,
+            &[crate::gpu::xbox::tests::fssm(&crate::gpu::xbox::tests::CODE, &[])],
+        );
+        let ps = crate::gpu::xbox::tests::sample(
+            0,
+            &[crate::gpu::xbox::tests::fssm(&crate::gpu::xbox::tests::CODE, &[(5, 1)])],
+        );
+        let gs = b"PC-DXIL-GS-BYTES".as_slice();
+        let ds1 = D3D12_DEPTH_STENCIL_DESC1 {
+            DepthEnable: true.into(),
+            DepthBoundsTestEnable: true.into(),
+            ..Default::default()
+        };
+
+        // Stream with PS and GS preceding VS.
+        let mut ps_first = StreamOut::default();
+        ps_first.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        ps_first.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, gs);
+        ps_first.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        ps_first.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, &ds1);
+
+        // Stream with canonical VS -> PS -> GS order.
+        let mut vs_first = StreamOut::default();
+        vs_first.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        vs_first.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        vs_first.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, gs);
+        vs_first.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, &ds1);
+
+        let d_rev = [ps_first.0.len(), ps_first.0.as_ptr() as usize];
+        let d_std = [vs_first.0.len(), vs_first.0.as_ptr() as usize];
+        let owned_rev = unsafe { own_stream(d_rev.as_ptr().cast()) }.expect("own ps_first");
+        let owned_std = unsafe { own_stream(d_std.as_ptr().cast()) }.expect("own vs_first");
+        let (key_rev, parts_rev) = owned_rev.shaders_key();
+        let (key_std, parts_std) = owned_std.shaders_key();
+        assert_eq!(key_rev, key_std, "OwnedDesc::shaders_key must match regardless of PS/GS/VS order");
+        assert_eq!(parts_rev, parts_std);
+        assert_eq!(key_rev, shader_set_key([vs.as_slice(), ps.as_slice(), gs]));
+
+        let payload_rev = unsafe { owned_rev.record(key_rev, &parts_rev) }.expect("record ps_first");
+        let payload_std = unsafe { owned_std.record(key_std, &parts_std) }.expect("record vs_first");
+        assert_eq!(payload_rev, payload_std);
+        assert_eq!(crate::hle::d3d12x::gfx_records::payload_shader_set_key(&payload_rev), Some(key_rev));
+        let Some(crate::hle::d3d12x::gfx_records::Entry::GraphicsStream(rec)) =
+            crate::hle::d3d12x::gfx_records::decode(&payload_rev)
+        else {
+            panic!("expected Entry::GraphicsStream");
+        };
+        assert_eq!(rec.key, key_rev);
+        assert_eq!(rec.shaders, [shader_key(&vs), shader_key(&ps), 0, 0, shader_key(gs)]);
     }
 }

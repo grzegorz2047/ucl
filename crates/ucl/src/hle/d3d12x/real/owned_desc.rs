@@ -13,8 +13,8 @@ pub(super) enum OwnedDesc {
         [usize; 2],
         Box<[u8]>,
         Box<[Arc<[u8]>]>,
-        Box<[Box<[D3D12_INPUT_ELEMENT_DESC]>]>,
-        Box<[Box<[D3D12_VIEW_INSTANCE_LOCATION]>]>,
+        Box<[Arc<[D3D12_INPUT_ELEMENT_DESC]>]>,
+        Box<[Arc<[D3D12_VIEW_INSTANCE_LOCATION]>]>,
     ),
 }
 
@@ -342,10 +342,27 @@ pub(super) unsafe fn decode_view_instancing_subobject(payload: &[u8]) -> Option<
     Some(CanonicalViewInstancing { flags: state.Flags.0, locations })
 }
 
+/// Canonical stage order for `OwnedDesc::Stream`'s shader blob list so `OwnedDesc::shaders_key()`
+/// matches `gfx_records` (`[VS, PS, DS, HS, GS]` for graphics streams and `[MS/AS, PS]` for mesh
+/// streams) even when `PS` or `GS` precedes `VS`/`MS` in the raw stream buffer.
+const fn stream_shader_stage_rank(ty: u32) -> u8 {
+    match ty {
+        1 => 0,  // VS
+        25 => 1, // MS
+        24 => 2, // AS (including console MS in AS slot)
+        2 => 3,  // PS
+        3 => 4,  // DS
+        4 => 5,  // HS
+        5 => 6,  // GS
+        6 => 7,  // CS
+        _ => 8,
+    }
+}
+
 /// A pipeline state stream with its shaders, input layouts (plus semantic names), and
 /// view-instancing location arrays deep-copied into stable heap backing storage.
-/// None when the stream is unreadable or truncated, any referenced pointer is unreadable,
-/// or stream output is active.
+/// None when the stream is unreadable, truncated, or unaligned, any referenced pointer is
+/// unreadable, or stream output is active.
 pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
     if !crate::gpu::shader::readable(desc as usize, 16) {
         return None;
@@ -355,16 +372,20 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
         return None;
     }
     let mut buf = std::slice::from_raw_parts(base as *const u8, size).to_vec();
-    let mut blobs: Vec<Arc<[u8]>> = Vec::with_capacity(2);
-    let mut input_layouts: Vec<Box<[D3D12_INPUT_ELEMENT_DESC]>> = Vec::new();
-    let mut view_instancing: Vec<Box<[D3D12_VIEW_INSTANCE_LOCATION]>> = Vec::new();
+    let mut blobs: Vec<(u8, Arc<[u8]>)> = Vec::with_capacity(2);
+    let mut input_layouts: Vec<Arc<[D3D12_INPUT_ELEMENT_DESC]>> = Vec::new();
+    let mut view_instancing: Vec<Arc<[D3D12_VIEW_INSTANCE_LOCATION]>> = Vec::new();
     let mut off = 0usize;
-    while off + 8 <= size {
+    while off < size {
+        if off.checked_add(8)? > size {
+            return None;
+        }
         let ty = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
         let (psize, palign) = super::super::null::subobject_payload(ty)?;
         let at = off.checked_add(if palign == 8 { 8 } else { 4 })?;
         let end = at.checked_add(psize)?;
-        if end > size {
+        let next = end.checked_add(7)? & !7;
+        if next > size {
             return None;
         }
         let word = |buf: &[u8], k: usize| u64::from_le_bytes(buf[at + 8 * k..at + 8 * k + 8].try_into().unwrap());
@@ -373,11 +394,12 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
             0 => buf[at..end].fill(0),
             1..=6 | 24 | 25 => {
                 let (p, n) = (word(&buf, 0) as usize, word(&buf, 1) as usize);
-                if p == 0 || n == 0 {
+                if n == 0 {
                     buf[at..at + 16].fill(0);
-                } else if crate::gpu::shader::readable(p, n) {
-                    blobs.push(intern_shader_blob(std::slice::from_raw_parts(p as *const u8, n)));
-                    buf[at..at + 8].copy_from_slice(&(blobs.last().unwrap().as_ptr() as u64).to_le_bytes());
+                } else if p != 0 && crate::gpu::shader::readable(p, n) {
+                    let blob = intern_shader_blob(std::slice::from_raw_parts(p as *const u8, n));
+                    buf[at..at + 8].copy_from_slice(&(blob.as_ptr() as u64).to_le_bytes());
+                    blobs.push((stream_shader_stage_rank(ty), blob));
                 } else {
                     return None;
                 }
@@ -417,13 +439,14 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
                             InstanceDataStepRate: e.instance_data_step_rate,
                         });
                     }
-                    // Box backing storage first so its heap address is fixed before patching the stream.
-                    let boxed: Box<[D3D12_INPUT_ELEMENT_DESC]> = elems.into_boxed_slice();
+                    // Move into `Arc<[T]>` first so its heap address is fixed and shared-aliased
+                    // before patching the stream buffer.
+                    let shared: Arc<[D3D12_INPUT_ELEMENT_DESC]> = Arc::from(elems);
                     let ptr_off = at + std::mem::offset_of!(D3D12_INPUT_LAYOUT_DESC, pInputElementDescs);
                     let count_off = at + std::mem::offset_of!(D3D12_INPUT_LAYOUT_DESC, NumElements);
-                    buf[ptr_off..ptr_off + 8].copy_from_slice(&(boxed.as_ptr() as u64).to_le_bytes());
-                    buf[count_off..count_off + 4].copy_from_slice(&(boxed.len() as u32).to_le_bytes());
-                    input_layouts.push(boxed);
+                    buf[ptr_off..ptr_off + 8].copy_from_slice(&(shared.as_ptr() as u64).to_le_bytes());
+                    buf[count_off..count_off + 4].copy_from_slice(&(shared.len() as u32).to_le_bytes());
+                    input_layouts.push(shared);
                 }
             }
             19 => buf[at..at + 16].fill(0),
@@ -441,25 +464,31 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
                             RenderTargetArrayIndex: rt,
                         })
                         .collect();
-                    // Box backing storage first so its heap address is fixed before patching the stream.
-                    let boxed: Box<[D3D12_VIEW_INSTANCE_LOCATION]> = locs.into_boxed_slice();
+                    // Move into `Arc<[T]>` first so its heap address is fixed and shared-aliased
+                    // before patching the stream buffer.
+                    let shared: Arc<[D3D12_VIEW_INSTANCE_LOCATION]> = Arc::from(locs);
                     let count_off = at + std::mem::offset_of!(D3D12_VIEW_INSTANCING_DESC, ViewInstanceCount);
                     let ptr_off = at + std::mem::offset_of!(D3D12_VIEW_INSTANCING_DESC, pViewInstanceLocations);
-                    buf[count_off..count_off + 4].copy_from_slice(&(boxed.len() as u32).to_le_bytes());
-                    buf[ptr_off..ptr_off + 8].copy_from_slice(&(boxed.as_ptr() as u64).to_le_bytes());
-                    view_instancing.push(boxed);
+                    buf[count_off..count_off + 4].copy_from_slice(&(shared.len() as u32).to_le_bytes());
+                    buf[ptr_off..ptr_off + 8].copy_from_slice(&(shared.as_ptr() as u64).to_le_bytes());
+                    view_instancing.push(shared);
                 }
             }
             _ => {}
         }
-        off = end.checked_add(7)? & !7;
+        off = next;
     }
+    if off != size {
+        return None;
+    }
+    blobs.sort_by_key(|(rank, _)| *rank);
+    let blobs: Box<[Arc<[u8]>]> = blobs.into_iter().map(|(_, b)| b).collect();
     let buf = buf.into_boxed_slice();
     let d = [buf.len(), buf.as_ptr() as usize];
     Some(OwnedDesc::Stream(
         d,
         buf,
-        blobs.into_boxed_slice(),
+        blobs,
         input_layouts.into_boxed_slice(),
         view_instancing.into_boxed_slice(),
     ))

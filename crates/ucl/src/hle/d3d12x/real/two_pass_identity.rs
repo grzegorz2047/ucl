@@ -265,7 +265,11 @@ unsafe fn stream_key(
                     if ty == 25 {
                         return None;
                     }
-                    if matches!(ty, 1..=5) && payload.iter().all(|&byte| byte == 0) {
+                    // For native graphics streams (`kind == 3`), any zero-length shader bytecode
+                    // (`(any_ptr, 0)`) is canonically identical to an all-zero empty stage so live,
+                    // async-owned, and replayed streams share the exact same key regardless of stale
+                    // pointers. Two-pass mesh streams (`kind == 1`) keep their existing all-zero check.
+                    if matches!(ty, 1..=5) && (kind == 3 || payload.iter().all(|&byte| byte == 0)) {
                         h.u32(ty);
                         h.u64(0);
                     }
