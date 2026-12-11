@@ -2,13 +2,20 @@
 use super::*;
 
 /// A pipeline description that owns what it points to (shader blobs, input layout and its
-/// semantic names), so a worker can build the pipeline after the title's memory is gone.
+/// semantic names, view-instancing locations), so a worker can build the pipeline after the
+/// title's memory is gone.
 /// The title's borrowed root signature is cleared; translated paths install UCL's ABI signature.
 #[allow(dead_code)] // the slices only keep the copies alive
 pub(super) enum OwnedDesc {
     Compute(Box<D3D12_COMPUTE_PIPELINE_STATE_DESC>, Box<[Arc<[u8]>]>),
     Graphics(Box<D3D12_GRAPHICS_PIPELINE_STATE_DESC>, Box<[Arc<[u8]>]>, Box<[D3D12_INPUT_ELEMENT_DESC]>),
-    Stream([usize; 2], Box<[u8]>, Box<[Arc<[u8]>]>),
+    Stream(
+        [usize; 2],
+        Box<[u8]>,
+        Box<[Arc<[u8]>]>,
+        Box<[Arc<[D3D12_INPUT_ELEMENT_DESC]>]>,
+        Box<[Arc<[D3D12_VIEW_INSTANCE_LOCATION]>]>,
+    ),
 }
 
 unsafe impl Send for OwnedDesc {}
@@ -49,7 +56,7 @@ impl OwnedDesc {
         match self {
             OwnedDesc::Compute(_, b) => b,
             OwnedDesc::Graphics(_, b, ..) => b,
-            OwnedDesc::Stream(_, _, b) => b,
+            OwnedDesc::Stream(_, _, b, ..) => b,
         }
     }
 
@@ -69,10 +76,10 @@ impl OwnedDesc {
     }
 
     /// A graphics pipeline's entry for the next run's preparation (`gfx_records`), of the set
-    /// `key` whose shaders' keys are `parts`, or an eligible mesh stream's entry.
+    /// `key` whose shaders' keys are `parts`, or an eligible mesh / native graphics stream's entry.
     pub(super) unsafe fn record(&self, key: u64, parts: &[u64]) -> Option<Vec<u8>> {
-        if let OwnedDesc::Stream(_, stream, _) = self {
-            return record_mesh_stream(stream);
+        if let OwnedDesc::Stream(_, stream, ..) = self {
+            return record_mesh_stream(stream).or_else(|| record_graphics_stream(stream));
         }
         let OwnedDesc::Graphics(d, ..) = self else { return None };
         // (`own_graphics` copied the stages it has, in this order)
@@ -204,9 +211,158 @@ pub(super) unsafe fn own_graphics(desc: *const c_void) -> Option<OwnedDesc> {
     Some(OwnedDesc::Graphics(d, blobs.into_boxed_slice(), elems))
 }
 
-/// A pipeline state stream with its shaders copied. None when the stream is unreadable or
-/// truncated, a shader pointer is unreadable, or another subobject points at title memory
-/// (input layout, stream output, view instancing).
+pub(super) const MAX_INPUT_ELEMENTS: usize = 64;
+pub(super) const MAX_SEMANTIC_NAME_LEN: usize = 256;
+
+/// Canonical pointer-free representation of one `D3D12_INPUT_ELEMENT_DESC`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CanonicalInputElement {
+    /// `None` when `SemanticName` was null; `Some(bytes)` (without trailing NUL) otherwise.
+    pub(super) semantic_name: Option<Vec<u8>>,
+    pub(super) semantic_index: u32,
+    pub(super) format: i32,
+    pub(super) input_slot: u32,
+    pub(super) aligned_byte_offset: u32,
+    pub(super) input_slot_class: i32,
+    pub(super) instance_data_step_rate: u32,
+}
+
+/// Canonical pointer-free representation of `D3D12_INPUT_LAYOUT_DESC`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CanonicalInputLayout {
+    pub(super) elements: Vec<CanonicalInputElement>,
+}
+
+/// Canonical pointer-free representation of `D3D12_VIEW_INSTANCING_DESC`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CanonicalViewInstancing {
+    pub(super) flags: i32,
+    pub(super) locations: Vec<(u32, u32)>,
+}
+
+impl CanonicalViewInstancing {
+    pub(super) fn is_inert(&self) -> bool {
+        self.locations.is_empty() && self.flags == 0
+    }
+}
+
+/// Read a bounded NUL-terminated C string from readable memory without crossing into unmapped
+/// pages. Returns `None` if null, unreadable, or lacking a NUL terminator within
+/// `MAX_SEMANTIC_NAME_LEN` bytes.
+unsafe fn read_readable_cstr_bytes(ptr: *const u8) -> Option<Vec<u8>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let base = ptr as usize;
+    let mut bytes = Vec::new();
+    for i in 0..=MAX_SEMANTIC_NAME_LEN {
+        let addr = base.checked_add(i)?;
+        if (i == 0 || (addr & 0xFFF) == 0) && !crate::gpu::shader::readable(addr, 1) {
+            return None;
+        }
+        let b = *(addr as *const u8);
+        if b == 0 {
+            return Some(bytes);
+        }
+        if bytes.len() == MAX_SEMANTIC_NAME_LEN {
+            return None;
+        }
+        bytes.push(b);
+    }
+    None
+}
+
+/// Checked decoder from a raw `INPUT_LAYOUT` (12) subobject payload into its canonical
+/// pointer-free representation. Shared by `own_stream`, `two_pass_identity::stream_key`, and
+/// `record_graphics_stream` so ownership, cache keys, and history records never diverge.
+pub(super) unsafe fn decode_input_layout_subobject(payload: &[u8]) -> Option<CanonicalInputLayout> {
+    if payload.len() < std::mem::size_of::<D3D12_INPUT_LAYOUT_DESC>() {
+        return None;
+    }
+    let state: D3D12_INPUT_LAYOUT_DESC = std::ptr::read_unaligned(payload.as_ptr().cast());
+    if state.NumElements == 0 {
+        return Some(CanonicalInputLayout::default());
+    }
+    let n = state.NumElements as usize;
+    if n > MAX_INPUT_ELEMENTS || state.pInputElementDescs.is_null() {
+        return None;
+    }
+    let bytes = n.checked_mul(std::mem::size_of::<D3D12_INPUT_ELEMENT_DESC>())?;
+    if !crate::gpu::shader::readable(state.pInputElementDescs as usize, bytes) {
+        return None;
+    }
+    let mut elements = Vec::with_capacity(n);
+    for i in 0..n {
+        let e = std::ptr::read_unaligned(state.pInputElementDescs.add(i));
+        let semantic_name = if e.SemanticName.0.is_null() {
+            None
+        } else {
+            Some(read_readable_cstr_bytes(e.SemanticName.0)?)
+        };
+        elements.push(CanonicalInputElement {
+            semantic_name,
+            semantic_index: e.SemanticIndex,
+            format: e.Format.0,
+            input_slot: e.InputSlot,
+            aligned_byte_offset: e.AlignedByteOffset,
+            input_slot_class: e.InputSlotClass.0,
+            instance_data_step_rate: e.InstanceDataStepRate,
+        });
+    }
+    Some(CanonicalInputLayout { elements })
+}
+
+/// Checked decoder from a raw `VIEW_INSTANCING` (22) subobject payload into its canonical
+/// pointer-free representation. Shared by `own_stream`, `two_pass_identity::stream_key`, and
+/// `record_graphics_stream`.
+pub(super) unsafe fn decode_view_instancing_subobject(payload: &[u8]) -> Option<CanonicalViewInstancing> {
+    if payload.len() < std::mem::size_of::<D3D12_VIEW_INSTANCING_DESC>() {
+        return None;
+    }
+    let state: D3D12_VIEW_INSTANCING_DESC = std::ptr::read_unaligned(payload.as_ptr().cast());
+    if state.ViewInstanceCount > D3D12_MAX_VIEW_INSTANCE_COUNT {
+        return None;
+    }
+    let n = state.ViewInstanceCount as usize;
+    if n == 0 {
+        return Some(CanonicalViewInstancing { flags: state.Flags.0, locations: Vec::new() });
+    }
+    if state.pViewInstanceLocations.is_null() {
+        return None;
+    }
+    let bytes = n.checked_mul(std::mem::size_of::<D3D12_VIEW_INSTANCE_LOCATION>())?;
+    if !crate::gpu::shader::readable(state.pViewInstanceLocations as usize, bytes) {
+        return None;
+    }
+    let mut locations = Vec::with_capacity(n);
+    for i in 0..n {
+        let loc = std::ptr::read_unaligned(state.pViewInstanceLocations.add(i));
+        locations.push((loc.ViewportArrayIndex, loc.RenderTargetArrayIndex));
+    }
+    Some(CanonicalViewInstancing { flags: state.Flags.0, locations })
+}
+
+/// Canonical stage order for `OwnedDesc::Stream`'s shader blob list so `OwnedDesc::shaders_key()`
+/// matches `gfx_records` (`[VS, PS, DS, HS, GS]` for graphics streams and `[MS/AS, PS]` for mesh
+/// streams) even when `PS` or `GS` precedes `VS`/`MS` in the raw stream buffer.
+const fn stream_shader_stage_rank(ty: u32) -> u8 {
+    match ty {
+        1 => 0,  // VS
+        25 => 1, // MS
+        24 => 2, // AS (including console MS in AS slot)
+        2 => 3,  // PS
+        3 => 4,  // DS
+        4 => 5,  // HS
+        5 => 6,  // GS
+        6 => 7,  // CS
+        _ => 8,
+    }
+}
+
+/// A pipeline state stream with its shaders, input layouts (plus semantic names), and
+/// view-instancing location arrays deep-copied into stable heap backing storage.
+/// None when the stream is unreadable, truncated, or unaligned, any referenced pointer is
+/// unreadable, or stream output is active.
 pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
     if !crate::gpu::shader::readable(desc as usize, 16) {
         return None;
@@ -216,14 +372,20 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
         return None;
     }
     let mut buf = std::slice::from_raw_parts(base as *const u8, size).to_vec();
-    let mut blobs: Vec<Arc<[u8]>> = Vec::with_capacity(2);
+    let mut blobs: Vec<(u8, Arc<[u8]>)> = Vec::with_capacity(2);
+    let mut input_layouts: Vec<Arc<[D3D12_INPUT_ELEMENT_DESC]>> = Vec::new();
+    let mut view_instancing: Vec<Arc<[D3D12_VIEW_INSTANCE_LOCATION]>> = Vec::new();
     let mut off = 0usize;
-    while off + 8 <= size {
+    while off < size {
+        if off.checked_add(8)? > size {
+            return None;
+        }
         let ty = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
         let (psize, palign) = super::super::null::subobject_payload(ty)?;
         let at = off.checked_add(if palign == 8 { 8 } else { 4 })?;
         let end = at.checked_add(psize)?;
-        if end > size {
+        let next = end.checked_add(7)? & !7;
+        if next > size {
             return None;
         }
         let word = |buf: &[u8], k: usize| u64::from_le_bytes(buf[at + 8 * k..at + 8 * k + 8].try_into().unwrap());
@@ -232,24 +394,104 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
             0 => buf[at..end].fill(0),
             1..=6 | 24 | 25 => {
                 let (p, n) = (word(&buf, 0) as usize, word(&buf, 1) as usize);
-                if p == 0 || n == 0 {
+                if n == 0 {
                     buf[at..at + 16].fill(0);
-                } else if crate::gpu::shader::readable(p, n) {
-                    blobs.push(intern_shader_blob(std::slice::from_raw_parts(p as *const u8, n)));
-                    buf[at..at + 8].copy_from_slice(&(blobs.last().unwrap().as_ptr() as u64).to_le_bytes());
+                } else if p != 0 && crate::gpu::shader::readable(p, n) {
+                    let blob = intern_shader_blob(std::slice::from_raw_parts(p as *const u8, n));
+                    buf[at..at + 8].copy_from_slice(&(blob.as_ptr() as u64).to_le_bytes());
+                    blobs.push((stream_shader_stage_rank(ty), blob));
                 } else {
                     return None;
                 }
             }
-            7 | 12 | 22 if buf[at..end].iter().any(|&b| b != 0) => return None,
+            7 => {
+                if end - at < std::mem::size_of::<D3D12_STREAM_OUTPUT_DESC>() {
+                    return None;
+                }
+                let so: D3D12_STREAM_OUTPUT_DESC = std::ptr::read_unaligned(buf[at..end].as_ptr().cast());
+                if so.NumEntries != 0 || so.NumStrides != 0 || so.RasterizedStream != 0 {
+                    return None;
+                }
+                buf[at..end].fill(0);
+            }
+            12 => {
+                let il = decode_input_layout_subobject(&buf[at..end])?;
+                buf[at..end].fill(0);
+                if !il.elements.is_empty() {
+                    let mut elems = Vec::with_capacity(il.elements.len());
+                    for e in &il.elements {
+                        let semantic_ptr = match &e.semantic_name {
+                            Some(bytes) => {
+                                let mut nul = [0u8; MAX_SEMANTIC_NAME_LEN + 1];
+                                nul[..bytes.len()].copy_from_slice(bytes);
+                                let cstr = std::ffi::CStr::from_bytes_with_nul(&nul[..=bytes.len()]).ok()?;
+                                PCSTR(intern_semantic_name(cstr).as_ptr() as *const u8)
+                            }
+                            None => PCSTR(std::ptr::null()),
+                        };
+                        elems.push(D3D12_INPUT_ELEMENT_DESC {
+                            SemanticName: semantic_ptr,
+                            SemanticIndex: e.semantic_index,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(e.format),
+                            InputSlot: e.input_slot,
+                            AlignedByteOffset: e.aligned_byte_offset,
+                            InputSlotClass: D3D12_INPUT_CLASSIFICATION(e.input_slot_class),
+                            InstanceDataStepRate: e.instance_data_step_rate,
+                        });
+                    }
+                    // Move into `Arc<[T]>` first so its heap address is fixed and shared-aliased
+                    // before patching the stream buffer.
+                    let shared: Arc<[D3D12_INPUT_ELEMENT_DESC]> = Arc::from(elems);
+                    let ptr_off = at + std::mem::offset_of!(D3D12_INPUT_LAYOUT_DESC, pInputElementDescs);
+                    let count_off = at + std::mem::offset_of!(D3D12_INPUT_LAYOUT_DESC, NumElements);
+                    buf[ptr_off..ptr_off + 8].copy_from_slice(&(shared.as_ptr() as u64).to_le_bytes());
+                    buf[count_off..count_off + 4].copy_from_slice(&(shared.len() as u32).to_le_bytes());
+                    input_layouts.push(shared);
+                }
+            }
             19 => buf[at..at + 16].fill(0),
+            22 => {
+                let vi = decode_view_instancing_subobject(&buf[at..end])?;
+                buf[at..end].fill(0);
+                let flags_off = at + std::mem::offset_of!(D3D12_VIEW_INSTANCING_DESC, Flags);
+                buf[flags_off..flags_off + 4].copy_from_slice(&vi.flags.to_le_bytes());
+                if !vi.locations.is_empty() {
+                    let locs: Vec<D3D12_VIEW_INSTANCE_LOCATION> = vi
+                        .locations
+                        .iter()
+                        .map(|&(vp, rt)| D3D12_VIEW_INSTANCE_LOCATION {
+                            ViewportArrayIndex: vp,
+                            RenderTargetArrayIndex: rt,
+                        })
+                        .collect();
+                    // Move into `Arc<[T]>` first so its heap address is fixed and shared-aliased
+                    // before patching the stream buffer.
+                    let shared: Arc<[D3D12_VIEW_INSTANCE_LOCATION]> = Arc::from(locs);
+                    let count_off = at + std::mem::offset_of!(D3D12_VIEW_INSTANCING_DESC, ViewInstanceCount);
+                    let ptr_off = at + std::mem::offset_of!(D3D12_VIEW_INSTANCING_DESC, pViewInstanceLocations);
+                    buf[count_off..count_off + 4].copy_from_slice(&(shared.len() as u32).to_le_bytes());
+                    buf[ptr_off..ptr_off + 8].copy_from_slice(&(shared.as_ptr() as u64).to_le_bytes());
+                    view_instancing.push(shared);
+                }
+            }
             _ => {}
         }
-        off = end.checked_add(7)? & !7;
+        off = next;
     }
+    if off != size {
+        return None;
+    }
+    blobs.sort_by_key(|(rank, _)| *rank);
+    let blobs: Box<[Arc<[u8]>]> = blobs.into_iter().map(|(_, b)| b).collect();
     let buf = buf.into_boxed_slice();
     let d = [buf.len(), buf.as_ptr() as usize];
-    Some(OwnedDesc::Stream(d, buf, blobs.into_boxed_slice()))
+    Some(OwnedDesc::Stream(
+        d,
+        buf,
+        blobs,
+        input_layouts.into_boxed_slice(),
+        view_instancing.into_boxed_slice(),
+    ))
 }
 
 #[cfg(test)]

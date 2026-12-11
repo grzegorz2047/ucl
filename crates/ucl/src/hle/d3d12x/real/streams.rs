@@ -634,6 +634,12 @@ pub(super) unsafe fn rewrite_graphics_stream_with_caps(
         if matches!(ty, 10 | 27 | 28) { saw_rasterizer = true; }
         let (_, palign) = super::super::null::subobject_payload(ty).unwrap_or((0, 4));
         match ty {
+            3 | 4 | 5
+                if payload.len() >= std::mem::size_of::<D3D12_SHADER_BYTECODE>()
+                    && read_sub::<D3D12_SHADER_BYTECODE>(payload).BytecodeLength == 0 =>
+            {
+                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(ty as i32), &D3D12_SHADER_BYTECODE::default());
+            }
             8 if payload.len() >= std::mem::size_of::<D3D12_BLEND_DESC>() => patch_sub::<D3D12_BLEND_DESC>(&mut out, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, payload, |b| sanitize_integer_rt_blend(b, rt_count, &rt_formats, logic_op_supported())),
             10 if no_cull && payload.len() >= std::mem::size_of::<D3D12_RASTERIZER_DESC>() => patch_sub::<D3D12_RASTERIZER_DESC>(&mut out, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, payload, |r| r.CullMode = D3D12_CULL_MODE_NONE),
             27 if no_cull && payload.len() >= std::mem::size_of::<D3D12_RASTERIZER_DESC1>() => patch_sub::<D3D12_RASTERIZER_DESC1>(&mut out, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1, payload, |r| r.CullMode = D3D12_CULL_MODE_NONE),

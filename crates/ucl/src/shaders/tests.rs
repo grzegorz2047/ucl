@@ -113,7 +113,7 @@ fn exact_graphics_history_selection_preserves_manifest_order() {
     let selected = exact_graphics_records(&ids, vec![first, second, vec![0xff]]).unwrap();
     assert_eq!(selected.iter().map(|record| match record {
         GraphicsHistoryRecord::Legacy(record) => record.desc([None; 5]).SampleMask,
-        GraphicsHistoryRecord::Mesh(_) => 0,
+        GraphicsHistoryRecord::Mesh(_) | GraphicsHistoryRecord::GraphicsStream(_) => 0,
     }).collect::<Vec<_>>(), [2, 1]);
     let Err(error) = exact_graphics_records(&[3], Vec::new()) else { panic!("missing recipe accepted") };
     assert!(error.contains("0000000000000003"));

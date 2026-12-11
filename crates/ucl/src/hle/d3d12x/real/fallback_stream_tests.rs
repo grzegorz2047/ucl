@@ -26,3 +26,38 @@ fn a_stream_ending_inside_a_payload_is_not_rewritten() {
         assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), dummy().vs.len() as u64);
     }
 }
+
+#[test]
+fn fallback_stream_normalizes_patch_and_rect_topology_and_clears_view_instancing() {
+    let vs = [1u8, 2, 3, 4];
+    let hs = [5u8, 6, 7, 8];
+    let locs = [D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex: 1, RenderTargetArrayIndex: 2 }];
+
+    let run = |topo: D3D12_PRIMITIVE_TOPOLOGY_TYPE| {
+        let mut s = StreamOut::default();
+        s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &hs);
+        s.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &topo);
+        s.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+            &D3D12_VIEW_INSTANCING_DESC {
+                ViewInstanceCount: locs.len() as u32,
+                pViewInstanceLocations: locs.as_ptr(),
+                Flags: D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING,
+            },
+        );
+        let desc = [s.0.len(), s.0.as_ptr() as usize];
+        let (buf, _) = unsafe { fallback_stream(desc.as_ptr().cast()) }.expect("fallback stream");
+        let subs = stream_subobjects(&buf).expect("subobjects");
+        let (_, hs_p) = subs.iter().find(|(ty, _)| *ty == 4).expect("HS");
+        assert!(hs_p.iter().all(|&b| b == 0), "HS must be zeroed on stand-in");
+        let (_, vi_p) = subs.iter().find(|(ty, _)| *ty == 22).expect("VIEW_INSTANCING");
+        assert!(vi_p.iter().all(|&b| b == 0), "VIEW_INSTANCING must be zeroed on stand-in");
+        let (_, topo_p) = subs.iter().find(|(ty, _)| *ty == 14).expect("PRIMITIVE_TOPOLOGY");
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE(i32::from_le_bytes(topo_p[0..4].try_into().unwrap()))
+    };
+
+    assert_eq!(run(D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH), D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    assert_eq!(run(D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECT_LIST_TYPE)), D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    assert_eq!(run(D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE), D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
+}

@@ -64,6 +64,9 @@ pub(super) fn build_graphics_in_process(
                         GraphicsHistoryRecord::Mesh(record) => {
                             unsafe { real::replay_mesh_record(device_raw, record, record.shaders.map(code)).is_ok() }
                         }
+                        GraphicsHistoryRecord::GraphicsStream(record) => {
+                            unsafe { real::replay_graphics_stream_record(device_raw, record, record.shaders.map(code)).is_ok() }
+                        }
                     })).unwrap_or(false);
                     let ok = if let Some(book) = &book {
                         if book.can_defer(key) {
@@ -194,6 +197,9 @@ pub(in crate) fn run_graphics_job_in_process(
                     }
                     GraphicsHistoryRecord::Mesh(record) => {
                         unsafe { real::replay_mesh_record(device_raw, record, record.shaders.map(code)).is_ok() }
+                    }
+                    GraphicsHistoryRecord::GraphicsStream(record) => {
+                        unsafe { real::replay_graphics_stream_record(device_raw, record, record.shaders.map(code)).is_ok() }
                     }
                 })).unwrap_or(false);
                 let ok = if let Some(book) = &book {

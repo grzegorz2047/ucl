@@ -86,7 +86,7 @@ fn own_stream_rejects_null_truncated_and_unreadable_streams() {
 
         let d_valid: [usize; 2] = [valid.len(), valid.as_ptr() as usize];
         let owned = own_stream(d_valid.as_ptr() as *const c_void).expect("valid stream");
-        let OwnedDesc::Stream(_, buf, blobs) = owned else { panic!("expected Stream") };
+        let OwnedDesc::Stream(_, buf, blobs, ..) = owned else { panic!("expected Stream") };
         assert_eq!(blobs.len(), 1);
         assert_eq!(&*blobs[0], shader.as_slice());
         let rebased = u64::from_le_bytes(buf[8..16].try_into().unwrap()) as usize;
@@ -104,7 +104,7 @@ fn own_stream_rejects_null_truncated_and_unreadable_streams() {
         rooted[24..32].copy_from_slice(&(shader.as_ptr() as u64).to_le_bytes());
         rooted[32..40].copy_from_slice(&(shader.len() as u64).to_le_bytes());
         let rooted_desc = [rooted.len(), rooted.as_ptr() as usize];
-        let OwnedDesc::Stream(_, rooted_buf, rooted_blobs) = own_stream(rooted_desc.as_ptr().cast()).unwrap() else {
+        let OwnedDesc::Stream(_, rooted_buf, rooted_blobs, ..) = own_stream(rooted_desc.as_ptr().cast()).unwrap() else {
             panic!("expected Stream")
         };
         assert_eq!(&rooted_buf[8..16], &[0; 8]);

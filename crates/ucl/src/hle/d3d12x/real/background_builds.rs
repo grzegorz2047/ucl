@@ -90,8 +90,8 @@ pub(super) unsafe fn stream_key(this: *mut c_void, desc: *const c_void) -> Optio
     for (ty, p) in stream_subobjects(&buf)? {
         match ty {
             0 => root_signature = u64::from_le_bytes(p.get(..8)?.try_into().ok()?) as usize,
-            // blend, sample mask, rasterizer, depth-stencil (and its later forms), cached blob
-            8..=11 | 19 | 21 | 26..=28 => {}
+            // blend, sample mask, rasterizer, depth-stencil (and its later forms), cached blob, view instancing
+            8..=11 | 19 | 21 | 22 | 26..=28 => {}
             _ => {
                 state.extend_from_slice(&ty.to_le_bytes());
                 state.extend_from_slice(p);
