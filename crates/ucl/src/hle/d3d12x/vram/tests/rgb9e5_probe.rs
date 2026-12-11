@@ -430,6 +430,7 @@ fn assert_rgb9e5_expected(label: &str, vals: [f32; 8]) {
 
 #[test]
 fn gpu_probe_rgb9e5_aliasing_r32_uint_store_and_srgb_typeless() {
+    let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if runner::adapter().is_err() || dxc::location().is_err() {
         runner::skip_test("no GPU or DXC");
         return;
@@ -1405,6 +1406,7 @@ unsafe fn probe_alias_pair_gradient(
 
 #[test]
 fn gpu_probe_rgb9e5_per_pixel_swizzle_layout() {
+    let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if runner::adapter().is_err() || dxc::location().is_err() {
         runner::skip_test("no GPU or DXC");
         return;
@@ -1695,6 +1697,7 @@ fn gpu_probe_rgb9e5_per_pixel_swizzle_layout() {
 
 #[test]
 fn gpu_probe_castable_families_and_modes() {
+    let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if runner::adapter().is_err() || dxc::location().is_err() {
         runner::skip_test("no GPU or DXC");
         return;
