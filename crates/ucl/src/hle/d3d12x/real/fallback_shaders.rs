@@ -151,6 +151,12 @@ pub(super) unsafe fn fallback_stream(desc: *const u8) -> Option<(Vec<u8>, [usize
                 let bytes = std::slice::from_raw_parts(&blend as *const D3D12_BLEND_DESC as *const u8, std::mem::size_of::<D3D12_BLEND_DESC>());
                 buf[at..at + bytes.len()].copy_from_slice(bytes);
             }
+            14 if psize >= 4 => {
+                let t = i32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+                if !(1..=4).contains(&t) {
+                    buf[at..at + 4].copy_from_slice(&D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0.to_le_bytes());
+                }
+            }
             // RENDER_TARGET_FORMATS, DEPTH_STENCIL_FORMAT: the console's formats as the PC's, as
             // the real pipeline gets them (`translated_mesh_stream`) – with a console-only one
             // (a retail game's depth-only mesh pipelines: D16_UNORM_S8_UINT) the driver refuses
@@ -167,6 +173,7 @@ pub(super) unsafe fn fallback_stream(desc: *const u8) -> Option<(Vec<u8>, [usize
             }
             12 | 19 => buf[at..at + 16].fill(0), // input layout, cached PSO
             7 => buf[at..at + 32].fill(0),        // stream output
+            22 if psize >= 24 => buf[at..at + 24].fill(0), // view instancing (stand-in draws nothing)
             _ => {}
         }
         off += (poff + psize + 7) & !7;

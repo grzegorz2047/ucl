@@ -2922,6 +2922,7 @@ mod pso_blend_and_tsharp_tests;
 mod graphics_stream;
 use graphics_stream::*;
 pub(super) use graphics_stream::dev_create_pipeline_state;
+pub(crate) use graphics_stream::replay_graphics_stream_record;
 
 unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, mask: u32, blob: *const c_void, len: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     crate::gpu::shader::capture("rootsig", blob as usize, len);

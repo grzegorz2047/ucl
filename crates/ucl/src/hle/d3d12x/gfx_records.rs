@@ -13,6 +13,8 @@
 //!          | 2 key u64 bytes                              a shader (preparation job files only)
 //!          | 3 key u64 shaders [u64; 2] layout state     a mesh pipeline stream
 //!          | 4 key u64 shaders [u64; 5] state input*     a pipeline with depth bounds enabled
+//!          | 5 key u64 shaders [u64; 5] subobjects input* view_instancing
+//!                                                         a native graphics pipeline stream
 //! key      = `real::shaders_key` of the set, in mesh then PS order for mesh; in a shader entry,
 //!            `real::shader_key` of it
 //! shaders  = `real::shader_key` of VS, PS, DS, HS, GS, or mesh, PS (0: none)
@@ -37,6 +39,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Graphics::Direct3D12::*;
 
 const MAGIC: &[u8; 8] = b"UCLGFXP\0";
+/// Legacy v1 file magic accepted read-only when reading existing graphics pipeline history files.
+const LEGACY_MAGIC: &[u8; 8] = b"XCLGFXP\0";
 /// The file format and existing entry layouts. Optional new tags keep earlier entries readable.
 const VERSION: u32 = 1;
 const HEADER: usize = 12;
@@ -44,7 +48,9 @@ const PIPELINE: u8 = 1;
 const SHADER: u8 = 2;
 const MESH_PIPELINE: u8 = 3;
 const DEPTH_BOUNDS_PIPELINE: u8 = 4;
+const GRAPHICS_STREAM_PIPELINE: u8 = 5;
 const MAX_MESH_LAYOUT: usize = 19; // includes four inactive shader slots and an empty input layout
+const MAX_GRAPHICS_STREAM_SUBOBJECTS: usize = 24;
 
 /// Stable identity of one exact serialized graphics or mesh recipe.
 pub(crate) fn payload_key(payload: &[u8]) -> u64 {
@@ -52,10 +58,11 @@ pub(crate) fn payload_key(payload: &[u8]) -> u64 {
 }
 
 /// Shader-set key (`real::shaders_key`) of a serialized pipeline payload (`PIPELINE`,
-/// `MESH_PIPELINE`, `DEPTH_BOUNDS_PIPELINE`). `None` for shader entries or truncated payloads.
+/// `MESH_PIPELINE`, `DEPTH_BOUNDS_PIPELINE`, `GRAPHICS_STREAM_PIPELINE`). `None` for shader
+/// entries or truncated payloads.
 pub(crate) fn payload_shader_set_key(payload: &[u8]) -> Option<u64> {
     let (&tag, rest) = payload.split_first()?;
-    if !matches!(tag, PIPELINE | MESH_PIPELINE | DEPTH_BOUNDS_PIPELINE) || rest.len() < 8 {
+    if !matches!(tag, PIPELINE | MESH_PIPELINE | DEPTH_BOUNDS_PIPELINE | GRAPHICS_STREAM_PIPELINE) || rest.len() < 8 {
         return None;
     }
     let key = u64::from_le_bytes(rest[..8].try_into().ok()?);
@@ -318,6 +325,180 @@ pub(crate) fn encode_mesh(key: u64, shaders: [u64; 2], layout: &[u32], d: &D3D12
     Some(out)
 }
 
+/// Canonical pointer-free input element passed to `encode_graphics_stream`.
+pub(crate) struct StreamInput<'a> {
+    /// `None` when `SemanticName` was null; `Some(bytes)` (without trailing NUL) otherwise.
+    pub semantic_name: Option<&'a [u8]>,
+    pub semantic_index: u32,
+    pub format: i32,
+    pub input_slot: u32,
+    pub aligned_byte_offset: u32,
+    pub input_slot_class: i32,
+    pub instance_data_step_rate: u32,
+}
+
+fn graphics_stream_subobject_len(ty: u32) -> Option<usize> {
+    match ty {
+        // Inactive empty shader slots (DS, HS, GS) encoded with 0-byte payload so replay emits
+        // an empty `D3D12_SHADER_BYTECODE` subobject matching runtime stream identity.
+        3 | 4 | 5 => Some(0),
+        8 | 9 | 10 | 11 | 13 | 14 | 15 | 16 | 17 | 18 | 20 | 21 | 26 | 27 | 28 => {
+            super::null::subobject_payload(ty).map(|(size, _)| size)
+        }
+        _ => None,
+    }
+}
+
+fn normalize_graphics_stream_subobject(ty: u32, payload: &[u8]) -> Option<Vec<u8>> {
+    let expected = graphics_stream_subobject_len(ty)?;
+    if payload.len() != expected {
+        return None;
+    }
+    let mut out = payload.to_vec();
+    match ty {
+        8 => {
+            let b: D3D12_BLEND_DESC = unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
+            let active = if b.IndependentBlendEnable.0 != 0 { 8 } else { 1 };
+            let rt_base = std::mem::offset_of!(D3D12_BLEND_DESC, RenderTarget);
+            let rt_size = std::mem::size_of::<D3D12_RENDER_TARGET_BLEND_DESC>();
+            let mask_end = std::mem::offset_of!(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask) + 1;
+            for k in 0..8 {
+                let start = rt_base + k * rt_size;
+                if k >= active {
+                    out[start..start + rt_size].fill(0);
+                } else {
+                    out[start + mask_end..start + rt_size].fill(0);
+                }
+            }
+        }
+        11 => {
+            let start = std::mem::offset_of!(D3D12_DEPTH_STENCIL_DESC, StencilWriteMask) + 1;
+            let end = std::mem::offset_of!(D3D12_DEPTH_STENCIL_DESC, FrontFace);
+            out[start..end].fill(0);
+        }
+        15 => {
+            let rt: D3D12_RT_FORMAT_ARRAY = unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
+            if rt.NumRenderTargets > 8 {
+                return None;
+            }
+            let n = rt.NumRenderTargets as usize;
+            let fmt_base = std::mem::offset_of!(D3D12_RT_FORMAT_ARRAY, RTFormats);
+            out[fmt_base + n * 4..fmt_base + 32].fill(0);
+        }
+        21 => {
+            let start = std::mem::offset_of!(D3D12_DEPTH_STENCIL_DESC1, StencilWriteMask) + 1;
+            let end = std::mem::offset_of!(D3D12_DEPTH_STENCIL_DESC1, FrontFace);
+            out[start..end].fill(0);
+        }
+        26 => {
+            let op_size = std::mem::size_of::<D3D12_DEPTH_STENCILOP_DESC1>();
+            let mask_end = std::mem::offset_of!(D3D12_DEPTH_STENCILOP_DESC1, StencilWriteMask) + 1;
+            let front = std::mem::offset_of!(D3D12_DEPTH_STENCIL_DESC2, FrontFace);
+            let back = std::mem::offset_of!(D3D12_DEPTH_STENCIL_DESC2, BackFace);
+            out[front + mask_end..front + op_size].fill(0);
+            out[back + mask_end..back + op_size].fill(0);
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+/// Encode a native graphics pipeline stream entry (`GRAPHICS_STREAM_PIPELINE`, tag 5) from
+/// pointer-free canonical subobjects, input elements, and optional view instancing.
+pub(crate) fn encode_graphics_stream(
+    key: u64,
+    shaders: [u64; 5],
+    subobjects: &[(u32, &[u8])],
+    inputs: &[StreamInput<'_>],
+    view_instancing: Option<(D3D12_VIEW_INSTANCING_FLAGS, &[(u32, u32)])>,
+) -> Option<Vec<u8>> {
+    if key == 0 || shaders[0] == 0 || shaders[2] != 0 || shaders[3] != 0 {
+        return None;
+    }
+    if subobjects.len() > MAX_GRAPHICS_STREAM_SUBOBJECTS || inputs.len() > 64 {
+        return None;
+    }
+    let mut seen = 0u32;
+    let mut normalized = Vec::with_capacity(subobjects.len());
+    for &(ty, payload) in subobjects {
+        if ty >= 32 {
+            return None;
+        }
+        let bit = 1u32 << ty;
+        if seen & bit != 0 || (ty == 5 && shaders[4] != 0) {
+            return None;
+        }
+        seen |= bit;
+        normalized.push((ty, normalize_graphics_stream_subobject(ty, payload)?));
+    }
+    let ds_mask = (1u32 << 11) | (1u32 << 21) | (1u32 << 26);
+    let rs_mask = (1u32 << 10) | (1u32 << 27) | (1u32 << 28);
+    if (seen & ds_mask).count_ones() > 1 || (seen & rs_mask).count_ones() > 1 {
+        return None;
+    }
+    normalized.sort_by_key(|(ty, _)| *ty);
+
+    let vi = match view_instancing {
+        Some((flags, locs)) if !locs.is_empty() || flags.0 != 0 => {
+            if locs.len() > D3D12_MAX_VIEW_INSTANCE_COUNT as usize {
+                return None;
+            }
+            Some((flags, locs))
+        }
+        _ => None,
+    };
+
+    let mut out = Vec::with_capacity(512);
+    out.push(GRAPHICS_STREAM_PIPELINE);
+    out.extend_from_slice(&key.to_le_bytes());
+    for s in shaders {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    put_var(&mut out, normalized.len() as u64);
+    for (ty, bytes) in &normalized {
+        out.push(*ty as u8);
+        put_var(&mut out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+    put_var(&mut out, inputs.len() as u64);
+    for e in inputs {
+        match e.semantic_name {
+            Some(name) => {
+                if name.len() > 256 || name.contains(&0) {
+                    return None;
+                }
+                out.push(1);
+                put_var(&mut out, name.len() as u64);
+                out.extend_from_slice(name);
+            }
+            None => out.push(0),
+        }
+        for v in [
+            e.semantic_index,
+            e.format as u32,
+            e.input_slot,
+            e.aligned_byte_offset,
+            e.input_slot_class as u32,
+            e.instance_data_step_rate,
+        ] {
+            put_var(&mut out, v as u64);
+        }
+    }
+    match vi {
+        Some((flags, locs)) => {
+            out.push(1);
+            put_var(&mut out, flags.0 as u32 as u64);
+            put_var(&mut out, locs.len() as u64);
+            for &(vp, rt) in locs {
+                put_var(&mut out, vp as u64);
+                put_var(&mut out, rt as u64);
+            }
+        }
+        None => out.push(0),
+    }
+    Some(out)
+}
+
 /// A shader entry (the preparation's job files): `bytes`, of `real::shader_key` `key`.
 pub(crate) fn shader_entry(key: u64, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(9 + bytes.len());
@@ -384,10 +565,159 @@ impl MeshRecord {
     }
 }
 
+/// A native graphics pipeline stream as a title described it (excluding shader code and root
+/// signature), kept so Phase 3 preparation replays it through `real::translated_graphics_stream`
+/// and produces the exact runtime `graphics_stream_key`.
+pub(crate) struct GraphicsStreamRecord {
+    pub key: u64,
+    /// `real::shader_key` of VS, PS, DS, HS, GS (0: none)
+    pub shaders: [u64; 5],
+    /// Normalized non-pointer subobjects (and empty inactive shader slots `3..=5` as empty
+    /// payloads), sorted by subobject type.
+    pub subobjects: Vec<(u32, Vec<u8>)>,
+    inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
+    _names: Vec<Option<CString>>,
+    view_instancing: Option<(D3D12_VIEW_INSTANCING_FLAGS, Vec<D3D12_VIEW_INSTANCE_LOCATION>)>,
+}
+
+// Every pointer in `inputs` refers to `_names`, which lives as long and is never mutated.
+unsafe impl Send for GraphicsStreamRecord {}
+unsafe impl Sync for GraphicsStreamRecord {}
+
+impl GraphicsStreamRecord {
+    pub(crate) fn input_layout(&self) -> Option<D3D12_INPUT_LAYOUT_DESC> {
+        (!self.inputs.is_empty()).then(|| D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: self.inputs.as_ptr(),
+            NumElements: self.inputs.len() as u32,
+        })
+    }
+
+    pub(crate) fn view_instancing(&self) -> Option<D3D12_VIEW_INSTANCING_DESC> {
+        let (flags, locs) = self.view_instancing.as_ref()?;
+        Some(D3D12_VIEW_INSTANCING_DESC {
+            ViewInstanceCount: locs.len() as u32,
+            pViewInstanceLocations: if locs.is_empty() { std::ptr::null() } else { locs.as_ptr() },
+            Flags: *flags,
+        })
+    }
+}
+
 pub(crate) enum Entry {
     Pipeline(Record),
     MeshPipeline(MeshRecord),
+    GraphicsStream(GraphicsStreamRecord),
     Shader(u64, Vec<u8>),
+}
+
+fn decode_graphics_stream(key: u64, mut r: Reader<'_>) -> Option<GraphicsStreamRecord> {
+    if key == 0 {
+        return None;
+    }
+    let mut shaders = [0u64; 5];
+    for s in &mut shaders {
+        *s = r.u64()?;
+    }
+    if shaders[0] == 0 || shaders[2] != 0 || shaders[3] != 0 {
+        return None;
+    }
+    let sub_count = r.bounded_var(MAX_GRAPHICS_STREAM_SUBOBJECTS as u32)? as usize;
+    let mut subobjects = Vec::with_capacity(sub_count);
+    let mut seen = 0u32;
+    let mut prev_ty = None;
+    for _ in 0..sub_count {
+        let ty = u32::from(*r.bytes(1)?.first()?);
+        if ty >= 32 || prev_ty.is_some_and(|p| ty <= p) {
+            return None;
+        }
+        prev_ty = Some(ty);
+        let expected = graphics_stream_subobject_len(ty)?;
+        let bit = 1u32 << ty;
+        if seen & bit != 0 || (ty == 5 && shaders[4] != 0) {
+            return None;
+        }
+        seen |= bit;
+        let len = r.bounded_var(expected as u32)? as usize;
+        if len != expected {
+            return None;
+        }
+        let raw = r.bytes(len)?;
+        let norm = normalize_graphics_stream_subobject(ty, raw)?;
+        subobjects.push((ty, norm));
+    }
+    let ds_mask = (1u32 << 11) | (1u32 << 21) | (1u32 << 26);
+    let rs_mask = (1u32 << 10) | (1u32 << 27) | (1u32 << 28);
+    if (seen & ds_mask).count_ones() > 1 || (seen & rs_mask).count_ones() > 1 {
+        return None;
+    }
+    let input_count = r.bounded_var(64)? as usize;
+    let mut names = Vec::with_capacity(input_count);
+    let mut fields = Vec::with_capacity(input_count);
+    for _ in 0..input_count {
+        let has_name = *r.bytes(1)?.first()?;
+        let name = match has_name {
+            0 => None,
+            1 => {
+                let len = r.bounded_var(256)? as usize;
+                Some(CString::new(r.bytes(len)?).ok()?)
+            }
+            _ => return None,
+        };
+        names.push(name);
+        let mut f = [0u32; 6];
+        for v in &mut f {
+            *v = r.u32var()?;
+        }
+        fields.push(f);
+    }
+    let has_vi = *r.bytes(1)?.first()?;
+    let view_instancing = match has_vi {
+        0 => None,
+        1 => {
+            let flags = D3D12_VIEW_INSTANCING_FLAGS(r.u32var()? as i32);
+            let count = r.bounded_var(D3D12_MAX_VIEW_INSTANCE_COUNT)? as usize;
+            if count == 0 && flags.0 == 0 {
+                return None;
+            }
+            let mut locs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let vp = r.u32var()?;
+                let rt = r.u32var()?;
+                locs.push(D3D12_VIEW_INSTANCE_LOCATION {
+                    ViewportArrayIndex: vp,
+                    RenderTargetArrayIndex: rt,
+                });
+            }
+            Some((flags, locs))
+        }
+        _ => return None,
+    };
+    if !r.0.is_empty() {
+        return None;
+    }
+    let inputs = names
+        .iter()
+        .zip(&fields)
+        .map(|(name, f)| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: match name {
+                Some(cstr) => windows::core::PCSTR(cstr.as_ptr().cast()),
+                None => windows::core::PCSTR(std::ptr::null()),
+            },
+            SemanticIndex: f[0],
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f[1] as i32),
+            InputSlot: f[2],
+            AlignedByteOffset: f[3],
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION(f[4] as i32),
+            InstanceDataStepRate: f[5],
+        })
+        .collect();
+    Some(GraphicsStreamRecord {
+        key,
+        shaders,
+        subobjects,
+        inputs,
+        _names: names,
+        view_instancing,
+    })
 }
 
 fn decode_mesh(key: u64, mut r: Reader<'_>) -> Option<MeshRecord> {
@@ -420,6 +750,9 @@ pub(crate) fn decode(payload: &[u8]) -> Option<Entry> {
     }
     if tag == MESH_PIPELINE {
         return decode_mesh(key, r).map(Entry::MeshPipeline);
+    }
+    if tag == GRAPHICS_STREAM_PIPELINE {
+        return decode_graphics_stream(key, r).map(Entry::GraphicsStream);
     }
     if !matches!(tag, PIPELINE | DEPTH_BOUNDS_PIPELINE) {
         return None;
@@ -468,11 +801,20 @@ pub(crate) fn decode(payload: &[u8]) -> Option<Entry> {
     Some(Entry::Pipeline(Record { key, shaders, depth_bounds: tag == DEPTH_BOUNDS_PIPELINE, desc, inputs, _names: names }))
 }
 
-fn header() -> [u8; HEADER] {
+fn header_for(magic: &[u8; 8]) -> [u8; HEADER] {
     let mut h = [0u8; HEADER];
-    h[..8].copy_from_slice(MAGIC);
+    h[..8].copy_from_slice(magic);
     h[8..].copy_from_slice(&VERSION.to_le_bytes());
     h
+}
+
+fn header() -> [u8; HEADER] {
+    header_for(MAGIC)
+}
+
+fn recognized_header(bytes: &[u8]) -> bool {
+    bytes.len() >= HEADER
+        && (bytes[..HEADER] == header() || bytes[..HEADER] == header_for(LEGACY_MAGIC))
 }
 
 fn check(payload: &[u8]) -> u32 {
@@ -480,9 +822,10 @@ fn check(payload: &[u8]) -> u32 {
 }
 
 /// The payloads of a file's whole entries and where the last of them ends. None: no file of this
-/// version (another one, or not one at all).
+/// version (another one, or not one at all). Accepts legacy `XCLGFXP\0` v1 read-only alongside
+/// `UCLGFXP\0` v1.
 fn payloads(file: &[u8]) -> Option<(Vec<&[u8]>, usize)> {
-    if file.len() < HEADER || file[..HEADER] != header() {
+    if !recognized_header(file) {
         return None;
     }
     let (mut list, mut at) = (Vec::new(), HEADER);
@@ -512,7 +855,7 @@ fn visit_payloads_with_tail(path: &Path, allow_incomplete_tail: bool, mut visit:
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     let mut reader = BufReader::new(file);
     let mut magic = [0; HEADER];
-    if reader.read_exact(&mut magic).is_err() || magic != header() {
+    if reader.read_exact(&mut magic).is_err() || !recognized_header(&magic) {
         return Err("unrecognized graphics job header".into());
     }
     let mut offset = HEADER as u64;
@@ -554,7 +897,11 @@ fn read_complete<T>(path: &Path, allow_incomplete_tail: bool, mut take: impl FnM
     let mut entries = Vec::new();
     visit_payloads_with_tail(path, allow_incomplete_tail, |bytes| {
         // A newer recorder can add a tag without changing the frame format.
-        if allow_incomplete_tail && bytes.first().is_some_and(|tag| !matches!(*tag, PIPELINE | SHADER | MESH_PIPELINE | DEPTH_BOUNDS_PIPELINE)) {
+        if allow_incomplete_tail
+            && bytes.first().is_some_and(|tag| {
+                !matches!(*tag, PIPELINE | SHADER | MESH_PIPELINE | DEPTH_BOUNDS_PIPELINE | GRAPHICS_STREAM_PIPELINE)
+            })
+        {
             return Ok(());
         }
         let entry = decode(bytes).ok_or_else(|| format!("invalid graphics job entry {}", entries.len() + 1))?;
@@ -612,6 +959,10 @@ impl Writer {
             file.write_all(&header())?;
             HEADER as u64
         } else {
+            if old.get(..HEADER) != Some(header().as_slice()) {
+                file.seek(std::io::SeekFrom::Start(0))?;
+                file.write_all(&header())?;
+            }
             file.set_len(end as u64)?;
             end as u64
         };
@@ -1062,5 +1413,227 @@ mod tests {
             assert!(r.0.is_empty());
         }
         assert_eq!(Reader(&[0x80]).var(), None, "cut short");
+    }
+
+    #[test]
+    fn legacy_xclgfxp_v1_header_reads_cleanly_and_writer_upgrades_to_uclgfxp() {
+        let dir = directory("legacy-xclgfxp");
+        let path = dir.0.join("used-graphics-pipelines-lockhart.bin");
+        let legacy = unsafe { encode(3, [3, 0, 0, 0, 0], &described()) };
+        let mesh = encode_mesh(
+            5,
+            [5, 0],
+            &[D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32],
+            &described(),
+            false,
+        )
+        .unwrap();
+        let ds1 = depth_stencil1(&described().DepthStencilState, true);
+        let ds1_bytes = unsafe {
+            std::slice::from_raw_parts(&ds1 as *const _ as *const u8, std::mem::size_of_val(&ds1))
+        };
+        let stream = encode_graphics_stream(
+            7,
+            [7, 11, 0, 0, 0],
+            &[(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1.0 as u32, ds1_bytes)],
+            &[],
+            None,
+        )
+        .unwrap();
+        {
+            let mut w = Writer::open(&path, 1 << 20).unwrap();
+            assert_eq!(w.add(&legacy).unwrap(), Added::New);
+            assert_eq!(w.add(&mesh).unwrap(), Added::New);
+            assert_eq!(w.add(&stream).unwrap(), Added::New);
+        }
+        // Rewrite only the 8-byte magic to legacy `XCLGFXP\0` (keeping VERSION = 1).
+        let mut disk = std::fs::read(&path).unwrap();
+        assert_eq!(&disk[..8], MAGIC);
+        disk[..8].copy_from_slice(LEGACY_MAGIC);
+        std::fs::write(&path, &disk).unwrap();
+
+        assert_eq!(read(&path), vec![legacy.clone(), mesh.clone(), stream.clone()]);
+        assert_eq!(read_history_payloads(&path).unwrap(), vec![legacy.clone(), mesh.clone(), stream.clone()]);
+        assert_eq!(read_job(&path).unwrap().len(), 3);
+
+        // Opening a Writer keeps all legacy entries and upgrades the header magic to `UCLGFXP\0`.
+        let extra = shader_entry(9, b"extra");
+        {
+            let mut w = Writer::open(&path, 1 << 20).unwrap();
+            assert_eq!(w.count(), 3);
+            assert_eq!(w.add(&legacy).unwrap(), Added::Known);
+            assert_eq!(w.add(&stream).unwrap(), Added::Known);
+            assert_eq!(w.add(&extra).unwrap(), Added::New);
+        }
+        let upgraded = std::fs::read(&path).unwrap();
+        assert_eq!(&upgraded[..HEADER], &header());
+        assert_eq!(read(&path), vec![legacy, mesh, stream, extra]);
+
+        // Legacy magic with an unknown version is still rejected.
+        let mut wrong_ver = upgraded;
+        wrong_ver[..8].copy_from_slice(LEGACY_MAGIC);
+        wrong_ver[8..12].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        std::fs::write(&path, &wrong_ver).unwrap();
+        assert!(read(&path).is_empty());
+        assert!(read_history_payloads(&path).is_err());
+    }
+
+    #[test]
+    fn graphics_stream_record_round_trips_depth_bounds_input_layout_and_view_instancing() {
+        let make_subobjects = |pad: u8| {
+            let mut ds1_raw = [pad; std::mem::size_of::<D3D12_DEPTH_STENCIL_DESC1>()];
+            let ds1 = D3D12_DEPTH_STENCIL_DESC1 {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                StencilEnable: true.into(),
+                StencilReadMask: 0xAA,
+                StencilWriteMask: 0x55,
+                FrontFace: described().DepthStencilState.FrontFace,
+                BackFace: described().DepthStencilState.BackFace,
+                DepthBoundsTestEnable: true.into(),
+            };
+            unsafe {
+                std::ptr::write_unaligned(ds1_raw.as_mut_ptr().cast(), ds1);
+            }
+            let pad_start = std::mem::offset_of!(D3D12_DEPTH_STENCIL_DESC1, StencilWriteMask) + 1;
+            let pad_end = std::mem::offset_of!(D3D12_DEPTH_STENCIL_DESC1, FrontFace);
+            ds1_raw[pad_start..pad_end].fill(pad);
+
+            let mut blend_raw = [pad; std::mem::size_of::<D3D12_BLEND_DESC>()];
+            let mut blend = D3D12_BLEND_DESC::default();
+            blend.RenderTarget[0].BlendEnable = true.into();
+            blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
+            blend.RenderTarget[4].RenderTargetWriteMask = pad; // unused when IndependentBlendEnable == false
+            unsafe {
+                std::ptr::write_unaligned(blend_raw.as_mut_ptr().cast(), blend);
+            }
+            let rt_base = std::mem::offset_of!(D3D12_BLEND_DESC, RenderTarget);
+            let mask_end = std::mem::offset_of!(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask) + 1;
+            let rt_size = std::mem::size_of::<D3D12_RENDER_TARGET_BLEND_DESC>();
+            blend_raw[rt_base + mask_end..rt_base + rt_size].fill(pad);
+
+            let mut rt = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+            rt.RTFormats[0] = DXGI_FORMAT(28);
+            rt.RTFormats[5] = DXGI_FORMAT(i32::from(pad)); // unused slot
+            let rt_raw = unsafe {
+                std::slice::from_raw_parts(&rt as *const _ as *const u8, std::mem::size_of_val(&rt))
+            }
+            .to_vec();
+
+            let r2 = D3D12_RASTERIZER_DESC2 {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_BACK,
+                DepthBias: -1.5,
+                LineRasterizationMode: D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            let r2_raw = unsafe {
+                std::slice::from_raw_parts(&r2 as *const _ as *const u8, std::mem::size_of_val(&r2))
+            }
+            .to_vec();
+
+            (ds1_raw.to_vec(), blend_raw.to_vec(), rt_raw, r2_raw)
+        };
+
+        let inputs = [
+            StreamInput {
+                semantic_name: Some(b"POSITION"),
+                semantic_index: 0,
+                format: 6,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            StreamInput {
+                semantic_name: Some(b"TEXCOORD"),
+                semantic_index: 3,
+                format: 16,
+                input_slot: 1,
+                aligned_byte_offset: u32::MAX,
+                input_slot_class: 1,
+                instance_data_step_rate: 2,
+            },
+            StreamInput {
+                semantic_name: None,
+                semantic_index: 0,
+                format: 28,
+                input_slot: 2,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let vi_locs = [(0u32, 0u32), (1, 2)];
+        let vi = Some((D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING, vi_locs.as_slice()));
+        let shaders = [0x1111, 0x2222, 0, 0, 0];
+
+        let (ds1_a, blend_a, rt_a, r2_a) = make_subobjects(0xAA);
+        let (ds1_b, blend_b, rt_b, r2_b) = make_subobjects(0x55);
+        let payload_a = encode_graphics_stream(
+            0x9999,
+            shaders,
+            &[(28, &r2_a), (21, &ds1_a), (8, &blend_a), (15, &rt_a)],
+            &inputs,
+            vi,
+        )
+        .expect("encode graphics stream A");
+        let payload_b = encode_graphics_stream(
+            0x9999,
+            shaders,
+            &[(8, &blend_b), (15, &rt_b), (21, &ds1_b), (28, &r2_b)],
+            &inputs,
+            vi,
+        )
+        .expect("encode graphics stream B");
+        assert_eq!(payload_a, payload_b, "subobject order and padding bytes must normalize identically");
+        assert_eq!(payload_shader_set_key(&payload_a), Some(0x9999));
+
+        let Some(Entry::GraphicsStream(rec)) = decode(&payload_a) else {
+            panic!("expected Entry::GraphicsStream");
+        };
+        assert_eq!(rec.key, 0x9999);
+        assert_eq!(rec.shaders, shaders);
+        assert_eq!(rec.subobjects.iter().map(|(ty, _)| *ty).collect::<Vec<_>>(), vec![8, 15, 21, 28]);
+
+        let got_ds1: D3D12_DEPTH_STENCIL_DESC1 = unsafe {
+            std::ptr::read_unaligned(rec.subobjects.iter().find(|(ty, _)| *ty == 21).unwrap().1.as_ptr().cast())
+        };
+        assert!(got_ds1.DepthBoundsTestEnable.as_bool());
+        assert_eq!((got_ds1.StencilReadMask, got_ds1.StencilWriteMask), (0xAA, 0x55));
+
+        let got_r2: D3D12_RASTERIZER_DESC2 = unsafe {
+            std::ptr::read_unaligned(rec.subobjects.iter().find(|(ty, _)| *ty == 28).unwrap().1.as_ptr().cast())
+        };
+        assert_eq!(got_r2.DepthBias, -1.5);
+        assert_eq!(got_r2.LineRasterizationMode, D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW);
+
+        let il = rec.input_layout().expect("input layout");
+        assert_eq!(il.NumElements, 3);
+        let elems = unsafe { std::slice::from_raw_parts(il.pInputElementDescs, il.NumElements as usize) };
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(elems[0].SemanticName.0.cast()).to_bytes() }, b"POSITION");
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(elems[1].SemanticName.0.cast()).to_bytes() }, b"TEXCOORD");
+        assert_eq!((elems[1].SemanticIndex, elems[1].Format.0, elems[1].InputSlot, elems[1].InstanceDataStepRate), (3, 16, 1, 2));
+        assert!(elems[2].SemanticName.0.is_null());
+        assert_eq!((elems[2].Format.0, elems[2].InputSlot), (28, 2));
+
+        let got_vi = rec.view_instancing().expect("view instancing");
+        assert_eq!(got_vi.ViewInstanceCount, 2);
+        assert_eq!(got_vi.Flags, D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING);
+        let got_locs = unsafe { std::slice::from_raw_parts(got_vi.pViewInstanceLocations, got_vi.ViewInstanceCount as usize) };
+        assert_eq!((got_locs[0].ViewportArrayIndex, got_locs[0].RenderTargetArrayIndex), (0, 0));
+        assert_eq!((got_locs[1].ViewportArrayIndex, got_locs[1].RenderTargetArrayIndex), (1, 2));
+
+        // Truncated or extra-byte payloads and invalid encodings fail closed.
+        assert!(decode(&payload_a[..payload_a.len() - 1]).is_none());
+        assert!(decode(&[payload_a.as_slice(), &[0]].concat()).is_none());
+        assert!(encode_graphics_stream(0, shaders, &[], &[], None).is_none());
+        assert!(encode_graphics_stream(1, [0, 2, 0, 0, 0], &[], &[], None).is_none());
+        assert!(encode_graphics_stream(1, [1, 0, 3, 0, 0], &[], &[], None).is_none());
+        assert!(encode_graphics_stream(1, shaders, &[(21, &ds1_a), (21, &ds1_a)], &[], None).is_none());
+        let ds0 = [0u8; std::mem::size_of::<D3D12_DEPTH_STENCIL_DESC>()];
+        assert!(encode_graphics_stream(1, shaders, &[(11, &ds0), (21, &ds1_a)], &[], None).is_none());
     }
 }

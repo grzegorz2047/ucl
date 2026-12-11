@@ -1,6 +1,64 @@
 //! CreatePipelineState, and graphics pipelines from streams that keep their form.
 use super::*;
 
+static GRAPHICS_STREAM_UNOWNABLE: AtomicU64 = AtomicU64::new(0);
+static GRAPHICS_STREAM_UNCACHEABLE: AtomicU64 = AtomicU64::new(0);
+static GRAPHICS_STREAM_UNRECORDABLE: AtomicU64 = AtomicU64::new(0);
+
+const fn should_log_stream_miss(n: u64) -> bool {
+    n > 0 && (n <= 8 || n.is_power_of_two())
+}
+
+unsafe fn note_graphics_stream_unownable(desc: *const c_void) {
+    let n = GRAPHICS_STREAM_UNOWNABLE.fetch_add(1, Ordering::Relaxed) + 1;
+    if should_log_stream_miss(n) {
+        let types: Vec<u32> = if crate::gpu::shader::readable(desc as usize, 16) {
+            let (size, base) = (*(desc as *const usize), *((desc as usize + 8) as *const usize));
+            if crate::gpu::shader::readable(base, size) {
+                known_subobjects(std::slice::from_raw_parts(base as *const u8, size))
+                    .into_iter()
+                    .map(|(ty, _)| ty)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        crate::xlog_warn!(
+            "D3D12.X: graphics stream not ownable for async build (#{n}; subobjects {types:?}) – compiling synchronously"
+        );
+    }
+}
+
+fn note_graphics_stream_uncacheable(subs: &[(u32, &[u8])]) {
+    let n = GRAPHICS_STREAM_UNCACHEABLE.fetch_add(1, Ordering::Relaxed) + 1;
+    if should_log_stream_miss(n) {
+        let types: Vec<u32> = subs.iter().map(|(ty, _)| *ty).collect();
+        crate::xlog_warn!(
+            "D3D12.X: graphics stream not cacheable (#{n}; subobjects {types:?}) – bypassing driver-blob cache"
+        );
+    }
+}
+
+fn note_graphics_stream_unrecordable(reason: &str) {
+    let n = GRAPHICS_STREAM_UNRECORDABLE.fetch_add(1, Ordering::Relaxed) + 1;
+    if should_log_stream_miss(n) {
+        crate::xlog_warn!(
+            "D3D12.X: graphics stream not recordable for preparation (#{n}; {reason})"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) fn graphics_stream_miss_counts() -> (u64, u64, u64) {
+    (
+        GRAPHICS_STREAM_UNOWNABLE.load(Ordering::Relaxed),
+        GRAPHICS_STREAM_UNCACHEABLE.load(Ordering::Relaxed),
+        GRAPHICS_STREAM_UNRECORDABLE.load(Ordering::Relaxed),
+    )
+}
+
 pub(super) struct GraphicsStreamBuild {
     pub(super) hr: HRESULT,
     built_in_driver: std::time::Duration,
@@ -112,10 +170,24 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     let scope = driver_cache_scope(this);
     let mem_windows = crate::gpu::recomp::pso::mem_windows();
     let disk_key = two_pass_identity::graphics_stream_key(&stream.0, &samplers, mem_windows);
+    if disk_key.is_none() {
+        note_graphics_stream_uncacheable(&subs);
+    }
     let key = disk_key.map(|(hash, bytes)| (hash, bytes, rs as usize));
-    let mut cached = key.and_then(graphics_blob);
+    let library_pso = if ppv.is_null() {
+        None
+    } else {
+        disk_key.and_then(|(hash, bytes)| {
+            let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: stream.0.len(),
+                pPipelineStateSubobjectStream: stream.0.as_ptr() as *mut c_void,
+            };
+            crate::shaders::pipeline_library::load_stream(&driver_cache::graphics_name(hash, bytes), &stream_desc)
+        })
+    };
+    let mut cached = if library_pso.is_some() { None } else { key.and_then(graphics_blob) };
     let disk = disk_key.and_then(|k| driver_cache::graphics_path_for_scope(k, scope, mem_windows));
-    let from_disk = key.is_some() && cached.is_none();
+    let from_disk = key.is_some() && library_pso.is_none() && cached.is_none();
     let mut loaded = None;
     if from_disk {
         loaded = disk.as_deref().and_then(|p| driver_cache::load_scoped(p, scope));
@@ -131,29 +203,69 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     };
     let blob_key_hash = disk_key.map_or(ps_hash, |(h, _)| h);
     let rejected_generation = cached.clone();
-    let build = create_graphics_stream_cached(
-        &stream,
-        without_rect_gs.as_ref(),
-        cached.as_deref().map(Vec::as_slice),
-        |stale_hr| {
-            if let (Some(k), Some(expected)) = (key, rejected_generation.as_ref()) {
-                forget_graphics_blob_if(k, expected);
-            }
-            if from_disk {
-                driver_cache::note_result(stale_hr, loaded.take(), origin, "graphics-stream", blob_key_hash, scope);
-            }
-        },
-        submit,
-    );
+    let mem_start = cached.is_some().then(memory_avail_mb).flatten();
+    let build = if let Some(pso) = library_pso {
+        *ppv = adopt_library_pso(pso);
+        GraphicsStreamBuild {
+            hr: S_OK,
+            built_in_driver: std::time::Duration::ZERO,
+            reused: false,
+            cache_eligible: false,
+            used_rect_gs: without_rect_gs.is_some(),
+        }
+    } else {
+        create_graphics_stream_cached(
+            &stream,
+            without_rect_gs.as_ref(),
+            cached.as_deref().map(Vec::as_slice),
+            |stale_hr| {
+                if let (Some(k), Some(expected)) = (key, rejected_generation.as_ref()) {
+                    forget_graphics_blob_if(k, expected);
+                }
+                if from_disk {
+                    driver_cache::note_result(stale_hr, loaded.take(), origin, "graphics-stream", blob_key_hash, scope);
+                }
+            },
+            submit,
+        )
+    };
     let hr = build.hr;
+    if build.reused {
+        if let Some(blob) = cached.as_ref() {
+            driver_cache::note_blob_build(
+                "graphics-stream",
+                Some(ps_hash),
+                stream.shader_bytes(),
+                hr,
+                build.built_in_driver,
+                blob,
+                mem_start,
+                || (!ppv.is_null()).then(|| read_pso_cached_blob(*ppv)).flatten(),
+            );
+            crate::shaders::warm_replay::accepted(disk.as_deref(), blob);
+        }
+    }
     if let Some(k) = key.filter(|_| build.cache_eligible) {
-        keep_driver_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, k, stream.shader_bytes(), disk.as_deref(), build.built_in_driver,
-            || read_pso_cached_blob(*ppv));
+        let kept = keep_driver_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, k, stream.shader_bytes(), disk.as_deref(), build.built_in_driver,
+            || (!ppv.is_null()).then(|| read_pso_cached_blob(*ppv)).flatten()).or_else(|| graphics_blob(k));
+        if let (Some(p), Some(b)) = (disk.as_deref(), kept) {
+            crate::shaders::warm_replay::accepted(Some(p), &b);
+        }
     } else if build.reused && from_disk {
         GRAPHICS_BLOBS.admit(key.unwrap(), cached.as_ref().unwrap().clone(), GRAPHICS_BLOBS_MAX);
         driver_cache::note_result(hr, loaded.take(), origin, "graphics-stream", blob_key_hash, scope);
     } else if !build.reused && from_disk && loaded.is_some() {
         driver_cache::note_refusal_only(hr, origin, "graphics-stream", blob_key_hash, scope);
+    }
+    if let Some((hash, bytes)) = disk_key.filter(|_| hr >= 0 && (without_rect_gs.is_none() || build.used_rect_gs)) {
+        if !ppv.is_null() && !(*ppv).is_null() {
+            if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
+                if let Err(e) = crate::shaders::pipeline_library::store(driver_cache::graphics_name(hash, bytes), pso) {
+                    note_translation_error(e);
+                    return Some(E_INVALIDARG);
+                }
+            }
+        }
     }
     if hr < 0 {
         note_translation_error(format!("the driver rejected the graphics stream with the translated shaders ({hr:#x})"));
@@ -210,8 +322,12 @@ unsafe fn pipeline_state(this: *mut c_void, desc: *const c_void, riid: *const GU
         StreamPipeline::GraphicsStream => {
             let (translated, missed) = if super::super::pso_async::enabled() { attempt(|| translated_graphics_stream(this, desc, riid, ppv)) } else { (translated_graphics_stream(this, desc, riid, ppv), false) };
             if missed {
-                if let Some(hr) = own_stream(desc).and_then(|o| go_background(this, f, desc, riid, ppv, false, o, standin_stream, stream_key, build_stream)) {
-                    return hr;
+                if let Some(o) = own_stream(desc) {
+                    if let Some(hr) = go_background(this, f, desc, riid, ppv, false, o, standin_stream, stream_key, build_stream) {
+                        return hr;
+                    }
+                } else {
+                    note_graphics_stream_unownable(desc);
                 }
                 return translated_graphics_stream(this, desc, riid, ppv).unwrap_or(E_INVALIDARG);
             }
@@ -244,5 +360,385 @@ unsafe fn pipeline_state(this: *mut c_void, desc: *const c_void, riid: *const GU
         hr2
     } else {
         hr
+    }
+}
+
+/// Serialize a non-mesh console graphics pipeline stream for Phase 3 preparation
+/// (`gfx_records::Entry::GraphicsStream`), preserving its exact subobjects, input layout, and
+/// view instancing via the shared canonical decoders so replay produces the runtime
+/// `graphics_stream_key`.
+pub(super) unsafe fn record_graphics_stream(stream: &[u8]) -> Option<Vec<u8>> {
+    use crate::gpu::recomp::pso::is_console;
+    let (subs, cacheable) = known_subobjects_checked(stream);
+    if subobjects_have_unreadable_shader(&subs) {
+        return None;
+    }
+    let has_console_vs = subs
+        .iter()
+        .find(|(ty, _)| *ty == 1)
+        .and_then(|(_, p)| payload_shader(p))
+        .is_some_and(is_console);
+    if !has_console_vs {
+        return None;
+    }
+    // Mesh/compute/console-GS streams take separate paths and are not native GraphicsStreams.
+    if subs.iter().any(|(ty, p)| matches!(*ty, 6 | 24 | 25) && payload_shader(p).is_some()) {
+        return None;
+    }
+    if subs.iter().any(|(ty, p)| *ty == 5 && payload_shader(p).is_some_and(is_console)) {
+        return None;
+    }
+    if !cacheable {
+        note_graphics_stream_unrecordable("unknown or truncated subobject suffix");
+        return None;
+    }
+
+    let mut stage_blobs: [Option<&[u8]>; 5] = [None; 5];
+    let mut raw_subs: Vec<(u32, &[u8])> = Vec::with_capacity(subs.len());
+    let mut input_layout = CanonicalInputLayout::default();
+    let mut view_instancing: Option<CanonicalViewInstancing> = None;
+    let mut seen = 0u32;
+
+    for &(ty, payload) in &subs {
+        if ty >= 32 {
+            note_graphics_stream_unrecordable("unsupported subobject type");
+            return None;
+        }
+        let bit = 1u32 << ty;
+        if seen & bit != 0 {
+            note_graphics_stream_unrecordable("duplicate subobject type");
+            return None;
+        }
+        seen |= bit;
+        match ty {
+            0 | 19 => {}
+            1 => {
+                let Some(code) = payload_shader(payload).filter(|b| is_console(b)) else {
+                    note_graphics_stream_unrecordable("missing console VS");
+                    return None;
+                };
+                stage_blobs[0] = Some(code);
+            }
+            2 => {
+                if let Some(code) = payload_shader(payload) {
+                    stage_blobs[1] = Some(code);
+                }
+            }
+            3 | 4 => {
+                if payload_shader(payload).is_some() {
+                    note_graphics_stream_unrecordable("HS/DS not supported");
+                    return None;
+                }
+                if payload.iter().all(|&b| b == 0) {
+                    raw_subs.push((ty, &[]));
+                }
+            }
+            5 => {
+                if let Some(code) = payload_shader(payload) {
+                    stage_blobs[4] = Some(code);
+                } else if payload.iter().all(|&b| b == 0) {
+                    raw_subs.push((ty, &[]));
+                }
+            }
+            6 | 25 => {
+                note_graphics_stream_unrecordable("unexpected CS/MS subobject");
+                return None;
+            }
+            24 => {}
+            7 => {
+                if payload.len() < std::mem::size_of::<D3D12_STREAM_OUTPUT_DESC>() {
+                    note_graphics_stream_unrecordable("truncated stream output");
+                    return None;
+                }
+                let so: D3D12_STREAM_OUTPUT_DESC = std::ptr::read_unaligned(payload.as_ptr().cast());
+                if so.NumEntries != 0 || so.NumStrides != 0 || so.RasterizedStream != 0 {
+                    note_graphics_stream_unrecordable("active stream output");
+                    return None;
+                }
+            }
+            12 => {
+                let Some(il) = decode_input_layout_subobject(payload) else {
+                    note_graphics_stream_unrecordable("invalid or unreadable input layout");
+                    return None;
+                };
+                input_layout = il;
+            }
+            22 => {
+                let Some(vi) = decode_view_instancing_subobject(payload) else {
+                    note_graphics_stream_unrecordable("invalid or unreadable view instancing");
+                    return None;
+                };
+                if !vi.is_inert() {
+                    view_instancing = Some(vi);
+                }
+            }
+            8 | 9 | 10 | 11 | 13 | 14 | 15 | 16 | 17 | 18 | 20 | 21 | 26 | 27 | 28 => {
+                raw_subs.push((ty, payload));
+            }
+            _ => {
+                note_graphics_stream_unrecordable("unsupported subobject");
+                return None;
+            }
+        }
+    }
+
+    let shaders = stage_blobs.map(|b| b.map_or(0, shader_key));
+    let key = shader_set_key(stage_blobs.into_iter().flatten());
+    let stream_inputs: Vec<super::super::gfx_records::StreamInput<'_>> = input_layout
+        .elements
+        .iter()
+        .map(|e| super::super::gfx_records::StreamInput {
+            semantic_name: e.semantic_name.as_deref(),
+            semantic_index: e.semantic_index,
+            format: e.format,
+            input_slot: e.input_slot,
+            aligned_byte_offset: e.aligned_byte_offset,
+            input_slot_class: e.input_slot_class,
+            instance_data_step_rate: e.instance_data_step_rate,
+        })
+        .collect();
+    let vi_arg = view_instancing
+        .as_ref()
+        .map(|vi| (D3D12_VIEW_INSTANCING_FLAGS(vi.flags), vi.locations.as_slice()));
+    let encoded = super::super::gfx_records::encode_graphics_stream(
+        key,
+        shaders,
+        &raw_subs,
+        &stream_inputs,
+        vi_arg,
+    );
+    if encoded.is_none() {
+        note_graphics_stream_unrecordable("graphics stream record validation failed");
+    }
+    encoded
+}
+
+pub(super) fn build_graphics_stream_from_record(
+    record: &super::super::gfx_records::GraphicsStreamRecord,
+    vs: &[u8],
+    ps: Option<&[u8]>,
+    gs: Option<&[u8]>,
+) -> Result<StreamOut, String> {
+    let mut stream = StreamOut::default();
+    stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &std::ptr::null::<c_void>());
+    stream.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vs);
+    if let Some(ps) = ps {
+        stream.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps);
+    }
+    if let Some(gs) = gs {
+        stream.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, gs);
+    }
+    for (ty, payload) in &record.subobjects {
+        if matches!(*ty, 3..=5) && payload.is_empty() {
+            stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(*ty as i32), &D3D12_SHADER_BYTECODE::default());
+        } else {
+            let Some((expected, palign)) = super::super::null::subobject_payload(*ty) else {
+                return Err(format!("unsupported graphics stream subobject {ty}"));
+            };
+            if payload.len() != expected {
+                return Err(format!("invalid graphics stream subobject {ty} length {}", payload.len()));
+            }
+            stream.raw(*ty, payload, palign == 8);
+        }
+    }
+    if let Some(il) = record.input_layout() {
+        stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, &il);
+    }
+    if let Some(vi) = record.view_instancing() {
+        stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, &vi);
+    }
+    Ok(stream)
+}
+
+/// Build a recorded native graphics pipeline stream on the adopted device from `prepare_device`
+/// through `translated_graphics_stream`, reproducing the runtime `graphics_stream_key`,
+/// driver-blob filename, and pipeline-library entry.
+///
+/// # Safety
+/// `device` must be the live adopted device returned from `prepare_device`.
+pub(crate) unsafe fn replay_graphics_stream_record(
+    device: usize,
+    record: &super::super::gfx_records::GraphicsStreamRecord,
+    shaders: [Option<&[u8]>; 5],
+) -> Result<(), String> {
+    let [Some(vs), ps, ds, hs, gs] = shaders else {
+        return Err("vertex shader missing from the graphics stream job".into());
+    };
+    if ds.is_some() || hs.is_some() {
+        return Err("graphics stream replay does not support HS/DS".into());
+    }
+    let got_keys = shaders.map(|b| b.map_or(0, shader_key));
+    if record.shaders != got_keys || record.key != shader_set_key(shaders.into_iter().flatten()) {
+        return Err("graphics stream shaders do not match the recorded keys".into());
+    }
+    let stream = build_graphics_stream_from_record(record, vs, ps, gs)?;
+    let desc = [stream.0.len(), stream.0.as_ptr() as usize];
+    let mut out = std::ptr::null_mut();
+    let hr = translated_graphics_stream(
+        device as *mut c_void,
+        desc.as_ptr().cast(),
+        &pc_iid(Kind::PipelineState),
+        &mut out,
+    );
+    if !out.is_null() {
+        forget_pso(out as usize);
+    }
+    super::super::pso_async::release(out as usize);
+    match hr {
+        Some(hr) if hr >= 0 && !out.is_null() => Ok(()),
+        Some(hr) => Err(format!("graphics stream replay failed ({hr:#x})")),
+        None => Err("graphics stream record could not be translated".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_stream_live_vs_gfx_records_replay_produces_identical_cache_key() {
+        use std::ffi::CString;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        let vs = crate::gpu::xbox::tests::sample(
+            1,
+            &[crate::gpu::xbox::tests::fssm(&crate::gpu::xbox::tests::CODE, &[])],
+        );
+        let ps = crate::gpu::xbox::tests::sample(
+            0,
+            &[crate::gpu::xbox::tests::fssm(&crate::gpu::xbox::tests::CODE, &[(5, 1)])],
+        );
+        let names = [CString::new("POSITION").unwrap(), CString::new("TEXCOORD").unwrap()];
+        let elems = [
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(names[0].as_ptr().cast()),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                InputSlot: 0,
+                AlignedByteOffset: 0,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(names[1].as_ptr().cast()),
+                SemanticIndex: 1,
+                Format: DXGI_FORMAT_R32G32_FLOAT,
+                InputSlot: 1,
+                AlignedByteOffset: 12,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                InstanceDataStepRate: 1,
+            },
+        ];
+        let locs = [
+            D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex: 0, RenderTargetArrayIndex: 0 },
+            D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex: 1, RenderTargetArrayIndex: 2 },
+        ];
+        let mut ds1_raw = [0xAAu8; std::mem::size_of::<D3D12_DEPTH_STENCIL_DESC1>()];
+        let ds1 = D3D12_DEPTH_STENCIL_DESC1 {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+            DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            StencilEnable: true.into(),
+            StencilReadMask: 0xF0,
+            StencilWriteMask: 0x0F,
+            DepthBoundsTestEnable: true.into(),
+            ..Default::default()
+        };
+        unsafe {
+            std::ptr::write_unaligned(ds1_raw.as_mut_ptr().cast(), ds1);
+        }
+        let mut rt = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        rt.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let r2 = D3D12_RASTERIZER_DESC2 {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_BACK,
+            DepthBias: -2.5,
+            LineRasterizationMode: D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        let fake_cache = [0xCDu8; 16];
+
+        let mut live = StreamOut::default();
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &(0x1000usize as *mut c_void));
+        live.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        live.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        live.raw(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1.0 as u32, &ds1_raw, false);
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2, &r2);
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &rt);
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &DXGI_FORMAT_D32_FLOAT);
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        live.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &u32::MAX);
+        live.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+            &D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elems.as_ptr(), NumElements: elems.len() as u32 },
+        );
+        live.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+            &D3D12_VIEW_INSTANCING_DESC {
+                ViewInstanceCount: locs.len() as u32,
+                pViewInstanceLocations: locs.as_ptr(),
+                Flags: D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING,
+            },
+        );
+        live.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT,
+            &D3D12_STREAM_OUTPUT_DESC {
+                pSODeclaration: 0x3000 as *const _,
+                pBufferStrides: 0x4000 as *const _,
+                ..Default::default()
+            },
+        );
+        live.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+            &D3D12_CACHED_PIPELINE_STATE {
+                pCachedBlob: fake_cache.as_ptr().cast(),
+                CachedBlobSizeInBytes: fake_cache.len(),
+            },
+        );
+
+        let caps = StreamCaps { depth_bounds: true, independent_stencil_masks: true, view_instancing: true };
+        let (live_subs, live_ok) = known_subobjects_checked(&live.0);
+        assert!(live_ok);
+        let rew_live = unsafe {
+            rewrite_graphics_stream_with_caps(&live_subs, 0x2000usize as *mut c_void, b"PC VS", Some(b"PC PS"), None, false, false, caps)
+        };
+        let key_live = unsafe { two_pass_identity::graphics_stream_key(&rew_live.0, &[], 4) }.expect("live key");
+
+        // Own -> record -> decode -> rebuild stream -> rewrite -> key must match bit-for-bit.
+        let desc = [live.0.len(), live.0.as_ptr() as usize];
+        let owned = unsafe { own_stream(desc.as_ptr().cast()) }.expect("own_stream succeeds");
+        let payload = unsafe { owned.record(0, &[]) }.expect("OwnedDesc::record emits tag 5");
+        let Some(crate::hle::d3d12x::gfx_records::Entry::GraphicsStream(rec)) =
+            crate::hle::d3d12x::gfx_records::decode(&payload)
+        else {
+            panic!("expected Entry::GraphicsStream");
+        };
+        assert_eq!(rec.shaders, [shader_key(&vs), shader_key(&ps), 0, 0, 0]);
+        assert_eq!(rec.key, shader_set_key([vs.as_slice(), ps.as_slice()]));
+
+        let replay = build_graphics_stream_from_record(&rec, &vs, Some(&ps), None).expect("rebuild stream");
+        let (replay_subs, replay_ok) = known_subobjects_checked(&replay.0);
+        assert!(replay_ok);
+        let rew_replay = unsafe {
+            rewrite_graphics_stream_with_caps(&replay_subs, 0x9000usize as *mut c_void, b"PC VS", Some(b"PC PS"), None, false, false, caps)
+        };
+        let key_replay = unsafe { two_pass_identity::graphics_stream_key(&rew_replay.0, &[], 4) }.expect("replay key");
+        assert_eq!(key_live, key_replay, "live and Phase 3 replayed GraphicsStream must share the exact cache key");
+
+        // Unrecordable console-VS graphics stream (active STREAM_OUTPUT) fails closed and increments telemetry.
+        let (_, _, before_unrec) = graphics_stream_miss_counts();
+        let mut unrec = StreamOut::default();
+        unrec.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        unrec.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT,
+            &D3D12_STREAM_OUTPUT_DESC { NumEntries: 1, ..Default::default() },
+        );
+        assert!(unsafe { record_graphics_stream(&unrec.0) }.is_none());
+        let (_, _, after_unrec) = graphics_stream_miss_counts();
+        assert!(after_unrec > before_unrec, "unrecordable graphics stream must be counted");
     }
 }

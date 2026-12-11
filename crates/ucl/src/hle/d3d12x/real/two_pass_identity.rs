@@ -1,5 +1,5 @@
 //! Stable driver blob identities for translated two-pass pipelines.
-use super::{payload_shader, stream_subobjects};
+use super::{decode_input_layout_subobject, decode_view_instancing_subobject, payload_shader, stream_subobjects};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// Bump on any change to two-pass cache key fields or ABI root-signature layout to invalidate stale disk entries.
@@ -175,9 +175,52 @@ unsafe fn hash_depth_stencil(h: &mut Fnv64, ty: u32, p: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Canonical cache key `(hash, total_shader_bytes)` for a two-pass mesh/PS pipeline stream,
-/// hashing referenced shader bytecodes and normalized fixed-function state (never pointers or
-/// struct padding). Shader pointers in the stream must refer to live shader bytecode. Returns `None` if an unsupported, duplicate, or unknown subobject is active.
+unsafe fn hash_input_layout(h: &mut Fnv64, p: &[u8]) -> Option<()> {
+    let il = decode_input_layout_subobject(p)?;
+    if il.elements.is_empty() {
+        return Some(());
+    }
+    h.u32(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT.0 as u32);
+    h.u32(il.elements.len() as u32);
+    for e in &il.elements {
+        match &e.semantic_name {
+            Some(bytes) => {
+                h.u32(1);
+                h.u64(bytes.len() as u64);
+                h.bytes(bytes);
+            }
+            None => h.u32(0),
+        }
+        h.u32(e.semantic_index);
+        h.i32(e.format);
+        h.u32(e.input_slot);
+        h.u32(e.aligned_byte_offset);
+        h.i32(e.input_slot_class);
+        h.u32(e.instance_data_step_rate);
+    }
+    Some(())
+}
+
+unsafe fn hash_view_instancing(h: &mut Fnv64, p: &[u8]) -> Option<()> {
+    let vi = decode_view_instancing_subobject(p)?;
+    if vi.is_inert() {
+        return Some(());
+    }
+    h.u32(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING.0 as u32);
+    h.u32(vi.locations.len() as u32);
+    h.i32(vi.flags);
+    for &(vp, rt) in &vi.locations {
+        h.u32(vp);
+        h.u32(rt);
+    }
+    Some(())
+}
+
+/// Canonical cache key `(hash, total_shader_bytes)` for a translated pipeline stream,
+/// hashing referenced shader bytecodes, canonical input layouts, view instancing, and normalized
+/// fixed-function state (never pointers or struct padding). Referenced shader/layout/view pointers
+/// in the stream must be readable. Returns `None` if an unsupported, unreadable, duplicate, or
+/// unknown subobject is active.
 unsafe fn stream_key(
     stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], schema: u32,
     kind: u32, driver_id: u64, mem_windows: u32, generation: u32,
@@ -214,18 +257,8 @@ unsafe fn stream_key(
                     return None;
                 }
             }
-            12 => {
-                let state = read_state::<D3D12_INPUT_LAYOUT_DESC>(payload)?;
-                if state.NumElements != 0 {
-                    return None;
-                }
-            }
-            22 => {
-                let state = read_state::<D3D12_VIEW_INSTANCING_DESC>(payload)?;
-                if state.ViewInstanceCount != 0 || state.Flags.0 != 0 {
-                    return None;
-                }
-            }
+            12 => hash_input_layout(&mut h, payload)?,
+            22 => hash_view_instancing(&mut h, payload)?,
             1..=6 | 24 | 25 => {
                 let state = read_state::<D3D12_SHADER_BYTECODE>(payload)?;
                 if state.BytecodeLength == 0 {
@@ -546,5 +579,147 @@ mod tests {
             two_pass_cs_key_for_gen(&cs, &[], 1, 4, generation),
             two_pass_cs_key_for_gen(&cs, &[], 1, 4, generation + 1),
         );
+    }
+
+    #[test]
+    fn graphics_stream_key_hashes_input_layout_and_view_instancing_canonically() {
+        use std::ffi::CString;
+        use windows::core::PCSTR;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+        };
+
+        let vs = [1u8, 2, 3, 4, 5, 6];
+        let build = |elems: &[D3D12_INPUT_ELEMENT_DESC],
+                     locs: &[D3D12_VIEW_INSTANCE_LOCATION],
+                     flags: D3D12_VIEW_INSTANCING_FLAGS,
+                     pad: u8| {
+            let mut s = StreamOut::default();
+            s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+            // Populate INPUT_LAYOUT and VIEW_INSTANCING with explicit poison bytes in struct padding.
+            let mut il_raw = [pad; std::mem::size_of::<D3D12_INPUT_LAYOUT_DESC>()];
+            let il_ptr_off = std::mem::offset_of!(D3D12_INPUT_LAYOUT_DESC, pInputElementDescs);
+            let il_cnt_off = std::mem::offset_of!(D3D12_INPUT_LAYOUT_DESC, NumElements);
+            il_raw[il_ptr_off..il_ptr_off + 8].copy_from_slice(&(elems.as_ptr() as u64).to_le_bytes());
+            il_raw[il_cnt_off..il_cnt_off + 4].copy_from_slice(&(elems.len() as u32).to_le_bytes());
+            s.raw(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT.0 as u32, &il_raw, true);
+
+            let mut vi_raw = [pad; std::mem::size_of::<D3D12_VIEW_INSTANCING_DESC>()];
+            let vi_cnt_off = std::mem::offset_of!(D3D12_VIEW_INSTANCING_DESC, ViewInstanceCount);
+            let vi_ptr_off = std::mem::offset_of!(D3D12_VIEW_INSTANCING_DESC, pViewInstanceLocations);
+            let vi_flg_off = std::mem::offset_of!(D3D12_VIEW_INSTANCING_DESC, Flags);
+            vi_raw[vi_cnt_off..vi_cnt_off + 4].copy_from_slice(&(locs.len() as u32).to_le_bytes());
+            vi_raw[vi_ptr_off..vi_ptr_off + 8].copy_from_slice(&(locs.as_ptr() as u64).to_le_bytes());
+            vi_raw[vi_flg_off..vi_flg_off + 4].copy_from_slice(&flags.0.to_le_bytes());
+            s.raw(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING.0 as u32, &vi_raw, true);
+            s
+        };
+
+        let names_a = [CString::new("POSITION").unwrap(), CString::new("TEXCOORD").unwrap()];
+        let names_b = [CString::new("POSITION").unwrap(), CString::new("TEXCOORD").unwrap()];
+        let name_alt = CString::new("NORMAL").unwrap();
+        assert_ne!(names_a[0].as_ptr(), names_b[0].as_ptr());
+
+        let make_elems = |n: &[CString; 2]| {
+            vec![
+                D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR(n[0].as_ptr().cast()),
+                    SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                    InputSlot: 0,
+                    AlignedByteOffset: 0,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
+                D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR(n[1].as_ptr().cast()),
+                    SemanticIndex: 1,
+                    Format: DXGI_FORMAT_R32G32_FLOAT,
+                    InputSlot: 0,
+                    AlignedByteOffset: 12,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
+            ]
+        };
+        let elems_a = make_elems(&names_a);
+        let elems_b = make_elems(&names_b);
+        assert_ne!(elems_a.as_ptr(), elems_b.as_ptr());
+
+        let locs_a = vec![
+            D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex: 0, RenderTargetArrayIndex: 0 },
+            D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex: 1, RenderTargetArrayIndex: 2 },
+        ];
+        let locs_b = locs_a.clone();
+        assert_ne!(locs_a.as_ptr(), locs_b.as_ptr());
+
+        let sa = build(&elems_a, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0xAA);
+        let sb = build(&elems_b, &locs_b, D3D12_VIEW_INSTANCING_FLAG_NONE, 0x55);
+        let key_a = unsafe { graphics_stream_key(&sa.0, &[], 4) }.expect("canonical key for IL + VI");
+        let key_b = unsafe { graphics_stream_key(&sb.0, &[], 4) }.expect("canonical key at different addresses");
+        assert_eq!(key_a, key_b, "different addresses and padding bytes must hash identically");
+        assert_eq!(key_a.1, vs.len());
+
+        // Single-field mutations on INPUT_LAYOUT must each change the key.
+        let mut m = elems_a.clone();
+        m[0].SemanticName = PCSTR(name_alt.as_ptr().cast());
+        assert_ne!(unsafe { graphics_stream_key(&build(&m, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+
+        let mut m = elems_a.clone();
+        m[0].SemanticIndex = 1;
+        assert_ne!(unsafe { graphics_stream_key(&build(&m, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+
+        let mut m = elems_a.clone();
+        m[0].Format = DXGI_FORMAT_R32G32_FLOAT;
+        assert_ne!(unsafe { graphics_stream_key(&build(&m, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+
+        let mut m = elems_a.clone();
+        m[0].InputSlot = 1;
+        assert_ne!(unsafe { graphics_stream_key(&build(&m, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+
+        let mut m = elems_a.clone();
+        m[1].AlignedByteOffset = 16;
+        assert_ne!(unsafe { graphics_stream_key(&build(&m, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+
+        let mut m = elems_a.clone();
+        m[1].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+        assert_ne!(unsafe { graphics_stream_key(&build(&m, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+
+        let mut m = elems_a.clone();
+        m[1].InstanceDataStepRate = 1;
+        assert_ne!(unsafe { graphics_stream_key(&build(&m, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+
+        // Single-field mutations on VIEW_INSTANCING must each change the key.
+        assert_ne!(
+            unsafe { graphics_stream_key(&build(&elems_a, &locs_a, D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING, 0).0, &[], 4) },
+            Some(key_a),
+        );
+        let mut l = locs_a.clone();
+        l[1].ViewportArrayIndex = 3;
+        assert_ne!(unsafe { graphics_stream_key(&build(&elems_a, &l, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+        let mut l = locs_a.clone();
+        l[1].RenderTargetArrayIndex = 7;
+        assert_ne!(unsafe { graphics_stream_key(&build(&elems_a, &l, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, Some(key_a));
+        assert_ne!(
+            unsafe { graphics_stream_key(&build(&elems_a, &locs_a[..1], D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) },
+            Some(key_a),
+        );
+
+        // Unreadable SemanticName / pViewInstanceLocations / excessive view count fail closed.
+        let mut bad_sem = elems_a.clone();
+        bad_sem[0].SemanticName = PCSTR(0x1234 as *const u8);
+        assert_eq!(unsafe { graphics_stream_key(&build(&bad_sem, &locs_a, D3D12_VIEW_INSTANCING_FLAG_NONE, 0).0, &[], 4) }, None);
+
+        let mut bad_vi = StreamOut::default();
+        bad_vi.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        bad_vi.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+            &D3D12_VIEW_INSTANCING_DESC {
+                ViewInstanceCount: 1,
+                pViewInstanceLocations: 0x1234 as *const _,
+                Flags: D3D12_VIEW_INSTANCING_FLAG_NONE,
+            },
+        );
+        assert_eq!(unsafe { graphics_stream_key(&bad_vi.0, &[], 4) }, None);
     }
 }

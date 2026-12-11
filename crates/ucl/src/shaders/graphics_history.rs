@@ -64,6 +64,8 @@ pub(super) fn prepare_history_graphics(
             }
             GraphicsHistoryRecord::Mesh(record) =>
                 crate::hle::d3d12x::real::replay_mesh_record(device, record, record.shaders.map(code)).is_ok(),
+            GraphicsHistoryRecord::GraphicsStream(record) =>
+                crate::hle::d3d12x::real::replay_graphics_stream_record(device, record, record.shaders.map(code)).is_ok(),
         }};
         timing.record(kind, recipe_id, started.elapsed());
         if !ok { return Err(format!("Graphics history recipe {:016x} failed", record.identity().0)) }

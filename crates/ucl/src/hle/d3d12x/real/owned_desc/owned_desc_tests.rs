@@ -56,3 +56,223 @@ fn semantic_name_interner_shares_static_cstr() {
     assert_eq!(p1.to_bytes(), b"TEXCOORD");
     assert_eq!(p3.to_bytes(), b"NORMAL");
 }
+
+#[test]
+fn own_stream_deep_copies_input_layout_and_view_instancing_across_threads() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+    };
+
+    let mut vs_bytes = vec![0x44u8, 0x58, 0x42, 0x43, 0x10, 0x20, 0x30, 0x40];
+    let mut name0 = b"POSITION\0".to_vec();
+    let mut name1 = b"TEXCOORD\0".to_vec();
+    let mut elems = vec![
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(name0.as_ptr()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(name1.as_ptr()),
+            SemanticIndex: 2,
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlot: 1,
+            AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+            InstanceDataStepRate: 3,
+        },
+    ];
+    let mut locs = vec![
+        D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex: 1, RenderTargetArrayIndex: 2 },
+        D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex: 4, RenderTargetArrayIndex: 5 },
+    ];
+    let orig_vs_addr = vs_bytes.as_ptr() as usize;
+    let orig_name0_addr = name0.as_ptr() as usize;
+    let orig_name1_addr = name1.as_ptr() as usize;
+    let orig_il_addr = elems.as_ptr() as usize;
+    let orig_vi_addr = locs.as_ptr() as usize;
+
+    let mut stream = StreamOut::default();
+    stream.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs_bytes);
+    stream.put(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+        &D3D12_DEPTH_STENCIL_DESC1 {
+            DepthEnable: true.into(),
+            DepthBoundsTestEnable: true.into(),
+            ..Default::default()
+        },
+    );
+    stream.put(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+        &D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: elems.as_ptr(),
+            NumElements: elems.len() as u32,
+        },
+    );
+    stream.put(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+        &D3D12_VIEW_INSTANCING_DESC {
+            ViewInstanceCount: locs.len() as u32,
+            pViewInstanceLocations: locs.as_ptr(),
+            Flags: D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING,
+        },
+    );
+    // Inert STREAM_OUTPUT with dangling pointers must be accepted and cleared.
+    stream.put(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT,
+        &D3D12_STREAM_OUTPUT_DESC {
+            pSODeclaration: 0x2000 as *const _,
+            pBufferStrides: 0x3000 as *const _,
+            ..Default::default()
+        },
+    );
+
+    let desc = [stream.0.len(), stream.0.as_ptr() as usize];
+    let owned = unsafe { own_stream(desc.as_ptr().cast()) }.expect("own_stream must deep-copy IL + VI");
+
+    // Mutate and drop every caller-owned buffer before moving `owned` to another thread.
+    vs_bytes.fill(0xFE);
+    name0.fill(b'X');
+    name1.fill(b'Y');
+    for e in &mut elems {
+        e.SemanticName = PCSTR(0x1000 as *const u8);
+        e.SemanticIndex = 999;
+        e.InputSlot = 999;
+    }
+    for l in &mut locs {
+        l.ViewportArrayIndex = 999;
+        l.RenderTargetArrayIndex = 999;
+    }
+    stream.0.fill(0xAA);
+    drop(vs_bytes);
+    drop(name0);
+    drop(name1);
+    drop(elems);
+    drop(locs);
+    drop(stream);
+
+    std::thread::spawn(move || unsafe {
+        let raw = owned.ptr() as *const usize;
+        let (size, base) = (*raw, *raw.add(1));
+        let buf = std::slice::from_raw_parts(base as *const u8, size);
+        let subs = stream_subobjects(buf).expect("owned stream parses cleanly");
+
+        let (_, vs_p) = subs.iter().find(|(ty, _)| *ty == 1).expect("VS subobject");
+        let vs_code = payload_shader(vs_p).expect("VS bytes");
+        assert_ne!(vs_code.as_ptr() as usize, orig_vs_addr);
+        assert_eq!(vs_code, [0x44u8, 0x58, 0x42, 0x43, 0x10, 0x20, 0x30, 0x40].as_slice());
+
+        let (_, il_p) = subs.iter().find(|(ty, _)| *ty == 12).expect("INPUT_LAYOUT subobject");
+        let il: D3D12_INPUT_LAYOUT_DESC = std::ptr::read_unaligned(il_p.as_ptr().cast());
+        assert_eq!(il.NumElements, 2);
+        assert!(!il.pInputElementDescs.is_null());
+        assert_ne!(il.pInputElementDescs as usize, orig_il_addr);
+        let got_elems = std::slice::from_raw_parts(il.pInputElementDescs, il.NumElements as usize);
+        assert_ne!(got_elems[0].SemanticName.0 as usize, orig_name0_addr);
+        assert_ne!(got_elems[1].SemanticName.0 as usize, orig_name1_addr);
+        assert_eq!(std::ffi::CStr::from_ptr(got_elems[0].SemanticName.0 as *const std::ffi::c_char).to_bytes(), b"POSITION");
+        assert_eq!(std::ffi::CStr::from_ptr(got_elems[1].SemanticName.0 as *const std::ffi::c_char).to_bytes(), b"TEXCOORD");
+        assert_eq!((got_elems[0].SemanticIndex, got_elems[0].Format, got_elems[0].InputSlot, got_elems[0].AlignedByteOffset, got_elems[0].InputSlotClass, got_elems[0].InstanceDataStepRate),
+            (0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0));
+        assert_eq!((got_elems[1].SemanticIndex, got_elems[1].Format, got_elems[1].InputSlot, got_elems[1].AlignedByteOffset, got_elems[1].InputSlotClass, got_elems[1].InstanceDataStepRate),
+            (2, DXGI_FORMAT_R32G32_FLOAT, 1, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 3));
+
+        let (_, vi_p) = subs.iter().find(|(ty, _)| *ty == 22).expect("VIEW_INSTANCING subobject");
+        let vi: D3D12_VIEW_INSTANCING_DESC = std::ptr::read_unaligned(vi_p.as_ptr().cast());
+        assert_eq!(vi.ViewInstanceCount, 2);
+        assert_eq!(vi.Flags, D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING);
+        assert!(!vi.pViewInstanceLocations.is_null());
+        assert_ne!(vi.pViewInstanceLocations as usize, orig_vi_addr);
+        let got_locs = std::slice::from_raw_parts(vi.pViewInstanceLocations, vi.ViewInstanceCount as usize);
+        assert_eq!((got_locs[0].ViewportArrayIndex, got_locs[0].RenderTargetArrayIndex), (1, 2));
+        assert_eq!((got_locs[1].ViewportArrayIndex, got_locs[1].RenderTargetArrayIndex), (4, 5));
+
+        let (_, so_p) = subs.iter().find(|(ty, _)| *ty == 7).expect("STREAM_OUTPUT subobject");
+        assert!(so_p.iter().all(|&b| b == 0), "empty stream output must be zeroed");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn own_stream_rejects_active_stream_output_and_unreadable_layout_or_view_pointers() {
+    let vs = [1u8, 2, 3, 4];
+    let try_own = |stream: &StreamOut| unsafe {
+        let d = [stream.0.len(), stream.0.as_ptr() as usize];
+        own_stream(d.as_ptr().cast())
+    };
+
+    // Active STREAM_OUTPUT rejected.
+    for so in [
+        D3D12_STREAM_OUTPUT_DESC { NumEntries: 1, ..Default::default() },
+        D3D12_STREAM_OUTPUT_DESC { NumStrides: 1, ..Default::default() },
+        D3D12_STREAM_OUTPUT_DESC { RasterizedStream: 1, ..Default::default() },
+    ] {
+        let mut s = StreamOut::default();
+        s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        s.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, &so);
+        assert!(try_own(&s).is_none());
+    }
+
+    // Unreadable / null / oversized INPUT_LAYOUT rejected.
+    for il in [
+        D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: std::ptr::null(), NumElements: 1 },
+        D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: 0x1234 as *const _, NumElements: 1 },
+        D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: 0x1234 as *const _, NumElements: 65 },
+    ] {
+        let mut s = StreamOut::default();
+        s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        s.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, &il);
+        assert!(try_own(&s).is_none());
+    }
+    let bad_sem = [D3D12_INPUT_ELEMENT_DESC {
+        SemanticName: PCSTR(0x1234 as *const u8),
+        ..Default::default()
+    }];
+    let mut s_bad_sem = StreamOut::default();
+    s_bad_sem.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+    s_bad_sem.put(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+        &D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: bad_sem.as_ptr(), NumElements: 1 },
+    );
+    assert!(try_own(&s_bad_sem).is_none());
+
+    // Unreadable / null / oversized VIEW_INSTANCING rejected.
+    for vi in [
+        D3D12_VIEW_INSTANCING_DESC { ViewInstanceCount: 1, pViewInstanceLocations: std::ptr::null(), Flags: D3D12_VIEW_INSTANCING_FLAG_NONE },
+        D3D12_VIEW_INSTANCING_DESC { ViewInstanceCount: 1, pViewInstanceLocations: 0x1234 as *const _, Flags: D3D12_VIEW_INSTANCING_FLAG_NONE },
+        D3D12_VIEW_INSTANCING_DESC { ViewInstanceCount: D3D12_MAX_VIEW_INSTANCE_COUNT + 1, pViewInstanceLocations: 0x1234 as *const _, Flags: D3D12_VIEW_INSTANCING_FLAG_NONE },
+    ] {
+        let mut s = StreamOut::default();
+        s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        s.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, &vi);
+        assert!(try_own(&s).is_none());
+    }
+
+    // Zero-count VIEW_INSTANCING with flags clears dangling pointer while preserving flags.
+    let mut s_zero_vi = StreamOut::default();
+    s_zero_vi.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+    s_zero_vi.put(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+        &D3D12_VIEW_INSTANCING_DESC {
+            ViewInstanceCount: 0,
+            pViewInstanceLocations: 0x5000 as *const _,
+            Flags: D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING,
+        },
+    );
+    let owned = try_own(&s_zero_vi).expect("zero-count VI with flags");
+    unsafe {
+        let raw = owned.ptr() as *const usize;
+        let buf = std::slice::from_raw_parts(*raw.add(1) as *const u8, *raw);
+        let subs = stream_subobjects(buf).unwrap();
+        let (_, vi_p) = subs.iter().find(|(ty, _)| *ty == 22).unwrap();
+        let vi: D3D12_VIEW_INSTANCING_DESC = std::ptr::read_unaligned(vi_p.as_ptr().cast());
+        assert_eq!(vi.ViewInstanceCount, 0);
+        assert!(vi.pViewInstanceLocations.is_null());
+        assert_eq!(vi.Flags, D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING);
+    }
+}

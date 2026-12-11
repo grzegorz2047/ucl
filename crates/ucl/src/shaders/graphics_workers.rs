@@ -53,6 +53,7 @@ pub(super) fn shaders_by_key(inputs: &[Input], wanted: HashSet<u64>, progress: &
 pub(super) enum GraphicsHistoryRecord {
     Legacy(gfx_records::Record),
     Mesh(gfx_records::MeshRecord),
+    GraphicsStream(gfx_records::GraphicsStreamRecord),
 }
 
 impl GraphicsHistoryRecord {
@@ -60,6 +61,7 @@ impl GraphicsHistoryRecord {
         match entry {
             gfx_records::Entry::Pipeline(record) => Some(Self::Legacy(record)),
             gfx_records::Entry::MeshPipeline(record) => Some(Self::Mesh(record)),
+            gfx_records::Entry::GraphicsStream(record) => Some(Self::GraphicsStream(record)),
             gfx_records::Entry::Shader(..) => None,
         }
     }
@@ -68,6 +70,7 @@ impl GraphicsHistoryRecord {
         match self {
             Self::Legacy(record) => (record.key, &record.shaders),
             Self::Mesh(record) => (record.key, &record.shaders),
+            Self::GraphicsStream(record) => (record.key, &record.shaders),
         }
     }
 }
@@ -211,6 +214,9 @@ pub(super) fn graphics_worker(job: &Path, windows: u32, requested: Option<usize>
             }
             GraphicsHistoryRecord::Mesh(record) => {
                 unsafe { real::replay_mesh_record(device, record, record.shaders.map(code)).is_ok() }
+            }
+            GraphicsHistoryRecord::GraphicsStream(record) => {
+                unsafe { real::replay_graphics_stream_record(device, record, record.shaders.map(code)).is_ok() }
             }
         })).unwrap_or(false);
         let ok = if let Some(book) = &book {
