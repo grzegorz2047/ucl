@@ -101,7 +101,12 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
         timing.finish();
         return Ok(());
     }
-    prepare_title_inputs(root, progress, corpus.as_ref())?;
+    let strict = prepare_strict(
+        corpus.is_some(),
+        cache_only,
+        std::env::var("UCL_PREPARE_STRICT").ok().as_deref(),
+    );
+    prepare_title_inputs(root, progress, corpus.as_ref(), strict)?;
     if let Some(corpus) = corpus {
         corpus.prepare(progress)?;
         progress.check_corpus_complete()?;
@@ -150,43 +155,137 @@ fn title_inputs(root: &Path) -> Result<Vec<Input>, String> {
     Ok(inputs)
 }
 
-fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Option<&pso_corpus::Corpus>) -> Result<(), String> {
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct PreparationSummary {
+    pub(super) strict: bool,
+    pub(super) translate: PhaseSummary,
+    pub(super) compute: PhaseSummary,
+    pub(super) graphics: PhaseSummary,
+}
+
+impl PreparationSummary {
+    /// Sum of independent per-phase failure counts across translate, compute, and graphics.
+    /// Phase 1 (`translate`) and Phase 2 (`compute`) use different selection sets
+    /// (earlier-used shaders vs. earlier-used pipeline keys), so each phase reports its own
+    /// failure count without subtracting across phases.
+    pub(super) fn total_failed(&self) -> usize {
+        self.translate.failed + self.compute.failed + self.graphics.failed
+    }
+
+    pub(super) fn format_line(&self) -> String {
+        let mode = if self.strict { "strict" } else { "best-effort" };
+        format!(
+            "Shader preparation summary (mode={mode}, failed={}): {} {} {}",
+            self.total_failed(),
+            self.translate.format_bracket("translate"),
+            self.compute.format_bracket("compute"),
+            self.graphics.format_bracket("graphics"),
+        )
+    }
+
+    pub(super) fn log(&self) {
+        let line = self.format_line();
+        if self.total_failed() > 0 {
+            crate::xlog_warn!("{line}");
+        } else {
+            crate::xlog_info!("{line}");
+        }
+    }
+}
+
+pub(super) fn run_pack_worker_phases(
+    strict: bool,
+    phase1: impl FnOnce(bool) -> Result<PrecompileSummary, String>,
+    phase2: impl FnOnce(bool) -> Result<PhaseSummary, WorkerError>,
+    in_process_fallback: impl FnOnce(bool) -> Result<PrecompileSummary, String>,
+) -> Result<PrecompileSummary, String> {
+    let mut p1 = phase1(strict)?;
+    match phase2(strict) {
+        Ok(compute) => {
+            // Keep Phase 1 (`translate`) and Phase 2 (`compute`) failure counts and
+            // `first_error` independent: Phase 1 selects via earlier-used shaders whereas
+            // Phase 2 selects via earlier-used compute pipeline keys, so subtracting counts
+            // across phases would risk silently dropping a distinct Phase 2 failure and its
+            // diagnostic.
+            p1.compute.merge(&compute);
+            Ok(p1)
+        }
+        Err(WorkerError::Unsupported) => in_process_fallback(strict),
+        Err(WorkerError::Failed(msg)) => Err(msg),
+    }
+}
+
+pub(super) fn run_prepared_phases(
+    strict: bool,
+    run_inputs: impl FnOnce(&mut PreparationSummary) -> Result<(), String>,
+    run_graphics: impl FnOnce() -> Result<PhaseSummary, String>,
+) -> Result<PreparationSummary, String> {
+    let mut summary = PreparationSummary { strict, ..Default::default() };
+    run_inputs(&mut summary)?;
+    summary.graphics = run_graphics()?;
+    Ok(summary)
+}
+
+fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Option<&pso_corpus::Corpus>, strict: bool) -> Result<(), String> {
     let inputs = title_inputs(root)?;
     let pack = root.join("shaders.rpf");
     progress.total.store(inputs.iter().map(Input::len).sum(), Ordering::Relaxed);
     let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
     if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
     let workers = prepare_workers();
-    for input in &inputs {
-        let mut coverage = corpus.filter(|c| c.compute_directory().is_some())
-            .map(|corpus| ComputeCoverage::Published(corpus, Mutex::default(), AtomicUsize::new(0)));
-        if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
-        // a pack: its stages here, its compute pipelines in worker processes (the driver builds
-        // about two pipelines at a time for one process, whatever the processors); when worker
-        // subprocesses are unavailable (--in-process or ERROR_NOT_SUPPORTED), build in-process.
-        if workers > 1 && !in_process_only() && matches!(input, Input::Pack { .. }) {
-            let n = input.len();
-            let done_before = progress.done.load(Ordering::Relaxed);
-            precompile(input, usize::MAX, windows, None, None, false, None, None, None,
-                std::time::Instant::now(), Some(progress), coverage.as_ref())?;
-            if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
-            if coverage.as_ref().is_some_and(ComputeCoverage::all_staged) { continue; }
-            match pipelines_in_workers(&pack, windows, workers, n, progress, coverage.as_ref()) {
-                Ok(()) => continue,
-                Err(WorkerError::Unsupported) => {
-                    set_in_process_only(true);
-                    progress.done.store(done_before, Ordering::Relaxed);
-                    coverage = corpus.filter(|c| c.compute_directory().is_some())
-                        .map(|corpus| ComputeCoverage::Published(corpus, Mutex::default(), AtomicUsize::new(0)));
-                    crate::xlog_info!("Shader preparation: child worker processes are unsupported on this host – building compute pipelines in-process");
-                }
-                Err(WorkerError::Failed(msg)) => return Err(msg),
+    let summary = run_prepared_phases(
+        strict,
+        |summary| {
+            for input in &inputs {
+                let coverage = corpus.filter(|c| c.compute_directory().is_some())
+                    .map(|corpus| ComputeCoverage::Published(corpus, Mutex::default(), AtomicUsize::new(0)));
+                if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
+                // a pack: its stages here, its compute pipelines in worker processes (the driver builds
+                // about two pipelines at a time for one process, whatever the processors); when worker
+                // subprocesses are unavailable (--in-process or ERROR_NOT_SUPPORTED), build in-process.
+                let phase = if workers > 1 && !in_process_only() && matches!(input, Input::Pack { .. }) {
+                    let n = input.len();
+                    let done_before = progress.done.load(Ordering::Relaxed);
+                    run_pack_worker_phases(
+                        strict,
+                        |strict| precompile(input, usize::MAX, windows, None, None, false, None, None, None,
+                            std::time::Instant::now(), Some(progress), coverage.as_ref(), strict),
+                        |strict| {
+                            if progress.cancel.load(Ordering::Relaxed) {
+                                return Err(WorkerError::Failed("Shader preparation cancelled".into()));
+                            }
+                            if coverage.as_ref().is_some_and(ComputeCoverage::all_staged) {
+                                return Ok(PhaseSummary::default());
+                            }
+                            pipelines_in_workers(&pack, windows, workers, n, progress, coverage.as_ref(), strict)
+                        },
+                        |strict| {
+                            set_in_process_only(true);
+                            progress.done.store(done_before, Ordering::Relaxed);
+                            let coverage = corpus.filter(|c| c.compute_directory().is_some())
+                                .map(|corpus| ComputeCoverage::Published(corpus, Mutex::default(), AtomicUsize::new(0)));
+                            crate::xlog_info!("Shader preparation: child worker processes are unsupported on this host – building compute pipelines in-process");
+                            precompile(input, usize::MAX, windows, None, None, true, None, None, None,
+                                std::time::Instant::now(), Some(progress), coverage.as_ref(), strict)
+                        },
+                    )?
+                } else {
+                    precompile(input, usize::MAX, windows, None, None, true, None, None, None,
+                        std::time::Instant::now(), Some(progress), coverage.as_ref(), strict)?
+                };
+                summary.translate.merge(&phase.translate);
+                summary.compute.merge(&phase.compute);
             }
-        }
-        precompile(input, usize::MAX, windows, None, None, true, None, None, None,
-            std::time::Instant::now(), Some(progress), coverage.as_ref())?;
-    }
-    if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
-    if std::env::var("UCL_PREPARE_GRAPHICS").is_ok_and(|v| v.trim() == "0") { return Ok(()); }
-    graphics_in_workers(&inputs, windows, workers, progress, corpus.and_then(|c| c.graphics_path()))
+            if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
+            Ok(())
+        },
+        || {
+            if std::env::var("UCL_PREPARE_GRAPHICS").is_ok_and(|v| v.trim() == "0") {
+                return Ok(PhaseSummary::default());
+            }
+            graphics_in_workers(&inputs, windows, workers, progress, corpus.and_then(|c| c.graphics_path()))
+        },
+    )?;
+    summary.log();
+    Ok(())
 }

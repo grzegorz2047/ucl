@@ -54,10 +54,17 @@ pub(super) fn progress_count(line: &str) -> Option<usize> {
     d.parse().ok()
 }
 
+#[derive(Default)]
+pub(super) struct WorkerOutput {
+    pub(super) summary: String,
+    pub(super) first_error: Option<String>,
+    pub(super) verified: usize,
+}
+
 /// The compute pipelines of `pack` built by `workers` processes of this program, each on its own
 /// slice of the records (`UCL_PRECOMPILE_SLICE`). A failed worker prevents guest entry.
 pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, records: usize, progress: &LaunchPreparation,
-                        coverage: Option<&ComputeCoverage>) -> Result<(), WorkerError> {
+                        coverage: Option<&ComputeCoverage>, strict: bool) -> Result<PhaseSummary, WorkerError> {
     let me = std::env::current_exe().map_err(|e| WorkerError::Failed(e.to_string()))?;
     let series_s = crate::hle::d3d12x::pso_async::profile_is_series_s();
     let map = coverage.map(|c| c.slice_file()).transpose().map_err(WorkerError::Failed)?.flatten();
@@ -67,8 +74,8 @@ pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, re
     let used_only = progress.only.is_some() && !crate::hle::d3d12x::pso_async::earlier_used_keys().is_empty();
     let t0 = std::time::Instant::now();
     crate::xlog_info!("Shader preparation: compute pipelines in {workers} worker processes{}", if used_only { ", those an earlier run used" } else { "" });
-    let (cancelled, failed, all_unsupported, _) = in_workers(workers, records, progress, |i| {
-        let mut c = pipeline_worker_command(&me, pack, windows, used_only, &format!("{i}/{workers}"), series_s);
+    let (cancelled, failed, all_unsupported, outputs) = in_workers(workers, records, progress, |i| {
+        let mut c = pipeline_worker_command(&me, pack, windows, used_only, &format!("{i}/{workers}"), series_s, strict);
         if let Some((file, dir)) = &map { c.env(COVERAGE_MAP, &file.0).env(COVERAGE_DIR, dir); }
         if std::env::var_os("UCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("UCL_ADAPTER", &progress.adapter); }
         c
@@ -76,18 +83,48 @@ pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, re
     if cancelled { return Err(WorkerError::Failed("Shader preparation cancelled".into())); }
     if all_unsupported { return Err(WorkerError::Unsupported); }
     if failed != 0 { return Err(WorkerError::Failed(format!("{failed} of {workers} compute pipeline workers failed"))); }
-    crate::xlog_info!("Shader preparation: compute pipelines done in {:.0} s ({failed} of {workers} workers failed)", t0.elapsed().as_secs_f64());
-    Ok(())
+    let mut summary = PhaseSummary::default();
+    for out in outputs {
+        if let Some([compiled, reused, skipped, failed_records]) = compute_summary(&out.summary) {
+            summary.compiled += compiled;
+            summary.reused += reused;
+            summary.skipped += skipped;
+            summary.failed += failed_records;
+        }
+        if summary.first_error.is_none() {
+            summary.first_error = out.first_error;
+        }
+    }
+    if strict && summary.failed > 0 {
+        let first = summary.first_error.as_deref().unwrap_or("see compute worker diagnostics");
+        return Err(WorkerError::Failed(format!(
+            "Compute pipeline preparation stopped: {} record failures. {first}",
+            summary.failed,
+        )));
+    }
+    if summary.failed > 0 {
+        let first = summary.first_error.as_deref().unwrap_or("see compute worker diagnostics");
+        crate::xlog_warn!(
+            "Shader preparation: compute pipelines continued in best-effort mode with {} translation failures (first: {first})",
+            summary.failed,
+        );
+    }
+    crate::xlog_info!(
+        "Shader preparation: compute pipelines done in {:.0} s: {} compiled, {} reused, {} skipped, {} failed ({failed} of {workers} workers failed)",
+        t0.elapsed().as_secs_f64(), summary.compiled, summary.reused, summary.skipped, summary.failed
+    );
+    Ok(summary)
 }
 
 /// Compute pipeline worker `slice` (`i/n`) of `pack`, with the console profile: the worker reads
 /// that profile's used-pipeline list (`used_pipelines_name`).
-pub(super) fn pipeline_worker_command(me: &Path, pack: &Path, windows: u32, used_only: bool, slice: &str, series_s: bool) -> std::process::Command {
+pub(super) fn pipeline_worker_command(me: &Path, pack: &Path, windows: u32, used_only: bool, slice: &str, series_s: bool, strict: bool) -> std::process::Command {
     let mut c = worker_command(me);
     c.arg("shaders").arg(pack).args(["--precompile", "--only", "cs", "--pipelines", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
     if used_only { c.arg("--used-only"); }
     c.env("UCL_PRECOMPILE_SLICE", slice);
     c.env("UCL_DEVICE_TYPE", if series_s { "lockhart" } else { "anaconda" });
+    c.env("UCL_PREPARE_STRICT", if strict { "1" } else { "0" });
     c
 }
 
@@ -107,9 +144,9 @@ pub(super) fn worker_command(me: &Path) -> std::process::Command {
 
 /// `workers` worker processes (`command(i)`), their progress lines (`progress_count`, each of its
 /// own part) the count of `records` in all on the screen while they run: whether preparation was
-/// cancelled (they are ended then), how many failed, and the summary line each wrote last
-/// (`graphics_summary`).
-pub(super) fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut command: impl FnMut(usize) -> std::process::Command) -> (bool, usize, bool, Vec<String>) {
+/// cancelled (they are ended then), how many failed, and the summary/diagnostic lines each wrote
+/// (`graphics_summary` / `compute_summary`).
+pub(super) fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut command: impl FnMut(usize) -> std::process::Command) -> (bool, usize, bool, Vec<WorkerOutput>) {
     use std::io::BufRead;
     // the workers' pass has its own count on the screen: the records they have passed
     let (done_before, total_before) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
@@ -117,7 +154,7 @@ pub(super) fn in_workers(workers: usize, records: usize, progress: &LaunchPrepar
     progress.total.store(records, Ordering::Relaxed);
     progress.workers.store(workers, Ordering::Relaxed);
     let counts: Vec<AtomicUsize> = (0..workers).map(|_| AtomicUsize::new(0)).collect();
-    let summaries: Vec<Mutex<String>> = (0..workers).map(|_| Mutex::new(String::new())).collect();
+    let outputs: Vec<Mutex<WorkerOutput>> = (0..workers).map(|_| Mutex::new(WorkerOutput::default())).collect();
     let mut children = Vec::new();
     let mut unsupported_spawns = 0usize;
     for i in 0..workers {
@@ -135,7 +172,7 @@ pub(super) fn in_workers(workers: usize, records: usize, progress: &LaunchPrepar
     let cancelled = std::thread::scope(|s| {
         for (i, child) in children.iter_mut() {
             let Some(err) = child.stderr.take() else { continue };
-            let (count, summary) = (&counts[*i], &summaries[*i]);
+            let (count, output) = (&counts[*i], &outputs[*i]);
             s.spawn(move || {
                 // (a builder ends its progress lines with a line feed; others pass by)
                 let mut r = std::io::BufReader::new(err);
@@ -143,7 +180,16 @@ pub(super) fn in_workers(workers: usize, records: usize, progress: &LaunchPrepar
                 while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
                     for part in String::from_utf8_lossy(&buf).split(['\r', '\n']) {
                         if let Some(d) = progress_count(part) { count.store(d, Ordering::Relaxed); }
-                        if graphics_summary(part).is_some() { *summary.lock().unwrap() = part.to_string(); }
+                        if graphics_summary(part).is_some() || compute_summary(part).is_some() {
+                            output.lock().unwrap().summary = part.to_string();
+                        } else if let Some(first) = compute_first_error(part) {
+                            let mut guard = output.lock().unwrap();
+                            if guard.first_error.is_none() {
+                                guard.first_error = Some(first.to_string());
+                            }
+                        } else if let Some(verified) = graphics_verified_count(part) {
+                            output.lock().unwrap().verified = verified;
+                        }
                     }
                     buf.clear();
                 }
@@ -172,5 +218,5 @@ pub(super) fn in_workers(workers: usize, records: usize, progress: &LaunchPrepar
     progress.workers.store(0, Ordering::Relaxed);
     progress.total.store(total_before, Ordering::Relaxed);
     progress.done.store(done_before, Ordering::Relaxed);
-    (cancelled, failed, all_unsupported, summaries.into_iter().map(|s| s.into_inner().unwrap()).collect())
+    (cancelled, failed, all_unsupported, outputs.into_iter().map(|s| s.into_inner().unwrap()).collect())
 }

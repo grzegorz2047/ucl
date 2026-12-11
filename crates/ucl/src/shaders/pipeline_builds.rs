@@ -29,6 +29,7 @@ pub(super) struct Pipelines {
     pub(super) verified: AtomicUsize,
     pub(super) made: AtomicUsize,
     pub(super) refused: AtomicUsize,
+    pub(super) device_lost: AtomicBool,
     pub(super) reused: AtomicUsize,
     /// Successful uncached native creations (as distinct from accepted saved blobs).
     pub(super) created: AtomicUsize,
@@ -120,6 +121,7 @@ impl Pipelines {
                 verified: AtomicUsize::new(0),
                 made: AtomicUsize::new(0),
                 refused: AtomicUsize::new(0),
+                device_lost: AtomicBool::new(false),
                 reused: AtomicUsize::new(0),
                 created: AtomicUsize::new(0),
                 persistence: PersistenceCounters::default(),
@@ -273,6 +275,12 @@ impl Pipelines {
     fn make_required(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot,
                      path_override: Option<PathBuf>, required: bool) -> Result<(), String> {
         use windows::Win32::Graphics::Direct3D12::*;
+        if self.device_lost.load(Ordering::Acquire) {
+            let reason = unsafe { self.dev.GetDeviceRemovedReason() }
+                .err()
+                .map_or_else(|| "D3D12 device removed".to_string(), |e| e.to_string());
+            return Err(format!("D3D12 device removed: {reason}"));
+        }
         let sampler_words: Vec<u32> = samplers
             .iter()
             .flat_map(|(w, cmp)| w.iter().copied().chain([*cmp as u32]))
@@ -295,6 +303,9 @@ impl Pipelines {
                             rs
                         }
                         Err(e) => {
+                            if unsafe { self.dev.GetDeviceRemovedReason() }.is_err() {
+                                self.device_lost.store(true, Ordering::Release);
+                            }
                             self.refused.fetch_add(1, Ordering::Relaxed);
                             return Err(format!("Creating compute root signature: {e}"));
                         }
@@ -501,7 +512,12 @@ impl Pipelines {
                 }
                 Ok(pso)
             }
-            BlobBuild::Refused(e) => Err(e),
+            BlobBuild::Refused(e) => {
+                if unsafe { self.dev.GetDeviceRemovedReason() }.is_err() {
+                    self.device_lost.store(true, Ordering::Release);
+                }
+                Err(e)
+            }
         };
         let library = match &r {
             Ok(pso) => pipeline_library::store(library_name, pso),

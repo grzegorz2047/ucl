@@ -61,6 +61,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             // and its log
             "UCL_PSO_WAIT_MS" | "UCL_GFX_PSO_WAIT_MS" |
             "UCL_HUGE_PSO_WANTED_CONCURRENCY" | "UCL_PSO_DISK_CACHE_MIN_MS" | "UCL_PREPARE_CACHE_ONLY" |
+            "UCL_PREPARE_STRICT" |
             "UCL_GPU_WAIT_TIMEOUT_MS" | "UCL_WAIT_TIMEOUT_MS" | "UCL_DUMP_TARGETS" | "UCL_DUMP_AFTER_S" |
             "UCL_THREAD_DUMP_AT" | "UCL_NETWORK" | "UCL_DRED" | "UCL_PLACE_RETIRE" | "UCL_PLACE_CHECK")
             // logging only: the trace family

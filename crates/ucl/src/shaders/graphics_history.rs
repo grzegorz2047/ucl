@@ -83,7 +83,7 @@ pub(super) fn prepare_history_graphics(
     Ok(())
 }
 
-pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<(), String> {
+pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<PhaseSummary, String> {
     let t0 = std::time::Instant::now();
     let path = gfx_records::path();
     let local = if path.try_exists().map_err(|e| e.to_string())? { gfx_records::read_history_payloads(&path)? } else { Vec::new() };
@@ -110,7 +110,7 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
     }
     if records.is_empty() {
         crate::xlog_info!("Shader preparation: no graphics pipelines of an earlier run to build");
-        return Ok(());
+        return Ok(PhaseSummary::default());
     }
     if let Some(staged) = staged_graphics {
         let before = records.len();
@@ -118,7 +118,7 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
         if before != records.len() {
             crate::xlog_info!("Shader preparation: the mandatory staged job covers {} exact graphics history recipes", before - records.len());
         }
-        if records.is_empty() { return Ok(()); }
+        if records.is_empty() { return Ok(PhaseSummary::default()); }
     }
     let wanted: HashSet<_> = records.iter().flat_map(|(_, record)| record.identity().1.iter().copied())
         .filter(|&key| key != 0 && !embedded.contains_key(&key)).collect();
@@ -132,9 +132,13 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
     }
     let shared_missing = missing - local_missing;
     if shared_missing != 0 { crate::xlog_info!("Shader preparation: {shared_missing} shared graphics recipes have no matching shaders in this title"); }
-    if buildable.is_empty() { return Ok(()); }
+    if buildable.is_empty() {
+        return Ok(PhaseSummary { skipped: missing, ..Default::default() });
+    }
     if in_process_only() {
-        return build_graphics_in_process(&records, &buildable, &shaders, windows, progress, t0);
+        let mut summary = build_graphics_in_process(&records, &buildable, &shaders, windows, progress, t0)?;
+        summary.skipped += missing;
+        return Ok(summary);
     }
     let workers = workers.clamp(1, buildable.len());
     // each worker's part, with the shaders it needs (removed when they are done)
@@ -157,7 +161,7 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     crate::xlog_info!("Shader preparation: the {} graphics pipelines earlier runs used, in {workers} worker processes", buildable.len());
     progress.graphics.store(true, Ordering::Relaxed);
-    let (cancelled, failed, all_unsupported, summaries) = in_workers(workers, buildable.len(), progress, |i| {
+    let (cancelled, failed, all_unsupported, outputs) = in_workers(workers, buildable.len(), progress, |i| {
         let mut c = worker_command(&me);
         c.arg("shaders").arg(&jobs[i].0).args(["--graphics-records", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
         // (the title's adapter: its blobs are the ones it takes)
@@ -170,16 +174,20 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
     if all_unsupported {
         set_in_process_only(true);
         crate::xlog_info!("Shader preparation: child worker processes are unsupported on this host – building graphics pipelines in-process");
-        return build_graphics_in_process(&records, &buildable, &shaders, windows, progress, t0);
+        let mut summary = build_graphics_in_process(&records, &buildable, &shaders, windows, progress, t0)?;
+        summary.skipped += missing;
+        return Ok(summary);
     }
-    let sum = summaries.iter().filter_map(|s| graphics_summary(s)).fold([0usize; 4], |a, b| std::array::from_fn(|k| a[k] + b[k]));
+    let sum = outputs.iter().filter_map(|o| graphics_summary(&o.summary)).fold([0usize; 4], |a, b| std::array::from_fn(|k| a[k] + b[k]));
+    let verified: usize = outputs.iter().map(|o| o.verified).sum();
     if failed != 0 || sum[1] != 0 || sum[0] != buildable.len() {
         return Err(format!("Graphics preparation incomplete: {} of {} confirmed, {} refused, {failed} workers failed",
             sum[0], buildable.len(), sum[1]));
     }
+    let (compiled, reused) = graphics_compiled_reused(sum[0], verified, sum[2], sum[3]);
     crate::xlog_info!(
         "Shader preparation: graphics pipelines done in {:.0} s: {} made, {} failed; driver blobs: {} from disk, {} kept ({failed} of {workers} workers failed)",
         t0.elapsed().as_secs_f64(), sum[0], sum[1], sum[2], sum[3]
     );
-    Ok(())
+    Ok(PhaseSummary { compiled, reused, skipped: missing, failed: 0, first_error: None })
 }

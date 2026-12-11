@@ -10,7 +10,7 @@ pub(super) fn build_graphics_in_process(
     windows: u32,
     progress: &LaunchPreparation,
     t0: std::time::Instant,
-) -> Result<(), String> {
+) -> Result<PhaseSummary, String> {
     use crate::hle::d3d12x::real;
     let (done_before, total_before) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
     progress.done.store(0, Ordering::Relaxed);
@@ -103,13 +103,14 @@ pub(super) fn build_graphics_in_process(
     progress.done.store(done_before, Ordering::Relaxed);
     let (made, verified) = result?;
     let cache_after = real::driver_cache_stats();
+    let from_disk = cache_after.0.saturating_sub(cache_before.0);
+    let kept = cache_after.2.saturating_sub(cache_before.2);
     crate::xlog_info!(
-        "Shader preparation: graphics pipelines done in-process in {:.0} s: {made} made ({verified} previously verified), 0 failed; driver blobs: {} from disk, {} kept",
+        "Shader preparation: graphics pipelines done in-process in {:.0} s: {made} made ({verified} previously verified), 0 failed; driver blobs: {from_disk} from disk, {kept} kept",
         t0.elapsed().as_secs_f64(),
-        cache_after.0.saturating_sub(cache_before.0),
-        cache_after.2.saturating_sub(cache_before.2),
     );
-    Ok(())
+    let (compiled, reused) = graphics_compiled_reused(made, verified, from_disk, kept);
+    Ok(PhaseSummary { compiled, reused, skipped: 0, failed: 0, first_error: None })
 }
 
 /// Build a staged corpus graphics job file in-process (without calling `uma::leave_out`) when

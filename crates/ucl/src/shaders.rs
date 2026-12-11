@@ -60,6 +60,7 @@ fn warm_settings_ignore_waits_watchdogs_and_traces_but_keep_pipeline_switches() 
         ("UCL_PLACE_RETIRE", "0"),
         ("UCL_PLACE_CHECK", "1"),
         ("UCL_PREPARE_CACHE_ONLY", "1"),
+        ("UCL_PREPARE_STRICT", "1"),
         ("ucl_trace_frame", "1"),
         ("UCL_TRACE_SHADERS", "0123456789abcdef"),
     ];
@@ -277,9 +278,10 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
         };
         let indirect = (opts.used_only && opts.pipelines)
             .then(crate::hle::d3d12x::real::earlier_indirect_split_records);
+        let strict = worker_prepare_strict(std::env::var("UCL_PREPARE_STRICT").ok().as_deref());
         return match precompile(&input, opts.limit, windows, opts.split, opts.only.as_deref(), opts.pipelines,
-            selected.as_ref(), indirect.as_ref(), opts.threads, t0, None, coverage.as_ref()) {
-            Ok(()) => 0,
+            selected.as_ref(), indirect.as_ref(), opts.threads, t0, None, coverage.as_ref(), strict) {
+            Ok(_) => 0,
             Err(e) => { eprintln!("ucl shaders: {e}"); 2 }
         };
     }

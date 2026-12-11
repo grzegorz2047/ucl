@@ -114,6 +114,22 @@ pub(super) fn graphics_summary(line: &str) -> Option<[usize; 4]> {
     n.next().is_none().then_some(out)
 }
 
+pub(super) fn graphics_verified_count(line: &str) -> Option<usize> {
+    line.trim()
+        .strip_prefix("previously verified native graphics recipes: ")?
+        .parse()
+        .ok()
+}
+
+pub(super) fn graphics_compiled_reused(made: usize, verified: usize, from_disk: usize, kept: usize) -> (usize, usize) {
+    let unverified = made.saturating_sub(verified);
+    // Driver blobs below the persistence latency threshold are not counted in `kept`, so count
+    // every unverified pipeline not loaded from disk as freshly compiled (and at least `kept`,
+    // clamped to `unverified`, if a multi-pass record logged extra disk hits).
+    let compiled = unverified.saturating_sub(from_disk).max(kept.min(unverified));
+    (compiled, made.saturating_sub(compiled))
+}
+
 pub(super) fn corpus_threads(requested: Option<usize>, default: usize) -> usize {
     requested.or_else(|| std::env::var("UCL_PIPELINE_THREADS").ok()?.parse().ok()).unwrap_or(default).clamp(1, 32)
 }

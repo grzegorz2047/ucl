@@ -26,7 +26,7 @@ fn precompile_threads_are_named_and_get_the_workers_stack() {
     // (a missing file: no translation, no device, nothing written to a cache)
     let missing = std::env::temp_dir().join(format!("ucl-precompile-stack-{}.bin", std::process::id()));
     let input = super::Input::Files(vec![missing]);
-    super::precompile(&input, 1, 4, Some(false), None, false, None, None, None, std::time::Instant::now(), None, None).unwrap();
+    super::precompile(&input, 1, 4, Some(false), None, false, None, None, None, std::time::Instant::now(), None, None, true).unwrap();
     let seen = PRECOMPILE_THREADS.lock().unwrap();
     assert!(!seen.is_empty());
     for (stack, name) in seen.iter() {

@@ -227,14 +227,16 @@ fn used_only_keeps_the_compute_programs_an_earlier_run_used() {
 
 #[test]
 fn pipeline_worker_command_forwards_console_profile() {
-    let dev_env = |series_s| {
-        let cmd = super::pipeline_worker_command(Path::new("ucl.exe"), Path::new("shaders.rpf"), 4, false, "0/2", series_s);
+    let get_env = |series_s, strict, key: &str| {
+        let cmd = super::pipeline_worker_command(Path::new("ucl.exe"), Path::new("shaders.rpf"), 4, false, "0/2", series_s, strict);
         cmd.get_envs()
-            .find_map(|(k, v)| (k == std::ffi::OsStr::new("UCL_DEVICE_TYPE")).then(|| v.map(|s| s.to_string_lossy().into_owned())))
+            .find_map(|(k, v)| (k == std::ffi::OsStr::new(key)).then(|| v.map(|s| s.to_string_lossy().into_owned())))
             .flatten()
     };
-    assert_eq!(dev_env(true).as_deref(), Some("lockhart"));
-    assert_eq!(dev_env(false).as_deref(), Some("anaconda"));
+    assert_eq!(get_env(true, false, "UCL_DEVICE_TYPE").as_deref(), Some("lockhart"));
+    assert_eq!(get_env(false, false, "UCL_DEVICE_TYPE").as_deref(), Some("anaconda"));
+    assert_eq!(get_env(false, false, "UCL_PREPARE_STRICT").as_deref(), Some("0"));
+    assert_eq!(get_env(false, true, "UCL_PREPARE_STRICT").as_deref(), Some("1"));
 }
 
 use super::*;
@@ -459,4 +461,356 @@ fn retail_pack_sample() {
     assert_eq!(agg.by_kind.get("xbox-native"), Some(&agg.total), "{:?}", agg.by_kind);
     assert_eq!(agg.failed_count, 0, "{:?}", agg.failed);
     assert_eq!(agg.insts.undecoded, 0);
+}
+
+#[test]
+fn prepare_strict_policy_keeps_corpus_cache_only_and_explicit_strict_fail_fast() {
+    assert!(!prepare_strict(false, false, None));
+    assert!(!prepare_strict(false, false, Some("0")));
+    assert!(!prepare_strict(false, false, Some("")));
+    assert!(prepare_strict(false, false, Some("1")));
+    assert!(prepare_strict(false, false, Some(" 1 ")));
+    assert!(prepare_strict(true, false, None));
+    assert!(prepare_strict(true, false, Some("0")));
+    assert!(prepare_strict(false, true, None));
+    assert!(prepare_strict(false, true, Some("0")));
+
+    assert!(!worker_prepare_strict(Some("0")));
+    assert!(!worker_prepare_strict(Some(" 0 ")));
+    assert!(worker_prepare_strict(Some("1")));
+    assert!(worker_prepare_strict(None));
+}
+
+#[test]
+fn precompile_outcome_stops_on_strict_refused_device_loss_and_fatal_io() {
+    let translation_only = PrecompileOutcome {
+        translation_failed: 2,
+        first_translation_error: Some("CS_Alpha @0x40: unsupported instruction".into()),
+        ..Default::default()
+    };
+    assert!(evaluate_precompile_outcome(false, &translation_only).is_ok());
+    let strict_err = evaluate_precompile_outcome(true, &translation_only).unwrap_err();
+    assert!(strict_err.contains("2 record failures"), "{strict_err}");
+    assert!(strict_err.contains("CS_Alpha @0x40: unsupported instruction"), "{strict_err}");
+
+    let refused = PrecompileOutcome {
+        refused: 1,
+        pipeline_failed: 1,
+        first_fatal: Some("CS_Beta @0x80: Creating native compute pipeline: E_INVALIDARG".into()),
+        ..Default::default()
+    };
+    let refused_err = evaluate_precompile_outcome(false, &refused).unwrap_err();
+    assert!(refused_err.contains("1 refused pipelines"), "{refused_err}");
+    assert!(refused_err.contains("E_INVALIDARG"), "{refused_err}");
+
+    let capped = PrecompileOutcome {
+        capped: 1,
+        ..Default::default()
+    };
+    let capped_err = evaluate_precompile_outcome(false, &capped).unwrap_err();
+    assert!(capped_err.contains("1 over the size cap"), "{capped_err}");
+
+    let device_lost = PrecompileOutcome {
+        device_removed: Some("DXGI_ERROR_DEVICE_REMOVED".into()),
+        ..Default::default()
+    };
+    let removed_err = evaluate_precompile_outcome(false, &device_lost).unwrap_err();
+    assert!(removed_err.contains("D3D12 device removed"), "{removed_err}");
+    assert!(removed_err.contains("DXGI_ERROR_DEVICE_REMOVED"), "{removed_err}");
+
+    let fatal_io = PrecompileOutcome {
+        fatal_io_errors: 1,
+        first_fatal: Some("shaders/broken.dxbc: failed to read shader file".into()),
+        ..Default::default()
+    };
+    let io_err = evaluate_precompile_outcome(false, &fatal_io).unwrap_err();
+    assert!(io_err.contains("1 fatal I/O errors"), "{io_err}");
+    assert!(io_err.contains("failed to read shader file"), "{io_err}");
+
+    let cancelled = PrecompileOutcome {
+        cancelled: true,
+        ..Default::default()
+    };
+    assert!(evaluate_precompile_outcome(false, &cancelled).unwrap_err().contains("cancelled"));
+}
+
+#[test]
+fn best_effort_precompile_continues_into_subsequent_phases_and_strict_stops() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = TempDir(std::env::temp_dir().join(format!("ucl-best-effort-{}-{nonce}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    // Minimal valid DXBC container with a SHEX part (recognized cleanly, no DXC needed).
+    let mut valid_dxbc = vec![0u8; 44];
+    valid_dxbc[0..4].copy_from_slice(b"DXBC");
+    valid_dxbc[28..32].copy_from_slice(&1u32.to_le_bytes());
+    valid_dxbc[32..36].copy_from_slice(&36u32.to_le_bytes());
+    valid_dxbc[36..40].copy_from_slice(b"SHEX");
+    valid_dxbc[40..44].copy_from_slice(&0u32.to_le_bytes());
+
+    let ok_path = dir.0.join("valid.dxbc");
+    let bad_path = dir.0.join("broken.dxbc");
+    std::fs::write(&ok_path, &valid_dxbc).unwrap();
+    std::fs::write(&bad_path, b"corrupt shader payload").unwrap();
+
+    let input = Input::Files(vec![ok_path, bad_path]);
+    let progress = LaunchPreparation::default();
+
+    // Best-effort: Phase 1 records 1 translation failure + first error, then Phase 2 and Phase 3 still run.
+    let (mut phase2_ran, mut phase3_ran) = (false, false);
+    let summary = run_prepared_phases(
+        false,
+        |summary| {
+            let phase = run_pack_worker_phases(
+                false,
+                |strict| {
+                    precompile(
+                        &input, usize::MAX, 4, Some(false), None, false,
+                        None, None, None, std::time::Instant::now(), Some(&progress), None, strict,
+                    )
+                },
+                |strict| {
+                    assert!(!strict);
+                    phase2_ran = true;
+                    Ok(PhaseSummary { compiled: 2, reused: 5, skipped: 1, failed: 0, first_error: None })
+                },
+                |_| unreachable!("fallback should not run when compute workers succeed"),
+            )?;
+            summary.translate.merge(&phase.translate);
+            summary.compute.merge(&phase.compute);
+            Ok(())
+        },
+        || {
+            phase3_ran = true;
+            Ok(PhaseSummary { compiled: 1, reused: 3, skipped: 2, failed: 0, first_error: None })
+        },
+    )
+    .expect("best-effort preparation should continue past per-record translation failures");
+    assert!(phase2_ran, "Phase 2 compute preparation must run after Phase 1 translation failure");
+    assert!(phase3_ran, "Phase 3 graphics preparation must run after Phase 1 translation failure");
+    assert_eq!(summary.translate.failed, 1);
+    assert_eq!(summary.total_failed(), 1);
+    let first = summary.translate.first_error.as_deref().expect("first error recorded");
+    assert!(first.contains("broken.dxbc") && first.contains("unrecognized shader container"), "{first}");
+    let line = summary.format_line();
+    assert!(line.contains("Shader preparation summary (mode=best-effort, failed=1):"), "{line}");
+    assert!(line.contains("translate[compiled=0 reused=0 skipped=0 failed=1 (first: "), "{line}");
+    assert!(line.contains("compute[compiled=2 reused=5 skipped=1 failed=0]"), "{line}");
+    assert!(line.contains("graphics[compiled=1 reused=3 skipped=2 failed=0]"), "{line}");
+
+    // Strict mode: Phase 1 stops immediately on per-record failures and skips Phase 2 and Phase 3.
+    let (mut strict_phase2_ran, mut strict_phase3_ran) = (false, false);
+    let err = run_prepared_phases(
+        true,
+        |summary| {
+            let phase = run_pack_worker_phases(
+                true,
+                |strict| {
+                    precompile(
+                        &input, usize::MAX, 4, Some(false), None, false,
+                        None, None, None, std::time::Instant::now(), Some(&progress), None, strict,
+                    )
+                },
+                |_| {
+                    strict_phase2_ran = true;
+                    Ok(PhaseSummary::default())
+                },
+                |_| unreachable!(),
+            )?;
+            summary.translate.merge(&phase.translate);
+            summary.compute.merge(&phase.compute);
+            Ok(())
+        },
+        || {
+            strict_phase3_ran = true;
+            Ok(PhaseSummary::default())
+        },
+    )
+    .unwrap_err();
+    assert!(!strict_phase2_ran, "strict mode must not proceed to Phase 2 after Phase 1 failure");
+    assert!(!strict_phase3_ran, "strict mode must not proceed to Phase 3 after Phase 1 failure");
+    assert!(err.contains("1 record failures") && err.contains("unrecognized shader container"), "{err}");
+
+    // Best-effort still stops if Phase 2 reports a refused pipeline / failed compute worker.
+    let mut after_refused_phase3_ran = false;
+    let worker_err = run_prepared_phases(
+        false,
+        |summary| {
+            let phase = run_pack_worker_phases(
+                false,
+                |strict| {
+                    precompile(
+                        &input, usize::MAX, 4, Some(false), None, false,
+                        None, None, None, std::time::Instant::now(), Some(&progress), None, strict,
+                    )
+                },
+                |_| Err(WorkerError::Failed("1 of 2 compute pipeline workers failed".into())),
+                |_| unreachable!(),
+            )?;
+            summary.translate.merge(&phase.translate);
+            summary.compute.merge(&phase.compute);
+            Ok(())
+        },
+        || {
+            after_refused_phase3_ran = true;
+            Ok(PhaseSummary::default())
+        },
+    )
+    .unwrap_err();
+    assert!(!after_refused_phase3_ran, "Phase 3 must not run after a fatal compute worker failure");
+    assert!(worker_err.contains("compute pipeline workers failed"), "{worker_err}");
+
+    // Fatal I/O error (missing file) stops even in best-effort mode.
+    let missing_input = Input::Files(vec![dir.0.join("missing.dxbc")]);
+    let io_err = precompile(
+        &missing_input, usize::MAX, 4, Some(false), None, false,
+        None, None, None, std::time::Instant::now(), Some(&progress), None, false,
+    )
+    .unwrap_err();
+    assert!(io_err.contains("1 fatal I/O errors") && io_err.contains("failed to read shader file"), "{io_err}");
+}
+
+#[test]
+fn compute_and_graphics_worker_summaries_parse_and_format_cleanly() {
+    assert_eq!(
+        compute_summary("compute pipelines: 5 compiled, 12 reused, 1 skipped, 2 failed"),
+        Some([5, 12, 1, 2]),
+    );
+    assert_eq!(
+        compute_summary("  compute pipelines: 0 compiled, 0 reused, 0 skipped, 0 failed\r"),
+        Some([0, 0, 0, 0]),
+    );
+    assert_eq!(compute_summary("  12/512 (3 s)"), None);
+    assert_eq!(compute_summary("graphics pipelines: 5 made, 0 failed; driver blobs: 2 from disk, 3 kept"), None);
+    assert_eq!(
+        compute_first_error("compute pipelines first error: CS_Foo @0x10: unsupported op"),
+        Some("CS_Foo @0x10: unsupported op"),
+    );
+    assert_eq!(compute_first_error("compute pipelines first error:   "), None);
+    assert_eq!(graphics_verified_count("previously verified native graphics recipes: 17"), Some(17));
+    assert_eq!(graphics_verified_count("other line"), None);
+
+    assert_eq!(graphics_compiled_reused(10, 0, 0, 10), (10, 0)); // cold with blob persistence
+    assert_eq!(graphics_compiled_reused(10, 0, 0, 0), (10, 0));  // cold without blob persistence
+    assert_eq!(graphics_compiled_reused(10, 10, 0, 0), (0, 10)); // warm via verified replay index
+    assert_eq!(graphics_compiled_reused(10, 0, 10, 0), (0, 10)); // warm via driver blobs
+    assert_eq!(graphics_compiled_reused(10, 4, 4, 2), (2, 8));   // mixed
+    assert_eq!(graphics_compiled_reused(10, 0, 4, 0), (6, 4));   // partial disk hit + fast fresh compiles
+    assert_eq!(graphics_compiled_reused(10, 0, 4, 1), (6, 4));   // partial disk hit + mixed fast/kept compiles
+    assert_eq!(graphics_compiled_reused(10, 2, 4, 0), (4, 6));   // verified + disk hit + fast fresh compiles
+
+    let clean = PreparationSummary {
+        strict: false,
+        translate: PhaseSummary { compiled: 10, reused: 20, skipped: 1, failed: 0, first_error: None },
+        compute: PhaseSummary { compiled: 3, reused: 15, skipped: 0, failed: 0, first_error: None },
+        graphics: PhaseSummary { compiled: 2, reused: 8, skipped: 1, failed: 0, first_error: None },
+    };
+    assert_eq!(
+        clean.format_line(),
+        "Shader preparation summary (mode=best-effort, failed=0): translate[compiled=10 reused=20 skipped=1 failed=0] compute[compiled=3 reused=15 skipped=0 failed=0] graphics[compiled=2 reused=8 skipped=1 failed=0]",
+    );
+}
+
+#[test]
+fn multi_worker_pack_summary_preserves_disjoint_phase1_and_phase2_failures() {
+    // Phase 1 fails record A (`err-A`) and Phase 2 fails a distinct record B (`err-B`).
+    // Both phases must retain their own failure counts and `first_error` intact.
+    let phase = run_pack_worker_phases(
+        false,
+        |_| {
+            Ok(PrecompileSummary {
+                translate: PhaseSummary {
+                    compiled: 10,
+                    reused: 5,
+                    skipped: 0,
+                    failed: 1,
+                    first_error: Some("err-A".into()),
+                },
+                compute: PhaseSummary::default(),
+            })
+        },
+        |_| {
+            Ok(PhaseSummary {
+                compiled: 2,
+                reused: 4,
+                skipped: 0,
+                failed: 1,
+                first_error: Some("err-B".into()),
+            })
+        },
+        |_| unreachable!(),
+    )
+    .unwrap();
+    let summary = PreparationSummary {
+        strict: false,
+        translate: phase.translate,
+        compute: phase.compute,
+        graphics: PhaseSummary::default(),
+    };
+    assert_eq!(summary.translate.failed, 1);
+    assert_eq!(summary.compute.failed, 1);
+    assert_eq!(summary.translate.first_error.as_deref(), Some("err-A"));
+    assert_eq!(summary.compute.first_error.as_deref(), Some("err-B"));
+    assert_eq!(summary.total_failed(), 2);
+    let line = summary.format_line();
+    assert!(line.contains("Shader preparation summary (mode=best-effort, failed=2):"), "{line}");
+    assert!(line.contains("translate[compiled=10 reused=5 skipped=0 failed=1 (first: err-A)]"), "{line}");
+    assert!(line.contains("compute[compiled=2 reused=4 skipped=0 failed=1 (first: err-B)]"), "{line}");
+}
+
+#[test]
+fn multi_worker_pack_summary_reports_independent_phase_counts_for_shared_failure() {
+    // Phase 1 fails 1 compute translation and Phase 2 encounters the same failure:
+    // both phases report their own failure count cleanly without erasing `first_error`.
+    let phase = run_pack_worker_phases(
+        false,
+        |_| {
+            Ok(PrecompileSummary {
+                translate: PhaseSummary {
+                    compiled: 20,
+                    reused: 30,
+                    skipped: 0,
+                    failed: 1,
+                    first_error: Some("cs_0: translation error".into()),
+                },
+                compute: PhaseSummary::default(),
+            })
+        },
+        |_| {
+            Ok(PhaseSummary {
+                compiled: 4,
+                reused: 10,
+                skipped: 0,
+                failed: 1,
+                first_error: Some("cs_0: translation error".into()),
+            })
+        },
+        |_| unreachable!(),
+    )
+    .unwrap();
+    let summary = PreparationSummary {
+        strict: false,
+        translate: phase.translate,
+        compute: phase.compute,
+        graphics: PhaseSummary::default(),
+    };
+    assert_eq!(summary.translate.failed, 1);
+    assert_eq!(summary.compute.failed, 1);
+    assert_eq!(summary.translate.first_error.as_deref(), Some("cs_0: translation error"));
+    assert_eq!(summary.compute.first_error.as_deref(), Some("cs_0: translation error"));
+    assert!(summary.total_failed() > 0);
+    assert_eq!(summary.total_failed(), 2);
+    let line = summary.format_line();
+    assert!(line.contains("Shader preparation summary (mode=best-effort, failed=2):"), "{line}");
+    assert!(line.contains("translate[compiled=20 reused=30 skipped=0 failed=1 (first: cs_0: translation error)]"), "{line}");
+    assert!(line.contains("compute[compiled=4 reused=10 skipped=0 failed=1 (first: cs_0: translation error)]"), "{line}");
 }
