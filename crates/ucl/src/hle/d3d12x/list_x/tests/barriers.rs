@@ -50,7 +50,9 @@ fn captured_resource_barriers(input: &[[u32; 8]]) -> Vec<[u32; 8]> {
     let mut input = input.to_vec();
     replace_resource(&mut input, [0x1234, 0], resource_words);
     let mut list = FakeList { vt: unsafe { ext_vt.as_ptr().add(1) }, sent: Mutex::new(Vec::new()) };
-    unsafe { resource_barrier_x(&mut list as *mut FakeList as *mut c_void, input.len() as u32, input.as_ptr()) };
+    let list_ptr = &mut list as *mut FakeList as *mut c_void;
+    unsafe { resource_barrier_x(list_ptr, input.len() as u32, input.as_ptr()) };
+    super::super::super::bind::forget(list_ptr);
     let mut sent = list.sent.into_inner().unwrap();
     replace_resource(&mut sent, resource_words, [0x1234, 0]);
     sent
@@ -275,4 +277,378 @@ fn gpu_resource_barrier_console_hint_preserves_texture_copy() {
             assert_eq!(pixels, vec![[0, 255, 0, 255]; 16], "texture copy after flags {flags:x?}");
         }
     }
+}
+
+/// Heap-backed fake PC command list for testing per-list dirty-UAV tracking and clean-list
+/// `UAV(NULL)` elision across `#146`, `#26`, copies, clears, bundles, and resets.
+struct DirtyUavFakeList {
+    _orig_vt: Box<[usize; 64]>,
+    _ext_vt: Box<[usize; 65]>,
+    obj: Box<DirtyUavFakeObj>,
+}
+
+#[repr(C)]
+struct DirtyUavFakeObj {
+    #[allow(dead_code)] // read through the COM pointer
+    vt: *const usize,
+    sent: Mutex<Vec<[u32; 8]>>,
+}
+
+impl DirtyUavFakeList {
+    fn new() -> Self {
+        unsafe extern "system" fn get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        }
+        unsafe extern "system" fn barrier(this: *mut c_void, n: u32, b: *const [u32; 8]) {
+            let list = &*(this as *const DirtyUavFakeObj);
+            list.sent.lock().unwrap().extend_from_slice(std::slice::from_raw_parts(b, n as usize));
+        }
+        unsafe extern "system" fn noop_copy(_: *mut c_void, _: usize, _: u64, _: usize, _: u64, _: u64) {}
+        unsafe extern "system" fn noop_clear_uav(
+            _: *mut c_void, _: u64, _: u64, _: usize, _: *const c_void, _: u32, _: *const windows::Win32::Foundation::RECT,
+        ) {}
+        unsafe extern "system" fn noop_reset_ok(_: *mut c_void, _: usize, _: usize) -> i32 {
+            0
+        }
+        const TEST_PC_CLEAR_UAV_UINT: usize = 49;
+
+        let mut orig_vt = Box::new([0usize; 64]);
+        orig_vt[PC_GET_TYPE] = get_type as usize;
+        orig_vt[PC_RESET] = noop_reset_ok as usize;
+        orig_vt[PC_RESOURCE_BARRIER] = barrier as usize;
+        orig_vt[PC_COPY_BUFFER_REGION] = noop_copy as usize;
+        orig_vt[TEST_PC_CLEAR_UAV_UINT] = noop_clear_uav as usize;
+
+        let mut ext_vt = Box::new([0usize; 65]);
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        ext_vt[1..].copy_from_slice(&orig_vt[..]);
+
+        let obj = Box::new(DirtyUavFakeObj {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            sent: Mutex::new(Vec::new()),
+        });
+        let ptr = &*obj as *const DirtyUavFakeObj as *mut c_void;
+        super::super::super::bind::forget(ptr);
+        Self { _orig_vt: orig_vt, _ext_vt: ext_vt, obj }
+    }
+
+    fn ptr(&self) -> *mut c_void {
+        &*self.obj as *const DirtyUavFakeObj as *mut c_void
+    }
+
+    fn take_sent(&self) -> Vec<[u32; 8]> {
+        std::mem::take(&mut *self.obj.sent.lock().unwrap())
+    }
+}
+
+impl Drop for DirtyUavFakeList {
+    fn drop(&mut self) {
+        super::super::super::bind::forget(self.ptr());
+    }
+}
+
+fn make_fake_resource(is_uav_texture: bool) -> (Box<[usize; 16]>, Box<*const usize>) {
+    unsafe extern "system" fn get_buf_desc(_: *mut c_void, out: *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        });
+        out
+    }
+    unsafe extern "system" fn get_uav_tex_desc(_: *mut c_void, out: *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        });
+        out
+    }
+    let mut vt = Box::new([0usize; 16]);
+    vt[10] = if is_uav_texture { get_uav_tex_desc as usize } else { get_buf_desc as usize };
+    let obj = Box::new(vt.as_ptr());
+    (vt, obj)
+}
+
+#[test]
+fn clean_uav_barrier_elision_respects_initial_dirty_repeat_and_gpu_work() {
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+        uav_null_elided_clean_total,
+    };
+    use super::super::super::bind::{is_uav_dirty, mark_uav_dirty, reset as bind_reset};
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let _scoped = set_scoped_barriers_mode_for_test(ScopedBarriersMode::Off);
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let (_buf_vt, buf_obj) = make_fake_resource(false);
+    let buf_raw = &*buf_obj as *const *const usize as usize;
+    let buf_lo = buf_raw as u32;
+    let buf_hi = (buf_raw as u64 >> 32) as u32;
+    let uav_null = [2, 0, 0, 0, 0, 0, 0, 0];
+
+    unsafe {
+        // 1. Fresh list starts dirty (fail-closed) so the first UAV(NULL) is NEVER elided
+        //    (it may synchronize against a previous command list on the same queue).
+        assert!(is_uav_dirty(ptr));
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+        assert!(!is_uav_dirty(ptr));
+
+        // 2. Back-to-back #146 UAV(NULL) on a clean list is elided and counted in telemetry.
+        let elided_before = uav_null_elided_clean_total();
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert!(list.take_sent().is_empty(), "repeat #146 on clean list must be elided");
+        assert!(uav_null_elided_clean_total() > elided_before);
+        assert!(!is_uav_dirty(ptr));
+
+        // 3. Back-to-back #26 UAV(NULL) on a clean list is also elided.
+        let elided_before = uav_null_elided_clean_total();
+        resource_barrier_x(ptr, 1, &uav_null);
+        assert!(list.take_sent().is_empty(), "repeat #26 UAV(NULL) on clean list must be elided");
+        assert!(uav_null_elided_clean_total() > elided_before);
+
+        // 4. Pure non-UAV transition still emits and keeps the list clean.
+        let copy_tr = [0, 0, buf_lo, buf_hi, u32::MAX, 0x400, 0x800, 0];
+        resource_barrier_x(ptr, 1, &copy_tr);
+        assert_eq!(list.take_sent(), vec![copy_tr]);
+        assert!(!is_uav_dirty(ptr));
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert!(list.take_sent().is_empty(), "pure transition must not re-dirty UAV state");
+
+        // 5. UAV-touching transition on a clean list emits ONLY the transition (no redundant UAV(NULL)).
+        let uav_tr = [0, 0, buf_lo, buf_hi, u32::MAX, 8, 0x400, 0];
+        resource_barrier_x(ptr, 1, &uav_tr);
+        assert_eq!(list.take_sent(), vec![uav_tr]);
+        assert!(!is_uav_dirty(ptr));
+
+        // 6. Dispatch / Draw / ExecuteIndirect (`mark_uav_dirty`) re-dirties the list.
+        mark_uav_dirty(ptr);
+        assert!(is_uav_dirty(ptr));
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+        assert!(!is_uav_dirty(ptr));
+
+        // 7. ClearUnorderedAccessViewUint re-dirties the list.
+        let zero = [0u32; 4];
+        clear_uav_uint_x(ptr, 0x1000, 0x2000, buf_raw, zero.as_ptr(), 0, std::ptr::null());
+        assert!(is_uav_dirty(ptr));
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+        assert!(!is_uav_dirty(ptr));
+
+        // 8. CopyBufferRegion re-dirties the list.
+        copy_buffer_region_x(ptr, buf_raw, 0, buf_raw, 0, 16);
+        assert!(is_uav_dirty(ptr));
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+        assert!(!is_uav_dirty(ptr));
+
+        // 9. ExecuteBundle re-dirties the list.
+        on_execute_bundle(ptr as usize, 0);
+        assert!(is_uav_dirty(ptr));
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+        assert!(!is_uav_dirty(ptr));
+
+        // 10. Reset (`on_pc_reset` and `bind::reset`) restores dirty=true so next list's first UAV(NULL) emits.
+        on_pc_reset(ptr);
+        assert!(is_uav_dirty(ptr));
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+        assert!(!is_uav_dirty(ptr));
+
+        bind_reset(ptr, 0, 0);
+        assert!(is_uav_dirty(ptr));
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+    }
+}
+
+#[test]
+fn scoped_uav_barrier_keeps_list_dirty_for_subsequent_global_uav() {
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+    };
+    use super::super::super::bind::is_uav_dirty;
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let _scoped = set_scoped_barriers_mode_for_test(ScopedBarriersMode::Full);
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let (_tex_vt, tex_obj) = make_fake_resource(true);
+    let tex_raw = &*tex_obj as *const *const usize as usize;
+    let scoped_uav = [2, 0, tex_raw as u32, (tex_raw as u64 >> 32) as u32, 0, 0, 0, 0];
+    let global_uav = [2, 0, 0, 0, 0, 0, 0, 0];
+
+    unsafe {
+        assert!(is_uav_dirty(ptr));
+        resource_barrier_x(ptr, 1, &scoped_uav);
+        assert_eq!(
+            list.take_sent(),
+            vec![scoped_uav],
+            "unaliased ALLOW_UNORDERED_ACCESS texture must emit scoped UAV(Some(r)) under Full mode"
+        );
+        assert!(
+            is_uav_dirty(ptr),
+            "scoped UAV(Some(r)) must NOT clear uav_dirty for other resources"
+        );
+
+        // Subsequent global UAV(NULL) must NOT be erroneously skipped.
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![global_uav]);
+        assert!(!is_uav_dirty(ptr));
+    }
+}
+
+#[test]
+fn elide_clean_uav_barriers_zero_disables_repeat_elision() {
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+    };
+
+    let _elide = set_elide_clean_uav_barriers_for_test(false);
+    let _scoped = set_scoped_barriers_mode_for_test(ScopedBarriersMode::Off);
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let uav_null = [2, 0, 0, 0, 0, 0, 0, 0];
+
+    unsafe {
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null, uav_null]);
+    }
+}
+
+#[test]
+fn reset_reserved_segment_restores_uav_dirty() {
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+    };
+    use super::super::super::bind::is_uav_dirty;
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let _scoped = set_scoped_barriers_mode_for_test(ScopedBarriersMode::Off);
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let uav_null = [2, 0, 0, 0, 0, 0, 0, 0];
+
+    unsafe {
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+        assert!(!is_uav_dirty(ptr));
+
+        assert!(reset_reserved_segment(ptr, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, 0));
+        assert!(is_uav_dirty(ptr), "reserved-segment PC Reset must restore uav_dirty=true");
+
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null], "first UAV(NULL) after segment reset must emit");
+    }
+}
+
+#[test]
+fn full_and_elide_only_clean_list_global_plus_uav_transition_counts_elided_once() {
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+        uav_null_elided_clean_thread_total,
+    };
+    use super::super::super::bind::is_uav_dirty;
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let (_tex_vt, tex_obj) = make_fake_resource(true);
+    let tex_raw = &*tex_obj as *const *const usize as usize;
+    let tex_lo = tex_raw as u32;
+    let tex_hi = (tex_raw as u64 >> 32) as u32;
+    let uav_null = [2, 0, 0, 0, 0, 0, 0, 0];
+    let expected_tex_tr = [0, 0, tex_lo, tex_hi, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 8, 0xC0, 0];
+
+    let global_barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(0x100),
+        SyncAfter: D3D12_BARRIER_SYNC(0x100),
+        AccessBefore: D3D12_BARRIER_ACCESS(0x8),
+        AccessAfter: D3D12_BARRIER_ACCESS(0x8),
+    };
+    let tex_barrier = unsafe {
+        D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(0x8),
+            AccessAfter: D3D12_BARRIER_ACCESS(0x80),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(3), // UNORDERED_ACCESS
+            LayoutAfter: D3D12_BARRIER_LAYOUT(6),  // SHADER_RESOURCE
+            pResource: ManuallyDrop::new(Some(ID3D12Resource::from_raw(tex_raw as *mut c_void))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        }
+    };
+    let groups_both = [
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global_barrier },
+        },
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tex_barrier },
+        },
+    ];
+    let group_global_only = [groups_both[0]];
+
+    for mode in [ScopedBarriersMode::ElideOnly, ScopedBarriersMode::Full] {
+        let _scoped = set_scoped_barriers_mode_for_test(mode);
+        let list = DirtyUavFakeList::new();
+        let ptr = list.ptr();
+        super::super::super::barrier_groups::forget(tex_raw);
+
+        unsafe {
+            // Prime list to clean state with an initial global UAV(NULL).
+            uav_barrier_x(ptr, 0, std::ptr::null());
+            assert_eq!(list.take_sent(), vec![uav_null]);
+            assert!(!is_uav_dirty(ptr));
+
+            // Global + UAV->SRV texture transition on a clean list must emit ONLY the texture
+            // transition and count `elided_clean` exactly once (never double-counted).
+            let before = uav_null_elided_clean_thread_total();
+            uav_barrier_x(ptr, groups_both.len() as u32, groups_both.as_ptr() as *const c_void);
+            assert_eq!(
+                list.take_sent(),
+                vec![expected_tex_tr],
+                "mode={mode:?}: clean list must elide global UAV(NULL) and keep texture transition"
+            );
+            assert_eq!(
+                uav_null_elided_clean_thread_total() - before,
+                1,
+                "mode={mode:?}: elided_clean must be incremented exactly once"
+            );
+            assert!(!is_uav_dirty(ptr));
+
+            // Global-only #146 on a clean list emits nothing and counts `elided_clean` once.
+            let before_only = uav_null_elided_clean_thread_total();
+            uav_barrier_x(ptr, group_global_only.len() as u32, group_global_only.as_ptr() as *const c_void);
+            assert!(list.take_sent().is_empty(), "mode={mode:?}: global-only #146 on clean list must emit nothing");
+            assert_eq!(
+                uav_null_elided_clean_thread_total() - before_only,
+                1,
+                "mode={mode:?}: global-only elision must increment elided_clean once"
+            );
+        }
+    }
+
+    super::super::super::barrier_groups::forget(tex_raw);
 }

@@ -5,12 +5,20 @@ pub(super) const STATE_SHARDS: usize = 64;
 
 pub(super) struct BindEntry {
     pub(super) live: AtomicBool,
+    /// Whether GPU work may have executed on this command list since the last global `UAV(NULL)`
+    /// barrier. Defaults to `true` (fail-closed) so the first `UAV(NULL)` on a fresh/reset/split
+    /// list (which may synchronize against a previous command list on the queue) is never elided.
+    pub(super) uav_dirty: AtomicBool,
     pub(super) state: Mutex<State>,
 }
 
 impl Default for BindEntry {
     fn default() -> Self {
-        Self { live: AtomicBool::new(true), state: Mutex::new(State::default()) }
+        Self {
+            live: AtomicBool::new(true),
+            uav_dirty: AtomicBool::new(true),
+            state: Mutex::new(State::default()),
+        }
     }
 }
 
@@ -165,6 +173,83 @@ pub(super) fn with<R>(list: *mut c_void, f: impl FnOnce(&mut State) -> R) -> R {
     }
 }
 
+pub(super) fn with_if_present<R>(list: *mut c_void, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    if list.is_null() {
+        return None;
+    }
+    let key = list as usize;
+    loop {
+        let entry = match STATE_CACHE.with(|cache| cache.borrow_mut().get(key)) {
+            Some(entry) => entry,
+            None => {
+                let entry = STATES.get(key)?;
+                STATE_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
+                entry
+            }
+        };
+        let mut state = entry.state.lock().unwrap();
+        if !entry.live.load(Ordering::Acquire) {
+            drop(state);
+            continue;
+        }
+        return Some(f(&mut state));
+    }
+}
+
+/// Mark `list` as having recorded GPU work (or reset/split) since its last global `UAV(NULL)`
+/// barrier. Lock-free on the TLS-cached recording thread; does not insert a new entry if `list`
+/// is not tracked (an unseen list is already fail-closed dirty).
+pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
+    if list.is_null() {
+        return;
+    }
+    let key = list as usize;
+    if let Some(entry) = STATE_CACHE.with(|cache| cache.borrow_mut().get(key)) {
+        entry.uav_dirty.store(true, Ordering::Release);
+        return;
+    }
+    if let Some(entry) = STATES.get(key) {
+        entry.uav_dirty.store(true, Ordering::Release);
+    }
+}
+
+/// Mark `list` clean after an actual global `UAV(NULL)` barrier was emitted on it. Never call
+/// after a scoped `UAV(Some(res))` barrier (which leaves other resources dirty).
+pub(in crate::hle::d3d12x) fn clear_uav_dirty(list: *mut c_void) {
+    if list.is_null() {
+        return;
+    }
+    loop {
+        let entry = state_entry(list as usize);
+        if !entry.live.load(Ordering::Acquire) {
+            continue;
+        }
+        entry.uav_dirty.store(false, Ordering::Release);
+        if entry.live.load(Ordering::Acquire) {
+            return;
+        }
+    }
+}
+
+/// True unless a global `UAV(NULL)` barrier was already emitted on this command list with no
+/// intervening GPU work, reset, or split. Fail-closed (`true`) for null or unseen lists.
+pub(in crate::hle::d3d12x) fn is_uav_dirty(list: *mut c_void) -> bool {
+    if list.is_null() {
+        return true;
+    }
+    let key = list as usize;
+    if let Some(entry) = STATE_CACHE.with(|cache| cache.borrow_mut().get(key)) {
+        return entry.uav_dirty.load(Ordering::Acquire);
+    }
+    match STATES.get(key) {
+        Some(entry) => {
+            STATE_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
+            entry.uav_dirty.load(Ordering::Acquire)
+        }
+        None => true,
+    }
+}
+
 /// Opaque fixture for measuring the actual retained-pipeline state snapshot without a device.
 #[cfg(feature = "pipeline-resolution-bench")]
 #[doc(hidden)]
@@ -196,6 +281,7 @@ impl BindStateBench {
         for (worker, &list) in lists.iter().enumerate() {
             let entry = Arc::new(BindEntry {
                 live: AtomicBool::new(true),
+                uav_dirty: AtomicBool::new(true),
                 state: Mutex::new(State {
                     pso: worker + 1,
                     resolution: Some(resolutions[worker].retained_resolution()),

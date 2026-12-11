@@ -69,19 +69,27 @@ pub(super) unsafe fn ensure_res_buffer_with_cap(this: *mut c_void, need_bytes: u
 /// signature has its shaders index them (`console_list::with_heaps`): the console's mesh
 /// stages take them there as its compute and graphics stages do (s23 / s24 for a mesh stage
 /// with three tables, a root view and two constants).
-pub(super) fn two_pass_io(layout: Option<&Layout>, args: &[u8], table_at: u64, compute_pass: bool, uma_base: usize, heaps: [u32; 2]) -> Vec<u32> {
-    let mut io = match layout {
-        Some(l) if compute_pass => console_list::with_heaps(l, None, console_list::user_data_ms(l, args, table_at), heaps),
-        Some(l) => console_list::with_heaps(l, None, console_list::user_data_gfx(l, args, table_at), heaps),
+pub(super) fn two_pass_io(
+    layout: Option<&Layout>,
+    args: &[u8],
+    table_at: u64,
+    compute_pass: bool,
+    uma_base: usize,
+    heaps: [u32; 2],
+) -> [u32; crate::gpu::recomp::KERNEL_SGPRS] {
+    let mut io = [0u32; crate::gpu::recomp::KERNEL_SGPRS];
+    match layout {
+        Some(l) if compute_pass => console_list::fill_user_data_ms(l, args, table_at, heaps, &mut io),
+        Some(l) => console_list::fill_user_data_gfx(l, args, table_at, heaps, &mut io),
         None if compute_pass => {
-            let mut v = vec![0u32; 16];
-            v[8] = table_at as u32;
-            v[9] = (table_at >> 32) as u32;
-            v
+            io[8] = table_at as u32;
+            io[9] = (table_at >> 32) as u32;
         }
-        None => vec![table_at as u32, (table_at >> 32) as u32],
-    };
-    io.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
+        None => {
+            io[0] = table_at as u32;
+            io[1] = (table_at >> 32) as u32;
+        }
+    }
     io[crate::gpu::recomp::IO_UMA_BASE_HI] = (uma_base as u64 >> 32) as u32;
     io
 }
@@ -95,8 +103,7 @@ pub(super) unsafe fn bind_two_pass_stage(
     compute_pass: bool,
 ) -> Result<StageBind, String> {
     // the pair is translated with heap windows when they are on (`pso::mem_windows`): as `bind_abi`
-    super::super::list_x::ensure_view_heap(this);
-    let stage = prepare_two_pass_stage(this, real_mesh_pso, tp, res_va, compute_pass, 0)?;
+    let stage = prepare_two_pass_stage_inner(this, real_mesh_pso, tp, res_va, compute_pass, 0, true)?;
     emit_two_pass_stage(list, &stage, compute_pass);
     Ok(stage)
 }
@@ -129,32 +136,69 @@ pub(super) unsafe fn emit_two_pass_stage(list: &ID3D12GraphicsCommandList, stage
     list.SetPipelineState(pc);
 }
 
-/// The binding of a two-pass stage with the title's root arguments as they are now, written to
-/// unified memory (its io block and argument table): nothing is recorded on the list.
-pub(super) unsafe fn prepare_two_pass_stage(
-    this: *mut c_void, real_mesh_pso: usize, tp: &super::super::real::TwoPassPso,
-    res_va: u64, compute_pass: bool, group_base: u32,
-) -> Result<StageBind, String> {
-    let u = crate::gpu::uma::get().ok_or("no unified memory")?;
-    let first = first_window(super::super::real::uma_window_va(0), u.shadowed())?;
-    let (layout, args, heaps) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps));
-    let stage_pso = if compute_pass { tp.compute } else { real_mesh_pso };
-    check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, stage_pso);
-    want_root_views(layout.as_deref(), &args, super::super::view_want::Path::MeshStage);
-    let copy = |bytes: &[u8]| -> Result<usize, String> {
-        let p = with(this, |s| s.arena.take(u, bytes.len().max(16), 256, &mut s.uma)).ok_or("unified memory is full")?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        Ok(p as usize)
-    };
-    let inline = layout
+/// Allocate (or reuse from `cached_table_ms` / `cached_table_gfx`) the argument table and write a
+/// freshly allocated `io` block for one two-pass stage while holding `&mut State`.
+pub(super) unsafe fn write_two_pass_stage_locked(
+    s: &mut State,
+    u: &crate::gpu::uma::Uma,
+    compute_pass: bool,
+    group_base: u32,
+) -> Result<usize, String> {
+    let args_len = s.args_gfx.len();
+    let inline = s
+        .layout_gfx
         .as_ref()
         .map_or(0, |l| if compute_pass { l.inline_ms } else { l.inline_gfx } as usize)
-        .min(args.len());
-    let table_at = copy(&args[inline..])?;
-    let mut io = two_pass_io(layout.as_deref(), &args, table_at as u64, compute_pass, u.base(), heaps);
+        .min(args_len);
+    let cached = if compute_pass { s.cached_table_ms } else { s.cached_table_gfx };
+    let table_at = match cached {
+        Some(c) if c.inline == inline && c.args_len == args_len => c.table_at,
+        _ => {
+            let table_bytes = (args_len - inline).max(16);
+            let p = s
+                .arena
+                .take(u, table_bytes, 256, &mut s.uma)
+                .ok_or("unified memory is full")?;
+            let spill = &s.args_gfx[inline..];
+            if !spill.is_empty() {
+                std::ptr::copy_nonoverlapping(spill.as_ptr(), p, spill.len());
+            }
+            let addr = p as usize;
+            let entry = Some(CachedTable { inline, args_len, table_at: addr });
+            if compute_pass {
+                s.cached_table_ms = entry;
+            } else {
+                s.cached_table_gfx = entry;
+            }
+            addr
+        }
+    };
+    let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
+    let io_ptr = s
+        .arena
+        .take(u, io_bytes, 256, &mut s.uma)
+        .ok_or("unified memory is full")?;
+    let mut io = two_pass_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at as u64, compute_pass, u.base(), s.heaps);
     io[crate::gpu::recomp::IO_MESH_GROUP_BASE] = group_base;
-    let io_at = copy(&io.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
-    let stage_site = if compute_pass { super::super::va_checks::Site::TwoPassCompute } else { super::super::va_checks::Site::TwoPassGraphics };
+    write_abi_io(&io, io_ptr);
+    Ok(io_ptr as usize)
+}
+
+unsafe fn finish_stage_bind(
+    this: *mut c_void,
+    u: &crate::gpu::uma::Uma,
+    first: u64,
+    io_at: usize,
+    res_va: u64,
+    rs: usize,
+    pso: usize,
+    compute_pass: bool,
+) -> Result<StageBind, String> {
+    let stage_site = if compute_pass {
+        super::super::va_checks::Site::TwoPassCompute
+    } else {
+        super::super::va_checks::Site::TwoPassGraphics
+    };
     let va = |p: usize| match super::super::real::uma_va_of(p) {
         Some(v) => v,
         None => {
@@ -164,17 +208,15 @@ pub(super) unsafe fn prepare_two_pass_stage(
                 bytes: 256,
                 cover: super::super::va_checks::Cover::None,
                 list: this as usize,
-                label: super::super::va_checks::pso_label(stage_pso),
+                label: super::super::va_checks::pso_label(pso),
                 cause: None,
             });
             first
         }
     };
-    let rs = if compute_pass { tp.compute_rs } else { tp.mesh_rs };
     if rs == 0 {
         return Err("two-pass root signature".into());
     }
-    let pso = stage_pso;
     if pso == 0 {
         return Err(if compute_pass { "two-pass compute pipeline" } else { "two-pass mesh pipeline" }.into());
     }
@@ -195,4 +237,140 @@ pub(super) unsafe fn prepare_two_pass_stage(
         win_va.unwrap_or(first)
     };
     Ok(StageBind { rs, pso, views: [va(io_at), res_va, w(0), w(1), w(2), w(3)] })
+}
+
+/// The binding of a two-pass stage with the title's root arguments as they are now, written to
+/// unified memory (its io block and argument table): nothing is recorded on the list.
+pub(super) unsafe fn prepare_two_pass_stage(
+    this: *mut c_void, real_mesh_pso: usize, tp: &super::super::real::TwoPassPso,
+    res_va: u64, compute_pass: bool, group_base: u32,
+) -> Result<StageBind, String> {
+    prepare_two_pass_stage_inner(this, real_mesh_pso, tp, res_va, compute_pass, group_base, false)
+}
+
+unsafe fn prepare_two_pass_stage_inner(
+    this: *mut c_void,
+    real_mesh_pso: usize,
+    tp: &super::super::real::TwoPassPso,
+    res_va: u64,
+    compute_pass: bool,
+    group_base: u32,
+    ensure_heap: bool,
+) -> Result<StageBind, String> {
+    let Some(u) = crate::gpu::uma::get() else {
+        if ensure_heap {
+            ensure_view_heap_cached(this);
+        }
+        return Err("no unified memory".into());
+    };
+    let first = match first_window(super::super::real::uma_window_va(0), u.shadowed()) {
+        Ok(v) => v,
+        Err(e) => {
+            if ensure_heap {
+                ensure_view_heap_cached(this);
+            }
+            return Err(e);
+        }
+    };
+    let span = view_span();
+    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let check_va = super::super::va_checks::on();
+    let mut wanted_views = SmallU64::<16>::new();
+    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+        match set_heap {
+            Some(res) => {
+                if res.cacheable {
+                    s.heap_bound = true;
+                    s.shared_view_bound = res.shared_view_bound;
+                }
+            }
+            None => {
+                if ensure_heap && !s.heap_bound {
+                    return Ok(None);
+                }
+            }
+        }
+        let io_at = write_two_pass_stage_locked(s, u, compute_pass, group_base)?;
+        collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::MeshStage, out_views);
+        let diag = check_va.then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
+        Ok(Some((io_at, diag)))
+    };
+    let (io_at, diag) = match with(this, |s| run_locked(s, None, &mut wanted_views))? {
+        Some(res) => res,
+        None => {
+            let shared = super::super::list_x::ensure_view_heap(this);
+            with(this, |s| run_locked(s, Some(shared), &mut wanted_views))?.unwrap()
+        }
+    };
+    let stage_pso = if compute_pass { tp.compute } else { real_mesh_pso };
+    if let Some((layout, args)) = diag {
+        check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, stage_pso);
+    }
+    for &va in wanted_views.as_slice() {
+        super::super::view_want::want(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES);
+    }
+    let rs = if compute_pass { tp.compute_rs } else { tp.mesh_rs };
+    finish_stage_bind(this, u, first, io_at, res_va, rs, stage_pso, compute_pass)
+}
+
+/// Prepare both stages (`compute`, `mesh`, with `group_base == 0`) of a deferred two-pass draw
+/// under a single bind-state lock, also ensuring descriptor heaps on the cold first draw.
+pub(super) unsafe fn prepare_two_pass_pair(
+    this: *mut c_void,
+    real_mesh_pso: usize,
+    tp: &super::super::real::TwoPassPso,
+    res_va: u64,
+) -> Result<(StageBind, StageBind), String> {
+    let Some(u) = crate::gpu::uma::get() else {
+        ensure_view_heap_cached(this);
+        return Err("no unified memory".into());
+    };
+    let first = match first_window(super::super::real::uma_window_va(0), u.shadowed()) {
+        Ok(v) => v,
+        Err(e) => {
+            ensure_view_heap_cached(this);
+            return Err(e);
+        }
+    };
+    let span = view_span();
+    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let check_va = super::super::va_checks::on();
+    let mut wanted_views = SmallU64::<16>::new();
+    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+        match set_heap {
+            Some(res) => {
+                if res.cacheable {
+                    s.heap_bound = true;
+                    s.shared_view_bound = res.shared_view_bound;
+                }
+            }
+            None => {
+                if !s.heap_bound {
+                    return Ok(None);
+                }
+            }
+        }
+        let io_compute = write_two_pass_stage_locked(s, u, true, 0)?;
+        let io_mesh = write_two_pass_stage_locked(s, u, false, 0)?;
+        collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::MeshStage, out_views);
+        let diag = check_va.then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
+        Ok(Some((io_compute, io_mesh, diag)))
+    };
+    let (io_compute, io_mesh, diag) = match with(this, |s| run_locked(s, None, &mut wanted_views))? {
+        Some(res) => res,
+        None => {
+            let shared = super::super::list_x::ensure_view_heap(this);
+            with(this, |s| run_locked(s, Some(shared), &mut wanted_views))?.unwrap()
+        }
+    };
+    if let Some((layout, args)) = diag {
+        check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, tp.compute);
+        check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, real_mesh_pso);
+    }
+    for &va in wanted_views.as_slice() {
+        super::super::view_want::want(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES);
+    }
+    let compute = finish_stage_bind(this, u, first, io_compute, res_va, tp.compute_rs, tp.compute, true)?;
+    let mesh = finish_stage_bind(this, u, first, io_mesh, res_va, tp.mesh_rs, real_mesh_pso, false)?;
+    Ok((compute, mesh))
 }

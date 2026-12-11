@@ -282,6 +282,7 @@ unsafe fn pass(list: &ID3D12GraphicsCommandList, args: usize, off: u64, io_limit
     list.SetComputeRootUnorderedAccessView(1, arg_va);
     list.SetComputeRootUnorderedAccessView(2, c.gpu);
     list.SetComputeRootUnorderedAccessView(3, io_limit);
+    super::bind::mark_uav_dirty(list.as_raw());
     list.Dispatch(1, 1, 1);
     // the slot for the dispatch's arguments; the io word for its program (a UAV barrier on all)
     barrier(list, &c.buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);

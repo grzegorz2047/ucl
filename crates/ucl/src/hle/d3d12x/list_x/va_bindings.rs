@@ -631,24 +631,33 @@ pub(in crate::hle::d3d12x) unsafe fn pc_heaps_with_shared(n: u32, heaps: *const 
     (out, uses_shared_view)
 }
 
-/// Translated shaders with directly-indexed root signatures (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`
-/// / `SAMPLER_HEAP_DIRECTLY_INDEXED`) and heap windows (`pso::heap_windows`) require valid
-/// shader-visible view and sampler heaps to be bound even if the title bound 0 heaps (or only a
-/// view heap with 0 sampler heaps).
-pub(in crate::hle::d3d12x) unsafe fn ensure_view_heap(this: *mut c_void) -> bool {
-    let view = if crate::gpu::recomp::pso::heap_windows() {
-        super::super::console_heap::global_heap()
-    } else {
-        None
-    };
-    let sampler = ensure_global_sampler_heap();
-    let view_raw = view.as_ref().map(|h| h.as_raw() as usize);
-    let sampler_raw = sampler.as_ref().map(|h| h.as_raw() as usize);
+/// Result of [`ensure_view_heap`] / [`ensure_view_heap_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct EnsureViewHeapResult {
+    /// Whether the shared shader-visible view heap is bound on this list.
+    pub(in crate::hle::d3d12x) shared_view_bound: bool,
+    /// Whether the bound heap set is settled and safe to cache on `bind::State::heap_bound` until
+    /// `heaps_changed` / reset. `false` when a required shared heap (global view heap under
+    /// `heap_windows`, or shared sampler heap) does not exist yet so a later bind after late heap
+    /// creation will still bind it.
+    pub(in crate::hle::d3d12x) cacheable: bool,
+}
+
+/// Core implementation of [`ensure_view_heap`], parameterized by `want_view` and optional global
+/// view/sampler heap raw pointers so unit tests can exercise late global-heap creation without
+/// mutating process-wide globals.
+pub(in crate::hle::d3d12x) unsafe fn ensure_view_heap_with(
+    this: *mut c_void,
+    want_view: bool,
+    view_raw: Option<usize>,
+    sampler_raw: Option<usize>,
+) -> EnsureViewHeapResult {
     if view_raw.is_none() && sampler_raw.is_none() {
-        return false;
+        return EnsureViewHeapResult { shared_view_bound: false, cacheable: false };
     }
     let mut to_bind: Option<Vec<usize>> = None;
     let mut shared_view_bound = false;
+    let mut cacheable = false;
     with_bindings(this, |b| {
         if let Some((next, has_sampler)) = default_bound_heaps(view_raw, sampler_raw, &b.heaps, b.has_sampler_heap) {
             b.heaps = next.clone();
@@ -657,11 +666,49 @@ pub(in crate::hle::d3d12x) unsafe fn ensure_view_heap(this: *mut c_void) -> bool
             to_bind = Some(next);
         }
         shared_view_bound = b.shared_view_heap;
+        // `default_bound_heaps` can only ever emit a future update (without a new
+        // `SetDescriptorHeaps`) if the list still lacks a view heap while `want_view` is true or
+        // still lacks a sampler heap.
+        let has_view = b.heaps.len() > usize::from(b.has_sampler_heap);
+        let view_settled = !want_view || has_view;
+        let sampler_settled = b.has_sampler_heap;
+        cacheable = view_settled && sampler_settled;
     });
     if let Some(raw) = to_bind {
         pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(this, 28)(this, raw.len() as u32, raw.as_ptr());
     }
-    shared_view_bound
+    EnsureViewHeapResult { shared_view_bound, cacheable }
+}
+
+/// Translated shaders with directly-indexed root signatures (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`
+/// / `SAMPLER_HEAP_DIRECTLY_INDEXED`) and heap windows (`pso::heap_windows`) require valid
+/// shader-visible view and sampler heaps to be bound even if the title bound 0 heaps (or only a
+/// view heap with 0 sampler heaps).
+pub(in crate::hle::d3d12x) unsafe fn ensure_view_heap(this: *mut c_void) -> EnsureViewHeapResult {
+    let want_view = crate::gpu::recomp::pso::heap_windows();
+    let view = if want_view {
+        super::super::console_heap::global_heap()
+    } else {
+        None
+    };
+    let sampler = ensure_global_sampler_heap();
+    let view_raw = view.as_ref().map(|h| h.as_raw() as usize);
+    let sampler_raw = sampler.as_ref().map(|h| h.as_raw() as usize);
+    ensure_view_heap_with(this, want_view, view_raw, sampler_raw)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_bound_heaps_for_test(
+    this: *mut c_void,
+    heaps: Vec<usize>,
+    has_sampler_heap: bool,
+    shared_view_heap: bool,
+) {
+    with_bindings(this, |b| {
+        b.heaps = heaps;
+        b.has_sampler_heap = has_sampler_heap;
+        b.shared_view_heap = shared_view_heap;
+    });
 }
 
 /// console #32 SetDescriptorHeaps (PC #28)

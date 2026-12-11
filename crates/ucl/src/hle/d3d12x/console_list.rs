@@ -274,6 +274,77 @@ fn sgprs(first: usize, inline: u32, args: &[u8], table_at: u64) -> Vec<u32> {
     s
 }
 
+/// Zero-allocation counterpart of `with_heaps(l, user_sgprs, user_data_for(...), heaps)` writing
+/// directly into a zero-initialized `io` buffer (`KERNEL_SGPRS` words).
+pub(super) fn fill_user_data_for(
+    l: &Layout,
+    user_sgprs: Option<u32>,
+    args: &[u8],
+    table_at: u64,
+    heaps: [u32; 2],
+    out: &mut [u32],
+) {
+    let written = fill_sgprs(out, FIRST_SGPR, 0, inline_for(l, user_sgprs), args, table_at);
+    append_heaps(out, written, l, user_sgprs, heaps);
+}
+
+/// Zero-allocation counterpart of `with_heaps(l, None, user_data_gfx(...), heaps)`.
+pub(super) fn fill_user_data_gfx(
+    l: &Layout,
+    args: &[u8],
+    table_at: u64,
+    heaps: [u32; 2],
+    out: &mut [u32],
+) {
+    let written = fill_sgprs(out, FIRST_SGPR_GFX, 0, l.inline_gfx, args, table_at);
+    append_heaps(out, written, l, None, heaps);
+}
+
+/// Zero-allocation counterpart of `with_heaps(l, None, user_data_ms(...), heaps)`.
+pub(super) fn fill_user_data_ms(
+    l: &Layout,
+    args: &[u8],
+    table_at: u64,
+    heaps: [u32; 2],
+    out: &mut [u32],
+) {
+    let written = fill_sgprs(out, FIRST_SGPR_MS, 8, l.inline_ms, args, table_at);
+    append_heaps(out, written, l, None, heaps);
+}
+
+fn fill_sgprs(out: &mut [u32], first: usize, table_slot: usize, inline: u32, args: &[u8], table_at: u64) -> usize {
+    if table_slot + 1 < out.len() {
+        out[table_slot] = table_at as u32;
+        out[table_slot + 1] = (table_at >> 32) as u32;
+    }
+    let inline = &args[..(inline as usize).min(args.len())];
+    let mut idx = first;
+    for c in inline.chunks(4) {
+        if idx >= out.len() {
+            break;
+        }
+        out[idx] = if c.len() == 4 {
+            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+        } else {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            u32::from_le_bytes(w)
+        };
+        idx += 1;
+    }
+    idx
+}
+
+fn append_heaps(out: &mut [u32], mut idx: usize, l: &Layout, user_sgprs: Option<u32>, heaps: [u32; 2]) {
+    for (_, base) in l.heaps.iter().zip(heaps).filter(|(&used, _)| used) {
+        if idx >= out.len() || user_sgprs.is_some_and(|n| idx as u32 >= n) {
+            break;
+        }
+        out[idx] = base;
+        idx += 1;
+    }
+}
+
 static LAYOUTS: Mutex<Option<HashMap<usize, Arc<Layout>>>> = Mutex::new(None);
 
 /// A root signature was created from `blob`: remember its argument layout.

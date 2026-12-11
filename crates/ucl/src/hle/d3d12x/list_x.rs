@@ -139,6 +139,7 @@ unsafe fn as_copy_dest(list: *mut c_void, res: usize, op: impl FnOnce()) {
 }
 
 pub(super) unsafe fn copy_buffer_region(list: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
+    super::bind::mark_uav_dirty(list);
     pc::<unsafe extern "system" fn(*mut c_void, usize, u64, usize, u64, u64)>(list, PC_COPY_BUFFER_REGION)(list, dst, dst_off, src, src_off, n);
 }
 
@@ -274,8 +275,10 @@ use va_bindings::*;
 pub use va_bindings::{cpu_at, pc_va_of};
 pub(super) use va_bindings::{
     draw_indexed_x, ensure_view_heap, ia_set_index_buffer_x, ia_set_vertex_buffers_x,
-    pc_heaps_with_shared, set_descriptor_heaps_x, sync_title_buffers,
+    pc_heaps_with_shared, set_descriptor_heaps_x, sync_title_buffers, EnsureViewHeapResult,
 };
+#[cfg(test)]
+pub(super) use va_bindings::{ensure_view_heap_with, set_bound_heaps_for_test};
 
 /// Count of PC command-list `Close()` failures across title lists, DMA lists, mid-list splits,
 /// and `KickoffX` (surfaced in telemetry so any non-zero count is caught immediately).

@@ -553,6 +553,7 @@ pub(in crate::hle::d3d12x) fn resolve_and_record_pipeline_wait(list: usize, pso:
 /// update dynamic IA / OM / rasterizer state (topology, blend factor, stencil ref) that persists
 /// after `ExecuteBundle`.
 pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
+    super::super::bind::mark_uav_dirty(parent as *mut c_void);
     let track_descriptors = super::super::vram::srv_tracking_enabled();
     let mut g = LISTS.lock().unwrap();
     let Some(m) = g.as_mut() else { return };
@@ -662,6 +663,7 @@ pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, a
     // (of a list that was here before and whose release was not seen: the GPU may still use it)
     release_copy_scratch(key);
     super::super::real::dispatch_chain::list_reset(key);
+    super::super::bind::mark_uav_dirty(list);
     let old = {
         let mut g = LISTS.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);
@@ -725,6 +727,7 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
     trace_list(list, ListEvent::Reset);
     super::super::real::dispatch_chain::list_reset(list);
     super::super::lut3d::list_reset(list);
+    super::super::bind::invalidate_caches_if_present(list as *mut c_void);
     let (old_generations, old_depth_retained, old_castable) = {
         let mut g = LISTS.lock().unwrap();
         let Some(s) = g.as_mut().and_then(|m| m.get_mut(&list)) else { return };

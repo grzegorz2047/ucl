@@ -1322,6 +1322,7 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    super::super::bind::invalidate_caches_if_present(list);
     let clear_predication = PREDICATION_USED.load(Ordering::Acquire);
     let old_generations = {
         let mut g = LISTS.lock().unwrap();
@@ -1665,6 +1666,7 @@ fn query_result_bytes(ty: D3D12_QUERY_TYPE) -> u64 {
 /// Buffers placed below their console address add `buffer_delta(dest)` to the destination offset.
 pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_query_data_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, first: u32, count: u32, dest: usize, offset: u64) {
     note_copy_into(this as usize, dest, offset, (count as u64).saturating_mul(query_result_bytes(ty)));
+    super::super::bind::mark_uav_dirty(this);
     let pc_offset = offset.saturating_add(real::buffer_delta(dest));
     type F = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32, u32, usize, u64);
     pc::<F>(this, PC_RESOLVE_QUERY_DATA)(this, heap, ty, first, count, dest, pc_offset);

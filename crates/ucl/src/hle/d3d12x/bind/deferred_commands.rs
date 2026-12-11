@@ -406,6 +406,9 @@ unsafe fn emit_commands(
                 let held: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = transitions.iter().filter_map(|&(r, a, b)| Some((res(r)?, a, b))).collect();
                 let t: Vec<_> = held.iter().map(|(r, a, b)| (r, *a, *b)).collect();
                 emit_barrier_set(list, force_all, &uav_refs, &t);
+                if force_all {
+                    clear_uav_dirty(this);
+                }
             }
             Cmd::ComputeRs(r) => list.SetComputeRootSignature(rs(*r).as_ref()),
             Cmd::GraphicsRs(r) => list.SetGraphicsRootSignature(rs(*r).as_ref()),
@@ -415,9 +418,16 @@ unsafe fn emit_commands(
             }
             Cmd::ComputeView(slot, va) => list.SetComputeRootUnorderedAccessView(*slot, *va),
             Cmd::GraphicsView(slot, va) => list.SetGraphicsRootUnorderedAccessView(*slot, *va),
-            Cmd::Dispatch(n) => list.Dispatch(*n, 1, 1),
-            Cmd::DispatchMesh(n) => pc_dm(this, *n, 1, 1),
+            Cmd::Dispatch(n) => {
+                mark_uav_dirty(this);
+                list.Dispatch(*n, 1, 1);
+            }
+            Cmd::DispatchMesh(n) => {
+                mark_uav_dirty(this);
+                pc_dm(this, *n, 1, 1);
+            }
             Cmd::Indirect(sig, buf, at) => {
+                mark_uav_dirty(this);
                 if let Some((serial, rec_ptr, rec_id, rec_bytes, rec_shared)) = ei_ctx {
                     let matched = draws.iter().find_map(|d| match d.snap.work {
                         DeferredWork::Indirect { rewrite, block, sig: mesh_sig, compute_at, mesh_at, .. }
@@ -794,8 +804,7 @@ pub(super) unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::supe
         return false;
     }
     let Ok(records) = batch_region(this, region) else { return false };
-    super::super::list_x::ensure_view_heap(this);
-    let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
+    let Ok((compute, mesh)) = prepare_two_pass_pair(this, pso, tp, records) else { return false };
     let work = DeferredWork::Mesh { groups: n, mesh_groups: n * tp.mesh_groups_per_record };
     push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: None, raw_pso, kind: tp.kind, size: dims, indirect_input: None });
     true
@@ -823,8 +832,7 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
         return false;
     }
     let Ok(records) = batch_region(this, region) else { return false };
-    super::super::list_x::ensure_view_heap(this);
-    let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
+    let Ok((compute, mesh)) = prepare_two_pass_pair(this, pso, tp, records) else { return false };
     let Ok((rewrite, block, at, _scale)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, 0, fb_va, fb_slot) else { return false };
     if let Some(d) = &fb_dev {
         if fb_slot != 0 {

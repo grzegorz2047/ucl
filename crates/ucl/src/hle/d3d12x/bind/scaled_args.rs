@@ -430,6 +430,7 @@ pub(super) unsafe fn make_scaled_args_buffer(
     for (slot, va) in rewrite.views {
         list.SetComputeRootUnorderedAccessView(slot, va);
     }
+    mark_uav_dirty(this);
     list.Dispatch(rewrite.groups, 1, 1);
     emit_transition(list, &dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     if batch {
@@ -482,7 +483,11 @@ pub(super) unsafe fn prepare_scaled_args(
     };
     let draws = if vertices != 0 { max as u64 * DRAW_COMMAND_BYTES } else { 0 };
     let (dst, dst_off, scratch_id) = scratch_args_with_id(this, &dev, commands.saturating_mul(2).saturating_add(draws))?;
-    let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot, vertices].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let const_words = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot, vertices];
+    let mut consts = [0u8; 11 * 4];
+    for (k, w) in const_words.into_iter().enumerate() {
+        consts[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
     let p = with(this, |s| s.arena.take(u, consts.len(), 256, &mut s.uma)).ok_or("unified memory is full")?;
     std::ptr::copy_nonoverlapping(consts.as_ptr(), p, consts.len());
     let consts_va = super::super::real::uma_va_of(p as usize).ok_or("unified memory is not open on the GPU")?;

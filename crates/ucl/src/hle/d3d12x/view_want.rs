@@ -10,7 +10,7 @@
 //! Every path that takes such an address from the title calls `want` with what it knows of the
 //! range. The counters say which paths a title uses and how much of the view each asks for.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The paths a GPU-view address reaches the GPU by.
@@ -73,6 +73,12 @@ const TILE_SHIFT: u32 = 16;
 /// An empty place of `ASKED`: a span no other is inside
 const NO_SPAN: (u64, u64) = (u64::MAX, 0);
 
+struct AskedCache {
+    spans: [(u64, u64); LATELY],
+    generation: (u64, u64),
+    next: usize,
+}
+
 thread_local! {
     /// The tile spans (first and last 64 KiB tile) this thread asked for last, the generation
     /// they were asked in (`generation`: of the GPU views and of the asks forgotten since) and
@@ -80,7 +86,13 @@ thread_local! {
     /// thread that records the list, and root views at a new offset of the same tiles (a
     /// constant allocator moving on for each draw); asking again walks every tile of the range
     /// (`sparse::map_mirror`: a shared set).
-    static ASKED: Cell<([(u64, u64); LATELY], (u64, u64), usize)> = const { Cell::new(([NO_SPAN; LATELY], (0, 0), 0)) };
+    static ASKED: RefCell<AskedCache> = const {
+        RefCell::new(AskedCache {
+            spans: [NO_SPAN; LATELY],
+            generation: (0, 0),
+            next: 0,
+        })
+    };
 }
 
 /// What an ask is remembered under: the GPU views as they are (`kernelx::gpu_view_map_gen`) and
@@ -99,14 +111,17 @@ pub(super) fn generation() -> (u64, u64) {
 fn asked_lately(va: u64, len: u64, generation: (u64, u64)) -> bool {
     let span = (va >> TILE_SHIFT, va.saturating_add(len.saturating_sub(1)) >> TILE_SHIFT);
     ASKED.with(|a| {
-        let (mut spans, asked_in, mut next) = a.get();
-        if asked_in != generation {
-            (spans, next) = ([NO_SPAN; LATELY], 0);
-        } else if spans.iter().any(|&(first, last)| first <= span.0 && span.1 <= last) {
+        let mut cache = a.borrow_mut();
+        if cache.generation != generation {
+            cache.spans = [NO_SPAN; LATELY];
+            cache.generation = generation;
+            cache.next = 0;
+        } else if cache.spans.iter().any(|&(first, last)| first <= span.0 && span.1 <= last) {
             return true;
         }
-        spans[next] = span;
-        a.set((spans, generation, (next + 1) % LATELY));
+        let next = cache.next;
+        cache.spans[next] = span;
+        cache.next = (next + 1) % LATELY;
         false
     })
 }
@@ -149,6 +164,9 @@ fn reach(path: Path, va: u64, len: u64) -> u64 {
         }
         mb
     });
+    if mb == 0 {
+        return len;
+    }
     // `UCL_VIEW_REACH=bvh,root,mesh`: only those kinds (all three without it)
     static KINDS: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let kinds = KINDS.get_or_init(|| match std::env::var("UCL_VIEW_REACH") {

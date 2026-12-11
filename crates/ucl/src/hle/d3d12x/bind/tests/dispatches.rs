@@ -674,3 +674,169 @@ fn a_split_programs_bind_sets_every_root_parameter() {
         assert_eq!(*fake.set.lock().unwrap(), abi, "any other program has the ABI's six views alone");
     }
 }
+
+#[test]
+fn zero_alloc_io_matches_legacy_console_list_helpers() {
+    let layout = Layout {
+        params: vec![
+            Param::Table { at: 0 },
+            Param::Descriptor { at: 4 },
+            Param::Constants { at: 12, count: 6 },
+        ],
+        size: 36,
+        inline: 28,
+        inline_gfx: 20,
+        heaps: [true, true],
+        inline_ms: 24,
+    };
+    let args: Vec<u8> = (0..36u8).map(|b| b.wrapping_mul(7).wrapping_add(3)).collect();
+    let table_at = 0x0004_1234_5600usize;
+    let uma_base = 0x0004_0000_0000usize;
+    let heaps = [0x6000_0000u32, 0x6381_0000u32];
+
+    for user_sgprs in [None, Some(8), Some(14), Some(4)] {
+        let got = prepared_abi_io(Some(&layout), &args, table_at, false, user_sgprs, uma_base, heaps, [11, 22, 33], None, 44);
+        let mut expected = console_list::with_heaps(
+            &layout,
+            user_sgprs,
+            console_list::user_data_for(&layout, user_sgprs, &args, table_at as u64),
+            heaps,
+        );
+        expected.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
+        expected[crate::gpu::recomp::IO_UMA_BASE_HI] = (uma_base >> 32) as u32;
+        expected[crate::gpu::recomp::IO_GROUP_LIMIT] = 44;
+        expected[crate::gpu::recomp::IO_THREAD_LIMIT[0]] = 11;
+        expected[crate::gpu::recomp::IO_THREAD_LIMIT[1]] = 22;
+        expected[crate::gpu::recomp::IO_THREAD_LIMIT[2]] = 33;
+        assert_eq!(got.as_slice(), expected.as_slice(), "compute user_sgprs={user_sgprs:?}");
+    }
+
+    let got_gfx = prepared_abi_io(Some(&layout), &args, table_at, true, None, uma_base, heaps, [1, 2, 3], None, 0);
+    let mut exp_gfx = console_list::with_heaps(&layout, None, console_list::user_data_gfx(&layout, &args, table_at as u64), heaps);
+    exp_gfx.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
+    exp_gfx[crate::gpu::recomp::IO_UMA_BASE_HI] = (uma_base >> 32) as u32;
+    assert_eq!(got_gfx.as_slice(), exp_gfx.as_slice(), "graphics ABI io mismatch");
+
+    for compute_pass in [true, false] {
+        let got_tp = two_pass_io(Some(&layout), &args, table_at as u64, compute_pass, uma_base, heaps);
+        let base_vec = if compute_pass {
+            console_list::user_data_ms(&layout, &args, table_at as u64)
+        } else {
+            console_list::user_data_gfx(&layout, &args, table_at as u64)
+        };
+        let mut exp_tp = console_list::with_heaps(&layout, None, base_vec, heaps);
+        exp_tp.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
+        exp_tp[crate::gpu::recomp::IO_UMA_BASE_HI] = (uma_base as u64 >> 32) as u32;
+        assert_eq!(got_tp.as_slice(), exp_tp.as_slice(), "two_pass compute_pass={compute_pass}");
+    }
+}
+
+#[test]
+fn cached_table_and_want_reuse_and_invalidation_invariants() {
+    let list_box = Box::new(0u64);
+    let list = &*list_box as *const u64 as *mut c_void;
+    remove_state_for_test(list);
+    let other_box = Box::new(0u64);
+    let other = &*other_box as *const u64 as *mut c_void;
+    remove_state_for_test(other);
+
+    let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
+    // Param 0: 4 inline constants (0..16), Param 1: spilled descriptor (16..24), Param 2: spilled constants (24..40).
+    let layout = Arc::new(Layout {
+        params: vec![
+            Param::Constants { at: 0, count: 4 },
+            Param::Descriptor { at: 16 },
+            Param::Constants { at: 24, count: 4 },
+        ],
+        size: 40,
+        inline: 16,
+        inline_gfx: 16,
+        heaps: [false; 2],
+        inline_ms: 16,
+    });
+
+    let span = (0x8_0000_0000u64, 0x1_0000_0000u64);
+    let view_va = 0x8_0001_0000u64;
+    let view_va2 = 0x8_0002_0000u64;
+
+    with(list, |s| {
+        s.layout_gfx = Some(layout.clone());
+        s.args_gfx = vec![0u8; 40];
+        s.put_arg_bytes(true, 1, 0, &view_va.to_le_bytes());
+
+        // First two-pass stage writes table and caches it.
+        let io1 = unsafe { write_two_pass_stage_locked(s, &u, false, 0) }.unwrap();
+        let t1 = s.cached_table_gfx.expect("table cached after first stage").table_at;
+        let mut views = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views);
+        assert_eq!(views.as_slice(), &[view_va]);
+
+        // Unchanged args reuse exact same table_at and skip duplicate want_root_views collection.
+        let io2 = unsafe { write_two_pass_stage_locked(s, &u, false, 0) }.unwrap();
+        assert_ne!(io1, io2, "io block is still freshly allocated per stage");
+        assert_eq!(s.cached_table_gfx.unwrap().table_at, t1, "unchanged args must reuse cached table_at");
+        let mut views2 = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views2);
+        assert!(views2.as_slice().is_empty(), "unchanged want cache must skip redundant collection");
+
+        // Writing identical bytes to spilled descriptor keeps both caches valid.
+        s.put_arg_bytes(true, 1, 0, &view_va.to_le_bytes());
+        assert_eq!(s.cached_table_gfx.unwrap().table_at, t1);
+        assert!(s.cached_want_gfx.is_some());
+
+        // Changing inline-only constant (bytes 0..4 <= inline 16) preserves BOTH cached_table_gfx and cached_want_gfx.
+        s.put_arg_words(true, 0, 0, &[0xDEAD_BEEF]);
+        assert_eq!(s.cached_table_gfx.unwrap().table_at, t1);
+        assert!(s.cached_want_gfx.is_some());
+
+        // Changing spilled non-descriptor constant (bytes 24..28 > inline 16) invalidates cached_table_gfx only.
+        s.put_arg_words(true, 2, 0, &[0x1234_5678]);
+        assert!(s.cached_table_gfx.is_none(), "spilled write must invalidate cached_table_gfx");
+        assert!(s.cached_want_gfx.is_some(), "non-descriptor write must preserve cached_want_gfx");
+        let _ = unsafe { write_two_pass_stage_locked(s, &u, false, 0) }.unwrap();
+        let t2 = s.cached_table_gfx.unwrap().table_at;
+        assert_ne!(t2, t1, "re-allocated table after spilled update");
+
+        // Changing descriptor invalidates cached_want_gfx (and cached_table_gfx since it is spilled).
+        s.put_arg_bytes(true, 1, 0, &view_va2.to_le_bytes());
+        assert!(s.cached_want_gfx.is_none(), "descriptor write must invalidate cached_want_gfx");
+        assert!(s.cached_table_gfx.is_none(), "spilled descriptor write must invalidate cached_table_gfx");
+        let mut views3 = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views3);
+        assert_eq!(views3.as_slice(), &[view_va2]);
+
+        // Switching view_want::Path or bumping generation re-runs collection.
+        let mut views_path = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut views_path);
+        assert_eq!(views_path.as_slice(), &[view_va2]);
+        let mut views_gen = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::RootView, &mut views_gen);
+        assert_eq!(views_gen.as_slice(), &[view_va2]);
+
+        // Populate table cache again before testing lifecycle invalidations.
+        let _ = unsafe { write_two_pass_stage_locked(s, &u, false, 0) }.unwrap();
+        assert!(s.cached_table_gfx.is_some() && s.cached_want_gfx.is_some());
+    });
+
+    // `invalidate_root_caches_if_present` (called on Close) clears caches.
+    invalidate_root_caches_if_present(list);
+    with(list, |s| {
+        assert!(s.cached_table_gfx.is_none() && s.cached_want_gfx.is_none());
+        let _ = unsafe { write_two_pass_stage_locked(s, &u, false, 0) }.unwrap();
+        assert!(s.cached_table_gfx.is_some());
+    });
+
+    // `pass_arena` invalidates both source and destination caches.
+    pass_arena(list, other);
+    with(list, |s| assert!(s.cached_table_gfx.is_none()));
+    with(other, |s| assert!(s.cached_table_gfx.is_none()));
+
+    // Clean up UMA blocks allocated from test UMA.
+    for key in [list as usize, other as usize] {
+        if let Some(state) = take_state(key) {
+            for block in state.uma {
+                assert!(u.free(block));
+            }
+        }
+    }
+}

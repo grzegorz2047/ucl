@@ -19,6 +19,9 @@ pub(super) unsafe fn emit_uav_barrier(list: &ID3D12GraphicsCommandList, res: Opt
     };
     list.ResourceBarrier(&[std::ptr::read(&b)]);
     std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+    if res.is_none() {
+        clear_uav_dirty(list.as_raw());
+    }
 }
 
 pub(super) unsafe fn emit_transition(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
@@ -70,6 +73,9 @@ pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, u
     list.ResourceBarrier(&b);
     std::mem::ManuallyDrop::drop(&mut (*b[0].Anonymous.UAV).pResource);
     std::mem::ManuallyDrop::drop(&mut (*b[1].Anonymous.Transition).pResource);
+    if uav.is_none() {
+        clear_uav_dirty(list.as_raw());
+    }
 }
 
 pub(super) unsafe fn default_uav_buffer(dev: &ID3D12Device, bytes: u64, what: &str) -> Result<ID3D12Resource, String> {

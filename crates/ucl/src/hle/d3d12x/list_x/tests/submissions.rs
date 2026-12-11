@@ -213,6 +213,58 @@ fn kickoff_x_tracks_unseen_queue_before_driver_execute() {
     }
 }
 
+/// The common non-split, non-standby `KickoffX` native reset path must restore `uav_dirty = true`
+/// on the reset list so the first `UAV(NULL)` of the next recorded segment is not erroneously
+/// elided across a submission boundary.
+#[test]
+fn kickoff_x_native_reset_restores_uav_dirty_for_next_segment() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+
+    let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+        return crate::gpu::recomp::runner::skip_test("no GPU");
+    };
+    unsafe {
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let queue: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() })
+            .expect("queue");
+        real::adopt(queue.as_raw(), real::Kind::CommandQueue);
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).expect("allocator");
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, None).expect("command list");
+        real::adopt(list.as_raw(), real::Kind::CommandList);
+
+        let dev_raw = dev.as_raw() as usize;
+        let q_raw = queue.as_raw() as usize;
+        let alloc_raw = alloc.as_raw() as usize;
+        let list_ptr = list.as_raw();
+
+        on_create(list_ptr, alloc_raw, 0, ty);
+        super::super::super::bind::reset(list_ptr, alloc_raw, 0);
+        on_queue_create(q_raw, dev_raw, ty);
+        note_queue_for_lists(q_raw, &[list_ptr]);
+
+        assert!(super::super::super::bind::is_uav_dirty(list_ptr));
+        uav_barrier_x(list_ptr, 0, std::ptr::null());
+        assert!(
+            !super::super::super::bind::is_uav_dirty(list_ptr),
+            "initial UAV(NULL) must mark the current segment clean"
+        );
+
+        kickoff_x(list_ptr);
+        assert!(
+            super::super::super::bind::is_uav_dirty(list_ptr),
+            "KickoffX native reset must restore uav_dirty=true across submission boundaries"
+        );
+
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+        let _ = real::native_queue_signal(&queue, &fence, 1);
+        let _ = crate::gpu::fence::wait(&fence, 1, &dev, None, 5000);
+
+        drop(list);
+        drop(queue);
+    }
+}
+
 #[test]
 fn submission_plan_is_isolated_from_reset_and_rerecord() {
     let list = 0x7ffe_2001usize as *mut c_void;

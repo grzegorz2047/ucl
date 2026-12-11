@@ -213,8 +213,116 @@ pub(super) fn subresources(range: [u32; 6], mips: u32, array: u32, planes: u32) 
     Some(Subresources::Heap(out))
 }
 
+/// Inline capacity for stack-backed barrier planning scratch buffers (`SmallBuf`).
+pub(super) const INLINE_PLAN_ITEMS: usize = 8;
+
+/// Stack-backed growable buffer for `Copy + Default` barrier-planning items, avoiding heap
+/// allocations on the common `<= N` barrier batch while spilling transparently to a `Vec`.
+#[derive(Clone, Debug)]
+pub(super) enum SmallBuf<T: Copy + Default, const N: usize> {
+    Inline { items: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self::Inline { items: [T::default(); N], len: 0 }
+    }
+
+    #[inline]
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        if cap <= N {
+            Self::new()
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { items, len } => {
+                if *len < N {
+                    items[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N.saturating_mul(2).max(1));
+                    v.extend_from_slice(&items[..*len]);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    pub(super) fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for item in iter {
+            self.push(item);
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { items, len } => &mut items[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    pub(super) fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
+        match self {
+            Self::Inline { items, len } => {
+                let mut write = 0usize;
+                for read in 0..*len {
+                    if f(&mut items[read]) {
+                        if write != read {
+                            items[write] = items[read];
+                        }
+                        write += 1;
+                    }
+                }
+                *len = write;
+            }
+            Self::Heap(v) => v.retain_mut(f),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+}
+
+impl<T: Copy + Default, const N: usize> std::ops::Deref for SmallBuf<T, N> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> std::ops::DerefMut for SmallBuf<T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
 /// One texture barrier as the words of a D3D12_TEXTURE_BARRIER the PC reads it by.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Texture {
     pub sync: (u32, u32),
     pub access: (u32, u32),
@@ -264,8 +372,8 @@ pub(super) fn transitions_of(
     shape: &mut dyn FnMut(usize) -> Option<Shape>,
     last: &mut dyn FnMut(usize) -> PlaneStates,
     moved: &mut dyn FnMut(usize, usize, u32, u32),
-) -> Vec<[u32; 8]> {
-    let mut out = Vec::with_capacity(b.len());
+) -> SmallBuf<[u32; 8], INLINE_PLAN_ITEMS> {
+    let mut out = SmallBuf::with_capacity(b.len());
     for t in b {
         if t.res == 0 {
             continue;
@@ -284,7 +392,7 @@ pub(super) fn transitions_of(
         let touched = touched_planes(t.range, mips, array, planes);
         // a barrier split over two lists: its first half ends in SYNC_SPLIT, its second starts there
         let flags = if t.sync.1 == SYNC_SPLIT { BEGIN_ONLY } else if t.sync.0 == SYNC_SPLIT { END_ONLY } else { 0 };
-        let push_range = |out: &mut Vec<[u32; 8]>, range: [u32; 6], before: u32, after: u32| {
+        let push_range = |out: &mut SmallBuf<[u32; 8], INLINE_PLAN_ITEMS>, range: [u32; 6], before: u32, after: u32| {
             if before == after {
                 return;
             }
@@ -599,7 +707,7 @@ pub(super) fn legal(state: u32, flags: u32, direct: bool) -> Option<u32> {
 }
 
 /// What `transitions` asks of a texture once: its flags, its subresources, and its format.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Asked {
     flags: u32,
     subresources: u32,
@@ -608,10 +716,10 @@ struct Asked {
 
 /// Result of inspecting a title's `#146 Barrier(n, groups)` call.
 pub(super) struct BarrierPlan {
-    pub(super) transitions: Vec<[u32; 8]>,
+    pub(super) transitions: SmallBuf<[u32; 8], INLINE_PLAN_ITEMS>,
     /// Texture handles requiring a same-state write-sync barrier (dropped by `transitions_of`
     /// because `before == after`, e.g., `UAV -> UAV` or `COMMON -> COMMON` write sync).
-    pub(super) scoped_uav: Vec<usize>,
+    pub(super) scoped_uav: SmallBuf<usize, INLINE_PLAN_ITEMS>,
     /// True when any `GLOBAL`/`BUFFER`/unknown/unreadable barrier group requires a global `UAV(NULL)`.
     pub(super) need_global_uav: bool,
     /// Diagnostic: `#146` call contained only `TEXTURE` barriers with no UAV/write-same-state needs.
@@ -624,8 +732,8 @@ pub(super) struct BarrierPlan {
 /// produce the legacy transitions, same-state texture UAV targets, and global-UAV requirement.
 pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) -> BarrierPlan {
     let fallback = || BarrierPlan {
-        transitions: Vec::new(),
-        scoped_uav: Vec::new(),
+        transitions: SmallBuf::new(),
+        scoped_uav: SmallBuf::new(),
         need_global_uav: true,
         tex_only_no_uav: false,
         has_texture_uav_transition: false,
@@ -637,8 +745,8 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     if !crate::gpu::shader::readable(groups as usize, count * std::mem::size_of::<D3D12_BARRIER_GROUP>()) {
         return fallback();
     }
-    let mut textures = Vec::new();
-    let mut scoped_uav: Vec<usize> = Vec::new();
+    let mut textures: SmallBuf<Texture, INLINE_PLAN_ITEMS> = SmallBuf::new();
+    let mut scoped_uav: SmallBuf<usize, INLINE_PLAN_ITEMS> = SmallBuf::new();
     let mut need_global_uav = false;
     let mut all_textures_only = true;
     let mut any_tex_uav_or_common = false;
@@ -765,14 +873,14 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     }
     if textures.is_empty() {
         return BarrierPlan {
-            transitions: Vec::new(),
+            transitions: SmallBuf::new(),
             scoped_uav,
             need_global_uav,
             tex_only_no_uav: false,
             has_texture_uav_transition: false,
         };
     }
-    let mut asked: Vec<(usize, Asked)> = Vec::new();
+    let mut asked: SmallBuf<(usize, Asked), INLINE_PLAN_ITEMS> = SmallBuf::new();
     let mut out = transitions_of(
         &textures,
         &mut |res| {
@@ -839,7 +947,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         crate::xlog_info!("D3D12.X: barrier groups (#146): {read} texture barriers of the title so far, {made} transitions made of them, {} not made (the PC would refuse them)", REFUSED.load(Ordering::Relaxed));
     }
     if log_each() {
-        for w in &out {
+        for w in out.as_slice() {
             let res = (w[2] as u64 | (w[3] as u64) << 32) as usize;
             if let Some(a) = asked.iter().find(|a| a.0 == res).map(|a| a.1) {
                 static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u32, i32, u32, u32, u32, u32, bool)>>> = std::sync::Mutex::new(None);
