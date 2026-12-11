@@ -964,6 +964,7 @@ pub(in crate::hle::d3d12x) unsafe fn castable_barrier_target(
 /// Result of reconciling a transition barrier for a castable alias / aliased primary.
 pub(in crate::hle::d3d12x) enum CastableBarrierAction {
     /// Not a castable alias or aliased primary: leave barrier unchanged.
+    #[cfg_attr(not(test), allow(dead_code))]
     Unchanged,
     /// Transition is a no-op (`before == after`); drop transition barrier (check `need_uav_flush`).
     Skip { need_uav_flush: bool },

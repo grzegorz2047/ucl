@@ -153,6 +153,7 @@ pub(super) struct HashUpdate {
     pub(super) hash: u64,
 }
 
+#[cfg(test)]
 pub(super) const MAX_BATCH_HASH_UPDATES: usize = STAGING / CHUNK;
 
 /// One synchronously-recorded dirty upload batch. The slot, ring rollback point, and unpublished
@@ -175,10 +176,12 @@ impl PreparedDirtyBatch {
         self
     }
 
+    #[cfg(test)]
     pub(super) fn hash_plan_would_overflow(&self, bytes: usize) -> bool {
         batch_hash_plan_would_overflow(self.updates.len(), bytes)
     }
 
+    #[cfg(test)]
     pub(super) fn append_hashes(&mut self, at: usize, bytes: &[u8]) {
         append_hash_updates(at, bytes, &mut self.updates);
     }
@@ -188,6 +191,7 @@ impl PreparedDirtyBatch {
     }
 }
 
+#[cfg(test)]
 pub(super) fn batch_hash_plan_would_overflow(current: usize, bytes: usize) -> bool {
     bytes / CHUNK > MAX_BATCH_HASH_UPDATES.saturating_sub(current)
 }
@@ -236,6 +240,7 @@ pub(super) fn scan_page(
     }
 }
 
+#[cfg(test)]
 pub(super) fn append_hash_updates(at: usize, bytes: &[u8], updates: &mut Vec<HashUpdate>) {
     debug_assert_eq!(at % CHUNK, 0);
     debug_assert_eq!(bytes.len() % CHUNK, 0);

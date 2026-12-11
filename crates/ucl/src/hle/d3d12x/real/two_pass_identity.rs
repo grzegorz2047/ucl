@@ -291,10 +291,12 @@ unsafe fn graphics_stream_key_for_gen(
     stream_key(stream, samplers, GRAPHICS_STREAM_CACHE_SCHEMA, 3, 0, mem_windows, generation)
 }
 
+#[cfg(test)]
 pub(super) fn two_pass_cs_key(cs: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], driver_id: u64, mem_windows: u32) -> u64 {
     two_pass_cs_key_for_gen(cs, samplers, driver_id, mem_windows, super::driver_cache::GENERATION)
 }
 
+#[cfg(test)]
 fn two_pass_cs_key_for_gen(
     cs: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], driver_id: u64, mem_windows: u32, generation: u32,
 ) -> u64 {
