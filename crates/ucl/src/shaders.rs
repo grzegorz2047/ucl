@@ -20,6 +20,7 @@ mod milestone;
 mod warm_blobs;
 mod warm_pack;
 mod warm_library;
+mod local_pipeline_library;
 pub(crate) mod warm_replay;
 
 mod warm_settings;

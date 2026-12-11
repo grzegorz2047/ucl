@@ -53,6 +53,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "UCL_PRECOMPILE_PARENT" | "UCL_PREPARATION_PARENT" | "UCL_PREPARATION_MENU" |
             "UCL_PRECOMPILE_SLICE" | "UCL_PRECOMPILE_COVERAGE_MAP" | "UCL_PRECOMPILE_COVERAGE_DIR" |
             "UCL_DXC_THREADS" | "UCL_PIPELINE_THREADS" | "UCL_PREPARE_WORKERS" | "UCL_PREPARE_OUTER_WORKERS" | "UCL_PIPELINE_LIBRARY_OUT" | "UCL_PREPARE" |
+            "UCL_LOCAL_PIPELINE_LIBRARY" | "UCL_LOCAL_PIPELINE_LIBRARY_MB" |
             "UCL_HUGE_PSO_CONCURRENCY" | "UCL_PSO_AHEAD" | "UCL_PSO_PRELOAD" |
             "UCL_PREPARE_HISTORY_PRESENT" | "UCL_PREPARE_HISTORY_SECONDS" |
             "UCL_PREPARE_GRAPHICS" | "UCL_PREPARE_ALL_LIVE" | "UCL_RUN_SECONDS" | "UCL_PRESS_AT" |
@@ -110,5 +111,28 @@ mod tests {
         ];
         assert_eq!(v2(&base), v2(&extra));
         assert_eq!(v1(&base), v1(&extra));
+    }
+
+    #[test]
+    fn local_pipeline_library_env_vars_are_cache_neutral() {
+        let v2 = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let v1 = |entries: &[(&str, &str)]| legacy_warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let base = [("UCL_DIRECT_DXIL", "1")];
+        let enabled = [
+            ("UCL_DIRECT_DXIL", "1"),
+            ("UCL_LOCAL_PIPELINE_LIBRARY", "1"),
+            ("UCL_LOCAL_PIPELINE_LIBRARY_MB", "256"),
+        ];
+        let disabled = [
+            ("UCL_DIRECT_DXIL", "1"),
+            ("UCL_LOCAL_PIPELINE_LIBRARY", "0"),
+            ("UCL_LOCAL_PIPELINE_LIBRARY_MB", "512"),
+        ];
+        assert!(!semantic_pipeline_setting("UCL_LOCAL_PIPELINE_LIBRARY"));
+        assert!(!semantic_pipeline_setting("UCL_LOCAL_PIPELINE_LIBRARY_MB"));
+        assert_eq!(v2(&base), v2(&enabled));
+        assert_eq!(v2(&base), v2(&disabled));
+        assert_eq!(v1(&base), v1(&enabled));
+        assert_eq!(v1(&base), v1(&disabled));
     }
 }
