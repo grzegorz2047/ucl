@@ -1998,6 +1998,8 @@ fn gpu_vram_castable_single_resource_end_to_end() {
             let mut pending_splits = HashMap::new();
             let mut list_tr = Vec::new();
             let ukey = uav.as_raw() as usize;
+            assert!(is_castable_alias_or_primary(skey) && is_castable_alias_or_primary(ukey));
+            assert!(!is_multisub_castable_alias(skey) && !is_multisub_castable_alias(ukey));
             let a1 = reconcile_castable_transition(
                 ukey, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32, 0, true,
@@ -3000,6 +3002,8 @@ fn gpu_vram_castable_multisub_mip4_and_cubemap_end_to_end() {
             assert_eq!((got.Width, got.Height, got.DepthOrArraySize, got.MipLevels), (2048, 120, 1, 4));
             assert_eq!(got.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
             assert_eq!(castable_primary_raw_or_self(skey), ukey);
+            assert!(is_multisub_castable_alias(skey) && is_multisub_castable_alias(ukey));
+            assert!(is_castable_alias_or_primary(skey) && is_castable_alias_or_primary(ukey));
             let real_srv = materialized_resource(skey).expect("4-mip alias must resolve to primary");
             assert_eq!(real_srv.as_raw(), uav.as_raw());
 
@@ -3126,6 +3130,8 @@ fn gpu_vram_castable_multisub_mip4_and_cubemap_end_to_end() {
             assert_eq!((got.Width, got.Height, got.DepthOrArraySize, got.MipLevels), (side, side as u32, 6, 1), "{label}: alias desc");
             assert_eq!(got.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, "{label}: alias format");
             assert_eq!(castable_primary_raw_or_self(skey), ukey);
+            assert!(is_multisub_castable_alias(skey) && is_multisub_castable_alias(ukey));
+            assert!(is_castable_alias_or_primary(skey) && is_castable_alias_or_primary(ukey));
             let real_srv = materialized_resource(skey).expect("cubemap alias must resolve to primary");
             assert_eq!(real_srv.as_raw(), uav.as_raw());
 
@@ -3174,19 +3180,19 @@ fn gpu_vram_castable_multisub_mip4_and_cubemap_end_to_end() {
             let (mismatches, _) = probe_alias_cubemap_gradient(&dev, label, side, side as u32, 6, &uav, &real_srv);
             assert_eq!(mismatches, 0, "{label}: cubemap single-resource castable alias must have 0 mismatches across all 6 faces");
 
-            // On the RT|UAV 128x128x6 cubemap, verify split Direct Close -> Compute Close() succeeds on real GPU!
+            // On the RT|UAV 128x128x6 cubemap, verify split Direct Close -> expanded per-face Compute Close() succeeds on real GPU!
             if side == 128 {
                 let (mut d_st, mut d_sp, mut d_tr) = (HashMap::new(), HashMap::new(), Vec::new());
-                let _ = reconcile_castable_transition(ukey, 0, 0, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
-                let _ = reconcile_castable_transition(skey, 1, 0, 0xC0, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
-                let _ = reconcile_castable_transition(ukey, 2, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
+                let _ = reconcile_castable_transition_expanded(ukey, 0, 0, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
+                let _ = reconcile_castable_transition_expanded(skey, 1, 0, 0xC0, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
+                let _ = reconcile_castable_transition_expanded(ukey, 2, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32, 0, true, &mut d_st, &mut d_sp, &mut d_tr);
                 let close_barriers = finalize_castable_direct_close(&mut d_st, &d_sp, &mut d_tr);
                 assert_eq!(close_barriers.len(), 2, "split cubemap Direct Close must emit 2 per-face rest barriers");
 
                 let c_alloc = raw_create_allocator(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
                 let c_list = raw_create_list(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, &c_alloc, true);
                 let (mut c_st, mut c_sp, mut c_tr) = (HashMap::new(), HashMap::new(), Vec::new());
-                let c_act = reconcile_castable_transition(
+                let c_act = reconcile_castable_transition_expanded(
                     skey,
                     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     0x8,
@@ -3197,15 +3203,32 @@ fn gpu_vram_castable_multisub_mip4_and_cubemap_end_to_end() {
                     &mut c_sp,
                     &mut c_tr,
                 );
-                let CastableBarrierAction::Emit { before, after, .. } = c_act else {
-                    panic!("expected compute Emit after cubemap Direct Close");
+                let CastableBarrierExpandedAction::EmitMany { transitions, need_uav_flush, .. } = c_act else {
+                    panic!("expected expanded EmitMany on heterogeneous cubemap compute transition, got {c_act:?}");
                 };
-                let mut cb = [make_transition_barrier(
-                    &uav,
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    D3D12_RESOURCE_STATES(before as i32),
-                    D3D12_RESOURCE_STATES(after as i32),
-                )];
+                assert!(need_uav_flush, "transitioning face 2 out of UAV must request UAV flush");
+                assert_eq!(
+                    transitions,
+                    vec![
+                        (0, 0, 0x40),
+                        (1, 0, 0x40),
+                        (2, 8, 0x40),
+                        (3, 0, 0x40),
+                        (4, 0, 0x40),
+                        (5, 0, 0x40),
+                    ]
+                );
+                let mut cb: Vec<D3D12_RESOURCE_BARRIER> = transitions
+                    .into_iter()
+                    .map(|(sub_idx, before, after)| {
+                        make_transition_barrier(
+                            &uav,
+                            sub_idx,
+                            D3D12_RESOURCE_STATES(before as i32),
+                            D3D12_RESOURCE_STATES(after as i32),
+                        )
+                    })
+                    .collect();
                 c_list.ResourceBarrier(&cb);
                 release_barriers(&mut cb);
                 assert!(c_list.Close().is_ok(), "cubemap compute list Close() must succeed without E_INVALIDARG");

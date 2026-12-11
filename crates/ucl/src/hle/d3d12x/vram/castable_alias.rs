@@ -504,6 +504,9 @@ struct CastableAliasInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::hle::d3d12x) enum CastableSplitState {
     Emitted { before: u32, after: u32 },
+    /// `ALL_SUBRESOURCES` split `BEGIN_ONLY` was expanded into per-subresource `Emitted` entries
+    /// (indexed by `list_sub_key(primary_raw, sub)`) because subresources had heterogeneous states.
+    Expanded,
     Skipped,
 }
 
@@ -1094,6 +1097,46 @@ pub(in crate::hle::d3d12x) fn castable_primary_raw_or_self(resource: usize) -> u
         .unwrap_or(resource)
 }
 
+/// True iff `resource` is a multi-subresource castable alias OR a tracked multi-subresource
+/// castable primary (`total_subresources > 1`, with an attached alias or initial-state override).
+/// Accepts either the alias handle or the resolved primary pointer (`castable_primary_raw_or_self`)
+/// so `barrier_groups` can bypass stale per-plane `LAST` drops/refusals cleanly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::hle::d3d12x) fn is_multisub_castable_alias(resource: usize) -> bool {
+    if resource == 0 || !any_castable_alias() {
+        return false;
+    }
+    let g = CASTABLE_REG.lock().unwrap();
+    let Some(reg) = g.as_ref() else {
+        return false;
+    };
+    if let Some(info) = reg.by_alias_raw.get(&resource) {
+        return info.primary.is_multi_sub();
+    }
+    reg.by_primary_raw
+        .get(&resource)
+        .is_some_and(|p| p.is_multi_sub() && (p.has_alias.load(Ordering::Acquire) || p.override_initial_common))
+}
+
+/// True iff `resource` is any castable alias OR tracked castable primary (single- or
+/// multi-subresource, with an attached alias or initial-state override).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::hle::d3d12x) fn is_castable_alias_or_primary(resource: usize) -> bool {
+    if resource == 0 || !any_castable_alias() {
+        return false;
+    }
+    let g = CASTABLE_REG.lock().unwrap();
+    let Some(reg) = g.as_ref() else {
+        return false;
+    };
+    if reg.by_alias_raw.contains_key(&resource) {
+        return true;
+    }
+    reg.by_primary_raw
+        .get(&resource)
+        .is_some_and(|p| p.has_alias.load(Ordering::Acquire) || p.override_initial_common)
+}
+
 /// Initial state of a castable primary that currently has at least one alias (used by
 /// `barrier_groups` when the first barrier on the pair starts from `UNDEFINED`).
 pub(in crate::hle::d3d12x) fn castable_primary_initial_state(resource: usize) -> Option<u32> {
@@ -1146,6 +1189,24 @@ pub(in crate::hle::d3d12x) enum CastableBarrierAction {
     Emit { primary_raw: usize, before: u32, after: u32, need_uav_flush: bool },
 }
 
+/// Expanded transition reconciliation result supporting per-subresource expansion when a
+/// multi-subresource `ALL_SUBRESOURCES` barrier encounters heterogeneous subresource states.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum CastableBarrierExpandedAction {
+    /// Not a castable alias or aliased primary: leave barrier unchanged.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Unchanged,
+    /// Transition is a no-op (`before == after` on every targeted subresource); drop transition
+    /// barrier (check `need_uav_flush`).
+    Skip { need_uav_flush: bool },
+    /// Emit a single rewritten transition on `primary_raw` (`before -> after`, preserving original
+    /// `Subresource`); check `need_uav_flush`.
+    Emit { primary_raw: usize, before: u32, after: u32, need_uav_flush: bool },
+    /// Emit exact per-subresource transitions `(sub, before, after)` on `primary_raw` when an
+    /// `ALL_SUBRESOURCES` barrier sees heterogeneous per-subresource states; check `need_uav_flush`.
+    EmitMany { primary_raw: usize, transitions: Vec<(u32, u32, u32)>, need_uav_flush: bool },
+}
+
 const UNORDERED_ACCESS: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
 const SPLIT_BEGIN_ONLY: u32 = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 as u32;
 const SPLIT_END_ONLY: u32 = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.0 as u32;
@@ -1163,16 +1224,6 @@ fn note_nonlegal_record_state(cur: u32, primary_raw: usize, direct: bool, ctx: &
     if n <= 8 || n.is_power_of_two() {
         crate::xlog_warn!(
             "D3D12.X: castable alias {ctx}: non-legal record_state {cur:#x} on {} list for primary {primary_raw:#x} ({n} so far)",
-            if direct { "direct" } else { "compute/copy" },
-        );
-    }
-}
-
-fn note_multisub_heterogeneous_all_sub(primary_raw: usize, orig_before: u32, after: u32, direct: bool) {
-    static SEEN: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
-    if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert(primary_raw) {
-        crate::xlog_warn!(
-            "D3D12.X: castable alias mid-list heterogeneous ALL_SUBRESOURCES transition on {} list for primary {primary_raw:#x} (orig_before={orig_before:#x}, after={after:#x})",
             if direct { "direct" } else { "compute/copy" },
         );
     }
@@ -1258,7 +1309,10 @@ pub(in crate::hle::d3d12x) unsafe fn finalize_castable_direct_close(
     for tr in list_transitions.iter_mut() {
         let primary_raw = tr.primary.primary_raw;
         if !tr.primary.is_multi_sub() {
-            if pending_splits.contains_key(&primary_raw) {
+            if matches!(
+                pending_splits.get(&primary_raw),
+                Some(CastableSplitState::Emitted { .. })
+            ) {
                 continue;
             }
             let st = list_state.get(&primary_raw).copied().unwrap_or(tr.final_after);
@@ -1272,7 +1326,10 @@ pub(in crate::hle::d3d12x) unsafe fn finalize_castable_direct_close(
             out.push((tr.primary_res.clone(), tr.sub, st));
             continue;
         }
-        if pending_splits.contains_key(&split_map_key(&tr.primary, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
+        if matches!(
+            pending_splits.get(&split_map_key(&tr.primary, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)),
+            Some(CastableSplitState::Emitted { .. })
+        ) {
             continue;
         }
         let Some(multi) = tr.multi.as_mut() else {
@@ -1285,7 +1342,10 @@ pub(in crate::hle::d3d12x) unsafe fn finalize_castable_direct_close(
                 continue;
             };
             let key = list_sub_key(primary_raw, i);
-            if pending_splits.contains_key(&key) {
+            if matches!(
+                pending_splits.get(&key),
+                Some(CastableSplitState::Emitted { .. })
+            ) {
                 continue;
             }
             let st = list_state.get(&key).copied().unwrap_or(tracked_final);
@@ -1334,96 +1394,6 @@ pub(in crate::hle::d3d12x) unsafe fn finalize_castable_direct_close(
     out
 }
 
-/// Resolve the legal `StateBefore` for a multi-subresource `ALL_SUBRESOURCES` barrier given the
-/// current per-subresource states `cur_states`. Returns `None` when every subresource (after
-/// legality normalization) is already in `after` so the transition is a no-op.
-#[allow(clippy::too_many_arguments)]
-fn resolve_multisub_all_before(
-    cur_states: &[u32],
-    uniform: bool,
-    touched_on_list: bool,
-    orig_before: u32,
-    after: u32,
-    flags: u32,
-    direct: bool,
-    primary_raw: usize,
-) -> Option<u32> {
-    if uniform {
-        let cur0 = cur_states[0];
-        let b = if is_strictly_legal(cur0, flags, direct) {
-            cur0
-        } else {
-            note_nonlegal_record_state(cur0, primary_raw, direct, "expecting COMMON");
-            0
-        };
-        return (b != after).then_some(b);
-    }
-    let mut norm_buf = [0u32; MAX_CASTABLE_SUBRESOURCES as usize];
-    let norm = &mut norm_buf[..cur_states.len()];
-    let mut logged_nonlegal = false;
-    let mut any_diff_from_after = false;
-    for (i, &s) in cur_states.iter().enumerate() {
-        let ns = if is_strictly_legal(s, flags, direct) {
-            s
-        } else {
-            if !logged_nonlegal {
-                note_nonlegal_record_state(s, primary_raw, direct, "expecting COMMON (multi-sub)");
-                logged_nonlegal = true;
-            }
-            0
-        };
-        norm[i] = ns;
-        if ns != after {
-            any_diff_from_after = true;
-        }
-    }
-    if !any_diff_from_after {
-        return None;
-    }
-    if !touched_on_list {
-        // First barrier touching this primary on this command list: `prepare_castable_submit_batch`
-        // emits per-subresource fixups before the list to align every subresource to `before`, so
-        // pick the most frequent legal state != `after` (preferring `orig_before` or `COMMON` on
-        // ties) to minimize submit-time fixup barriers.
-        let mut best_state = 0u32;
-        let mut best_count = 0usize;
-        let mut found = false;
-        for (idx, &cand) in norm.iter().enumerate() {
-            if cand == after || norm[..idx].contains(&cand) {
-                continue;
-            }
-            let cnt = norm.iter().filter(|&&x| x == cand).count();
-            let better = !found
-                || cnt > best_count
-                || (cnt == best_count && cand == orig_before && best_state != orig_before)
-                || (cnt == best_count && best_state != orig_before && cand == 0);
-            if better {
-                best_state = cand;
-                best_count = cnt;
-                found = true;
-            }
-        }
-        return found.then_some(best_state);
-    }
-    // Mid-list heterogeneous `ALL_SUBRESOURCES`: prefer write states so decompression/UAV flush
-    // is never skipped, while guaranteeing `before` is strictly legal on `direct`.
-    note_multisub_heterogeneous_all_sub(primary_raw, orig_before, after, direct);
-    const RT: u32 = D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
-    const COPY_DST: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
-    for prio in [RT, UNORDERED_ACCESS, COPY_DST] {
-        if prio != after && is_strictly_legal(prio, flags, direct) && norm.contains(&prio) {
-            return Some(prio);
-        }
-    }
-    if orig_before != after
-        && is_strictly_legal(orig_before, flags, direct)
-        && norm.contains(&orig_before)
-    {
-        return Some(orig_before);
-    }
-    norm.iter().copied().find(|&s| s != after)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn reconcile_castable_multisub_all(
     primary: Arc<CastablePrimary>,
@@ -1436,14 +1406,14 @@ fn reconcile_castable_multisub_all(
     list_state: &mut HashMap<usize, u32>,
     pending_splits: &mut HashMap<usize, CastableSplitState>,
     list_transitions: &mut Vec<CastableListTransition>,
-) -> CastableBarrierAction {
+) -> CastableBarrierExpandedAction {
     let primary_raw = primary.primary_raw;
     let n = primary.total_subresources;
     let split_key = split_map_key(&primary, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
     let mut cur_buf = [0u32; MAX_CASTABLE_SUBRESOURCES as usize];
     let cur_states = &mut cur_buf[..n as usize];
     let mut any_uav_cur = false;
-    let mut uniform = true;
+    let mut uniform_cur = true;
     for i in 0..n {
         let st = list_state
             .get(&list_sub_key(primary_raw, i))
@@ -1454,7 +1424,7 @@ fn reconcile_castable_multisub_all(
             any_uav_cur = true;
         }
         if i > 0 && st != cur_states[0] {
-            uniform = false;
+            uniform_cur = false;
         }
     }
 
@@ -1475,7 +1445,7 @@ fn reconcile_castable_multisub_all(
         match pending_splits.remove(&split_key) {
             Some(CastableSplitState::Skipped) => {
                 let need_uav_flush = any_uav_cur || ((orig_before | orig_after) & UNORDERED_ACCESS != 0);
-                return CastableBarrierAction::Skip { need_uav_flush };
+                return CastableBarrierExpandedAction::Skip { need_uav_flush };
             }
             Some(CastableSplitState::Emitted { before, after }) => {
                 let need_uav_flush =
@@ -1490,10 +1460,43 @@ fn reconcile_castable_multisub_all(
                     after,
                     true,
                 );
-                return CastableBarrierAction::Emit {
+                return CastableBarrierExpandedAction::Emit {
                     primary_raw,
                     before,
                     after,
+                    need_uav_flush,
+                };
+            }
+            Some(CastableSplitState::Expanded) => {
+                let mut transitions = Vec::new();
+                let mut need_uav_flush =
+                    any_uav_cur || ((orig_before | orig_after) & UNORDERED_ACCESS != 0);
+                for i in 0..n {
+                    let key = list_sub_key(primary_raw, i);
+                    if let Some(CastableSplitState::Emitted { before, after }) =
+                        pending_splits.remove(&key)
+                    {
+                        need_uav_flush |= (before | after) & UNORDERED_ACCESS != 0;
+                        list_state.insert(key, after);
+                        primary.store_record_state(i, after);
+                        record_list_transition(
+                            list_transitions,
+                            primary.clone(),
+                            primary_res.clone(),
+                            i,
+                            before,
+                            after,
+                            true,
+                        );
+                        transitions.push((i, before, after));
+                    }
+                }
+                if transitions.is_empty() {
+                    return CastableBarrierExpandedAction::Skip { need_uav_flush };
+                }
+                return CastableBarrierExpandedAction::EmitMany {
+                    primary_raw,
+                    transitions,
                     need_uav_flush,
                 };
             }
@@ -1501,7 +1504,7 @@ fn reconcile_castable_multisub_all(
                 let Some(after) = super::super::barrier_groups::legal(orig_after, primary.flags, direct) else {
                     let need_uav_flush =
                         any_uav_cur || ((orig_before | orig_after) & UNORDERED_ACCESS != 0);
-                    return CastableBarrierAction::Skip { need_uav_flush };
+                    return CastableBarrierExpandedAction::Skip { need_uav_flush };
                 };
                 if let Some(&bad) = cur_states
                     .iter()
@@ -1515,52 +1518,69 @@ fn reconcile_castable_multisub_all(
                     );
                     let need_uav_flush =
                         any_uav_cur || ((orig_before | orig_after) & UNORDERED_ACCESS != 0);
-                    return CastableBarrierAction::Skip { need_uav_flush };
+                    return CastableBarrierExpandedAction::Skip { need_uav_flush };
                 }
-                let touched_on_list = list_transitions
-                    .iter()
-                    .any(|t| t.primary.primary_raw == primary_raw);
-                let before = if uniform {
+                if uniform_cur {
                     let cur0 = cur_states[0];
-                    if cur0 != after {
+                    let before = if cur0 != after {
                         cur0
                     } else {
                         super::super::barrier_groups::legal(orig_before, primary.flags, direct)
                             .filter(|&b| b != after)
                             .unwrap_or(cur0)
+                    };
+                    let need_uav_flush =
+                        any_uav_cur || ((before | orig_before | after) & UNORDERED_ACCESS != 0);
+                    if before == after || !is_strictly_legal(before, primary.flags, direct) {
+                        return CastableBarrierExpandedAction::Skip { need_uav_flush };
                     }
-                } else {
-                    resolve_multisub_all_before(
-                        cur_states,
-                        false,
-                        touched_on_list,
-                        orig_before,
+                    set_all_states(list_state, &primary, after);
+                    record_list_transition(
+                        list_transitions,
+                        primary,
+                        primary_res,
+                        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before,
                         after,
-                        primary.flags,
-                        direct,
+                        true,
+                    );
+                    return CastableBarrierExpandedAction::Emit {
                         primary_raw,
-                    )
-                    .unwrap_or(after)
-                };
-                let need_uav_flush =
-                    any_uav_cur || ((before | orig_before | after) & UNORDERED_ACCESS != 0);
-                if before == after || !is_strictly_legal(before, primary.flags, direct) {
-                    return CastableBarrierAction::Skip { need_uav_flush };
+                        before,
+                        after,
+                        need_uav_flush,
+                    };
                 }
-                set_all_states(list_state, &primary, after);
-                record_list_transition(
-                    list_transitions,
-                    primary,
-                    primary_res,
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    before,
-                    after,
-                    true,
-                );
-                return CastableBarrierAction::Emit {
+                // Heterogeneous cross-list split END: expand per subresource so every subresource
+                // receives its exact `StateBefore -> after`.
+                let mut transitions = Vec::new();
+                for i in 0..n {
+                    let b = cur_states[i as usize];
+                    if b != after {
+                        transitions.push((i, b, after));
+                    }
+                }
+                let need_uav_flush =
+                    any_uav_cur || ((orig_before | after) & UNORDERED_ACCESS != 0);
+                if transitions.is_empty() {
+                    return CastableBarrierExpandedAction::Skip { need_uav_flush };
+                }
+                for &(sub_idx, b, a) in &transitions {
+                    list_state.insert(list_sub_key(primary_raw, sub_idx), a);
+                    primary.store_record_state(sub_idx, a);
+                    record_list_transition(
+                        list_transitions,
+                        primary.clone(),
+                        primary_res.clone(),
+                        sub_idx,
+                        b,
+                        a,
+                        true,
+                    );
+                }
+                return CastableBarrierExpandedAction::EmitMany {
                     primary_raw,
-                    before,
-                    after,
+                    transitions,
                     need_uav_flush,
                 };
             }
@@ -1572,21 +1592,36 @@ fn reconcile_castable_multisub_all(
             pending_splits.insert(split_key, CastableSplitState::Skipped);
         }
         let need_uav_flush = any_uav_cur || ((orig_before | orig_after) & UNORDERED_ACCESS != 0);
-        return CastableBarrierAction::Skip { need_uav_flush };
+        return CastableBarrierExpandedAction::Skip { need_uav_flush };
     };
-    let touched_on_list = list_transitions
-        .iter()
-        .any(|t| t.primary.primary_raw == primary_raw);
-    let Some(before) = resolve_multisub_all_before(
-        cur_states,
-        uniform,
-        touched_on_list,
-        orig_before,
-        after,
-        primary.flags,
-        direct,
-        primary_raw,
-    ) else {
+
+    // Normalize each subresource's `StateBefore` to a strictly legal state for `direct`.
+    let mut norm_buf = [0u32; MAX_CASTABLE_SUBRESOURCES as usize];
+    let norm = &mut norm_buf[..n as usize];
+    let mut logged_nonlegal = false;
+    let mut norm_uniform = true;
+    let mut any_diff_from_after = false;
+    for i in 0..n as usize {
+        let s = cur_states[i];
+        let ns = if is_strictly_legal(s, primary.flags, direct) {
+            s
+        } else {
+            if !logged_nonlegal {
+                note_nonlegal_record_state(s, primary_raw, direct, "expecting COMMON (multi-sub)");
+                logged_nonlegal = true;
+            }
+            0
+        };
+        norm[i] = ns;
+        if i > 0 && ns != norm[0] {
+            norm_uniform = false;
+        }
+        if ns != after {
+            any_diff_from_after = true;
+        }
+    }
+
+    if !any_diff_from_after {
         let need_uav_flush = any_uav_cur || ((orig_before | after) & UNORDERED_ACCESS != 0);
         if is_begin {
             pending_splits.insert(split_key, CastableSplitState::Skipped);
@@ -1597,11 +1632,32 @@ fn reconcile_castable_multisub_all(
                 }
             }
         }
-        return CastableBarrierAction::Skip { need_uav_flush };
-    };
-    let need_uav_flush = any_uav_cur || ((before | orig_before | after) & UNORDERED_ACCESS != 0);
-    if is_begin {
-        pending_splits.insert(split_key, CastableSplitState::Emitted { before, after });
+        return CastableBarrierExpandedAction::Skip { need_uav_flush };
+    }
+
+    if norm_uniform {
+        let before = norm[0];
+        let need_uav_flush = any_uav_cur || ((before | orig_before | after) & UNORDERED_ACCESS != 0);
+        if is_begin {
+            pending_splits.insert(split_key, CastableSplitState::Emitted { before, after });
+            record_list_transition(
+                list_transitions,
+                primary,
+                primary_res,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                before,
+                after,
+                false,
+            );
+            return CastableBarrierExpandedAction::Emit {
+                primary_raw,
+                before,
+                after,
+                need_uav_flush,
+            };
+        }
+        clear_all_splits(pending_splits, &primary);
+        set_all_states(list_state, &primary, after);
         record_list_transition(
             list_transitions,
             primary,
@@ -1609,9 +1665,9 @@ fn reconcile_castable_multisub_all(
             D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             before,
             after,
-            false,
+            true,
         );
-        return CastableBarrierAction::Emit {
+        return CastableBarrierExpandedAction::Emit {
             primary_raw,
             before,
             after,
@@ -1619,23 +1675,98 @@ fn reconcile_castable_multisub_all(
         };
     }
 
-    clear_all_splits(pending_splits, &primary);
-    set_all_states(list_state, &primary, after);
-    record_list_transition(
-        list_transitions,
-        primary,
-        primary_res,
-        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-        before,
-        after,
-        true,
-    );
-    CastableBarrierAction::Emit {
+    // Heterogeneous per-subresource states: expand into exact per-subresource transitions
+    // `(sub i: norm[i] -> after)` for every `i` where `norm[i] != after`, never emitting a single
+    // `ALL_SUBRESOURCES` barrier with a contradictory `before` or corrupting untouched `expected_before`.
+    let mut transitions = Vec::new();
+    for i in 0..n {
+        let b = norm[i as usize];
+        if b != after {
+            transitions.push((i, b, after));
+        }
+    }
+    let need_uav_flush = any_uav_cur || ((orig_before | after) & UNORDERED_ACCESS != 0);
+    if is_begin {
+        pending_splits.insert(split_key, CastableSplitState::Expanded);
+        for &(sub_idx, b, a) in &transitions {
+            pending_splits.insert(
+                list_sub_key(primary_raw, sub_idx),
+                CastableSplitState::Emitted { before: b, after: a },
+            );
+            record_list_transition(
+                list_transitions,
+                primary.clone(),
+                primary_res.clone(),
+                sub_idx,
+                b,
+                a,
+                false,
+            );
+        }
+        return CastableBarrierExpandedAction::EmitMany {
+            primary_raw,
+            transitions,
+            need_uav_flush,
+        };
+    }
+
+    pending_splits.remove(&split_key);
+    for i in 0..n {
+        if norm[i as usize] == after && cur_states[i as usize] != after {
+            list_state.insert(list_sub_key(primary_raw, i), after);
+        }
+    }
+    for &(sub_idx, b, a) in &transitions {
+        pending_splits.remove(&list_sub_key(primary_raw, sub_idx));
+        list_state.insert(list_sub_key(primary_raw, sub_idx), a);
+        primary.store_record_state(sub_idx, a);
+        record_list_transition(
+            list_transitions,
+            primary.clone(),
+            primary_res.clone(),
+            sub_idx,
+            b,
+            a,
+            true,
+        );
+    }
+    CastableBarrierExpandedAction::EmitMany {
         primary_raw,
-        before,
-        after,
+        transitions,
         need_uav_flush,
     }
+}
+
+/// Reconcile a single legacy transition barrier (`orig_res`, `sub`, `orig_before -> orig_after`,
+/// `flags`) against per-list state and the primary's last recorded state, expanding heterogeneous
+/// multi-subresource `ALL_SUBRESOURCES` barriers into exact per-subresource transitions.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_expanded(
+    orig_res: usize,
+    sub: u32,
+    orig_before: u32,
+    orig_after: u32,
+    flags: u32,
+    direct: bool,
+    list_state: &mut HashMap<usize, u32>,
+    pending_splits: &mut HashMap<usize, CastableSplitState>,
+    list_transitions: &mut Vec<CastableListTransition>,
+) -> CastableBarrierExpandedAction {
+    let Some(target) = castable_barrier_target(orig_res) else {
+        return CastableBarrierExpandedAction::Unchanged;
+    };
+    reconcile_castable_transition_expanded_with_target(
+        target,
+        sub,
+        orig_before,
+        orig_after,
+        flags,
+        direct,
+        list_state,
+        pending_splits,
+        list_transitions,
+    )
 }
 
 /// Reconcile a single legacy transition barrier (`orig_res`, `sub`, `orig_before -> orig_after`,
@@ -1650,6 +1781,9 @@ fn reconcile_castable_multisub_all(
 /// - State lives on the primary only; the alias's `orig_before` is ignored.
 /// - Both alias transitions and the aliased primary's own transitions use tracked current state as
 ///   `before`, because alias transitions can move `primary` behind the title's back.
+/// - Heterogeneous multi-subresource `ALL_SUBRESOURCES` transitions expand into exact
+///   per-subresource transitions (`EmitMany`), emitting a single `ALL_SUBRESOURCES` barrier only
+///   when all subresources genuinely share the same normalized `before` state.
 /// - Split barriers (`BEGIN_ONLY` / `END_ONLY`) stay strictly paired: a `BEGIN_ONLY` records a
 ///   pending split without advancing `list_state`, and its matching `END_ONLY` always closes that
 ///   exact transition (or skips iff the `BEGIN_ONLY` was skipped). Cross-list `END_ONLY` is never
@@ -1687,9 +1821,8 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition(
     )
 }
 
-/// Same as `reconcile_castable_transition` using a pre-resolved [`castable_barrier_target`],
-/// allowing `resource_barrier_x_inner` to skip `LISTS.lock()` and `GetType()` when a batch touches
-/// no castable alias or tracked primary.
+/// Legacy single-barrier wrapper over [`reconcile_castable_transition_expanded_with_target`]
+/// preserving exact compatibility with callers matching the 3-variant [`CastableBarrierAction`].
 #[allow(clippy::too_many_arguments)]
 pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
     target: (Arc<CastablePrimary>, ID3D12Resource, bool),
@@ -1702,6 +1835,50 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
     pending_splits: &mut HashMap<usize, CastableSplitState>,
     list_transitions: &mut Vec<CastableListTransition>,
 ) -> CastableBarrierAction {
+    match reconcile_castable_transition_expanded_with_target(
+        target,
+        sub,
+        orig_before,
+        orig_after,
+        flags,
+        direct,
+        list_state,
+        pending_splits,
+        list_transitions,
+    ) {
+        CastableBarrierExpandedAction::Unchanged => CastableBarrierAction::Unchanged,
+        CastableBarrierExpandedAction::Skip { need_uav_flush } => {
+            CastableBarrierAction::Skip { need_uav_flush }
+        }
+        CastableBarrierExpandedAction::Emit { primary_raw, before, after, need_uav_flush } => {
+            CastableBarrierAction::Emit { primary_raw, before, after, need_uav_flush }
+        }
+        CastableBarrierExpandedAction::EmitMany { primary_raw, transitions, need_uav_flush } => {
+            if let Some(&(_, before, after)) = transitions.first() {
+                CastableBarrierAction::Emit { primary_raw, before, after, need_uav_flush }
+            } else {
+                CastableBarrierAction::Skip { need_uav_flush }
+            }
+        }
+    }
+}
+
+/// Same as `reconcile_castable_transition_expanded` using a pre-resolved [`castable_barrier_target`],
+/// allowing `resource_barrier_x_inner` to skip `LISTS.lock()` and `GetType()` when a batch touches
+/// no castable alias or tracked primary, and returning [`CastableBarrierExpandedAction::EmitMany`]
+/// when a heterogeneous multi-subresource `ALL_SUBRESOURCES` barrier must expand per subresource.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_expanded_with_target(
+    target: (Arc<CastablePrimary>, ID3D12Resource, bool),
+    sub: u32,
+    orig_before: u32,
+    orig_after: u32,
+    flags: u32,
+    direct: bool,
+    list_state: &mut HashMap<usize, u32>,
+    pending_splits: &mut HashMap<usize, CastableSplitState>,
+    list_transitions: &mut Vec<CastableListTransition>,
+) -> CastableBarrierExpandedAction {
     let (primary, primary_res, _is_alias) = target;
     let is_begin = (flags & SPLIT_BEGIN_ONLY) != 0;
     let is_end = (flags & SPLIT_END_ONLY) != 0;
@@ -1709,7 +1886,7 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
     let is_all = sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     if !is_all && sub >= primary.total_subresources {
         let need_uav_flush = (orig_before | orig_after) & UNORDERED_ACCESS != 0;
-        return CastableBarrierAction::Skip { need_uav_flush };
+        return CastableBarrierExpandedAction::Skip { need_uav_flush };
     }
     if primary.is_multi_sub() && is_all {
         return reconcile_castable_multisub_all(
@@ -1736,9 +1913,9 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
 
     if is_end {
         match pending_splits.remove(&split_key) {
-            Some(CastableSplitState::Skipped) => {
+            Some(CastableSplitState::Skipped) | Some(CastableSplitState::Expanded) => {
                 let need_uav_flush = (cur | orig_before | orig_after) & UNORDERED_ACCESS != 0;
-                return CastableBarrierAction::Skip { need_uav_flush };
+                return CastableBarrierExpandedAction::Skip { need_uav_flush };
             }
             Some(CastableSplitState::Emitted { before, after }) => {
                 let need_uav_flush = (before | orig_before | after) & UNORDERED_ACCESS != 0;
@@ -1753,7 +1930,7 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
                     after,
                     true,
                 );
-                return CastableBarrierAction::Emit {
+                return CastableBarrierExpandedAction::Emit {
                     primary_raw,
                     before,
                     after,
@@ -1766,12 +1943,12 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
                 // direct-only state like RENDER_TARGET or PIXEL_SHADER_RESOURCE on a compute list).
                 let Some(after) = super::super::barrier_groups::legal(orig_after, primary.flags, direct) else {
                     let need_uav_flush = (cur | orig_before | orig_after) & UNORDERED_ACCESS != 0;
-                    return CastableBarrierAction::Skip { need_uav_flush };
+                    return CastableBarrierExpandedAction::Skip { need_uav_flush };
                 };
                 if !is_strictly_legal(cur, primary.flags, direct) {
                     note_nonlegal_record_state(cur, primary_raw, direct, "cross-list split END skipped");
                     let need_uav_flush = (cur | orig_before | orig_after) & UNORDERED_ACCESS != 0;
-                    return CastableBarrierAction::Skip { need_uav_flush };
+                    return CastableBarrierExpandedAction::Skip { need_uav_flush };
                 }
                 let before = if cur != after {
                     cur
@@ -1782,7 +1959,7 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
                 };
                 let need_uav_flush = (before | orig_before | after) & UNORDERED_ACCESS != 0;
                 if before == after || !is_strictly_legal(before, primary.flags, direct) {
-                    return CastableBarrierAction::Skip { need_uav_flush };
+                    return CastableBarrierExpandedAction::Skip { need_uav_flush };
                 }
                 list_state.insert(state_key, after);
                 primary.store_record_state(slot_sub, after);
@@ -1795,7 +1972,7 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
                     after,
                     true,
                 );
-                return CastableBarrierAction::Emit {
+                return CastableBarrierExpandedAction::Emit {
                     primary_raw,
                     before,
                     after,
@@ -1810,7 +1987,7 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
             pending_splits.insert(split_key, CastableSplitState::Skipped);
         }
         let need_uav = (orig_before | orig_after) & UNORDERED_ACCESS != 0;
-        return CastableBarrierAction::Skip { need_uav_flush: need_uav };
+        return CastableBarrierExpandedAction::Skip { need_uav_flush: need_uav };
     };
     let before = if is_strictly_legal(cur, primary.flags, direct) {
         cur
@@ -1829,7 +2006,7 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
         } else if before != cur {
             list_state.insert(state_key, after);
         }
-        return CastableBarrierAction::Skip { need_uav_flush };
+        return CastableBarrierExpandedAction::Skip { need_uav_flush };
     }
     if is_begin {
         pending_splits.insert(split_key, CastableSplitState::Emitted { before, after });
@@ -1842,7 +2019,7 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
             after,
             false,
         );
-        return CastableBarrierAction::Emit {
+        return CastableBarrierExpandedAction::Emit {
             primary_raw,
             before,
             after,
@@ -1863,7 +2040,7 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
         after,
         true,
     );
-    CastableBarrierAction::Emit {
+    CastableBarrierExpandedAction::Emit {
         primary_raw,
         before,
         after,
@@ -1871,19 +2048,46 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_with_target(
     }
 }
 
-/// Keep a non-aliased primary's state up to date as transitions run on it before any alias is
-/// created, so the first alias created later inherits its exact live state instead of `initial_state`.
-pub(in crate::hle::d3d12x) fn note_castable_primary_state(resource: usize, after: u32) {
-    if resource == 0 || !CASTABLE_ANY_PRIMARY.load(Ordering::Acquire) {
+/// Keep a non-aliased primary's per-subresource state up to date as transitions run on it before
+/// any alias is created, so the first alias created later inherits exact per-subresource live
+/// states instead of `initial_state`. Ignores `BEGIN_ONLY` split barriers (state does not commit
+/// until `END_ONLY`) and out-of-range subresource indices.
+pub(in crate::hle::d3d12x) fn note_castable_primary_subresource_state(
+    orig_res: usize,
+    sub: u32,
+    flags: u32,
+    after: u32,
+) {
+    if orig_res == 0
+        || (flags & SPLIT_BEGIN_ONLY) != 0
+        || !CASTABLE_ANY_PRIMARY.load(Ordering::Acquire)
+    {
         return;
     }
     let g = CASTABLE_REG.lock().unwrap();
-    if let Some(p) = g.as_ref().and_then(|r| r.by_primary_raw.get(&resource)) {
-        if !p.has_alias.load(Ordering::Acquire) {
+    if let Some(p) = g.as_ref().and_then(|r| r.by_primary_raw.get(&orig_res)) {
+        if p.has_alias.load(Ordering::Acquire) || p.override_initial_common {
+            return;
+        }
+        if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
             p.store_record_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, after);
             p.store_exec_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, after);
+        } else if sub < p.total_subresources {
+            p.store_record_state(sub, after);
+            p.store_exec_state(sub, after);
         }
     }
+}
+
+/// Keep a non-aliased primary's state up to date as transitions run on it before any alias is
+/// created, delegating to [`note_castable_primary_subresource_state`] for all subresources.
+pub(in crate::hle::d3d12x) fn note_castable_primary_state(resource: usize, after: u32) {
+    note_castable_primary_subresource_state(
+        resource,
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        0,
+        after,
+    );
 }
 
 /// Detect same-batch conflict: a single barrier call transitioning the same castable primary to
@@ -1925,7 +2129,25 @@ fn retain_fixups(
 
 enum CarriedState {
     Single(u32),
-    Multi(Vec<u32>),
+    /// Per-subresource carried GPU state for subresources actually touched by this submit batch
+    /// (`None` = untouched in this batch, so `compute_fixups_for_list` reads live `exec_sub_states`
+    /// and `commit_and_retire` never clobbers concurrent submits on disjoint subresources).
+    Multi(Vec<Option<u32>>),
+}
+
+fn commit_carried_states(final_states: Vec<(Arc<CastablePrimary>, CarriedState)>) {
+    for (primary, st) in final_states {
+        match st {
+            CarriedState::Single(s) => primary.exec_state.store(s, Ordering::Release),
+            CarriedState::Multi(subs) => {
+                for (i, st_opt) in subs.into_iter().enumerate() {
+                    if let Some(s) = st_opt {
+                        primary.store_exec_state(i as u32, s);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Prepared submit-time castable barrier fixup batch. Interleaves any needed fixup command lists
@@ -1958,16 +2180,7 @@ impl CastableSubmitBatch {
     /// Commit carried `exec_state` updates after the submission executed, and fence-retire all
     /// fixup allocators + command lists on `queue` (respecting deferred-queue ordering).
     pub(in crate::hle::d3d12x) unsafe fn commit_and_retire(self, queue: *mut c_void) {
-        for (primary, st) in self.final_states {
-            match st {
-                CarriedState::Single(s) => primary.exec_state.store(s, Ordering::Release),
-                CarriedState::Multi(subs) => {
-                    for (i, s) in subs.into_iter().enumerate() {
-                        primary.store_exec_state(i as u32, s);
-                    }
-                }
-            }
-        }
+        commit_carried_states(self.final_states);
         if self.fixups.is_empty() {
             return;
         }
@@ -1992,22 +2205,18 @@ fn compute_fixups_for_list(
         let raw = tr.primary.primary_raw;
         if let Some(multi) = &tr.multi {
             let n = tr.primary.total_subresources as usize;
-            let mut actual_buf = [0u32; MAX_CASTABLE_SUBRESOURCES as usize];
-            let actual_slice = &mut actual_buf[..n];
-            match carried.get(&raw) {
-                Some((_, CarriedState::Multi(v))) => actual_slice.copy_from_slice(&v[..n]),
-                _ => {
-                    for (i, slot) in actual_slice.iter_mut().enumerate() {
-                        *slot = tr.primary.load_exec_state(i as u32);
-                    }
-                }
-            }
+            let carried_multi = match carried.get(&raw) {
+                Some((_, CarriedState::Multi(v))) => Some(v.as_slice()),
+                _ => None,
+            };
             let mut mismatches: Vec<(u32, u32, u32)> = Vec::new();
             for i in 0..n {
                 let Some(exp) = multi.expected_before[i] else {
                     continue;
                 };
-                let act = actual_slice[i];
+                let act = carried_multi
+                    .and_then(|v| v.get(i).copied().flatten())
+                    .unwrap_or_else(|| tr.primary.load_exec_state(i as u32));
                 if act != exp {
                     mismatches.push((i as u32, act, exp));
                 }
@@ -2076,14 +2285,13 @@ fn apply_carried_after_list(
         let raw = tr.primary.primary_raw;
         if let Some(multi) = &tr.multi {
             let n = tr.primary.total_subresources as usize;
-            let entry = carried.entry(raw).or_insert_with(|| {
-                let v = (0..n).map(|i| tr.primary.load_exec_state(i as u32)).collect();
-                (tr.primary.clone(), CarriedState::Multi(v))
-            });
+            let entry = carried
+                .entry(raw)
+                .or_insert_with(|| (tr.primary.clone(), CarriedState::Multi(vec![None; n])));
             if let CarriedState::Multi(v) = &mut entry.1 {
                 for (i, st_opt) in multi.final_after.iter().enumerate() {
                     if let Some(st) = *st_opt {
-                        v[i] = st;
+                        v[i] = Some(st);
                     }
                 }
             }
@@ -2466,36 +2674,375 @@ mod tests {
             drop(tr_d);
 
             // 3. Subsequent Compute list (`direct = false`) issues ALL_SUBRESOURCES -> NPSR (0x40).
-            //    5/6 faces are 0 and face 2 is 8 -> picks mode `before = 0` (strictly compute-legal!)
-            //    and submit-time fixup emits ONLY 1 per-subresource barrier (face 2: 8 -> 0) + UAV!
+            //    Faces are heterogeneous ([0, 0, 8, 0, 0, 0]), so it expands into 6 exact
+            //    per-face compute-legal transitions (zero contradictory ALL_SUBRESOURCES, zero
+            //    fixup needed against `carried`!).
             let (mut st_c, mut sp_c, mut tr_c) = (HashMap::new(), HashMap::new(), Vec::new());
-            let act_c = reconcile_castable_transition_with_target(
+            let act_c = reconcile_castable_transition_expanded_with_target(
                 h.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x8, 0x40, 0, false, &mut st_c, &mut sp_c, &mut tr_c,
             );
-            assert!(matches!(act_c, CastableBarrierAction::Emit { before: 0, after: 0x40, need_uav_flush: true, .. }));
-            let (fixups, need_uav) = compute_fixups_for_list(&tr_c, &carried, false);
-            assert!(need_uav, "fixup transitioning face 2 from UAV -> COMMON must request UAV flush");
+            assert_eq!(
+                act_c,
+                CastableBarrierExpandedAction::EmitMany {
+                    primary_raw: h.primary.primary_raw,
+                    transitions: vec![
+                        (0, 0, 0x40),
+                        (1, 0, 0x40),
+                        (2, 8, 0x40),
+                        (3, 0, 0x40),
+                        (4, 0, 0x40),
+                        (5, 0, 0x40),
+                    ],
+                    need_uav_flush: true,
+                }
+            );
+            let (fixups_exact, need_uav_exact) = compute_fixups_for_list(&tr_c, &carried, false);
+            assert!(fixups_exact.is_empty() && !need_uav_exact, "expanded per-face barriers match carried state with zero fixups");
+            // If a parallel submit drifted face 2 to COMMON before this compute list executed,
+            // compute_fixups_for_list emits ONLY the single mismatched face 2 (0 -> 8) + UAV.
+            let mut carried_drifted = HashMap::new();
+            carried_drifted.insert(
+                h.primary.primary_raw,
+                (h.primary.clone(), CarriedState::Multi(vec![Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)])),
+            );
+            let (fixups, need_uav) = compute_fixups_for_list(&tr_c, &carried_drifted, false);
+            assert!(need_uav, "fixup transitioning face 2 from COMMON -> UAV must request UAV flush");
             let fixup_tuples: Vec<(u32, u32, u32)> = fixups.iter().map(|(_, s, a, e)| (*s, *a, *e)).collect();
-            assert_eq!(fixup_tuples, vec![(2, 0x8, 0)], "only mismatched face 2 needs a submit-time fixup");
+            assert_eq!(fixup_tuples, vec![(2, 0, 0x8)], "only drifted face 2 needs a submit-time fixup");
             drop(fixups);
+            drop(carried_drifted);
             apply_carried_after_list(&tr_c, &mut carried);
             drop(tr_c);
 
             // 4. Parallel-recording Compute list seeing unclosed Direct non-compute-legal states
-            //    [0xC0, 0x4, 0x8, 0xC0, 0, 0] must NEVER emit 0xC0 or 0x4 on the compute list.
+            //    [0xC0, 0x4, 0x8, 0xC0, 0, 0] must NEVER emit 0xC0 or 0x4 on the compute list:
+            //    non-compute-legal faces normalize to COMMON (0), face 2 is already 8 (skipped),
+            //    and the other 5 faces expand to exact (face, 0 -> 8) transitions.
             for (face, s) in [(0, 0xC0), (1, 0x4), (2, 0x8), (3, 0xC0), (4, 0), (5, 0)] {
                 h.primary.store_record_state(face, s);
             }
             let (mut st_p, mut sp_p, mut tr_p) = (HashMap::new(), HashMap::new(), Vec::new());
-            let act_p = reconcile_castable_transition_with_target(
+            let act_p = reconcile_castable_transition_expanded_with_target(
                 h.target(false), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x40, 0x8, 0, false, &mut st_p, &mut sp_p, &mut tr_p,
             );
-            assert!(matches!(act_p, CastableBarrierAction::Emit { before: 0, after: 0x8, need_uav_flush: true, .. }));
+            assert_eq!(
+                act_p,
+                CastableBarrierExpandedAction::EmitMany {
+                    primary_raw: h.primary.primary_raw,
+                    transitions: vec![
+                        (0, 0, 0x8),
+                        (1, 0, 0x8),
+                        (3, 0, 0x8),
+                        (4, 0, 0x8),
+                        (5, 0, 0x8),
+                    ],
+                    need_uav_flush: true,
+                }
+            );
             drop(tr_p);
             drop(carried);
         }
 
         assert_eq!(h.refs(), 1, "no COM ref leaks after cubemap tests");
+    }
+
+    #[test]
+    fn multisub_heterogeneous_all_subresources_expands_per_subresource() {
+        // Case A: 4-mip atlas where mid-list mip 0 moves 0 -> 8 -> 0x40, then ALL_SUBRESOURCES -> 0x40.
+        // Must expand ONLY mips 1..3 (0 -> 0x40), never re-emitting mip 0 or corrupting expected_before.
+        let desc_mip4 = tex2d_desc(2048, 120, 1, 4, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let h_mip = FakePrimaryHarness::new(&desc_mip4, 0);
+        let raw_mip = h_mip.primary.primary_raw;
+        let (mut st_m, mut sp_m, mut tr_m) = (HashMap::new(), HashMap::new(), Vec::new());
+        unsafe {
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h_mip.target(false), 0, 0, 8, 0, true, &mut st_m, &mut sp_m, &mut tr_m,
+            );
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h_mip.target(false), 0, 8, 0x40, 0, true, &mut st_m, &mut sp_m, &mut tr_m,
+            );
+            let exp_m = reconcile_castable_transition_expanded_with_target(
+                h_mip.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x40, 0, true, &mut st_m, &mut sp_m, &mut tr_m,
+            );
+            assert_eq!(
+                exp_m,
+                CastableBarrierExpandedAction::EmitMany {
+                    primary_raw: raw_mip,
+                    transitions: vec![(1, 0, 0x40), (2, 0, 0x40), (3, 0, 0x40)],
+                    need_uav_flush: false,
+                }
+            );
+            let multi_m = tr_m[0].multi.as_ref().unwrap();
+            assert_eq!(multi_m.expected_before, vec![Some(0), Some(0), Some(0), Some(0)]);
+            assert_eq!(multi_m.final_after, vec![Some(0x40), Some(0x40), Some(0x40), Some(0x40)]);
+            // Now uniform (all 0x40): ALL_SUBRESOURCES -> 8 emits a single ALL_SUBRESOURCES barrier.
+            let unif_m = reconcile_castable_transition_expanded_with_target(
+                h_mip.target(false), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x40, 8, 0, true, &mut st_m, &mut sp_m, &mut tr_m,
+            );
+            assert_eq!(
+                unif_m,
+                CastableBarrierExpandedAction::Emit {
+                    primary_raw: raw_mip,
+                    before: 0x40,
+                    after: 8,
+                    need_uav_flush: true,
+                }
+            );
+            drop(tr_m);
+        }
+        assert_eq!(h_mip.refs(), 1);
+
+        // Case B: 6-face cubemap where mid-list face 0 -> RT (0x4), face 1 -> UAV (0x8),
+        // faces 2..5 untouched (0), then ALL_SUBRESOURCES -> NPSR (0x40).
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let desc_cube = tex2d_desc(128, 128, 6, 1, DXGI_FORMAT_R32_UINT, rt_uav);
+        let h_cube = FakePrimaryHarness::new(&desc_cube, 0);
+        let raw_cube = h_cube.primary.primary_raw;
+        let (mut st_c, mut sp_c, mut tr_c) = (HashMap::new(), HashMap::new(), Vec::new());
+        unsafe {
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(false), 0, 0, 0x4, 0, true, &mut st_c, &mut sp_c, &mut tr_c,
+            );
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(false), 1, 0, 0x8, 0, true, &mut st_c, &mut sp_c, &mut tr_c,
+            );
+            let exp_c = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x40, 0, true, &mut st_c, &mut sp_c, &mut tr_c,
+            );
+            assert_eq!(
+                exp_c,
+                CastableBarrierExpandedAction::EmitMany {
+                    primary_raw: raw_cube,
+                    transitions: vec![
+                        (0, 0x4, 0x40),
+                        (1, 0x8, 0x40),
+                        (2, 0, 0x40),
+                        (3, 0, 0x40),
+                        (4, 0, 0x40),
+                        (5, 0, 0x40),
+                    ],
+                    need_uav_flush: true,
+                }
+            );
+            let multi_c = tr_c[0].multi.as_ref().unwrap();
+            assert_eq!(multi_c.expected_before, vec![Some(0); 6]);
+            assert_eq!(multi_c.final_after, vec![Some(0x40); 6]);
+
+            // Case C: heterogeneous split BEGIN_ONLY -> END_ONLY on ALL_SUBRESOURCES stays paired.
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(false), 0, 0x40, 0x4, 0, true, &mut st_c, &mut sp_c, &mut tr_c,
+            );
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(false), 1, 0x40, 0x8, 0, true, &mut st_c, &mut sp_c, &mut tr_c,
+            );
+            let sb = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x40, SPLIT_BEGIN_ONLY, true, &mut st_c, &mut sp_c, &mut tr_c,
+            );
+            assert_eq!(
+                sb,
+                CastableBarrierExpandedAction::EmitMany {
+                    primary_raw: raw_cube,
+                    transitions: vec![(0, 0x4, 0x40), (1, 0x8, 0x40)],
+                    need_uav_flush: true,
+                }
+            );
+            assert_eq!(h_cube.primary.load_record_state(0), 0x4);
+            assert_eq!(h_cube.primary.load_record_state(1), 0x8);
+            let se = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x40, SPLIT_END_ONLY, true, &mut st_c, &mut sp_c, &mut tr_c,
+            );
+            assert_eq!(
+                se,
+                CastableBarrierExpandedAction::EmitMany {
+                    primary_raw: raw_cube,
+                    transitions: vec![(0, 0x4, 0x40), (1, 0x8, 0x40)],
+                    need_uav_flush: true,
+                }
+            );
+            for f in 0..6u32 {
+                assert_eq!(h_cube.primary.load_record_state(f), 0x40);
+            }
+            drop(tr_c);
+        }
+        assert_eq!(h_cube.refs(), 1);
+    }
+
+    #[test]
+    fn note_primary_subresource_state_preserves_siblings_and_skips_begin_only() {
+        let desc = tex2d_desc(2048, 120, 1, 4, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let h = FakePrimaryHarness::new(&desc, 0);
+        h.primary.has_alias.store(false, Ordering::Release);
+        let raw = h.primary.primary_raw;
+        {
+            let mut g = CASTABLE_REG.lock().unwrap();
+            let reg = g.get_or_insert_with(CastableRegistry::default);
+            reg.by_primary_raw.insert(raw, h.primary.clone());
+            CASTABLE_ANY_PRIMARY.store(true, Ordering::Release);
+        }
+
+        // Transition mip 0 only before any alias attaches: mips 1..3 must remain COMMON (0).
+        note_castable_primary_subresource_state(raw, 0, 0, 8);
+        assert_eq!(
+            (0..4).map(|m| h.primary.load_record_state(m)).collect::<Vec<_>>(),
+            vec![8, 0, 0, 0]
+        );
+        assert_eq!(
+            (0..4).map(|m| h.primary.load_exec_state(m)).collect::<Vec<_>>(),
+            vec![8, 0, 0, 0]
+        );
+
+        // BEGIN_ONLY on mip 1 must NOT advance committed state yet; END_ONLY commits mip 1 only.
+        note_castable_primary_subresource_state(raw, 1, SPLIT_BEGIN_ONLY, 0x40);
+        assert_eq!(h.primary.load_record_state(1), 0);
+        assert_eq!(h.primary.load_exec_state(1), 0);
+        note_castable_primary_subresource_state(raw, 1, SPLIT_END_ONLY, 0x40);
+        assert_eq!(
+            (0..4).map(|m| h.primary.load_record_state(m)).collect::<Vec<_>>(),
+            vec![8, 0x40, 0, 0]
+        );
+        // Out-of-bounds subresource must be ignored.
+        note_castable_primary_subresource_state(raw, 99, 0, 0x80);
+        assert_eq!(
+            (0..4).map(|m| h.primary.load_record_state(m)).collect::<Vec<_>>(),
+            vec![8, 0x40, 0, 0]
+        );
+
+        // Once an alias attaches, subsequent note_castable_primary_subresource_state is ignored
+        // and the first alias ALL_SUBRESOURCES -> 0x40 expands ONLY mips 0 (8->0x40), 2 (0->0x40), 3 (0->0x40).
+        h.primary.has_alias.store(true, Ordering::Release);
+        note_castable_primary_subresource_state(raw, 2, 0, 8);
+        assert_eq!(h.primary.load_record_state(2), 0);
+        let (mut st, mut sp, mut tr) = (HashMap::new(), HashMap::new(), Vec::new());
+        unsafe {
+            let act = reconcile_castable_transition_expanded_with_target(
+                h.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x40, 0, true, &mut st, &mut sp, &mut tr,
+            );
+            assert_eq!(
+                act,
+                CastableBarrierExpandedAction::EmitMany {
+                    primary_raw: raw,
+                    transitions: vec![(0, 8, 0x40), (2, 0, 0x40), (3, 0, 0x40)],
+                    need_uav_flush: true,
+                }
+            );
+            drop(tr);
+        }
+
+        forget_castable_primary(raw);
+        assert_eq!(h.refs(), 1);
+    }
+
+    #[test]
+    fn direct_close_ignores_skipped_split_and_normalizes_to_common() {
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        // Multi-subresource cubemap: face 0 moves 0 -> RT (0x4), then hits a no-op Skipped BEGIN_ONLY
+        // on face 0 AND a Skipped ALL_SUBRESOURCES BEGIN_ONLY -> Direct Close must still emit face 0: 0x4 -> 0!
+        let desc_cube = tex2d_desc(128, 128, 6, 1, DXGI_FORMAT_R32_UINT, rt_uav);
+        let h_cube = FakePrimaryHarness::new(&desc_cube, 0);
+        let (mut st, mut sp, mut tr) = (HashMap::new(), HashMap::new(), Vec::new());
+        unsafe {
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(false), 0, 0, 0x4, 0, true, &mut st, &mut sp, &mut tr,
+            );
+            let skip_face0 = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(false), 0, 0x4, 0x4, SPLIT_BEGIN_ONLY, true, &mut st, &mut sp, &mut tr,
+            );
+            assert_eq!(skip_face0, CastableBarrierExpandedAction::Skip { need_uav_flush: false });
+            assert_eq!(
+                sp.get(&list_sub_key(h_cube.primary.primary_raw, 0)),
+                Some(&CastableSplitState::Skipped)
+            );
+            let skip_all = reconcile_castable_transition_expanded_with_target(
+                h_cube.target(false), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x10, SPLIT_BEGIN_ONLY, true, &mut st, &mut sp, &mut tr,
+            );
+            assert_eq!(skip_all, CastableBarrierExpandedAction::Skip { need_uav_flush: false });
+            assert_eq!(
+                sp.get(&split_map_key(&h_cube.primary, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)),
+                Some(&CastableSplitState::Skipped)
+            );
+
+            let close = finalize_castable_direct_close(&mut st, &sp, &mut tr);
+            let pairs: Vec<(u32, u32)> = close.iter().map(|(_, sub, before)| (*sub, *before)).collect();
+            assert_eq!(pairs, vec![(0, 0x4)], "Skipped BEGIN_ONLY must never suppress Direct Close -> COMMON");
+            assert_eq!(h_cube.primary.load_record_state(0), 0);
+            drop(close);
+            drop(tr);
+        }
+        assert_eq!(h_cube.refs(), 1);
+
+        // Single-subresource primary: 0 -> RT (0x4), then Skipped BEGIN_ONLY -> Direct Close must still emit 0x4 -> 0!
+        let desc_1 = tex2d_desc(64, 64, 1, 1, DXGI_FORMAT_R32_UINT, rt_uav);
+        let h_1 = FakePrimaryHarness::new(&desc_1, 0);
+        let (mut st1, mut sp1, mut tr1) = (HashMap::new(), HashMap::new(), Vec::new());
+        unsafe {
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h_1.target(false), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x4, 0, true, &mut st1, &mut sp1, &mut tr1,
+            );
+            let skip1 = reconcile_castable_transition_expanded_with_target(
+                h_1.target(false), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x4, 0x4, SPLIT_BEGIN_ONLY, true, &mut st1, &mut sp1, &mut tr1,
+            );
+            assert_eq!(skip1, CastableBarrierExpandedAction::Skip { need_uav_flush: false });
+            assert_eq!(sp1.get(&h_1.primary.primary_raw), Some(&CastableSplitState::Skipped));
+
+            let close1 = finalize_castable_direct_close(&mut st1, &sp1, &mut tr1);
+            assert_eq!(close1.len(), 1);
+            assert_eq!(close1[0].2, 0x4);
+            assert_eq!(h_1.primary.load_record_state(0), 0);
+            drop(close1);
+            drop(tr1);
+        }
+        assert_eq!(h_1.refs(), 1);
+    }
+
+    #[test]
+    fn disjoint_subresource_concurrent_commits_do_not_clobber() {
+        let desc = tex2d_desc(2048, 120, 1, 4, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let h = FakePrimaryHarness::new(&desc, 0);
+
+        unsafe {
+            // Prepare Direct batch touching ONLY sub 0 (0 -> 0x40) and concurrent Compute batch
+            // touching ONLY sub 1 (0 -> 0x8) before either commits.
+            let (mut st_d, mut sp_d, mut tr_d) = (HashMap::new(), HashMap::new(), Vec::new());
+            let (mut st_c, mut sp_c, mut tr_c) = (HashMap::new(), HashMap::new(), Vec::new());
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h.target(false), 0, 0, 0x40, 0, true, &mut st_d, &mut sp_d, &mut tr_d,
+            );
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h.target(false), 1, 0, 0x8, 0, false, &mut st_c, &mut sp_c, &mut tr_c,
+            );
+
+            // Order 1: Direct commits first, then Compute commits.
+            let mut carried_d = HashMap::new();
+            let mut carried_c = HashMap::new();
+            apply_carried_after_list(&tr_d, &mut carried_d);
+            apply_carried_after_list(&tr_c, &mut carried_c);
+            commit_carried_states(carried_d.into_values().collect());
+            commit_carried_states(carried_c.into_values().collect());
+            assert_eq!(
+                (0..4).map(|m| h.primary.load_exec_state(m)).collect::<Vec<_>>(),
+                vec![0x40, 0x8, 0, 0],
+                "Compute commit on sub 1 must not clobber Direct commit on sub 0"
+            );
+
+            // Order 2: Reset exec_states, Compute commits first, then Direct commits.
+            h.primary.store_exec_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0);
+            let mut carried_d2 = HashMap::new();
+            let mut carried_c2 = HashMap::new();
+            apply_carried_after_list(&tr_d, &mut carried_d2);
+            apply_carried_after_list(&tr_c, &mut carried_c2);
+            commit_carried_states(carried_c2.into_values().collect());
+            commit_carried_states(carried_d2.into_values().collect());
+            assert_eq!(
+                (0..4).map(|m| h.primary.load_exec_state(m)).collect::<Vec<_>>(),
+                vec![0x40, 0x8, 0, 0],
+                "Direct commit on sub 0 must not clobber Compute commit on sub 1"
+            );
+
+            drop(tr_d);
+            drop(tr_c);
+        }
+
+        assert_eq!(h.refs(), 1);
     }
 
     #[test]
