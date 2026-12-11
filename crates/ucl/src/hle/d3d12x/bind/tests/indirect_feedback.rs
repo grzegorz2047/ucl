@@ -1,5 +1,28 @@
 use super::*;
 
+unsafe fn test_feedback_buf(
+    dev: &ID3D12Device,
+    heap: D3D12_HEAP_TYPE,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    bytes: u64,
+) -> ID3D12Resource {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).unwrap();
+    r.unwrap()
+}
+
 #[test]
 fn gpu_scale_args_reports_uncapped_group_count_feedback() {
     let _warp_guard = lock_warp_tests();
@@ -13,22 +36,7 @@ fn gpu_scale_args_reports_uncapped_group_count_feedback() {
         let mut fb = IndirectFeedback::new(&dev).unwrap();
         fb.slots.push(IndirectFeedbackSlot::new());
 
-        let make_buf = |heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS, bytes: u64| -> ID3D12Resource {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: bytes,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: flags,
-                ..Default::default()
-            };
-            let mut r: Option<ID3D12Resource> = None;
-            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).unwrap();
-            r.unwrap()
-        };
+        let make_buf = |heap, state, flags, bytes| test_feedback_buf(&dev, heap, state, flags, bytes);
         let run_once = |io_words: [u32; 10], src_words: [u32; 4], cnt_val: u32, fb: &mut IndirectFeedback, last_cap: u32, flush_warm: bool| -> (Vec<u32>, [u32; 3]) {
             let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, 1024);
             let io = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);
@@ -109,6 +117,118 @@ fn gpu_scale_args_reports_uncapped_group_count_feedback() {
         // Case C: fb_slot=0 leaves feedback buffer at 0 while still clamping normally
         let (_, fb_c) = run_once([1, 16, 4, 2, 16, 0, 0, 1, 0, 0], [7, 999, 1, 1], 1, &mut fb, 16, true);
         assert_eq!(fb_c, [0, 0, 0]);
+    }
+}
+
+#[test]
+fn gpu_scale_args_wave_reduced_feedback_matches_multi_and_partial_waves() {
+    let _warp_guard = lock_warp_tests();
+    let dxil = crate::gpu::recomp::dxc::compile(SCALE_ARGS_HLSL, "main", "cs_6_6", &[]).expect("compile SCALE_ARGS_HLSL");
+    let dis = crate::gpu::dxil::validate::disassemble(&dxil).expect("disassemble SCALE_ARGS_HLSL");
+    assert!(dis.contains("dx.op.waveIsFirstLane"), "SCALE_ARGS_HLSL must guard global atomics with WaveIsFirstLane:\n{dis}");
+    assert!(dis.contains("dx.op.waveAllOp(i32 135,"), "SCALE_ARGS_HLSL must wave-count overflowed commands via WaveAllBitCount:\n{dis}");
+    assert!(dis.contains("dx.op.waveActiveOp.i32(i32 119,") && dis.contains(", i8 0, i8 1)"), "SCALE_ARGS_HLSL must wave-sum excess groups:\n{dis}");
+    assert!(dis.contains("dx.op.waveActiveOp.i32(i32 119,") && dis.contains(", i8 3, i8 1)"), "SCALE_ARGS_HLSL must wave-max raw_n + 1:\n{dis}");
+
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no SM 6.6 GPU");
+        return;
+    };
+    unsafe {
+        let (rs, pso) = scale_indirect_pipeline(&dev).unwrap();
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let mut fb = IndirectFeedback::new(&dev).unwrap();
+        fb.slots.push(IndirectFeedbackSlot::new());
+
+        let make_buf = |heap, state, flags, bytes| test_feedback_buf(&dev, heap, state, flags, bytes);
+
+        let run_batch = |cmds: &[[u32; 4]], live: u32, cap: u32, fb: &mut IndirectFeedback, flush_warm: bool| -> [u32; 3] {
+            let count = cmds.len() as u32;
+            let src_bytes = (cmds.len() * 16).max(16) as u64;
+            let dst_bytes = (src_bytes * 2).max(256);
+            let upload_bytes = (512 + src_bytes + 256).next_multiple_of(256);
+            let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, upload_bytes);
+            let io = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);
+            let src = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, src_bytes);
+            let dst = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, dst_bytes);
+            let cnt = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);
+            let io_words: [u32; 11] = [count, 16, 4, 2, cap, 0, 0, 1, 0, 1, 0];
+            let mut p = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut p)).unwrap();
+            let u = p as *mut u32;
+            std::ptr::copy_nonoverlapping(io_words.as_ptr(), u, io_words.len());
+            *u.add(64) = live;
+            for (i, c) in cmds.iter().enumerate() {
+                std::ptr::copy_nonoverlapping(c.as_ptr(), u.add(128 + i * 4), 4);
+            }
+            upload.Unmap(0, None);
+
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso)).unwrap();
+            list.CopyBufferRegion(&io, 0, &upload, 0, (io_words.len() * 4) as u64);
+            list.CopyBufferRegion(&cnt, 0, &upload, 256, 4);
+            list.CopyBufferRegion(&src, 0, &upload, 512, src_bytes);
+            emit_transition(&list, &io, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            emit_transition(&list, &cnt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            emit_transition(&list, &src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list.SetComputeRootSignature(&rs);
+            for (slot, va) in scale_views(io.GetGPUVirtualAddress(), Some(fb.gpu_va), src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress(), Some(cnt.GetGPUVirtualAddress())) {
+                list.SetComputeRootUnorderedAccessView(slot, va);
+            }
+            list.Dispatch(count.div_ceil(64), 1, 1);
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            fb.slots[0].last_cap = cap;
+            fb.slots[0].dirty = true;
+            fb.dirty = true;
+            if flush_warm {
+                fb.last_copy = std::time::Instant::now() - std::time::Duration::from_millis(FEEDBACK_WINDOW_MS as u64 + 50);
+            }
+            let (copy_cl, fence, val) = fb.schedule_copy(queue.as_raw() as usize).unwrap();
+            queue.ExecuteCommandLists(&[Some(copy_cl)]);
+            queue.Signal(&fence, val).unwrap();
+            while super::super::super::real::fence_completed(&fence) < val {
+                std::thread::yield_now();
+            }
+            assert!(fb.consume_completed());
+            let rb_range = D3D12_RANGE { Begin: 0, End: 12 };
+            let mut fp = std::ptr::null_mut();
+            fb.readback.Map(0, Some(&rb_range), Some(&mut fp)).unwrap();
+            let hdr_and_slot = std::slice::from_raw_parts(fp.cast::<u32>(), 3);
+            let out_fb = [hdr_and_slot[0], hdr_and_slot[1], hdr_and_slot[2]];
+            fb.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            out_fb
+        };
+
+        // 75 commands (2 threadgroups, partial tail wave), live=70 (last 5 culled), cap=32.
+        let mut cmds = Vec::with_capacity(75);
+        let mut exp_over = 0u32;
+        let mut exp_excess = 0u32;
+        let mut exp_max = 0u32;
+        for i in 0..75u32 {
+            let (gx, gy, gz) = match i % 5 {
+                0 => (0, 1, 1),                // zero groups
+                1 => (10 + (i % 17), 1, 1),    // <= cap
+                2 => (40 + i, 1, 1),           // > cap
+                3 => (7, 9, 1),                // 63 > cap
+                _ => (2, 3, 2),                // 12 <= cap
+            };
+            cmds.push([i, gx, gy, gz]);
+            let raw_n = if i < 70 && gx != 0 && gy != 0 && gz != 0 { gx * gy * gz } else { 0 };
+            if raw_n > 32 {
+                exp_over += 1;
+                exp_excess = exp_excess.wrapping_add(raw_n - 32);
+            }
+            exp_max = exp_max.max(raw_n);
+        }
+        let fb_multi = run_batch(&cmds, 70, 32, &mut fb, false);
+        assert_eq!(fb_multi, [exp_over, exp_excess, exp_max + 1], "multi-wave partial tail feedback mismatch");
+
+        // Second dispatch with zero overflows (every command <= cap=1000) across 37 commands (partial wave).
+        let small: Vec<[u32; 4]> = (0..37u32).map(|i| [i, (i % 20) + 1, 1, 1]).collect();
+        let fb_no_over = run_batch(&small, 37, 1000, &mut fb, true);
+        assert_eq!(fb_no_over, [0, 0, 21], "non-overflowing partial wave must record 0 clamped / 0 excess / max=20");
     }
 }
 
@@ -334,22 +454,7 @@ fn indirect_feedback_expired_deferral_clears_hint_and_waits_for_foreign_writer()
             fb.last_copy = std::time::Instant::now() - std::time::Duration::from_millis(FEEDBACK_WINDOW_MS as u64 + 50);
         }
 
-        let make_buf = |heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS, bytes: u64| -> ID3D12Resource {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: bytes,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: flags,
-                ..Default::default()
-            };
-            let mut r: Option<ID3D12Resource> = None;
-            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).unwrap();
-            r.unwrap()
-        };
+        let make_buf = |heap, state, flags, bytes| test_feedback_buf(&dev, heap, state, flags, bytes);
         let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, 1024);
         let io = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);
         let src = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);

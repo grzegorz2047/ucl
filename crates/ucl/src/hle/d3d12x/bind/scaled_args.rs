@@ -38,12 +38,18 @@ void main(uint tid : SV_DispatchThreadID) {
     }
     uint fb_slot = io.Load(36);
     if (fb_slot != 0u) {
-        uint prev;
-        if (raw_n > cap) {
-            fb.InterlockedAdd(0u, 1u);
-            fb.InterlockedAdd(4u, raw_n - cap);
+        bool over = raw_n > cap;
+        uint wave_over = WaveActiveCountBits(over);
+        uint wave_excess = WaveActiveSum(over ? raw_n - cap : 0u);
+        uint wave_max = WaveActiveMax(raw_n + 1u);
+        if (WaveIsFirstLane()) {
+            uint prev;
+            if (wave_over != 0u) {
+                fb.InterlockedAdd(0u, wave_over);
+                fb.InterlockedAdd(4u, wave_excess);
+            }
+            fb.InterlockedMax((fb_slot + 1u) * 4u, wave_max, prev);
         }
-        fb.InterlockedMax((fb_slot + 1u) * 4u, raw_n + 1u, prev);
     }
     dst.Store3(d + offset, uint3(n, 1u, 1u));
     dst.Store3(m + offset, uint3(n * split, 1u, 1u));
