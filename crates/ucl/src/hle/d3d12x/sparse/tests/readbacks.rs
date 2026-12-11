@@ -472,3 +472,560 @@ fn drain_rb_pool_drops_idle_jobs_without_locking_state() {
         drop(leftover);
     }
 }
+
+/// `readback_now_locked_on` releases BOTH `STATE` and `UPLOAD_GATE` across its GPU fence wait,
+/// lands unmodified tiles directly from the pooled `RbJob`, detects a concurrent `sent_rev`
+/// upload conflict on another tile without clobbering newer CPU bytes, and recycles the `RbJob`.
+#[test]
+fn readback_now_releases_state_and_upload_gate_and_handles_sent_rev_conflict() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let (base, mut s) = test_state_with_reserved(2);
+        assert!(!VirtualAlloc(base as *const c_void, 2 * TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
+        s.commit_range(base, 2 * TILE);
+        s.flush_pending();
+        std::ptr::write_bytes(base as *mut u8, 0, 2 * TILE);
+        assert!(s.wait_for(s.value));
+
+        // Seed VRAM directly (bypassing CPU memory / `sent`) with 0xAA in tile 0 and 0xBB in tile 1.
+        let mut up: Option<ID3D12Resource> = None;
+        let mut d = buffer_desc((2 * TILE) as u64);
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        s.dev
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut up,
+            )
+            .expect("upload buffer");
+        let up = up.expect("upload buffer");
+        let mut p: *mut c_void = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).expect("Map");
+        std::ptr::write_bytes(p as *mut u8, 0xAA, TILE);
+        std::ptr::write_bytes((p as *mut u8).add(TILE), 0xBB, TILE);
+        up.Unmap(0, None);
+
+        let alloc: ID3D12CommandAllocator = s.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList =
+            s.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+        let win_res = s.windows[0].1.clone();
+        list.CopyBufferRegion(&win_res, 0, &up, 0, (2 * TILE) as u64);
+        list.Close().expect("close");
+        s.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        assert!(s.signal());
+        assert!(s.wait_for(s.value));
+
+        let state = Arc::new(Mutex::new(Some(s)));
+        struct Cleanup {
+            state: Arc<Mutex<Option<State>>>,
+            base: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut old = self.state.lock().unwrap().take();
+                if let Some(s) = old.as_mut() {
+                    unsafe {
+                        let _ = s.wait_for(s.value);
+                    }
+                }
+                drop(old);
+                unsafe {
+                    let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _cleanup = Cleanup { state: Arc::clone(&state), base };
+
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(true);
+        let hook_ran = AtomicBool::new(false);
+        let state_ref = &state;
+        let hook = |_batch: usize| {
+            hook_ran.store(true, Ordering::Release);
+            // Prove `UPLOAD_GATE` is genuinely released during the GPU fence wait.
+            let t0 = std::time::Instant::now();
+            let mut got_gate = false;
+            while t0.elapsed() < std::time::Duration::from_millis(500) {
+                if let Ok(gate_guard) = UPLOAD_GATE.try_lock() {
+                    got_gate = true;
+                    drop(gate_guard);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(got_gate, "UPLOAD_GATE remained held during readback_now GPU wait");
+
+            // Prove `STATE` is genuinely released, then simulate a concurrent upload to tile 1
+            // that bumps `sent_rev` and updates the first 64-byte chunk to 0x77.
+            let mut g = state_ref
+                .try_lock()
+                .expect("STATE remained held during readback_now GPU wait");
+            let s = g.as_mut().unwrap();
+            let rev0 = s.mapped[&base].sent_rev;
+            let rev1 = s.mapped[&(base + TILE)].sent_rev;
+            std::ptr::write_bytes((base + TILE) as *mut u8, 0x77, CHUNK);
+            let step = s.upload_dirty(&[(base + TILE, CHUNK)]);
+            assert!(matches!(step, UploadStep::Done(PreparationOutcome::Ready)));
+            assert!(s.wait_for(s.value));
+            assert_eq!(s.mapped[&base].sent_rev, rev0, "untouched tile 0 must keep its sent_rev");
+            assert_ne!(s.mapped[&(base + TILE)].sent_rev, rev1, "uploaded tile 1 must bump sent_rev");
+        };
+
+        let (excess, pending_prio) = readback_now_locked_on(
+            &state,
+            base,
+            2 * TILE,
+            READBACK_STAGING,
+            5000,
+            &mut uploads,
+            &mut timing,
+            Some(&hook),
+        );
+        let _times = timing.finish();
+        drop(uploads.take());
+        drop(excess);
+        apply_pending_priorities(pending_prio);
+
+        assert!(hook_ran.load(Ordering::Acquire), "before_wait hook must run inside released wait");
+        let tile0 = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(tile0.iter().all(|&b| b == 0xAA), "tile 0 must land GPU bytes directly from pooled RbJob");
+
+        let tile1_chunk0 = std::slice::from_raw_parts((base + TILE) as *const u8, CHUNK);
+        assert!(
+            tile1_chunk0.iter().all(|&b| b == 0x77),
+            "tile 1 newer concurrent upload must never be clobbered by older readback bytes"
+        );
+        let tile1_rest = std::slice::from_raw_parts((base + TILE + CHUNK) as *const u8, 192);
+        assert!(
+            tile1_rest.iter().all(|&b| b == 0xBB),
+            "tile 1 untouched chunks must still land via bounded sent_rev conflict fallback"
+        );
+
+        let rb_pool_len = state.lock().unwrap().as_ref().unwrap().readbacks.lock().unwrap().rb_pool.len();
+        assert!(rb_pool_len >= 1, "pooled RbJob must be recycled back to rb_pool");
+    }
+}
+
+/// `push_non_zero_pending_subranges` excludes only pages currently queued in `to_zero` so a
+/// bounded `sent_rev` conflict fallback never reads back stale pre-clear VRAM over a pending clear.
+#[test]
+fn push_non_zero_pending_subranges_skips_only_pending_clear_pages() {
+    let tile = 0x4000_0000usize;
+    let mut to_zero: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+
+    // Empty `to_zero`: fast path keeps the whole range intact.
+    let mut out = Vec::new();
+    push_non_zero_pending_subranges(&to_zero, tile + 0x100, 3 * PAGE, &mut out);
+    assert_eq!(out, vec![(tile + 0x100, 3 * PAGE)]);
+
+    // Pending clear on page 1 splits `[tile, tile + 3 * PAGE)` into pages 0 and 2.
+    to_zero.insert((tile + PAGE, PAGE));
+    out.clear();
+    push_non_zero_pending_subranges(&to_zero, tile, 3 * PAGE, &mut out);
+    assert_eq!(out, vec![(tile, PAGE), (tile + 2 * PAGE, PAGE)]);
+
+    // Whole-tile pending clear omits the entire tile.
+    to_zero.clear();
+    to_zero.insert((tile, TILE));
+    out.clear();
+    push_non_zero_pending_subranges(&to_zero, tile, TILE, &mut out);
+    assert!(out.is_empty());
+}
+
+/// Multi-batch `readback_now_locked_on` drains newly queued `to_zero` clears between Batch 0 and
+/// Batch 1 so a reused/recommitted tile in Batch 1 never reads back stale pre-clear VRAM bytes.
+#[test]
+fn readback_now_multibatch_drains_to_zero_before_later_batch() {
+    use std::sync::atomic::AtomicUsize;
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let (base, mut s) = test_state_with_reserved(2);
+        assert!(!VirtualAlloc(base as *const c_void, 2 * TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
+        s.commit_range(base, 2 * TILE);
+        s.flush_pending();
+        std::ptr::write_bytes(base as *mut u8, 0, 2 * TILE);
+        assert!(s.wait_for(s.value));
+
+        // Seed VRAM with 0xAA in tile 0 and 0xBB in tile 1 while CPU memory stays zero.
+        let mut up: Option<ID3D12Resource> = None;
+        let mut d = buffer_desc((2 * TILE) as u64);
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        s.dev
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut up,
+            )
+            .expect("upload buffer");
+        let up = up.expect("upload buffer");
+        let mut p: *mut c_void = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).expect("Map");
+        std::ptr::write_bytes(p as *mut u8, 0xAA, TILE);
+        std::ptr::write_bytes((p as *mut u8).add(TILE), 0xBB, TILE);
+        up.Unmap(0, None);
+
+        let alloc: ID3D12CommandAllocator = s.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList =
+            s.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+        let win_res = s.windows[0].1.clone();
+        list.CopyBufferRegion(&win_res, 0, &up, 0, (2 * TILE) as u64);
+        list.Close().expect("close");
+        s.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        assert!(s.signal());
+        assert!(s.wait_for(s.value));
+
+        let state = Arc::new(Mutex::new(Some(s)));
+        struct Cleanup {
+            state: Arc<Mutex<Option<State>>>,
+            base: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut old = self.state.lock().unwrap().take();
+                if let Some(s) = old.as_mut() {
+                    unsafe {
+                        let _ = s.wait_for(s.value);
+                    }
+                }
+                drop(old);
+                unsafe {
+                    let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _cleanup = Cleanup { state: Arc::clone(&state), base };
+
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(true);
+        let batches_seen = AtomicUsize::new(0);
+        let state_ref = &state;
+        let hook = |batch: usize| {
+            batches_seen.fetch_add(1, Ordering::AcqRel);
+            if batch == 0 {
+                // Simulate a concurrent decommit+recommit queueing `to_zero` on tile 1 while
+                // Batch 0 holds neither `STATE` nor `UPLOAD_GATE`.
+                let mut g = state_ref.try_lock().expect("STATE must be released during Batch 0 wait");
+                g.as_mut().unwrap().to_zero.insert((base + TILE, TILE));
+            }
+        };
+
+        // Force 2 batches (`batch_cap = TILE`) across the `2 * TILE` range.
+        let (excess, pending_prio) =
+            readback_now_locked_on(&state, base, 2 * TILE, TILE, 5000, &mut uploads, &mut timing, Some(&hook));
+        let _times = timing.finish();
+        drop(uploads.take());
+        drop(excess);
+        apply_pending_priorities(pending_prio);
+
+        assert_eq!(batches_seen.load(Ordering::Acquire), 2, "must execute two released-lock batches");
+        let tile0 = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(tile0.iter().all(|&b| b == 0xAA), "Batch 0 must land tile 0 GPU bytes");
+        let tile1 = std::slice::from_raw_parts((base + TILE) as *const u8, 256);
+        assert!(
+            tile1.iter().all(|&b| b == 0x00),
+            "Batch 1 must drain to_zero before reading tile 1 so stale 0xBB VRAM never lands"
+        );
+    }
+}
+
+/// Re-aliasing a parked tile onto the same pool via `alias_physical_tile` (`already_mapped_same`,
+/// `not_before == 0`, `gen == 0`) gets a strictly newer monotonic `sent_rev` so an in-flight
+/// released `readback_now_locked_on` cannot suffer ABA and overwrite newer bytes. Also verifies
+/// zero-only `publish_hash_updates` bumps `sent_rev` without allocating `sent[idx]`.
+#[test]
+fn readback_now_alias_physical_tile_invalidates_stale_snapshot() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let (base, mut s) = test_state_with_reserved(1);
+        assert!(!VirtualAlloc(base as *const c_void, TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
+        s.commit_range(base, TILE);
+        s.flush_pending();
+        std::ptr::write_bytes(base as *mut u8, 0, TILE);
+        assert!(s.wait_for(s.value));
+
+        // Zero-only `publish_hash_updates` must bump `sent_rev` while keeping `sent[0]` unallocated.
+        let rev_before_zero = s.mapped[&base].sent_rev;
+        publish_hash_updates(&mut s.mapped, &[HashUpdate { at: base, hash: ZERO_HASH }]);
+        assert!(s.mapped[&base].sent[0].is_none(), "zero-only publish must keep sent slot unallocated");
+        assert_ne!(s.mapped[&base].sent_rev, rev_before_zero, "zero-only publish must still bump sent_rev");
+
+        // Seed VRAM with 0xAA while CPU memory stays 0x00.
+        let mut up_aa: Option<ID3D12Resource> = None;
+        let mut up_55: Option<ID3D12Resource> = None;
+        let mut d = buffer_desc(TILE as u64);
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        s.dev
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up_aa)
+            .expect("upload aa");
+        s.dev
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up_55)
+            .expect("upload 55");
+        let up_aa = up_aa.expect("upload aa");
+        let up_55 = up_55.expect("upload 55");
+        let mut p: *mut c_void = std::ptr::null_mut();
+        up_aa.Map(0, None, Some(&mut p)).expect("Map aa");
+        std::ptr::write_bytes(p as *mut u8, 0xAA, TILE);
+        up_aa.Unmap(0, None);
+        up_55.Map(0, None, Some(&mut p)).expect("Map 55");
+        std::ptr::write_bytes(p as *mut u8, 0x55, TILE);
+        up_55.Unmap(0, None);
+
+        let alloc: ID3D12CommandAllocator = s.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList =
+            s.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+        let win_res = s.windows[0].1.clone();
+        list.CopyBufferRegion(&win_res, 0, &up_aa, 0, TILE as u64);
+        list.Close().expect("close");
+        s.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        assert!(s.signal());
+        assert!(s.wait_for(s.value));
+
+        let pool = s.mapped[&base].pool;
+        let home = 0x5555_0000usize;
+        s.pinned.insert(pool, 1);
+        s.phys_home_tile.insert(home, (pool, base));
+
+        let state = Arc::new(Mutex::new(Some(s)));
+        struct Cleanup {
+            state: Arc<Mutex<Option<State>>>,
+            base: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut old = self.state.lock().unwrap().take();
+                if let Some(s) = old.as_mut() {
+                    unsafe {
+                        let _ = s.wait_for(s.value);
+                    }
+                }
+                drop(old);
+                unsafe {
+                    let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _cleanup = Cleanup { state: Arc::clone(&state), base };
+
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(true);
+        let state_ref = &state;
+        let hook = |_batch: usize| {
+            let mut g = state_ref.try_lock().expect("STATE must be released during wait");
+            let s = g.as_mut().unwrap();
+            let old_rev = s.mapped[&base].sent_rev;
+
+            // Remove & park `base` on the same pool `P`, then re-alias it via `alias_physical_tile`
+            // (`already_mapped_same == true`, so `pool == P`, `gen == 0`, `not_before == 0`).
+            s.mapped.remove(&base);
+            s.parked.insert(base, pool);
+            assert!(s.alias_physical_tile(None, home, base));
+            let aliased = &s.mapped[&base];
+            assert_eq!(aliased.pool, pool);
+            assert_eq!(aliased.gen, 0);
+            assert_eq!(aliased.not_before, 0);
+            assert_ne!(aliased.sent_rev, old_rev, "alias_physical_tile must issue a fresh monotonic sent_rev");
+
+            // Update VRAM and CPU + `sent` to 0x55 WITHOUT bumping `sent_rev` again, so only
+            // `alias_physical_tile`'s fresh `sent_rev` prevents stale `job.ptr` (0xAA) from landing.
+            let alloc2: ID3D12CommandAllocator = s.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc2");
+            let list2: ID3D12GraphicsCommandList =
+                s.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc2, None).expect("list2");
+            list2.CopyBufferRegion(&win_res, 0, &up_55, 0, TILE as u64);
+            list2.Close().expect("close2");
+            s.queue.ExecuteCommandLists(&[Some(list2.cast::<ID3D12CommandList>().unwrap())]);
+            assert!(s.signal());
+            assert!(s.wait_for(s.value));
+
+            std::ptr::write_bytes(base as *mut u8, 0x55, PAGE);
+            let h55 = chunk_hash(&[0x55u8; CHUNK]);
+            s.mapped.get_mut(&base).unwrap().sent[0] = Some(Box::new([h55; CHUNKS]));
+        };
+
+        let (excess, pending_prio) = readback_now_locked_on(
+            &state,
+            base,
+            TILE,
+            READBACK_STAGING,
+            5000,
+            &mut uploads,
+            &mut timing,
+            Some(&hook),
+        );
+        let _times = timing.finish();
+        drop(uploads.take());
+        drop(excess);
+        apply_pending_priorities(pending_prio);
+
+        let page0 = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(
+            page0.iter().all(|&b| b == 0x55),
+            "alias_physical_tile monotonic sent_rev must invalidate stale 0xAA snapshot and preserve 0x55"
+        );
+    }
+}
+
+/// When `readback_now_locked_on` times out after `Signal(v_copy)` succeeded (`done < v_copy`),
+/// the in-flight `RbJob` is parked in `retired_rb_jobs` (never leaked or reused early), reaped
+/// cleanly once `fence >= v_copy` without ever landing stale bytes into CPU memory, and bounded
+/// by `RETIRED_RB_CAP_BYTES` with synchronous fallback when at capacity.
+#[test]
+fn readback_now_timeout_retires_job_and_reaps_after_late_completion() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let (base, mut s) = test_state_with_reserved(1);
+        assert!(!VirtualAlloc(base as *const c_void, TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
+        s.commit_range(base, TILE);
+        s.flush_pending();
+        std::ptr::write_bytes(base as *mut u8, 0, TILE);
+        assert!(s.wait_for(s.value));
+
+        // Seed VRAM with 0xAA while CPU memory stays 0x00.
+        let mut up: Option<ID3D12Resource> = None;
+        let mut d = buffer_desc(TILE as u64);
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        s.dev
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut up,
+            )
+            .expect("upload buffer");
+        let up = up.expect("upload buffer");
+        let mut p: *mut c_void = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).expect("Map");
+        std::ptr::write_bytes(p as *mut u8, 0xAA, TILE);
+        up.Unmap(0, None);
+
+        let alloc: ID3D12CommandAllocator = s.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList =
+            s.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+        let win_res = s.windows[0].1.clone();
+        list.CopyBufferRegion(&win_res, 0, &up, 0, TILE as u64);
+        list.Close().expect("close");
+        s.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        assert!(s.signal());
+        assert!(s.wait_for(s.value));
+
+        // Hold `s.queue` behind `gate_fence` so `readback_now_locked_on`'s GPU copy + Signal
+        // stay pending past its 25 ms test wait timeout. Declare `_cleanup` before `_unblock` so
+        // an early panic signals `gate_fence` before `_cleanup` waits on `s.queue`.
+        let gate_fence: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("gate fence");
+        s.queue.Wait(&gate_fence, 1).expect("gate wait");
+
+        let rb = Arc::clone(&s.readbacks);
+        let state = Arc::new(Mutex::new(Some(s)));
+        struct Cleanup {
+            state: Arc<Mutex<Option<State>>>,
+            base: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut old = self.state.lock().unwrap().take();
+                if let Some(s) = old.as_mut() {
+                    unsafe {
+                        let _ = s.wait_for(s.value);
+                    }
+                }
+                drop(old);
+                unsafe {
+                    let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _cleanup = Cleanup { state: Arc::clone(&state), base };
+        let _unblock = SignalOnDrop(gate_fence.clone(), 1);
+
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(true);
+        let (excess, pending_prio) = readback_now_locked_on(
+            &state,
+            base,
+            TILE,
+            READBACK_STAGING,
+            25,
+            &mut uploads,
+            &mut timing,
+            None,
+        );
+        let _times = timing.finish();
+        drop(uploads.take());
+        drop(excess);
+        apply_pending_priorities(pending_prio);
+
+        // Timed-out job is parked in `retired_rb_jobs` (not reused early), and CPU stays 0x00.
+        let retired_val = {
+            let rq = rb.lock().unwrap();
+            assert_eq!(rq.retired_rb_jobs.len(), 1, "timed-out job must be parked in retired_rb_jobs");
+            assert!(rq.retired_rb_bytes >= TILE, "retired_rb_bytes must track parked job capacity");
+            assert!(rq.rb_pool.is_empty(), "in-flight retired job must not enter rb_pool early");
+            rq.retired_rb_jobs[0].fence_val
+        };
+        let early_excess = state.lock().unwrap().as_mut().unwrap().reap_retired_rb_jobs();
+        drop(early_excess);
+        {
+            let rq = rb.lock().unwrap();
+            assert_eq!(rq.retired_rb_jobs.len(), 1, "reap before fence completion must keep job parked");
+            assert!(rq.retired_rb_bytes >= TILE);
+        }
+        let page0 = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(page0.iter().all(|&b| b == 0x00), "timed-out readback must not land partial bytes");
+
+        // Unblock the GPU queue; once `fence >= retired_val`, `reap_retired_rb_jobs` reclaims it
+        // cleanly into `rb_pool` without copying stale bytes back to CPU memory.
+        gate_fence.Signal(1).expect("signal gate");
+        assert!(state.lock().unwrap().as_mut().unwrap().wait_for(retired_val));
+        let late_excess = state.lock().unwrap().as_mut().unwrap().reap_retired_rb_jobs();
+        drop(late_excess);
+        {
+            let rq = rb.lock().unwrap();
+            assert!(rq.retired_rb_jobs.is_empty(), "completed retired job must be reclaimed");
+            assert_eq!(rq.retired_rb_bytes, 0, "retired_rb_bytes must return to 0 after reap");
+            assert_eq!(rq.rb_pool.len(), 1, "reclaimed retired job must return to rb_pool");
+        }
+        let page0_after = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(
+            page0_after.iter().all(|&b| b == 0x00),
+            "reaping a retired job must never copy stale bytes into CPU memory"
+        );
+
+        // Verify `RETIRED_RB_CAP_BYTES` forces synchronous fallback instead of unbounded allocation.
+        rb.lock().unwrap().retired_rb_bytes = RETIRED_RB_CAP_BYTES;
+        let released_hook_ran = AtomicBool::new(false);
+        let cap_hook = |_batch: usize| {
+            released_hook_ran.store(true, Ordering::Release);
+        };
+        let (mut uploads2, mut timing2) = UploadGateTiming::acquire(true);
+        let (excess2, pending_prio2) = readback_now_locked_on(
+            &state,
+            base,
+            TILE,
+            READBACK_STAGING,
+            5000,
+            &mut uploads2,
+            &mut timing2,
+            Some(&cap_hook),
+        );
+        let _times2 = timing2.finish();
+        drop(uploads2.take());
+        drop(excess2);
+        apply_pending_priorities(pending_prio2);
+        rb.lock().unwrap().retired_rb_bytes = 0;
+
+        assert!(
+            !released_hook_ran.load(Ordering::Acquire),
+            "retired_rb_bytes >= RETIRED_RB_CAP_BYTES must fall back to synchronous readback_ranges"
+        );
+        let page0_sync = std::slice::from_raw_parts(base as *const u8, 256);
+        assert!(page0_sync.iter().all(|&b| b == 0xAA), "synchronous cap fallback must still land VRAM bytes");
+    }
+}

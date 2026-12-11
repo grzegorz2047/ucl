@@ -22,6 +22,10 @@ pub(super) struct View {
 /// and `behind` across every active/retiring title queue before `ViewMaker::drop_views`.
 pub(super) struct ViewBatch {
     pub(super) views: Vec<(usize, View)>,
+    /// Inclusive minimum window-tile VA in `views` (`usize::MAX` when empty).
+    pub(super) min_w: usize,
+    /// Exclusive maximum window-tile end VA (`w + TILE`) in `views` (`0` when empty).
+    pub(super) max_w_end: usize,
     /// Sparse queue fence value signalled immediately after `unmap_views`.
     pub(super) unmapped: u64,
     /// How many views in this batch were in `again` when unmapped.
@@ -31,6 +35,49 @@ pub(super) struct ViewBatch {
     pub(super) behind: Behind,
     #[allow(dead_code)] // Read by telemetry counters (`oldest`).
     pub(super) since: std::time::Instant,
+}
+
+impl ViewBatch {
+    pub(super) fn new(
+        views: Vec<(usize, View)>,
+        unmapped: u64,
+        reshown: u32,
+        behind: Behind,
+        since: std::time::Instant,
+    ) -> Self {
+        let mut batch = Self {
+            views,
+            min_w: usize::MAX,
+            max_w_end: 0,
+            unmapped,
+            reshown,
+            behind,
+            since,
+        };
+        batch.recompute_bounds();
+        batch
+    }
+
+    pub(super) fn recompute_bounds(&mut self) {
+        let mut min_w = usize::MAX;
+        let mut max_w_end = 0usize;
+        for &(w, _) in &self.views {
+            if w < min_w {
+                min_w = w;
+            }
+            let end = w.saturating_add(TILE);
+            if end > max_w_end {
+                max_w_end = end;
+            }
+        }
+        self.min_w = min_w;
+        self.max_w_end = max_w_end;
+    }
+
+    #[inline]
+    pub(super) fn overlaps(&self, lo: usize, hi: usize) -> bool {
+        self.min_w < hi && lo < self.max_w_end
+    }
 }
 
 #[allow(dead_code)] // Telemetry counters read by page-view diagnostics and unit tests.
@@ -1226,13 +1273,13 @@ impl State {
         }
         pv.counts.unmap_calls += unmap_calls;
         pv.counts.unmap_tiles += count as u64;
-        pv.gone.push_back(ViewBatch {
-            views: taken,
+        pv.gone.push_back(ViewBatch::new(
+            taken,
             unmapped,
             reshown,
-            behind: Behind::new((fence, unmapped), None),
-            since: std::time::Instant::now(),
-        });
+            Behind::new((fence, unmapped), None),
+            std::time::Instant::now(),
+        ));
         if was_quiet {
             wake_view_worker_if_global();
         }
@@ -1332,73 +1379,162 @@ impl State {
         merged: &[(usize, usize)],
         ran_behind: u64,
     ) -> Vec<(usize, usize, usize)> {
+        #[inline]
+        fn visit_tile_overlaps(
+            merged: &[(usize, usize)],
+            merged_lo: usize,
+            merged_hi: usize,
+            w: usize,
+            mut on_hit: impl FnMut(usize, usize, usize),
+        ) {
+            let tile_end = w.saturating_add(TILE);
+            if w >= merged_hi || tile_end <= merged_lo {
+                return;
+            }
+            let mut idx = merged.partition_point(|&(a, n)| a.saturating_add(n) <= w);
+            while idx < merged.len() {
+                let (a, n) = merged[idx];
+                if a >= tile_end {
+                    break;
+                }
+                let lo = a.max(w);
+                let hi = a.saturating_add(n).min(tile_end);
+                if hi > lo {
+                    on_hit(lo, lo - w, hi - lo);
+                }
+                idx += 1;
+            }
+        }
+
         let Some(pv) = self.page_views.as_ref() else {
             return Vec::new();
         };
         if merged.is_empty() {
             return Vec::new();
         }
+        let mut merged_lo = usize::MAX;
+        let mut merged_hi = 0usize;
+        for &(a, n) in merged {
+            if n > 0 {
+                if a < merged_lo {
+                    merged_lo = a;
+                }
+                let end = a.saturating_add(n);
+                if end > merged_hi {
+                    merged_hi = end;
+                }
+            }
+        }
+        if merged_hi <= merged_lo {
+            return Vec::new();
+        }
         let mut notes: Vec<(usize, usize, usize)> = Vec::new();
-        let mut seen: FxHashSet<(usize, usize, usize)> = FxHashSet::default();
+        let mut seen: Option<FxHashSet<(usize, usize, usize)>> = None;
         let mut push_note = |w_va: usize, c_va: usize, len: usize| {
-            if len > 0 && seen.insert((w_va, c_va, len)) {
-                notes.push((w_va, c_va, len));
+            if len == 0 {
+                return;
+            }
+            let item = (w_va, c_va, len);
+            if let Some(set) = seen.as_mut() {
+                if set.insert(item) {
+                    notes.push(item);
+                }
+            } else if notes.is_empty() {
+                notes.push(item);
+            } else if notes[0] != item {
+                let mut set = FxHashSet::default();
+                set.insert(notes[0]);
+                set.insert(item);
+                seen = Some(set);
+                notes.push(item);
             }
         };
 
         // 1) `live`, `leaving`, and any linked tile without a pool tile in `mapped`.
-        if !pv.live.is_empty() || !pv.leaving.is_empty() || !self.mirror_src.is_empty() {
+        //    Pick the smaller iteration side: small write ranges walk tiles of `merged`, while
+        //    large write ranges walk the smaller active maps via O(log R) range binary search.
+        let active_len = pv.live.len() + pv.leaving.len() + self.mirror_src.len();
+        if active_len > 0 {
+            let mut merged_tiles = 0usize;
             for &(a, n) in merged {
-                let mut at = 0usize;
-                while at < n {
-                    let cur = a + at;
-                    let w = cur & !(TILE - 1);
-                    let chunk = (n - at).min((w + TILE) - cur);
-                    let off = cur - w;
-                    if let Some(v) = pv.live.get(&w) {
-                        push_note(cur, v.c + off, chunk);
+                if n > 0 {
+                    let first_t = a & !(TILE - 1);
+                    let last_t = a.saturating_add(n - 1) & !(TILE - 1);
+                    merged_tiles = merged_tiles.saturating_add((last_t - first_t) / TILE + 1);
+                    if merged_tiles > active_len {
+                        break;
                     }
-                    if let Some(v) = pv.leaving.get(&w) {
-                        push_note(cur, v.c + off, chunk);
-                    }
-                    if !self.mapped.contains_key(&w) {
-                        if let Some(&ms) = self.mirror_src.get(&w) {
-                            push_note(cur, ms + off, chunk);
+                }
+            }
+            if merged_tiles <= active_len {
+                let has_live = !pv.live.is_empty();
+                let has_leaving = !pv.leaving.is_empty();
+                let has_mirror = !self.mirror_src.is_empty();
+                for &(a, n) in merged {
+                    let mut at = 0usize;
+                    while at < n {
+                        let cur = a + at;
+                        let w = cur & !(TILE - 1);
+                        let chunk = (n - at).min((w + TILE) - cur);
+                        let off = cur - w;
+                        if has_live {
+                            if let Some(v) = pv.live.get(&w) {
+                                push_note(cur, v.c + off, chunk);
+                            }
                         }
+                        if has_leaving {
+                            if let Some(v) = pv.leaving.get(&w) {
+                                push_note(cur, v.c + off, chunk);
+                            }
+                        }
+                        // Probe `mirror_src` before `mapped` so non-mirrored sparse tiles skip
+                        // probing the much larger `mapped` table.
+                        if has_mirror {
+                            if let Some(&ms) = self.mirror_src.get(&w) {
+                                if !self.mapped.contains_key(&w) {
+                                    push_note(cur, ms + off, chunk);
+                                }
+                            }
+                        }
+                        at += chunk;
                     }
-                    at += chunk;
+                }
+            } else {
+                for (&w, v) in &pv.live {
+                    visit_tile_overlaps(merged, merged_lo, merged_hi, w, |lo, off, len| {
+                        push_note(lo, v.c + off, len);
+                    });
+                }
+                for (&w, v) in &pv.leaving {
+                    visit_tile_overlaps(merged, merged_lo, merged_hi, w, |lo, off, len| {
+                        push_note(lo, v.c + off, len);
+                    });
+                }
+                for (&w, &ms) in &self.mirror_src {
+                    if w < merged_hi && w.saturating_add(TILE) > merged_lo && !self.mapped.contains_key(&w) {
+                        visit_tile_overlaps(merged, merged_lo, merged_hi, w, |lo, off, len| {
+                            push_note(lo, ms + off, len);
+                        });
+                    }
                 }
             }
         }
 
-        // 2) Walk `gone` ONCE per submit, looking up each view of every batch with
-        //    `unmapped > ran_behind` in sorted `merged` ranges.
+        // 2) Walk `gone` ONCE per submit, rejecting disjoint batches in O(1) via `[min_w, max_w_end)`
+        //    before looking up each overlapping view in sorted `merged` ranges.
         for b in &pv.gone {
-            if b.unmapped <= ran_behind {
+            if b.unmapped <= ran_behind || !b.overlaps(merged_lo, merged_hi) {
                 continue;
             }
             for &(w, ref view) in &b.views {
-                let tile_end = w.saturating_add(TILE);
-                let mut idx = merged.partition_point(|&(a, n)| a.saturating_add(n) <= w);
-                while idx < merged.len() {
-                    let (a, n) = merged[idx];
-                    if a >= tile_end {
-                        break;
-                    }
-                    let lo = a.max(w);
-                    let hi = a.saturating_add(n).min(tile_end);
-                    if hi > lo {
-                        let off = lo - w;
-                        let len = hi - lo;
-                        push_note(lo, view.c + off, len);
-                        if let Some(&ms) = self.mirror_src.get(&w) {
-                            if ms != view.c {
-                                push_note(lo, ms + off, len);
-                            }
+                visit_tile_overlaps(merged, merged_lo, merged_hi, w, |lo, off, len| {
+                    push_note(lo, view.c + off, len);
+                    if let Some(&ms) = self.mirror_src.get(&w) {
+                        if ms != view.c {
+                            push_note(lo, ms + off, len);
                         }
                     }
-                    idx += 1;
-                }
+                });
             }
         }
         notes
@@ -1636,7 +1772,8 @@ impl State {
                     for (&(idx, w, c, at), &off) in chunk.iter().zip(offs.iter()) {
                         if off >= 0 {
                             let cur_epoch = self.mirror_link_epoch.get(&w).copied().unwrap_or(0);
-                            if pv.gone.iter().any(|b| b.views.iter().any(|(gw, v)| *gw == w && v.epoch != cur_epoch)) {
+                            let w_end = w.saturating_add(TILE);
+                            if pv.gone.iter().any(|b| b.overlaps(w, w_end) && b.views.iter().any(|(gw, v)| *gw == w && v.epoch != cur_epoch)) {
                                 pv.counts.shown_over_older_gone += 1;
                             }
                             pv.live.insert(w, View { at, offset: off, c, epoch: cur_epoch });
@@ -2105,6 +2242,9 @@ impl State {
             let take = b.views.len().min(room);
             let split_at = b.views.len() - take;
             pv.drop_entries.extend(b.views.drain(split_at..));
+            if !b.views.is_empty() {
+                b.recompute_bounds();
+            }
         }
         pv.gone.retain(|b| !b.views.is_empty());
 
@@ -2173,13 +2313,13 @@ impl State {
                     let backoff_ms = (10u64 << shift).min(1000);
                     pv.drop_retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(backoff_ms));
                 }
-                pv.gone.push_back(ViewBatch {
-                    views: restored,
-                    unmapped: 0,
-                    reshown: 0,
+                pv.gone.push_back(ViewBatch::new(
+                    restored,
+                    0,
+                    0,
                     behind,
-                    since: std::time::Instant::now(),
-                });
+                    std::time::Instant::now(),
+                ));
                 0
             }
         };

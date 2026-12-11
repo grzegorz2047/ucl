@@ -43,6 +43,18 @@ pub(super) enum PendingWaitObservation {
     Invalid,
 }
 
+/// Whether a CPU poll of `[va, va + width)` may depend on `sparse::settle_readbacks()`.
+/// Unshadowed committed UMA memory is directly coherent with GPU writes; shadowed UMA and
+/// sparse/mirrored ranges require settling GPU copy-backs.
+#[inline]
+pub(super) fn wait_needs_sparse_settle(va: u64, width: u8, uma: Option<&crate::gpu::uma::Uma>) -> bool {
+    if !matches!(width, 4 | 8) {
+        return true;
+    }
+    let addr = va as usize;
+    !uma.is_some_and(|u| u.in_committed_window(addr, width as usize) && !u.shadowed() && !u.is_gpu_copy(addr))
+}
+
 impl PendingWait {
     pub(super) unsafe fn read_value(&self) -> Option<u64> {
         self.read_value_with_uma(crate::gpu::uma::get())
@@ -101,8 +113,16 @@ impl PendingWait {
         if self.is_satisfied() {
             return true;
         }
+        let needs_settle = wait_needs_sparse_settle(self.va, self.width, crate::gpu::uma::get());
         for _ in 0..512 {
             std::hint::spin_loop();
+            if self.is_satisfied() {
+                return true;
+            }
+        }
+        if needs_settle {
+            // Land any already-finished GPU sparse copy-back before paying a timer sleep.
+            super::super::sparse::settle_readbacks();
             if self.is_satisfied() {
                 return true;
             }
@@ -115,8 +135,10 @@ impl PendingWait {
                 Duration::from_millis(1)
             };
             std::thread::sleep(step);
-            // a value a list wrote into a sparse window reaches this memory with its copy back
-            super::super::sparse::settle_readbacks();
+            if needs_settle {
+                // a value a list wrote into a sparse window reaches this memory with its copy back
+                super::super::sparse::settle_readbacks();
+            }
             if self.is_satisfied() {
                 return true;
             }
@@ -276,6 +298,11 @@ impl SyncGraph {
 pub(super) static SYNC_GRAPH: Mutex<Option<SyncGraph>> = Mutex::new(None);
 
 pub(super) static ARMED_GPU_WAITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free check for whether any cross-queue `Write64 -> Wait64` GPU wait is currently armed.
+pub(in crate::hle::d3d12x) fn has_armed_gpu_waits() -> bool {
+    ARMED_GPU_WAITS.load(Ordering::Acquire) > 0
+}
 
 /// Remove any `armed_waits` and `submitted_signals` already satisfied on the GPU (or if the device
 /// was removed). Returns the fence's current completed value (or `0` if no fence exists yet).

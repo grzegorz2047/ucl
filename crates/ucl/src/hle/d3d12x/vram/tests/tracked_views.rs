@@ -1101,3 +1101,169 @@ fn shared_view_epochs_sweep_extracting_drops_receipts_outside_lock() {
         "no receipt may drop while SHARED_VIEW_EPOCHS lock is held"
     );
 }
+
+#[test]
+fn tracked_srvs_by_resource_candidates_match_full_scan() {
+    let mut tracked = TrackedSrvs::default();
+    let res_single = 0xAA01usize;
+    let res_multi = 0xAA02usize;
+    let res_absent = 0xAA99usize;
+
+    tracked.write(srv_slot(1, 0), Some(tracked_entry(res_single, 0x10)));
+    tracked.write(srv_slot(1, 1), Some(tracked_entry(res_multi, 0x20)));
+    tracked.write(srv_slot(1, 2), Some(tracked_entry(res_multi, 0x21)));
+    tracked.write(srv_slot(2, 5), Some(tracked_entry(res_multi, 0x22)));
+    for i in 0..24u32 {
+        tracked.write(srv_slot(3, i), Some(tracked_entry(0xBB00 + i as usize, 0x100 + i as u64)));
+    }
+
+    assert!(tracked.has_resource(res_single));
+    assert!(tracked.has_resource(res_multi));
+    assert!(!tracked.has_resource(res_absent));
+
+    let now = std::time::Instant::now();
+    let mut targets = HashMap::new();
+    targets.insert(res_single, now);
+    targets.insert(res_multi, now);
+    targets.insert(res_absent, now);
+
+    let mut done = HashSet::new();
+    let mut indexed = tracked.collect_candidates_for_resources(&targets, &done);
+    let mut full_scan: Vec<(SrvSlot, u64)> = tracked
+        .by_slot
+        .iter()
+        .filter(|(&slot, entry)| targets.contains_key(&entry.resource) && !done.contains(&(slot, entry.generation)))
+        .map(|(&slot, entry)| (slot, entry.generation))
+        .collect();
+    indexed.sort_by_key(|&(s, g)| (s.heap_generation, s.slot, g));
+    full_scan.sort_by_key(|&(s, g)| (s.heap_generation, s.slot, g));
+    assert_eq!(indexed, full_scan);
+    assert_eq!(indexed.len(), 4);
+
+    tracked.mark_done_pairs_for_resources(&targets, &mut done);
+    assert!(tracked.collect_candidates_for_resources(&targets, &done).is_empty());
+
+    // Rewriting one slot of `res_multi` advances its generation so only that updated slot returns.
+    tracked.write(srv_slot(1, 2), Some(tracked_entry(res_multi, 0x29)));
+    let next = tracked.collect_candidates_for_resources(&targets, &done);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].0, srv_slot(1, 2));
+}
+
+#[test]
+fn quiescent_epochs_wait_condvar_wake_writer_fair_drain_and_abort() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let epochs: Arc<Mutex<SharedViewEpochs<FakeReceipt>>> = Arc::new(Mutex::new(SharedViewEpochs::new()));
+    let cv = Arc::new(std::sync::Condvar::new());
+
+    // 1. Condvar wakes promptly when a `Reserved` epoch is cancelled.
+    let ep_res = epochs.lock().unwrap().reserve();
+    let epochs_c = Arc::clone(&epochs);
+    let cv_c = Arc::clone(&cv);
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(8));
+        epochs_c.lock().unwrap().cancel(ep_res);
+        cv_c.notify_all();
+    });
+    let res = with_quiescent_epochs_wait_with(
+        true,
+        &epochs,
+        Some(&cv),
+        fake_complete,
+        |_, _| true,
+        false,
+        || false,
+        Duration::from_millis(250),
+        || 11u32,
+    );
+    canceller.join().unwrap();
+    assert_eq!(res, Ok(11));
+
+    // 2. Writer-fair drain gate breaks continuous multi-thread producer starvation.
+    let stop = Arc::new(AtomicBool::new(false));
+    let produced = Arc::new(AtomicUsize::new(0));
+    let epochs_p = Arc::clone(&epochs);
+    let cv_p = Arc::clone(&cv);
+    let stop_p = Arc::clone(&stop);
+    let produced_p = Arc::clone(&produced);
+    let producer = std::thread::spawn(move || {
+        while !stop_p.load(Ordering::Acquire) {
+            let ep = reserve_shared_view_epoch_on(&epochs_p, &cv_p, fake_complete, || false);
+            let fence = Arc::new(AtomicU64::new(0));
+            {
+                let mut g = epochs_p.lock().unwrap();
+                g.attach(ep, FakeReceipt { fence: Arc::clone(&fence), value: 1 });
+            }
+            cv_p.notify_all();
+            produced_p.fetch_add(1, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(2));
+            fence.store(1, Ordering::Release);
+        }
+    });
+
+    while produced.load(Ordering::Acquire) < 2 {
+        std::thread::yield_now();
+    }
+    let drained = with_quiescent_epochs_wait_with(
+        true,
+        &epochs,
+        Some(&cv),
+        fake_complete,
+        |receipts, deadline| {
+            while !receipts.iter().all(fake_complete) {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            true
+        },
+        true,
+        || false,
+        Duration::from_millis(500),
+        || 77u32,
+    );
+    assert_eq!(drained, Ok(77), "writer-fair drain gate must stop continuous submissions from starving rewrite");
+    assert_eq!(epochs.lock().unwrap().draining, 0, "drain gate must reset to 0 after mutation");
+
+    // Producer must resume immediately after drain finishes.
+    let after_drain = produced.load(Ordering::Acquire);
+    let t_resume = Instant::now();
+    while produced.load(Ordering::Acquire) == after_drain {
+        assert!(t_resume.elapsed() < Duration::from_millis(500), "producer did not resume after drain gate released");
+        std::thread::yield_now();
+    }
+    stop.store(true, Ordering::Release);
+    producer.join().unwrap();
+
+    // 3. Deadlock-safe bypass (`bypass_drain_gate == true`) and immediate `should_abort`.
+    {
+        let mut g = epochs.lock().unwrap();
+        g.pending.clear();
+        g.draining = 1;
+    }
+    let ep_bypass = reserve_shared_view_epoch_on(&epochs, &cv, fake_complete, || true);
+    let stuck_fence = Arc::new(AtomicU64::new(0));
+    {
+        let mut g = epochs.lock().unwrap();
+        g.draining = 0;
+        g.attach(ep_bypass, FakeReceipt { fence: Arc::clone(&stuck_fence), value: 1 });
+    }
+    let t_abort = Instant::now();
+    let aborted = with_quiescent_epochs_wait_with(
+        true,
+        &epochs,
+        Some(&cv),
+        fake_complete,
+        |_, _| true,
+        true,
+        || true,
+        Duration::from_millis(500),
+        || 99u32,
+    );
+    assert_eq!(aborted, Err(QuiesceError::TimedOut));
+    assert!(t_abort.elapsed() < Duration::from_millis(100), "should_abort must return immediately");
+    assert_eq!(epochs.lock().unwrap().draining, 0);
+}

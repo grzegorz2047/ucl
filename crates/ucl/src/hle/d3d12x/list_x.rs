@@ -225,7 +225,9 @@ pub(super) use list_state::{bound_pipeline_for_test, has_list_state, native_gene
 
 mod sync_graph;
 use sync_graph::*;
-pub(super) use sync_graph::{break_cycles_before_title_signal, note_title_queue_signal, note_title_queue_wait};
+pub(super) use sync_graph::{
+    break_cycles_before_title_signal, has_armed_gpu_waits, note_title_queue_signal, note_title_queue_wait,
+};
 #[cfg(test)]
 pub(super) use sync_graph::forget_title_fence_for_test;
 

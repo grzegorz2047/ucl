@@ -232,13 +232,16 @@ pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk<'a>(
         queue,
         lists,
         || {
-            if protect_shared_view {
-                epoch = Some(super::super::vram::reserve_shared_view_epoch());
-            }
             prepare();
             if !per_list_castable.is_empty() {
                 *castable_batch.borrow_mut() =
                     super::super::vram::prepare_castable_submit_batch(queue, lists, &per_list_castable);
+            }
+            // Reserve the shared-view epoch right before execution (after any blocking
+            // `wait_for_previous_submits` in `prepare`) so stalled resubmits do not hold an
+            // unattached `Reserved` entry across shared-view quiescence checks.
+            if protect_shared_view {
+                epoch = Some(super::super::vram::reserve_shared_view_epoch());
             }
         },
         || {

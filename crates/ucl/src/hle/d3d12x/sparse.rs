@@ -121,6 +121,10 @@ struct TileEntry {
     /// another lands nowhere: the memory it was for is gone (decommitted and committed again, or
     /// another CPU view shown). 0: a tile of the window's own, whose memory is its address's
     gen: u32,
+    /// Monotonic non-zero per-tile revision updated on tile creation and whenever `sent`, `holes`,
+    /// or mirror backing changes so a released-lock `readback_now` detects concurrent uploads,
+    /// clears, readbacks, or `alias_physical_tile` reuse before landing.
+    sent_rev: u64,
     /// `UCL_ACTIVITY=1` telemetry: whether any tracked GPU write operation or write-capable view
     /// (UAV/RTV/DSV/copy-dest/memory-op/immediate/root UAV) targeted this tile.
     gpu_written: bool,
@@ -303,9 +307,24 @@ fn next_gen() -> u32 {
     TILE_GEN.fetch_add(1, Ordering::Relaxed) % u32::MAX + 1
 }
 
+/// Strictly monotonic non-zero revision for `TileEntry::sent_rev` so every new/re-aliased tile
+/// entry and every mutation of `sent`, `holes`, or mirror backing gets a fresh identity that
+/// cannot collide with an in-flight released-lock `readback_now` snapshot.
+static TILE_SENT_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_sent_rev() -> u64 {
+    TILE_SENT_REV.fetch_add(1, Ordering::Relaxed)
+}
+
 impl TileEntry {
     fn with_holes(pool: (u32, u32), holes: u16) -> Self {
-        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, gpu_written: false, not_before: 0 }
+        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, sent_rev: next_sent_rev(), gpu_written: false, not_before: 0 }
+    }
+
+    #[inline]
+    fn bump_sent_rev(&mut self) {
+        self.sent_rev = next_sent_rev();
     }
 
     /// The CPU address of the tile at `t` (this entry's tile)
@@ -740,12 +759,17 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
     let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
     let rb_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
     let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
-    let rbq = (|| -> windows::core::Result<(ID3D12CommandQueue, ID3D12Fence)> {
+    let rbq = match (|| -> windows::core::Result<(ID3D12CommandQueue, ID3D12Fence)> {
         let q: ID3D12CommandQueue = super::title_textures::own_work(|| dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()))?;
         let _ = q.SetName(windows::core::w!("ucl sparse readback queue"));
         Ok((q, dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?))
-    })()
-    .ok();
+    })() {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            crate::xlog_warn!("sparse: async readback queue creation failed ({e}) – falling back to synchronous readbacks");
+            None
+        }
+    };
     let mut slots = Vec::with_capacity(UPLOAD_SLOTS);
     for _ in 0..UPLOAD_SLOTS {
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
@@ -1306,6 +1330,21 @@ impl State {
             let len = self.window_sizes.get(i).copied().unwrap_or(crate::gpu::uma::WINDOW);
             a >= *b && a < *b + len
         })
+    }
+
+    #[inline]
+    pub(super) fn window_index_cached(&self, a: usize, last_wi: &mut Option<usize>) -> Option<usize> {
+        if let Some(wi) = *last_wi {
+            if let Some(&(b, _)) = self.windows.get(wi) {
+                let len = self.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
+                if a >= b && a < b + len {
+                    return Some(wi);
+                }
+            }
+        }
+        let wi = self.window_index(a);
+        *last_wi = wi;
+        wi
     }
 
     /// Bitmask of deferred sparse/view windows referenced by this submit's pending GPU-view asks,

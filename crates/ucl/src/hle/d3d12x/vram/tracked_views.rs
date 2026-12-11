@@ -15,11 +15,17 @@ pub(super) struct SharedViewEpochs<R> {
     pub(super) next: u64,
     pub(super) poisoned: bool,
     pub(super) pending: Vec<(SharedViewEpoch, EpochRetirement<R>)>,
+    /// Active count of bounded quiescent-drain waiters pausing new `reserve()` calls so
+    /// continuous multi-thread pipelining cannot starve SRV rewrites indefinitely.
+    pub(super) draining: usize,
+    /// Active count of waiters blocked on `SHARED_VIEW_EPOCHS_CV` for a `Reserved` epoch to
+    /// attach, cancel, or poison.
+    pub(super) reserved_waiters: usize,
 }
 
 impl<R> SharedViewEpochs<R> {
     pub(super) const fn new() -> Self {
-        Self { next: 0, poisoned: false, pending: Vec::new() }
+        Self { next: 0, poisoned: false, pending: Vec::new(), draining: 0, reserved_waiters: 0 }
     }
 
     pub(super) fn reserve(&mut self) -> SharedViewEpoch {
@@ -110,30 +116,81 @@ pub(super) enum QuiesceError {
 
 /// Wait up to `timeout` for every tracked shared-view submission to complete, then run `mutation`
 /// while holding the epoch lock so no new submission can cross the descriptor update. Never holds
-/// `epochs` while sleeping so concurrent `attach`/`cancel` calls can finish cleanly.
-pub(super) fn with_quiescent_epochs_wait<R: Clone, T>(
+/// `epochs` while waiting on receipts so concurrent `attach`/`cancel` calls finish cleanly.
+///
+/// When `gate_new_reserves` is `true` and `timeout > 0`, `epochs.draining` is incremented across
+/// the bounded wait so `reserve_shared_view_epoch_on` briefly pauses new submissions (unless
+/// `bypass_drain_gate()` becomes true) instead of starving the rewrite indefinitely.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn with_quiescent_epochs_wait_with<R: Clone, T>(
     tracking_enabled: bool,
     epochs: &Mutex<SharedViewEpochs<R>>,
+    cv: Option<&std::sync::Condvar>,
     complete: impl Fn(&R) -> bool,
+    wait_receipts: impl Fn(&[R], std::time::Instant) -> bool,
+    gate_new_reserves: bool,
+    should_abort: impl Fn() -> bool,
     timeout: std::time::Duration,
     mutation: impl FnOnce() -> T,
 ) -> Result<T, QuiesceError> {
     if !tracking_enabled {
         return Err(QuiesceError::Disabled);
     }
-    let start = std::time::Instant::now();
+    struct DrainGuard<'a, R> {
+        epochs: &'a Mutex<SharedViewEpochs<R>>,
+        cv: Option<&'a std::sync::Condvar>,
+        armed: bool,
+    }
+    impl<R> Drop for DrainGuard<'_, R> {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Ok(mut g) = self.epochs.lock() {
+                    g.draining = g.draining.saturating_sub(1);
+                }
+                if let Some(cv) = self.cv {
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut drain_guard = DrainGuard { epochs, cv, armed: false };
     loop {
         let (receipts, has_reserved, retired) = {
             let mut g = epochs.lock().unwrap();
             let retired = g.sweep_extracting(&complete);
             if g.poisoned {
+                let notify = if drain_guard.armed {
+                    g.draining = g.draining.saturating_sub(1);
+                    drain_guard.armed = false;
+                    true
+                } else {
+                    false
+                };
                 drop(g);
+                if notify {
+                    if let Some(cv) = cv {
+                        cv.notify_all();
+                    }
+                }
                 drop(retired);
                 return Err(QuiesceError::Poisoned);
             }
             if g.pending.is_empty() {
                 let result = mutation();
+                let notify = if drain_guard.armed {
+                    g.draining = g.draining.saturating_sub(1);
+                    drain_guard.armed = false;
+                    true
+                } else {
+                    false
+                };
                 drop(g);
+                if notify {
+                    if let Some(cv) = cv {
+                        cv.notify_all();
+                    }
+                }
                 drop(retired);
                 return Ok(result);
             }
@@ -151,53 +208,170 @@ pub(super) fn with_quiescent_epochs_wait<R: Clone, T>(
                 }
             }
             if saw_poisoned {
+                let notify = if drain_guard.armed {
+                    g.draining = g.draining.saturating_sub(1);
+                    drain_guard.armed = false;
+                    true
+                } else {
+                    false
+                };
                 drop(g);
+                if notify {
+                    if let Some(cv) = cv {
+                        cv.notify_all();
+                    }
+                }
                 drop(retired);
                 return Err(QuiesceError::Poisoned);
+            }
+            if timeout.is_zero() || should_abort() || std::time::Instant::now() >= deadline {
+                let notify = if drain_guard.armed {
+                    g.draining = g.draining.saturating_sub(1);
+                    drain_guard.armed = false;
+                    true
+                } else {
+                    false
+                };
+                drop(g);
+                if notify {
+                    if let Some(cv) = cv {
+                        cv.notify_all();
+                    }
+                }
+                drop(retired);
+                return Err(QuiesceError::TimedOut);
+            }
+            if gate_new_reserves && !drain_guard.armed {
+                g.draining += 1;
+                drain_guard.armed = true;
             }
             (receipts, has_reserved, retired)
         };
         drop(retired);
-        if start.elapsed() >= timeout {
-            return Err(QuiesceError::TimedOut);
-        }
         if !receipts.is_empty() {
-            while !receipts.iter().all(&complete) {
-                if start.elapsed() >= timeout {
-                    return Err(QuiesceError::TimedOut);
-                }
-                std::thread::sleep(std::time::Duration::from_micros(250));
+            if !wait_receipts(&receipts, deadline) {
+                return Err(QuiesceError::TimedOut);
             }
         } else if has_reserved {
-            std::thread::yield_now();
-            std::thread::sleep(std::time::Duration::from_micros(100));
+            if let Some(cv) = cv {
+                let mut g = epochs.lock().unwrap();
+                if !g.poisoned
+                    && !g.pending.is_empty()
+                    && g.pending.iter().all(|(_, s)| matches!(s, EpochRetirement::Reserved))
+                {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        drop(g);
+                        return Err(QuiesceError::TimedOut);
+                    }
+                    g.reserved_waiters += 1;
+                    let (mut g, _) = cv.wait_timeout(g, rem.min(std::time::Duration::from_millis(5))).unwrap();
+                    g.reserved_waiters = g.reserved_waiters.saturating_sub(1);
+                    drop(g);
+                }
+            } else {
+                std::thread::yield_now();
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
         }
     }
 }
 
+/// Wait up to `timeout` for every tracked shared-view submission to complete, then run `mutation`
+/// while holding the epoch lock so no new submission can cross the descriptor update. Never holds
+/// `epochs` while sleeping so concurrent `attach`/`cancel` calls can finish cleanly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn with_quiescent_epochs_wait<R: Clone, T>(
+    tracking_enabled: bool,
+    epochs: &Mutex<SharedViewEpochs<R>>,
+    complete: impl Fn(&R) -> bool,
+    timeout: std::time::Duration,
+    mutation: impl FnOnce() -> T,
+) -> Result<T, QuiesceError> {
+    with_quiescent_epochs_wait_with(
+        tracking_enabled,
+        epochs,
+        None,
+        &complete,
+        |receipts, deadline| {
+            while !receipts.iter().all(&complete) {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            true
+        },
+        false,
+        || false,
+        timeout,
+        mutation,
+    )
+}
+
 pub(super) static SHARED_VIEW_EPOCHS: Mutex<SharedViewEpochs<super::super::alloc_pool::SubmissionReceipt>> =
     Mutex::new(SharedViewEpochs::new());
+pub(super) static SHARED_VIEW_EPOCHS_CV: std::sync::Condvar = std::sync::Condvar::new();
 
-pub(in crate::hle::d3d12x) fn reserve_shared_view_epoch() -> SharedViewEpoch {
+pub(super) fn reserve_shared_view_epoch_on<R>(
+    epochs: &Mutex<SharedViewEpochs<R>>,
+    cv: &std::sync::Condvar,
+    complete: impl Fn(&R) -> bool,
+    bypass_drain_gate: impl Fn() -> bool,
+) -> SharedViewEpoch {
     let (epoch, retired) = {
-        let mut epochs = SHARED_VIEW_EPOCHS.lock().unwrap();
-        let retired = epochs.sweep_extracting(super::super::alloc_pool::SubmissionReceipt::is_complete);
-        (epochs.reserve(), retired)
+        let mut g = epochs.lock().unwrap();
+        while g.draining > 0 && !bypass_drain_gate() {
+            let (next, _) = cv.wait_timeout(g, std::time::Duration::from_millis(2)).unwrap();
+            g = next;
+        }
+        let retired = g.sweep_extracting(complete);
+        (g.reserve(), retired)
     };
     drop(retired);
     epoch
 }
 
+pub(in crate::hle::d3d12x) fn reserve_shared_view_epoch() -> SharedViewEpoch {
+    reserve_shared_view_epoch_on(
+        &SHARED_VIEW_EPOCHS,
+        &SHARED_VIEW_EPOCHS_CV,
+        super::super::alloc_pool::SubmissionReceipt::is_complete,
+        || super::super::deferred_queue::has_held_queues() || super::super::list_x::has_armed_gpu_waits(),
+    )
+}
+
 pub(in crate::hle::d3d12x) fn cancel_shared_view_epoch(epoch: SharedViewEpoch) {
-    SHARED_VIEW_EPOCHS.lock().unwrap().cancel(epoch);
+    let notify = {
+        let mut epochs = SHARED_VIEW_EPOCHS.lock().unwrap();
+        epochs.cancel(epoch);
+        epochs.reserved_waiters > 0
+    };
+    if notify {
+        SHARED_VIEW_EPOCHS_CV.notify_all();
+    }
 }
 
 pub(in crate::hle::d3d12x) fn attach_shared_view_epoch(epoch: SharedViewEpoch, receipt: super::super::alloc_pool::SubmissionReceipt) {
-    SHARED_VIEW_EPOCHS.lock().unwrap().attach(epoch, receipt);
+    let notify = {
+        let mut epochs = SHARED_VIEW_EPOCHS.lock().unwrap();
+        epochs.attach(epoch, receipt);
+        epochs.reserved_waiters > 0
+    };
+    if notify {
+        SHARED_VIEW_EPOCHS_CV.notify_all();
+    }
 }
 
 pub(in crate::hle::d3d12x) fn poison_shared_view_epoch(epoch: SharedViewEpoch) {
-    SHARED_VIEW_EPOCHS.lock().unwrap().poison(epoch);
+    let notify = {
+        let mut epochs = SHARED_VIEW_EPOCHS.lock().unwrap();
+        epochs.poison(epoch);
+        epochs.reserved_waiters > 0
+    };
+    if notify {
+        SHARED_VIEW_EPOCHS_CV.notify_all();
+    }
 }
 
 /// Run a descriptor mutation only while every tracked shared-view submission is retired, holding
@@ -277,6 +451,17 @@ impl SlotSet {
             }
         }
     }
+
+    fn for_each(&self, mut f: impl FnMut(SrvSlot)) {
+        match self {
+            Self::One(slot) => f(*slot),
+            Self::Many(set) => {
+                for &slot in set {
+                    f(slot);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -312,6 +497,50 @@ impl TrackedSrvs {
         Self::unlink_from_resource(&mut self.by_resource, entry.resource, slot);
         Self::unlink_from_heap(&mut self.by_heap, slot);
         Some(entry)
+    }
+
+    /// O(1) check for whether any tracked shared-heap SRV currently names `resource`.
+    pub(super) fn has_resource(&self, resource: usize) -> bool {
+        self.by_resource.contains_key(&resource)
+    }
+
+    /// Collect `(slot, generation)` candidates naming any resource in `targets` (excluding
+    /// `done_pairs`) in `O(|targets| * views_per_target)` via the `by_resource` reverse index.
+    pub(super) fn collect_candidates_for_resources(
+        &self,
+        targets: &HashMap<usize, std::time::Instant>,
+        done_pairs: &HashSet<(SrvSlot, u64)>,
+    ) -> Vec<(SrvSlot, u64)> {
+        let mut out = Vec::new();
+        for &res in targets.keys() {
+            let Some(slots) = self.by_resource.get(&res) else { continue };
+            slots.for_each(|slot| {
+                if let Some(entry) = self.by_slot.get(&slot) {
+                    let pair = (slot, entry.generation);
+                    if !done_pairs.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+            });
+        }
+        out
+    }
+
+    /// Record all currently tracked `(slot, generation)` pairs naming a resource in `targets` into
+    /// `done_pairs` in `O(|targets| * views_per_target)` via `by_resource`.
+    pub(super) fn mark_done_pairs_for_resources(
+        &self,
+        targets: &HashMap<usize, std::time::Instant>,
+        done_pairs: &mut HashSet<(SrvSlot, u64)>,
+    ) {
+        for &res in targets.keys() {
+            let Some(slots) = self.by_resource.get(&res) else { continue };
+            slots.for_each(|slot| {
+                if let Some(entry) = self.by_slot.get(&slot) {
+                    done_pairs.insert((slot, entry.generation));
+                }
+            });
+        }
     }
 
     fn insert_slot(&mut self, slot: SrvSlot, entry: TrackedSrv) {
