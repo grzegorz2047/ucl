@@ -420,7 +420,11 @@ fn finish_view_slot(h: &Heap, k: u32, page: Option<(u32, u32)>) -> Slot {
 /// of a heap in the shared heap gets its page's place there now if the page has none yet; one
 /// whose page finds no room there gets index 0, the null SRV / UAV pair.
 pub fn slot(cpu: u64) -> Option<Slot> {
-    drain_global_retired();
+    if inc_desc_sweep_enabled() {
+        try_drain_global_retired_incremental();
+    } else {
+        drain_global_retired();
+    }
     let mut heaps = HEAPS.lock().unwrap();
     let find = |heaps: &[Heap]| heaps.iter().position(|h| cpu >= h.shadow as u64 && cpu < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64);
     let mut idx = find(&heaps)?;

@@ -99,20 +99,27 @@ pub unsafe fn shared_sampler_heap(dev: &ID3D12Device) -> bool {
 }
 
 pub(super) fn reserve_global_sampler(count: u32) -> Option<u32> {
-    let mut g = GLOBAL_SAMPLER.lock().unwrap();
-    let s = g.as_mut()?;
-    for (first, n) in pop_ready_ranges(&mut s.retired, |f| unsafe { super::super::real::fence_completed(f) }) {
-        s.leases.release_range(&mut s.free, first, n);
-    }
-    let (cap, mut next) = (s.cap, s.next);
-    let r = take_range(&mut s.free, &mut next, cap, count);
-    s.next = next;
-    if r.is_none() {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-            crate::xlog_warn!("console descriptor heaps: the shared sampler heap ({cap}) is full – overflowed sampler slots map to reserved slot 0");
+    let (r, retired_marks) = {
+        let mut g = GLOBAL_SAMPLER.lock().unwrap();
+        let Some(s) = g.as_mut() else { return None };
+        let (ready, retired_marks) = pop_ready_ranges_extracting(&mut s.retired, None, |f| unsafe {
+            super::super::real::fence_completed(f)
+        });
+        for (first, n) in ready {
+            s.leases.release_range(&mut s.free, first, n);
         }
-    }
+        let (cap, mut next) = (s.cap, s.next);
+        let r = take_range(&mut s.free, &mut next, cap, count);
+        s.next = next;
+        if r.is_none() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                crate::xlog_warn!("console descriptor heaps: the shared sampler heap ({cap}) is full – overflowed sampler slots map to reserved slot 0");
+            }
+        }
+        (r, retired_marks)
+    };
+    drop(retired_marks);
     r
 }
 
@@ -133,16 +140,28 @@ pub(super) fn release_global_sampler(first: u32, count: u32) {
     let dev = GLOBAL_SAMPLER.lock().unwrap().as_ref().map(|s| s.dev.clone());
     let Some(dev) = dev else { return };
     let marks = unsafe { signal_live_queues_for(&dev) };
-    if let Some(s) = GLOBAL_SAMPLER.lock().unwrap().as_mut() {
-        if marks.as_ref().is_some_and(Vec::is_empty) {
-            s.leases.release_range(&mut s.free, first, count);
+    let (retired_marks, deferred_marks) = {
+        let mut g = GLOBAL_SAMPLER.lock().unwrap();
+        if let Some(s) = g.as_mut() {
+            if marks.as_ref().is_some_and(Vec::is_empty) {
+                s.leases.release_range(&mut s.free, first, count);
+            } else {
+                s.retired.push_back(RetiredRange { first, count, marks });
+            }
+            let (ready, retired_marks) = pop_ready_ranges_extracting(&mut s.retired, None, |f| unsafe {
+                super::super::real::fence_completed(f)
+            });
+            for (f, n) in ready {
+                s.leases.release_range(&mut s.free, f, n);
+            }
+            (retired_marks, None)
         } else {
-            s.retired.push_back(RetiredRange { first, count, marks });
-        }
-        for (f, n) in pop_ready_ranges(&mut s.retired, |f| unsafe { super::super::real::fence_completed(f) }) {
-            s.leases.release_range(&mut s.free, f, n);
+            (Vec::new(), marks)
         }
     };
+    drop(deferred_marks);
+    drop(retired_marks);
+    drop(dev);
 }
 
 /// The shared shader-visible PC sampler heap lists bind (None: no shared sampler heap).

@@ -52,10 +52,27 @@ impl<R> SharedViewEpochs<R> {
         }
     }
 
-    pub(super) fn sweep(&mut self, complete: impl Fn(&R) -> bool) {
-        self.pending.retain(|(_, state)| !matches!(state, EpochRetirement::Receipt(receipt) if complete(receipt)));
+    /// Extract completed epoch receipts into a flat retirement vector so callers drop COM fence
+    /// handles strictly outside `SHARED_VIEW_EPOCHS`.
+    pub(super) fn sweep_extracting(&mut self, complete: impl Fn(&R) -> bool) -> Vec<R> {
+        let mut retired = Vec::new();
+        let mut kept = Vec::with_capacity(self.pending.len());
+        for (epoch, state) in self.pending.drain(..) {
+            match state {
+                EpochRetirement::Receipt(receipt) if complete(&receipt) => retired.push(receipt),
+                other => kept.push((epoch, other)),
+            }
+        }
+        self.pending = kept;
+        retired
     }
 
+    #[cfg(test)]
+    pub(super) fn sweep(&mut self, complete: impl Fn(&R) -> bool) {
+        let _ = self.sweep_extracting(complete);
+    }
+
+    #[cfg(test)]
     pub(super) fn quiescent(&mut self, complete: impl Fn(&R) -> bool) -> bool {
         self.sweep(complete);
         !self.poisoned && self.pending.is_empty()
@@ -71,13 +88,17 @@ pub(super) fn with_quiescent_epochs<R, T>(
     if !tracking_enabled {
         return None;
     }
-    let mut epochs = epochs.lock().unwrap();
-    if !epochs.quiescent(complete) {
-        return None;
-    }
-    let result = mutation();
-    drop(epochs);
-    Some(result)
+    let (result, retired) = {
+        let mut epochs = epochs.lock().unwrap();
+        let retired = epochs.sweep_extracting(complete);
+        if epochs.poisoned || !epochs.pending.is_empty() {
+            (None, retired)
+        } else {
+            (Some(mutation()), retired)
+        }
+    };
+    drop(retired);
+    result
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,28 +123,41 @@ pub(super) fn with_quiescent_epochs_wait<R: Clone, T>(
     }
     let start = std::time::Instant::now();
     loop {
-        let (receipts, has_reserved) = {
+        let (receipts, has_reserved, retired) = {
             let mut g = epochs.lock().unwrap();
-            g.sweep(&complete);
+            let retired = g.sweep_extracting(&complete);
             if g.poisoned {
+                drop(g);
+                drop(retired);
                 return Err(QuiesceError::Poisoned);
             }
             if g.pending.is_empty() {
                 let result = mutation();
                 drop(g);
+                drop(retired);
                 return Ok(result);
             }
             let mut receipts = Vec::new();
             let mut has_reserved = false;
+            let mut saw_poisoned = false;
             for (_, state) in &g.pending {
                 match state {
                     EpochRetirement::Receipt(r) => receipts.push(r.clone()),
                     EpochRetirement::Reserved => has_reserved = true,
-                    EpochRetirement::Poisoned => return Err(QuiesceError::Poisoned),
+                    EpochRetirement::Poisoned => {
+                        saw_poisoned = true;
+                        break;
+                    }
                 }
             }
-            (receipts, has_reserved)
+            if saw_poisoned {
+                drop(g);
+                drop(retired);
+                return Err(QuiesceError::Poisoned);
+            }
+            (receipts, has_reserved, retired)
         };
+        drop(retired);
         if start.elapsed() >= timeout {
             return Err(QuiesceError::TimedOut);
         }
@@ -145,9 +179,13 @@ pub(super) static SHARED_VIEW_EPOCHS: Mutex<SharedViewEpochs<super::super::alloc
     Mutex::new(SharedViewEpochs::new());
 
 pub(in crate::hle::d3d12x) fn reserve_shared_view_epoch() -> SharedViewEpoch {
-    let mut epochs = SHARED_VIEW_EPOCHS.lock().unwrap();
-    epochs.sweep(super::super::alloc_pool::SubmissionReceipt::is_complete);
-    epochs.reserve()
+    let (epoch, retired) = {
+        let mut epochs = SHARED_VIEW_EPOCHS.lock().unwrap();
+        let retired = epochs.sweep_extracting(super::super::alloc_pool::SubmissionReceipt::is_complete);
+        (epochs.reserve(), retired)
+    };
+    drop(retired);
+    epoch
 }
 
 pub(in crate::hle::d3d12x) fn cancel_shared_view_epoch(epoch: SharedViewEpoch) {
@@ -205,20 +243,99 @@ pub(super) struct TrackedSrv {
     pub(super) words: [u32; 8],
 }
 
+/// Compact slot set for `TrackedSrvs::by_resource`: avoids a `HashSet` heap allocation for the
+/// common single-view-per-resource case while scaling to O(1) insert/remove for multi-view ones.
+enum SlotSet {
+    One(SrvSlot),
+    Many(HashSet<SrvSlot>),
+}
+
+impl SlotSet {
+    fn insert(&mut self, slot: SrvSlot) {
+        match self {
+            Self::One(existing) => {
+                if *existing != slot {
+                    let mut set = HashSet::with_capacity(2);
+                    set.insert(*existing);
+                    set.insert(slot);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(set) => {
+                set.insert(slot);
+            }
+        }
+    }
+
+    /// Remove `slot` and return `true` when the set becomes empty.
+    fn remove(&mut self, slot: &SrvSlot) -> bool {
+        match self {
+            Self::One(existing) => existing == slot,
+            Self::Many(set) => {
+                set.remove(slot);
+                set.is_empty()
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TrackedSrvs {
     pub(super) next_generation: u64,
     pub(super) by_slot: HashMap<SrvSlot, TrackedSrv>,
+    /// Exact reverse index: resource -> tracked slots naming it (`O(ended)` resource retirement).
+    by_resource: HashMap<usize, SlotSet>,
+    /// Exact reverse index: heap_generation -> tracked slots in that heap (`O(ended)` heap retirement).
+    by_heap: HashMap<u64, HashSet<SrvSlot>>,
 }
 
 impl TrackedSrvs {
+    fn unlink_from_resource(by_resource: &mut HashMap<usize, SlotSet>, resource: usize, slot: &SrvSlot) {
+        if let std::collections::hash_map::Entry::Occupied(mut o) = by_resource.entry(resource) {
+            if o.get_mut().remove(slot) {
+                o.remove();
+            }
+        }
+    }
+
+    fn unlink_from_heap(by_heap: &mut HashMap<u64, HashSet<SrvSlot>>, slot: &SrvSlot) {
+        if let std::collections::hash_map::Entry::Occupied(mut o) = by_heap.entry(slot.heap_generation) {
+            o.get_mut().remove(slot);
+            if o.get().is_empty() {
+                o.remove();
+            }
+        }
+    }
+
+    pub(super) fn remove_slot(&mut self, slot: &SrvSlot) -> Option<TrackedSrv> {
+        let entry = self.by_slot.remove(slot)?;
+        Self::unlink_from_resource(&mut self.by_resource, entry.resource, slot);
+        Self::unlink_from_heap(&mut self.by_heap, slot);
+        Some(entry)
+    }
+
+    fn insert_slot(&mut self, slot: SrvSlot, entry: TrackedSrv) {
+        debug_assert!(!self.by_slot.contains_key(&slot));
+        let resource = entry.resource;
+        self.by_slot.insert(slot, entry);
+        match self.by_resource.entry(resource) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(SlotSet::One(slot));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().insert(slot);
+            }
+        }
+        self.by_heap.entry(slot.heap_generation).or_default().insert(slot);
+    }
+
     pub(super) fn write_with_delta(&mut self, slot: SrvSlot, entry: Option<TrackedSrv>) -> (Option<usize>, Option<usize>) {
-        let removed = self.by_slot.remove(&slot).map(|e| e.resource);
+        let removed = self.remove_slot(&slot).map(|e| e.resource);
         let inserted = if let Some(mut entry) = entry {
             let res = entry.resource;
             self.next_generation = self.next_generation.wrapping_add(1).max(1);
             entry.generation = self.next_generation;
-            self.by_slot.insert(slot, entry);
+            self.insert_slot(slot, entry);
             Some(res)
         } else {
             None
@@ -296,30 +413,68 @@ impl TrackedSrvs {
         let _ = self.copy_range_with_effects(device, &adapted);
     }
 
+    /// `O(ended)` heap reclamation via `by_heap` reverse index (never scans unrelated live slots).
     pub(super) fn forget_heap_with_deltas(&mut self, generation: u64) -> Vec<(usize, isize)> {
+        let Some(slots) = self.by_heap.remove(&generation) else {
+            return Vec::new();
+        };
         let mut deltas: HashMap<usize, isize> = HashMap::new();
-        self.by_slot.retain(|slot, entry| {
-            if slot.heap_generation == generation {
+        for slot in slots {
+            if let Some(entry) = self.by_slot.remove(&slot) {
+                Self::unlink_from_resource(&mut self.by_resource, entry.resource, &slot);
                 *deltas.entry(entry.resource).or_insert(0) -= 1;
-                false
-            } else {
-                true
             }
-        });
+        }
         deltas.into_iter().filter(|&(_, d)| d != 0).collect()
     }
 
-    fn forget_resource_with_delta(&mut self, resource: usize) -> isize {
+    /// `O(ended)` resource reclamation via `by_resource` reverse index (never scans all live SRVs).
+    pub(super) fn forget_resource_with_delta(&mut self, resource: usize) -> isize {
+        let Some(slots) = self.by_resource.remove(&resource) else {
+            return 0;
+        };
         let mut removed = 0isize;
-        self.by_slot.retain(|_, entry| {
-            if entry.resource == resource {
-                removed -= 1;
-                false
-            } else {
-                true
+        match slots {
+            SlotSet::One(slot) => {
+                if let Some(entry) = self.by_slot.remove(&slot) {
+                    debug_assert_eq!(entry.resource, resource);
+                    Self::unlink_from_heap(&mut self.by_heap, &slot);
+                    removed -= 1;
+                }
             }
-        });
+            SlotSet::Many(set) => {
+                for slot in set {
+                    if let Some(entry) = self.by_slot.remove(&slot) {
+                        debug_assert_eq!(entry.resource, resource);
+                        Self::unlink_from_heap(&mut self.by_heap, &slot);
+                        removed -= 1;
+                    }
+                }
+            }
+        }
         removed
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_reverse_indices_consistent(&self) {
+        let mut res_slots: HashMap<usize, HashSet<SrvSlot>> = HashMap::new();
+        let mut heap_slots: HashMap<u64, HashSet<SrvSlot>> = HashMap::new();
+        for (&slot, entry) in &self.by_slot {
+            res_slots.entry(entry.resource).or_default().insert(slot);
+            heap_slots.entry(slot.heap_generation).or_default().insert(slot);
+        }
+        assert_eq!(self.by_resource.len(), res_slots.len(), "by_resource key count mismatch");
+        for (res, expected) in &res_slots {
+            match self.by_resource.get(res) {
+                Some(SlotSet::One(s)) => {
+                    assert_eq!(expected.len(), 1);
+                    assert!(expected.contains(s));
+                }
+                Some(SlotSet::Many(set)) => assert_eq!(set, expected),
+                None => panic!("missing resource {res:#x} in by_resource"),
+            }
+        }
+        assert_eq!(self.by_heap, heap_slots, "by_heap mismatch");
     }
 
     /// Apply raw-memory observations made without this lock. A concurrent tracked overwrite has
@@ -337,7 +492,7 @@ impl TrackedSrvs {
             if words == Some(entry.words) {
                 snapshot.push((slot, entry));
             } else {
-                self.by_slot.remove(&slot);
+                self.remove_slot(&slot);
                 *deltas.entry(entry.resource).or_insert(0) -= 1;
                 raw_pins.push(entry.resource);
             }
@@ -691,7 +846,7 @@ pub(super) fn with_exact_tracked_srv_mutation_on<T, Resource, Heap>(
                 // TRACKED_SRVS, and descriptor-hook lookups also take them sequentially, so there
                 // is no nested inverse while the exact words are observed.
                 if observe_words(slot) != Some(current.words) {
-                    tracked.as_mut()?.by_slot.remove(&slot);
+                    tracked.as_mut()?.remove_slot(&slot);
                     super::super::real::view_at_apply_srv_effects(
                         &[(current.resource, -1)],
                         &[(current.resource, super::super::real::ViewAtPinFlags::RAW_OVERWRITE)],
@@ -785,7 +940,7 @@ pub(super) fn run_exact_tracked_srv_mutations_locked<T, Resource, Heap>(
             if words != Some(current.words) {
                 // `current` was read under this mutex and still names the requested exact
                 // generation, so removal cannot erase a concurrent replacement.
-                tracked.by_slot.remove(slot);
+                tracked.remove_slot(slot);
                 *raw_deltas.entry(current.resource).or_insert(0) -= 1;
                 raw_pins.push((current.resource, super::super::real::ViewAtPinFlags::RAW_OVERWRITE));
                 validated.push(None);
@@ -819,7 +974,7 @@ pub(super) fn run_exact_tracked_srv_mutations_locked<T, Resource, Heap>(
         if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
             for (slot, generation) in rewritten_slots {
                 if tracked.by_slot.get(&slot).is_some_and(|cur| cur.generation == generation) {
-                    if let Some(removed) = tracked.by_slot.remove(&slot) {
+                    if let Some(removed) = tracked.remove_slot(&slot) {
                         // `rewritten_slots` excluded every view-at resource above while `leased`
                         // and `WRITE` keep it live and unchanging, so `MADE` needs no lock here.
                         debug_assert!(!super::super::real::view_at_tracks_srvs(removed.resource));

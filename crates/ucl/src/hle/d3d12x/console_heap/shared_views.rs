@@ -119,13 +119,13 @@ pub(super) fn page_descriptors(n: u32, p: u32) -> u32 {
     2 * n.saturating_sub(p * PAGE_SLOTS).clamp(1, PAGE_SLOTS)
 }
 
-/// A first-fit range of `count` in `free` (released ranges), else at `next` below `cap`. A freed
-/// range ending at the cursor is contiguous with the tail: take it and bump over into the tail.
+/// A first-fit range of `count` in `free` (kept sorted and disjoint), else at `next` below `cap`.
+/// A freed range ending at the cursor is contiguous with the tail: take it and bump over into the tail.
 pub(super) fn take_range(free: &mut Vec<(u32, u32)>, next: &mut u32, cap: u32, count: u32) -> Option<u32> {
     if let Some(i) = free.iter().position(|&(_, n)| n >= count) {
         let (f, n) = free[i];
         if n == count {
-            free.swap_remove(i);
+            free.remove(i);
         } else {
             free[i] = (f + count, n - count);
         }
@@ -134,7 +134,7 @@ pub(super) fn take_range(free: &mut Vec<(u32, u32)>, next: &mut u32, cap: u32, c
     // no single freed range is big enough: one ending at the cursor continues into the tail
     if let Some(i) = free.iter().position(|&(f, n)| f + n == *next && (n as u64 + (cap - *next) as u64) >= count as u64) {
         let (f, n) = free[i];
-        free.swap_remove(i);
+        free.remove(i);
         *next += count - n;
         return Some(f);
     }
@@ -441,6 +441,63 @@ pub(super) fn page_of(h: &mut Heap, k: u32) -> Option<(u32, u32)> {
     Some((first, p as u32 * PAGE_SLOTS))
 }
 
+#[derive(Clone, Copy)]
+enum DrainBudget {
+    Full,
+    Incremental,
+}
+
+fn snapshot_candidate_fences(
+    retired: &VecDeque<RetiredRange<ID3D12Fence>>,
+    limit: Option<usize>,
+    out: &mut Vec<ID3D12Fence>,
+) {
+    let max_healthy = limit.unwrap_or(usize::MAX);
+    let mut seen_healthy = 0usize;
+    for r in retired {
+        if seen_healthy >= max_healthy {
+            break;
+        }
+        if let Some(marks) = r.marks.as_ref() {
+            for (f, _) in marks {
+                out.push(f.clone());
+            }
+            seen_healthy += 1;
+        }
+    }
+}
+
+fn null_ready_ranges(dev: &ID3D12Device, cpu: u64, inc: u32, nulls: Option<u64>, ready: &[(u32, u32)]) {
+    let _w = SLOT_WRITES.lock().unwrap();
+    let track_named = super::super::real::view_at_release_active();
+    let mut deltas = Vec::new();
+    for &(first, count) in ready {
+        unsafe { fill_or_write_nulls(dev, cpu, inc, first, first + count, nulls) };
+        if let Some(n) = NAMES.get() {
+            let d = n.clear_collecting(first, first + count, track_named);
+            if track_named {
+                deltas.extend(d);
+            }
+        }
+    }
+    if !deltas.is_empty() {
+        super::super::real::view_at_apply_named_deltas(&deltas);
+    }
+}
+
+/// Non-blocking incremental off-lock sweep for hot callers (`slot()`, `release_global()`):
+/// acquires the `AtomicBool` guard + `GLOBAL_DRAIN.try_lock()` without stalling concurrent
+/// threads, polls fence values outside `GLOBAL`, drains at most `ceil(allocated_pages / 4)`
+/// ranges per pass, and drops all extracted COM fence refs strictly outside every lock.
+pub(super) fn try_drain_global_retired_incremental() -> bool {
+    unsafe { try_sweep_retained_in_flight_fences() };
+    if !GLOBAL_RETIRED.load(Acquire) {
+        return false;
+    }
+    let before_seq = GLOBAL_DRAIN_SEQ.load(Acquire);
+    drain_global_retired_core(before_seq, DrainBudget::Incremental, false, null_ready_ranges)
+}
+
 /// Move completed `GLOBAL.retired` ranges to `GLOBAL.free`, nulling their view descriptors and
 /// clearing `NAMES` under `SLOT_WRITES` before another heap can allocate them. Must be called
 /// outside `SLOT_WRITES`, `HEAPS`, and `GLOBAL`.
@@ -449,23 +506,7 @@ pub(super) fn drain_global_retired() -> bool {
 }
 
 pub(super) fn drain_global_retired_since(before_seq: u64) -> bool {
-    drain_global_retired_with(before_seq, |dev, cpu, inc, nulls, ready| {
-        let _w = SLOT_WRITES.lock().unwrap();
-        let track_named = super::super::real::view_at_release_active();
-        let mut deltas = Vec::new();
-        for &(first, count) in ready {
-            unsafe { fill_or_write_nulls(dev, cpu, inc, first, first + count, nulls) };
-            if let Some(n) = NAMES.get() {
-                let d = n.clear_collecting(first, first + count, track_named);
-                if track_named {
-                    deltas.extend(d);
-                }
-            }
-        }
-        if !deltas.is_empty() {
-            super::super::real::view_at_apply_named_deltas(&deltas);
-        }
-    })
+    drain_global_retired_with(before_seq, null_ready_ranges)
 }
 
 pub(super) fn drain_global_retired_with(
@@ -476,14 +517,77 @@ pub(super) fn drain_global_retired_with(
     if !GLOBAL_RETIRED.load(Acquire) {
         return GLOBAL_DRAIN_SEQ.load(Acquire) != before_seq;
     }
-    let _drain = GLOBAL_DRAIN.lock().unwrap();
+    drain_global_retired_core(before_seq, DrainBudget::Full, true, on_nulls)
+}
+
+fn drain_global_retired_core(
+    before_seq: u64,
+    budget: DrainBudget,
+    blocking: bool,
+    on_nulls: impl FnOnce(&ID3D12Device, u64, u32, Option<u64>, &[(u32, u32)]),
+) -> bool {
+    // Declared BEFORE `_sweep` and `_drain` so all COM fence references drop strictly AFTER every
+    // lock/guard is released (including on early returns and panic unwinds).
+    let mut snapshot_fences: Vec<ID3D12Fence> = Vec::new();
+    let mut retired_marks: Vec<Vec<(ID3D12Fence, u64)>> = Vec::new();
+    let _sweep = if blocking {
+        None
+    } else {
+        match SweepGuard::try_acquire(&GLOBAL_SWEEP_ACTIVE) {
+            Some(g) => Some(g),
+            None => return false,
+        }
+    };
+    let _drain = if blocking {
+        GLOBAL_DRAIN.lock().unwrap()
+    } else {
+        match GLOBAL_DRAIN.try_lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        }
+    };
+    // Phase 1: snapshot candidate fence refs under a brief `GLOBAL` lock.
+    let limit = {
+        let g = GLOBAL.lock().unwrap();
+        let Some(s) = g.as_ref() else {
+            GLOBAL_RETIRED.store(false, Release);
+            return GLOBAL_DRAIN_SEQ.load(Acquire) != before_seq;
+        };
+        if s.retired.is_empty() {
+            GLOBAL_RETIRED.store(false, Release);
+            return GLOBAL_DRAIN_SEQ.load(Acquire) != before_seq;
+        }
+        let limit = match budget {
+            DrainBudget::Full => None,
+            DrainBudget::Incremental => {
+                Some(incremental_sweep_budget(PAGES_PLACED.load(Relaxed) as usize, s.retired.len()))
+            }
+        };
+        snapshot_candidate_fences(&s.retired, limit, &mut snapshot_fences);
+        limit
+    };
+    // Phase 2: poll `GetCompletedValue` strictly outside `GLOBAL` (keeping `snapshot_fences` alive
+    // through Phase 3 prevents raw-pointer ABA on `completed_map`).
+    let mut completed_map: std::collections::HashMap<usize, u64> =
+        std::collections::HashMap::with_capacity(snapshot_fences.len());
+    for f in &snapshot_fences {
+        let raw = f.as_raw() as usize;
+        if !completed_map.contains_key(&raw) {
+            let val = unsafe { super::super::real::fence_completed(f) };
+            completed_map.insert(raw, val);
+        }
+    }
+    // Phase 3: pop ready ranges and extract their COM fence refs under a brief `GLOBAL` lock.
     let (ready, target) = {
         let mut g = GLOBAL.lock().unwrap();
         let Some(s) = g.as_mut() else {
             GLOBAL_RETIRED.store(false, Release);
             return GLOBAL_DRAIN_SEQ.load(Acquire) != before_seq;
         };
-        let completed = pop_ready_ranges(&mut s.retired, |f| unsafe { super::super::real::fence_completed(f) });
+        let (completed, popped_marks) = pop_ready_ranges_extracting(&mut s.retired, limit, |f| {
+            completed_map.get(&(f.as_raw() as usize)).copied().unwrap_or(0)
+        });
+        retired_marks.extend(popped_marks);
         if completed.is_empty() {
             GLOBAL_RETIRED.store(!s.retired.is_empty(), Release);
             return GLOBAL_DRAIN_SEQ.load(Acquire) != before_seq;
@@ -520,6 +624,10 @@ pub(super) fn drain_global_retired_with(
     } else {
         GLOBAL_RETIRED.store(false, Release);
     }
+    drop(_drain);
+    drop(_sweep);
+    drop(retired_marks);
+    drop(snapshot_fences);
     true
 }
 
@@ -561,29 +669,64 @@ pub fn release_global(first: u32, count: u32) {
                 GLOBAL_DRAIN_SEQ.fetch_add(1, Release);
             }
         }
-        drain_global_retired();
+        drop(dev);
+        if inc_desc_sweep_enabled() {
+            try_drain_global_retired_incremental();
+        } else {
+            drain_global_retired();
+        }
         return;
     }
-    if let Some(s) = GLOBAL.lock().unwrap().as_mut() {
-        s.retired.push_back(RetiredRange { first, count, marks });
-        GLOBAL_RETIRED.store(true, Release);
+    let dropped_marks = {
+        let mut g = GLOBAL.lock().unwrap();
+        if let Some(s) = g.as_mut() {
+            s.retired.push_back(RetiredRange { first, count, marks });
+            GLOBAL_RETIRED.store(true, Release);
+            None
+        } else {
+            marks
+        }
+    };
+    drop(dropped_marks);
+    drop(dev);
+    if inc_desc_sweep_enabled() {
+        try_drain_global_retired_incremental();
+    } else {
+        drain_global_retired();
     }
-    drain_global_retired();
 }
 
-/// Add a released range to `free`, merging the ranges it touches: adjacent releases become
-/// one range, so first-fit (and the cursor-straddle in `take_range`) sees the whole run.
+/// Add a released range to `free` (kept sorted and disjoint), coalescing adjacent or overlapping
+/// ranges in place with `O(log n)` `partition_point` lookup.
 pub(super) fn merge_release(free: &mut Vec<(u32, u32)>, first: u32, count: u32) {
-    free.push((first, count));
-    free.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(free.len());
-    for (f, n) in free.drain(..) {
-        match out.last_mut() {
-            Some(last) if f <= last.0 + last.1 => last.1 = last.1.max(f + n - last.0),
-            _ => out.push((f, n)),
+    if count == 0 {
+        return;
+    }
+    let end = first.saturating_add(count);
+    let idx = free.partition_point(|&(f, _)| f <= first);
+    let start_idx = if idx > 0 && free[idx - 1].0.saturating_add(free[idx - 1].1) >= first {
+        idx - 1
+    } else {
+        idx
+    };
+    let mut merged_start = first;
+    let mut merged_end = end;
+    let mut end_idx = start_idx;
+    while end_idx < free.len() && free[end_idx].0 <= merged_end {
+        let (f, n) = free[end_idx];
+        merged_start = merged_start.min(f);
+        merged_end = merged_end.max(f.saturating_add(n));
+        end_idx += 1;
+    }
+    let merged = (merged_start, merged_end - merged_start);
+    match end_idx - start_idx {
+        0 => free.insert(start_idx, merged),
+        1 => free[start_idx] = merged,
+        _ => {
+            free[start_idx] = merged;
+            free.drain((start_idx + 1)..end_idx);
         }
     }
-    *free = out;
 }
 
 /// The shader-visible PC heap lists bind for view descriptors (None: none shared).

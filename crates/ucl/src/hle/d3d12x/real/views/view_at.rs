@@ -2,6 +2,8 @@
 //! textures (`resource_at`, `UCL_VIEW_AT_RELEASE=1`).
 //!
 //! Lock order:
+//! - `VIEW_AT_SWEEP_LOCK` -> `MADE` (strictly outermost: never acquired inside `MADE`, `PAGES`,
+//!   `SLOT_WRITES`, or `res_release`)
 //! - `TRACKED_SRV_WRITES` / `TRACKED_SRV_LIFETIMES` / `HEAP_LIFETIMES` -> `TRACKED_SRVS` -> `MADE`
 //! - `TRACKED_SRV_WRITES` / `GLOBAL_DRAIN` -> `SLOT_WRITES` -> `MADE`
 //! - `PAGES` -> `MADE`
@@ -1534,37 +1536,58 @@ pub(in crate::hle::d3d12x) fn live_bytes_for(device: usize) -> Option<u64> {
     Some(bytes)
 }
 
-/// Release up to `max_batch` eligible idle view-at resources at `now` with cutoff `idle`.
-/// Peeks candidates under `MADE`, checks `is_named` strictly outside `MADE`, commits confirmed
-/// unnamed candidates under `MADE`, computes exact exclusive vs unique mapped `Pages` bytes before
-/// release, and runs `release_fn` strictly outside every lock. Returns `(swept_count, swept_bytes)`.
-#[cfg(test)]
-pub(super) fn sweep_at_with_named_check_limit(
-    now: Instant,
-    idle: Duration,
-    max_batch: usize,
-    is_named: impl FnMut(usize) -> bool,
-    release_fn: impl FnOnce(&[SweptEntry]),
-) -> (usize, u64) {
-    sweep_at_with_named_check_limit_frames(now, idle, 0, 0, max_batch, is_named, release_fn)
+/// Serializes view-at idle sweeps across `MADE` -> `console_heap::is_named` -> `MADE` -> unlocked
+/// release. Periodic sweeps (`sweep_now`) use `try_lock()` and skip immediately when busy, while
+/// emergency pressure sweeps (`sweep_under_pressure`) block on `lock()` so they wait for any
+/// in-flight periodic pass instead of silently returning `(0, 0)`.
+/// Lock order: `VIEW_AT_SWEEP_LOCK` is strictly outermost (`VIEW_AT_SWEEP_LOCK` -> `MADE`).
+static VIEW_AT_SWEEP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Bounded per-tick incremental budget for idle view-at sweeps: `ceil(idle_len / 4)` clamped to
+/// `[1, max_batch]` whenever `idle_len > 0 && max_batch > 0`.
+pub(super) fn incremental_view_at_budget(idle_len: usize, max_batch: usize) -> usize {
+    if idle_len == 0 || max_batch == 0 {
+        return 0;
+    }
+    idle_len.div_ceil(4).max(1).min(max_batch)
 }
 
-pub(super) fn sweep_at_with_named_check_limit_frames(
+#[allow(clippy::too_many_arguments)]
+fn sweep_at_inner(
     now: Instant,
     idle: Duration,
     now_frame: u64,
     min_idle_frames: u64,
     max_batch: usize,
+    incremental: bool,
+    blocking: bool,
     mut is_named: impl FnMut(usize) -> bool,
     release_fn: impl FnOnce(&[SweptEntry]),
 ) -> (usize, u64) {
     if !active() || max_batch == 0 {
         return (0, 0);
     }
+    let _sweep_guard = if blocking {
+        VIEW_AT_SWEEP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match VIEW_AT_SWEEP_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return (0, 0),
+        }
+    };
     let candidates = {
         let made = MADE.lock().unwrap();
         let Some(reg) = made.as_ref() else { return (0, 0) };
-        reg.peek_releasable_with_frames(now, idle, now_frame, min_idle_frames, max_batch)
+        let limit = if incremental {
+            incremental_view_at_budget(reg.idle_queue.len(), max_batch)
+        } else {
+            max_batch
+        };
+        if limit == 0 {
+            return (0, 0);
+        }
+        reg.peek_releasable_with_frames(now, idle, now_frame, min_idle_frames, limit)
     };
     if candidates.is_empty() {
         return (0, 0);
@@ -1608,10 +1631,49 @@ pub(super) fn sweep_at_with_named_check_limit_frames(
     (count, swept_bytes)
 }
 
+/// Release up to `max_batch` eligible idle view-at resources at `now` with cutoff `idle`.
+/// Peeks candidates under `MADE`, checks `is_named` strictly outside `MADE`, commits confirmed
+/// unnamed candidates under `MADE`, computes exact exclusive vs unique mapped `Pages` bytes before
+/// release, and runs `release_fn` strictly outside every lock. Blocks on `VIEW_AT_SWEEP_LOCK` if
+/// another sweep is currently active. Returns `(swept_count, swept_bytes)`.
+#[cfg(test)]
+pub(super) fn sweep_at_with_named_check_limit(
+    now: Instant,
+    idle: Duration,
+    max_batch: usize,
+    is_named: impl FnMut(usize) -> bool,
+    release_fn: impl FnOnce(&[SweptEntry]),
+) -> (usize, u64) {
+    sweep_at_with_named_check_limit_frames(now, idle, 0, 0, max_batch, is_named, release_fn)
+}
+
+pub(super) fn sweep_at_with_named_check_limit_frames(
+    now: Instant,
+    idle: Duration,
+    now_frame: u64,
+    min_idle_frames: u64,
+    max_batch: usize,
+    is_named: impl FnMut(usize) -> bool,
+    release_fn: impl FnOnce(&[SweptEntry]),
+) -> (usize, u64) {
+    sweep_at_inner(
+        now,
+        idle,
+        now_frame,
+        min_idle_frames,
+        max_batch,
+        false,
+        true,
+        is_named,
+        release_fn,
+    )
+}
+
 /// Release up to `SWEEP_BATCH_LIMIT` eligible idle view-at resources at `now` with cutoff `idle`.
 /// Peeks candidates under `MADE`, checks `is_named` strictly outside `MADE`, commits confirmed
 /// unnamed candidates under `MADE`, computes exact exclusive vs unique mapped `Pages` bytes before
-/// release, and runs `release_fn` strictly outside every lock.
+/// release, and runs `release_fn` strictly outside every lock. Blocks on `VIEW_AT_SWEEP_LOCK` if
+/// another sweep is currently active.
 #[cfg(test)]
 pub(super) fn sweep_at_with_named_check(
     now: Instant,
@@ -1620,6 +1682,18 @@ pub(super) fn sweep_at_with_named_check(
     release_fn: impl FnOnce(&[SweptEntry]),
 ) -> usize {
     sweep_at_with_named_check_limit(now, idle, SWEEP_BATCH_LIMIT, is_named, release_fn).0
+}
+
+/// Non-blocking incremental (`ceil(idle_len / 4)`) periodic sweep helper for tests: skips
+/// immediately and returns `0` if `VIEW_AT_SWEEP_LOCK` is currently held.
+#[cfg(test)]
+pub(super) fn sweep_incremental_at_with_named_check(
+    now: Instant,
+    idle: Duration,
+    is_named: impl FnMut(usize) -> bool,
+    release_fn: impl FnOnce(&[SweptEntry]),
+) -> usize {
+    sweep_at_inner(now, idle, 0, 0, SWEEP_BATCH_LIMIT, true, false, is_named, release_fn).0
 }
 
 #[cfg(test)]
@@ -1660,7 +1734,9 @@ pub(super) fn sweep_at(now: Instant, idle: Duration) -> usize {
 
 /// Hard-tier pressure sweep called from `vram::reclaim_under_pressure` strictly outside every UCL
 /// lock. Uses the exact same 2-step `MADE` -> `console_heap::is_named` -> `MADE` -> unlocked
-/// `late_release` path as `sweep_now`, draining up to `max_batch` idle unreferenced resources.
+/// `late_release` path as `sweep_now`, blocking on `VIEW_AT_SWEEP_LOCK` if a periodic sweep is in
+/// flight and draining up to `max_batch` idle unreferenced resources instead of silently returning
+/// `(0, 0)`.
 pub(in crate::hle::d3d12x) fn sweep_under_pressure(idle: Duration, max_batch: usize) -> (usize, u64) {
     if !active() || max_batch == 0 {
         return (0, 0);
@@ -1686,12 +1762,19 @@ pub fn sweep_now() -> usize {
     let (idle, max_batch) = effective_periodic_sweep_policy(idle_duration(), hard);
     let min_frames = if hard { HARD_MIN_IDLE_FRAMES } else { PERIODIC_MIN_IDLE_FRAMES };
     let now_frame = super::super::super::present::presents();
-    let (count, bytes) = sweep_at_with_named_check_limit_frames(
+    // Under normal periodic sweeps, pace reclamation to ceil(idle_len / 4) when enabled
+    // (`UCL_INC_DESC_SWEEP!=0`); under hard over-budget VRAM pressure, drain up to the elevated
+    // Run 22 emergency cap immediately while keeping periodic ticks non-blocking via
+    // `VIEW_AT_SWEEP_LOCK.try_lock()`.
+    let incremental = !hard && super::super::super::console_heap::inc_desc_sweep_enabled();
+    let (count, bytes) = sweep_at_inner(
         Instant::now(),
         idle,
         now_frame,
         min_frames,
         max_batch,
+        incremental,
+        false,
         super::super::super::console_heap::is_named,
         release_swept_resources,
     );

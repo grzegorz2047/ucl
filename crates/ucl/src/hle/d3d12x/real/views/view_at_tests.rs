@@ -1711,3 +1711,200 @@ fn frame_floor_prevents_low_fps_active_texture_thrash_and_honors_wall_ceiling() 
     assert_eq!(pre_present.len(), 1);
     reg.assert_invariants();
 }
+
+#[test]
+fn incremental_view_at_budget_and_non_reentrant_sweep_guard() {
+    assert_eq!(incremental_view_at_budget(0, SWEEP_BATCH_LIMIT), 0);
+    assert_eq!(incremental_view_at_budget(10, 0), 0);
+    assert_eq!(incremental_view_at_budget(1, SWEEP_BATCH_LIMIT), 1);
+    assert_eq!(incremental_view_at_budget(4, SWEEP_BATCH_LIMIT), 1);
+    assert_eq!(incremental_view_at_budget(5, SWEEP_BATCH_LIMIT), 2);
+    assert_eq!(incremental_view_at_budget(16, SWEEP_BATCH_LIMIT), 4);
+    assert_eq!(incremental_view_at_budget(1000, SWEEP_BATCH_LIMIT), SWEEP_BATCH_LIMIT);
+
+    struct Cleanup(Vec<usize>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for &r in &self.0 {
+                test_remove_synthetic(r);
+            }
+            super::super::super::vram::set_srv_tracking_for_test(false);
+        }
+    }
+
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _va_guard = TestViewAtGuard::enable(5000, false);
+    super::super::super::vram::set_srv_tracking_for_test(true);
+    test_reset_registry();
+
+    let keys: Vec<usize> = (0..8).map(|i| 0x7700_0000 + i).collect();
+    let _cleanup = Cleanup(keys.clone());
+    for &r in &keys {
+        test_insert_synthetic(r, 0);
+    }
+
+    let future = Instant::now() + Duration::from_secs(60);
+    let mut nested_called = false;
+    let mut nested_result = usize::MAX;
+    let mut swept_first = Vec::new();
+    let count1 = sweep_incremental_at_with_named_check(
+        future,
+        Duration::from_secs(5),
+        |_res| {
+            if !nested_called {
+                nested_called = true;
+                // Re-entrant / concurrent periodic sweep while VIEW_AT_SWEEP_LOCK is held must return 0 immediately.
+                nested_result = sweep_incremental_at_with_named_check(future, Duration::from_secs(5), |_| false, |_| {});
+            }
+            false
+        },
+        |entries| swept_first.extend(entries.iter().map(|e| e.res)),
+    );
+    assert!(nested_called);
+    assert_eq!(nested_result, 0, "re-entrant periodic sweep must skip immediately via VIEW_AT_SWEEP_LOCK");
+    assert_eq!(count1, 2, "ceil(8 / 4) == 2 idle entries on first incremental sweep");
+    assert_eq!(swept_first.len(), 2);
+    test_assert_registry_invariants();
+
+    // Remaining 6 entries sweep ceil(6 / 4) == 2 on next incremental pass.
+    let count2 = sweep_incremental_at_with_named_check(future, Duration::from_secs(5), |_| false, |_| {});
+    assert_eq!(count2, 2);
+    // Remaining 4 entries sweep ceil(4 / 4) == 1.
+    let count3 = sweep_incremental_at_with_named_check(future, Duration::from_secs(5), |_| false, |_| {});
+    assert_eq!(count3, 1);
+    test_assert_registry_invariants();
+}
+
+#[test]
+fn pressure_sweep_waits_for_in_flight_periodic_sweep_while_periodic_skips() {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct Cleanup(Vec<usize>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for &r in &self.0 {
+                test_remove_synthetic(r);
+            }
+            super::super::super::vram::set_srv_tracking_for_test(false);
+        }
+    }
+
+    struct WakeOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for WakeOnDrop {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+    }
+
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _va_guard = TestViewAtGuard::enable(5000, false);
+    super::super::super::vram::set_srv_tracking_for_test(true);
+    test_reset_registry();
+
+    let keys: Vec<usize> = (0..8).map(|i| 0x7800_0000 + i).collect();
+    let _cleanup = Cleanup(keys.clone());
+    for &r in &keys {
+        test_insert_synthetic(r, 0);
+    }
+
+    let future = Instant::now() + Duration::from_secs(60);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (t2_started_tx, t2_started_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let _wake_on_drop = WakeOnDrop(Arc::clone(&gate));
+    let t1_released = Arc::new(AtomicBool::new(false));
+    let t2_entered = Arc::new(AtomicBool::new(false));
+
+    // Thread 1: non-blocking incremental periodic sweep (`ceil(8 / 4) == 2`) that pauses inside
+    // `release_fn` while holding `VIEW_AT_SWEEP_LOCK`.
+    let gate_t1 = Arc::clone(&gate);
+    let t1_released_w = Arc::clone(&t1_released);
+    let t1 = std::thread::spawn(move || {
+        let _va_guard = TestViewAtGuard::enable(5000, false);
+        let mut swept = Vec::new();
+        let count = sweep_incremental_at_with_named_check(
+            future,
+            Duration::from_secs(5),
+            |_| false,
+            |entries| {
+                swept.extend(entries.iter().map(|e| e.res));
+                entered_tx.send(()).unwrap();
+                let (lock, cv) = &*gate_t1;
+                let mut go = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*go {
+                    go = cv.wait(go).unwrap_or_else(|e| e.into_inner());
+                }
+                t1_released_w.store(true, Ordering::Release);
+            },
+        );
+        (count, swept)
+    });
+
+    // Wait until Thread 1 holds `VIEW_AT_SWEEP_LOCK` inside `release_fn`.
+    entered_rx.recv().unwrap();
+
+    // (a) Concurrent non-blocking periodic sweep skips immediately and returns 0.
+    let skipped = sweep_incremental_at_with_named_check(future, Duration::from_secs(5), |_| false, |_| {});
+    assert_eq!(
+        skipped, 0,
+        "concurrent periodic sweep must skip immediately while VIEW_AT_SWEEP_LOCK is held"
+    );
+
+    // (b) Blocking hard pressure sweep (batch 6) waits for Thread 1 instead of returning (0, 0).
+    let t1_released_r = Arc::clone(&t1_released);
+    let t2_entered_w = Arc::clone(&t2_entered);
+    let t2 = std::thread::spawn(move || {
+        let _va_guard = TestViewAtGuard::enable(5000, false);
+        let mut swept = Vec::new();
+        t2_started_tx.send(()).unwrap();
+        let res = sweep_at_with_named_check_limit_frames(
+            future,
+            Duration::from_secs(5),
+            0,
+            0,
+            6,
+            |_| {
+                assert!(
+                    t1_released_r.load(Ordering::Acquire),
+                    "blocking pressure sweep must wait for Thread 1 to finish before entering sweep"
+                );
+                t2_entered_w.store(true, Ordering::Release);
+                false
+            },
+            |entries| swept.extend(entries.iter().map(|e| e.res)),
+        );
+        (res, swept)
+    });
+
+    t2_started_rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        !t2_entered.load(Ordering::Acquire),
+        "blocking pressure sweep must wait on VIEW_AT_SWEEP_LOCK while Thread 1 holds it"
+    );
+
+    // Unblock Thread 1 and verify Thread 2 drains the remaining 6 idle entries.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
+
+    let (count1, swept1) = t1.join().unwrap();
+    let ((count2, bytes2), swept2) = t2.join().unwrap();
+    assert_eq!(count1, 2, "Thread 1 incremental sweep must sweep ceil(8 / 4) == 2 entries");
+    assert_eq!(swept1.len(), 2);
+    assert!(t2_entered.load(Ordering::Acquire));
+    assert_eq!(count2, 6, "Thread 2 blocking pressure sweep must wait and drain remaining 6 entries, not 0");
+    assert_eq!(swept2.len(), 6);
+    assert_eq!(bytes2, 6 * (64 << 10));
+    let mut all_swept: Vec<usize> = swept1.into_iter().chain(swept2).collect();
+    all_swept.sort_unstable();
+    assert_eq!(all_swept, keys, "all 8 idle entries must be swept exactly once across both threads");
+    test_assert_registry_invariants();
+}

@@ -51,8 +51,8 @@ pub(super) use registry::{
 mod retire;
 use retire::*;
 pub(super) use retire::{
-    prepare_device_queue_fences_with, retain_in_flight_fences, signal_prepared_queue_fences,
-    sweep_retained_in_flight_fences,
+    inc_desc_sweep_enabled, prepare_device_queue_fences_with, retain_in_flight_fences,
+    signal_prepared_queue_fences, sweep_retained_in_flight_fences,
 };
 #[cfg(test)]
 pub(super) use retire::has_retained_in_flight_fence_for_test;

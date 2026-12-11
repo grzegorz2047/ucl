@@ -978,3 +978,126 @@ fn pages_exclusive_and_unique_deduplicates_shared_pages_and_checks_users() {
         (3 * page, 4 * page)
     );
 }
+
+#[test]
+fn tracked_srvs_reverse_index_reclamation_and_invariants() {
+    let mut tracked = TrackedSrvs::default();
+    let r_single = 0x9001usize;
+    let r_multi = 0x9002usize;
+    let r_keep = 0x9003usize;
+
+    // Populate a large background of live slots across multiple heaps plus targeted ended views.
+    for k in 0..200u32 {
+        let heap_gen = 10 + (k % 5) as u64;
+        let res = 0xA000 + (k as usize);
+        tracked.write(srv_slot(heap_gen, k), Some(tracked_entry(res, 0x1000 + (k as u64) * 4)));
+    }
+    // Single-slot resource (SlotSet::One) and multi-slot resource (SlotSet::One -> SlotSet::Many).
+    tracked.write(srv_slot(50, 0), Some(tracked_entry(r_single, 0x5000)));
+    tracked.write(srv_slot(50, 1), Some(tracked_entry(r_multi, 0x5004)));
+    tracked.write(srv_slot(51, 2), Some(tracked_entry(r_multi, 0x5008)));
+    tracked.write(srv_slot(51, 3), Some(tracked_entry(r_keep, 0x500C)));
+    tracked.assert_reverse_indices_consistent();
+
+    // Overwrite one slot of `r_multi` with `r_keep`, then reconcile-evict another slot.
+    let (rem, ins) = tracked.write_with_delta(srv_slot(50, 1), Some(tracked_entry(r_keep, 0x5004)));
+    assert_eq!((rem, ins), (Some(r_multi), Some(r_keep)));
+    tracked.assert_reverse_indices_consistent();
+
+    let s_keep_gen = tracked.by_slot[&srv_slot(51, 3)].generation;
+    let (_, rec_deltas, rec_pins) = tracked.reconcile_observed_with_effects(&[(srv_slot(51, 3), s_keep_gen, None)]);
+    assert_eq!(rec_deltas, vec![(r_keep, -1)]);
+    assert_eq!(rec_pins, vec![r_keep]);
+    tracked.assert_reverse_indices_consistent();
+
+    // O(ended) resource retirement removes only `r_single` and `r_multi` while preserving all 200+ others.
+    assert_eq!(tracked.forget_resource_with_delta(r_single), -1);
+    assert_eq!(tracked.forget_resource_with_delta(r_single), 0);
+    assert_eq!(tracked.forget_resource_with_delta(r_multi), -1);
+    assert!(!tracked.by_slot.contains_key(&srv_slot(50, 0)));
+    assert!(!tracked.by_slot.contains_key(&srv_slot(51, 2)));
+    assert!(tracked.by_slot.contains_key(&srv_slot(50, 1)));
+    tracked.assert_reverse_indices_consistent();
+
+    // O(ended) heap retirement removes only heap generation 50 (`r_keep` slot) and leaves heap 10..14 intact.
+    let heap_deltas = tracked.forget_heap_with_deltas(50);
+    assert_eq!(heap_deltas, vec![(r_keep, -1)]);
+    assert!(tracked.forget_heap_with_deltas(50).is_empty());
+    assert_eq!(tracked.by_slot.len(), 200);
+    tracked.assert_reverse_indices_consistent();
+
+    // Retire heap 10 (40 of the 200 background slots) and confirm exact count & index consistency.
+    let bg_deltas = tracked.forget_heap_with_deltas(10);
+    assert_eq!(bg_deltas.len(), 40);
+    assert_eq!(tracked.by_slot.len(), 160);
+    tracked.assert_reverse_indices_consistent();
+}
+
+#[test]
+fn shared_view_epochs_sweep_extracting_drops_receipts_outside_lock() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct DropOrderReceipt {
+        done: Arc<AtomicBool>,
+        epochs_lock: Arc<Mutex<SharedViewEpochs<DropOrderReceipt>>>,
+        dropped: Arc<AtomicUsize>,
+        dropped_while_locked: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropOrderReceipt {
+        fn drop(&mut self) {
+            if self.epochs_lock.try_lock().is_err() {
+                self.dropped_while_locked.store(true, Ordering::SeqCst);
+            }
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let epochs: Arc<Mutex<SharedViewEpochs<DropOrderReceipt>>> = Arc::new(Mutex::new(SharedViewEpochs::new()));
+    let done = Arc::new(AtomicBool::new(true));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped_while_locked = Arc::new(AtomicBool::new(false));
+    {
+        let mut g = epochs.lock().unwrap();
+        let e1 = g.reserve();
+        let e2 = g.reserve();
+        g.attach(
+            e1,
+            DropOrderReceipt {
+                done: Arc::clone(&done),
+                epochs_lock: Arc::clone(&epochs),
+                dropped: Arc::clone(&dropped),
+                dropped_while_locked: Arc::clone(&dropped_while_locked),
+            },
+        );
+        g.attach(
+            e2,
+            DropOrderReceipt {
+                done: Arc::clone(&done),
+                epochs_lock: Arc::clone(&epochs),
+                dropped: Arc::clone(&dropped),
+                dropped_while_locked: Arc::clone(&dropped_while_locked),
+            },
+        );
+    }
+
+    let mut mutated = false;
+    let out = with_quiescent_epochs(
+        true,
+        &epochs,
+        |r| r.done.load(Ordering::SeqCst),
+        || {
+            // While `mutation` runs, `epochs` lock is still held, so extracted receipts must NOT have dropped yet!
+            assert_eq!(dropped.load(Ordering::SeqCst), 0);
+            mutated = true;
+            42u32
+        },
+    );
+    assert_eq!(out, Some(42));
+    assert!(mutated);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2, "completed receipts must drop after epochs unlocks");
+    assert!(
+        !dropped_while_locked.load(Ordering::SeqCst),
+        "no receipt may drop while SHARED_VIEW_EPOCHS lock is held"
+    );
+}

@@ -3719,3 +3719,144 @@ fn console_heap_names_wire_into_view_at_and_block_sweep_until_overwritten() {
     assert!(swept2.contains(&RES), "once NAMES clears the slot, idle view-at resource must sweep");
     assert!(view_at_test_entry_snapshot(RES).is_none());
 }
+
+#[test]
+fn inc_desc_sweep_env_parsing_and_budget_boundaries() {
+    assert!(inc_desc_sweep_enabled_for(None));
+    assert!(inc_desc_sweep_enabled_for(Some("")));
+    assert!(inc_desc_sweep_enabled_for(Some("1")));
+    assert!(inc_desc_sweep_enabled_for(Some("true")));
+    assert!(!inc_desc_sweep_enabled_for(Some("0")));
+    assert!(!inc_desc_sweep_enabled_for(Some(" 0 ")));
+    assert!(!inc_desc_sweep_enabled_for(Some("false")));
+    assert!(!inc_desc_sweep_enabled_for(Some("OFF")));
+
+    assert_eq!(incremental_sweep_budget(0, 0), 0);
+    assert_eq!(incremental_sweep_budget(16, 0), 0);
+    assert_eq!(incremental_sweep_budget(0, 5), 1);
+    assert_eq!(incremental_sweep_budget(1, 5), 1);
+    assert_eq!(incremental_sweep_budget(4, 5), 1);
+    assert_eq!(incremental_sweep_budget(5, 5), 2);
+    assert_eq!(incremental_sweep_budget(16, 10), 4);
+    assert_eq!(incremental_sweep_budget(100, 3), 3);
+}
+
+#[test]
+fn sweep_guard_prevents_reentrancy_and_resets_on_drop_and_panic() {
+    let flag = AtomicBool::new(false);
+    {
+        let g1 = SweepGuard::try_acquire(&flag).expect("first acquire must succeed");
+        assert!(flag.load(Acquire));
+        assert!(SweepGuard::try_acquire(&flag).is_none(), "re-entrant acquire must not block or succeed");
+        drop(g1);
+    }
+    assert!(!flag.load(Acquire));
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = SweepGuard::try_acquire(&flag).expect("acquire after drop must succeed");
+        panic!("simulated sweep unwind");
+    }));
+    assert!(panicked.is_err());
+    assert!(!flag.load(Acquire), "RAII Drop must clear AtomicBool guard on panic");
+    assert!(SweepGuard::try_acquire(&flag).is_some());
+}
+
+#[test]
+fn pop_ready_ranges_extracting_respects_budget_and_drops_refs_outside_lock() {
+    use std::sync::Arc;
+    struct DropProbe {
+        lock: Arc<Mutex<()>>,
+        dropped: Arc<AtomicUsize>,
+        dropped_while_locked: Arc<AtomicBool>,
+    }
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if self.lock.try_lock().is_err() {
+                self.dropped_while_locked.store(true, SeqCst);
+            }
+            self.dropped.fetch_add(1, SeqCst);
+        }
+    }
+
+    let lock = Arc::new(Mutex::new(()));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped_while_locked = Arc::new(AtomicBool::new(false));
+    let mk_probe = || DropProbe {
+        lock: Arc::clone(&lock),
+        dropped: Arc::clone(&dropped),
+        dropped_while_locked: Arc::clone(&dropped_while_locked),
+    };
+
+    let mut retired: VecDeque<RetiredRange<DropProbe>> = VecDeque::new();
+    for i in 0..4u32 {
+        retired.push_back(RetiredRange {
+            first: i * 16,
+            count: 16,
+            marks: Some(vec![(mk_probe(), 1)]),
+        });
+    }
+
+    // Pop at most 2 ranges while holding `lock`: COM/fence refs must be extracted, NOT dropped under lock.
+    let (ready, extracted_marks) = {
+        let _guard = lock.lock().unwrap();
+        let res = pop_ready_ranges_extracting(&mut retired, Some(2), |_| 1);
+        assert_eq!(dropped.load(SeqCst), 0, "extracted refs must not drop while lock is held");
+        res
+    };
+    assert_eq!(ready, vec![(0, 16), (16, 16)]);
+    assert_eq!(retired.len(), 2);
+    drop(extracted_marks);
+    assert_eq!(dropped.load(SeqCst), 2, "extracted refs must drop once outside lock");
+    assert!(
+        !dropped_while_locked.load(SeqCst),
+        "no retired ref may ever drop while lock is held"
+    );
+}
+
+#[test]
+fn merge_release_in_place_partition_point_and_take_range_preserve_sorted_order() {
+    let mut free = vec![(0u32, 10), (20, 10), (40, 10)];
+    let mut next = 60u32;
+    assert_eq!(take_range(&mut free, &mut next, 100, 10), Some(0));
+    assert_eq!(free, vec![(20, 10), (40, 10)], "take_range must keep free sorted");
+
+    // Non-touching insert at start, middle, and end.
+    merge_release(&mut free, 0, 5);
+    assert_eq!(free, vec![(0, 5), (20, 10), (40, 10)]);
+    merge_release(&mut free, 32, 4);
+    assert_eq!(free, vec![(0, 5), (20, 10), (32, 4), (40, 10)]);
+    merge_release(&mut free, 55, 5);
+    assert_eq!(free, vec![(0, 5), (20, 10), (32, 4), (40, 10), (55, 5)]);
+
+    // Coalesce left, right, and bridge across multiple ranges in place.
+    merge_release(&mut free, 5, 5);
+    assert_eq!(free, vec![(0, 10), (20, 10), (32, 4), (40, 10), (55, 5)]);
+    merge_release(&mut free, 30, 10);
+    assert_eq!(free, vec![(0, 10), (20, 30), (55, 5)]);
+    merge_release(&mut free, 0, 0);
+    assert_eq!(free, vec![(0, 10), (20, 30), (55, 5)]);
+}
+
+#[test]
+fn names_claim_after_take_deduplicates_and_preserves_overwritten_slots() {
+    let n = Names::new(16);
+    n.note(2, 0xAAA0);
+    n.note(3, 0xAAA0);
+    n.note(4, 0xAAA0);
+    n.note(3, 0xBBB0); // overwritten by another resource
+    n.note(2, 0xAAA0); // no-op duplicate
+    let (live, mut cands) = n.take_candidates(0xAAA0).expect("must have candidates");
+    assert_eq!(live, 2);
+    cands.push(2); // inject duplicate candidate index
+    let mut claimed: Vec<u32> = cands
+        .into_iter()
+        .filter(|&i| n.claim_after_take(i, 0xAAA0))
+        .collect();
+    claimed.sort_unstable();
+    assert_eq!(claimed, vec![2, 4]);
+    assert_eq!(n.name(2), GONE);
+    assert_eq!(n.name(3), 0xBBB0, "overwritten slot must not be clobbered");
+    assert_eq!(n.name(4), GONE);
+    assert_eq!(n.live_count(0xAAA0), 0);
+    assert_eq!(n.live_count(0xBBB0), 1);
+}

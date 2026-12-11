@@ -143,17 +143,76 @@ pub(super) struct RetiredRange<F> {
     pub(super) marks: Option<Vec<(F, u64)>>,
 }
 
-/// Pop retired ranges whose queue fences have all completed. A `None` entry (failed signal) stays
+/// `UCL_INC_DESC_SWEEP=0` disables bounded incremental off-lock descriptor sweeps and reverts to
+/// full synchronous drains on entry (default ON).
+pub(super) fn inc_desc_sweep_enabled_for(env: Option<&str>) -> bool {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Some(_) | None => true,
+    }
+}
+
+pub(in crate::hle::d3d12x) fn inc_desc_sweep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| inc_desc_sweep_enabled_for(std::env::var("UCL_INC_DESC_SWEEP").ok().as_deref()))
+}
+
+/// Non-blocking RAII guard over an `AtomicBool` sweep flag so concurrent callers never stall
+/// waiting for another thread's background/incremental sweep and unwinds always clear the flag.
+pub(super) struct SweepGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> SweepGuard<'a> {
+    pub(super) fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Acquire, Relaxed)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Release);
+    }
+}
+
+/// Bounded per-pass incremental sweep budget: `ceil(allocated_units / 4)` (at least 1 whenever
+/// `pending_len > 0`), clamped to `pending_len`.
+pub(super) fn incremental_sweep_budget(allocated_units: usize, pending_len: usize) -> usize {
+    if pending_len == 0 {
+        return 0;
+    }
+    allocated_units.div_ceil(4).max(1).min(pending_len)
+}
+
+/// Pop up to `max_ranges` (or all if `None`) retired ranges whose queue fences have all
+/// completed, returning `(ready_ranges, retired_marks)` in flat append-only vectors so callers
+/// drop extracted COM fence refs strictly outside all locks. A `None` entry (failed signal) stays
 /// quarantined without wedging subsequent healthy ranges.
-pub(super) fn pop_ready_ranges<F>(
+pub(super) fn pop_ready_ranges_extracting<F>(
     retired: &mut VecDeque<RetiredRange<F>>,
+    max_ranges: Option<usize>,
     mut completed: impl FnMut(&F) -> u64,
-) -> Vec<(u32, u32)> {
+) -> (Vec<(u32, u32)>, Vec<Vec<(F, u64)>>) {
+    let limit = max_ranges.unwrap_or(usize::MAX);
+    if limit == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let mut ready = Vec::new();
+    let mut retired_marks = Vec::new();
     let mut kept = VecDeque::new();
-    while let Some(r) = retired.pop_front() {
+    while ready.len() < limit {
+        let Some(r) = retired.pop_front() else { break };
         match r.marks.as_ref() {
-            Some(m) if m.iter().all(|(f, v)| completed(f) >= *v) => ready.push((r.first, r.count)),
+            Some(m) if m.iter().all(|(f, v)| completed(f) >= *v) => {
+                ready.push((r.first, r.count));
+                if let Some(m) = r.marks {
+                    if !m.is_empty() {
+                        retired_marks.push(m);
+                    }
+                }
+            }
             None => kept.push_back(r),
             Some(_) => {
                 kept.push_back(r);
@@ -164,7 +223,17 @@ pub(super) fn pop_ready_ranges<F>(
     while let Some(r) = kept.pop_back() {
         retired.push_front(r);
     }
-    ready
+    (ready, retired_marks)
+}
+
+/// Pop retired ranges whose queue fences have all completed. A `None` entry (failed signal) stays
+/// quarantined without wedging subsequent healthy ranges.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn pop_ready_ranges<F>(
+    retired: &mut VecDeque<RetiredRange<F>>,
+    completed: impl FnMut(&F) -> u64,
+) -> Vec<(u32, u32)> {
+    pop_ready_ranges_extracting(retired, None, completed).0
 }
 
 struct RetainedFences(Vec<ID3D12Fence>);
@@ -178,9 +247,16 @@ unsafe impl Send for RetainedFences {}
 /// never destroys a fence with a `Signal` still in flight on the GPU.
 static RETAINED_IN_FLIGHT_FENCES: Mutex<RetainedFences> = Mutex::new(RetainedFences(Vec::new()));
 static HAS_RETAINED_IN_FLIGHT_FENCES: AtomicBool = AtomicBool::new(false);
+static RETAINED_FENCE_SWEEP_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static GLOBAL_RETIRED: AtomicBool = AtomicBool::new(false);
-/// Serialises `drain_global_retired` across `fill_nulls` and `merge_release` so a concurrent
-/// `slot()` cannot miss ranges popped from `GLOBAL.retired` before they reach `GLOBAL.free`.
+/// Non-blocking guard for incremental off-lock `GLOBAL.retired` sweeps so concurrent `slot()` /
+/// `release_global()` callers skip instead of stalling when a sweep is already active.
+pub(super) static GLOBAL_SWEEP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Serialises `GLOBAL.retired` drains across `fill_nulls` and `merge_release` so concurrent
+/// `slot()` / `publish_range()` callers cannot miss ranges popped from `GLOBAL.retired` before
+/// they reach `GLOBAL.free`. Blocking full drains (`drain_global_retired` /
+/// `drain_global_retired_since`) wait on `lock()`, whereas the non-blocking incremental path
+/// (`try_drain_global_retired_incremental`) uses `try_lock()` and skips immediately when busy.
 /// Lock order: `GLOBAL_DRAIN` -> `SLOT_WRITES` -> `GLOBAL` (never held alongside `HEAPS`).
 pub(super) static GLOBAL_DRAIN: Mutex<()> = Mutex::new(());
 /// Incremented under `GLOBAL` whenever descriptors are merged back into `GLOBAL.free`.
@@ -193,6 +269,23 @@ pub(in crate::hle::d3d12x) fn retain_in_flight_fences(fences: Vec<ID3D12Fence>) 
     let mut g = RETAINED_IN_FLIGHT_FENCES.lock().unwrap();
     g.0.extend(fences);
     HAS_RETAINED_IN_FLIGHT_FENCES.store(true, Release);
+}
+
+/// Non-blocking hot-path wrapper around `sweep_retained_in_flight_fences` so concurrent threads
+/// skip instead of cloning and polling the same in-flight fences simultaneously.
+pub(super) unsafe fn try_sweep_retained_in_flight_fences() {
+    if !HAS_RETAINED_IN_FLIGHT_FENCES.load(Acquire) {
+        return;
+    }
+    let _guard = if inc_desc_sweep_enabled() {
+        match SweepGuard::try_acquire(&RETAINED_FENCE_SWEEP_ACTIVE) {
+            Some(g) => Some(g),
+            None => return,
+        }
+    } else {
+        None
+    };
+    sweep_retained_in_flight_fences();
 }
 
 pub(in crate::hle::d3d12x) unsafe fn sweep_retained_in_flight_fences() {
@@ -345,7 +438,7 @@ pub(super) unsafe fn signal_queues_with<F>(
 /// Returns `Some(vec![])` when no live queues exist for `dev`, or `None` if fence creation or
 /// signaling fails so released descriptor ranges stay safely quarantined.
 pub(super) unsafe fn signal_live_queues_for(dev: &ID3D12Device) -> Option<Vec<(ID3D12Fence, u64)>> {
-    sweep_retained_in_flight_fences();
+    try_sweep_retained_in_flight_fences();
     signal_queues_with(
         super::super::present::known_queues_held(),
         dev.as_raw(),

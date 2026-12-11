@@ -236,75 +236,127 @@ unsafe fn publish_range_slots(
     // Resolve every page and lease every destination while HEAPS prevents unregister from
     // detaching this exact generation. The device calls then need none of the allocator locks.
     let snapshot = (|| {
-        let mut heaps = HEAPS.lock().unwrap();
-        let h = heaps.iter_mut().find(|h| {
-            h.generation == first.generation
-                && h.sampler == first.sampler
-                && first.k < h.n
-                && first.at == h.shadow + (first.k * h.slot_bytes()) as usize
-        })?;
-        let mul = if h.sampler { 1u32 } else { 2u32 };
-        if h.own_cpu(first.k) != first.pc_srv {
-            return None;
-        }
-        let raw = h.obj as *mut std::ffi::c_void;
-        let heap = ID3D12DescriptorHeap::from_raw_borrowed(&raw)?.clone();
-        let src_inc = h.inc;
-        let mut own_pages = Vec::new();
-        let page_slots = if h.sampler { SAMPLER_PAGE_SLOTS } else { PAGE_SLOTS };
-        let limit = n.min(first.remaining).min(h.n - first.k);
-        let mut runs = Vec::with_capacity(limit.div_ceil(page_slots) as usize);
-        let mut done = 0;
-        while done < limit {
-            let k = first.k + done;
-            let run = (page_slots - k % page_slots).min(limit - done);
-            let (page, k0) = if h.sampler { sampler_page_of(h, k)? } else { page_of(h, k)? };
-            own_pages.extend(h.own_page(k));
-            if !h.own.is_empty() && h.own_page(k).is_none() {
-                return None; // (no slot of the page was looked up: nothing was copied there)
+        let mut retried = false;
+        loop {
+            let mut need_drain = None;
+            let result = {
+                let mut own_pages = Vec::new();
+                let mut heaps = HEAPS.lock().unwrap();
+                let h = heaps.iter_mut().find(|h| {
+                    h.generation == first.generation
+                        && h.sampler == first.sampler
+                        && first.k < h.n
+                        && first.at == h.shadow + (first.k * h.slot_bytes()) as usize
+                })?;
+                let mul = if h.sampler { 1u32 } else { 2u32 };
+                if h.own_cpu(first.k) != first.pc_srv {
+                    return None;
+                }
+                let src_inc = h.inc;
+                let page_slots = if h.sampler { SAMPLER_PAGE_SLOTS } else { PAGE_SLOTS };
+                let limit = n.min(first.remaining).min(h.n - first.k);
+                let mut runs = Vec::with_capacity(limit.div_ceil(page_slots) as usize);
+                let mut done = 0;
+                let mut drain_seq = if h.sampler { 0 } else { GLOBAL_DRAIN_SEQ.load(Acquire) };
+                while done < limit {
+                    let k = first.k + done;
+                    let run = (page_slots - k % page_slots).min(limit - done);
+                    let page_res = if h.sampler {
+                        sampler_page_of(h, k)
+                    } else {
+                        match page_of(h, k) {
+                            Some(p) => Some(p),
+                            None if !h.pages.is_empty() && !retried => {
+                                // Check `GLOBAL_RETIRED` before `GLOBAL_DRAIN_SEQ` (reverse of the
+                                // Release order in `drain_global_retired_core`): observing
+                                // `GLOBAL_RETIRED == false` guarantees the preceding
+                                // `GLOBAL_DRAIN_SEQ` increment is visible.
+                                if GLOBAL_RETIRED.load(Acquire) {
+                                    need_drain = Some(drain_seq);
+                                    break;
+                                }
+                                let next_seq = GLOBAL_DRAIN_SEQ.load(Acquire);
+                                if next_seq != drain_seq {
+                                    drain_seq = next_seq;
+                                    page_of(h, k)
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    };
+                    let Some((page, k0)) = page_res else {
+                        return None;
+                    };
+                    let own_page = h.own_page(k);
+                    if !h.own.is_empty() && own_page.is_none() {
+                        return None; // (no slot of the page was looked up: nothing was copied there)
+                    }
+                    own_pages.extend(own_page);
+                    runs.push((page + mul * (k - k0), h.own_cpu(k), mul * run));
+                    done += run;
+                }
+                if need_drain.is_some() {
+                    None
+                } else {
+                    let raw = h.obj as *mut std::ffi::c_void;
+                    let heap_ref = ID3D12DescriptorHeap::from_raw_borrowed(&raw)?;
+                    if h.sampler {
+                        let mut globals = GLOBAL_SAMPLER.lock().unwrap();
+                        let global = globals.as_mut()?;
+                        if global.cpu + runs.first()?.0 as u64 * global.inc as u64 != first.shared_srv {
+                            return None;
+                        }
+                        for &(at, _, count) in &runs {
+                            global.leases.acquire(at, count);
+                        }
+                        let source_owner = (heap_ref.clone(), own_pages);
+                        Some((
+                            global.dev.clone(),
+                            source_owner,
+                            PublishRangeLease { sampler: true, ranges: runs.iter().map(|&(at, _, count)| (at, count)).collect() },
+                            global.cpu,
+                            global.inc,
+                            src_inc,
+                            runs,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        ))
+                    } else {
+                        let mut globals = GLOBAL.lock().unwrap();
+                        let global = globals.as_mut()?;
+                        if global.cpu + runs.first()?.0 as u64 * global.inc as u64 != first.shared_srv {
+                            return None;
+                        }
+                        for &(at, _, count) in &runs {
+                            global.leases.acquire(at, count);
+                        }
+                        let source_owner = (heap_ref.clone(), own_pages);
+                        Some((
+                            global.dev.clone(),
+                            source_owner,
+                            PublishRangeLease { sampler: false, ranges: runs.iter().map(|&(at, _, count)| (at, count)).collect() },
+                            global.cpu,
+                            global.inc,
+                            src_inc,
+                            runs,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        ))
+                    }
+                }
+            };
+            if let Some(snap) = result {
+                return Some(snap);
             }
-            runs.push((page + mul * (k - k0), h.own_cpu(k), mul * run));
-            done += run;
-        }
-        let source_owner = (heap, own_pages);
-        if h.sampler {
-            let mut globals = GLOBAL_SAMPLER.lock().unwrap();
-            let global = globals.as_mut()?;
-            if global.cpu + runs.first()?.0 as u64 * global.inc as u64 != first.shared_srv {
+            let Some(drain_seq) = need_drain else {
+                return None;
+            };
+            retried = true;
+            // `HEAPS` is strictly dropped before blocking drain (`GLOBAL_DRAIN` -> `SLOT_WRITES` -> `GLOBAL`).
+            let drained = drain_global_retired_since(drain_seq);
+            if !drained && GLOBAL_DRAIN_SEQ.load(Acquire) == drain_seq {
                 return None;
             }
-            for &(at, _, count) in &runs {
-                global.leases.acquire(at, count);
-            }
-            Some((
-                global.dev.clone(),
-                source_owner,
-                PublishRangeLease { sampler: true, ranges: runs.iter().map(|&(at, _, count)| (at, count)).collect() },
-                global.cpu,
-                global.inc,
-                src_inc,
-                runs,
-                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-            ))
-        } else {
-            let mut globals = GLOBAL.lock().unwrap();
-            let global = globals.as_mut()?;
-            if global.cpu + runs.first()?.0 as u64 * global.inc as u64 != first.shared_srv {
-                return None;
-            }
-            for &(at, _, count) in &runs {
-                global.leases.acquire(at, count);
-            }
-            Some((
-                global.dev.clone(),
-                source_owner,
-                PublishRangeLease { sampler: false, ranges: runs.iter().map(|&(at, _, count)| (at, count)).collect() },
-                global.cpu,
-                global.inc,
-                src_inc,
-                runs,
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            ))
         }
     })();
     let Some((dev, _source_owner, _lease, cpu, inc, src_inc, runs, ty)) = snapshot else {

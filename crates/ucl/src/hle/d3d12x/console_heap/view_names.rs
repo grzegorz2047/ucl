@@ -129,12 +129,19 @@ impl Names {
     /// Whether the descriptor at `i` still names `res`: then it is `GONE` from now on (the caller
     /// writes a null view there, with `SLOT_WRITES` held). One overwritten since names another
     /// resource and stays.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn claim(&self, i: u32, res: usize) -> bool {
         let claimed = self.slots.get(i as usize).is_some_and(|s| s.compare_exchange(res, GONE, Relaxed, Relaxed).is_ok());
         if claimed && is_live_res(res) {
             self.dec_live(res);
         }
         claimed
+    }
+
+    /// Claim slot `i` (`res -> GONE`) after `take_candidates(res)` has already removed `res` from
+    /// `self.by`, avoiding a redundant shard lock acquisition per candidate slot.
+    pub(super) fn claim_after_take(&self, i: u32, res: usize) -> bool {
+        self.slots.get(i as usize).is_some_and(|s| s.compare_exchange(res, GONE, Relaxed, Relaxed).is_ok())
     }
 }
 
@@ -252,12 +259,24 @@ pub fn resource_gone(res: usize) -> usize {
         }
         let Some((dev, cpu, inc, nulls)) = global_null_target() else { return 0 };
         let nulls_at = nulls.as_ref().map(|&(_, at)| at);
-        let mut nulled = 0;
-        for i in candidates {
-            if n.claim(i, res) {
-                unsafe { fill_or_write_nulls(&dev, cpu, inc, i, i + 1, nulls_at) };
-                nulled += 1;
+        let mut claimed: Vec<u32> = candidates
+            .into_iter()
+            .filter(|&i| n.claim_after_take(i, res))
+            .collect();
+        let nulled = claimed.len();
+        if nulled > 1 {
+            claimed.sort_unstable();
+        }
+        let mut k = 0usize;
+        while k < nulled {
+            let run_start = claimed[k];
+            let mut run_end = run_start + 1;
+            k += 1;
+            while k < nulled && claimed[k] == run_end {
+                run_end += 1;
+                k += 1;
             }
+            unsafe { fill_or_write_nulls(&dev, cpu, inc, run_start, run_end, nulls_at) };
         }
         (nulled, dev, nulls.map(|(h, _)| h))
     };
