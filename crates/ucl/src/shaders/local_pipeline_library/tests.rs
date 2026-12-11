@@ -173,7 +173,8 @@ fn receipt_round_trips_and_invalidates_on_every_mismatch_and_cap() {
     std::fs::write(dir.join(COMPUTE_FILE), &compute_bytes).unwrap();
 
     let mut tampered_graphics = graphics_bytes.clone();
-    tampered_graphics[tampered_graphics.len() - 1] ^= 0x01;
+    let last = tampered_graphics.len() - 1;
+    tampered_graphics[last] ^= 0x01;
     std::fs::write(dir.join(GRAPHICS_FILE), &tampered_graphics).unwrap();
     let err = validate_and_load_bytes(dir, &base_compat, total).unwrap_err();
     assert!(
