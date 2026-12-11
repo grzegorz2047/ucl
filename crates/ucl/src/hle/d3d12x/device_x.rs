@@ -856,16 +856,22 @@ pub fn pc_resource_desc(x: &[u8; 0x38]) -> [u8; 0x38] {
     if format == 67 && flags & 5 != 0 {
         d[0x20..0x24].copy_from_slice(&26u32.to_le_bytes());
     }
-    // a depth buffer the console also lets shaders write (a retail game's: ALLOW_DEPTH_STENCIL |
-    // ALLOW_UNORDERED_ACCESS): the PC refuses the pair – the depth buffer stays
-    if flags & 2 != 0 {
+    // a depth buffer the console also lets shaders write (ALLOW_DEPTH_STENCIL |
+    // ALLOW_UNORDERED_ACCESS): strip ALLOW_UNORDERED_ACCESS unless Agility SDK 1.621.0 native
+    // UAV-of-depth is opted in (`UCL_NATIVE_DEPTH_UAV=1`), supported by the device, and the
+    // resource is an eligible single-sample single-plane depth buffer (`R32_TYPELESS` or
+    // `R16_TYPELESS`). Dual-plane `D32S8`/`D24S8` and MSAA stay on the twin fallback path.
+    let samples = u32::from_le_bytes(d[0x24..0x28].try_into().unwrap());
+    let pc_format_before_uav = u32::from_le_bytes(d[0x20..0x24].try_into().unwrap());
+    if flags & 2 != 0
+        && !super::depth_uav::native_depth_uav_eligible(dim, pc_format_before_uav, samples, flags & 0xFF)
+    {
         flags &= !4;
     }
     // R8G8B8A8_UNORM_SRGB (29) / B8G8R8A8_UNORM_SRGB (91) textures with ALLOW_UNORDERED_ACCESS:
     // PC D3D12 forbids UAVs on sRGB formats, but promoting the resource to its *_TYPELESS family
     // head (27 / 90) preserves full sRGB RTV/SRV support (via `PROMOTED_SRGB`) AND linear
     // (28 / 87) UAV writes without dropping ALLOW_UNORDERED_ACCESS.
-    let samples = u32::from_le_bytes(d[0x24..0x28].try_into().unwrap());
     if dim != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 && (flags & 4) != 0 && samples <= 1 {
         match u32::from_le_bytes(d[0x20..0x24].try_into().unwrap()) {
             29 => d[0x20..0x24].copy_from_slice(&27u32.to_le_bytes()),
@@ -899,9 +905,14 @@ pub fn pc_initial_state(flags: u32, state: u32) -> u32 {
     state
 }
 
-/// Like `pc_initial_state`, also dropping `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` (`0x8`) when
-/// `pc_resource_desc` stripped `ALLOW_UNORDERED_ACCESS` from a non-depth texture.
+/// Like `pc_initial_state`, preserving `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` (`0x8`) when a
+/// native Agility 1.621.0 depth+UAV resource kept `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`,
+/// and dropping `0x8` whenever `pc_resource_desc` stripped `ALLOW_UNORDERED_ACCESS`.
 pub fn pc_initial_state_for_desc(orig_flags: u32, pc_flags: u32, state: u32) -> u32 {
+    let raw = state & real::PC_RESOURCE_STATES;
+    if (pc_flags & 6) == 6 && (raw & 0x8) != 0 {
+        return raw;
+    }
     let st = pc_initial_state(orig_flags, state);
     if (pc_flags & 4) == 0 && (st & 0x8) != 0 {
         st & !0x8
@@ -1100,9 +1111,16 @@ pub(super) unsafe extern "system" fn get_resource_allocation_info_x(a: *mut c_vo
         match crate::hle::xg::Texture::new(&x).ok().filter(|_| u32::from_le_bytes(x[0..4].try_into().unwrap()) != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32) {
             Some(t) => (t.size(), t.alignment()),
             None => {
-                let d = pc_resource_desc_for_device(this, &x);
+                let mut d = pc_resource_desc_for_device(this, &x);
                 let mut r = [0u64; 2];
                 pc(this, &mut r, mask, 1, &d);
+                if r[0] == u64::MAX {
+                    let f = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+                    if (f & 6) == 6 {
+                        d[0x30..0x34].copy_from_slice(&(f & !4).to_le_bytes());
+                        pc(this, &mut r, mask, 1, &d);
+                    }
+                }
                 (r[0], r[1])
             }
         }
@@ -1298,7 +1316,9 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     // placement takes no time (`pso_async::title_held`)
     let _in_pc = super::pso_async::pc_call();
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
-    let d = pc_resource_desc_for_device(this, &x);
+    let orig_flags = u32::from_le_bytes(x[0x30..0x34].try_into().unwrap());
+    let raw_state = state;
+    let mut d = pc_resource_desc_for_device(this, &x);
     let buffer = u32::from_le_bytes(d[0..4].try_into().unwrap()) == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
     if buffer {
         cost.call = crate::hle::api_cost::Call::PlacedBuffer;
@@ -1306,235 +1326,245 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     // (the buffers' time is in `api_cost` alone)
     let _whole = (!buffer).then(|| texture_cost::whole(texture_cost::Whole::Place));
     note_alias(va as usize, &x);
-    // console-only state bits (game D's 4K display target: 0x100000) are not the
-    // PC's: the PC refused the resource (E_INVALIDARG) and the title threw
-    let state = pc_initial_state(u32::from_le_bytes(x[0x30..0x34].try_into().unwrap()), state);
     let mut clear_buf = [0u8; 24];
     let pc_format = u32::from_le_bytes(d[0x20..0x24].try_into().unwrap());
     let clear = pc_clear_for_desc(clear, pc_format, &mut clear_buf);
     if buffer {
+        let state = pc_initial_state(orig_flags, raw_state);
         if let Some(hr) = real::place_at_title_address(this, va as usize, &d, state, clear, riid, ppv) {
             return hr;
         }
     }
-    let state = if !buffer {
-        pc_initial_state_for_desc(
-            u32::from_le_bytes(x[0x30..0x34].try_into().unwrap()),
-            u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()),
-            state,
-        )
+    let mut flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+    // console-only state bits are not the PC's; native depth+UAV resources keep UNORDERED_ACCESS
+    // when PC flags retain ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS.
+    let mut state = if !buffer {
+        pc_initial_state_for_desc(orig_flags, flags, raw_state)
     } else {
-        state
+        pc_initial_state(orig_flags, raw_state)
     };
-    // render targets, depth buffers, UAV textures: in video memory, aliased by address (`vram`);
-    // sampled textures: on the same shared 64 KiB pages when tiled resources allow, else committed
-    let flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
-    let mut placed_hr = None;
-    let mut committed_reason = super::title_textures::CommittedReason::None;
-    let mut budget_refused_place = false;
-    let mut fallback_bytes_hint = 0u64;
-    if !buffer {
-        let pc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
-        // Single-resource relaxed-format-casting alias: if an eligible castable GPU-owned primary
-        // is already live at this exact VA, shape, mips, samples, and BPP, return a zero-VRAM
-        // alias handle backed directly by that primary (skipping CPU-upload texture registration).
-        if let Some(hr) = super::vram::place_as_castable_alias(this, va as usize, &pc, state, riid, ppv) {
-            if hr >= 0 && !(*ppv).is_null() {
-                real::note_title_address(*ppv as usize, va as usize);
-                super::lut3d::created("CreatePlacedResourceX (castable alias: single primary)", *ppv, Some(&x), Some(va as usize), false, state);
-            }
-            return hr;
-        }
-        let console_bytes = texture_cost::within(Part::Layout, || console_bytes(&x));
-        if super::vram::gpu_owned(flags) {
-            if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
+    let mut console_bytes_cache: Option<Option<u64>> = None;
+    let (hr, placed_hr, small_hr, committed_reason) = loop {
+        // render targets, depth buffers, UAV textures: in video memory, aliased by address (`vram`);
+        // sampled textures: on the same shared 64 KiB pages when tiled resources allow, else committed
+        let mut placed_hr = None;
+        let mut committed_reason = super::title_textures::CommittedReason::None;
+        let mut budget_refused_place = false;
+        let mut fallback_bytes_hint = 0u64;
+        if !buffer {
+            let pc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
+            // Single-resource relaxed-format-casting alias: if an eligible castable GPU-owned primary
+            // is already live at this exact VA, shape, mips, samples, and BPP, return a zero-VRAM
+            // alias handle backed directly by that primary (skipping CPU-upload texture registration).
+            if let Some(hr) = super::vram::place_as_castable_alias(this, va as usize, &pc, state, riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
-                    if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
-                        if let Some(bytes) = console_bytes {
-                            super::title_textures::retire_overlapping(va as usize, bytes as usize);
-                        }
-                        if super::memory_report::enabled() {
-                            let note_bytes = console_bytes.or_else(|| {
-                                ID3D12Device::from_raw_borrowed(&this).map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
-                            });
-                            if let Some(bytes) = note_bytes.filter(|&s| s != u64::MAX && s != 0) {
-                                super::title_textures::note_not_kept_in_step(*ppv as usize, va as usize, bytes as usize);
-                            }
-                        }
-                    }
                     real::note_title_address(*ppv as usize, va as usize);
-                    note_promoted_srgb_from_descs(*ppv as usize, &x, &d);
-                    super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
-                    super::lut3d::created("CreatePlacedResourceX (GPU-owned: on the title's pages / an arena)", *ppv, Some(&x), Some(va as usize), false, state);
+                    super::lut3d::created("CreatePlacedResourceX (castable alias: single primary)", *ppv, Some(&x), Some(va as usize), false, state);
                 }
                 return hr;
             }
-            budget_refused_place = super::vram::take_budget_refused_place();
-            if budget_refused_place {
-                fallback_bytes_hint = ID3D12Device::from_raw_borrowed(&this)
-                    .map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
-                    .filter(|&s| s != 0 && s != u64::MAX)
-                    .or(console_bytes)
-                    .unwrap_or(0);
-            }
-            committed_reason = super::title_textures::CommittedReason::TargetFlags;
-        } else if let Some(hr) = super::vram::place_in_existing_arena(this, va as usize, &pc, state, clear, riid, ppv) {
-            placed_hr = Some(hr);
-        } else {
-            match super::vram::place_pages_with_reason(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
-                Ok(hr) => placed_hr = Some(hr),
-                Err(reason) => {
-                    budget_refused_place = super::vram::take_budget_refused_place();
-                    if budget_refused_place {
-                        fallback_bytes_hint = ID3D12Device::from_raw_borrowed(&this)
-                            .map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
-                            .filter(|&s| s != 0 && s != u64::MAX)
-                            .or(console_bytes)
-                            .unwrap_or(0);
-                    }
-                    committed_reason = reason;
-                }
-            }
-        }
-    }
-    // (a small one the shared pages do not take: on a 4 KiB placement, `UCL_SMALL_TEXTURES=1`)
-    let small_hr = if placed_hr.is_none() && !buffer { super::small_tex::place(this, &std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC), state, clear, riid, ppv) } else { None };
-    if small_hr.is_some() {
-        committed_reason = super::title_textures::CommittedReason::None;
-        let _ = super::vram::take_budget_refused_place();
-    } else {
-        budget_refused_place |= super::vram::take_budget_refused_place();
-    }
-    let hr = match placed_hr.or(small_hr) {
-        Some(hr) => hr,
-        None => {
-            let dev = ID3D12Device::from_raw_borrowed(&this);
-            if fallback_bytes_hint == 0 && super::vram::local_budget_any_active() {
-                let pc_desc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
-                fallback_bytes_hint = dev
-                    .map(|dev| dev.GetResourceAllocationInfo(0, &[pc_desc]).SizeInBytes)
-                    .filter(|&s| s != 0 && s != u64::MAX)
-                    .or_else(|| console_bytes(&x))
-                    .unwrap_or(64 << 10);
-            }
-            let mut local_res = None;
-            if !budget_refused_place && super::vram::local_budget_all_default_enabled() && super::vram::local_budget_any_active() {
-                if let Some(dev) = dev {
-                    match super::vram::reserve_local_budget(dev, fallback_bytes_hint.max(64 << 10)) {
-                        Ok(res) => local_res = Some(res),
-                        Err(_) => budget_refused_place = true,
-                    }
-                }
-            }
-            let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let res_flags = D3D12_RESOURCE_FLAGS(flags as i32);
-            let est_bytes = fallback_bytes_hint.max(64 << 10);
-            let (mut heap, mut used_l0, total_over) = match dev {
-                Some(dev) => super::vram::fallback_heap_properties(dev, budget_refused_place, buffer, res_flags, est_bytes),
-                None => (default_heap, false, false),
-            };
-            if budget_refused_place && (total_over || !used_l0) {
-                // Either OS total residency ceiling is full, or this is a hot RT/DS/UAV/buffer
-                // resource that must not be placed on L0: reclaim cold pools first.
-                super::vram::reclaim_under_pressure_for(this);
-                if let Some(dev) = dev {
-                    if super::vram::local_budget_all_default_enabled() {
-                        if let Ok(res) = super::vram::reserve_local_budget(dev, est_bytes) {
-                            local_res = Some(res);
-                            budget_refused_place = false;
+            let console_bytes = *console_bytes_cache.get_or_insert_with(|| texture_cost::within(Part::Layout, || console_bytes(&x)));
+            if super::vram::gpu_owned(flags) {
+                if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
+                    if hr >= 0 && !(*ppv).is_null() {
+                        if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
+                            if let Some(bytes) = console_bytes {
+                                super::title_textures::retire_overlapping(va as usize, bytes as usize);
+                            }
+                            if super::memory_report::enabled() {
+                                let note_bytes = console_bytes.or_else(|| {
+                                    ID3D12Device::from_raw_borrowed(&this).map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
+                                });
+                                if let Some(bytes) = note_bytes.filter(|&s| s != u64::MAX && s != 0) {
+                                    super::title_textures::note_not_kept_in_step(*ppv as usize, va as usize, bytes as usize);
+                                }
+                            }
                         }
+                        real::note_title_address(*ppv as usize, va as usize);
+                        note_promoted_srgb_from_descs(*ppv as usize, &x, &d);
+                        super::depth_uav::note_created_with_pc(*ppv, &x, &d, Some(va as usize), state);
+                        super::lut3d::created("CreatePlacedResourceX (GPU-owned: on the title's pages / an arena)", *ppv, Some(&x), Some(va as usize), false, state);
+                        return hr;
                     }
-                    let (h, l0, _) = super::vram::fallback_heap_properties(dev, budget_refused_place, buffer, res_flags, est_bytes);
-                    heap = h;
-                    used_l0 = l0;
+                    if (flags & 6) != 6 {
+                        return hr;
+                    }
                 }
-            }
-            let pc_desc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
-            let castable_commit = if !buffer
-                && super::vram::gpu_owned(flags)
-                && dev.is_some_and(|d| super::vram::relaxed_format_casting_supported(d))
-            {
-                super::vram::castable_formats_for(&pc_desc)
-                    .zip(super::vram::castable_initial_state_and_layout(state, pc_desc.Flags.0 as u32))
+                budget_refused_place = super::vram::take_budget_refused_place();
+                if budget_refused_place {
+                    fallback_bytes_hint = ID3D12Device::from_raw_borrowed(&this)
+                        .map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
+                        .filter(|&s| s != 0 && s != u64::MAX)
+                        .or(console_bytes)
+                        .unwrap_or(0);
+                }
+                committed_reason = super::title_textures::CommittedReason::TargetFlags;
+            } else if let Some(hr) = super::vram::place_in_existing_arena(this, va as usize, &pc, state, clear, riid, ppv) {
+                placed_hr = Some(hr);
             } else {
-                None
-            };
-            let mut used_castable: Option<(&'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT], u32, bool)> = None;
-            let try_commit = |props: &D3D12_HEAP_PROPERTIES,
-                              used_castable: &mut Option<(&'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT], u32, bool)>|
-             -> HRESULT {
-                if let Some((fmts, (pc_state, layout, overridden))) = castable_commit {
-                    if let Some(hr3) = texture_cost::within(Part::Driver, || {
-                        real::dev_create_committed_resource3_castable(
-                            this, props, 0, &pc_desc, layout, clear, fmts, riid, ppv,
-                        )
-                    }) {
-                        if hr3 >= 0 && !(*ppv).is_null() {
-                            *used_castable = Some((fmts, pc_state, overridden));
-                            return hr3;
+                match super::vram::place_pages_with_reason(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
+                    Ok(hr) => placed_hr = Some(hr),
+                    Err(reason) => {
+                        budget_refused_place = super::vram::take_budget_refused_place();
+                        if budget_refused_place {
+                            fallback_bytes_hint = ID3D12Device::from_raw_borrowed(&this)
+                                .map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
+                                .filter(|&s| s != 0 && s != u64::MAX)
+                                .or(console_bytes)
+                                .unwrap_or(0);
+                        }
+                        committed_reason = reason;
+                    }
+                }
+            }
+        }
+        // (a small one the shared pages do not take: on a 4 KiB placement, `UCL_SMALL_TEXTURES=1`)
+        let small_hr = if placed_hr.is_none() && !buffer { super::small_tex::place(this, &std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC), state, clear, riid, ppv) } else { None };
+        if small_hr.is_some() {
+            committed_reason = super::title_textures::CommittedReason::None;
+            let _ = super::vram::take_budget_refused_place();
+        } else {
+            budget_refused_place |= super::vram::take_budget_refused_place();
+        }
+        let hr = match placed_hr.or(small_hr) {
+            Some(hr) => hr,
+            None => {
+                let dev = ID3D12Device::from_raw_borrowed(&this);
+                if fallback_bytes_hint == 0 && super::vram::local_budget_any_active() {
+                    let pc_desc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
+                    fallback_bytes_hint = dev
+                        .map(|dev| dev.GetResourceAllocationInfo(0, &[pc_desc]).SizeInBytes)
+                        .filter(|&s| s != 0 && s != u64::MAX)
+                        .or_else(|| console_bytes(&x))
+                        .unwrap_or(64 << 10);
+                }
+                let mut local_res = None;
+                if !budget_refused_place && super::vram::local_budget_all_default_enabled() && super::vram::local_budget_any_active() {
+                    if let Some(dev) = dev {
+                        match super::vram::reserve_local_budget(dev, fallback_bytes_hint.max(64 << 10)) {
+                            Ok(res) => local_res = Some(res),
+                            Err(_) => budget_refused_place = true,
                         }
                     }
                 }
-                *used_castable = None;
-                texture_cost::within(Part::Driver, || real::dev_create_committed_resource_maybe_tight(this, props as *const _ as usize, 0, &d, state as usize, clear as usize, riid, ppv))
-            };
-            let mut hr = try_commit(&heap, &mut used_castable);
-            if used_l0 && (hr < 0 || (*ppv).is_null()) {
-                used_l0 = false;
-                hr = try_commit(&default_heap, &mut used_castable);
-            }
-            if hr == windows::Win32::Foundation::E_OUTOFMEMORY.0 {
-                super::vram::reclaim_under_pressure_for(this);
-                used_l0 = false;
-                hr = try_commit(&default_heap, &mut used_castable);
-            }
-            if hr >= 0 && !(*ppv).is_null() {
-                if let (Some((fmts, pc_state, overridden)), Some(d_ref), Some(r_ref)) = (
-                    used_castable,
-                    dev,
-                    ID3D12Resource::from_raw_borrowed(&*ppv),
-                ) {
-                    super::vram::register_castable_primary_with_override(
-                        d_ref.as_raw() as usize,
-                        va as usize,
-                        &pc_desc,
-                        pc_state,
-                        overridden,
-                        r_ref,
-                        fmts,
-                    );
-                }
-            }
-            if hr >= 0 && !(*ppv).is_null() && super::residency_priority::enabled() {
-                let tier = if used_l0 {
-                    super::residency_priority::ResidencyTier::Low
-                } else if !buffer && super::vram::gpu_owned(flags) {
-                    super::residency_priority::ResidencyTier::High
-                } else {
-                    super::residency_priority::ResidencyTier::Normal
+                let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let res_flags = D3D12_RESOURCE_FLAGS(flags as i32);
+                let est_bytes = fallback_bytes_hint.max(64 << 10);
+                let (mut heap, mut used_l0, total_over) = match dev {
+                    Some(dev) => super::vram::fallback_heap_properties(dev, budget_refused_place, buffer, res_flags, est_bytes),
+                    None => (default_heap, false, false),
                 };
-                let raw = *ppv;
-                if let (Some(dev), Some(res)) = (dev, ID3D12Resource::from_raw_borrowed(&raw)) {
-                    super::residency_priority::set_resource(dev, res, tier);
+                if budget_refused_place && (total_over || !used_l0) {
+                    // Either OS total residency ceiling is full, or this is a hot RT/DS/UAV/buffer
+                    // resource that must not be placed on L0: reclaim cold pools first.
+                    super::vram::reclaim_under_pressure_for(this);
+                    if let Some(dev) = dev {
+                        if super::vram::local_budget_all_default_enabled() {
+                            if let Ok(res) = super::vram::reserve_local_budget(dev, est_bytes) {
+                                local_res = Some(res);
+                                budget_refused_place = false;
+                            }
+                        }
+                        let (h, l0, _) = super::vram::fallback_heap_properties(dev, budget_refused_place, buffer, res_flags, est_bytes);
+                        heap = h;
+                        used_l0 = l0;
+                    }
                 }
-            }
-            if hr >= 0 && !(*ppv).is_null() {
-                if used_l0 {
-                    super::vram::note_local_budget_fallback_l0(fallback_bytes_hint);
-                } else if budget_refused_place {
-                    super::vram::note_local_budget_fallback_committed(fallback_bytes_hint);
-                } else if let Some(res) = local_res {
-                    res.commit(fallback_bytes_hint);
+                let pc_desc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
+                let castable_commit = if !buffer
+                    && super::vram::gpu_owned(flags)
+                    && dev.is_some_and(|d| super::vram::relaxed_format_casting_supported(d))
+                {
+                    super::vram::castable_formats_for(&pc_desc)
+                        .zip(super::vram::castable_initial_state_and_layout(state, pc_desc.Flags.0 as u32))
+                } else {
+                    None
+                };
+                let mut used_castable: Option<(&'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT], u32, bool)> = None;
+                let try_commit = |props: &D3D12_HEAP_PROPERTIES,
+                                  used_castable: &mut Option<(&'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT], u32, bool)>|
+                 -> HRESULT {
+                    if let Some((fmts, (pc_state, layout, overridden))) = castable_commit {
+                        if let Some(hr3) = texture_cost::within(Part::Driver, || {
+                            real::dev_create_committed_resource3_castable(
+                                this, props, 0, &pc_desc, layout, clear, fmts, riid, ppv,
+                            )
+                        }) {
+                            if hr3 >= 0 && !(*ppv).is_null() {
+                                *used_castable = Some((fmts, pc_state, overridden));
+                                return hr3;
+                            }
+                        }
+                    }
+                    *used_castable = None;
+                    texture_cost::within(Part::Driver, || real::dev_create_committed_resource_maybe_tight(this, props as *const _ as usize, 0, &d, state as usize, clear as usize, riid, ppv))
+                };
+                let mut hr = try_commit(&heap, &mut used_castable);
+                if used_l0 && (hr < 0 || (*ppv).is_null()) {
+                    used_l0 = false;
+                    hr = try_commit(&default_heap, &mut used_castable);
                 }
-            }
-            if hr >= 0 && !buffer {
-                if let Some(bytes) = texture_cost::within(Part::Layout, || crate::hle::xg::Texture::new(&x)).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && super::sparse::may_demote(s as usize)) {
-                    let va = super::vram::canonical_va(va as usize);
-                    texture_cost::within(Part::Sparse, || super::sparse::demote_texture_tiles(va, bytes as usize));
+                if hr == windows::Win32::Foundation::E_OUTOFMEMORY.0 {
+                    super::vram::reclaim_under_pressure_for(this);
+                    used_l0 = false;
+                    hr = try_commit(&default_heap, &mut used_castable);
                 }
+                if hr >= 0 && !(*ppv).is_null() {
+                    if let (Some((fmts, pc_state, overridden)), Some(d_ref), Some(r_ref)) = (
+                        used_castable,
+                        dev,
+                        ID3D12Resource::from_raw_borrowed(&*ppv),
+                    ) {
+                        super::vram::register_castable_primary_with_override(
+                            d_ref.as_raw() as usize,
+                            va as usize,
+                            &pc_desc,
+                            pc_state,
+                            overridden,
+                            r_ref,
+                            fmts,
+                        );
+                    }
+                }
+                if hr >= 0 && !(*ppv).is_null() && super::residency_priority::enabled() {
+                    let tier = if used_l0 {
+                        super::residency_priority::ResidencyTier::Low
+                    } else if !buffer && super::vram::gpu_owned(flags) {
+                        super::residency_priority::ResidencyTier::High
+                    } else {
+                        super::residency_priority::ResidencyTier::Normal
+                    };
+                    let raw = *ppv;
+                    if let (Some(dev), Some(res)) = (dev, ID3D12Resource::from_raw_borrowed(&raw)) {
+                        super::residency_priority::set_resource(dev, res, tier);
+                    }
+                }
+                if hr >= 0 && !(*ppv).is_null() {
+                    if used_l0 {
+                        super::vram::note_local_budget_fallback_l0(fallback_bytes_hint);
+                    } else if budget_refused_place {
+                        super::vram::note_local_budget_fallback_committed(fallback_bytes_hint);
+                    } else if let Some(res) = local_res {
+                        res.commit(fallback_bytes_hint);
+                    }
+                }
+                if hr >= 0 && !buffer {
+                    if let Some(bytes) = texture_cost::within(Part::Layout, || crate::hle::xg::Texture::new(&x)).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && super::sparse::may_demote(s as usize)) {
+                        let va = super::vram::canonical_va(va as usize);
+                        texture_cost::within(Part::Sparse, || super::sparse::demote_texture_tiles(va, bytes as usize));
+                    }
+                }
+                hr
             }
-            hr
+        };
+        if !buffer && (hr < 0 || (*ppv).is_null()) && (flags & 6) == 6 {
+            super::depth_uav::record_native_fallback_retry();
+            flags &= !4;
+            d[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+            state = pc_initial_state_for_desc(orig_flags, flags, raw_state);
+            continue;
         }
+        break (hr, placed_hr, small_hr, committed_reason);
     };
     if hr >= 0 && !buffer && !(*ppv).is_null() {
         static M: AtomicU64 = AtomicU64::new(0);
@@ -1542,7 +1572,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
             Ok(()) => {
                 real::note_title_address(*ppv as usize, va as usize);
                 note_promoted_srgb_from_descs(*ppv as usize, &x, &d);
-                super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+                super::depth_uav::note_created_with_pc(*ppv, &x, &d, Some(va as usize), state);
                 super::lut3d::created(if placed_hr.is_some() { "CreatePlacedResourceX (sampled: on shared pages)" } else if small_hr.is_some() { "CreatePlacedResourceX (sampled: 4 KiB placement)" } else { "CreatePlacedResourceX (sampled: committed)" }, *ppv, Some(&x), Some(va as usize), true, state);
                 return hr;
             }
@@ -1577,7 +1607,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         real::note_title_address(*ppv as usize, va as usize);
         if !buffer {
             note_promoted_srgb_from_descs(*ppv as usize, &x, &d);
-            super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+            super::depth_uav::note_created_with_pc(*ppv, &x, &d, Some(va as usize), state);
             super::lut3d::created("CreatePlacedResourceX (a resource of its own: not kept in step)", *ppv, Some(&x), Some(va as usize), false, state);
         }
     }
@@ -1644,8 +1674,16 @@ pub(super) unsafe extern "system" fn get_copyable_footprints_x(
     *t = u64::MAX;
     f(this, x.as_ptr(), first, num, base, layouts, rows, row_sizes, t);
     if *t == u64::MAX {
-        let d = pc_resource_desc_for_device(this, &x);
-        f(this, d.as_ptr(), first, num, base, layouts, rows, row_sizes, total);
+        let mut d = pc_resource_desc_for_device(this, &x);
+        *t = u64::MAX;
+        f(this, d.as_ptr(), first, num, base, layouts, rows, row_sizes, t);
+        if *t == u64::MAX {
+            let bits = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+            if (bits & 6) == 6 {
+                d[0x30..0x34].copy_from_slice(&(bits & !4).to_le_bytes());
+                f(this, d.as_ptr(), first, num, base, layouts, rows, row_sizes, total);
+            }
+        }
     }
 }
 

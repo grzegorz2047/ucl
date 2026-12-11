@@ -51,6 +51,197 @@ pub(super) fn enabled() -> bool {
 thread_local! {
     static TEST_LAZY_BACKING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ZERO_CLEAR_SKIP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_NATIVE_DEPTH_UAV_ENV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_NATIVE_DEPTH_UAV_CAP: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestNativeDepthUavGuard {
+    prev_env: Option<bool>,
+    prev_cap: Option<(bool, bool)>,
+}
+
+#[cfg(test)]
+impl TestNativeDepthUavGuard {
+    pub(super) fn set(env_enabled: bool, uav_of_depth_stencil: bool, d32s8_interleaved: bool) -> Self {
+        let prev_env = TEST_NATIVE_DEPTH_UAV_ENV.with(|c| c.replace(Some(env_enabled)));
+        let prev_cap =
+            TEST_NATIVE_DEPTH_UAV_CAP.with(|c| c.replace(Some((uav_of_depth_stencil, d32s8_interleaved))));
+        Self { prev_env, prev_cap }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestNativeDepthUavGuard {
+    fn drop(&mut self) {
+        TEST_NATIVE_DEPTH_UAV_ENV.with(|c| c.set(self.prev_env));
+        TEST_NATIVE_DEPTH_UAV_CAP.with(|c| c.set(self.prev_cap));
+    }
+}
+
+/// Whether the opt-in Agility SDK 1.621.0 native depth UAV switch (`UCL_NATIVE_DEPTH_UAV=1`) is
+/// requested (default `false` so twin fallback remains the baseline until verified on PC runs).
+pub(super) fn native_depth_uav_env_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_NATIVE_DEPTH_UAV_ENV.with(|c| c.get()) {
+        return ov;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on(std::env::var("UCL_NATIVE_DEPTH_UAV").ok().as_deref(), false))
+}
+
+fn native_depth_uav_caps() -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(ov) = TEST_NATIVE_DEPTH_UAV_CAP.with(|c| c.get()) {
+        return ov;
+    }
+    super::agility_features::cached_capabilities()
+        .map_or((false, false), |c| (c.uav_of_depth_stencil, c.d32s8_interleaved))
+}
+
+/// True ONLY when `UCL_NATIVE_DEPTH_UAV=1` AND the primary adapter/runtime advertises
+/// `D3D12_FEATURE_UAV_OF_DEPTH_STENCIL::UAVOfDepthStencilSupported`.
+pub(super) fn native_depth_uav_active() -> bool {
+    native_depth_uav_env_enabled() && native_depth_uav_caps().0
+}
+
+/// Whether a PC DXGI resource format is eligible for native Agility SDK 1.621.0
+/// `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS` bypass without shader-layout mismatch:
+///
+/// - `DXGI_FORMAT_R32_TYPELESS` (`39`, from console `D32_FLOAT` / `R32_TYPELESS`): single-plane
+///   32-bit depth; supports `R32_FLOAT`, `R32_UINT`, and `R32_SINT` scalar UAVs (`PlaneSlice = 0`).
+/// - `DXGI_FORMAT_R16_TYPELESS` (`53`, from console `D16_UNORM` / `R16_TYPELESS`): single-plane
+///   16-bit depth; supports `R16_UNORM`, `R16_UINT`, `R16_FLOAT`, `R16_SNORM`, `R16_SINT` scalar
+///   UAVs (`PlaneSlice = 0`).
+/// - `DXGI_FORMAT_R32G8X24_TYPELESS` (`19`, `D32S8`): kept on twin fallback! Hardware with
+///   `D32S8Interleaved=true` requires a 64-bit interleaved UAV (`R32G32_UINT`) on plane 0, while
+///   separate-plane hardware exposes stencil via `X32_TYPELESS_G8X24_UINT` (`.y` channel) and
+///   lacks integer depth views (`R32_UINT`), neither of which matches console scalar R32/R8 UAVs.
+/// - `DXGI_FORMAT_R24G8_TYPELESS` (`44`, `D24S8` and widened console `D16S8`): unsupported by
+///   Agility SDK 1.621.0 `UAV_OF_DEPTH_STENCIL` and kept on the twin + `D24Convert` fallback.
+pub(super) const fn native_depth_uav_pc_format_eligible(pc_format: u32) -> bool {
+    matches!(pc_format, 39 | 53)
+}
+
+/// Pure eligibility predicate for keeping `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS` on a PC
+/// texture description (1D/2D/arrays, single-sample, single-plane `R32_TYPELESS`/`R16_TYPELESS`,
+/// no incompatible RT/cross-adapter/simultaneous-access flags).
+pub(super) const fn native_depth_uav_eligible_with(
+    dim: u32,
+    pc_format: u32,
+    samples: u32,
+    pc_flags: u32,
+    env_enabled: bool,
+    uav_of_depth_supported: bool,
+) -> bool {
+    const INCOMPATIBLE: u32 = 0x1 | 0x10 | 0x20; // ALLOW_RENDER_TARGET | ALLOW_CROSS_ADAPTER | ALLOW_SIMULTANEOUS_ACCESS
+    env_enabled
+        && uav_of_depth_supported
+        && matches!(dim, 2 | 3)
+        && samples <= 1
+        && (pc_flags & 6) == 6
+        && (pc_flags & INCOMPATIBLE) == 0
+        && native_depth_uav_pc_format_eligible(pc_format)
+}
+
+/// Runtime eligibility check combining `UCL_NATIVE_DEPTH_UAV`, cached Agility 1.621.0 capability,
+/// and [`native_depth_uav_eligible_with`].
+pub(super) fn native_depth_uav_eligible(dim: u32, pc_format: u32, samples: u32, pc_flags: u32) -> bool {
+    let env = native_depth_uav_env_enabled();
+    if !env {
+        return false;
+    }
+    let (supported, _) = native_depth_uav_caps();
+    native_depth_uav_eligible_with(dim, pc_format, samples, pc_flags, env, supported)
+}
+
+/// Spec-valid concrete UAV `DXGI_FORMAT` for a single-plane native depth+UAV resource (`39`/`40`
+/// -> `R32_FLOAT` default or `R32_UINT`/`R32_SINT`; `53`/`55` -> `R16_UNORM` default or
+/// `R16_UINT`/`R16_FLOAT`/`R16_SNORM`/`R16_SINT`). Returns `None` for non-eligible formats.
+pub(super) const fn native_depth_uav_format(res_format: u32, view_format: u32) -> Option<u32> {
+    match res_format {
+        39 | 40 => Some(match view_format {
+            41 | 42 | 43 => view_format,
+            _ => 41, // DXGI_FORMAT_R32_FLOAT
+        }),
+        53 | 55 => Some(match view_format {
+            54 | 56 | 57 | 58 | 59 => view_format,
+            _ => 56, // DXGI_FORMAT_R16_UNORM
+        }),
+        _ => None,
+    }
+}
+
+/// Build the spec-valid `D3D12_UNORDERED_ACCESS_VIEW_DESC` (concrete UAV format and
+/// `PlaneSlice = 0`) for a native single-plane depth+UAV resource.
+fn native_depth_uav_view(
+    rd: &D3D12_RESOURCE_DESC,
+    view: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    if rd.SampleDesc.Count > 1 {
+        return None;
+    }
+    let fmt = native_depth_uav_format(rd.Format.0 as u32, view.map_or(0, |v| v.Format.0 as u32))?;
+    let mut out = match view {
+        Some(v) => {
+            let valid_dim = match rd.Dimension {
+                D3D12_RESOURCE_DIMENSION_TEXTURE1D => matches!(
+                    v.ViewDimension,
+                    D3D12_UAV_DIMENSION_TEXTURE1D | D3D12_UAV_DIMENSION_TEXTURE1DARRAY
+                ),
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D => matches!(
+                    v.ViewDimension,
+                    D3D12_UAV_DIMENSION_TEXTURE2D | D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+                ),
+                _ => false,
+            };
+            if !valid_dim {
+                return None;
+            }
+            *v
+        }
+        None => match rd.Dimension {
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D if rd.DepthOrArraySize > 1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: rd.DepthOrArraySize as u32,
+                    },
+                },
+                ..Default::default()
+            },
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if rd.DepthOrArraySize > 1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: rd.DepthOrArraySize as u32,
+                        PlaneSlice: 0,
+                    },
+                },
+                ..Default::default()
+            },
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            },
+            _ => return None,
+        },
+    };
+    out.Format = DXGI_FORMAT(fmt as i32);
+    match out.ViewDimension {
+        D3D12_UAV_DIMENSION_TEXTURE2D => out.Anonymous.Texture2D.PlaneSlice = 0,
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => out.Anonymous.Texture2DArray.PlaneSlice = 0,
+        _ => {}
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -291,14 +482,24 @@ struct Dsv {
 static CELLS: Mutex<Option<HashMap<Key, Arc<Cell>>>> = Mutex::new(None);
 /// Registered objects by their address.
 static OBJECTS: Sharded<Object> = Sharded::new();
+/// Live depth+UAV resources created natively with `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`
+/// under Agility SDK 1.621.0 (`UCL_NATIVE_DEPTH_UAV=1`), bypassing twin allocation and `PARK`.
+static NATIVE_RES: Sharded<u8> = Sharded::new();
 /// Live backed twin resources (`ID3D12Resource::as_raw()`) so diagnostic probes know their
 /// D3D12 state (`UNORDERED_ACCESS`, since UCL-owned twins never pass through title barriers).
 static TWIN_RES: Sharded<u8> = Sharded::new();
 /// DSV handles that name a registered object.
 static DSVS: Sharded<Dsv> = Sharded::new();
-/// The gates: entries in OBJECTS and DSVS.
+/// The gates: entries in OBJECTS, NATIVE_RES, and DSVS.
 static REGISTERED: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_REGISTERED: AtomicUsize = AtomicUsize::new(0);
 static DSV_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// Native depth+UAV counters: resources created natively, UAV views created directly on native
+/// depth resources, and transparent creation retries where `ALLOW_UNORDERED_ACCESS` was stripped
+/// back to the twin path after driver/runtime rejection.
+static NATIVE_DEPTH_UAV_RESOURCES: AtomicU64 = AtomicU64::new(0);
+static NATIVE_DEPTH_UAV_VIEWS: AtomicU64 = AtomicU64::new(0);
+static NATIVE_DEPTH_UAV_FALLBACK_RETRIES: AtomicU64 = AtomicU64::new(0);
 /// Twins alive.
 static TWINS: AtomicUsize = AtomicUsize::new(0);
 /// Twins made, UAVs made on a twin, UAVs of depth buffers left null views.
@@ -339,6 +540,109 @@ fn u32_at(x: &[u8; 0x38], o: usize) -> u32 {
     u32::from_le_bytes(x[o..o + 4].try_into().unwrap())
 }
 
+/// Telemetry snapshot for the Agility SDK 1.621.0 native depth UAV path (`UCL_NATIVE_DEPTH_UAV=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct NativeDepthUavStats {
+    pub resources: u64,
+    pub live_resources: usize,
+    pub views: u64,
+    pub fallback_retries: u64,
+}
+
+/// Snapshot of native depth UAV counters.
+pub(super) fn native_depth_uav_stats() -> NativeDepthUavStats {
+    NativeDepthUavStats {
+        resources: NATIVE_DEPTH_UAV_RESOURCES.load(Ordering::Acquire),
+        live_resources: NATIVE_REGISTERED.load(Ordering::Acquire),
+        views: NATIVE_DEPTH_UAV_VIEWS.load(Ordering::Acquire),
+        fallback_retries: NATIVE_DEPTH_UAV_FALLBACK_RETRIES.load(Ordering::Acquire),
+    }
+}
+
+/// Record a transparent fallback retry where a native `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`
+/// creation failed and UCL stripped `ALLOW_UNORDERED_ACCESS` to retry on the twin path.
+pub(super) fn record_native_fallback_retry() {
+    let n = NATIVE_DEPTH_UAV_FALLBACK_RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        crate::xlog_warn!(
+            "D3D12.X: native depth UAV creation rejected by driver/runtime – stripped ALLOW_UNORDERED_ACCESS and retried on twin fallback ({n} fallback retries so far)"
+        );
+    }
+}
+
+/// Log a concise shutdown telemetry summary when `UCL_NATIVE_DEPTH_UAV=1` is active (or any native
+/// depth UAV activity occurred).
+pub(super) fn log_native_shutdown_summary() {
+    let s = native_depth_uav_stats();
+    if native_depth_uav_env_enabled() || s.resources > 0 || s.views > 0 || s.fallback_retries > 0 {
+        crate::xlog_info!(
+            "D3D12.X: native depth UAV shutdown summary: active={}, resources={} (live {}), views={}, fallback_retries={}",
+            native_depth_uav_active(),
+            s.resources,
+            s.live_resources,
+            s.views,
+            s.fallback_retries,
+        );
+    }
+}
+
+fn forget_native_only(res: usize) {
+    if NATIVE_REGISTERED.load(Ordering::Relaxed) != 0 && NATIVE_RES.remove(res).is_some() {
+        NATIVE_REGISTERED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn forget_twin_only(res: usize) {
+    if REGISTERED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(o) = OBJECTS.remove(res) else { return };
+    REGISTERED.fetch_sub(1, Ordering::Relaxed);
+    let gone = CELLS.lock().unwrap().as_mut().map(|cells| leave(cells, &o.cell));
+    drop(gone);
+    sweep_retained();
+}
+
+fn note_native_created(res: usize) {
+    // Keep `OBJECTS` and `NATIVE_RES` strictly disjoint on pointer reuse.
+    forget_twin_only(res);
+    if NATIVE_RES.insert(res, 1).is_none() {
+        NATIVE_REGISTERED.fetch_add(1, Ordering::Relaxed);
+    }
+    let n = NATIVE_DEPTH_UAV_RESOURCES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || (n >= 8 && n.is_power_of_two()) {
+        let s = native_depth_uav_stats();
+        crate::xlog_info!(
+            "D3D12.X: native depth UAV milestone: resources={} (live {}), views={}, fallback_retries={}",
+            s.resources,
+            s.live_resources,
+            s.views,
+            s.fallback_retries,
+        );
+    }
+}
+
+/// Like [`note_created`], also inspecting the actual PC resource description `pc_desc` that
+/// succeeded: when `pc_desc` kept `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`, records `res`
+/// as a native Agility 1.621.0 depth+UAV resource (bypassing twin tracking and `PARK` barriers);
+/// otherwise registers `res` on the standard twin path.
+pub(super) fn note_created_with_pc(
+    res: *mut c_void,
+    console_desc: &[u8; 0x38],
+    pc_desc: &[u8; 0x38],
+    va: Option<usize>,
+    pc_state: u32,
+) {
+    if res.is_null() {
+        return;
+    }
+    if (u32_at(pc_desc, 0x30) & 6) == 6 {
+        note_native_created(res as usize);
+        return;
+    }
+    note_created(res, console_desc, va, pc_state);
+}
+
 /// The PC object `res` was made for the console description `console_desc` in PC state
 /// `pc_state` (the state of the call that succeeded), at the title address `va` (None: memory of
 /// its own). Kept when it is a single-sample 2D depth buffer with unordered access.
@@ -361,6 +665,7 @@ fn register(res: usize, x: &[u8; 0x38], at: Option<usize>, pc_state: u32) -> boo
     if !of_interest(x) {
         return false;
     }
+    forget_native_only(res);
     let format = u32_at(&super::device_x::pc_resource_desc(x), 0x20);
     let key = Key {
         at: at.unwrap_or(res),
@@ -445,18 +750,14 @@ fn leave(cells: &mut HashMap<Key, Arc<Cell>>, cell: &Arc<Cell>) -> [Option<Twin>
 
 /// The last reference of `res` goes (`real::res_release`).
 pub(super) fn forget(res: usize) {
-    if REGISTERED.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let Some(o) = OBJECTS.remove(res) else { return };
-    REGISTERED.fetch_sub(1, Ordering::Relaxed);
-    let gone = CELLS.lock().unwrap().as_mut().map(|cells| leave(cells, &o.cell));
-    drop(gone);
-    sweep_retained();
+    forget_native_only(res);
+    forget_twin_only(res);
 }
 
 /// What a UAV of a resource is made on (`resolve_uav`).
 pub(super) enum Resolve {
+    /// native Agility 1.621.0 depth+UAV resource and its spec-valid UAV view (no twin allocated)
+    Native(*mut c_void, D3D12_UNORDERED_ACCESS_VIEW_DESC),
     /// the twin, and the view of it
     Twin(*mut c_void, D3D12_UNORDERED_ACCESS_VIEW_DESC),
     /// a depth buffer whose UAV stays a null view, and why
@@ -466,12 +767,23 @@ pub(super) enum Resolve {
 }
 
 /// CreateUnorderedAccessView of `res` (description `rd`) with the title's view `view` as it came:
-/// a UAV of the stencil plane of a kept two-plane depth buffer, or of the depth plane of a kept
-/// D32, D16 or D32S8 one, is made on the plane's twin (made now when there is none yet).
+/// - a native depth+UAV resource (`ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`) resolves
+///   directly to itself with a spec-valid concrete UAV format and `PlaneSlice = 0` (no twin);
+/// - a kept depth-only resource (`ALLOW_DEPTH_STENCIL` without `ALLOW_UNORDERED_ACCESS`) resolves
+///   to its plane's twin (made now when there is none yet).
 pub(super) unsafe fn resolve_uav(dev: *mut c_void, res: *mut c_void, rd: Option<&D3D12_RESOURCE_DESC>, view: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Resolve {
-    let Some(rd) = rd.filter(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0) else {
+    let Some(rd) = rd.filter(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0) else {
         return Resolve::NotOurs;
     };
+    if rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        return match native_depth_uav_view(rd, view) {
+            Some(native_view) => {
+                NATIVE_DEPTH_UAV_VIEWS.fetch_add(1, Ordering::Relaxed);
+                Resolve::Native(res, native_view)
+            }
+            None => Resolve::Null("unsupported native depth UAV resource or view dimension"),
+        };
+    }
     if !enabled() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -1676,6 +1988,12 @@ fn plane_view(view: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, array: u16) -> D3
 /// Whether `res` is kept (`barrier_groups`: its way into UNORDERED_ACCESS is `plan_barriers`'s).
 pub(super) fn kept(res: usize) -> bool {
     any_kept() && OBJECTS.contains(res)
+}
+
+/// (tests) Whether `res` is tracked as a live native Agility 1.621.0 depth+UAV resource.
+#[cfg(test)]
+pub(super) fn is_native(res: usize) -> bool {
+    NATIVE_REGISTERED.load(Ordering::Relaxed) != 0 && NATIVE_RES.contains(res)
 }
 
 /// (tests) The state line L2 gives for the buffer `res` is in, and whether that buffer has a

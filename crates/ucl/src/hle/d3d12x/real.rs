@@ -1645,9 +1645,10 @@ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, pro
     }
     // not placed in unified memory (e.g. its coherent window kept for readback heaps): a PC
     // resource of the PC's description – the console's flag bits (0x1000000, 0x300000 …) and
-    // alignments made the PC refuse game B's 3264x1836 scene targets (E_INVALIDARG, a crash)
-    let pc_full = (console_desc != 0 && crate::gpu::shader::readable(console_desc, 0x38))
-        .then(|| super::device_x::pc_resource_desc_for_device(this, &(console_desc as *const [u8; 0x38]).read_unaligned()));
+    // alignments made the PC refuse some scene targets (E_INVALIDARG)
+    let orig_x = (console_desc != 0 && crate::gpu::shader::readable(console_desc, 0x38))
+        .then(|| (console_desc as *const [u8; 0x38]).read_unaligned());
+    let mut pc_full = orig_x.as_ref().map(|x| super::device_x::pc_resource_desc_for_device(this, x));
     let desc = pc_full.as_ref().map_or(desc, |d| d.as_ptr() as usize);
     let mut clear_buf = [0u8; 24];
     let clear = match pc_full.as_ref() {
@@ -1656,21 +1657,36 @@ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, pro
     } as usize;
     // console-only state bits (e.g. 0x100000 on a display target) are not the PC's; a resource
     // the PC description took ALLOW_UNORDERED_ACCESS from does not start as a UAV
-    let st = pc_full.as_ref().map_or(state as u32 & PC_RESOURCE_STATES, |d| {
-        let orig_flags = u32::from_le_bytes((console_desc as *const [u8; 0x38]).read_unaligned()[0x30..0x34].try_into().unwrap());
-        let pc_flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
-        super::device_x::pc_initial_state_for_desc(orig_flags, pc_flags, state as u32)
-    });
-    let hr = match pc_full.as_ref() {
+    let mut st = match (&orig_x, &pc_full) {
+        (Some(x), Some(d)) => {
+            let orig_flags = u32::from_le_bytes(x[0x30..0x34].try_into().unwrap());
+            let pc_flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+            super::device_x::pc_initial_state_for_desc(orig_flags, pc_flags, state as u32)
+        }
+        _ => state as u32 & PC_RESOURCE_STATES,
+    };
+    let mut hr = match pc_full.as_ref() {
         Some(d) => dev_create_committed_resource_maybe_tight(this, props, flags, d, st as usize, clear, riid, ppv),
         None => dev_create_committed_resource(this, props, flags, desc, st as usize, clear, riid, ppv),
     };
+    if !ppv.is_null() && (hr < 0 || (*ppv).is_null()) {
+        if let (Some(x), Some(d)) = (orig_x.as_ref(), pc_full.as_mut()) {
+            let pc_flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+            if (pc_flags & 6) == 6 {
+                super::depth_uav::record_native_fallback_retry();
+                let fb_flags = pc_flags & !4;
+                d[0x30..0x34].copy_from_slice(&fb_flags.to_le_bytes());
+                let orig_flags = u32::from_le_bytes(x[0x30..0x34].try_into().unwrap());
+                st = super::device_x::pc_initial_state_for_desc(orig_flags, fb_flags, state as u32);
+                hr = dev_create_committed_resource_maybe_tight(this, props, flags, d, st as usize, clear, riid, ppv);
+            }
+        }
+    }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
-        if let Some(d) = pc_full.as_ref() {
-            let x = (console_desc as *const [u8; 0x38]).read_unaligned();
-            super::device_x::note_promoted_srgb_from_descs(*ppv as usize, &x, d);
-            super::depth_uav::note_created(*ppv, &x, None, st);
-            super::lut3d::created("CreateCommittedResource (a PC resource: not in the title's memory)", *ppv, Some(&x), None, false, st);
+        if let (Some(x), Some(d)) = (orig_x.as_ref(), pc_full.as_ref()) {
+            super::device_x::note_promoted_srgb_from_descs(*ppv as usize, x, d);
+            super::depth_uav::note_created_with_pc(*ppv, x, d, None, st);
+            super::lut3d::created("CreateCommittedResource (a PC resource: not in the title's memory)", *ppv, Some(x), None, false, st);
         }
     }
     if hr < 0 {
@@ -2283,29 +2299,58 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
     if let Some(hr) = own_memory_if_larger_on_the_pc(this, heap, offset, desc, state, clear, riid, ppv) {
         return hr;
     }
-    let hr = dev_create_placed_resource(this, heap, offset, desc, state, clear, riid, ppv);
-    if hr >= 0 || desc == 0 || !crate::gpu::shader::readable(desc, 0x38) {
-        return hr;
-    }
+    // Depth+UAV textures always route through `pc_resource_desc_for_device` so Agility 1.621.0
+    // never accepts a raw typed or dual-plane `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`
+    // texture bypassing typeless conversion, `UCL_NATIVE_DEPTH_UAV` gating, or `depth_uav` tracking.
+    let raw_is_depth_uav_tex = desc != 0
+        && crate::gpu::shader::readable(desc, 0x38)
+        && {
+            let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
+            let dim = u32::from_le_bytes(x[0..4].try_into().unwrap());
+            let flags = u32::from_le_bytes(x[0x30..0x34].try_into().unwrap());
+            dim != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 && (flags & 6) == 6
+        };
+    let hr = if raw_is_depth_uav_tex {
+        E_INVALIDARG
+    } else {
+        let hr = dev_create_placed_resource(this, heap, offset, desc, state, clear, riid, ppv);
+        if hr >= 0 || desc == 0 || !crate::gpu::shader::readable(desc, 0x38) {
+            return hr;
+        }
+        hr
+    };
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
-    let d = super::device_x::pc_resource_desc(&x);
-    let st = super::device_x::pc_initial_state(u32::from_le_bytes(x[0x30..0x34].try_into().unwrap()), state as u32);
+    let orig_flags = u32::from_le_bytes(x[0x30..0x34].try_into().unwrap());
+    let mut d = super::device_x::pc_resource_desc_for_device(this, &x);
+    let mut pc_flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+    let mut st = super::device_x::pc_initial_state_for_desc(orig_flags, pc_flags, state as u32);
     let mut clear_buf2 = [0u8; 24];
     let clear_d = super::device_x::pc_clear_for_desc(clear as *const c_void, u32::from_le_bytes(d[0x20..0x24].try_into().unwrap()), &mut clear_buf2) as usize;
-    let hr2 = dev_create_placed_resource(this, heap, offset, d.as_ptr() as usize, st as usize, clear_d, riid, ppv);
+    let is_texture = u32::from_le_bytes(x[0..4].try_into().unwrap()) != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
     let heap_desc = pc_heap_desc(heap);
-    let pc_size = pc_allocation_size(this, &d);
+    let mut hr2 = dev_create_placed_resource(this, heap, offset, d.as_ptr() as usize, st as usize, clear_d, riid, ppv);
     // A texture the title placed by the console's size (`get_resource_allocation_info_x`
     // answers with XG's) can be larger on the PC and run past the end of its heap, which the
-    // PC refuses – game A then ended (0xC0000409). It gets memory of its own, of the
-    // heap's kind; the console's aliasing of that one placement is lost.
-    let is_texture = u32::from_le_bytes(x[0..4].try_into().unwrap()) != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
-    let hr3 = match heap_desc {
+    // PC refuses. It gets memory of its own, of the heap's kind; the console's aliasing of
+    // that one placement is lost.
+    let mut hr3 = match heap_desc {
         Some(h) if hr2 < 0 && is_texture => Some(dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, st as usize, clear_d, riid, ppv)),
         _ => None,
     };
+    if is_texture && (pc_flags & 6) == 6 && !ppv.is_null() && (hr3.unwrap_or(hr2) < 0 || (*ppv).is_null()) {
+        super::depth_uav::record_native_fallback_retry();
+        pc_flags &= !4;
+        d[0x30..0x34].copy_from_slice(&pc_flags.to_le_bytes());
+        st = super::device_x::pc_initial_state_for_desc(orig_flags, pc_flags, state as u32);
+        hr2 = dev_create_placed_resource(this, heap, offset, d.as_ptr() as usize, st as usize, clear_d, riid, ppv);
+        hr3 = match heap_desc {
+            Some(h) if hr2 < 0 => Some(dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, st as usize, clear_d, riid, ppv)),
+            _ => None,
+        };
+    }
+    let pc_size = pc_allocation_size(this, &d);
     static N: AtomicU64 = AtomicU64::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+    if !raw_is_depth_uav_tex && N.fetch_add(1, Ordering::Relaxed) < 8 {
         let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
         let sizes = format!(
             "heap {:#x} bytes, PC size {:#x}{}",
@@ -2322,7 +2367,7 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
     let hr = hr3.unwrap_or(hr2);
     if hr >= 0 && is_texture && !ppv.is_null() && !(*ppv).is_null() {
         super::device_x::note_promoted_srgb_from_descs(*ppv as usize, &x, &d);
-        super::depth_uav::note_created(*ppv, &x, None, st);
+        super::depth_uav::note_created_with_pc(*ppv, &x, &d, None, st);
     }
     hr
 }
@@ -2344,13 +2389,23 @@ unsafe fn own_memory_if_larger_on_the_pc(this: *mut c_void, heap: usize, offset:
         return None;
     }
     let console = crate::hle::xg::Texture::new(&x).ok()?.size();
-    let d = super::device_x::pc_resource_desc(&x);
-    let pc = pc_allocation_size(this, &d);
+    let mut d = super::device_x::pc_resource_desc_for_device(this, &x);
+    let mut pc = pc_allocation_size(this, &d);
+    if pc == u64::MAX {
+        let f = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+        if (f & 6) == 6 {
+            super::depth_uav::record_native_fallback_retry();
+            d[0x30..0x34].copy_from_slice(&(f & !4).to_le_bytes());
+            pc = pc_allocation_size(this, &d);
+        }
+    }
     if console == u64::MAX || pc == u64::MAX || pc <= console {
         return None;
     }
     let h = pc_heap_desc(heap)?;
-    let st = super::device_x::pc_initial_state(u32::from_le_bytes(x[0x30..0x34].try_into().unwrap()), state as u32);
+    let orig_flags = u32::from_le_bytes(x[0x30..0x34].try_into().unwrap());
+    let mut pc_flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+    let mut st = super::device_x::pc_initial_state_for_desc(orig_flags, pc_flags, state as u32);
     let mut clear_buf = [0u8; 24];
     let clear = super::device_x::pc_clear_for_desc(clear as *const c_void, u32::from_le_bytes(d[0x20..0x24].try_into().unwrap()), &mut clear_buf) as usize;
     let mut hr = dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, st as usize, clear, riid, ppv);
@@ -2361,9 +2416,21 @@ unsafe fn own_memory_if_larger_on_the_pc(this: *mut c_void, heap: usize, offset:
         hr = dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, 0, clear, riid, ppv);
         made_in = 0;
     }
+    if !ppv.is_null() && (hr < 0 || (*ppv).is_null()) && (pc_flags & 6) == 6 {
+        super::depth_uav::record_native_fallback_retry();
+        pc_flags &= !4;
+        d[0x30..0x34].copy_from_slice(&pc_flags.to_le_bytes());
+        st = super::device_x::pc_initial_state_for_desc(orig_flags, pc_flags, state as u32);
+        hr = dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, st as usize, clear, riid, ppv);
+        made_in = st;
+        if hr < 0 && st != 0 {
+            hr = dev_create_committed_resource_maybe_tight(this, &h.Properties as *const _ as usize, 0, &d, 0, clear, riid, ppv);
+            made_in = 0;
+        }
+    }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         super::device_x::note_promoted_srgb_from_descs(*ppv as usize, &x, &d);
-        super::depth_uav::note_created(*ppv, &x, None, made_in);
+        super::depth_uav::note_created_with_pc(*ppv, &x, &d, None, made_in);
     }
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -2761,6 +2828,7 @@ pub fn end_title(code: u32) -> ! {
             crate::eh::end_process_now(code as i32);
         });
         let watchdog = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(0);
+        super::depth_uav::log_native_shutdown_summary();
         crate::log::flush();
         // the title's threads stop first: with its fences at the maximum a running title thinks
         // the GPU is done and resets command allocators the GPU still runs (game B: a device

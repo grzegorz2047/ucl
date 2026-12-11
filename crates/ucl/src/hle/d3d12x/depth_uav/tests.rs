@@ -103,7 +103,7 @@ fn the_switch_decides_whether_a_buffer_is_kept_and_its_uavs_redirected() {
     // (no device: with the switch on the twin cannot be made, it is never a twin here)
     let why = match unsafe { resolve_uav(std::ptr::null_mut(), res as *mut c_void, Some(&rd), Some(&uav2d(DXGI_FORMAT_X24_TYPELESS_G8_UINT, 1))) } {
         Resolve::Null(why) => Some(why),
-        Resolve::Twin(..) | Resolve::NotOurs => None,
+        Resolve::Native(..) | Resolve::Twin(..) | Resolve::NotOurs => None,
     };
     if enabled() {
         assert_eq!(why, Some("the twin could not be made"));
@@ -294,7 +294,7 @@ fn a_depth_uav_of_any_kept_depth_buffer_asks_for_a_twin() {
         // (no device: with the switch on a twin is asked for and cannot be made)
         let why = match unsafe { resolve_uav(std::ptr::null_mut(), res as *mut c_void, Some(&rd(pc)), Some(&uav2d(view, 0))) } {
             Resolve::Null(why) => Some(why),
-            Resolve::Twin(..) | Resolve::NotOurs => None,
+            Resolve::Native(..) | Resolve::Twin(..) | Resolve::NotOurs => None,
         };
         assert_eq!(why, Some(if enabled() { on } else { "UCL_DEPTH_UAV_TWIN is off" }), "console format {console}");
         forget(res);
@@ -778,4 +778,491 @@ fn gpu_lazy_depth_twin_skips_backing_on_zero_clear_and_backs_on_nonzero_clear() 
 
     forget(res_raw);
     assert_eq!(lazy_backing_bytes_for(dev_key), bytes_before);
+}
+
+#[test]
+fn native_depth_uav_eligibility_enforces_switch_caps_formats_and_msaa() {
+    // Pure predicate matrix: requires env=true AND uav_of_depth=true.
+    assert!(native_depth_uav_eligible_with(3, 39, 1, 6, true, true), "2D R32_TYPELESS DS|UAV");
+    assert!(native_depth_uav_eligible_with(3, 53, 1, 6, true, true), "2D R16_TYPELESS DS|UAV");
+    assert!(native_depth_uav_eligible_with(2, 39, 1, 6, true, true), "1D R32_TYPELESS DS|UAV");
+    assert!(native_depth_uav_eligible_with(2, 53, 0, 6, true, true), "1D R16_TYPELESS DS|UAV (samples=0)");
+    assert!(native_depth_uav_eligible_with(3, 39, 1, 0xE, true, true), "DS|UAV|DENY_SHADER_RESOURCE");
+
+    // Switch off or device capability false -> always rejected (twin fallback).
+    assert!(!native_depth_uav_eligible_with(3, 39, 1, 6, false, true));
+    assert!(!native_depth_uav_eligible_with(3, 39, 1, 6, true, false));
+    assert!(!native_depth_uav_eligible_with(3, 53, 1, 6, false, true));
+    assert!(!native_depth_uav_eligible_with(3, 53, 1, 6, true, false));
+
+    // Dual-plane D32S8 (19) and D24S8 / widened D16S8 (44) must stay on twin fallback.
+    assert!(!native_depth_uav_pc_format_eligible(19));
+    assert!(!native_depth_uav_pc_format_eligible(44));
+    assert!(!native_depth_uav_eligible_with(3, 19, 1, 6, true, true));
+    assert!(!native_depth_uav_eligible_with(3, 44, 1, 6, true, true));
+    // Typed depth formats (40/55) and colour formats (28/41) are not eligible PC resource formats.
+    for fmt in [20u32, 28, 40, 41, 45, 55] {
+        assert!(!native_depth_uav_eligible_with(3, fmt, 1, 6, true, true), "format {fmt}");
+    }
+
+    // MSAA, invalid dimensions, missing DS/UAV bits, and incompatible flags must be rejected.
+    assert!(!native_depth_uav_eligible_with(3, 39, 2, 6, true, true), "2x MSAA");
+    assert!(!native_depth_uav_eligible_with(3, 39, 4, 6, true, true), "4x MSAA");
+    assert!(!native_depth_uav_eligible_with(3, 53, 8, 6, true, true), "8x MSAA");
+    assert!(!native_depth_uav_eligible_with(1, 39, 1, 6, true, true), "buffer");
+    assert!(!native_depth_uav_eligible_with(4, 39, 1, 6, true, true), "3D texture");
+    assert!(!native_depth_uav_eligible_with(3, 39, 1, 2, true, true), "DS only");
+    assert!(!native_depth_uav_eligible_with(3, 39, 1, 4, true, true), "UAV only");
+    assert!(!native_depth_uav_eligible_with(3, 39, 1, 7, true, true), "RT|DS|UAV");
+    assert!(!native_depth_uav_eligible_with(3, 39, 1, 0x16, true, true), "cross-adapter");
+    assert!(!native_depth_uav_eligible_with(3, 39, 1, 0x26, true, true), "simultaneous-access");
+
+    // Thread-local test guard controls `native_depth_uav_active()` and `native_depth_uav_eligible()`.
+    {
+        let _off = TestNativeDepthUavGuard::set(false, true, true);
+        assert!(!native_depth_uav_active());
+        assert!(!native_depth_uav_eligible(3, 39, 1, 6));
+    }
+    {
+        let _no_cap = TestNativeDepthUavGuard::set(true, false, false);
+        assert!(!native_depth_uav_active());
+        assert!(!native_depth_uav_eligible(3, 39, 1, 6));
+    }
+    for interleaved in [false, true] {
+        let _on = TestNativeDepthUavGuard::set(true, true, interleaved);
+        assert!(native_depth_uav_active());
+        assert!(native_depth_uav_eligible(3, 39, 1, 6));
+        assert!(native_depth_uav_eligible(3, 53, 1, 6));
+        assert!(!native_depth_uav_eligible(3, 19, 1, 6), "D32S8 stays on twin fallback (interleaved={interleaved})");
+        assert!(!native_depth_uav_eligible(3, 44, 1, 6), "D24S8 stays on twin fallback");
+    }
+}
+
+#[test]
+fn native_depth_uav_resolve_returns_native_view_without_allocating_twins() {
+    let make_rd = |dim, fmt, array| D3D12_RESOURCE_DESC {
+        Dimension: dim,
+        Width: 128,
+        Height: if dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D { 1 } else { 128 },
+        DepthOrArraySize: array,
+        MipLevels: 1,
+        Format: fmt,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let fake_res = 0x7F10_0000_1000usize as *mut c_void;
+    let twins_before = TWINS.load(Ordering::Relaxed);
+    let views_before = native_depth_uav_stats().views;
+
+    // R32_TYPELESS 2D: default/NULL, D32_FLOAT, R32_FLOAT, R32_UINT, R32_SINT; PlaneSlice forced to 0.
+    let rd32 = make_rd(D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT_R32_TYPELESS, 1);
+    for (view_in, want_fmt) in [
+        (None, DXGI_FORMAT_R32_FLOAT),
+        (Some(uav2d(DXGI_FORMAT_D32_FLOAT, 1)), DXGI_FORMAT_R32_FLOAT),
+        (Some(uav2d(DXGI_FORMAT_UNKNOWN, 0)), DXGI_FORMAT_R32_FLOAT),
+        (Some(uav2d(DXGI_FORMAT_R32_TYPELESS, 0)), DXGI_FORMAT_R32_FLOAT),
+        (Some(uav2d(DXGI_FORMAT_R32_FLOAT, 0)), DXGI_FORMAT_R32_FLOAT),
+        (Some(uav2d(DXGI_FORMAT_R32_UINT, 1)), DXGI_FORMAT_R32_UINT),
+        (Some(uav2d(DXGI_FORMAT_R32_SINT, 0)), DXGI_FORMAT_R32_SINT),
+    ] {
+        match unsafe { resolve_uav(std::ptr::null_mut(), fake_res, Some(&rd32), view_in.as_ref()) } {
+            Resolve::Native(p, v) => {
+                assert_eq!(p, fake_res);
+                assert_eq!(v.Format, want_fmt);
+                assert_eq!(v.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2D);
+                assert_eq!(unsafe { v.Anonymous.Texture2D.PlaneSlice }, 0);
+            }
+            _ => panic!("expected Resolve::Native for R32_TYPELESS view {view_in:?}"),
+        }
+    }
+
+    // R16_TYPELESS 2D array (NULL desc synthesizes Texture2DArray with PlaneSlice=0 and R16_UNORM).
+    let rd16_arr = make_rd(D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT_R16_TYPELESS, 4);
+    match unsafe { resolve_uav(std::ptr::null_mut(), fake_res, Some(&rd16_arr), None) } {
+        Resolve::Native(p, v) => {
+            assert_eq!(p, fake_res);
+            assert_eq!(v.Format, DXGI_FORMAT_R16_UNORM);
+            assert_eq!(v.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+            let a = unsafe { v.Anonymous.Texture2DArray };
+            assert_eq!((a.MipSlice, a.FirstArraySlice, a.ArraySize, a.PlaneSlice), (0, 0, 4, 0));
+        }
+        _ => panic!("expected Resolve::Native for R16_TYPELESS 2D array"),
+    }
+    match unsafe {
+        resolve_uav(
+            std::ptr::null_mut(),
+            fake_res,
+            Some(&rd16_arr),
+            Some(&uav2d_array(DXGI_FORMAT_R16_UINT, 0, 1, 2, 1)),
+        )
+    } {
+        Resolve::Native(p, v) => {
+            assert_eq!(p, fake_res);
+            assert_eq!(v.Format, DXGI_FORMAT_R16_UINT);
+            let a = unsafe { v.Anonymous.Texture2DArray };
+            assert_eq!((a.FirstArraySlice, a.ArraySize, a.PlaneSlice), (1, 2, 0));
+        }
+        _ => panic!("expected Resolve::Native for R16_UINT array view"),
+    }
+
+    // 1D array with NULL desc synthesizes Texture1DArray.
+    let rd1d_arr = make_rd(D3D12_RESOURCE_DIMENSION_TEXTURE1D, DXGI_FORMAT_R32_TYPELESS, 3);
+    match unsafe { resolve_uav(std::ptr::null_mut(), fake_res, Some(&rd1d_arr), None) } {
+        Resolve::Native(p, v) => {
+            assert_eq!(p, fake_res);
+            assert_eq!(v.Format, DXGI_FORMAT_R32_FLOAT);
+            assert_eq!(v.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE1DARRAY);
+            assert_eq!(unsafe { v.Anonymous.Texture1DArray.ArraySize }, 3);
+        }
+        _ => panic!("expected Resolve::Native for R32_TYPELESS 1D array"),
+    }
+
+    // Mismatched 3D view on a 2D native depth resource fails closed to Resolve::Null.
+    let uav3d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+        ..Default::default()
+    };
+    assert!(matches!(
+        unsafe { resolve_uav(std::ptr::null_mut(), fake_res, Some(&rd32), Some(&uav3d)) },
+        Resolve::Null(_)
+    ));
+
+    assert_eq!(TWINS.load(Ordering::Relaxed), twins_before, "native resolve must allocate zero twins");
+    assert!(native_depth_uav_stats().views >= views_before + 10);
+}
+
+#[test]
+fn plan_barriers_preserves_native_depth_uav_without_park_or_twin_copies() {
+    let res_native = 0x7F20_0000_1000usize;
+    let res_twin = 0x7F20_0000_2000usize;
+    let console_d32 = desc(3, 64, 64, 40, 1, 6);
+    let pc_native = desc(3, 64, 64, 39, 1, 6);
+    let pc_twin = desc(3, 64, 64, 39, 1, 2);
+
+    let stats_before = native_depth_uav_stats();
+    note_created_with_pc(res_native as *mut c_void, &console_d32, &pc_native, None, DEPTH_WRITE);
+    assert!(is_native(res_native), "native depth+UAV resource must be tracked as native");
+    assert!(!kept(res_native), "native depth+UAV resource must bypass twin OBJECTS tracking");
+    assert!(native_depth_uav_stats().resources > stats_before.resources);
+
+    let res_twin_via_pc = 0x7F20_0000_3000usize;
+    note_created_with_pc(res_twin_via_pc as *mut c_void, &console_d32, &pc_twin, None, DEPTH_WRITE);
+    assert!(!is_native(res_twin_via_pc), "stripped PC flags must not mark resource native");
+    assert_eq!(kept(res_twin_via_pc), enabled());
+    forget(res_twin_via_pc);
+
+    // Register a separate non-native depth+UAV resource with a twin so `any_kept()` and `any()` are both true.
+    assert!(register(res_twin, &console_d32, None, DEPTH_WRITE));
+    let stand = stand_in();
+    plant_depth_twin(res_twin, &stand);
+    let stand_raw = stand.as_raw() as usize;
+    assert!(kept(res_twin) && !is_native(res_twin));
+
+    // Fast pre-check skips native-only batches while still flagging twin-tracked batches.
+    assert!(!barriers_may_need_plan(&[tr(res_native, ALL, DEPTH_WRITE, UA)]));
+    assert!(barriers_may_need_plan(&[tr(res_twin, ALL, DEPTH_WRITE, UA)]));
+
+    // Mixed batch: native transitions stay verbatim (no PARK, no split stripping, no copies);
+    // twin transitions still redirect to PARK and plan depth copies.
+    let mut split_begin = tr(res_native, ALL, DEPTH_READ, UA);
+    split_begin[1] = BEGIN_ONLY;
+    let mut split_end = tr(res_native, ALL, DEPTH_READ, UA);
+    split_end[1] = END_ONLY;
+    let native_in = tr(res_native, ALL, DEPTH_WRITE, UA);
+    let native_out = tr(res_native, ALL, UA, DEPTH_WRITE);
+    let twin_in = tr(res_twin, ALL, DEPTH_WRITE, UA);
+    let twin_out = tr(res_twin, ALL, UA, DEPTH_READ);
+
+    let mut batch = vec![native_in, twin_in, split_begin, split_end, native_out, twin_out];
+    let mut in_step = Vec::new();
+    let plan = plan_with(&mut batch, true, &mut in_step, &mut |_, o| twin_if_made(o));
+
+    assert_eq!(
+        batch,
+        vec![
+            native_in,
+            tr(res_twin, ALL, DEPTH_WRITE, PARK),
+            split_begin,
+            split_end,
+            native_out,
+            tr(res_twin, ALL, COPY_DEST, DEPTH_READ),
+        ],
+        "native depth+UAV transitions must stay verbatim while twin transitions keep PARK"
+    );
+    assert_eq!(copies(&plan.to_twin), vec![(res_twin, ALL, vec![0], stand_raw)]);
+    assert_eq!(copies(&plan.to_plane), vec![(res_twin, ALL, vec![0], stand_raw)]);
+    assert!(plan.stencil_to_twin.is_empty() && plan.stencil_to_plane.is_empty());
+
+    // ClearUnorderedAccessView on native depth resource goes straight through (`AsIs`).
+    assert!(matches!(
+        clear_target_retained_with_values(res_native, None, Some([1, 0, 0, 0]), false),
+        ClearRetained::AsIs
+    ));
+
+    forget(res_native);
+    forget(res_twin);
+    assert!(!is_native(res_native));
+    assert!(!kept(res_twin));
+}
+
+/// Live GPU verification test for Agility SDK 1.621.0 `D3D12_FEATURE_UAV_OF_DEPTH_STENCIL`:
+/// creates real `R32_TYPELESS` (`D32_FLOAT`) and `R16_TYPELESS` (`D16_UNORM`) depth+UAV textures
+/// on the live adapter, creates DSVs + typed UAVs (`R32_FLOAT`, `R32_UINT`, `R16_UNORM`, `R16_UINT`),
+/// records `DEPTH_WRITE -> UNORDERED_ACCESS -> DEPTH_WRITE` barriers + `ClearDepthStencilView`,
+/// executes on a real `DIRECT` queue, and verifies clean GPU completion (`GetDeviceRemovedReason == Ok`).
+#[test]
+fn gpu_agility_1621_native_depth_uav_live_roundtrip() {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory6,
+    };
+
+    if crate::gpu::agility::loaded().is_none() {
+        return crate::gpu::recomp::runner::skip_test("Agility SDK 1.621.0 not loaded");
+    }
+    let factory: IDXGIFactory6 = match unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+        Ok(f) => f,
+        Err(_) => return crate::gpu::recomp::runner::skip_test("no DXGI factory"),
+    };
+    let list = crate::gpu::adapter::candidates(&factory, &crate::gpu::adapter::Selector::Auto);
+    let crate::gpu::adapter::Device { device, name, .. } =
+        match crate::gpu::adapter::create_device(&factory, &list) {
+            Ok(d) => d,
+            Err(_) => return crate::gpu::recomp::runner::skip_test("no GPU"),
+        };
+
+    let caps = super::super::agility_features::probe_device(&device);
+    if !caps.uav_of_depth_stencil {
+        return crate::gpu::recomp::runner::skip_test("adapter/runtime lacks UAV_OF_DEPTH_STENCIL");
+    }
+    eprintln!(
+        "gpu_agility_1621_native_depth_uav_live_roundtrip: adapter={name:?}, uav_of_depth={}, d32s8_interleaved={}",
+        caps.uav_of_depth_stencil, caps.d32s8_interleaved
+    );
+
+    unsafe {
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .expect("CreateCommandQueue");
+        let alloc: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .expect("CreateCommandAllocator");
+        let cmd: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+            .expect("CreateCommandList");
+
+        let dsv_heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                NumDescriptors: 4,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .expect("DSV heap");
+        let uav_heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 8,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .expect("UAV heap");
+        let dsv_inc = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+        let uav_inc = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let dsv_base = dsv_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let uav_base = uav_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+
+        let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let ds_uav_flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let make_tex_desc = |fmt: DXGI_FORMAT, layout: D3D12_TEXTURE_LAYOUT| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: layout,
+            Flags: ds_uav_flags,
+        };
+
+        let emit_transition = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+            let mut bs = [D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            }];
+            cmd.ResourceBarrier(&bs);
+            std::mem::ManuallyDrop::drop(&mut bs[0].Anonymous.Transition.pResource);
+        };
+        let emit_uav_barrier = |res: &ID3D12Resource| {
+            let mut bs = [D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                    }),
+                },
+            }];
+            cmd.ResourceBarrier(&bs);
+            std::mem::ManuallyDrop::drop(&mut bs[0].Anonymous.UAV.pResource);
+        };
+
+        // 1. Committed R32_TYPELESS (D32_FLOAT) + DSV + R32_FLOAT & R32_UINT UAVs + barrier roundtrip.
+        let desc_r32 = make_tex_desc(DXGI_FORMAT_R32_TYPELESS, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        let mut r32_opt: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc_r32,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                None,
+                &mut r32_opt,
+            )
+            .expect("CreateCommittedResource(R32_TYPELESS, DS|UAV)");
+        let r32 = r32_opt.unwrap();
+        let dsv32 = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } },
+        };
+        let dsv32_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_base };
+        device.CreateDepthStencilView(&r32, Some(&dsv32), dsv32_h);
+        let uav32_f = native_depth_uav_view(&desc_r32, Some(&uav2d(DXGI_FORMAT_R32_FLOAT, 0))).expect("R32_FLOAT UAV desc");
+        let uav32_u = native_depth_uav_view(&desc_r32, Some(&uav2d(DXGI_FORMAT_R32_UINT, 0))).expect("R32_UINT UAV desc");
+        device.CreateUnorderedAccessView(&r32, None, Some(&uav32_f), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: uav_base });
+        device.CreateUnorderedAccessView(&r32, None, Some(&uav32_u), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: uav_base + uav_inc });
+
+        cmd.ClearDepthStencilView(dsv32_h, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+        emit_transition(&r32, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        emit_uav_barrier(&r32);
+        emit_transition(&r32, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+        // 2. Committed R16_TYPELESS (D16_UNORM) + DSV + R16_UNORM & R16_UINT UAVs + barrier roundtrip.
+        let desc_r16 = make_tex_desc(DXGI_FORMAT_R16_TYPELESS, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        let mut r16_opt: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc_r16,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                None,
+                &mut r16_opt,
+            )
+            .expect("CreateCommittedResource(R16_TYPELESS, DS|UAV)");
+        let r16 = r16_opt.unwrap();
+        let dsv16 = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D16_UNORM,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } },
+        };
+        let dsv16_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_base + dsv_inc };
+        device.CreateDepthStencilView(&r16, Some(&dsv16), dsv16_h);
+        let uav16_n = native_depth_uav_view(&desc_r16, Some(&uav2d(DXGI_FORMAT_R16_UNORM, 0))).expect("R16_UNORM UAV desc");
+        let uav16_u = native_depth_uav_view(&desc_r16, Some(&uav2d(DXGI_FORMAT_R16_UINT, 0))).expect("R16_UINT UAV desc");
+        device.CreateUnorderedAccessView(&r16, None, Some(&uav16_n), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: uav_base + 2 * uav_inc });
+        device.CreateUnorderedAccessView(&r16, None, Some(&uav16_u), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: uav_base + 3 * uav_inc });
+
+        cmd.ClearDepthStencilView(dsv16_h, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+        emit_transition(&r16, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        emit_uav_barrier(&r16);
+        emit_transition(&r16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+        // 3. Placed R32_TYPELESS (DS|UAV) in a DEFAULT heap + initial UNORDERED_ACCESS state check.
+        let alloc_info = device.GetResourceAllocationInfo(0, &[desc_r32]);
+        assert!(alloc_info.SizeInBytes != 0 && alloc_info.SizeInBytes != u64::MAX);
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let tier2 = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                &mut opts as *mut _ as *mut c_void,
+                std::mem::size_of_val(&opts) as u32,
+            )
+            .is_ok()
+            && opts.ResourceHeapTier.0 >= 2;
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: alloc_info.SizeInBytes.next_multiple_of(alloc_info.Alignment.max(0x1_0000)),
+            Properties: default_heap,
+            Alignment: alloc_info.Alignment.max(0x1_0000),
+            Flags: if tier2 { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES },
+        };
+        let mut placed_heap: Option<ID3D12Heap> = None;
+        device.CreateHeap(&heap_desc, &mut placed_heap).expect("CreateHeap for placed DS|UAV");
+        let placed_heap = placed_heap.unwrap();
+        let mut placed_r32_opt: Option<ID3D12Resource> = None;
+        device
+            .CreatePlacedResource(
+                &placed_heap,
+                0,
+                &desc_r32,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut placed_r32_opt,
+            )
+            .expect("CreatePlacedResource(R32_TYPELESS, DS|UAV, UNORDERED_ACCESS)");
+        let placed_r32 = placed_r32_opt.unwrap();
+        emit_transition(&placed_r32, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+        // 4. Probe CreateReservedResource(64KB_UNDEFINED_SWIZZLE, R32_TYPELESS, DS|UAV) and D32S8
+        //    (logged for driver matrix verification; UCL keeps D32S8 on twin fallback regardless).
+        let desc_r32_res = make_tex_desc(DXGI_FORMAT_R32_TYPELESS, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE);
+        let mut reserved_r32: Option<ID3D12Resource> = None;
+        let res_hr = device.CreateReservedResource(
+            &desc_r32_res,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            None,
+            &mut reserved_r32,
+        );
+        let desc_d32s8 = make_tex_desc(DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        let mut d32s8_res: Option<ID3D12Resource> = None;
+        let d32s8_hr = device.CreateCommittedResource(
+            &default_heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc_d32s8,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            None,
+            &mut d32s8_res,
+        );
+        eprintln!(
+            "  probes: reserved_r32_ds_uav={:?}, committed_d32s8_ds_uav={:?} (d32s8_interleaved={}, ucl_eligible={})",
+            res_hr.is_ok(),
+            d32s8_hr.is_ok(),
+            caps.d32s8_interleaved,
+            native_depth_uav_pc_format_eligible(19),
+        );
+        assert!(!native_depth_uav_pc_format_eligible(19), "D32S8 must remain on twin fallback");
+
+        // Close, execute on the live DIRECT queue, wait on fence, and assert device stayed healthy.
+        cmd.Close().expect("CommandList::Close");
+        let cl: ID3D12CommandList = cmd.cast().expect("cast ID3D12CommandList");
+        queue.ExecuteCommandLists(&[Some(cl)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+        queue.Signal(&fence, 1).expect("Queue::Signal");
+        crate::gpu::fence::wait(&fence, 1, &device, None, 5000).expect("GPU fence wait");
+        device.GetDeviceRemovedReason().expect("device must remain healthy after native depth UAV roundtrip");
+
+        drop(d32s8_res);
+        drop(reserved_r32);
+        drop(placed_r32);
+        drop(placed_heap);
+        drop(r16);
+        drop(r32);
+    }
 }

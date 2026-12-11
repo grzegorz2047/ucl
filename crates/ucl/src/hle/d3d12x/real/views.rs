@@ -524,8 +524,16 @@ unsafe fn dev_create_uav_checked_inner(
             let mut patched = desc.as_ref().copied();
             let raw_fmt = patched.as_ref().map_or(0, |d| d.Format.0 as u32);
             let res_fmt = rd.Format.0 as u32;
-            let mapped_fmt = super::super::device_x::pc_uav_linear_format(if raw_fmt == 0 { res_fmt } else { raw_fmt });
-            let eff_fmt = super::super::device_x::pc_shader_view_format(res_fmt, mapped_fmt);
+            let is_depth = rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+            let eff_fmt = if is_depth {
+                super::super::depth_uav::native_depth_uav_format(res_fmt, raw_fmt).unwrap_or_else(|| {
+                    let mapped_fmt = super::super::device_x::pc_uav_linear_format(if raw_fmt == 0 { res_fmt } else { raw_fmt });
+                    super::super::device_x::pc_shader_view_format(res_fmt, mapped_fmt)
+                })
+            } else {
+                let mapped_fmt = super::super::device_x::pc_uav_linear_format(if raw_fmt == 0 { res_fmt } else { raw_fmt });
+                super::super::device_x::pc_shader_view_format(res_fmt, mapped_fmt)
+            };
             if let Some(c) = patched.as_mut() {
                 if eff_fmt != 0 && (eff_fmt != raw_fmt && (raw_fmt != 0 || eff_fmt != res_fmt)) {
                     c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(eff_fmt as i32);
@@ -1357,9 +1365,23 @@ unsafe fn dev_create_uav_inner(
         view_at::pin_resource(res as usize, view_at::PinFlags::UAV);
     }
     let rd_opt = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
-    // a UAV of the stencil plane of a depth buffer with unordered access: a view of its twin
-    // (`depth_uav`), made the way a UAV of a texture with unordered access is
+    // a UAV of a depth buffer with unordered access: native Agility 1.621.0 depth+UAV resources
+    // bind the depth resource directly with a spec-valid concrete UAV format and `PlaneSlice = 0`;
+    // depth-only fallback resources redirect to their plane's twin (`depth_uav`).
+    let mut res = res;
+    let mut counter = counter;
+    let mut native_view: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> = None;
     let null_why = match super::super::depth_uav::resolve_uav(this, res, rd_opt.as_ref(), desc.as_ref()) {
+        super::super::depth_uav::Resolve::Native(native_res, view) => {
+            if !super::super::device_x::pc_typed_uav_supported(this, view.Format.0) {
+                Some("native depth UAV format lacks TYPED_UNORDERED_ACCESS_VIEW")
+            } else {
+                res = native_res;
+                counter = std::ptr::null_mut();
+                native_view = Some(view);
+                None
+            }
+        }
         super::super::depth_uav::Resolve::Twin(twin, view) => {
             if !res.is_null() {
                 view_at::pin_resource(res as usize, view_at::PinFlags::DEPTH_TWIN);
@@ -1371,7 +1393,7 @@ unsafe fn dev_create_uav_inner(
     };
     // the view's format as the PC's for the resource (B5G5R5A1 of a target made R8G8B8A8,
     // `device_x::pc_resource_desc`: an invalid call, the device removed)
-    let mut copy = desc.as_ref().copied();
+    let mut copy = native_view.or_else(|| desc.as_ref().copied());
     let alias_uav_fmt = if !res.is_null() {
         super::super::vram::castable_alias_format(res as usize)
     } else {
@@ -1437,10 +1459,10 @@ unsafe fn dev_create_uav_inner(
             );
         }
     }
-    // a resource without ALLOW_UNORDERED_ACCESS (a console depth buffer that also had it: the PC
-    // refuses the pair, `device_x::pc_resource_desc`): a null view – a UAV of it is an invalid
-    // call, and the device is removed (0x887A0001)
-    let no_uav = rd_opt.is_some_and(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0);
+    // a resource without ALLOW_UNORDERED_ACCESS (or a depth buffer whose view was rejected by
+    // `depth_uav::resolve_uav`): a null view – an invalid UAV removes the device (0x887A0001)
+    let no_uav = null_why.is_some()
+        || rd_opt.is_some_and(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0);
     let null_desc = null_uav_desc(desc.as_ref(), rd_opt.as_ref());
     let pc_res = if !no_uav {
         super::super::vram::materialize_deferred_raw_or_self(res as usize, true, super::super::vram::MaterializeWhy::View) as *mut c_void
@@ -1533,7 +1555,8 @@ unsafe fn dev_create_uav_inner(
     };
     // RDNA images have no SRV / UAV distinction: console shaders may read any image UAV slot
     // (`image_load`, `image_sample_*`, `image_get_resinfo` all index `ResourceDescriptorHeap[slot.index]`).
-    let deny_srv = rd.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0;
+    let deny_srv = rd.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0
+        || (null_why.is_some() && rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0);
     if let Some(srv) = uav_companion_srv(Some(&rd), desc.as_ref(), deny_srv) {
         let srv_res = if deny_srv { std::ptr::null_mut() } else { pc_res };
         let srv_ticket = super::super::console_heap::capture_publish_ticket_for_slot(&slot, srv_res as usize);
