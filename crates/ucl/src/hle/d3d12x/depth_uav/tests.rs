@@ -70,7 +70,7 @@ fn depth_buffers_at_one_title_address_share_a_cell_until_the_last_is_released() 
     let co = cell_of(own).unwrap();
     assert!(!co.key.placed && co.key.at == own && !Arc::ptr_eq(&ca, &co));
 
-    let in_cells = |k: &Key| CELLS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(k));
+    let in_cells = |k: &Key| KEY_STATE.lock().unwrap().as_ref().is_some_and(|s| s.cells.contains_key(k));
     forget(a);
     assert!(in_cells(&ca.key) && ca.inner.lock().unwrap().members == 1, "b still holds it");
     forget(b);
@@ -1265,4 +1265,141 @@ fn gpu_agility_1621_native_depth_uav_live_roundtrip() {
         drop(r16);
         drop(r32);
     }
+}
+
+#[test]
+fn native_depth_uav_format_rejects_typed_depth_resource_formats() {
+    // Only typeless single-plane depth resource formats (39 R32_TYPELESS, 53 R16_TYPELESS) may
+    // bind concrete UAV sibling views; D3D12 forbids typed-to-typed UAV casting from D32_FLOAT (40)
+    // or D16_UNORM (55).
+    assert_eq!(native_depth_uav_format(39, 41), Some(41));
+    assert_eq!(native_depth_uav_format(39, 42), Some(42));
+    assert_eq!(native_depth_uav_format(53, 56), Some(56));
+    assert_eq!(native_depth_uav_format(53, 57), Some(57));
+    assert_eq!(native_depth_uav_format(40, 41), None, "typed D32_FLOAT resource must not cast to R32_FLOAT UAV");
+    assert_eq!(native_depth_uav_format(40, 0), None);
+    assert_eq!(native_depth_uav_format(55, 56), None, "typed D16_UNORM resource must not cast to R16_UNORM UAV");
+    assert_eq!(native_depth_uav_format(55, 0), None);
+
+    let fake_res = 0x7F31_0000_1000usize as *mut c_void;
+    for fmt in [DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D16_UNORM] {
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                unsafe { resolve_uav(std::ptr::null_mut(), fake_res, Some(&rd), None) },
+                Resolve::Null(_)
+            ),
+            "typed depth resource {fmt:?} must resolve to Null rather than invalid typed-to-typed UAV"
+        );
+    }
+}
+
+#[test]
+fn native_depth_uav_placed_key_lookup_by_address_and_twin_suppression() {
+    let _on = TestNativeDepthUavGuard::set(true, true, true);
+    let va_native = 0x5_4100_0000usize;
+    let va_twin = 0x5_4200_0000usize;
+    let r1 = 0x7F32_0000_1000usize;
+    let r1_1d = 0x7F32_0000_2000usize;
+    let r_srv = 0x7F32_0000_3000usize;
+    let r_twin = 0x7F32_0000_4000usize;
+
+    let console_d32_2d = desc(3, 128, 64, 40, 1, 6);
+    let console_r32_2d = desc(3, 128, 64, 39, 1, 6);
+    let pc_native_2d = desc(3, 128, 64, 39, 1, 6);
+    let console_d32_1d = desc(2, 128, 1, 40, 1, 6);
+    let pc_native_1d = desc(2, 128, 1, 39, 1, 6);
+
+    // 1. Live placed native R1 at (va_native, 2D) resolves across both D32_FLOAT and R32_TYPELESS
+    //    console descriptions, and does not collide with a 1D texture at the same VA.
+    note_created_with_pc(r1 as *mut c_void, &console_d32_2d, &pc_native_2d, Some(va_native), DEPTH_WRITE);
+    assert_eq!(find_native_raw_at(va_native, &console_d32_2d), Some(r1));
+    assert_eq!(find_native_raw_at(va_native, &console_r32_2d), Some(r1));
+    assert_eq!(find_native_raw_at(va_native, &console_d32_1d), None, "1D lookup must not hit 2D native resource");
+    assert!(!should_suppress_native_placed(va_native, &console_d32_2d));
+
+    // A 1D native resource at the same VA is tracked under its own dimension key.
+    note_created_with_pc(r1_1d as *mut c_void, &console_d32_1d, &pc_native_1d, Some(va_native), DEPTH_WRITE);
+    assert_eq!(find_native_raw_at(va_native, &console_d32_1d), Some(r1_1d));
+    assert_eq!(find_native_raw_at(va_native, &console_d32_2d), Some(r1));
+
+    // 2. Inside `by_address` (`view_at`): native bypass is suppressed in both `native_depth_uav_eligible`
+    //    and `should_suppress_native_placed`, and registering a `by_address` SRV handle at a VA already
+    //    owned by live native `R1` does NOT open a competing twin `Cell`.
+    let (elig_in_ba, suppress_in_ba, reg_while_native) = by_address(|| {
+        (
+            native_depth_uav_eligible(3, 39, 1, 6),
+            should_suppress_native_placed(va_native, &console_d32_2d),
+            register(r_srv, &console_d32_2d, Some(va_native), 0),
+        )
+    });
+    assert!(!elig_in_ba, "by_address must suppress native_depth_uav_eligible");
+    assert!(suppress_in_ba, "by_address must suppress native placed creation");
+    assert!(!reg_while_native, "must not open a competing twin Cell while a live native owns (va, shape)");
+    assert!(!has_twin_cell(va_native, &console_d32_2d));
+    assert!(native_depth_uav_eligible(3, 39, 1, 6), "by_address guard resets cleanly");
+
+    // Forgetting R1 removes it from both NATIVE_RES and native_by_key.
+    forget(r1);
+    forget(r1_1d);
+    assert_eq!(find_native_raw_at(va_native, &console_d32_2d), None);
+    assert_eq!(find_native_raw_at(va_native, &console_d32_1d), None);
+
+    // 3. When a twin Cell already owns `(va_twin, shape)` (e.g. created by `view_at` before the
+    //    title's `CreatePlacedResourceX`, or after a native fallback), `should_suppress_native_placed`
+    //    returns true and `find_native_raw_at` returns None so same-VA handles stay unified on the twin.
+    assert!(register(r_twin, &console_d32_2d, Some(va_twin), DEPTH_WRITE));
+    assert!(has_twin_cell(va_twin, &console_d32_2d));
+    assert!(should_suppress_native_placed(va_twin, &console_d32_2d));
+    assert_eq!(find_native_raw_at(va_twin, &console_d32_2d), None);
+    forget(r_twin);
+    assert!(!has_twin_cell(va_twin, &console_d32_2d));
+    assert!(!should_suppress_native_placed(va_twin, &console_d32_2d));
+}
+
+#[test]
+fn native_depth_uav_forget_gen_prevents_aba_on_reused_pointer() {
+    let va_aba = 0x5_4300_0000usize;
+    let res_native = 0x7F33_0000_1000usize;
+    let res_twin = 0x7F33_0000_2000usize;
+    let console_d32 = desc(3, 64, 64, 40, 1, 6);
+    let pc_native = desc(3, 64, 64, 39, 1, 6);
+
+    // Native ABA: capture generation for lifetime #1, simulate pointer reuse by lifetime #2,
+    // verify stale `forget_gen(gen1)` leaves lifetime #2 intact while `forget_gen(gen2)` removes it.
+    note_created_with_pc(res_native as *mut c_void, &console_d32, &pc_native, Some(va_aba), DEPTH_WRITE);
+    let gen1 = release_ticket(res_native).expect("ticket for native lifetime #1");
+    note_created_with_pc(res_native as *mut c_void, &console_d32, &pc_native, Some(va_aba), DEPTH_WRITE);
+    let gen2 = release_ticket(res_native).expect("ticket for native lifetime #2");
+    assert!(gen2 > gen1, "generation must advance monotonically");
+
+    forget_gen(res_native, gen1);
+    assert!(is_native(res_native), "stale generation must not erase reused native pointer");
+    assert_eq!(find_native_raw_at(va_aba, &console_d32), Some(res_native));
+
+    forget_gen(res_native, gen2);
+    assert!(!is_native(res_native), "matching generation must remove native entry");
+    assert_eq!(find_native_raw_at(va_aba, &console_d32), None);
+
+    // Twin ABA: same guarantee for `OBJECTS` / `KEY_STATE.cells`.
+    assert!(register(res_twin, &console_d32, Some(va_aba), DEPTH_WRITE));
+    let tgen1 = release_ticket(res_twin).expect("ticket for twin lifetime #1");
+    assert!(register(res_twin, &console_d32, Some(va_aba), DEPTH_WRITE));
+    let tgen2 = release_ticket(res_twin).expect("ticket for twin lifetime #2");
+    assert!(tgen2 > tgen1);
+
+    forget_gen(res_twin, tgen1);
+    assert!(kept(res_twin), "stale generation must not erase reused twin pointer");
+    forget_gen(res_twin, tgen2);
+    assert!(!kept(res_twin), "matching generation must remove twin entry");
 }

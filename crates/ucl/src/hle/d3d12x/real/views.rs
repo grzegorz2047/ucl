@@ -1102,6 +1102,16 @@ pub(super) unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdes
         super::super::view_want::want(super::super::view_want::Path::ViewAt, at, len);
         return super::super::console_heap::write(&slot, &words);
     }
+    if !rdesc.is_null() && va != 0 && crate::gpu::shader::readable(rdesc as usize, 0x38) {
+        let x = view_at_key((rdesc as *const [u8; 0x38]).read_unaligned());
+        if let Some(native_res) = super::super::depth_uav::lease_live_native_at(va as usize, &x) {
+            let r = native_res.as_raw();
+            let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+            dev_create_uav_inner(this, r, std::ptr::null_mut(), &v, cpu, true);
+            drop(native_res);
+            return;
+        }
+    }
     let lease = view_at::resource_at_pinned(this, rdesc, va, view_at::PinFlags::UAV);
     let r = lease.raw();
     #[cfg(test)]

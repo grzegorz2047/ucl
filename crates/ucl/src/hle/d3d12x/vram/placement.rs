@@ -674,21 +674,16 @@ pub(super) unsafe fn bind_overlapping_lazy_sampled(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn place_on_pages(
-    dev: &ID3D12Device,
-    this: *mut c_void,
-    va: usize,
-    desc: &D3D12_RESOURCE_DESC,
-    state: u32,
-    clear: *const c_void,
-    console_bytes: Option<u64>,
-    require_aligned: bool,
-    lazy: bool,
-    riid: *const windows_sys::core::GUID,
-    ppv: *mut *mut c_void,
-) -> Option<HRESULT> {
-    place_on_pages_reason(dev, this, va, desc, state, clear, console_bytes, require_aligned, lazy, riid, ppv).ok()
+/// Whether a `Pages` placement failure on a native Agility 1.621.0 depth+UAV texture
+/// (`ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`) must abort the `Arena` fallback and return
+/// `None` so `create_placed_resource_x` strips `ALLOW_UNORDERED_ACCESS` and retries on
+/// `Backing::Pages` instead of silently demoting to `Backing::Arena` (which breaks page aliasing
+/// and superseding with `Pages`-backed resources at `va`).
+pub(super) const fn should_abort_arena_fallback_for_native_depth_uav(
+    pc_flags: u32,
+    reason: super::super::title_textures::CommittedReason,
+) -> bool {
+    (pc_flags & 6) == 6 && matches!(reason, super::super::title_textures::CommittedReason::CreateReservedFailed)
 }
 
 /// Hold a superseded texture's mapping until work submitted before this call has finished.
@@ -1291,13 +1286,20 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
     });
     let mut budget_refused_pages = false;
     if std::env::var_os("UCL_VRAM_ARENAS").is_none() {
-        if let Some(hr) = place_on_pages(dev, this, raw_va, desc, state, clear, console_bytes, true, false, riid, ppv) {
-            if hr >= 0 {
-                if let Some(bytes) = console_bytes {
-                    within(Part::Sparse, || super::super::sparse::demote_texture_tiles(va, bytes as usize));
+        match place_on_pages_reason(dev, this, raw_va, desc, state, clear, console_bytes, true, false, riid, ppv) {
+            Ok(hr) => {
+                if hr >= 0 {
+                    if let Some(bytes) = console_bytes {
+                        within(Part::Sparse, || super::super::sparse::demote_texture_tiles(va, bytes as usize));
+                    }
+                }
+                return Some(hr);
+            }
+            Err(reason) => {
+                if should_abort_arena_fallback_for_native_depth_uav(desc.Flags.0 as u32, reason) {
+                    return None;
                 }
             }
-            return Some(hr);
         }
         budget_refused_pages = local_budget::take_budget_refused_place();
     }
@@ -1739,6 +1741,40 @@ mod placement_drop_tests {
             drop(res_a);
             sweep_idle_pages_for_test(dev_key);
             queue_submit::release(qraw, || 0);
+        }
+    }
+
+    #[test]
+    fn native_depth_uav_aborts_arena_fallback_only_on_create_reserved_failed() {
+        use crate::hle::d3d12x::title_textures::CommittedReason;
+        assert!(super::should_abort_arena_fallback_for_native_depth_uav(
+            6,
+            CommittedReason::CreateReservedFailed
+        ));
+        assert!(super::should_abort_arena_fallback_for_native_depth_uav(
+            0xE, // DS | UAV | DENY_SHADER_RESOURCE
+            CommittedReason::CreateReservedFailed
+        ));
+        // Non-CreateReservedFailed reasons (misaligned VA, 1D/non-2D, non-tiled format, bind/budget)
+        // still allow normal Arena fallback.
+        for reason in [
+            CommittedReason::Misaligned,
+            CommittedReason::Non2dArray,
+            CommittedReason::NotReservable,
+            CommittedReason::BindFailed,
+            CommittedReason::NoTier2OrArenas,
+        ] {
+            assert!(
+                !super::should_abort_arena_fallback_for_native_depth_uav(6, reason),
+                "unexpected abort for {reason:?}"
+            );
+        }
+        // Non-(DS|UAV) resources (DS-only, RT|UAV, UAV-only) never abort Arena fallback.
+        for flags in [0u32, 1, 2, 4, 5] {
+            assert!(!super::should_abort_arena_fallback_for_native_depth_uav(
+                flags,
+                CommittedReason::CreateReservedFailed
+            ));
         }
     }
 }

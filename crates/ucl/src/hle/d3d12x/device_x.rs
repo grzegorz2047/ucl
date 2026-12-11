@@ -921,6 +921,19 @@ pub fn pc_initial_state_for_desc(orig_flags: u32, pc_flags: u32, state: u32) -> 
     }
 }
 
+/// Strip `ALLOW_UNORDERED_ACCESS` from a native depth+UAV PC resource description `d` and
+/// recompute the PC initial state (`UNORDERED_ACCESS` -> `DEPTH_WRITE`) for twin fallback.
+pub(super) fn strip_native_depth_uav_for_retry(
+    d: &mut [u8; 0x38],
+    orig_flags: u32,
+    raw_state: u32,
+) -> (u32, u32) {
+    let flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()) & !4;
+    d[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+    let state = pc_initial_state_for_desc(orig_flags, flags, raw_state);
+    (flags, state)
+}
+
 /// The PC format of a view, pipeline or clear value in the console's D16_UNORM_S8_UINT family:
 /// D24_UNORM_S8_UINT, R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT (`pc_resource_desc` makes such
 /// resources R24G8_TYPELESS).
@@ -1336,6 +1349,13 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         }
     }
     let mut flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+    if !buffer && (flags & 6) == 6 && super::depth_uav::should_suppress_native_placed(va as usize, &x) {
+        // Either we are inside `view_at` (`by_address`, where minting a second native `DS|UAV`
+        // handle stuck in `COMMON` would diverge from the title's barriers and clears), or a live
+        // twin `Cell` already owns `(va, shape)` — stay unified on the twin fallback path.
+        flags &= !4;
+        d[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+    }
     // console-only state bits are not the PC's; native depth+UAV resources keep UNORDERED_ACCESS
     // when PC flags retain ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS.
     let mut state = if !buffer {
@@ -1391,6 +1411,16 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                     }
                 }
                 budget_refused_place = super::vram::take_budget_refused_place();
+                if (flags & 6) == 6 && !budget_refused_place {
+                    // `vram::place` rejected `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS` (e.g.
+                    // `CreateReservedResource` on `Pages` or `CreatePlacedResource` in an `Arena`).
+                    // Strip `ALLOW_UNORDERED_ACCESS` and retry `vram::place` immediately BEFORE
+                    // falling back to a standalone committed resource so VA aliasing and
+                    // `Backing::Pages` are preserved.
+                    super::depth_uav::record_native_fallback_retry();
+                    (flags, state) = strip_native_depth_uav_for_retry(&mut d, orig_flags, raw_state);
+                    continue;
+                }
                 if budget_refused_place {
                     fallback_bytes_hint = ID3D12Device::from_raw_borrowed(&this)
                         .map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
@@ -1559,9 +1589,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         };
         if !buffer && (hr < 0 || (*ppv).is_null()) && (flags & 6) == 6 {
             super::depth_uav::record_native_fallback_retry();
-            flags &= !4;
-            d[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
-            state = pc_initial_state_for_desc(orig_flags, flags, raw_state);
+            (flags, state) = strip_native_depth_uav_for_retry(&mut d, orig_flags, raw_state);
             continue;
         }
         break (hr, placed_hr, small_hr, committed_reason);

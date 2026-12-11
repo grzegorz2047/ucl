@@ -145,26 +145,29 @@ pub(super) const fn native_depth_uav_eligible_with(
 }
 
 /// Runtime eligibility check combining `UCL_NATIVE_DEPTH_UAV`, cached Agility 1.621.0 capability,
+/// `by_address` suppression (never mint a second `COMMON`-stuck native handle inside `view_at`),
 /// and [`native_depth_uav_eligible_with`].
 pub(super) fn native_depth_uav_eligible(dim: u32, pc_format: u32, samples: u32, pc_flags: u32) -> bool {
     let env = native_depth_uav_env_enabled();
-    if !env {
+    if !env || in_by_address() {
         return false;
     }
     let (supported, _) = native_depth_uav_caps();
     native_depth_uav_eligible_with(dim, pc_format, samples, pc_flags, env, supported)
 }
 
-/// Spec-valid concrete UAV `DXGI_FORMAT` for a single-plane native depth+UAV resource (`39`/`40`
-/// -> `R32_FLOAT` default or `R32_UINT`/`R32_SINT`; `53`/`55` -> `R16_UNORM` default or
-/// `R16_UINT`/`R16_FLOAT`/`R16_SNORM`/`R16_SINT`). Returns `None` for non-eligible formats.
+/// Spec-valid concrete UAV `DXGI_FORMAT` for a single-plane native depth+UAV resource (`39`
+/// `R32_TYPELESS` -> `R32_FLOAT` default or `R32_UINT`/`R32_SINT`; `53` `R16_TYPELESS` ->
+/// `R16_UNORM` default or `R16_UINT`/`R16_FLOAT`/`R16_SNORM`/`R16_SINT`). Typed depth resource
+/// formats (`40` `D32_FLOAT`, `55` `D16_UNORM`) are rejected because D3D12 forbids typed-to-typed
+/// UAV casting. Returns `None` for non-eligible formats.
 pub(super) const fn native_depth_uav_format(res_format: u32, view_format: u32) -> Option<u32> {
     match res_format {
-        39 | 40 => Some(match view_format {
+        39 => Some(match view_format {
             41 | 42 | 43 => view_format,
             _ => 41, // DXGI_FORMAT_R32_FLOAT
         }),
-        53 | 55 => Some(match view_format {
+        53 => Some(match view_format {
             54 | 56 | 57 | 58 | 59 => view_format,
             _ => 56, // DXGI_FORMAT_R16_UNORM
         }),
@@ -378,6 +381,8 @@ fn on(v: Option<&str>, default: bool) -> bool {
 /// What makes objects one buffer: on the PC, objects at one title address share texels.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Key {
+    /// `D3D12_RESOURCE_DIMENSION` (2 = TEXTURE1D, 3 = TEXTURE2D)
+    dim: u32,
     /// `vram::canonical_va` of the title address, or the object's address when it has none
     at: usize,
     /// `at` is a title address
@@ -467,6 +472,23 @@ struct Object {
     cell: Arc<Cell>,
     /// the PC state the object was created in
     state: u32,
+    /// monotonic registration generation for ABA-safe `forget_gen`
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct NativeEntry {
+    /// Placed `(canonical_va, shape)` key when this native depth+UAV resource lives at a title
+    /// address (`None` for committed / heap-placed resources with no title VA).
+    key: Option<Key>,
+    /// monotonic registration generation for ABA-safe `forget_gen`
+    generation: u64,
+}
+
+#[derive(Default)]
+struct KeyState {
+    cells: HashMap<Key, Arc<Cell>>,
+    native_by_key: HashMap<Key, Vec<usize>>,
 }
 
 #[derive(Clone)]
@@ -478,13 +500,25 @@ struct Dsv {
     cell: Weak<Cell>,
 }
 
-/// Every Cell by its key: taken at creation and release only.
-static CELLS: Mutex<Option<HashMap<Key, Arc<Cell>>>> = Mutex::new(None);
+/// Lifetime gate serializing final `Release` of a live native depth+UAV resource against
+/// `lease_live_native_at` (`dev_create_uav_at_x`).
+///
+/// Strict acyclic lock order:
+/// `NATIVE_LIFETIME` -> `KEY_STATE` -> `NATIVE_RES` / `OBJECTS` shard -> `cell.inner`.
+static NATIVE_LIFETIME: Mutex<()> = Mutex::new(());
+/// Every twin `Cell` and placed native depth+UAV handle index by its key: taken at creation,
+/// `view_at` native lookup, and release only.
+static KEY_STATE: Mutex<Option<KeyState>> = Mutex::new(None);
 /// Registered objects by their address.
 static OBJECTS: Sharded<Object> = Sharded::new();
 /// Live depth+UAV resources created natively with `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`
 /// under Agility SDK 1.621.0 (`UCL_NATIVE_DEPTH_UAV=1`), bypassing twin allocation and `PARK`.
-static NATIVE_RES: Sharded<u8> = Sharded::new();
+static NATIVE_RES: Sharded<NativeEntry> = Sharded::new();
+/// Monotonic generation assigned to each `OBJECTS` / `NATIVE_RES` registration for ABA-safe
+/// `forget_gen` on concurrent double-`Release`.
+static ENTRY_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(in crate::hle::d3d12x) type NativeLifetimeGuard = std::sync::MutexGuard<'static, ()>;
 /// Live backed twin resources (`ID3D12Resource::as_raw()`) so diagnostic probes know their
 /// D3D12 state (`UNORDERED_ACCESS`, since UCL-owned twins never pass through title barriers).
 static TWIN_RES: Sharded<u8> = Sharded::new();
@@ -586,29 +620,232 @@ pub(super) fn log_native_shutdown_summary() {
     }
 }
 
-fn forget_native_only(res: usize) {
-    if NATIVE_REGISTERED.load(Ordering::Relaxed) != 0 && NATIVE_RES.remove(res).is_some() {
-        NATIVE_REGISTERED.fetch_sub(1, Ordering::Relaxed);
+fn next_entry_gen() -> u64 {
+    ENTRY_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+fn key_from_console_desc(at: usize, placed: bool, x: &[u8; 0x38], format: u32) -> Key {
+    Key {
+        dim: u32_at(x, 0),
+        at,
+        placed,
+        width: u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()) as u32,
+        height: u32_at(x, 0x18),
+        array: u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
+        mips: u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()),
+        format,
     }
 }
 
-fn forget_twin_only(res: usize) {
-    if REGISTERED.load(Ordering::Relaxed) == 0 {
+/// Canonical placed `(canonical_va(va), shape)` key for a single-sample 1D/2D single-plane
+/// depth+UAV console description (`R32_TYPELESS` / `R16_TYPELESS`), or `None` if `x` is not a
+/// native-eligible depth+UAV texture description.
+fn placed_native_key(va: usize, x: &[u8; 0x38]) -> Option<Key> {
+    if va == 0 {
+        return None;
+    }
+    let dim = u32_at(x, 0);
+    let samples = u32_at(x, 0x24);
+    let flags = u32_at(x, 0x30);
+    if !matches!(dim, 2 | 3) || samples > 1 || (flags & 6) != 6 {
+        return None;
+    }
+    let pc_format = u32_at(&super::device_x::pc_resource_desc(x), 0x20);
+    if !native_depth_uav_pc_format_eligible(pc_format) {
+        return None;
+    }
+    Some(key_from_console_desc(super::vram::canonical_va(va), true, x, pc_format))
+}
+
+fn remove_native_from_key(native_by_key: &mut HashMap<Key, Vec<usize>>, key: Key, res: usize) {
+    if let Some(handles) = native_by_key.get_mut(&key) {
+        handles.retain(|&h| h != res);
+        if handles.is_empty() {
+            native_by_key.remove(&key);
+        }
+    }
+}
+
+/// Serialize final `Release` of a live native depth+UAV resource against `lease_live_native_at`
+/// (`dev_create_uav_at_x`). Single-atomic fast path when no native depth+UAV resources are live.
+pub(in crate::hle::d3d12x) fn lock_native_lifetime(res: usize) -> Option<NativeLifetimeGuard> {
+    if res == 0
+        || NATIVE_REGISTERED.load(Ordering::Acquire) == 0
+        || !NATIVE_RES.contains(res)
+    {
+        return None;
+    }
+    Some(NATIVE_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Capture `res`'s current `depth_uav` registration generation before a non-last `Release` can
+/// race its refcount to zero (`real::res_release`), so [`forget_gen`] will not erase a newly
+/// allocated replacement that reuses `res`'s pointer.
+pub(in crate::hle::d3d12x) fn release_ticket(res: usize) -> Option<u64> {
+    if res == 0 {
+        return None;
+    }
+    if NATIVE_REGISTERED.load(Ordering::Acquire) != 0 {
+        if let Some(g) = NATIVE_RES.read(res, |e| e.generation) {
+            return Some(g);
+        }
+    }
+    if REGISTERED.load(Ordering::Acquire) != 0 {
+        if let Some(g) = OBJECTS.read(res, |o| o.generation) {
+            return Some(g);
+        }
+    }
+    None
+}
+
+fn forget_native_only(res: usize, expected_gen: Option<u64>) {
+    if res == 0 || NATIVE_REGISTERED.load(Ordering::Acquire) == 0 || !NATIVE_RES.contains(res) {
         return;
     }
-    let Some(o) = OBJECTS.remove(res) else { return };
-    REGISTERED.fetch_sub(1, Ordering::Relaxed);
-    let gone = CELLS.lock().unwrap().as_mut().map(|cells| leave(cells, &o.cell));
-    drop(gone);
-    sweep_retained();
+    let mut guard = KEY_STATE.lock().unwrap();
+    let removed = match expected_gen {
+        None => NATIVE_RES.remove(res),
+        Some(g) => {
+            if NATIVE_RES.read(res, |e| e.generation) == Some(g) {
+                NATIVE_RES.remove(res)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(entry) = removed {
+        NATIVE_REGISTERED.fetch_sub(1, Ordering::Release);
+        if let Some(key) = entry.key {
+            if let Some(state) = guard.as_mut() {
+                remove_native_from_key(&mut state.native_by_key, key, res);
+            }
+        }
+    }
 }
 
-fn note_native_created(res: usize) {
-    // Keep `OBJECTS` and `NATIVE_RES` strictly disjoint on pointer reuse.
-    forget_twin_only(res);
-    if NATIVE_RES.insert(res, 1).is_none() {
-        NATIVE_REGISTERED.fetch_add(1, Ordering::Relaxed);
+/// Remove `res` from `NATIVE_RES` and `native_by_key` while `res_release` still holds
+/// `NATIVE_LIFETIME` (preventing `lease_live_native_at` from cloning `res` after refcount 0).
+pub(in crate::hle::d3d12x) fn forget_native_after_release(
+    res: usize,
+    lifetime: Option<&NativeLifetimeGuard>,
+    last: bool,
+    expected_gen: Option<u64>,
+) {
+    if lifetime.is_none() {
+        return;
     }
+    if last {
+        forget_native_only(res, None);
+    } else if let Some(g) = expected_gen {
+        forget_native_only(res, Some(g));
+    }
+}
+
+fn forget_twin_only(res: usize, expected_gen: Option<u64>) {
+    if res == 0 || REGISTERED.load(Ordering::Acquire) == 0 || !OBJECTS.contains(res) {
+        return;
+    }
+    let (was_removed, gone) = {
+        let mut guard = KEY_STATE.lock().unwrap();
+        let removed = match expected_gen {
+            None => OBJECTS.remove(res),
+            Some(g) => {
+                if OBJECTS.read(res, |o| o.generation) == Some(g) {
+                    OBJECTS.remove(res)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(o) = removed {
+            REGISTERED.fetch_sub(1, Ordering::Release);
+            let gone = guard.as_mut().map(|state| leave(&mut state.cells, &o.cell));
+            (true, gone)
+        } else {
+            (false, None)
+        }
+    };
+    drop(gone);
+    if was_removed {
+        sweep_retained();
+    }
+}
+
+/// Whether a live twin `Cell` currently owns `(canonical_va(va), shape)`.
+pub(super) fn has_twin_cell(va: usize, x: &[u8; 0x38]) -> bool {
+    if REGISTERED.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Some(key) = placed_native_key(va, x) else {
+        return false;
+    };
+    KEY_STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.cells.contains_key(&key))
+}
+
+/// Whether a placed depth+UAV creation at `(va, x)` must suppress native `DS|UAV` bypass and stay
+/// on the twin fallback path: true inside `by_address` (`view_at`, where minting a second native
+/// handle stuck in `COMMON` would break barriers and clears) or when a live twin `Cell` already
+/// owns `(va, shape)`.
+pub(super) fn should_suppress_native_placed(va: usize, x: &[u8; 0x38]) -> bool {
+    in_by_address() || has_twin_cell(va, x)
+}
+
+/// Look up a live native depth+UAV handle at `(canonical_va(va), shape)` without cloning COM
+/// references (for pure unit tests using synthetic addresses).
+#[cfg(test)]
+pub(super) fn find_native_raw_at(va: usize, x: &[u8; 0x38]) -> Option<usize> {
+    if NATIVE_REGISTERED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let key = placed_native_key(va, x)?;
+    let guard = KEY_STATE.lock().unwrap();
+    let list = guard.as_ref()?.native_by_key.get(&key)?;
+    list.iter().rev().copied().find(|&raw| NATIVE_RES.contains(raw))
+}
+
+/// Safely lease a strong `ID3D12Resource` reference to an existing live native Agility 1.621.0
+/// depth+UAV resource at `(canonical_va(va), shape)` (`dev_create_uav_at_x`), so the UAV binds
+/// directly to the title's live resource (sharing its barriers and matching `ClearUnorderedAccessView*`).
+/// Serialized with `res_release` via `NATIVE_LIFETIME`.
+pub(super) unsafe fn lease_live_native_at(va: usize, x: &[u8; 0x38]) -> Option<ID3D12Resource> {
+    if NATIVE_REGISTERED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let key = placed_native_key(va, x)?;
+    let _lifetime = NATIVE_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = {
+        let guard = KEY_STATE.lock().unwrap();
+        let list = guard.as_ref()?.native_by_key.get(&key)?;
+        list.iter().rev().copied().find(|&r| NATIVE_RES.contains(r))?
+    };
+    let ptr = raw as *mut c_void;
+    ID3D12Resource::from_raw_borrowed(&ptr).cloned()
+}
+
+fn note_native_created(res: usize, key: Option<Key>) {
+    // Keep `OBJECTS` and `NATIVE_RES` strictly disjoint on pointer reuse.
+    forget_twin_only(res, None);
+    let generation = next_entry_gen();
+    let mut guard = KEY_STATE.lock().unwrap();
+    let state = guard.get_or_insert_with(KeyState::default);
+    if let Some(old) = NATIVE_RES.insert(res, NativeEntry { key, generation }) {
+        if let Some(old_key) = old.key {
+            remove_native_from_key(&mut state.native_by_key, old_key, res);
+        }
+    } else {
+        NATIVE_REGISTERED.fetch_add(1, Ordering::Release);
+    }
+    if let Some(k) = key {
+        let handles = state.native_by_key.entry(k).or_default();
+        if !handles.contains(&res) {
+            handles.push(res);
+        }
+    }
+    drop(guard);
     let n = NATIVE_DEPTH_UAV_RESOURCES.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || (n >= 8 && n.is_power_of_two()) {
         let s = native_depth_uav_stats();
@@ -637,7 +874,11 @@ pub(super) fn note_created_with_pc(
         return;
     }
     if (u32_at(pc_desc, 0x30) & 6) == 6 {
-        note_native_created(res as usize);
+        let pc_format = u32_at(pc_desc, 0x20);
+        let key = va
+            .filter(|&v| v != 0 && native_depth_uav_pc_format_eligible(pc_format))
+            .map(|v| key_from_console_desc(super::vram::canonical_va(v), true, console_desc, pc_format));
+        note_native_created(res as usize, key);
         return;
     }
     note_created(res, console_desc, va, pc_state);
@@ -665,19 +906,22 @@ fn register(res: usize, x: &[u8; 0x38], at: Option<usize>, pc_state: u32) -> boo
     if !of_interest(x) {
         return false;
     }
-    forget_native_only(res);
+    if NATIVE_REGISTERED.load(Ordering::Acquire) != 0 && NATIVE_RES.contains(res) {
+        let _lifetime = NATIVE_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+        forget_native_only(res, None);
+    }
     let format = u32_at(&super::device_x::pc_resource_desc(x), 0x20);
-    let key = Key {
-        at: at.unwrap_or(res),
-        placed: at.is_some(),
-        width: u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()) as u32,
-        height: u32_at(x, 0x18),
-        array: u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
-        mips: u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()),
-        format,
-    };
-    let mut g = CELLS.lock().unwrap();
-    let cells = g.get_or_insert_with(HashMap::new);
+    let key = key_from_console_desc(at.unwrap_or(res), at.is_some(), x, format);
+    let generation = next_entry_gen();
+    let mut g = KEY_STATE.lock().unwrap();
+    let state = g.get_or_insert_with(KeyState::default);
+    // Keep `cells` and `native_by_key` strictly disjoint for placed `(va, shape)` keys so a
+    // `view_at` SRV handle or fallback handle does not open a competing twin `Cell` while a live
+    // native Agility 1.621.0 depth+UAV resource already owns `(va, shape)`.
+    if key.placed && state.native_by_key.contains_key(&key) {
+        return false;
+    }
+    let cells = &mut state.cells;
     let cell = cells
         .entry(key)
         .or_insert_with(|| Arc::new(Cell { key, id: CELL_IDS.fetch_add(1, Ordering::Relaxed), console_format: u32_at(x, 0x20), twinned: AtomicBool::new(false), entered: AtomicBool::new(false), stencil_entered: AtomicBool::new(false), inner: Mutex::new(Inner::default()) }))
@@ -708,9 +952,9 @@ fn register(res: usize, x: &[u8; 0x38], at: Option<usize>, pc_state: u32) -> boo
             );
         }
     }
-    let gone = match OBJECTS.insert(res, Object { cell, state: pc_state }) {
+    let gone = match OBJECTS.insert(res, Object { cell, state: pc_state, generation }) {
         None => {
-            REGISTERED.fetch_add(1, Ordering::Relaxed);
+            REGISTERED.fetch_add(1, Ordering::Release);
             Default::default()
         }
         // (an object UCL did not see released: its membership goes back)
@@ -726,13 +970,23 @@ thread_local! {
     static BY_ADDRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether the current thread is inside [`by_address`] (`view_at::resource_at_pinned`).
+pub(super) fn in_by_address() -> bool {
+    BY_ADDRESS.with(std::cell::Cell::get)
+}
+
 /// `f` makes the object of a view by address (`real::resource_at`): UCL makes it in COMMON, so
 /// its state is not the one the title made the buffer in.
 pub(super) fn by_address<R>(f: impl FnOnce() -> R) -> R {
-    BY_ADDRESS.with(|b| b.set(true));
-    let r = f();
-    BY_ADDRESS.with(|b| b.set(false));
-    r
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BY_ADDRESS.with(|b| b.set(self.0));
+        }
+    }
+    let prev = BY_ADDRESS.with(|b| b.replace(true));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// One object of `cell` is gone; the last one takes the Cell with it, and its twins, which the
@@ -748,10 +1002,31 @@ fn leave(cells: &mut HashMap<Key, Arc<Cell>>, cell: &Arc<Cell>) -> [Option<Twin>
     Default::default()
 }
 
-/// The last reference of `res` goes (`real::res_release`).
+/// The last reference of `res` goes (`real::res_release`), or `real::adopt` evicts any residual
+/// entry from a prior resource lifetime at `res`.
 pub(super) fn forget(res: usize) {
-    forget_native_only(res);
-    forget_twin_only(res);
+    if res == 0 {
+        return;
+    }
+    if NATIVE_REGISTERED.load(Ordering::Acquire) != 0 && NATIVE_RES.contains(res) {
+        let _lifetime = NATIVE_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+        forget_native_only(res, None);
+    }
+    forget_twin_only(res, None);
+}
+
+/// Generation-checked [`forget`] for a non-last `Release` that raced its refcount to zero
+/// (`!last && n == 0`): removes `res` only if its stored generation matches `expected_gen`,
+/// preventing ABA erasure of a freshly adopted replacement at the same pointer.
+pub(in crate::hle::d3d12x) fn forget_gen(res: usize, expected_gen: u64) {
+    if res == 0 {
+        return;
+    }
+    if NATIVE_REGISTERED.load(Ordering::Acquire) != 0 && NATIVE_RES.contains(res) {
+        let _lifetime = NATIVE_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+        forget_native_only(res, Some(expected_gen));
+    }
+    forget_twin_only(res, Some(expected_gen));
 }
 
 /// What a UAV of a resource is made on (`resolve_uav`).
@@ -844,43 +1119,60 @@ unsafe fn plane_twin(o: &Object, plane: usize, dev: *mut c_void) -> Option<(ID3D
     let key = o.cell.key;
     let r16 = is_r16_depth(key.format, o.cell.console_format);
     let lazy = lazy_backing_enabled();
-    let (t, n, is_lazy, through_for_prio, state) = {
-        let mut inner = o.cell.inner.lock().unwrap();
+    {
+        let inner = o.cell.inner.lock().unwrap();
         if let Some(t) = &inner.twins[plane] {
             return Some((t.res.clone(), t.n));
         }
-        let fmt = twin_format(key.format, o.cell.console_format, plane);
-        let (t, is_lazy) = if lazy {
-            match make_reserved_twin(dev, &key, fmt) {
-                Some(r) => (r, true),
-                None => (make_twin(dev, &key, fmt)?, false),
-            }
-        } else {
-            (make_twin(dev, &key, fmt)?, false)
-        };
-        TWINS.fetch_add(1, Ordering::Relaxed);
-        let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
-        let (twin_entry, through_for_prio) = if is_lazy {
-            LAZY_CREATED.fetch_add(1, Ordering::Relaxed);
-            (Twin::lazy(t.clone(), n), None)
-        } else {
-            let through = if plane == 1 {
-                make_through(dev, &key)
-            } else if key.format == 44 {
-                make_d24_through(dev, &key, r16)
-            } else {
-                None
-            };
-            let prio = super::residency_priority::enabled().then(|| through.clone()).flatten();
-            TWIN_RES.insert(t.as_raw() as usize, 1);
-            (Twin::eager(t.clone(), n, through), prio)
-        };
-        inner.twins[plane] = Some(twin_entry);
-        o.cell.twinned.store(true, Ordering::Relaxed);
-        // (the state of the title's object; that of the UAV's own when the title made none)
-        let state = inner.made_in.unwrap_or(o.state);
-        (t, n, is_lazy, through_for_prio, state)
+    }
+    // Create the PC twin (and eager staging buffer) strictly outside `o.cell.inner` so D3D12
+    // creation / `real::adopt` / `depth_uav::forget` never run while holding `cell.inner`.
+    let fmt = twin_format(key.format, o.cell.console_format, plane);
+    let (candidate, is_lazy) = if lazy {
+        match make_reserved_twin(dev, &key, fmt) {
+            Some(r) => (r, true),
+            None => (make_twin(dev, &key, fmt)?, false),
+        }
+    } else {
+        (make_twin(dev, &key, fmt)?, false)
     };
+    let candidate_through = if !is_lazy {
+        if plane == 1 {
+            make_through(dev, &key)
+        } else if key.format == 44 {
+            make_d24_through(dev, &key, r16)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (installed, t, n, through_for_prio, state, loser) = {
+        let mut inner = o.cell.inner.lock().unwrap();
+        if let Some(existing) = &inner.twins[plane] {
+            (false, existing.res.clone(), existing.n, None, 0u32, Some((candidate, candidate_through)))
+        } else {
+            TWINS.fetch_add(1, Ordering::Relaxed);
+            let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+            let (twin_entry, through_for_prio) = if is_lazy {
+                LAZY_CREATED.fetch_add(1, Ordering::Relaxed);
+                (Twin::lazy(candidate.clone(), n), None)
+            } else {
+                let prio = super::residency_priority::enabled().then(|| candidate_through.clone()).flatten();
+                TWIN_RES.insert(candidate.as_raw() as usize, 1);
+                (Twin::eager(candidate.clone(), n, candidate_through), prio)
+            };
+            inner.twins[plane] = Some(twin_entry);
+            o.cell.twinned.store(true, Ordering::Relaxed);
+            // (the state of the title's object; that of the UAV's own when the title made none)
+            let state = inner.made_in.unwrap_or(o.state);
+            (true, candidate, n, through_for_prio, state, None)
+        }
+    };
+    drop(loser);
+    if !installed {
+        return Some((t, n));
+    }
     if !is_lazy && super::residency_priority::enabled() {
         if let Some(d) = ID3D12Device::from_raw_borrowed(&dev) {
             super::residency_priority::set_resource(d, &t, super::residency_priority::ResidencyTier::High);
@@ -1777,7 +2069,7 @@ pub(super) fn twins_to_dump() -> Vec<(String, ID3D12Resource)> {
     if !any() {
         return Vec::new();
     }
-    let cells: Vec<Arc<Cell>> = CELLS.lock().unwrap().as_ref().map_or(Vec::new(), |m| m.values().filter(|c| c.twinned.load(Ordering::Relaxed)).cloned().collect());
+    let cells: Vec<Arc<Cell>> = KEY_STATE.lock().unwrap().as_ref().map_or(Vec::new(), |s| s.cells.values().filter(|c| c.twinned.load(Ordering::Relaxed)).cloned().collect());
     let mut out = Vec::new();
     for c in cells {
         let inner = c.inner.lock().unwrap();
