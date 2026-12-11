@@ -22,10 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
+use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -2117,35 +2116,7 @@ fn mark_pipe_drained(p: &mut Presenter) {
     }
 }
 
-fn compile_fx(src: &str, target: &str) -> Option<Vec<u8>> {
-    unsafe {
-        let mut blob: Option<ID3DBlob> = None;
-        let t = format!("{target}\0");
-        let r = D3DCompile(
-            src.as_ptr() as *const c_void,
-            src.len(),
-            PCSTR::null(),
-            None,
-            None,
-            PCSTR(b"main\0".as_ptr()),
-            PCSTR(t.as_ptr()),
-            0,
-            0,
-            &mut blob,
-            None,
-        );
-        match (r, blob) {
-            (Ok(()), Some(b)) => Some(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()),
-            _ => None,
-        }
-    }
-}
-
-fn compositor_shaders() -> Option<&'static (Vec<u8>, Vec<u8>, Vec<u8>)> {
-    static S: OnceLock<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> = OnceLock::new();
-    S.get_or_init(|| {
-        let vs = compile_fx(
-            "cbuffer Rect : register(b0) { float4 uv_rect; };\n\
+pub(super) const COMPOSITOR_VS_HLSL: &str = "cbuffer Rect : register(b0) { float4 uv_rect; };\n\
              struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n\
              VSOut main(uint id : SV_VertexID) {\n\
                  float2 p = float2((id & 1) ? 3.0 : -1.0, (id & 2) ? -3.0 : 1.0);\n\
@@ -2154,25 +2125,40 @@ fn compositor_shaders() -> Option<&'static (Vec<u8>, Vec<u8>, Vec<u8>)> {
                  o.pos = float4(p, 0.0, 1.0);\n\
                  o.uv = lerp(uv_rect.xy, uv_rect.zw, t);\n\
                  return o;\n\
-             }",
-            "vs_5_0",
-        )?;
-        let ps_linear = compile_fx(
-            "Texture2D tex : register(t0);\n\
+             }";
+
+pub(super) const COMPOSITOR_PS_LINEAR_HLSL: &str = "Texture2D tex : register(t0);\n\
              SamplerState smp : register(s0);\n\
              float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n\
                  return tex.Sample(smp, uv);\n\
-             }",
-            "ps_5_0",
-        )?;
-        let ps_point = compile_fx(
-            "Texture2D tex : register(t0);\n\
+             }";
+
+pub(super) const COMPOSITOR_PS_POINT_HLSL: &str = "Texture2D tex : register(t0);\n\
              SamplerState smp : register(s1);\n\
              float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n\
                  return tex.Sample(smp, uv);\n\
-             }",
-            "ps_5_0",
-        )?;
+             }";
+
+unsafe fn compositor_shaders(dev: &ID3D12Device) -> Option<&'static (Vec<u8>, Vec<u8>, Vec<u8>)> {
+    use super::builtin_shaders;
+    if builtin_shaders::use_for_device(dev) {
+        static BUILTIN: OnceLock<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> = OnceLock::new();
+        return BUILTIN
+            .get_or_init(|| match (
+                builtin_shaders::present_blit_vs(),
+                builtin_shaders::present_blit_ps(),
+                builtin_shaders::present_blit_point_ps(),
+            ) {
+                (Ok(vs), Ok(ps_linear), Ok(ps_point)) => Some((vs, ps_linear, ps_point)),
+                _ => None,
+            })
+            .as_ref();
+    }
+    static FXC: OnceLock<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> = OnceLock::new();
+    FXC.get_or_init(|| {
+        let vs = builtin_shaders::compile_fxc_dynamic(COMPOSITOR_VS_HLSL, "vs_5_0")?;
+        let ps_linear = builtin_shaders::compile_fxc_dynamic(COMPOSITOR_PS_LINEAR_HLSL, "ps_5_0")?;
+        let ps_point = builtin_shaders::compile_fxc_dynamic(COMPOSITOR_PS_POINT_HLSL, "ps_5_0")?;
         Some((vs, ps_linear, ps_point))
     })
     .as_ref()
@@ -2311,7 +2297,7 @@ impl Compositor {
         if let Some(triple) = self.psos.get(&fmt.0) {
             return Some(triple.clone());
         }
-        let (vs, ps_linear, ps_point) = compositor_shaders()?;
+        let (vs, ps_linear, ps_point) = compositor_shaders(dev)?;
         let make_pso = |ps: &[u8], blend: bool| -> Option<ID3D12PipelineState> {
             let mut pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: ManuallyDrop::new(Some(self.root_sig.clone())),

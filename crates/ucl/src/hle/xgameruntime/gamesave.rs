@@ -137,6 +137,45 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+#[cfg(any(windows, test))]
+const REPLACE_RETRY_DELAYS_MS: [u64; 8] = [10, 20, 30, 40, 50, 50, 50, 50];
+
+#[cfg(any(windows, test))]
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(any(windows, test))]
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(any(windows, test))]
+const WIN_ERROR_LOCK_VIOLATION: i32 = 33;
+
+/// Transient Windows file-lock errors (antivirus/indexer brief handles) safe to retry on atomic replace.
+#[cfg(any(windows, test))]
+fn is_transient_replace_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
+    )
+}
+
+/// Retry an atomic file replacement only on transient lock errors using a bounded backoff schedule.
+#[cfg(any(windows, test))]
+fn retry_replace_with<F, S>(mut op: F, mut sleep_ms: S) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(u64),
+{
+    let mut delays = REPLACE_RETRY_DELAYS_MS.into_iter();
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_replace_error(&err) => match delays.next() {
+                Some(ms) => sleep_ms(ms),
+                None => return Err(err),
+            },
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -144,13 +183,18 @@ fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
         let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let dst: Vec<u16> = dest.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths that outlive the call.
-        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        retry_replace_with(
+            || {
+                // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths that outlive the call.
+                let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+                if ok != 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            },
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        )
     }
     #[cfg(not(windows))]
     {

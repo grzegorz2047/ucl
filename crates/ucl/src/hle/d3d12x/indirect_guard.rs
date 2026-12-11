@@ -120,7 +120,19 @@ pub(super) fn plain_dispatch(sig: usize) -> bool {
     PLAIN.lock().unwrap().as_ref().and_then(|g| g.get(&sig).copied()) == Some(Counts::Dispatch)
 }
 
-fn program() -> String {
+pub(super) const fn guard_config() -> super::builtin_shaders::IndirectGuardConfig {
+    super::builtin_shaders::IndirectGuardConfig {
+        slot_bytes: SLOT,
+        bad_at: BAD_AT,
+        bad_size: BAD_SIZE,
+        bad_kept: BAD_KEPT,
+        seen_at: SEEN_AT,
+        max_vertices: MAX_VERTICES,
+        max_instances: MAX_INSTANCES,
+    }
+}
+
+pub(super) fn program() -> String {
     format!(
         r#"
 cbuffer C : register(b0) {{ uint max_groups, slot, id_lo, id_hi, at_lo, at_hi, kind; }};
@@ -229,7 +241,13 @@ unsafe fn guard_of(list: &ID3D12GraphicsCommandList) -> Option<Arc<Guard>> {
 }
 
 unsafe fn make(dev: &ID3D12Device) -> Result<Guard, String> {
-    let cs = real::compile(&program(), "cs_5_0");
+    use super::builtin_shaders;
+    let cs = if builtin_shaders::use_for_device(dev) {
+        builtin_shaders::indirect_guard_cs(guard_config())
+            .map_err(|e| format!("built-in indirect guard shader: {e}"))?
+    } else {
+        real::compile(&program(), "cs_5_0")
+    };
     if cs.is_empty() {
         return Err("its program does not compile".into());
     }

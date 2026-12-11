@@ -2,8 +2,10 @@
 //!
 //! `dxcompiler.dll` is not part of Windows, so it is loaded at run time from
 //! `%UCL_DXC_DIR%`, the folder of ucl.exe, or the Windows SDK with the newest DXC
-//! (`Windows Kits\10\bin\<ver>\x64`). `dxil.dll` from the same folder is loaded first so
-//! the compiler can sign the DXIL (unsigned DXIL is rejected by D3D12).
+//! (`Windows Kits\10\bin\<ver>\x64`). `dxil.dll` from the same folder is loaded first when
+//! present; if it is absent (or skips signing), unsigned DXBC/DXIL containers are stamped in
+//! pure Rust with [`crate::gpu::dxil::container::hash`] so D3D12 accepts them without needing
+//! `dxil.dll`.
 //!
 //! Which DXC it is matters ([`Toolchain::outdated`]), so the one that was loaded is logged and
 //! kept for `report.json` ([`toolchain`]).
@@ -233,7 +235,11 @@ fn load() -> Result<&'static (PathBuf, usize, Option<usize>), String> {
                     if let Some(g) = if signer.is_null() { None } else { GetProcAddress(signer, b"DxcCreateInstance\0".as_ptr()) } {
                         t.dxil = library(std::mem::transmute::<usize, CreateInstance>(g as usize), &windows::Win32::Graphics::Direct3D::Dxc::CLSID_DxcValidator, &dxil);
                     }
-                    let signer = if signer.is_null() { "no dxil.dll".to_string() } else { format!("dxil {}", t.dxil) };
+                    let signer = if signer.is_null() {
+                        "no dxil.dll (pure-Rust DXIL digest fallback active)".to_string()
+                    } else {
+                        format!("dxil {}", t.dxil)
+                    };
                     crate::xlog_info!("DXC: dxcompiler {}, {signer}, from {}", t.dxcompiler, t.dir);
                     if t.outdated() {
                         crate::xlog_warn!("DXC {} is older than {}.{}: {OUTDATED_COST}; {OUTDATED_FIX}", t.dxcompiler, RECOMMENDED.0, RECOMMENDED.1);
@@ -781,7 +787,41 @@ fn compile_linked(program: &str, library: &str, entry: &str, profile: &str, extr
         let r = linker
             .Link(PCWSTR(entry.as_ptr()), PCWSTR(profile.as_ptr()), &names.each_ref().map(|n| PCWSTR(n.as_ptr())), (!link_ptrs.is_empty()).then_some(link_ptrs.as_slice()))
             .map_err(|e| format!("Link: {e}"))?;
-        output(r.GetStatus(), r.GetErrorBuffer(), r.GetResult())
+        let mut bytes = output(r.GetStatus(), r.GetErrorBuffer(), r.GetResult())?;
+        stamp_compiled_dxil(&mut bytes);
+        Ok(bytes)
+    }
+}
+
+/// Stamp the retail DXBC container digest into an unsigned DXIL container in pure Rust.
+///
+/// When `dxcompiler.dll` runs without `dxil.dll` (or skips signing), it emits a valid
+/// DXBC container whose 16-byte digest (`blob[4..20]`) is all zeros, which D3D12 rejects.
+/// Filling `blob[4..20]` with [`crate::gpu::dxil::container::hash`] over `&blob[20..]`
+/// produces the exact retail digest without requiring `dxil.dll`.
+///
+/// Returns `true` if `blob` was an unsigned DXBC container and its digest was stamped;
+/// returns `false` (leaving `blob` untouched) if `blob` is shorter than 32 bytes, does not
+/// start with `b"DXBC"`, or already carries a non-zero digest.
+fn stamp_dxil_digest(blob: &mut [u8]) -> bool {
+    if blob.len() < 32 {
+        return false;
+    }
+    if !blob.starts_with(b"DXBC") {
+        return false;
+    }
+    if blob[4..20] != [0u8; 16] {
+        return false;
+    }
+    let digest = crate::gpu::dxil::container::hash(&blob[20..]);
+    blob[4..20].copy_from_slice(&digest);
+    true
+}
+
+fn stamp_compiled_dxil(blob: &mut [u8]) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if stamp_dxil_digest(blob) && !LOGGED.swap(true, Ordering::Relaxed) {
+        crate::xlog_info!("DXC: stamped unsigned DXIL container digest in pure Rust");
     }
 }
 
@@ -833,7 +873,9 @@ fn compile_with(c: &IDxcCompiler3, src: &str, entry: &str, profile: &str, extra:
     let buf = DxcBuffer { Ptr: src.as_ptr() as *const c_void, Size: src.len(), Encoding: DXC_CP_UTF8.0 };
     unsafe {
         let r: IDxcResult = c.Compile(&buf, Some(&ptrs), None).map_err(|e| format!("Compile: {e}"))?;
-        output(r.GetStatus(), r.GetErrorBuffer(), r.GetResult())
+        let mut bytes = output(r.GetStatus(), r.GetErrorBuffer(), r.GetResult())?;
+        stamp_compiled_dxil(&mut bytes);
+        Ok(bytes)
     }
 }
 
@@ -1518,3 +1560,139 @@ mod accessor_library_tests;
 
 #[cfg(test)]
 mod memory_gate_tests;
+
+#[cfg(test)]
+mod digest_tests {
+    use super::stamp_dxil_digest;
+
+    fn unsigned_dxbc(len: usize) -> Vec<u8> {
+        let mut blob = vec![0u8; len];
+        blob[..4].copy_from_slice(b"DXBC");
+        blob[20..24].copy_from_slice(&1u32.to_le_bytes());
+        blob[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        for (i, byte) in blob[28..].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        blob
+    }
+
+    #[test]
+    fn unsigned_dxbc_container_is_stamped_with_retail_digest() {
+        for len in [32usize, 68, 137] {
+            let mut blob = unsigned_dxbc(len);
+            let tail_before = blob[20..].to_vec();
+            let expected = crate::gpu::dxil::container::hash(&blob[20..]);
+            assert_ne!(expected, [0u8; 16]);
+
+            assert!(stamp_dxil_digest(&mut blob), "len={len}");
+            assert_eq!(&blob[..4], b"DXBC");
+            assert_eq!(&blob[4..20], &expected[..], "len={len}");
+            assert_eq!(&blob[20..], &tail_before[..], "len={len}");
+
+            let stamped = blob.clone();
+            assert!(!stamp_dxil_digest(&mut blob), "re-stamping must be a no-op (len={len})");
+            assert_eq!(blob, stamped);
+        }
+    }
+
+    #[test]
+    fn already_signed_dxbc_container_is_left_untouched() {
+        let presets: [[u8; 16]; 3] = [
+            [0xAB; 16],
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        ];
+        for digest in presets {
+            let mut blob = unsigned_dxbc(68);
+            blob[4..20].copy_from_slice(&digest);
+            let original = blob.clone();
+
+            assert!(!stamp_dxil_digest(&mut blob));
+            assert_eq!(blob, original);
+        }
+    }
+
+    #[test]
+    fn malformed_short_or_non_dxbc_buffers_are_untouched() {
+        let mut empty = Vec::new();
+        assert!(!stamp_dxil_digest(&mut empty));
+        assert!(empty.is_empty());
+
+        for len in [1usize, 3, 4, 20, 31] {
+            let mut short = vec![0u8; len];
+            let prefix = len.min(4);
+            short[..prefix].copy_from_slice(&b"DXBC"[..prefix]);
+            let original = short.clone();
+
+            assert!(!stamp_dxil_digest(&mut short), "len={len}");
+            assert_eq!(short, original);
+        }
+
+        for magic in [b"DXIL", b"DXB\0", b"; IR"] {
+            let mut wrong = unsigned_dxbc(68);
+            wrong[..4].copy_from_slice(magic);
+            let original = wrong.clone();
+
+            assert!(!stamp_dxil_digest(&mut wrong), "magic={magic:?}");
+            assert_eq!(wrong, original);
+        }
+    }
+
+    #[test]
+    fn stamp_dxil_digest_matches_dxil_dll_signature() {
+        // Checked-in DXC/dxil.dll-signed containers (covering both < 56 and == 56 mod 64 tails).
+        let fixtures: [(&str, &[u8]); 2] = [
+            ("dxc_cs_raw_uav", include_bytes!("../../../../../tests/data/dxil/dxc_cs_raw_uav.dxil")),
+            ("dxc_ps_basic", include_bytes!("../../../../../tests/data/dxil/dxc_ps_basic.dxil")),
+        ];
+        for (name, signed) in fixtures {
+            let expected: [u8; 16] = signed[4..20].try_into().unwrap();
+            assert_ne!(expected, [0u8; 16], "{name}: fixture must carry a non-zero dxil.dll digest");
+            let mut blob = signed.to_vec();
+            blob[4..20].fill(0);
+            assert!(stamp_dxil_digest(&mut blob), "{name}: zeroed digest must be stamped");
+            assert_eq!(&blob[4..20], &expected[..], "{name}: stamped digest must match dxil.dll");
+            assert_eq!(blob, signed, "{name}: stamping must only write blob[4..20]");
+        }
+
+        // Live DXC compile bypassing `stamp_compiled_dxil`: when `dxil.dll` is present alongside
+        // `dxcompiler.dll`, zeroing `blob[4..20]` and stamping must reproduce `dxil.dll`'s exact
+        // 16-byte signature.
+        let Ok(c) = super::compiler() else {
+            return;
+        };
+        let src = "RWByteAddressBuffer dst : register(u0);\n\
+                   [numthreads(1, 1, 1)]\n\
+                   void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x * 4u, 0x12345678u); }\n";
+        let args: Vec<Vec<u16>> = ["-E", "main", "-T", "cs_6_6", "-HV", "2021"]
+            .iter()
+            .map(|a| crate::util::wide(a))
+            .collect();
+        let ptrs: Vec<super::PCWSTR> = args.iter().map(|a| super::PCWSTR(a.as_ptr())).collect();
+        let buf = super::DxcBuffer {
+            Ptr: src.as_ptr() as *const super::c_void,
+            Size: src.len(),
+            Encoding: super::DXC_CP_UTF8.0,
+        };
+        let signed = unsafe {
+            let r: super::IDxcResult = c.Compile(&buf, Some(&ptrs), None).expect("DXC Compile");
+            super::output(r.GetStatus(), r.GetErrorBuffer(), r.GetResult()).expect("DXC output")
+        };
+        assert!(signed.len() >= 32 && signed.starts_with(b"DXBC"));
+        let dxil_dll_digest: [u8; 16] = signed[4..20].try_into().unwrap();
+        if dxil_dll_digest == [0u8; 16] {
+            // `dxil.dll` is absent in this DXC directory; checked-in fixtures above already
+            // verified `dxil.dll` digest parity.
+            return;
+        }
+        let mut blob = signed.clone();
+        blob[4..20].fill(0);
+        assert!(stamp_dxil_digest(&mut blob));
+        assert_eq!(
+            &blob[4..20],
+            &dxil_dll_digest[..],
+            "stamped digest must match live dxil.dll signature",
+        );
+        assert_eq!(blob, signed);
+    }
+}

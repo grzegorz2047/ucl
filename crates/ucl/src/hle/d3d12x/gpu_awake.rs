@@ -20,9 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, PCSTR};
+use windows::core::Interface;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
@@ -39,7 +38,7 @@ const SHUTDOWN_DRAIN_MS: u32 = 500;
 
 /// Minimal SM 5.0 compute shader: 64 threads running a 400,000-step LCG and writing 1 uint each
 /// (256 bytes total) to a root UAV at `u0` (no descriptor heap required).
-const HEARTBEAT_HLSL: &str = r#"
+pub(super) const HEARTBEAT_HLSL: &str = r#"
 RWByteAddressBuffer dst : register(u0);
 
 [numthreads(64, 1, 1)]
@@ -138,27 +137,21 @@ pub(super) unsafe fn start(device: &ID3D12Device, vendor_id: u32, adapter: &str)
     });
 }
 
-fn compile_heartbeat_cs() -> Option<Vec<u8>> {
-    unsafe {
-        let mut blob = None;
-        let r = D3DCompile(
-            HEARTBEAT_HLSL.as_ptr() as *const c_void,
-            HEARTBEAT_HLSL.len(),
-            PCSTR::null(),
-            None,
-            None,
-            PCSTR(b"main\0".as_ptr()),
-            PCSTR(b"cs_5_0\0".as_ptr()),
-            0,
-            0,
-            &mut blob,
-            None,
-        );
-        match (r, blob) {
-            (Ok(()), Some(b)) => Some(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()),
-            _ => None,
-        }
+fn heartbeat_cs_with(use_builtin: bool) -> Option<Vec<u8>> {
+    use super::builtin_shaders;
+    if use_builtin {
+        return builtin_shaders::gpu_awake_cs().ok();
     }
+    builtin_shaders::compile_fxc_dynamic(HEARTBEAT_HLSL, "cs_5_0")
+}
+
+#[cfg(test)]
+fn compile_heartbeat_cs() -> Option<Vec<u8>> {
+    heartbeat_cs_with(super::builtin_shaders::enabled())
+}
+
+unsafe fn heartbeat_cs_for(device: &ID3D12Device) -> Option<Vec<u8>> {
+    heartbeat_cs_with(super::builtin_shaders::use_for_device(device))
 }
 
 struct EventGuard(windows_sys::Win32::Foundation::HANDLE);
@@ -217,7 +210,7 @@ struct HeartbeatState {
 }
 
 unsafe fn init_state(device: &ID3D12Device) -> Result<HeartbeatState, String> {
-    let bytecode = compile_heartbeat_cs().ok_or_else(|| "D3DCompile failed for heartbeat compute shader".to_string())?;
+    let bytecode = heartbeat_cs_for(device).ok_or_else(|| "heartbeat compute shader compilation failed".to_string())?;
 
     let queue: ID3D12CommandQueue = device
         .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {

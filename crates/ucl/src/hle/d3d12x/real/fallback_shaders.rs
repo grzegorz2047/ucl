@@ -14,6 +14,16 @@ pub(super) struct Dummy {
 pub(super) fn dummy_mesh() -> Option<&'static (Vec<u8>, Vec<u8>)> {
     static D: OnceLock<Option<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
     D.get_or_init(|| {
+        use crate::hle::d3d12x::builtin_shaders;
+        if builtin_shaders::enabled() {
+            return match (builtin_shaders::dummy_ms(), builtin_shaders::dummy_ps()) {
+                (Ok(m), Ok(p)) => Some((m, p)),
+                (m, p) => {
+                    crate::xlog_warn!("D3D12.X: built-in stand-in mesh shaders: {:?} {:?}", m.err(), p.err());
+                    None
+                }
+            };
+        }
         use crate::gpu::recomp::dxc::compile;
         let ms = "struct V { float4 p : SV_Position; };\n[outputtopology(\"triangle\")]\n[numthreads(1, 1, 1)]\nvoid main(uint3 g : SV_GroupID, out vertices V v[1], out indices uint3 t[1]) { uint n = g.x < 0x7FFFFFFFu ? 0u : 1u; SetMeshOutputCounts(n, n); v[0].p = float4(0, 0, 0, 1); t[0] = uint3(0, 0, 0); }\n";
         let ps = "float4 main() : SV_Target { return float4(1, 0, 1, 1); }\n";
@@ -29,36 +39,32 @@ pub(super) fn dummy_mesh() -> Option<&'static (Vec<u8>, Vec<u8>)> {
 }
 
 pub(in crate::hle::d3d12x) fn compile(src: &str, target: &str) -> Vec<u8> {
-    unsafe {
-        let mut blob = None;
-        let t = format!("{target}\0");
-        let r = D3DCompile(
-            src.as_ptr() as *const c_void,
-            src.len(),
-            PCSTR::null(),
-            None,
-            None,
-            PCSTR(b"main\0".as_ptr()),
-            PCSTR(t.as_ptr()),
-            0,
-            0,
-            &mut blob,
-            None,
-        );
-        match (r, blob) {
-            (Ok(()), Some(b)) => std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec(),
-            _ => Vec::new(),
-        }
-    }
+    crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic(src, target).unwrap_or_default()
 }
 
 /// Stand-in shaders used when the PC driver rejects a console shader.
+///
+/// Because `dummy()` is cached once per process without a device handle (and shared with
+/// device-free stream-rewrite helpers and tests), it uses pure-Rust SM 6.6 DXIL whenever
+/// `UCL_BUILTIN_SHADERS` is enabled (UCL already requires SM 6.6 for all translated console
+/// shaders). On legacy pre-SM-6.6 adapters, set `UCL_BUILTIN_SHADERS=0` to fall back to
+/// SM 5.0 bytecode via dynamically loaded `d3dcompiler_47.dll`.
 pub(super) fn dummy() -> &'static Dummy {
     static D: OnceLock<Dummy> = OnceLock::new();
-    D.get_or_init(|| Dummy {
-        vs: compile("float4 main(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }", "vs_5_0"),
-        ps: compile("float4 main() : SV_Target { return float4(1, 0, 1, 1); }", "ps_5_0"),
-        cs: compile("[numthreads(1, 1, 1)] void main() {}", "cs_5_0"),
+    D.get_or_init(|| {
+        use crate::hle::d3d12x::builtin_shaders;
+        if builtin_shaders::enabled() {
+            return Dummy {
+                vs: builtin_shaders::dummy_vs().unwrap_or_default(),
+                ps: builtin_shaders::dummy_ps().unwrap_or_default(),
+                cs: builtin_shaders::dummy_cs().unwrap_or_default(),
+            };
+        }
+        Dummy {
+            vs: compile("float4 main(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }", "vs_5_0"),
+            ps: compile("float4 main() : SV_Target { return float4(1, 0, 1, 1); }", "ps_5_0"),
+            cs: compile("[numthreads(1, 1, 1)] void main() {}", "cs_5_0"),
+        }
     })
 }
 

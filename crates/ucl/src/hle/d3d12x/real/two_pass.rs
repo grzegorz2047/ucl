@@ -122,6 +122,15 @@ pub(super) fn note_two_pass_view_instancing(subs: &[(u32, &[u8])], record: &crat
 /// A pixel shader that reads only the position and writes nothing (`UCL_TWO_PASS_TRIVIAL_PS`).
 pub(super) const TRIVIAL_PS: &str = "void main(float4 p : SV_Position) {}\n";
 
+/// Bytecode for [`TRIVIAL_PS`]: pure-Rust DXIL by default (`UCL_BUILTIN_SHADERS=0` falls back to DXC).
+pub(super) fn trivial_ps_bytecode() -> Result<Vec<u8>, String> {
+    use crate::hle::d3d12x::builtin_shaders;
+    if builtin_shaders::enabled() {
+        return builtin_shaders::trivial_ps();
+    }
+    crate::gpu::recomp::dxc::compile_cached(TRIVIAL_PS, "main", "ps_6_6").map(|(dxil, _)| dxil)
+}
+
 /// `UCL_TWO_PASS_TRIVIAL_PS=1` (diagnostic): a console MS's two-pass mesh pipeline gets a pixel
 /// shader that does nothing instead of the title's, to tell a GPU hang in the title's PS from one
 /// in rasterising the pass-through's triangles. Depth and the rest of the state stay.

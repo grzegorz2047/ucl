@@ -22,7 +22,7 @@ const GROUP: usize = 64;
 pub(super) const MAX_CHUNKS: usize = 65_535 * GROUP;
 
 /// (the destinations are within 1 GiB of the address bound: `upload_dirty` cuts the runs there)
-const PROGRAM: &str = r#"
+pub(super) const PROGRAM: &str = r#"
 cbuffer C : register(b0) { uint chunks; };
 // where each chunk goes, and the chunks, one after another
 ByteAddressBuffer places : register(t0);
@@ -80,7 +80,12 @@ pub(super) unsafe fn of(dev: &ID3D12Device) -> Option<Arc<Scatter>> {
 
 impl Scatter {
     unsafe fn new(dev: &ID3D12Device) -> Result<Scatter, String> {
-        let cs = super::real::compile(PROGRAM, "cs_5_0");
+        use super::builtin_shaders;
+        let cs = if builtin_shaders::use_for_device(dev) {
+            builtin_shaders::scatter_cs().map_err(|e| format!("built-in scatter shader: {e}"))?
+        } else {
+            super::real::compile(PROGRAM, "cs_5_0")
+        };
         if cs.is_empty() {
             return Err("its program does not compile".into());
         }

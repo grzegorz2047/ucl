@@ -634,3 +634,127 @@ fn get_container_info_reports_storage_errors() {
     }
 }
 
+#[test]
+fn replace_retry_immediate_success_runs_once_without_sleeping() {
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let res = retry_replace_with(
+        || {
+            attempts += 1;
+            Ok(())
+        },
+        |ms| sleeps.push(ms),
+    );
+    assert!(res.is_ok());
+    assert_eq!(attempts, 1);
+    assert!(sleeps.is_empty());
+}
+
+#[test]
+fn replace_retry_succeeds_after_transient_lock_errors() {
+    let transient = [5i32, 32, 33];
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let res = retry_replace_with(
+        || {
+            let idx = attempts;
+            attempts += 1;
+            if let Some(&code) = transient.get(idx) {
+                Err(std::io::Error::from_raw_os_error(code))
+            } else {
+                Ok(())
+            }
+        },
+        |ms| sleeps.push(ms),
+    );
+    assert!(res.is_ok());
+    assert_eq!(attempts, 4);
+    assert_eq!(sleeps, [10, 20, 30]);
+
+    // Succeeding on the final allowed attempt (after all 8 retries) still succeeds.
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let res = retry_replace_with(
+        || {
+            attempts += 1;
+            if attempts <= 8 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                Ok(())
+            }
+        },
+        |ms| sleeps.push(ms),
+    );
+    assert!(res.is_ok());
+    assert_eq!(attempts, 9);
+    assert_eq!(sleeps, [10, 20, 30, 40, 50, 50, 50, 50]);
+}
+
+#[test]
+fn replace_retry_exhaustion_returns_last_error_after_full_schedule() {
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let err = retry_replace_with(
+        || {
+            attempts += 1;
+            let code = if attempts == 9 { 33 } else { 32 };
+            Err(std::io::Error::from_raw_os_error(code))
+        },
+        |ms| sleeps.push(ms),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 9);
+    assert_eq!(sleeps, [10, 20, 30, 40, 50, 50, 50, 50]);
+    assert_eq!(sleeps.iter().sum::<u64>(), 300);
+    assert_eq!(err.raw_os_error(), Some(33));
+}
+
+#[test]
+fn replace_retry_aborts_immediately_on_non_retryable_errors() {
+    for code in [2i32, 3, 112] {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let err = retry_replace_with(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(code))
+            },
+            |ms| sleeps.push(ms),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1, "code={code}");
+        assert!(sleeps.is_empty(), "code={code}");
+        assert_eq!(err.raw_os_error(), Some(code));
+    }
+
+    // Synthetic io::Error without an OS code must also abort immediately.
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let err = retry_replace_with(
+        || {
+            attempts += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "synthetic"))
+        },
+        |ms| sleeps.push(ms),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert!(sleeps.is_empty());
+    assert_eq!(err.raw_os_error(), None);
+
+    // Non-retryable error after an initial transient error aborts without further retries.
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let err = retry_replace_with(
+        || {
+            attempts += 1;
+            let code = if attempts == 1 { 5 } else { 112 };
+            Err(std::io::Error::from_raw_os_error(code))
+        },
+        |ms| sleeps.push(ms),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 2);
+    assert_eq!(sleeps, [10]);
+    assert_eq!(err.raw_os_error(), Some(112));
+}

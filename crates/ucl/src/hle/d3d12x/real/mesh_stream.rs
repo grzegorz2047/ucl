@@ -217,8 +217,8 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     };
     let Some(rs) = abi_rs_for(this, &ps_samplers) else { return Some(E_INVALIDARG) };
     let ps = match ps {
-        Some(_) if two_pass_trivial_ps() => match crate::gpu::recomp::dxc::compile_cached(TRIVIAL_PS, "main", "ps_6_6") {
-            Ok((dxil, _)) => Some(dxil),
+        Some(_) if two_pass_trivial_ps() => match trivial_ps_bytecode() {
+            Ok(dxil) => Some(dxil),
             Err(e) => {
                 note_translation_error(format!("trivial PS: {e}"));
                 return Some(E_INVALIDARG);
