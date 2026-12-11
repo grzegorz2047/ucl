@@ -307,10 +307,14 @@ impl DirtyUavFakeList {
         unsafe extern "system" fn noop_clear_uav(
             _: *mut c_void, _: u64, _: u64, _: usize, _: *const c_void, _: u32, _: *const windows::Win32::Foundation::RECT,
         ) {}
+        unsafe extern "system" fn noop_reset_ok(_: *mut c_void, _: usize, _: usize) -> i32 {
+            0
+        }
         const TEST_PC_CLEAR_UAV_UINT: usize = 49;
 
         let mut orig_vt = Box::new([0usize; 64]);
         orig_vt[PC_GET_TYPE] = get_type as usize;
+        orig_vt[PC_RESET] = noop_reset_ok as usize;
         orig_vt[PC_RESOURCE_BARRIER] = barrier as usize;
         orig_vt[PC_COPY_BUFFER_REGION] = noop_copy as usize;
         orig_vt[TEST_PC_CLEAR_UAV_UINT] = noop_clear_uav as usize;
@@ -526,4 +530,125 @@ fn elide_clean_uav_barriers_zero_disables_repeat_elision() {
         uav_barrier_x(ptr, 0, std::ptr::null());
         assert_eq!(list.take_sent(), vec![uav_null, uav_null]);
     }
+}
+
+#[test]
+fn reset_reserved_segment_restores_uav_dirty() {
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+    };
+    use super::super::super::bind::is_uav_dirty;
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let _scoped = set_scoped_barriers_mode_for_test(ScopedBarriersMode::Off);
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let uav_null = [2, 0, 0, 0, 0, 0, 0, 0];
+
+    unsafe {
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null]);
+        assert!(!is_uav_dirty(ptr));
+
+        assert!(reset_reserved_segment(ptr, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, 0));
+        assert!(is_uav_dirty(ptr), "reserved-segment PC Reset must restore uav_dirty=true");
+
+        uav_barrier_x(ptr, 0, std::ptr::null());
+        assert_eq!(list.take_sent(), vec![uav_null], "first UAV(NULL) after segment reset must emit");
+    }
+}
+
+#[test]
+fn full_and_elide_only_clean_list_global_plus_uav_transition_counts_elided_once() {
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+        uav_null_elided_clean_thread_total,
+    };
+    use super::super::super::bind::is_uav_dirty;
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let (_tex_vt, tex_obj) = make_fake_resource(true);
+    let tex_raw = &*tex_obj as *const *const usize as usize;
+    let tex_lo = tex_raw as u32;
+    let tex_hi = (tex_raw as u64 >> 32) as u32;
+    let uav_null = [2, 0, 0, 0, 0, 0, 0, 0];
+    let expected_tex_tr = [0, 0, tex_lo, tex_hi, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 8, 0xC0, 0];
+
+    let global_barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(0x100),
+        SyncAfter: D3D12_BARRIER_SYNC(0x100),
+        AccessBefore: D3D12_BARRIER_ACCESS(0x8),
+        AccessAfter: D3D12_BARRIER_ACCESS(0x8),
+    };
+    let tex_barrier = unsafe {
+        D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(0x8),
+            AccessAfter: D3D12_BARRIER_ACCESS(0x80),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(3), // UNORDERED_ACCESS
+            LayoutAfter: D3D12_BARRIER_LAYOUT(6),  // SHADER_RESOURCE
+            pResource: ManuallyDrop::new(Some(ID3D12Resource::from_raw(tex_raw as *mut c_void))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        }
+    };
+    let groups_both = [
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global_barrier },
+        },
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tex_barrier },
+        },
+    ];
+    let group_global_only = [groups_both[0]];
+
+    for mode in [ScopedBarriersMode::ElideOnly, ScopedBarriersMode::Full] {
+        let _scoped = set_scoped_barriers_mode_for_test(mode);
+        let list = DirtyUavFakeList::new();
+        let ptr = list.ptr();
+        super::super::super::barrier_groups::forget(tex_raw);
+
+        unsafe {
+            // Prime list to clean state with an initial global UAV(NULL).
+            uav_barrier_x(ptr, 0, std::ptr::null());
+            assert_eq!(list.take_sent(), vec![uav_null]);
+            assert!(!is_uav_dirty(ptr));
+
+            // Global + UAV->SRV texture transition on a clean list must emit ONLY the texture
+            // transition and count `elided_clean` exactly once (never double-counted).
+            let before = uav_null_elided_clean_thread_total();
+            uav_barrier_x(ptr, groups_both.len() as u32, groups_both.as_ptr() as *const c_void);
+            assert_eq!(
+                list.take_sent(),
+                vec![expected_tex_tr],
+                "mode={mode:?}: clean list must elide global UAV(NULL) and keep texture transition"
+            );
+            assert_eq!(
+                uav_null_elided_clean_thread_total() - before,
+                1,
+                "mode={mode:?}: elided_clean must be incremented exactly once"
+            );
+            assert!(!is_uav_dirty(ptr));
+
+            // Global-only #146 on a clean list emits nothing and counts `elided_clean` once.
+            let before_only = uav_null_elided_clean_thread_total();
+            uav_barrier_x(ptr, group_global_only.len() as u32, group_global_only.as_ptr() as *const c_void);
+            assert!(list.take_sent().is_empty(), "mode={mode:?}: global-only #146 on clean list must emit nothing");
+            assert_eq!(
+                uav_null_elided_clean_thread_total() - before_only,
+                1,
+                "mode={mode:?}: global-only elision must increment elided_clean once"
+            );
+        }
+    }
+
+    super::super::super::barrier_groups::forget(tex_raw);
 }

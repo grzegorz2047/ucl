@@ -276,13 +276,19 @@ unsafe fn prepare_two_pass_stage_inner(
     let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
     let check_va = super::super::va_checks::on();
     let mut wanted_views = SmallU64::<16>::new();
-    let run_locked = |s: &mut State, set_heap: Option<bool>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
-        if let Some(shared) = set_heap {
-            s.heap_bound = true;
-            s.shared_view_bound = shared;
-        }
-        if ensure_heap && !s.heap_bound {
-            return Ok(None);
+    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+        match set_heap {
+            Some(res) => {
+                if res.cacheable {
+                    s.heap_bound = true;
+                    s.shared_view_bound = res.shared_view_bound;
+                }
+            }
+            None => {
+                if ensure_heap && !s.heap_bound {
+                    return Ok(None);
+                }
+            }
         }
         let io_at = write_two_pass_stage_locked(s, u, compute_pass, group_base)?;
         collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::MeshStage, out_views);
@@ -330,13 +336,19 @@ pub(super) unsafe fn prepare_two_pass_pair(
     let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
     let check_va = super::super::va_checks::on();
     let mut wanted_views = SmallU64::<16>::new();
-    let run_locked = |s: &mut State, set_heap: Option<bool>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
-        if let Some(shared) = set_heap {
-            s.heap_bound = true;
-            s.shared_view_bound = shared;
-        }
-        if !s.heap_bound {
-            return Ok(None);
+    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+        match set_heap {
+            Some(res) => {
+                if res.cacheable {
+                    s.heap_bound = true;
+                    s.shared_view_bound = res.shared_view_bound;
+                }
+            }
+            None => {
+                if !s.heap_bound {
+                    return Ok(None);
+                }
+            }
         }
         let io_compute = write_two_pass_stage_locked(s, u, true, 0)?;
         let io_mesh = write_two_pass_stage_locked(s, u, false, 0)?;

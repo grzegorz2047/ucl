@@ -273,8 +273,10 @@ use va_bindings::*;
 pub use va_bindings::{cpu_at, pc_va_of};
 pub(super) use va_bindings::{
     draw_indexed_x, ensure_view_heap, ia_set_index_buffer_x, ia_set_vertex_buffers_x,
-    pc_heaps_with_shared, set_descriptor_heaps_x, sync_title_buffers,
+    pc_heaps_with_shared, set_descriptor_heaps_x, sync_title_buffers, EnsureViewHeapResult,
 };
+#[cfg(test)]
+pub(super) use va_bindings::{ensure_view_heap_with, set_bound_heaps_for_test};
 
 /// Count of PC command-list `Close()` failures across title lists, DMA lists, mid-list splits,
 /// and `KickoffX` (surfaced in telemetry so any non-zero count is caught immediately).

@@ -604,18 +604,29 @@ pub(super) fn invalidate_root_caches_if_present(list: *mut c_void) {
     with_if_present(list, |s| s.invalidate_root_caches());
 }
 
-/// Ensure the shared view/sampler descriptor heaps are bound on `this`, caching the result on
-/// `State::heap_bound` until `heaps_changed` / reset / clear-state / split invalidates it.
-unsafe fn ensure_view_heap_cached(this: *mut c_void) -> bool {
+#[inline]
+unsafe fn ensure_view_heap_cached_with(
+    this: *mut c_void,
+    ensure: impl FnOnce(*mut c_void) -> super::list_x::EnsureViewHeapResult,
+) -> bool {
     if let Some(shared) = with(this, |s| s.heap_bound.then_some(s.shared_view_bound)) {
         return shared;
     }
-    let shared = super::list_x::ensure_view_heap(this);
-    with(this, |s| {
-        s.heap_bound = true;
-        s.shared_view_bound = shared;
-    });
-    shared
+    let res = ensure(this);
+    if res.cacheable {
+        with(this, |s| {
+            s.heap_bound = true;
+            s.shared_view_bound = res.shared_view_bound;
+        });
+    }
+    res.shared_view_bound
+}
+
+/// Ensure the shared view/sampler descriptor heaps are bound on `this`, caching the result on
+/// `State::heap_bound` only once the bound heap set is settled (`cacheable == true`) until
+/// `heaps_changed` / reset / clear-state / split invalidates it.
+unsafe fn ensure_view_heap_cached(this: *mut c_void) -> bool {
+    ensure_view_heap_cached_with(this, |list| super::list_x::ensure_view_heap(list))
 }
 
 /// Collect root-view GPU addresses from `s` into `out` (to be passed to `view_want::want` after

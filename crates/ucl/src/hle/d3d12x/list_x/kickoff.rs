@@ -339,6 +339,7 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
             continue;
         }
         reset_copy_scratch(seg);
+        super::super::bind::mark_uav_dirty(seg);
         if !heaps.is_empty() {
             pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(seg, 28)(seg, heaps.len() as u32, heaps.as_ptr());
         }
@@ -714,7 +715,7 @@ pub(super) fn note_reserved_closed(list: usize, ty: D3D12_COMMAND_LIST_TYPE) {
     s.list_type = Some(ty);
 }
 
-unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE, init_pso: usize) -> bool {
+pub(super) unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE, init_pso: usize) -> bool {
     let ext = *(list as *const usize);
     let hr = super::super::alloc_pool::reset_list(list as usize, alloc, ty.0, |pc_alloc| {
         pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(list, PC_RESET)(list, pc_alloc, init_pso)
@@ -722,6 +723,7 @@ unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMM
     real::preserve_vtable(list, ext);
     if hr >= 0 {
         reset_copy_scratch(list);
+        super::super::bind::mark_uav_dirty(list);
         true
     } else {
         false
@@ -1269,6 +1271,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if reset_hr < 0 {
         return warn(&ERR, "KickoffX", format_args!("Reset after kickoff failed ({reset_hr:#x})"));
     }
+    super::super::bind::mark_uav_dirty(target);
     record_native_generation(target as usize, init_generation);
     trace_list(target as usize, ListEvent::Reset);
     super::super::submit_markers::begin_list(target, ty, super::super::submit_markers::Origin::Title);

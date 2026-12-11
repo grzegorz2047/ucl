@@ -525,36 +525,86 @@ pub(super) unsafe extern "system" fn dev_copy_descriptors_simple_x(this: *mut c_
     f(this, n, dst, src, ty);
 }
 
+/// First non-empty descriptor handle in a `(handles, sizes)` range pair (`None` if `handles` is
+/// empty or every range has size 0).
+fn first_non_empty_descriptor_handle(handles: &[u64], sizes: Option<&[u32]>) -> Option<u64> {
+    match sizes {
+        None => handles.first().copied(),
+        Some(sz) => handles
+            .iter()
+            .zip(sz.iter())
+            .find_map(|(&h, &n)| (n > 0).then_some(h)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyDescriptorsRoute {
+    /// Zero descriptors to copy (`nd == 0`, `ns == 0`, null pointers, or all ranges have size 0).
+    Empty,
+    /// First non-empty destination range is in a console heap: walk ranges in lockstep through
+    /// `copy_console_slots` (which handles mixed-source chunks as well).
+    ConsoleWalk,
+    /// First non-empty destination is a PC heap, while the first non-empty source is a console heap.
+    Mixed,
+    /// Both sides' first non-empty ranges are PC heaps: forward to native `CopyDescriptors`.
+    NativePc,
+}
+
+fn classify_copy_descriptors(
+    dst_slice: &[u64],
+    dsize_slice: Option<&[u32]>,
+    src_slice: &[u64],
+    ssize_slice: Option<&[u32]>,
+    is_console: impl Fn(u64) -> bool,
+) -> (CopyDescriptorsRoute, u64, u64) {
+    let first_dst = first_non_empty_descriptor_handle(dst_slice, dsize_slice);
+    let first_src = first_non_empty_descriptor_handle(src_slice, ssize_slice);
+    let log_dst = first_dst.unwrap_or(0);
+    let log_src = first_src.unwrap_or(0);
+    let (Some(d0), Some(s0)) = (first_dst, first_src) else {
+        return (CopyDescriptorsRoute::Empty, log_dst, log_src);
+    };
+    let route = if is_console(d0) {
+        CopyDescriptorsRoute::ConsoleWalk
+    } else if is_console(s0) {
+        CopyDescriptorsRoute::Mixed
+    } else {
+        CopyDescriptorsRoute::NativePc
+    };
+    (route, log_dst, log_src)
+}
+
 /// #23 CopyDescriptors(dst ranges, src ranges, type): range by range over console slots.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, nd: u32, dsts: *const u64, dsizes: *const u32, ns: u32, srcs: *const u64, ssizes: *const u32, ty: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let ty = pc_heap_type(ty);
-    note_copy_call("CopyDescriptors", nd, if dsts.is_null() { 0 } else { *dsts }, if srcs.is_null() { 0 } else { *srcs });
+    let dst_slice = if nd > 0 && !dsts.is_null() { std::slice::from_raw_parts(dsts, nd as usize) } else { &[] };
+    let dsize_slice = (!dst_slice.is_empty() && !dsizes.is_null()).then(|| std::slice::from_raw_parts(dsizes, dst_slice.len()));
+    let src_slice = if ns > 0 && !srcs.is_null() { std::slice::from_raw_parts(srcs, ns as usize) } else { &[] };
+    let ssize_slice = (!src_slice.is_empty() && !ssizes.is_null()).then(|| std::slice::from_raw_parts(ssizes, src_slice.len()));
     use super::super::console_heap::{slot, SAMPLER_SLOT, SLOT};
-    let console = !dsts.is_null() && !srcs.is_null() && nd > 0 && slot(*dsts).is_some();
-    if !console {
-        if !srcs.is_null() && ns > 0 && slot(*srcs).is_some() {
+    let (route, log_dst, log_src) = classify_copy_descriptors(dst_slice, dsize_slice, src_slice, ssize_slice, |h| slot(h).is_some());
+    note_copy_call("CopyDescriptors", nd, log_dst, log_src);
+    match route {
+        CopyDescriptorsRoute::Empty => return,
+        CopyDescriptorsRoute::Mixed => {
             note_mixed_copy();
             return;
         }
-        if ty == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32 {
-            super::super::depth_uav::dsv_ranges_copied(this, nd, dsts, dsizes, ns, srcs, ssizes);
+        CopyDescriptorsRoute::NativePc => {
+            if ty == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32 {
+                super::super::depth_uav::dsv_ranges_copied(this, nd, dsts, dsizes, ns, srcs, ssizes);
+            }
+            type F = unsafe extern "system" fn(*mut c_void, u32, *const u64, *const u32, u32, *const u64, *const u32, u32);
+            let f: F = std::mem::transmute(orig_fn(this, 23));
+            return f(this, nd, dsts, dsizes, ns, srcs, ssizes, ty);
         }
-        type F = unsafe extern "system" fn(*mut c_void, u32, *const u64, *const u32, u32, *const u64, *const u32, u32);
-        let f: F = std::mem::transmute(orig_fn(this, 23));
-        return f(this, nd, dsts, dsizes, ns, srcs, ssizes, ty);
-    }
-    if ns == 0 {
-        return;
+        CopyDescriptorsRoute::ConsoleWalk => {}
     }
     // Walk destination and source ranges in lockstep without heap allocation, batching contiguous runs.
     let step = if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32 { SAMPLER_SLOT } else { SLOT } as u64;
-    let dst_slice = std::slice::from_raw_parts(dsts, nd as usize);
-    let dsize_slice = (!dsizes.is_null()).then(|| std::slice::from_raw_parts(dsizes, nd as usize));
-    let src_slice = std::slice::from_raw_parts(srcs, ns as usize);
-    let ssize_slice = (!ssizes.is_null()).then(|| std::slice::from_raw_parts(ssizes, ns as usize));
     walk_descriptor_copy_ranges(dst_slice, dsize_slice, src_slice, ssize_slice, step, |chunk, d_addr, s_addr| {
         if !copy_console_slots(this, chunk, d_addr, s_addr, ty) {
             note_mixed_copy();
@@ -1723,7 +1773,13 @@ mod view_at_tests;
 
 #[cfg(test)]
 mod descriptor_range_walk_tests {
-    use super::walk_descriptor_copy_ranges;
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    use super::{
+        classify_copy_descriptors, dev_copy_descriptors_x, walk_descriptor_copy_ranges,
+        CopyDescriptorsRoute,
+    };
 
     #[test]
     fn walk_descriptor_copy_ranges_batches_contiguous_chunks_without_alloc() {
@@ -1764,5 +1820,150 @@ mod descriptor_range_walk_tests {
         out.clear();
         walk_descriptor_copy_ranges(&[], None, &[0x100], Some(&[2]), step, |n, d, s| out.push((n, d, s)));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn classify_copy_descriptors_skips_leading_zero_sized_ranges_and_handles_empty() {
+        let is_console = |h: u64| (0xC000..0xD000).contains(&h);
+
+        // Leading zero-sized range `[0, 1]` with a non-console placeholder at index 0 must classify
+        // using index 1 (the console handle), not index 0.
+        assert_eq!(
+            classify_copy_descriptors(
+                &[0, 0xC100],
+                Some(&[0, 1]),
+                &[0, 0xC200],
+                Some(&[0, 1]),
+                is_console,
+            ),
+            (CopyDescriptorsRoute::ConsoleWalk, 0xC100, 0xC200)
+        );
+        // PC dst + leading zero-sized range before console src must classify as Mixed.
+        assert_eq!(
+            classify_copy_descriptors(
+                &[0, 0x1000],
+                Some(&[0, 1]),
+                &[0, 0xC200],
+                Some(&[0, 1]),
+                is_console,
+            ),
+            (CopyDescriptorsRoute::Mixed, 0x1000, 0xC200)
+        );
+        // Both PC handles after leading zero-sized range classify as NativePc.
+        assert_eq!(
+            classify_copy_descriptors(
+                &[0xC999, 0x1000],
+                Some(&[0, 1]),
+                &[0xC888, 0x2000],
+                Some(&[0, 1]),
+                is_console,
+            ),
+            (CopyDescriptorsRoute::NativePc, 0x1000, 0x2000)
+        );
+        // All-zero ranges or empty slices fall back gracefully to Empty without misclassifying.
+        assert_eq!(
+            classify_copy_descriptors(&[0xC100, 0xC200], Some(&[0, 0]), &[0xC300], Some(&[1]), is_console),
+            (CopyDescriptorsRoute::Empty, 0, 0xC300)
+        );
+        assert_eq!(
+            classify_copy_descriptors(&[], None, &[0x1000], None, is_console),
+            (CopyDescriptorsRoute::Empty, 0, 0x1000)
+        );
+    }
+
+    #[test]
+    fn dev_copy_descriptors_x_handles_zero_count_pointers_and_leading_zero_ranges() {
+        #[repr(C)]
+        struct FakeDev {
+            #[allow(dead_code)] // read through COM vtable pointer
+            vt: *const usize,
+            calls: Mutex<Vec<(u32, usize, usize, u32, usize, usize, u32)>>,
+        }
+        #[allow(clippy::too_many_arguments)]
+        unsafe extern "system" fn fake_copy_descriptors(
+            this: *mut c_void,
+            nd: u32,
+            dsts: *const u64,
+            dsizes: *const u32,
+            ns: u32,
+            srcs: *const u64,
+            ssizes: *const u32,
+            ty: u32,
+        ) {
+            let dev = &*(this as *const FakeDev);
+            dev.calls.lock().unwrap().push((
+                nd,
+                dsts as usize,
+                dsizes as usize,
+                ns,
+                srcs as usize,
+                ssizes as usize,
+                ty,
+            ));
+        }
+        let mut orig_vt = [0usize; 32];
+        orig_vt[23] = fake_copy_descriptors as usize;
+        let ext_vt = [orig_vt.as_ptr() as usize, 0];
+        let mut dev = FakeDev {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            calls: Mutex::new(Vec::new()),
+        };
+        let this = &mut dev as *mut FakeDev as *mut c_void;
+        let sentinel = 0xDEAD_BEEFusize as *const u64;
+        let sentinel_sz = 0xDEAD_BEE0usize as *const u32;
+        let one_handle = [0x7E57_D000_0000_1000u64];
+
+        unsafe {
+            // Zero counts with non-null dangling pointers must NEVER dereference them or invoke PC.
+            dev_copy_descriptors_x(this, 0, sentinel, sentinel_sz, 0, sentinel, sentinel_sz, 0);
+            dev_copy_descriptors_x(this, 0, sentinel, std::ptr::null(), 1, one_handle.as_ptr(), std::ptr::null(), 0);
+            dev_copy_descriptors_x(this, 1, one_handle.as_ptr(), std::ptr::null(), 0, sentinel, std::ptr::null(), 0);
+            assert!(dev.calls.lock().unwrap().is_empty());
+
+            // All-zero size arrays copy 0 descriptors and return cleanly without invoking PC.
+            let dsts_zero = [0x7E57_D000_0000_1000u64, 0x7E57_D000_0000_2000u64];
+            let dsizes_zero = [0u32, 0u32];
+            let srcs_one = [0x7E57_D000_0000_3000u64];
+            let ssizes_one = [1u32];
+            dev_copy_descriptors_x(
+                this,
+                2,
+                dsts_zero.as_ptr(),
+                dsizes_zero.as_ptr(),
+                1,
+                srcs_one.as_ptr(),
+                ssizes_one.as_ptr(),
+                0,
+            );
+            assert!(dev.calls.lock().unwrap().is_empty());
+
+            // Leading zero-sized range `[0, 1]` on both sides classifies from index 1 and forwards PC call.
+            let dsts = [0u64, 0x7E57_D000_0000_1000u64];
+            let dsizes = [0u32, 1u32];
+            let srcs = [0u64, 0x7E57_D000_0000_2000u64];
+            let ssizes = [0u32, 1u32];
+            dev_copy_descriptors_x(
+                this,
+                2,
+                dsts.as_ptr(),
+                dsizes.as_ptr(),
+                2,
+                srcs.as_ptr(),
+                ssizes.as_ptr(),
+                0,
+            );
+            assert_eq!(
+                *dev.calls.lock().unwrap(),
+                vec![(
+                    2,
+                    dsts.as_ptr() as usize,
+                    dsizes.as_ptr() as usize,
+                    2,
+                    srcs.as_ptr() as usize,
+                    ssizes.as_ptr() as usize,
+                    0,
+                )]
+            );
+        }
     }
 }

@@ -329,16 +329,28 @@ pub(super) fn note_uav_null_elided_scoped(n: u64) {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static THREAD_UAV_NULL_ELIDED_CLEAN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 pub(super) fn note_uav_null_elided_clean(n: u64) {
     if n > 0 {
         UAV_NULL_ELIDED_CLEAN.fetch_add(n, Ordering::Relaxed);
+        #[cfg(test)]
+        THREAD_UAV_NULL_ELIDED_CLEAN.with(|c| c.set(c.get().wrapping_add(n)));
     }
 }
 
 #[cfg(test)]
 pub(super) fn uav_null_elided_clean_total() -> u64 {
     UAV_NULL_ELIDED_CLEAN.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn uav_null_elided_clean_thread_total() -> u64 {
+    THREAD_UAV_NULL_ELIDED_CLEAN.with(|c| c.get())
 }
 
 #[inline]

@@ -103,20 +103,12 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
                 }
                 return;
             }
-            // Keep one global UAV(NULL) upfront when dirty (zero semantic change) and coalesce
-            // transitions in the same PC ResourceBarrier call so `resource_barrier_x_inner` sets
-            // `any_uav = true` and never emits a redundant second `UAV(NULL)` for `uav_transition`.
-            let mut combined = InlineBarriers::with_capacity(plan.transitions.len() + usize::from(!elide_clean));
-            if elide_clean {
-                // If `plan.has_texture_uav_transition` is true, `resource_barrier_x_inner` will
-                // either count `elided_clean` on the clean UAV transition or fail closed on
-                // `need_depth_plan`; count upfront only when no texture UAV transition is present.
-                if !plan.has_texture_uav_transition {
-                    super::super::barrier_stats::note_uav_null_elided_clean(1);
-                }
-            } else {
-                combined.push([2, 0, 0, 0, 0, 0, 0, 0]);
-            }
+            // Keep one global UAV(NULL) upfront and coalesce transitions in the same PC
+            // ResourceBarrier call so `resource_barrier_x_inner` sets `any_uav = true` (never
+            // emitting a second UAV(NULL) for `uav_transition`) and handles clean-list elision +
+            // `need_depth_plan` fail-closed accounting in one authoritative place.
+            let mut combined = InlineBarriers::with_capacity(plan.transitions.len() + 1);
+            combined.push([2, 0, 0, 0, 0, 0, 0, 0]);
             for &b in plan.transitions.as_slice() {
                 combined.push(b);
             }
@@ -149,11 +141,18 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
         }
     }
     if need_global {
-        if elide_clean {
-            super::super::barrier_stats::note_uav_null_elided_clean(1);
-        } else {
-            combined.push([2, 0, 0, 0, 0, 0, 0, 0]);
+        if combined.is_empty() {
+            if elide_clean {
+                super::super::barrier_stats::note_uav_null_elided_clean(1);
+            } else {
+                emit_uav_barrier_pc(this, super::super::barrier_stats::UavNullOrigin::Slot146);
+            }
+            return;
         }
+        // Let `resource_barrier_x_inner` own clean-list elision and `need_depth_plan` fail-closed
+        // restoration so `elided_clean` is always counted accurately once (never double-counted on
+        // aliased texture UAV transitions or overcounted when `depth_uav` restores `UAV(NULL)`).
+        combined.push([2, 0, 0, 0, 0, 0, 0, 0]);
     } else {
         for &t in scoped_targets.as_slice() {
             combined.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);

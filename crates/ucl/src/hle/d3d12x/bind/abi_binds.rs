@@ -236,15 +236,22 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
         "unified memory is full".to_string()
     };
     let mut wanted_views = SmallU64::<16>::new();
-    let run_locked = |s: &mut State, set_heap: Option<bool>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, usize, bool, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
-        if let Some(shared) = set_heap {
-            s.heap_bound = true;
-            s.shared_view_bound = shared;
-        }
-        if !s.heap_bound {
-            return Ok(None);
-        }
-        let shared_view_bound = s.shared_view_bound;
+    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, usize, bool, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+        let shared_view_bound = match set_heap {
+            Some(res) => {
+                if res.cacheable {
+                    s.heap_bound = true;
+                    s.shared_view_bound = res.shared_view_bound;
+                }
+                res.shared_view_bound
+            }
+            None => {
+                if !s.heap_bound {
+                    return Ok(None);
+                }
+                s.shared_view_bound
+            }
+        };
         let args_len = if gfx { s.args_gfx.len() } else { s.args.len() };
         let inline = if gfx {
             s.layout_gfx.as_ref().map_or(0, |l| l.inline_gfx as usize)

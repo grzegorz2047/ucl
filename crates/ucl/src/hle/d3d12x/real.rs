@@ -1814,17 +1814,22 @@ fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
             ("ClearState", cl_clear_state as usize),
             ("DrawInstanced", cl_draw_instanced as usize),
             ("DrawIndexedInstanced", cl_draw_indexed_instanced as usize),
+            ("CopyTiles", cl_copy_tiles as usize),
             ("SetPipelineState", cl_set_pipeline_state as usize),
             ("ExecuteBundle", cl_execute_bundle as usize),
             ("SetMarker", cl_set_marker as usize),
             ("OMSetRenderTargets", cl_om_set_render_targets as usize),
             ("ClearRenderTargetView", cl_clear_rtv as usize),
+            ("DiscardResource", cl_discard_resource as usize),
             ("ExecuteIndirect", cl_execute_indirect as usize),
+            ("AtomicCopyBufferUINT", cl_atomic_copy_buffer_uint as usize),
+            ("AtomicCopyBufferUINT64", cl_atomic_copy_buffer_uint64 as usize),
         ]),
         Kind::DmaList => v.extend_from_slice(&[
             ("Release", cl_release as usize),
             ("Close", cl_close as usize),
             ("Reset", cl_reset as usize),
+            ("CopyTiles", cl_copy_tiles as usize),
         ]),
         Kind::CommandQueue => v.extend_from_slice(&[("Release", q_release as usize), ("ExecuteCommandLists", q_execute_command_lists as usize)]),
         Kind::CommandAllocator => v.extend_from_slice(&[("Release", alloc_release as usize), ("Reset", alloc_reset as usize)]),
@@ -3342,6 +3347,110 @@ unsafe extern "system" fn cl_draw_indexed_instanced(this: *mut c_void, icount: u
     type F = unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32);
     let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "DrawIndexedInstanced")));
     f(this, icount, inst, si, bv, sinst);
+}
+
+unsafe extern "system" fn cl_copy_tiles(
+    this: *mut c_void,
+    tiled_resource: *mut c_void,
+    tile_region_start_coordinate: *const D3D12_TILED_RESOURCE_COORDINATE,
+    tile_region_size: *const D3D12_TILE_REGION_SIZE,
+    buffer: *mut c_void,
+    buffer_start_offset_in_bytes: u64,
+    flags: D3D12_TILE_COPY_FLAGS,
+) {
+    super::bind::mark_uav_dirty(this);
+    type F = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const D3D12_TILED_RESOURCE_COORDINATE,
+        *const D3D12_TILE_REGION_SIZE,
+        *mut c_void,
+        u64,
+        D3D12_TILE_COPY_FLAGS,
+    );
+    let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "CopyTiles")));
+    f(this, tiled_resource, tile_region_start_coordinate, tile_region_size, buffer, buffer_start_offset_in_bytes, flags);
+}
+
+unsafe extern "system" fn cl_discard_resource(
+    this: *mut c_void,
+    resource: *mut c_void,
+    region: *const D3D12_DISCARD_REGION,
+) {
+    super::bind::mark_uav_dirty(this);
+    type F = unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DISCARD_REGION);
+    let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "DiscardResource")));
+    f(this, resource, region);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn cl_atomic_copy_buffer_uint(
+    this: *mut c_void,
+    dst_buffer: *mut c_void,
+    dst_offset: u64,
+    src_buffer: *mut c_void,
+    src_offset: u64,
+    dependencies: u32,
+    dependent_resources: *const *mut c_void,
+    dependent_subresource_ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
+) {
+    super::bind::mark_uav_dirty(this);
+    type F = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *mut c_void,
+        u64,
+        u32,
+        *const *mut c_void,
+        *const D3D12_SUBRESOURCE_RANGE_UINT64,
+    );
+    let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList1", "AtomicCopyBufferUINT")));
+    f(
+        this,
+        dst_buffer,
+        dst_offset,
+        src_buffer,
+        src_offset,
+        dependencies,
+        dependent_resources,
+        dependent_subresource_ranges,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn cl_atomic_copy_buffer_uint64(
+    this: *mut c_void,
+    dst_buffer: *mut c_void,
+    dst_offset: u64,
+    src_buffer: *mut c_void,
+    src_offset: u64,
+    dependencies: u32,
+    dependent_resources: *const *mut c_void,
+    dependent_subresource_ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
+) {
+    super::bind::mark_uav_dirty(this);
+    type F = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *mut c_void,
+        u64,
+        u32,
+        *const *mut c_void,
+        *const D3D12_SUBRESOURCE_RANGE_UINT64,
+    );
+    let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList1", "AtomicCopyBufferUINT64")));
+    f(
+        this,
+        dst_buffer,
+        dst_offset,
+        src_buffer,
+        src_offset,
+        dependencies,
+        dependent_resources,
+        dependent_subresource_ranges,
+    );
 }
 
 thread_local! {
