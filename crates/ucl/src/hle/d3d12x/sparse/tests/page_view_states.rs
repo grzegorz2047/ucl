@@ -974,6 +974,9 @@ fn views_global_init_worker_reclaim_wake_readback_and_replace() {
             return crate::gpu::recomp::runner::skip_test("no view windows");
         }
         let dev = test_device();
+        if software(&dev) {
+            return crate::gpu::recomp::runner::skip_test("no sparse state");
+        }
         let _refresh = super::super::super::title_textures::hold_refresh_for_test();
 
         let (maker, ctrl) = super::super::super::page_view::fake::FakeViewMaker::new();
@@ -1215,6 +1218,9 @@ fn retarget_not_whole_drops_decommitted_physical_views_without_submit_or_stage2(
             return crate::gpu::recomp::runner::skip_test("no view windows");
         }
         let dev = test_device();
+        if software(&dev) {
+            return crate::gpu::recomp::runner::skip_test("no sparse state");
+        }
         let _refresh = super::super::super::title_textures::hold_refresh_for_test();
         let (maker, ctrl) = super::super::super::page_view::fake::FakeViewMaker::new();
         *TEST_INIT_VIEW_MAKER.lock().unwrap() = Some(Box::new(maker));

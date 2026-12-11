@@ -2396,6 +2396,10 @@ mod heap_bounds_tests {
             runner::skip_test("no GPU or DXC");
             return;
         }
+        if runner::wave32_supported() != Ok(true) {
+            runner::skip_test("no wave32 GPU");
+            return;
+        }
         let enc = |n: &str, e: &str, f: &[(&str, u64)]| rdna2::encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
         let enc_lit = |n: &str, e: &str, f: &[(&str, u64)], lit: u32| rdna2::encode(n, e, f, Some(lit)).unwrap_or_else(|x| panic!("{n}: {x}"));
 
