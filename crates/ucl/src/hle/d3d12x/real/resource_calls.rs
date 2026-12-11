@@ -456,6 +456,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         None
     };
     let mut page_target_lifetime = super::super::vram::lock_page_target_lifetime(this as usize);
+    let mut native_depth_uav_lifetime = super::super::depth_uav::lock_native_lifetime(this as usize);
     let mut uma_buffer_lifetime = lock_uma_buffer_lifetime(this as usize);
     #[cfg(test)]
     if is_tex_for_pending {
@@ -479,6 +480,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
     let mut committed_default: Option<(usize, u64)> = None;
     let mut deferred_real: Option<(ID3D12Resource, usize, u64)> = None;
     let pc_va_ticket = if !last { pc_buffer_va_ticket(this as usize) } else { None };
+    let depth_uav_ticket = if !last { super::super::depth_uav::release_ticket(this as usize) } else { None };
     if !last {
         // Evict cached texture desc (and bump `FORGET_GEN`) BEFORE the native decrement below can
         // drop refcount 1 -> 0 in a concurrent double-Release, closing the unadopted-reuse ABA
@@ -510,8 +512,15 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             this as usize,
             page_target_lifetime.as_ref(),
         );
+        super::super::depth_uav::forget_native_after_release(
+            this as usize,
+            native_depth_uav_lifetime.as_ref(),
+            last,
+            depth_uav_ticket,
+        );
         let gone = take_uma_buffer_locked(this as usize, uma_buffer_lifetime.as_mut(), held);
         drop(uma_buffer_lifetime.take());
+        drop(native_depth_uav_lifetime.take());
         drop(page_target_lifetime.take());
         drop(pending_tex_remap_lifetime.take());
         drop(owed_buffer_lifetime.take());
@@ -555,7 +564,11 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             super::super::placements::gone(this as usize);
             super::super::small_tex::gone(this as usize);
         }
-        super::super::depth_uav::forget(this as usize);
+        if last {
+            super::super::depth_uav::forget(this as usize);
+        } else if let Some(expected_gen) = depth_uav_ticket {
+            super::super::depth_uav::forget_gen(this as usize, expected_gen);
+        }
         super::super::barrier_groups::forget(this as usize);
         let final_state = super::super::title_textures::forget(this as usize);
         super::super::lut3d::forget(this as usize);
@@ -579,6 +592,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         }
     }
     drop(uma_buffer_lifetime.take());
+    drop(native_depth_uav_lifetime.take());
     drop(page_target_lifetime.take());
     drop(pending_tex_remap_lifetime.take());
     drop(owed_buffer_lifetime.take());

@@ -410,6 +410,18 @@ pub fn init_for_device(dev: &ID3D12Device) -> AgilityCapabilities {
             }
         }
         crate::xlog_info!("{}", caps.summary_line());
+        if super::depth_uav::native_depth_uav_env_enabled() {
+            if caps.uav_of_depth_stencil {
+                crate::xlog_info!(
+                    "D3D12.X: UCL_NATIVE_DEPTH_UAV=1 active (d32s8_interleaved={}; native bypass for single-plane R32_TYPELESS/R16_TYPELESS depth+UAV; D32S8/D24S8 stay on twin fallback)",
+                    caps.d32s8_interleaved,
+                );
+            } else {
+                crate::xlog_warn!(
+                    "D3D12.X: UCL_NATIVE_DEPTH_UAV=1 requested, but adapter/runtime lacks D3D12_FEATURE_UAV_OF_DEPTH_STENCIL – staying on depth UAV twin fallback"
+                );
+            }
+        }
         caps
     })
 }

@@ -30,8 +30,16 @@ pub(super) unsafe fn place_console_texture(this: *mut c_void, desc: usize, state
         _ => {
             type F = unsafe extern "system" fn(*mut c_void, *mut [u64; 2], u32, u32, *const [u8; 0x38]) -> *mut [u64; 2];
             let pc: F = std::mem::transmute(orig_fn(this, 25));
+            let mut d = super::super::device_x::pc_resource_desc_for_device(this, &x);
             let mut r = [0u64; 2];
-            pc(this, &mut r, 0, 1, &super::super::device_x::pc_resource_desc_for_device(this, &x));
+            pc(this, &mut r, 0, 1, &d);
+            if r[0] == u64::MAX {
+                let f = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+                if (f & 6) == 6 {
+                    d[0x30..0x34].copy_from_slice(&(f & !4).to_le_bytes());
+                    pc(this, &mut r, 0, 1, &d);
+                }
+            }
             (r[0], r[1])
         }
     };

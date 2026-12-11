@@ -330,6 +330,38 @@ fn pc_resource_desc_strips_uav_on_unsupported_formats_and_msaa() {
     assert_eq!(pc_initial_state_for_desc(0x4, 0x0, 0x8), 0x0);
     assert_eq!(pc_initial_state_for_desc(0x4, 0x4, 0x8), 0x8);
     assert_eq!(pc_initial_state_for_desc(0x6, 0x2, 0x8), 0x10);
+    // Native Agility 1.621.0 depth+UAV keeps ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS (0x6),
+    // so an initial state of UNORDERED_ACCESS (0x8) is preserved instead of forced to DEPTH_WRITE.
+    assert_eq!(pc_initial_state_for_desc(0x6, 0x6, 0x8), 0x8);
+    assert_eq!(pc_initial_state_for_desc(0x8030_0006, 0x6, 0x10_0008), 0x8);
+    assert_eq!(pc_initial_state_for_desc(0x6, 0x6, 0x10), 0x10);
+
+    // Native depth+UAV opt-in (`UCL_NATIVE_DEPTH_UAV=1` + Agility `uav_of_depth_stencil=true`)
+    // preserves ALLOW_UNORDERED_ACCESS only on single-sample single-plane R32/R16 depth buffers
+    // (keeping D32S8, D24S8, widened D16S8, and MSAA on the twin fallback path).
+    {
+        let _off = super::super::depth_uav::TestNativeDepthUavGuard::set(false, true, true);
+        assert_eq!(make(3, 40, 1, 0x8030_0006), (39, 0x2));
+        assert_eq!(make(3, 55, 1, 0x6), (53, 0x2));
+    }
+    {
+        let _no_cap = super::super::depth_uav::TestNativeDepthUavGuard::set(true, false, false);
+        assert_eq!(make(3, 40, 1, 0x8030_0006), (39, 0x2));
+        assert_eq!(make(3, 55, 1, 0x6), (53, 0x2));
+    }
+    {
+        let _on = super::super::depth_uav::TestNativeDepthUavGuard::set(true, true, true);
+        assert_eq!(make(3, 40, 1, 0x8030_0006), (39, 0x6), "D32_FLOAT -> R32_TYPELESS keeps DS|UAV");
+        assert_eq!(make(3, 39, 1, 0x6), (39, 0x6), "R32_TYPELESS keeps DS|UAV");
+        assert_eq!(make(3, 55, 1, 0x8030_0006), (53, 0x6), "D16_UNORM -> R16_TYPELESS keeps DS|UAV");
+        assert_eq!(make(3, 53, 1, 0x6), (53, 0x6), "R16_TYPELESS keeps DS|UAV");
+        assert_eq!(make(2, 40, 1, 0x6), (39, 0x6), "1D D32_FLOAT keeps DS|UAV");
+        assert_eq!(make(3, 40, 4, 0x6), (39, 0x2), "MSAA D32_FLOAT strips UAV");
+        assert_eq!(make(3, 20, 1, 0x6), (19, 0x2), "D32S8 stays on twin fallback");
+        assert_eq!(make(3, 19, 1, 0x6), (19, 0x2), "R32G8X24_TYPELESS stays on twin fallback");
+        assert_eq!(make(3, 45, 1, 0x6), (44, 0x2), "D24S8 stays on twin fallback");
+        assert_eq!(make(3, 118, 1, 0x6), (44, 0x2), "console D16S8 stays on twin fallback");
+    }
 
     // Promoted sRGB tracking records only (29 -> 27) and (91 -> 90) and cleans up on forget:
     let mut x29 = [0u8; 0x38];
@@ -763,4 +795,35 @@ fn signature_info_keeps_types() {
     assert_eq!(info.arg_types(), 1 << 9);
     assert_eq!(arg_types_mask(&[[3, 0, 0, 0], [10, 0, 0, 0]]), (1 << 3) | (1 << 10));
     assert_eq!(arg_types_mask(&[[105, 0, 0, 0]]), 1 << 15);
+}
+
+#[test]
+fn strip_native_depth_uav_for_retry_clears_uav_flag_and_maps_uav_state_to_depth_write() {
+    let _on = super::super::depth_uav::TestNativeDepthUavGuard::set(true, true, true);
+    let mut x = [0u8; 0x38];
+    x[0..4].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+    x[0x10..0x18].copy_from_slice(&128u64.to_le_bytes());
+    x[0x18..0x1C].copy_from_slice(&128u32.to_le_bytes());
+    x[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+    x[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes());
+    x[0x20..0x24].copy_from_slice(&40u32.to_le_bytes()); // D32_FLOAT
+    x[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+    x[0x30..0x34].copy_from_slice(&6u32.to_le_bytes()); // ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+
+    // Normal creation keeps ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS and preserves UNORDERED_ACCESS (0x8).
+    let mut d = pc_resource_desc(&x);
+    let pc_flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
+    assert_eq!(pc_flags, 6);
+    assert_eq!(pc_initial_state_for_desc(6, pc_flags, 0x8), 0x8);
+
+    // Placement/heap retry strips ALLOW_UNORDERED_ACCESS (6 -> 2) and remaps UNORDERED_ACCESS (0x8) -> DEPTH_WRITE (0x10).
+    let (retry_flags, retry_state) = strip_native_depth_uav_for_retry(&mut d, 6, 0x8);
+    assert_eq!(retry_flags, 2);
+    assert_eq!(u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()), 2);
+    assert_eq!(retry_state, 0x10);
+    assert_eq!(strip_native_depth_uav_for_retry(&mut d, 6, 0x10).1, 0x10);
+
+    // Inside `depth_uav::by_address`, `pc_resource_desc` itself strips ALLOW_UNORDERED_ACCESS.
+    let d_ba = super::super::depth_uav::by_address(|| pc_resource_desc(&x));
+    assert_eq!(u32::from_le_bytes(d_ba[0x30..0x34].try_into().unwrap()), 2);
 }
