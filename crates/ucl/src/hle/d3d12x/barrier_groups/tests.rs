@@ -41,19 +41,50 @@ fn a_state_the_pcs_texture_or_list_cannot_have_is_left_out_or_refused() {
 fn a_range_names_its_subresources_or_all_of_them() {
     // an index
     assert_eq!(subresources([u32::MAX, 0, 0, 0, 0, 0], 4, 2, 1), None);
-    assert_eq!(subresources([5, 0, 0, 0, 0, 0], 4, 2, 1), Some(vec![5]));
+    assert_eq!(subresources([5, 0, 0, 0, 0, 0], 4, 2, 1).as_deref(), Some(&[5][..]));
     assert_eq!(subresources([0, 0, 0, 0, 0, 0], 1, 1, 1), None, "the one there is");
     // a range: all of it, a level of each slice, the stencil plane
     assert_eq!(subresources([0, 4, 0, 2, 0, 1], 4, 2, 1), None);
-    assert_eq!(subresources([1, 1, 0, 2, 0, 1], 4, 2, 1), Some(vec![1, 5]));
-    assert_eq!(subresources([0, 1, 0, 1, 1, 1], 1, 1, 2), Some(vec![1]));
+    assert_eq!(subresources([1, 1, 0, 2, 0, 1], 4, 2, 1).as_deref(), Some(&[1, 5][..]));
+    assert_eq!(subresources([0, 1, 0, 1, 1, 1], 1, 1, 2).as_deref(), Some(&[1][..]));
     assert_eq!(subresources([0, 1, 0, 0, 0, 0], 1, 1, 1), None, "no slices and planes named: one of each");
     // past the texture: what there is of it
-    assert_eq!(subresources([2, 8, 0, 1, 0, 1], 4, 1, 1), Some(vec![2, 3]));
+    assert_eq!(subresources([2, 8, 0, 1, 0, 1], 4, 1, 1).as_deref(), Some(&[2, 3][..]));
     // large partial ranges stay exact instead of widening to ALL_SUBRESOURCES
-    assert_eq!(subresources([0, 1, 0, 65, 0, 1], 2, 66, 1), Some((0..130).step_by(2).collect()));
-    assert_eq!(subresources([0, 1, 0, 100, 0, 1], 2, 100, 1), Some((0..200).step_by(2).collect()));
+    let expected_65: Vec<u32> = (0..130).step_by(2).collect();
+    let expected_100: Vec<u32> = (0..200).step_by(2).collect();
+    assert_eq!(subresources([0, 1, 0, 65, 0, 1], 2, 66, 1).as_deref(), Some(expected_65.as_slice()));
+    assert_eq!(subresources([0, 1, 0, 100, 0, 1], 2, 100, 1).as_deref(), Some(expected_100.as_slice()));
     assert_eq!(subresources([0, 2, 0, 66, 0, 1], 2, 66, 1), None, "genuine full range uses ALL");
+}
+
+#[test]
+fn subresources_inline_vs_heap_overflow_boundary() {
+    // Full range / ALL returns None (no buffer needed).
+    assert!(subresources([u32::MAX, 0, 0, 0, 0, 0], 4, 5, 1).is_none());
+    assert!(subresources([0, 4, 0, 5, 0, 1], 4, 5, 1).is_none());
+
+    // Single subresource index stays inline.
+    let single = subresources([7, 0, 0, 0, 0, 0], 4, 5, 1).expect("single index");
+    assert!(single.is_inline());
+    assert_eq!(single.as_slice(), &[7]);
+
+    // Exactly INLINE_SUBRESOURCES (16) subresources stays inline on the stack.
+    let at_limit = subresources([0, 4, 0, 4, 0, 1], 4, 5, 1).expect("16 subresources");
+    assert!(at_limit.is_inline(), "count == {INLINE_SUBRESOURCES} must use inline storage");
+    let expected_16: Vec<u32> = (0..16).collect();
+    assert_eq!(at_limit.as_slice(), expected_16.as_slice());
+
+    // INLINE_SUBRESOURCES + 1 (17) overflows cleanly to heap Vec with exact indices.
+    let over_limit = subresources([0, 1, 0, 17, 0, 1], 2, 18, 1).expect("17 subresources");
+    assert!(!over_limit.is_inline(), "count > {INLINE_SUBRESOURCES} must overflow to heap");
+    let expected_17: Vec<u32> = (0..34).step_by(2).collect();
+    assert_eq!(over_limit.as_slice(), expected_17.as_slice());
+
+    // Out-of-bounds empty partial range stays inline with len 0.
+    let empty = subresources([4, 2, 0, 1, 0, 1], 4, 1, 1).expect("empty range");
+    assert!(empty.is_inline());
+    assert!(empty.as_slice().is_empty());
 }
 
 fn t(res: usize, layout: (u32, u32), access: (u32, u32)) -> Texture {

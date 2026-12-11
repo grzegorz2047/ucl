@@ -125,6 +125,8 @@ impl SplitCarry {
     }
 
     pub(super) fn continuation_state(&self, ty: D3D12_COMMAND_LIST_TYPE) -> ListState {
+        let mut bindings = self.bindings.clone();
+        bindings.fixed_dedup_valid = 0;
         ListState {
             allocator: self.allocator,
             list_type: Some(ty),
@@ -141,7 +143,7 @@ impl SplitCarry {
             pred_buf: self.pred_buf.clone(),
             pred_in_state: false,
             predication: self.predication,
-            bindings: self.bindings.clone(),
+            bindings,
             ..Default::default()
         }
     }
@@ -1129,7 +1131,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     // Submitted or discarded, `this` starts a new recording in the common Reset tail.
 
     let mut target = if let Some((primary, _, reclaimed)) = kickoff_split {
-        let (ended_early, pred_buf_obj, bindings_copy) = {
+        let (ended_early, pred_buf_obj, mut bindings_copy) = {
             let mut g = LISTS.lock().unwrap();
             if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(this as usize))) {
                 (std::mem::take(&mut s.occlusion.ended_early), s.pred_buf.clone(), s.bindings.clone())
@@ -1137,6 +1139,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                 (Vec::new(), None, Bindings::default())
             }
         };
+        bindings_copy.fixed_dedup_valid = 0;
         // (`primary` records on the PC allocator the title's allocator stands for: its Reset below)
         super::super::bind::inherit_for_split(this, primary, super::super::alloc_pool::current(alloc));
         for seg in reclaimed {
@@ -1185,7 +1188,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             });
             real::preserve_vtable(standby_pc, ext_standby);
             if hr >= 0 {
-                let (ended_early, pred_buf_obj, bindings_copy, carried_last_queue) = {
+                let (ended_early, pred_buf_obj, mut bindings_copy, carried_last_queue) = {
                     let mut g = LISTS.lock().unwrap();
                     if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(target as usize))) {
                         (
@@ -1198,6 +1201,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                         (Vec::new(), None, Bindings::default(), None)
                     }
                 };
+                bindings_copy.fixed_dedup_valid = 0;
                 super::super::bind::inherit_for_split(target, standby_pc, super::super::alloc_pool::current(alloc));
                 super::super::bind::reset(target, 0, 0);
                 real::dispatch_chain::list_reset(target as usize);
@@ -1295,6 +1299,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         s.native_bias = DepthBias::ZERO;
         s.using_fallback_pso = false;
         s.pso_dirty = false;
+        s.bindings.fixed_dedup_valid = 0;
         // (other queues may run between what went and what follows)
         s.depth_in_step.clear();
     }

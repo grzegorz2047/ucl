@@ -503,7 +503,7 @@ impl<'a> Pipeline<'a> {
             if !in_sparse_memory(at, n) && !writable(at, n) {
                 return Err(E_ACCESS_VIOLATION);
             }
-            let handle = task.file.as_ref().and_then(|file| file.handle()).ok_or(E_FILE_HANDLE)?;
+            let handle = task.file.as_deref().and_then(FileInner::acquire_reader).ok_or(E_FILE_HANDLE)?;
             let mut input = StagingBuffer::new(reservation.split(req.source_size as usize))?;
             read_exact_at(&handle, req.offset, &mut input.bytes)?;
             Ok(input)

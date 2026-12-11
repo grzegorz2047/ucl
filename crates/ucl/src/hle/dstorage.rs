@@ -38,16 +38,22 @@
 mod parallel;
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
+use std::ops::Deref;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFinalPathNameByHandleW, ReOpenFile, FILE_FLAG_RANDOM_ACCESS, FILE_GENERIC_READ,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_GUID,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, ResetEvent, SetEvent, EVENT_MODIFY_STATE};
 
@@ -517,18 +523,334 @@ unsafe extern "system" fn factory_set_staging_buffer_size(_p: *mut c_void, _byte
 }
 
 // ---------------------------------------------------------------------------------------
-// files
+// files (SSD per-worker ReOpenFile handle pool)
 // ---------------------------------------------------------------------------------------
+
+/// Maximum idle reopened handles cached per open DirectStorage archive file.
+const MAX_POOLED_HANDLES: usize = 16;
+
+/// `CTL_CODE(IOCTL_STORAGE_BASE = 0x2d, 0x500, METHOD_BUFFERED = 0, FILE_ANY_ACCESS = 0)`.
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+/// `STORAGE_PROPERTY_ID::StorageDeviceSeekPenaltyProperty`.
+const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+/// `STORAGE_QUERY_TYPE::PropertyStandardQuery`.
+const PROPERTY_STANDARD_QUERY: u32 = 0;
+
+#[repr(C)]
+#[allow(dead_code)] // Fields are read by the Win32 DeviceIoControl kernel boundary.
+struct StoragePropertyQuery {
+    property_id: u32,
+    query_type: u32,
+    additional_parameters: [u8; 1],
+}
+
+#[repr(C)]
+struct DeviceSeekPenaltyDescriptor {
+    #[allow(dead_code)] // Part of the Win32 DEVICE_SEEK_PENALTY_DESCRIPTOR ABI layout.
+    version: u32,
+    size: u32,
+    incurs_seek_penalty: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandlePoolMode {
+    Off,
+    Auto,
+    Force,
+}
+
+/// Parse `UCL_DSTORAGE_HANDLE_POOL`: `"0"`/`"false"`/`"off"` disables (for A/B),
+/// `"1"`/`"true"`/`"on"` forces pooling, unset/`"auto"` enables on non-rotational volumes.
+fn parse_handle_pool_env(raw: Option<&str>) -> HandlePoolMode {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => HandlePoolMode::Off,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => HandlePoolMode::Force,
+        _ => HandlePoolMode::Auto,
+    }
+}
+
+fn handle_pool_mode() -> HandlePoolMode {
+    static MODE: OnceLock<HandlePoolMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_handle_pool_env(std::env::var("UCL_DSTORAGE_HANDLE_POOL").ok().as_deref()))
+}
+
+/// Parse `DEVICE_SEEK_PENALTY_DESCRIPTOR` returned by `IOCTL_STORAGE_QUERY_PROPERTY`.
+/// Returns `Some(incurs_seek_penalty)` when `bytes_returned` and `desc.size` cover the struct.
+fn parse_seek_penalty_descriptor(desc: &DeviceSeekPenaltyDescriptor, bytes_returned: u32) -> Option<bool> {
+    let min = std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32;
+    if bytes_returned < min || desc.size < min {
+        return None;
+    }
+    Some(desc.incurs_seek_penalty != 0)
+}
+
+/// Extract the `\\?\Volume{...}` device path prefix (without trailing backslash) from the UTF-16
+/// string returned by `GetFinalPathNameByHandleW(..., VOLUME_NAME_GUID)`.
+fn extract_volume_guid_prefix(path: &[u16]) -> Option<Vec<u16>> {
+    const PREFIX: [u16; 11] = [
+        b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16,
+        b'V' as u16, b'o' as u16, b'l' as u16, b'u' as u16, b'm' as u16, b'e' as u16, b'{' as u16,
+    ];
+    if !path.starts_with(&PREFIX) {
+        return None;
+    }
+    let rel_end = path[PREFIX.len()..].iter().position(|&c| c == b'}' as u16)?;
+    let end = PREFIX.len() + rel_end;
+    if end == PREFIX.len() {
+        return None;
+    }
+    Some(path[..=end].to_vec())
+}
+
+fn volume_guid_for_handle(handle: HANDLE) -> Option<Vec<u16>> {
+    let mut buf = vec![0u16; 512];
+    let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_GUID) } as usize;
+    if n == 0 {
+        return None;
+    }
+    if n >= buf.len() {
+        buf.resize(n + 1, 0);
+        let n2 = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_GUID) } as usize;
+        if n2 == 0 || n2 >= buf.len() {
+            return None;
+        }
+        return extract_volume_guid_prefix(&buf[..n2]);
+    }
+    extract_volume_guid_prefix(&buf[..n])
+}
+
+/// Query `StorageDeviceSeekPenaltyProperty` on a `\\?\Volume{...}` device handle opened with
+/// `desired_access = 0` (no admin privileges required).
+fn probe_volume_seek_penalty(vol_guid: &[u16]) -> Option<bool> {
+    let mut vol_nul = Vec::with_capacity(vol_guid.len() + 1);
+    vol_nul.extend_from_slice(vol_guid);
+    vol_nul.push(0);
+    let raw = unsafe {
+        CreateFileW(
+            vol_nul.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `raw` is a newly opened kernel volume handle validated non-null and != INVALID_HANDLE_VALUE.
+    let _vol = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut desc = DeviceSeekPenaltyDescriptor { version: 0, size: 0, incurs_seek_penalty: 1 };
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            raw,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const _ as *const c_void,
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            &mut desc as *mut _ as *mut c_void,
+            std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    parse_seek_penalty_descriptor(&desc, returned)
+}
+
+fn volume_seek_penalty_cached(file: &std::fs::File) -> Option<bool> {
+    static CACHE: Mutex<Option<HashMap<Vec<u16>, Option<bool>>>> = Mutex::new(None);
+    let vol_guid = volume_guid_for_handle(file.as_raw_handle())?;
+    if let Some(&cached) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&vol_guid)) {
+        return cached;
+    }
+    // Run Win32 volume I/O outside the cache mutex.
+    let probed = probe_volume_seek_penalty(&vol_guid);
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(vol_guid, probed);
+    probed
+}
+
+fn should_pool_handles(file: &std::fs::File) -> bool {
+    match handle_pool_mode() {
+        HandlePoolMode::Off => {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                crate::xlog_info!("DirectStorage: per-worker file handle pool disabled (UCL_DSTORAGE_HANDLE_POOL=0)");
+            }
+            false
+        }
+        HandlePoolMode::Force => {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                crate::xlog_info!("DirectStorage: per-worker file handle pool forced on (UCL_DSTORAGE_HANDLE_POOL=1, cap {MAX_POOLED_HANDLES})");
+            }
+            true
+        }
+        HandlePoolMode::Auto => {
+            if crate::util::under_wine() {
+                return false;
+            }
+            match volume_seek_penalty_cached(file) {
+                Some(false) => {
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        crate::xlog_info!(
+                            "DirectStorage: non-rotational volume detected – enabling per-worker ReOpenFile handle pool (cap {MAX_POOLED_HANDLES})"
+                        );
+                    }
+                    true
+                }
+                Some(true) => {
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        crate::xlog_info!("DirectStorage: rotational volume detected – keeping serialized primary file handle");
+                    }
+                    false
+                }
+                None => {
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        crate::xlog_info!("DirectStorage: volume seek-penalty unavailable – keeping serialized primary file handle");
+                    }
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Reopen an independent read-only Windows file object from `primary` so concurrent worker reads
+/// bypass the Windows I/O Manager's per-FileObject synchronous lock.
+fn reopen_read_handle(primary: &std::fs::File) -> Option<std::fs::File> {
+    let raw = unsafe {
+        ReOpenFile(
+            primary.as_raw_handle(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_RANDOM_ACCESS,
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `ReOpenFile` returned a valid, uniquely owned file handle.
+    Some(unsafe { std::fs::File::from_raw_handle(raw) })
+}
+
+enum ReaderHandle {
+    Primary(Arc<std::fs::File>),
+    Reopened(std::fs::File),
+}
+
+struct PooledFile<'a> {
+    handle: Option<ReaderHandle>,
+    pool: &'a HandlePool,
+}
+
+impl Deref for PooledFile<'_> {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        match self.handle.as_ref().expect("PooledFile handle present until drop") {
+            ReaderHandle::Primary(f) => f,
+            ReaderHandle::Reopened(f) => f,
+        }
+    }
+}
+
+impl Drop for PooledFile<'_> {
+    fn drop(&mut self) {
+        let Some(ReaderHandle::Reopened(f)) = self.handle.take() else { return };
+        self.pool.release(f);
+    }
+}
+
+struct HandlePool {
+    enabled: bool,
+    cap: usize,
+    closed: AtomicBool,
+    /// Latched once `ReOpenFile` fails so we fall back cleanly to the primary handle without retrying.
+    reopen_failed: AtomicBool,
+    idle: Mutex<Vec<std::fs::File>>,
+}
+
+impl HandlePool {
+    fn new(enabled: bool, cap: usize) -> Self {
+        Self {
+            enabled,
+            cap,
+            closed: AtomicBool::new(false),
+            reopen_failed: AtomicBool::new(false),
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn acquire(&self, primary: Arc<std::fs::File>) -> PooledFile<'_> {
+        if !self.enabled || self.cap == 0 || self.closed.load(Ordering::Acquire) {
+            return PooledFile { handle: Some(ReaderHandle::Primary(primary)), pool: self };
+        }
+        if let Some(f) = self.idle.lock().unwrap().pop() {
+            return PooledFile { handle: Some(ReaderHandle::Reopened(f)), pool: self };
+        }
+        if !self.reopen_failed.load(Ordering::Acquire) {
+            if let Some(f) = reopen_read_handle(&primary) {
+                return PooledFile { handle: Some(ReaderHandle::Reopened(f)), pool: self };
+            }
+            self.reopen_failed.store(true, Ordering::Release);
+        }
+        PooledFile { handle: Some(ReaderHandle::Primary(primary)), pool: self }
+    }
+
+    fn release(&self, f: std::fs::File) {
+        // Lock `idle` before observing `closed` so `close()` cannot miss a handle returned concurrently.
+        let excess = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.closed.load(Ordering::Acquire) && idle.len() < self.cap {
+                idle.push(f);
+                None
+            } else {
+                Some(f)
+            }
+        };
+        drop(excess);
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let drained = std::mem::take(&mut *self.idle.lock().unwrap());
+        drop(drained);
+    }
+}
 
 struct FileInner {
     id: u32,
     path: Vec<u16>,
     file: Mutex<Option<Arc<std::fs::File>>>,
+    pool: HandlePool,
 }
 
 impl FileInner {
     fn handle(&self) -> Option<Arc<std::fs::File>> {
         self.file.lock().unwrap().clone()
+    }
+
+    fn acquire_reader(&self) -> Option<PooledFile<'_>> {
+        let primary = self.handle()?;
+        Some(self.pool.acquire(primary))
+    }
+
+    fn close(&self) {
+        let primary = self.file.lock().unwrap().take();
+        self.pool.close();
+        drop(primary);
     }
 }
 
@@ -558,7 +880,13 @@ unsafe extern "system" fn factory_open_file(_p: *mut c_void, path: *const u16, r
             return e.raw_os_error().map_or(E_INVALIDARG, |c| (0x8007_0000u32 | (c as u32 & 0xFFFF)) as i32);
         }
     };
-    let inner = Arc::new(FileInner { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), path: name.encode_utf16().collect(), file: Mutex::new(Some(Arc::new(file))) });
+    let pool_enabled = should_pool_handles(&file);
+    let inner = Arc::new(FileInner {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        path: name.encode_utf16().collect(),
+        file: Mutex::new(Some(Arc::new(file))),
+        pool: HandlePool::new(pool_enabled, MAX_POOLED_HANDLES),
+    });
     let o = new_object(file_vtbl(), inner);
     let hr = file_qi(o, riid, out);
     file_release(o);
@@ -578,7 +906,7 @@ unsafe extern "system" fn file_release(p: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn file_close(p: *mut c_void) {
-    inner::<FileInner>(p).file.lock().unwrap().take();
+    inner::<FileInner>(p).close();
 }
 
 /// a handle of the title's own (it closes it)
@@ -997,7 +1325,7 @@ unsafe fn execute(
         }
         Cow::Owned(b)
     } else {
-        let f = file.and_then(|f| f.handle()).ok_or(E_FILE_HANDLE)?;
+        let f = file.and_then(FileInner::acquire_reader).ok_or(E_FILE_HANDLE)?;
         match file_input {
             Some(cached) if source_len <= MAX_CACHED_FILE_INPUT => {
                 if cached.len() < source_len {
@@ -1184,17 +1512,91 @@ struct PooledState {
     since_status: HRESULT,
 }
 
+/// Map console `DSTORAGE_PRIORITY` (`-1` Low, `0` Normal, `1` High, `2` Realtime)
+/// to a distinct scheduling band `0..4` (`3` = highest).
+const fn priority_band(priority: i8) -> usize {
+    match priority {
+        ..=-1 => 0,
+        0 => 1,
+        1 => 2,
+        2.. => 3,
+    }
+}
+
+const FAIR_SHARE_HIGH_STREAK: u32 = 4;
+
+struct SharedReadyState {
+    bands: [VecDeque<Arc<QueueInner>>; 4],
+    /// Consecutive dispatches served from HIGH/REALTIME bands (2..=3) while lower bands
+    /// (0..=1) had waiting queues. Reaching `FAIR_SHARE_HIGH_STREAK` grants one fair-share
+    /// turn to lower bands so LOW/NORMAL queues cannot starve under sustained high-band load.
+    high_streak: u32,
+    /// Alternates between NORMAL (1) and LOW (0) on fair-share turns so NORMAL cannot
+    /// starve LOW either.
+    low_prefer: usize,
+}
+
+impl SharedReadyState {
+    fn new() -> Self {
+        Self {
+            bands: std::array::from_fn(|_| VecDeque::new()),
+            high_streak: 0,
+            low_prefer: 1,
+        }
+    }
+
+    fn push(&mut self, q: Arc<QueueInner>) {
+        let band = priority_band(q.priority);
+        self.bands[band].push_back(q);
+    }
+
+    fn pop_next(&mut self) -> Option<Arc<QueueInner>> {
+        let has_high = !self.bands[3].is_empty() || !self.bands[2].is_empty();
+        let has_low = !self.bands[1].is_empty() || !self.bands[0].is_empty();
+        if has_low && (!has_high || self.high_streak >= FAIR_SHARE_HIGH_STREAK) {
+            self.high_streak = 0;
+            if has_high {
+                let first = self.low_prefer & 1;
+                let second = 1 - first;
+                if let Some(q) = self.bands[first].pop_front() {
+                    self.low_prefer = second;
+                    Some(q)
+                } else if let Some(q) = self.bands[second].pop_front() {
+                    self.low_prefer = first;
+                    Some(q)
+                } else {
+                    None
+                }
+            } else {
+                self.bands[1].pop_front().or_else(|| self.bands[0].pop_front())
+            }
+        } else if has_high {
+            if has_low {
+                self.high_streak += 1;
+            } else {
+                self.high_streak = 0;
+            }
+            self.bands[3].pop_front().or_else(|| self.bands[2].pop_front())
+        } else {
+            None
+        }
+    }
+}
+
 /// Shared bounded worker pool used under Wine so titles that open many DirectStorage queues do
 /// not spawn one permanent OS thread (and alert kqueue) per queue while still preserving strict
-/// per-queue FIFO ordering.
+/// per-queue FIFO ordering and starvation-free 4-band priority scheduling (`LOW < NORMAL < HIGH < REALTIME`).
 struct SharedQueuePool {
-    ready: Mutex<VecDeque<Arc<QueueInner>>>,
+    ready: Mutex<SharedReadyState>,
     wake: Condvar,
 }
 
 impl SharedQueuePool {
     fn new(threads: usize) -> Option<Arc<Self>> {
-        let pool = Arc::new(Self { ready: Mutex::new(VecDeque::new()), wake: Condvar::new() });
+        let pool = Arc::new(Self {
+            ready: Mutex::new(SharedReadyState::new()),
+            wake: Condvar::new(),
+        });
         let mut started = 0usize;
         for i in 0..threads.max(1) {
             let p = Arc::clone(&pool);
@@ -1206,7 +1608,7 @@ impl SharedQueuePool {
     }
 
     fn enqueue(&self, q: Arc<QueueInner>) {
-        self.ready.lock().unwrap().push_back(q);
+        self.ready.lock().unwrap().push(q);
         self.wake.notify_one();
     }
 
@@ -1216,13 +1618,13 @@ impl SharedQueuePool {
             let q = {
                 let mut g = self.ready.lock().unwrap();
                 loop {
-                    if let Some(q) = g.pop_front() {
+                    if let Some(q) = g.pop_next() {
                         break q;
                     }
                     g = self.wake.wait(g).unwrap();
                 }
             };
-            q.drain_pooled(&mut file_input);
+            q.drain_pooled(&self, &mut file_input);
         }
     }
 }
@@ -1246,6 +1648,7 @@ fn use_shared_queue_pool() -> bool {
 struct QueueInner {
     desc: [u8; 0x18],
     source_memory: bool,
+    priority: i8,
     capacity: usize,
     pending: Mutex<Pending>,
     cancels: Mutex<Vec<CancelRule>>,
@@ -1345,7 +1748,7 @@ impl QueueInner {
         }
     }
 
-    fn drain_pooled(&self, file_input: &mut Vec<u8>) {
+    fn drain_pooled(self: &Arc<Self>, pool: &SharedQueuePool, file_input: &mut Vec<u8>) {
         struct PanicGuard<'a>(&'a QueueInner, bool);
         impl Drop for PanicGuard<'_> {
             fn drop(&mut self) {
@@ -1358,24 +1761,41 @@ impl QueueInner {
             }
         }
         let mut guard = PanicGuard(self, true);
-        loop {
-            let (batch, mut since_status) = {
-                let mut p = self.pooled.lock().unwrap();
-                match p.batches.pop_front() {
-                    Some(batch) => (batch, p.since_status),
-                    None => {
-                        p.scheduled = false;
-                        *self.worker_active.0.lock().unwrap() = false;
-                        self.worker_active.1.notify_all();
-                        guard.1 = false;
-                        return;
-                    }
+        let (batch, mut since_status) = {
+            let mut p = self.pooled.lock().unwrap();
+            match p.batches.pop_front() {
+                Some(batch) => (batch, p.since_status),
+                None => {
+                    p.scheduled = false;
+                    *self.worker_active.0.lock().unwrap() = false;
+                    self.worker_active.1.notify_all();
+                    guard.1 = false;
+                    return;
                 }
-            };
-            for entry in batch {
-                self.run_entry(entry, &mut since_status, Some(file_input));
             }
-            self.pooled.lock().unwrap().since_status = since_status;
+        };
+        for entry in batch {
+            self.run_entry(entry, &mut since_status, Some(file_input));
+        }
+        let requeue = {
+            let mut p = self.pooled.lock().unwrap();
+            p.since_status = since_status;
+            if p.batches.is_empty() {
+                p.scheduled = false;
+                *self.worker_active.0.lock().unwrap() = false;
+                self.worker_active.1.notify_all();
+                guard.1 = false;
+                false
+            } else {
+                // Yield the worker after one batch while keeping `p.scheduled = true` and
+                // `worker_active = true`, preserving strict per-queue FIFO and `queue_close`
+                // drain guarantees while preventing a busy queue from monopolizing the pool.
+                true
+            }
+        };
+        if requeue {
+            pool.enqueue(Arc::clone(self));
+            guard.1 = false;
         }
     }
 
@@ -1582,6 +2002,7 @@ unsafe fn create_queue(desc: *const u8, riid: *const GUID, out: *mut *mut c_void
     let inner = Arc::new(QueueInner {
         desc: raw,
         source_memory: source == 1,
+        priority,
         capacity,
         pending: Mutex::new(Pending { entries: Vec::new(), next_seq: 1 }),
         cancels: Mutex::new(Vec::new()),

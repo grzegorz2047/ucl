@@ -101,6 +101,161 @@ pub(super) struct RenderTargets {
     pub(super) dsv: Option<usize>,
 }
 
+/// D3D12 maximum viewports / scissor rects per pipeline
+/// (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`).
+pub(super) const MAX_VIEWPORTS_SCISSORS: usize = 16;
+
+/// Bitmask flags tracking which fixed-function fields match the live PC command list for
+/// redundant-call deduplication.
+pub(super) const DEDUP_VIEWPORTS: u8 = 1 << 0;
+pub(super) const DEDUP_SCISSORS: u8 = 1 << 1;
+const DEDUP_BLEND: u8 = 1 << 2;
+const DEDUP_STENCIL: u8 = 1 << 3;
+const DEDUP_DEPTH_BOUNDS: u8 = 1 << 4;
+
+const ZERO_VIEWPORT: D3D12_VIEWPORT = D3D12_VIEWPORT {
+    TopLeftX: 0.0,
+    TopLeftY: 0.0,
+    Width: 0.0,
+    Height: 0.0,
+    MinDepth: 0.0,
+    MaxDepth: 0.0,
+};
+
+const ZERO_RECT: windows::Win32::Foundation::RECT = windows::Win32::Foundation::RECT {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+};
+
+#[inline]
+fn viewport_bits_eq(a: &D3D12_VIEWPORT, b: &D3D12_VIEWPORT) -> bool {
+    a.TopLeftX.to_bits() == b.TopLeftX.to_bits()
+        && a.TopLeftY.to_bits() == b.TopLeftY.to_bits()
+        && a.Width.to_bits() == b.Width.to_bits()
+        && a.Height.to_bits() == b.Height.to_bits()
+        && a.MinDepth.to_bits() == b.MinDepth.to_bits()
+        && a.MaxDepth.to_bits() == b.MaxDepth.to_bits()
+}
+
+#[inline]
+fn rect_eq(a: &windows::Win32::Foundation::RECT, b: &windows::Win32::Foundation::RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+/// Fixed-capacity inline viewport buffer (zero per-call heap allocation).
+#[derive(Clone, Copy)]
+pub(super) struct InlineViewports {
+    items: [D3D12_VIEWPORT; MAX_VIEWPORTS_SCISSORS],
+    len: u8,
+}
+
+impl Default for InlineViewports {
+    fn default() -> Self {
+        Self { items: [ZERO_VIEWPORT; MAX_VIEWPORTS_SCISSORS], len: 0 }
+    }
+}
+
+impl InlineViewports {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[D3D12_VIEWPORT] {
+        &self.items[..self.len as usize]
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(super) fn matches_bits(&self, slice: &[D3D12_VIEWPORT]) -> bool {
+        self.len as usize == slice.len()
+            && self.as_slice().iter().zip(slice.iter()).all(|(a, b)| viewport_bits_eq(a, b))
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, slice: &[D3D12_VIEWPORT]) {
+        debug_assert!(slice.len() <= MAX_VIEWPORTS_SCISSORS);
+        self.items[..slice.len()].copy_from_slice(slice);
+        self.len = slice.len() as u8;
+    }
+}
+
+/// Fixed-capacity inline scissor-rect buffer (zero per-call heap allocation).
+#[derive(Clone, Copy)]
+pub(super) struct InlineScissors {
+    items: [windows::Win32::Foundation::RECT; MAX_VIEWPORTS_SCISSORS],
+    len: u8,
+}
+
+impl Default for InlineScissors {
+    fn default() -> Self {
+        Self { items: [ZERO_RECT; MAX_VIEWPORTS_SCISSORS], len: 0 }
+    }
+}
+
+impl InlineScissors {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[windows::Win32::Foundation::RECT] {
+        &self.items[..self.len as usize]
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(super) fn matches(&self, slice: &[windows::Win32::Foundation::RECT]) -> bool {
+        self.len as usize == slice.len()
+            && self.as_slice().iter().zip(slice.iter()).all(|(a, b)| rect_eq(a, b))
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, slice: &[windows::Win32::Foundation::RECT]) {
+        debug_assert!(slice.len() <= MAX_VIEWPORTS_SCISSORS);
+        self.items[..slice.len()].copy_from_slice(slice);
+        self.len = slice.len() as u8;
+    }
+}
+
+/// Cached native `ID3D12GraphicsCommandList9::RSSetDepthBias` dispatch state per command list.
+/// Never retains an owned COM reference inside `LISTS` (which would cycle and leak the list).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum NativeDepthBiasCache {
+    /// Not yet probed via `QueryInterface(IID_ID3D12GraphicsCommandList9)`.
+    #[default]
+    Unprobed,
+    /// Probed and unsupported on this list; skip `QueryInterface` on subsequent calls.
+    Unsupported,
+    /// Same-identity interface (`cl9.as_raw() == list`): invoke slot 82 directly without
+    /// `QueryInterface`, checking the current vtable pointer to follow any `Reset()` vtable swap.
+    DirectSlot { vtable: usize, set_depth_bias: usize },
+    /// Distinct COM tearoff (`cl9.as_raw() != list`, e.g. debug layer): query on demand.
+    Tearoff,
+}
+
 /// What console code set on a list that a PC Reset clears: `KickoffX` closes, submits and
 /// resets the PC list mid-recording, and on the console a kickoff leaves the list's state as it
 /// was – so it is set again (descriptor heaps above all: translated shaders index the bound
@@ -111,10 +266,13 @@ pub(super) struct Bindings {
     pub(super) has_sampler_heap: bool,
     pub(super) shared_view_heap: bool,
     pub(super) topology: Option<u32>,
-    pub(super) viewports: Vec<D3D12_VIEWPORT>,
-    pub(super) scissors: Vec<windows::Win32::Foundation::RECT>,
-    pub(super) blend: Option<[f32; 4]>,
+    pub(super) viewports: InlineViewports,
+    pub(super) scissors: InlineScissors,
+    /// Last blend factor as exact IEEE-754 bit patterns (`f32::to_bits`).
+    pub(super) blend: Option<[u32; 4]>,
     pub(super) stencil: Option<u32>,
+    /// Bitmask (`DEDUP_*`) of fixed-function states whose cached values match the live PC list.
+    pub(super) fixed_dedup_valid: u8,
     pub(super) vertex_buffers: std::collections::BTreeMap<u32, D3D12_VERTEX_BUFFER_VIEW>,
     pub(super) render_targets: Option<RenderTargets>,
     /// slot → the title's (address, bytes, stride) of the vertex buffer (`UCL_TRACE_FRAME`)
@@ -141,8 +299,8 @@ pub(in crate::hle::d3d12x) fn state_summary(list: *mut c_void) -> String {
     let mut dsv = None;
     with_bindings(list, |b| {
         dsv = b.render_targets.as_ref().and_then(|rt| rt.dsv);
-        let vp = b.viewports.first().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth));
-        let sc = b.scissors.first().map(|r| (r.left, r.top, r.right, r.bottom));
+        let vp = b.viewports.as_slice().first().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth));
+        let sc = b.scissors.as_slice().first().map(|r| (r.left, r.top, r.right, r.bottom));
         out = format!(
             "topology {:?}, stencil ref {:?}, viewport {vp:?} ({} set), scissor {sc:?} ({} set), render targets {:?}{}",
             b.topology,
@@ -290,11 +448,14 @@ pub(super) const PC_RS_SET_VIEWPORTS: usize = 21;
 
 pub(super) const PC_RS_SET_SCISSOR_RECTS: usize = 22;
 
-const PC_OM_SET_BLEND_FACTOR: usize = 23;
+pub(super) const PC_OM_SET_BLEND_FACTOR: usize = 23;
 
-const PC_OM_SET_STENCIL_REF: usize = 24;
+pub(super) const PC_OM_SET_STENCIL_REF: usize = 24;
 
 pub(super) const PC_OM_SET_RENDER_TARGETS: usize = 46;
+
+/// PC vtable slot of `ID3D12GraphicsCommandList9::RSSetDepthBias`.
+pub(super) const PC_RS_SET_DEPTH_BIAS: usize = 82;
 
 /// console #20 IASetPrimitiveTopology (PC #20)
 /// The console's rect list (AMD's DI_PT_RECTLIST, 0x11): three vertices of a rectangle, the
@@ -488,41 +649,88 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn rs_set_viewports_x(this: *m
         let vs = if v.is_null() { &[][..] } else { std::slice::from_raw_parts(v, n as usize) };
         Some(super::super::capture::Op::Viewports(vs.iter().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth]).collect()))
     });
-    let bits: Vec<[u32; 6]> = if !v.is_null() && n > 0 {
-        std::slice::from_raw_parts(v, n as usize)
-            .iter()
-            .map(|vp| [vp.TopLeftX.to_bits(), vp.TopLeftY.to_bits(), vp.Width.to_bits(), vp.Height.to_bits(), vp.MinDepth.to_bits(), vp.MaxDepth.to_bits()])
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if super::super::bind::queue_viewports(this, bits) {
+    let count = n as usize;
+    let vs = if v.is_null() || count == 0 { &[][..] } else { std::slice::from_raw_parts(v, count) };
+    if super::super::bind::queue_viewports(this, vs) {
         return;
     }
-    if !v.is_null() {
-        let vs = std::slice::from_raw_parts(v, n as usize).to_vec();
-        with_bindings(this, |b| b.viewports = vs);
+    if v.is_null() || count == 0 || count > MAX_VIEWPORTS_SCISSORS {
+        with_bindings(this, |b| {
+            b.viewports.clear();
+            b.fixed_dedup_valid &= !DEDUP_VIEWPORTS;
+        });
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, n, v);
+        return;
+    }
+    let mut redundant = false;
+    with_bindings(this, |b| {
+        if (b.fixed_dedup_valid & DEDUP_VIEWPORTS) != 0 && b.viewports.matches_bits(vs) {
+            redundant = true;
+        } else {
+            b.viewports.set(vs);
+            b.fixed_dedup_valid |= DEDUP_VIEWPORTS;
+        }
+    });
+    if redundant {
+        return;
     }
     pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, n, v)
 }
 
 pub(in crate::hle::d3d12x) unsafe fn apply_viewports(this: *mut c_void, viewports: &[[u32; 6]]) {
-    let vs: Vec<D3D12_VIEWPORT> = viewports
-        .iter()
-        .map(|&[x, y, w, h, mn, mx]| D3D12_VIEWPORT {
+    let count = viewports.len();
+    if count == 0 {
+        with_bindings(this, |b| {
+            b.viewports.clear();
+            b.fixed_dedup_valid &= !DEDUP_VIEWPORTS;
+        });
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, 0, std::ptr::null());
+        return;
+    }
+    if count > MAX_VIEWPORTS_SCISSORS {
+        let vs: Vec<D3D12_VIEWPORT> = viewports
+            .iter()
+            .map(|&[x, y, w, h, mn, mx]| D3D12_VIEWPORT {
+                TopLeftX: f32::from_bits(x),
+                TopLeftY: f32::from_bits(y),
+                Width: f32::from_bits(w),
+                Height: f32::from_bits(h),
+                MinDepth: f32::from_bits(mn),
+                MaxDepth: f32::from_bits(mx),
+            })
+            .collect();
+        with_bindings(this, |b| {
+            b.viewports.clear();
+            b.fixed_dedup_valid &= !DEDUP_VIEWPORTS;
+        });
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, vs.len() as u32, vs.as_ptr());
+        return;
+    }
+    let mut buf = [ZERO_VIEWPORT; MAX_VIEWPORTS_SCISSORS];
+    for (dst, &[x, y, w, h, mn, mx]) in buf[..count].iter_mut().zip(viewports.iter()) {
+        *dst = D3D12_VIEWPORT {
             TopLeftX: f32::from_bits(x),
             TopLeftY: f32::from_bits(y),
             Width: f32::from_bits(w),
             Height: f32::from_bits(h),
             MinDepth: f32::from_bits(mn),
             MaxDepth: f32::from_bits(mx),
-        })
-        .collect();
-    if !vs.is_empty() {
-        with_bindings(this, |b| b.viewports = vs.clone());
+        };
     }
-    let ptr = if vs.is_empty() { std::ptr::null() } else { vs.as_ptr() };
-    pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, vs.len() as u32, ptr)
+    let vs = &buf[..count];
+    let mut redundant = false;
+    with_bindings(this, |b| {
+        if (b.fixed_dedup_valid & DEDUP_VIEWPORTS) != 0 && b.viewports.matches_bits(vs) {
+            redundant = true;
+        } else {
+            b.viewports.set(vs);
+            b.fixed_dedup_valid |= DEDUP_VIEWPORTS;
+        }
+    });
+    if redundant {
+        return;
+    }
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, count as u32, vs.as_ptr())
 }
 
 /// console #22 RSSetScissorRects (PC #22)
@@ -531,49 +739,128 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn rs_set_scissors_x(this: *mu
         let rs = if r.is_null() { &[][..] } else { std::slice::from_raw_parts(r, n as usize) };
         Some(super::super::capture::Op::Scissors(rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect()))
     });
-    if !r.is_null() && n > 0 {
-        let rs = std::slice::from_raw_parts(r, n as usize);
-        let rects: Vec<[i32; 4]> = rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect();
-        if super::super::bind::queue_scissors(this, rects) {
-            return;
+    let count = n as usize;
+    let rs = if r.is_null() || count == 0 { &[][..] } else { std::slice::from_raw_parts(r, count) };
+    if super::super::bind::queue_scissors(this, rs) {
+        return;
+    }
+    if r.is_null() || count == 0 || count > MAX_VIEWPORTS_SCISSORS {
+        with_bindings(this, |b| {
+            b.scissors.clear();
+            b.fixed_dedup_valid &= !DEDUP_SCISSORS;
+        });
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, n, r);
+        return;
+    }
+    let mut redundant = false;
+    with_bindings(this, |b| {
+        if (b.fixed_dedup_valid & DEDUP_SCISSORS) != 0 && b.scissors.matches(rs) {
+            redundant = true;
+        } else {
+            b.scissors.set(rs);
+            b.fixed_dedup_valid |= DEDUP_SCISSORS;
         }
-        with_bindings(this, |b| b.scissors = rs.to_vec());
-    } else if r.is_null() || n == 0 {
-        if super::super::bind::queue_scissors(this, Vec::new()) {
-            return;
-        }
+    });
+    if redundant {
+        return;
     }
     pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, n, r)
 }
 
 pub(in crate::hle::d3d12x) unsafe fn apply_scissors(this: *mut c_void, rects: &[[i32; 4]]) {
-    let rs: Vec<windows::Win32::Foundation::RECT> = rects
-        .iter()
-        .map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom })
-        .collect();
-    if !rs.is_empty() {
-        with_bindings(this, |b| b.scissors = rs.clone());
+    let count = rects.len();
+    if count == 0 {
+        with_bindings(this, |b| {
+            b.scissors.clear();
+            b.fixed_dedup_valid &= !DEDUP_SCISSORS;
+        });
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, 0, std::ptr::null());
+        return;
     }
-    let ptr = if rs.is_empty() { std::ptr::null() } else { rs.as_ptr() };
-    pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, rs.len() as u32, ptr)
+    if count > MAX_VIEWPORTS_SCISSORS {
+        let rs: Vec<windows::Win32::Foundation::RECT> = rects
+            .iter()
+            .map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom })
+            .collect();
+        with_bindings(this, |b| {
+            b.scissors.clear();
+            b.fixed_dedup_valid &= !DEDUP_SCISSORS;
+        });
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, rs.len() as u32, rs.as_ptr());
+        return;
+    }
+    let mut buf = [ZERO_RECT; MAX_VIEWPORTS_SCISSORS];
+    for (dst, &[left, top, right, bottom]) in buf[..count].iter_mut().zip(rects.iter()) {
+        *dst = windows::Win32::Foundation::RECT { left, top, right, bottom };
+    }
+    let rs = &buf[..count];
+    let mut redundant = false;
+    with_bindings(this, |b| {
+        if (b.fixed_dedup_valid & DEDUP_SCISSORS) != 0 && b.scissors.matches(rs) {
+            redundant = true;
+        } else {
+            b.scissors.set(rs);
+            b.fixed_dedup_valid |= DEDUP_SCISSORS;
+        }
+    });
+    if redundant {
+        return;
+    }
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, count as u32, rs.as_ptr())
 }
 
 /// console #23 OMSetBlendFactor (PC #23)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn om_set_blend_factor_x(this: *mut c_void, f: *const [f32; 4]) {
-    let v = f.as_ref().copied();
-    let bits = v.map(|a| [a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits()]);
+    let bits = f.as_ref().map(|v| v.map(f32::to_bits));
     if super::super::bind::queue_blend_factor(this, bits) {
         return;
     }
-    with_bindings(this, |b| b.blend = v);
+    let Some(bits) = bits else {
+        with_bindings(this, |b| {
+            b.blend = None;
+            b.fixed_dedup_valid &= !DEDUP_BLEND;
+        });
+        pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, f);
+        return;
+    };
+    let mut redundant = false;
+    with_bindings(this, |b| {
+        if (b.fixed_dedup_valid & DEDUP_BLEND) != 0 && b.blend == Some(bits) {
+            redundant = true;
+        } else {
+            b.blend = Some(bits);
+            b.fixed_dedup_valid |= DEDUP_BLEND;
+        }
+    });
+    if redundant {
+        return;
+    }
     pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, f)
 }
 
 pub(in crate::hle::d3d12x) unsafe fn apply_blend_factor(this: *mut c_void, bits: Option<[u32; 4]>) {
-    let v = bits.map(|a| [f32::from_bits(a[0]), f32::from_bits(a[1]), f32::from_bits(a[2]), f32::from_bits(a[3])]);
-    with_bindings(this, |b| b.blend = v);
-    let ptr = v.as_ref().map_or(std::ptr::null(), |a| a as *const [f32; 4]);
-    pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, ptr)
+    let Some(bits) = bits else {
+        with_bindings(this, |b| {
+            b.blend = None;
+            b.fixed_dedup_valid &= !DEDUP_BLEND;
+        });
+        pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, std::ptr::null());
+        return;
+    };
+    let mut redundant = false;
+    with_bindings(this, |b| {
+        if (b.fixed_dedup_valid & DEDUP_BLEND) != 0 && b.blend == Some(bits) {
+            redundant = true;
+        } else {
+            b.blend = Some(bits);
+            b.fixed_dedup_valid |= DEDUP_BLEND;
+        }
+    });
+    if redundant {
+        return;
+    }
+    let v = bits.map(f32::from_bits);
+    pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, &v)
 }
 
 /// console #24 OMSetStencilRef (PC #24)
@@ -585,7 +872,18 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn om_set_stencil_ref_x(this: 
 }
 
 pub(in crate::hle::d3d12x) unsafe fn apply_stencil_ref(this: *mut c_void, r: u32) {
-    with_bindings(this, |b| b.stencil = Some(r));
+    let mut redundant = false;
+    with_bindings(this, |b| {
+        if (b.fixed_dedup_valid & DEDUP_STENCIL) != 0 && b.stencil == Some(r) {
+            redundant = true;
+        } else {
+            b.stencil = Some(r);
+            b.fixed_dedup_valid |= DEDUP_STENCIL;
+        }
+    });
+    if redundant {
+        return;
+    }
     pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_OM_SET_STENCIL_REF)(this, r)
 }
 
@@ -633,12 +931,13 @@ pub(super) unsafe fn restore_bindings(this: *mut c_void, b: &Bindings, ty: D3D12
         pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_IA_SET_PRIMITIVE_TOPOLOGY)(this, t);
     }
     if !b.viewports.is_empty() {
-        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, b.viewports.len() as u32, b.viewports.as_ptr());
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(this, PC_RS_SET_VIEWPORTS)(this, b.viewports.len() as u32, b.viewports.as_slice().as_ptr());
     }
     if !b.scissors.is_empty() {
-        pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, b.scissors.len() as u32, b.scissors.as_ptr());
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, b.scissors.len() as u32, b.scissors.as_slice().as_ptr());
     }
-    if let Some(f) = b.blend {
+    if let Some(bits) = b.blend {
+        let f = bits.map(f32::from_bits);
         pc::<unsafe extern "system" fn(*mut c_void, *const [f32; 4])>(this, PC_OM_SET_BLEND_FACTOR)(this, &f);
     }
     if let Some(r) = b.stencil {
@@ -668,8 +967,24 @@ thread_local! {
     pub(super) static TEST_NATIVE_BIAS: std::cell::RefCell<Option<Box<dyn FnMut(usize, DepthBias) -> bool>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Read native `ID3D12GraphicsCommandList9::RSSetDepthBias` (slot 82) from `list`'s current
+/// native vtable (`orig_fn` when UCL adopted `list`, otherwise `list`'s own vtable).
+#[inline]
+unsafe fn native_depth_bias_slot(list: *mut c_void) -> usize {
+    if real::is_adopted(list) {
+        real::orig_fn(list, PC_RS_SET_DEPTH_BIAS)
+    } else {
+        let vt = *(list as *const *const usize);
+        *vt.add(PC_RS_SET_DEPTH_BIAS)
+    }
+}
+
 /// Apply depth bias natively via `ID3D12GraphicsCommandList9::RSSetDepthBias` (exact f32,
 /// without rounding to i32 or deriving a patched PSO). Returns `false` if unavailable.
+///
+/// Probes `ID3D12GraphicsCommandList9` once per command list and caches slot 82 directly when
+/// `QueryInterface` returns the same COM identity, avoiding per-call `QueryInterface` overhead
+/// and COM reference cycles while following any `Reset()` vtable swap.
 pub(super) unsafe fn try_native_depth_bias(list: *mut c_void, bias: DepthBias) -> bool {
     if list.is_null() {
         return false;
@@ -678,13 +993,83 @@ pub(super) unsafe fn try_native_depth_bias(list: *mut c_void, bias: DepthBias) -
     if let Some(res) = TEST_NATIVE_BIAS.with(|h| h.borrow_mut().as_mut().map(|f| f(list as usize, bias))) {
         return res;
     }
+    let key = list as usize;
+    let cached = LISTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&key))
+        .map_or(NativeDepthBiasCache::Unprobed, |s| s.native_depth_bias_cache);
+    type SetDepthBiasFn = unsafe extern "system" fn(*mut c_void, f32, f32, f32);
+    match cached {
+        NativeDepthBiasCache::DirectSlot { vtable, set_depth_bias } => {
+            let cur_vt = *(list as *const usize);
+            let fn_ptr = if cur_vt == vtable {
+                set_depth_bias
+            } else {
+                let refreshed = native_depth_bias_slot(list);
+                if refreshed != 0 {
+                    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                        s.native_depth_bias_cache = NativeDepthBiasCache::DirectSlot {
+                            vtable: cur_vt,
+                            set_depth_bias: refreshed,
+                        };
+                    }
+                }
+                refreshed
+            };
+            if fn_ptr != 0 {
+                let f: SetDepthBiasFn = std::mem::transmute(fn_ptr);
+                f(list, bias.depth_bias(), bias.depth_bias_clamp(), bias.slope_scaled_depth_bias());
+                return true;
+            }
+        }
+        NativeDepthBiasCache::Unsupported => return false,
+        NativeDepthBiasCache::Tearoff => {
+            let Some(cl) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) else {
+                return false;
+            };
+            let Ok(cl9) = cl.cast::<ID3D12GraphicsCommandList9>() else {
+                return false;
+            };
+            cl9.RSSetDepthBias(bias.depth_bias(), bias.depth_bias_clamp(), bias.slope_scaled_depth_bias());
+            return true;
+        }
+        NativeDepthBiasCache::Unprobed => {}
+    }
     let Some(cl) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) else {
         return false;
     };
     let Ok(cl9) = cl.cast::<ID3D12GraphicsCommandList9>() else {
+        if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+            s.native_depth_bias_cache = NativeDepthBiasCache::Unsupported;
+        }
         return false;
     };
-    cl9.RSSetDepthBias(bias.depth_bias(), bias.depth_bias_clamp(), bias.slope_scaled_depth_bias());
+    let next_cache = if cl9.as_raw() == list {
+        let cur_vt = *(list as *const usize);
+        let fn_ptr = native_depth_bias_slot(list);
+        if fn_ptr != 0 {
+            NativeDepthBiasCache::DirectSlot { vtable: cur_vt, set_depth_bias: fn_ptr }
+        } else {
+            NativeDepthBiasCache::Tearoff
+        }
+    } else {
+        NativeDepthBiasCache::Tearoff
+    };
+    match next_cache {
+        NativeDepthBiasCache::DirectSlot { set_depth_bias, .. } => {
+            let f: SetDepthBiasFn = std::mem::transmute(set_depth_bias);
+            f(list, bias.depth_bias(), bias.depth_bias_clamp(), bias.slope_scaled_depth_bias());
+        }
+        _ => {
+            cl9.RSSetDepthBias(bias.depth_bias(), bias.depth_bias_clamp(), bias.slope_scaled_depth_bias());
+        }
+    }
+    drop(cl9);
+    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+        s.native_depth_bias_cache = next_cache;
+    }
     true
 }
 
@@ -771,7 +1156,7 @@ pub(in crate::hle::d3d12x) unsafe fn on_clear_state(list: *mut c_void, pso: usiz
     }
 }
 
-/// command list #68 OMSetDepthBounds(min, max) (PC #62)
+/// command list #68 / #106 OMSetDepthBounds(min, max) (PC #62)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn set_depth_bounds_x(this: *mut c_void, min: f32, max: f32) {
     if super::super::bind::queue_depth_bounds(this, min, max) {
         return;
@@ -780,7 +1165,21 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn set_depth_bounds_x(this: *m
 }
 
 pub(in crate::hle::d3d12x) unsafe fn apply_depth_bounds(this: *mut c_void, min: f32, max: f32) {
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(this as usize).or_default().depth_bounds = Some((min, max));
+    let new_bits = (min.to_bits(), max.to_bits());
+    let redundant = {
+        let mut g = LISTS.lock().unwrap();
+        let s = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
+        let hit = (s.bindings.fixed_dedup_valid & DEDUP_DEPTH_BOUNDS) != 0
+            && s.depth_bounds.is_some_and(|(a, b)| (a.to_bits(), b.to_bits()) == new_bits);
+        if !hit {
+            s.depth_bounds = Some((min, max));
+            s.bindings.fixed_dedup_valid |= DEDUP_DEPTH_BOUNDS;
+        }
+        hit
+    };
+    if redundant {
+        return;
+    }
     pc::<unsafe extern "system" fn(*mut c_void, f32, f32)>(this, PC_OM_SET_DEPTH_BOUNDS)(this, min, max);
 }
 
@@ -902,7 +1301,8 @@ pub(in crate::hle::d3d12x) unsafe fn before_close(list: *mut c_void) {
     }
 }
 
-/// Clear active predication state when `ID3D12GraphicsCommandList::Reset` resets a recording.
+/// Clear active predication and cached fixed-function state when
+/// `ID3D12GraphicsCommandList::Reset` resets a recording.
 pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
     reset_copy_scratch(list);
     if list.is_null() {
@@ -913,6 +1313,8 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
         let mut g = LISTS.lock().unwrap();
         let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return };
         s.poisoned = false;
+        s.depth_bounds = None;
+        s.bindings = Bindings::default();
         if clear_predication {
             s.predication = None;
             s.pred_in_state = false;

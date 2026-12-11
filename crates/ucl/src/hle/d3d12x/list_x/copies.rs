@@ -724,59 +724,69 @@ unsafe fn plane_copies_on(list: *mut c_void, copies: &[super::super::depth_uav::
             }
         }
     }
-    if touched_pso || touched_gfx {
-        let (restore_pso, bindings) = {
-            let mut g = LISTS.lock().unwrap();
-            if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) {
-                if touched_pso && s.using_fallback_pso {
-                    s.pso_dirty = true;
-                    s.using_fallback_pso = false;
-                }
-                (
-                    (touched_pso && s.bound_pso != 0).then_some(s.bound_pso),
-                    touched_gfx.then(|| s.bindings.clone()),
-                )
-            } else {
-                (None, None)
+    restore_after_d24_convert(list, touched_pso, touched_gfx);
+}
+
+/// Restore title graphics/pipeline state after internal `D24Convert` helper passes and invalidate
+/// viewport/scissor dedup cache bits since the helper wrote native RS state directly.
+pub(super) unsafe fn restore_after_d24_convert(list: *mut c_void, touched_pso: bool, touched_gfx: bool) {
+    if !touched_pso && !touched_gfx {
+        return;
+    }
+    let (restore_pso, bindings) = {
+        let mut g = LISTS.lock().unwrap();
+        if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+            if touched_pso && s.using_fallback_pso {
+                s.pso_dirty = true;
+                s.using_fallback_pso = false;
             }
-        };
-        if touched_gfx {
-            if let Some(b) = &bindings {
-                if let Some(t) = b.topology {
-                    pc::<unsafe extern "system" fn(*mut c_void, u32)>(list, PC_IA_SET_PRIMITIVE_TOPOLOGY)(list, t);
-                }
-                if !b.viewports.is_empty() {
-                    pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(list, PC_RS_SET_VIEWPORTS)(list, b.viewports.len() as u32, b.viewports.as_ptr());
-                }
-                if !b.scissors.is_empty() {
-                    pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(list, PC_RS_SET_SCISSOR_RECTS)(list, b.scissors.len() as u32, b.scissors.as_ptr());
-                }
-                if let Some(rt) = &b.render_targets {
-                    let d = rt.dsv.unwrap_or(0);
-                    let (n, rts_ptr) = if rt.handles.is_empty() { (0, std::ptr::null()) } else { (rt.num_targets, rt.handles.as_ptr()) };
-                    pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS)(
-                        list,
-                        n,
-                        rts_ptr,
-                        rt.single,
-                        if rt.dsv.is_some() { &d } else { std::ptr::null() },
-                    );
-                } else {
-                    pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS)(
-                        list, 0, std::ptr::null(), 0, std::ptr::null(),
-                    );
-                }
+            if touched_gfx {
+                s.bindings.fixed_dedup_valid &= !(DEDUP_VIEWPORTS | DEDUP_SCISSORS);
+            }
+            (
+                (touched_pso && s.bound_pso != 0).then_some(s.bound_pso),
+                touched_gfx.then(|| s.bindings.clone()),
+            )
+        } else {
+            (None, None)
+        }
+    };
+    if touched_gfx {
+        if let Some(b) = &bindings {
+            if let Some(t) = b.topology {
+                pc::<unsafe extern "system" fn(*mut c_void, u32)>(list, PC_IA_SET_PRIMITIVE_TOPOLOGY)(list, t);
+            }
+            if !b.viewports.is_empty() {
+                pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(list, PC_RS_SET_VIEWPORTS)(list, b.viewports.len() as u32, b.viewports.as_slice().as_ptr());
+            }
+            if !b.scissors.is_empty() {
+                pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(list, PC_RS_SET_SCISSOR_RECTS)(list, b.scissors.len() as u32, b.scissors.as_slice().as_ptr());
+            }
+            if let Some(rt) = &b.render_targets {
+                let d = rt.dsv.unwrap_or(0);
+                let (n, rts_ptr) = if rt.handles.is_empty() { (0, std::ptr::null()) } else { (rt.num_targets, rt.handles.as_ptr()) };
+                pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS)(
+                    list,
+                    n,
+                    rts_ptr,
+                    rt.single,
+                    if rt.dsv.is_some() { &d } else { std::ptr::null() },
+                );
             } else {
                 pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS)(
                     list, 0, std::ptr::null(), 0, std::ptr::null(),
                 );
             }
+        } else {
+            pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize)>(list, PC_OM_SET_RENDER_TARGETS)(
+                list, 0, std::ptr::null(), 0, std::ptr::null(),
+            );
         }
-        if let Some(bound_pso) = restore_pso {
-            let resolved = resolve_and_record_pipeline_lazy(list as usize, bound_pso);
-            if resolved != 0 {
-                pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
-            }
+    }
+    if let Some(bound_pso) = restore_pso {
+        let resolved = resolve_and_record_pipeline_lazy(list as usize, bound_pso);
+        if resolved != 0 {
+            pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
         }
     }
 }

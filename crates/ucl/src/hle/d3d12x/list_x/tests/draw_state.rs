@@ -948,3 +948,835 @@ fn set_predication_buffer_state_transitions_and_lifecycle() {
     assert!(!has_list_state(list_key));
     assert_eq!(fake_res.refs.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn fixed_function_state_dedup_bitwise_and_passthrough() {
+    use windows::Win32::Foundation::RECT;
+
+    #[repr(C)]
+    struct FakeFixedList {
+        vt: *const usize,
+        viewports: Mutex<Vec<(u32, Vec<[u32; 6]>)>>,
+        scissors: Mutex<Vec<(u32, Vec<[i32; 4]>)>>,
+        blends: Mutex<Vec<Option<[u32; 4]>>>,
+        stencils: Mutex<Vec<u32>>,
+        depth_bounds: Mutex<Vec<(u32, u32)>>,
+    }
+
+    unsafe extern "system" fn fake_viewports(this: *mut c_void, n: u32, v: *const D3D12_VIEWPORT) {
+        let items = if v.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(v, n as usize)
+                .iter()
+                .map(|vp| [
+                    vp.TopLeftX.to_bits(),
+                    vp.TopLeftY.to_bits(),
+                    vp.Width.to_bits(),
+                    vp.Height.to_bits(),
+                    vp.MinDepth.to_bits(),
+                    vp.MaxDepth.to_bits(),
+                ])
+                .collect()
+        };
+        (*(this as *const FakeFixedList)).viewports.lock().unwrap().push((n, items));
+    }
+
+    unsafe extern "system" fn fake_scissors(this: *mut c_void, n: u32, r: *const RECT) {
+        let items = if r.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(r, n as usize)
+                .iter()
+                .map(|rc| [rc.left, rc.top, rc.right, rc.bottom])
+                .collect()
+        };
+        (*(this as *const FakeFixedList)).scissors.lock().unwrap().push((n, items));
+    }
+
+    unsafe extern "system" fn fake_blend(this: *mut c_void, f: *const [f32; 4]) {
+        let bits = f.as_ref().map(|v| v.map(f32::to_bits));
+        (*(this as *const FakeFixedList)).blends.lock().unwrap().push(bits);
+    }
+
+    unsafe extern "system" fn fake_stencil(this: *mut c_void, r: u32) {
+        (*(this as *const FakeFixedList)).stencils.lock().unwrap().push(r);
+    }
+
+    unsafe extern "system" fn fake_depth_bounds(this: *mut c_void, min: f32, max: f32) {
+        (*(this as *const FakeFixedList)).depth_bounds.lock().unwrap().push((min.to_bits(), max.to_bits()));
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_RS_SET_VIEWPORTS] = fake_viewports as usize;
+    orig_vt[PC_RS_SET_SCISSOR_RECTS] = fake_scissors as usize;
+    orig_vt[PC_OM_SET_BLEND_FACTOR] = fake_blend as usize;
+    orig_vt[PC_OM_SET_STENCIL_REF] = fake_stencil as usize;
+    orig_vt[PC_OM_SET_DEPTH_BOUNDS] = fake_depth_bounds as usize;
+    let mut ext_vt = [0usize; 2];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+
+    let fake = Box::new(FakeFixedList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        viewports: Mutex::new(Vec::new()),
+        scissors: Mutex::new(Vec::new()),
+        blends: Mutex::new(Vec::new()),
+        stencils: Mutex::new(Vec::new()),
+        depth_bounds: Mutex::new(Vec::new()),
+    });
+    let list_ptr = &*fake as *const FakeFixedList as *mut c_void;
+
+    let vp_pos_zero = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1920.0,
+        Height: 1080.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let vp_pos_zero_bits = [
+        vp_pos_zero.TopLeftX.to_bits(),
+        vp_pos_zero.TopLeftY.to_bits(),
+        vp_pos_zero.Width.to_bits(),
+        vp_pos_zero.Height.to_bits(),
+        vp_pos_zero.MinDepth.to_bits(),
+        vp_pos_zero.MaxDepth.to_bits(),
+    ];
+    let vp_neg_zero = D3D12_VIEWPORT { TopLeftX: -0.0, ..vp_pos_zero };
+    let nan_a = f32::from_bits(0x7fc0_0001);
+    let nan_b = f32::from_bits(0x7fc0_0002);
+    let vp_nan_a = D3D12_VIEWPORT { MinDepth: nan_a, ..vp_pos_zero };
+    let vp_nan_b = D3D12_VIEWPORT { MinDepth: nan_b, ..vp_pos_zero };
+    let vp_16 = [vp_pos_zero; MAX_VIEWPORTS_SCISSORS];
+    let vp_17 = [vp_pos_zero; MAX_VIEWPORTS_SCISSORS + 1];
+
+    let sc_a = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let sc_b = RECT { left: 10, top: 20, right: 640, bottom: 360 };
+    let sc_16 = [sc_a; MAX_VIEWPORTS_SCISSORS];
+    let sc_17 = [sc_a; MAX_VIEWPORTS_SCISSORS + 1];
+
+    unsafe {
+        // 1. Viewports: exact bitwise dedup (+0.0 vs -0.0, NaN payloads), len 16 cached, empty and >16 passthrough,
+        //    and apply_viewports consistency.
+        rs_set_viewports_x(list_ptr, 1, &vp_pos_zero);
+        rs_set_viewports_x(list_ptr, 1, &vp_pos_zero); // dedup hit
+        apply_viewports(list_ptr, &[vp_pos_zero_bits]); // matches cached vp_pos_zero -> dedup hit
+        rs_set_viewports_x(list_ptr, 1, &vp_neg_zero); // -0.0 != +0.0 bitwise -> forward
+        rs_set_viewports_x(list_ptr, 1, &vp_neg_zero); // dedup hit
+        rs_set_viewports_x(list_ptr, 1, &vp_nan_a); // forward
+        rs_set_viewports_x(list_ptr, 1, &vp_nan_a); // same NaN bits -> dedup hit
+        rs_set_viewports_x(list_ptr, 1, &vp_nan_b); // distinct NaN payload -> forward
+        rs_set_viewports_x(list_ptr, 16, vp_16.as_ptr()); // max inline -> forward & cached
+        rs_set_viewports_x(list_ptr, 16, vp_16.as_ptr()); // dedup hit
+        rs_set_viewports_x(list_ptr, 0, std::ptr::null()); // empty -> passthrough + invalidate
+        rs_set_viewports_x(list_ptr, 0, std::ptr::null()); // empty -> always passthrough
+        rs_set_viewports_x(list_ptr, 16, vp_16.as_ptr()); // cache invalidated -> forward
+        rs_set_viewports_x(list_ptr, 17, vp_17.as_ptr()); // >16 -> passthrough + invalidate
+        rs_set_viewports_x(list_ptr, 17, vp_17.as_ptr()); // >16 -> always passthrough
+        apply_viewports(list_ptr, &[vp_pos_zero_bits]); // invalidated -> forward
+        apply_viewports(list_ptr, &[]); // empty -> passthrough + invalidate
+        apply_viewports(list_ptr, &[vp_pos_zero_bits]); // invalidated -> forward
+
+        // 2. Scissors: dedup, len 16 cached, empty and >16 passthrough, apply_scissors consistency.
+        rs_set_scissors_x(list_ptr, 1, &sc_a);
+        rs_set_scissors_x(list_ptr, 1, &sc_a); // dedup hit
+        apply_scissors(list_ptr, &[[0, 0, 1920, 1080]]); // matches cached sc_a -> dedup hit
+        rs_set_scissors_x(list_ptr, 1, &sc_b); // changed -> forward
+        rs_set_scissors_x(list_ptr, 16, sc_16.as_ptr()); // max inline -> forward & cached
+        rs_set_scissors_x(list_ptr, 16, sc_16.as_ptr()); // dedup hit
+        rs_set_scissors_x(list_ptr, 0, std::ptr::null()); // empty -> passthrough + invalidate
+        rs_set_scissors_x(list_ptr, 0, std::ptr::null()); // empty -> always passthrough
+        rs_set_scissors_x(list_ptr, 1, &sc_a); // invalidated -> forward
+        rs_set_scissors_x(list_ptr, 17, sc_17.as_ptr()); // >16 -> passthrough + invalidate
+        rs_set_scissors_x(list_ptr, 17, sc_17.as_ptr()); // >16 -> always passthrough
+        apply_scissors(list_ptr, &[[0, 0, 1920, 1080]]); // invalidated -> forward
+        apply_scissors(list_ptr, &[]); // empty -> passthrough + invalidate
+        apply_scissors(list_ptr, &[[0, 0, 1920, 1080]]); // invalidated -> forward
+
+        // 3. Blend factor: bitwise dedup (+0.0 vs -0.0, NaN payloads), NULL passthrough + invalidation,
+        //    and apply_blend_factor consistency.
+        let b_pos = [0.0f32, 0.5, 1.0, 1.0];
+        let b_neg = [-0.0f32, 0.5, 1.0, 1.0];
+        let b_nan_a = [nan_a, 0.0, 0.0, 1.0];
+        let b_nan_b = [nan_b, 0.0, 0.0, 1.0];
+        om_set_blend_factor_x(list_ptr, &b_pos);
+        om_set_blend_factor_x(list_ptr, &b_pos); // dedup hit
+        apply_blend_factor(list_ptr, Some(b_pos.map(f32::to_bits))); // dedup hit
+        om_set_blend_factor_x(list_ptr, &b_neg); // -0.0 != +0.0 -> forward
+        om_set_blend_factor_x(list_ptr, &b_neg); // dedup hit
+        om_set_blend_factor_x(list_ptr, &b_nan_a); // forward
+        om_set_blend_factor_x(list_ptr, &b_nan_a); // same NaN bits -> dedup hit
+        om_set_blend_factor_x(list_ptr, &b_nan_b); // distinct NaN -> forward
+        om_set_blend_factor_x(list_ptr, std::ptr::null()); // null -> passthrough + invalidate
+        om_set_blend_factor_x(list_ptr, std::ptr::null()); // null -> always passthrough
+        apply_blend_factor(list_ptr, None); // null -> always passthrough
+        apply_blend_factor(list_ptr, Some(b_neg.map(f32::to_bits))); // invalidated -> forward
+        om_set_blend_factor_x(list_ptr, &b_neg); // dedup hit
+
+        // 4. Stencil ref: dedup and change forwarding.
+        om_set_stencil_ref_x(list_ptr, 7);
+        om_set_stencil_ref_x(list_ptr, 7); // dedup hit
+        apply_stencil_ref(list_ptr, 7); // dedup hit
+        om_set_stencil_ref_x(list_ptr, 12); // forward
+        om_set_stencil_ref_x(list_ptr, 12); // dedup hit
+
+        // 5. Depth bounds: bitwise dedup (+0.0 vs -0.0, NaN payloads) and apply_depth_bounds consistency.
+        set_depth_bounds_x(list_ptr, 0.0, 1.0);
+        set_depth_bounds_x(list_ptr, 0.0, 1.0); // dedup hit
+        apply_depth_bounds(list_ptr, 0.0, 1.0); // dedup hit
+        set_depth_bounds_x(list_ptr, -0.0, 1.0); // -0.0 != +0.0 -> forward
+        set_depth_bounds_x(list_ptr, -0.0, 1.0); // dedup hit
+        set_depth_bounds_x(list_ptr, nan_a, 1.0); // forward
+        set_depth_bounds_x(list_ptr, nan_a, 1.0); // same NaN bits -> dedup hit
+        set_depth_bounds_x(list_ptr, nan_b, 1.0); // distinct NaN -> forward
+
+        // 6. restore_bindings preserves exact bitwise blend factor (-0.0) and inline viewports/scissors.
+        let b = LISTS.lock().unwrap().as_ref().unwrap().get(&(list_ptr as usize)).unwrap().bindings.clone();
+        restore_bindings(list_ptr, &b, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    }
+
+    {
+        let vps = fake.viewports.lock().unwrap();
+        assert_eq!(
+            vps.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec![1, 1, 1, 1, 16, 0, 0, 16, 17, 17, 1, 0, 1, 1],
+            "viewports must deduplicate bitwise-equal <=16 calls and always pass through empty / >16"
+        );
+        assert_eq!(vps[0].1[0][0], 0.0f32.to_bits());
+        assert_eq!(vps[1].1[0][0], (-0.0f32).to_bits());
+        assert_eq!(vps[2].1[0][4], nan_a.to_bits());
+        assert_eq!(vps[3].1[0][4], nan_b.to_bits());
+        assert_eq!(vps[13].1[0][0], 0.0f32.to_bits());
+    }
+    {
+        let scs = fake.scissors.lock().unwrap();
+        assert_eq!(
+            scs.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec![1, 1, 16, 0, 0, 1, 17, 17, 1, 0, 1, 1],
+            "scissors must deduplicate equal <=16 calls and always pass through empty / >16"
+        );
+        assert_eq!(scs[0].1, vec![[0, 0, 1920, 1080]]);
+        assert_eq!(scs[1].1, vec![[10, 20, 640, 360]]);
+        assert_eq!(scs[11].1, vec![[0, 0, 1920, 1080]]);
+    }
+    assert_eq!(
+        *fake.blends.lock().unwrap(),
+        vec![
+            Some([0.0f32.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits()]),
+            Some([(-0.0f32).to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits()]),
+            Some([nan_a.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()]),
+            Some([nan_b.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()]),
+            None,
+            None,
+            None,
+            Some([(-0.0f32).to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits()]),
+            Some([(-0.0f32).to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits()]),
+        ],
+        "blend factor must use exact bitwise equality and preserve -0.0 across restore_bindings"
+    );
+    assert_eq!(*fake.stencils.lock().unwrap(), vec![7, 12, 12]);
+    assert_eq!(
+        *fake.depth_bounds.lock().unwrap(),
+        vec![
+            (0.0f32.to_bits(), 1.0f32.to_bits()),
+            ((-0.0f32).to_bits(), 1.0f32.to_bits()),
+            (nan_a.to_bits(), 1.0f32.to_bits()),
+            (nan_b.to_bits(), 1.0f32.to_bits()),
+        ]
+    );
+
+    on_release(list_ptr as usize);
+}
+
+#[test]
+fn fixed_function_state_dedup_invalidated_by_reset_clear_bundle_and_segment_clear() {
+    use windows::Win32::Foundation::RECT;
+
+    #[repr(C)]
+    struct FakeResetList {
+        vt: *const usize,
+        counts: [AtomicUsize; 5],
+    }
+
+    unsafe extern "system" fn fake_get_type(_this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+    unsafe extern "system" fn fake_reset_ok(_this: *mut c_void, _alloc: usize, _pso: usize) -> i32 {
+        0
+    }
+    unsafe extern "system" fn count_vp(this: *mut c_void, _n: u32, _v: *const D3D12_VIEWPORT) {
+        (*(this as *const FakeResetList)).counts[0].fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "system" fn count_sc(this: *mut c_void, _n: u32, _r: *const RECT) {
+        (*(this as *const FakeResetList)).counts[1].fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "system" fn count_blend(this: *mut c_void, _f: *const [f32; 4]) {
+        (*(this as *const FakeResetList)).counts[2].fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "system" fn count_stencil(this: *mut c_void, _r: u32) {
+        (*(this as *const FakeResetList)).counts[3].fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "system" fn count_db(this: *mut c_void, _min: f32, _max: f32) {
+        (*(this as *const FakeResetList)).counts[4].fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+    orig_vt[PC_RESET] = fake_reset_ok as usize;
+    orig_vt[PC_RS_SET_VIEWPORTS] = count_vp as usize;
+    orig_vt[PC_RS_SET_SCISSOR_RECTS] = count_sc as usize;
+    orig_vt[PC_OM_SET_BLEND_FACTOR] = count_blend as usize;
+    orig_vt[PC_OM_SET_STENCIL_REF] = count_stencil as usize;
+    orig_vt[PC_OM_SET_DEPTH_BOUNDS] = count_db as usize;
+    let mut ext_vt = [0usize; 2];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+
+    let fake = Box::new(FakeResetList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        counts: [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ],
+    });
+    let list_ptr = &*fake as *const FakeResetList as *mut c_void;
+    let list_key = list_ptr as usize;
+    let alloc_a = 0x5511_0001usize;
+    let alloc_b = 0x5511_0002usize;
+
+    let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 800.0, Height: 600.0, MinDepth: 0.0, MaxDepth: 1.0 };
+    let sc = RECT { left: 0, top: 0, right: 800, bottom: 600 };
+    let blend = [1.0f32, 0.5, 0.25, 1.0];
+
+    let send_all = || unsafe {
+        rs_set_viewports_x(list_ptr, 1, &vp);
+        rs_set_scissors_x(list_ptr, 1, &sc);
+        om_set_blend_factor_x(list_ptr, &blend);
+        om_set_stencil_ref_x(list_ptr, 3);
+        set_depth_bounds_x(list_ptr, 0.1, 0.9);
+    };
+    let snapshot = || [0, 1, 2, 3, 4].map(|i| fake.counts[i].load(Ordering::Relaxed));
+
+    unsafe {
+        on_create(list_ptr, alloc_a, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        send_all();
+        assert_eq!(snapshot(), [1, 1, 1, 1, 1]);
+        send_all();
+        assert_eq!(snapshot(), [1, 1, 1, 1, 1], "identical calls must deduplicate");
+
+        // ClearState invalidates all 5 cached fixed-function states.
+        on_clear_state(list_ptr, 0);
+        send_all();
+        assert_eq!(snapshot(), [2, 2, 2, 2, 2], "on_clear_state must invalidate dedup cache");
+        send_all();
+        assert_eq!(snapshot(), [2, 2, 2, 2, 2]);
+
+        // PC Reset invalidates all 5 cached fixed-function states.
+        on_pc_reset(list_ptr);
+        send_all();
+        assert_eq!(snapshot(), [3, 3, 3, 3, 3], "on_pc_reset must invalidate dedup cache");
+        send_all();
+        assert_eq!(snapshot(), [3, 3, 3, 3, 3]);
+
+        // ExecuteBundle invalidates dedup cache while keeping KickoffX bindings intact.
+        on_execute_bundle(list_key, 0x5511_BEEF);
+        {
+            let g = LISTS.lock().unwrap();
+            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+            assert_eq!(s.bindings.fixed_dedup_valid, 0);
+            assert_eq!(s.bindings.viewports.len(), 1);
+            assert_eq!(s.bindings.scissors.len(), 1);
+        }
+        send_all();
+        assert_eq!(snapshot(), [4, 4, 4, 4, 4], "on_execute_bundle must invalidate dedup cache");
+        send_all();
+        assert_eq!(snapshot(), [4, 4, 4, 4, 4]);
+
+        // clear_segment_state invalidates all 5 cached fixed-function states.
+        clear_segment_state(list_key);
+        send_all();
+        assert_eq!(snapshot(), [5, 5, 5, 5, 5], "clear_segment_state must invalidate dedup cache");
+        send_all();
+        assert_eq!(snapshot(), [5, 5, 5, 5, 5]);
+
+        // Console Reset (reset_pc_inner) invalidates all 5 cached fixed-function states.
+        assert_eq!(reset_pc_inner(list_ptr, alloc_b, 0), 0);
+        send_all();
+        assert_eq!(snapshot(), [6, 6, 6, 6, 6], "reset_pc_inner must invalidate dedup cache");
+        send_all();
+        assert_eq!(snapshot(), [6, 6, 6, 6, 6]);
+
+        // Re-creating a list at the same address resets the cache cleanly.
+        on_release(list_key);
+        on_create(list_ptr, alloc_a, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        send_all();
+        assert_eq!(snapshot(), [7, 7, 7, 7, 7], "on_release + on_create must start with empty cache");
+    }
+
+    on_release(list_key);
+    super::super::super::bind::remove_state_for_test(list_ptr);
+    super::super::super::alloc_pool::forget_list(list_key);
+    unsafe {
+        super::super::super::alloc_pool::forget(alloc_a);
+        super::super::super::alloc_pool::forget(alloc_b);
+    }
+}
+
+#[test]
+fn d24_convert_helper_draw_invalidates_viewport_and_scissor_dedup() {
+    use windows::Win32::Foundation::RECT;
+
+    #[repr(C)]
+    struct FakeD24List {
+        vt: *const usize,
+        viewports: Mutex<Vec<Vec<[u32; 6]>>>,
+        scissors: Mutex<Vec<Vec<[i32; 4]>>>,
+        topologies: Mutex<Vec<u32>>,
+        rt_calls: AtomicUsize,
+        pso_calls: AtomicUsize,
+    }
+
+    let vp_bits = |vp: &D3D12_VIEWPORT| [
+        vp.TopLeftX.to_bits(),
+        vp.TopLeftY.to_bits(),
+        vp.Width.to_bits(),
+        vp.Height.to_bits(),
+        vp.MinDepth.to_bits(),
+        vp.MaxDepth.to_bits(),
+    ];
+    let rc_arr = |r: &RECT| [r.left, r.top, r.right, r.bottom];
+
+    unsafe extern "system" fn fake_viewports(this: *mut c_void, n: u32, v: *const D3D12_VIEWPORT) {
+        let items = if v.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(v, n as usize)
+                .iter()
+                .map(|vp| [
+                    vp.TopLeftX.to_bits(),
+                    vp.TopLeftY.to_bits(),
+                    vp.Width.to_bits(),
+                    vp.Height.to_bits(),
+                    vp.MinDepth.to_bits(),
+                    vp.MaxDepth.to_bits(),
+                ])
+                .collect()
+        };
+        (*(this as *const FakeD24List)).viewports.lock().unwrap().push(items);
+    }
+
+    unsafe extern "system" fn fake_scissors(this: *mut c_void, n: u32, r: *const RECT) {
+        let items = if r.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(r, n as usize)
+                .iter()
+                .map(|rc| [rc.left, rc.top, rc.right, rc.bottom])
+                .collect()
+        };
+        (*(this as *const FakeD24List)).scissors.lock().unwrap().push(items);
+    }
+
+    unsafe extern "system" fn fake_topology(this: *mut c_void, t: u32) {
+        (*(this as *const FakeD24List)).topologies.lock().unwrap().push(t);
+    }
+
+    unsafe extern "system" fn fake_render_targets(
+        this: *mut c_void,
+        _n: u32,
+        _rts: *const usize,
+        _single: i32,
+        _dsv: *const usize,
+    ) {
+        (*(this as *const FakeD24List)).rt_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_pso(this: *mut c_void, _pso: usize) {
+        (*(this as *const FakeD24List)).pso_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_IA_SET_PRIMITIVE_TOPOLOGY] = fake_topology as usize;
+    orig_vt[PC_RS_SET_VIEWPORTS] = fake_viewports as usize;
+    orig_vt[PC_RS_SET_SCISSOR_RECTS] = fake_scissors as usize;
+    orig_vt[PC_OM_SET_RENDER_TARGETS] = fake_render_targets as usize;
+    orig_vt[PC_SET_PIPELINE_STATE] = fake_pso as usize;
+    let mut ext_vt = [0usize; 2];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+
+    let fake = Box::new(FakeD24List {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        viewports: Mutex::new(Vec::new()),
+        scissors: Mutex::new(Vec::new()),
+        topologies: Mutex::new(Vec::new()),
+        rt_calls: AtomicUsize::new(0),
+        pso_calls: AtomicUsize::new(0),
+    });
+    let list_ptr = &*fake as *const FakeD24List as *mut c_void;
+    let list_key = list_ptr as usize;
+    let alloc = 0x5533_0001usize;
+
+    let vp_title = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1920.0,
+        Height: 1080.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let sc_title = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let vp_helper = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 512.0,
+        Height: 256.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let sc_helper = RECT { left: 0, top: 0, right: 512, bottom: 256 };
+
+    unsafe {
+        // Case 1: title had prior viewport & scissor before the helper draw.
+        on_create(list_ptr, alloc, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        rs_set_viewports_x(list_ptr, 1, &vp_title);
+        rs_set_scissors_x(list_ptr, 1, &sc_title);
+        rs_set_viewports_x(list_ptr, 1, &vp_title);
+        rs_set_scissors_x(list_ptr, 1, &sc_title);
+        assert_eq!(fake.viewports.lock().unwrap().len(), 1, "identical viewport must deduplicate");
+        assert_eq!(fake.scissors.lock().unwrap().len(), 1, "identical scissor must deduplicate");
+
+        // Helper draw writes its own RS state directly through the native vtable, then restores.
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(list_ptr, PC_RS_SET_VIEWPORTS)(list_ptr, 1, &vp_helper);
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const RECT)>(list_ptr, PC_RS_SET_SCISSOR_RECTS)(list_ptr, 1, &sc_helper);
+        restore_after_d24_convert(list_ptr, false, true);
+
+        {
+            let g = LISTS.lock().unwrap();
+            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+            assert_eq!(
+                s.bindings.fixed_dedup_valid & (DEDUP_VIEWPORTS | DEDUP_SCISSORS),
+                0,
+                "helper graphics pass must clear viewport/scissor dedup valid bits"
+            );
+        }
+        assert_eq!(
+            *fake.viewports.lock().unwrap(),
+            vec![vec![vp_bits(&vp_title)], vec![vp_bits(&vp_helper)], vec![vp_bits(&vp_title)]],
+            "restore_after_d24_convert must restore prior title viewport onto native vtable"
+        );
+        assert_eq!(
+            *fake.scissors.lock().unwrap(),
+            vec![vec![rc_arr(&sc_title)], vec![rc_arr(&sc_helper)], vec![rc_arr(&sc_title)]],
+            "restore_after_d24_convert must restore prior title scissor onto native vtable"
+        );
+        assert_eq!(fake.rt_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.pso_calls.load(Ordering::Relaxed), 0);
+        assert!(fake.topologies.lock().unwrap().is_empty());
+
+        // Title re-emits the exact same viewport & scissor: both must forward once, then dedup again.
+        rs_set_viewports_x(list_ptr, 1, &vp_title);
+        rs_set_scissors_x(list_ptr, 1, &sc_title);
+        assert_eq!(fake.viewports.lock().unwrap().len(), 4, "first viewport after helper draw must forward");
+        assert_eq!(fake.scissors.lock().unwrap().len(), 4, "first scissor after helper draw must forward");
+        assert_eq!(fake.viewports.lock().unwrap()[3], vec![vp_bits(&vp_title)]);
+        assert_eq!(fake.scissors.lock().unwrap()[3], vec![rc_arr(&sc_title)]);
+
+        rs_set_viewports_x(list_ptr, 1, &vp_title);
+        rs_set_scissors_x(list_ptr, 1, &sc_title);
+        assert_eq!(fake.viewports.lock().unwrap().len(), 4, "subsequent identical viewport must deduplicate again");
+        assert_eq!(fake.scissors.lock().unwrap().len(), 4, "subsequent identical scissor must deduplicate again");
+
+        // Case 2: fresh/reset list with NO prior title viewport or scissor before helper draw.
+        on_pc_reset(list_ptr);
+        fake.viewports.lock().unwrap().clear();
+        fake.scissors.lock().unwrap().clear();
+
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT)>(list_ptr, PC_RS_SET_VIEWPORTS)(list_ptr, 1, &vp_helper);
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const RECT)>(list_ptr, PC_RS_SET_SCISSOR_RECTS)(list_ptr, 1, &sc_helper);
+        restore_after_d24_convert(list_ptr, false, true);
+
+        assert_eq!(fake.viewports.lock().unwrap().len(), 1, "empty title viewports must not emit restore call");
+        assert_eq!(fake.scissors.lock().unwrap().len(), 1, "empty title scissors must not emit restore call");
+        assert_eq!(fake.rt_calls.load(Ordering::Relaxed), 2);
+
+        // Title sets the same values the helper wrote: both must still forward to the native vtable.
+        rs_set_viewports_x(list_ptr, 1, &vp_helper);
+        rs_set_scissors_x(list_ptr, 1, &sc_helper);
+        assert_eq!(
+            *fake.viewports.lock().unwrap(),
+            vec![vec![vp_bits(&vp_helper)], vec![vp_bits(&vp_helper)]],
+            "title viewport after unprimed helper draw must forward"
+        );
+        assert_eq!(
+            *fake.scissors.lock().unwrap(),
+            vec![vec![rc_arr(&sc_helper)], vec![rc_arr(&sc_helper)]],
+            "title scissor after unprimed helper draw must forward"
+        );
+
+        rs_set_viewports_x(list_ptr, 1, &vp_helper);
+        rs_set_scissors_x(list_ptr, 1, &sc_helper);
+        assert_eq!(fake.viewports.lock().unwrap().len(), 2, "subsequent identical viewport must deduplicate");
+        assert_eq!(fake.scissors.lock().unwrap().len(), 2, "subsequent identical scissor must deduplicate");
+    }
+
+    on_release(list_key);
+    super::super::super::bind::remove_state_for_test(list_ptr);
+    super::super::super::alloc_pool::forget_list(list_key);
+    unsafe {
+        super::super::super::alloc_pool::forget(alloc);
+    }
+}
+
+#[test]
+fn native_depth_bias_cache_probes_qi_once_follows_vtable_swap_and_handles_tearoff_and_unsupported() {
+    #[repr(C)]
+    struct FakeCl9 {
+        vt: AtomicUsize,
+        qi_calls: AtomicUsize,
+        release_calls: AtomicUsize,
+        tearoff_ptr: AtomicUsize,
+        calls: Mutex<Vec<(u8, u32, u32, u32)>>,
+    }
+
+    #[repr(C)]
+    struct FakeTearoff {
+        vt: *const usize,
+        parent: *const FakeCl9,
+    }
+
+    unsafe extern "system" fn fake_addref(_this: *mut c_void) -> u32 {
+        2
+    }
+    unsafe extern "system" fn fake_release_direct(this: *mut c_void) -> u32 {
+        (*(this as *const FakeCl9)).release_calls.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+    unsafe extern "system" fn fake_qi_direct(
+        this: *mut c_void,
+        riid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        (*(this as *const FakeCl9)).qi_calls.fetch_add(1, Ordering::Relaxed);
+        if !riid.is_null() && *riid == ID3D12GraphicsCommandList9::IID {
+            *ppv = this;
+            0
+        } else {
+            *ppv = std::ptr::null_mut();
+            0x8000_4002u32 as i32
+        }
+    }
+    unsafe extern "system" fn fake_qi_unsupported(
+        this: *mut c_void,
+        _riid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        (*(this as *const FakeCl9)).qi_calls.fetch_add(1, Ordering::Relaxed);
+        *ppv = std::ptr::null_mut();
+        0x8000_4002u32 as i32
+    }
+    unsafe extern "system" fn fake_qi_tearoff(
+        this: *mut c_void,
+        riid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        let obj = &*(this as *const FakeCl9);
+        obj.qi_calls.fetch_add(1, Ordering::Relaxed);
+        if !riid.is_null() && *riid == ID3D12GraphicsCommandList9::IID {
+            *ppv = obj.tearoff_ptr.load(Ordering::Acquire) as *mut c_void;
+            0
+        } else {
+            *ppv = std::ptr::null_mut();
+            0x8000_4002u32 as i32
+        }
+    }
+    unsafe extern "system" fn fake_bias_v1(this: *mut c_void, b: f32, c: f32, s: f32) {
+        (*(this as *const FakeCl9)).calls.lock().unwrap().push((1, b.to_bits(), c.to_bits(), s.to_bits()));
+    }
+    unsafe extern "system" fn fake_bias_v2(this: *mut c_void, b: f32, c: f32, s: f32) {
+        (*(this as *const FakeCl9)).calls.lock().unwrap().push((2, b.to_bits(), c.to_bits(), s.to_bits()));
+    }
+    unsafe extern "system" fn fake_release_tearoff(this: *mut c_void) -> u32 {
+        let parent = &*(*(this as *const FakeTearoff)).parent;
+        parent.release_calls.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+    unsafe extern "system" fn fake_bias_tearoff(this: *mut c_void, b: f32, c: f32, s: f32) {
+        let parent = &*(*(this as *const FakeTearoff)).parent;
+        parent.calls.lock().unwrap().push((3, b.to_bits(), c.to_bits(), s.to_bits()));
+    }
+
+    // 1. Same-identity COM object caches DirectSlot after 1 QueryInterface and follows vtable swaps.
+    let mut vt1 = [0usize; PC_RS_SET_DEPTH_BIAS + 1];
+    vt1[0] = fake_qi_direct as usize;
+    vt1[1] = fake_addref as usize;
+    vt1[2] = fake_release_direct as usize;
+    vt1[PC_RS_SET_DEPTH_BIAS] = fake_bias_v1 as usize;
+
+    let mut vt2 = vt1;
+    vt2[PC_RS_SET_DEPTH_BIAS] = fake_bias_v2 as usize;
+
+    let direct = Box::new(FakeCl9 {
+        vt: AtomicUsize::new(vt1.as_ptr() as usize),
+        qi_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        tearoff_ptr: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let direct_ptr = &*direct as *const FakeCl9 as *mut c_void;
+    let direct_key = direct_ptr as usize;
+    let alloc_direct = 0x5522_0001usize;
+
+    unsafe {
+        on_create(direct_ptr, alloc_direct, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert!(try_native_depth_bias(direct_ptr, DepthBias::new(-10.5, 0.25, 1.0)));
+        assert!(try_native_depth_bias(direct_ptr, DepthBias::new(-20.25, 0.5, 2.0)));
+        assert!(try_native_depth_bias(direct_ptr, DepthBias::new(0.0, 0.0, 0.0)));
+        assert_eq!(direct.qi_calls.load(Ordering::Relaxed), 1, "DirectSlot must call QueryInterface only once");
+        assert_eq!(direct.release_calls.load(Ordering::Relaxed), 1, "probed cl9 ref must be released immediately");
+
+        // Simulate Agility SDK Reset() swapping to a second native vtable without another QI.
+        direct.vt.store(vt2.as_ptr() as usize, Ordering::Release);
+        assert!(try_native_depth_bias(direct_ptr, DepthBias::new(-5.0, 0.0, 0.5)));
+        assert_eq!(direct.qi_calls.load(Ordering::Relaxed), 1, "vtable swap must refresh slot 82 without QI");
+    }
+    assert_eq!(
+        *direct.calls.lock().unwrap(),
+        vec![
+            (1, (-10.5f32).to_bits(), 0.25f32.to_bits(), 1.0f32.to_bits()),
+            (1, (-20.25f32).to_bits(), 0.5f32.to_bits(), 2.0f32.to_bits()),
+            (1, 0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits()),
+            (2, (-5.0f32).to_bits(), 0.0f32.to_bits(), 0.5f32.to_bits()),
+        ]
+    );
+    on_release(direct_key);
+    unsafe { super::super::super::alloc_pool::forget(alloc_direct) };
+
+    // 2. Unsupported list caches Unsupported after 1 QueryInterface.
+    let mut vt_unsup = [0usize; PC_RS_SET_DEPTH_BIAS + 1];
+    vt_unsup[0] = fake_qi_unsupported as usize;
+    vt_unsup[1] = fake_addref as usize;
+    vt_unsup[2] = fake_release_direct as usize;
+    let unsup = Box::new(FakeCl9 {
+        vt: AtomicUsize::new(vt_unsup.as_ptr() as usize),
+        qi_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        tearoff_ptr: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let unsup_ptr = &*unsup as *const FakeCl9 as *mut c_void;
+    let unsup_key = unsup_ptr as usize;
+    let alloc_unsup = 0x5522_0002usize;
+    unsafe {
+        on_create(unsup_ptr, alloc_unsup, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert!(!try_native_depth_bias(unsup_ptr, DepthBias::new(-1.0, 0.0, 0.0)));
+        assert!(!try_native_depth_bias(unsup_ptr, DepthBias::new(-2.0, 0.0, 0.0)));
+        assert!(!try_native_depth_bias(unsup_ptr, DepthBias::new(-3.0, 0.0, 0.0)));
+    }
+    assert_eq!(unsup.qi_calls.load(Ordering::Relaxed), 1, "Unsupported list must skip repeat QI");
+    {
+        let g = LISTS.lock().unwrap();
+        assert_eq!(g.as_ref().unwrap().get(&unsup_key).unwrap().native_depth_bias_cache, NativeDepthBiasCache::Unsupported);
+    }
+    on_release(unsup_key);
+    unsafe { super::super::super::alloc_pool::forget(alloc_unsup) };
+
+    // 3. Tearoff COM interface (cl9.as_raw() != list) classifies as Tearoff and balances Release.
+    let mut vt_tear_parent = [0usize; PC_RS_SET_DEPTH_BIAS + 1];
+    vt_tear_parent[0] = fake_qi_tearoff as usize;
+    vt_tear_parent[1] = fake_addref as usize;
+    vt_tear_parent[2] = fake_release_direct as usize;
+    let mut vt_tear_obj = [0usize; PC_RS_SET_DEPTH_BIAS + 1];
+    vt_tear_obj[1] = fake_addref as usize;
+    vt_tear_obj[2] = fake_release_tearoff as usize;
+    vt_tear_obj[PC_RS_SET_DEPTH_BIAS] = fake_bias_tearoff as usize;
+
+    let tear_parent = Box::new(FakeCl9 {
+        vt: AtomicUsize::new(vt_tear_parent.as_ptr() as usize),
+        qi_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        tearoff_ptr: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let tear_obj = Box::new(FakeTearoff {
+        vt: vt_tear_obj.as_ptr(),
+        parent: &*tear_parent as *const FakeCl9,
+    });
+    tear_parent.tearoff_ptr.store(&*tear_obj as *const FakeTearoff as usize, Ordering::Release);
+    let tear_ptr = &*tear_parent as *const FakeCl9 as *mut c_void;
+    let tear_key = tear_ptr as usize;
+    let alloc_tear = 0x5522_0003usize;
+
+    unsafe {
+        on_create(tear_ptr, alloc_tear, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert!(try_native_depth_bias(tear_ptr, DepthBias::new(-7.5, 0.0, 1.5)));
+        assert!(try_native_depth_bias(tear_ptr, DepthBias::new(-8.5, 0.0, 2.5)));
+    }
+    {
+        let g = LISTS.lock().unwrap();
+        assert_eq!(g.as_ref().unwrap().get(&tear_key).unwrap().native_depth_bias_cache, NativeDepthBiasCache::Tearoff);
+    }
+    assert_eq!(tear_parent.qi_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(tear_parent.release_calls.load(Ordering::Relaxed), 2, "each Tearoff QI must release immediately");
+    assert_eq!(
+        *tear_parent.calls.lock().unwrap(),
+        vec![
+            (3, (-7.5f32).to_bits(), 0.0f32.to_bits(), 1.5f32.to_bits()),
+            (3, (-8.5f32).to_bits(), 0.0f32.to_bits(), 2.5f32.to_bits()),
+        ]
+    );
+    on_release(tear_key);
+    unsafe { super::super::super::alloc_pool::forget(alloc_tear) };
+
+    // 4. Adopted command list (`real::is_adopted == true`) resolves slot 82 via `real::orig_fn`,
+    //    bypassing a poison stub installed at `ext[82]`.
+    unsafe extern "system" fn fake_bias_poison(_this: *mut c_void, _b: f32, _c: f32, _s: f32) {
+        panic!("adopted DirectSlot must invoke orig_fn[82], not ext[82]");
+    }
+    struct TestExtGuard(usize);
+    impl Drop for TestExtGuard {
+        fn drop(&mut self) {
+            real::unregister_test_ext_vtable(self.0);
+        }
+    }
+    let mut orig_vt_adopted = [0usize; PC_RS_SET_DEPTH_BIAS + 1];
+    orig_vt_adopted[PC_RS_SET_DEPTH_BIAS] = fake_bias_v2 as usize;
+    let mut ext_backing = [0usize; PC_RS_SET_DEPTH_BIAS + 2];
+    ext_backing[0] = orig_vt_adopted.as_ptr() as usize;
+    ext_backing[1] = fake_qi_direct as usize;
+    ext_backing[2] = fake_addref as usize;
+    ext_backing[3] = fake_release_direct as usize;
+    ext_backing[1 + PC_RS_SET_DEPTH_BIAS] = fake_bias_poison as usize;
+    let ext_ptr = unsafe { ext_backing.as_ptr().add(1) } as usize;
+    real::register_test_ext_vtable(ext_ptr);
+    let _ext_guard = TestExtGuard(ext_ptr);
+
+    let adopted = Box::new(FakeCl9 {
+        vt: AtomicUsize::new(ext_ptr),
+        qi_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        tearoff_ptr: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let adopted_ptr = &*adopted as *const FakeCl9 as *mut c_void;
+    let adopted_key = adopted_ptr as usize;
+    let alloc_adopted = 0x5522_0004usize;
+    unsafe {
+        assert!(real::is_adopted(adopted_ptr), "synthetic adopted vtable must register as adopted");
+        on_create(adopted_ptr, alloc_adopted, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert!(try_native_depth_bias(adopted_ptr, DepthBias::new(-3.25, 0.125, 0.5)));
+        assert!(try_native_depth_bias(adopted_ptr, DepthBias::new(-6.5, 0.25, 1.0)));
+    }
+    assert_eq!(adopted.qi_calls.load(Ordering::Relaxed), 1, "adopted DirectSlot must call QI only once");
+    assert_eq!(adopted.release_calls.load(Ordering::Relaxed), 1, "adopted probed cl9 ref must release immediately");
+    assert_eq!(
+        *adopted.calls.lock().unwrap(),
+        vec![
+            (2, (-3.25f32).to_bits(), 0.125f32.to_bits(), 0.5f32.to_bits()),
+            (2, (-6.5f32).to_bits(), 0.25f32.to_bits(), 1.0f32.to_bits()),
+        ]
+    );
+    on_release(adopted_key);
+    unsafe { super::super::super::alloc_pool::forget(alloc_adopted) };
+}

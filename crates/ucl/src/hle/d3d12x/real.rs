@@ -1260,6 +1260,7 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
                 (51, l::clear_depth_stencil_x as usize),
                 (53, l::clear_uav_uint_x as usize),
                 (54, l::clear_uav_float_x as usize),
+                (106, l::set_depth_bounds_x as usize),
                 (108, l::resolve_subresource_region_x as usize),
                 (13, b::draw_indexed_instanced as usize),
                 (14, b::dispatch as usize),

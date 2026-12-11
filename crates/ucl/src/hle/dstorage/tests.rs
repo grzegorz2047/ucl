@@ -1532,3 +1532,417 @@ fn shared_queue_pool_preserves_per_queue_fifo_order_and_close_drain() {
         }
     }
 }
+
+#[test]
+fn parse_handle_pool_env_and_seek_penalty_descriptor() {
+    assert_eq!(parse_handle_pool_env(None), HandlePoolMode::Auto);
+    assert_eq!(parse_handle_pool_env(Some("")), HandlePoolMode::Auto);
+    assert_eq!(parse_handle_pool_env(Some("auto")), HandlePoolMode::Auto);
+    assert_eq!(parse_handle_pool_env(Some("0")), HandlePoolMode::Off);
+    assert_eq!(parse_handle_pool_env(Some(" 0 ")), HandlePoolMode::Off);
+    assert_eq!(parse_handle_pool_env(Some("false")), HandlePoolMode::Off);
+    assert_eq!(parse_handle_pool_env(Some("OFF")), HandlePoolMode::Off);
+    assert_eq!(parse_handle_pool_env(Some("1")), HandlePoolMode::Force);
+    assert_eq!(parse_handle_pool_env(Some(" 1 ")), HandlePoolMode::Force);
+    assert_eq!(parse_handle_pool_env(Some("true")), HandlePoolMode::Force);
+    assert_eq!(parse_handle_pool_env(Some("ON")), HandlePoolMode::Force);
+
+    let min = std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32;
+    assert_eq!(
+        parse_seek_penalty_descriptor(&DeviceSeekPenaltyDescriptor { version: min, size: min, incurs_seek_penalty: 0 }, min - 1),
+        None
+    );
+    assert_eq!(
+        parse_seek_penalty_descriptor(&DeviceSeekPenaltyDescriptor { version: min, size: min - 1, incurs_seek_penalty: 0 }, min),
+        None
+    );
+    assert_eq!(
+        parse_seek_penalty_descriptor(&DeviceSeekPenaltyDescriptor { version: min, size: min, incurs_seek_penalty: 0 }, min),
+        Some(false)
+    );
+    assert_eq!(
+        parse_seek_penalty_descriptor(&DeviceSeekPenaltyDescriptor { version: min, size: min, incurs_seek_penalty: 1 }, min),
+        Some(true)
+    );
+    assert_eq!(
+        parse_seek_penalty_descriptor(&DeviceSeekPenaltyDescriptor { version: min, size: min + 4, incurs_seek_penalty: 42 }, min),
+        Some(true)
+    );
+
+    let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    assert_eq!(
+        extract_volume_guid_prefix(&utf16(r"\\?\Volume{72e09fd8-cc79-472a-a58b-64216c05b6a2}\dir\archive.bin")),
+        Some(utf16(r"\\?\Volume{72e09fd8-cc79-472a-a58b-64216c05b6a2}"))
+    );
+    assert_eq!(extract_volume_guid_prefix(&utf16(r"\\?\C:\dir\archive.bin")), None);
+    assert_eq!(extract_volume_guid_prefix(&utf16(r"\\?\UNC\server\share\archive.bin")), None);
+    assert_eq!(extract_volume_guid_prefix(&utf16(r"\\?\Volume{}\archive.bin")), None);
+    assert_eq!(extract_volume_guid_prefix(&utf16(r"\\?\Volume{unterminated")), None);
+}
+
+struct TempPoolFile(std::path::PathBuf);
+
+impl TempPoolFile {
+    fn create(tag: &str, bytes: &[u8]) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("ucl-ds-pool-{tag}-{}-{id}.bin", std::process::id()));
+        std::fs::write(&path, bytes).expect("write temp archive");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempPoolFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn handle_pool_borrow_return_cap_close_and_reopen_fallback() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!!";
+    let tmp = TempPoolFile::create("cap", payload);
+
+    // 1. Enabled pool with cap=2: reopens distinct handles, caps idle count, reuses idle handles,
+    // and close() drains idle handles while preventing concurrent late returns.
+    {
+        let primary = Arc::new(std::fs::File::open(tmp.path()).expect("open primary"));
+        let primary_raw = primary.as_raw_handle() as usize;
+        let pool = HandlePool::new(true, 2);
+
+        let h1 = pool.acquire(Arc::clone(&primary));
+        let h2 = pool.acquire(Arc::clone(&primary));
+        let h3 = pool.acquire(Arc::clone(&primary));
+        let r1 = h1.as_raw_handle() as usize;
+        let r2 = h2.as_raw_handle() as usize;
+        let r3 = h3.as_raw_handle() as usize;
+        assert_ne!(r1, primary_raw);
+        assert_ne!(r2, primary_raw);
+        assert_ne!(r3, primary_raw);
+        assert_ne!(r1, r2);
+        assert_ne!(r2, r3);
+        assert_ne!(r1, r3);
+
+        let mut buf = [0u8; 16];
+        assert_eq!(read_exact_at(&h1, 10, &mut buf), Ok(()));
+        assert_eq!(&buf, &payload[10..26]);
+
+        drop(h1);
+        drop(h2);
+        drop(h3);
+        assert_eq!(pool.idle.lock().unwrap().len(), 2, "idle pool must respect cap=2");
+
+        // Next acquire reuses one of the pooled handles without calling ReOpenFile again.
+        let reused = pool.acquire(Arc::clone(&primary));
+        let reused_raw = reused.as_raw_handle() as usize;
+        assert!(reused_raw == r1 || reused_raw == r2);
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+
+        // close() immediately drains idle handles and prevents the in-flight handle from re-entering.
+        pool.close();
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+        drop(reused);
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+    }
+
+    // 2. Disabled pool or cap=0 always uses the primary handle directly.
+    {
+        let primary = Arc::new(std::fs::File::open(tmp.path()).expect("open primary"));
+        let primary_raw = primary.as_raw_handle() as usize;
+        for pool in [HandlePool::new(false, 4), HandlePool::new(true, 0)] {
+            let h = pool.acquire(Arc::clone(&primary));
+            assert_eq!(h.as_raw_handle() as usize, primary_raw);
+            drop(h);
+            assert!(pool.idle.lock().unwrap().is_empty());
+        }
+    }
+
+    // 3. ReOpenFile failure (exclusive share_mode=0) latches reopen_failed and falls back to primary.
+    {
+        let primary = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(tmp.path())
+                .expect("open exclusive"),
+        );
+        let primary_raw = primary.as_raw_handle() as usize;
+        let pool = HandlePool::new(true, 4);
+        assert!(!pool.reopen_failed.load(Ordering::Acquire));
+
+        let h1 = pool.acquire(Arc::clone(&primary));
+        assert!(pool.reopen_failed.load(Ordering::Acquire), "failed ReOpenFile must latch reopen_failed");
+        assert_eq!(h1.as_raw_handle() as usize, primary_raw);
+        let mut buf = [0u8; 10];
+        assert_eq!(read_exact_at(&h1, 0, &mut buf), Ok(()));
+        assert_eq!(&buf, &payload[..10]);
+        drop(h1);
+
+        let h2 = pool.acquire(Arc::clone(&primary));
+        assert_eq!(h2.as_raw_handle() as usize, primary_raw);
+        drop(h2);
+        assert!(pool.idle.lock().unwrap().is_empty());
+    }
+
+    // On Windows, remove_file succeeds only once zero OS handles remain open on the file.
+    assert!(std::fs::remove_file(tmp.path()).is_ok(), "all primary and pooled handles must be closed");
+}
+
+#[test]
+fn handle_pool_concurrent_multithread_seek_read() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 64;
+    const CHUNK: usize = 256;
+    const FILE_SIZE: usize = 128 * 1024;
+
+    let pattern: Vec<u8> = (0..FILE_SIZE)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 7) ^ 0xA5) & 0xFF) as u8)
+        .collect();
+    let tmp = TempPoolFile::create("mt", &pattern);
+    let pattern = Arc::new(pattern);
+
+    {
+        let primary = Arc::new(std::fs::File::open(tmp.path()).expect("open mt archive"));
+        let primary_raw = primary.as_raw_handle() as usize;
+        let pool = Arc::new(HandlePool::new(true, THREADS));
+        let start = Arc::new(std::sync::Barrier::new(THREADS));
+        let hold = Arc::new(std::sync::Barrier::new(THREADS));
+        let seen_handles = Arc::new(Mutex::new(std::collections::HashSet::<usize>::new()));
+
+        let mut workers = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let primary = Arc::clone(&primary);
+            let pool = Arc::clone(&pool);
+            let pattern = Arc::clone(&pattern);
+            let start = Arc::clone(&start);
+            let hold = Arc::clone(&hold);
+            let seen = Arc::clone(&seen_handles);
+            workers.push(std::thread::spawn(move || {
+                start.wait();
+                let mut buf = [0u8; CHUNK];
+                for round in 0..ROUNDS {
+                    let slot = (tid * 37 + round * 19) % (FILE_SIZE / CHUNK);
+                    let off = slot * CHUNK;
+                    let reader = pool.acquire(Arc::clone(&primary));
+                    let raw = reader.as_raw_handle() as usize;
+                    assert_ne!(raw, primary_raw, "pooled read must use a reopened handle");
+                    seen.lock().unwrap().insert(raw);
+                    assert_eq!(read_exact_at(&reader, off as u64, &mut buf), Ok(()));
+                    assert_eq!(&buf[..], &pattern[off..off + CHUNK], "data mismatch tid={tid} round={round} off={off}");
+                    if round == 0 {
+                        // Hold all THREADS reopened handles simultaneously on round 0 to prove distinct OS handles.
+                        hold.wait();
+                    }
+                }
+            }));
+        }
+        for w in workers {
+            w.join().expect("worker panicked");
+        }
+        assert_eq!(
+            seen_handles.lock().unwrap().len(),
+            THREADS,
+            "all concurrent workers must hold distinct reopened handles simultaneously"
+        );
+        assert!(pool.idle.lock().unwrap().len() <= THREADS);
+        pool.close();
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+    }
+
+    assert!(std::fs::remove_file(tmp.path()).is_ok(), "all handles must be closed after concurrent pool drop");
+}
+
+#[test]
+fn shared_queue_pool_preserves_all_four_priority_bands_including_realtime() {
+    assert_eq!(priority_band(-1), 0);
+    assert_eq!(priority_band(0), 1);
+    assert_eq!(priority_band(1), 2);
+    assert_eq!(priority_band(2), 3);
+
+    unsafe {
+        let mut f = std::ptr::null_mut();
+        assert_eq!(DStorageGetFactory(&IID_FACTORY, &mut f), S_OK);
+        let vt = *(f as *const *const usize);
+        let create_q: unsafe extern "system" fn(*mut c_void, *const u8, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(*vt.add(3));
+        let create_status: unsafe extern "system" fn(*mut c_void, u32, *const u8, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(*vt.add(5));
+
+        let priorities: [i8; 5] = [-1, 0, 1, 1, 2];
+        let mut raw_queues = Vec::with_capacity(priorities.len());
+        let mut ready = SharedReadyState::new();
+
+        for (idx, &prio) in priorities.iter().enumerate() {
+            let mut desc = [0u8; 0x18];
+            desc[0..4].copy_from_slice(&0u32.to_le_bytes()); // file source supports all priorities -1..=2
+            desc[8..10].copy_from_slice(&8u16.to_le_bytes());
+            desc[10] = prio as u8;
+            // Tag desc[12..16] with idx to verify FIFO order within the same priority band.
+            desc[12..16].copy_from_slice(&(idx as u32).to_le_bytes());
+            let mut q = std::ptr::null_mut();
+            assert_eq!(create_q(f, desc.as_ptr(), &IID_QUEUE, &mut q), S_OK, "create file queue prio={prio}");
+            ready.push(Arc::clone(queue(q)));
+            raw_queues.push(q);
+        }
+
+        // 1. Normal burst drain preserves strict REALTIME > HIGH(FIFO) > NORMAL > LOW ordering.
+        let mut drained = Vec::new();
+        while let Some(q) = ready.pop_next() {
+            let tag = u32::from_le_bytes(q.desc[12..16].try_into().unwrap());
+            drained.push((q.priority, tag));
+        }
+        assert_eq!(
+            drained,
+            vec![(2, 4), (1, 2), (1, 3), (0, 1), (-1, 0)],
+            "REALTIME(2) must precede HIGH(1, FIFO) > NORMAL(0) > LOW(-1)"
+        );
+
+        // 2. Sustained REALTIME/HIGH load must not starve NORMAL or LOW: fair-share turns serve
+        //    both lower bands within bounded dispatches, alternating NORMAL and LOW.
+        let mut contended = SharedReadyState::new();
+        contended.push(Arc::clone(queue(raw_queues[0]))); // LOW (-1)
+        contended.push(Arc::clone(queue(raw_queues[1]))); // NORMAL (0)
+        contended.push(Arc::clone(queue(raw_queues[2]))); // HIGH (1)
+        contended.push(Arc::clone(queue(raw_queues[4]))); // REALTIME (2)
+
+        let total_turns = 4 * (FAIR_SHARE_HIGH_STREAK as usize + 1);
+        let mut served = Vec::with_capacity(total_turns);
+        for _ in 0..total_turns {
+            let q = contended.pop_next().expect("contended ready state must stay non-empty");
+            served.push(q.priority);
+            contended.push(q);
+        }
+        assert_eq!(
+            served.iter().position(|&p| p == 0),
+            Some(FAIR_SHARE_HIGH_STREAK as usize),
+            "NORMAL must receive a fair-share turn right after FAIR_SHARE_HIGH_STREAK high dispatches"
+        );
+        assert_eq!(
+            served.iter().position(|&p| p == -1),
+            Some(2 * FAIR_SHARE_HIGH_STREAK as usize + 1),
+            "LOW must receive the alternating fair-share turn without starvation"
+        );
+        assert_eq!(served.iter().filter(|&&p| p == 0).count(), 2, "NORMAL must keep making steady progress");
+        assert_eq!(served.iter().filter(|&&p| p == -1).count(), 2, "LOW must keep making steady progress");
+
+        // 3. End-to-end single-worker pool with multi-batch queues: a busy REALTIME queue yields
+        //    after each batch so a waiting LOW queue runs promptly while preserving strict per-queue FIFO.
+        let pool = SharedQueuePool::new(1).expect("single-worker shared pool");
+        let rt_qi = Arc::clone(queue(raw_queues[4]));
+        let low_qi = Arc::clone(queue(raw_queues[0]));
+
+        let mut rt_status_raw = std::ptr::null_mut();
+        assert_eq!(create_status(f, 10, std::ptr::null(), &IID_STATUS_ARRAY, &mut rt_status_raw), S_OK);
+        let rt_status = Arc::clone(inner::<StatusInner>(rt_status_raw));
+        for slot in &rt_status.slots {
+            slot.store(E_PENDING, Ordering::Release);
+        }
+
+        let mut low_status_raw = std::ptr::null_mut();
+        assert_eq!(create_status(f, 2, std::ptr::null(), &IID_STATUS_ARRAY, &mut low_status_raw), S_OK);
+        let low_status = Arc::clone(inner::<StatusInner>(low_status_raw));
+        for slot in &low_status.slots {
+            slot.store(E_PENDING, Ordering::Release);
+        }
+
+        let rt_srcs: [[u8; 64]; 10] = std::array::from_fn(|i| [(i + 1) as u8; 64]);
+        let mut rt_buf = vec![0u8; 64];
+        let low_src_a = [0xA1u8; 64];
+        let low_src_b = [0xB2u8; 64];
+        let mut low_buf = vec![0u8; 64];
+
+        // Park the sole worker on an initial REALTIME gate batch (with no LOW queued yet, so
+        // `high_streak` starts at 0) while we populate both multi-batch queues deterministically.
+        let rt_entered = Arc::new(std::sync::Barrier::new(2));
+        let rt_release = Arc::new(std::sync::Barrier::new(2));
+        rt_qi.submit_via_pool(
+            vec![Entry::Gate(Arc::clone(&rt_entered)), Entry::Gate(Arc::clone(&rt_release))],
+            &pool,
+        );
+        rt_entered.wait();
+
+        for (i, src) in rt_srcs.iter().enumerate() {
+            let req = Request::parse(&request(SOURCE_MEMORY_BIT, rt_buf.as_mut_ptr() as u64, 64, src.as_ptr() as u64, 0, 64));
+            rt_qi.submit_via_pool(
+                vec![
+                    Entry::Request { seq: (i + 1) as u64, req, file: None, dest_pages: None, dest_on_stack: false, src_pages: None },
+                    Entry::Status(Arc::clone(&rt_status), i as u32),
+                ],
+                &pool,
+            );
+        }
+
+        let low_entered = Arc::new(std::sync::Barrier::new(2));
+        let low_release = Arc::new(std::sync::Barrier::new(2));
+        let low_req_a = Request::parse(&request(SOURCE_MEMORY_BIT, low_buf.as_mut_ptr() as u64, 64, low_src_a.as_ptr() as u64, 0, 64));
+        let low_req_b = Request::parse(&request(SOURCE_MEMORY_BIT, low_buf.as_mut_ptr() as u64, 64, low_src_b.as_ptr() as u64, 0, 64));
+        low_qi.submit_via_pool(
+            vec![
+                Entry::Request { seq: 1, req: low_req_a, file: None, dest_pages: None, dest_on_stack: false, src_pages: None },
+                Entry::Status(Arc::clone(&low_status), 0),
+                Entry::Gate(Arc::clone(&low_entered)),
+                Entry::Gate(Arc::clone(&low_release)),
+            ],
+            &pool,
+        );
+        low_qi.submit_via_pool(
+            vec![
+                Entry::Request { seq: 2, req: low_req_b, file: None, dest_pages: None, dest_on_stack: false, src_pages: None },
+                Entry::Status(Arc::clone(&low_status), 1),
+            ],
+            &pool,
+        );
+
+        // Release the setup gate: after exactly FAIR_SHARE_HIGH_STREAK (4) REALTIME batches,
+        // the worker must serve LOW batch 0 before draining the remaining 6 REALTIME batches.
+        rt_release.wait();
+        low_entered.wait();
+
+        assert_eq!(low_status.slots[0].load(Ordering::Acquire), S_OK, "LOW batch 0 must complete on fair-share turn");
+        assert!(low_buf.iter().all(|&b| b == 0xA1), "LOW batch 0 payload must be written");
+        for i in 0..(FAIR_SHARE_HIGH_STREAK as usize) {
+            assert_eq!(rt_status.slots[i].load(Ordering::Acquire), S_OK, "RT batch {i} must finish before fair-share turn");
+        }
+        for i in (FAIR_SHARE_HIGH_STREAK as usize)..rt_srcs.len() {
+            assert_eq!(
+                rt_status.slots[i].load(Ordering::Acquire),
+                E_PENDING,
+                "RT tail batch {i} must not starve LOW batch 0"
+            );
+        }
+        assert!(
+            rt_buf.iter().all(|&b| b == FAIR_SHARE_HIGH_STREAK as u8),
+            "first FAIR_SHARE_HIGH_STREAK RT batches must execute in strict FIFO order"
+        );
+
+        // Let the rest of both queues finish and verify full per-queue FIFO completion.
+        low_release.wait();
+        let deadline = std::time::Instant::now();
+        while (rt_status.slots[9].load(Ordering::Acquire) == E_PENDING
+            || low_status.slots[1].load(Ordering::Acquire) == E_PENDING)
+            && deadline.elapsed().as_secs() < 5
+        {
+            std::thread::yield_now();
+        }
+        for (i, slot) in rt_status.slots.iter().enumerate() {
+            assert_eq!(slot.load(Ordering::Acquire), S_OK, "RT batch {i} did not finish");
+        }
+        for (i, slot) in low_status.slots.iter().enumerate() {
+            assert_eq!(slot.load(Ordering::Acquire), S_OK, "LOW batch {i} did not finish");
+        }
+
+        for q in raw_queues {
+            queue_close(q);
+            queue_release(q);
+        }
+        status_release(rt_status_raw);
+        status_release(low_status_raw);
+
+        assert!(rt_buf.iter().all(|&b| b == 10), "multi-batch REALTIME queue must preserve strict FIFO order");
+        assert!(low_buf.iter().all(|&b| b == 0xB2), "multi-batch LOW queue must preserve strict FIFO order");
+    }
+}

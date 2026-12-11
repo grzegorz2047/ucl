@@ -123,15 +123,63 @@ pub(super) fn state_of(layout: u32, access: u32, depth: bool) -> Option<u32> {
     })
 }
 
+/// Inline stack capacity for [`Subresources`] before overflowing to a heap `Vec`.
+pub(super) const INLINE_SUBRESOURCES: usize = 16;
+
+/// Subresource indices returned by [`subresources`]: kept inline on the stack for the common
+/// `<= 16` subresource case and overflowing to a heap `Vec` only for larger partial ranges.
+#[derive(Clone, Debug)]
+pub(super) enum Subresources {
+    Inline { items: [u32; INLINE_SUBRESOURCES], len: u8 },
+    Heap(Vec<u32>),
+}
+
+impl Subresources {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { items, len } => &items[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+}
+
+impl std::ops::Deref for Subresources {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for Subresources {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Subresources {}
+
 /// The subresources a barrier's range names in a texture of `mips` levels, `array` slices and
 /// `planes` planes: `range` is D3D12_BARRIER_SUBRESOURCE_RANGE (index or first level, levels,
 /// first slice, slices, first plane, planes; no levels: the first word is a subresource index).
 /// None: all of them.
-pub(super) fn subresources(range: [u32; 6], mips: u32, array: u32, planes: u32) -> Option<Vec<u32>> {
+pub(super) fn subresources(range: [u32; 6], mips: u32, array: u32, planes: u32) -> Option<Subresources> {
     let [first_mip, n_mips, first_slice, n_slices, first_plane, n_planes] = range;
     let (mips, array, planes) = (mips.max(1), array.max(1), planes.max(1));
     if n_mips == 0 {
-        return (first_mip != u32::MAX && (mips * array * planes > 1)).then(|| vec![first_mip]);
+        return (first_mip != u32::MAX && (mips * array * planes > 1)).then(|| {
+            let mut items = [0u32; INLINE_SUBRESOURCES];
+            items[0] = first_mip;
+            Subresources::Inline { items, len: 1 }
+        });
     }
     // (slices and planes of 0 are one, as the PC reads the range)
     let m = first_mip.min(mips)..first_mip.saturating_add(n_mips).min(mips);
@@ -141,6 +189,19 @@ pub(super) fn subresources(range: [u32; 6], mips: u32, array: u32, planes: u32) 
     if count == (mips * array * planes) as usize {
         return None;
     }
+    if count <= INLINE_SUBRESOURCES {
+        let mut items = [0u32; INLINE_SUBRESOURCES];
+        let mut idx = 0usize;
+        for plane in p {
+            for slice in s.clone() {
+                for mip in m.clone() {
+                    items[idx] = mip + slice * mips + plane * mips * array;
+                    idx += 1;
+                }
+            }
+        }
+        return Some(Subresources::Inline { items, len: idx as u8 });
+    }
     let mut out = Vec::with_capacity(count);
     for plane in p {
         for slice in s.clone() {
@@ -149,7 +210,7 @@ pub(super) fn subresources(range: [u32; 6], mips: u32, array: u32, planes: u32) 
             }
         }
     }
-    Some(out)
+    Some(Subresources::Heap(out))
 }
 
 /// One texture barrier as the words of a D3D12_TEXTURE_BARRIER the PC reads it by.
@@ -230,7 +291,7 @@ pub(super) fn transitions_of(
             let word = |sub: u32| [0, flags, t.res as u32, (t.res as u64 >> 32) as u32, sub, before, after, 0];
             match subresources(range, mips, array, planes) {
                 None => out.push(word(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)),
-                Some(subs) => out.extend(subs.into_iter().map(word)),
+                Some(subs) => out.extend(subs.as_slice().iter().copied().map(word)),
             }
         };
         if t.layout.0 != UNDEFINED {

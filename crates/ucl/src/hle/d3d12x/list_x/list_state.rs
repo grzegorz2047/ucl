@@ -140,6 +140,8 @@ pub(super) struct ListState {
     /// Last depth bias sent to `ID3D12GraphicsCommandList9::RSSetDepthBias` on this PC list
     /// since CreateCommandList / Reset / ClearState / KickoffX (resets to ZERO on each).
     pub(super) native_bias: DepthBias,
+    /// Cached native `ID3D12GraphicsCommandList9::RSSetDepthBias` dispatch state for this list.
+    pub(super) native_depth_bias_cache: NativeDepthBiasCache,
     /// True when the PC list's bound PSO needs patching via the fallback cache before the next draw
     pub(super) pso_dirty: bool,
     /// True when a fallback depth-bias derived PSO is currently bound on the PC list
@@ -546,11 +548,16 @@ pub(in crate::hle::d3d12x) fn resolve_and_record_pipeline_wait(list: usize, pso:
     resolved
 }
 
-/// Snapshot bundle descriptor, PSO-generation, and `depth_uav` companion use before the bundle may be reset.
+/// Snapshot bundle descriptor, PSO-generation, and `depth_uav` companion use before the bundle may
+/// be reset, and invalidate fixed-function state deduplication on `parent` because bundles may
+/// update dynamic output-merger state (blend factor, stencil ref) that persists after `ExecuteBundle`.
 pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     let track_descriptors = super::super::vram::srv_tracking_enabled();
     let mut g = LISTS.lock().unwrap();
     let Some(m) = g.as_mut() else { return };
+    if let Some(parent_state) = m.get_mut(&parent) {
+        parent_state.bindings.fixed_dedup_valid = 0;
+    }
     let (pins, depth_retained, poisoned) = m.get(&bundle)
         .map(|s| (s.native_generations.clone(), s.depth_uav_retained.clone(), s.poisoned))
         .unwrap_or_default();
@@ -729,6 +736,7 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
         s.texture_transitions.clear();
         s.uses_shared_view_heap = false;
         s.cpu_writes.clear();
+        s.depth_bounds = None;
         s.predication = None;
         s.pred_in_state = false;
         s.bindings = Bindings::default();

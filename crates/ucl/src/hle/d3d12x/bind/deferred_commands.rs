@@ -511,21 +511,26 @@ pub(in crate::hle::d3d12x) unsafe fn queue_topology(this: *mut c_void, t: u32) -
 
 /// Queue `RSSetScissorRects` into the list's deferred two-pass run when deferring, so it
 /// replays in title order between mesh passes instead of flushing the batch.
-pub(in crate::hle::d3d12x) unsafe fn queue_scissors(this: *mut c_void, rects: Vec<[i32; 4]>) -> bool {
+pub(in crate::hle::d3d12x) unsafe fn queue_scissors(this: *mut c_void, rects: &[windows::Win32::Foundation::RECT]) -> bool {
     if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
         return false;
     }
-    with(this, |s| s.deferred.push(RunItem::Scissors(rects)));
+    let queued: Vec<[i32; 4]> = rects.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect();
+    with(this, |s| s.deferred.push(RunItem::Scissors(queued)));
     true
 }
 
 /// Queue `RSSetViewports` into the list's deferred two-pass run when deferring, so it
 /// replays in title order between mesh passes instead of flushing the batch.
-pub(in crate::hle::d3d12x) unsafe fn queue_viewports(this: *mut c_void, viewports: Vec<[u32; 6]>) -> bool {
+pub(in crate::hle::d3d12x) unsafe fn queue_viewports(this: *mut c_void, viewports: &[D3D12_VIEWPORT]) -> bool {
     if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
         return false;
     }
-    with(this, |s| s.deferred.push(RunItem::Viewports(viewports)));
+    let queued: Vec<[u32; 6]> = viewports
+        .iter()
+        .map(|vp| [vp.TopLeftX.to_bits(), vp.TopLeftY.to_bits(), vp.Width.to_bits(), vp.Height.to_bits(), vp.MinDepth.to_bits(), vp.MaxDepth.to_bits()])
+        .collect();
+    with(this, |s| s.deferred.push(RunItem::Viewports(queued)));
     true
 }
 

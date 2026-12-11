@@ -216,6 +216,16 @@ fn console_clear_uav_slots_translate_handles() {
     assert!(slots.contains(&(54, l::clear_uav_float_x as usize)));
 }
 
+/// Console #106 (`ID3D12GraphicsCommandList1::OMSetDepthBounds` remapped from PC #62) must route
+/// through `list_x::set_depth_bounds_x` just like #68 so depth-bounds dedup/restore never goes stale.
+#[test]
+fn console_depth_bounds_remap_slot_routes_through_list_x() {
+    use super::super::list_x as l;
+    let slots = console_slots(Kind::CommandList);
+    assert!(slots.contains(&(68, l::set_depth_bounds_x as usize)));
+    assert!(slots.contains(&(106, l::set_depth_bounds_x as usize)));
+}
+
 /// Bug #6: `Kind::DmaList` must install `cl_release` so releasing a DMA command list removes
 /// its entry from `list_x::LISTS`.
 #[test]
