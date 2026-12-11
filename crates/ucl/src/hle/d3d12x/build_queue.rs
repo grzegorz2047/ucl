@@ -468,9 +468,9 @@ impl Inner {
                 return None;
             }
             if keep_polling {
-                let _ = changed.wait_timeout(state, poll_interval).unwrap_or_else(|e| e.into_inner());
+                drop(changed.wait_timeout(state, poll_interval).unwrap_or_else(|e| e.into_inner()));
             } else {
-                let _ = changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                drop(changed.wait(state).unwrap_or_else(|e| e.into_inner()));
             }
         }
     }
