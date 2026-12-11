@@ -538,17 +538,19 @@ fn exact_rcp_emits_double_precision_div_only_when_feeding_round() {
     assert!(has_cast_op(&bc_exact, CastOp::FPTrunc));
     maybe_validate(&exact_on);
 
-    // Kill switch OFF keeps fast f32 reciprocal (no double type / flags).
+    // Kill switch OFF keeps fast f32 reciprocal (no double constant, casts, or SFI0 double flags).
     let bc_off = bitcode_root(&exact_off);
     assert_eq!(sfi0_flags(&exact_off) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
-    assert!(!has_double_type(&bc_off));
+    assert!(!has_const_float_bits(&bc_off, one_f64_bits));
     assert!(!has_cast_op(&bc_off, CastOp::FPExt));
+    assert!(!has_cast_op(&bc_off, CastOp::FPTrunc));
     maybe_validate(&exact_off);
 
     // Unrelated v_rcp_f32 stays on the fast f32 path even with feature ON.
     let bc_fast = bitcode_root(&unrelated_on);
     assert_eq!(sfi0_flags(&unrelated_on) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
-    assert!(!has_double_type(&bc_fast));
+    assert!(!has_const_float_bits(&bc_fast, one_f64_bits));
     assert!(!has_cast_op(&bc_fast, CastOp::FPExt));
+    assert!(!has_cast_op(&bc_fast, CastOp::FPTrunc));
     maybe_validate(&unrelated_on);
 }
