@@ -918,6 +918,12 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     L0_WITHHELD_PHYS.store(0, Ordering::Release);
     L0_WITHHELD_COMMIT.store(0, Ordering::Release);
     L0_WITHHELD_CAP.store(0, Ordering::Release);
+    OS_TRIM_PENDING.store(false, Ordering::SeqCst);
+    OS_TRIM_PENDING_FLAGS.store(0, Ordering::Release);
+    OS_TRIM_PENDING_BYTES.store(0, Ordering::Release);
+    OS_TRIM_COUNT.store(0, Ordering::Release);
+    OS_TRIM_LAST_FLAGS.store(0, Ordering::Release);
+    OS_TRIM_HANDLED_COUNT.store(0, Ordering::Release);
     let old_poll = {
         let sig = reclaim_signal();
         let mut st = sig.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1043,6 +1049,54 @@ pub(in crate::hle::d3d12x) fn wait_for_test_reclaim_finish(prev_count: u64, time
         let (guard, _) = done.cv.wait_timeout(c, rem).unwrap_or_else(|e| e.into_inner());
         c = guard;
     }
+}
+
+#[cfg(test)]
+fn test_os_trim_done() -> &'static TestReclaimDone {
+    static DONE: OnceLock<TestReclaimDone> = OnceLock::new();
+    DONE.get_or_init(|| TestReclaimDone { count: Mutex::new(0), cv: Condvar::new() })
+}
+
+#[cfg(test)]
+fn notify_test_os_trim_handled() {
+    let done = test_os_trim_done();
+    let mut c = done.count.lock().unwrap_or_else(|e| e.into_inner());
+    *c = c.saturating_add(1);
+    done.cv.notify_all();
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn test_os_trim_handled_seq() -> u64 {
+    *test_os_trim_done().count.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn wait_for_test_os_trim_handled(prev_count: u64, timeout: Duration) -> u64 {
+    let done = test_os_trim_done();
+    let deadline = Instant::now() + timeout;
+    let mut c = done.count.lock().unwrap_or_else(|e| e.into_inner());
+    while *c <= prev_count {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            panic!(
+                "timed out waiting for ucl-local-reclaim OS trim pass past {prev_count} (at {})",
+                *c
+            );
+        };
+        let (guard, _) = done.cv.wait_timeout(c, rem).unwrap_or_else(|e| e.into_inner());
+        c = guard;
+    }
+    *c
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn os_trim_pending_for_test() -> bool {
+    OS_TRIM_PENDING.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn start_os_trim_worker_for_test() -> bool {
+    let _ = reclaim_signal();
+    ensure_reclaim_worker()
 }
 
 /// Configured video-memory ceilings (`UCL_LOCAL_BUDGET`, `UCL_LOCAL_OS_MARGIN_MB`, and
@@ -2820,11 +2874,82 @@ struct ReclaimSignalState {
 
 struct ReclaimSignal {
     state: Mutex<ReclaimSignalState>,
+    /// Process-lifetime Win32 auto-reset Event handle (`HANDLE as usize`), signaled both by
+    /// `signal_reclaim_worker` and lock-freely from `notify_os_trim` (inside WDDM's
+    /// `ID3D12Device15` trim callback). `0` only if `CreateEventW` failed (falls back to `cv`).
+    wake_event: usize,
     cv: Condvar,
 }
 
 static POLL_ARMED: AtomicBool = AtomicBool::new(false);
 static POLL_REFUSAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free signaling state for WDDM `ID3D12Device15::RegisterTrimNotificationCallback`.
+/// Updated strictly with atomics inside the OS callback; never acquires any lock or calls D3D12.
+static OS_TRIM_WAKE_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OS_TRIM_PENDING: AtomicBool = AtomicBool::new(false);
+static OS_TRIM_PENDING_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static OS_TRIM_PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
+static OS_TRIM_COUNT: AtomicU64 = AtomicU64::new(0);
+static OS_TRIM_LAST_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static OS_TRIM_HANDLED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Non-blocking, lock-free wakeup invoked from `ID3D12Device15`'s WDDM trim notification callback
+/// (`D3D12_PFN_TRIM_NOTIFICATION_CALLBACK`).
+///
+/// Never acquires any lock, allocates memory, logs, or calls D3D12/DXGI on the callback thread.
+/// Records the OS trim signal atomically and sets `ucl-local-reclaim`'s Win32 auto-reset Event so
+/// proactive VRAM reclamation runs asynchronously before WDDM pages allocations over PCIe.
+pub(in crate::hle::d3d12x) fn notify_os_trim(flags: u32, num_bytes_to_trim: u64) {
+    OS_TRIM_COUNT.fetch_add(1, Ordering::Relaxed);
+    OS_TRIM_LAST_FLAGS.store(flags, Ordering::Relaxed);
+    // `RESTART_PERIODIC_TRIM` (0x2) alone only resets periodic trim tracking; wake reclaim when
+    // `PERIODIC_TRIM` (0x1) or `TRIM_TO_BUDGET` (0x4) is set, bytes are requested, or flags == 0.
+    let actionable = (flags & (0x1 | 0x4)) != 0 || num_bytes_to_trim > 0 || flags == 0;
+    if !actionable {
+        return;
+    }
+    OS_TRIM_PENDING_FLAGS.fetch_or(flags, Ordering::AcqRel);
+    let mut prev = OS_TRIM_PENDING_BYTES.load(Ordering::Relaxed);
+    while num_bytes_to_trim > prev {
+        match OS_TRIM_PENDING_BYTES.compare_exchange_weak(
+            prev,
+            num_bytes_to_trim,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(cur) => prev = cur,
+        }
+    }
+    // Dekker pair with `reclaim_signal()` initialization: store `OS_TRIM_PENDING` before loading
+    // `OS_TRIM_WAKE_EVENT` so a callback racing with worker startup never loses a wakeup.
+    OS_TRIM_PENDING.store(true, Ordering::SeqCst);
+    let ev = OS_TRIM_WAKE_EVENT.load(Ordering::SeqCst);
+    if ev != 0 {
+        // SAFETY: `ev` is a valid process-lifetime Win32 auto-reset Event handle from `CreateEventW`.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(ev as _);
+        }
+    }
+}
+
+/// Ensure `ucl-local-reclaim` is started and holds `dev` so future lock-free WDDM trim callbacks
+/// can wake it immediately without spawning threads or taking locks inside the OS callback.
+pub(in crate::hle::d3d12x) fn arm_os_trim_worker(dev: &ID3D12Device) {
+    remember_device(dev);
+    let _ = reclaim_signal();
+    let _ = ensure_reclaim_worker();
+}
+
+/// Lock-free WDDM trim notification telemetry: `(callbacks_received, last_flags, worker_passes_handled)`.
+pub fn os_trim_stats() -> (u64, u32, u64) {
+    (
+        OS_TRIM_COUNT.load(Ordering::Acquire),
+        OS_TRIM_LAST_FLAGS.load(Ordering::Acquire),
+        OS_TRIM_HANDLED_COUNT.load(Ordering::Acquire),
+    )
+}
 
 thread_local! {
     /// True on `ucl-local-reclaim` while running timer-poll retries: `check()` must neither clear
@@ -2849,9 +2974,28 @@ impl Drop for PollRetryGuard {
 
 fn reclaim_signal() -> &'static ReclaimSignal {
     static SIGNAL: OnceLock<ReclaimSignal> = OnceLock::new();
-    SIGNAL.get_or_init(|| ReclaimSignal {
-        state: Mutex::new(ReclaimSignalState { req: None, poll: None }),
-        cv: Condvar::new(),
+    SIGNAL.get_or_init(|| {
+        // SAFETY: creating an anonymous auto-reset Win32 Event with default security attributes.
+        let wake_event = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            ) as usize
+        };
+        // Dekker pair with `notify_os_trim`: publish handle before checking `OS_TRIM_PENDING`.
+        OS_TRIM_WAKE_EVENT.store(wake_event, Ordering::SeqCst);
+        if wake_event != 0 && OS_TRIM_PENDING.load(Ordering::SeqCst) {
+            unsafe {
+                windows_sys::Win32::System::Threading::SetEvent(wake_event as _);
+            }
+        }
+        ReclaimSignal {
+            state: Mutex::new(ReclaimSignalState { req: None, poll: None }),
+            wake_event,
+            cv: Condvar::new(),
+        }
     })
 }
 
@@ -2901,6 +3045,10 @@ fn run_budget_open_retries(config: BudgetConfig, retry_pages: bool, retry_sparse
 
 enum WorkerWake {
     Request(ReclaimRequest),
+    OsTrim {
+        flags: u32,
+        num_bytes_to_trim: u64,
+    },
     Poll {
         dev: SendDevice,
         config: BudgetConfig,
@@ -2970,13 +3118,22 @@ unsafe fn reclaim_scope_for_request(
 fn reclaim_worker_loop() {
     let sig = reclaim_signal();
     let mut last_small_retry: Option<Instant> = None;
+    let mut last_os_trim_reclaim: Option<Instant> = None;
+    let mut poll_deadline: Option<Instant> = None;
     loop {
         let mut dropped_poll: Option<PollTarget> = None;
         let wake = {
             let mut st = sig.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(req) = st.req.take() {
+                    poll_deadline = None;
                     break WorkerWake::Request(req);
+                }
+                if OS_TRIM_PENDING.swap(false, Ordering::SeqCst) {
+                    poll_deadline = None;
+                    let flags = OS_TRIM_PENDING_FLAGS.swap(0, Ordering::AcqRel);
+                    let num_bytes_to_trim = OS_TRIM_PENDING_BYTES.swap(0, Ordering::AcqRel);
+                    break WorkerWake::OsTrim { flags, num_bytes_to_trim };
                 }
                 if st.poll.is_some() {
                     let seq_now = POLL_REFUSAL_SEQ.load(Ordering::Acquire);
@@ -3002,19 +3159,48 @@ fn reclaim_worker_loop() {
                                 POLL_ARMED.store(true, Ordering::SeqCst);
                             } else {
                                 dropped_poll = st.poll.take();
+                                poll_deadline = None;
                                 break WorkerWake::Disarm;
                             }
                         }
                     }
-                    let (guard, timeout) = sig
-                        .cv
-                        .wait_timeout(st, pending_poll_interval())
-                        .unwrap_or_else(|e| e.into_inner());
-                    st = guard;
+                    let interval = pending_poll_interval();
+                    let now = Instant::now();
+                    let max_deadline = now + interval;
+                    let deadline = poll_deadline.map_or(max_deadline, |d| d.min(max_deadline));
+                    poll_deadline = Some(deadline);
+                    let rem = deadline.saturating_duration_since(now);
+                    let timed_out = if sig.wake_event != 0 {
+                        drop(st);
+                        let wait_ms = rem.as_millis().min((u32::MAX - 1) as u128) as u32;
+                        let w = unsafe {
+                            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                                sig.wake_event as _,
+                                wait_ms,
+                            )
+                        };
+                        st = sig.state.lock().unwrap_or_else(|e| e.into_inner());
+                        w == windows_sys::Win32::Foundation::WAIT_TIMEOUT || Instant::now() >= deadline
+                    } else {
+                        let (guard, timeout) = sig
+                            .cv
+                            .wait_timeout(st, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = guard;
+                        timeout.timed_out() || Instant::now() >= deadline
+                    };
                     if let Some(req) = st.req.take() {
+                        poll_deadline = None;
                         break WorkerWake::Request(req);
                     }
-                    if timeout.timed_out() {
+                    if OS_TRIM_PENDING.swap(false, Ordering::SeqCst) {
+                        poll_deadline = None;
+                        let flags = OS_TRIM_PENDING_FLAGS.swap(0, Ordering::AcqRel);
+                        let num_bytes_to_trim = OS_TRIM_PENDING_BYTES.swap(0, Ordering::AcqRel);
+                        break WorkerWake::OsTrim { flags, num_bytes_to_trim };
+                    }
+                    if timed_out {
+                        poll_deadline = None;
                         let seq_now = POLL_REFUSAL_SEQ.load(Ordering::Acquire);
                         if any_pending_retries() {
                             if let Some(p) = st.poll.as_mut() {
@@ -3035,8 +3221,20 @@ fn reclaim_worker_loop() {
                         }
                     }
                 } else {
+                    poll_deadline = None;
                     POLL_ARMED.store(false, Ordering::SeqCst);
-                    st = sig.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    if sig.wake_event != 0 {
+                        drop(st);
+                        unsafe {
+                            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                                sig.wake_event as _,
+                                windows_sys::Win32::System::Threading::INFINITE,
+                            );
+                        }
+                        st = sig.state.lock().unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        st = sig.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
             }
         };
@@ -3045,6 +3243,103 @@ fn reclaim_worker_loop() {
 
         match wake {
             WorkerWake::Disarm => continue,
+            WorkerWake::OsTrim { flags, num_bytes_to_trim } => {
+                let is_budget_trim = (flags & 0x4) != 0; // D3D12_TRIM_NOTIFICATION_FLAG_TRIM_TO_BUDGET
+                let cooldown = if is_budget_trim {
+                    Duration::from_millis(250)
+                } else {
+                    RECLAIM_COOLDOWN
+                };
+                let run_reclaim = last_os_trim_reclaim.is_none_or(|t| t.elapsed() >= cooldown);
+                if run_reclaim {
+                    if let Some(dev) = observe_device() {
+                        #[cfg(test)]
+                        let hooked = {
+                            let hook = TEST_RECLAIM_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            hook.map(|h| {
+                                let sample = TRACKER
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .cached
+                                    .map(|c| c.sample)
+                                    .unwrap_or_default();
+                                h.lock().unwrap_or_else(|e| e.into_inner())(
+                                    std::thread::current().id(),
+                                    sample,
+                                    num_bytes_to_trim,
+                                )
+                            })
+                        };
+                        #[cfg(not(test))]
+                        let hooked: Option<Option<MemorySample>> = None;
+
+                        match hooked {
+                            Some(_) => {}
+                            None => unsafe {
+                                let config = configured_config();
+                                let before = query_memory_sample(&dev);
+                                if let Some(s) = before {
+                                    let _ = update_hard_pressure(s, config);
+                                }
+                                let is_uma = device_is_uma(&dev);
+                                let non_local_low = before.is_some_and(|s| {
+                                    s.non_local_os_budget > 0
+                                        && s.non_local_os_budget.saturating_sub(s.non_local_usage)
+                                            < super::NON_LOCAL_STAGING_KEEP_HEADROOM
+                                });
+                                let host_low = cached_host_avail_phys()
+                                    .is_some_and(|p| p < super::HOST_RAM_STAGING_KEEP_FLOOR);
+                                let scope = if is_uma {
+                                    super::ReclaimScope::ALL
+                                } else if is_budget_trim {
+                                    super::ReclaimScope {
+                                        local: true,
+                                        non_local: hard_total_pressure_active() || non_local_low,
+                                        host_ram: host_low,
+                                    }
+                                } else {
+                                    super::ReclaimScope {
+                                        local: true,
+                                        non_local: false,
+                                        host_ram: false,
+                                    }
+                                };
+                                if is_budget_trim {
+                                    TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset_reclaim_backoff();
+                                }
+                                let local_freed = super::reclaim_under_pressure_scoped(
+                                    &dev,
+                                    dev.as_raw() as usize,
+                                    scope,
+                                );
+                                let after = query_memory_sample(&dev);
+                                if let Some(s) = after {
+                                    let _ = update_hard_pressure(s, config);
+                                    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracker.cached = Some(CachedSample {
+                                        sample: s,
+                                        at: Instant::now(),
+                                        estimated: false,
+                                    });
+                                } else {
+                                    TRACKER.lock().unwrap_or_else(|e| e.into_inner()).invalidate_cache();
+                                }
+                                crate::xlog_info!(
+                                    "D3D12.X: OS trim reclaim (flags={flags:#x}, requested={} MB, scope={}) freed {} MB local",
+                                    num_bytes_to_trim >> 20,
+                                    scope.label(),
+                                    local_freed >> 20,
+                                );
+                            },
+                        }
+                        drop(dev);
+                        last_os_trim_reclaim = Some(Instant::now());
+                    }
+                }
+                OS_TRIM_HANDLED_COUNT.fetch_add(1, Ordering::AcqRel);
+                #[cfg(test)]
+                notify_test_os_trim_handled();
+            }
             WorkerWake::Request(req) => {
                 TRACKER.lock().unwrap_or_else(|e| e.into_inner()).mark_reclaim_started();
                 struct InFlightGuard {
@@ -3285,9 +3580,16 @@ fn signal_reclaim_worker(
                 reason,
             })
         });
-        sig.cv.notify_one();
+        if sig.wake_event == 0 {
+            sig.cv.notify_one();
+        }
         (old_poll, old_req)
     };
+    if sig.wake_event != 0 {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(sig.wake_event as _);
+        }
+    }
     drop((old_poll, old_req));
 }
 

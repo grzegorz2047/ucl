@@ -1476,7 +1476,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                     }
                 }
                 *used_castable = None;
-                texture_cost::within(Part::Driver, || real::dev_create_committed_resource(this, props as *const _ as usize, 0, d.as_ptr() as usize, state as usize, clear as usize, riid, ppv))
+                texture_cost::within(Part::Driver, || real::dev_create_committed_resource_maybe_tight(this, props as *const _ as usize, 0, &d, state as usize, clear as usize, riid, ppv))
             };
             let mut hr = try_commit(&heap, &mut used_castable);
             if used_l0 && (hr < 0 || (*ppv).is_null()) {
