@@ -107,20 +107,26 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
         super::super::barrier_stats::note_slot146_double_uav_null();
     }
     let use_enhanced = enhanced_barriers::enabled();
+    let need_tex_uav_sync = plan.has_texture_uav_transition || !plan.scoped_uav.is_empty();
     match super::super::barrier_stats::scoped_barriers_mode() {
         super::super::barrier_stats::ScopedBarriersMode::Off => {
             if plan.transitions.is_empty() {
                 if elide_clean {
                     super::super::barrier_stats::note_uav_null_elided_clean(1);
                 } else {
-                    emit_slot146_global_or_legacy(this, direct, plan.enhanced_global);
+                    let gb = enhanced_barriers::slot146_global_for_plan(
+                        plan.enhanced_global,
+                        need_tex_uav_sync,
+                        direct,
+                    );
+                    emit_slot146_global_or_legacy(this, direct, Some(gb));
                 }
                 return;
             }
             if use_enhanced {
                 let gb = enhanced_barriers::slot146_global_for_plan(
                     plan.enhanced_global,
-                    plan.has_texture_uav_transition,
+                    need_tex_uav_sync,
                     direct,
                 );
                 resource_barrier_x_inner(
@@ -145,7 +151,12 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
                 if elide_clean {
                     super::super::barrier_stats::note_uav_null_elided_clean(1);
                 } else {
-                    emit_slot146_global_or_legacy(this, direct, plan.enhanced_global);
+                    let gb = enhanced_barriers::slot146_global_for_plan(
+                        plan.enhanced_global,
+                        need_tex_uav_sync,
+                        direct,
+                    );
+                    emit_slot146_global_or_legacy(this, direct, Some(gb));
                 }
                 return;
             }
@@ -155,7 +166,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
             if use_enhanced {
                 let gb = enhanced_barriers::slot146_global_for_plan(
                     plan.enhanced_global,
-                    plan.has_texture_uav_transition,
+                    need_tex_uav_sync,
                     direct,
                 );
                 resource_barrier_x_inner(
@@ -203,20 +214,21 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
     }
     let mut enhanced_slot146 = None;
     if need_global {
+        let gb = enhanced_barriers::slot146_global_for_plan(
+            plan.enhanced_global,
+            need_tex_uav_sync,
+            direct,
+        );
         if combined.is_empty() {
             if elide_clean {
                 super::super::barrier_stats::note_uav_null_elided_clean(1);
             } else {
-                emit_slot146_global_or_legacy(this, direct, plan.enhanced_global);
+                emit_slot146_global_or_legacy(this, direct, Some(gb));
             }
             return;
         }
         if use_enhanced {
-            enhanced_slot146 = Some(enhanced_barriers::slot146_global_for_plan(
-                plan.enhanced_global,
-                plan.has_texture_uav_transition,
-                direct,
-            ));
+            enhanced_slot146 = Some(gb);
         } else {
             // Let `resource_barrier_x_inner` own clean-list elision and `need_depth_plan` fail-closed
             // restoration so `elided_clean` is always counted accurately once (never double-counted on

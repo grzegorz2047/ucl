@@ -547,6 +547,9 @@ unsafe fn execute_indirect_snapshot(
             note_plain_indirect(this, "pc pipeline", sig, signature, max, args, args_off, count_buf, count_off, commands_at, pso, pso, [0; 6]);
             pc(this, sig, max, args, args_off, count_buf, count_off);
         });
+        if dispatches && signature.root_changes() {
+            invalidate_pc_root_cache(this, false);
+        }
         super::super::gpu_profile::end(this, t);
         return;
     }

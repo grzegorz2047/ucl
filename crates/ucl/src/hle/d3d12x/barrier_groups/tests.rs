@@ -197,7 +197,31 @@ fn group_sync_access_classifies_writes_reads_and_splits() {
     // COMMON (0) conservatively treated as potential write.
     assert!(group_sync_access_needs_uav(0x4, 0x4, ACCESS_COMMON, 0x80));
     // Pure read-to-read (SRV -> COPY_SOURCE) does NOT need global UAV barrier.
-    assert!(!group_sync_access_needs_uav(0x4, 0x4, 0x80, 0x400));
+    assert!(!group_sync_access_needs_uav(
+        0x4,
+        0x4,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+        D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
+    ));
+    // Non-UAV write accesses (COPY_DEST, DEPTH_STENCIL_WRITE, STREAM_OUTPUT) MUST require barrier.
+    assert!(group_sync_access_needs_uav(
+        D3D12_BARRIER_SYNC_COPY.0 as u32,
+        D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32,
+        D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
+        D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32,
+    ));
+    assert!(group_sync_access_needs_uav(
+        D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32,
+        D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32,
+        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+    ));
+    assert!(group_sync_access_needs_uav(
+        D3D12_BARRIER_SYNC_DRAW.0 as u32,
+        D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32,
+        D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32,
+        D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32,
+    ));
     // NO_ACCESS -> SRV does NOT need global UAV barrier.
     assert!(!group_sync_access_needs_uav(0x4, 0x4, ACCESS_NO_ACCESS, 0x80));
     // SYNC_NONE on either side does NOT need global UAV barrier.
@@ -233,12 +257,12 @@ fn plan_barriers_classifies_global_buffer_and_fallback() {
         assert!(p_write.need_global_uav);
         assert!(!p_write.tex_only_no_uav);
 
-        // GLOBAL barrier with read-only access -> no global UAV(NULL) needed.
+        // GLOBAL barrier with read-only access (SRV -> COPY_SOURCE) -> no global UAV(NULL) needed.
         let gb_read = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(0x4),
             SyncAfter: D3D12_BARRIER_SYNC(0x4),
-            AccessBefore: D3D12_BARRIER_ACCESS(0x80),
-            AccessAfter: D3D12_BARRIER_ACCESS(0x400),
+            AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
         };
         let grp_read = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -247,6 +271,72 @@ fn plan_barriers_classifies_global_buffer_and_fallback() {
         };
         let p_read = plan_barriers(1, &grp_read as *const _ as *const c_void, true);
         assert!(!p_read.need_global_uav);
+        assert!(p_read.enhanced_global.is_none());
+
+        // GLOBAL barrier with COPY_DEST -> VERTEX_BUFFER MUST NOT be dropped; translates into
+        // enhanced_global preserving SYNC_COPY/ACCESS_COPY_DEST -> SYNC_VERTEX_SHADING/ACCESS_VERTEX_BUFFER.
+        let gb_copy_vb = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_VERTEX_BUFFER,
+        };
+        let grp_copy_vb = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &gb_copy_vb },
+        };
+        let p_copy_vb = plan_barriers(1, &grp_copy_vb as *const _ as *const c_void, true);
+        assert!(p_copy_vb.need_global_uav);
+        let eg = p_copy_vb.enhanced_global.expect("COPY_DEST -> VERTEX_BUFFER enhanced_global");
+        assert_eq!(eg.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(eg.AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST);
+        assert_eq!(eg.SyncAfter, D3D12_BARRIER_SYNC_VERTEX_SHADING);
+        assert_ne!(eg.AccessAfter.0 & D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0, 0);
+
+        // BUFFER barrier with DEPTH_STENCIL_WRITE / STREAM_OUTPUT / COPY_DEST -> captured into enhanced_global.
+        for (sb, sa, ab, aa) in [
+            (
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            ),
+            (
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            ),
+            (
+                D3D12_BARRIER_SYNC_DRAW,
+                D3D12_BARRIER_SYNC_VERTEX_SHADING,
+                D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
+                D3D12_BARRIER_ACCESS_VERTEX_BUFFER,
+            ),
+        ] {
+            let bb = D3D12_BUFFER_BARRIER {
+                SyncBefore: sb,
+                SyncAfter: sa,
+                AccessBefore: ab,
+                AccessAfter: aa,
+                pResource: std::mem::ManuallyDrop::new(None),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            let grp = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &bb },
+            };
+            let p = plan_barriers(1, &grp as *const _ as *const c_void, true);
+            assert!(p.need_global_uav, "non-UAV write barrier ({ab:?} -> {aa:?}) must not be dropped");
+            let eg = p.enhanced_global.expect("enhanced_global must be populated");
+            assert_ne!(eg.SyncBefore.0 & sb.0, 0);
+            assert_ne!(eg.AccessBefore.0 & ab.0, 0);
+            assert_ne!(eg.SyncAfter.0 & sa.0, 0);
+            assert_ne!(eg.AccessAfter.0 & aa.0, 0);
+        }
 
         // BUFFER barrier with UAV write -> needs global UAV(NULL) (UMA window aliasing).
         let bb_write = D3D12_BUFFER_BARRIER {
