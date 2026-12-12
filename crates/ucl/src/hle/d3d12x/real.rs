@@ -4020,68 +4020,146 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     }
     let plan = super::list_x::submission_plan(&mapped);
     let tracked_writes = plan.sparse_write_ranges();
-    // textures in title memory the CPU wrote since: uploaded again first
-    let _tracked_write_guard = prepare_title_submission_with_writes(this, title_lists, &tracked_writes);
-    super::list_x::note_queue_for_lists(this as usize, &mapped);
-    super::gpu_profile::note_queue(this);
-    let t_exec = std::time::Instant::now();
-    super::submit_cost::call(t_exec - submit_t0);
-    drop(preparation_stall);
+    let max_resubmit_wait = super::alloc_pool::resubmit_max_wait();
     let mut chunks = 0usize;
     let mut gate = super::alloc_pool::SubmissionGate::default();
     let mut submitted = Vec::with_capacity(mapped.len());
     let track_shared_view_epochs = super::vram::srv_tracking_enabled();
-    let _ = super::list_x::execute_submission_plan_until_failure_on(this, &plan, |chunk| {
-        super::queue_submit::with(this as usize, || {
-            let lists = chunk.lists();
-            if !super::list_x::submit_title_chunk(
-                &mut gate,
+    let t_exec_cell = std::cell::Cell::new(std::time::Instant::now());
+
+    let mut run_submission = |preparation_stall: &mut Option<crate::stall::Span<'static>>| {
+        let mut pre_session = super::alloc_pool::ResubmitSession::default();
+        let mut pre_wait_remaining = max_resubmit_wait;
+        let pre_wait_time = std::cell::Cell::new(std::time::Duration::ZERO);
+        // For unsplit submissions with tracked sparse writes, drain any in-flight prior submission
+        // BEFORE `prepare_title_submission_with_writes` acquires `_tracked_write_guard`, so
+        // `_tracked_write_guard` is never held across multi-second resubmit waits.
+        if !plan.has_waits() && !tracked_writes.is_empty() {
+            let (pre_outcome, rem) = super::alloc_pool::prewait_resubmit_unlocked(
                 this,
-                lists,
-                track_shared_view_epochs && chunk.uses_shared_view_heap(),
-                chunk.has_native_generations(),
-                chunk.native_generations(),
-                chunk.has_depth_uav_retained(),
-                chunk.depth_uav_retained(),
-                || {
-                    // a list still on the GPU from its previous submit: that one first (the PC does
-                    // not take a list again before then)
-                    let t = std::time::Instant::now();
-                    if super::alloc_pool::note_resubmits(this, lists) > 0 {
-                        super::alloc_pool::wait_for_previous_submits(lists);
-                    }
-                    let pw = t.elapsed();
-                    super::submit_cost::previous(pw);
-                    super::barrier_stats::note_submit_prev_wait(pw);
-                },
-                |exec_lists| {
-                    let started = std::time::Instant::now();
-                    {
-                        let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
-                        super::deferred_queue::submit_execute_raw(this, exec_lists, || {
-                            f(this, exec_lists.len() as u32, exec_lists.as_ptr());
-                        });
-                    }
-                    let took = started.elapsed();
-                    super::submit_cost::driver(took);
-                    super::barrier_stats::note_submit_exec(took);
-                    if gpu_timing_on() {
-                        note_submission_timing(took, lists.len(), this);
-                    }
-                },
-            ) {
-                return (false, None);
+                &mapped,
+                &mut pre_session,
+                max_resubmit_wait,
+                &pre_wait_time,
+            );
+            pre_wait_remaining = rem;
+            if pre_outcome == super::alloc_pool::ResubmitWaitOutcome::Removed {
+                let pw = pre_wait_time.get();
+                super::submit_cost::previous(pw);
+                super::barrier_stats::note_submit_prev_wait(pw);
+                drop(preparation_stall.take());
+                return;
             }
-            super::gpu_times::executed(this, lists);
-            super::tiny_uav_probe::executed(this, lists);
-            chunks += 1;
-            submitted.extend_from_slice(lists);
-            super::list_x::copy_scratch_submitted(this, lists);
-            let effects = chunk.submit_effects(this);
-            super::list_x::note_submitted(this);
-            (true, effects)
-        })
-    });
+        }
+        // textures in title memory the CPU wrote since: uploaded again first
+        let _tracked_write_guard = prepare_title_submission_with_writes(this, title_lists, &tracked_writes);
+        super::list_x::note_queue_for_lists(this as usize, &mapped);
+        super::gpu_profile::note_queue(this);
+        let t_exec = std::time::Instant::now();
+        t_exec_cell.set(t_exec);
+        super::submit_cost::call(t_exec - submit_t0);
+        drop(preparation_stall.take());
+        let mut first_chunk = true;
+        let _ = super::list_x::execute_submission_plan_until_failure_on(this, &plan, |chunk| {
+            let lists = chunk.lists();
+            let prev_wait = std::cell::Cell::new(if first_chunk {
+                pre_wait_time.replace(std::time::Duration::ZERO)
+            } else {
+                std::time::Duration::ZERO
+            });
+            let chunk_max_wait = if first_chunk { pre_wait_remaining } else { max_resubmit_wait };
+            let mut local_session = if first_chunk {
+                std::mem::take(&mut pre_session)
+            } else {
+                super::alloc_pool::ResubmitSession::default()
+            };
+            first_chunk = false;
+            let res = super::alloc_pool::with_title_queue_fifo(this as usize, || {
+                super::alloc_pool::run_resubmit_gated_chunk_with(
+                    &mut gate,
+                    &mut local_session,
+                    chunk_max_wait,
+                    |gate, resubmit| {
+                        super::queue_submit::with(this as usize, || {
+                            match super::list_x::submit_title_chunk_gated(
+                                gate,
+                                this,
+                                lists,
+                                track_shared_view_epochs && chunk.uses_shared_view_heap(),
+                                chunk.has_native_generations(),
+                                chunk.native_generations(),
+                                chunk.has_depth_uav_retained(),
+                                chunk.depth_uav_retained(),
+                                || {
+                                    // Non-blocking check inside the queue lease: never sleep or wait on a
+                                    // GPU fence while holding `queue_submit(this)` or `alloc_pool::STATE`.
+                                    let t = std::time::Instant::now();
+                                    let outcome = super::alloc_pool::check_resubmit_ready(this, lists, resubmit);
+                                    prev_wait.set(prev_wait.get() + t.elapsed());
+                                    outcome
+                                },
+                                |exec_lists| {
+                                    let started = std::time::Instant::now();
+                                    {
+                                        let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
+                                        super::deferred_queue::submit_execute_raw(this, exec_lists, || {
+                                            f(this, exec_lists.len() as u32, exec_lists.as_ptr());
+                                        });
+                                    }
+                                    let took = started.elapsed();
+                                    super::submit_cost::driver(took);
+                                    super::barrier_stats::note_submit_exec(took);
+                                    if gpu_timing_on() {
+                                        note_submission_timing(took, lists.len(), this);
+                                    }
+                                },
+                            ) {
+                                super::alloc_pool::ResubmitWaitOutcome::Ready => {
+                                    super::gpu_times::executed(this, lists);
+                                    super::tiny_uav_probe::executed(this, lists);
+                                    chunks += 1;
+                                    submitted.extend_from_slice(lists);
+                                    super::list_x::copy_scratch_submitted(this, lists);
+                                    let effects = chunk.submit_effects(this);
+                                    super::list_x::note_submitted(this);
+                                    (super::alloc_pool::ResubmitWaitOutcome::Ready, effects)
+                                }
+                                other => (other, None),
+                            }
+                        })
+                    },
+                    |resubmit, remaining| {
+                        // Strictly outside `queue_submit(this)` and `alloc_pool::STATE`: wait in bounded
+                        // slices up to `remaining` until prior GPU work and armed submit pins finish.
+                        let t = std::time::Instant::now();
+                        let outcome = super::alloc_pool::wait_for_previous_submits_capped(lists, resubmit, remaining);
+                        prev_wait.set(prev_wait.get() + t.elapsed());
+                        outcome
+                    },
+                    std::thread::yield_now,
+                    |waited| {
+                        super::alloc_pool::log_resubmit_max_wait_abort(this, lists, waited, chunk_max_wait);
+                    },
+                )
+            });
+            let pw = prev_wait.get();
+            super::submit_cost::previous(pw);
+            super::barrier_stats::note_submit_prev_wait(pw);
+            res
+        });
+    };
+
+    if !plan.has_waits() {
+        // Hold the per-queue title-only FIFO mutex across pre-wait + prepare + single chunk so
+        // concurrent same-queue title submits cannot jump ahead during unlocked resubmit waits
+        // while internal `queue_submit` callers remain completely unblocked.
+        super::alloc_pool::with_title_queue_fifo(this as usize, || {
+            run_submission(&mut preparation_stall);
+        });
+    } else {
+        run_submission(&mut preparation_stall);
+    }
+    let t_exec = t_exec_cell.get();
     let t_end = std::time::Instant::now();
     super::submit_cost::exec(t_end - t_exec);
     super::alloc_pool::note_execute_call(chunks);

@@ -89,6 +89,10 @@ impl SubmissionPlan {
         self.effects.iter().flat_map(|e| e.sparse_writes.iter().copied()).collect()
     }
 
+    pub(in crate::hle::d3d12x) fn has_waits(&self) -> bool {
+        self.has_waits
+    }
+
     pub(super) fn cpu_producer_overlaps(&self, waits: &[PendingWait], before: usize) -> bool {
         self.effects[..before].iter().any(|e| {
             waits.iter().any(|w| e.producer_overlaps(WriteProducer::CpuAfterSegment, w.va, w.width as u64))
@@ -157,10 +161,10 @@ impl<'a> SubmissionChunk<'a> {
 
 /// Submit one exact title chunk, adding one shared retirement receipt when a recording
 /// can read the shared view heap, owns native pipeline generation pins, or retains `depth_uav`
-/// companion resources. The ordinary path stays on `SubmissionGate::submit`; opt-in timing may
-/// append a best-effort diagnostic marker.
+/// companion resources. The ordinary path stays on `SubmissionGate::submit_gated`; opt-in timing
+/// may append a best-effort diagnostic marker.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk<'a>(
+pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk_gated<'a>(
     gate: &mut super::super::alloc_pool::SubmissionGate,
     queue: *mut c_void,
     lists: &[*mut c_void],
@@ -169,11 +173,13 @@ pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk<'a>(
     native_generations: impl Iterator<Item = &'a super::super::pso_async::NativeGeneration>,
     protect_depth_uav: bool,
     depth_uav_retained: impl Iterator<Item = &'a ID3D12Resource>,
-    prepare: impl FnOnce(),
+    prepare: impl FnOnce() -> super::super::alloc_pool::ResubmitWaitOutcome,
     execute: impl FnOnce(&[*mut c_void]),
-) -> bool {
+) -> super::super::alloc_pool::ResubmitWaitOutcome {
+    use super::super::alloc_pool::{ReceiptedSubmission, ResubmitWaitOutcome};
     if any_recording_poisoned(lists) {
-        return false;
+        gate.mark_aborted();
+        return ResubmitWaitOutcome::Removed;
     }
     let per_list_castable: Vec<Vec<super::super::vram::CastableListTransition>> =
         if super::super::vram::any_castable_alias() && !lists.is_empty() {
@@ -192,22 +198,26 @@ pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk<'a>(
     let castable_batch = std::cell::RefCell::new(super::super::vram::CastableSubmitBatch::empty());
     let track_gpu_completion = super::super::real::gpu_timing_on();
     if !protect_shared_view && !protect_native_generations && !protect_depth_uav {
-        let submitted = gate.submit(
+        let outcome = gate.submit_gated(
             queue,
             lists,
             || {
-                prepare();
+                let outcome = prepare();
+                if outcome != ResubmitWaitOutcome::Ready {
+                    return outcome;
+                }
                 if !per_list_castable.is_empty() {
                     *castable_batch.borrow_mut() =
                         super::super::vram::prepare_castable_submit_batch(queue, lists, &per_list_castable);
                 }
+                ResubmitWaitOutcome::Ready
             },
             || {
                 let batch = castable_batch.borrow();
                 execute(batch.lists_to_execute(lists));
             },
         );
-        if submitted {
+        if outcome == ResubmitWaitOutcome::Ready {
             castable_batch.into_inner().commit_and_retire(queue);
             if track_gpu_completion {
                 match super::super::alloc_pool::try_timing_receipt(queue) {
@@ -216,45 +226,49 @@ pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk<'a>(
                 }
             }
         }
-        return submitted;
+        return outcome;
     }
     let mut epoch = None;
-    let submitted = gate.submit_receipted(
+    let submitted = gate.submit_receipted_gated(
         queue,
         lists,
         || {
-            prepare();
+            let outcome = prepare();
+            if outcome != ResubmitWaitOutcome::Ready {
+                return outcome;
+            }
             if !per_list_castable.is_empty() {
                 *castable_batch.borrow_mut() =
                     super::super::vram::prepare_castable_submit_batch(queue, lists, &per_list_castable);
             }
-            // Reserve the shared-view epoch right before execution (after any blocking
-            // `wait_for_previous_submits` in `prepare`) so stalled resubmits do not hold an
-            // unattached `Reserved` entry across shared-view quiescence checks.
+            // Reserve the shared-view epoch right before execution (only after `prepare` returns
+            // `Ready`) so pending or aborted resubmits never hold an unattached `Reserved` entry.
             if protect_shared_view {
                 epoch = Some(super::super::vram::reserve_shared_view_epoch());
             }
+            ResubmitWaitOutcome::Ready
         },
         || {
             let batch = castable_batch.borrow();
             execute(batch.lists_to_execute(lists));
         },
     );
-    if !matches!(submitted, super::super::alloc_pool::ReceiptedSubmission::NotExecuted) {
+    if matches!(submitted, ReceiptedSubmission::Executed(_) | ReceiptedSubmission::ExecutedUntracked) {
         castable_batch.into_inner().commit_and_retire(queue);
     }
     if track_gpu_completion {
         match &submitted {
-            super::super::alloc_pool::ReceiptedSubmission::Executed(receipt) => {
+            ReceiptedSubmission::Executed(receipt) => {
                 super::super::real::note_gpu_completion_receipt(receipt.clone(), lists.len(), queue as usize);
             }
-            super::super::alloc_pool::ReceiptedSubmission::ExecutedUntracked => {
+            ReceiptedSubmission::ExecutedUntracked => {
                 super::super::real::note_gpu_completion_receipt_failure();
             }
-            super::super::alloc_pool::ReceiptedSubmission::NotExecuted => {}
+            ReceiptedSubmission::NotExecuted | ReceiptedSubmission::Pending => {}
         }
     }
-    finish_title_submission(
+    let pending = matches!(submitted, ReceiptedSubmission::Pending);
+    if finish_title_submission(
         submitted,
         epoch,
         protect_shared_view,
@@ -262,7 +276,44 @@ pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk<'a>(
         native_generations,
         protect_depth_uav,
         depth_uav_retained,
-    )
+    ) {
+        ResubmitWaitOutcome::Ready
+    } else if pending {
+        ResubmitWaitOutcome::Pending
+    } else {
+        ResubmitWaitOutcome::Removed
+    }
+}
+
+/// Submit one exact title chunk whose caller has already confirmed resubmit readiness.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk<'a>(
+    gate: &mut super::super::alloc_pool::SubmissionGate,
+    queue: *mut c_void,
+    lists: &[*mut c_void],
+    protect_shared_view: bool,
+    protect_native_generations: bool,
+    native_generations: impl Iterator<Item = &'a super::super::pso_async::NativeGeneration>,
+    protect_depth_uav: bool,
+    depth_uav_retained: impl Iterator<Item = &'a ID3D12Resource>,
+    prepare: impl FnOnce(),
+    execute: impl FnOnce(&[*mut c_void]),
+) -> bool {
+    submit_title_chunk_gated(
+        gate,
+        queue,
+        lists,
+        protect_shared_view,
+        protect_native_generations,
+        native_generations,
+        protect_depth_uav,
+        depth_uav_retained,
+        || {
+            prepare();
+            super::super::alloc_pool::ResubmitWaitOutcome::Ready
+        },
+        execute,
+    ) == super::super::alloc_pool::ResubmitWaitOutcome::Ready
 }
 
 pub(super) fn finish_title_submission<'a>(
@@ -275,7 +326,8 @@ pub(super) fn finish_title_submission<'a>(
     depth_uav_retained: impl Iterator<Item = &'a ID3D12Resource>,
 ) -> bool {
     match submitted {
-        super::super::alloc_pool::ReceiptedSubmission::NotExecuted => {
+        super::super::alloc_pool::ReceiptedSubmission::NotExecuted
+        | super::super::alloc_pool::ReceiptedSubmission::Pending => {
             if let Some(epoch) = epoch {
                 super::super::vram::cancel_shared_view_epoch(epoch);
             }

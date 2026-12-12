@@ -252,6 +252,7 @@ pub use submission::on_queue_create;
 pub(super) use submission::{
     execute_submission_plan_until_failure_on, forget_queue, note_queue_for_lists, on_queue_release,
     queue_identity, queue_type_str, stop_queue_submissions, submission_plan, submit_title_chunk,
+    submit_title_chunk_gated,
 };
 
 mod kickoff;
