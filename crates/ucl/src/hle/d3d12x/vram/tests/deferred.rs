@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn ps5_manual_launch_defers_empty_textures_like_the_explicit_memory_profile() {
+    let manual = deferred_policy(true, None, None);
+    assert_eq!(manual, (true, Some(16 * 1024)));
+    assert_eq!(manual, deferred_policy(true, Some("1"), Some("16")));
+    assert_eq!(deferred_policy(false, None, None), (false, None));
+    assert_eq!(deferred_policy(false, None, Some("16")), (false, None));
+    assert_eq!(deferred_policy(false, Some("1"), Some("16")), manual);
+}
+
+#[test]
+fn deferred_texture_policy_respects_explicit_opt_out_and_thresholds() {
+    for ps5 in [false, true] {
+        for off in ["0", "", "off", "invalid"] {
+            assert_eq!(deferred_policy(ps5, Some(off), Some("16")), (false, None));
+        }
+        assert_eq!(deferred_policy(ps5, Some(" 1 "), None), (true, None));
+        assert_eq!(deferred_policy(ps5, Some("1"), Some("64")), (true, Some(64 * 1024)));
+    }
+    assert_eq!(deferred_policy(true, None, Some("0")), (true, None));
+    assert_eq!(deferred_policy(true, None, Some("invalid")), (true, None));
+    assert_eq!(deferred_policy(true, None, Some("32")), (true, Some(32 * 1024)));
+}
+
+#[test]
 fn deferred_placeholder_desc_handles_2d_arrays_cubes_and_rejects_unsupported() {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
     let base = D3D12_RESOURCE_DESC {

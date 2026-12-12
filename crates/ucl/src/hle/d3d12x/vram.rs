@@ -233,7 +233,51 @@ pub(super) fn budget_evict_enabled() -> bool {
     })
 }
 
-/// `UCL_VRAM_DEFERRED_LAZY=1` (opt-in): defer `CreateReservedResource` for 0-page lazy sampled
+// Resolve before opening the memory windows. An earlier query must not latch the PC default.
+static DEFERRED_TEXTURES: OnceLock<(bool, Option<u64>)> = OnceLock::new();
+
+fn deferred_policy(ps5: bool, lazy: Option<&str>, small_kb: Option<&str>) -> (bool, Option<u64>) {
+    let enabled = lazy.map_or(ps5, |v| v.trim() == "1");
+    // Explicit lazy settings keep their old semantics, including no small textures by default.
+    let small = if !enabled {
+        None
+    } else if ps5 && lazy.is_none() && small_kb.is_none() {
+        Some(16 * 1024)
+    } else {
+        deferred_small_min_bytes_for(small_kb)
+    };
+    (enabled, small)
+}
+
+fn configured_deferred_policy(ps5: bool) -> (bool, Option<u64>) {
+    deferred_policy(
+        ps5,
+        std::env::var("UCL_VRAM_DEFERRED_LAZY").ok().as_deref(),
+        std::env::var("UCL_VRAM_DEFERRED_SMALL_MIN_KB").ok().as_deref(),
+    )
+}
+
+pub(super) fn init_deferred_textures(ps5: bool) {
+    DEFERRED_TEXTURES.get_or_init(|| {
+        let (on, small) = configured_deferred_policy(ps5);
+        if on {
+            crate::xlog_info!(
+                "D3D12.X: deferred lazy sampled textures enabled (PS5={ps5}, small minimum {} KiB, 0 disables small, UCL_VRAM_DEFERRED_LAZY=0 disables both)",
+                small.unwrap_or(0) >> 10,
+            );
+        }
+        (on, small)
+    });
+}
+
+fn active_deferred_policy() -> (bool, Option<u64>) {
+    DEFERRED_TEXTURES.get().copied().unwrap_or_else(|| {
+        static BEFORE_DEVICE: OnceLock<(bool, Option<u64>)> = OnceLock::new();
+        *BEFORE_DEVICE.get_or_init(|| configured_deferred_policy(false))
+    })
+}
+
+/// Default on for PS5 under Wine. Defer `CreateReservedResource` for 0-page lazy sampled
 /// textures by placing a tiny 4x4 placeholder on a shared pre-zeroed `DEFAULT` heap until the
 /// texture first receives non-zero texels or a non-SRV GPU operation, conserving sparse VA ranges
 /// and hardware CPU page tables.
@@ -243,14 +287,7 @@ pub(super) fn deferred_lazy_enabled() -> bool {
     if DEFERRED_LAZY_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("UCL_VRAM_DEFERRED_LAZY").is_ok_and(|v| v.trim() == "1");
-        if on {
-            crate::xlog_info!("D3D12.X: UCL_VRAM_DEFERRED_LAZY=1 - deferring reserved resource creation for 0-page lazy sampled textures onto a shared zero placeholder heap");
-        }
-        on
-    })
+    active_deferred_policy().0
 }
 
 /// Parse `UCL_VRAM_DEFERRED_SMALL_MIN_KB` (in KiB; unset or `0` disables).
@@ -278,18 +315,7 @@ pub(super) fn deferred_small_min_bytes() -> Option<u64> {
             return Some(v);
         }
     }
-    static VAL: OnceLock<Option<u64>> = OnceLock::new();
-    *VAL.get_or_init(|| {
-        let min = deferred_small_min_bytes_for(std::env::var("UCL_VRAM_DEFERRED_SMALL_MIN_KB").ok().as_deref());
-        if let Some(bytes) = min {
-            crate::xlog_info!(
-                "D3D12.X: UCL_VRAM_DEFERRED_SMALL_MIN_KB={} - deferring non-aliasing below-threshold sampled textures (>= {} KiB) onto shared zero placeholder and materializing directly as committed",
-                bytes >> 10,
-                bytes >> 10,
-            );
-        }
-        min
-    })
+    active_deferred_policy().1
 }
 
 #[inline]
