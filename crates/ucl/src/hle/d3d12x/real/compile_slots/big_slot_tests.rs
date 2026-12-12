@@ -80,13 +80,14 @@ fn cached_blob_slots_expand_in_bulk_phase_and_step_down_under_memory_pressure() 
     const MIB: u64 = 1 << 20;
     // Gameplay / Idle scales with live memory headroom:
     // - ample (>= 2 GiB phys, >= 6 GiB commit): (4, 5)
-    // - moderate (>= 512 MiB phys, >= 4 GiB commit): (3, 4) — including 16 GiB hosts starting at 1.99 GiB
-    // - tight (< 512 MiB phys or < 4 GiB commit or unknown): (1, 2)
+    // - moderate (>= 768 MiB phys, >= 4 GiB commit): (3, 4) — including 16 GiB hosts starting at 1.99 GiB
+    // - tight (< 768 MiB phys or < 4 GiB commit or unknown): (1, 2) (bg capped at 1)
     assert_eq!(cached_blob_slots_for_phase(false, 16, Some(8 * GIB), Some(20 * GIB)), (4, 5));
     assert_eq!(cached_blob_slots_for_phase(false, 16, Some(1990 * MIB), Some(15 * GIB)), (3, 4));
     assert_eq!(cached_blob_slots_for_phase(false, 16, Some(900 * MIB), Some(14 * GIB)), (3, 4));
-    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(512 * MIB), Some(4 * GIB)), (3, 4));
-    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(511 * MIB), Some(14 * GIB)), (1, 2));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(768 * MIB), Some(4 * GIB)), (3, 4));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(767 * MIB), Some(14 * GIB)), (1, 2));
+    assert_eq!(cached_blob_slots_for_phase(false, 16, Some(512 * MIB), Some(14 * GIB)), (1, 2));
     assert_eq!(cached_blob_slots_for_phase(false, 16, Some(1600 * MIB), Some(3 * GIB)), (1, 2));
     assert_eq!(cached_blob_slots_for_phase(false, 16, None, None), (1, 2));
 
@@ -95,26 +96,27 @@ fn cached_blob_slots_expand_in_bulk_phase_and_step_down_under_memory_pressure() 
     assert_eq!(cached_blob_slots_for_phase(true, 16, Some(2 * GIB), Some(8 * GIB)), (6, 8));
     assert_eq!(cached_blob_slots_for_phase(true, 12, Some(3 * GIB), Some(10 * GIB)), (4, 6));
 
-    // Moderate headroom (>= 512 MiB phys, >= 4 GiB commit) steps down to (4, 5) in BulkCompile.
+    // Moderate headroom (>= 768 MiB phys, >= 4 GiB commit) steps down to (4, 5) in BulkCompile.
     assert_eq!(cached_blob_slots_for_phase(true, 16, Some(1600 * MIB), Some(4 * GIB)), (4, 5));
-    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(512 * MIB), Some(4 * GIB)), (4, 5));
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(768 * MIB), Some(4 * GIB)), (4, 5));
 
-    // Low RAM (< 512 MiB phys) or tight commit (< 4 GiB) or unknown tightens to (1, 2) to prevent
-    // driver-global lock convoys under genuine memory pressure.
+    // Low RAM (< 768 MiB phys) or tight commit (< 4 GiB) or unknown tightens to (1, 2) to prevent
+    // parallel driver-blob swap storms under genuine memory pressure.
+    assert_eq!(cached_blob_slots_for_phase(true, 16, Some(767 * MIB), Some(14 * GIB)), (1, 2));
     assert_eq!(cached_blob_slots_for_phase(true, 16, Some(500 * MIB), Some(14 * GIB)), (1, 2));
     assert_eq!(cached_blob_slots_for_phase(true, 16, Some(4 * GIB), Some(3 * GIB)), (1, 2));
     assert_eq!(cached_blob_slots_for_phase(true, 16, None, None), (1, 2));
 
-    // 512/768 MiB phys + 4/5 GiB commit hysteresis: 16 GiB hosts at 1.99 GiB phys / 10 GiB commit
-    // stay unthrottled; throttle latches below 512 MiB phys or 4 GiB commit and releases only once
-    // both recover to >= 768 MiB phys and >= 5 GiB commit.
+    // 768/1024 MiB phys + 4/5 GiB commit hysteresis: 16 GiB hosts at 1.99 GiB phys / 10 GiB commit
+    // stay unthrottled; throttle latches below 768 MiB phys or 4 GiB commit and releases only once
+    // both recover to >= 1024 MiB phys and >= 5 GiB commit.
     assert!(!update_cached_blob_ram_throttle(false, Some(1990 * MIB), Some(10 * GIB)));
-    assert!(!update_cached_blob_ram_throttle(false, Some(512 * MIB), Some(4 * GIB)));
-    assert!(update_cached_blob_ram_throttle(false, Some(511 * MIB), Some(10 * GIB)));
+    assert!(!update_cached_blob_ram_throttle(false, Some(768 * MIB), Some(4 * GIB)));
+    assert!(update_cached_blob_ram_throttle(false, Some(767 * MIB), Some(10 * GIB)));
     assert!(update_cached_blob_ram_throttle(false, Some(4 * GIB), Some(3900 * MIB)));
-    assert!(update_cached_blob_ram_throttle(true, Some(700 * MIB), Some(10 * GIB)));
+    assert!(update_cached_blob_ram_throttle(true, Some(900 * MIB), Some(10 * GIB)));
     assert!(update_cached_blob_ram_throttle(true, Some(2 * GIB), Some(4500 * MIB)));
-    assert!(!update_cached_blob_ram_throttle(true, Some(768 * MIB), Some(5 * GIB)));
+    assert!(!update_cached_blob_ram_throttle(true, Some(1024 * MIB), Some(5 * GIB)));
     assert_eq!(cached_blob_slots_with_throttle(true, 16, Some(2500 * MIB), Some(10 * GIB), true), (1, 2));
 
     // Throttle cause telemetry separately attributes RAM hysteresis vs hard VRAM reclaim.

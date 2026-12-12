@@ -391,9 +391,10 @@ pub fn frame_end() {
     if !due(&c, f.work, DONE.load(Ordering::Relaxed), t0.elapsed()) {
         return;
     }
-    if c.min_luma > 0 && !LUMA_READY.load(Ordering::Acquire) {
+    if (c.min_luma > 0 || watch_white(&c)) && !LUMA_READY.load(Ordering::Acquire) {
         let n = LUMA_CHECKS.fetch_add(1, Ordering::Relaxed);
-        if n % 2 == 0 {
+        let stride = if watch_white(&c) { 8 } else { 2 };
+        if n % stride == 0 {
             LUMA_PROBE_WANTED.store(true, Ordering::Release);
         }
         return;
@@ -412,7 +413,30 @@ fn passes_luma_gate(mean_luma: u8, non_uniform: bool, min_luma: u8) -> bool {
     min_luma == 0 || (non_uniform && mean_luma >= min_luma)
 }
 
-/// Sample a sparse 16x16 grid over `data` and return `(mean_luma, max_span, non_uniform)`.
+// Ignore black bars but reject dark scenes with only small white elements.
+fn white_candidate(samples: u64, lit: u64, white: u64) -> bool {
+    samples >= 64 && lit * 4 >= samples * 3 && white * 100 >= lit * 99
+}
+
+#[cfg(test)]
+#[test]
+fn white_gate_handles_bars_subtitles_and_small_samples() {
+    assert!(white_candidate(256, 224, 224));
+    assert!(white_candidate(256, 256, 254));
+    assert!(!white_candidate(256, 256, 253));
+    assert!(!white_candidate(256, 12, 12));
+    assert!(!white_candidate(256, 0, 0));
+    assert!(!white_candidate(1, 1, 1));
+}
+
+// UCL_DUMP_ON_WHITE=1 uses the existing target dump limits and start time.
+// Manual triggers and an explicit positive minimum luma retain precedence.
+fn watch_white(c: &Config) -> bool {
+    static ENABLE: OnceLock<bool> = OnceLock::new();
+    c.min_luma == 0 && *ENABLE.get_or_init(|| std::env::var("UCL_DUMP_ON_WHITE").as_deref() == Ok("1"))
+}
+
+/// Sample a sparse grid and return mean, span, non-uniformity and a white candidate flag.
 /// `non_uniform` is true when sampled luma (or any RGB channel) spans at least 8 levels.
 fn sample_frame_luma_stats(
     data: &[u8],
@@ -421,7 +445,7 @@ fn sample_frame_luma_stats(
     pitch: usize,
     format: DXGI_FORMAT,
     decode: impl Fn(DXGI_FORMAT, &[u8]) -> Option<[u8; 3]>,
-) -> Option<(u8, u8, bool)> {
+) -> Option<(u8, u8, bool, bool)> {
     let bytes = texel_bytes(format);
     if width == 0 || height == 0 || bytes == 0 {
         return None;
@@ -430,6 +454,7 @@ fn sample_frame_luma_stats(
     let sy = (height / 16).max(1);
     let mut sum: u64 = 0;
     let mut count: u64 = 0;
+    let (mut lit, mut white) = (0u64, 0u64);
     let mut min_l = 255u8;
     let mut max_l = 0u8;
     let mut min_c = [255u8; 3];
@@ -440,6 +465,8 @@ fn sample_frame_luma_stats(
             let Some(t) = data.get(at..at + bytes) else { continue };
             let Some([r, g, b]) = decode(format, t) else { continue };
             let luma = ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as u8;
+            lit += u64::from(r.max(g).max(b) > 10);
+            white += u64::from(r.min(g).min(b) >= 250);
             sum += luma as u64;
             count += 1;
             min_l = min_l.min(luma);
@@ -458,7 +485,7 @@ fn sample_frame_luma_stats(
     let span_c = (0..3).map(|i| max_c[i].saturating_sub(min_c[i])).max().unwrap_or(0);
     let max_span = span_l.max(span_c);
     let non_uniform = max_span >= 8;
-    Some((mean, max_span, non_uniform))
+    Some((mean, max_span, non_uniform, white_candidate(count, lit, white)))
 }
 
 #[cfg(test)]
@@ -470,7 +497,7 @@ fn sample_frame_luma(
     format: DXGI_FORMAT,
     decode: impl Fn(DXGI_FORMAT, &[u8]) -> Option<[u8; 3]>,
 ) -> Option<(u8, bool)> {
-    sample_frame_luma_stats(data, width, height, pitch, format, decode).map(|(m, _, nu)| (m, nu))
+    sample_frame_luma_stats(data, width, height, pitch, format, decode).map(|(m, _, nu, _)| (m, nu))
 }
 
 /// Evaluate a completed 1-surface `luma_probe` readback and arm `UCL_DUMP_TARGETS` if the frame passes.
@@ -481,7 +508,7 @@ pub unsafe fn evaluate_luma_probe(
     decode: impl Fn(DXGI_FORMAT, &[u8]) -> Option<[u8; 3]>,
 ) {
     let Some(c) = config() else { return };
-    if c.min_luma == 0 {
+    if c.min_luma == 0 && !watch_white(&c) {
         return;
     }
     let mut p: *mut c_void = std::ptr::null_mut();
@@ -493,7 +520,18 @@ pub unsafe fn evaluate_luma_probe(
     let data = std::slice::from_raw_parts((p as *const u8).add(fp.Offset as usize), len);
     let sample = sample_frame_luma_stats(data, f.Width as usize, f.Height as usize, f.RowPitch as usize, format, decode);
     rb.Unmap(0, None);
-    let Some((mean_luma, max_span, non_uniform)) = sample else { return };
+    if watch_white(&c) {
+        static PREVIOUS: AtomicBool = AtomicBool::new(false);
+        let white = matches!(sample, Some((_, _, _, true)));
+        let previous = PREVIOUS.swap(white, Ordering::AcqRel);
+        if previous && white {
+            PREVIOUS.store(false, Ordering::Release);
+            LUMA_READY.store(true, Ordering::Release);
+            crate::xlog_info!("D3D12.X: UCL_DUMP_ON_WHITE: two white probes, arming next busy frame dump");
+        }
+        return;
+    }
+    let Some((mean_luma, max_span, non_uniform, _)) = sample else { return };
     if passes_luma_gate(mean_luma, non_uniform, c.min_luma) {
         LUMA_READY.store(true, Ordering::Release);
         LUMA_PASSED_ONCE.store(true, Ordering::Release);

@@ -1,8 +1,9 @@
 //! In-window shader/pipeline compilation progress overlay.
 //!
 //! Renders a compact translucent corner pill via the existing D3D12 [`super::Compositor`]
-//! whenever DXC shader compilation, driver pipeline builds, async pipeline queue entries,
-//! or title-held stalls are active (plus a 2-second grace period to avoid flicker).
+//! whenever DXC shader compilation, driver pipeline builds, or async pipeline queue entries are
+//! active (with a 2-second grace period during bulk loading and incomplete mid-burst gaps, while
+//! hiding immediately once a non-bulk gameplay micro-batch finishes).
 //!
 //! Controlled by `UCL_COMPILE_OVERLAY` (default ON; `0`/`false`/`off` disables it).
 //! When hidden (idle gameplay), allocates no GPU resources and issues zero extra GPU work.
@@ -149,11 +150,14 @@ pub(super) fn pill_logical_width(line1: &str, line2: Option<&str>) -> u32 {
 }
 
 /// Stateful tracker for compile bursts, monotonic burst high-water totals, 2-second present
-/// activity window, and 2-second grace hold after compiles stop.
+/// activity window, and 2-second grace hold during bulk loading / incomplete mid-burst gaps
+/// (hiding immediately once a non-bulk gameplay micro-batch finishes).
 pub(super) struct OverlayState {
     in_burst: bool,
-    burst_base_done: usize,
-    idle_done: usize,
+    base_driver_done: usize,
+    base_async_done: usize,
+    idle_driver_done: usize,
+    idle_async_done: usize,
     burst_total: usize,
     last_active: Option<Instant>,
     present_window: VecDeque<(Instant, u64)>,
@@ -165,8 +169,10 @@ impl OverlayState {
     pub(super) fn new() -> Self {
         Self {
             in_burst: false,
-            burst_base_done: 0,
-            idle_done: 0,
+            base_driver_done: 0,
+            base_async_done: 0,
+            idle_driver_done: 0,
+            idle_async_done: 0,
             burst_total: 0,
             last_active: None,
             present_window: VecDeque::with_capacity(24),
@@ -225,33 +231,48 @@ impl OverlayState {
             || counters.driver_waiting > 0
             || counters.queued > 0;
 
-        let raw_done = counters
-            .driver_done
-            .max(counters.async_built.saturating_add(counters.async_failed));
+        let async_done = counters.async_built.saturating_add(counters.async_failed);
 
         if active {
             if !self.in_burst {
                 self.in_burst = true;
-                self.burst_base_done = self.idle_done;
+                self.base_driver_done = self.idle_driver_done;
+                self.base_async_done = self.idle_async_done;
                 self.burst_total = 0;
             }
             self.last_active = Some(now);
         }
 
+        // Compute per-counter deltas so earlier cold/synchronous `driver_done` counts never mask
+        // later cached-blob bursts that advance `async_built + async_failed` without bumping
+        // `driver_done` (and vice versa).
+        let done_in_burst = counters
+            .driver_done
+            .saturating_sub(self.base_driver_done)
+            .max(async_done.saturating_sub(self.base_async_done));
+        let bulk_phase = counters.compile_phase_bulk || counters.presents == 0;
+        // Keep the 2 s grace hold during BulkCompile so consecutive loading waves do not flicker
+        // or reset progress; hide immediately when a non-bulk gameplay micro-batch finishes.
+        let batch_finished = !active && !bulk_phase && done_in_burst >= self.burst_total;
+
         let visible = active
-            || self
-                .last_active
-                .is_some_and(|t| now.saturating_duration_since(t) < GRACE_PERIOD);
+            || (!batch_finished
+                && self
+                    .last_active
+                    .is_some_and(|t| now.saturating_duration_since(t) < GRACE_PERIOD));
 
         if !visible {
             self.in_burst = false;
             self.burst_total = 0;
-            self.burst_base_done = raw_done;
-            self.idle_done = raw_done;
+            self.base_driver_done = counters.driver_done;
+            self.base_async_done = async_done;
+            self.idle_driver_done = counters.driver_done;
+            self.idle_async_done = async_done;
+            self.last_active = None;
             return OverlaySnapshot { stalled, ..OverlaySnapshot::default() };
         }
 
-        let done = raw_done.saturating_sub(self.burst_base_done);
+        let done = done_in_burst;
         // `pso_async::counts().2` (`queued`) counts all background builds not yet completed
         // (both waiting and actively building on workers), while `driver_building + driver_waiting`
         // also includes synchronous title-thread builds. Taking the max avoids double-counting
@@ -272,7 +293,7 @@ impl OverlayState {
         // Drive the "Preparing shaders" full pill strictly from `CompilePhase::BulkCompile`
         // (or before the first game frame) rather than `presents_in_2s <= 2`, so slow gameplay
         // always uses the compact 1-line "Compiling shaders" pill instead of "Preparing shaders".
-        let bulk = (counters.compile_phase_bulk || counters.presents == 0) && (active || self.in_burst);
+        let bulk = bulk_phase && (active || self.in_burst);
         let driver_elapsed = if driver_active > 0 && counters.longest_driver_ms >= 5_000 {
             format!(" ({}s)", counters.longest_driver_ms / 1000)
         } else {
@@ -293,10 +314,16 @@ impl OverlayState {
             };
             (l1, Some(l2), PILL_H_FULL)
         } else {
-            let l1 = format!(
-                "Compiling shaders: {done} / {total} (driver: {} running{driver_elapsed})",
-                driver_active
-            );
+            let l1 = if driver_active > 0 {
+                format!(
+                    "Compiling shaders: {done} / {total} (driver: {} running{driver_elapsed})",
+                    driver_active
+                )
+            } else if counters.dxc_running > 0 {
+                format!("Compiling shaders: {done} / {total} (DXC: {} running)", counters.dxc_running)
+            } else {
+                format!("Compiling shaders: {done} / {total}")
+            };
             (l1, None, PILL_H_COMPACT)
         };
         let pill_w = pill_logical_width(&line1, line2.as_deref());
@@ -879,12 +906,23 @@ mod tests {
         assert_eq!(s3.done, 10);
         assert_eq!(s3.pct, 62);
 
-        // All 16 complete -> remains visible during 2s grace hold at 100%.
+        // Brief incomplete mid-burst gap (10 / 16 done, 0 active) stays visible during 2 s grace.
+        let s_gap = state.update(
+            t0 + Duration::from_millis(2000),
+            CompileCounters { driver_done: 10, async_built: 10, compile_phase_bulk: true, presents: 1, ..Default::default() },
+        );
+        assert!(s_gap.visible);
+        assert_eq!(s_gap.done, 10);
+        assert_eq!(s_gap.total, 16);
+
+        // All 16 complete during BulkCompile -> remains visible during 2 s grace hold at 100% so
+        // consecutive bulk loading waves do not flicker or reset progress.
         let s4 = state.update(
             t0 + Duration::from_millis(2500),
             CompileCounters { driver_done: 16, async_built: 16, compile_phase_bulk: true, presents: 1, ..Default::default() },
         );
         assert!(s4.visible);
+        assert!(s4.bulk);
         assert_eq!(s4.done, 16);
         assert_eq!(s4.total, 16);
         assert_eq!(s4.pct, 100);
@@ -893,7 +931,7 @@ mod tests {
         // After 2 s idle since last active tick (t0 + 1.5s + 2.0s = t0 + 3.5s) -> hidden & reset.
         let s5 = state.update(
             t0 + Duration::from_millis(3600),
-            CompileCounters { driver_done: 16, async_built: 16, presents: 1, ..Default::default() },
+            CompileCounters { driver_done: 16, async_built: 16, compile_phase_bulk: true, presents: 1, ..Default::default() },
         );
         assert!(!s5.visible);
 
@@ -987,6 +1025,112 @@ mod tests {
             CompileCounters { title_held: true, presents: 1, ..Default::default() },
         );
         assert!(!quiet_held.visible, "title_held with zero compiles must stay hidden");
+    }
+
+    #[test]
+    fn completed_micro_batch_hides_immediately_without_zero_running_linger() {
+        let mut state = OverlayState::new();
+        let t0 = Instant::now();
+        let _ = state.update(t0, CompileCounters { presents: 20, ..Default::default() });
+
+        // 3-shader gameplay micro-batch starts with DXC running and 0 driver running.
+        let s_dxc = state.update(
+            t0 + Duration::from_millis(100),
+            CompileCounters { dxc_running: 2, queued: 3, presents: 20, ..Default::default() },
+        );
+        assert!(s_dxc.visible);
+        assert!(!s_dxc.bulk);
+        assert_eq!(s_dxc.line1, "Compiling shaders: 0 / 3 (DXC: 2 running)");
+        assert!(!s_dxc.line1.contains("driver: 0 running"));
+
+        // Mid-burst gap (2 / 3 done, temporarily 0 active) bridges flicker without "(driver: 0 running)".
+        let s_gap = state.update(
+            t0 + Duration::from_millis(200),
+            CompileCounters { driver_done: 2, async_built: 2, presents: 20, ..Default::default() },
+        );
+        assert!(s_gap.visible);
+        assert_eq!(s_gap.line1, "Compiling shaders: 2 / 3");
+        assert!(!s_gap.line1.contains("driver: 0 running"));
+
+        // All 3 finish: must hide immediately (even 10 ms later, well inside GRACE_PERIOD).
+        let s_done = state.update(
+            t0 + Duration::from_millis(210),
+            CompileCounters { driver_done: 3, async_built: 3, presents: 20, ..Default::default() },
+        );
+        assert!(!s_done.visible, "completed 3/3 micro-batch must hide immediately");
+
+        // Incomplete abandoned burst still expires once GRACE_PERIOD elapses.
+        let _ = state.update(
+            t0 + Duration::from_secs(1),
+            CompileCounters { driver_building: 1, driver_done: 3, async_built: 3, queued: 2, presents: 21, ..Default::default() },
+        );
+        let s_still = state.update(
+            t0 + Duration::from_millis(2500),
+            CompileCounters { driver_done: 4, async_built: 4, presents: 21, ..Default::default() },
+        );
+        assert!(s_still.visible);
+        assert_eq!(s_still.line1, "Compiling shaders: 1 / 2");
+        let s_expired = state.update(
+            t0 + Duration::from_millis(3100),
+            CompileCounters { driver_done: 4, async_built: 4, presents: 21, ..Default::default() },
+        );
+        assert!(!s_expired.visible);
+    }
+
+    #[test]
+    fn cached_blob_burst_advances_done_when_driver_done_exceeds_async_done() {
+        let mut state = OverlayState::new();
+        let t0 = Instant::now();
+
+        // Prior cold/synchronous builds pushed `driver_done` (50) well ahead of `async_built` (10).
+        let idle = state.update(
+            t0,
+            CompileCounters { driver_done: 50, async_built: 10, presents: 30, ..Default::default() },
+        );
+        assert!(!idle.visible);
+
+        // Later gameplay cached-blob micro-batch of 3 increments `async_built` (10 -> 13) while
+        // `driver_done` stays constant at 50.
+        let s0 = state.update(
+            t0 + Duration::from_millis(100),
+            CompileCounters {
+                driver_blob_building: 2,
+                driver_done: 50,
+                async_built: 10,
+                queued: 3,
+                presents: 30,
+                ..Default::default()
+            },
+        );
+        assert!(s0.visible);
+        assert_eq!(s0.done, 0);
+        assert_eq!(s0.total, 3);
+        assert_eq!(s0.line1, "Compiling shaders: 0 / 3 (driver: 2 running)");
+
+        let s1 = state.update(
+            t0 + Duration::from_millis(200),
+            CompileCounters {
+                driver_blob_building: 1,
+                driver_done: 50,
+                async_built: 12,
+                queued: 1,
+                presents: 30,
+                ..Default::default()
+            },
+        );
+        assert!(s1.visible);
+        assert_eq!(s1.done, 2);
+        assert_eq!(s1.total, 3);
+        assert_eq!(s1.pct, 66);
+        assert_eq!(s1.line1, "Compiling shaders: 2 / 3 (driver: 1 running)");
+
+        // Once all 3 cached blobs finish (`async_built == 13`), per-counter delta reaches 3/3 and
+        // hides immediately in SteadyState instead of stalling at 0/3 for GRACE_PERIOD.
+        let s2 = state.update(
+            t0 + Duration::from_millis(210),
+            CompileCounters { driver_done: 50, async_built: 13, presents: 30, ..Default::default() },
+        );
+        assert!(!s2.visible, "completed cached-blob micro-batch must reach 3/3 and hide immediately");
     }
 
     #[test]

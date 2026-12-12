@@ -43,9 +43,10 @@ fn env_parsing_and_budget_helpers_behave_safely() {
     assert!(parse_enabled(Some("true")));
     assert!(parse_enabled(Some("ON")));
 
-    assert_eq!(parse_max_bytes(None), DEFAULT_MAX_MB << 20);
-    assert_eq!(parse_max_bytes(Some("")), DEFAULT_MAX_MB << 20);
-    assert_eq!(parse_max_bytes(Some("invalid")), DEFAULT_MAX_MB << 20);
+    assert_eq!(DEFAULT_MAX_MB, 1024);
+    assert_eq!(parse_max_bytes(None), 1024 << 20);
+    assert_eq!(parse_max_bytes(Some("")), 1024 << 20);
+    assert_eq!(parse_max_bytes(Some("invalid")), 1024 << 20);
     assert_eq!(parse_max_bytes(Some("0")), 0);
     assert_eq!(parse_max_bytes(Some("256")), 256 << 20);
     assert_eq!(parse_max_bytes(Some(" 64 ")), 64 << 20);
@@ -54,10 +55,27 @@ fn env_parsing_and_budget_helpers_behave_safely() {
     assert_eq!(compute_budget_bytes(512 << 20, false), 512 << 20);
     let split_compute = compute_budget_bytes(512 << 20, true);
     assert!(split_compute > 0 && split_compute < (512 << 20));
+    assert_eq!(compute_budget_bytes(1024 << 20, false), 1024 << 20);
+    let split_1024 = compute_budget_bytes(1024 << 20, true);
+    assert_eq!(split_1024, ((1024u64 << 20) / 3) * 2);
     assert_eq!(compute_budget_bytes(16 << 20, true), 16 << 20);
     assert_eq!(soft_budget_limit(0), 0);
     assert_eq!(soft_budget_limit(512 << 20), (512 << 20) - (8 << 20));
+    assert_eq!(soft_budget_limit(1024 << 20), (1024 << 20) - (8 << 20));
     assert_eq!(soft_budget_limit(64 << 20), (64 << 20) - (4 << 20));
+}
+
+#[test]
+fn default_1024_mib_cap_preserves_two_to_one_compute_graphics_split() {
+    let default_bytes = parse_max_bytes(None);
+    assert_eq!(default_bytes, 1024 << 20);
+    let compute = compute_budget_bytes(default_bytes, true);
+    let graphics = default_bytes - compute;
+    // 2:1 compute:graphics split at the 1024 MiB default (~682.7 MiB compute, ~341.3 MiB graphics).
+    assert!(compute > (680 << 20) && compute < (684 << 20));
+    assert!(graphics > (340 << 20) && graphics < (344 << 20));
+    assert_eq!(compute + graphics, default_bytes);
+    assert_eq!(parse_max_bytes(Some("512")), 512 << 20);
 }
 
 #[test]

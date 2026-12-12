@@ -70,12 +70,13 @@ const SLEEP_HELD_POLL_MS: u32 = 5;
 pub(super) const SLEEP_HOLD_MIN_MS: u32 = 100;
 
 /// Sleep(ms): `ms` of the title's time. The time UCL holds one of the title's threads in a bind
-/// for a pipeline still being built (`pso_async::title_held`) or during a bounded UCL maintenance
-/// stall (`present::ucl_stall_held`: active VRAM/OS-trim reclaim or an in-flight `Present`
-/// stalled `>= 1 s`, capped at 120 s) is not the title's: a console title never waits there. A
-/// retail title's own stall check – a thread that ticks once a second with Sleep and ends the
-/// process after 30 ticks without a sign of its main thread – ended it while the driver built
-/// pipelines (#505, #232) or during severe OS-trim / paging stalls. Only a sleep of
+/// for a pipeline still being built (`pso_async::pso_held`, unbounded) or during a bounded UCL
+/// non-PSO stall (`present::ucl_stall_held`: active VRAM/OS-trim reclaim, contended `AWAY` waits,
+/// long texture refresh upload batches `>= 250 ms`, non-PSO `PcCall`s `>= 250 ms`, or an in-flight
+/// `Present` stalled `>= 1 s`, all capped at 120 s) is not the title's: a console title never
+/// waits there. A retail title's own stall check – a thread that ticks once a second with Sleep
+/// and ends the process after 30 ticks without a sign of its main thread – ended it while the
+/// driver built pipelines (#505, #232) or during severe OS-trim / paging stalls. Only a sleep of
 /// `SLEEP_HOLD_MIN_MS` or more is taken so: a thread that polls with short sleeps (streaming,
 /// sound) goes on while a bind or stall waits. `UCL_SLEEP_HOLD=<ms>` sets that length, `0`: the
 /// PC's Sleep as it is.
@@ -88,7 +89,7 @@ pub unsafe extern "system" fn Sleep(ms: u32) {
         ms,
         min,
         |ms| thr::Sleep(ms),
-        crate::hle::d3d12x::pso_async::title_held,
+        crate::hle::d3d12x::pso_async::pso_held,
         crate::hle::d3d12x::present::ucl_stall_held,
         std::time::Duration::from_millis(crate::hle::d3d12x::present::STALL_HOLD_MAX_MS),
     )
@@ -849,5 +850,40 @@ mod tests {
         title_sleep_with_stall_cap(thr::INFINITE, SLEEP_HOLD_MIN_MS, record, || true, || true, Duration::from_secs(120));
         title_sleep_with_stall_cap(SLEEP_HOLD_MIN_MS - 1, SLEEP_HOLD_MIN_MS, record, || false, || true, Duration::from_secs(120));
         assert_eq!(*calls.borrow(), [0, thr::INFINITE, SLEEP_HOLD_MIN_MS - 1]);
+    }
+
+    #[test]
+    fn non_pso_pc_call_uses_bounded_stall_cap_instead_of_unbounded_pso_hold() {
+        // A long non-PSO PcCall (e.g. wedged submit/refresh) must NOT trip unbounded `pso_held()`:
+        // it routes through `stall_held()` and releases once `stall_cap` elapses.
+        let mut pc_calls = crate::hle::d3d12x::pso_async::PcCalls::new();
+        let t0 = Instant::now();
+        let cap = Duration::from_millis(80);
+        pc_calls.begin(1, 42, t0);
+        assert!(pc_calls.holds_bounded(
+            42,
+            t0 + crate::hle::d3d12x::pso_async::PC_CALL_HOLDS_AFTER,
+            Duration::from_secs(120),
+        ));
+        let pc_cell = std::cell::RefCell::new(pc_calls);
+        let probe_t = t0 + crate::hle::d3d12x::pso_async::PC_CALL_HOLDS_AFTER;
+        let start = Instant::now();
+        title_sleep_with_stall_cap(
+            30,
+            30,
+            real_sleep,
+            crate::hle::d3d12x::pso_async::pso_held,
+            || pc_cell.borrow_mut().holds_bounded(42, probe_t, Duration::from_secs(120)),
+            cap,
+        );
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(100),
+            "returned after {took:?}: expected ~80 ms bounded stall hold + 30 ms sleep"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "returned after {took:?}: non-PSO PcCall bypassed bounded stall_cap"
+        );
     }
 }

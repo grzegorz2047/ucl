@@ -279,6 +279,9 @@ unsafe fn refresh_parts(
     if dirty_len == 0 && PENDING.load(Ordering::Relaxed) == 0 && AGAIN.lock().unwrap().is_empty() {
         return (super::super::sparse::PreparationOutcome::Ready, tracked_guard);
     }
+    // Bounded 120 s stall-hold guard that only engages if this refresh/upload batch runs
+    // >= 250 ms; clean frames exit above and short upload passes never pause title Sleep.
+    let _refresh_stall_hold = super::super::present::stall_hold_after_250ms();
     let _cost = super::super::texture_cost::whole(super::super::texture_cost::Whole::Submit);
     let target = upload_target(ID3D12CommandQueue::from_raw_borrowed(&queue));
     // textures made since the last submit and those with a written page; a reference each

@@ -676,7 +676,15 @@ pub fn resolve_title_page_homes(first: usize, count: usize) -> Vec<usize> {
     }
     let hits = title_pages::pages_at(first, count, false).unwrap_or_else(|| {
         let t0 = std::time::Instant::now();
-        let _away = AWAY.lock().unwrap();
+        let _away = match AWAY.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Only arm bounded StallHoldGuard while actually blocked on contended `AWAY`.
+                let _stall_hold = crate::hle::d3d12x::present::stall_hold();
+                AWAY.lock().unwrap()
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => AWAY.lock().unwrap(),
+        };
         let waited_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         static AWAY_FALLBACKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
         let n = AWAY_FALLBACKS[0].fetch_add(1, Ordering::Relaxed) + 1;
