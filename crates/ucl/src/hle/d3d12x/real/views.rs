@@ -982,6 +982,48 @@ fn default_srv_desc_with_format(rd: &D3D12_RESOURCE_DESC, fmt: u32) -> Option<D3
     Some(v)
 }
 
+/// If a resource resolved to a castable alias after initial SRV desc setup (e.g. after
+/// `materialize_deferred` or concurrent reverse-deferred attachment), synthesize a default SRV
+/// desc when `desc` is `None` OR fill `Format = afmt` when `desc` is non-NULL with
+/// `DXGI_FORMAT_UNKNOWN`, then normalize via `pc_view_format` / `pc_srv` (and `cube_as_cube_array`
+/// when writing a console descriptor slot).
+unsafe fn fill_late_castable_srv_desc(
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    real_res: Option<&ID3D12Resource>,
+    afmt: u32,
+    rewrite_cube: bool,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
+    let mut v = match desc {
+        None => {
+            let real = real_res?;
+            let mut rd = real.GetDesc();
+            rd.Format = DXGI_FORMAT(afmt as i32);
+            default_srv_desc_with_format(&rd, afmt)?
+        }
+        Some(d) if d.Format == DXGI_FORMAT_UNKNOWN => {
+            let mut c = *d;
+            c.Format = DXGI_FORMAT(afmt as i32);
+            c
+        }
+        Some(_) => return None,
+    };
+    v.Format = DXGI_FORMAT(super::super::device_x::pc_view_format(v.Format.0 as u32) as i32);
+    if let Some(real) = real_res {
+        let mut rd = real.GetDesc();
+        rd.Format = DXGI_FORMAT(afmt as i32);
+        if let Some(pv) = pc_srv(&rd, Some(&v)) {
+            v = pv;
+        }
+    }
+    if rewrite_cube {
+        if let Some(c) = cube_as_cube_array(&v) {
+            v = c;
+        }
+    }
+    Some(v)
+}
+
 unsafe fn dev_create_srv_inner(
     this: *mut c_void,
     res: *mut c_void,
@@ -1025,6 +1067,19 @@ unsafe fn dev_create_srv_inner(
         let held_real = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
         let pc_res = held_real.as_ref().map_or(res, |r| r.as_raw());
         let desc_real = held_real.as_ref().or(materialized_res.as_ref());
+        if castable_fmt.is_none() {
+            castable_fmt = super::super::vram::castable_alias_format(res as usize);
+        }
+        let mut late_no_slot_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
+        let desc = if let Some(afmt) = castable_fmt {
+            if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), desc_real, afmt, false) {
+                late_no_slot_desc.insert(filled) as *const _
+            } else {
+                desc
+            }
+        } else {
+            desc
+        };
         let mip_clamped = if !res.is_null() {
             super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
                 resource_desc_for_view(res, desc_real, castable_fmt)
@@ -1037,14 +1092,31 @@ unsafe fn dev_create_srv_inner(
     };
     // Non-shared console slots cannot be tracked/rewritten via `GLOBAL`; pin view-at resources
     // and materialize deferred textures upfront.
-    if slot.shared_srv == 0 {
+    let mut non_shared_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
+    let desc = if slot.shared_srv == 0 {
         pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NON_SHARED_SLOT, &mut lease);
         if super::super::vram::is_deferred(res as usize) {
             if let Some(real) = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View) {
                 materialized_res = Some(real);
             }
+            if castable_fmt.is_none() {
+                castable_fmt = super::super::vram::castable_alias_format(res as usize);
+            }
+            if let Some(afmt) = castable_fmt {
+                if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), materialized_res.as_ref(), afmt, false) {
+                    non_shared_alias_desc.insert(filled) as *const _
+                } else {
+                    desc
+                }
+            } else {
+                desc
+            }
+        } else {
+            desc
         }
-    }
+    } else {
+        desc
+    };
     let mut tracked_write_lock = super::super::vram::lock_tracked_srv_write();
     super::super::vram::clear_tracked_srv(&slot);
     // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
@@ -1139,6 +1211,11 @@ unsafe fn dev_create_srv_inner(
             super::super::vram::clear_tracked_srv(&slot);
             materialized_res = super::super::vram::materialized_resource(res as usize);
             castable_fmt = super::super::vram::castable_alias_format(res as usize);
+            if let Some(afmt) = castable_fmt {
+                if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), materialized_res.as_ref(), afmt, true) {
+                    desc = late_alias_desc.insert(filled) as *const _;
+                }
+            }
             // Re-run atomic clamp + min-mip note against the newly materialized target in case
             // an upload or pressure trim ran while `tracked_write_lock` was released.
             if let Some(clamped) = super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
@@ -1159,17 +1236,9 @@ unsafe fn dev_create_srv_inner(
                 if castable_fmt.is_none() {
                     castable_fmt = super::super::vram::castable_alias_format(res as usize);
                 }
-                if desc.is_null() {
-                    if let Some(afmt) = castable_fmt {
-                        let mut rd = real_res.GetDesc();
-                        rd.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(afmt as i32);
-                        if let Some(mut v) = default_srv_desc_with_format(&rd, afmt) {
-                            v.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::super::device_x::pc_view_format(v.Format.0 as u32) as i32);
-                            if let Some(pv) = pc_srv(&rd, Some(&v)) {
-                                v = pv;
-                            }
-                            desc = late_alias_desc.insert(v) as *const _;
-                        }
+                if let Some(afmt) = castable_fmt {
+                    if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), Some(&real_res), afmt, true) {
+                        desc = late_alias_desc.insert(filled) as *const _;
                     }
                 }
                 f(this, real_res.as_raw(), desc, slot.pc_srv);

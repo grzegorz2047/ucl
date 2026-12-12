@@ -740,3 +740,107 @@ fn plan_barriers_sets_need_global_uav_on_unemitted_undefined_or_uav_texture_barr
 
     forget(raw);
 }
+
+#[test]
+fn plan_barriers_forces_need_global_uav_when_uav_access_uses_non_uav_layouts() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    unsafe extern "system" fn get_tex_desc(
+        _: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        });
+        out
+    }
+
+    let mut vt = Box::new([0usize; 16]);
+    vt[10] = get_tex_desc as usize;
+    let obj = Box::new(vt.as_ptr());
+    let raw = &*obj as *const *const usize as usize;
+    let ptr = raw as *mut c_void;
+
+    let make_tb = |lb: u32, la: u32, ab: u32, aa: u32| unsafe {
+        D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(lb as i32),
+            LayoutAfter: D3D12_BARRIER_LAYOUT(la as i32),
+            pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(ptr))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        }
+    };
+
+    unsafe {
+        // 1. RENDER_TARGET (2) -> SHADER_RESOURCE (6) with AccessBefore = UAV:
+        //    Emitted legacy transition is RT -> SRV (neither state has UNORDERED_ACCESS bit),
+        //    so plan_barriers MUST set need_global_uav = true to guarantee a UAV cache flush.
+        forget(raw);
+        let tb_ab_uav = make_tb(2, 6, ACCESS_UNORDERED_ACCESS, 0x80);
+        let grp_ab = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_ab_uav },
+        };
+        let p_ab = plan_barriers(1, &grp_ab as *const _ as *const c_void, true);
+        assert_eq!(p_ab.transitions.len(), 1);
+        assert_eq!((p_ab.transitions[0][5], p_ab.transitions[0][6]), (RENDER_TARGET, SHADER_RESOURCE));
+        assert!(p_ab.need_global_uav, "AccessBefore=UAV on non-UAV layouts must force need_global_uav");
+        assert!(!p_ab.tex_only_no_uav);
+
+        // 2. RENDER_TARGET (2) -> SHADER_RESOURCE (6) with AccessAfter = UAV: MUST also set need_global_uav.
+        forget(raw);
+        let tb_aa_uav = make_tb(2, 6, 0x4, ACCESS_UNORDERED_ACCESS);
+        let grp_aa = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_aa_uav },
+        };
+        let p_aa = plan_barriers(1, &grp_aa as *const _ as *const c_void, true);
+        assert_eq!(p_aa.transitions.len(), 1);
+        assert!(p_aa.need_global_uav, "AccessAfter=UAV on non-UAV layouts must force need_global_uav");
+        assert!(!p_aa.tex_only_no_uav);
+
+        // 3. COMMON (0) -> SHADER_RESOURCE (6) with AccessBefore = UAV: MUST also set need_global_uav.
+        forget(raw);
+        let tb_common_uav = make_tb(0, 6, ACCESS_UNORDERED_ACCESS, 0x80);
+        let grp_common = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_common_uav },
+        };
+        let p_common = plan_barriers(1, &grp_common as *const _ as *const c_void, true);
+        assert_eq!(p_common.transitions.len(), 1);
+        assert!(p_common.need_global_uav, "AccessBefore=UAV on COMMON -> SRV must force need_global_uav");
+
+        // 4. Control: RENDER_TARGET (2) -> SHADER_RESOURCE (6) with non-UAV accesses keeps need_global_uav = false.
+        forget(raw);
+        let tb_ctrl = make_tb(2, 6, 0x4, 0x80);
+        let grp_ctrl = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_ctrl },
+        };
+        let p_ctrl = plan_barriers(1, &grp_ctrl as *const _ as *const c_void, true);
+        assert_eq!(p_ctrl.transitions.len(), 1);
+        assert!(!p_ctrl.need_global_uav);
+        assert!(p_ctrl.tex_only_no_uav);
+    }
+
+    forget(raw);
+}

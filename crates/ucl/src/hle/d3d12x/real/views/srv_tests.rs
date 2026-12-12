@@ -739,3 +739,168 @@ fn default_dsv_and_dev_create_dsv_x_handle_msaa_arrays_1d_and_unknown_format() {
         assert_eq!(got_unk.Flags, D3D12_DSV_FLAG_READ_ONLY_DEPTH);
     }
 }
+
+#[test]
+fn late_castable_srv_fills_unknown_format_and_null_desc() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    };
+
+    static SRV_CALLS: Mutex<Vec<(usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)>> = Mutex::new(Vec::new());
+    #[repr(C)]
+    struct FakeDev {
+        vt: *const usize,
+    }
+    #[repr(C)]
+    struct FakeRes {
+        vt: *const usize,
+        desc: D3D12_RESOURCE_DESC,
+    }
+    unsafe extern "system" fn noop_ref(_: *mut c_void) -> u32 {
+        1
+    }
+    unsafe extern "system" fn fake_get_desc(
+        this: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write((*(this as *const FakeRes)).desc);
+        out
+    }
+    unsafe extern "system" fn capture_create_srv(
+        _this: *mut c_void,
+        res: *mut c_void,
+        desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+        _cpu: u64,
+    ) {
+        SRV_CALLS.lock().unwrap().push((res as usize, desc.as_ref().copied()));
+    }
+
+    let mut res_vt = [0usize; 16];
+    res_vt[1] = noop_ref as usize;
+    res_vt[2] = noop_ref as usize;
+    res_vt[10] = fake_get_desc as usize;
+
+    let real_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 2048,
+        Height: 120,
+        DepthOrArraySize: 1,
+        MipLevels: 4,
+        Format: DXGI_FORMAT_R11G11B10_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let dummy_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let real_obj = Box::new(FakeRes { vt: res_vt.as_ptr(), desc: real_desc });
+    let ph_obj = Box::new(FakeRes { vt: res_vt.as_ptr(), desc: dummy_desc });
+    let real_raw = &*real_obj as *const FakeRes as usize;
+    let ph_raw = &*ph_obj as *const FakeRes as usize;
+    let real_ptr = real_raw as *mut c_void;
+
+    let afmt = DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32;
+    unsafe {
+        let real_res = ID3D12Resource::from_raw_borrowed(&real_ptr).unwrap();
+
+        // 1. NULL desc -> synthesizes full real_res shape (all mips `u32::MAX`, and `ArraySize=6`
+        //    on a 6-slice array rather than 1 from the 4x4 placeholder) with alias format.
+        let filled_null = fill_late_castable_srv_desc(None, Some(real_res), afmt, true)
+            .expect("NULL desc must synthesize default castable SRV");
+        assert_eq!(filled_null.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+        assert_eq!(filled_null.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
+        assert_eq!(filled_null.Anonymous.Texture2D.MipLevels, u32::MAX);
+
+        let arr_desc = D3D12_RESOURCE_DESC { DepthOrArraySize: 6, ..real_desc };
+        let arr_obj = Box::new(FakeRes { vt: res_vt.as_ptr(), desc: arr_desc });
+        let arr_ptr = &*arr_obj as *const FakeRes as *mut c_void;
+        let arr_res = ID3D12Resource::from_raw_borrowed(&arr_ptr).unwrap();
+        let filled_arr = fill_late_castable_srv_desc(None, Some(arr_res), afmt, true)
+            .expect("NULL desc on 6-slice array must synthesize TEXTURE2DARRAY");
+        assert_eq!(filled_arr.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+        assert_eq!(filled_arr.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+        assert_eq!(filled_arr.Anonymous.Texture2DArray.ArraySize, 6);
+        assert_eq!(filled_arr.Anonymous.Texture2DArray.MipLevels, u32::MAX);
+
+        // 2. Non-NULL desc with Format == DXGI_FORMAT_UNKNOWN -> fills alias format & preserves mip slice.
+        let mut unk_2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            ..Default::default()
+        };
+        unk_2d.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+            MostDetailedMip: 1,
+            MipLevels: 2,
+            PlaneSlice: 0,
+            ResourceMinLODClamp: 0.0,
+        };
+        let filled_unk = fill_late_castable_srv_desc(Some(&unk_2d), Some(real_res), afmt, true)
+            .expect("non-NULL UNKNOWN format must fill alias format");
+        assert_eq!(filled_unk.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+        assert_eq!(filled_unk.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
+        assert_eq!(filled_unk.Anonymous.Texture2D.MostDetailedMip, 1);
+        assert_eq!(filled_unk.Anonymous.Texture2D.MipLevels, 2);
+
+        // 3. Non-NULL TEXTURECUBE with Format == DXGI_FORMAT_UNKNOWN and rewrite_cube=true ->
+        //    fills alias format AND rewrites to TEXTURECUBEARRAY.
+        let mut unk_cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            ..Default::default()
+        };
+        unk_cube.Anonymous.TextureCube = D3D12_TEXCUBE_SRV {
+            MostDetailedMip: 0,
+            MipLevels: 3,
+            ResourceMinLODClamp: 0.0,
+        };
+        let filled_cube = fill_late_castable_srv_desc(Some(&unk_cube), Some(real_res), afmt, true)
+            .expect("non-NULL UNKNOWN cube SRV must fill alias format and rewrite cube");
+        assert_eq!(filled_cube.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+        assert_eq!(filled_cube.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+        assert_eq!(filled_cube.Anonymous.TextureCubeArray.NumCubes, 1);
+        assert_eq!(filled_cube.Anonymous.TextureCubeArray.MipLevels, 3);
+
+        // 4. Concrete format passes through untouched (`None`).
+        let mut concrete = unk_2d;
+        concrete.Format = DXGI_FORMAT_R32_UINT;
+        assert!(fill_late_castable_srv_desc(Some(&concrete), Some(real_res), afmt, true).is_none());
+
+        // 5. End-to-end no-console-slot `dev_create_srv_inner` with non-NULL `DXGI_FORMAT_UNKNOWN`
+        //    on a registered castable alias redirects to `real_res` and fills `R9G9B9E5_SHAREDEXP`.
+        let _guard = super::super::super::vram::register_test_castable_alias(
+            ph_raw,
+            real_raw,
+            &real_desc,
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            0x7654_3200,
+        );
+        let mut orig_vt = [0usize; 25];
+        orig_vt[18] = capture_create_srv as usize;
+        let mut ext_vt = [0usize; 26];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        let mut dev = FakeDev { vt: ext_vt.as_ptr().add(1) };
+        let dev_ptr = &mut dev as *mut FakeDev as *mut c_void;
+
+        SRV_CALLS.lock().unwrap().clear();
+        dev_create_srv_inner(dev_ptr, ph_raw as *mut c_void, &unk_2d, 0x9900, None);
+        let calls = std::mem::take(&mut *SRV_CALLS.lock().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, real_raw, "no-console-slot SRV must redirect to real_res");
+        let sent = calls[0].1.expect("non-NULL desc forwarded");
+        assert_eq!(sent.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+        assert_eq!(sent.Anonymous.Texture2D.MostDetailedMip, 1);
+        assert_eq!(sent.Anonymous.Texture2D.MipLevels, 2);
+    }
+}

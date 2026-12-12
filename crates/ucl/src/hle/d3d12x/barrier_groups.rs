@@ -755,6 +755,11 @@ pub(super) struct BarrierPlan {
     /// True when at least one `#146` `TEXTURE` barrier with `LayoutBefore == UNDEFINED` or UAV
     /// involvement produced no emitted transition/scoped UAV barrier (forces `need_global_uav`).
     pub(super) had_unemitted_undefined_or_uav: bool,
+    /// True when any `#146` `TEXTURE` barrier in this batch had `LayoutBefore == UNDEFINED` or UAV
+    /// involvement (including multi-subresource castables kept by `force_keep_noop` whose true
+    /// per-subresource state may later reconcile to `Skip { need_uav_flush: false }` in `copies.rs`,
+    /// which MUST then fail closed to global `UAV(NULL)` instead of emitting 0 barriers).
+    pub(super) has_undefined_or_uav_texture: bool,
     /// Diagnostic: `#146` call contained only `TEXTURE` barriers with no UAV/write-same-state needs.
     pub(super) tex_only_no_uav: bool,
     /// Diagnostic: `#146` call emitted at least one texture transition touching `UNORDERED_ACCESS`.
@@ -769,6 +774,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         scoped_uav: SmallBuf::new(),
         need_global_uav: true,
         had_unemitted_undefined_or_uav: false,
+        has_undefined_or_uav_texture: false,
         tex_only_no_uav: false,
         has_texture_uav_transition: false,
     };
@@ -871,13 +877,20 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                     {
                         need_global_uav = true;
                     }
+                    let access_has_uav = (ab | aa) & ACCESS_UNORDERED_ACCESS != 0;
+                    if access_has_uav && !layout_is_uav(raw_lb) && !layout_is_uav(la) {
+                        // A non-UAV legacy transition (e.g. RENDER_TARGET -> SHADER_RESOURCE or
+                        // COMMON -> SHADER_RESOURCE) does not carry the UNORDERED_ACCESS state bit
+                        // and cannot guarantee a UAV cache flush; fail closed to global UAV(NULL).
+                        need_global_uav = true;
+                    }
                     let touches_uav_or_common = layout_is_uav(raw_lb)
                         || layout_is_uav(la)
                         || layout_is_common(raw_lb)
                         || layout_is_common(la)
                         || ab == ACCESS_COMMON
                         || aa == ACCESS_COMMON
-                        || (ab | aa) & ACCESS_UNORDERED_ACCESS != 0;
+                        || access_has_uav;
                     if touches_uav_or_common {
                         any_tex_uav_or_common = true;
                     }
@@ -922,6 +935,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             scoped_uav,
             need_global_uav,
             had_unemitted_undefined_or_uav: false,
+            has_undefined_or_uav_texture: false,
             tex_only_no_uav: false,
             has_texture_uav_transition: false,
         };
@@ -1045,6 +1059,9 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             }
         }
     }
+    let has_undefined_or_uav_texture = tex_meta
+        .iter()
+        .any(|m| m.layout_before_undefined || m.uav_involved);
     let has_texture_uav_transition = out.iter().any(|w| (w[5] | w[6]) & UNORDERED_ACCESS != 0);
     let tex_only_no_uav = all_textures_only
         && !need_global_uav
@@ -1056,6 +1073,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         scoped_uav,
         need_global_uav,
         had_unemitted_undefined_or_uav,
+        has_undefined_or_uav_texture,
         tex_only_no_uav,
         has_texture_uav_transition,
     }
