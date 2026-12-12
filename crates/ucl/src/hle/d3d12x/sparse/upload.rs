@@ -758,6 +758,60 @@ pub(super) struct PreparedDirtyCopy {
     pub(super) bytes: usize,
 }
 
+// The CPU sources can be disjoint mirrors, while their *staged* bytes and GPU
+// destination are contiguous. Never span a clean byte, overlap or reorder jobs.
+fn adjacent_dirty_runs(runs: &[(usize, usize)], merge: bool) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut remaining = runs.iter().copied().filter(|&(_, n)| n != 0).peekable();
+    std::iter::from_fn(move || {
+        let (at, mut bytes) = remaining.next()?;
+        if merge {
+            while let Some(&(next, size)) = remaining.peek() {
+                if at.checked_add(bytes) != Some(next) || next.checked_add(size).is_none() {
+                    break;
+                }
+                bytes += size;
+                remaining.next();
+            }
+        }
+        Some((at, bytes))
+    })
+}
+
+fn merge_dirty_uploads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("UCL_SPARSE_MERGE_COPIES").is_ok_and(|s| s.trim() == "0"))
+}
+
+fn push_staging_parts(
+    jobs: &mut Vec<UploadCopyJob>, at: usize, copy: PreparedDirtyCopy,
+    mut span: impl FnMut(usize, usize) -> (usize, usize),
+) {
+    let mut done = 0;
+    while done < copy.bytes {
+        let remaining = copy.bytes - done;
+        let (src, n) = span(at + done, remaining);
+        assert!(n > 0 && n <= remaining);
+        jobs.push(UploadCopyJob { at: at + done, src, off: copy.staging_offset + done, n });
+        done += n;
+    }
+}
+
+#[test]
+fn adjacent_uploads_keep_mirror_sources_and_respect_holes_windows_and_wrap() {
+    let runs = [(0, 4096), (4096, 4096), (8192, 0), (12288, 4096), (12288, 64)];
+    assert_eq!(adjacent_dirty_runs(&runs, true).collect::<Vec<_>>(),
+        [(0, 8192), (12288, 4096), (12288, 64)]);
+    assert_eq!(adjacent_dirty_runs(&runs, false).count(), 4);
+    let full = prepare_dirty_copy(0, 8192, 0, 16384, 0, 32768);
+    let mut jobs = Vec::new();
+    push_staging_parts(&mut jobs, 0, full, |at, n| (if at == 0 { 0x30000 } else { 0x70000 }, n.min(4096)));
+    assert_eq!(jobs.iter().map(|j| (j.at, j.src, j.off, j.n)).collect::<Vec<_>>(),
+        [(0, 0x30000, 0, 4096), (4096, 0x70000, 4096, 4096)]);
+    assert_eq!(prepare_dirty_copy(0, 8192, 0, 4096, 0, 32768).bytes, 4096);
+    assert_eq!(prepare_dirty_copy(0, 8192, 0, 16384, 28672, 32768).bytes, 4096);
+    assert_eq!(adjacent_dirty_runs(&[(usize::MAX - 3, 3), (usize::MAX, 1)], true).count(), 2);
+}
+
 /// Bound one dirty copy to both its sparse window and its contiguous staging-ring allocation.
 /// Keeping this arithmetic pure lets planning and recording use exactly the same split points.
 pub(super) fn prepare_dirty_copy(
@@ -1591,7 +1645,8 @@ impl State {
         };
         let UploadScratch { single, jobs, uavs, copy_hash, .. } = scratch;
         let rem: &[(usize, usize)] = if scattered { &single[..] } else { runs };
-        for &(a, n) in rem {
+        let merge = merge_dirty_uploads();
+        for (a, n) in adjacent_dirty_runs(rem, merge) {
             let mut done = 0usize;
             while done < n {
                 let cur = a + done;
@@ -1618,7 +1673,8 @@ impl State {
                 let b = self.windows[wi].0;
                 let win_len = self.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
                 let to_win_end = (b + win_len) - cur;
-                let (src, len) = self.cpu_span_cached(cur, (n - done).min(to_win_end), &mut last_cpu_tile);
+                let want = (n - done).min(to_win_end);
+                let len = if merge { want } else { self.cpu_span_cached(cur, want, &mut last_cpu_tile).1 };
                 let copy = prepare_dirty_copy(cur, len, b, win_len, self.ring_write, STAGING);
                 if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, jobs, copy_hash) {
                     return step;
@@ -1640,7 +1696,7 @@ impl State {
                     uavs.swap_remove(k);
                     self.slots[slot_idx].list.ResourceBarrier(&[uav_to_copy(&self.windows[wi].1)]);
                 }
-                jobs.push(UploadCopyJob { at: cur, src, off: copy.staging_offset, n: copy.bytes });
+                push_staging_parts(jobs, cur, copy, |at, n| self.cpu_span_cached(at, n, &mut last_cpu_tile));
                 let staging_res = &self.staging.as_ref().unwrap().0;
                 self.slots[slot_idx].list.CopyBufferRegion(
                     &self.windows[wi].1,

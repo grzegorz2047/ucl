@@ -1141,6 +1141,18 @@ fn tracked_srvs_by_resource_candidates_match_full_scan() {
     assert_eq!(indexed.len(), 4);
 
     tracked.mark_done_pairs_for_resources(&targets, &mut done);
+    assert!(tracked.pending_generation_targets(&targets, &done).is_empty());
+    // Same resource and slot, newer descriptor. The old write cannot acknowledge it.
+    let replaced = srv_slot(1, 0);
+    let mut raced = TrackedSrvs::default();
+    raced.write(replaced, Some(tracked_entry(res_single, 0x10)));
+    let old = raced.collect_candidates_for_resources(&targets, &HashSet::new()).into_iter().collect();
+    raced.write(replaced, Some(tracked_entry(res_single, 0x10)));
+    assert_eq!(raced.pending_generation_targets(&targets, &old), vec![(res_single, now)]);
+    let new = raced.collect_candidates_for_resources(&targets, &old).into_iter().collect();
+    assert!(raced.pending_generation_targets(&targets, &new).is_empty());
+    raced.write(replaced, Some(tracked_entry(0xBB01, 0x20)));
+    assert!(raced.pending_generation_targets(&targets, &old).is_empty());
     assert!(tracked.collect_candidates_for_resources(&targets, &done).is_empty());
 
     // Rewriting one slot of `res_multi` advances its generation so only that updated slot returns.

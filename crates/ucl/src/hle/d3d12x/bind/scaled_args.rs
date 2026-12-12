@@ -38,12 +38,25 @@ void main(uint tid : SV_DispatchThreadID) {
     }
     uint total_cap = cap != 0u && slices > 0xFFFFFFFDu / cap ? 0xFFFFFFFDu : cap * slices;
     uint n0 = min(raw_n, cap);
-    uint fb_slot = io.Load(36);
+    uint fb_word = io.Load(36);
+    uint fb_slot = fb_word & 65535u;
+    uint stats_word = fb_word >> 16;
     if (fb_slot != 0u) {
         bool over = raw_n > total_cap;
         uint wave_over = WaveActiveCountBits(over);
         uint wave_excess = WaveActiveSum(over ? raw_n - total_cap : 0u);
         uint wave_max = WaveActiveMax(raw_n + 1u);
+        // Count output command slots, including the inactive tail. No CPU readback
+        // beyond the existing feedback copy and no additional atomics unless enabled.
+        if (stats_word != 0u && slices > 1u) {
+            uint used = (raw_n == 0u || cap == 0u) ? 0u : min(slices, 1u + (raw_n - 1u) / max(1u, cap));
+            uint planned = WaveActiveSum(slices);
+            uint active = WaveActiveSum(used);
+            if (WaveIsFirstLane()) {
+                fb.InterlockedAdd(stats_word * 4u, planned);
+                fb.InterlockedAdd((stats_word + 1u) * 4u, active);
+            }
+        }
         if (WaveIsFirstLane()) {
             uint prev;
             if (wave_over != 0u) {
@@ -520,7 +533,8 @@ pub(super) unsafe fn prepare_scaled_args_sliced(
     let draws = if vertices != 0 { max as u64 * DRAW_COMMAND_BYTES } else { 0 };
     let dst_bytes = commands.saturating_mul(2).saturating_mul(slices as u64).saturating_add(draws);
     let (dst, dst_off, scratch_id) = scratch_args_with_id(this, &dev, dst_bytes)?;
-    let const_words = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot, vertices, slices];
+    let word = feedback_word(fb_slot, slices, slices > 1 && slice_stats_enabled());
+    let const_words = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, word, vertices, slices];
     let mut consts = [0u8; 12 * 4];
     for (k, w) in const_words.into_iter().enumerate() {
         consts[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());

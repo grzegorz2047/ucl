@@ -257,6 +257,7 @@ pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, pl
     crate::hle::thread_priority::boost_title_record_thread();
     super::barrier_stats::note_present_thread();
     let present_span = super::barrier_stats::begin_present_span();
+    super::bind::sample_scratch_pressure();
     // (`UCL_LOOK_STATS=2`: a frame's time on the thread that submits, added up)
     let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::Present));
     if plane_count == 0 || planes.is_null() || !crate::gpu::shader::readable(planes as usize, 0x18) {

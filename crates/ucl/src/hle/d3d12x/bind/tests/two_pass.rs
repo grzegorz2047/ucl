@@ -1285,11 +1285,22 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
 /// (Heap windows are opt-in: run with `UCL_HEAP_WINDOWS=1`, else skipped.)
 #[test]
 fn two_pass_binds_set_the_shared_view_heap() {
-    use crate::gpu::recomp::runner::skip_test;
+    use crate::gpu::recomp::runner::{child_skip, run_child_test, skip_test};
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     if !crate::gpu::recomp::pso::heap_windows() {
         skip_test("no heap windows (opt-in: UCL_HEAP_WINDOWS=1)");
+        return;
+    }
+    // set_window_views publishes a process-wide heap owned by this test's
+    // device. A later real backend must never reuse it on a different device.
+    const CHILD: &str = "UCL_TEST_TWO_PASS_VIEW_HEAP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        run_child_test(
+            "hle::d3d12x::bind::tests::two_pass::two_pass_binds_set_the_shared_view_heap",
+            CHILD,
+            "two-pass binds on a private D3D12 device",
+        );
         return;
     }
     #[repr(C)]
@@ -1304,8 +1315,7 @@ fn two_pass_binds_set_the_shared_view_heap() {
     unsafe {
         let mut dev: Option<ID3D12Device> = None;
         if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
-            skip_test("no GPU");
-            return;
+            child_skip("no GPU");
         }
         let dev = dev.unwrap();
         // the shared heap with a window view, unless the backend made it already
@@ -1324,8 +1334,7 @@ fn two_pass_binds_set_the_shared_view_heap() {
         dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut window).unwrap();
         let window = window.unwrap();
         if super::super::super::console_heap::global_heap().is_none() && !super::super::super::console_heap::set_window_views(&dev, &[(window.as_raw() as usize, 1 << 16)]) {
-            skip_test("no shared heap");
-            return;
+            child_skip("no shared heap");
         }
         let g = super::super::super::console_heap::global_heap().unwrap().as_raw() as usize;
         let mut orig_vt = [0usize; 64];

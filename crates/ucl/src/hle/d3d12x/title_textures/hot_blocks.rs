@@ -460,6 +460,25 @@ pub(super) fn group_runs_by_alloc(
     groups
 }
 
+// Only change the amount of cold space bridged by a scan. Never demote a hot
+// page, cross an allocation, disable the cold walker or shorten its TTL.
+fn density_gap(cap: usize, active: usize, known: usize, adaptive: bool) -> usize {
+    if !adaptive || known == 0 || active == 0 || active >= known {
+        return cap;
+    }
+    let divisor = if active <= known / 8 { 8 }
+        else if active <= known / 4 { 4 }
+        else if active <= known / 2 { 2 }
+        else { 1 };
+    cap / divisor
+}
+
+fn adaptive_watch_gap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_WATCH_ADAPTIVE_GAP").is_ok_and(|s| s.trim() == "1")
+        && std::env::var_os("UCL_WATCH_GAP_MB").is_none())
+}
+
 /// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
 /// write-watch call covers one allocation), how many blocks are hot, and contiguous per-allocation
 /// index groups over `runs` for contention-free parallel `GetWriteWatch` dispatch.
@@ -473,6 +492,7 @@ pub(super) fn hot_runs_with_groups_at(
     let keep_frames = hot_frames();
     let max_keep = max_hot_for(keep);
     let gap = hot_gap();
+    let adaptive = adaptive_watch_gap();
     {
         let mut g = HOT.lock().unwrap();
         if let Some(h) = g.as_mut() {
@@ -480,6 +500,7 @@ pub(super) fn hot_runs_with_groups_at(
                 && h.ranges.as_ref().is_some_and(|r| Arc::ptr_eq(r, ranges))
             {
                 let allocs = std::mem::take(&mut h.alloc_regions);
+                let gap = density_gap(gap, h.hot.len(), h.known.len(), adaptive);
                 let (runs, hot_now) = hot_runs_in_allocs_framed(
                     h,
                     ranges,
@@ -814,6 +835,51 @@ pub(super) fn keep_hot(pages: &[usize], now: std::time::Instant) {
 #[cfg(test)]
 mod hot_alloc_coalesce_tests {
     use super::*;
+
+    #[test]
+    fn refresh_gap_replay_preserves_all_hot_bytes_and_reports_scan_cost() {
+        use std::time::{Duration, Instant};
+        let cap = 8 << 20;
+        assert_eq!(density_gap(cap, 1, 16, false), cap);
+        assert_eq!(density_gap(cap, 16, 16, true), cap);
+        assert_eq!(density_gap(0, 1, 16, true), 0);
+        assert_eq!(density_gap(cap, 1, 0, true), cap);
+        let step = (4usize << 20).max(HOT_BLOCK * 2);
+        let base = 1usize << 30;
+        let half = step * 64;
+        let allocs = [(base, half), (base + half, half)];
+        let ranges = Arc::new(allocs.to_vec());
+        let t = Instant::now();
+        let keep = Duration::from_secs(2);
+        let mut h = HotBlocks::default();
+        let _ = hot_runs_in_allocs(&mut h, &ranges, &allocs, t, keep, cap);
+        h.hot.retain(|b, _| (*b - base) % step == 0);
+        let snapshot = h.hot.keys().copied().collect::<Vec<_>>();
+        let mut volumes = Vec::new();
+        for enabled in [false, true] {
+            let gap = density_gap(cap, h.hot.len(), h.known.len(), enabled);
+            let start = Instant::now();
+            let mut size = 0;
+            let mut calls = 0;
+            for _ in 0..64 {
+                let (runs, _) = hot_runs_in_allocs(&mut h, &ranges, &allocs, t, keep, gap);
+                size = runs.iter().map(|r| r.1).sum::<usize>();
+                calls = runs.len();
+                std::hint::black_box(&runs);
+            }
+            let elapsed = start.elapsed();
+            let (runs, _) = hot_runs_in_allocs(&mut h, &ranges, &allocs, t, keep, gap);
+            assert_eq!(snapshot.len(), 128);
+            assert!(snapshot.iter().all(|b| runs.iter().any(|&(p,n)| p <= *b && p+n >= *b+HOT_BLOCK)));
+            assert!(runs.iter().all(|&(p,n)| same_alloc(&allocs, p, p+n)));
+            eprintln!("refresh planner adaptive={enabled} gap={gap} bytes={size} calls={calls} plans=64 us={}", elapsed.as_micros());
+            volumes.push(size);
+        }
+        assert!(volumes[1] <= volumes[0]);
+        if HOT_BLOCK <= 512 * 1024 {
+            assert!(volumes[1] < volumes[0]);
+        }
+    }
 
     #[test]
     fn same_alloc_strictly_respects_allocation_boundaries() {

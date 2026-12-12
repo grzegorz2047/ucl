@@ -276,7 +276,7 @@ pub(in crate::hle::d3d12x) fn release_allocator_res(allocator: usize) {
     let bufs = ALLOC_RES.lock().unwrap().as_mut().and_then(|m| m.remove(&allocator));
     let bufs: Vec<_> = bufs.into_iter().flatten().chain(aged).collect();
     if bufs.is_empty() {
-        let idle = effective_free_res_idle(super::super::vram::hard_reclaim_active());
+        let idle = effective_free_res_idle(two_pass_vram_pressured());
         let gone = free_res().take_idle(std::time::Instant::now(), idle);
         let_go_tagged(gone, "allocator reset: idle");
     } else {
@@ -311,7 +311,7 @@ pub(in crate::hle::d3d12x) fn drain_free_res() -> u64 {
 /// A buffer of `FREE_RES` on the device `dev` of `min..=max` bytes, for a recording to take.
 pub(super) fn take_free(dev: usize, min: u64, max: u64) -> Option<TwoPassBuf> {
     reclaim_fenced();
-    let idle = effective_free_res_idle(super::super::vram::hard_reclaim_active());
+    let idle = effective_free_res_idle(two_pass_vram_pressured());
     let (gone, picked) = {
         let mut free = free_res();
         (free.take_idle(std::time::Instant::now(), idle), free.take(dev, min, max))

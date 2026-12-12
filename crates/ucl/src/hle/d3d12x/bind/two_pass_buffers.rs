@@ -46,9 +46,43 @@ pub(super) fn keep_from(env: Option<&str>) -> u64 {
     parse_keep_override(env).unwrap_or(0)
 }
 
+// Only completed, idle buffers are affected. Read host counters before taking
+// any pool lock and never call the memory tracker from an allocation hot path.
+static SCRATCH_PRESSURE: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::hle::d3d12x) fn sample_scratch_pressure() {
+    use super::super::{governor, vram};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("UCL_ADAPTIVE_SCRATCH").is_ok_and(|s| s.trim() == "1")) {
+        return;
+    }
+    let level = governor::level();
+    let pressure = if level >= governor::Level::Hard || vram::hard_reclaim_active()
+        || vram::local_over_budget_active() || vram::hard_total_pressure_active() || vram::host_phys_low()
+    {
+        2
+    } else if level >= governor::Level::Soft || vram::non_local_headroom_low() {
+        1
+    } else {
+        0
+    };
+    if SCRATCH_PRESSURE.swap(pressure, Ordering::Relaxed) != pressure {
+        crate::xlog_info!("D3D12.X: idle two-pass scratch pressure={pressure}");
+    }
+}
+
+fn idle_policy(cap: u64, keep: u64, pressure: u64) -> (u64, u64) {
+    match pressure {
+        0 => (cap, keep),
+        1 => (cap.min(256 << 20), keep.min(8)),
+        _ => (cap.min(64 << 20), 0),
+    }
+}
+
 #[inline]
-fn two_pass_vram_pressured() -> bool {
+pub(super) fn two_pass_vram_pressured() -> bool {
     super::super::vram::hard_reclaim_active() || super::super::vram::local_over_budget_active()
+        || SCRATCH_PRESSURE.load(Ordering::Relaxed) >= 2
 }
 
 /// Effective present-retention count for `FREE_RES`: drops immediately to `0` under VRAM pressure
@@ -79,7 +113,8 @@ pub(super) fn free_res() -> std::sync::MutexGuard<'static, FreePool<TwoPassBuf>>
     let (presents, boundaries) = super::super::present::counters();
     let active_presenting = boundaries > 0 || presents >= 4;
     free.presents = presents.max(boundaries);
-    free.keep = effective_two_pass_keep(two_pass_keep_override(), active_presenting, two_pass_vram_pressured());
+    let keep = effective_two_pass_keep(two_pass_keep_override(), active_presenting, two_pass_vram_pressured());
+    free.keep = idle_policy(FREE_RES_CAP, keep, SCRATCH_PRESSURE.load(Ordering::Relaxed)).1;
     free
 }
 
@@ -586,7 +621,7 @@ pub(super) fn add_free_bufs(bufs: Vec<TwoPassBuf>) -> Vec<TwoPassBuf> {
     tests::BEFORE_FREE.with_borrow(|f| if let Some(f) = f { f() });
     let free_cap = two_pass_cap().min(FREE_RES_CAP);
     let mut free = free_res();
-    free.cap = free_cap;
+    free.cap = idle_policy(free_cap, 0, SCRATCH_PRESSURE.load(Ordering::Relaxed)).0;
     let now = std::time::Instant::now();
     let idle = effective_free_res_idle(two_pass_vram_pressured());
     let mut gone = free.take_idle(now, idle);
@@ -600,6 +635,21 @@ pub(super) fn add_free_bufs(bufs: Vec<TwoPassBuf>) -> Vec<TwoPassBuf> {
 mod healthy_reuse_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn adaptive_scratch_cannot_raise_a_cap_or_retain_inflight_work() {
+        let mb = 1u64 << 20;
+        assert_eq!(idle_policy(1024 * mb, 240, 0), (1024 * mb, 240));
+        assert_eq!(idle_policy(1024 * mb, 240, 1), (256 * mb, 8));
+        assert_eq!(idle_policy(1024 * mb, 240, 2), (64 * mb, 0));
+        assert_eq!(idle_policy(16 * mb, 1, 1), (16 * mb, 1));
+        let mut pool = FreePool::new(1024 * mb);
+        let now = Instant::now();
+        assert!(pool.put(now, 128 * mb, 1, 1usize).is_empty());
+        pool.cap = idle_policy(1024 * mb, 240, 2).0;
+        assert_eq!(pool.put(now, 32 * mb, 1, 2), vec![1]);
+        assert_eq!(pool.take(1, 32 * mb, 32 * mb), Some(2));
+    }
 
     #[test]
     fn healthy_two_pass_keep_extends_reuse_and_drops_to_zero_under_vram_pressure() {

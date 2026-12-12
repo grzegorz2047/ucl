@@ -343,6 +343,8 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
     super::super::title_list::push_segments(wrapper, &mut segs);
     let Some(&first) = segs.first() else { return };
     let mut prefix = ProducerPrefix::default();
+    let trace = super::super::bind::producer_links::enabled();
+    let mut inputs = super::super::bind::producer_links::Reads::default();
     segs.retain(|&seg| {
         if seg == first {
             return true;
@@ -353,6 +355,9 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
         // Never nest the list and bind locks. Most recordings have no deferred work.
         let reads = prefix.deferred != 0
             && reader.unwrap_or_else(|| super::super::bind::reads_indirect(seg));
+        if trace && reads {
+            inputs.collect(seg, prefix.deferred);
+        }
         prefix.visit(reader.is_some(), reads);
         reader.is_some()
     });
@@ -421,6 +426,9 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
             }
         }
         let built = super::super::pso_async::has_real(super::super::bind::bound_pso(seg));
+        if trace && index < prefix.before_read {
+            inputs.report(seg, index, built);
+        }
         super::super::pso_async::note_put_off(if built { super::super::pso_async::PutOff::Recorded } else { super::super::pso_async::PutOff::Skipped });
         super::super::bind::flush_two_pass(seg, super::super::bind::RunEnd::Segment);
         super::super::gpu_times::before_close(seg);
