@@ -370,6 +370,18 @@ pub(super) fn has_global_store_and_load(insts: &[crate::gpu::rdna2::Decoded]) ->
     insts.iter().any(is_global_store_or_atomic) && insts.iter().any(is_global_load_or_atomic)
 }
 
+/// True when `d` is a zero-count global/vector memory wait (`s_waitcnt vmcnt(0)`,
+/// `s_waitcnt_vmcnt 0`, or `s_waitcnt_vscnt 0`) that orders prior global writes
+/// across split-wave64 halves under `UCL_X64_LDS_MASK_DEMAND=1`.
+pub(super) fn is_zero_global_waitcnt(d: &crate::gpu::rdna2::Decoded) -> bool {
+    let simm16 = crate::gpu::rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(0);
+    match d.inst.name {
+        "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT" => (simm16 & 0x3F) == 0,
+        "S_WAITCNT" => ((simm16 & 0xF) | ((simm16 >> 10) & 0x30)) == 0,
+        _ => false,
+    }
+}
+
 impl Lw {
     /// The halves met (an exchange, a group barrier): each has made its LDS/global writes so far.
     pub fn lds_met(&mut self) {
@@ -399,17 +411,11 @@ impl Lw {
     /// Split form (`UCL_X64_LDS_MASK_DEMAND=1`): synchronize both halves with a global UAV fence
     /// on zero-count `s_waitcnt*` whenever a global store/atomic occurred since the last meet,
     /// preserving intra-wave64 `store -> s_waitcnt -> load` visibility across split halves.
-    pub fn global_waitcnt_order(&mut self, d: &crate::gpu::rdna2::Decoded, name: &str) -> super::lower::LResult<()> {
+    pub fn global_waitcnt_order(&mut self, d: &crate::gpu::rdna2::Decoded, _name: &str) -> super::lower::LResult<()> {
         if !self.track_global_order || self.local_masks || matches!(self.partner, Partner::Missing) {
             return Ok(());
         }
-        let simm16 = crate::gpu::rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(0);
-        let is_zero_wait = match name {
-            "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" => (simm16 & 0x3F) == 0,
-            "s_waitcnt" => ((simm16 & 0xF) | ((simm16 >> 10) & 0x30)) == 0,
-            _ => false,
-        };
-        if !is_zero_wait {
+        if !is_zero_global_waitcnt(d) {
             return Ok(());
         }
         let w = self.rd(VAR_XLW);

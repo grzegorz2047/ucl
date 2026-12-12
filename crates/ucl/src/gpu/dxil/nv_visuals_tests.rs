@@ -528,8 +528,9 @@ fn exact_rcp_emits_double_precision_div_only_when_feeding_round() {
         kernel::translate(&fast_prog, ko).expect("unrelated rcp")
     };
 
-    // Rounding-fed v_rcp_f32 with feature ON uses pure FP32 `fdiv` + 1 guarded `FMad` Newton-Raphson
-    // step — NEVER `Feature::Doubles` / `Feature::DoubleExtensions` / `fpext` / `fptrunc`!
+    // Rounding-fed v_rcp_f32 with feature ON uses pure FP32 Dekker bitwise-split NR —
+    // NEVER `Feature::Doubles` / `Feature::DoubleExtensions` / `fpext` / `fptrunc` / `FMad`,
+    // and preserves `Feature::DisableMathRefactoring` when combined with legacy ops!
     let bc_exact = bitcode_root(&exact_on);
     let flags_exact = sfi0_flags(&exact_on);
     assert_eq!(flags_exact & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
@@ -540,16 +541,38 @@ fn exact_rcp_emits_double_precision_div_only_when_feeding_round() {
     maybe_validate(&exact_on);
     if crate::gpu::recomp::dxc::create_instance().is_some() {
         let dis = validate::disassemble(&exact_on).expect("disasm exact_on");
-        assert_eq!(
-            dis.matches("@dx.op.tertiary.f32(i32 46,").count(),
-            2,
-            "exact_rcp_f32 must emit 2 FP32 FMads for the guarded NR step:\n{dis}"
-        );
-        assert!(dis.contains("8388608") && dis.contains("2122317824"), "exact_rcp_f32 must guard 0x00800000..=0x7E800000:\n{dis}");
+        assert_eq!(dis.matches("@dx.op.tertiary.f32(i32 46,").count(), 0, "exact_rcp_f32 must not emit FMad:\n{dis}");
+        assert_eq!(dis.matches(", -4096").count(), 2, "exact_rcp_f32 must split x and r with & 0xFFFF_F000:\n{dis}");
+        assert!(dis.contains("201326592") && dis.contains("1920991232"), "exact_rcp_f32 must guard 0x0C000000..=0x72800000:\n{dis}");
         let dis_off = validate::disassemble(&exact_off).expect("disasm exact_off");
-        assert_eq!(dis_off.matches("@dx.op.tertiary.f32(i32 46,").count(), 0, "exact_rcp off must stay plain fdiv:\n{dis_off}");
+        assert_eq!(dis_off.matches(", -4096").count(), 0, "exact_rcp off must stay plain fdiv:\n{dis_off}");
         let dis_fast = validate::disassemble(&unrelated_on).expect("disasm unrelated_on");
-        assert_eq!(dis_fast.matches("@dx.op.tertiary.f32(i32 46,").count(), 0, "unrelated rcp must stay plain fdiv:\n{dis_fast}");
+        assert_eq!(dis_fast.matches(", -4096").count(), 0, "unrelated rcp must stay plain fdiv:\n{dis_fast}");
+
+        // Combining V_MAD_F32 (`mad_nf`, which requires DisableMathRefactoring) + exact_rcp_f32
+        // MUST preserve DisableMathRefactoring (entry-point metadata flag bit 1).
+        let legacy_rcp = prog(&[
+            ("V_MAD_F32", "ENC_VOP3", &[("VDST", 3), ("SRC0", V + 4), ("SRC1", V + 5), ("SRC2", V + 6)], None),
+            ("V_RCP_F32", "ENC_VOP1", &[("VDST", 1), ("SRC0", V)], None),
+            ("V_FLOOR_F32", "ENC_VOP1", &[("VDST", 2), ("SRC0", V + 1)], None),
+        ]);
+        let legacy_dxil = {
+            let _g = OverrideGuard::set(&EXACT_RCP_OVERRIDE, Some(true));
+            kernel::translate(&legacy_rcp, ko).expect("translate legacy+exact_rcp")
+        };
+        validate::validate(&legacy_dxil).expect("validate legacy+exact_rcp");
+        let legacy_dis = validate::disassemble(&legacy_dxil).expect("disasm legacy+exact_rcp");
+        let entry_flags: u64 = legacy_dis
+            .lines()
+            .find_map(|l| l.split("!{i32 0, i64 ").nth(1))
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("missing entry-point flags metadata:\n{legacy_dis}"));
+        assert_ne!(
+            entry_flags & (1 << 1),
+            0,
+            "exact_rcp_f32 must not clear Feature::DisableMathRefactoring (bit 1, flags={entry_flags:#x}):\n{legacy_dis}"
+        );
     }
 
     // Kill switch OFF keeps fast f32 reciprocal (no double flags or casts).
@@ -650,21 +673,24 @@ fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
     assert_eq!(sfi0_flags(&spec_dxil) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
     validate::validate(&spec_dxil).expect("validate exact_rcp specials");
 
-    let specials: [f32; 14] = [
+    let specials: [f32; 17] = [
         0.0,
         -0.0,
         f32::INFINITY,
         f32::NEG_INFINITY,
         f32::NAN,
-        f32::MIN_POSITIVE,
-        -f32::MIN_POSITIVE,
+        f32::MIN_POSITIVE,            // 2^-126
+        -f32::MIN_POSITIVE,           // -2^-126
         f32::MAX,
         -f32::MAX,
         1e-40_f32,
         -1e-40_f32,
-        f32::from_bits(0x7E80_0000), // 2^126 (upper guard boundary, 1/x = MIN_POSITIVE)
-        f32::from_bits(0x7E80_0001), // 2^126 + 1 ULP (just outside guard)
-        f32::from_bits(0x007F_FFFF), // max positive subnormal
+        f32::from_bits(0x7E80_0000),  // 2^126 (1/x = MIN_POSITIVE)
+        f32::from_bits(0x7E80_0001),  // 2^126 + 1 ULP
+        f32::from_bits(0x007F_FFFF),  // max positive subnormal
+        f32::from_bits(0x7E00_0000),  // 2^125 (1/x = 2^-125)
+        f32::from_bits(0x72C0_0000),  // 1.5 * 2^102 (near upper Dekker band)
+        f32::from_bits(0x0C40_0000),  // 1.5 * 2^-103 (near lower Dekker band)
     ];
     let mut st = runner::KernelState::default();
     for (i, &x) in specials.iter().enumerate() {
@@ -686,4 +712,7 @@ fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
     assert!(got(11).to_bits().abs_diff(f32::MIN_POSITIVE.to_bits()) <= 1, "2^126 -> MIN_POSITIVE: got={}", got(11));
     assert!(!got(12).is_nan() && got(12) >= 0.0 && got(12) <= f32::MIN_POSITIVE, "2^126 + 1 ULP: got={}", got(12));
     assert!(!got(13).is_nan() && (got(13).is_infinite() && got(13).is_sign_positive() || got(13) > 1e37), "max subnormal: got={}", got(13));
+    assert_eq!(got(14).to_bits(), f32::from_bits(0x0100_0000).to_bits(), "2^125 -> 2^-125");
+    assert!(got(15).to_bits().abs_diff((1.0f32 / specials[15]).to_bits()) <= 1, "1.5 * 2^102: got={}", got(15));
+    assert!(got(16).to_bits().abs_diff((1.0f32 / specials[16]).to_bits()) <= 1, "1.5 * 2^-103: got={}", got(16));
 }

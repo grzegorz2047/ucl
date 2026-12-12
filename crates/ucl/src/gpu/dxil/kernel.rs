@@ -1062,7 +1062,7 @@ impl Lw {
             cur_mem_coherent: true,
             native_16bit_store: uses_native_16bit_store(entry, crate::gpu::recomp::emit::native_16bit_store_wanted()),
             uniform_mem_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted()),
-            ps_lane_to_sgpr: matches!(entry, Entry::Pixel(_))
+            gfx_sgpr_divergent: matches!(entry, Entry::Pixel(_))
                 && insts.iter().any(|d| matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32")),
             cur_win_uniform: false,
             heap_flat: reads_heap_flat(entry, heap_mem.is_some(), o.mem_windows),
@@ -1193,6 +1193,9 @@ impl Lw {
         }
         if matches!(entry, Entry::Pixel(_)) && !split {
             lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
+            if lw.ps_masks.values().any(|&f| f == crate::gpu::recomp::ps_masks::Form::Local) {
+                lw.gfx_sgpr_divergent = true;
+            }
         }
         // (before the storage: the spin exchange has its own slots and counters)
         if pure_lane_split {
@@ -1788,9 +1791,7 @@ fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value) 
         }).expect("mesh prim preclear tail");
     }
 
-    let hw_lanes: u32 = if lw.wave64 && !lw.split { 64 } else { 32 };
-    let cross_lane = ms.threads > 1 && (vec_quads > 0 || (tail > 0 && vec_end < ms.threads));
-    if ms.threads > hw_lanes || cross_lane {
+    if ms.threads > 1 {
         lw.s.barrier(super::ops::barrier::ALL_SYNC);
     }
 }

@@ -1068,6 +1068,10 @@ mod translated {
             Stage::Vertex | Stage::Pixel => Backend::current() == Backend::DirectAll,
             _ => Backend::current() != Backend::Hlsl,
         };
+        effective_identity_for(ident, blob, stage, direct)
+    }
+
+    pub(super) fn effective_identity_for(ident: u64, blob: &[u8], stage: Stage, direct: bool) -> u64 {
         let hw_16 = match stage {
             Stage::Vertex => Some(4),
             Stage::Pixel => Some(5),
@@ -1129,7 +1133,8 @@ mod translated {
             return translate().map(|(c, _)| c);
         }
         let ident = effective_identity(ident, blob, stage);
-        let rerouted = rerouted_identity(ident, direct);
+        let rerouted_direct = effective_identity_for(direct, blob, stage, true);
+        let rerouted = rerouted_identity(ident, rerouted_direct);
         for id in [ident, rerouted] {
             if let Some(c) = load_in(&file_for(dir, id, blob, stage, sampler_base, windows, split, rt32_mask), id, blob) {
                 super::dxc::note_memory_hit();

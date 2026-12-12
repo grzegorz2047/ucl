@@ -639,7 +639,7 @@ fn mimg_vgpr_uses(d: &Decoded) -> (Vec<u64>, Vec<u64>) {
     let sampling = base.starts_with("sample") || base.starts_with("gather4");
     let rest = base.trim_start_matches("sample").trim_start_matches("gather4");
     let mods: Vec<&str> = if sampling { rest.split('_').filter(|x| !x.is_empty()).collect() } else { Vec::new() };
-    let (has_cl, has_o) = (mods.contains(&"cl"), mods.contains(&"o"));
+    let (has_cl, has_o, has_g16) = (mods.contains(&"cl"), mods.contains(&"o"), mods.contains(&"g16"));
     let (has_b, has_c, has_d, has_l) = (
         mods.contains(&"b"),
         mods.contains(&"c"),
@@ -653,7 +653,12 @@ fn mimg_vgpr_uses(d: &Decoded) -> (Vec<u64>, Vec<u64>) {
         if has_o { shape.push((32, true)); }
         if has_b { shape.push((h, !a16)); }
         if has_c { shape.push((32, true)); }
-        for _ in 0..2 * grad_n { shape.push((32, true)); }
+        if has_g16 {
+            for k in 0..grad_n { shape.push((16, k == 0)); }
+            for k in 0..grad_n { shape.push((16, k == 0)); }
+        } else {
+            for _ in 0..2 * grad_n { shape.push((32, true)); }
+        }
         for k in 0..body { shape.push((h, !a16 || (grad_n != 0 && k == 0))); }
         if has_l { shape.push((h, !a16)); }
         if has_cl { shape.push((h, !a16)); }
@@ -1661,5 +1666,33 @@ mod tests {
         }
         assert!(total > 2500 && modified > 250, "the SDWA tests are not all there: {total} lines, {modified} with source or output modifiers");
         assert!(wrong.is_empty(), "{} of {total} SDWA lines differ from LLVM's, the first: {:?}", wrong.len(), &wrong[..wrong.len().min(8)]);
+    }
+
+    #[test]
+    fn mimg_vgpr_uses_matches_address_dwords_for_g16() {
+        for op in ["IMAGE_SAMPLE_D_G16", "IMAGE_SAMPLE_C_D_G16", "IMAGE_SAMPLE_CD_O_G16"] {
+            for dim in 0u64..6 {
+                for a16 in [0u64, 1u64] {
+                    let bytes = encode(
+                        op,
+                        "ENC_MIMG",
+                        &[("VDATA", 20), ("VADDR", 4), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", dim), ("A16", a16)],
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("encode {op} dim={dim} a16={a16}: {e}"));
+                    let d = decode(&bytes, 0).expect("decode");
+                    let (reads, writes) = vgpr_uses(&d);
+                    let want = mimg_address_dwords(op, dim as usize, a16 == 1) as usize;
+                    assert_eq!(
+                        reads.len(),
+                        want,
+                        "{op} dim={dim} a16={a16}: vgpr_uses read count {} != mimg_address_dwords {want} ({reads:?})",
+                        reads.len()
+                    );
+                    assert_eq!(reads, (4..4 + want as u64).collect::<Vec<_>>());
+                    assert_eq!(writes, vec![20, 21, 22, 23]);
+                }
+            }
+        }
     }
 }

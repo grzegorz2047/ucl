@@ -341,9 +341,9 @@ pub struct Lw {
     /// wave-uniform heap memory-window and image/sampler handles as uniform (`nonuniform = false`),
     /// and share one block-local handle across `st_part`'s AND+OR pair.
     pub uniform_mem_handles: bool,
-    /// Pixel shader contains a lane-to-SGPR read (`V_READFIRSTLANE_B32` / `V_READLANE_B32`)
-    /// whose helper-lane emulation can produce wave-divergent SGPR values.
-    pub ps_lane_to_sgpr: bool,
+    /// Graphics shader may hold wave-divergent SGPR values (Pixel shader with
+    /// `V_READFIRSTLANE_B32`/`V_READLANE_B32` or `ps_masks` `Form::Local`).
+    pub gfx_sgpr_divergent: bool,
     /// True while lowering an instruction whose active memory window (`VAR_WIN`) is provably
     /// wave-uniform (e.g. RDNA2 SMEM `s_load_*` / `s_buffer_load_*`).
     pub cur_win_uniform: bool,
@@ -492,11 +492,14 @@ pub struct Lw {
 }
 
 impl Lw {
-    /// True when SGPRs are provably wave-uniform across the shader (no collapsed waterfall
-    /// per-lane seeds, and on Pixel shaders no lane-to-SGPR `v_readfirstlane`/`v_readlane`
-    /// instructions whose helper-lane emulation can diverge across quads).
+    /// True when SGPRs are provably wave-uniform across the shader:
+    /// - no collapsed waterfall per-lane seeds (`waterfall_seeds.is_empty()`),
+    /// - no Wave32-in-Wave64 graphics half emulation (`gfx_half.is_none()`, where two
+    ///   independent console waves share one hardware wave64),
+    /// - no Pixel shader lane-to-SGPR reads (`V_READFIRSTLANE_B32`/`V_READLANE_B32`) or
+    ///   `ps_masks` `Form::Local` divergence (`!gfx_sgpr_divergent`).
     pub(super) fn sgprs_uniform(&self) -> bool {
-        self.waterfall_seeds.is_empty() && !self.ps_lane_to_sgpr
+        self.waterfall_seeds.is_empty() && !self.gfx_sgpr_divergent && self.gfx_half.is_none()
     }
 
     /// Whether heap image/sampler handles must carry `NonUniformResourceIndex`.

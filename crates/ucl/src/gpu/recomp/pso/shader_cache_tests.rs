@@ -1395,3 +1395,50 @@ fn coherent_images_sync_salts_only_selected_non_graphics_shaders() {
         assert!(compute_policy_key_for_shader(&sync_blob).coherent_images);
     }
 }
+
+#[test]
+fn rerouted_compute_under_hlsl_backend_salts_direct_switches() {
+    use crate::gpu::rdna2;
+    let mut code = Vec::new();
+    code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 128)], None).unwrap());
+    code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)], None).unwrap());
+    code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 129)], None).unwrap());
+    code.extend(rdna2::encode("GLOBAL_STORE_SHORT", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 2), ("SADDR", 0x7D)], None).unwrap());
+    code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let blob = synthetic_fspx_blob(&code);
+    let base_hlsl = 0x1111_2222_3333_4444u64;
+    let base_direct = 0xAAAA_BBBB_CCCC_DDDDu64;
+
+    let (hlsl_off, rerouted_off) = {
+        let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
+        let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
+        let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
+        let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);
+        (h, translated::rerouted_identity(h, d))
+    };
+    let (hlsl_uni, rerouted_uni) = {
+        let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
+        let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(true);
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
+        let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
+        let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);
+        (h, translated::rerouted_identity(h, d))
+    };
+    let (hlsl_n16, rerouted_n16) = {
+        let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(true);
+        let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
+        let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
+        let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);
+        (h, translated::rerouted_identity(h, d))
+    };
+    assert_eq!(hlsl_off, hlsl_uni, "HLSL entry must not salt UCL_UNIFORM_MEM_HANDLES");
+    assert_eq!(hlsl_off, hlsl_n16, "HLSL entry must not salt UCL_NATIVE_16BIT_STORE");
+    assert_ne!(rerouted_off, rerouted_uni, "rerouted direct compute must salt UCL_UNIFORM_MEM_HANDLES");
+    assert_ne!(rerouted_off, rerouted_n16, "rerouted direct compute must salt UCL_NATIVE_16BIT_STORE");
+    assert_ne!(rerouted_uni, rerouted_n16, "distinct direct switches must yield distinct rerouted identities");
+}

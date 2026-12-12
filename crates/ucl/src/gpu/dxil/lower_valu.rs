@@ -260,25 +260,43 @@ impl Lw {
         u
     }
 
-    /// Refined IEEE-754 `1.0f / x` in pure FP32 (`fdiv` + 1 guarded `FMad` Newton-Raphson step)
-    /// without `Feature::Doubles` / `Feature::DoubleExtensions`:
-    ///   `r = 1.0f / x`
-    ///   `err = fmad(-x, r, 1.0f)`
-    ///   `r1 = fmad(r, err, r)`
-    ///   `select(safe, r1, r)` where `safe = (|x| >= 2^-126) & (|x| <= 2^126)` (`0x0080_0000..=0x7E80_0000`).
-    /// Outside the normal finite range, `r` preserves exact `±0`, `±Inf`, `NaN`, subnormal, and
-    /// extreme-exponent behavior without risking `0 * Inf` NaN or intermediate overflow.
+    /// Refined IEEE-754 `1.0f / x` in pure FP32 without `Feature::Doubles`,
+    /// `Feature::DoubleExtensions`, or `FMad` (preserving `Feature::DisableMathRefactoring`,
+    /// since DXIL `Fma` op 47 is f64-only and `FMad` op 46 has unspecified fusion and clears
+    /// `DisableMathRefactoring`):
+    ///   - Splits `x = x_hi + x_lo` and `r = r_hi + r_lo` via 12-bit mantissa mask `& 0xFFFF_F000`,
+    ///     so all four 12×12-bit partial products fit in 24 bits with zero rounding error.
+    ///   - Computes `err = ((1.0f - x_hi*r_hi) - (x_hi*r_lo + x_lo*r_hi)) - x_lo*r_lo` and
+    ///     `r1 = r + r * err`, guaranteeing exact cancellation even without hardware FMA fusion.
+    ///   - Guards `|x| in [2^-103, 2^102]` (`0x0C00_0000..=0x7280_0000`) so `x_lo`, `r_lo`,
+    ///     all partial products, and `r * err` stay strictly normal (no FTZ, no overflow/NaN).
+    ///     Outside that band (including `2^125`, `2^126`, `2^-126`, subnormals, `±0`, `±Inf`,
+    ///     `NaN`), returns `r = fdiv(1.0f, x)` directly.
     fn exact_rcp_f32(&mut self, x: Value) -> Value {
         let one = self.fc(1.0);
         let r = self.fdiv(one, x);
         let xb = self.bits(x);
         let abs_bits = self.andc(xb, 0x7FFF_FFFF);
-        let ge_lo = self.cmpc(Pred::UGe, abs_bits, 0x0080_0000);
-        let le_hi = self.cmpc(Pred::ULe, abs_bits, 0x7E80_0000);
+        let ge_lo = self.cmpc(Pred::UGe, abs_bits, 0x0C00_0000);
+        let le_hi = self.cmpc(Pred::ULe, abs_bits, 0x7280_0000);
         let safe = self.land(ge_lo, le_hi);
-        let neg_x = self.fneg(x);
-        let err = self.fmad(neg_x, r, one);
-        let r1 = self.fmad(r, err, r);
+        let x_hi_b = self.andc(xb, 0xFFFF_F000);
+        let x_hi = self.f(x_hi_b);
+        let x_lo = self.fsub(x, x_hi);
+        let rb = self.bits(r);
+        let r_hi_b = self.andc(rb, 0xFFFF_F000);
+        let r_hi = self.f(r_hi_b);
+        let r_lo = self.fsub(r, r_hi);
+        let p0 = self.fmul(x_hi, r_hi);
+        let p1 = self.fmul(x_hi, r_lo);
+        let p2 = self.fmul(x_lo, r_hi);
+        let p3 = self.fmul(x_lo, r_lo);
+        let e0 = self.fsub(one, p0);
+        let p12 = self.fadd(p1, p2);
+        let e1 = self.fsub(e0, p12);
+        let err = self.fsub(e1, p3);
+        let corr = self.fmul(r, err);
+        let r1 = self.fadd(r, corr);
         self.sel(safe, r1, r)
     }
 
