@@ -438,6 +438,41 @@ unsafe fn is_texture_native(this: *mut c_void) -> bool {
 /// never race `!last` to 0 and destroy the native object before `DESC_CACHE` eviction.
 static RES_RELEASE_PROBE_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 
+thread_local! {
+    /// Bitmask of `RES_RELEASE_PROBE_LOCKS` shards currently held by this thread (bit `i` = shard
+    /// `i`). Prevents self-deadlock if a `!last` native `Release()` hits 0 via an unhooked ref and
+    /// runs a `SetPrivateDataInterface` destructor that calls `Release()` on another adopted
+    /// resource hashing to the same shard.
+    static IN_RES_RELEASE_PROBE_SHARDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+struct ResReleaseProbeGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    bit: u64,
+}
+
+impl Drop for ResReleaseProbeGuard {
+    fn drop(&mut self) {
+        IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.set(c.get() & !self.bit));
+    }
+}
+
+/// Lock `RES_RELEASE_PROBE_LOCKS[shard]` unless this thread already holds `shard` (re-entrant
+/// same-thread `res_release` inside a destructor), returning `None` on re-entry so the caller
+/// skips re-locking and falls back to conservative `DESC_CACHE` eviction.
+fn lock_res_release_probe_shard(shard: usize) -> Option<ResReleaseProbeGuard> {
+    debug_assert!(shard < RES_RELEASE_PROBE_LOCKS.len());
+    let bit = 1u64 << shard;
+    if IN_RES_RELEASE_PROBE_SHARDS.with(|c| (c.get() & bit) != 0) {
+        return None;
+    }
+    let lock = RES_RELEASE_PROBE_LOCKS[shard]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.set(c.get() | bit));
+    Some(ResReleaseProbeGuard { _lock: lock, bit })
+}
+
 pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
     let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
     // Immutable native GetDesc dimension check outside all UCL mutexes: only textures can ever
@@ -478,10 +513,9 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
     // The last reference is kept until the queues are past the work in flight (`late_release`);
     // its tiles are unpinned and its views made null views when it really goes.
     let (last, n, pc_va_ticket, depth_uav_ticket) = {
-        let _probe = RES_RELEASE_PROBE_LOCKS
-            [super::super::sharded::part(this as usize, RES_RELEASE_PROBE_LOCKS.len())]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let shard = super::super::sharded::part(this as usize, RES_RELEASE_PROBE_LOCKS.len());
+        let _probe = lock_res_release_probe_shard(shard);
+        let reentrant = _probe.is_none();
         add(this);
         let last = f(this) == 1;
         if last {
@@ -489,6 +523,12 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         } else {
             let pc_va_ticket = pc_buffer_va_ticket(this as usize);
             let depth_uav_ticket = super::super::depth_uav::release_ticket(this as usize);
+            if reentrant {
+                // Re-entrant same-shard `res_release` (e.g. inside a `SetPrivateDataInterface`
+                // destructor): skipped re-locking `RES_RELEASE_PROBE_LOCKS[shard]` to prevent
+                // self-deadlock, so conservatively evict `DESC_CACHE` before native decrement.
+                super::super::barrier_groups::evict_desc_cache(this as usize);
+            }
             (false, f(this), pc_va_ticket, depth_uav_ticket)
         }
     };
@@ -496,10 +536,12 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
     let mut pinned = false;
     let mut committed_default: Option<(usize, u64)> = None;
     let mut deferred_real: Option<(ID3D12Resource, usize, u64)> = None;
-    if last {
-        // Evict cached texture desc (and bump `FORGET_GEN`) only on final release while our
-        // refcount (`rc == 1`) still keeps the native object alive; `barrier_groups::forget`
-        // below also clears `LAST` and `Uncacheable` before `late_release` or native destruction.
+    if last || n == 0 {
+        // Evict cached texture desc (and bump `FORGET_GEN`) on final release (while `rc == 1`
+        // keeps the native object alive on `last`, or immediately before cleanup locks if an
+        // unhooked ref raced `!last` to 0); `barrier_groups::forget` below also clears `LAST` and
+        // `Uncacheable` before `late_release` or native destruction. Non-final (`!last && n > 0`)
+        // releases outside same-shard re-entry keep `DESC_CACHE` intact.
         super::super::barrier_groups::evict_desc_cache(this as usize);
     }
     #[cfg(test)]
@@ -1428,5 +1470,177 @@ mod desc_cache_release_tests {
             );
             super::super::super::barrier_groups::forget(addr);
         }
+    }
+
+    #[test]
+    fn res_release_probe_shard_guard_handles_reentry_and_restores_on_unwind() {
+        let shard = 17usize;
+        let other_shard = 18usize;
+        assert_eq!(IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()), 0);
+
+        {
+            let g1 = lock_res_release_probe_shard(shard).expect("first lock on shard");
+            assert_eq!(IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()), 1u64 << shard);
+            assert!(
+                lock_res_release_probe_shard(shard).is_none(),
+                "re-entrant lock on same shard must return None without deadlocking"
+            );
+            {
+                let g2 = lock_res_release_probe_shard(other_shard).expect("distinct shard still locks");
+                assert_eq!(
+                    IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()),
+                    (1u64 << shard) | (1u64 << other_shard)
+                );
+                drop(g2);
+            }
+            assert_eq!(IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()), 1u64 << shard);
+            drop(g1);
+        }
+        assert_eq!(IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()), 0);
+
+        // Unwind safety: panicking while holding the guard must clear its TLS bit and unlock.
+        let panicked = std::panic::catch_unwind(|| {
+            let _g = lock_res_release_probe_shard(shard).expect("lock before panic");
+            assert_eq!(IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()), 1u64 << shard);
+            panic!("simulated unwind inside probe");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()), 0);
+        assert!(lock_res_release_probe_shard(shard).is_some(), "shard lock must be usable after unwind");
+        assert_eq!(IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    fn res_release_same_shard_reentrant_destructor_avoids_deadlock_and_evicts_desc_cache() {
+        const CHILD: &str = "UCL_TEST_RES_RELEASE_REENTRANT_DESC_CACHE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::real::resource_calls::desc_cache_release_tests::res_release_same_shard_reentrant_destructor_avoids_deadlock_and_evicts_desc_cache",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("UCL_LATE_RELEASE", "0")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert!(!super::super::super::late_release::enabled());
+
+        #[repr(C)]
+        struct ReentrantTex {
+            vt: *const usize,
+            refs: AtomicUsize,
+            /// Non-zero on outer resource A: when A's `!last` decrement simulates an unhooked ref
+            /// dropping to 0, its destructor re-enters `res_release(nested_b)` on the SAME shard.
+            nested_b: AtomicUsize,
+            nested_returned: AtomicUsize,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*(this as *const ReentrantTex)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            let obj = &*(this as *const ReentrantTex);
+            let nested = obj.nested_b.load(Ordering::SeqCst);
+            if nested != 0 {
+                // Outer A: probe (3 -> 2), then actual decrement simulates unhooked race to 0 and
+                // runs SetPrivateDataInterface destructor calling res_release(B) on the same shard.
+                let prev = obj.refs.load(Ordering::SeqCst);
+                if prev == 3 {
+                    obj.refs.store(2, Ordering::SeqCst);
+                    return 2;
+                }
+                obj.refs.store(0, Ordering::SeqCst);
+                let b_rc = res_release(nested as *mut c_void);
+                obj.nested_returned.store(b_rc as usize, Ordering::SeqCst);
+                return 0;
+            }
+            obj.refs.fetch_sub(1, Ordering::SeqCst) as u32 - 1
+        }
+        unsafe extern "system" fn get_desc(_this: *mut c_void, out: *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC {
+            out.write(sample_tex_desc(2));
+            out
+        }
+
+        let mut orig = [0usize; 16];
+        orig[1] = add_ref as usize;
+        orig[2] = release as usize;
+        orig[pc_slot!("ID3D12Resource", "GetDesc")] = get_desc as usize;
+        let mut ext = vec![0usize; 17];
+        ext[0] = orig.as_ptr() as usize;
+        ext[1..].copy_from_slice(&orig);
+        let vt = unsafe { ext.as_ptr().add(1) };
+
+        let outer_a = Box::new(ReentrantTex {
+            vt,
+            refs: AtomicUsize::new(2),
+            nested_b: AtomicUsize::new(0),
+            nested_returned: AtomicUsize::new(usize::MAX),
+        });
+        let a_addr = &*outer_a as *const ReentrantTex as usize;
+        let target_shard = super::super::super::sharded::part(a_addr, RES_RELEASE_PROBE_LOCKS.len());
+
+        // Allocate candidates until we find a distinct resource B hashing to the exact same shard.
+        let mut pool = Vec::new();
+        let b_addr = loop {
+            let cand = Box::new(ReentrantTex {
+                vt,
+                refs: AtomicUsize::new(2),
+                nested_b: AtomicUsize::new(0),
+                nested_returned: AtomicUsize::new(usize::MAX),
+            });
+            let addr = &*cand as *const ReentrantTex as usize;
+            let same = addr != a_addr
+                && super::super::super::sharded::part(addr, RES_RELEASE_PROBE_LOCKS.len()) == target_shard;
+            pool.push(cand);
+            if same {
+                break addr;
+            }
+            assert!(pool.len() < 4096, "failed to find same-shard candidate");
+        };
+        outer_a.nested_b.store(b_addr, Ordering::SeqCst);
+
+        super::super::super::barrier_groups::forget(a_addr);
+        super::super::super::barrier_groups::forget(b_addr);
+        let _ = super::super::super::barrier_groups::resolve_tex_desc(a_addr, || true, || Some(sample_tex_desc(3)));
+        let _ = super::super::super::barrier_groups::resolve_tex_desc(b_addr, || true, || Some(sample_tex_desc(6)));
+
+        // Must complete without self-deadlock on `target_shard`.
+        let a_rc = unsafe { res_release(a_addr as *mut c_void) };
+        assert_eq!(a_rc, 0);
+        assert_eq!(outer_a.nested_returned.load(Ordering::SeqCst), 1);
+        assert_eq!(IN_RES_RELEASE_PROBE_SHARDS.with(|c| c.get()), 0);
+
+        // Both A (`n == 0`) and re-entrant B must have evicted DESC_CACHE.
+        let mut queried_a = false;
+        let _ = super::super::super::barrier_groups::resolve_tex_desc(
+            a_addr,
+            || false,
+            || {
+                queried_a = true;
+                Some(sample_tex_desc(8))
+            },
+        );
+        let mut queried_b = false;
+        let _ = super::super::super::barrier_groups::resolve_tex_desc(
+            b_addr,
+            || false,
+            || {
+                queried_b = true;
+                Some(sample_tex_desc(8))
+            },
+        );
+        assert!(queried_a, "outer !last && n == 0 must evict DESC_CACHE");
+        assert!(queried_b, "re-entrant same-shard !last release must conservatively evict DESC_CACHE");
+        super::super::super::barrier_groups::forget(a_addr);
+        super::super::super::barrier_groups::forget(b_addr);
+        drop(pool);
     }
 }
