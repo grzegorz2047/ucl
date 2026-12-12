@@ -628,10 +628,10 @@ unsafe fn emit_guard_pre_barrier(
     scoped: Option<(ID3D12Resource, Option<ID3D12Resource>)>,
 ) {
     if let Some((win_res, extra_args)) = scoped {
+        let win_raw = win_res.as_raw() as usize;
+        let same_unaliased_res = extra_args.is_none() && win_raw == args_raw;
         if super::list_x::enhanced_barriers::enabled() && !super::dred::dred_ei() {
-            let win_raw = win_res.as_raw() as usize;
-            if extra_args.is_none()
-                && win_raw == args_raw
+            if same_unaliased_res
                 && real::console_buffer(win_raw).is_none()
                 && super::list_x::enhanced_barriers::is_verified_uav_buffer_resource(&win_res)
             {
@@ -650,34 +650,43 @@ unsafe fn emit_guard_pre_barrier(
                 return;
             }
         }
-        super::barrier_stats::note_uav_scoped_two_pass();
-        super::barrier_stats::note_uav_null_elided_scoped(1);
-        super::barrier_stats::note_pc_barrier_batch(0, 0);
-        let mut b0 = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    pResource: ManuallyDrop::new(Some(win_res)),
-                }),
-            },
-        };
-        if let Some(args_res) = extra_args {
-            let mut b1 = D3D12_RESOURCE_BARRIER {
+        // Legacy fallback when Enhanced Barriers are disabled, `UCL_DRED_EI=1`, or unsupported:
+        // ONLY emit scoped legacy `UAV(Some(win_res))` when `win_raw == args_raw && extra_args.is_none()`.
+        // Whenever `win_raw != args_raw` (distinct console buffer aliasing `win_res`) or
+        // `extra_args.is_some()`, fail closed to legacy global `UAV(None)` so prior `COPY_DEST`
+        // (`CopyBufferRegion`/`CopyResource`/`ResolveQueryData`) or non-UAV writes to `args`
+        // are ordered before the guard compute shader reads `win_res`.
+        if same_unaliased_res {
+            super::barrier_stats::note_uav_scoped_two_pass();
+            super::barrier_stats::note_uav_null_elided_scoped(1);
+            super::barrier_stats::note_pc_barrier_batch(0, 0);
+            let mut b0 = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
                     UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: ManuallyDrop::new(Some(args_res)),
+                        pResource: ManuallyDrop::new(Some(win_res)),
                     }),
                 },
             };
-            l.ResourceBarrier(&[std::ptr::read(&b0), std::ptr::read(&b1)]);
-            ManuallyDrop::drop(&mut (*b1.Anonymous.UAV).pResource);
-        } else {
             l.ResourceBarrier(&[std::ptr::read(&b0)]);
+            ManuallyDrop::drop(&mut (*b0.Anonymous.UAV).pResource);
+            return;
         }
-        ManuallyDrop::drop(&mut (*b0.Anonymous.UAV).pResource);
+        drop(win_res);
+        drop(extra_args);
+        let written = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: ManuallyDrop::new(None),
+                }),
+            },
+        };
+        super::barrier_stats::note_uav_null(super::barrier_stats::UavNullOrigin::GuardClamp);
+        super::barrier_stats::note_pc_barrier_batch(0, 0);
+        l.ResourceBarrier(&[written]);
     } else if !super::list_x::enhanced_barriers::emit_pre_indirect_helper_barrier(list) {
         let written = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1208,7 +1217,11 @@ mod tests_hotpath {
                 assert!(fake_list.legacy_barriers.lock().unwrap().is_empty());
             }
 
-            // 3. Enhanced Barriers OFF: falls back cleanly to legacy UAV(win_buf) (and UAV(args) if provided).
+            // 3. Enhanced Barriers OFF:
+            //    - `args_raw != win_raw` (with or without `extra_args`) MUST fail closed to
+            //      legacy global `UAV(NULL)` (`0`) so prior `COPY_DEST` / non-UAV `args` writes
+            //      are never missed before the guard reads `win_res`.
+            //    - `args_raw == win_raw && extra_args.is_none()` keeps legacy scoped `UAV(win_res)`.
             {
                 let _off = super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
                 emit_guard_pre_barrier(
@@ -1220,7 +1233,34 @@ mod tests_hotpath {
                 assert!(recorded.lock().unwrap().is_empty());
                 assert_eq!(
                     std::mem::take(&mut *fake_list.legacy_barriers.lock().unwrap()),
-                    vec![win_raw, args_raw]
+                    vec![0usize],
+                    "legacy fallback with args_raw != win_raw (extra_args=Some) must emit global UAV(NULL)"
+                );
+
+                emit_guard_pre_barrier(
+                    list_raw,
+                    l,
+                    args_raw,
+                    Some((win_buf.clone(), None)),
+                );
+                assert!(recorded.lock().unwrap().is_empty());
+                assert_eq!(
+                    std::mem::take(&mut *fake_list.legacy_barriers.lock().unwrap()),
+                    vec![0usize],
+                    "legacy fallback with args_raw != win_raw (extra_args=None) must emit global UAV(NULL)"
+                );
+
+                emit_guard_pre_barrier(
+                    list_raw,
+                    l,
+                    win_raw,
+                    Some((win_buf.clone(), None)),
+                );
+                assert!(recorded.lock().unwrap().is_empty());
+                assert_eq!(
+                    std::mem::take(&mut *fake_list.legacy_barriers.lock().unwrap()),
+                    vec![win_raw],
+                    "legacy fallback with args_raw == win_raw && extra_args.is_none() keeps scoped UAV(win_buf)"
                 );
             }
         }

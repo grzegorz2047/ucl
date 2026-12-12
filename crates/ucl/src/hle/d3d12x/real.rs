@@ -3822,6 +3822,8 @@ unsafe extern "system" fn cl_copy_tiles(
     buffer_start_offset_in_bytes: u64,
     flags: D3D12_TILE_COPY_FLAGS,
 ) {
+    super::list_x::note_pending_direct_console_buf_write(this, buffer as usize);
+    super::list_x::note_pending_direct_console_buf_write(this, tiled_resource as usize);
     super::bind::mark_uav_dirty(this);
     type F = unsafe extern "system" fn(
         *mut c_void,
@@ -3858,6 +3860,7 @@ unsafe extern "system" fn cl_atomic_copy_buffer_uint(
     dependent_resources: *const *mut c_void,
     dependent_subresource_ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
 ) {
+    super::list_x::note_pending_direct_console_buf_write(this, dst_buffer as usize);
     super::bind::mark_uav_dirty(this);
     type F = unsafe extern "system" fn(
         *mut c_void,
@@ -3893,6 +3896,7 @@ unsafe extern "system" fn cl_atomic_copy_buffer_uint64(
     dependent_resources: *const *mut c_void,
     dependent_subresource_ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
 ) {
+    super::list_x::note_pending_direct_console_buf_write(this, dst_buffer as usize);
     super::bind::mark_uav_dirty(this);
     type F = unsafe extern "system" fn(
         *mut c_void,

@@ -963,6 +963,7 @@ pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, a
 /// Clean up all tracked state when a command list is released for good.
 pub(in crate::hle::d3d12x) fn on_release(list: usize) {
     trace_list(list, ListEvent::Released);
+    clear_pending_direct_console_buf_write(list as *mut c_void);
     super::super::alloc_pool::forget_list(list);
     release_copy_scratch(list);
     super::super::real::dispatch_chain::list_reset(list);
@@ -990,6 +991,7 @@ pub(in crate::hle::d3d12x) fn on_release(list: usize) {
 /// Clear per-recording sync/write tracking on a split segment moved into `title_list`'s spare pool.
 pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
     trace_list(list, ListEvent::Reset);
+    clear_pending_direct_console_buf_write(list as *mut c_void);
     super::super::real::dispatch_chain::list_reset(list);
     super::super::lut3d::list_reset(list);
     super::super::bind::invalidate_caches_if_present(list as *mut c_void);
@@ -1124,6 +1126,7 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
         return hr;
     }
     trace_list(this as usize, ListEvent::Reset);
+    clear_pending_direct_console_buf_write(this);
 
     reset_copy_scratch(this);
     reset_own_alloc(this);

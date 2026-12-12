@@ -32,7 +32,7 @@ static PENDING_DIRECT_BUF_WRITE_LISTS: std::sync::OnceLock<Mutex<HashSet<usize>>
     std::sync::OnceLock::new();
 
 #[inline]
-fn note_pending_direct_console_buf_write(list: *mut c_void, res: usize) {
+pub(in crate::hle::d3d12x) fn note_pending_direct_console_buf_write(list: *mut c_void, res: usize) {
     if res == 0 || real::console_buffer(res).is_none() {
         return;
     }
@@ -44,7 +44,7 @@ fn note_pending_direct_console_buf_write(list: *mut c_void, res: usize) {
 }
 
 #[inline]
-fn clear_pending_direct_console_buf_write(list: *mut c_void) {
+pub(in crate::hle::d3d12x) fn clear_pending_direct_console_buf_write(list: *mut c_void) {
     if PENDING_DIRECT_BUF_WRITE_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -273,7 +273,38 @@ unsafe fn try_plan_slot146_scoped_buffers(
             continue;
         }
         match grp.Type {
-            D3D12_BARRIER_TYPE_TEXTURE => {}
+            D3D12_BARRIER_TYPE_TEXTURE => {
+                // Defense in depth: fail closed to global sync if any texture barrier array is
+                // unreadable/misaligned or carries `ACCESS_UNORDERED_ACCESS` on non-UAV layouts
+                // (where a legacy texture transition cannot provide a UAV cache flush).
+                let p = grp.Anonymous.pTextureBarriers;
+                let tb_bytes = nb.checked_mul(std::mem::size_of::<D3D12_TEXTURE_BARRIER>())?;
+                if p.is_null()
+                    || (p as usize) % std::mem::align_of::<D3D12_TEXTURE_BARRIER>() != 0
+                    || !crate::gpu::shader::readable(p as usize, tb_bytes)
+                {
+                    return None;
+                }
+                let is_uav_layout = |l: D3D12_BARRIER_LAYOUT| {
+                    matches!(
+                        l,
+                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS
+                            | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS
+                            | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS
+                    )
+                };
+                for tb in std::slice::from_raw_parts(p, nb) {
+                    let has_uav_access = ((tb.AccessBefore.0 | tb.AccessAfter.0)
+                        & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0)
+                        != 0;
+                    if has_uav_access
+                        && !is_uav_layout(tb.LayoutBefore)
+                        && !is_uav_layout(tb.LayoutAfter)
+                    {
+                        return None;
+                    }
+                }
+            }
             D3D12_BARRIER_TYPE_BUFFER => {
                 let p = grp.Anonymous.pBufferBarriers;
                 let bb_bytes = nb.checked_mul(std::mem::size_of::<D3D12_BUFFER_BARRIER>())?;
@@ -536,8 +567,15 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
     let mut scoped_bufs = ScopedBufferPlan::new();
     let mut slot146_fallback_gb = None;
     let mut need_global = plan.need_global_uav || plan.had_unemitted_undefined_or_uav;
+    // Never downgrade to scoped buffer barriers when `barrier_groups::plan_barriers` already
+    // escalated to a fail-closed full global sync (e.g., unreadable `pTextureBarriers`, unknown
+    // texture layout `state_of == None`, or `ACCESS_UNORDERED_ACCESS` on non-UAV texture layouts).
+    let fail_closed_global = plan
+        .enhanced_global
+        .is_some_and(|gb| enhanced_barriers::is_full_global_sync(&gb));
     if plan.need_global_uav
         && !plan.had_unemitted_undefined_or_uav
+        && !fail_closed_global
         && use_enhanced
         && !is_copy
         && !elide_clean
@@ -2846,8 +2884,13 @@ mod tests {
             }
         }
 
+        unsafe extern "system" fn fake_reset(_: *mut c_void, _: usize, _: usize) -> i32 {
+            0 // S_OK
+        }
+
         let mut orig_vt = [0usize; 64];
         orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+        orig_vt[PC_RESET] = fake_reset as usize;
         orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
         let mut ext_vt = [0usize; 65];
         ext_vt[0] = orig_vt.as_ptr() as usize;
@@ -3175,8 +3218,13 @@ mod tests {
             }
         }
 
+        unsafe extern "system" fn fake_reset(_: *mut c_void, _: usize, _: usize) -> i32 {
+            0 // S_OK
+        }
+
         let mut orig_vt = [0usize; 64];
         orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+        orig_vt[PC_RESET] = fake_reset as usize;
         orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
         let mut ext_vt = [0usize; 65];
         ext_vt[0] = orig_vt.as_ptr() as usize;
@@ -3293,8 +3341,13 @@ mod tests {
             }
         }
 
+        unsafe extern "system" fn fake_reset(_: *mut c_void, _: usize, _: usize) -> i32 {
+            0 // S_OK
+        }
+
         let mut orig_vt = [0usize; 64];
         orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+        orig_vt[PC_RESET] = fake_reset as usize;
         orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
         let mut ext_vt = [0usize; 65];
         ext_vt[0] = orig_vt.as_ptr() as usize;
@@ -3596,9 +3649,152 @@ mod tests {
             );
             let _ = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
 
+            // 8. Mixed #146 batch: eligible unaliased `console_buf_a` BUFFER barrier PLUS a
+            //    D3D12_BARRIER_TYPE_TEXTURE that triggers fail-closed global sync (`RT -> SRV`
+            //    with `ACCESS_UNORDERED_ACCESS`, unknown texture layout, or unreadable
+            //    `pTextureBarriers`) MUST fail closed to a full `SYNC_ALL / ACCESS_COMMON`
+            //    `D3D12_GLOBAL_BARRIER` (never dropping global UAV sync into scoped buffers!).
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 16,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT(28), // R8G8B8A8_UNORM
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut tex_res: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex_res,
+            )
+            .unwrap();
+            let tex_res = tex_res.unwrap();
+            let mut tex_rt_to_srv_uav = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                SyncAfter: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+                ),
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                pResource: std::mem::ManuallyDrop::new(Some(tex_res.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: u32::MAX,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            };
+            let mut tex_unknown_layout = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                LayoutBefore: D3D12_BARRIER_LAYOUT(0x7FFF_1234),
+                LayoutAfter: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                pResource: std::mem::ManuallyDrop::new(Some(tex_res.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: u32::MAX,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            };
+            let mixed_cases: [(&str, ConsoleBarrierGroup); 3] = [
+                (
+                    "RT->SRV with ACCESS_UNORDERED_ACCESS",
+                    ConsoleBarrierGroup {
+                        ty: 1, // TEXTURE
+                        num: 1,
+                        ptr: (&tex_rt_to_srv_uav as *const D3D12_TEXTURE_BARRIER).cast::<c_void>(),
+                    },
+                ),
+                (
+                    "unknown texture layout",
+                    ConsoleBarrierGroup {
+                        ty: 1, // TEXTURE
+                        num: 1,
+                        ptr: (&tex_unknown_layout as *const D3D12_TEXTURE_BARRIER).cast::<c_void>(),
+                    },
+                ),
+                (
+                    "unreadable pTextureBarriers",
+                    ConsoleBarrierGroup {
+                        ty: 1, // TEXTURE
+                        num: 1,
+                        ptr: 0x1000usize as *const c_void,
+                    },
+                ),
+            ];
+            for (label, tex_grp) in mixed_cases {
+                let groups = [
+                    ConsoleBarrierGroup {
+                        ty: 2, // BUFFER (eligible unaliased console_buf_a)
+                        num: 1,
+                        ptr: bbs.as_ptr().cast::<c_void>(),
+                    },
+                    tex_grp,
+                ];
+                bind::mark_uav_dirty(list_ptr);
+                uav_barrier_x(list_ptr, 2, groups.as_ptr().cast::<c_void>());
+                let evs = std::mem::take(&mut *recorded.lock().unwrap());
+                assert!(
+                    evs.len() == 1
+                        && matches!(evs[0], Ev::Global(gb) if enhanced_barriers::is_full_global_sync(&gb)),
+                    "mixed #146 buffer + texture ({label}) must fail closed to full SYNC_ALL/ACCESS_COMMON D3D12_GLOBAL_BARRIER, got {evs:?}"
+                );
+                let _ = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
+            }
+            std::mem::ManuallyDrop::drop(&mut tex_rt_to_srv_uav.pResource);
+            std::mem::ManuallyDrop::drop(&mut tex_unknown_layout.pResource);
+
+            // 9. Lifecycle cleanup: `note_pending_direct_console_buf_write` forces fail-closed
+            //    while active, and `clear_segment_state`, `reset_pc_inner` (`PC_RESET` S_OK),
+            //    and `on_release` each remove the list pointer from `PENDING_DIRECT_BUF_WRITE_LISTS`
+            //    so stale entries never accumulate or leak across address reuse.
+            bind::mark_uav_dirty(list_ptr);
+            note_pending_direct_console_buf_write(list_ptr, raw_a);
+            assert!(has_pending_direct_console_buf_write(list_ptr));
+            clear_segment_state(list_ptr as usize);
+            bind::mark_uav_dirty(list_ptr);
+            assert!(
+                !has_pending_direct_console_buf_write(list_ptr),
+                "clear_segment_state must remove list from PENDING_DIRECT_BUF_WRITE_LISTS"
+            );
+
+            note_pending_direct_console_buf_write(list_ptr, raw_a);
+            assert!(has_pending_direct_console_buf_write(list_ptr));
+            assert_eq!(reset_pc_inner(list_ptr, 0x5C09_0001, 0), 0);
+            bind::mark_uav_dirty(list_ptr);
+            assert!(
+                !has_pending_direct_console_buf_write(list_ptr),
+                "reset_pc_inner must remove list from PENDING_DIRECT_BUF_WRITE_LISTS on S_OK"
+            );
+            // Re-recording on the same address after reset must resume scoped buffer barriers.
+            uav_barrier_x(list_ptr, 1, (&grp as *const ConsoleBarrierGroup).cast::<c_void>());
+            assert_eq!(
+                std::mem::take(&mut *recorded.lock().unwrap()),
+                vec![Ev::Buf(win_raw, exp_uav.0, exp_uav.1, exp_uav.2, exp_uav.3)],
+                "after reset clears pending direct write, clean #146 BUFFER must emit scoped D3D12_BUFFER_BARRIER again"
+            );
+
+            note_pending_direct_console_buf_write(list_ptr, raw_a);
+            assert!(has_pending_direct_console_buf_write(list_ptr));
+            on_release(list_ptr as usize);
+            bind::mark_uav_dirty(list_ptr);
+            assert!(
+                !has_pending_direct_console_buf_write(list_ptr),
+                "on_release must remove list from PENDING_DIRECT_BUF_WRITE_LISTS"
+            );
+
             real::set_test_console_buffer(raw_a, None);
             real::set_test_console_buffer(raw_b, None);
-            on_release(list_ptr as usize);
             bind::forget(list_ptr);
         }
     }
