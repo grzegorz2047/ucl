@@ -898,9 +898,10 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_for(this: *mut c_voi
 /// Gentle idle-page / periodic-reclaim window when adapter local usage exceeds `UCL_LOCAL_BUDGET`
 /// (`local_over_budget_active`) BEFORE crossing OS `local.Budget` (`hard_reclaim_active`).
 pub(super) const SOFT_OVER_BUDGET_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
-/// Minimum idle age passed to `sweep_view_at_under_pressure` during pressure reclaim (1000 ms) so
-/// recently used visible `view_at` textures are not ripped out during slow 1-2 FPS frames.
-pub(super) const VIEW_AT_PRESSURE_IDLE: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Minimum idle age passed to `sweep_view_at_under_pressure_bounded` during pressure reclaim
+/// (1500 ms) so recently used visible `view_at` textures stay protected at 30+ FPS while slow
+/// 0.5-2 FPS frames reclaim idle textures after 2 frames under local budget pressure.
+pub(super) const VIEW_AT_PRESSURE_IDLE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Synchronous wait budgets for [`reclaim_under_pressure_scoped`].
 ///
@@ -943,17 +944,45 @@ pub(super) const fn reclaim_wait_budgets(scope: ReclaimScope) -> ReclaimWaitBudg
         ReclaimWaitBudgets {
             reclaim_views: std::time::Duration::from_millis(5),
             reclaim_views_max_wall: std::time::Duration::from_millis(5),
-            mip_trim_queue_wait: std::time::Duration::from_millis(10),
+            mip_trim_queue_wait: std::time::Duration::from_millis(8),
             pre_late_release: std::time::Duration::ZERO,
             held_unmaps: std::time::Duration::from_millis(5),
-            pages_fence: std::time::Duration::from_millis(10),
-            queues_idle: std::time::Duration::from_millis(15),
+            pages_fence: std::time::Duration::from_millis(8),
+            queues_idle: std::time::Duration::from_millis(10),
             retire_wait: None,
             post_late_release: std::time::Duration::ZERO,
             total_cap: Some(std::time::Duration::from_millis(45)),
             view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 4,
         }
     }
+}
+
+/// Pure decision for whether a `local-only` pressure reclaim pass should invoke bounded
+/// `view_at` eviction after pool/arena sealing: true whenever `scope.local && !scope.trims_non_local()`,
+/// active local pressure exists (`over_local_budget || need_bytes > 0`), pool/arena sealing freed
+/// less than `need_bytes` (or `0` when `need_bytes == 0`), and time remains before the shared
+/// `deadline` (`<= 45 ms`).
+pub(super) fn should_run_local_only_view_at_fallback(
+    scope: ReclaimScope,
+    hard_enabled: bool,
+    over_local_budget: bool,
+    sealed_bytes: u64,
+    need_bytes: u64,
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if !scope.local || scope.trims_non_local() || !hard_enabled {
+        return false;
+    }
+    if !over_local_budget && need_bytes == 0 {
+        return false;
+    }
+    let shortfall = if need_bytes > 0 {
+        sealed_bytes < need_bytes
+    } else {
+        sealed_bytes == 0
+    };
+    shortfall && deadline.is_none_or(|dl| now < dl)
 }
 
 /// Clamp one reclaim step's wait duration against an optional shared pass `deadline`.
@@ -1018,29 +1047,33 @@ pub(super) fn periodic_reclaim_policy(hard_active: bool, default_keep_spare: usi
     periodic_reclaim_policy_for(hard_active, false, default_keep_spare)
 }
 
-/// Synchronous VRAM OOM recovery path: runs [`reclaim_under_pressure_scoped`] with
+/// Synchronous VRAM OOM recovery path: runs [`reclaim_under_pressure_scoped_with_need`] with
 /// [`ReclaimScope::ALL`] and resets `local_budget`'s zero-yield backoff streak so a fresh OOM
 /// never inherits a prior local-only backoff delay.
 pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) {
     local_budget::reset_reclaim_backoff();
-    let _ = reclaim_under_pressure_scoped(dev, dev_key, ReclaimScope::ALL);
+    let _ = reclaim_under_pressure_scoped_with_need(dev, dev_key, ReclaimScope::ALL, u64::MAX);
 }
 
 /// Segment-scoped synchronous VRAM reclaim path.
 ///
 /// On local-only pressure (`!scope.non_local && !scope.host_ram`), reclaims local-VRAM pools,
-/// arenas, `view_at` textures, lazy mip levels, and sparse `DEFAULT` pools while keeping warm
-/// non-local `UPLOAD` staging rings intact and retaining up to [`RESERVED_POOL_LOCAL_KEEP`] warm
-/// entries in `reserved_pool`. On non-local/host-RAM pressure or OOM (`ReclaimScope::ALL`), also
-/// drains `reserved_pool` completely and drops idle/completed non-local upload staging buffers.
+/// arenas, lazy mip levels, and sparse `DEFAULT` pools while keeping warm non-local `UPLOAD`
+/// staging rings intact and retaining up to [`RESERVED_POOL_LOCAL_KEEP`] warm entries in
+/// `reserved_pool`; if `local > budget` (or `local_need > 0`) and pool/arena sealing freed less
+/// than `local_need`, invokes bounded `view_at` eviction within the remaining shared `<= 45 ms`
+/// deadline so `residency reclaim (local budget)` reclaims idle `view_at` VRAM instead of looping
+/// at `freed 0 MB`. On non-local/host-RAM pressure or OOM (`ReclaimScope::ALL`), sweeps `view_at`
+/// upfront, drains `reserved_pool` completely, and drops idle/completed non-local upload staging.
 ///
 /// Returns local-VRAM bytes reclaimed directly by this pass (sealed pool/arena heaps, swept
 /// `view_at` textures, trimmed mips, sparse default pools, and default transient scratch).
 /// Never holds any lock across COM calls or waits.
-pub(super) unsafe fn reclaim_under_pressure_scoped(
+pub(super) unsafe fn reclaim_under_pressure_scoped_with_need(
     dev: &ID3D12Device,
     dev_key: usize,
     scope: ReclaimScope,
+    local_need: u64,
 ) -> u64 {
     let _reclaim = part(Part::Reclaim);
     let hard = local_budget::hard_reclaim_enabled();
@@ -1088,15 +1121,17 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
         f(raw as *mut c_void);
     }
 
-    // 0b. Under the hard reclaim tier, sweep cold unreferenced `view_at` textures BEFORE
-    // `late_release::flush_wait` and BEFORE `barrier_cutoff` so their pages enter `Pages::idle`
-    // and their empty pool heaps / committed backing can be reclaimed in this same pass. Uses
-    // `VIEW_AT_PRESSURE_IDLE` (1000 ms) rather than `HARD_IDLE` (250 ms) to avoid thrashing
-    // visible textures during slow frames.
-    let (view_at_swept, view_at_bytes) = if scope.local && hard {
-        super::super::real::sweep_view_at_under_pressure(
+    // 0b. On full OOM / combined-residency / host-RAM reclaim (`reclaim_non_local`), sweep cold
+    // unreferenced `view_at` textures upfront BEFORE `late_release::flush_wait` and BEFORE
+    // `barrier_cutoff` so their pages enter `Pages::idle` and empty pool heaps can seal in this
+    // same pass. On `local-only` reclaim, wait until Step 5b so we only touch `view_at` when
+    // pool/arena sealing freed `< local_need` under active local pressure.
+    let (mut view_at_swept, mut view_at_bytes) = if scope.local && reclaim_non_local && hard {
+        super::super::real::sweep_view_at_under_pressure_bounded(
             VIEW_AT_PRESSURE_IDLE,
             budgets.view_at_batch,
+            true,
+            total_deadline,
         )
     } else {
         (0, 0)
@@ -1230,6 +1265,36 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
     } else {
         (std::time::Instant::now(), false, false, true, 0, 0)
     };
+    let sealed_bytes = if sealed_ok { detached_bytes } else { 0 };
+
+    // 5b. On `local-only` pressure reclaim (`scope.local && !reclaim_non_local`), when local
+    // usage exceeds budget (or `local_need > 0`) and pool/arena sealing freed `< local_need`,
+    // invoke bounded `view_at` eviction within the remaining shared `<= 45 ms` deadline so
+    // `residency reclaim (local budget)` reclaims idle `view_at` VRAM instead of looping with
+    // `freed 0 MB`.
+    let over_local_budget =
+        local_budget::local_over_budget_active() || local_budget::hard_reclaim_active();
+    if should_run_local_only_view_at_fallback(
+        scope,
+        hard,
+        over_local_budget,
+        sealed_bytes,
+        local_need,
+        total_deadline,
+        std::time::Instant::now(),
+    ) {
+        let (swept, bytes) = super::super::real::sweep_view_at_under_pressure_bounded(
+            VIEW_AT_PRESSURE_IDLE,
+            budgets.view_at_batch,
+            true,
+            total_deadline,
+        );
+        view_at_swept = view_at_swept.saturating_add(swept);
+        view_at_bytes = view_at_bytes.saturating_add(bytes);
+        if swept > 0 {
+            super::super::late_release::flush_wait(std::time::Duration::ZERO);
+        }
+    }
 
     // 6. Drop any GPU-completed retired sparse pools (flushing parked/quarantined/GPU-proven
     //    cooling tiles when `hard` is enabled) and idle local/non-local scratch pools. Non-local
@@ -1278,7 +1343,6 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
     } else {
         (0, 0, pool_heaps_detached, arenas_detached)
     };
-    let sealed_bytes = if sealed_ok { detached_bytes } else { 0 };
     if hard {
         local_budget::record_hard_reclaim(
             true,
@@ -1723,5 +1787,131 @@ mod reclaim_policy_tests {
         assert_eq!(hard.interval, HARD_IDLE);
         assert_eq!(hard.idle_age, HARD_IDLE);
         assert_eq!(hard.keep_spare, 0);
+    }
+
+    #[test]
+    fn local_only_view_at_fallback_triggers_on_shortfall_and_respects_deadline() {
+        const MB: u64 = 1 << 20;
+        let local_scope = ReclaimScope { local: true, non_local: false, host_ram: false };
+        let t0 = std::time::Instant::now();
+        let dl = Some(t0 + std::time::Duration::from_millis(45));
+
+        // Guaranteed headroom inside the 45 ms cap for Step 5b view_at sweep even if all prior
+        // fence waits time out during a slow 1 FPS frame.
+        let budgets = reclaim_wait_budgets(local_scope);
+        let prior_waits = budgets.reclaim_views_max_wall
+            + budgets.mip_trim_queue_wait
+            + budgets.pre_late_release
+            + budgets.held_unmaps
+            + budgets.pages_fence
+            + budgets.queues_idle
+            + budgets.post_late_release;
+        assert!(
+            budgets.total_cap.unwrap().saturating_sub(prior_waits) >= std::time::Duration::from_millis(5),
+            "local-only wait budgets must leave >= 5 ms inside 45 ms cap for bounded view_at sweep (prior={prior_waits:?})"
+        );
+
+        // Over local budget with pool/arena sealing freeing 0 MB (or < need) -> invoke view_at fallback.
+        assert!(should_run_local_only_view_at_fallback(
+            local_scope,
+            true,
+            true,
+            0,
+            186 * MB,
+            dl,
+            t0 + std::time::Duration::from_millis(36),
+        ));
+        assert!(should_run_local_only_view_at_fallback(
+            local_scope,
+            true,
+            true,
+            64 * MB,
+            186 * MB,
+            dl,
+            t0 + std::time::Duration::from_millis(36),
+        ));
+        // Even before LOCAL_OVER_BUDGET flips, an explicit refusal need > sealed_bytes triggers fallback.
+        assert!(should_run_local_only_view_at_fallback(
+            local_scope,
+            true,
+            false,
+            0,
+            64 * MB,
+            dl,
+            t0 + std::time::Duration::from_millis(10),
+        ));
+
+        // Pool/arena sealing already covered `need` -> skip view_at eviction.
+        assert!(!should_run_local_only_view_at_fallback(
+            local_scope,
+            true,
+            true,
+            186 * MB,
+            186 * MB,
+            dl,
+            t0 + std::time::Duration::from_millis(10),
+        ));
+
+        // Under budget with zero need -> never evict view_at.
+        assert!(!should_run_local_only_view_at_fallback(
+            local_scope,
+            true,
+            false,
+            0,
+            0,
+            dl,
+            t0 + std::time::Duration::from_millis(10),
+        ));
+
+        // Shared 45 ms deadline exhausted -> skip view_at to avoid stalling.
+        assert!(!should_run_local_only_view_at_fallback(
+            local_scope,
+            true,
+            true,
+            0,
+            186 * MB,
+            dl,
+            t0 + std::time::Duration::from_millis(45),
+        ));
+
+        // Hard reclaim disabled or non-local OOM scope (already handled upfront in Step 0b) -> false.
+        assert!(!should_run_local_only_view_at_fallback(
+            local_scope,
+            false,
+            true,
+            0,
+            186 * MB,
+            dl,
+            t0 + std::time::Duration::from_millis(10),
+        ));
+        assert!(!should_run_local_only_view_at_fallback(
+            ReclaimScope::ALL,
+            true,
+            true,
+            0,
+            186 * MB,
+            None,
+            t0,
+        ));
+
+        // Need calculation matches observed local-over-budget refusal (`5220 + 64 - 5034 = 250 MB`).
+        let sample = local_budget::MemorySample {
+            local_usage: 5220 * MB,
+            local_os_budget: 5226 * MB,
+            non_local_usage: 1024 * MB,
+            non_local_os_budget: 7800 * MB,
+        };
+        let cfg = local_budget::BudgetConfig::local_only(5034 * MB);
+        let need = local_budget::local_reclaim_need_bytes(
+            sample,
+            0,
+            64 * MB,
+            cfg,
+            local_budget::RefusalReason::Local {
+                local_usage: 5220 * MB,
+                local_budget: 5034 * MB,
+            },
+        );
+        assert_eq!(need, 250 * MB);
     }
 }

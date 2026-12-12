@@ -29,7 +29,24 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     let mut settings = Vec::new();
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
-        if semantic_pipeline_setting(&name) { settings.push((name, value.to_string_lossy().into_owned())); }
+        if !semantic_pipeline_setting(&name) {
+            continue;
+        }
+        let value = value.to_string_lossy().into_owned();
+        // `UCL_COHERENT_IMAGES=sync` and `=0` share the base warm pack (`local-*.plib` and
+        // `translated/v2/`): selected shaders carry their own translated DXIL & pipeline-library
+        // entry name, while ~90-95% of pipelines remain warm hits. Only global `=1`/`all`
+        // partitions the warm-settings key.
+        if name == "UCL_COHERENT_IMAGES" {
+            if crate::gpu::recomp::emit::parse_coherent_images_mode(Some(&value))
+                != crate::gpu::recomp::emit::CoherentImagesMode::All
+            {
+                continue;
+            }
+            settings.push((name, "1".to_string()));
+            continue;
+        }
+        settings.push((name, value));
     }
     settings.sort();
     let mut bytes = Vec::new();
@@ -134,5 +151,25 @@ mod tests {
         assert_eq!(v2(&base), v2(&disabled));
         assert_eq!(v1(&base), v1(&enabled));
         assert_eq!(v1(&base), v1(&disabled));
+    }
+
+    #[test]
+    fn coherent_images_sync_shares_v2_warm_settings_key_with_off_while_all_differs() {
+        let v2 = |entries: &[(&str, &str)]| {
+            warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())))
+        };
+        let unset = v2(&[("UCL_DIRECT_DXIL", "1")]);
+        let off = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COHERENT_IMAGES", "0")]);
+        let sync_lo = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COHERENT_IMAGES", "sync")]);
+        let sync_hi = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COHERENT_IMAGES", " SYNC ")]);
+        let all_1 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COHERENT_IMAGES", "1")]);
+        let all_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COHERENT_IMAGES", "all")]);
+
+        assert_eq!(sync_lo, off, "UCL_COHERENT_IMAGES=sync must match UCL_COHERENT_IMAGES=0");
+        assert_eq!(sync_lo, unset, "UCL_COHERENT_IMAGES=sync must match unset base warm key");
+        assert_eq!(sync_hi, off, "UCL_COHERENT_IMAGES=SYNC must be case/whitespace insensitive");
+        assert_ne!(all_1, off, "UCL_COHERENT_IMAGES=1 must still partition warm settings key");
+        assert_ne!(all_1, sync_lo, "UCL_COHERENT_IMAGES=1 must differ from sync");
+        assert_eq!(all_1, all_word, "UCL_COHERENT_IMAGES=all must normalize identically to =1");
     }
 }

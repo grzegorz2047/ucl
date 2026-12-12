@@ -58,8 +58,8 @@ fn field(d: &Decoded, name: &str) -> Option<u64> {
     rdna2::field_value(d.enc, &d.words, name)
 }
 
-fn is_noop(name: &str) -> bool {
-    if name == "S_WAITCNT_VSCNT" && crate::gpu::recomp::emit::coherent_images_wanted() {
+fn is_noop(name: &str, coherent_images: bool) -> bool {
+    if name == "S_WAITCNT_VSCNT" && coherent_images {
         return false;
     }
     if matches!(name, "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT")
@@ -451,11 +451,11 @@ fn match_vcmpx_eq_64(d: &Decoded, s_base: u64, v_base: u64) -> bool {
 /// any instruction that observes `EXEC` (e.g. `s_mov_b32/b64 exec, s[save]`, an enclosing
 /// outer waterfall's `s_andn2_b32/b64 exec, s[iter1], s[mask1]`, or an `s_load_dword*`/pure
 /// SALU scheduled ahead of `s_mov exec, s[save]`).
-fn fallthrough_overwrites_exec(cfg: &Cfg, fallthrough: usize, wave64: bool) -> bool {
+fn fallthrough_overwrites_exec(cfg: &Cfg, fallthrough: usize, wave64: bool, coherent_images: bool) -> bool {
     let is_exec = |r: Option<u64>| matches!(r, Some(EXEC_LO) | Some(EXEC_HI) | Some(252));
     for &idx in &cfg.blocks[fallthrough].insts {
         let d = &cfg.insts[idx];
-        if is_noop(d.inst.name) {
+        if is_noop(d.inst.name, coherent_images) {
             continue;
         }
         if field(d, "SDST") == Some(EXEC_LO) {
@@ -804,7 +804,14 @@ fn match_loop_footer(cfg: &Cfg, active: &[usize], hdr: &ParsedHeader, rfl_sgprs:
 /// Conservatively prove that `s_rem == EXEC` on every non-backedge entry into loop block `b`
 /// by tracking `(rem_cur, exec_cur)` backward through `S_MOV_{B32,B64}` copy chains across
 /// predecessor blocks (bounded worklist; handles linear chains and `if/else` diamonds).
-fn entry_reg_equals_exec(cfg: &Cfg, seeds: &WaterfallSeeds, b: usize, s_rem: u64, wave64: bool) -> bool {
+fn entry_reg_equals_exec(
+    cfg: &Cfg,
+    seeds: &WaterfallSeeds,
+    b: usize,
+    s_rem: u64,
+    wave64: bool,
+    coherent_images: bool,
+) -> bool {
     let Some(&entry) = cfg.rpo.first() else {
         return false;
     };
@@ -836,7 +843,7 @@ fn entry_reg_equals_exec(cfg: &Cfg, seeds: &WaterfallSeeds, b: usize, s_rem: u64
         }
         for &idx in cfg.blocks[cur].insts.iter().rev() {
             let d = &cfg.insts[idx];
-            if !is_noop(d.inst.name) {
+            if !is_noop(d.inst.name, coherent_images) {
                 if d.inst.name == mov_name {
                     let dst = field(d, "SDST");
                     let src = field(d, "SSRC0");
@@ -1056,7 +1063,7 @@ fn strip_noop_exec_save_restore(
     (out, stripped_regs)
 }
 
-fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: bool) -> HashSet<usize> {
+fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: bool, coherent_images: bool) -> HashSet<usize> {
     // Fast path: skip scalar liveness analysis when no reachable block is an
     // `S_CBRANCH_EXECNZ` self-loop.
     let has_candidate = cfg.rpo.iter().any(|&b| {
@@ -1086,7 +1093,7 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
         if cfg.insts[br_idx].inst.name != "S_CBRANCH_EXECNZ" {
             continue;
         }
-        if !fallthrough_overwrites_exec(cfg, fallthrough, wave64) {
+        if !fallthrough_overwrites_exec(cfg, fallthrough, wave64, coherent_images) {
             continue;
         }
 
@@ -1094,7 +1101,7 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
             .insts
             .iter()
             .copied()
-            .filter(|&i| !is_noop(cfg.insts[i].inst.name))
+            .filter(|&i| !is_noop(cfg.insts[i].inst.name, coherent_images))
             .collect();
         // Minimum: 1 rfl + 1 v_cmpx + 1 body op + 2 footer ops (or +1 in-header save +1 footer) >= 5.
         if active.len() < 5 {
@@ -1107,7 +1114,7 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
             continue;
         };
         if let Some(s_rem) = ftr.needs_entry_eq {
-            if !entry_reg_equals_exec(cfg, seeds, b, s_rem, wave64) {
+            if !entry_reg_equals_exec(cfg, seeds, b, s_rem, wave64, coherent_images) {
                 continue;
             }
         }
@@ -1387,7 +1394,18 @@ fn merge_trivial_jumps(cfg: &mut Cfg, touched: &mut HashSet<usize>, no_merge_pc:
 /// returning per-PC `(sgpr, vgpr)` seeds to inject right before each collapsed body's first
 /// instruction. `no_merge_pc` pins a block boundary (such as split-Wave64 `gs_start`) that
 /// `merge_trivial_jumps` must not merge across.
-pub fn collapse(cfg: &mut Cfg, wave64: bool, _split: bool, no_merge_pc: Option<u64>) -> WaterfallSeeds {
+pub fn collapse(cfg: &mut Cfg, wave64: bool, split: bool, no_merge_pc: Option<u64>) -> WaterfallSeeds {
+    let coherent_images = crate::gpu::recomp::emit::coherent_images_for_insts(&cfg.insts, false);
+    collapse_for_stage(cfg, wave64, split, no_merge_pc, coherent_images)
+}
+
+pub fn collapse_for_stage(
+    cfg: &mut Cfg,
+    wave64: bool,
+    _split: bool,
+    no_merge_pc: Option<u64>,
+    coherent_images: bool,
+) -> WaterfallSeeds {
     #[cfg(test)]
     if NO_WATERFALL_COLLAPSE.with(|c| c.get()) {
         return BTreeMap::new();
@@ -1398,7 +1416,7 @@ pub fn collapse(cfg: &mut Cfg, wave64: bool, _split: bool, no_merge_pc: Option<u
     let mut seeds = BTreeMap::new();
     // Fixed-point over loop nesting depth (capped at 4 passes).
     for _ in 0..4 {
-        let mut collapsed = collapse_self_loops_once(cfg, &mut seeds, wave64);
+        let mut collapsed = collapse_self_loops_once(cfg, &mut seeds, wave64, coherent_images);
         if collapsed.is_empty() {
             break;
         }

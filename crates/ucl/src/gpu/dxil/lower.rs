@@ -389,11 +389,14 @@ pub struct Lw {
     pub has_f64_round_op: bool,
     /// the T# SGPRs of the program's image stores and atomics (`recomp::emit::image_write_srsrcs`)
     pub img_writes: Vec<u64>,
-    /// `UCL_COHERENT_IMAGES=1`: route GLC/DLC image ops and image atomics through
-    /// `globallycoherent RWTexture*` and emit `barrier(UAV_FENCE_GLOBAL)` on console global fences
+    /// `UCL_COHERENT_IMAGES=1`/`all` (or `sync` on selected non-graphics shaders): route GLC/DLC
+    /// image ops and image atomics through `globallycoherent RWTexture*` and emit
+    /// `barrier(UAV_FENCE_GLOBAL)` on console global fences
     pub coherent_images: bool,
     /// `coherent_images` && program combines stores with cross-workgroup sync (`has_global_uav_sync`)
     pub global_uav_sync: bool,
+    /// `coherent_images` && program has GLC/DLC image loads (`has_glc_or_dlc_image_load`)
+    pub coherent_image_load: bool,
     /// highest VGPR index referenced by the program (for `v_movrel*` outside `Entry::Kernel`)
     pub max_vgpr: u64,
     /// static samplers bound so far: (S#, comparison, handle) at `s<i>, space1`

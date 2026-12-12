@@ -63,7 +63,77 @@ pub(crate) fn compute_policy_key_for_shader(shader: &[u8]) -> ComputePolicyKey {
     if k.x64_pure_lane_w32 && !compute_blob_uses_pure_lane_split(shader) {
         k.x64_pure_lane_w32 = false;
     }
+    if k.coherent_images
+        && crate::gpu::recomp::emit::coherent_images_mode()
+            == crate::gpu::recomp::emit::CoherentImagesMode::Sync
+        && !blob_needs_selective_coherent_images(shader, Stage::Compute)
+    {
+        k.coherent_images = false;
+    }
     k
+}
+
+/// Inspect a non-graphics console shader container's RDNA2 microcode for the selective
+/// `UCL_COHERENT_IMAGES=sync` predicate (`has_global_uav_sync || has_image_atomic ||
+/// (has_image_store && has_glc_or_dlc_image_load)`). Graphics stages (`Vertex` / `Pixel`) and
+/// read-only / non-synchronizing compute shaders return `false` so their cache identities and
+/// driver PSOs stay shared with `UCL_COHERENT_IMAGES=0`.
+pub(crate) fn blob_needs_selective_coherent_images(blob: &[u8], stage: Stage) -> bool {
+    match stage {
+        Stage::Vertex | Stage::Pixel => false,
+        Stage::Compute => {
+            if let Some(f) = fspx(blob) {
+                return crate::gpu::recomp::emit::code_needs_selective_coherent_images(f.code);
+            }
+            let Some(sh) = xbox::parse(blob) else {
+                return false;
+            };
+            let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)) else {
+                return false;
+            };
+            let Some(p) = f.programs.first() else {
+                return false;
+            };
+            let Some(code) = f.data.get(p.offset..p.offset + p.len) else {
+                return false;
+            };
+            crate::gpu::recomp::emit::code_needs_selective_coherent_images(code)
+        }
+        Stage::Mesh => {
+            let Some(sh) = xbox::parse(blob) else {
+                return false;
+            };
+            let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)) else {
+                return false;
+            };
+            let Some(p) = f.programs.first() else {
+                return false;
+            };
+            let Some(code) = f.data.get(p.offset..p.offset + p.len) else {
+                return false;
+            };
+            crate::gpu::recomp::emit::code_needs_selective_coherent_images(code)
+        }
+        Stage::Geometry => {
+            let Some((len_bytes, rest)) = blob.split_first_chunk::<8>() else {
+                return false;
+            };
+            let vs_len = u64::from_le_bytes(*len_bytes) as usize;
+            let Some((vs_blob, gs_blob)) = rest.split_at_checked(vs_len) else {
+                return false;
+            };
+            let pick = |b: &[u8], hw: u8| -> Option<Vec<u8>> {
+                let sh = xbox::parse(b)?;
+                let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == hw))?;
+                let p = f.programs.first()?;
+                f.data.get(p.offset..p.offset + p.len).map(|c| c.to_vec())
+            };
+            let (Some(es), Some(gs)) = (pick(vs_blob, 2), pick(gs_blob, 3)) else {
+                return false;
+            };
+            crate::gpu::recomp::emit::code_slices_need_selective_coherent_images(&[&es, &gs])
+        }
+    }
 }
 
 pub(crate) fn compute_blob_uses_pure_lane_split(blob: &[u8]) -> bool {
@@ -102,7 +172,8 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         wave64_spin: std::env::var("UCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0"),
         safe_barrier: std::env::var("UCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0"),
         per_access_coherent: crate::gpu::recomp::emit::per_access_coherent_wanted(),
-        coherent_images: crate::gpu::recomp::emit::coherent_images_wanted(),
+        coherent_images: crate::gpu::recomp::emit::coherent_images_mode()
+            != crate::gpu::recomp::emit::CoherentImagesMode::Off,
         native_16bit_store: crate::gpu::recomp::emit::native_16bit_store_wanted(),
         uniform_mem_handles: crate::gpu::recomp::emit::uniform_mem_handles_wanted(),
         x64_lds_mask_demand: crate::gpu::recomp::emit::x64_lds_mask_demand_wanted(),
@@ -449,8 +520,16 @@ mod translated {
         let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "ucl-x-lds-order-0") };
         // `UCL_PER_ACCESS_COHERENT=1`: per-access globallycoherent heap memory views, in both translators
         let id = if crate::gpu::recomp::emit::per_access_coherent_wanted() { identity_for(&id.to_string(), "ucl-per-access-coherent-1") } else { id };
-        // `UCL_COHERENT_IMAGES=1`: coherent image UAV views and global memory fences, in both translators
-        let id = if crate::gpu::recomp::emit::coherent_images_wanted() { identity_for(&id.to_string(), "ucl-coherent-images-1") } else { id };
+        // `UCL_COHERENT_IMAGES=1`/`all`: global coherent image UAV views and global memory fences,
+        // in both translators. `UCL_COHERENT_IMAGES=sync` stays out of the global identity and
+        // salts only the selected non-graphics shaders in `effective_identity`.
+        let id = if crate::gpu::recomp::emit::coherent_images_mode()
+            == crate::gpu::recomp::emit::CoherentImagesMode::All
+        {
+            identity_for(&id.to_string(), "ucl-coherent-images-1")
+        } else {
+            id
+        };
         // `UCL_PER_LANE=1` (direct compute only): its entries under their own identity
         if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
             identity_for(&id.to_string(), concat!("ucl-per-lane-", env!("UCL_PER_LANE_SOURCE_ID")))
@@ -895,8 +974,36 @@ mod translated {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn effective_identity_with_coherent_sync(
+        ident: u64,
+        stage: Stage,
+        direct_backend: bool,
+        native_16bit_wanted: bool,
+        shader_uses_native_16bit: bool,
+        uniform_mem_handles: bool,
+        x64_lds_mask_demand: bool,
+        x64_pure_lane_w32: bool,
+        coherent_images_sync: bool,
+    ) -> u64 {
+        let mut out = effective_identity_with_pure_lane(
+            ident,
+            stage,
+            direct_backend,
+            native_16bit_wanted,
+            shader_uses_native_16bit,
+            uniform_mem_handles,
+            x64_lds_mask_demand,
+            x64_pure_lane_w32,
+        );
+        if out != 0 && !matches!(stage, Stage::Vertex | Stage::Pixel) && coherent_images_sync {
+            out = identity_for(&out.to_string(), "ucl-coherent-images-sync");
+        }
+        out
+    }
+
     /// Per-shader cache identity: keeps the base `ident` (preserving warm translated DXIL and
-    /// driver PSO caches) unless an opt-in direct-compute translator switch is active.
+    /// driver PSO caches) unless a selective opt-in translator switch affects this shader.
     pub(super) fn effective_identity(ident: u64, blob: &[u8], stage: Stage) -> u64 {
         let direct = Backend::current() != Backend::Hlsl;
         let wanted_16 = ident != 0
@@ -911,7 +1018,22 @@ mod translated {
             && direct
             && crate::gpu::recomp::emit::x64_pure_lane_w32_wanted()
             && super::compute_blob_uses_pure_lane_split(blob);
-        effective_identity_with_pure_lane(ident, stage, direct, wanted_16, uses_16, uniform, lds_mask, pure_lane)
+        let coherent_sync = ident != 0
+            && !matches!(stage, Stage::Vertex | Stage::Pixel)
+            && crate::gpu::recomp::emit::coherent_images_mode()
+                == crate::gpu::recomp::emit::CoherentImagesMode::Sync
+            && super::blob_needs_selective_coherent_images(blob, stage);
+        effective_identity_with_coherent_sync(
+            ident,
+            stage,
+            direct,
+            wanted_16,
+            uses_16,
+            uniform,
+            lds_mask,
+            pure_lane,
+            coherent_sync,
+        )
     }
 
     pub(super) fn cached_rerouted_for(

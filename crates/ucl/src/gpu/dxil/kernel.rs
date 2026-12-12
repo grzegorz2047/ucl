@@ -513,7 +513,7 @@ fn translate_entry_with(
             #[cfg(test)]
             let _per_access_guard = per_access_coherent_test.map(crate::gpu::recomp::emit::set_per_access_coherent_for_test);
             #[cfg(test)]
-            let _coherent_images_guard = coherent_images_test.map(crate::gpu::recomp::emit::set_coherent_images_for_test);
+            let _coherent_images_guard = coherent_images_test.map(crate::gpu::recomp::emit::set_coherent_images_mode_for_test);
             #[cfg(test)]
             let _native16_guard = native_16bit_store_test.map(crate::gpu::recomp::emit::set_native_16bit_store_for_test);
             #[cfg(test)]
@@ -608,7 +608,8 @@ fn translate_on_this_thread(
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
     let no_merge_pc = geo.as_ref().and_then(|g| g.gs_start).filter(|&s| s > 0);
-    let waterfall_seeds = super::waterfall::collapse(&mut cfg, o.wave64, split, no_merge_pc);
+    let coherent_images = crate::gpu::recomp::emit::coherent_images_for_insts(&cfg.insts, gfx);
+    let waterfall_seeds = super::waterfall::collapse_for_stage(&mut cfg, o.wave64, split, no_merge_pc, coherent_images);
     // With LDS, a removed rendezvous can also order guest memory and larger slots
     // would cut into the guest LDS. By default keep its existing exchange schedule;
     // `UCL_X64_LDS_MASK_DEMAND=1` opts into demand-only mask elimination (1-word slot,
@@ -1015,6 +1016,7 @@ impl Lw {
             && heap_mem == Some(true)
             && crate::gpu::recomp::emit::per_access_coherent_wanted()
             && !crate::gpu::recomp::has_mem_cache_inv(insts);
+        let coherent_images = crate::gpu::recomp::emit::coherent_images_for_insts(insts, gfx);
         let i32 = s.m.i32();
         let z = s.m.i32c(0);
         let mut lw = Lw {
@@ -1067,8 +1069,9 @@ impl Lw {
             track_frexp_denorm: crate::gpu::recomp::emit::tracks_frexp_f32_denorm(insts),
             has_f64_round_op: false,
             img_writes: crate::gpu::recomp::emit::image_write_srsrcs(insts),
-            coherent_images: crate::gpu::recomp::emit::coherent_images_wanted(),
-            global_uav_sync: crate::gpu::recomp::emit::coherent_images_wanted() && crate::gpu::recomp::emit::has_global_uav_sync(insts),
+            coherent_images,
+            global_uav_sync: coherent_images && crate::gpu::recomp::emit::has_global_uav_sync(insts),
+            coherent_image_load: coherent_images && crate::gpu::recomp::emit::has_glc_or_dlc_image_load(insts),
             max_vgpr: insts
                 .iter()
                 .flat_map(|d| {

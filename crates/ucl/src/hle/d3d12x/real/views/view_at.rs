@@ -32,15 +32,28 @@ const DEFAULT_IDLE_MS: u64 = 5000;
 pub(super) const SWEEP_BATCH_LIMIT: usize = 128;
 /// Elevated periodic sweep batch cap when hard over-budget VRAM reclaim is active.
 pub(super) const PERIODIC_HARD_SWEEP_BATCH_LIMIT: usize = 512;
-/// Shortened periodic idle threshold (ms) under hard over-budget VRAM pressure (1000 ms floor
-/// avoids ripping out visible textures during slow 1-2 FPS frames).
-pub(super) const PERIODIC_HARD_IDLE_MS: u64 = 1000;
+/// Shortened periodic/pressure idle threshold (ms) under active local/hard VRAM pressure (1500 ms
+/// protects recently used textures at 30+ FPS while letting slow 0.5-2 FPS frames free idle
+/// textures after 2 frames instead of stalling 16-32 s).
+pub(super) const PERIODIC_HARD_IDLE_MS: u64 = 1500;
 /// Minimum presented frames a `view_at` resource must remain untouched before normal periodic
 /// sweep releases it (prevents active-frame texture thrash across slow frames and camera turns).
 pub(super) const PERIODIC_MIN_IDLE_FRAMES: u64 = 24;
-/// Minimum presented frames a `view_at` resource must remain untouched under hard VRAM pressure
-/// (prevents blanking visible textures to zeroed recreations during slow frames).
+/// Conservative idle age floor (ms) for non-pressure periodic sweeps when under budget.
+#[cfg(test)]
+pub(super) const PERIODIC_CONSERVATIVE_IDLE_MS: u64 = 2000;
+/// Minimum presented frames a `view_at` resource must remain untouched under non-over-budget hard
+/// sweeps (e.g. proactive trim while under budget).
 pub(super) const HARD_MIN_IDLE_FRAMES: u64 = 16;
+/// Minimum presented frames a `view_at` resource must remain untouched under active local
+/// over-budget pressure (`local > budget`): never evict a texture used within `< 2` frames.
+pub(super) const OVER_BUDGET_MIN_IDLE_FRAMES: u64 = 2;
+/// Time-aware idle age (ms) paired with `OVER_BUDGET_MIN_IDLE_FRAMES` under active local
+/// over-budget pressure: once idle `>= 2` frames AND `>= 1500 ms`, allow release so 0.5-2 FPS
+/// frames free idle VRAM in ~2-4 s instead of stalling 16-32 s.
+pub(super) const OVER_BUDGET_TIME_AWARE_IDLE_MS: u64 = 1500;
+/// Chunk size used when draining `view_at` resources against a shared `local-only` pass deadline.
+const BOUNDED_PRESSURE_SWEEP_CHUNK: usize = 32;
 /// Wall-clock ceiling (seconds) after which stale resources still sweep even if presents are paused
 /// (e.g. during a long loading screen).
 pub(super) const FRAME_FLOOR_WALL_CEILING: Duration = Duration::from_secs(30);
@@ -787,15 +800,56 @@ impl ViewAtRegistry {
 
     #[cfg(test)]
     pub(super) fn releasable(entry: &ViewAtEntry, now: Instant, idle: Duration) -> bool {
-        Self::releasable_with_frames(entry, now, idle, 0, 0)
+        Self::releasable_with_policy(entry, now, idle, 0, 0, false)
     }
 
+    #[cfg(test)]
     pub(super) fn releasable_with_frames(
         entry: &ViewAtEntry,
         now: Instant,
         idle: Duration,
         now_frame: u64,
         min_idle_frames: u64,
+    ) -> bool {
+        Self::releasable_with_policy(entry, now, idle, now_frame, min_idle_frames, false)
+    }
+
+    /// Time-aware frame-floor check:
+    /// - under budget (`over_budget == false`), requires the full `min_idle_frames` floor (or the
+    ///   30 s paused-present `FRAME_FLOOR_WALL_CEILING`);
+    /// - under active local over-budget pressure (`over_budget == true`), allows release once
+    ///   `frames_idle >= 2 && elapsed >= 1500 ms` so slow 0.5-2 FPS frames reclaim idle textures
+    ///   in ~2-4 s instead of stalling 16-32 s, while never evicting textures used `< 2` frames
+    ///   or `< 1500 ms` ago (including at 30+ FPS).
+    pub(super) fn frame_floor_satisfied(
+        elapsed: Duration,
+        now_frame: u64,
+        last_hit_frame: u64,
+        min_idle_frames: u64,
+        over_budget: bool,
+    ) -> bool {
+        if min_idle_frames == 0 || now_frame == 0 {
+            return true;
+        }
+        if elapsed >= FRAME_FLOOR_WALL_CEILING {
+            return true;
+        }
+        let frames_idle = now_frame.saturating_sub(last_hit_frame);
+        if frames_idle >= min_idle_frames {
+            return true;
+        }
+        over_budget
+            && frames_idle >= OVER_BUDGET_MIN_IDLE_FRAMES
+            && elapsed >= Duration::from_millis(OVER_BUDGET_TIME_AWARE_IDLE_MS)
+    }
+
+    pub(super) fn releasable_with_policy(
+        entry: &ViewAtEntry,
+        now: Instant,
+        idle: Duration,
+        now_frame: u64,
+        min_idle_frames: u64,
+        over_budget: bool,
     ) -> bool {
         if !Self::is_idle_candidate(entry) {
             return false;
@@ -804,13 +858,13 @@ impl ViewAtRegistry {
         if elapsed < idle {
             return false;
         }
-        if min_idle_frames > 0 && now_frame > 0 {
-            let frames_idle = now_frame.saturating_sub(entry.last_hit_frame);
-            if frames_idle < min_idle_frames && elapsed < FRAME_FLOOR_WALL_CEILING {
-                return false;
-            }
-        }
-        true
+        Self::frame_floor_satisfied(
+            elapsed,
+            now_frame,
+            entry.last_hit_frame,
+            min_idle_frames,
+            over_budget,
+        )
     }
 
     /// Peek up to `max_batch` oldest eligible idle entries `(res, seq)` without mutating `MADE`,
@@ -822,15 +876,28 @@ impl ViewAtRegistry {
         idle: Duration,
         max_batch: usize,
     ) -> Vec<(usize, u64)> {
-        self.peek_releasable_with_frames(now, idle, 0, 0, max_batch)
+        self.peek_releasable_with_policy(now, idle, 0, 0, false, max_batch)
     }
 
+    #[cfg(test)]
     pub(super) fn peek_releasable_with_frames(
         &self,
         now: Instant,
         idle: Duration,
         now_frame: u64,
         min_idle_frames: u64,
+        max_batch: usize,
+    ) -> Vec<(usize, u64)> {
+        self.peek_releasable_with_policy(now, idle, now_frame, min_idle_frames, false, max_batch)
+    }
+
+    pub(super) fn peek_releasable_with_policy(
+        &self,
+        now: Instant,
+        idle: Duration,
+        now_frame: u64,
+        min_idle_frames: u64,
+        over_budget: bool,
         max_batch: usize,
     ) -> Vec<(usize, u64)> {
         let mut out = Vec::new();
@@ -850,7 +917,15 @@ impl ViewAtRegistry {
                     .by_res
                     .get(&res)
                     .and_then(|key| self.by_key.get(key))
-                    .is_some_and(|e| now_frame.saturating_sub(e.last_hit_frame) >= min_idle_frames);
+                    .is_some_and(|e| {
+                        Self::frame_floor_satisfied(
+                            elapsed,
+                            now_frame,
+                            e.last_hit_frame,
+                            min_idle_frames,
+                            over_budget,
+                        )
+                    });
                 if !frame_ok {
                     continue;
                 }
@@ -871,15 +946,30 @@ impl ViewAtRegistry {
         ready: &[(usize, u64)],
         still_named: &[(usize, u64)],
     ) -> Vec<SweptEntry> {
-        self.commit_releasable_with_frames(now, idle, 0, 0, ready, still_named)
+        self.commit_releasable_with_policy(now, idle, 0, 0, false, ready, still_named)
     }
 
+    #[cfg(test)]
     pub(super) fn commit_releasable_with_frames(
         &mut self,
         now: Instant,
         idle: Duration,
         now_frame: u64,
         min_idle_frames: u64,
+        ready: &[(usize, u64)],
+        still_named: &[(usize, u64)],
+    ) -> Vec<SweptEntry> {
+        self.commit_releasable_with_policy(now, idle, now_frame, min_idle_frames, false, ready, still_named)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_releasable_with_policy(
+        &mut self,
+        now: Instant,
+        idle: Duration,
+        now_frame: u64,
+        min_idle_frames: u64,
+        over_budget: bool,
         ready: &[(usize, u64)],
         still_named: &[(usize, u64)],
     ) -> Vec<SweptEntry> {
@@ -906,7 +996,15 @@ impl ViewAtRegistry {
                 continue;
             };
             let still_ready = self.by_key.get(&key).is_some_and(|e| {
-                e.seq == seq && Self::releasable_with_frames(e, now, idle, now_frame, min_idle_frames)
+                e.seq == seq
+                    && Self::releasable_with_policy(
+                        e,
+                        now,
+                        idle,
+                        now_frame,
+                        min_idle_frames,
+                        over_budget,
+                    )
             });
             if !still_ready {
                 continue;
@@ -1568,16 +1666,21 @@ fn sweep_at_inner(
     idle: Duration,
     now_frame: u64,
     min_idle_frames: u64,
+    over_budget: bool,
     max_batch: usize,
     incremental: bool,
     blocking: bool,
+    deadline: Option<Instant>,
     mut is_named: impl FnMut(usize) -> bool,
     release_fn: impl FnOnce(&[SweptEntry]),
 ) -> (usize, u64) {
     if !active() || max_batch == 0 {
         return (0, 0);
     }
-    let _sweep_guard = if blocking {
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return (0, 0);
+    }
+    let _sweep_guard = if blocking && deadline.is_none() {
         VIEW_AT_SWEEP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     } else {
         match VIEW_AT_SWEEP_LOCK.try_lock() {
@@ -1597,7 +1700,7 @@ fn sweep_at_inner(
         if limit == 0 {
             return (0, 0);
         }
-        reg.peek_releasable_with_frames(now, idle, now_frame, min_idle_frames, limit)
+        reg.peek_releasable_with_policy(now, idle, now_frame, min_idle_frames, over_budget, limit)
     };
     if candidates.is_empty() {
         return (0, 0);
@@ -1605,16 +1708,30 @@ fn sweep_at_inner(
     let mut ready = Vec::with_capacity(candidates.len());
     let mut still_named = Vec::new();
     for (res, seq) in candidates {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            break;
+        }
         if is_named(res) {
             still_named.push((res, seq));
         } else {
             ready.push((res, seq));
         }
     }
+    if ready.is_empty() && still_named.is_empty() {
+        return (0, 0);
+    }
     let to_release = {
         let mut made = MADE.lock().unwrap();
         let Some(reg) = made.as_mut() else { return (0, 0) };
-        reg.commit_releasable_with_frames(now, idle, now_frame, min_idle_frames, &ready, &still_named)
+        reg.commit_releasable_with_policy(
+            now,
+            idle,
+            now_frame,
+            min_idle_frames,
+            over_budget,
+            &ready,
+            &still_named,
+        )
     };
     let count = to_release.len();
     if count == 0 {
@@ -1657,6 +1774,7 @@ pub(super) fn sweep_at_with_named_check_limit(
     sweep_at_with_named_check_limit_frames(now, idle, 0, 0, max_batch, is_named, release_fn)
 }
 
+#[cfg(test)]
 pub(super) fn sweep_at_with_named_check_limit_frames(
     now: Instant,
     idle: Duration,
@@ -1671,9 +1789,11 @@ pub(super) fn sweep_at_with_named_check_limit_frames(
         idle,
         now_frame,
         min_idle_frames,
+        false,
         max_batch,
         false,
         true,
+        None,
         is_named,
         release_fn,
     )
@@ -1703,7 +1823,7 @@ pub(super) fn sweep_incremental_at_with_named_check(
     is_named: impl FnMut(usize) -> bool,
     release_fn: impl FnOnce(&[SweptEntry]),
 ) -> usize {
-    sweep_at_inner(now, idle, 0, 0, SWEEP_BATCH_LIMIT, true, false, is_named, release_fn).0
+    sweep_at_inner(now, idle, 0, 0, false, SWEEP_BATCH_LIMIT, true, false, None, is_named, release_fn).0
 }
 
 #[cfg(test)]
@@ -1742,26 +1862,69 @@ pub(super) fn sweep_at(now: Instant, idle: Duration) -> usize {
     sweep_at_with(now, idle, release_swept_resources)
 }
 
-/// Hard-tier pressure sweep called from `vram::reclaim_under_pressure` strictly outside every UCL
-/// lock. Uses the exact same 2-step `MADE` -> `console_heap::is_named` -> `MADE` -> unlocked
-/// `late_release` path as `sweep_now`, blocking on `VIEW_AT_SWEEP_LOCK` if a periodic sweep is in
-/// flight and draining up to `max_batch` idle unreferenced resources instead of silently returning
-/// `(0, 0)`.
-pub(in crate::hle::d3d12x) fn sweep_under_pressure(idle: Duration, max_batch: usize) -> (usize, u64) {
+/// Hard-tier pressure sweep called from `vram::reclaim_under_pressure_scoped_with_need` strictly
+/// outside every UCL lock. Uses the exact same 2-step `MADE` -> `console_heap::is_named` -> `MADE`
+/// -> unlocked `late_release` path as `sweep_now`:
+/// - when `deadline` is `None` (OOM / `ReclaimScope::ALL`), blocks on `VIEW_AT_SWEEP_LOCK` and
+///   drains up to `max_batch` idle unreferenced resources in one pass;
+/// - when `deadline` is `Some(dl)` (bounded `local-only` pass), drains in small non-blocking
+///   chunks (`BOUNDED_PRESSURE_SWEEP_CHUNK`) until `max_batch` is reached, no eligible candidates
+///   remain, or `Instant::now() >= dl`.
+pub(in crate::hle::d3d12x) fn sweep_under_pressure_bounded(
+    idle: Duration,
+    max_batch: usize,
+    over_budget: bool,
+    deadline: Option<Instant>,
+) -> (usize, u64) {
     if !active() || max_batch == 0 {
+        return (0, 0);
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
         return (0, 0);
     }
     let effective_idle = effective_pressure_sweep_idle(idle_duration(), idle);
     let now_frame = super::super::super::present::presents();
-    sweep_at_with_named_check_limit_frames(
-        Instant::now(),
-        effective_idle,
-        now_frame,
-        HARD_MIN_IDLE_FRAMES,
-        max_batch,
-        super::super::super::console_heap::is_named,
-        release_swept_resources,
-    )
+    let Some(dl) = deadline else {
+        return sweep_at_inner(
+            Instant::now(),
+            effective_idle,
+            now_frame,
+            HARD_MIN_IDLE_FRAMES,
+            over_budget,
+            max_batch,
+            false,
+            true,
+            None,
+            super::super::super::console_heap::is_named,
+            release_swept_resources,
+        );
+    };
+    let mut total_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut remaining = max_batch;
+    while remaining > 0 && Instant::now() < dl {
+        let chunk = remaining.min(BOUNDED_PRESSURE_SWEEP_CHUNK);
+        let (count, bytes) = sweep_at_inner(
+            Instant::now(),
+            effective_idle,
+            now_frame,
+            HARD_MIN_IDLE_FRAMES,
+            over_budget,
+            chunk,
+            false,
+            false,
+            Some(dl),
+            super::super::super::console_heap::is_named,
+            release_swept_resources,
+        );
+        if count == 0 {
+            break;
+        }
+        total_count = total_count.saturating_add(count);
+        total_bytes = total_bytes.saturating_add(bytes);
+        remaining = remaining.saturating_sub(count);
+    }
+    (total_count, total_bytes)
 }
 
 pub fn sweep_now() -> usize {
@@ -1769,26 +1932,30 @@ pub fn sweep_now() -> usize {
         return 0;
     }
     let hard = super::super::super::vram::hard_reclaim_active();
-    let (idle, max_batch) = effective_periodic_sweep_policy(idle_duration(), hard);
-    let min_frames = if hard { HARD_MIN_IDLE_FRAMES } else { PERIODIC_MIN_IDLE_FRAMES };
+    let over_local = super::super::super::vram::local_over_budget_active();
+    let pressure = hard || over_local;
+    let (idle, max_batch) = effective_periodic_sweep_policy(idle_duration(), pressure);
+    let min_frames = if pressure { HARD_MIN_IDLE_FRAMES } else { PERIODIC_MIN_IDLE_FRAMES };
     let now_frame = super::super::super::present::presents();
-    // Under normal periodic sweeps, pace reclamation to ceil(idle_len / 4) when enabled
-    // (`UCL_INC_DESC_SWEEP!=0`); under hard over-budget VRAM pressure, drain up to the elevated
-    // Run 22 emergency cap immediately while keeping periodic ticks non-blocking via
-    // `VIEW_AT_SWEEP_LOCK.try_lock()`.
-    let incremental = !hard && super::super::super::console_heap::inc_desc_sweep_enabled();
+    // Under normal periodic sweeps (under budget), pace reclamation to ceil(idle_len / 4) when
+    // enabled (`UCL_INC_DESC_SWEEP!=0`); under active local/hard over-budget pressure, drain up to
+    // the elevated cap with time-aware frame protection while keeping periodic ticks non-blocking
+    // via `VIEW_AT_SWEEP_LOCK.try_lock()`.
+    let incremental = !pressure && super::super::super::console_heap::inc_desc_sweep_enabled();
     let (count, bytes) = sweep_at_inner(
         Instant::now(),
         idle,
         now_frame,
         min_frames,
+        pressure,
         max_batch,
         incremental,
         false,
+        None,
         super::super::super::console_heap::is_named,
         release_swept_resources,
     );
-    if hard && count > 0 {
+    if pressure && count > 0 {
         super::super::super::vram::record_hard_reclaim(false, 0, count as u64, bytes, 0, 0);
     }
     count
@@ -2084,8 +2251,231 @@ mod pressure_thrash_protection_tests {
             effective_pressure_sweep_idle(explicit_short, Duration::from_millis(250)),
             explicit_short
         );
-        assert!(PERIODIC_HARD_IDLE_MS >= 1000);
+        assert!(PERIODIC_HARD_IDLE_MS >= 1500);
+        assert!(PERIODIC_CONSERVATIVE_IDLE_MS >= 2000);
+        assert!(DEFAULT_IDLE_MS >= PERIODIC_CONSERVATIVE_IDLE_MS);
         assert!(HARD_MIN_IDLE_FRAMES >= 16);
         assert!(PERIODIC_MIN_IDLE_FRAMES >= 24);
+        assert_eq!(OVER_BUDGET_MIN_IDLE_FRAMES, 2);
+        assert_eq!(OVER_BUDGET_TIME_AWARE_IDLE_MS, 1500);
+    }
+
+    #[test]
+    fn time_aware_over_budget_policy_prevents_low_fps_starvation_and_thrash() {
+        let mut reg = ViewAtRegistry::default();
+        let t0 = Instant::now();
+        let pressure_idle = effective_pressure_sweep_idle(
+            Duration::from_millis(DEFAULT_IDLE_MS),
+            Duration::from_millis(PERIODIC_HARD_IDLE_MS),
+        );
+        assert_eq!(pressure_idle, Duration::from_millis(1500));
+
+        let mut desc = [0u8; 0x38];
+        desc[0] = 3;
+        let key_idle = (0x9300_0000u64, view_at_key(desc));
+        let res_idle = 0x93001usize;
+        assert_eq!(
+            reg.finish_miss(
+                key_idle,
+                1,
+                res_idle,
+                BackingKind::Committed,
+                4 << 20,
+                PinFlags::NONE,
+                t0,
+                pressure_idle,
+                false,
+            ),
+            FinishMiss::Inserted(res_idle)
+        );
+        reg.by_key.get_mut(&key_idle).unwrap().last_hit_frame = 100;
+
+        // 1. At 1 FPS (dt = 1000 ms/frame) under local > budget (over_budget = true):
+        //    - 0 frames / 0 ms: NOT eligible
+        //    - 1 frame / 1000 ms: NOT eligible (< 2 frames and < 1500 ms)
+        //    - 2 frames / 2000 ms: IS eligible (no 16-32 s starvation!)
+        let e = &reg.by_key[&key_idle];
+        assert!(!ViewAtRegistry::releasable_with_policy(
+            e,
+            t0,
+            pressure_idle,
+            100,
+            HARD_MIN_IDLE_FRAMES,
+            true,
+        ));
+        assert!(!ViewAtRegistry::releasable_with_policy(
+            e,
+            t0 + Duration::from_millis(1000),
+            pressure_idle,
+            101,
+            HARD_MIN_IDLE_FRAMES,
+            true,
+        ));
+        assert!(
+            ViewAtRegistry::releasable_with_policy(
+                e,
+                t0 + Duration::from_millis(2000),
+                pressure_idle,
+                102,
+                HARD_MIN_IDLE_FRAMES,
+                true,
+            ),
+            "at 1 FPS under local > budget, 2 idle frames (2000 ms) must be eligible for release"
+        );
+
+        // 2. Never evict a texture used within < 2 frames (even at 0.5 FPS = 2000 ms/frame)
+        //    OR < 1000 ms / < 1500 ms (even at 30-60 FPS with many frames elapsed).
+        assert!(
+            !ViewAtRegistry::releasable_with_policy(
+                e,
+                t0 + Duration::from_millis(2000),
+                pressure_idle,
+                101,
+                HARD_MIN_IDLE_FRAMES,
+                true,
+            ),
+            "used 1 frame ago (< 2 frames) must NEVER be evicted even at 0.5 FPS"
+        );
+        assert!(
+            !ViewAtRegistry::releasable_with_policy(
+                e,
+                t0 + Duration::from_millis(999),
+                pressure_idle,
+                160,
+                HARD_MIN_IDLE_FRAMES,
+                true,
+            ),
+            "used < 1000 ms ago must NEVER be evicted even at 60 FPS"
+        );
+        assert!(
+            !ViewAtRegistry::releasable_with_policy(
+                e,
+                t0 + Duration::from_millis(1499),
+                pressure_idle,
+                145,
+                HARD_MIN_IDLE_FRAMES,
+                true,
+            ),
+            "used < 1500 ms ago must stay protected at 30+ FPS"
+        );
+        // Even with a short explicit idle (e.g. 250 ms), 2 frames at 999 ms stays protected.
+        assert!(
+            !ViewAtRegistry::releasable_with_policy(
+                e,
+                t0 + Duration::from_millis(999),
+                Duration::from_millis(250),
+                102,
+                HARD_MIN_IDLE_FRAMES,
+                true,
+            ),
+            "time-aware over-budget floor must still require >= 1500 ms when < 16 frames"
+        );
+        // At 30+ FPS after 1500 ms (45 frames), eligible.
+        assert!(ViewAtRegistry::releasable_with_policy(
+            e,
+            t0 + Duration::from_millis(1500),
+            pressure_idle,
+            145,
+            HARD_MIN_IDLE_FRAMES,
+            true,
+        ));
+
+        // 3. Under budget (over_budget = false): conservative floors hold (24 frames periodic /
+        //    16 frames non-over-budget hard).
+        let periodic_idle = Duration::from_millis(DEFAULT_IDLE_MS);
+        assert!(periodic_idle >= Duration::from_millis(PERIODIC_CONSERVATIVE_IDLE_MS));
+        assert!(!ViewAtRegistry::releasable_with_policy(
+            e,
+            t0 + Duration::from_millis(2000),
+            pressure_idle,
+            102,
+            HARD_MIN_IDLE_FRAMES,
+            false,
+        ));
+        assert!(!ViewAtRegistry::releasable_with_policy(
+            e,
+            t0 + Duration::from_secs(15),
+            pressure_idle,
+            115,
+            HARD_MIN_IDLE_FRAMES,
+            false,
+        ));
+        assert!(ViewAtRegistry::releasable_with_policy(
+            e,
+            t0 + Duration::from_secs(16),
+            pressure_idle,
+            116,
+            HARD_MIN_IDLE_FRAMES,
+            false,
+        ));
+        assert!(!ViewAtRegistry::releasable_with_policy(
+            e,
+            t0 + Duration::from_secs(23),
+            periodic_idle,
+            123,
+            PERIODIC_MIN_IDLE_FRAMES,
+            false,
+        ));
+        assert!(ViewAtRegistry::releasable_with_policy(
+            e,
+            t0 + Duration::from_secs(24),
+            periodic_idle,
+            124,
+            PERIODIC_MIN_IDLE_FRAMES,
+            false,
+        ));
+
+        // 4. Pinned and named textures remain protected even under over_budget = true.
+        let mut pinned_entry = e.clone();
+        pinned_entry.pinned = PinFlags::UAV;
+        assert!(!ViewAtRegistry::releasable_with_policy(
+            &pinned_entry,
+            t0 + Duration::from_secs(10),
+            pressure_idle,
+            102,
+            HARD_MIN_IDLE_FRAMES,
+            true,
+        ));
+        let mut named_entry = e.clone();
+        named_entry.named_descs = 1;
+        assert!(!ViewAtRegistry::releasable_with_policy(
+            &named_entry,
+            t0 + Duration::from_secs(10),
+            pressure_idle,
+            102,
+            HARD_MIN_IDLE_FRAMES,
+            true,
+        ));
+
+        // 5. End-to-end peek + commit on ViewAtRegistry at 1 FPS under local > budget.
+        let t_2f = t0 + Duration::from_millis(2000);
+        assert!(reg
+            .peek_releasable_with_policy(t_2f, pressure_idle, 102, HARD_MIN_IDLE_FRAMES, false, 16)
+            .is_empty());
+        let ready = reg.peek_releasable_with_policy(t_2f, pressure_idle, 102, HARD_MIN_IDLE_FRAMES, true, 16);
+        assert_eq!(ready.len(), 1);
+        let swept = reg.commit_releasable_with_policy(
+            t_2f,
+            pressure_idle,
+            102,
+            HARD_MIN_IDLE_FRAMES,
+            true,
+            &ready,
+            &[],
+        );
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].res, res_idle);
+        reg.assert_invariants();
+
+        // 6. Bounded deadline: an already-expired deadline returns (0, 0) immediately.
+        assert_eq!(
+            sweep_under_pressure_bounded(
+                pressure_idle,
+                HARD_PRESSURE_SWEEP_BATCH_LIMIT,
+                true,
+                Some(Instant::now()),
+            ),
+            (0, 0)
+        );
     }
 }

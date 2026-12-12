@@ -1356,7 +1356,7 @@ pub(super) use views::view_at::{
     apply_srv_effects_and_lease as view_at_apply_srv_effects_and_lease,
     live_bytes_for as view_at_live_bytes_for, note_materialized as note_view_at_materialized,
     note_pages_bytes as note_view_at_pages_bytes,
-    sweep_under_pressure as sweep_view_at_under_pressure,
+    sweep_under_pressure_bounded as sweep_view_at_under_pressure_bounded,
     tracks_resource as view_at_tracks_srvs,
 };
 #[cfg(test)]

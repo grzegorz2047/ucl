@@ -600,7 +600,7 @@ impl Em {
                     });
                 }
                 let v4 = format!("uint4({})", vals.join(", "));
-                let qual = if self.coherent_images && (coherent_op || self.global_uav_sync) { "globallycoherent " } else { "" };
+                let qual = if self.coherent_images && (coherent_op || self.global_uav_sync || self.coherent_image_load) { "globallycoherent " } else { "" };
                 let uav = |vt: &str| format!("{qual}RWTexture{rty}<{vt}4> {t}_U = ResourceDescriptorHeap[NonUniformResourceIndex({tw0} + 1u)];");
                 self.line(&format!(
                     "if (and({act}, {t}_ok)) {{ if ({t}_cls == 1u) {{ {} {t}_U[{icoord}] = {v4}; }} else if ({t}_cls == 2u) {{ {} {t}_U[{icoord}] = (int4){v4}; }} else {{ {} {t}_U[{icoord}] = asfloat({v4}); }} }}",

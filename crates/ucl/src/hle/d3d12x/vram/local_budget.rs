@@ -3112,6 +3112,34 @@ fn ensure_reclaim_worker() -> bool {
     })
 }
 
+/// Local VRAM bytes needed by a pressure reclaim pass to clear the triggering budget refusal.
+pub(super) fn local_reclaim_need_bytes(
+    before: MemorySample,
+    in_flight: u64,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    reason: RefusalReason,
+) -> u64 {
+    match reason {
+        RefusalReason::Local { local_usage, local_budget } => local_usage
+            .saturating_add(alloc_bytes)
+            .saturating_sub(local_budget),
+        RefusalReason::TotalResidency { total_usage, effective_ceiling, .. } => {
+            let total_need = total_usage
+                .saturating_add(alloc_bytes)
+                .saturating_sub(effective_ceiling);
+            let local_need = effective_local_ceiling(before, config).map_or(0, |ceiling| {
+                before
+                    .local_usage
+                    .saturating_add(in_flight)
+                    .saturating_add(alloc_bytes)
+                    .saturating_sub(ceiling)
+            });
+            total_need.max(local_need)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reclaim_scope_for_sample(
     is_uma: bool,
@@ -3350,10 +3378,25 @@ fn reclaim_worker_loop() {
                                 if is_budget_trim {
                                     TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset_reclaim_backoff();
                                 }
-                                let local_freed = super::reclaim_under_pressure_scoped(
+                                let over_need = before
+                                    .and_then(|s| {
+                                        effective_local_ceiling(s, config)
+                                            .map(|c| s.local_usage.saturating_sub(c))
+                                    })
+                                    .unwrap_or(0);
+                                let local_need = if is_budget_trim
+                                    || local_over_budget_active()
+                                    || hard_reclaim_active()
+                                {
+                                    num_bytes_to_trim.max(over_need).max(1)
+                                } else {
+                                    num_bytes_to_trim
+                                };
+                                let local_freed = super::reclaim_under_pressure_scoped_with_need(
                                     &dev,
                                     dev.as_raw() as usize,
                                     scope,
+                                    local_need,
                                 );
                                 let after = query_memory_sample(&dev);
                                 if let Some(s) = after {
@@ -3429,10 +3472,18 @@ fn reclaim_worker_loop() {
                                 req.config,
                                 req.reason,
                             );
-                            let local_freed = super::reclaim_under_pressure_scoped(
+                            let local_need = local_reclaim_need_bytes(
+                                req.before,
+                                in_flight,
+                                req.alloc_bytes,
+                                req.config,
+                                req.reason,
+                            );
+                            let local_freed = super::reclaim_under_pressure_scoped_with_need(
                                 &req.dev.0,
                                 req.dev.0.as_raw() as usize,
                                 scope,
+                                local_need,
                             );
                             let seq = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
                             (query_memory_sample(&req.dev.0), seq, local_freed)

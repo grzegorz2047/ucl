@@ -86,11 +86,14 @@ pub(super) struct Em {
     /// `UCL_PER_ACCESS_COHERENT=1`: annotate `globallycoherent` per-access on heap windows
     /// (when `coherent_mem && opt.heap_windows && windows > 1 && !has_mem_cache_inv`)
     pub per_access_coherent: bool,
-    /// `UCL_COHERENT_IMAGES=1`: route GLC/DLC image ops and image atomics through
-    /// `globallycoherent RWTexture*` and emit `DeviceMemoryBarrier()` on console global fences
+    /// `UCL_COHERENT_IMAGES=1`/`all` (or `sync` on selected non-graphics shaders): route GLC/DLC
+    /// image ops and image atomics through `globallycoherent RWTexture*` and emit
+    /// `DeviceMemoryBarrier()` on console global fences
     pub coherent_images: bool,
     /// `coherent_images` && program combines stores with cross-workgroup sync (`has_global_uav_sync`)
     pub global_uav_sync: bool,
+    /// `coherent_images` && program has GLC/DLC image loads (`has_glc_or_dlc_image_load`)
+    pub coherent_image_load: bool,
     /// the program writes LDS (`writes_lds`): in the split wave64 form its LDS reads and
     /// atomics keep the console wave's order (`ucl_x_lw`)
     pub writes_lds: bool,
@@ -352,6 +355,7 @@ impl Em {
             per_access_coherent: false,
             coherent_images: false,
             global_uav_sync: false,
+            coherent_image_load: false,
             writes_lds: false,
         }
     }
@@ -372,8 +376,10 @@ impl Em {
     pub fn configure_round_modes(&mut self, insts: &[Decoded], stop_at_endpgm: bool) {
         self.track_frexp_denorm = tracks_frexp_f32_denorm(insts);
         self.img_writes = image_write_srsrcs(insts);
-        self.coherent_images = coherent_images_wanted();
+        let gfx = matches!(self.opt.mode, Mode::Vertex(_) | Mode::Pixel(_));
+        self.coherent_images = coherent_images_for_insts(insts, gfx);
         self.global_uav_sync = self.coherent_images && has_global_uav_sync(insts);
+        self.coherent_image_load = self.coherent_images && has_glc_or_dlc_image_load(insts);
         let mut writes_nonzero_dp = false;
         let mut has_s_barrier = false;
         for d in insts {
@@ -1195,19 +1201,22 @@ mod shader;
 mod prelude;
 use prelude::*;
 pub(crate) use prelude::{
-    coherent_images_wanted, has_global_uav_sync, lds_order_wanted, native_16bit_store_wanted,
-    per_access_coherent_wanted, safe_barrier_wanted, set_native_16bit_ops_supported,
-    uniform_mem_handles_wanted, writes_lds, x64_lds_mask_demand_wanted, x64_lds_order,
-    x64_pure_lane_w32_wanted,
+    code_needs_selective_coherent_images, code_slices_need_selective_coherent_images,
+    coherent_images_for_insts, coherent_images_mode, has_glc_or_dlc_image_load,
+    has_global_uav_sync, lds_order_wanted, native_16bit_store_wanted,
+    parse_coherent_images_mode, per_access_coherent_wanted, safe_barrier_wanted,
+    set_native_16bit_ops_supported, uniform_mem_handles_wanted, writes_lds,
+    x64_lds_mask_demand_wanted, x64_lds_order, x64_pure_lane_w32_wanted, CoherentImagesMode,
 };
 #[cfg(test)]
 pub(crate) use prelude::{
     coherent_images_test_override, native_16bit_store_test_override,
     per_access_coherent_test_override, set_coherent_images_for_test,
-    set_native_16bit_store_for_test, set_per_access_coherent_for_test,
-    set_uniform_mem_handles_for_test, set_x64_lds_mask_demand_for_test,
-    set_x64_pure_lane_w32_for_test, uniform_mem_handles_test_override,
-    x64_lds_mask_demand_test_override, x64_pure_lane_w32_test_override,
+    set_coherent_images_mode_for_test, set_native_16bit_store_for_test,
+    set_per_access_coherent_for_test, set_uniform_mem_handles_for_test,
+    set_x64_lds_mask_demand_for_test, set_x64_pure_lane_w32_for_test,
+    uniform_mem_handles_test_override, x64_lds_mask_demand_test_override,
+    x64_pure_lane_w32_test_override,
 };
 pub(super) use prelude::linked_form;
 #[cfg(test)]

@@ -53,6 +53,7 @@ pub(in crate::hle::d3d12x) use local_budget::{
     hard_total_pressure_active,
     host_phys_low,
     live_l0_bytes,
+    local_over_budget_active,
     mark_budget_refused_place as mark_local_budget_refused_place,
     non_local_headroom_low,
     note_buffer_tiles_refused as note_local_budget_buffer_tiles_refused,
