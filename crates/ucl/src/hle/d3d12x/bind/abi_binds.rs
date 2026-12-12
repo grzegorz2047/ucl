@@ -109,40 +109,52 @@ pub(in crate::hle::d3d12x) unsafe fn rebind(this: *mut c_void, list: &ID3D12Grap
 }
 
 #[inline]
+unsafe fn set_abi_roots_raw(
+    list: &ID3D12GraphicsCommandList,
+    rs: &ID3D12RootSignature,
+    views: [u64; 6],
+    pso_raw: usize,
+    gfx: bool,
+    plan: AbiRootBindPlan,
+) {
+    if gfx {
+        if plan.bind_rs {
+            list.SetGraphicsRootSignature(rs);
+        }
+        list.SetGraphicsRootUnorderedAccessView(0, views[0]);
+        list.SetGraphicsRootUnorderedAccessView(1, views[1]);
+        if plan.window_mask != 0 {
+            for k in 0..4 {
+                if (plan.window_mask & (1u8 << k)) != 0 {
+                    list.SetGraphicsRootUnorderedAccessView((2 + k) as u32, views[2 + k]);
+                }
+            }
+        }
+    } else {
+        if plan.bind_rs {
+            list.SetComputeRootSignature(rs);
+        }
+        list.SetComputeRootUnorderedAccessView(0, views[0]);
+        list.SetComputeRootUnorderedAccessView(1, views[1]);
+        if plan.window_mask != 0 {
+            for k in 0..4 {
+                if (plan.window_mask & (1u8 << k)) != 0 {
+                    list.SetComputeRootUnorderedAccessView((2 + k) as u32, views[2 + k]);
+                }
+            }
+        }
+        super::super::real::dispatch_chain::set_unused_roots(list, pso_raw, views[0]);
+    }
+}
+
+#[inline]
 unsafe fn set_abi_roots_planned(
     list: &ID3D12GraphicsCommandList,
     b: &Bound,
     gfx: bool,
     plan: AbiRootBindPlan,
 ) {
-    if gfx {
-        if plan.bind_rs {
-            list.SetGraphicsRootSignature(&b.rs);
-        }
-        list.SetGraphicsRootUnorderedAccessView(0, b.views[0]);
-        list.SetGraphicsRootUnorderedAccessView(1, b.views[1]);
-        if plan.window_mask != 0 {
-            for k in 0..4 {
-                if (plan.window_mask & (1u8 << k)) != 0 {
-                    list.SetGraphicsRootUnorderedAccessView((2 + k) as u32, b.views[2 + k]);
-                }
-            }
-        }
-    } else {
-        if plan.bind_rs {
-            list.SetComputeRootSignature(&b.rs);
-        }
-        list.SetComputeRootUnorderedAccessView(0, b.views[0]);
-        list.SetComputeRootUnorderedAccessView(1, b.views[1]);
-        if plan.window_mask != 0 {
-            for k in 0..4 {
-                if (plan.window_mask & (1u8 << k)) != 0 {
-                    list.SetComputeRootUnorderedAccessView((2 + k) as u32, b.views[2 + k]);
-                }
-            }
-        }
-        super::super::real::dispatch_chain::set_unused_roots(list, b.pso.as_raw() as usize, b.io);
-    }
+    set_abi_roots_raw(list, &b.rs, b.views, b.pso.as_raw() as usize, gfx, plan);
 }
 
 /// A bind's root signature and its six root views (`io`, res, the four memory windows), skipping
@@ -258,6 +270,315 @@ pub(super) unsafe fn write_abi_io(io: &[u32], dst: *mut u8) {
     }
 }
 
+/// Result of preparing one ABI bind while holding `BindEntry::state`.
+pub(super) struct LockedAbiPrep {
+    pub(super) io_at: usize,
+    pub(super) res_at: usize,
+    pub(super) allocator: usize,
+    pub(super) shared_view_bound: bool,
+    pub(super) root_plan: AbiRootBindPlan,
+    pub(super) diag: Option<(Option<Arc<Layout>>, Vec<u8>)>,
+}
+
+/// Resolve the 4 static UMA window VAs (`views[2..6]`) and a bitmask of any missing checked
+/// windows (only populated when `check_va` is true, so diagnostics can be reported outside locks).
+#[inline]
+pub(super) fn resolve_abi_windows(u: &crate::gpu::uma::Uma, first: u64, check_va: bool) -> ([u64; 4], u8) {
+    let mut win_vas = [first; 4];
+    let mut missing_mask = 0u8;
+    // (every window slot gets a buffer: direct DXIL compute reads all four, `with_mem_raw_loads`)
+    let checked_windows = if check_va { u.shader_windows().min(4) } else { 0 };
+    for (k, dst) in win_vas.iter_mut().enumerate() {
+        let win_va = super::super::real::uma_window_va(k).filter(|&v| v != 0);
+        if win_va.is_none() && k < checked_windows {
+            missing_mask |= 1u8 << k;
+        }
+        *dst = win_va.unwrap_or(first);
+    }
+    (win_vas, missing_mask)
+}
+
+pub(super) fn note_missing_abi_windows(
+    u: &crate::gpu::uma::Uma,
+    first: u64,
+    missing_mask: u8,
+    abi_site: super::super::va_checks::Site,
+    list: usize,
+    pso: usize,
+) {
+    for k in 0..4 {
+        if (missing_mask & (1u8 << k)) != 0 {
+            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::WindowMissing, || {
+                super::super::va_checks::Detail {
+                    console: u.window(k).0 as u64,
+                    pc: first,
+                    bytes: 0,
+                    cover: super::super::va_checks::Cover::Window {
+                        k,
+                        buf: u.buffer_size(k) as u64,
+                        room: 0,
+                    },
+                    list,
+                    label: super::super::va_checks::pso_label(pso),
+                    cause: None,
+                }
+            });
+        }
+    }
+}
+
+/// Allocate / reuse UMA ABI buffers, write `io`, collect view-want addresses, and plan minimal PC
+/// root binds while holding `&mut State`.
+///
+/// `res_at` (`u1`) is allocated and zeroed ONCE per command-list recording (`s.cached_res_at`):
+/// translated Compute / Vertex / Pixel / rect-list-GS shaders bound on this path never read or
+/// write `u1` (`dxil::kernel` omits `u1` altogether for Compute/VS/PS; HLSL emits `res.Store`/
+/// `res.Load` solely in test-runner `Mode::Kernel` and two-pass `Mode::Mesh`/`Mode::Geometry`,
+/// which bind dedicated record buffers via `two_pass_stages`). Keeping a valid zeroed dummy VA in
+/// `u1` prevents NVIDIA root-UAV prefetch faults without burning 256 B of UMA per draw/dispatch.
+///
+/// Returns `Ok(None)` when `set_heap.is_none() && !s.heap_bound`, and `Err(asked_bytes)` when the
+/// recording's UMA arena is full so the caller can log outside the lock.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn prepare_abi_bind_locked(
+    s: &mut State,
+    u: &crate::gpu::uma::Uma,
+    gfx: bool,
+    user_sgprs: Option<u32>,
+    rs_raw: usize,
+    win_vas: [u64; 4],
+    limits: [u32; 3],
+    groups: Option<[u32; 3]>,
+    group_limit: u32,
+    span: (u64, u64),
+    vw_gen: (u64, u64),
+    check_va: bool,
+    any_superseded: bool,
+    set_heap: Option<super::super::list_x::EnsureViewHeapResult>,
+    out_views: &mut SmallU64<16>,
+) -> Result<Option<LockedAbiPrep>, usize> {
+    let shared_view_bound = match set_heap {
+        Some(res) => {
+            if res.cacheable {
+                s.heap_bound = true;
+                s.shared_view_bound = res.shared_view_bound;
+            }
+            res.shared_view_bound
+        }
+        None => {
+            if !s.heap_bound {
+                return Ok(None);
+            }
+            s.shared_view_bound
+        }
+    };
+    let args_len = if gfx { s.args_gfx.len() } else { s.args.len() };
+    let inline = if gfx {
+        s.layout_gfx.as_ref().map_or(0, |l| l.inline_gfx as usize)
+    } else {
+        s.layout.as_ref().map_or(0, |l| console_list::inline_for(l, user_sgprs) as usize)
+    }
+    .min(args_len);
+    let cached = if gfx { s.cached_table_gfx } else { s.cached_table };
+    let table_at = match cached {
+        Some(c) if c.inline == inline && c.args_len == args_len => c.table_at,
+        _ => {
+            let table_bytes = (args_len - inline).max(16);
+            let p = s.arena.take(u, table_bytes, 256, &mut s.uma).ok_or(table_bytes)?;
+            let spill = if gfx { &s.args_gfx[inline..] } else { &s.args[inline..] };
+            if !spill.is_empty() {
+                std::ptr::copy_nonoverlapping(spill.as_ptr(), p, spill.len());
+            }
+            let addr = p as usize;
+            let entry = Some(CachedTable { inline, args_len, table_at: addr });
+            if gfx {
+                s.cached_table_gfx = entry;
+            } else {
+                s.cached_table = entry;
+            }
+            addr
+        }
+    };
+    let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
+    let io_at = s.arena.take(u, io_bytes, 256, &mut s.uma).ok_or(io_bytes)? as usize;
+    let res_at = if s.cached_res_at != 0 {
+        s.cached_res_at
+    } else {
+        let p = s.arena.take(u, 256, 256, &mut s.uma).ok_or(256usize)? as usize;
+        std::ptr::write_bytes(p as *mut u8, 0, 256);
+        s.cached_res_at = p;
+        p
+    };
+    let io = if gfx {
+        prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
+    } else {
+        prepared_abi_io(s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
+    };
+    write_abi_io(&io, io_at as *mut u8);
+    collect_want_views_locked(s, gfx, span, vw_gen, super::super::view_want::Path::RootView, out_views);
+    let diag = (check_va || any_superseded).then(|| {
+        if gfx {
+            (s.layout_gfx.clone(), s.args_gfx.clone())
+        } else {
+            (s.layout.clone(), s.args.clone())
+        }
+    });
+    let cache = if gfx { &mut s.pc_root_gfx } else { &mut s.pc_root_compute };
+    let root_plan = AbiRootBindPlan::plan_and_update(cache, rs_raw, win_vas);
+    Ok(Some(LockedAbiPrep {
+        io_at,
+        res_at,
+        allocator: s.allocator,
+        shared_view_bound,
+        root_plan,
+        diag,
+    }))
+}
+
+/// Complete an ABI bind after releasing `BindEntry::state` without cloning `ID3D12RootSignature`
+/// or `ID3D12PipelineState` COM handles.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn finish_abi_bind_borrowed(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    u: &crate::gpu::uma::Uma,
+    original: usize,
+    pso: usize,
+    gfx: bool,
+    root: usize,
+    rs_raw: usize,
+    first: u64,
+    win_vas: [u64; 4],
+    prep: LockedAbiPrep,
+    wanted_views: &SmallU64<16>,
+    check_va: bool,
+    any_superseded: bool,
+) -> Result<[u64; 6], String> {
+    let rs_ptr = rs_raw as *mut c_void;
+    let rs = ID3D12RootSignature::from_raw_borrowed(&rs_ptr).ok_or("root signature")?;
+    let abi_site = if gfx { super::super::va_checks::Site::AbiGfx } else { super::super::va_checks::Site::AbiCompute };
+    if let Some((layout, args)) = prep.diag {
+        if check_va {
+            check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootAbi, this as usize, pso);
+        }
+        if any_superseded {
+            note_superseded_in_tables(u, layout.as_deref(), &args);
+        }
+    }
+    for &va in wanted_views.as_slice() {
+        super::super::view_want::want(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES);
+    }
+    let va = |p: usize| match super::super::real::uma_va_of(p) {
+        Some(v) => v,
+        None => {
+            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::IoFallback, || super::super::va_checks::Detail {
+                console: p as u64,
+                pc: first,
+                bytes: 256,
+                cover: super::super::va_checks::Cover::None,
+                list: this as usize,
+                label: super::super::va_checks::pso_label(pso),
+                cause: None,
+            });
+            first
+        }
+    };
+    let views = [va(prep.io_at), va(prep.res_at), win_vas[0], win_vas[1], win_vas[2], win_vas[3]];
+    set_abi_roots_raw(list, rs, views, pso, gfx, prep.root_plan);
+    if root == 0 {
+        super::super::real::bind_pipeline_exact(this, original, pso);
+    }
+    if prep.shared_view_bound && super::super::vram::srv_tracking_enabled() {
+        super::super::list_x::note_shared_view_heap_use(this);
+    }
+    Ok(views)
+}
+
+/// Bind a translated graphics pipeline on UCL's ABI without cloning `ID3D12RootSignature` or
+/// `ID3D12PipelineState` (used by `graphics_bound_borrowed` slow paths).
+pub(super) unsafe fn bind_abi_graphics_borrowed(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    original: usize,
+    pso: usize,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        if STOP_ABI_LIST.load(Ordering::Acquire) == this as usize {
+            LAST_ABI_PSO.store(pso, Ordering::Release);
+            return Err("stopped after resolved PSO for test".into());
+        }
+    }
+    #[cfg(test)]
+    if STOP_ABI_AFTER_BIND_LIST.load(Ordering::Acquire) == this as usize {
+        super::super::real::bind_pipeline_exact(this, original, pso);
+        LAST_ABI_PSO.store(pso, Ordering::Release);
+        return Err("stopped after exact native bind for test".into());
+    }
+    let Some(u) = crate::gpu::uma::get() else {
+        ensure_view_heap_cached(this);
+        return Err("no unified memory".into());
+    };
+    let first = match first_window(super::super::real::uma_window_va(0), u.shadowed()) {
+        Ok(v) => v,
+        Err(e) => {
+            ensure_view_heap_cached(this);
+            return Err(e);
+        }
+    };
+    let rs_raw = super::super::real::pso_root_signature_exact(pso)
+        .or_else(|| super::super::real::abi_rs_cached().map(|p| p as usize))
+        .ok_or("no UCL ABI root signature")?;
+    let rs_ptr = rs_raw as *mut c_void;
+    if ID3D12RootSignature::from_raw_borrowed(&rs_ptr).is_none() {
+        return Err("root signature".into());
+    }
+    if pso == 0 {
+        return Err("pipeline".into());
+    }
+    let check_va = super::super::va_checks::on();
+    let (win_vas, missing_mask) = resolve_abi_windows(u, first, check_va);
+    if missing_mask != 0 {
+        note_missing_abi_windows(u, first, missing_mask, super::super::va_checks::Site::AbiGfx, this as usize, pso);
+    }
+    let span = view_span();
+    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let any_superseded = super::super::placements::any_superseded();
+    let mut wanted_views = SmallU64::<16>::new();
+    let prep = match with(this, |s| {
+        prepare_abi_bind_locked(
+            s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None,
+            &mut wanted_views,
+        )
+    }) {
+        Ok(Some(prep)) => prep,
+        Ok(None) => {
+            let shared = super::super::list_x::ensure_view_heap(this);
+            match with(this, |s| {
+                prepare_abi_bind_locked(
+                    s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded,
+                    Some(shared), &mut wanted_views,
+                )
+            }) {
+                Ok(Some(prep)) => prep,
+                Ok(None) => unreachable!("prepare_abi_bind_locked with Some(shared) always returns Some"),
+                Err(asked) => {
+                    note_arena_full(u, asked);
+                    return Err("unified memory is full".into());
+                }
+            }
+        }
+        Err(asked) => {
+            note_arena_full(u, asked);
+            return Err("unified memory is full".into());
+        }
+    };
+    finish_abi_bind_borrowed(
+        this, list, u, original, pso, true, 0, rs_raw, first, win_vas, prep, &wanted_views, check_va, any_superseded,
+    )?;
+    Ok(())
+}
+
 /// A draw's or an indirect command's bind on UCL's ABI (no groups known here)
 pub(super) unsafe fn bind_abi_resolved(
     this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
@@ -309,144 +630,50 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
     let rs = ID3D12RootSignature::from_raw_borrowed(&rs_ptr).ok_or("root signature")?.clone();
     let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
     let abi_site = if gfx { super::super::va_checks::Site::AbiGfx } else { super::super::va_checks::Site::AbiCompute };
-    let mut win_vas = [first; 4];
-    // (every window slot gets a buffer: direct DXIL compute reads all four, `with_mem_raw_loads`)
-    let checked_windows = if super::super::va_checks::on() { u.shader_windows().min(4) } else { 0 };
-    for (k, dst) in win_vas.iter_mut().enumerate() {
-        let win_va = super::super::real::uma_window_va(k).filter(|&v| v != 0);
-        if win_va.is_none() && k < checked_windows {
-            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::WindowMissing, || super::super::va_checks::Detail {
-                console: u.window(k).0 as u64,
-                pc: first,
-                bytes: 0,
-                cover: super::super::va_checks::Cover::Window { k, buf: u.buffer_size(k) as u64, room: 0 },
-                list: this as usize,
-                label: super::super::va_checks::pso_label(pso),
-                cause: None,
-            });
-        }
-        *dst = win_va.unwrap_or(first);
+    let check_va = super::super::va_checks::on();
+    let (win_vas, missing_mask) = resolve_abi_windows(u, first, check_va);
+    if missing_mask != 0 {
+        note_missing_abi_windows(u, first, missing_mask, abi_site, this as usize, pso);
     }
     // a compute shader takes no more arguments from registers than it has (`inline_for`)
     let user_sgprs = if gfx { None } else { super::super::real::pso_user_sgprs_exact(pso) };
     let span = view_span();
     let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
-    let check_va = super::super::va_checks::on();
     let any_superseded = super::super::placements::any_superseded();
-    let full = |asked: usize| {
-        note_arena_full(u, asked);
-        "unified memory is full".to_string()
-    };
     let mut wanted_views = SmallU64::<16>::new();
-    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, usize, bool, AbiRootBindPlan, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
-        let shared_view_bound = match set_heap {
-            Some(res) => {
-                if res.cacheable {
-                    s.heap_bound = true;
-                    s.shared_view_bound = res.shared_view_bound;
+    let prep = match with(this, |s| {
+        prepare_abi_bind_locked(
+            s, u, gfx, user_sgprs, rs_raw, win_vas, limits, groups, group_limit, span, vw_gen, check_va,
+            any_superseded, None, &mut wanted_views,
+        )
+    }) {
+        Ok(Some(prep)) => prep,
+        Ok(None) => {
+            let shared = super::super::list_x::ensure_view_heap(this);
+            match with(this, |s| {
+                prepare_abi_bind_locked(
+                    s, u, gfx, user_sgprs, rs_raw, win_vas, limits, groups, group_limit, span, vw_gen, check_va,
+                    any_superseded, Some(shared), &mut wanted_views,
+                )
+            }) {
+                Ok(Some(prep)) => prep,
+                Ok(None) => unreachable!("prepare_abi_bind_locked with Some(shared) always returns Some"),
+                Err(asked) => {
+                    note_arena_full(u, asked);
+                    return Err("unified memory is full".into());
                 }
-                res.shared_view_bound
             }
-            None => {
-                if !s.heap_bound {
-                    return Ok(None);
-                }
-                s.shared_view_bound
-            }
-        };
-        let args_len = if gfx { s.args_gfx.len() } else { s.args.len() };
-        let inline = if gfx {
-            s.layout_gfx.as_ref().map_or(0, |l| l.inline_gfx as usize)
-        } else {
-            s.layout.as_ref().map_or(0, |l| console_list::inline_for(l, user_sgprs) as usize)
         }
-        .min(args_len);
-        let cached = if gfx { s.cached_table_gfx } else { s.cached_table };
-        let table_at = match cached {
-            Some(c) if c.inline == inline && c.args_len == args_len => c.table_at,
-            _ => {
-                let table_bytes = (args_len - inline).max(16);
-                let p = s.arena.take(u, table_bytes, 256, &mut s.uma).ok_or_else(|| full(table_bytes))?;
-                let spill = if gfx { &s.args_gfx[inline..] } else { &s.args[inline..] };
-                if !spill.is_empty() {
-                    std::ptr::copy_nonoverlapping(spill.as_ptr(), p, spill.len());
-                }
-                let addr = p as usize;
-                let entry = Some(CachedTable { inline, args_len, table_at: addr });
-                if gfx {
-                    s.cached_table_gfx = entry;
-                } else {
-                    s.cached_table = entry;
-                }
-                addr
-            }
-        };
-        let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
-        let io_at = s.arena.take(u, io_bytes, 256, &mut s.uma).ok_or_else(|| full(io_bytes))? as usize;
-        let res_at = s.arena.take(u, 256, 256, &mut s.uma).ok_or_else(|| full(256))? as usize;
-        let io = if gfx {
-            prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
-        } else {
-            prepared_abi_io(s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
-        };
-        write_abi_io(&io, io_at as *mut u8);
-        std::ptr::write_bytes(res_at as *mut u8, 0, 256);
-        collect_want_views_locked(s, gfx, span, vw_gen, super::super::view_want::Path::RootView, out_views);
-        let diag = (check_va || any_superseded).then(|| {
-            if gfx {
-                (s.layout_gfx.clone(), s.args_gfx.clone())
-            } else {
-                (s.layout.clone(), s.args.clone())
-            }
-        });
-        let cache = if gfx { &mut s.pc_root_gfx } else { &mut s.pc_root_compute };
-        let root_plan = AbiRootBindPlan::plan_and_update(cache, rs_raw, win_vas);
-        Ok(Some((io_at, res_at, s.allocator, shared_view_bound, root_plan, diag)))
-    };
-    let (io_at, res_at, allocator, shared_view_bound, root_plan, diag) =
-        match with(this, |s| run_locked(s, None, &mut wanted_views))? {
-            Some(res) => res,
-            None => {
-                let shared = super::super::list_x::ensure_view_heap(this);
-                with(this, |s| run_locked(s, Some(shared), &mut wanted_views))?.unwrap()
-            }
-        };
-    if let Some((layout, args)) = diag {
-        if check_va {
-            check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootAbi, this as usize, pso);
-        }
-        if any_superseded {
-            note_superseded_in_tables(u, layout.as_deref(), &args);
-        }
-    }
-    for &va in wanted_views.as_slice() {
-        super::super::view_want::want(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES);
-    }
-    let va = |p: usize| match super::super::real::uma_va_of(p) {
-        Some(v) => v,
-        None => {
-            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::IoFallback, || super::super::va_checks::Detail {
-                console: p as u64,
-                pc: first,
-                bytes: 256,
-                cover: super::super::va_checks::Cover::None,
-                list: this as usize,
-                label: super::super::va_checks::pso_label(pso),
-                cause: None,
-            });
-            first
+        Err(asked) => {
+            note_arena_full(u, asked);
+            return Err("unified memory is full".into());
         }
     };
-    let views = [va(io_at), va(res_at), win_vas[0], win_vas[1], win_vas[2], win_vas[3]];
-    let b = Bound { rs, views, original, pso: pc, io: views[0], allocator };
-    set_abi_roots_planned(list, &b, gfx, root_plan);
-    if root == 0 {
-        super::super::real::bind_pipeline_exact(this, original, pso);
-    }
-    if shared_view_bound && super::super::vram::srv_tracking_enabled() {
-        super::super::list_x::note_shared_view_heap_use(this);
-    }
-    Ok(b)
+    let allocator = prep.allocator;
+    let views = finish_abi_bind_borrowed(
+        this, list, u, original, pso, gfx, root, rs_raw, first, win_vas, prep, &wanted_views, check_va, any_superseded,
+    )?;
+    Ok(Bound { rs, views, original, pso: pc, io: views[0], allocator })
 }
 
 #[cfg(test)]
@@ -498,6 +725,95 @@ mod abi_io_tests {
         // Ensure IO_LOOP_BUDGET matches whatever prepared_abi_io populated (no 0xAAAA_AAAA residue).
         assert_eq!(got[IO_LOOP_BUDGET], io[IO_LOOP_BUDGET]);
         assert_ne!(got[IO_LOOP_BUDGET], 0xAAAA_AAAA);
+    }
+
+    #[test]
+    fn cached_res_at_reuses_single_zeroed_dummy_slot_per_recording_and_resets_on_invalidate() {
+        let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
+        let mut s = State {
+            heap_bound: true,
+            allocator: 0x7301_9000,
+            ..Default::default()
+        };
+        let mut views = SmallU64::<16>::new();
+        let p1 = unsafe {
+            prepare_abi_bind_locked(
+                &mut s,
+                &u,
+                true,
+                None,
+                0x100,
+                [0x1000, 0x2000, 0x3000, 0x4000],
+                [0; 3],
+                None,
+                0,
+                (0, 0),
+                (0, 0),
+                false,
+                false,
+                None,
+                &mut views,
+            )
+        }
+        .unwrap()
+        .unwrap();
+        let p2 = unsafe {
+            prepare_abi_bind_locked(
+                &mut s,
+                &u,
+                true,
+                None,
+                0x100,
+                [0x1000, 0x2000, 0x3000, 0x4000],
+                [0; 3],
+                None,
+                0,
+                (0, 0),
+                (0, 0),
+                false,
+                false,
+                None,
+                &mut views,
+            )
+        }
+        .unwrap()
+        .unwrap();
+
+        assert_ne!(p1.res_at, 0);
+        assert_eq!(p1.res_at, p2.res_at, "consecutive binds in the same recording must reuse cached_res_at");
+        assert_ne!(p1.io_at, p2.io_at, "each bind still gets its own io block");
+        let res_bytes = unsafe { std::slice::from_raw_parts(p1.res_at as *const u8, 256) };
+        assert!(res_bytes.iter().all(|&b| b == 0), "cached_res_at must be zero-initialized");
+        assert_eq!(p1.root_plan, AbiRootBindPlan::FULL);
+        assert_eq!(p2.root_plan, AbiRootBindPlan { bind_rs: false, window_mask: 0 });
+
+        s.invalidate_root_caches();
+        assert_eq!(s.cached_res_at, 0, "invalidate_root_caches must clear cached_res_at");
+        let p3 = unsafe {
+            prepare_abi_bind_locked(
+                &mut s,
+                &u,
+                true,
+                None,
+                0x100,
+                [0x1000, 0x2000, 0x3000, 0x4000],
+                [0; 3],
+                None,
+                0,
+                (0, 0),
+                (0, 0),
+                false,
+                false,
+                None,
+                &mut views,
+            )
+        }
+        .unwrap()
+        .unwrap();
+        assert_ne!(p3.res_at, p1.res_at, "post-invalidation bind must allocate a fresh res_at slot");
+        for block in s.uma {
+            assert!(u.free(block));
+        }
     }
 
     fn console_cs_blob(code: &[u8], rsrc2: u32, threads: [u32; 3], flags: u32) -> Vec<u8> {

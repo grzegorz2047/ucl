@@ -177,6 +177,9 @@ struct State {
     cached_table: Option<CachedTable>,
     cached_table_gfx: Option<CachedTable>,
     cached_table_ms: Option<CachedTable>,
+    /// cached zeroed 256 B dummy `u1` (`res`) UMA slot reused across all ABI draws/dispatches in
+    /// this recording (0 = not allocated yet; cleared when the recording/arena resets)
+    cached_res_at: usize,
     /// cached `want_root_views` generation/path marks for compute and graphics root descriptors
     cached_want: Option<CachedWant>,
     cached_want_gfx: Option<CachedWant>,
@@ -352,6 +355,7 @@ impl State {
         self.invalidate_compute_caches();
         self.invalidate_gfx_caches();
         self.invalidate_pc_root_both();
+        self.cached_res_at = 0;
     }
 
     fn put_arg_bytes(&mut self, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
@@ -1177,20 +1181,18 @@ pub(super) use indirect_executes::{
 /// is kept (a packed colour), any other is taken as a float. Vertices a shader makes from the
 /// vertex index alone (no vertex buffer) are not expanded.
 unsafe fn draw_rects(this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: usize, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) -> bool {
+    let Some(vbs) = super::list_x::rect_list_state(this) else { return false };
     if !cpu_rect_expansion(pso) {
-        if super::list_x::rect_list_state(this).is_some() {
-            static GS_DRAWS: AtomicU64 = AtomicU64::new(0);
-            let n = GS_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                crate::xlog_info!(
-                    "D3D12.X: rect list GS draws: {n} (general_path={}, pso={pso:#x}, vertices={vertices}, instances={instances})",
-                    crate::gpu::recomp::emit::rect_list_general_enabled()
-                );
-            }
+        static GS_DRAWS: AtomicU64 = AtomicU64::new(0);
+        let n = GS_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: rect list GS draws: {n} (general_path={}, pso={pso:#x}, vertices={vertices}, instances={instances})",
+                crate::gpu::recomp::emit::rect_list_general_enabled()
+            );
         }
         return false;
     }
-    let Some(vbs) = super::list_x::rect_list_state(this) else { return false };
     let rects = (vertices / 3) as usize;
     if vbs.is_empty() || rects == 0 || rects > 4096 {
         return false;
@@ -1299,20 +1301,21 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
     let _c = capture_work(this, || super::capture::WorkKind::Draw { vertices, instances, first_vertex, first_instance }, true);
     DRAW_ARGS.with(|d| d.set((false, vertices, instances, first_vertex, 0)));
-    if let Some((list, pso)) = graphics_bound(this) {
-        note_small_or_rect_draw(this, pso, false, vertices, instances);
-        super::list_x::note_quad_mask_draw(this, pso, false, vertices, instances);
-        let bound_pso = with(this, |s| s.pso);
-        let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
-        mark_uav_dirty(this);
-        if !draw_rects(this, &list, pso, vertices, instances, first_vertex, first_instance) {
-            super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
-            list.DrawInstanced(vertices, instances, first_vertex, first_instance);
-        }
-        super::gpu_profile::end(this, t);
-        if super::tiny_uav_probe::follow_recording() {
-            let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
-            super::tiny_uav_probe::after_graphics_draw(this, &list, bound_pso, pso, layout.as_ref(), &args, view_heap);
+    if let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) {
+        if let Some((bound_pso, pso)) = graphics_bound_borrowed(this, list) {
+            note_small_or_rect_draw(this, pso, false, vertices, instances);
+            super::list_x::note_quad_mask_draw(this, pso, false, vertices, instances);
+            let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
+            mark_uav_dirty(this);
+            if !draw_rects(this, list, pso, vertices, instances, first_vertex, first_instance) {
+                super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
+                list.DrawInstanced(vertices, instances, first_vertex, first_instance);
+            }
+            super::gpu_profile::end(this, t);
+            if super::tiny_uav_probe::follow_recording() {
+                let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
+                super::tiny_uav_probe::after_graphics_draw(this, list, bound_pso, pso, layout.as_ref(), &args, view_heap);
+            }
         }
     }
 }
@@ -1336,9 +1339,12 @@ pub(super) unsafe extern "system" fn draw_indexed_instanced(this: *mut c_void, i
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDraw);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
     let _c = capture_work(this, || super::capture::WorkKind::DrawIndexed { indices, instances, first_index, base_vertex, first_instance }, true);
-    if let Some(list) = prepare_indexed_draw(this, indices, instances, first_index, base_vertex) {
-        super::list_x::sync_title_buffers(this, Some((first_index, indices, base_vertex)), 0, 0, if first_instance != 0 { instances.max(2) } else { instances });
-        emit_prepared_indexed_draw(&list, indices, instances, first_index, base_vertex, first_instance);
+    DRAW_ARGS.with(|d| d.set((true, indices, instances, first_index, base_vertex)));
+    if let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) {
+        if let Some((bound_pso, resolved_pso)) = graphics_bound_borrowed(this, list) {
+            super::list_x::sync_title_buffers(this, Some((first_index, indices, base_vertex)), 0, 0, if first_instance != 0 { instances.max(2) } else { instances });
+            emit_prepared_indexed_draw_resolved(list, bound_pso, resolved_pso, indices, instances, first_index, base_vertex, first_instance);
+        }
     }
 }
 
@@ -1351,7 +1357,33 @@ pub(super) unsafe fn prepare_indexed_draw(
     base_vertex: i32,
 ) -> Option<ID3D12GraphicsCommandList> {
     DRAW_ARGS.with(|d| d.set((true, indices, instances, first_index, base_vertex)));
-    graphics_bound(this).map(|(list, _)| list)
+    let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this)?;
+    graphics_bound_borrowed(this, list)?;
+    Some(list.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_prepared_indexed_draw_resolved(
+    list: &ID3D12GraphicsCommandList,
+    bound_pso: usize,
+    resolved_pso: usize,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) {
+    let this = list.as_raw();
+    note_small_or_rect_draw(this, resolved_pso, true, indices, instances);
+    super::list_x::note_quad_mask_draw(this, resolved_pso, true, indices, instances);
+    let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [indices, instances, 0]);
+    mark_uav_dirty(this);
+    list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+    super::gpu_profile::end(this, t);
+    if super::tiny_uav_probe::follow_recording() {
+        let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
+        super::tiny_uav_probe::after_graphics_draw(this, list, bound_pso, bound_pso, layout.as_ref(), &args, view_heap);
+    }
 }
 
 /// Submit an indexed draw whose translated graphics state has already been prepared.
@@ -1366,16 +1398,7 @@ pub(super) unsafe fn emit_prepared_indexed_draw(
     let this = list.as_raw();
     let bound_pso = with(this, |s| s.pso);
     let resolved_pso = super::pso_async::peek(bound_pso);
-    note_small_or_rect_draw(this, resolved_pso, true, indices, instances);
-    super::list_x::note_quad_mask_draw(this, resolved_pso, true, indices, instances);
-    let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [indices, instances, 0]);
-    mark_uav_dirty(this);
-    list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
-    super::gpu_profile::end(this, t);
-    if super::tiny_uav_probe::follow_recording() {
-        let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
-        super::tiny_uav_probe::after_graphics_draw(this, list, bound_pso, bound_pso, layout.as_ref(), &args, view_heap);
-    }
+    emit_prepared_indexed_draw_resolved(list, bound_pso, resolved_pso, indices, instances, first_index, base_vertex, first_instance);
 }
 
 /// Resolve one retained bind for correctness-critical draw or dispatch emission and record its
@@ -1395,102 +1418,269 @@ fn resolve_pipeline(
     }
 }
 
+#[cfg(test)]
 fn resolve_bound_graphics_pipeline(this: *mut c_void, list: usize) -> Option<(usize, usize)> {
     let (pso, resolution) = with(this, |s| (s.pso, s.resolution.clone()));
     resolve_pipeline(list, pso, resolution).map(|real| (pso, real))
 }
 
-unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList, usize)> {
-    let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this)?.clone();
-    let Some((pso, real)) = resolve_bound_graphics_pipeline(this, list.as_raw() as usize) else {
-        super::list_x::note_dropped_draw(this);
-        count(DRAWS_SKIPPED);
-        return None;
-    };
-    if !super::real::is_translated_graphics(real) {
-        // A finished two-pass MS/GS pipeline is a PC mesh shader pipeline (MS+PS) registered in
-        // TWO_PASS rather than TRANSLATED_GRAPHICS. Binding the title's graphics RS and issuing
-        // DrawInstanced / DrawIndexedInstanced against a mesh PSO invalidates the command list
-        // (Close → E_INVALIDARG). It draws only through DispatchMesh.
-        if let Some(tp) = super::real::two_pass_of_exact(real) {
-            super::targets::note_draw(this, super::targets::SKIPPED);
-            count(DRAWS_SKIPPED);
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::xlog_warn!(
-                    "D3D12.X: draw with two-pass {} pipeline ({real:#x}) skipped – PC pipeline is a mesh shader",
-                    tp.kind
-                );
-            }
-            return None;
-        }
-        if super::targets::enabled() {
-            super::targets::note_draw(this, if super::pso_async::is_pending(pso) { super::targets::STANDIN } else { super::targets::PC });
-        }
-        count(DRAWS_PC);
-        if super::present::trace_frame() {
-            // which pipelines draw without a translation (first 12 distinct)
-            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-            let mut g = SEEN.lock().unwrap();
-            if !g.contains(&pso) && g.len() < 12 {
-                g.push(pso);
-                crate::xlog_info!(
-                    "frame trace: draw with an untranslated pipeline {pso:#x} (resolves to {real:#x}; pending {}, two-pass {}, RT0 {:?})",
-                    super::pso_async::is_pending(pso),
-                    super::real::two_pass_of_exact(real).is_some(),
-                    super::present::rt0_resource(this as usize).map(|r| ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| { let d = x.GetDesc(); (d.Width, d.Height, d.Format.0) }))
-                );
-            }
-        }
-        // a pending stand-in draws nothing: an occlusion query around it resolves as visible
-        if super::pso_async::is_pending(pso) {
-            if let Some(hash) = super::pso_async::standin_hash(pso) {
-                static LOGGED_SKIP: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
-                let first = LOGGED_SKIP.lock().unwrap().get_or_insert_with(Default::default).insert(hash);
-                if first {
-                    let rt0 = super::present::rt0_resource(this as usize).and_then(|r| {
-                        ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| {
-                            let d = x.GetDesc();
-                            (d.Width, d.Height, d.Format.0)
-                        })
-                    });
-                    crate::xlog_info!(
-                        "D3D12.X: draw with pending graphics stand-in {:016x} skipped (RT0 {:?})",
-                        hash,
-                        rt0
-                    );
-                }
-            }
-            super::list_x::note_dropped_draw(this);
-        }
-        // a PC pipeline (also a stand-in or fallback): bind the title's root signature and
-        // replay any recorded PC graphics root arguments (CBVs, constants, descriptor tables).
-        if let Err(why) = bind_title_root_signature(this, &list) {
-            note_title_root_skip(why);
-            return None;
-        }
-        return Some((list, real));
+unsafe fn note_translated_draw_skip(this: *mut c_void, e: &str) {
+    super::targets::note_draw(this, super::targets::SKIPPED);
+    super::list_x::note_dropped_draw(this);
+    count(DRAWS_SKIPPED);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        crate::xlog_warn!("D3D12.X: draw with a translated pipeline skipped: {e}");
     }
+}
+
+unsafe fn finish_untranslated_graphics(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    pso: usize,
+    real: usize,
+) -> Option<(usize, usize)> {
+    // A finished two-pass MS/GS pipeline is a PC mesh shader pipeline (MS+PS) registered in
+    // TWO_PASS rather than TRANSLATED_GRAPHICS. Binding the title's graphics RS and issuing
+    // DrawInstanced / DrawIndexedInstanced against a mesh PSO invalidates the command list
+    // (Close → E_INVALIDARG). It draws only through DispatchMesh.
+    if let Some(tp) = super::real::two_pass_of_exact(real) {
+        super::targets::note_draw(this, super::targets::SKIPPED);
+        count(DRAWS_SKIPPED);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::xlog_warn!(
+                "D3D12.X: draw with two-pass {} pipeline ({real:#x}) skipped – PC pipeline is a mesh shader",
+                tp.kind
+            );
+        }
+        return None;
+    }
+    if super::targets::enabled() {
+        super::targets::note_draw(this, if super::pso_async::is_pending(pso) { super::targets::STANDIN } else { super::targets::PC });
+    }
+    count(DRAWS_PC);
+    if super::present::trace_frame() {
+        // which pipelines draw without a translation (first 12 distinct)
+        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let mut g = SEEN.lock().unwrap();
+        if !g.contains(&pso) && g.len() < 12 {
+            g.push(pso);
+            crate::xlog_info!(
+                "frame trace: draw with an untranslated pipeline {pso:#x} (resolves to {real:#x}; pending {}, two-pass {}, RT0 {:?})",
+                super::pso_async::is_pending(pso),
+                super::real::two_pass_of_exact(real).is_some(),
+                super::present::rt0_resource(this as usize).map(|r| ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| { let d = x.GetDesc(); (d.Width, d.Height, d.Format.0) }))
+            );
+        }
+    }
+    // a pending stand-in draws nothing: an occlusion query around it resolves as visible
+    if super::pso_async::is_pending(pso) {
+        if let Some(hash) = super::pso_async::standin_hash(pso) {
+            static LOGGED_SKIP: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+            let first = LOGGED_SKIP.lock().unwrap().get_or_insert_with(Default::default).insert(hash);
+            if first {
+                let rt0 = super::present::rt0_resource(this as usize).and_then(|r| {
+                    ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| {
+                        let d = x.GetDesc();
+                        (d.Width, d.Height, d.Format.0)
+                    })
+                });
+                crate::xlog_info!(
+                    "D3D12.X: draw with pending graphics stand-in {:016x} skipped (RT0 {:?})",
+                    hash,
+                    rt0
+                );
+            }
+        }
+        super::list_x::note_dropped_draw(this);
+    }
+    // a PC pipeline (also a stand-in or fallback): bind the title's root signature and
+    // replay any recorded PC graphics root arguments (CBVs, constants, descriptor tables).
+    if let Err(why) = bind_title_root_signature(this, list) {
+        note_title_root_skip(why);
+        return None;
+    }
+    Some((pso, real))
+}
+
+unsafe fn finish_translated_graphics_slow(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    pso: usize,
+    real: usize,
+) -> Option<(usize, usize)> {
     if super::present::trace_frame() {
         trace_ui_draw(this, pso, real, false);
     }
-    match bind_abi_resolved(this, &list, pso, real, true) {
-        Ok(_) => {
+    match bind_abi_graphics_borrowed(this, list, pso, real) {
+        Ok(()) => {
             super::targets::note_draw(this, super::targets::RAN);
             count(DRAWS);
-            Some((list, real))
+            Some((pso, real))
         }
         Err(e) => {
-            super::targets::note_draw(this, super::targets::SKIPPED);
-            super::list_x::note_dropped_draw(this);
-            count(DRAWS_SKIPPED);
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                crate::xlog_warn!("D3D12.X: draw with a translated pipeline skipped: {e}");
-            }
+            note_translated_draw_skip(this, &e);
             None
         }
     }
+}
+
+/// Prepare graphics bindings on a borrowed command list in a single `BindEntry` lock on the
+/// steady-state translated hot path (zero COM `AddRef`/`Release` on list, root signature, or PSO).
+unsafe fn graphics_bound_borrowed(this: *mut c_void, list: &ID3D12GraphicsCommandList) -> Option<(usize, usize)> {
+    let trace_on = super::present::trace_frame();
+    let uma_opt = crate::gpu::uma::get();
+    let check_va = super::va_checks::on();
+    let any_superseded = super::placements::any_superseded();
+    let span = view_span();
+    let vw_gen = if span.1 != 0 { super::view_want::generation() } else { (0, 0) };
+    let fast_uma = if !trace_on {
+        uma_opt.and_then(|u| {
+            let first = first_window(super::real::uma_window_va(0), u.shadowed()).ok()?;
+            let (win_vas, missing_mask) = resolve_abi_windows(u, first, check_va);
+            Some((u, first, win_vas, missing_mask))
+        })
+    } else {
+        None
+    };
+
+    enum Step {
+        ResolveSlow(usize, Option<super::pso_async::PipelineResolution>),
+        Untranslated {
+            pso: usize,
+            real: usize,
+            generation: Option<super::pso_async::NativeGeneration>,
+        },
+        TranslatedFast {
+            pso: usize,
+            real: usize,
+            generation: Option<super::pso_async::NativeGeneration>,
+            rs_raw: usize,
+            first: u64,
+            win_vas: [u64; 4],
+            missing_mask: u8,
+            prep: LockedAbiPrep,
+        },
+        TranslatedArenaFull {
+            generation: Option<super::pso_async::NativeGeneration>,
+            asked: usize,
+        },
+        TranslatedSlow {
+            pso: usize,
+            real: usize,
+            generation: Option<super::pso_async::NativeGeneration>,
+        },
+    }
+
+    let mut wanted_views = SmallU64::<16>::new();
+    let step = with(this, |s| {
+        let pso = s.pso;
+        let (real, generation) = match &s.resolution {
+            None => (pso, None),
+            Some(res) => match res.ready_for_reset() {
+                Some((real, generation)) => (real, Some(generation)),
+                None => return Step::ResolveSlow(pso, s.resolution.clone()),
+            },
+        };
+        if !super::real::is_translated_graphics(real) {
+            return Step::Untranslated { pso, real, generation };
+        }
+        #[cfg(test)]
+        if STOP_ABI_LIST.load(Ordering::Acquire) == this as usize
+            || STOP_ABI_AFTER_BIND_LIST.load(Ordering::Acquire) == this as usize
+        {
+            return Step::TranslatedSlow { pso, real, generation };
+        }
+        if !s.heap_bound {
+            return Step::TranslatedSlow { pso, real, generation };
+        }
+        let Some((u, first, win_vas, missing_mask)) = fast_uma else {
+            return Step::TranslatedSlow { pso, real, generation };
+        };
+        let Some(rs_raw) = super::real::pso_root_signature_exact(real)
+            .or_else(|| super::real::abi_rs_cached().map(|p| p as usize))
+            .filter(|&r| r != 0)
+        else {
+            return Step::TranslatedSlow { pso, real, generation };
+        };
+        match prepare_abi_bind_locked(
+            s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None,
+            &mut wanted_views,
+        ) {
+            Ok(Some(prep)) => Step::TranslatedFast {
+                pso,
+                real,
+                generation,
+                rs_raw,
+                first,
+                win_vas,
+                missing_mask,
+                prep,
+            },
+            Ok(None) => Step::TranslatedSlow { pso, real, generation },
+            Err(asked) => Step::TranslatedArenaFull { generation, asked },
+        }
+    });
+
+    match step {
+        Step::TranslatedFast { pso, real, generation, rs_raw, first, win_vas, missing_mask, prep } => {
+            super::list_x::record_native_generation(this as usize, generation);
+            let u = fast_uma.unwrap().0;
+            if missing_mask != 0 {
+                note_missing_abi_windows(u, first, missing_mask, super::va_checks::Site::AbiGfx, this as usize, real);
+            }
+            match finish_abi_bind_borrowed(
+                this, list, u, pso, real, true, 0, rs_raw, first, win_vas, prep, &wanted_views, check_va,
+                any_superseded,
+            ) {
+                Ok(_) => {
+                    super::targets::note_draw(this, super::targets::RAN);
+                    count(DRAWS);
+                    Some((pso, real))
+                }
+                Err(e) => {
+                    note_translated_draw_skip(this, &e);
+                    None
+                }
+            }
+        }
+        Step::TranslatedArenaFull { generation, asked } => {
+            super::list_x::record_native_generation(this as usize, generation);
+            if let Some(u) = uma_opt {
+                note_arena_full(u, asked);
+            }
+            note_translated_draw_skip(this, "unified memory is full");
+            None
+        }
+        Step::TranslatedSlow { pso, real, generation } => {
+            super::list_x::record_native_generation(this as usize, generation);
+            finish_translated_graphics_slow(this, list, pso, real)
+        }
+        Step::Untranslated { pso, real, generation } => {
+            super::list_x::record_native_generation(this as usize, generation);
+            finish_untranslated_graphics(this, list, pso, real)
+        }
+        Step::ResolveSlow(pso, resolution) => {
+            let Some(real) = resolve_pipeline(this as usize, pso, resolution) else {
+                super::list_x::note_dropped_draw(this);
+                count(DRAWS_SKIPPED);
+                return None;
+            };
+            if !super::real::is_translated_graphics(real) {
+                finish_untranslated_graphics(this, list, pso, real)
+            } else {
+                finish_translated_graphics_slow(this, list, pso, real)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList, usize)> {
+    let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this)?;
+    let (_, real) = graphics_bound_borrowed(this, list)?;
+    Some((list.clone(), real))
 }
 
 mod draw_traces;
@@ -1599,3 +1789,75 @@ mod tests;
 
 #[cfg(test)]
 mod trinityxsx_tests;
+
+#[cfg(test)]
+mod hotpath_tests {
+    use super::*;
+
+    #[test]
+    fn draw_instanced_and_indexed_avoid_com_addref_release_on_command_list() {
+        #[repr(C)]
+        struct FakeDrawList {
+            vt: *const usize,
+            addref_calls: AtomicU32,
+            release_calls: AtomicU32,
+            draw_calls: AtomicU32,
+            draw_indexed_calls: AtomicU32,
+            set_gfx_rs_calls: AtomicU32,
+        }
+        unsafe extern "system" fn count_addref(this: *mut c_void) -> u32 {
+            (*this.cast::<FakeDrawList>()).addref_calls.fetch_add(1, Ordering::SeqCst) + 1
+        }
+        unsafe extern "system" fn count_release(this: *mut c_void) -> u32 {
+            (*this.cast::<FakeDrawList>()).release_calls.fetch_add(1, Ordering::SeqCst)
+        }
+        unsafe extern "system" fn on_draw(this: *mut c_void, _: u32, _: u32, _: u32, _: u32) {
+            (*this.cast::<FakeDrawList>()).draw_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "system" fn on_draw_indexed(this: *mut c_void, _: u32, _: u32, _: u32, _: i32, _: u32) {
+            (*this.cast::<FakeDrawList>()).draw_indexed_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "system" fn on_set_gfx_rs(this: *mut c_void, _: *mut c_void) {
+            (*this.cast::<FakeDrawList>()).set_gfx_rs_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut vt = [0usize; 64];
+        vt[1] = count_addref as usize;
+        vt[2] = count_release as usize;
+        vt[12] = on_draw as usize;
+        vt[13] = on_draw_indexed as usize;
+        vt[30] = on_set_gfx_rs as usize;
+
+        let fake_rs_vt = [0usize; 8];
+        let fake_rs = Box::new(fake_rs_vt.as_ptr());
+        let rs_raw = (&*fake_rs as *const *const usize) as usize;
+
+        let fake = Box::new(FakeDrawList {
+            vt: vt.as_ptr(),
+            addref_calls: AtomicU32::new(0),
+            release_calls: AtomicU32::new(0),
+            draw_calls: AtomicU32::new(0),
+            draw_indexed_calls: AtomicU32::new(0),
+            set_gfx_rs_calls: AtomicU32::new(0),
+        });
+        let this = (&*fake as *const FakeDrawList) as *mut c_void;
+
+        with(this, |s| {
+            s.pso = 0x7E57_9100;
+            s.rs_gfx = rs_raw;
+        });
+
+        unsafe {
+            draw_instanced(this, 3, 1, 0, 0);
+            draw_indexed_instanced(this, 6, 1, 0, 0, 0);
+        }
+
+        assert_eq!(fake.draw_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.draw_indexed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.set_gfx_rs_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.addref_calls.load(Ordering::SeqCst), 0, "draw hot path must not AddRef command list");
+        assert_eq!(fake.release_calls.load(Ordering::SeqCst), 0, "draw hot path must not Release command list");
+
+        remove_state_for_test(this);
+    }
+}
