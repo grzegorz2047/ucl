@@ -123,6 +123,12 @@ unsafe fn hash_m256_pair(v0: std::arch::x86_64::__m256i, v1: std::arch::x86_64::
     ])
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LandOutcome {
+    pub(super) wrote_page: bool,
+    pub(super) updated_sent: bool,
+}
+
 #[inline]
 fn land_partial_chunk(
     slot: &mut Option<Box<[u64; CHUNKS]>>,
@@ -132,9 +138,9 @@ fn land_partial_chunk(
     copy_end: usize,
     src_slice: &[u8],
     gpu_written: bool,
-) -> bool {
+) -> LandOutcome {
     if &page[offset..copy_end] == src_slice {
-        return false;
+        return LandOutcome::default();
     }
     let chunk_start = chunk * CHUNK;
     let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
@@ -144,17 +150,20 @@ fn land_partial_chunk(
         if new_hash != ZERO_HASH || slot.is_some() {
             slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = new_hash;
         }
-        true
+        LandOutcome { wrote_page: true, updated_sent: true }
     } else if gpu_written {
         page[offset..copy_end].copy_from_slice(src_slice);
-        true
+        LandOutcome { wrote_page: true, updated_sent: false }
     } else {
-        false
+        LandOutcome::default()
     }
 }
 
 /// Scalar implementation of `land_page`: skips writing unchanged chunks (avoiding `MEM_WRITE_WATCH`
-/// page dirtying, rehashing, and `Box<[u64; CHUNKS]>` allocation on unchanged zero pages).
+/// page dirtying, rehashing, and `Box<[u64; CHUNKS]>` allocation on unchanged zero pages). On a
+/// full 64-byte chunk with `gpu_written == true`, both GPU and CPU end up holding `src`, so `sent`
+/// is synced to `hash(src)` even when the write itself was equality-skipped (preserving A->B->A
+/// coherence without re-dirtying `MEM_WRITE_WATCH`).
 #[inline]
 pub(super) fn land_page_scalar(
     slot: &mut Option<Box<[u64; CHUNKS]>>,
@@ -162,12 +171,12 @@ pub(super) fn land_page_scalar(
     at: usize,
     src: &[u8],
     gpu_written: bool,
-) -> bool {
+) -> LandOutcome {
     debug_assert_eq!(page.len(), PAGE);
     debug_assert!(at + src.len() <= page.len());
     let end = at + src.len();
     let mut offset = at;
-    let mut wrote = false;
+    let mut outcome = LandOutcome::default();
     while offset < end {
         let chunk = offset / CHUNK;
         let chunk_start = chunk * CHUNK;
@@ -177,32 +186,49 @@ pub(super) fn land_page_scalar(
         if offset == chunk_start && copy_end == chunk_start + CHUNK {
             let dst_chunk = &mut page[chunk_start..chunk_start + CHUNK];
             if dst_chunk == src_slice {
+                if gpu_written {
+                    let w = read_chunk_words(src_slice);
+                    let is_zero = (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0;
+                    if !(is_zero && slot.is_none()) {
+                        let new_hash = if is_zero { ZERO_HASH } else { hash_words(w) };
+                        let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
+                        if new_hash != expected {
+                            slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = new_hash;
+                            outcome.updated_sent = true;
+                        }
+                    }
+                }
                 offset = copy_end;
                 continue;
             }
-            let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
-            if chunk_hash(dst_chunk) == expected {
+            let should_land = gpu_written || {
+                let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
+                chunk_hash(dst_chunk) == expected
+            };
+            if should_land {
                 dst_chunk.copy_from_slice(src_slice);
                 let new_hash = chunk_hash(src_slice);
                 if new_hash != ZERO_HASH || slot.is_some() {
                     slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = new_hash;
                 }
-                wrote = true;
-            } else if gpu_written {
-                dst_chunk.copy_from_slice(src_slice);
-                wrote = true;
+                outcome.wrote_page = true;
+                outcome.updated_sent = true;
             }
-        } else if land_partial_chunk(slot, page, chunk, offset, copy_end, src_slice, gpu_written) {
-            wrote = true;
+        } else {
+            let part = land_partial_chunk(slot, page, chunk, offset, copy_end, src_slice, gpu_written);
+            outcome.wrote_page |= part.wrote_page;
+            outcome.updated_sent |= part.updated_sent;
         }
         offset = copy_end;
     }
-    wrote
+    outcome
 }
 
 /// AVX2 fast path for `land_page`: compares full 64-byte chunks with `vpxor`+`vpor`+`vptest` and
 /// skips unchanged chunks without touching `page` (preventing spurious `MEM_WRITE_WATCH` dirtying),
-/// without hashing, and without allocating `sent` on all-zero pages.
+/// without hashing on `!gpu_written` / zero pages, and without allocating `sent` on all-zero pages.
+/// On a full 64-byte chunk with `gpu_written == true`, `sent[chunk]` is synced to `hash(src)` in
+/// both the equality-skip and overwrite branches to preserve A->B->A coherence.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -212,13 +238,13 @@ pub(super) unsafe fn land_page_avx2(
     at: usize,
     src: &[u8],
     gpu_written: bool,
-) -> bool {
+) -> LandOutcome {
     use std::arch::x86_64::*;
     debug_assert_eq!(page.len(), PAGE);
     debug_assert!(at + src.len() <= page.len());
     let end = at + src.len();
     let mut offset = at;
-    let mut wrote = false;
+    let mut outcome = LandOutcome::default();
     let page_ptr = page.as_mut_ptr();
     let src_ptr = src.as_ptr();
     while offset < end {
@@ -235,43 +261,57 @@ pub(super) unsafe fn land_page_avx2(
             let s1 = _mm256_loadu_si256(sp.add(32).cast::<__m256i>());
             let diff = _mm256_or_si256(_mm256_xor_si256(p0, s0), _mm256_xor_si256(p1, s1));
             if _mm256_testz_si256(diff, diff) != 0 {
+                if gpu_written {
+                    let sz = _mm256_or_si256(s0, s1);
+                    let is_zero = _mm256_testz_si256(sz, sz) != 0;
+                    if !(is_zero && slot.is_none()) {
+                        let new_hash = if is_zero { ZERO_HASH } else { hash_m256_pair(s0, s1) };
+                        let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
+                        if new_hash != expected {
+                            slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = new_hash;
+                            outcome.updated_sent = true;
+                        }
+                    }
+                }
                 offset = copy_end;
                 continue;
             }
-            let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
-            let clean = if expected == ZERO_HASH {
-                let pz = _mm256_or_si256(p0, p1);
-                _mm256_testz_si256(pz, pz) != 0 || hash_m256_pair(p0, p1) == ZERO_HASH
-            } else {
-                hash_m256_pair(p0, p1) == expected
+            let should_land = gpu_written || {
+                let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
+                if expected == ZERO_HASH {
+                    let pz = _mm256_or_si256(p0, p1);
+                    _mm256_testz_si256(pz, pz) != 0 || hash_m256_pair(p0, p1) == ZERO_HASH
+                } else {
+                    hash_m256_pair(p0, p1) == expected
+                }
             };
-            if clean {
+            if should_land {
                 _mm256_storeu_si256(pp.cast::<__m256i>(), s0);
                 _mm256_storeu_si256(pp.add(32).cast::<__m256i>(), s1);
-                let new_hash = hash_m256_pair(s0, s1);
+                let sz = _mm256_or_si256(s0, s1);
+                let new_hash = if _mm256_testz_si256(sz, sz) != 0 { ZERO_HASH } else { hash_m256_pair(s0, s1) };
                 if new_hash != ZERO_HASH || slot.is_some() {
                     slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = new_hash;
                 }
-                wrote = true;
-            } else if gpu_written {
-                _mm256_storeu_si256(pp.cast::<__m256i>(), s0);
-                _mm256_storeu_si256(pp.add(32).cast::<__m256i>(), s1);
-                wrote = true;
+                outcome.wrote_page = true;
+                outcome.updated_sent = true;
             }
-        } else if land_partial_chunk(
-            slot,
-            page,
-            chunk,
-            offset,
-            copy_end,
-            &src[source..source + copy_end - offset],
-            gpu_written,
-        ) {
-            wrote = true;
+        } else {
+            let part = land_partial_chunk(
+                slot,
+                page,
+                chunk,
+                offset,
+                copy_end,
+                &src[source..source + copy_end - offset],
+                gpu_written,
+            );
+            outcome.wrote_page |= part.wrote_page;
+            outcome.updated_sent |= part.updated_sent;
         }
         offset = copy_end;
     }
-    wrote
+    outcome
 }
 
 /// Land GPU bytes in one CPU page with caller-hoisted AVX2 detection.
@@ -283,7 +323,7 @@ pub(super) fn land_page_fast(
     src: &[u8],
     gpu_written: bool,
     #[cfg(target_arch = "x86_64")] use_avx2: bool,
-) -> bool {
+) -> LandOutcome {
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
         // SAFETY: AVX2 support verified by caller.
@@ -295,13 +335,14 @@ pub(super) fn land_page_fast(
 /// Land GPU bytes in one CPU page, 64-byte chunk by chunk. A chunk still matching `sent` has
 /// no newer CPU write and may be replaced; a changed chunk keeps its CPU bytes and its old hash,
 /// so the next write-watch look uploads it. With `gpu_written`, `src` is bytes the GPU's own
-/// commands wrote: they land in a changed chunk too (the CPU wrote other bytes of it, such as the
-/// cells a wait before the write watched), and its old hash still makes the next look upload the
-/// whole chunk, the GPU's bytes with the CPU's. Unchanged chunks where `page` already equals `src`
-/// are skipped without writing to `page` so `MEM_WRITE_WATCH` is not spuriously dirtied. The hash
-/// check and copy are not atomic against a concurrent CPU store: callers rely on the title's fence
-/// discipline to exclude stores to the same bytes while its synchronous copy-back lands. Whether it
-/// wrote any (`State::own_pages`).
+/// commands wrote: they land in a changed chunk too (on a partial chunk the CPU wrote other bytes
+/// of it, such as the cells a wait before the write watched, so its old hash still makes the next
+/// look upload the merged chunk; on a full 64-byte chunk both GPU and CPU hold `src`, so `sent`
+/// is synced to `hash(src)` even when the write is equality-skipped). Unchanged chunks where
+/// `page` already equals `src` are skipped without writing to `page` so `MEM_WRITE_WATCH` is not
+/// spuriously dirtied. The hash check and copy are not atomic against a concurrent CPU store:
+/// callers rely on the title's fence discipline to exclude stores to the same bytes while its
+/// synchronous copy-back lands. Whether it wrote any (`State::own_pages`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn land_page(slot: &mut Option<Box<[u64; CHUNKS]>>, page: &mut [u8], at: usize, src: &[u8], gpu_written: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -315,6 +356,7 @@ pub(super) fn land_page(slot: &mut Option<Box<[u64; CHUNKS]>>, page: &mut [u8], 
         #[cfg(target_arch = "x86_64")]
         use_avx2,
     )
+    .wrote_page
 }
 
 /// `State::own_pages` keeps this many pages at most (a look's worth)
@@ -1726,7 +1768,11 @@ impl State {
             ..
         } = scratch;
         let dev = &self.dev;
-        let Some(pass) = scatter.get_or_insert_with(|| super::super::scatter::of(dev)).as_deref() else {
+        let dev_raw = dev.as_raw() as usize;
+        let Some(pass) = (match scatter {
+            Some((cached_dev, pass)) if *cached_dev == dev_raw => pass.as_deref(),
+            slot => slot.insert((dev_raw, super::super::scatter::of(dev))).1.as_deref(),
+        }) else {
             return Ok(false);
         };
         let Some(staging_res) = self.staging.as_ref().map(|s| &s.0) else {
@@ -2113,7 +2159,8 @@ pub(super) struct CopyHashScratch {
 
 #[derive(Default)]
 pub(super) struct UploadScratch {
-    scatter: Option<Option<Arc<super::super::scatter::Scatter>>>,
+    /// Per-`State` cached scatter pipeline keyed by `ID3D12Device` raw pointer identity.
+    scatter: Option<(usize, Option<Arc<super::super::scatter::Scatter>>)>,
     staging_va: (usize, u64),
     window_vas: Vec<(usize, u64)>,
     small: Vec<SmallRun>,
@@ -3061,19 +3108,21 @@ mod upload_hash_tests {
 
     #[test]
     fn land_page_skips_unchanged_chunks_and_matches_scalar_on_mixed_and_partial_writes() {
-        // 1. Unchanged all-zero page with `slot == None`: returns false, never allocates `Box`.
+        // 1. Unchanged all-zero page with `slot == None`: no write, no sent update, never allocates `Box`.
         let mut page = vec![0u8; PAGE];
         let zero_src = vec![0u8; PAGE];
         let mut slot: Option<Box<[u64; CHUNKS]>> = None;
-        assert!(!land_page_scalar(&mut slot, &mut page, 0, &zero_src, false));
+        assert_eq!(land_page_scalar(&mut slot, &mut page, 0, &zero_src, false), LandOutcome::default());
+        assert_eq!(land_page_scalar(&mut slot, &mut page, 0, &zero_src, true), LandOutcome::default());
         assert!(slot.is_none(), "unchanged all-zero page must not allocate sent Box");
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            assert!(!unsafe { land_page_avx2(&mut slot, &mut page, 0, &zero_src, false) });
+            assert_eq!(unsafe { land_page_avx2(&mut slot, &mut page, 0, &zero_src, false) }, LandOutcome::default());
+            assert_eq!(unsafe { land_page_avx2(&mut slot, &mut page, 0, &zero_src, true) }, LandOutcome::default());
             assert!(slot.is_none(), "AVX2 unchanged all-zero page must not allocate sent Box");
         }
 
-        // 2. Populated page with matching `sent` and identical `src`: returns false (no write).
+        // 2. Populated page with matching `sent` and identical `src`: no write, no sent update.
         let mut populated = vec![0u8; PAGE];
         for (i, b) in populated.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(53)) ^ (i >> 2)) as u8;
@@ -3085,14 +3134,14 @@ mod upload_hash_tests {
         let same_src = populated.clone();
         let mut slot_s = Some(sent.clone());
         let mut page_s = populated.clone();
-        assert!(!land_page_scalar(&mut slot_s, &mut page_s, 0, &same_src, false));
-        assert!(!land_page_scalar(&mut slot_s, &mut page_s, 0, &same_src, true));
+        assert_eq!(land_page_scalar(&mut slot_s, &mut page_s, 0, &same_src, false), LandOutcome::default());
+        assert_eq!(land_page_scalar(&mut slot_s, &mut page_s, 0, &same_src, true), LandOutcome::default());
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             let mut slot_a = Some(sent.clone());
             let mut page_a = populated.clone();
-            assert!(!unsafe { land_page_avx2(&mut slot_a, &mut page_a, 0, &same_src, false) });
-            assert!(!unsafe { land_page_avx2(&mut slot_a, &mut page_a, 0, &same_src, true) });
+            assert_eq!(unsafe { land_page_avx2(&mut slot_a, &mut page_a, 0, &same_src, false) }, LandOutcome::default());
+            assert_eq!(unsafe { land_page_avx2(&mut slot_a, &mut page_a, 0, &same_src, true) }, LandOutcome::default());
         }
 
         // 3. Mixed dirty + clean + partial + unchanged chunks: AVX2 must match scalar bit-for-bit
@@ -3116,17 +3165,151 @@ mod upload_hash_tests {
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {
                 let wa = unsafe { land_page_avx2(&mut sl_a, &mut p_a, 12, &src[12..300], gpu_written) };
-                assert_eq!(wa, ws, "wrote flag mismatch for gpu_written={gpu_written}");
+                assert_eq!(wa, ws, "outcome mismatch for gpu_written={gpu_written}");
                 assert_eq!(p_a, p_s, "page bytes mismatch for gpu_written={gpu_written}");
                 assert_eq!(sl_a, sl_s, "sent hashes mismatch for gpu_written={gpu_written}");
             }
-            assert!(ws);
+            assert!(ws.wrote_page);
             assert!(p_s[1 * CHUNK..2 * CHUNK].iter().all(|&b| b == 0x99));
             if gpu_written {
                 assert!(p_s[2 * CHUNK..3 * CHUNK].iter().all(|&b| b == 0x77));
+                assert_eq!(sl_s.as_ref().unwrap()[2], chunk_hash(&[0x77u8; CHUNK]));
             } else {
                 assert_eq!(p_s[2 * CHUNK + 5], populated[2 * CHUNK + 5] ^ 0xFF);
             }
+        }
+    }
+
+    #[test]
+    fn land_page_full_chunk_gpu_written_preserves_aba_coherence_without_rewriting_page() {
+        let base = 0x5000_0000usize;
+        let a = [0x11u8; CHUNK];
+        let b = [0x22u8; CHUNK];
+        let c = [0x33u8; CHUNK];
+        let hash_a = chunk_hash(&a);
+        let hash_b = chunk_hash(&b);
+
+        let check_case = |use_avx2: bool| {
+            // Case 1: Full-chunk equality-skip A -> B -> A with `sent = Some(hash(A))`.
+            // CPU writes B (unsent), GPU lands full-chunk B (`gpu_written = true`):
+            // must skip writing `page` (no MEM_WRITE_WATCH bounce), MUST update `sent = hash(B)`,
+            // so a subsequent CPU revert B -> A is detected as dirty by `scan_page`!
+            let mut page = vec![0u8; PAGE];
+            page[CHUNK..2 * CHUNK].copy_from_slice(&b);
+            let mut sent = Box::new(ZERO_HASHES);
+            sent[1] = hash_a;
+            let mut slot = Some(sent);
+            let out = land_page_fast(
+                &mut slot,
+                &mut page,
+                CHUNK,
+                &b,
+                true,
+                #[cfg(target_arch = "x86_64")]
+                use_avx2,
+            );
+            assert_eq!(out, LandOutcome { wrote_page: false, updated_sent: true });
+            assert_eq!(slot.as_ref().unwrap()[1], hash_b);
+            // CPU now reverts B -> A: `scan_page` MUST see chunk 1 as dirty!
+            page[CHUNK..2 * CHUNK].copy_from_slice(&a);
+            let mut runs = Vec::new();
+            scan_page_chunks_fast(
+                &page,
+                base,
+                &slot,
+                0,
+                CHUNKS,
+                &mut runs,
+                #[cfg(target_arch = "x86_64")]
+                use_avx2,
+            );
+            assert_eq!(runs, vec![(base + CHUNK, CHUNK)], "A->B->A revert was dropped after equality-skip");
+
+            // Case 2: Full-chunk equality-skip 0 -> B -> 0 with `slot == None`.
+            let mut page_none = vec![0u8; PAGE];
+            page_none[2 * CHUNK..3 * CHUNK].copy_from_slice(&b);
+            let mut slot_none: Option<Box<[u64; CHUNKS]>> = None;
+            let out_none = land_page_fast(
+                &mut slot_none,
+                &mut page_none,
+                2 * CHUNK,
+                &b,
+                true,
+                #[cfg(target_arch = "x86_64")]
+                use_avx2,
+            );
+            assert_eq!(out_none, LandOutcome { wrote_page: false, updated_sent: true });
+            assert_eq!(slot_none.as_ref().unwrap()[2], hash_b);
+            page_none[2 * CHUNK..3 * CHUNK].fill(0);
+            runs.clear();
+            scan_page_chunks_fast(
+                &page_none,
+                base,
+                &slot_none,
+                0,
+                CHUNKS,
+                &mut runs,
+                #[cfg(target_arch = "x86_64")]
+                use_avx2,
+            );
+            assert_eq!(runs, vec![(base + 2 * CHUNK, CHUNK)], "0->B->0 revert was dropped");
+
+            // Case 3: Full-chunk overwrite A -> C (CPU) -> B (GPU) -> A (CPU) with `gpu_written = true`.
+            let mut page_ow = vec![0u8; PAGE];
+            page_ow[3 * CHUNK..4 * CHUNK].copy_from_slice(&c);
+            let mut sent_ow = Box::new(ZERO_HASHES);
+            sent_ow[3] = hash_a;
+            let mut slot_ow = Some(sent_ow);
+            let out_ow = land_page_fast(
+                &mut slot_ow,
+                &mut page_ow,
+                3 * CHUNK,
+                &b,
+                true,
+                #[cfg(target_arch = "x86_64")]
+                use_avx2,
+            );
+            assert_eq!(out_ow, LandOutcome { wrote_page: true, updated_sent: true });
+            assert_eq!(&page_ow[3 * CHUNK..4 * CHUNK], &b);
+            assert_eq!(slot_ow.as_ref().unwrap()[3], hash_b);
+            page_ow[3 * CHUNK..4 * CHUNK].copy_from_slice(&a);
+            runs.clear();
+            scan_page_chunks_fast(
+                &page_ow,
+                base,
+                &slot_ow,
+                0,
+                CHUNKS,
+                &mut runs,
+                #[cfg(target_arch = "x86_64")]
+                use_avx2,
+            );
+            assert_eq!(runs, vec![(base + 3 * CHUNK, CHUNK)], "A->C->B->A revert was dropped after overwrite");
+
+            // Case 4: Partial-chunk `gpu_written = true` on a dirty chunk keeps old `sent` hash so
+            // sibling CPU bytes in the same chunk still upload next.
+            let mut page_part = vec![0u8; PAGE];
+            page_part[4 * CHUNK..4 * CHUNK + 8].fill(0xAA);
+            let mut sent_part = Box::new(ZERO_HASHES);
+            sent_part[4] = hash_a;
+            let mut slot_part = Some(sent_part);
+            let out_part = land_page_fast(
+                &mut slot_part,
+                &mut page_part,
+                4 * CHUNK + 16,
+                &[0x55u8; 4],
+                true,
+                #[cfg(target_arch = "x86_64")]
+                use_avx2,
+            );
+            assert_eq!(out_part, LandOutcome { wrote_page: true, updated_sent: false });
+            assert_eq!(slot_part.as_ref().unwrap()[4], hash_a);
+        };
+
+        check_case(false);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            check_case(true);
         }
     }
 

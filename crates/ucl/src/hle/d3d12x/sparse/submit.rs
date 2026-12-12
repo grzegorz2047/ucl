@@ -414,6 +414,7 @@ impl State {
         {
             let lazy_marks = crate::hle::kernelx::lazy::sparse_marks_if_any();
             let has_mirrors = !s.mirrors.is_empty();
+            debug_assert!(dirty.windows(2).all(|w| w[0] <= w[1]), "dirty pages must be sorted in ascending order");
             if page == PAGE {
                 let mut i = 0;
                 while i < dirty.len() {
@@ -555,7 +556,8 @@ impl State {
             // (read at the tile's CPU address: a tile over a CPU view shows that view's bytes)
             pages.push(PageSlot { cpu: entry.cpu(t) + (pg - t), win: pg, slot: &mut entry.sent[idx] });
         }
-        if had_fill || pushed_mirror || again || !retry_pages.is_empty() {
+        let needs_sort = page != PAGE || had_fill || pushed_mirror || again || !retry_pages.is_empty();
+        if needs_sort {
             // (in window order, for the runs; a page filled, written or retried is one slot,
             // scanned once)
             pages.sort_unstable_by_key(|p| p.win);

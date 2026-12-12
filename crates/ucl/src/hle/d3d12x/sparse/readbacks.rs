@@ -544,7 +544,7 @@ impl State {
                 } else {
                     let here = entry.cpu(t);
                     let holes = entry.holes;
-                    let mut tile_wrote = false;
+                    let mut tile_sent_changed = false;
                     let mut pg_at = at;
                     let mut pg_src = src_off;
                     while pg_at < tile_end {
@@ -554,7 +554,7 @@ impl State {
                         let source = std::slice::from_raw_parts(p.add(pg_src), step);
                         if holes & (1u16 << idx) == 0 {
                             let page = std::slice::from_raw_parts_mut((here + (pg - t)) as *mut u8, PAGE);
-                            let wrote = land_page_fast(
+                            let landed = land_page_fast(
                                 &mut entry.sent[idx],
                                 page,
                                 pg_at - pg,
@@ -563,11 +563,13 @@ impl State {
                                 #[cfg(target_arch = "x86_64")]
                                 use_avx2,
                             );
-                            if wrote {
-                                tile_wrote = true;
+                            if landed.wrote_page {
+                                tile_sent_changed = true;
                                 if deep_stats && self.own_pages.len() < OWN_PAGES_MAX {
                                     self.own_pages.push(here + (pg - t));
                                 }
+                            } else if landed.updated_sent {
+                                tile_sent_changed = true;
                             }
                         } else if source.iter().any(|&b| b != 0) {
                             crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
@@ -575,7 +577,7 @@ impl State {
                         pg_at += step;
                         pg_src += step;
                     }
-                    if tile_wrote {
+                    if tile_sent_changed {
                         entry.bump_sent_rev();
                     }
                 }
@@ -1952,6 +1954,12 @@ pub(super) fn take_overlapping_zeros(to_zero: &mut BTreeSet<(usize, usize)>, lo:
     if to_zero.is_empty() || lo >= hi {
         return Vec::new();
     }
+    debug_assert!(
+        to_zero
+            .iter()
+            .all(|&(za, zn)| zn > 0 && (za & !(TILE - 1)) == ((za.saturating_add(zn - 1)) & !(TILE - 1))),
+        "to_zero entries must stay within one TILE"
+    );
     let lo_tile = lo & !(TILE - 1);
     let mut hit: Vec<(usize, usize)> = Vec::new();
     if let Some(&(za, zn)) = to_zero.range(..(lo_tile, 0)).next_back() {
