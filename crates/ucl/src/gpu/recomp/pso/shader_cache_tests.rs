@@ -1090,16 +1090,19 @@ fn uniform_mem_handles_salts_only_direct_compute_shaders() {
 }
 
 #[test]
-fn x64_lds_mask_demand_salts_only_direct_compute_shaders() {
+fn x64_lds_mask_demand_salts_only_direct_compute_and_mesh_shaders() {
     let base_id = translated::identity_from_source("test-lds-mask-demand-id");
-    let m_only = translated::effective_identity_with_all_flags(base_id, Stage::Compute, true, false, false, false, true);
-    let both = translated::effective_identity_with_all_flags(base_id, Stage::Compute, true, false, false, true, true);
-    assert_ne!(m_only, base_id);
-    assert_ne!(both, m_only);
-    assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Compute, true, false, false, false, false), base_id);
-    assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Compute, false, false, false, false, true), base_id);
+    for stage in [Stage::Compute, Stage::Mesh] {
+        let m_only = translated::effective_identity_with_all_flags(base_id, stage, true, false, false, false, true);
+        let both = translated::effective_identity_with_all_flags(base_id, stage, true, false, false, true, true);
+        assert_ne!(m_only, base_id, "{stage:?} must salt UCL_X64_LDS_MASK_DEMAND");
+        assert_ne!(both, m_only, "{stage:?} must combine UCL_UNIFORM_MEM_HANDLES + UCL_X64_LDS_MASK_DEMAND");
+        assert_eq!(translated::effective_identity_with_all_flags(base_id, stage, true, false, false, false, false), base_id);
+        assert_eq!(translated::effective_identity_with_all_flags(base_id, stage, false, false, false, false, true), base_id);
+    }
     assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Vertex, true, false, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Pixel, true, false, false, false, true), base_id);
+    assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Geometry, true, false, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_all_flags(0, Stage::Compute, true, false, false, false, true), 0);
 }
 

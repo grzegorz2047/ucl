@@ -1458,6 +1458,50 @@ fn raw_loads_in_root_windows_are_branchless() {
     if let (Ok(heap), Ok(flat)) = (super::validate::disassemble(&heap_dxil), super::validate::disassemble(&flat_dxil)) {
         let branches = |s: &str| s.lines().filter(|line| line.trim_start().starts_with("br i1 ")).count();
         assert!(branches(&flat) < branches(&heap), "flat heap reads must remove guarded-read branches: guarded {}, flat {}", branches(&heap), branches(&flat));
+        // Every speculative flat rawBufferLoad on a descriptor-heap window must clamp its byte
+        // offset to 0 on `!ok` lanes (never passing an unclamped address to mem[0]).
+        let mut clamp_selects = std::collections::HashSet::new();
+        let mut heap_handles = std::collections::HashSet::new();
+        for line in flat.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("= select i1 ") && trimmed.ends_with(", i32 0") {
+                if let Some(lhs) = trimmed.split('=').next() {
+                    clamp_selects.insert(lhs.trim().to_string());
+                }
+            }
+            if trimmed.contains("@dx.op.createHandleFromHeap(") {
+                if let Some(lhs) = trimmed.split('=').next() {
+                    heap_handles.insert(lhs.trim().to_string());
+                }
+            } else if trimmed.contains("@dx.op.annotateHandle(") {
+                if let (Some(lhs), Some(rest)) = (trimmed.split('=').next(), trimmed.split("@dx.op.annotateHandle(").nth(1)) {
+                    let src = rest.split("%dx.types.Handle ").nth(1).and_then(|s| s.split(',').next()).unwrap_or("").trim();
+                    if heap_handles.contains(src) {
+                        heap_handles.insert(lhs.trim().to_string());
+                    }
+                }
+            }
+        }
+        let mut raw_loads_checked = 0usize;
+        for line in flat.lines() {
+            if line.contains("@dx.op.rawBufferLoad.i32(") {
+                let args: Vec<&str> = line.split(',').map(str::trim).collect();
+                // (opcode, handle, index, elementOffset, mask, alignment)
+                let handle_arg = args.get(1).copied().unwrap_or("");
+                let handle_name = handle_arg.strip_prefix("%dx.types.Handle ").unwrap_or(handle_arg);
+                if !heap_handles.contains(handle_name) {
+                    continue;
+                }
+                let idx_arg = args.get(2).copied().unwrap_or("");
+                let idx_name = idx_arg.strip_prefix("i32 ").unwrap_or(idx_arg);
+                assert!(
+                    idx_name == "0" || clamp_selects.contains(idx_name),
+                    "flat heap rawBufferLoad must clamp byte offset to 0 on !ok lanes; got `{idx_arg}` in:\n{line}\n--- full ---\n{flat}"
+                );
+                raw_loads_checked += 1;
+            }
+        }
+        assert!(raw_loads_checked >= 2, "expected heap rawBufferLoad ops in flat DXIL:\n{flat}");
     }
 
     let writes = prog(&[

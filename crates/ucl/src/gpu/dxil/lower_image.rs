@@ -215,10 +215,15 @@ impl Lw {
                 // Load the whole node in one window switch using 4-dword rawBufferLoads.
                 let at_al = lw.andc(at, !3);
                 let chunks = if box32 { 7usize } else { 4usize };
-                let words = lw.with_mem_i32s(None, chunks * 4, &mut |lw, m| {
+                let words = lw.with_mem_i32s(None, chunks * 4, &mut |lw, m, flat_ok| {
+                    let z = lw.c(0);
                     let mut out = Vec::with_capacity(chunks * 4);
                     for j in 0..chunks {
                         let a = lw.addc(at_al, 16 * j as u32);
+                        let a = match flat_ok {
+                            Some(ok) => lw.sel(ok, a, z),
+                            None => a,
+                        };
                         out.extend(lw.s.raw_load(m, a, 0xF));
                     }
                     out
@@ -324,7 +329,13 @@ impl Lw {
             let p2 = lw.add(at, a2);
             let p60 = lw.addc(at, 60);
             let (p0, p1, p2, p60) = (lw.andc(p0, !3), lw.andc(p1, !3), lw.andc(p2, !3), lw.andc(p60, !3));
-            let words = lw.with_mem_i32s(None, 10, &mut |lw, m| {
+            let words = lw.with_mem_i32s(None, 10, &mut |lw, m, flat_ok| {
+                let z = lw.c(0);
+                let clamp = |lw: &mut Lw, a: Value| match flat_ok {
+                    Some(ok) => lw.sel(ok, a, z),
+                    None => a,
+                };
+                let (p0, p1, p2, p60) = (clamp(lw, p0), clamp(lw, p1), clamp(lw, p2), clamp(lw, p60));
                 let mut out = Vec::with_capacity(10);
                 out.extend(lw.s.raw_load(m, p0, 0x7));
                 out.extend(lw.s.raw_load(m, p1, 0x7));
@@ -3192,15 +3203,22 @@ mod heap_bounds_tests {
                 assert!(nonunif >= 2 && unif == 0, "{label}: must fail closed under gfx_half (unif={unif}, nonunif={nonunif})");
             }
 
-            // 2. Wave64 Pixel shader with V_READFIRSTLANE_B32 or V_READLANE_B32 MUST keep NonUniformResourceIndex.
+            // 2. ANY stage (Compute, Mesh, Vertex, Pixel) with V_READFIRSTLANE_B32 or V_READLANE_B32
+            //    MUST keep NonUniformResourceIndex (uncollapsed lane-to-SGPR reads can produce
+            //    SIMT-divergent handles across branches/loops).
             for (label, rfl) in [
-                ("Pixel+V_READFIRSTLANE_B32", ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)][..])),
-                ("Pixel+V_READLANE_B32", ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 256), ("SRC1", 128)][..])),
+                ("V_READFIRSTLANE_B32", ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)][..])),
+                ("V_READLANE_B32", ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 256), ("SRC1", 128)][..])),
             ] {
-                let code = sample_prog(&[rfl], &exp_mrt);
-                let dxil = kernel::translate_pixel(&code, opts_w64, &ps).expect(label).dxil;
-                let (unif, nonunif) = count_handles(&dxil);
-                assert!(nonunif >= 2 && unif == 0, "{label}: must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+                for (stage, dxil) in [
+                    ("Compute", kernel::translate_compute(&sample_prog(&[rfl], &cs_store), opts_w32, &cs).expect(label).dxil),
+                    ("Mesh", kernel::translate_mesh(&sample_prog(&[rfl], &exp_pos), opts_w32, &ms).expect(label).dxil),
+                    ("Vertex-w64", kernel::translate_vertex(&sample_prog(&[rfl], &exp_pos), opts_w64, &vs).expect(label).dxil),
+                    ("Pixel-w64", kernel::translate_pixel(&sample_prog(&[rfl], &exp_mrt), opts_w64, &ps).expect(label).dxil),
+                ] {
+                    let (unif, nonunif) = count_handles(&dxil);
+                    assert!(nonunif >= 2 && unif == 0, "{stage}+{label}: must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+                }
             }
 
             // 2b. Wave64 Pixel shader with `ps_masks` `Form::Local` MUST fail closed.

@@ -2869,8 +2869,8 @@ mod tests {
             );
             let (nonunif_r, unif_r) = count_handles(&dis_ref);
             assert!(
-                unif_r >= 1 && nonunif_r == 0,
-                "{label}: uncollapsed SMEM should keep uniform heap handle (nonunif={nonunif_r}, unif={unif_r}):\n{dis_ref}"
+                nonunif_r >= 1 && unif_r == 0,
+                "{label}: uncollapsed SMEM with V_READFIRSTLANE must fail closed with nonUniform=true (nonunif={nonunif_r}, unif={unif_r}):\n{dis_ref}"
             );
         }
     }

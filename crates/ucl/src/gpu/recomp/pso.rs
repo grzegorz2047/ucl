@@ -1002,7 +1002,7 @@ mod translated {
         {
             out = identity_for(&out.to_string(), "ucl-uniform-mem-handles-1");
         }
-        if out != 0 && stage == Stage::Compute && direct_backend && x64_lds_mask_demand {
+        if out != 0 && matches!(stage, Stage::Compute | Stage::Mesh) && direct_backend && x64_lds_mask_demand {
             out = identity_for(&out.to_string(), "ucl-x64-lds-mask-demand-1");
         }
         out

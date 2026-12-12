@@ -1062,8 +1062,7 @@ impl Lw {
             cur_mem_coherent: true,
             native_16bit_store: uses_native_16bit_store(entry, crate::gpu::recomp::emit::native_16bit_store_wanted()),
             uniform_mem_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted()),
-            gfx_sgpr_divergent: matches!(entry, Entry::Pixel(_))
-                && insts.iter().any(|d| matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32")),
+            gfx_sgpr_divergent: insts.iter().any(|d| matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32")),
             cur_win_uniform: false,
             heap_flat: reads_heap_flat(entry, heap_mem.is_some(), o.mem_windows),
             res,

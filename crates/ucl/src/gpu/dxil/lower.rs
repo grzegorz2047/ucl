@@ -496,8 +496,8 @@ impl Lw {
     /// - no collapsed waterfall per-lane seeds (`waterfall_seeds.is_empty()`),
     /// - no Wave32-in-Wave64 graphics half emulation (`gfx_half.is_none()`, where two
     ///   independent console waves share one hardware wave64),
-    /// - no Pixel shader lane-to-SGPR reads (`V_READFIRSTLANE_B32`/`V_READLANE_B32`) or
-    ///   `ps_masks` `Form::Local` divergence (`!gfx_sgpr_divergent`).
+    /// - no lane-to-SGPR reads (`V_READFIRSTLANE_B32`/`V_READLANE_B32`) on any stage or
+    ///   Pixel `ps_masks` `Form::Local` divergence (`!gfx_sgpr_divergent`).
     pub(super) fn sgprs_uniform(&self) -> bool {
         self.waterfall_seeds.is_empty() && !self.gfx_sgpr_divergent && self.gfx_half.is_none()
     }

@@ -437,10 +437,15 @@ impl Lw {
             }
         }
         if self.heap_mem.is_some() || self.gfx.is_some() {
-            return self.with_mem_i32s(guard, total, &mut |lw, m| {
+            return self.with_mem_i32s(guard, total, &mut |lw, m, flat_ok| {
+                let z = lw.c(0);
                 let mut out = Vec::with_capacity(total);
                 for &(a, mask) in loads {
-                    out.extend(lw.s.raw_load(m, a, mask));
+                    let at = match flat_ok {
+                        Some(ok) => lw.sel(ok, a, z),
+                        None => a,
+                    };
+                    out.extend(lw.s.raw_load(m, at, mask));
                 }
                 out
             });
@@ -506,7 +511,7 @@ impl Lw {
         &mut self,
         guard: Option<Value>,
         n: usize,
-        f: &mut dyn FnMut(&mut Lw, RawUav) -> Vec<Value>,
+        f: &mut dyn FnMut(&mut Lw, RawUav, Option<Value>) -> Vec<Value>,
     ) -> Vec<Value> {
         if let (Some(coherent), true) = (self.heap_mem_coherent(), self.heap_flat) {
             let z = self.c(0);
@@ -526,13 +531,16 @@ impl Lw {
             }
             let nonuniform = !(self.uniform_mem_handles && (self.cur_win_uniform || self.s.m.const_u64(safe).is_some()));
             let m = self.s.heap_raw_buffer_uav_with_uniform(i, coherent, nonuniform);
-            let vals = f(self, m);
+            // Pass `Some(ok)` so speculative flat loads clamp their byte offset to 0 on `!ok`
+            // lanes instead of issuing unclamped/OOB reads into `mem[0]`.
+            let flat_ok = (self.s.m.const_u64(ok) != Some(1)).then_some(ok);
+            let vals = f(self, m, flat_ok);
             debug_assert_eq!(vals.len(), n);
             return vals.into_iter().map(|v| self.sel(ok, v, z)).collect();
         }
         let i32 = self.s.m.i32();
         let tys = vec![i32; n];
-        self.with_mem_many_tys(guard, &tys, f)
+        self.with_mem_many_tys(guard, &tys, &mut |lw, m| f(lw, m, None))
     }
 
     pub(crate) fn with_mem_void(
@@ -1402,20 +1410,21 @@ impl Lw {
         });
         let [(ok0, slot0), (ok1, slot1)] = cases;
         let slot = self.sel(carry, slot1, slot0);
+        let valid = self.sel(carry, ok1, ok0);
         // SMEM (`s_load_*` / `s_buffer_load_*`) addresses are SGPR-only and wave-uniform by ISA,
-        // except when collapsed waterfalls seed per-lane SGPR values or a Pixel shader uses
+        // except when collapsed waterfalls seed per-lane SGPR values or a shader uses
         // lane-to-SGPR reads.
         let nonuniform = !self.uniform_mem_handles || !self.sgprs_uniform();
         let m = self.s.heap_raw_buffer_uav_with_uniform(slot, coherent, nonuniform);
         let mut vals = Vec::with_capacity(count as usize);
         for (at, mask) in self.dword_chunks(aligned, count) {
-            vals.extend(self.s.raw_load(m, at, mask));
+            let safe_at = self.sel(valid, at, z);
+            vals.extend(self.s.raw_load(m, safe_at, mask));
         }
         if self.rodata.iter().any(|b| !b.1.is_empty()) {
             // Code constants may replace a read even outside the UMA windows.
             let w = self.sel(carry, w1, w0);
             self.wr(super::lower::VAR_WIN, w);
-            let valid = self.sel(carry, ok1, ok0);
             for v in &mut vals {
                 *v = self.sel(valid, *v, z);
             }

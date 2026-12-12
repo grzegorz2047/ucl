@@ -1295,3 +1295,137 @@ fn gpu_wait_held_ceiling_expands_for_bulk_compile_unless_overridden() {
         GPU_WAIT_BULK_HELD_CEILING
     );
 }
+
+/// Reproduces the `run33b` acyclic cross-queue handshake (`q0@7736 signal -> q3@7 wait ->
+/// q3@8 signal -> q0@7738 wait`) when an earlier submit on `q0` is delayed on the GPU:
+/// 1) `would_signal_close_cycle` MUST classify it as acyclic (`false`),
+/// 2) once the watchdog timeout elapses with `held == false`, both waits expire cleanly without
+///    mutating `cpu_signaled_max` (no forced CPU signal),
+/// 3) inverting `q0`'s wait ahead of its signal (`7735 < 7736`) IS detected as a true cycle.
+#[test]
+fn delayed_q0_handshake_dag_is_not_cycle_and_does_not_force_cpu_signal() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    unsafe {
+        let mut dev: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            };
+            let Ok(warp) = factory.EnumWarpAdapter::<IDXGIAdapter>() else {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            };
+            if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            }
+        }
+        let dev = dev.unwrap();
+        let f_fef8: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let f_ff00: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+        let (q0, q3) = (0xD000usize, 0xC003usize);
+        let (va_fef8, va_ff00) = (0x1304_17fe_f8u64, 0x1304_17ff_00u64);
+        let t0 = Instant::now();
+        let mut g = SyncGraph::default();
+        // q0@7736 signaled 0xf14 on cell fef8; q3@7 waits on cell fef8 >= 0xf14 (done 0x0 because earlier q0 submit is delayed).
+        g.cells.insert(
+            va_fef8,
+            SyncCell {
+                fence: Some(f_fef8.clone()),
+                device: dev.as_raw() as usize,
+                recorded_max: 0xf15,
+                submitted_max: 0xf14,
+                submitted_queue: Some(q0),
+                armed_waits: vec![ArmedGpuWait::new(
+                    0xf14,
+                    q3,
+                    D3D12_COMMAND_LIST_TYPE_COMPUTE.0,
+                    7,
+                    t0,
+                    false,
+                )],
+                submitted_signals: vec![SubmittedSignal { val: 0xf14, queue: q0, seq: 7736 }],
+                ..Default::default()
+            },
+        );
+        // q0@7738 waits on cell ff00 >= 0xf14 (AFTER q0@7736); q3@8 is about to signal cell ff00 = 0xf14.
+        g.cells.insert(
+            va_ff00,
+            SyncCell {
+                fence: Some(f_ff00.clone()),
+                device: dev.as_raw() as usize,
+                recorded_max: 0xf15,
+                armed_waits: vec![ArmedGpuWait::new(
+                    0xf14,
+                    q0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+                    7738,
+                    t0 + Duration::from_millis(1364),
+                    false,
+                )],
+                ..Default::default()
+            },
+        );
+
+        assert!(
+            !would_signal_close_cycle(&mut g, q3, va_ff00, 0xf14),
+            "delayed q0 handshake DAG (q0@7736 -> q3@7 -> q3@8 -> q0@7738) must NOT be classified as a cycle"
+        );
+
+        // Watchdog expiry when neither fence advances (continues == false path): expires both waits
+        // without forcing a CPU signal (`cpu_signaled_max == 0`, fence completed stays 0).
+        let timeout = Duration::from_secs(5);
+        let held_cap = Duration::from_secs(60);
+        let held_ceiling = Duration::from_secs(300);
+        let t_exp = t0 + Duration::from_millis(8500);
+        let (exp_q3, _) = take_expired_gpu_wait_at(
+            g.cells.get_mut(&va_fef8).unwrap(),
+            false,
+            t_exp,
+            timeout,
+            held_cap,
+            held_ceiling,
+            0,
+        );
+        let (exp_q0, _) = take_expired_gpu_wait_at(
+            g.cells.get_mut(&va_ff00).unwrap(),
+            false,
+            t_exp,
+            timeout,
+            held_cap,
+            held_ceiling,
+            0,
+        );
+        assert!(exp_q3.is_some() && exp_q0.is_some(), "both unmet DAG waits must expire cleanly after watchdog timeout");
+        assert_eq!(g.cells[&va_fef8].cpu_signaled_max, 0, "DAG timeout must not force CPU signal");
+        assert_eq!(g.cells[&va_ff00].cpu_signaled_max, 0, "DAG timeout must not force CPU signal");
+        assert_eq!(f_fef8.GetCompletedValue(), 0);
+        assert_eq!(f_ff00.GetCompletedValue(), 0);
+
+        // True cycle control: re-arm both waits with q0 waiting BEFORE q0@7736 (seq 7735 < 7736).
+        g.cells.get_mut(&va_fef8).unwrap().armed_waits.push(ArmedGpuWait::new(
+            0xf14,
+            q3,
+            D3D12_COMMAND_LIST_TYPE_COMPUTE.0,
+            7,
+            t0,
+            false,
+        ));
+        g.cells.get_mut(&va_ff00).unwrap().armed_waits.push(ArmedGpuWait::new(
+            0xf14,
+            q0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+            7735,
+            t0,
+            false,
+        ));
+        assert!(
+            would_signal_close_cycle(&mut g, q3, va_ff00, 0xf14),
+            "inverted order (q0@7735 waits before q0@7736 signals) MUST be detected as a true cycle"
+        );
+    }
+}
