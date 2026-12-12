@@ -596,9 +596,10 @@ pub(super) fn cached_pso_concurrency(raw: Option<&str>) -> (usize, usize) {
     }
 }
 
-/// Hysteresis state for `CACHED_BLOB_COMPILES` slots beyond 2: once available physical RAM drops
-/// below `512 MiB` or free commit drops below `4 GiB`, extra slots pause until physical RAM
-/// recovers to `>= 768 MiB` AND free commit recovers to `>= 5 GiB`.
+/// Hysteresis state for `CACHED_BLOB_COMPILES` slots beyond 1 bg / 2 wanted: once available
+/// physical RAM drops below `768 MiB` or free commit drops below `4 GiB`, background cached-blob
+/// load concurrency caps at `1` (and `+1` blocked overflow disables) until physical RAM recovers
+/// to `>= 1024 MiB` AND free commit recovers to `>= 5 GiB`.
 static CACHED_BLOB_RAM_THROTTLED: AtomicBool = AtomicBool::new(false);
 
 /// Separate cause classification for `CACHED_BLOB_COMPILES` `(1, 2)` throttling so logs and
@@ -736,8 +737,8 @@ pub(super) fn update_cached_blob_ram_throttle(
 ) -> bool {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
-    const PHYS_LOW: u64 = 512 * MIB;
-    const PHYS_HIGH: u64 = 768 * MIB;
+    const PHYS_LOW: u64 = 768 * MIB;
+    const PHYS_HIGH: u64 = 1024 * MIB;
     const COMMIT_LOW: u64 = 4 * GIB;
     const COMMIT_HIGH: u64 = 5 * GIB;
     let below_low = avail_phys.is_some_and(|p| p < PHYS_LOW) || commit_free.is_some_and(|c| c < COMMIT_LOW);
@@ -754,14 +755,15 @@ pub(super) fn update_cached_blob_ram_throttle(
 
 /// Phase- and memory-adaptive concurrency for small (`<256 KB`) cached driver-blob loads when
 /// `UCL_CACHED_PSO_CONCURRENCY` is unset:
-/// - throttled to `(1, 2)` (with `+1` blocked emergency overflow disabled) whenever the
-///   `512/768 MiB` physical-RAM + `4/5 GiB` commit hysteresis or hard VRAM pressure is active
-///   (`ram_throttled == true`) or memory is below `512 MiB` phys / `4 GiB` commit / unknown;
+/// - throttled to `(1, 2)` (background capped at `1`, with `+1` blocked emergency overflow
+///   disabled) whenever the `768/1024 MiB` physical-RAM + `4/5 GiB` commit hysteresis or hard VRAM
+///   pressure is active (`ram_throttled == true`) or memory is below `768 MiB` phys / `4 GiB`
+///   commit / unknown, preventing parallel driver blob deserializations from triggering swap storms;
 /// - during `BulkCompile`: `(min(cores/2 - 2, 6), min(cores/2, 8))` when memory is ample
 ///   (`>= 2 GiB` phys and `>= 6 GiB` commit), `(min(max_bg, 4), min(max_wanted, 5))` when
-///   moderate (`>= 512 MiB` phys and `>= 4 GiB` commit), `(1, 2)` under tight RAM/commit;
+///   moderate (`>= 768 MiB` phys and `>= 4 GiB` commit), `(1, 2)` under tight RAM/commit;
 /// - outside `BulkCompile` (`Gameplay` / `Idle`): `(min(max_bg, 4), min(max_wanted, 5))` when
-///   memory is ample, `(min(max_bg, 3), min(max_wanted, 4))` when moderate (`>= 512 MiB` phys
+///   memory is ample, `(min(max_bg, 3), min(max_wanted, 4))` when moderate (`>= 768 MiB` phys
 ///   and `>= 4 GiB` commit — letting 16 GiB hosts drain cached-blob waves at 3–4 concurrency),
 ///   and `(1, 2)` under tight RAM/commit.
 #[cfg(test)]
@@ -799,7 +801,7 @@ pub(super) fn cached_blob_slots_with_throttle(
         };
     }
     let moderate = commit_free.is_some_and(|c| c >= 4 * GIB)
-        && avail_phys.is_some_and(|p| p >= 512 * MIB);
+        && avail_phys.is_some_and(|p| p >= 768 * MIB);
     if moderate {
         return if bulk {
             (max_bg.min(4), max_wanted.min(5))

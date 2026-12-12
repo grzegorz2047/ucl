@@ -137,6 +137,15 @@ pub(super) fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<
         return real;
     }
     if p.is_spared_now() {
+        let extra = first_image_wait(p);
+        if !extra.is_zero() {
+            let bound = resolve_within(p, pso, extra);
+            crate::xlog_info!(
+                "D3D12.X: first image wait record {:016x} budget_us={} ready={}",
+                p.build.record, extra.as_micros(), p.build.real.load(Ordering::Acquire) == bound && bound != 0
+            );
+            return bound;
+        }
         return resolve_spared(p, pso);
     }
     if let Some(budget) = budget {
@@ -563,6 +572,60 @@ pub fn image_skip() -> bool {
 /// Bind/resolve-time check: whether a tagged `p.spared` pipeline skips in the current phase.
 pub(super) fn image_skip_active_now() -> bool {
     effective_image_skip(image_skip_setting(), current_compile_phase())
+}
+
+// One shared deadline per Present. A second pending pipeline does not restart the window.
+fn image_window_left(
+    state: &mut Option<(u64, std::time::Instant)>,
+    frame: u64,
+    now: std::time::Instant,
+    limit_ms: u64,
+) -> std::time::Duration {
+    let limit = std::time::Duration::from_millis(limit_ms.min(100));
+    if limit.is_zero() {
+        return limit;
+    }
+    if let Some((previous, start)) = *state {
+        if previous == frame {
+            return limit.saturating_sub(now.saturating_duration_since(start));
+        }
+    }
+    *state = Some((frame, now));
+    limit
+}
+
+#[cfg(test)]
+#[test]
+fn image_wait_is_shared_disabled_by_default_and_capped() {
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut state = None;
+    assert_eq!(image_window_left(&mut state, 1, t, 0), ms(0));
+    assert_eq!(state, None);
+    assert_eq!(image_window_left(&mut state, 1, t, 50), ms(50));
+    assert_eq!(image_window_left(&mut state, 1, t + ms(35), 50), ms(15));
+    assert_eq!(image_window_left(&mut state, 1, t + ms(60), 50), ms(0));
+    assert_eq!(image_window_left(&mut state, 2, t + ms(61), 500), ms(100));
+}
+
+// Opt-in: give first-use image writes a chance to initialize persistent resources.
+// Explicit wait and image-skip overrides retain their original semantics.
+fn first_image_wait(p: &Pending) -> std::time::Duration {
+    use std::time::{Duration, Instant};
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static WINDOW: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let ms = *MS.get_or_init(|| {
+        std::env::var("UCL_IMAGE_FIRST_WAIT_MS").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    });
+    if ms == 0 || !p.compute || p.late.load(Ordering::Acquire)
+        || wait_budget().is_some() || cs_wait_setting() != GfxWaitSetting::DefaultPhaseAware
+        || image_skip_setting() != ImageSkipSetting::DefaultPhaseAware
+    {
+        return Duration::ZERO;
+    }
+    let mut window = WINDOW.lock().unwrap();
+    image_window_left(&mut window, super::super::present::presents(), Instant::now(), ms)
 }
 
 /// Whether `record` is being logged as a skipped image-only compute program for the first time.

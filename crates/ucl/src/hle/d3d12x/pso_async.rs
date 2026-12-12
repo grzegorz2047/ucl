@@ -1282,10 +1282,10 @@ fn rebuild_reserved_pinned(
 }
 mod pc_calls;
 use pc_calls::*;
-pub use pc_calls::{PcCall, pc_call, title_held};
+pub use pc_calls::{PcCall, pc_call, pc_call_stall_held, pso_held, title_held};
 pub(super) use pc_calls::building_here;
 #[cfg(test)]
-pub(in crate::hle::d3d12x) use pc_calls::{PcCalls, PC_CALL_HOLDS_AFTER};
+pub(crate) use pc_calls::{PcCalls, PC_CALL_HOLDS_AFTER};
 
 mod put_off;
 use put_off::*;

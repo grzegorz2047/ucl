@@ -833,6 +833,28 @@ pub(super) unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::supe
     true
 }
 
+// Optional headroom for abrupt changes in visibility. Keep the existing batch, record
+// and dispatch caps. A larger slice can reduce batching, so leave the default unchanged.
+fn indirect_slice_floor(need: u64, record: u64, split: u32, batch: u64, mb: u64) -> u64 {
+    let limit = indirect_record_need(record, split).min(batch);
+    need.max((mb.min(32) << 20).min(limit))
+}
+
+#[cfg(test)]
+#[test]
+fn slice_floor_covers_modest_spikes_and_preserves_caps() {
+    let mib = 1u64 << 20;
+    let floor = |record, mb| indirect_slice_floor(8 * mib, record, 1, 32 * mib, mb);
+    assert_eq!(floor(21008, 0), 8 * mib);
+    assert_eq!(floor(21008, 16) / 21008, 798);
+    assert_eq!(floor(33296, 16) / 33296, 503);
+    assert_eq!(floor(33296, 64) / 33296, 1007);
+    assert_eq!(floor(12816, u64::MAX) / 12816, 2618);
+    assert_eq!(indirect_slice_floor(mib, 21008, 1, 4 * mib, 16), 4 * mib);
+    assert_eq!(indirect_slice_floor(256, 256, 65535, 32 * mib, 16), 256);
+    assert_eq!(indirect_slice_floor(22 * mib, 21008, 1, 32 * mib, 16), 22 * mib);
+}
+
 /// A two-pass ExecuteIndirect of one command deferred (`defer_dispatch_mesh`): `sig` with the
 /// DispatchMesh signature `msig`, its command at UMA address `src`, its count at `count`.
 #[allow(clippy::too_many_arguments)]
@@ -844,7 +866,13 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
         None => (None, 0, None),
     };
     let batch_cap = batch_records_bytes();
-    let region = batch_region_bytes(indirect_record_need_batch(record_bytes, tp.mesh_groups_per_record, hint, batch_cap));
+    static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let mb = *FLOOR_MB.get_or_init(|| {
+        std::env::var("UCL_BATCH_INDIRECT_MIN_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    let split = tp.mesh_groups_per_record;
+    let need = indirect_record_need_batch(record_bytes, split, hint, batch_cap);
+    let region = batch_region_bytes(indirect_slice_floor(need, record_bytes, split, batch_cap, mb));
     let ty = super::super::list_x::tracked_list_type(this);
     if defer_check(true, ty, super::super::capture::on(), max, region, batch_cap).is_err() {
         return false;

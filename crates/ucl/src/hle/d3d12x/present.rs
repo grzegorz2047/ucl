@@ -2630,13 +2630,18 @@ impl Drop for PresentGateGuard<'_> {
 
 static PRESENT_GATE: PresentGate = PresentGate::new();
 
+/// Minimum active duration (250 ms) before delayed non-PSO stall holds (such as texture refresh
+/// upload batches) engage `ucl_stall_held()`. Healthy short batches never pause title `Sleep`.
+pub(crate) const DELAYED_STALL_HOLD_THRESHOLD_MS: u64 = 250;
+
 /// Minimum in-flight `Present` duration (1 s) before title `Sleep` watchdog holds engage.
 /// Healthy frames complete well under this threshold and incur zero watchdog holds.
 pub(crate) const PRESENT_STALL_HOLD_THRESHOLD_MS: u64 = 1_000;
 
-/// Maximum continuous duration (120 s) any non-PSO UCL stall hold (active VRAM/OS-trim reclaim
-/// or a stalled `Present`) may pause title `Sleep` calls before releasing as a safety cap so
-/// genuine infinite deadlocks are never masked forever.
+/// Maximum continuous duration (120 s) any non-PSO UCL stall hold (active VRAM/OS-trim reclaim,
+/// contended `AWAY` waits, long refresh upload batches, stalled `Present`, or non-PSO `PcCall`)
+/// may pause title `Sleep` calls before releasing as a safety cap so genuine infinite deadlocks are
+/// never masked forever.
 pub(crate) const STALL_HOLD_MAX_MS: u64 = 120_000;
 
 const STALL_COUNT_SHIFT: u32 = 48;
@@ -2690,7 +2695,7 @@ impl StallHoldState {
         }
     }
 
-    pub(crate) fn is_held_at(&self, now_ms: u64, max_ms: u64) -> bool {
+    pub(crate) fn is_held_between(&self, now_ms: u64, min_ms: u64, max_ms: u64) -> bool {
         let cur = self.packed.load(Ordering::Acquire);
         let count = cur >> STALL_COUNT_SHIFT;
         if count == 0 {
@@ -2698,7 +2703,12 @@ impl StallHoldState {
         }
         let since = cur & STALL_TS_MASK;
         let now = now_ms.max(1) & STALL_TS_MASK;
-        now.saturating_sub(since) < max_ms
+        let elapsed = now.saturating_sub(since);
+        elapsed >= min_ms && elapsed < max_ms
+    }
+
+    pub(crate) fn is_held_at(&self, now_ms: u64, max_ms: u64) -> bool {
+        self.is_held_between(now_ms, 0, max_ms)
     }
 
     #[cfg(test)]
@@ -2708,6 +2718,7 @@ impl StallHoldState {
 }
 
 static STALL_HOLD: StallHoldState = StallHoldState::new();
+static DELAYED_STALL_HOLD: StallHoldState = StallHoldState::new();
 
 /// Timestamp (`monotonic_ms()`, always `>= 1`) when the currently executing `Present` pipeline
 /// entered its exclusive window, or `0` when no `Present` is in flight. Written only while
@@ -2720,23 +2731,32 @@ fn monotonic_ms() -> u64 {
     now_ms().saturating_add(1)
 }
 
-/// RAII guard marking an active UCL-side maintenance stall (such as VRAM/OS-trim reclaim) so
-/// title `Sleep` calls `>= SLEEP_HOLD_MIN_MS` pause for the duration of the stall (capped at
-/// `STALL_HOLD_MAX_MS`). Automatically releases on drop, including unwinding.
+/// RAII guard marking an active UCL-side maintenance stall (such as VRAM/OS-trim reclaim,
+/// contended `AWAY` waits, or long texture refresh batches) so title `Sleep` calls
+/// `>= SLEEP_HOLD_MIN_MS` pause for the duration of the stall (capped at `STALL_HOLD_MAX_MS`).
+/// Automatically releases on drop, including unwinding.
 pub(crate) struct StallHoldGuard {
-    _private: (),
+    state: &'static StallHoldState,
 }
 
 impl Drop for StallHoldGuard {
     fn drop(&mut self) {
-        STALL_HOLD.exit();
+        self.state.exit();
     }
 }
 
-/// Enter a bounded non-PSO UCL stall hold for the lifetime of the returned RAII guard.
+/// Enter an immediate bounded non-PSO UCL stall hold for the lifetime of the returned RAII guard.
 pub(crate) fn stall_hold() -> StallHoldGuard {
     STALL_HOLD.enter_at(monotonic_ms());
-    StallHoldGuard { _private: () }
+    StallHoldGuard { state: &STALL_HOLD }
+}
+
+/// Enter a bounded non-PSO UCL stall hold that only engages `ucl_stall_held()` once active for
+/// `>= DELAYED_STALL_HOLD_THRESHOLD_MS` (250 ms) and caps at `STALL_HOLD_MAX_MS` (120 s).
+/// Fast batches completing under 250 ms never pause title `Sleep`.
+pub(crate) fn stall_hold_after_250ms() -> StallHoldGuard {
+    DELAYED_STALL_HOLD.enter_at(monotonic_ms());
+    StallHoldGuard { state: &DELAYED_STALL_HOLD }
 }
 
 /// Pure predicate deciding whether an in-flight `Present` starting at `since_ms` (`0` = idle)
@@ -2755,15 +2775,28 @@ pub(crate) fn present_stall_held() -> bool {
     since != 0 && present_stall_held_at(monotonic_ms(), since)
 }
 
-/// True while a bounded non-PSO UCL stall (active VRAM/OS-trim reclaim or `>= 1 s` stalled
-/// `Present`) is in progress and within `STALL_HOLD_MAX_MS`. Lock-free fast path (~2 ns when idle).
+/// True while a bounded non-PSO UCL stall (active immediate `StallHoldGuard`, `>= 250 ms`
+/// delayed `StallHoldGuard`, `>= 1 s` stalled `Present`, or `>= 250 ms` non-PSO `PcCall`) is in
+/// progress and within `STALL_HOLD_MAX_MS`. Lock-free fast path when idle.
 pub(crate) fn ucl_stall_held() -> bool {
     if STALL_HOLD.packed.load(Ordering::Acquire) != 0
         && STALL_HOLD.is_held_at(monotonic_ms(), STALL_HOLD_MAX_MS)
     {
         return true;
     }
-    present_stall_held()
+    if DELAYED_STALL_HOLD.packed.load(Ordering::Acquire) != 0
+        && DELAYED_STALL_HOLD.is_held_between(
+            monotonic_ms(),
+            DELAYED_STALL_HOLD_THRESHOLD_MS,
+            STALL_HOLD_MAX_MS,
+        )
+    {
+        return true;
+    }
+    if present_stall_held() {
+        return true;
+    }
+    super::pso_async::pc_call_stall_held(Duration::from_millis(STALL_HOLD_MAX_MS))
 }
 
 /// Single-owner RAII timestamp guard for `PRESENT_INFLIGHT_SINCE_MS`; MUST be constructed and
@@ -4188,6 +4221,16 @@ mod fastpath_tests {
         state.enter_at(200_000);
         assert!(state.is_held_at(200_000 + STALL_HOLD_MAX_MS - 1, STALL_HOLD_MAX_MS));
         assert!(!state.is_held_at(200_000 + STALL_HOLD_MAX_MS, STALL_HOLD_MAX_MS));
+        state.exit();
+        assert_eq!(state.active_count(), 0);
+
+        // Delayed 250 ms threshold stays inactive for fast batches and caps at 120 s.
+        state.enter_at(5_000);
+        assert!(!state.is_held_between(5_000, DELAYED_STALL_HOLD_THRESHOLD_MS, STALL_HOLD_MAX_MS));
+        assert!(!state.is_held_between(5_249, DELAYED_STALL_HOLD_THRESHOLD_MS, STALL_HOLD_MAX_MS));
+        assert!(state.is_held_between(5_250, DELAYED_STALL_HOLD_THRESHOLD_MS, STALL_HOLD_MAX_MS));
+        assert!(state.is_held_between(5_000 + STALL_HOLD_MAX_MS - 1, DELAYED_STALL_HOLD_THRESHOLD_MS, STALL_HOLD_MAX_MS));
+        assert!(!state.is_held_between(5_000 + STALL_HOLD_MAX_MS, DELAYED_STALL_HOLD_THRESHOLD_MS, STALL_HOLD_MAX_MS));
         state.exit();
         assert_eq!(state.active_count(), 0);
     }

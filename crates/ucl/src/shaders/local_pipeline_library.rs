@@ -5,7 +5,7 @@
 //! opting in via `UCL_LOCAL_PIPELINE_LIBRARY=1` packs already-cached warm PSOs into native
 //! `local-compute.plib` and `local-graphics.plib` files via `ID3D12PipelineLibrary::StorePipeline`
 //! (never raw byte concatenation), validated by `local-pipeline-library-v1.json` and bounded by
-//! `UCL_LOCAL_PIPELINE_LIBRARY_MB` (default 512 MiB).
+//! `UCL_LOCAL_PIPELINE_LIBRARY_MB` (default 1024 MiB).
 
 use super::pipeline_library::{self, FinishStats, NativeLibrary};
 use super::{
@@ -25,7 +25,7 @@ pub(super) const RECEIPT_FILE: &str = "local-pipeline-library-v1.json";
 pub(super) const COMPUTE_FILE: &str = "local-compute.plib";
 pub(super) const GRAPHICS_FILE: &str = "local-graphics.plib";
 
-pub(super) const DEFAULT_MAX_MB: u64 = 512;
+pub(super) const DEFAULT_MAX_MB: u64 = 1024;
 const MAX_CAP_MB: u64 = 4096;
 
 pub(super) fn parse_enabled(val: Option<&str>) -> bool {
@@ -51,7 +51,7 @@ pub(super) fn parse_max_bytes(val: Option<&str>) -> u64 {
 }
 
 /// Maximum total serialized `.plib` bytes loaded into RAM (`UCL_LOCAL_PIPELINE_LIBRARY_MB`,
-/// default 512 MiB). `0` disables loading/publishing cleanly.
+/// default 1024 MiB). `0` disables loading/publishing cleanly.
 pub(super) fn max_library_bytes() -> u64 {
     parse_max_bytes(std::env::var("UCL_LOCAL_PIPELINE_LIBRARY_MB").ok().as_deref())
 }
