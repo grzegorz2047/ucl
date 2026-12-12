@@ -76,6 +76,37 @@ pub(super) const FEEDBACK_HISTORY: usize = 16;
 static FEEDBACK_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static FEEDBACK: Mutex<Option<HashMap<usize, IndirectFeedback>>> = Mutex::new(None);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClampAttribution {
+    None,
+    Confirmed,
+    MixedCapAmbiguous,
+}
+
+impl ClampAttribution {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Confirmed => "confirmed",
+            Self::MixedCapAmbiguous => "mixed-cap-ambiguous",
+        }
+    }
+}
+
+/// Classify whether a window's observed `raw_n` vs `[cap_min..=cap_max]` proves clamping or is
+/// ambiguous due to mixed caps within the same window (e.g. `(80, 100) + (160, 200)`).
+pub(super) fn classify_window_clamp(raw_n: u32, cap_min: u32, cap_max: u32) -> ClampAttribution {
+    if cap_min == u32::MAX || raw_n <= cap_min {
+        return ClampAttribution::None;
+    }
+    let eff_max = cap_max.max(cap_min);
+    if raw_n > eff_max || cap_min == eff_max {
+        ClampAttribution::Confirmed
+    } else {
+        ClampAttribution::MixedCapAmbiguous
+    }
+}
+
 pub(super) struct IndirectFeedbackSlot {
     history: [u32; FEEDBACK_HISTORY],
     hist_valid: u8,
@@ -84,14 +115,68 @@ pub(super) struct IndirectFeedbackSlot {
     /// draws never decay past the 16-window (~4 s) ring and re-clamp in steady state.
     peak_ever: u32,
     pub(super) last_cap: u32,
+    pub(super) last_cap_max: u32,
     pub(super) in_flight_cap: u32,
+    pub(super) in_flight_cap_max: u32,
+    pub(super) last_frame_min: u64,
+    pub(super) last_frame_max: u64,
+    pub(super) in_flight_frame_min: u64,
+    pub(super) in_flight_frame_max: u64,
+    pub(super) window_gen: u64,
+    pub(super) pso: usize,
+    pub(super) record_bytes: u64,
+    pub(super) split: u32,
     pub(super) dirty: bool,
     ever_nonzero: bool,
 }
 
 impl IndirectFeedbackSlot {
     pub(super) fn new() -> Self {
-        Self { history: [0; FEEDBACK_HISTORY], hist_valid: 0, hist_idx: 0, peak_ever: 0, last_cap: u32::MAX, in_flight_cap: u32::MAX, dirty: false, ever_nonzero: false }
+        Self::for_pso(0, 0, 0)
+    }
+
+    pub(super) fn for_pso(pso: usize, record_bytes: u64, split: u32) -> Self {
+        Self {
+            history: [0; FEEDBACK_HISTORY],
+            hist_valid: 0,
+            hist_idx: 0,
+            peak_ever: 0,
+            last_cap: u32::MAX,
+            last_cap_max: 0,
+            in_flight_cap: u32::MAX,
+            in_flight_cap_max: 0,
+            last_frame_min: u64::MAX,
+            last_frame_max: 0,
+            in_flight_frame_min: u64::MAX,
+            in_flight_frame_max: 0,
+            window_gen: 0,
+            pso,
+            record_bytes,
+            split,
+            dirty: false,
+            ever_nonzero: false,
+        }
+    }
+
+    pub(super) fn note_use(&mut self, cap: u32, frame: u64) {
+        self.last_cap = self.last_cap.min(cap);
+        self.last_cap_max = self.last_cap_max.max(cap);
+        self.last_frame_min = self.last_frame_min.min(frame);
+        self.last_frame_max = self.last_frame_max.max(frame);
+        self.dirty = true;
+    }
+
+    pub(super) fn snapshot_for_copy(&mut self) {
+        self.in_flight_cap = self.last_cap;
+        self.in_flight_cap_max = self.last_cap_max;
+        self.in_flight_frame_min = self.last_frame_min;
+        self.in_flight_frame_max = self.last_frame_max;
+        self.last_cap = u32::MAX;
+        self.last_cap_max = 0;
+        self.last_frame_min = u64::MAX;
+        self.last_frame_max = 0;
+        self.window_gen = self.window_gen.wrapping_add(1);
+        self.dirty = false;
     }
 
     pub(super) fn hint(&self) -> Option<u32> {
@@ -106,24 +191,28 @@ impl IndirectFeedbackSlot {
         self.hist_idx = 0;
     }
 
-    pub(super) fn apply_window(&mut self, encoded: u32) {
-        let cap = std::mem::replace(&mut self.in_flight_cap, u32::MAX);
+    pub(super) fn apply_window(&mut self, encoded: u32) -> ClampAttribution {
+        let cap_min = std::mem::replace(&mut self.in_flight_cap, u32::MAX);
+        let cap_max = std::mem::replace(&mut self.in_flight_cap_max, 0);
+        self.in_flight_frame_min = u64::MAX;
+        self.in_flight_frame_max = 0;
         if encoded == 0 {
-            return;
+            return ClampAttribution::None;
         }
         let raw = encoded - 1;
         if raw == 0 {
             if self.ever_nonzero {
-                return;
+                return ClampAttribution::None;
             }
             self.history[self.hist_idx] = 0;
             self.hist_idx = (self.hist_idx + 1) % FEEDBACK_HISTORY;
             self.hist_valid = (self.hist_valid + 1).min(FEEDBACK_HISTORY as u8);
-            return;
+            return ClampAttribution::None;
         }
         self.ever_nonzero = true;
         self.peak_ever = self.peak_ever.max(raw);
-        if cap != u32::MAX && raw > cap {
+        let attribution = classify_window_clamp(raw, cap_min, cap_max);
+        if attribution == ClampAttribution::Confirmed {
             self.history = [raw; FEEDBACK_HISTORY];
             self.hist_valid = FEEDBACK_HISTORY as u8;
             self.hist_idx = 0;
@@ -132,6 +221,7 @@ impl IndirectFeedbackSlot {
             self.hist_idx = (self.hist_idx + 1) % FEEDBACK_HISTORY;
             self.hist_valid = (self.hist_valid + 1).min(FEEDBACK_HISTORY as u8);
         }
+        attribution
     }
 }
 
@@ -266,17 +356,32 @@ impl IndirectFeedback {
                 note_two_pass_add(TP_INDIRECT_GROUPS_DROPPED, clamped_groups);
             }
             for (slot_idx, (slot, &encoded)) in self.slots.iter_mut().zip(&vals[FEEDBACK_HEADER_U32S..]).enumerate() {
-                let cap = slot.in_flight_cap;
-                slot.apply_window(encoded);
-                if encoded > 1 && cap != u32::MAX && (encoded - 1) > cap {
+                let cap_min = slot.in_flight_cap;
+                let cap_max = slot.in_flight_cap_max.max(if cap_min == u32::MAX { 0 } else { cap_min });
+                let f_min = slot.in_flight_frame_min;
+                let f_max = slot.in_flight_frame_max;
+                let gen = slot.window_gen;
+                let pso = slot.pso;
+                let record_bytes = slot.record_bytes;
+                let split = slot.split;
+                let attribution = slot.apply_window(encoded);
+                if encoded > 1 && attribution != ClampAttribution::None {
                     static CLAMP_LOG: AtomicU64 = AtomicU64::new(0);
                     let k = CLAMP_LOG.fetch_add(1, Ordering::Relaxed) + 1;
                     if k <= 4 || k.is_power_of_two() {
                         crate::xlog_info!(
-                            "D3D12.X: two-pass ExecuteIndirect clamped slot {}: raw_n={} > cap={} (window clamped_cmds={}, dropped_groups={}, {} clamp events so far)",
+                            "D3D12.X: two-pass ExecuteIndirect clamped slot {} (pso={:#x}, gen={}, status={}): raw_n={} vs cap=[{}..{}] (record_bytes={}, split={}, frames=[{}..{}], window clamped_cmds={}, dropped_groups={}, {} clamp events so far)",
                             slot_idx + 1,
+                            pso,
+                            gen,
+                            attribution.as_str(),
                             encoded - 1,
-                            cap,
+                            cap_min,
+                            cap_max,
+                            record_bytes,
+                            split,
+                            if f_min == u64::MAX { 0 } else { f_min },
+                            f_max,
                             clamped_cmds,
                             clamped_groups,
                             k,
@@ -321,9 +426,7 @@ impl IndirectFeedback {
         self.deferred_since = None;
         for s in &mut self.slots {
             if s.dirty {
-                s.in_flight_cap = s.last_cap;
-                s.last_cap = u32::MAX;
-                s.dirty = false;
+                s.snapshot_for_copy();
             }
         }
         self.dirty = false;
@@ -343,7 +446,10 @@ impl IndirectFeedback {
             i
         } else if self.slots.len() < FEEDBACK_SLOTS {
             let i = self.slots.len();
-            self.slots.push(IndirectFeedbackSlot::new());
+            let (record_bytes, split) = super::super::real::two_pass_of_exact(pso)
+                .map(|tp| (tp.record.record_dwords() as u64 * 4, tp.mesh_groups_per_record))
+                .unwrap_or((0, 0));
+            self.slots.push(IndirectFeedbackSlot::for_pso(pso, record_bytes, split));
             self.by_pso.insert(pso, i);
             i
         } else {
@@ -383,8 +489,8 @@ pub(super) fn mark_indirect_feedback_used(dev_key: usize, fb_slot: u32, cap: u32
     let mut g = FEEDBACK.lock().unwrap();
     if let Some(fb) = g.as_mut().and_then(|m| m.get_mut(&dev_key)) {
         if let Some(slot) = fb.slots.get_mut((fb_slot - 1) as usize) {
-            slot.last_cap = slot.last_cap.min(cap);
-            slot.dirty = true;
+            let frame = super::super::present::activity().0;
+            slot.note_use(cap, frame);
             fb.dirty = true;
             if let Some((f, v)) = fence {
                 record_queue_fence(&mut fb.pending_fences, queue, f, v);

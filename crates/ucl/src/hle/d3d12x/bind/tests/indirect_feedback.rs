@@ -291,6 +291,36 @@ fn indirect_feedback_copyback_grows_on_clamp_and_decays_over_windows() {
 }
 
 #[test]
+fn indirect_feedback_mixed_cap_marks_ambiguous_vs_confirmed_overflow() {
+    assert_eq!(classify_window_clamp(100, 100, 100), ClampAttribution::None);
+    assert_eq!(classify_window_clamp(101, 100, 100), ClampAttribution::Confirmed);
+    assert_eq!(classify_window_clamp(160, 100, 200), ClampAttribution::MixedCapAmbiguous);
+    assert_eq!(classify_window_clamp(200, 100, 200), ClampAttribution::MixedCapAmbiguous);
+    assert_eq!(classify_window_clamp(201, 100, 200), ClampAttribution::Confirmed);
+    assert_eq!(classify_window_clamp(160, u32::MAX, 0), ClampAttribution::None);
+
+    let mut slot = IndirectFeedbackSlot::for_pso(0x1234, 46_592, 1);
+    slot.note_use(100, 10);
+    slot.note_use(200, 12);
+    slot.snapshot_for_copy();
+    assert_eq!(slot.in_flight_cap, 100);
+    assert_eq!(slot.in_flight_cap_max, 200);
+    assert_eq!(slot.in_flight_frame_min, 10);
+    assert_eq!(slot.in_flight_frame_max, 12);
+    assert_eq!(slot.window_gen, 1);
+    // Mixed-cap (80,100)+(160,200) -> raw=160 is ambiguous, must not flood all history slots as confirmed.
+    assert_eq!(slot.apply_window(161), ClampAttribution::MixedCapAmbiguous);
+    assert_eq!(slot.hint(), Some(160));
+    // Raw > cap_max (201 > 200) is confirmed overflow even under mixed caps.
+    slot.note_use(100, 13);
+    slot.note_use(200, 14);
+    slot.snapshot_for_copy();
+    assert_eq!(slot.window_gen, 2);
+    assert_eq!(slot.apply_window(202), ClampAttribution::Confirmed);
+    assert_eq!(slot.hint(), Some(201));
+}
+
+#[test]
 fn indirect_feedback_waits_for_submit_before_copyback() {
     let _warp_guard = lock_warp_tests();
     let Some(dev) = warp_device_for_test() else { return };
