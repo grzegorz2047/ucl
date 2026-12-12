@@ -391,9 +391,13 @@ pub(super) unsafe fn write(list: *mut c_void, va: u64, words: &[u32], mode: D3D1
     let (Some((d, _)), Some(at)) = (real::uma_window_buffer_gpu(va as usize, n as usize), real::uma_va_of(va as usize)) else {
         // the title's own memory: written by the CPU once the GPU is there (never a GPU view)
         if super::super::cpu_writes::writable(va as usize, n as usize) {
-            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
-                s.note_write(WriteProducer::CpuAfterSegment, va, n);
-                s.cpu_writes.push(super::super::cpu_writes::Write::Immediate(va as usize, words.to_vec()));
+            if LISTS
+                .with_if_present(list as usize, |s| {
+                    s.note_write(WriteProducer::CpuAfterSegment, va, n);
+                    s.cpu_writes.push(super::super::cpu_writes::Write::Immediate(va as usize, words.to_vec()));
+                })
+                .is_some()
+            {
                 return;
             }
         }
@@ -411,7 +415,7 @@ pub(super) unsafe fn write(list: *mut c_void, va: u64, words: &[u32], mode: D3D1
         // that runs late does not take the CPU's view of it back (`sparse::IMM_KEEP_MAX`)
         let counter = words.len() == 2 && SYNC_GRAPH.lock().unwrap().as_ref().and_then(|g| g.cells.get(&cpu_at(va))).is_some_and(|c| !c.non_monotonic && c.recorded_max != 0);
         let bytes = n as u8 | if counter { super::super::sparse::IMM_KEEP_MAX } else { 0 };
-        LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list as usize).or_default().note_imm(va, value, bytes);
+        LISTS.with(list as usize, |s| s.note_imm(va, value, bytes));
     } else {
         note_write(list as usize, WriteProducer::InSegmentGpu, va, n);
     }
@@ -518,15 +522,23 @@ unsafe fn timestamp(list: *mut c_void, va: u64, what: &str) {
         as_copy_dest(list, d, || pc::<Resolve>(list, PC_RESOLVE_QUERY_DATA)(list, heap, D3D12_QUERY_TYPE_TIMESTAMP, i, 1, d, off));
     } else if let Some((rb, base)) = readback {
         // Queue the CPU copy only if the list is tracked; otherwise avoid emitting an unused resolve.
-        let mut g = LISTS.lock().unwrap();
-        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else {
-            return warn(&N, what, format_args!("{va:#x} is not in unified memory"));
-        };
         let rb_raw = rb.as_raw() as usize;
         let off = i as u64 * 8;
-        s.note_write(WriteProducer::CpuAfterSegment, va, 8);
-        s.cpu_writes.push(super::super::cpu_writes::Write::ReadbackU64 { va: va as usize, src: base + off as usize, _buf: rb });
-        drop(g);
+        let mut rb_opt = Some(rb);
+        let tracked = LISTS
+            .with_if_present(list as usize, |s| {
+                s.note_write(WriteProducer::CpuAfterSegment, va, 8);
+                s.cpu_writes.push(super::super::cpu_writes::Write::ReadbackU64 {
+                    va: va as usize,
+                    src: base + off as usize,
+                    _buf: rb_opt.take().unwrap(),
+                });
+            })
+            .is_some();
+        if !tracked {
+            drop(rb_opt);
+            return warn(&N, what, format_args!("{va:#x} is not in unified memory"));
+        }
         super::super::bind::mark_uav_dirty(list);
         pc::<unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32)>(list, PC_END_QUERY)(list, heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
         pc::<Resolve>(list, PC_RESOLVE_QUERY_DATA)(list, heap, D3D12_QUERY_TYPE_TIMESTAMP, i, 1, rb_raw, off);

@@ -2197,6 +2197,7 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
             )
         }
     });
+    super::super::bind::invalidate_pc_root_cache(list.as_raw(), false);
     if let Err(e) = slicer_res {
         super::super::dred::clear_last_split_meta(list.as_raw());
         return Err(e);

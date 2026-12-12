@@ -3,36 +3,28 @@ use super::*;
 #[test]
 fn submission_plan_preserves_segment_and_effect_order() {
     let lists = [0x7ffe_1001usize as *mut c_void, 0x7ffe_1002usize as *mut c_void, 0x7ffe_1003usize as *mut c_void];
-    {
-        let mut g = LISTS.lock().unwrap();
-        let m = g.get_or_insert_with(HashMap::new);
-        for (i, &list) in lists.iter().enumerate() {
-            m.insert(
-                list as usize,
-                ListState {
-                    write64_signals: vec![(0x1000 + i as u64, 10 + i as u64)],
-                    sparse_writes: vec![(0x2000 + i, 4 + i)],
-                    texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x2500 + i, generation: 20 + i as u64, subresource: i as u32, level_pages_only: false }],
-                    texture_transitions: vec![super::super::super::title_textures::Transition {
-                        res: 0x2600 + i,
-                        generation: 30 + i as u64,
-                        subresource: i as u32,
-                        after: D3D12_RESOURCE_STATE_COPY_DEST,
-                    }],
-                    cpu_writes: vec![super::super::super::cpu_writes::Write::Immediate(0x3000 + i, vec![i as u32])],
-                    ..Default::default()
-                },
-            );
-        }
+    for (i, &list) in lists.iter().enumerate() {
+        LISTS.replace(
+            list as usize,
+            ListState {
+                write64_signals: vec![(0x1000 + i as u64, 10 + i as u64)],
+                sparse_writes: vec![(0x2000 + i, 4 + i)],
+                texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x2500 + i, generation: 20 + i as u64, subresource: i as u32, level_pages_only: false }],
+                texture_transitions: vec![super::super::super::title_textures::Transition {
+                    res: 0x2600 + i,
+                    generation: 30 + i as u64,
+                    subresource: i as u32,
+                    after: D3D12_RESOURCE_STATE_COPY_DEST,
+                }],
+                cpu_writes: vec![super::super::super::cpu_writes::Write::Immediate(0x3000 + i, vec![i as u32])],
+                ..Default::default()
+            },
+        );
     }
 
     let plan = SubmissionPlan::capture(&lists);
-    {
-        let mut g = LISTS.lock().unwrap();
-        let m = g.as_mut().unwrap();
-        for &list in &lists {
-            m.remove(&(list as usize));
-        }
+    for &list in &lists {
+        LISTS.remove(list as usize);
     }
 
     assert_eq!(plan.lists, lists);
@@ -51,19 +43,19 @@ fn submission_plan_preserves_segment_and_effect_order() {
 #[test]
 fn submission_plan_keeps_shared_view_use_after_rerecord() {
     let list = 0x7ffe_1901usize as *mut c_void;
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+    LISTS.replace(
         list as usize,
         ListState { uses_shared_view_heap: true, ..Default::default() },
     );
     let plan = SubmissionPlan::capture(&[list]);
-    LISTS.lock().unwrap().as_mut().unwrap().get_mut(&(list as usize)).unwrap().uses_shared_view_heap = false;
+    LISTS.with_if_present(list as usize, |s| s.uses_shared_view_heap = false).unwrap();
 
     let mut captured = false;
     unsafe {
         execute_submission_plan_on(std::ptr::null_mut(), &plan, |chunk| captured = chunk.uses_shared_view_heap());
     }
     assert!(captured, "the immutable plan owns the submitted recording's flag");
-    LISTS.lock().unwrap().as_mut().unwrap().remove(&(list as usize));
+    LISTS.remove(list as usize);
 }
 
 #[test]
@@ -87,15 +79,14 @@ fn console_replay_registers_the_physical_list_until_release() {
 #[test]
 fn clearing_a_reused_segment_clears_shared_view_use() {
     let list = 0x7ffe_1a01usize;
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+    LISTS.replace(
         list,
         ListState { uses_shared_view_heap: true, ..Default::default() },
     );
     clear_segment_state(list);
 
-    let mut g = LISTS.lock().unwrap();
-    assert!(!g.as_ref().unwrap()[&list].uses_shared_view_heap);
-    g.as_mut().unwrap().remove(&list);
+    assert!(!LISTS.with_if_present(list, |s| s.uses_shared_view_heap).unwrap());
+    LISTS.remove(list);
 }
 
 #[test]
@@ -270,7 +261,6 @@ fn submission_plan_is_isolated_from_reset_and_rerecord() {
     let list = 0x7ffe_2001usize as *mut c_void;
     let old_wait = PendingWait { va: 0x4000, width: 8, comparison: 7, value: 4, mask: u64::MAX, after_write64: true };
     {
-        let mut g = LISTS.lock().unwrap();
         let mut state = ListState {
             pending_waits: vec![old_wait],
             write64_signals: vec![(0x4000, 4)],
@@ -287,13 +277,11 @@ fn submission_plan_is_isolated_from_reset_and_rerecord() {
         };
         state.note_write(WriteProducer::InSegmentGpu, 0x4100, 8);
         state.note_write(WriteProducer::CpuAfterSegment, 0x4200, 8);
-        g.get_or_insert_with(HashMap::new).insert(list as usize, state);
+        LISTS.replace(list as usize, state);
     }
     let plan = SubmissionPlan::capture(&[list]);
 
-    {
-        let mut g = LISTS.lock().unwrap();
-        let state = g.as_mut().unwrap().get_mut(&(list as usize)).unwrap();
+    LISTS.with_if_present(list as usize, |state| {
         state.pending_waits = vec![PendingWait { value: 9, ..old_wait }];
         state.write64_signals = vec![(0x4000, 9)];
         state.sparse_writes = vec![(0x7000, 16)];
@@ -308,7 +296,7 @@ fn submission_plan_is_isolated_from_reset_and_rerecord() {
         state.written_ranges.clear();
         state.segment_write_producers.clear();
         state.note_write(WriteProducer::CpuAfterSegment, 0x4300, 8);
-    }
+    }).unwrap();
 
     let effects = &plan.effects[0];
     assert_eq!(effects.waits, vec![old_wait]);
@@ -328,7 +316,7 @@ fn submission_plan_is_isolated_from_reset_and_rerecord() {
         [super::super::super::cpu_writes::Write::Immediate(va, words)] => assert_eq!((*va, words.as_slice()), (0x6000, &[4][..])),
         _ => panic!("unexpected CPU write snapshot"),
     }
-    LISTS.lock().unwrap().as_mut().unwrap().remove(&(list as usize));
+    LISTS.remove(list as usize);
 }
 
 #[test]
@@ -341,24 +329,19 @@ fn submission_plan_prepares_prior_cpu_write_dependencies() {
     states[2].note_write(WriteProducer::CpuAfterSegment, 0x2000, 8);
     states[2].pending_waits.push(wait(0x2000));
     states[3].pending_waits.push(wait(0x2000));
-    {
-        let mut g = LISTS.lock().unwrap();
-        let m = g.get_or_insert_with(HashMap::new);
-        for (&list, state) in lists.iter().zip(states) {
-            m.insert(list as usize, state);
-        }
+    for (&list, state) in lists.iter().zip(states) {
+        LISTS.replace(list as usize, state);
     }
     let plan = SubmissionPlan::capture(&lists);
     assert_eq!(plan.waits_after_cpu_write, vec![false, true, false, true], "same-segment producers must not satisfy their own wait");
-    let mut g = LISTS.lock().unwrap();
     for list in lists {
-        g.as_mut().unwrap().remove(&(list as usize));
+        LISTS.remove(list as usize);
     }
 }
 
 #[test]
 fn empty_submission_plan_uses_the_lock_free_fast_path() {
-    let lists_guard = LISTS.lock().unwrap();
+    let lists_guard = LISTS.lock_all_shards();
     let plan = SubmissionPlan::capture(&[]);
     drop(lists_guard);
     assert!(plan.lists.is_empty() && plan.effects.is_empty() && plan.waits_after_cpu_write.is_empty() && !plan.has_waits);

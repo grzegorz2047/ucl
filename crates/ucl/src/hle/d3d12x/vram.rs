@@ -145,7 +145,7 @@ pub(super) use castable_alias::{
     any_castable_alias, castable_alias_format, castable_alias_primary_format,
     castable_barrier_target, castable_formats_for, castable_initial_state_and_layout,
     castable_primary_eligible, castable_primary_initial_state, castable_primary_raw_or_self,
-    finalize_castable_direct_close, forget_castable_primary, is_multisub_castable_alias,
+    drain_fixup_pool, finalize_castable_direct_close, forget_castable_primary, is_multisub_castable_alias,
     note_castable_primary_subresource_state, note_same_batch_uav_srv_conflict,
     place_as_castable_alias, prepare_castable_submit_batch,
     reconcile_castable_transition_expanded_with_target,

@@ -25,7 +25,7 @@ unsafe extern "system" fn generation_release(this: *mut c_void) -> u32 {
 fn lists_free_to_this_thread() -> bool {
     let start = std::time::Instant::now();
     loop {
-        if LISTS.try_lock().is_ok() {
+        if LISTS.all_locks_available() {
             return true;
         }
         if start.elapsed() > std::time::Duration::from_secs(2) {
@@ -69,11 +69,9 @@ fn bundle_generations_propagate_and_final_release_runs_outside_lists() {
         else { panic!("completed one-shot generation unavailable") };
     record_native_generation(bundle, Some(generation.clone()));
     record_native_generation(bundle, Some(generation));
-    {
-        let g = LISTS.lock().unwrap();
-        let state = &g.as_ref().unwrap()[&bundle];
+    LISTS.with_if_present(bundle, |state| {
         assert_eq!((state.native_generations.len(), state.native_generation_identities.len()), (1, 1));
-    }
+    }).unwrap();
     drop(resolution);
 
     on_execute_bundle(parent, bundle);
@@ -165,15 +163,13 @@ fn generation_capture_deduplicates_and_survives_recording_reset() {
     assert_eq!((submitted.len(), state.native_generations.len()), (2, 1));
 
     let retry = 0x7E57_B039;
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(retry, ListState::default());
+    LISTS.replace(retry, ListState::default());
     restore_kickoff_native_generations(retry, vec![first.clone(), second.clone(), first.clone()]);
-    {
-        let g = LISTS.lock().unwrap();
-        let restored = &g.as_ref().unwrap()[&retry];
+    LISTS.with_if_present(retry, |restored| {
         assert_eq!((restored.native_generations.len(), restored.native_generation_identities.len()), (2, 2));
-    }
+    }).unwrap();
     clear_segment_state(retry);
-    LISTS.lock().unwrap().as_mut().unwrap().remove(&retry);
+    LISTS.remove(retry);
 
     drop(state);
     drop(submitted);
@@ -190,15 +186,15 @@ fn creation_keeps_logical_allocator_separate_from_recording_backing() {
     let (logical, backing) = (0x7e57_a110usize, 0x7e57_a120usize);
     unsafe { on_create_with_backing(list, logical, backing, 0, D3D12_COMMAND_LIST_TYPE_DIRECT) };
 
-    let tracked = LISTS.lock().unwrap().as_ref().unwrap()[&(list as usize)].allocator;
+    let tracked = LISTS.with_if_present(list as usize, |s| s.allocator).unwrap();
     assert_eq!(tracked, logical);
     assert_eq!(super::super::super::alloc_pool::recording_backing_for_test(list as usize), Some(backing));
 
     on_allocator_release(logical);
-    assert_eq!(LISTS.lock().unwrap().as_ref().unwrap()[&(list as usize)].allocator, 0);
+    assert_eq!(LISTS.with_if_present(list as usize, |s| s.allocator).unwrap(), 0);
     assert_eq!(super::super::super::alloc_pool::recording_backing_for_test(list as usize), Some(backing));
 
-    LISTS.lock().unwrap().as_mut().unwrap().remove(&(list as usize));
+    LISTS.remove(list as usize);
     super::super::super::alloc_pool::forget_list(list as usize);
 }
 

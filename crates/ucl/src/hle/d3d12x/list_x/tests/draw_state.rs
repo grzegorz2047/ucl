@@ -62,32 +62,26 @@ fn depth_bias_state_tracks_fallback_and_clear() {
         on_create(l, 0x100, 0xAAA, D3D12_COMMAND_LIST_TYPE_DIRECT);
         on_set_pipeline_state(l, 0xBBB);
     }
-    {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.as_mut().unwrap().get_mut(&key).unwrap();
+    LISTS.with_if_present(key, |s| {
         assert_eq!(s.bound_pso, 0xBBB);
         assert!(!s.pso_dirty);
         s.depth_bias = Some(DepthBias::new(-10.0, 0.0, 1.0));
         s.pso_dirty = true;
-    }
+    }).unwrap();
     // Switching to a non-dynamic PSO while depth bias is active keeps pso_dirty for fallback
     unsafe { on_set_pipeline_state(l, 0xCCC) };
-    {
-        let g = LISTS.lock().unwrap();
-        let s = g.as_ref().unwrap().get(&key).unwrap();
+    LISTS.with_if_present(key, |s| {
         assert_eq!(s.bound_pso, 0xCCC);
         assert!(s.pso_dirty);
-    }
+    }).unwrap();
     // ClearState resets depth bias, native_bias, and dirty flag
     unsafe { on_clear_state(l, 0xDDD) };
-    {
-        let g = LISTS.lock().unwrap();
-        let s = g.as_ref().unwrap().get(&key).unwrap();
+    LISTS.with_if_present(key, |s| {
         assert_eq!(s.bound_pso, 0xDDD);
         assert!(s.depth_bias.is_none());
         assert_eq!(s.native_bias, DepthBias::ZERO);
         assert!(!s.pso_dirty);
-    }
+    }).unwrap();
     on_release(key);
 }
 
@@ -126,66 +120,54 @@ fn depth_bias_native_list9_and_bundle_fallback() {
             // Fractional f32 depth bias takes the native ID3D12GraphicsCommandList9 path
             // without rounding to i32 or dirtying the patched-PSO fallback cache.
             set_depth_bias_x(raw, -125.75, 0.05, 1.25);
-            {
-                let g = LISTS.lock().unwrap();
-                let s = g.as_ref().unwrap().get(&key).unwrap();
+            LISTS.with_if_present(key, |s| {
                 assert_eq!(s.depth_bias, Some(DepthBias::new(-125.75, 0.05, 1.25)));
                 assert_eq!(s.native_bias, DepthBias::new(-125.75, 0.05, 1.25));
                 assert_eq!(s.native_bias.depth_bias(), -125.75);
                 assert!(!s.pso_dirty);
-            }
+            }).unwrap();
             assert_eq!(device_x::depth_bias_cache_len(), cache_before);
 
             // Resetting depth bias to 0 updates native_bias to ZERO without touching fallback cache.
             set_depth_bias_x(raw, 0.0, 0.0, 0.0);
-            {
-                let g = LISTS.lock().unwrap();
-                let s = g.as_ref().unwrap().get(&key).unwrap();
+            LISTS.with_if_present(key, |s| {
                 assert!(s.depth_bias.is_none());
                 assert_eq!(s.native_bias, DepthBias::ZERO);
                 assert!(!s.pso_dirty);
-            }
+            }).unwrap();
 
             // Binding a dynamic PSO with non-zero static bias syncs native_bias to its static bias.
             on_set_pipeline_state(raw, pso_dyn_static);
-            {
-                let g = LISTS.lock().unwrap();
-                let s = g.as_ref().unwrap().get(&key).unwrap();
+            LISTS.with_if_present(key, |s| {
                 assert_eq!(s.native_bias, static_bias);
                 assert!(!s.pso_dirty);
-            }
+            }).unwrap();
 
             // Switching back to a zero-static-bias dynamic PSO restores native_bias to ZERO.
             on_set_pipeline_state(raw, pso_dyn_zero);
-            {
-                let g = LISTS.lock().unwrap();
-                let s = g.as_ref().unwrap().get(&key).unwrap();
+            LISTS.with_if_present(key, |s| {
                 assert_eq!(s.native_bias, DepthBias::ZERO);
                 assert!(!s.pso_dirty);
-            }
+            }).unwrap();
         }
 
         // Non-dynamic PSO must fall back to the patched-PSO cache (pso_dirty = true).
         on_set_pipeline_state(raw, pso_static_only);
         set_depth_bias_x(raw, -50.0, 0.0, 0.0);
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&key).unwrap();
+        LISTS.with_if_present(key, |s| {
             assert_eq!(s.depth_bias, Some(DepthBias::new(-50.0, 0.0, 0.0)));
             assert!(s.pso_dirty);
-        }
+        }).unwrap();
         on_release(key);
 
         // Bundle lists cannot call ID3D12GraphicsCommandList9::RSSetDepthBias and must fall back.
         let b_raw = 0x9100_00F0usize as *mut c_void;
         on_create(b_raw, 0x100, pso_dyn_zero, D3D12_COMMAND_LIST_TYPE_BUNDLE);
         set_depth_bias_x(b_raw, -75.0, 0.0, 0.0);
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&(b_raw as usize)).unwrap();
+        LISTS.with_if_present(b_raw as usize, |s| {
             assert!(s.pso_dirty);
             assert_eq!(s.native_bias, DepthBias::ZERO);
-        }
+        }).unwrap();
         on_release(b_raw as usize);
 
         device_x::forget_base(pso_dyn_zero);
@@ -240,12 +222,10 @@ fn depth_bias_native_path_exact_f32_and_list9_fallback() {
         set_depth_bias_x(l, -1000.5, 0.05, 1.5);
         assert_eq!(calls.borrow().last(), Some(&(key, -1000.5, 0.05, 1.5)));
         assert_eq!(device_x::depth_bias_cache_len(), cache_before);
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&key).unwrap();
+        LISTS.with_if_present(key, |s| {
             assert!(!s.pso_dirty);
             assert_eq!(s.native_bias, DepthBias::new(-1000.5, 0.05, 1.5));
-        }
+        }).unwrap();
 
         // 4. Switching between dynamic PSOs while override is active keeps the override without redundant calls.
         let n_before = calls.borrow().len();
@@ -262,12 +242,10 @@ fn depth_bias_native_path_exact_f32_and_list9_fallback() {
         on_set_pipeline_state(l, pso_dyn_zero);
         allow.set(false);
         set_depth_bias_x(l, -42.5, 0.0, 0.0);
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&key).unwrap();
+        LISTS.with_if_present(key, |s| {
             assert!(s.pso_dirty);
             assert_eq!(s.depth_bias, Some(DepthBias::new(-42.5, 0.0, 0.0)));
-        }
+        }).unwrap();
 
         // 7. Non-dynamic PSO always uses the patched-PSO fallback and never invokes RSSetDepthBias.
         allow.set(true);
@@ -275,11 +253,9 @@ fn depth_bias_native_path_exact_f32_and_list9_fallback() {
         on_set_pipeline_state(l, pso_static_only);
         set_depth_bias_x(l, -10.0, 0.0, 0.0);
         assert_eq!(calls.borrow().len(), n_before);
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&key).unwrap();
+        LISTS.with_if_present(key, |s| {
             assert!(s.pso_dirty);
-        }
+        }).unwrap();
     }
 
     TEST_NATIVE_BIAS.with(|h| *h.borrow_mut() = None);
@@ -436,7 +412,7 @@ fn unbinding_all_heaps_lets_the_shared_heap_be_bound_again() {
             assert_eq!(fake.calls.lock().unwrap().last(), Some(&expected));
         }
     }
-    LISTS.lock().unwrap().as_mut().map(|m| m.remove(&(list as usize)));
+    LISTS.remove(list as usize);
 }
 
 /// A two-pass draw by a vertex shader sets a triangle list for itself only.
@@ -467,7 +443,7 @@ fn a_draw_with_a_triangle_list_gives_the_titles_topology_back() {
     assert_eq!(draws(Some(5)), (vec![4, 1000, 5], (Some(5), false)), "a strip");
     assert_eq!(draws(Some(4)), (vec![1000], (Some(4), false)), "a triangle list is there already");
     assert_eq!(draws(Some(RECT_LIST)), (vec![1000], (Some(4), true)), "a rect list stays one");
-    LISTS.lock().unwrap().as_mut().map(|m| m.remove(&(list as usize)));
+    LISTS.remove(list as usize);
 }
 
 #[test]
@@ -654,7 +630,7 @@ fn kickoff_x_render_targets_preserve_mrt_count_for_single_descriptor_range() {
     let list_ptr = &*fake as *const FakeRtList as *mut c_void;
 
     let restore = || {
-        let b = LISTS.lock().unwrap().as_ref().unwrap().get(&(list_ptr as usize)).unwrap().bindings.clone();
+        let b = LISTS.with_if_present(list_ptr as usize, |s| s.bindings.clone()).unwrap();
         unsafe { restore_bindings(list_ptr, &b, D3D12_COMMAND_LIST_TYPE_DIRECT) };
     };
 
@@ -817,11 +793,9 @@ fn set_predication_buffer_state_transitions_and_lifecycle() {
     unsafe {
         // Seed ListState with fake dedicated predication resource and verify initial rejections.
         on_create(list_ptr, 0x100, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
-        {
-            let mut g = LISTS.lock().unwrap();
-            let s = g.as_mut().unwrap().get_mut(&list_key).unwrap();
+        LISTS.with_if_present(list_key, |s| {
             s.pred_buf = Some(ID3D12Resource::from_raw(pb_raw as *mut c_void));
-        }
+        }).unwrap();
 
         // (a) BUNDLE and COPY lists are rejected without emitting any commands.
         *fake.ty.lock().unwrap() = D3D12_COMMAND_LIST_TYPE_BUNDLE;
@@ -873,12 +847,10 @@ fn set_predication_buffer_state_transitions_and_lifecycle() {
             assert!(take_events().is_empty());
         }
         *fake.ty.lock().unwrap() = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+        LISTS.with_if_present(list_key, |s| {
             assert_eq!(s.predication, Some(D3D12_PREDICATION_OP_EQUAL_ZERO));
             assert!(s.pred_in_state);
-        }
+        }).unwrap();
 
         // (d) Direct switch without NULL disarms active predicate BEFORE copy and transitions PREDICATION -> COPY_DEST.
         apply_predication_copy(list_ptr, uma_buf, 0x200, pb_raw, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
@@ -1131,7 +1103,7 @@ fn fixed_function_state_dedup_bitwise_and_passthrough() {
         set_depth_bounds_x(list_ptr, nan_b, 1.0); // distinct NaN -> forward
 
         // 6. restore_bindings preserves exact bitwise blend factor (-0.0) and inline viewports/scissors.
-        let b = LISTS.lock().unwrap().as_ref().unwrap().get(&(list_ptr as usize)).unwrap().bindings.clone();
+        let b = LISTS.with_if_present(list_ptr as usize, |s| s.bindings.clone()).unwrap();
         restore_bindings(list_ptr, &b, D3D12_COMMAND_LIST_TYPE_DIRECT);
     }
 
@@ -1282,13 +1254,11 @@ fn fixed_function_state_dedup_invalidated_by_reset_clear_bundle_and_segment_clea
 
         // ExecuteBundle invalidates dedup cache while keeping KickoffX bindings intact.
         on_execute_bundle(list_key, 0x5511_BEEF);
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+        LISTS.with_if_present(list_key, |s| {
             assert_eq!(s.bindings.fixed_dedup_valid, 0);
             assert_eq!(s.bindings.viewports.len(), 1);
             assert_eq!(s.bindings.scissors.len(), 1);
-        }
+        }).unwrap();
         send_all();
         assert_eq!(snapshot(), [4, 4, 4, 4, 4], "on_execute_bundle must invalidate dedup cache");
         send_all();
@@ -1452,15 +1422,13 @@ fn d24_convert_helper_draw_invalidates_viewport_and_scissor_dedup() {
         pc::<unsafe extern "system" fn(*mut c_void, u32, *const RECT)>(list_ptr, PC_RS_SET_SCISSOR_RECTS)(list_ptr, 1, &sc_helper);
         restore_after_d24_convert(list_ptr, false, true);
 
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+        LISTS.with_if_present(list_key, |s| {
             assert_eq!(
                 s.bindings.fixed_dedup_valid & (DEDUP_VIEWPORTS | DEDUP_SCISSORS),
                 0,
                 "helper graphics pass must clear viewport/scissor dedup valid bits"
             );
-        }
+        }).unwrap();
         assert_eq!(
             *fake.viewports.lock().unwrap(),
             vec![vec![vp_bits(&vp_title)], vec![vp_bits(&vp_helper)], vec![vp_bits(&vp_title)]],
@@ -1675,10 +1643,9 @@ fn native_depth_bias_cache_probes_qi_once_follows_vtable_swap_and_handles_tearof
         assert!(!try_native_depth_bias(unsup_ptr, DepthBias::new(-3.0, 0.0, 0.0)));
     }
     assert_eq!(unsup.qi_calls.load(Ordering::Relaxed), 1, "Unsupported list must skip repeat QI");
-    {
-        let g = LISTS.lock().unwrap();
-        assert_eq!(g.as_ref().unwrap().get(&unsup_key).unwrap().native_depth_bias_cache, NativeDepthBiasCache::Unsupported);
-    }
+    LISTS.with_if_present(unsup_key, |s| {
+        assert_eq!(s.native_depth_bias_cache, NativeDepthBiasCache::Unsupported);
+    }).unwrap();
     on_release(unsup_key);
     unsafe { super::super::super::alloc_pool::forget(alloc_unsup) };
 
@@ -1713,10 +1680,9 @@ fn native_depth_bias_cache_probes_qi_once_follows_vtable_swap_and_handles_tearof
         assert!(try_native_depth_bias(tear_ptr, DepthBias::new(-7.5, 0.0, 1.5)));
         assert!(try_native_depth_bias(tear_ptr, DepthBias::new(-8.5, 0.0, 2.5)));
     }
-    {
-        let g = LISTS.lock().unwrap();
-        assert_eq!(g.as_ref().unwrap().get(&tear_key).unwrap().native_depth_bias_cache, NativeDepthBiasCache::Tearoff);
-    }
+    LISTS.with_if_present(tear_key, |s| {
+        assert_eq!(s.native_depth_bias_cache, NativeDepthBiasCache::Tearoff);
+    }).unwrap();
     assert_eq!(tear_parent.qi_calls.load(Ordering::Relaxed), 2);
     assert_eq!(tear_parent.release_calls.load(Ordering::Relaxed), 2, "each Tearoff QI must release immediately");
     assert_eq!(
@@ -2051,13 +2017,11 @@ fn topology_dedup_rect_list_and_lifecycle_invalidation() {
         //    heaps and cached bindings intact for KickoffX restoration.
         with_bindings(list_ptr, |b| b.heaps = vec![0xABCD_0000]);
         on_execute_bundle(list_key, 0xDEAD_9999);
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+        LISTS.with_if_present(list_key, |s| {
             assert_eq!(s.bindings.fixed_dedup_valid, 0);
             assert_eq!(s.bindings.heaps, vec![0xABCD_0000]);
             assert_eq!(s.bindings.topology, Some(5));
-        }
+        }).unwrap();
         ia_set_topology_x(list_ptr, 5);
         ia_set_topology_x(list_ptr, 5);
         assert_eq!(take_calls(), vec![5], "on_execute_bundle must invalidate DEDUP_TOPOLOGY");
@@ -2148,15 +2112,13 @@ fn d24_convert_helper_draw_invalidates_topology_dedup_and_bundle_triangle_list()
         pc::<unsafe extern "system" fn(*mut c_void, u32)>(list_ptr, PC_IA_SET_PRIMITIVE_TOPOLOGY)(list_ptr, 4);
         restore_after_d24_convert(list_ptr, false, true);
 
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+        LISTS.with_if_present(list_key, |s| {
             assert_eq!(
                 s.bindings.fixed_dedup_valid & DEDUP_TOPOLOGY,
                 0,
                 "restore_after_d24_convert must clear DEDUP_TOPOLOGY"
             );
-        }
+        }).unwrap();
         assert_eq!(
             take_events(),
             vec![4, 5],
@@ -2200,12 +2162,10 @@ fn d24_convert_helper_draw_invalidates_topology_dedup_and_bundle_triangle_list()
         );
 
         on_execute_bundle(list_key, 0xDEAD_8888);
-        {
-            let g = LISTS.lock().unwrap();
-            let s = g.as_ref().unwrap().get(&list_key).unwrap();
+        LISTS.with_if_present(list_key, |s| {
             assert_eq!(s.bindings.topology, Some(4));
             assert_eq!(s.bindings.fixed_dedup_valid & DEDUP_TOPOLOGY, 0);
-        }
+        }).unwrap();
         with_triangle_list(list_ptr, || fake.events.lock().unwrap().push(1000));
         assert_eq!(
             take_events(),

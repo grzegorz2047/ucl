@@ -25,7 +25,7 @@ unsafe extern "system" fn depth_res_release(this: *mut c_void) -> u32 {
 fn lists_free_to_this_thread() -> bool {
     let start = std::time::Instant::now();
     loop {
-        if LISTS.try_lock().is_ok() {
+        if LISTS.all_locks_available() {
             return true;
         }
         if start.elapsed() > std::time::Duration::from_secs(2) {
@@ -239,7 +239,7 @@ fn uav_clear_and_bundle_retain_depth_uav_twin_and_release_outside_lists() {
 fn kickoff_restore_and_untracked_submission_keep_depth_uav_twin_alive() {
     let (twin, twin_ref) = make_tracked_resource(std::ptr::null());
     let list = 0x7E57_D010usize;
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(list, ListState::default());
+    LISTS.replace(list, ListState::default());
 
     restore_kickoff_depth_uav_retained(list, vec![twin.clone(), twin.clone()]);
     assert_eq!(depth_uav_retained_count_for_test(list), 1);

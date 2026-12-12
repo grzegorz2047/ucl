@@ -654,9 +654,7 @@ pub(super) fn note_write64_recorded(list: *mut c_void, va: u64, value: u64) {
     }
     // (the cell is the CPU's: a wait on the other view of the same memory meets it)
     let va = cpu_at(va);
-    let (lty, last_q, recording) = {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.get_or_insert_with(HashMap::new).entry(list as usize).or_default();
+    let (lty, last_q, recording) = LISTS.with(list as usize, |s| {
         s.push_write64_signal(va, value);
         let recording = if sync_state_tracing() {
             Some(s.write64_trace.get_or_insert_with(Default::default).clone())
@@ -664,7 +662,7 @@ pub(super) fn note_write64_recorded(list: *mut c_void, va: u64, value: u64) {
             None
         };
         (s.list_type, s.last_queue, recording)
-    };
+    });
     let rescue: Option<(ID3D12Fence, u64, u64)> = {
         let mut g = SYNC_GRAPH.lock().unwrap();
         let cell = g.get_or_insert_with(SyncGraph::default).cells.entry(va).or_default();
@@ -862,9 +860,9 @@ pub(super) unsafe fn signal_write64_fences(queue: *mut c_void, lists: &[*mut c_v
     let pairs: Vec<(u64, u64)> = {
         let mut out = Vec::new();
         for &l in lists {
-            if let Some(s) = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(l as usize))) {
+            LISTS.with_if_present(l as usize, |s| {
                 out.extend_from_slice(&s.write64_signals);
-            }
+            });
         }
         out
     };

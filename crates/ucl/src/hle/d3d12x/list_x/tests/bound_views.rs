@@ -1079,3 +1079,137 @@ fn vertex_index_and_draw_indexed_x_bind_zero_location_and_zero_size_for_freed_co
     super::super::super::bind::forget(list_ptr);
     on_release(list_ptr as usize);
 }
+
+#[test]
+fn ia_set_vertex_buffers_stack_inline_and_heap_fallback_plus_single_lock_ib() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS};
+
+    #[repr(C)]
+    struct FakeVaList {
+        vt: *const usize,
+        vbs: Mutex<Vec<(u32, Vec<D3D12_VERTEX_BUFFER_VIEW>)>>,
+        ibs: Mutex<Vec<Option<D3D12_INDEX_BUFFER_VIEW>>>,
+    }
+    unsafe extern "system" fn fake_set_ib(this: *mut c_void, view: *const D3D12_INDEX_BUFFER_VIEW) {
+        (*(this as *const FakeVaList)).ibs.lock().unwrap().push(view.as_ref().copied());
+    }
+    unsafe extern "system" fn fake_set_vbs(
+        this: *mut c_void,
+        start: u32,
+        n: u32,
+        views: *const D3D12_VERTEX_BUFFER_VIEW,
+    ) {
+        let slice = if views.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(views, n as usize).to_vec()
+        };
+        (*(this as *const FakeVaList)).vbs.lock().unwrap().push((start, slice));
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_IA_SET_INDEX_BUFFER] = fake_set_ib as usize;
+    orig_vt[PC_IA_SET_VERTEX_BUFFERS] = fake_set_vbs as usize;
+    let mut ext_vt = [0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+
+    let fake = Box::new(FakeVaList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        vbs: Mutex::new(Vec::new()),
+        ibs: Mutex::new(Vec::new()),
+    });
+    let list_ptr = &*fake as *const FakeVaList as *mut c_void;
+    let list_key = list_ptr as usize;
+
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 0x4_0000, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+    assert_ne!(base, 0);
+    let _pc_guard = real::TestPcBufferVaGuard::new(base, 0x4_0000);
+
+    unsafe {
+        on_create(list_ptr, 0x7700, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+        // 1. Inline stack fast path (n = 16 == INLINE_VB_CALL).
+        let stack_vbs: [D3D12_VERTEX_BUFFER_VIEW; 16] = std::array::from_fn(|i| D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: base + (i as u64) * 256,
+            SizeInBytes: 128,
+            StrideInBytes: 16 + i as u32,
+        });
+        ia_set_vertex_buffers_x(list_ptr, 0, 16, stack_vbs.as_ptr());
+        {
+            let calls = std::mem::take(&mut *fake.vbs.lock().unwrap());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, 0);
+            assert_eq!(calls[0].1.len(), 16);
+            for i in 0..16 {
+                assert_eq!(calls[0].1[i].BufferLocation, base + (i as u64) * 256);
+                assert_eq!(calls[0].1[i].StrideInBytes, 16 + i as u32);
+            }
+        }
+        LISTS.with_if_present(list_key, |s| {
+            for i in 0..16u32 {
+                let v = s.bindings.vertex_buffers.get_view(i).expect("slot populated");
+                assert_eq!(v.BufferLocation, base + (i as u64) * 256);
+                assert_eq!(s.bindings.vertex_buffers.get_title(i).unwrap().0, base + (i as u64) * 256);
+            }
+            assert!(s.bindings.vertex_buffers.get_view(16).is_none());
+        })
+        .unwrap();
+
+        // 2. Heap fallback path (n = 20 > 16, starting at slot 4 -> slots 4..24).
+        let heap_vbs: Vec<D3D12_VERTEX_BUFFER_VIEW> = (0..20usize)
+            .map(|i| D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: base + 0x1_0000 + (i as u64) * 512,
+                SizeInBytes: 256,
+                StrideInBytes: 32 + i as u32,
+            })
+            .collect();
+        ia_set_vertex_buffers_x(list_ptr, 4, 20, heap_vbs.as_ptr());
+        {
+            let calls = std::mem::take(&mut *fake.vbs.lock().unwrap());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, 4);
+            assert_eq!(calls[0].1.len(), 20);
+            for i in 0..20 {
+                assert_eq!(calls[0].1[i].BufferLocation, base + 0x1_0000 + (i as u64) * 512);
+                assert_eq!(calls[0].1[i].StrideInBytes, 32 + i as u32);
+            }
+        }
+        LISTS.with_if_present(list_key, |s| {
+            // Slots 0..4 retained from call 1; slots 4..24 updated by call 2; slots 24..32 empty.
+            assert_eq!(s.bindings.vertex_buffers.get_view(3).unwrap().BufferLocation, base + 3 * 256);
+            assert_eq!(s.bindings.vertex_buffers.get_view(4).unwrap().BufferLocation, base + 0x1_0000);
+            assert_eq!(s.bindings.vertex_buffers.get_view(23).unwrap().BufferLocation, base + 0x1_0000 + 19 * 512);
+            assert!(s.bindings.vertex_buffers.get_view(24).is_none());
+        })
+        .unwrap();
+
+        // 3. Single-lock IASetIndexBuffer updates both `index_buffer` and `bindings.index_title`,
+        //    and NULL clears both.
+        let ib = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: base + 0x2_0000,
+            SizeInBytes: 512,
+            Format: DXGI_FORMAT_R32_UINT,
+        };
+        ia_set_index_buffer_x(list_ptr, &ib);
+        let (ib_set, title_set) = LISTS
+            .with_if_present(list_key, |s| (s.index_buffer, s.bindings.index_title))
+            .unwrap();
+        assert_eq!(ib_set.unwrap().BufferLocation, base + 0x2_0000);
+        assert_eq!(title_set, Some((base + 0x2_0000, 512, DXGI_FORMAT_R32_UINT.0)));
+        ia_set_index_buffer_x(list_ptr, std::ptr::null());
+        let (ib_cleared, title_cleared) = LISTS
+            .with_if_present(list_key, |s| (s.index_buffer, s.bindings.index_title))
+            .unwrap();
+        assert!(ib_cleared.is_none());
+        assert!(title_cleared.is_none());
+        let ibs = std::mem::take(&mut *fake.ibs.lock().unwrap());
+        assert_eq!(ibs.len(), 2);
+        assert_eq!(ibs[0].unwrap().BufferLocation, base + 0x2_0000);
+        assert!(ibs[1].is_none());
+
+        on_release(list_key);
+        drop(_pc_guard);
+        VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+    }
+}

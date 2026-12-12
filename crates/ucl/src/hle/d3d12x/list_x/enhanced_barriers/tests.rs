@@ -1,0 +1,836 @@
+use super::*;
+use crate::hle::d3d12x::barrier_stats;
+use crate::hle::d3d12x::list_x::{
+    PC_GET_TYPE, PC_RESOURCE_BARRIER, flush_pipeline_x, on_create, on_release, uav_barrier_x,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[test]
+fn env_gate_defaults_on_and_opt_out_disables_emission() {
+    assert!(parse_env_enhanced_barriers(None));
+    assert!(parse_env_enhanced_barriers(Some("")));
+    assert!(parse_env_enhanced_barriers(Some("1")));
+    assert!(parse_env_enhanced_barriers(Some("true")));
+    assert!(parse_env_enhanced_barriers(Some("ON")));
+    assert!(!parse_env_enhanced_barriers(Some("0")));
+    assert!(!parse_env_enhanced_barriers(Some("false")));
+    assert!(!parse_env_enhanced_barriers(Some("off")));
+    assert!(!parse_env_enhanced_barriers(Some("OFF")));
+
+    let spy_hits = Arc::new(AtomicUsize::new(0));
+    let spy_hits_cb = spy_hits.clone();
+    let _spy = set_barrier_spy_for_test(move |_list, _groups| {
+        spy_hits_cb.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+
+    {
+        let _off = set_enhanced_barriers_for_test(Some(false));
+        assert!(!enabled());
+        let ok = unsafe { emit_global_barrier(0x1000 as *mut c_void, split_chain_inter_piece_barrier()) };
+        assert!(!ok, "UCL_ENHANCED_BARRIERS=0 must decline enhanced barrier emission");
+        assert_eq!(spy_hits.load(Ordering::Relaxed), 0);
+    }
+    {
+        let _on = set_enhanced_barriers_for_test(Some(true));
+        assert!(enabled());
+        let before = barrier_stats::enhanced_counts_total().0;
+        let ok = unsafe { emit_global_barrier(0x1000 as *mut c_void, split_chain_inter_piece_barrier()) };
+        assert!(ok);
+        assert_eq!(spy_hits.load(Ordering::Relaxed), 1);
+        assert!(barrier_stats::enhanced_counts_total().0 > before);
+    }
+}
+
+#[test]
+fn global_barrier_accum_translates_slot146_conservatively_and_fails_closed() {
+    let cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let ps = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+    let all_shading = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+    let ei = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
+    let copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    let indirect = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
+    let rt = D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32;
+    let copy_dst = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+    let common = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+    let no_access = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+
+    // 1. BUFFER compute UAV -> SRV barrier on DIRECT list conservatively ORs UNORDERED_ACCESS,
+    //    EXECUTE_INDIRECT, and INDIRECT_ARGUMENT on the after-side.
+    let mut acc = GlobalBarrierAccum::new();
+    acc.push(cs, cs, uav, srv, true);
+    let gb = acc.finish(true).expect("global barrier");
+    assert_eq!(gb.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    assert_ne!(gb.SyncAfter.0 as u32 & cs, 0);
+    assert_ne!(gb.SyncAfter.0 as u32 & ei, 0);
+    assert_eq!(gb.AccessBefore, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    assert_ne!(gb.AccessAfter.0 as u32 & srv, 0);
+    assert_ne!(gb.AccessAfter.0 as u32 & uav, 0);
+    assert_ne!(gb.AccessAfter.0 as u32 & indirect, 0);
+    assert!(!is_full_global_sync(&gb));
+
+    // 2. GLOBAL ALL_SHADING barrier conservatively includes EXECUTE_INDIRECT / INDIRECT_ARGUMENT.
+    let mut acc = GlobalBarrierAccum::new();
+    acc.push(cs, all_shading, uav, srv, false);
+    let gb = acc.finish(true).expect("all_shading global barrier");
+    assert_ne!(gb.SyncAfter.0 as u32 & all_shading, 0);
+    assert_ne!(gb.SyncAfter.0 as u32 & ei, 0);
+    assert_ne!(gb.AccessAfter.0 as u32 & indirect, 0);
+
+    // 3. ACCESS_COMMON combined with a narrower barrier MUST NOT narrow COMMON to the narrow bit.
+    let mut acc = GlobalBarrierAccum::new();
+    acc.push(cs, cs, common, uav, false);
+    acc.push(cs, cs, uav, srv, false);
+    let gb = acc.finish(true).expect("common preservation");
+    assert_eq!(gb.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+    assert_eq!(gb.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+
+    // 4. NO_ACCESS combined with a real access bit MUST NOT produce `NO_ACCESS | uav`.
+    let mut acc = GlobalBarrierAccum::new();
+    acc.push(cs, cs, no_access, no_access, false);
+    acc.push(cs, cs, uav, srv, false);
+    let gb = acc.finish(true).expect("no_access merge");
+    assert_eq!(gb.AccessBefore.0 as u32 & no_access, 0);
+    assert_eq!(gb.AccessAfter.0 as u32 & no_access, 0);
+    assert_ne!(gb.AccessBefore.0 as u32 & uav, 0);
+
+    // 5. Pure execution-only barrier keeps NO_ACCESS -> NO_ACCESS.
+    let mut acc = GlobalBarrierAccum::new();
+    acc.push(copy, cs, no_access, no_access, false);
+    let gb = acc.finish(true).expect("execution-only barrier");
+    assert_eq!(gb.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+    assert_eq!(gb.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    assert_eq!(gb.AccessBefore, D3D12_BARRIER_ACCESS_NO_ACCESS);
+    assert_eq!(gb.AccessAfter, D3D12_BARRIER_ACCESS_NO_ACCESS);
+
+    // 6. Graphics-only bits on a COMPUTE list (`direct = false`) strip illegal graphics bits and
+    //    widen safely to compute-legal scopes instead of dropping synchronization.
+    let mut acc = GlobalBarrierAccum::new();
+    acc.push(ps, ps, rt, srv, false);
+    let gb = acc.finish(false).expect("compute-sanitized barrier");
+    assert_eq!(gb.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
+    assert_eq!(gb.SyncAfter.0 as u32 & SYNC_DIRECT_ONLY, 0);
+    assert_eq!(gb.AccessBefore.0 as u32 & ACCESS_DIRECT_ONLY, 0);
+    assert_eq!(gb.AccessAfter.0 as u32 & ACCESS_DIRECT_ONLY, 0);
+    assert_ne!(gb.SyncBefore.0 as u32 & cs, 0);
+    assert_ne!(gb.SyncAfter.0 as u32 & cs, 0);
+
+    // 7. Unknown sync bits, SYNC_SPLIT before-half, and explicit fail-closed all yield full sync.
+    let mut unk = GlobalBarrierAccum::new();
+    unk.push(0x4000_0000, cs, uav, uav, false);
+    let mut split = GlobalBarrierAccum::new();
+    split.push(SYNC_SPLIT_BITS, cs, uav, uav, false);
+    let mut fc = GlobalBarrierAccum::new();
+    fc.mark_fail_closed();
+    for acc in [unk, split, fc] {
+        let gb = acc.finish(true).expect("fail-closed global barrier");
+        assert!(is_full_global_sync(&gb), "expected full global sync, got {gb:?}");
+    }
+
+    // 8. SYNC_NONE or SYNC_SPLIT end-half are no-ops.
+    let mut noop = GlobalBarrierAccum::new();
+    noop.push(0, cs, uav, uav, false);
+    noop.push(cs, 0, uav, uav, false);
+    noop.push(cs, SYNC_SPLIT_BITS, uav, uav, false);
+    assert!(noop.finish(true).is_none());
+
+    // 9. `slot146_global_for_plan` fails closed if a non-UAV global barrier is combined with a
+    //    texture UAV transition.
+    let mut copy_only = GlobalBarrierAccum::new();
+    copy_only.push(copy, copy, copy_dst, copy_dst, false);
+    let copy_gb = copy_only.finish(true).unwrap();
+    let widened = slot146_global_for_plan(Some(copy_gb), true, true);
+    assert!(is_full_global_sync(&widened));
+}
+
+#[test]
+fn slot146_uav_barrier_x_and_compute_flush_emit_enhanced_global_and_respect_opt_out() {
+    #[repr(C)]
+    struct FakeList {
+        vt: *const usize,
+        ty: D3D12_COMMAND_LIST_TYPE,
+        legacy_barriers: AtomicUsize,
+    }
+    unsafe extern "system" fn fake_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        (*(this as *const FakeList)).ty
+    }
+    unsafe extern "system" fn fake_resource_barrier(this: *mut c_void, n: u32, _: *const [u32; 8]) {
+        (*(this as *const FakeList)).legacy_barriers.fetch_add(n as usize, Ordering::Relaxed);
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+    orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
+    let mut ext_vt = [0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+
+    let mut list = FakeList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        legacy_barriers: AtomicUsize::new(0),
+    };
+    let list_ptr = (&mut list as *mut FakeList).cast::<c_void>();
+    unsafe { on_create(list_ptr, 0xA100, 0, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+
+    // Build a console #146 group: 1 BUFFER barrier (COMPUTE UAV -> COMPUTE SRV).
+    #[repr(C)]
+    struct ConsoleBufferBarrier {
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+        resource: usize,
+        offset: u64,
+        size: u64,
+    }
+    #[repr(C)]
+    struct ConsoleBarrierGroup {
+        ty: u32,
+        num: u32,
+        ptr: *const c_void,
+    }
+    let buf_b = ConsoleBufferBarrier {
+        sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+        sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+        access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+        access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+        resource: 0xDEAD_0001,
+        offset: 0,
+        size: u64::MAX,
+    };
+    let group = ConsoleBarrierGroup {
+        ty: 2, // D3D12_BARRIER_TYPE_BUFFER
+        num: 1,
+        ptr: (&buf_b as *const ConsoleBufferBarrier).cast::<c_void>(),
+    };
+
+    let recorded: Arc<Mutex<Vec<(D3D12_BARRIER_TYPE, Option<D3D12_GLOBAL_BARRIER>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let rec_cb = recorded.clone();
+    let _spy = set_barrier_spy_for_test(move |_list, groups| {
+        let mut out = rec_cb.lock().unwrap();
+        for g in groups {
+            assert_ne!(g.Type, D3D12_BARRIER_TYPE_TEXTURE, "must never emit texture enhanced barriers");
+            let gb = if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 0 {
+                Some(unsafe { *g.Anonymous.pGlobalBarriers })
+            } else {
+                None
+            };
+            out.push((g.Type, gb));
+        }
+        true
+    });
+
+    // 1. Enabled: `#146 BUFFER` group emits a single `D3D12_GLOBAL_BARRIER` and ZERO legacy barriers.
+    {
+        let _on = set_enhanced_barriers_for_test(Some(true));
+        crate::hle::d3d12x::bind::mark_uav_dirty(list_ptr);
+        unsafe { uav_barrier_x(list_ptr, 1, (&group as *const ConsoleBarrierGroup).cast::<c_void>()) };
+        assert_eq!(list.legacy_barriers.load(Ordering::Relaxed), 0);
+        let events = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, D3D12_BARRIER_TYPE_GLOBAL);
+        let gb = events[0].1.expect("global barrier payload");
+        assert_eq!(gb.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_ne!(gb.SyncAfter.0 & D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0, 0);
+        // Narrow compute barrier must NOT mark the list globally UAV-clean (prevents eliding a
+        // later broader barrier).
+        assert!(crate::hle::d3d12x::bind::is_uav_dirty(list_ptr));
+    }
+
+    // 2. Opt-out (`UCL_ENHANCED_BARRIERS=0`): same `#146` call falls back cleanly to legacy ResourceBarrier.
+    {
+        let _off = set_enhanced_barriers_for_test(Some(false));
+        crate::hle::d3d12x::bind::mark_uav_dirty(list_ptr);
+        unsafe { uav_barrier_x(list_ptr, 1, (&group as *const ConsoleBarrierGroup).cast::<c_void>()) };
+        assert_eq!(list.legacy_barriers.load(Ordering::Relaxed), 1);
+        assert!(recorded.lock().unwrap().is_empty());
+    }
+
+    // 3. Compute-queue `flush_barrier`: uses `compute_flush_barrier` when enabled, legacy when off.
+    let mut comp_list = FakeList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        legacy_barriers: AtomicUsize::new(0),
+    };
+    let comp_ptr = (&mut comp_list as *mut FakeList).cast::<c_void>();
+    unsafe { on_create(comp_ptr, 0xA200, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE) };
+    {
+        let _on = set_enhanced_barriers_for_test(Some(true));
+        unsafe { flush_pipeline_x(comp_ptr, 0, 0, 0) };
+        assert_eq!(comp_list.legacy_barriers.load(Ordering::Relaxed), 0);
+        let events = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1, Some(compute_flush_barrier()));
+    }
+    {
+        let _off = set_enhanced_barriers_for_test(Some(false));
+        unsafe { flush_pipeline_x(comp_ptr, 0, 0, 0) };
+        assert_eq!(comp_list.legacy_barriers.load(Ordering::Relaxed), 1);
+        assert!(recorded.lock().unwrap().is_empty());
+    }
+
+    on_release(list_ptr as usize);
+    on_release(comp_ptr as usize);
+    crate::hle::d3d12x::bind::forget(list_ptr);
+    crate::hle::d3d12x::bind::forget(comp_ptr);
+}
+
+#[test]
+fn native_barrier_cache_probes_qi_once_follows_vtable_swap_and_handles_tearoff_and_unsupported() {
+    #[repr(C)]
+    struct FakeCl7 {
+        vt: AtomicUsize,
+        qi_calls: AtomicUsize,
+        release_calls: AtomicUsize,
+        tearoff_ptr: AtomicUsize,
+        calls: Mutex<Vec<(u8, u32)>>,
+    }
+    #[repr(C)]
+    struct FakeTearoff {
+        vt: *const usize,
+        parent: *const FakeCl7,
+    }
+
+    unsafe extern "system" fn fake_addref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn fake_release_direct(this: *mut c_void) -> u32 {
+        (*(this as *const FakeCl7)).release_calls.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+    unsafe extern "system" fn fake_qi_direct(
+        this: *mut c_void,
+        riid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        (*(this as *const FakeCl7)).qi_calls.fetch_add(1, Ordering::Relaxed);
+        if !riid.is_null() && *riid == ID3D12GraphicsCommandList7::IID {
+            *ppv = this;
+            0
+        } else {
+            *ppv = std::ptr::null_mut();
+            0x8000_4002u32 as i32
+        }
+    }
+    unsafe extern "system" fn fake_qi_unsupported(
+        this: *mut c_void,
+        _: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        (*(this as *const FakeCl7)).qi_calls.fetch_add(1, Ordering::Relaxed);
+        *ppv = std::ptr::null_mut();
+        0x8000_4002u32 as i32
+    }
+    unsafe extern "system" fn fake_qi_tearoff(
+        this: *mut c_void,
+        riid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        let obj = &*(this as *const FakeCl7);
+        obj.qi_calls.fetch_add(1, Ordering::Relaxed);
+        if !riid.is_null() && *riid == ID3D12GraphicsCommandList7::IID {
+            *ppv = obj.tearoff_ptr.load(Ordering::Acquire) as *mut c_void;
+            0
+        } else {
+            *ppv = std::ptr::null_mut();
+            0x8000_4002u32 as i32
+        }
+    }
+    unsafe extern "system" fn fake_barrier_v1(this: *mut c_void, n: u32, _: *const D3D12_BARRIER_GROUP) {
+        (*(this as *const FakeCl7)).calls.lock().unwrap().push((1, n));
+    }
+    unsafe extern "system" fn fake_barrier_v2(this: *mut c_void, n: u32, _: *const D3D12_BARRIER_GROUP) {
+        (*(this as *const FakeCl7)).calls.lock().unwrap().push((2, n));
+    }
+    unsafe extern "system" fn fake_release_tearoff(this: *mut c_void) -> u32 {
+        let parent = &*(*(this as *const FakeTearoff)).parent;
+        parent.release_calls.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+    unsafe extern "system" fn fake_barrier_tearoff(this: *mut c_void, n: u32, _: *const D3D12_BARRIER_GROUP) {
+        let parent = &*(*(this as *const FakeTearoff)).parent;
+        parent.calls.lock().unwrap().push((3, n));
+    }
+
+    let _on = set_enhanced_barriers_for_test(Some(true));
+
+    // 1. DirectSlot: 1 QI, zero QI on subsequent calls, refreshes slot 80 on vtable swap.
+    let mut vt1 = [0usize; PC_BARRIER + 1];
+    vt1[0] = fake_qi_direct as usize;
+    vt1[1] = fake_addref as usize;
+    vt1[2] = fake_release_direct as usize;
+    vt1[PC_BARRIER] = fake_barrier_v1 as usize;
+    let mut vt2 = vt1;
+    vt2[PC_BARRIER] = fake_barrier_v2 as usize;
+
+    let direct = Box::new(FakeCl7 {
+        vt: AtomicUsize::new(vt1.as_ptr() as usize),
+        qi_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        tearoff_ptr: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let direct_ptr = &*direct as *const FakeCl7 as *mut c_void;
+    unsafe {
+        on_create(direct_ptr, 0xE701, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert!(emit_global_barrier(direct_ptr, split_chain_inter_piece_barrier()));
+        assert!(emit_global_barrier(direct_ptr, split_chain_inter_piece_barrier()));
+        assert_eq!(direct.qi_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(direct.release_calls.load(Ordering::Relaxed), 1);
+        direct.vt.store(vt2.as_ptr() as usize, Ordering::Release);
+        assert!(emit_global_barrier(direct_ptr, split_chain_inter_piece_barrier()));
+        assert_eq!(direct.qi_calls.load(Ordering::Relaxed), 1);
+    }
+    assert_eq!(*direct.calls.lock().unwrap(), vec![(1, 1), (1, 1), (2, 1)]);
+    on_release(direct_ptr as usize);
+
+    // 2. Unsupported: 1 QI, cached.
+    let mut vt_unsup = [0usize; PC_BARRIER + 1];
+    vt_unsup[0] = fake_qi_unsupported as usize;
+    vt_unsup[1] = fake_addref as usize;
+    vt_unsup[2] = fake_release_direct as usize;
+    let unsup = Box::new(FakeCl7 {
+        vt: AtomicUsize::new(vt_unsup.as_ptr() as usize),
+        qi_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        tearoff_ptr: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let unsup_ptr = &*unsup as *const FakeCl7 as *mut c_void;
+    unsafe {
+        on_create(unsup_ptr, 0xE702, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert!(!emit_global_barrier(unsup_ptr, split_chain_inter_piece_barrier()));
+        assert!(!emit_global_barrier(unsup_ptr, split_chain_inter_piece_barrier()));
+    }
+    assert_eq!(unsup.qi_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        LISTS.with_if_present(unsup_ptr as usize, |s| s.native_barrier_cache),
+        Some(NativeBarrierCache::Unsupported)
+    );
+    on_release(unsup_ptr as usize);
+
+    // 3. Tearoff: QI on demand and balanced Release.
+    let mut vt_tp = [0usize; PC_BARRIER + 1];
+    vt_tp[0] = fake_qi_tearoff as usize;
+    vt_tp[1] = fake_addref as usize;
+    vt_tp[2] = fake_release_direct as usize;
+    let mut vt_to = [0usize; PC_BARRIER + 1];
+    vt_to[1] = fake_addref as usize;
+    vt_to[2] = fake_release_tearoff as usize;
+    vt_to[PC_BARRIER] = fake_barrier_tearoff as usize;
+    let tear_parent = Box::new(FakeCl7 {
+        vt: AtomicUsize::new(vt_tp.as_ptr() as usize),
+        qi_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        tearoff_ptr: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let tear_obj = Box::new(FakeTearoff {
+        vt: vt_to.as_ptr(),
+        parent: &*tear_parent as *const FakeCl7,
+    });
+    tear_parent.tearoff_ptr.store(&*tear_obj as *const FakeTearoff as usize, Ordering::Release);
+    let tear_ptr = &*tear_parent as *const FakeCl7 as *mut c_void;
+    unsafe {
+        on_create(tear_ptr, 0xE703, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert!(emit_global_barrier(tear_ptr, split_chain_inter_piece_barrier()));
+        assert!(emit_global_barrier(tear_ptr, split_chain_inter_piece_barrier()));
+    }
+    assert_eq!(
+        LISTS.with_if_present(tear_ptr as usize, |s| s.native_barrier_cache),
+        Some(NativeBarrierCache::Tearoff)
+    );
+    assert_eq!(tear_parent.qi_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(tear_parent.release_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(*tear_parent.calls.lock().unwrap(), vec![(3, 1), (3, 1)]);
+    on_release(tear_ptr as usize);
+}
+
+/// Live RTX 3060 / Agility SDK 1.621.0 GPU test:
+/// Verifies `ID3D12GraphicsCommandList7::Barrier` (`D3D12_GLOBAL_BARRIER` + `D3D12_BUFFER_BARRIER`)
+/// executing real compute UAV write -> enhanced global barrier -> compute UAV read + indirect args
+/// write -> enhanced buffer+global barrier -> `ExecuteIndirect` compute dispatch -> readback,
+/// alongside a legacy texture `ResourceBarrier` on the same command list AND on a `COMPUTE` queue,
+/// with zero D3D12 errors and exact data visibility.
+#[test]
+fn gpu_agility_1621_enhanced_barriers_live_compute_and_indirect() {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory6,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    let factory: IDXGIFactory6 = match unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+        Ok(f) => f,
+        Err(_) => return crate::gpu::recomp::runner::skip_test("no DXGI factory"),
+    };
+    let candidates = crate::gpu::adapter::candidates(&factory, &crate::gpu::adapter::Selector::Auto);
+    let crate::gpu::adapter::Device { device: dev, name, .. } =
+        match crate::gpu::adapter::create_device(&factory, &candidates) {
+            Ok(d) => d,
+            Err(_) => return crate::gpu::recomp::runner::skip_test("no GPU"),
+        };
+
+    let caps = crate::hle::d3d12x::agility_features::probe_device(&dev);
+    eprintln!(
+        "gpu_agility_1621_enhanced_barriers_live_compute_and_indirect: adapter={name:?} agility={:?} enhanced_barriers={}",
+        crate::gpu::agility::loaded(),
+        caps.enhanced_barriers
+    );
+    if !caps.enhanced_barriers {
+        return crate::gpu::recomp::runner::skip_test("Enhanced Barriers unsupported on this runtime/GPU");
+    }
+
+    const COUNT: usize = 64;
+    const HLSL_STAGE1: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer bufA : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    bufA.Store(i * 4, 0x1000u + i * 7u);
+}
+"#;
+    const HLSL_STAGE2: &str = r#"
+#define RS "UAV(u0), UAV(u1), UAV(u2)"
+RWByteAddressBuffer bufA : register(u0);
+RWByteAddressBuffer bufB : register(u1);
+RWByteAddressBuffer indirectArgs : register(u2);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    uint v = bufA.Load(i * 4);
+    bufB.Store(i * 4, v ^ 0x5A5Au);
+    if (i == 0) {
+        indirectArgs.Store3(0, uint3(4u, 1u, 1u));
+    }
+}
+"#;
+    const HLSL_STAGE3: &str = r#"
+#define RS "UAV(u0), UAV(u1)"
+RWByteAddressBuffer bufB : register(u0);
+RWByteAddressBuffer bufC : register(u1);
+[RootSignature(RS)]
+[numthreads(16, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    uint v = bufB.Load(i * 4);
+    bufC.Store(i * 4, v + 1u);
+}
+"#;
+
+    let compile_pso = |src: &str| -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let dxil = crate::gpu::recomp::dxc::compile(src, "main", "cs_6_0", &[]).expect("dxc compile");
+        unsafe {
+            let rs: ID3D12RootSignature = dev.CreateRootSignature(0, &dxil).expect("root sig");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: ManuallyDrop::new(Some(rs.clone())),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: dxil.as_ptr() as *const c_void,
+                    BytecodeLength: dxil.len(),
+                },
+                ..Default::default()
+            };
+            let pso = dev.CreateComputePipelineState(&desc).expect("compute pso");
+            drop(ManuallyDrop::into_inner(desc.pRootSignature));
+            (rs, pso)
+        }
+    };
+
+    let (rs1, pso1) = compile_pso(HLSL_STAGE1);
+    let (rs2, pso2) = compile_pso(HLSL_STAGE2);
+    let (rs3, pso3) = compile_pso(HLSL_STAGE3);
+
+    let make_uav_buf = |bytes: u64| -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut out,
+            )
+            .expect("uav buffer");
+        }
+        out.unwrap()
+    };
+
+    let make_readback = |bytes: u64| -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut out,
+            )
+            .expect("readback buffer");
+        }
+        out.unwrap()
+    };
+
+    let _on = set_enhanced_barriers_for_test(Some(true));
+
+    unsafe {
+        let bytes = (COUNT * 4) as u64;
+        let buf_a = make_uav_buf(bytes);
+        let buf_b = make_uav_buf(bytes);
+        let buf_c = make_uav_buf(bytes);
+        // Private COMMON-initial indirect-args buffer that NEVER passes through legacy ResourceBarrier.
+        let indirect_args = make_uav_buf(256);
+        let rb = make_readback(bytes * 2);
+
+        // Separate 2D texture to prove legacy texture ResourceBarrier mixes legally with
+        // D3D12_GLOBAL_BARRIER and private D3D12_BUFFER_BARRIER on the same command list.
+        let tex_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut dummy_tex: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &tex_heap,
+            D3D12_HEAP_FLAG_NONE,
+            &tex_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut dummy_tex,
+        )
+        .expect("dummy texture");
+        let dummy_tex = dummy_tex.unwrap();
+
+        let arg_desc = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        };
+        let csig_desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 12,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &arg_desc,
+            NodeMask: 0,
+        };
+        let mut dispatch_sig: Option<ID3D12CommandSignature> = None;
+        dev.CreateCommandSignature(&csig_desc, None, &mut dispatch_sig).expect("command signature");
+        let dispatch_sig = dispatch_sig.unwrap();
+
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+
+        // --- Part A: DIRECT queue (compute UAV -> enhanced global -> compute UAV + indirect args ->
+        //             enhanced buffer+global -> ExecuteIndirect -> enhanced global -> Copy -> readback,
+        //             plus legacy texture ResourceBarrier in the exact same command list) ---
+        let dq: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .expect("direct queue");
+        let da: ID3D12CommandAllocator =
+            dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("direct alloc");
+        let dl: ID3D12GraphicsCommandList =
+            dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &da, None).expect("direct list");
+        assert!(dl.cast::<ID3D12GraphicsCommandList7>().is_ok(), "Agility 1.621 must expose ID3D12GraphicsCommandList7");
+
+        on_create(dl.as_raw(), da.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+        // Legacy texture barrier on `dummy_tex` (textures NEVER use enhanced barriers).
+        let tex_tr = |before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: ManuallyDrop::new(Some(dummy_tex.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        };
+        dl.ResourceBarrier(&[tex_tr(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+
+        // Stage 1: write bufA
+        dl.SetComputeRootSignature(&rs1);
+        dl.SetPipelineState(&pso1);
+        dl.SetComputeRootUnorderedAccessView(0, buf_a.GetGPUVirtualAddress());
+        dl.Dispatch(1, 1, 1);
+
+        // Inter-piece enhanced global barrier (COMPUTE -> COMPUTE)
+        let global_before = barrier_stats::enhanced_counts_total().0;
+        let buf_before = barrier_stats::enhanced_counts_total().1;
+        assert!(emit_split_chain_inter_piece(&dl));
+
+        // Stage 2: read bufA -> write bufB and indirect_args=(4,1,1)
+        dl.SetComputeRootSignature(&rs2);
+        dl.SetPipelineState(&pso2);
+        dl.SetComputeRootUnorderedAccessView(0, buf_a.GetGPUVirtualAddress());
+        dl.SetComputeRootUnorderedAccessView(1, buf_b.GetGPUVirtualAddress());
+        dl.SetComputeRootUnorderedAccessView(2, indirect_args.GetGPUVirtualAddress());
+        dl.Dispatch(1, 1, 1);
+
+        // Private buffer barrier (COMPUTE UAV -> EXECUTE_INDIRECT INDIRECT_ARGUMENT) + global barrier
+        assert!(emit_buffer_and_global_barrier(
+            dl.as_raw(),
+            &indirect_args,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            split_chain_trailing_barrier(),
+        ));
+
+        // Stage 3: ExecuteIndirect reading indirect_args and bufB -> write bufC
+        dl.SetComputeRootSignature(&rs3);
+        dl.SetPipelineState(&pso3);
+        dl.SetComputeRootUnorderedAccessView(0, buf_b.GetGPUVirtualAddress());
+        dl.SetComputeRootUnorderedAccessView(1, buf_c.GetGPUVirtualAddress());
+        dl.ExecuteIndirect(&dispatch_sig, 1, &indirect_args, 0, None, 0);
+
+        // Also exercise pre_compute_helper & slot146 fallback barriers on DIRECT list
+        assert!(emit_pre_indirect_helper_barrier(dl.as_raw()));
+        assert!(emit_global_barrier(dl.as_raw(), slot146_fallback_global_barrier(true)));
+
+        // Drain compute UAV writes before CopyBufferRegion to readback
+        assert!(emit_global_barrier(
+            dl.as_raw(),
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            },
+        ));
+        dl.ResourceBarrier(&[tex_tr(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        dl.CopyBufferRegion(&rb, 0, &buf_b, 0, bytes);
+        dl.CopyBufferRegion(&rb, bytes, &buf_c, 0, bytes);
+
+        assert!(barrier_stats::enhanced_counts_total().0 >= global_before + 5);
+        assert!(barrier_stats::enhanced_counts_total().1 >= buf_before + 1);
+
+        dl.Close().expect("DIRECT list Close after enhanced barriers");
+        let dcl: ID3D12CommandList = dl.cast().unwrap();
+        dq.ExecuteCommandLists(&[Some(dcl)]);
+        dq.Signal(&fence, 1).expect("signal 1");
+        crate::gpu::fence::wait(&fence, 1, &dev, None, 5000).expect("DIRECT enhanced barriers wait");
+        on_release(dl.as_raw() as usize);
+
+        let mut ptr = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut ptr)).expect("map readback");
+        let words = std::slice::from_raw_parts(ptr as *const u32, COUNT * 2);
+        for i in 0..COUNT {
+            let expected_a = 0x1000u32 + (i as u32) * 7;
+            let expected_b = expected_a ^ 0x5A5A;
+            let expected_c = expected_b + 1;
+            assert_eq!(words[i], expected_b, "DIRECT bufB[{i}] mismatch");
+            assert_eq!(words[COUNT + i], expected_c, "DIRECT bufC[{i}] mismatch");
+        }
+        rb.Unmap(0, None);
+
+        // --- Part B: COMPUTE queue (exercises compute-only enhanced barriers end-to-end) ---
+        let buf_a2 = make_uav_buf(bytes);
+        let buf_b2 = make_uav_buf(bytes);
+        let indirect_args2 = make_uav_buf(256);
+        let rb2 = make_readback(bytes);
+
+        let cq: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })
+            .expect("compute queue");
+        let ca: ID3D12CommandAllocator =
+            dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("compute alloc");
+        let cl: ID3D12GraphicsCommandList =
+            dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ca, None).expect("compute list");
+        on_create(cl.as_raw(), ca.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+
+        cl.SetComputeRootSignature(&rs1);
+        cl.SetPipelineState(&pso1);
+        cl.SetComputeRootUnorderedAccessView(0, buf_a2.GetGPUVirtualAddress());
+        cl.Dispatch(1, 1, 1);
+
+        assert!(emit_split_chain_inter_piece(&cl));
+        assert!(emit_compute_flush_barrier(cl.as_raw()));
+        assert!(emit_split_chain_trailing(&cl));
+        assert!(emit_pre_indirect_helper_barrier(cl.as_raw()));
+        assert!(emit_global_barrier(cl.as_raw(), slot146_fallback_global_barrier(false)));
+        assert!(emit_global_barrier(
+            cl.as_raw(),
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            },
+        ));
+
+        cl.SetComputeRootSignature(&rs2);
+        cl.SetPipelineState(&pso2);
+        cl.SetComputeRootUnorderedAccessView(0, buf_a2.GetGPUVirtualAddress());
+        cl.SetComputeRootUnorderedAccessView(1, buf_b2.GetGPUVirtualAddress());
+        cl.SetComputeRootUnorderedAccessView(2, indirect_args2.GetGPUVirtualAddress());
+        cl.Dispatch(1, 1, 1);
+
+        assert!(emit_global_barrier(
+            cl.as_raw(),
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            },
+        ));
+        cl.CopyBufferRegion(&rb2, 0, &buf_b2, 0, bytes);
+
+        cl.Close().expect("COMPUTE list Close after enhanced barriers");
+        let ccl: ID3D12CommandList = cl.cast().unwrap();
+        cq.ExecuteCommandLists(&[Some(ccl)]);
+        cq.Signal(&fence, 2).expect("signal 2");
+        crate::gpu::fence::wait(&fence, 2, &dev, None, 5000).expect("COMPUTE enhanced barriers wait");
+        on_release(cl.as_raw() as usize);
+
+        let mut ptr2 = std::ptr::null_mut();
+        rb2.Map(0, None, Some(&mut ptr2)).expect("map readback 2");
+        let words2 = std::slice::from_raw_parts(ptr2 as *const u32, COUNT);
+        for i in 0..COUNT {
+            let expected_b = (0x1000u32 + (i as u32) * 7) ^ 0x5A5A;
+            assert_eq!(words2[i], expected_b, "COMPUTE bufB[{i}] mismatch");
+        }
+        rb2.Unmap(0, None);
+    }
+}

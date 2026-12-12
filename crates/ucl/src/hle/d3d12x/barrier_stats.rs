@@ -7,6 +7,7 @@
 //! submit/present CPU phase timings. Counters use relaxed atomics (<2 ns, zero locks) and report
 //! per-frame averages at `PresentX` boundaries when `UCL_BARRIER_STATS=1` or `UCL_ACTIVITY=1`.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -240,6 +241,8 @@ static SLOT146_DOUBLE_UAV_NULL: AtomicU64 = AtomicU64::new(0);
 static LEGACY_UAV_TRANS_TEX_ONLY: AtomicU64 = AtomicU64::new(0);
 static UAV_NULL_ELIDED_SCOPED: AtomicU64 = AtomicU64::new(0);
 static UAV_NULL_ELIDED_CLEAN: AtomicU64 = AtomicU64::new(0);
+static ENHANCED_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static ENHANCED_BUF: AtomicU64 = AtomicU64::new(0);
 
 // Coarse per-frame CPU phase accumulators (microseconds, updated only at submit/present edges).
 static CPU_SUBMITS: AtomicU64 = AtomicU64::new(0);
@@ -250,6 +253,8 @@ static CPU_SUBMIT_SRV_RW_US: AtomicU64 = AtomicU64::new(0);
 static CPU_SUBMIT_PREV_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static CPU_SUBMIT_EXEC_US: AtomicU64 = AtomicU64::new(0);
 static CPU_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static CPU_PRESENT_REENTRY_COUNT: AtomicU64 = AtomicU64::new(0);
+static CPU_PRESENT_REENTRY_US: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn to_us(d: Duration) -> u64 {
@@ -354,9 +359,133 @@ pub(super) fn uav_null_elided_clean_thread_total() -> u64 {
 }
 
 #[inline]
-pub(super) fn note_submit_total(d: Duration) {
-    CPU_SUBMITS.fetch_add(1, Ordering::Relaxed);
-    CPU_SUBMIT_TOTAL_US.fetch_add(to_us(d), Ordering::Relaxed);
+pub(crate) fn note_enhanced_global(n: u64) {
+    if n > 0 {
+        ENHANCED_GLOBAL.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_enhanced_buf(n: u64) {
+    if n > 0 {
+        ENHANCED_BUF.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn enhanced_counts_total() -> (u64, u64) {
+    (
+        ENHANCED_GLOBAL.load(Ordering::Relaxed),
+        ENHANCED_BUF.load(Ordering::Relaxed),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuSpanKind {
+    Present,
+    Submit,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveCpuSpan {
+    kind: CpuSpanKind,
+    nested_child_us: u64,
+}
+
+thread_local! {
+    /// Per-thread stack of active coarse CPU spans (`Present`, `Submit`). When `Present`
+    /// re-enters `q_execute_command_lists` on the same thread, the nested `Submit` span's
+    /// inclusive duration is subtracted from the enclosing `Present` span so `present + submit +
+    /// title_other == wall` without double-counting `prev_wait`/`exec` into `present`.
+    static ACTIVE_CPU_SPANS: RefCell<Vec<ActiveCpuSpan>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) struct CpuPhaseSpan {
+    kind: CpuSpanKind,
+    started: Instant,
+    active: bool,
+}
+
+impl CpuPhaseSpan {
+    #[inline]
+    fn enter(kind: CpuSpanKind) -> Self {
+        ACTIVE_CPU_SPANS.with(|stack| {
+            stack.borrow_mut().push(ActiveCpuSpan { kind, nested_child_us: 0 });
+        });
+        Self { kind, started: Instant::now(), active: true }
+    }
+
+    #[inline]
+    pub(super) fn started(&self) -> Instant {
+        self.started
+    }
+
+    #[inline]
+    pub(super) fn finish(self) {
+        let elapsed = self.started.elapsed();
+        let _ = self.finish_with_duration(elapsed);
+    }
+
+    fn finish_with_duration(mut self, inclusive: Duration) -> (u64, bool) {
+        if !self.active {
+            return (0, false);
+        }
+        self.active = false;
+        let inclusive_us = to_us(inclusive);
+        let (exclusive_us, in_present) = ACTIVE_CPU_SPANS.with(|stack| {
+            let mut s = stack.borrow_mut();
+            let popped = s.pop();
+            debug_assert_eq!(popped.map(|p| p.kind), Some(self.kind));
+            let child_us = popped.map_or(0, |p| p.nested_child_us);
+            let exclusive_us = inclusive_us.saturating_sub(child_us);
+            if let Some(parent) = s.last_mut() {
+                parent.nested_child_us = parent.nested_child_us.saturating_add(inclusive_us);
+            }
+            let in_present = self.kind == CpuSpanKind::Submit
+                && s.iter().any(|a| a.kind == CpuSpanKind::Present);
+            (exclusive_us, in_present)
+        });
+        match self.kind {
+            CpuSpanKind::Submit => {
+                CPU_SUBMITS.fetch_add(1, Ordering::Relaxed);
+                CPU_SUBMIT_TOTAL_US.fetch_add(exclusive_us, Ordering::Relaxed);
+                if in_present {
+                    CPU_PRESENT_REENTRY_COUNT.fetch_add(1, Ordering::Relaxed);
+                    CPU_PRESENT_REENTRY_US.fetch_add(exclusive_us, Ordering::Relaxed);
+                }
+            }
+            CpuSpanKind::Present => {
+                CPU_PRESENT_US.fetch_add(exclusive_us, Ordering::Relaxed);
+            }
+        }
+        (exclusive_us, in_present)
+    }
+}
+
+impl Drop for CpuPhaseSpan {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            ACTIVE_CPU_SPANS.with(|stack| {
+                let mut s = stack.borrow_mut();
+                let popped = s.pop();
+                debug_assert_eq!(popped.map(|p| p.kind), Some(self.kind));
+                if let (Some(child), Some(parent)) = (popped, s.last_mut()) {
+                    parent.nested_child_us = parent.nested_child_us.saturating_add(child.nested_child_us);
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+pub(super) fn begin_present_span() -> CpuPhaseSpan {
+    CpuPhaseSpan::enter(CpuSpanKind::Present)
+}
+
+#[inline]
+pub(super) fn begin_submit_span() -> CpuPhaseSpan {
+    CpuPhaseSpan::enter(CpuSpanKind::Submit)
 }
 
 #[inline]
@@ -384,11 +513,6 @@ pub(super) fn note_submit_exec(d: Duration) {
     CPU_SUBMIT_EXEC_US.fetch_add(to_us(d), Ordering::Relaxed);
 }
 
-#[inline]
-pub(super) fn note_present_total(d: Duration) {
-    CPU_PRESENT_US.fetch_add(to_us(d), Ordering::Relaxed);
-}
-
 #[derive(Clone, Copy, Default)]
 struct Snap {
     s146: u64,
@@ -412,6 +536,8 @@ struct Snap {
     w_leg_tex: u64,
     elided_sc: u64,
     elided_clean: u64,
+    enh_global: u64,
+    enh_buf: u64,
     submits: u64,
     sub_tot: u64,
     sub_pso: u64,
@@ -424,6 +550,8 @@ struct Snap {
     sub_pw: u64,
     sub_ex: u64,
     pres: u64,
+    pres_reentry_n: u64,
+    pres_reentry_us: u64,
 }
 
 impl Snap {
@@ -453,6 +581,8 @@ impl Snap {
             w_leg_tex: LEGACY_UAV_TRANS_TEX_ONLY.load(Ordering::Relaxed),
             elided_sc: UAV_NULL_ELIDED_SCOPED.load(Ordering::Relaxed),
             elided_clean: UAV_NULL_ELIDED_CLEAN.load(Ordering::Relaxed),
+            enh_global: ENHANCED_GLOBAL.load(Ordering::Relaxed),
+            enh_buf: ENHANCED_BUF.load(Ordering::Relaxed),
             submits: CPU_SUBMITS.load(Ordering::Relaxed),
             sub_tot: CPU_SUBMIT_TOTAL_US.load(Ordering::Relaxed),
             sub_pso: CPU_SUBMIT_DEFER_PSO_US.load(Ordering::Relaxed),
@@ -465,6 +595,8 @@ impl Snap {
             sub_pw: CPU_SUBMIT_PREV_WAIT_US.load(Ordering::Relaxed),
             sub_ex: CPU_SUBMIT_EXEC_US.load(Ordering::Relaxed),
             pres: CPU_PRESENT_US.load(Ordering::Relaxed),
+            pres_reentry_n: CPU_PRESENT_REENTRY_COUNT.load(Ordering::Relaxed),
+            pres_reentry_us: CPU_PRESENT_REENTRY_US.load(Ordering::Relaxed),
         }
     }
 
@@ -491,6 +623,8 @@ impl Snap {
             w_leg_tex: self.w_leg_tex.saturating_sub(prev.w_leg_tex),
             elided_sc: self.elided_sc.saturating_sub(prev.elided_sc),
             elided_clean: self.elided_clean.saturating_sub(prev.elided_clean),
+            enh_global: self.enh_global.saturating_sub(prev.enh_global),
+            enh_buf: self.enh_buf.saturating_sub(prev.enh_buf),
             submits: self.submits.saturating_sub(prev.submits),
             sub_tot: self.sub_tot.saturating_sub(prev.sub_tot),
             sub_pso: self.sub_pso.saturating_sub(prev.sub_pso),
@@ -503,6 +637,8 @@ impl Snap {
             sub_pw: self.sub_pw.saturating_sub(prev.sub_pw),
             sub_ex: self.sub_ex.saturating_sub(prev.sub_ex),
             pres: self.pres.saturating_sub(prev.pres),
+            pres_reentry_n: self.pres_reentry_n.saturating_sub(prev.pres_reentry_n),
+            pres_reentry_us: self.pres_reentry_us.saturating_sub(prev.pres_reentry_us),
         }
     }
 
@@ -569,8 +705,17 @@ fn format_slow_frame_line(frames: u64, wall_ms: f64, fd: Snap) -> String {
     let pres_ms = ms1(fd.pres);
     let title_oth = (wall_ms - sub_tot - pres_ms).max(0.0);
     let dom = classify_slow_frame_dominant(sub_pso, sub_ref, sub_rw, sub_pw, sub_ex, pres_ms, title_oth);
+    let reentry = if fd.pres_reentry_n > 0 {
+        format!(
+            " | present_reentry={:.1} ms ({})",
+            ms1(fd.pres_reentry_us),
+            fd.pres_reentry_n
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "D3D12.X: slow frame #{frames} (wall={wall_ms:.1} ms): dominant={dom} (submits={}: defer_pso={sub_pso:.1} refresh={sub_ref:.1} [ref_lock={ref_lock:.1} ref_tex={ref_tex:.1} ref_sparse={ref_sparse:.1} ref_look={ref_look:.1} ref_other={ref_oth:.1}] srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} sub_rest={sub_oth:.1} | present={pres_ms:.1} | title_other={title_oth:.1} ms)",
+        "D3D12.X: slow frame #{frames} (wall={wall_ms:.1} ms): dominant={dom} (submits={}: defer_pso={sub_pso:.1} refresh={sub_ref:.1} [ref_lock={ref_lock:.1} ref_tex={ref_tex:.1} ref_sparse={ref_sparse:.1} ref_look={ref_look:.1} ref_other={ref_oth:.1}] srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} sub_rest={sub_oth:.1} | present={pres_ms:.1} | title_other={title_oth:.1} ms{reentry})",
         fd.submits,
     )
 }
@@ -635,10 +780,10 @@ pub(super) fn on_present(frames: u64) {
             };
             let f = df as f64;
             let tot = d.uav_null_total();
-            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 || d.elided_clean > 0 {
+            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 || d.elided_clean > 0 || d.enh_global > 0 || d.enh_buf > 0 {
                 let flush = d.flush_r + d.flush_p;
                 crate::xlog_info!(
-                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | scoped={:.0} (title={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0} elided_clean={:.0}",
+                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | enhanced(global={:.0} buf={:.0}) | scoped={:.0} (title={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0} elided_clean={:.0}",
                     f / dt,
                     tot as f64 / f,
                     d.s146 as f64 / f,
@@ -650,6 +795,8 @@ pub(super) fn on_present(frames: u64) {
                     d.split as f64 / f,
                     d.fixup as f64 / f,
                     d.clist as f64 / f,
+                    d.enh_global as f64 / f,
+                    d.enh_buf as f64 / f,
                     (d.sc_title + d.sc_tp) as f64 / f,
                     d.sc_title as f64 / f,
                     d.sc_tp as f64 / f,
@@ -679,6 +826,13 @@ pub(super) fn on_present(frames: u64) {
                 let close_err = super::list_x::close_failures();
                 let sparse_none = super::sparse::tile_none_count();
                 let mut suffix = String::new();
+                if d.pres_reentry_n > 0 {
+                    suffix.push_str(&format!(
+                        " | present_reentry={:.1} ms ({:.1}/f)",
+                        ms(d.pres_reentry_us),
+                        d.pres_reentry_n as f64 / f
+                    ));
+                }
                 if close_err > 0 {
                     suffix.push_str(&format!(" | close_err={close_err}"));
                 }
@@ -762,5 +916,57 @@ mod slow_frame_tests {
             assert!(elide_clean_uav_barriers_enabled());
         }
         assert!(!elide_clean_uav_barriers_enabled());
+    }
+
+    #[test]
+    fn nested_present_to_submit_timing_does_not_double_count() {
+        let before = Snap::read();
+
+        // Simulate `Present` spending 2600 ms total wall time while re-entering
+        // `q_execute_command_lists` (e.g. `prev_wait`) for 2000 ms on the same thread.
+        let present = begin_present_span();
+        let (submit_excl_us, submit_in_present) = {
+            let submit = begin_submit_span();
+            submit.finish_with_duration(Duration::from_micros(2_000_000))
+        };
+        let (present_excl_us, present_in_present) =
+            present.finish_with_duration(Duration::from_micros(2_600_000));
+
+        let after = Snap::read();
+        let d = after.sub(before);
+
+        // `present` gets ONLY its exclusive 600 ms (NOT 2600 ms!), `submit` gets 2000 ms, and
+        // `present_reentry` tracks the 1 nested submit call and its 2000 ms duration.
+        assert_eq!(submit_excl_us, 2_000_000);
+        assert!(submit_in_present, "nested submit inside present must flag present_reentry");
+        assert_eq!(present_excl_us, 600_000, "nested submit must be subtracted from enclosing present span");
+        assert!(!present_in_present);
+        assert!(d.pres >= 600_000 && d.pres < 2_600_000, "present delta={}", d.pres);
+        assert!(d.sub_tot >= 2_000_000, "submit delta={}", d.sub_tot);
+        assert!(d.pres_reentry_n >= 1, "present_reentry count delta={}", d.pres_reentry_n);
+        assert!(d.pres_reentry_us >= 2_000_000, "present_reentry us delta={}", d.pres_reentry_us);
+
+        // Also verify standalone submit outside present does NOT flag present_reentry.
+        let (standalone_us, standalone_in_present) =
+            begin_submit_span().finish_with_duration(Duration::from_micros(50_000));
+        assert_eq!(standalone_us, 50_000);
+        assert!(!standalone_in_present);
+
+        // Verify slow-frame formatting keeps `present + submit + title_other == wall` and prints
+        // `present_reentry=` cleanly when non-zero.
+        let fd = Snap {
+            submits: 1,
+            sub_tot: 2_000_000,
+            sub_pw: 2_000_000,
+            pres: 600_000,
+            pres_reentry_n: 1,
+            pres_reentry_us: 2_000_000,
+            ..Default::default()
+        };
+        let line = format_slow_frame_line(42, 2600.0, fd);
+        assert!(line.contains("dominant=prev_wait"), "line={line}");
+        assert!(line.contains("present=600.0"), "line={line}");
+        assert!(line.contains("title_other=0.0 ms"), "line={line}");
+        assert!(line.contains("present_reentry=2000.0 ms (1)"), "line={line}");
     }
 }

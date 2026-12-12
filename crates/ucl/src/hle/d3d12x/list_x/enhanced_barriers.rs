@@ -1,0 +1,860 @@
+//! Agility SDK `1.621.0` Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`) for
+//! non-texture global and UCL-private buffer barriers.
+//!
+//! **CRITICAL D3D12 MIXING INVARIANT:**
+//! - This module NEVER emits `D3D12_TEXTURE_BARRIER`. All textures remain 100% on legacy
+//!   `ID3D12GraphicsCommandList::ResourceBarrier`, completely eliminating texture layout-mixing
+//!   errors.
+//! - `D3D12_GLOBAL_BARRIER` carries no resource or layout references and is 100% legal alongside
+//!   legacy texture barriers on the same command list.
+//! - `D3D12_BUFFER_BARRIER` is used ONLY for UCL-private buffers created in
+//!   `D3D12_RESOURCE_STATE_COMMON` that NEVER pass through legacy `ResourceBarrier`.
+//!
+//! Controlled by `UCL_ENHANCED_BARRIERS`: enabled by default whenever the primary device reports
+//! `agility_features::enhanced_barriers_supported() == true`; set `UCL_ENHANCED_BARRIERS=0` (or
+//! `false`/`off`) to opt out cleanly for A/B testing.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
+
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::{LISTS, real};
+
+/// PC vtable slot of `ID3D12GraphicsCommandList7::Barrier`.
+pub(super) const PC_BARRIER: usize = 80;
+
+const _: () = assert!(
+    std::mem::offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier)
+        == PC_BARRIER * std::mem::size_of::<usize>()
+);
+
+/// Cached native `ID3D12GraphicsCommandList7::Barrier` dispatch state per command list.
+/// Never retains an owned COM reference inside `LISTS` (avoiding COM reference cycles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum NativeBarrierCache {
+    /// Not yet probed via `QueryInterface(IID_ID3D12GraphicsCommandList7)`.
+    #[default]
+    Unprobed,
+    /// Probed and unsupported on this list; skip `QueryInterface` on subsequent calls.
+    Unsupported,
+    /// Same-identity COM interface (`cl7.as_raw() == list`): invoke native slot 80 directly
+    /// without per-call `QueryInterface` or hook re-entry, verifying the live vtable pointer to
+    /// follow any `Reset()` vtable swap.
+    DirectSlot { vtable: usize, barrier_fn: usize },
+    /// Distinct COM tearoff (`cl7.as_raw() != list`, e.g. D3D12 debug layer): cast on demand.
+    Tearoff,
+}
+
+/// Parse `UCL_ENHANCED_BARRIERS` (default ON; `"0"`, `"false"`, or `"off"` disables).
+pub(crate) fn parse_env_enhanced_barriers(raw: Option<&str>) -> bool {
+    super::super::agility_features::parse_env_default_on(raw)
+}
+
+/// Whether `UCL_ENHANCED_BARRIERS` allows Enhanced Barriers (independent of device capability).
+pub(crate) fn env_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_env_enhanced_barriers(std::env::var("UCL_ENHANCED_BARRIERS").ok().as_deref());
+        if !on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_ENHANCED_BARRIERS=0 – keeping legacy ResourceBarrier for global/buffer barriers"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ENHANCED_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_BARRIER_SPY: std::cell::RefCell<Option<Box<dyn FnMut(usize, &[D3D12_BARRIER_GROUP]) -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct EnhancedBarriersGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for EnhancedBarriersGuard {
+    fn drop(&mut self) {
+        TEST_ENHANCED_BARRIERS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_enhanced_barriers_for_test(val: Option<bool>) -> EnhancedBarriersGuard {
+    let prev = TEST_ENHANCED_BARRIERS.with(|c| c.replace(val));
+    EnhancedBarriersGuard(prev)
+}
+
+#[cfg(test)]
+pub(crate) struct BarrierSpyGuard(Option<Box<dyn FnMut(usize, &[D3D12_BARRIER_GROUP]) -> bool>>);
+
+#[cfg(test)]
+impl Drop for BarrierSpyGuard {
+    fn drop(&mut self) {
+        TEST_BARRIER_SPY.with(|s| *s.borrow_mut() = self.0.take());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_barrier_spy_for_test(
+    spy: impl FnMut(usize, &[D3D12_BARRIER_GROUP]) -> bool + 'static,
+) -> BarrierSpyGuard {
+    let prev = TEST_BARRIER_SPY.with(|s| s.borrow_mut().replace(Box::new(spy)));
+    BarrierSpyGuard(prev)
+}
+
+/// True when Enhanced Barriers are both allowed by `UCL_ENHANCED_BARRIERS` and supported by the
+/// primary Agility SDK device.
+#[inline]
+pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ENHANCED_BARRIERS.with(|c| c.get()) {
+        return v;
+    }
+    env_enabled() && super::super::agility_features::enhanced_barriers_supported()
+}
+
+/// Read native `ID3D12GraphicsCommandList7::Barrier` (slot 80) from `list`'s native vtable
+/// (`orig_fn` when UCL adopted `list`, otherwise `list`'s own vtable).
+#[inline]
+unsafe fn native_barrier_slot(list: *mut c_void) -> usize {
+    if real::is_adopted(list) {
+        real::orig_fn(list, PC_BARRIER)
+    } else {
+        let vt = *(list as *const *const usize);
+        *vt.add(PC_BARRIER)
+    }
+}
+
+/// Emit `groups` via `ID3D12GraphicsCommandList7::Barrier` on `list`.
+///
+/// Returns `true` if `Barrier` was invoked, or `false` if Enhanced Barriers are disabled, `list`
+/// is null, `groups` is empty, or `list` does not expose `ID3D12GraphicsCommandList7` (callers
+/// then fall back cleanly to legacy `ResourceBarrier`).
+pub(crate) unsafe fn emit_barrier_groups(list: *mut c_void, groups: &[D3D12_BARRIER_GROUP]) -> bool {
+    if list.is_null() || groups.is_empty() || !enabled() {
+        return false;
+    }
+    debug_assert!(
+        groups.iter().all(|g| g.Type != D3D12_BARRIER_TYPE_TEXTURE),
+        "enhanced_barriers must never emit D3D12_TEXTURE_BARRIER"
+    );
+    #[cfg(test)]
+    if let Some(res) = TEST_BARRIER_SPY.with(|s| s.borrow_mut().as_mut().map(|f| f(list as usize, groups))) {
+        return res;
+    }
+    type BarrierFn = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_BARRIER_GROUP);
+    let key = list as usize;
+    let tracked = LISTS.with_if_present(key, |s| s.native_barrier_cache);
+    if let Some(cached) = tracked {
+        match cached {
+            NativeBarrierCache::DirectSlot { vtable, barrier_fn } => {
+                let cur_vt = *(list as *const usize);
+                let fn_ptr = if cur_vt == vtable {
+                    barrier_fn
+                } else {
+                    let refreshed = native_barrier_slot(list);
+                    if refreshed != 0 {
+                        LISTS.with_if_present(key, |s| {
+                            s.native_barrier_cache = NativeBarrierCache::DirectSlot {
+                                vtable: cur_vt,
+                                barrier_fn: refreshed,
+                            };
+                        });
+                    }
+                    refreshed
+                };
+                if fn_ptr != 0 {
+                    let f: BarrierFn = std::mem::transmute(fn_ptr);
+                    f(list, groups.len() as u32, groups.as_ptr());
+                    return true;
+                }
+            }
+            NativeBarrierCache::Unsupported => return false,
+            NativeBarrierCache::Tearoff => {
+                let Some(cl) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) else {
+                    return false;
+                };
+                let Ok(cl7) = cl.cast::<ID3D12GraphicsCommandList7>() else {
+                    return false;
+                };
+                cl7.Barrier(groups);
+                return true;
+            }
+            NativeBarrierCache::Unprobed => {}
+        }
+    }
+    let Some(cl) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) else {
+        return false;
+    };
+    let Ok(cl7) = cl.cast::<ID3D12GraphicsCommandList7>() else {
+        if tracked.is_some() {
+            LISTS.with_if_present(key, |s| {
+                s.native_barrier_cache = NativeBarrierCache::Unsupported;
+            });
+        }
+        return false;
+    };
+    if tracked.is_none() {
+        // Standalone/unadopted list (tests or internal helpers): invoke directly without
+        // inserting a `ListState` entry.
+        cl7.Barrier(groups);
+        return true;
+    }
+    let next_cache = if cl7.as_raw() == list {
+        let cur_vt = *(list as *const usize);
+        let fn_ptr = native_barrier_slot(list);
+        if fn_ptr != 0 {
+            NativeBarrierCache::DirectSlot { vtable: cur_vt, barrier_fn: fn_ptr }
+        } else {
+            NativeBarrierCache::Tearoff
+        }
+    } else {
+        NativeBarrierCache::Tearoff
+    };
+    match next_cache {
+        NativeBarrierCache::DirectSlot { barrier_fn, .. } => {
+            let f: BarrierFn = std::mem::transmute(barrier_fn);
+            f(list, groups.len() as u32, groups.as_ptr());
+        }
+        _ => {
+            cl7.Barrier(groups);
+        }
+    }
+    drop(cl7);
+    LISTS.with_if_present(key, |s| {
+        s.native_barrier_cache = next_cache;
+    });
+    true
+}
+
+/// True iff `gb` covers a full global sync (`SYNC_ALL -> SYNC_ALL`), so marking a command list
+/// UAV-clean after emitting `gb` cannot cause a later broader barrier to be elided.
+#[inline]
+pub(crate) fn is_full_global_sync(gb: &D3D12_GLOBAL_BARRIER) -> bool {
+    let all = D3D12_BARRIER_SYNC_ALL.0;
+    (gb.SyncBefore.0 & all) != 0
+        && (gb.SyncAfter.0 & all) != 0
+        && gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
+        && gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
+}
+
+/// Emit a single `D3D12_GLOBAL_BARRIER` via `ID3D12GraphicsCommandList7::Barrier` and record
+/// `enhanced_global` telemetry.
+pub(crate) unsafe fn emit_global_barrier(list: *mut c_void, barrier: D3D12_GLOBAL_BARRIER) -> bool {
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
+    };
+    if emit_barrier_groups(list, std::slice::from_ref(&group)) {
+        super::super::barrier_stats::note_enhanced_global(1);
+        true
+    } else {
+        false
+    }
+}
+
+/// Emit a single `D3D12_BUFFER_BARRIER` (ONLY for UCL-private `COMMON`-initial buffers that never
+/// go through legacy `ResourceBarrier`) and record `enhanced_buf` telemetry.
+pub(crate) unsafe fn emit_buffer_barrier(
+    list: *mut c_void,
+    res: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) -> bool {
+    let barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        pResource: std::mem::transmute_copy(res),
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+    };
+    let ok = emit_barrier_groups(list, std::slice::from_ref(&group));
+    // `barrier.pResource` is a non-owning bitwise borrow (`ManuallyDrop`), so no AddRef/Release.
+    if ok {
+        super::super::barrier_stats::note_enhanced_buf(1);
+    }
+    ok
+}
+
+/// Emit one `D3D12_BUFFER_BARRIER` and one `D3D12_GLOBAL_BARRIER` in a single
+/// `ID3D12GraphicsCommandList7::Barrier` call (used by `clamp::pass`).
+pub(crate) unsafe fn emit_buffer_and_global_barrier(
+    list: *mut c_void,
+    res: &ID3D12Resource,
+    buf_sync_before: D3D12_BARRIER_SYNC,
+    buf_sync_after: D3D12_BARRIER_SYNC,
+    buf_access_before: D3D12_BARRIER_ACCESS,
+    buf_access_after: D3D12_BARRIER_ACCESS,
+    global: D3D12_GLOBAL_BARRIER,
+) -> bool {
+    let buf_barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: buf_sync_before,
+        SyncAfter: buf_sync_after,
+        AccessBefore: buf_access_before,
+        AccessAfter: buf_access_after,
+        pResource: std::mem::transmute_copy(res),
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let groups = [
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &buf_barrier },
+        },
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+        },
+    ];
+    let ok = emit_barrier_groups(list, &groups);
+    if ok {
+        super::super::barrier_stats::note_enhanced_buf(1);
+        super::super::barrier_stats::note_enhanced_global(1);
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Pre-built enhanced global barriers for UCL hot sites
+// ---------------------------------------------------------------------------
+
+/// Split-chain inter-piece compute UAV barrier: replaces `UAV(NULL)` between consecutive pieces
+/// in `record_dispatch_chain_slabs`, `record_dispatch_chain_indirect`, and
+/// `record_dispatch_chain_indirect_r1`.
+#[inline]
+pub(crate) const fn split_chain_inter_piece_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        ),
+    }
+}
+
+/// Split-chain trailing barrier after the final piece: drains compute UAV writes for any
+/// subsequent compute, shading, or indirect-argument consumer.
+#[inline]
+pub(crate) const fn split_chain_trailing_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0,
+        ),
+    }
+}
+
+/// Leading barrier before the indirect slicer / indirect guard / clamp compute dispatch reads
+/// prior UAV or copy writes from UMA windows or title buffers.
+#[inline]
+pub(crate) const fn pre_compute_helper_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        ),
+    }
+}
+
+/// Compute-queue `FlushGpuCacheRangeX` / `FlushShaderCacheRangeX` / `FlushPipelineX` barrier.
+#[inline]
+pub(crate) const fn compute_flush_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0,
+        ),
+    }
+}
+
+/// Conservative fallback global barrier replacing legacy `UAV(NULL)` for `#146` calls that had
+/// no explicit GLOBAL/BUFFER sync bits (e.g. aliased texture UAV fallback or `Off`/`ElideOnly`
+/// upfront UAV barrier).
+#[inline]
+pub(crate) const fn slot146_fallback_global_barrier(direct: bool) -> D3D12_GLOBAL_BARRIER {
+    if direct {
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC(
+                D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+            ),
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0,
+            ),
+        }
+    } else {
+        compute_flush_barrier()
+    }
+}
+
+/// Choose the `#146` `D3D12_GLOBAL_BARRIER` for a plan that needs global synchronization.
+/// When the plan also carries a texture UAV transition (`has_texture_uav_transition`), ensures
+/// shading UAV accesses are covered even if the `#146` `GLOBAL`/`BUFFER` groups only named `COPY`.
+pub(crate) fn slot146_global_for_plan(
+    enhanced_global: Option<D3D12_GLOBAL_BARRIER>,
+    has_texture_uav_transition: bool,
+    direct: bool,
+) -> D3D12_GLOBAL_BARRIER {
+    let Some(gb) = enhanced_global else {
+        return slot146_fallback_global_barrier(direct);
+    };
+    if !has_texture_uav_transition || is_full_global_sync(&gb) {
+        return gb;
+    }
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    let covers_before = gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
+        || (gb.AccessBefore.0 & uav) != 0;
+    let covers_after = gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
+        || (gb.AccessAfter.0 & uav) != 0;
+    if covers_before && covers_after {
+        return gb;
+    }
+    // Fail closed to full global sync if combining disjoint non-UAV global/buffer sync with a
+    // texture UAV transition.
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    }
+}
+
+/// Emit split-chain inter-piece `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
+#[inline]
+pub(crate) unsafe fn emit_split_chain_inter_piece(list: &ID3D12GraphicsCommandList) -> bool {
+    emit_global_barrier(list.as_raw(), split_chain_inter_piece_barrier())
+}
+
+/// Emit split-chain trailing `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
+#[inline]
+pub(crate) unsafe fn emit_split_chain_trailing(list: &ID3D12GraphicsCommandList) -> bool {
+    emit_global_barrier(list.as_raw(), split_chain_trailing_barrier())
+}
+
+/// Emit split-chain pre-slicer `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
+#[inline]
+pub(crate) unsafe fn emit_split_chain_pre_slicer(list: &ID3D12GraphicsCommandList) -> bool {
+    emit_global_barrier(list.as_raw(), pre_compute_helper_global_barrier())
+}
+
+/// Emit compute-only `flush_barrier` `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
+#[inline]
+pub(crate) unsafe fn emit_compute_flush_barrier(list: *mut c_void) -> bool {
+    emit_global_barrier(list, compute_flush_barrier())
+}
+
+/// Emit pre-indirect-guard / pre-clamp `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
+#[inline]
+pub(crate) unsafe fn emit_pre_indirect_helper_barrier(list: *mut c_void) -> bool {
+    emit_global_barrier(list, pre_compute_helper_global_barrier())
+}
+
+// ---------------------------------------------------------------------------
+// Console #146 GLOBAL / BUFFER -> PC D3D12_GLOBAL_BARRIER translation
+// ---------------------------------------------------------------------------
+
+const SYNC_SPLIT_BITS: u32 = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+const ACCESS_COMMON_BITS: u32 = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+const ACCESS_NO_ACCESS_BITS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+
+const SYNC_DIRECT_ONLY: u32 = (D3D12_BARRIER_SYNC_DRAW.0
+    | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+    | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+    | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+    | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+    | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+    | D3D12_BARRIER_SYNC_RESOLVE.0
+    | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32;
+
+const SYNC_COMPUTE_LEGAL: u32 = (D3D12_BARRIER_SYNC_ALL.0
+    | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+    | D3D12_BARRIER_SYNC_RAYTRACING.0
+    | D3D12_BARRIER_SYNC_COPY.0
+    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+    | D3D12_BARRIER_SYNC_PREDICATION.0
+    | D3D12_BARRIER_SYNC_ALL_SHADING.0
+    | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0) as u32;
+
+const SYNC_KNOWN_PC: u32 = SYNC_DIRECT_ONLY | SYNC_COMPUTE_LEGAL;
+
+const SYNC_SHADING_ANY: u32 = (D3D12_BARRIER_SYNC_ALL.0
+    | D3D12_BARRIER_SYNC_DRAW.0
+    | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+    | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+    | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+    | D3D12_BARRIER_SYNC_RAYTRACING.0
+    | D3D12_BARRIER_SYNC_ALL_SHADING.0
+    | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32;
+
+const ACCESS_DIRECT_ONLY: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+    | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+    | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+    | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
+
+const ACCESS_COMPUTE_LEGAL: u32 = (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+    | D3D12_BARRIER_ACCESS_PREDICATION.0
+    | D3D12_BARRIER_ACCESS_COPY_DEST.0
+    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0) as u32;
+
+const ACCESS_KNOWN_PC: u32 = ACCESS_DIRECT_ONLY | ACCESS_COMPUTE_LEGAL;
+
+/// Accumulator for translating console `#146` `GLOBAL` and `BUFFER` barrier groups into a single
+/// conservative PC `D3D12_GLOBAL_BARRIER`.
+///
+/// Guarantees:
+/// - Never narrows below what the console requested (`ACCESS_COMMON`, unknown console bits,
+///   unreadable pointers, or `SYNC_SPLIT` end halves fail closed to `SYNC_ALL` / `ACCESS_COMMON`).
+/// - Never corrupts `NO_ACCESS` (`0x8000_0000`) by OR-ing it with real access bits.
+/// - Always includes `UNORDERED_ACCESS` on shader stages (because UCL translated shaders access
+///   console buffers via UMA memory window UAVs) and conservatively ORs `EXECUTE_INDIRECT` /
+///   `INDIRECT_ARGUMENT` whenever a `BUFFER` group or `ALL_SHADING`/`DRAW` is involved.
+/// - Strips graphics-only sync/access bits on `COMPUTE` lists (widening to compute-legal scopes
+///   rather than dropping synchronization) and guarantees every emitted access bit has a matching
+///   compatible sync bit so D3D12 validation passes cleanly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct GlobalBarrierAccum {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    common_before: bool,
+    common_after: bool,
+    fail_closed_all: bool,
+    any_buffer: bool,
+    active: bool,
+}
+
+impl GlobalBarrierAccum {
+    #[inline]
+    pub(in crate::hle::d3d12x) const fn new() -> Self {
+        Self {
+            sync_before: 0,
+            sync_after: 0,
+            access_before: 0,
+            access_after: 0,
+            common_before: false,
+            common_after: false,
+            fail_closed_all: false,
+            any_buffer: false,
+            active: false,
+        }
+    }
+
+    /// Force a fail-closed full global barrier (`SYNC_ALL -> SYNC_ALL`, `COMMON -> COMMON`), e.g.
+    /// when a `#146` group pointer is unreadable or carries an unknown barrier type.
+    #[inline]
+    pub(in crate::hle::d3d12x) fn mark_fail_closed(&mut self) {
+        self.active = true;
+        self.fail_closed_all = true;
+    }
+
+    /// Accumulate one console `GLOBAL` (`is_buffer = false`) or `BUFFER` (`is_buffer = true`)
+    /// barrier entry that requires synchronization (`group_sync_access_needs_uav`).
+    pub(in crate::hle::d3d12x) fn push(
+        &mut self,
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+        is_buffer: bool,
+    ) {
+        if sync_before == 0 || sync_after == 0 || sync_after == SYNC_SPLIT_BITS {
+            return;
+        }
+        self.active = true;
+        if is_buffer {
+            self.any_buffer = true;
+        }
+        if sync_before == SYNC_SPLIT_BITS
+            || (sync_before & !SYNC_KNOWN_PC) != 0
+            || (sync_after & !SYNC_KNOWN_PC) != 0
+        {
+            self.fail_closed_all = true;
+            return;
+        }
+        self.sync_before |= sync_before;
+        self.sync_after |= sync_after;
+
+        if access_before == ACCESS_NO_ACCESS_BITS {
+            // Execution-only before-access: keep zero so any sibling barrier's access bits win,
+            // and finalize to NO_ACCESS only if no barrier added access bits.
+        } else if access_before == ACCESS_COMMON_BITS || (access_before & !ACCESS_KNOWN_PC) != 0 {
+            self.common_before = true;
+        } else {
+            self.access_before |= access_before;
+        }
+
+        if access_after == ACCESS_NO_ACCESS_BITS {
+            // Same handling for after-access.
+        } else if access_after == ACCESS_COMMON_BITS || (access_after & !ACCESS_KNOWN_PC) != 0 {
+            self.common_after = true;
+        } else {
+            self.access_after |= access_after;
+        }
+    }
+
+    /// Finalize into a valid, conservative PC `D3D12_GLOBAL_BARRIER` for a `DIRECT` (`direct = true`)
+    /// or `COMPUTE` (`direct = false`) command list.
+    pub(in crate::hle::d3d12x) fn finish(self, direct: bool) -> Option<D3D12_GLOBAL_BARRIER> {
+        if !self.active {
+            return None;
+        }
+        if self.fail_closed_all {
+            return Some(D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            });
+        }
+        let (sb, ab) = finalize_side(
+            self.sync_before,
+            self.access_before,
+            self.common_before,
+            false,
+            self.any_buffer,
+            direct,
+        );
+        let (sa, aa) = finalize_side(
+            self.sync_after,
+            self.access_after,
+            self.common_after,
+            true,
+            self.any_buffer,
+            direct,
+        );
+        Some(D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+        })
+    }
+}
+
+fn finalize_side(
+    raw_sync: u32,
+    raw_access: u32,
+    common: bool,
+    is_after: bool,
+    any_buffer: bool,
+    direct: bool,
+) -> (u32, u32) {
+    let sync_all = D3D12_BARRIER_SYNC_ALL.0 as u32;
+    if common || (raw_sync & sync_all) != 0 {
+        return (sync_all, ACCESS_COMMON_BITS);
+    }
+
+    let mut sync = raw_sync;
+    let mut access = raw_access;
+
+    if !direct {
+        // Strip graphics-only bits on COMPUTE command lists while preserving/widening compute sync.
+        let had_gfx_sync = (sync & SYNC_DIRECT_ONLY) != 0;
+        sync &= SYNC_COMPUTE_LEGAL;
+        if had_gfx_sync {
+            sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+        }
+        let had_gfx_access = (access & ACCESS_DIRECT_ONLY) != 0;
+        access &= ACCESS_COMPUTE_LEGAL;
+        if had_gfx_access {
+            access |= (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0) as u32;
+        }
+    }
+
+    if sync == 0 {
+        return (sync_all, ACCESS_COMMON_BITS);
+    }
+
+    // Translated console shaders access title buffers through UCL's UMA memory window UAVs.
+    // Whenever any shading stage is synchronized, ensure UNORDERED_ACCESS is covered (and
+    // SHADER_RESOURCE on the after-side).
+    if (sync & SYNC_SHADING_ANY) != 0 && access != 0 {
+        access |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+        if is_after {
+            access |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+        }
+    }
+
+    // Conservatively include EXECUTE_INDIRECT / INDIRECT_ARGUMENT on the after-side when buffer
+    // barriers or broad shading stages are involved, so indirect draws/dispatches reading UMA
+    // buffers written by compute never race.
+    let broad_after = (sync
+        & (D3D12_BARRIER_SYNC_ALL_SHADING.0
+            | D3D12_BARRIER_SYNC_DRAW.0
+            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0) as u32)
+        != 0
+        || (access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32) != 0;
+    if is_after && (any_buffer || broad_after) && access != 0 {
+        sync |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
+    }
+
+    // If no access bits were set (all constituent barriers were NO_ACCESS), keep execution-only
+    // NO_ACCESS (valid with any non-zero Sync in D3D12).
+    if access == 0 {
+        return (sync, ACCESS_NO_ACCESS_BITS);
+    }
+
+    // Ensure every access bit has a compatible sync bit (D3D12 debug layer validation).
+    if (access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32) != 0 {
+        sync |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
+    }
+    if (access & (D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32) != 0 {
+        sync |= D3D12_BARRIER_SYNC_COPY.0 as u32;
+    }
+    if (access & D3D12_BARRIER_ACCESS_PREDICATION.0 as u32) != 0 {
+        sync |= D3D12_BARRIER_SYNC_PREDICATION.0 as u32;
+    }
+    if (access
+        & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0) as u32)
+        != 0
+        && (sync
+            & (SYNC_SHADING_ANY | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32))
+            == 0
+    {
+        sync |= if direct {
+            D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32
+        } else {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32
+        };
+    }
+    if (access & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32) != 0
+        && (sync
+            & (D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0) as u32)
+            == 0
+    {
+        sync |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    }
+    if (access & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32) != 0
+        && (sync
+            & (D3D12_BARRIER_SYNC_RAYTRACING.0
+                | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0) as u32)
+            == 0
+    {
+        sync |= D3D12_BARRIER_SYNC_RAYTRACING.0 as u32;
+    }
+    if direct {
+        if (access & D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32) != 0
+            && (sync & (D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_DRAW.0) as u32) == 0
+        {
+            sync |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
+        }
+        if (access & D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32) != 0
+            && (sync & (D3D12_BARRIER_SYNC_INDEX_INPUT.0 | D3D12_BARRIER_SYNC_DRAW.0) as u32) == 0
+        {
+            sync |= D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32;
+        }
+        if (access & D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32) != 0
+            && (sync & (D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DRAW.0) as u32) == 0
+        {
+            sync |= D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32;
+        }
+        if (access
+            & (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0) as u32)
+            != 0
+            && (sync & (D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 | D3D12_BARRIER_SYNC_DRAW.0) as u32) == 0
+        {
+            sync |= D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32;
+        }
+        if (access & D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32) != 0
+            && (sync & (D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_DRAW.0) as u32) == 0
+        {
+            sync |= D3D12_BARRIER_SYNC_DRAW.0 as u32;
+        }
+        if (access
+            & (D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0) as u32)
+            != 0
+        {
+            sync |= D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
+        }
+        if (access & D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32) != 0
+            && (sync & (D3D12_BARRIER_SYNC_PIXEL_SHADING.0 | D3D12_BARRIER_SYNC_DRAW.0) as u32) == 0
+        {
+            sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+        }
+    }
+
+    // `D3D12_BARRIER_ACCESS_CLEAR_UNORDERED_ACCESS_VIEW` only allows UNORDERED_ACCESS; if sync is
+    // strictly CLEAR_UAV without shading, ensure compatibility when SHADER_RESOURCE was added.
+    if sync == D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32
+        && (access & !D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32) != 0
+    {
+        sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    }
+
+    (sync, access)
+}
+
+/// Ensure `ManuallyDrop` stays used (for `D3D12_BUFFER_BARRIER` non-owning handle clarity).
+const _: () = {
+    let _ = std::mem::size_of::<ManuallyDrop<Option<ID3D12Resource>>>();
+};
+
+#[cfg(test)]
+mod tests;

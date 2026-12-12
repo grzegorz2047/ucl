@@ -39,15 +39,18 @@ pub(super) fn restore_kickoff_native_generations(list: usize, pins: Vec<super::s
     if pins.is_empty() {
         return;
     }
-    let mut lists = LISTS.lock().unwrap();
-    let restored = match lists.as_mut().and_then(|lists| lists.get_mut(&list)) {
-        Some(state) => Ok(pins.into_iter().filter_map(|pin| state.pin_native_generation(pin)).collect::<Vec<_>>()),
-        None => Err(pins),
-    };
-    drop(lists);
+    let mut pins_opt = Some(pins);
+    let restored = LISTS.with_if_present(list, |state| {
+        pins_opt
+            .take()
+            .unwrap()
+            .into_iter()
+            .filter_map(|pin| state.pin_native_generation(pin))
+            .collect::<Vec<_>>()
+    });
     match restored {
-        Ok(redundant) => drop(redundant),
-        Err(stranded) => super::super::pso_async::poison_native_generations(stranded.iter()),
+        Some(redundant) => drop(redundant),
+        None => super::super::pso_async::poison_native_generations(pins_opt.unwrap().iter()),
     }
 }
 
@@ -55,15 +58,18 @@ pub(super) fn restore_kickoff_depth_uav_retained(list: usize, resources: Vec<ID3
     if resources.is_empty() {
         return;
     }
-    let mut lists = LISTS.lock().unwrap();
-    let restored = match lists.as_mut().and_then(|lists| lists.get_mut(&list)) {
-        Some(state) => Ok(resources.into_iter().filter_map(|res| state.retain_depth_uav(res)).collect::<Vec<_>>()),
-        None => Err(resources),
-    };
-    drop(lists);
+    let mut res_opt = Some(resources);
+    let restored = LISTS.with_if_present(list, |state| {
+        res_opt
+            .take()
+            .unwrap()
+            .into_iter()
+            .filter_map(|res| state.retain_depth_uav(res))
+            .collect::<Vec<_>>()
+    });
     match restored {
-        Ok(redundant) => drop(redundant),
-        Err(stranded) => super::super::depth_uav::poison_retained(stranded.iter()),
+        Some(redundant) => drop(redundant),
+        None => super::super::depth_uav::poison_retained(res_opt.unwrap().iter()),
     }
 }
 
@@ -303,17 +309,21 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
     let mut segs = Vec::new();
     super::super::title_list::push_segments(wrapper, &mut segs);
     let Some(&first) = segs.first() else { return };
-    segs.retain(|&seg| seg == first || LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(seg as usize))).is_some_and(|s| s.deferred.is_some()));
+    segs.retain(|&seg| seg == first || LISTS.with_if_present(seg as usize, |s| s.deferred.is_some()).unwrap_or(false));
     if segs.len() < 2 {
         return;
     }
     // (on the primary list, which stays the wrapper's: `deferred_segment`)
-    let own = super::super::title_list::backing(wrapper).and_then(|p| LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(p as usize))?.own_alloc.clone()));
+    let own = super::super::title_list::backing(wrapper)
+        .and_then(|p| LISTS.with_if_present(p as usize, |s| s.own_alloc.clone()).flatten());
     // (its waits and own builds are the submit's: the put-off line)
     let _at_submit = super::super::pso_async::at_submit();
     let mut last: Option<*mut c_void> = None;
     for &seg in segs.iter().skip(1) {
-        let Some((what, ty, heaps)) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(seg as usize))).and_then(|s| Some((s.deferred.take()?, s.list_type?, s.bindings.heaps.clone()))) else {
+        let Some((what, ty, heaps)) = LISTS
+            .with_if_present(seg as usize, |s| Some((s.deferred.take()?, s.list_type?, s.bindings.heaps.clone())))
+            .flatten()
+        else {
             continue;
         };
         let Some(own) = own.as_ref() else {
@@ -415,7 +425,7 @@ unsafe fn segment_close(wrapper: *mut c_void, p: *mut c_void) -> i32 {
 /// The allocator `list`'s put-off calls recorded on is reset once the GPU is done with them, so
 /// their split dispatches' scratch does not outlive them.
 pub(super) unsafe fn reset_own_alloc(list: *mut c_void) {
-    let own = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))?.own_alloc.clone());
+    let own = LISTS.with_if_present(list as usize, |s| s.own_alloc.clone()).flatten();
     let Some(own) = own else { return };
     let own = own.as_raw();
     // (without `alloc_pool` nothing says whether the GPU is done: the next submit resets it)
@@ -438,7 +448,9 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
     let deferred_what = match reason {
         SegmentReason::DeferredDispatch(what) => {
             // (a predicated call stays in its list)
-            let plain = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).is_some_and(|s| s.allocator != 0 && s.predication.is_none());
+            let plain = LISTS
+                .with_if_present(list as usize, |s| s.allocator != 0 && s.predication.is_none())
+                .unwrap_or(false);
             if !plain {
                 return None;
             }
@@ -446,10 +458,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         }
         SegmentReason::WaitAfterWrite64 | SegmentReason::WaitAfterCpuWrite => None,
     };
-    let carry = {
-        let g = LISTS.lock().unwrap();
-        SplitCarry::capture(g.as_ref()?.get(&(list as usize))?)?
-    };
+    let carry = LISTS.with_if_present(list as usize, |s| SplitCarry::capture(s)).flatten()?;
     let alloc = carry.allocator;
     let bound_pso = carry.bound_pso;
     let depth_bias = carry.depth_bias;
@@ -464,19 +473,17 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
     if !super::super::title_list::prepare_split(wrapper, extra_segments) {
         return None;
     }
-    {
-        let mut g = LISTS.lock().unwrap();
-        if g.get_or_insert_with(HashMap::new).try_reserve(extra_segments).is_err() {
-            return None;
-        }
-    }
     let next_pc = reserve_closed_segment(wrapper, &dev, ty)?;
+    if !LISTS.try_reserve(next_pc as usize, 1) {
+        super::super::title_list::put_spare(wrapper, next_pc);
+        return None;
+    }
     // the list that takes the producer's place if its Close fails (`replace_failed`); without
     // one, a failed Close fails the whole recording closed
     let stand = reserve_closed_segment(wrapper, &dev, ty);
     let deferred = if let Some(what) = deferred_what {
         match prepare_deferred_segment(wrapper, list, ty) {
-            Some(seg) => Some((seg, ListState {
+            Some(seg) if LISTS.try_reserve(seg as usize, 1) => Some((seg, ListState {
                 list_type: Some(ty),
                 bindings: Bindings {
                     heaps: bindings.heaps.clone(),
@@ -487,6 +494,14 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
                 deferred: Some(what),
                 ..Default::default()
             })),
+            Some(seg) => {
+                super::super::title_list::put_spare(wrapper, seg);
+                super::super::title_list::put_spare(wrapper, next_pc);
+                if let Some(stand) = stand {
+                    super::super::title_list::put_spare(wrapper, stand);
+                }
+                return None;
+            }
             None => {
                 super::super::title_list::put_spare(wrapper, next_pc);
                 if let Some(stand) = stand {
@@ -514,11 +529,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
     let deferred_bindings = deferred.as_ref().map(|(seg, _)| super::super::bind::prepare_split(list, *seg, on));
 
     // Commit starts here: all allocation is complete and the continuation exists closed.
-    {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.as_mut()?.get_mut(&(list as usize))?;
-        carry.commit_state(s);
-    }
+    LISTS.with_if_present(list as usize, |s| carry.commit_state(s))?;
     super::super::bind::flush_two_pass(list, super::super::bind::RunEnd::Segment);
     if let Some(((h, i), qty)) = carry.active_query {
         pc::<QueryFn>(list, PC_END_QUERY)(list, h, qty, i);
@@ -581,24 +592,15 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         super::super::dred::mark_pipeline(next_pc, bound_pso, init_pso);
     }
 
-    let old_next = {
-        let mut g = LISTS.lock().unwrap();
-        let m = g.get_or_insert_with(HashMap::new);
-        let old = m.remove(&(next_pc as usize));
-        if let Some(ref o) = old {
-            if o.has_sparse() {
-                SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
-            }
-            if !o.write64_signals.is_empty() {
-                WRITE64_SIGNAL_LISTS.fetch_sub(1, Ordering::AcqRel);
-            }
+    let old_next = LISTS.replace(next_pc as usize, continuation_state);
+    if let Some(ref o) = old_next {
+        if o.has_sparse() {
+            SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
         }
-        m.insert(
-            next_pc as usize,
-            continuation_state,
-        );
-        old
-    };
+        if !o.write64_signals.is_empty() {
+            WRITE64_SIGNAL_LISTS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
     drop(old_next);
     super::super::bind::install_prepared_split(next_bindings);
     super::super::lut3d::list_reset(next_pc as usize);
@@ -612,25 +614,25 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
             if target.is_zero() {
                 applied_native = true;
             } else if try_native_depth_bias(next_pc, target) {
-                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(next_pc as usize))) {
+                LISTS.with_if_present(next_pc as usize, |s| {
                     s.native_bias = target;
-                }
+                });
                 applied_native = true;
             }
         } else if bound_pso == 0 {
             if let Some(b) = depth_bias {
                 if device_x::dynamic_depth_bias_supported(dev_raw as *mut c_void) && try_native_depth_bias(next_pc, b) {
-                    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(next_pc as usize))) {
+                    LISTS.with_if_present(next_pc as usize, |s| {
                         s.native_bias = b;
-                    }
+                    });
                     applied_native = true;
                 }
             }
         }
         if depth_bias.is_some() && !applied_native {
-            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(next_pc as usize))) {
+            LISTS.with_if_present(next_pc as usize, |s| {
                 s.pso_dirty = true;
-            }
+            });
             DEPTH_BIAS_USED.store(true, Ordering::Release);
         }
         if let Some(ref view) = index_buffer {
@@ -645,17 +647,14 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
             let pb_raw = pb.as_raw() as usize;
             transition(next_pc, pb_raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PREDICATION);
             pc::<unsafe extern "system" fn(*mut c_void, usize, u64, D3D12_PREDICATION_OP)>(next_pc, PC_SET_PREDICATION)(next_pc, pb_raw, 0, op);
-            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(next_pc as usize))) {
+            LISTS.with_if_present(next_pc as usize, |s| {
                 s.pred_in_state = true;
-            }
+            });
         }
     }
 
     if let Some((seg, state)) = deferred {
-        {
-            let mut g = LISTS.lock().unwrap();
-            g.get_or_insert_with(HashMap::new).insert(seg as usize, state);
-        }
+        drop(LISTS.replace(seg as usize, state));
         super::super::bind::install_prepared_split(deferred_bindings.unwrap());
         super::super::bind::pass_arena(list, next_pc);
         super::super::title_list::push_segment(wrapper, seg);
@@ -709,10 +708,10 @@ unsafe fn reserve_closed_segment(
 /// A closed standby must not look recordable if its Reset as the continuation later fails.
 pub(super) fn note_reserved_closed(list: usize, ty: D3D12_COMMAND_LIST_TYPE) {
     clear_segment_state(list);
-    let mut g = LISTS.lock().unwrap();
-    let s = g.get_or_insert_with(HashMap::new).entry(list).or_default();
-    s.allocator = 0;
-    s.list_type = Some(ty);
+    LISTS.with(list, |s| {
+        s.allocator = 0;
+        s.list_type = Some(ty);
+    });
 }
 
 pub(super) unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE, init_pso: usize) -> bool {
@@ -756,23 +755,16 @@ unsafe fn record_empty(p: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE
 /// What UCL tracks of the list `from` goes to `to`, which takes its place in a recording, but
 /// not its texture writes and transitions: what `from` recorded for the GPU is lost.
 fn move_list_state(from: usize, to: usize) {
-    let (dropped_retained, dropped_old) = {
-        let mut g = LISTS.lock().unwrap();
-        let m = g.get_or_insert_with(HashMap::new);
-        let Some(mut s) = m.remove(&from) else { return };
-        s.texture_writes.clear();
-        s.texture_transitions.clear();
-        let dropped_retained = s.take_depth_uav_retained();
-        let dropped_old = if let Some(mut old) = m.insert(to, s) {
-            old.clear_sparse_writes();
-            old.clear_write64_signals();
-            old.clear_waits();
-            Some(old)
-        } else {
-            None
-        };
-        (dropped_retained, dropped_old)
-    };
+    let Some(mut s) = LISTS.remove(from) else { return };
+    s.texture_writes.clear();
+    s.texture_transitions.clear();
+    let dropped_retained = s.take_depth_uav_retained();
+    let dropped_old = LISTS.replace(to, s).map(|mut old| {
+        old.clear_sparse_writes();
+        old.clear_write64_signals();
+        old.clear_waits();
+        old
+    });
     drop(dropped_retained);
     drop(dropped_old);
 }
@@ -784,7 +776,7 @@ unsafe fn prepare_deferred_segment(wrapper: *mut c_void, list: *mut c_void, ty: 
     // for it, `title_list::reset`, which goes back to the spares, and a split that takes it
     // again replaces what is kept of it; `record_deferred` looks it up there)
     let first = super::super::title_list::backing(wrapper)? as usize;
-    let own = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&first)?.own_alloc.clone());
+    let own = LISTS.with_if_present(first, |s| s.own_alloc.clone()).flatten();
     let _own = match own {
         Some(a) => a,
         None => {
@@ -792,7 +784,7 @@ unsafe fn prepare_deferred_segment(wrapper: *mut c_void, list: *mut c_void, ty: 
             if !real::is_adopted(a.as_raw()) {
                 real::adopt(a.as_raw(), real::Kind::CommandAllocator);
             }
-            LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(first).or_default().own_alloc = Some(a.clone());
+            LISTS.with(first, |s| s.own_alloc = Some(a.clone()));
             a
         }
     };
@@ -829,19 +821,18 @@ unsafe fn wait_memory(list: *mut c_void, va: u64, width: u8, comparison: u32, va
     if comparison == D3D12_COMPARISON_FUNC_NEVER.0 as u32 {
         return warn(&N, what, format_args!("NEVER comparison at {va:#x} (skipped to avoid hang)"));
     }
-    let placement = {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.get_or_insert_with(HashMap::new).entry(list as usize).or_default();
+    let placement = LISTS.with(list as usize, |s| {
         let placement = s.wait_placement(va, n);
         match placement {
-            WaitPlacement::OrderedInSegment => return,
+            WaitPlacement::OrderedInSegment => None,
             WaitPlacement::RecordHere => {
                 s.push_wait(PendingWait { va: at, width, comparison, value, mask, after_write64: false });
-                return;
+                None
             }
-            WaitPlacement::SplitAfterCpuWrite | WaitPlacement::SplitAfterWrite64 => placement,
+            WaitPlacement::SplitAfterCpuWrite | WaitPlacement::SplitAfterWrite64 => Some(placement),
         }
-    };
+    });
+    let Some(placement) = placement else { return };
     let continuation = try_split_for_wait(list, placement);
     let Some(target) = wait_target_after_split(list, placement, continuation) else {
         static SPLIT_FAILED: AtomicU64 = AtomicU64::new(0);
@@ -851,10 +842,10 @@ unsafe fn wait_memory(list: *mut c_void, va: u64, width: u8, comparison: u32, va
             format_args!("could not create a segment boundary after the deferred CPU write; the dependent wait was not recorded"),
         );
     };
-    let mut g = LISTS.lock().unwrap();
-    let s = g.get_or_insert_with(HashMap::new).entry(target as usize).or_default();
-    let after_write64 = !s.write64_signals.is_empty();
-    s.push_wait(PendingWait { va: at, width, comparison, value, mask, after_write64 });
+    LISTS.with(target as usize, |s| {
+        let after_write64 = !s.write64_signals.is_empty();
+        s.push_wait(PendingWait { va: at, width, comparison, value, mask, after_write64 });
+    });
 }
 
 /// command list #71 Wait32BitValueX(address, comparison, value, mask, flags)
@@ -897,27 +888,30 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
     let dev = device_of(this);
     let dev_raw = dev.as_ref().map_or(0, |d| d.as_raw() as usize);
-    let (alloc, queue) = {
-        let g = LISTS.lock().unwrap();
-        let Some(s) = g.as_ref().and_then(|m| m.get(&(this as usize))) else {
+    let Some((alloc, queue)) = LISTS
+        .with_if_present(this as usize, |s| {
+            if s.allocator == 0 {
+                if once(&NO_QUEUE, 4) {
+                    crate::xlog_info!("D3D12.X: KickoffX – list allocator unknown, deferring to Close + ExecuteCommandLists");
+                }
+                return None;
+            }
+            let Some(q) = pick_queue(s.last_queue, dev_raw, s.list_type.unwrap_or(ty)) else {
+                if once(&NO_QUEUE, 4) {
+                    crate::xlog_info!("D3D12.X: KickoffX – no live queue of type {} yet, deferring to Close + ExecuteCommandLists", ty.0);
+                }
+                return None;
+            };
+            Some((s.allocator, q))
+        })
+        .unwrap_or_else(|| {
             if once(&NO_QUEUE, 4) {
                 crate::xlog_info!("D3D12.X: KickoffX – list allocator unknown, deferring to Close + ExecuteCommandLists");
             }
-            return;
-        };
-        if s.allocator == 0 {
-            if once(&NO_QUEUE, 4) {
-                crate::xlog_info!("D3D12.X: KickoffX – list allocator unknown, deferring to Close + ExecuteCommandLists");
-            }
-            return;
-        }
-        let Some(q) = pick_queue(s.last_queue, dev_raw, s.list_type.unwrap_or(ty)) else {
-            if once(&NO_QUEUE, 4) {
-                crate::xlog_info!("D3D12.X: KickoffX – no live queue of type {} yet, deferring to Close + ExecuteCommandLists", ty.0);
-            }
-            return;
-        };
-        (s.allocator, q)
+            None
+        })
+    else {
+        return;
     };
     let Some(queue_pin) = super::super::present::pin_queue_for_internal_work(queue) else {
         return warn(&ERR, "KickoffX", format_args!("selected queue is retiring; deferring to Close + ExecuteCommandLists"));
@@ -940,20 +934,20 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     } else {
         None
     };
-    let (bound_pso, depth_bias, index_buffer, depth_bounds, predication, pred_buf, pred_in_state, active_query, preclose_effects, current_trace) = {
-        let mut g = LISTS.lock().unwrap();
-        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(this as usize))) else {
-            if let Some((wrapper, standby)) = standby {
-                super::super::title_list::put_spare(wrapper, standby);
-            }
-            return;
-        };
-        let active_query = s.occlusion.end_active_early();
-        let preclose_effects = take_kickoff_effects_before_close(s, standby.is_some());
-        let pred_in_state = std::mem::replace(&mut s.pred_in_state, false);
-        let pred_buf = s.pred_buf.as_ref().map(|r| r.as_raw() as usize);
-        let current_trace = sync_state_tracing().then(|| s.write64_trace.clone()).flatten();
-        (s.bound_pso, s.depth_bias, s.index_buffer, s.depth_bounds, s.predication, pred_buf, pred_in_state, active_query, preclose_effects, current_trace)
+    let Some((bound_pso, depth_bias, index_buffer, depth_bounds, predication, pred_buf, pred_in_state, active_query, preclose_effects, current_trace)) =
+        LISTS.with_if_present(this as usize, |s| {
+            let active_query = s.occlusion.end_active_early();
+            let preclose_effects = take_kickoff_effects_before_close(s, standby.is_some());
+            let pred_in_state = std::mem::replace(&mut s.pred_in_state, false);
+            let pred_buf = s.pred_buf.as_ref().map(|r| r.as_raw() as usize);
+            let current_trace = sync_state_tracing().then(|| s.write64_trace.clone()).flatten();
+            (s.bound_pso, s.depth_bias, s.index_buffer, s.depth_bounds, s.predication, pred_buf, pred_in_state, active_query, preclose_effects, current_trace)
+        })
+    else {
+        if let Some((wrapper, standby)) = standby {
+            super::super::title_list::put_spare(wrapper, standby);
+        }
+        return;
     };
 
     super::super::bind::flush_two_pass(this, super::super::bind::RunEnd::Segment);
@@ -986,7 +980,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
     let effects = match preclose_effects {
         Some(effects) => effects,
-        None => LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))).map(take_kickoff_effects).unwrap_or(KickoffEffects {
+        None => LISTS.with_if_present(this as usize, take_kickoff_effects).unwrap_or(KickoffEffects {
             waits: Vec::new(), sparse_writes: (Vec::new(), Vec::new()), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(), depth_uav_retained: Vec::new(),
         }),
     };
@@ -1007,13 +1001,10 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     let mut kickoff_tracked_writes = sparse_writes.0.clone();
     let prior_peek = super::super::title_list::peek_prior_for_kickoff(this);
     if !prior_peek.is_empty() {
-        let g = LISTS.lock().unwrap();
-        if let Some(map) = g.as_ref() {
-            for &p in &prior_peek {
-                if let Some(s) = map.get(&(p as usize)) {
-                    kickoff_tracked_writes.extend_from_slice(&s.sparse_writes);
-                }
-            }
+        for &p in &prior_peek {
+            LISTS.with_if_present(p as usize, |s| {
+                kickoff_tracked_writes.extend_from_slice(&s.sparse_writes);
+            });
         }
     }
     let _tracked_write_guard = real::prepare_title_submission_with_writes(q_raw, &[this], &kickoff_tracked_writes);
@@ -1067,9 +1058,9 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             super::super::lut3d::submitted(&submitted);
             for &p in &submitted {
                 super::super::lut3d::list_reset(p as usize);
-                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(p as usize))) {
+                LISTS.with_if_present(p as usize, |s| {
                     s.texture_transitions.clear();
-                }
+                });
             }
         }
     }
@@ -1133,14 +1124,11 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     // Submitted or discarded, `this` starts a new recording in the common Reset tail.
 
     let mut target = if let Some((primary, _, reclaimed)) = kickoff_split {
-        let (ended_early, pred_buf_obj, mut bindings_copy) = {
-            let mut g = LISTS.lock().unwrap();
-            if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+        let (ended_early, pred_buf_obj, mut bindings_copy) = LISTS
+            .with_if_present(this as usize, |s| {
                 (std::mem::take(&mut s.occlusion.ended_early), s.pred_buf.clone(), s.bindings.clone())
-            } else {
-                (Vec::new(), None, Bindings::default())
-            }
-        };
+            })
+            .unwrap_or_else(|| (Vec::new(), None, Bindings::default()));
         bindings_copy.fixed_dedup_valid = 0;
         // (`primary` records on the PC allocator the title's allocator stands for: its Reset below)
         super::super::bind::inherit_for_split(this, primary, super::super::alloc_pool::current(alloc));
@@ -1149,9 +1137,8 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             clear_segment_state(seg);
             super::super::alloc_pool::retire_recording(seg);
         }
-        let (old_generations, old_depth_retained) = {
-            let mut g = LISTS.lock().unwrap();
-            if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(primary as usize))) {
+        let (old_generations, old_depth_retained) = LISTS
+            .with_if_present(primary as usize, |s| {
                 s.allocator = alloc;
                 s.bound_pso = bound_pso;
                 s.depth_bias = depth_bias;
@@ -1170,10 +1157,8 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                 s.cpu_writes.clear();
                 s.bindings = bindings_copy;
                 (s.take_native_generations(), s.take_depth_uav_retained())
-            } else {
-                (Vec::new(), Vec::new())
-            }
-        };
+            })
+            .unwrap_or_else(|| (Vec::new(), Vec::new()));
         drop(old_generations);
         drop(old_depth_retained);
         primary
@@ -1190,27 +1175,22 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             });
             real::preserve_vtable(standby_pc, ext_standby);
             if hr >= 0 {
-                let (ended_early, pred_buf_obj, mut bindings_copy, carried_last_queue) = {
-                    let mut g = LISTS.lock().unwrap();
-                    if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(target as usize))) {
+                let (ended_early, pred_buf_obj, mut bindings_copy, carried_last_queue) = LISTS
+                    .with_if_present(target as usize, |s| {
                         (
                             std::mem::take(&mut s.occlusion.ended_early),
                             s.pred_buf.clone(),
                             s.bindings.clone(),
                             s.last_queue,
                         )
-                    } else {
-                        (Vec::new(), None, Bindings::default(), None)
-                    }
-                };
+                    })
+                    .unwrap_or_else(|| (Vec::new(), None, Bindings::default(), None));
                 bindings_copy.fixed_dedup_valid = 0;
                 super::super::bind::inherit_for_split(target, standby_pc, super::super::alloc_pool::current(alloc));
                 super::super::bind::reset(target, 0, 0);
                 real::dispatch_chain::list_reset(target as usize);
                 super::super::title_list::swap_in_standby(wrapper, target, standby_pc);
-                {
-                    let mut g = LISTS.lock().unwrap();
-                    let s = g.get_or_insert_with(HashMap::new).entry(standby_pc as usize).or_default();
+                LISTS.with(standby_pc as usize, |s| {
                     s.allocator = alloc;
                     s.list_type = Some(ty);
                     s.last_queue = carried_last_queue.or(Some(queue));
@@ -1230,7 +1210,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                     s.texture_writes.clear();
                     s.cpu_writes.clear();
                     s.bindings = bindings_copy;
-                }
+                });
                 target = standby_pc;
             } else {
                 standby = Some((wrapper, standby_pc));
@@ -1272,6 +1252,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         return warn(&ERR, "KickoffX", format_args!("Reset after kickoff failed ({reset_hr:#x})"));
     }
     super::super::bind::mark_uav_dirty(target);
+    super::super::bind::invalidate_pc_root_cache_both(target);
     record_native_generation(target as usize, init_generation);
     trace_list(target as usize, ListEvent::Reset);
     super::super::submit_markers::begin_list(target, ty, super::super::submit_markers::Origin::Title);
@@ -1292,20 +1273,20 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         }
     }
     reset_copy_scratch(target);
-    let bindings = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(target as usize))).map(|s| s.bindings.clone());
+    let bindings = LISTS.with_if_present(target as usize, |s| s.bindings.clone());
     if let Some(b) = bindings {
         restore_bindings(target, &b, ty);
     }
 
     // Reset() cleared the PC list's native RSSetDepthBias state to (0, 0, 0) and bound init_pso.
-    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(target as usize))) {
+    LISTS.with_if_present(target as usize, |s| {
         s.native_bias = DepthBias::ZERO;
         s.using_fallback_pso = false;
         s.pso_dirty = false;
         s.bindings.fixed_dedup_valid = 0;
         // (other queues may run between what went and what follows)
         s.depth_in_step.clear();
-    }
+    });
     if ty == D3D12_COMMAND_LIST_TYPE_DIRECT {
         let info = if bound_pso != 0 { device_x::base_depth_bias_info(bound_pso) } else { None };
         let mut applied_native = false;
@@ -1314,25 +1295,25 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             if target_bias.is_zero() {
                 applied_native = true;
             } else if try_native_depth_bias(target, target_bias) {
-                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(target as usize))) {
+                LISTS.with_if_present(target as usize, |s| {
                     s.native_bias = target_bias;
-                }
+                });
                 applied_native = true;
             }
         } else if bound_pso == 0 {
             if let Some(b) = depth_bias {
                 if device_x::dynamic_depth_bias_supported(dev_raw as *mut c_void) && try_native_depth_bias(target, b) {
-                    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(target as usize))) {
+                    LISTS.with_if_present(target as usize, |s| {
                         s.native_bias = b;
-                    }
+                    });
                     applied_native = true;
                 }
             }
         }
         if depth_bias.is_some() && !applied_native {
-            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(target as usize))) {
+            LISTS.with_if_present(target as usize, |s| {
                 s.pso_dirty = true;
-            }
+            });
             DEPTH_BIAS_USED.store(true, Ordering::Release);
         }
         if let Some(ref view) = index_buffer {
@@ -1345,8 +1326,8 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if let (Some(op), Some(pb)) = (predication, pred_buf) {
         transition(target, pb, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PREDICATION);
         pc::<unsafe extern "system" fn(*mut c_void, usize, u64, D3D12_PREDICATION_OP)>(target, PC_SET_PREDICATION)(target, pb, 0, op);
-        if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(target as usize))) {
+        LISTS.with_if_present(target as usize, |s| {
             s.pred_in_state = true;
-        }
+        });
     }
 }

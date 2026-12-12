@@ -264,7 +264,7 @@ fn put_off_dispatches_wait_at_the_submit_and_run_on_the_software_adapter() {
         record_deferred(wrap);
         assert!(!pso_async::is_pending(standin), "the submit waits for the build");
         assert_eq!(pso_async::put_off_count(pso_async::PutOff::Refused), refused, "a dispatch the submit records is not put off again: it waits there");
-        let own = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(pc0 as usize))?.own_alloc.clone());
+        let own = LISTS.with_if_present(pc0 as usize, |s| s.own_alloc.clone()).flatten();
         assert!(own.is_some(), "the list's own allocator is kept on its primary PC list");
 
         type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);

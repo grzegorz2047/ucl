@@ -63,6 +63,44 @@ pub(in crate::hle::d3d12x) struct Bound {
     pub allocator: usize,
 }
 
+/// Decision returned by [`AbiRootBindPlan::plan_and_update`] telling `set_abi_roots` which PC
+/// calls to emit (slots 0 and 1 are always bound).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AbiRootBindPlan {
+    pub(super) bind_rs: bool,
+    /// Bitmask of static UMA window slots `k in 0..4` (root UAV slots `2..6`) to bind.
+    pub(super) window_mask: u8,
+}
+
+impl AbiRootBindPlan {
+    pub(super) const FULL: Self = Self { bind_rs: true, window_mask: 0b1111 };
+
+    /// Plan minimal PC root-signature / static UMA window binds and update `cache` in place.
+    #[inline]
+    pub(super) fn plan_and_update(
+        cache: &mut CachedPcRootState,
+        rs_raw: usize,
+        windows: [u64; 4],
+    ) -> Self {
+        if rs_raw == 0 || cache.rs != rs_raw || !cache.windows_valid {
+            *cache = CachedPcRootState {
+                rs: rs_raw,
+                windows,
+                windows_valid: rs_raw != 0,
+            };
+            return Self::FULL;
+        }
+        let mut window_mask = 0u8;
+        for (k, &va) in windows.iter().enumerate() {
+            if cache.windows[k] != va {
+                cache.windows[k] = va;
+                window_mask |= 1u8 << k;
+            }
+        }
+        Self { bind_rs: false, window_mask }
+    }
+}
+
 /// The binding a bind on UCL's ABI made, set on `list` (`this`) again.
 pub(in crate::hle::d3d12x) unsafe fn rebind(this: *mut c_void, list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
     set_abi_roots(list, b, gfx);
@@ -70,20 +108,55 @@ pub(in crate::hle::d3d12x) unsafe fn rebind(this: *mut c_void, list: &ID3D12Grap
     super::super::real::bind_pipeline_exact(this, b.original, b.pso.as_raw() as usize);
 }
 
-/// A bind's root signature and its six root views (`io`, res, the four memory windows)
-pub(super) unsafe fn set_abi_roots(list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
+#[inline]
+unsafe fn set_abi_roots_planned(
+    list: &ID3D12GraphicsCommandList,
+    b: &Bound,
+    gfx: bool,
+    plan: AbiRootBindPlan,
+) {
     if gfx {
-        list.SetGraphicsRootSignature(&b.rs);
-        for (k, v) in b.views.iter().enumerate() {
-            list.SetGraphicsRootUnorderedAccessView(k as u32, *v);
+        if plan.bind_rs {
+            list.SetGraphicsRootSignature(&b.rs);
+        }
+        list.SetGraphicsRootUnorderedAccessView(0, b.views[0]);
+        list.SetGraphicsRootUnorderedAccessView(1, b.views[1]);
+        if plan.window_mask != 0 {
+            for k in 0..4 {
+                if (plan.window_mask & (1u8 << k)) != 0 {
+                    list.SetGraphicsRootUnorderedAccessView((2 + k) as u32, b.views[2 + k]);
+                }
+            }
         }
     } else {
-        list.SetComputeRootSignature(&b.rs);
-        for (k, v) in b.views.iter().enumerate() {
-            list.SetComputeRootUnorderedAccessView(k as u32, *v);
+        if plan.bind_rs {
+            list.SetComputeRootSignature(&b.rs);
+        }
+        list.SetComputeRootUnorderedAccessView(0, b.views[0]);
+        list.SetComputeRootUnorderedAccessView(1, b.views[1]);
+        if plan.window_mask != 0 {
+            for k in 0..4 {
+                if (plan.window_mask & (1u8 << k)) != 0 {
+                    list.SetComputeRootUnorderedAccessView((2 + k) as u32, b.views[2 + k]);
+                }
+            }
         }
         super::super::real::dispatch_chain::set_unused_roots(list, b.pso.as_raw() as usize, b.io);
     }
+}
+
+/// A bind's root signature and its six root views (`io`, res, the four memory windows), skipping
+/// redundant `Set*RootSignature` and unchanged static UMA window binds (`views[2..6]`) when the
+/// list is tracked in `STATES` and already has the same PC root signature bound.
+pub(super) unsafe fn set_abi_roots(list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
+    let rs_raw = b.rs.as_raw() as usize;
+    let windows = [b.views[2], b.views[3], b.views[4], b.views[5]];
+    let plan = with_if_present(list.as_raw(), |s| {
+        let cache = if gfx { &mut s.pc_root_gfx } else { &mut s.pc_root_compute };
+        AbiRootBindPlan::plan_and_update(cache, rs_raw, windows)
+    })
+    .unwrap_or(AbiRootBindPlan::FULL);
+    set_abi_roots_planned(list, b, gfx, plan);
 }
 
 /// UCL's ABI for a translated pipeline: its root signature, the user SGPRs (`io`, the kept
@@ -225,6 +298,35 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
             return Err(e);
         }
     };
+    // Resolve the PC root signature, PSO, and static UMA window VAs before taking the single
+    // `State` lock so `AbiRootBindPlan::plan_and_update` runs inside the same lock with zero
+    // extra lock acquisition and zero chance of returning `Err` after updating the cache.
+    let rs_raw = (root != 0).then_some(root)
+        .or_else(|| super::super::real::pso_root_signature_exact(pso))
+        .or_else(|| super::super::real::abi_rs_cached().map(|p| p as usize))
+        .ok_or("no UCL ABI root signature")?;
+    let rs_ptr = rs_raw as *mut c_void;
+    let rs = ID3D12RootSignature::from_raw_borrowed(&rs_ptr).ok_or("root signature")?.clone();
+    let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
+    let abi_site = if gfx { super::super::va_checks::Site::AbiGfx } else { super::super::va_checks::Site::AbiCompute };
+    let mut win_vas = [first; 4];
+    // (every window slot gets a buffer: direct DXIL compute reads all four, `with_mem_raw_loads`)
+    let checked_windows = if super::super::va_checks::on() { u.shader_windows().min(4) } else { 0 };
+    for (k, dst) in win_vas.iter_mut().enumerate() {
+        let win_va = super::super::real::uma_window_va(k).filter(|&v| v != 0);
+        if win_va.is_none() && k < checked_windows {
+            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::WindowMissing, || super::super::va_checks::Detail {
+                console: u.window(k).0 as u64,
+                pc: first,
+                bytes: 0,
+                cover: super::super::va_checks::Cover::Window { k, buf: u.buffer_size(k) as u64, room: 0 },
+                list: this as usize,
+                label: super::super::va_checks::pso_label(pso),
+                cause: None,
+            });
+        }
+        *dst = win_va.unwrap_or(first);
+    }
     // a compute shader takes no more arguments from registers than it has (`inline_for`)
     let user_sgprs = if gfx { None } else { super::super::real::pso_user_sgprs_exact(pso) };
     let span = view_span();
@@ -236,7 +338,7 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
         "unified memory is full".to_string()
     };
     let mut wanted_views = SmallU64::<16>::new();
-    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, usize, bool, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, usize, bool, AbiRootBindPlan, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
         let shared_view_bound = match set_heap {
             Some(res) => {
                 if res.cacheable {
@@ -297,9 +399,11 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
                 (s.layout.clone(), s.args.clone())
             }
         });
-        Ok(Some((io_at, res_at, s.allocator, shared_view_bound, diag)))
+        let cache = if gfx { &mut s.pc_root_gfx } else { &mut s.pc_root_compute };
+        let root_plan = AbiRootBindPlan::plan_and_update(cache, rs_raw, win_vas);
+        Ok(Some((io_at, res_at, s.allocator, shared_view_bound, root_plan, diag)))
     };
-    let (io_at, res_at, allocator, shared_view_bound, diag) =
+    let (io_at, res_at, allocator, shared_view_bound, root_plan, diag) =
         match with(this, |s| run_locked(s, None, &mut wanted_views))? {
             Some(res) => res,
             None => {
@@ -318,7 +422,6 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
     for &va in wanted_views.as_slice() {
         super::super::view_want::want(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES);
     }
-    let abi_site = if gfx { super::super::va_checks::Site::AbiGfx } else { super::super::va_checks::Site::AbiCompute };
     let va = |p: usize| match super::super::real::uma_va_of(p) {
         Some(v) => v,
         None => {
@@ -334,35 +437,9 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
             first
         }
     };
-    let rs = (root != 0).then_some(root)
-        .or_else(|| super::super::real::pso_root_signature_exact(pso))
-        .or_else(|| super::super::real::abi_rs_cached().map(|p| p as usize))
-        .ok_or("no UCL ABI root signature")?;
-    let rs = rs as *mut c_void;
-    let rs = ID3D12RootSignature::from_raw_borrowed(&rs).ok_or("root signature")?.clone();
-    let mut views = [first; 6];
-    views[0] = va(io_at);
-    views[1] = va(res_at);
-    // (every window slot gets a buffer: direct DXIL compute reads all four, `with_mem_raw_loads`)
-    let checked_windows = if super::super::va_checks::on() { u.shader_windows().min(4) } else { 0 };
-    for k in 0..4 {
-        let win_va = super::super::real::uma_window_va(k).filter(|&v| v != 0);
-        if win_va.is_none() && k < checked_windows {
-            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::WindowMissing, || super::super::va_checks::Detail {
-                console: u.window(k).0 as u64,
-                pc: first,
-                bytes: 0,
-                cover: super::super::va_checks::Cover::Window { k, buf: u.buffer_size(k) as u64, room: 0 },
-                list: this as usize,
-                label: super::super::va_checks::pso_label(pso),
-                cause: None,
-            });
-        }
-        views[2 + k] = win_va.unwrap_or(first);
-    }
-    let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
+    let views = [va(io_at), va(res_at), win_vas[0], win_vas[1], win_vas[2], win_vas[3]];
     let b = Bound { rs, views, original, pso: pc, io: views[0], allocator };
-    set_abi_roots(list, &b, gfx);
+    set_abi_roots_planned(list, &b, gfx, root_plan);
     if root == 0 {
         super::super::real::bind_pipeline_exact(this, original, pso);
     }

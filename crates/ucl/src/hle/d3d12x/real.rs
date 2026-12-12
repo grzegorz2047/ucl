@@ -2855,6 +2855,7 @@ pub fn end_title(code: u32) -> ! {
             }
         }
         drain_gpu();
+        let _ = super::vram::drain_fixup_pool();
         crate::log::flush();
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
     }
@@ -3981,7 +3982,8 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     let _in_pc = super::pso_async::pc_call();
     // (not while a stop for a driver error is being handled: `watch`)
     super::watch::wait_while_held();
-    let submit_t0 = std::time::Instant::now();
+    let submit_span = super::barrier_stats::begin_submit_span();
+    let submit_t0 = submit_span.started();
     let mut preparation_stall = crate::stall::span(crate::stall::StallKind::SubmitPreparation);
     // (the dispatches title lists put off to the submit are recorded in the loop below, before
     // `prepare_title_submission`: the GPU-view tiles they ask for are mapped by its refresh)
@@ -4080,7 +4082,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     super::present::note_execute(this, &submitted);
     stop_if_device_removed();
     super::submit_cost::end(t_end.elapsed());
-    super::barrier_stats::note_submit_total(submit_t0.elapsed());
+    submit_span.finish();
     super::submit_cost::done(submit_t0);
 }
 

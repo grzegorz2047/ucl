@@ -1263,6 +1263,7 @@ pub(super) unsafe fn reclaim_under_pressure_scoped(
         (0, 0)
     };
     let allocators_freed = if scope.local || reclaim_non_local {
+        let _ = super::drain_fixup_pool();
         super::super::alloc_pool::trim_idle_aside(hard)
     } else {
         0

@@ -425,6 +425,7 @@ pub(super) unsafe fn make_scaled_args_buffer(
         emit_transition(list, &dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     let (rs_raw, pso_raw) = (rewrite.rs as *mut c_void, rewrite.pso as *mut c_void);
+    invalidate_pc_root_cache(this, false);
     list.SetComputeRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs_raw));
     list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
     for (slot, va) in rewrite.views {

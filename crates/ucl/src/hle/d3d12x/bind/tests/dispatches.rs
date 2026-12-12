@@ -840,3 +840,187 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         }
     }
 }
+
+#[test]
+fn set_abi_roots_caches_rs_and_uma_windows_and_invalidates_cleanly() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum RootCall {
+        ComputeRs(usize),
+        GraphicsRs(usize),
+        ComputeUav(u32, u64),
+        GraphicsUav(u32, u64),
+    }
+
+    #[repr(C)]
+    struct FakeRootList {
+        vt: *const usize,
+        calls: Mutex<Vec<RootCall>>,
+    }
+    #[repr(C)]
+    struct FakeCom {
+        vt: *const usize,
+    }
+    unsafe extern "system" fn noop_addref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn noop_release(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn set_cs_rs(this: *mut c_void, rs: *mut c_void) {
+        (*(this as *const FakeRootList)).calls.lock().unwrap().push(RootCall::ComputeRs(rs as usize));
+    }
+    unsafe extern "system" fn set_gfx_rs(this: *mut c_void, rs: *mut c_void) {
+        (*(this as *const FakeRootList)).calls.lock().unwrap().push(RootCall::GraphicsRs(rs as usize));
+    }
+    unsafe extern "system" fn set_cs_uav(this: *mut c_void, slot: u32, va: u64) {
+        (*(this as *const FakeRootList)).calls.lock().unwrap().push(RootCall::ComputeUav(slot, va));
+    }
+    unsafe extern "system" fn set_gfx_uav(this: *mut c_void, slot: u32, va: u64) {
+        (*(this as *const FakeRootList)).calls.lock().unwrap().push(RootCall::GraphicsUav(slot, va));
+    }
+
+    // Pure plan_and_update checks.
+    let mut cache = CachedPcRootState::default();
+    assert_eq!(AbiRootBindPlan::plan_and_update(&mut cache, 0x100, [10, 20, 30, 40]), AbiRootBindPlan::FULL);
+    assert_eq!(
+        AbiRootBindPlan::plan_and_update(&mut cache, 0x100, [10, 20, 30, 40]),
+        AbiRootBindPlan { bind_rs: false, window_mask: 0 }
+    );
+    assert_eq!(
+        AbiRootBindPlan::plan_and_update(&mut cache, 0x100, [10, 25, 30, 45]),
+        AbiRootBindPlan { bind_rs: false, window_mask: 0b1010 }
+    );
+    assert_eq!(AbiRootBindPlan::plan_and_update(&mut cache, 0x200, [10, 25, 30, 45]), AbiRootBindPlan::FULL);
+    cache = CachedPcRootState::default();
+    assert_eq!(AbiRootBindPlan::plan_and_update(&mut cache, 0x200, [10, 25, 30, 45]), AbiRootBindPlan::FULL);
+
+    // End-to-end set_abi_roots on a tracked FakeList verifying RS+UMA caching & all invalidations.
+    let mut com_vt = [0usize; 8];
+    com_vt[1] = noop_addref as usize;
+    com_vt[2] = noop_release as usize;
+    let fake_rs_a = Box::new(FakeCom { vt: com_vt.as_ptr() });
+    let fake_rs_b = Box::new(FakeCom { vt: com_vt.as_ptr() });
+    let fake_pso = Box::new(FakeCom { vt: com_vt.as_ptr() });
+
+    let mut vt = [0usize; 64];
+    vt[1] = noop_addref as usize;
+    vt[2] = noop_release as usize;
+    vt[29] = set_cs_rs as usize;
+    vt[30] = set_gfx_rs as usize;
+    vt[41] = set_cs_uav as usize;
+    vt[42] = set_gfx_uav as usize;
+
+    let fake = Box::new(FakeRootList { vt: vt.as_ptr(), calls: Mutex::new(Vec::new()) });
+    let this = &*fake as *const FakeRootList as *mut c_void;
+    let take_calls = || std::mem::take(&mut *fake.calls.lock().unwrap());
+
+    unsafe {
+        let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
+        let rs_a_raw = &*fake_rs_a as *const FakeCom as *mut c_void;
+        let rs_b_raw = &*fake_rs_b as *const FakeCom as *mut c_void;
+        let pso_raw = &*fake_pso as *const FakeCom as *mut c_void;
+        let make_bound = |rs_raw: *mut c_void, io: u64, wins: [u64; 4]| Bound {
+            rs: ID3D12RootSignature::from_raw(rs_raw),
+            views: [io, 0x2000, wins[0], wins[1], wins[2], wins[3]],
+            original: 0x9999,
+            pso: ID3D12PipelineState::from_raw(pso_raw),
+            io,
+            allocator: 0,
+        };
+
+        reset(this, 0xA000, 0);
+        let w1 = [0x3000, 0x4000, 0x5000, 0x6000];
+        let b1 = make_bound(rs_a_raw, 0x1000, w1);
+
+        // 1. First compute bind emits RS + all 6 UAVs.
+        set_abi_roots(list, &b1, false);
+        assert_eq!(
+            take_calls(),
+            vec![
+                RootCall::ComputeRs(rs_a_raw as usize),
+                RootCall::ComputeUav(0, 0x1000),
+                RootCall::ComputeUav(1, 0x2000),
+                RootCall::ComputeUav(2, 0x3000),
+                RootCall::ComputeUav(3, 0x4000),
+                RootCall::ComputeUav(4, 0x5000),
+                RootCall::ComputeUav(5, 0x6000),
+            ]
+        );
+
+        // 2. Second compute bind with same RS & UMA windows skips RS + views[2..6] (saves 5 COM calls).
+        let b2 = make_bound(rs_a_raw, 0x1100, w1);
+        set_abi_roots(list, &b2, false);
+        assert_eq!(
+            take_calls(),
+            vec![RootCall::ComputeUav(0, 0x1100), RootCall::ComputeUav(1, 0x2000)]
+        );
+
+        // 3. Graphics bind is tracked independently from compute bind.
+        set_abi_roots(list, &b2, true);
+        assert_eq!(
+            take_calls(),
+            vec![
+                RootCall::GraphicsRs(rs_a_raw as usize),
+                RootCall::GraphicsUav(0, 0x1100),
+                RootCall::GraphicsUav(1, 0x2000),
+                RootCall::GraphicsUav(2, 0x3000),
+                RootCall::GraphicsUav(3, 0x4000),
+                RootCall::GraphicsUav(4, 0x5000),
+                RootCall::GraphicsUav(5, 0x6000),
+            ]
+        );
+        set_abi_roots(list, &b2, true);
+        assert_eq!(
+            take_calls(),
+            vec![RootCall::GraphicsUav(0, 0x1100), RootCall::GraphicsUav(1, 0x2000)]
+        );
+
+        // 4. Changing only window slot 3 (index 1 in windows) skips RS and rebinds only slot 3.
+        let b_win = make_bound(rs_a_raw, 0x1200, [0x3000, 0x4444, 0x5000, 0x6000]);
+        set_abi_roots(list, &b_win, false);
+        assert_eq!(
+            take_calls(),
+            vec![
+                RootCall::ComputeUav(0, 0x1200),
+                RootCall::ComputeUav(1, 0x2000),
+                RootCall::ComputeUav(3, 0x4444),
+            ]
+        );
+
+        // 5. Switching PC root signature forces full RS + 6-view rebind on that pipeline only.
+        let b_other_rs = make_bound(rs_b_raw, 0x1300, w1);
+        set_abi_roots(list, &b_other_rs, false);
+        assert_eq!(take_calls().len(), 7);
+        // Graphics cache is still hot for rs_a!
+        set_abi_roots(list, &b2, true);
+        assert_eq!(take_calls().len(), 2);
+
+        // 6. Reset invalidates both compute and graphics PC root caches.
+        reset(this, 0xA000, 0);
+        set_abi_roots(list, &b2, false);
+        assert_eq!(take_calls().len(), 7);
+        set_abi_roots(list, &b2, true);
+        assert_eq!(take_calls().len(), 7);
+
+        // 7. ClearState invalidates both compute and graphics PC root caches.
+        clear_state(this, 0);
+        set_abi_roots(list, &b2, false);
+        assert_eq!(take_calls().len(), 7);
+        set_abi_roots(list, &b2, true);
+        assert_eq!(take_calls().len(), 7);
+
+        // 8. Non-ABI root signature / helper pass invalidation via invalidate_pc_root_cache.
+        invalidate_pc_root_cache(this, false);
+        set_abi_roots(list, &b2, false);
+        assert_eq!(take_calls().len(), 7, "compute cache must be invalidated");
+        set_abi_roots(list, &b2, true);
+        assert_eq!(take_calls().len(), 2, "graphics cache must stay hot");
+
+        invalidate_pc_root_cache_both(this);
+        set_abi_roots(list, &b2, true);
+        assert_eq!(take_calls().len(), 7, "both caches invalidated");
+
+        // 9. Prevent fake COM pointers from calling Drop on real Release semantics (noop_release is safe).
+        drop(b1);
+        drop(b2);
+        drop(b_win);
+        drop(b_other_rs);
+        remove_state_for_test(this);
+    }
+}

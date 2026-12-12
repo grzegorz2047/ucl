@@ -75,7 +75,10 @@ unsafe fn list_type(list: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
 /// The type of a list UCL keeps state for (`on_create`), without a call to the list; None for
 /// any other
 pub(super) fn tracked_list_type(list: *mut c_void) -> Option<D3D12_COMMAND_LIST_TYPE> {
-    LISTS.lock().unwrap().as_ref()?.get(&(list as usize))?.list_type
+    if list.is_null() {
+        return None;
+    }
+    LISTS.tracked_type(list as usize)
 }
 
 /// A compute pipeline (a built one) on `list`, past the hook of a title's SetPipelineState.
@@ -201,7 +204,7 @@ pub(super) unsafe fn predicate_armed(list: *mut c_void) -> bool {
     if !PREDICATION_USED.load(Ordering::Acquire) || list.is_null() {
         return false;
     }
-    LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).is_some_and(|s| s.predication.is_some())
+    LISTS.with_if_present(list as usize, |s| s.predication.is_some()).unwrap_or(false)
 }
 
 fn warn(counter: &AtomicU64, what: &str, why: std::fmt::Arguments) {
@@ -209,6 +212,9 @@ fn warn(counter: &AtomicU64, what: &str, why: std::fmt::Arguments) {
         crate::xlog_warn!("D3D12.X: {what}: {why} – not done");
     }
 }
+
+pub(crate) mod enhanced_barriers;
+use enhanced_barriers::NativeBarrierCache;
 
 mod list_state;
 use list_state::*;

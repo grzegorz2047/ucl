@@ -7,7 +7,7 @@
 //! where `CheckFeatureSupport` returns `E_INVALIDARG` or `QueryInterface` returns `E_NOINTERFACE`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -362,6 +362,7 @@ pub unsafe fn register_trim_callback(dev: &ID3D12Device) -> Option<TrimRegistrat
 static PRIMARY_CAPS: OnceLock<AgilityCapabilities> = OnceLock::new();
 static PRIMARY_TRIM_REG: OnceLock<TrimRegistration> = OnceLock::new();
 static CACHED_TIGHT_ALIGNMENT_TIER: AtomicU32 = AtomicU32::new(0);
+static CACHED_ENHANCED_BARRIERS: AtomicBool = AtomicBool::new(false);
 
 /// Parse a default-on boolean environment override (`"0"`, `"false"`, or `"off"` disables).
 pub fn parse_env_default_on(raw: Option<&str>) -> bool {
@@ -400,6 +401,7 @@ pub fn init_for_device(dev: &ID3D12Device) -> AgilityCapabilities {
     *PRIMARY_CAPS.get_or_init(|| {
         let mut caps = probe_device(dev);
         CACHED_TIGHT_ALIGNMENT_TIER.store(caps.tight_alignment_tier, Ordering::Release);
+        CACHED_ENHANCED_BARRIERS.store(caps.enhanced_barriers, Ordering::Release);
         if caps.trim_callback_supported && trim_callback_enabled() {
             // Arm `ucl-local-reclaim` BEFORE registering so its auto-reset Event and device handle
             // are already live if WDDM invokes the callback immediately.
@@ -435,6 +437,12 @@ pub fn cached_capabilities() -> Option<AgilityCapabilities> {
 #[inline]
 pub fn tight_alignment_tier() -> u32 {
     CACHED_TIGHT_ALIGNMENT_TIER.load(Ordering::Acquire)
+}
+
+/// Cached `D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported` of the primary device.
+#[inline]
+pub fn enhanced_barriers_supported() -> bool {
+    CACHED_ENHANCED_BARRIERS.load(Ordering::Acquire)
 }
 
 // ---------------------------------------------------------------------------

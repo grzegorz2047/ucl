@@ -410,8 +410,14 @@ unsafe fn emit_commands(
                     clear_uav_dirty(this);
                 }
             }
-            Cmd::ComputeRs(r) => list.SetComputeRootSignature(rs(*r).as_ref()),
-            Cmd::GraphicsRs(r) => list.SetGraphicsRootSignature(rs(*r).as_ref()),
+            Cmd::ComputeRs(r) => {
+                invalidate_pc_root_cache(this, false);
+                list.SetComputeRootSignature(rs(*r).as_ref());
+            }
+            Cmd::GraphicsRs(r) => {
+                invalidate_pc_root_cache(this, true);
+                list.SetGraphicsRootSignature(rs(*r).as_ref());
+            }
             Cmd::Pso(p) => {
                 let p = *p as *mut c_void;
                 list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&p));
