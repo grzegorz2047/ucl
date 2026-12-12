@@ -896,6 +896,20 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_for(this: *mut c_voi
     reclaim_under_pressure(dev, dev.as_raw() as usize);
 }
 
+/// Rate-limited soft-budget refusal reclaim entry point for external callers (`device_x`,
+/// `small_tex`). Returns `true` when one reclaim pass ran, or `false` when suppressed or `this`
+/// is null. Genuine `E_OUTOFMEMORY` failures must still call [`reclaim_under_pressure_for`].
+pub(in crate::hle::d3d12x) unsafe fn reclaim_for_soft_budget_refusal_for(
+    this: *mut c_void,
+    need_bytes: u64,
+) -> bool {
+    let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else { return false };
+    matches!(
+        reclaim_for_soft_budget_refusal(dev, dev.as_raw() as usize, need_bytes),
+        SoftReclaimOutcome::Ran { .. }
+    )
+}
+
 /// Gentle idle-page / periodic-reclaim window when adapter local usage exceeds `UCL_LOCAL_BUDGET`
 /// (`local_over_budget_active`) BEFORE crossing OS `local.Budget` (`hard_reclaim_active`).
 pub(super) const SOFT_OVER_BUDGET_IDLE: std::time::Duration = std::time::Duration::from_millis(500);

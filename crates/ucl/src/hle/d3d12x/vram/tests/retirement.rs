@@ -1961,4 +1961,10 @@ fn soft_budget_reclaim_telemetry_separates_soft_suppressed_from_oom_recovery() {
         matches!(after_oom, SoftReclaimOutcome::Ran { .. }),
         "reclaim_under_pressure advancing backoff_reset_epoch must re-open soft gate"
     );
+
+    // Verify external wrapper returns false on null device, true on first pass for the real
+    // device raw pointer, and false when immediately suppressed on the same device.
+    assert!(!unsafe { reclaim_for_soft_budget_refusal_for(std::ptr::null_mut(), 4 << 20) });
+    assert!(unsafe { reclaim_for_soft_budget_refusal_for(dev.as_raw(), 4 << 20) });
+    assert!(!unsafe { reclaim_for_soft_budget_refusal_for(dev.as_raw(), 4 << 20) });
 }

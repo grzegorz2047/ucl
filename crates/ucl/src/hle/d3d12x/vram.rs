@@ -208,7 +208,8 @@ mod retirement;
 use retirement::*;
 pub(super) use retirement::{
     BeforeExecuteTiming, begin_before_execute_timing, take_before_execute_timing, forget_queue,
-    reclaim_under_pressure_for, before_execute, before_execute_for_upload,
+    reclaim_for_soft_budget_refusal_for, reclaim_under_pressure_for, before_execute,
+    before_execute_for_upload,
 };
 
 static PLACED_TEXTURES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
