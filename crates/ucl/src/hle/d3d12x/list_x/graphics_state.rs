@@ -84,9 +84,9 @@ pub(in crate::hle::d3d12x) fn note_dropped_draw(list: *mut c_void) {
     if list.is_null() || ACTIVE_OCCLUSION_LISTS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+    LISTS.with_if_present(list as usize, |s| {
         s.occlusion.mark_dropped_draw();
-    }
+    });
 }
 
 /// Recorded `OMSetRenderTargets` state for `KickoffX` restoration and `UCL_TRACE_FRAME`.
@@ -257,6 +257,110 @@ pub(super) enum NativeDepthBiasCache {
     Tearoff,
 }
 
+/// D3D12 maximum vertex buffer input slots (`D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`).
+pub(super) const MAX_VB_SLOTS: usize = 32;
+
+/// Flat stack-stored vertex buffer bindings (`[Option<...>; 32]`) replacing `BTreeMap` in
+/// [`Bindings`] to eliminate heap allocations on every `IASetVertexBuffers` call and `Bindings::clone`.
+#[derive(Clone)]
+pub(super) struct VertexBufferSlots {
+    views: [Option<D3D12_VERTEX_BUFFER_VIEW>; MAX_VB_SLOTS],
+    titles: [Option<(u64, u32, u32)>; MAX_VB_SLOTS],
+    /// Bitmask of populated slots in `0..32` for O(1) empty checks and ascending iteration.
+    mask: u32,
+}
+
+impl Default for VertexBufferSlots {
+    fn default() -> Self {
+        Self {
+            views: [None; MAX_VB_SLOTS],
+            titles: [None; MAX_VB_SLOTS],
+            mask: 0,
+        }
+    }
+}
+
+impl VertexBufferSlots {
+    #[inline]
+    pub(super) fn set(&mut self, slot: u32, view: D3D12_VERTEX_BUFFER_VIEW, title: (u64, u32, u32)) {
+        if let Some(idx) = (slot as usize).checked_sub(0).filter(|&i| i < MAX_VB_SLOTS) {
+            self.views[idx] = Some(view);
+            self.titles[idx] = Some(title);
+            self.mask |= 1u32 << idx;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn get_view(&self, slot: u32) -> Option<D3D12_VERTEX_BUFFER_VIEW> {
+        let idx = slot as usize;
+        if idx < MAX_VB_SLOTS { self.views[idx] } else { None }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn get_title(&self, slot: u32) -> Option<(u64, u32, u32)> {
+        let idx = slot as usize;
+        if idx < MAX_VB_SLOTS { self.titles[idx] } else { None }
+    }
+
+    #[inline]
+    pub(super) fn first_title(&self) -> Option<(u32, (u64, u32, u32))> {
+        if self.mask == 0 {
+            return None;
+        }
+        let slot = self.mask.trailing_zeros();
+        self.titles[slot as usize].map(|t| (slot, t))
+    }
+
+    #[inline]
+    pub(super) fn iter_views(&self) -> impl Iterator<Item = (u32, &D3D12_VERTEX_BUFFER_VIEW)> {
+        let mut bits = self.mask;
+        std::iter::from_fn(move || {
+            while bits != 0 {
+                let slot = bits.trailing_zeros();
+                bits &= bits - 1;
+                if let Some(v) = self.views[slot as usize].as_ref() {
+                    return Some((slot, v));
+                }
+            }
+            None
+        })
+    }
+
+    #[inline]
+    pub(super) fn iter_titles(&self) -> impl Iterator<Item = (u32, (u64, u32, u32))> + '_ {
+        let mut bits = self.mask;
+        std::iter::from_fn(move || {
+            while bits != 0 {
+                let slot = bits.trailing_zeros();
+                bits &= bits - 1;
+                if let Some(t) = self.titles[slot as usize] {
+                    return Some((slot, t));
+                }
+            }
+            None
+        })
+    }
+
+    #[inline]
+    pub(super) fn iter_titles_and_views(
+        &self,
+    ) -> impl Iterator<Item = (u32, (u64, u32, u32), Option<D3D12_VERTEX_BUFFER_VIEW>)> + '_ {
+        let mut bits = self.mask;
+        std::iter::from_fn(move || {
+            while bits != 0 {
+                let slot = bits.trailing_zeros();
+                bits &= bits - 1;
+                if let Some(t) = self.titles[slot as usize] {
+                    return Some((slot, t, self.views[slot as usize]));
+                }
+            }
+            None
+        })
+    }
+}
+
 /// What console code set on a list that a PC Reset clears: `KickoffX` closes, submits and
 /// resets the PC list mid-recording, and on the console a kickoff leaves the list's state as it
 /// was – so it is set again (descriptor heaps above all: translated shaders index the bound
@@ -274,10 +378,8 @@ pub(super) struct Bindings {
     pub(super) stencil: Option<u32>,
     /// Bitmask (`DEDUP_*`) of fixed-function states whose cached values match the live PC list.
     pub(super) fixed_dedup_valid: u8,
-    pub(super) vertex_buffers: std::collections::BTreeMap<u32, D3D12_VERTEX_BUFFER_VIEW>,
+    pub(super) vertex_buffers: VertexBufferSlots,
     pub(super) render_targets: Option<RenderTargets>,
-    /// slot → the title's (address, bytes, stride) of the vertex buffer (`UCL_TRACE_FRAME`)
-    pub(super) vertex_titles: std::collections::BTreeMap<u32, (u64, u32, u32)>,
     /// the title's (address, bytes, format) of the index buffer (`UCL_TRACE_FRAME`)
     pub(super) index_title: Option<(u64, u32, i32)>,
     /// the title set the console's rect list topology
@@ -288,9 +390,12 @@ pub(super) struct Bindings {
 
 /// Whether `list` draws rect lists now, and the title's vertex buffers (slot, (address, bytes, stride)).
 pub(in crate::hle::d3d12x) fn rect_list_state(list: *mut c_void) -> Option<Vec<(u32, (u64, u32, u32), Option<D3D12_VERTEX_BUFFER_VIEW>)>> {
-    let g = LISTS.lock().unwrap();
-    let b = &g.as_ref()?.get(&(list as usize))?.bindings;
-    b.rect_list.then(|| b.vertex_titles.iter().map(|(&k, &v)| (k, v, b.vertex_buffers.get(&k).copied())).collect())
+    LISTS
+        .with_if_present(list as usize, |s| {
+            let b = &s.bindings;
+            b.rect_list.then(|| b.vertex_buffers.iter_titles_and_views().collect())
+        })
+        .flatten()
 }
 
 /// `UCL_TRACE_FRAME`: the fixed-function state a list last set (topology, first viewport and
@@ -330,7 +435,7 @@ pub(in crate::hle::d3d12x) fn state_summary(list: *mut c_void) -> String {
 pub(in crate::hle::d3d12x) unsafe fn geometry_summary(list: *mut c_void, draw: (bool, u32, u32, u32, i32)) -> String {
     let (vbs, ib) = {
         let mut out = (Vec::new(), None);
-        with_bindings(list, |b| out = (b.vertex_titles.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(), b.index_title));
+        with_bindings(list, |b| out = (b.vertex_buffers.iter_titles().collect::<Vec<_>>(), b.index_title));
         out
     };
     let words = |a: u64, n: usize| -> Option<Vec<u32>> {
@@ -406,7 +511,7 @@ pub(in crate::hle::d3d12x) unsafe fn dump_pending_geometry() {
 
 fn vbs_first(list: *mut c_void) -> Option<(u32, (u64, u32, u32))> {
     let mut first = None;
-    with_bindings(list, |b| first = b.vertex_titles.iter().next().map(|(&k, &v)| (k, v)));
+    with_bindings(list, |b| first = b.vertex_buffers.first_title());
     first
 }
 
@@ -428,8 +533,7 @@ pub(in crate::hle::d3d12x) fn watch_dsv(dsv: usize) {
 }
 
 pub(super) fn with_bindings(list: *mut c_void, f: impl FnOnce(&mut Bindings)) {
-    let mut g = LISTS.lock().unwrap();
-    f(&mut g.get_or_insert_with(HashMap::new).entry(list as usize).or_default().bindings);
+    LISTS.with(list as usize, |s| f(&mut s.bindings));
 }
 
 /// (tests) The view heaps UCL counts as bound on `list`; forgetting the list with `forget`.
@@ -438,7 +542,7 @@ pub(in crate::hle::d3d12x) fn bound_heaps(list: *mut c_void, forget: bool) -> Ve
     let mut heaps = Vec::new();
     with_bindings(list, |b| heaps = b.heaps.clone());
     if forget {
-        LISTS.lock().unwrap().as_mut().map(|m| m.remove(&(list as usize)));
+        drop(LISTS.remove(list as usize));
     }
     heaps
 }
@@ -915,7 +1019,7 @@ pub(in crate::hle::d3d12x) unsafe fn note_render_targets(this: *mut c_void, n: u
 /// The render target views bound on `list` (each one of a single descriptor range too).
 pub(in crate::hle::d3d12x) unsafe fn bound_render_targets(list: *mut c_void) -> Vec<usize> {
     static INC: AtomicU32 = AtomicU32::new(0);
-    let Some(rt) = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).and_then(|s| s.bindings.render_targets.clone()) else {
+    let Some(rt) = LISTS.with_if_present(list as usize, |s| s.bindings.render_targets.clone()).flatten() else {
         return Vec::new();
     };
     if rt.single == 0 || rt.num_targets <= 1 {
@@ -957,7 +1061,7 @@ pub(super) unsafe fn restore_bindings(this: *mut c_void, b: &Bindings, ty: D3D12
     if let Some(r) = b.stencil {
         pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_OM_SET_STENCIL_REF)(this, r);
     }
-    for (&slot, v) in &b.vertex_buffers {
+    for (slot, v) in b.vertex_buffers.iter_views() {
         pc::<unsafe extern "system" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(this, PC_IA_SET_VERTEX_BUFFERS)(this, slot, 1, v);
     }
     if let Some(rt) = &b.render_targets {
@@ -1009,11 +1113,8 @@ pub(super) unsafe fn try_native_depth_bias(list: *mut c_void, bias: DepthBias) -
     }
     let key = list as usize;
     let cached = LISTS
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&key))
-        .map_or(NativeDepthBiasCache::Unprobed, |s| s.native_depth_bias_cache);
+        .with_if_present(key, |s| s.native_depth_bias_cache)
+        .unwrap_or(NativeDepthBiasCache::Unprobed);
     type SetDepthBiasFn = unsafe extern "system" fn(*mut c_void, f32, f32, f32);
     match cached {
         NativeDepthBiasCache::DirectSlot { vtable, set_depth_bias } => {
@@ -1023,12 +1124,12 @@ pub(super) unsafe fn try_native_depth_bias(list: *mut c_void, bias: DepthBias) -
             } else {
                 let refreshed = native_depth_bias_slot(list);
                 if refreshed != 0 {
-                    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                    LISTS.with_if_present(key, |s| {
                         s.native_depth_bias_cache = NativeDepthBiasCache::DirectSlot {
                             vtable: cur_vt,
                             set_depth_bias: refreshed,
                         };
-                    }
+                    });
                 }
                 refreshed
             };
@@ -1055,9 +1156,9 @@ pub(super) unsafe fn try_native_depth_bias(list: *mut c_void, bias: DepthBias) -
         return false;
     };
     let Ok(cl9) = cl.cast::<ID3D12GraphicsCommandList9>() else {
-        if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+        LISTS.with_if_present(key, |s| {
             s.native_depth_bias_cache = NativeDepthBiasCache::Unsupported;
-        }
+        });
         return false;
     };
     let next_cache = if cl9.as_raw() == list {
@@ -1081,9 +1182,9 @@ pub(super) unsafe fn try_native_depth_bias(list: *mut c_void, bias: DepthBias) -
         }
     }
     drop(cl9);
-    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+    LISTS.with_if_present(key, |s| {
         s.native_depth_bias_cache = next_cache;
-    }
+    });
     true
 }
 
@@ -1092,9 +1193,7 @@ pub(super) unsafe fn try_native_depth_bias(list: *mut c_void, bias: DepthBias) -
 /// depth bias.
 pub(in crate::hle::d3d12x) unsafe fn on_set_pipeline_state(list: *mut c_void, pso: usize) {
     let key = list as usize;
-    let sync_target = {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+    let sync_target = LISTS.with(key, |s| {
         // UCL-owned exact binds bypass this hook, so every call here is title-visible.
         s.bound_pso = pso;
         let effective = s.bound_pso;
@@ -1124,16 +1223,16 @@ pub(in crate::hle::d3d12x) unsafe fn on_set_pipeline_state(list: *mut c_void, ps
             }
             None
         }
-    };
+    });
     if let Some((target, has_override)) = sync_target {
         if try_native_depth_bias(list, target) {
-            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+            LISTS.with_if_present(key, |s| {
                 s.native_bias = target;
-            }
+            });
         } else if has_override {
-            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+            LISTS.with_if_present(key, |s| {
                 s.pso_dirty = true;
-            }
+            });
             DEPTH_BIAS_USED.store(true, Ordering::Release);
         }
     }
@@ -1142,9 +1241,8 @@ pub(in crate::hle::d3d12x) unsafe fn on_set_pipeline_state(list: *mut c_void, ps
 /// Track `ClearState` on a command list: resets dynamic state and binds `pso`.
 pub(in crate::hle::d3d12x) unsafe fn on_clear_state(list: *mut c_void, pso: usize) {
     let key = list as usize;
-    let is_bundle = {
-        let mut g = LISTS.lock().unwrap();
-        if let Some(s) = g.get_or_insert_with(HashMap::new).get_mut(&key) {
+    let is_bundle = LISTS
+        .with_if_present(key, |s| {
             s.bound_pso = pso;
             s.depth_bias = None;
             s.native_bias = DepthBias::ZERO;
@@ -1155,16 +1253,14 @@ pub(in crate::hle::d3d12x) unsafe fn on_clear_state(list: *mut c_void, pso: usiz
             s.predication = None;
             s.bindings = Bindings::default();
             s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE)
-        } else {
-            false
-        }
-    };
+        })
+        .unwrap_or(false);
     if !is_bundle && pso != 0 {
         if let Some((true, static_bias)) = device_x::base_depth_bias_info(pso) {
             if !static_bias.is_zero() && try_native_depth_bias(list, static_bias) {
-                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                LISTS.with_if_present(key, |s| {
                     s.native_bias = static_bias;
-                }
+                });
             }
         }
     }
@@ -1180,9 +1276,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn set_depth_bounds_x(this: *m
 
 pub(in crate::hle::d3d12x) unsafe fn apply_depth_bounds(this: *mut c_void, min: f32, max: f32) {
     let new_bits = (min.to_bits(), max.to_bits());
-    let redundant = {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
+    let redundant = LISTS.with(this as usize, |s| {
         let hit = (s.bindings.fixed_dedup_valid & DEDUP_DEPTH_BOUNDS) != 0
             && s.depth_bounds.is_some_and(|(a, b)| (a.to_bits(), b.to_bits()) == new_bits);
         if !hit {
@@ -1190,7 +1284,7 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bounds(this: *mut c_void, min: 
             s.bindings.fixed_dedup_valid |= DEDUP_DEPTH_BOUNDS;
         }
         hit
-    };
+    });
     if redundant {
         return;
     }
@@ -1204,12 +1298,9 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_x(this: *mut c_voi
 
 /// Return `list`'s dedicated 256-byte predication buffer, creating it lazily in `COMMON` state.
 unsafe fn predication_buffer(list: *mut c_void) -> Option<usize> {
-    if let Some(p) = LISTS.lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&(list as usize)))
-        .and_then(|s| s.pred_buf.as_ref())
-        .map(|r| r.as_raw() as usize)
+    if let Some(p) = LISTS
+        .with_if_present(list as usize, |s| s.pred_buf.as_ref().map(|r| r.as_raw() as usize))
+        .flatten()
     {
         return Some(p);
     }
@@ -1229,9 +1320,9 @@ unsafe fn predication_buffer(list: *mut c_void) -> Option<usize> {
     let mut buf: Option<ID3D12Resource> = None;
     dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf).ok()?;
     let buf = buf?;
-    let (raw, extra) = {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.get_or_insert_with(HashMap::new).entry(list as usize).or_default();
+    let mut buf_opt = Some(buf);
+    let (raw, extra) = LISTS.with(list as usize, |s| {
+        let buf = buf_opt.take().unwrap();
         if let Some(existing) = s.pred_buf.as_ref() {
             (existing.as_raw() as usize, Some(buf))
         } else {
@@ -1239,7 +1330,7 @@ unsafe fn predication_buffer(list: *mut c_void) -> Option<usize> {
             s.pred_buf = Some(buf);
             (raw, None)
         }
-    };
+    });
     drop(extra);
     Some(raw)
 }
@@ -1252,22 +1343,20 @@ pub(in crate::hle::d3d12x) unsafe fn close_castable_direct_primaries(list: *mut 
     if list.is_null() || !super::super::vram::any_castable_alias() {
         return;
     }
-    if list_type(list) != D3D12_COMMAND_LIST_TYPE_DIRECT {
+    if tracked_list_type(list).unwrap_or_else(|| list_type(list)) != D3D12_COMMAND_LIST_TYPE_DIRECT {
         return;
     }
-    let to_common = {
-        let mut g = LISTS.lock().unwrap();
-        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else {
-            return;
-        };
+    let Some(to_common) = LISTS.with_if_present(list as usize, |s| {
         if s.castable_transitions.is_empty() {
-            return;
+            return Vec::new();
         }
         super::super::vram::finalize_castable_direct_close(
             &mut s.castable_state,
             &s.castable_pending_splits,
             &mut s.castable_transitions,
         )
+    }) else {
+        return;
     };
     if to_common.is_empty() {
         return;
@@ -1298,18 +1387,16 @@ pub(in crate::hle::d3d12x) unsafe fn before_close(list: *mut c_void) {
     if !PREDICATION_USED.load(Ordering::Acquire) {
         return;
     }
-    let pb = {
-        let mut g = LISTS.lock().unwrap();
-        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else {
-            return;
-        };
-        if s.pred_in_state {
-            s.pred_in_state = false;
-            s.pred_buf.as_ref().map(|r| r.as_raw() as usize)
-        } else {
-            None
-        }
-    };
+    let pb = LISTS
+        .with_if_present(list as usize, |s| {
+            if s.pred_in_state {
+                s.pred_in_state = false;
+                s.pred_buf.as_ref().map(|r| r.as_raw() as usize)
+            } else {
+                None
+            }
+        })
+        .flatten();
     if let Some(pb) = pb {
         transition(list, pb, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COMMON);
     }
@@ -1324,9 +1411,7 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
     }
     super::super::bind::invalidate_caches_if_present(list);
     let clear_predication = PREDICATION_USED.load(Ordering::Acquire);
-    let old_generations = {
-        let mut g = LISTS.lock().unwrap();
-        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return };
+    let Some(old_generations) = LISTS.with_if_present(list as usize, |s| {
         s.poisoned = false;
         s.depth_bounds = None;
         s.bindings = Bindings::default();
@@ -1335,6 +1420,8 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
             s.pred_in_state = false;
         }
         s.take_native_generations()
+    }) else {
+        return;
     };
     crate::hle::thread_priority::boost_title_record_thread();
     drop(old_generations);
@@ -1345,11 +1432,9 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
 pub(super) unsafe fn apply_predication_copy(this: *mut c_void, uma_buf: usize, off: u64, pb: usize, op: D3D12_PREDICATION_OP) {
     type F = unsafe extern "system" fn(*mut c_void, usize, u64, D3D12_PREDICATION_OP);
     let f = pc::<F>(this, PC_SET_PREDICATION);
-    let (was_active, was_in_state) = LISTS.lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&(this as usize)))
-        .map_or((false, false), |s| (s.predication.is_some(), s.pred_in_state));
+    let (was_active, was_in_state) = LISTS
+        .with_if_present(this as usize, |s| (s.predication.is_some(), s.pred_in_state))
+        .unwrap_or((false, false));
     // Disarm any active predicate before copying the new predicate value so a failing predicate
     // does not suppress `CopyBufferRegion` when switching directly between buffers.
     if was_active {
@@ -1363,10 +1448,10 @@ pub(super) unsafe fn apply_predication_copy(this: *mut c_void, uma_buf: usize, o
     transition(this, pb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
     f(this, pb, 0, op);
     PREDICATION_USED.store(true, Ordering::Release);
-    if let Some(s) = LISTS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(&(this as usize)) {
+    LISTS.with_if_present(this as usize, |s| {
         s.predication = Some(op);
         s.pred_in_state = true;
-    }
+    });
 }
 
 /// command list #85 SetPredicationBufferX({ u64 address; u32 operation }*)
@@ -1384,9 +1469,8 @@ pub unsafe extern "system" fn set_predication_buffer_x(this: *mut c_void, desc: 
     if desc.is_null() {
         let f = pc::<F>(this, PC_SET_PREDICATION);
         f(this, 0, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-        let pb = {
-            let mut g = LISTS.lock().unwrap();
-            g.as_mut().and_then(|m| m.get_mut(&(this as usize))).and_then(|s| {
+        let pb = LISTS
+            .with_if_present(this as usize, |s| {
                 s.predication = None;
                 if s.pred_in_state {
                     s.pred_in_state = false;
@@ -1395,7 +1479,7 @@ pub unsafe extern "system" fn set_predication_buffer_x(this: *mut c_void, desc: 
                     None
                 }
             })
-        };
+            .flatten();
         if let Some(pb) = pb {
             transition(this, pb, D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COMMON);
         }
@@ -1431,12 +1515,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn set_depth_bias_x(this: *mut
         depth_bias_clamp,
         slope_scaled_depth_bias,
         |tracked_pso| {
-            let is_bundle = LISTS
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|m| m.get(&(this as usize)))
-                .is_some_and(|s| s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE));
+            let is_bundle = tracked_list_type(this) == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE);
             if is_bundle {
                 false
             } else if tracked_pso != 0 {
@@ -1466,11 +1545,9 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_b
     let bias = DepthBias::new(clean(depth_bias), clean(depth_bias_clamp), clean(slope_scaled_depth_bias));
     let key = this as usize;
 
-    let (bound_pso, is_bundle) = {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+    let (bound_pso, is_bundle) = LISTS.with(key, |s| {
         (s.bound_pso, s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE))
-    };
+    });
 
     let can_native = if is_bundle {
         false
@@ -1482,15 +1559,13 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_b
 
     if can_native {
         let target = if bias.is_zero() { DepthBias::ZERO } else { bias };
-        let (need_restore_base, need_native_call) = {
-            let mut g = LISTS.lock().unwrap();
-            let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+        let (need_restore_base, need_native_call) = LISTS.with(key, |s| {
             s.depth_bias = if bias.is_zero() { None } else { Some(bias) };
             s.pso_dirty = false;
             let restore = s.using_fallback_pso && s.bound_pso != 0;
             s.using_fallback_pso = false;
             (if restore { Some(s.bound_pso) } else { None }, target != s.native_bias)
-        };
+        });
         if let Some(base) = need_restore_base {
             let resolved = resolve_and_record_pipeline(this as usize, base);
             pc::<unsafe extern "system" fn(*mut c_void, usize)>(this, PC_SET_PIPELINE_STATE)(this, resolved);
@@ -1499,24 +1574,22 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_b
             return;
         }
         if try_native_depth_bias(this, target) {
-            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+            LISTS.with_if_present(key, |s| {
                 s.native_bias = target;
-            }
+            });
             return;
         }
         // ID3D12GraphicsCommandList9 unavailable: fall through to patched-PSO fallback.
         if !bias.is_zero() {
-            if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+            LISTS.with_if_present(key, |s| {
                 s.pso_dirty = true;
-            }
+            });
             DEPTH_BIAS_USED.store(true, Ordering::Release);
         }
         return;
     }
 
-    let restore = {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+    let restore = LISTS.with(key, |s| {
         if bias.is_zero() {
             let was_active = s.depth_bias.take().is_some();
             let was_fallback = std::mem::take(&mut s.using_fallback_pso);
@@ -1534,7 +1607,7 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_b
             }
             None
         }
-    };
+    });
     if let Some(base) = restore {
         let resolved = resolve_and_record_pipeline(this as usize, base);
         pc::<unsafe extern "system" fn(*mut c_void, usize)>(this, PC_SET_PIPELINE_STATE)(this, resolved);
@@ -1546,16 +1619,17 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
     if !DEPTH_BIAS_USED.load(Ordering::Acquire) {
         return;
     }
-    let (bound_pso, bias) = {
-        let mut g = LISTS.lock().unwrap();
-        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else {
-            return;
-        };
-        if !s.pso_dirty {
-            return;
-        }
-        s.pso_dirty = false;
-        (s.bound_pso, s.depth_bias)
+    let Some((bound_pso, bias)) = LISTS
+        .with_if_present(list as usize, |s| {
+            if !s.pso_dirty {
+                return None;
+            }
+            s.pso_dirty = false;
+            Some((s.bound_pso, s.depth_bias))
+        })
+        .flatten()
+    else {
+        return;
     };
     if bound_pso == 0 {
         return;
@@ -1578,9 +1652,9 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
     };
     let resolved = resolve_and_record_pipeline(list as usize, target);
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
-    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+    LISTS.with_if_present(list as usize, |s| {
         s.using_fallback_pso = is_fallback;
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1603,13 +1677,7 @@ pub(super) type QueryFn = unsafe extern "system" fn(*mut c_void, usize, D3D12_QU
 pub(in crate::hle::d3d12x) unsafe extern "system" fn begin_query_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, index: u32) {
     static N: AtomicU64 = AtomicU64::new(0);
     if is_occlusion(ty) {
-        let outer = LISTS.lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .entry(this as usize)
-            .or_default()
-            .occlusion
-            .begin((heap, index), ty);
+        let outer = LISTS.with(this as usize, |s| s.occlusion.begin((heap, index), ty));
         if let Some(((h, i), oty)) = outer {
             if once(&N, 1) {
                 crate::xlog_info!("D3D12.X: nested occlusion query – the outer one ends there and reports visible, the inner one counts");
@@ -1626,13 +1694,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn begin_query_x(this: *mut c_
 /// command list #29 EndQuery(heap, type, index) (PC #53)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn end_query_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, index: u32) {
     if is_occlusion(ty) {
-        let (forward, force_visible) = LISTS.lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .entry(this as usize)
-            .or_default()
-            .occlusion
-            .end((heap, index));
+        let (forward, force_visible) = LISTS.with(this as usize, |s| s.occlusion.end((heap, index)));
         if force_visible {
             let v = if ty == D3D12_QUERY_TYPE_BINARY_OCCLUSION { 1 } else { VISIBLE_SAMPLES };
             VISIBLE.lock().unwrap().get_or_insert_with(HashMap::new).insert((heap, index), v);

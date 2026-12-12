@@ -489,10 +489,11 @@ pub(in crate::hle::d3d12x) unsafe fn sync_title_buffers(list: *mut c_void, index
     if MIRROR_BYTES.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let (vbs, ib) = {
-        let g = LISTS.lock().unwrap();
-        let Some(b) = g.as_ref().and_then(|m| m.get(&(list as usize))).map(|s| &s.bindings) else { return };
-        (b.vertex_titles.values().copied().collect::<Vec<_>>(), b.index_title)
+    let Some((vbs, ib)) = LISTS.with_if_present(list as usize, |s| {
+        let b = &s.bindings;
+        (b.vertex_buffers.iter_titles().map(|(_, t)| t).collect::<Vec<_>>(), b.index_title)
+    }) else {
+        return;
     };
     let mirrors: Vec<Option<usize>> = {
         let mut v: Vec<Option<usize>> = vbs.iter().map(|&(va, bytes, _)| mirrored(va, bytes as usize)).collect();
@@ -760,74 +761,103 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn set_descriptor_heaps_x(this
 
 pub(super) const PC_IA_SET_VERTEX_BUFFERS: usize = 44;
 
+pub(super) const INLINE_VB_CALL: usize = 16;
+
 /// command list #48 IASetVertexBuffers(start slot, count, views) (PC #44): the addresses are
-/// the title's (its memory: the GPU address of that memory for the PC)
+/// the title's (its memory: the GPU address of that memory for the PC).
+///
+/// Uses stack-allocated `[_; 16]` buffers for the common `n <= 16` case (overflowing to heap `Vec`
+/// only when `n > 16`) and records into the flat `[Option<...>; 32]` slot array with zero heap
+/// allocations per call.
 pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_vertex_buffers_x(this: *mut c_void, start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     let f = pc::<unsafe extern "system" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(this, PC_IA_SET_VERTEX_BUFFERS);
     if views.is_null() || n == 0 {
         return f(this, start, n, views);
     }
-    let v: Vec<D3D12_VERTEX_BUFFER_VIEW> = (0..n as usize)
-        .map(|k| {
-            let mut v = views.add(k).read_unaligned();
-            let title = v.BufferLocation;
-            let (location, size) = gpu_va(this, v.BufferLocation, v.SizeInBytes, "vertex buffer", true);
-            v.BufferLocation = location;
-            v.SizeInBytes = size;
-            if super::super::present::trace_frame() {
-                static N: AtomicU64 = AtomicU64::new(0);
-                let i = N.fetch_add(1, Ordering::Relaxed);
-                if i < 12 || (i.is_power_of_two() && i < 1 << 16) {
-                    let n = (v.SizeInBytes as usize).min(256);
-                    let data = (title != 0 && crate::gpu::shader::readable(title as usize, n)).then(|| std::slice::from_raw_parts(title as *const u8, n).iter().filter(|&&b| b != 0).count());
-                    let win = crate::gpu::uma::get().and_then(|u| u.window_of(title as usize).map(|w| (w, u.window(w), u.is_sparse(title as usize))));
-                    let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                    let q = crate::hle::kernelx::VirtualQuery(title as *const c_void, &mut mbi, std::mem::size_of_val(&mbi));
-                    crate::xlog_info!(
-                        "frame trace: vertex buffer #{i} slot {}: title {title:#x} → PC {:#x}, {} bytes, stride {}; non-zero in the first {n} bytes (CPU view): {data:?}; window (index, (base, size), sparse) {win:x?}; memory state {:#x} protect {:#x} (query {q})",
-                        start + k as u32,
-                        v.BufferLocation,
-                        v.SizeInBytes,
-                        v.StrideInBytes,
-                        mbi.State,
-                        mbi.Protect
-                    );
-                }
+    let count = n as usize;
+    let trace_on = super::super::present::trace_frame();
+    let translate_one = |k: usize| -> (D3D12_VERTEX_BUFFER_VIEW, (u64, u32, u32)) {
+        let mut v = views.add(k).read_unaligned();
+        let title_info = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+        let title = v.BufferLocation;
+        let (location, size) = gpu_va(this, v.BufferLocation, v.SizeInBytes, "vertex buffer", true);
+        v.BufferLocation = location;
+        v.SizeInBytes = size;
+        if trace_on {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let i = N.fetch_add(1, Ordering::Relaxed);
+            if i < 12 || (i.is_power_of_two() && i < 1 << 16) {
+                let n = (v.SizeInBytes as usize).min(256);
+                let data = (title != 0 && crate::gpu::shader::readable(title as usize, n))
+                    .then(|| std::slice::from_raw_parts(title as *const u8, n).iter().filter(|&&b| b != 0).count());
+                let win = crate::gpu::uma::get().and_then(|u| u.window_of(title as usize).map(|w| (w, u.window(w), u.is_sparse(title as usize))));
+                let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                let q = crate::hle::kernelx::VirtualQuery(title as *const c_void, &mut mbi, std::mem::size_of_val(&mbi));
+                crate::xlog_info!(
+                    "frame trace: vertex buffer #{i} slot {}: title {title:#x} → PC {:#x}, {} bytes, stride {}; non-zero in the first {n} bytes (CPU view): {data:?}; window (index, (base, size), sparse) {win:x?}; memory state {:#x} protect {:#x} (query {q})",
+                    start + k as u32,
+                    v.BufferLocation,
+                    v.SizeInBytes,
+                    v.StrideInBytes,
+                    mbi.State,
+                    mbi.Protect
+                );
             }
-            v
-        })
-        .collect();
-    let kept = v.clone();
-    let titles: Vec<(u64, u32, u32)> = (0..n as usize).map(|k| { let t = views.add(k).read_unaligned(); (t.BufferLocation, t.SizeInBytes, t.StrideInBytes) }).collect();
-    with_bindings(this, |b| {
-        for (k, view) in kept.into_iter().enumerate() {
-            b.vertex_buffers.insert(start + k as u32, view);
-            b.vertex_titles.insert(start + k as u32, titles[k]);
         }
-    });
-    f(this, start, n, v.as_ptr())
+        (v, title_info)
+    };
+    if count <= INLINE_VB_CALL {
+        let mut pc_views = [D3D12_VERTEX_BUFFER_VIEW::default(); INLINE_VB_CALL];
+        let mut titles = [(0u64, 0u32, 0u32); INLINE_VB_CALL];
+        for k in 0..count {
+            let (v, t) = translate_one(k);
+            pc_views[k] = v;
+            titles[k] = t;
+        }
+        with_bindings(this, |b| {
+            for k in 0..count {
+                b.vertex_buffers.set(start.saturating_add(k as u32), pc_views[k], titles[k]);
+            }
+        });
+        f(this, start, n, pc_views.as_ptr())
+    } else {
+        let mut pc_views = Vec::with_capacity(count);
+        let mut titles = Vec::with_capacity(count);
+        for k in 0..count {
+            let (v, t) = translate_one(k);
+            pc_views.push(v);
+            titles.push(t);
+        }
+        with_bindings(this, |b| {
+            for k in 0..count {
+                b.vertex_buffers.set(start.saturating_add(k as u32), pc_views[k], titles[k]);
+            }
+        });
+        f(this, start, n, pc_views.as_ptr())
+    }
 }
 
-/// command list #47 IASetIndexBuffer(view) (PC #43): the address is the title's
+/// command list #47 IASetIndexBuffer(view) (PC #43): the address is the title's.
+/// Collapsed to a single sharded `LISTS` lock per call.
 pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, view: *const D3D12_INDEX_BUFFER_VIEW) {
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
-    let mut g = LISTS.lock().unwrap();
-    let s = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
     if view.is_null() {
-        s.index_buffer = None;
-        drop(g);
+        LISTS.with(this as usize, |s| {
+            s.index_buffer = None;
+            s.bindings.index_title = None;
+        });
         return set_index_buffer(this, None);
     }
     let mut v = view.read_unaligned();
-    s.bindings.index_title = Some((v.BufferLocation, v.SizeInBytes, v.Format.0));
-    drop(g);
+    let title = (v.BufferLocation, v.SizeInBytes, v.Format.0);
     let (location, size) = gpu_va(this, v.BufferLocation, v.SizeInBytes, "index buffer", true);
     v.BufferLocation = location;
     v.SizeInBytes = size;
-    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+    LISTS.with(this as usize, |s| {
+        s.bindings.index_title = Some(title);
         s.index_buffer = Some(v);
-    }
+    });
     set_index_buffer(this, Some(&v));
 }
 
@@ -848,7 +878,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn draw_indexed_x(this: *mut c
     let Some(list) = super::super::bind::prepare_indexed_draw(this, count, 1, 0, 0) else {
         return;
     };
-    let bound = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(this as usize)).and_then(|s| s.index_buffer));
+    let bound = LISTS.with_if_present(this as usize, |s| s.index_buffer).flatten();
     sync_title_buffers(this, None, 0, 0, 2);
     // (indices past the clamped size read as 0)
     let (location, size) = gpu_va(this, va, count.saturating_mul(stride), "DrawIndexedX indices", false);

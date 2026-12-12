@@ -383,7 +383,7 @@ fn wait64_flags_do_not_mask_the_recorded_counter() {
     ] {
         cell.store(current, Ordering::Release);
         unsafe { wait64_x(list, va, D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32, wanted, flags, 0) };
-        let waits = LISTS.lock().unwrap().as_ref().unwrap()[&(list as usize)].pending_waits.clone();
+        let waits = LISTS.with_if_present(list as usize, |s| s.pending_waits.clone()).unwrap();
         on_release(list as usize);
         assert_eq!(waits.len(), 1);
         let w = waits[0];
@@ -415,7 +415,7 @@ fn wait64_satisfied_counter_keeps_submission_together_and_wait32_keeps_its_mask(
     unsafe {
         wait32_x(lists[0], &cell32 as *const AtomicU32 as u64, D3D12_COMPARISON_FUNC_EQUAL.0 as u32, 0x5A, 0xFF, 0);
     }
-    let waits = LISTS.lock().unwrap().as_ref().unwrap()[&(lists[0] as usize)].pending_waits.clone();
+    let waits = LISTS.with_if_present(lists[0] as usize, |s| s.pending_waits.clone()).unwrap();
     on_release(lists[0] as usize);
     assert_eq!(waits.len(), 1);
     assert_eq!((waits[0].width, waits[0].mask), (4, 0xFF));

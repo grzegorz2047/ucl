@@ -254,7 +254,7 @@ pub fn wrap_vulkan_proc(name: &str, real: usize) -> usize {
 /// the frame; S_OK always (a console present does not fail for the title).
 pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, planes: *const u8, _params: *const u8) -> i32 {
     crate::hle::thread_priority::boost_title_record_thread();
-    let t_present = std::time::Instant::now();
+    let present_span = super::barrier_stats::begin_present_span();
     // (`UCL_LOOK_STATS=2`: a frame's time on the thread that submits, added up)
     let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::Present));
     if plane_count == 0 || planes.is_null() || !crate::gpu::shader::readable(planes as usize, 0x18) {
@@ -270,7 +270,7 @@ pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, pl
     // The title can use flip statistics to decide when to reuse its buffer.
     // Queue our copy before reporting the flip.
     super::frame::mark_flipped(token);
-    super::barrier_stats::note_present_total(t_present.elapsed());
+    present_span.finish();
     0
 }
 

@@ -192,8 +192,6 @@ fn cpu_producer_completion_precedes_the_continuation_wait() {
     let cell = Box::new(AtomicU64::new(1));
     let va = &*cell as *const AtomicU64 as u64;
     {
-        let mut g = LISTS.lock().unwrap();
-        let m = g.get_or_insert_with(HashMap::new);
         let mut first = ListState::default();
         first.note_write(WriteProducer::CpuAfterSegment, va, 8);
         first.texture_transitions.push(super::super::super::title_textures::Transition {
@@ -202,8 +200,8 @@ fn cpu_producer_completion_precedes_the_continuation_wait() {
             subresource: 0,
             after: D3D12_RESOURCE_STATE_COPY_SOURCE,
         });
-        m.insert(producer as usize, first);
-        m.insert(
+        LISTS.replace(producer as usize, first);
+        LISTS.replace(
             continuation as usize,
             ListState {
                 pending_waits: vec![PendingWait {
@@ -225,12 +223,8 @@ fn cpu_producer_completion_precedes_the_continuation_wait() {
         );
     }
     let plan = SubmissionPlan::capture(&[producer, continuation]);
-    {
-        let mut g = LISTS.lock().unwrap();
-        let m = g.as_mut().unwrap();
-        m.remove(&(producer as usize));
-        m.remove(&(continuation as usize));
-    }
+    LISTS.remove(producer as usize);
+    LISTS.remove(continuation as usize);
     assert!(plan.effects[0].producer_overlaps(WriteProducer::CpuAfterSegment, va, 8));
     assert!(!plan.effects[1].producer_overlaps(WriteProducer::CpuAfterSegment, va, 8));
     assert_eq!(plan.waits_after_cpu_write, vec![false, true]);
@@ -339,16 +333,16 @@ fn reserved_closed_standby_cannot_kickoff_stale_recording_state() {
         ..Default::default()
     };
     state.segment_write_producers.insert(WriteProducer::CpuAfterSegment, 0x5000, 4);
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(list, state);
+    LISTS.replace(list, state);
 
     note_reserved_closed(list, D3D12_COMMAND_LIST_TYPE_DIRECT);
 
-    let mut g = LISTS.lock().unwrap();
-    let state = &g.as_ref().unwrap()[&list];
-    assert_eq!(state.allocator, 0, "KickoffX must take its allocator-unknown no-op path");
-    assert_eq!(state.list_type, Some(D3D12_COMMAND_LIST_TYPE_DIRECT));
-    assert!(state.pending_waits.is_empty() && state.texture_writes.is_empty() && state.cpu_writes.is_empty() && state.segment_write_producers.is_empty());
-    g.as_mut().unwrap().remove(&list);
+    LISTS.with_if_present(list, |state| {
+        assert_eq!(state.allocator, 0, "KickoffX must take its allocator-unknown no-op path");
+        assert_eq!(state.list_type, Some(D3D12_COMMAND_LIST_TYPE_DIRECT));
+        assert!(state.pending_waits.is_empty() && state.texture_writes.is_empty() && state.cpu_writes.is_empty() && state.segment_write_producers.is_empty());
+    }).unwrap();
+    LISTS.remove(list);
 }
 
 #[test]
@@ -505,9 +499,7 @@ fn execute_with_waits_splits_batches_before_unsatisfied_list() {
         on_create(l1, 0x100, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
         on_create(l2, 0x100, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
     }
-    {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.as_mut().unwrap().get_mut(&(l1 as usize)).unwrap();
+    LISTS.with_if_present(l1 as usize, |s| {
         s.push_wait(PendingWait {
             va,
             width: 4,
@@ -516,7 +508,7 @@ fn execute_with_waits_splits_batches_before_unsatisfied_list() {
             mask: u32::MAX as u64,
             after_write64: false,
         });
-    }
+    }).unwrap();
 
     let mut batches: Vec<Vec<usize>> = Vec::new();
     unsafe {

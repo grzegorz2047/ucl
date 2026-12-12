@@ -2179,6 +2179,38 @@ unsafe fn uav_null_barrier(list: &ID3D12GraphicsCommandList) {
     }]);
 }
 
+#[inline]
+unsafe fn split_chain_inter_piece_barrier(list: &ID3D12GraphicsCommandList) {
+    if crate::hle::d3d12x::list_x::enhanced_barriers::emit_split_chain_inter_piece(list) {
+        return;
+    }
+    uav_null_barrier(list);
+}
+
+#[inline]
+unsafe fn split_chain_trailing_barrier(list: &ID3D12GraphicsCommandList) {
+    if crate::hle::d3d12x::list_x::enhanced_barriers::emit_split_chain_trailing(list) {
+        return;
+    }
+    uav_null_barrier(list);
+}
+
+#[inline]
+unsafe fn split_chain_pre_slicer_barrier(list: &ID3D12GraphicsCommandList) {
+    if crate::hle::d3d12x::list_x::enhanced_barriers::emit_split_chain_pre_slicer(list) {
+        return;
+    }
+    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }]);
+}
+
 /// Record a chain's precomputed `slabs` (`dispatch_slabs`) using `scratch`. `used`: the list (or
 /// one before it) has used `scratch`. `bind_pipeline` sets each piece on `list` (on a title's
 /// list: past the hook of a title's SetPipelineState). Emits a trailing `UAV(NULL)` barrier
@@ -2195,7 +2227,7 @@ pub(crate) unsafe fn record_dispatch_chain_slabs<'a>(
         let ([x, y, z], [ox, oy, oz]) = (size, origin);
         for (i, piece) in pieces.clone().into_iter().enumerate() {
             if i != 0 || slab != 0 || used {
-                uav_null_barrier(list);
+                split_chain_inter_piece_barrier(list);
             }
             let constants = [x, y, z, i as u32, ox, oy, oz, 0];
             list.SetComputeRoot32BitConstants(7, 8, constants.as_ptr().cast(), 0);
@@ -2205,7 +2237,7 @@ pub(crate) unsafe fn record_dispatch_chain_slabs<'a>(
         }
     }
     if emitted_slabs {
-        uav_null_barrier(list);
+        split_chain_trailing_barrier(list);
     }
 }
 
@@ -2588,8 +2620,7 @@ unsafe fn record_indirect_slicer_bound(
     }
     // Strictly outside `match stats` so both base and stats slicer variants drain prior UAV
     // writes before Dispatch(1, 1, 1) and transition `out` before the barrierless `(r=0, p=0)` EI.
-    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) } }]);
+    split_chain_pre_slicer_barrier(list);
     list.Dispatch(1, 1, 1);
     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
@@ -2672,7 +2703,7 @@ pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
         let offset = u64::from(r) * u64::from(CHAIN_COMMAND_BYTES);
         for (i, piece) in pieces.clone().into_iter().enumerate() {
             if r != 0 || i != 0 {
-                uav_null_barrier(list);
+                split_chain_inter_piece_barrier(list);
             }
             bind_pipeline(piece);
             list.ExecuteIndirect(sig, 1, commands, offset, None::<&ID3D12Resource>, 0);
@@ -2680,7 +2711,7 @@ pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
         }
     }
     if emitted_indirect {
-        uav_null_barrier(list);
+        split_chain_trailing_barrier(list);
     }
 }
 
@@ -2702,14 +2733,14 @@ pub(crate) unsafe fn record_dispatch_chain_indirect_r1<'a>(
     let mut emitted_r1 = false;
     for (i, piece) in pieces.into_iter().enumerate() {
         if i != 0 {
-            uav_null_barrier(list);
+            split_chain_inter_piece_barrier(list);
         }
         bind_pipeline(piece);
         list.ExecuteIndirect(sig, 1, commands, 0, commands, r0_count_offset);
         emitted_r1 = true;
     }
     if emitted_r1 {
-        uav_null_barrier(list);
+        split_chain_trailing_barrier(list);
     }
 }
 

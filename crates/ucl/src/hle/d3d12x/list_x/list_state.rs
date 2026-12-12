@@ -142,6 +142,8 @@ pub(super) struct ListState {
     pub(super) native_bias: DepthBias,
     /// Cached native `ID3D12GraphicsCommandList9::RSSetDepthBias` dispatch state for this list.
     pub(super) native_depth_bias_cache: NativeDepthBiasCache,
+    /// Cached native `ID3D12GraphicsCommandList7::Barrier` dispatch state for this list.
+    pub(super) native_barrier_cache: NativeBarrierCache,
     /// True when the PC list's bound PSO needs patching via the fallback cache before the next draw
     pub(super) pso_dirty: bool,
     /// True when a fallback depth-bias derived PSO is currently bound on the PC list
@@ -373,11 +375,12 @@ pub(in crate::hle::d3d12x) fn note_shared_view_heap_use(list: *mut c_void) {
     if list.is_null() {
         return;
     }
-    if let Some(state) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+    LISTS.with_if_present(list as usize, |state| {
         state.uses_shared_view_heap = true;
-    }
+    });
 }
 
+#[cfg(test)]
 pub(super) fn propagate_bundle_shared_view_use(states: &mut HashMap<usize, ListState>, parent: usize, bundle: usize) {
     if states.get(&bundle).is_some_and(|state| state.uses_shared_view_heap) {
         states.entry(parent).or_default().uses_shared_view_heap = true;
@@ -386,25 +389,13 @@ pub(super) fn propagate_bundle_shared_view_use(states: &mut HashMap<usize, ListS
 
 pub(in crate::hle::d3d12x) fn record_native_generation(list: usize, generation: Option<super::super::pso_async::NativeGeneration>) {
     if let Some(generation) = generation {
-        let redundant = LISTS
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .entry(list)
-            .or_default()
-            .pin_native_generation(generation);
+        let redundant = LISTS.with(list, |state| state.pin_native_generation(generation));
         drop(redundant);
     }
 }
 
 pub(super) fn retain_depth_uav_resource(list: usize, resource: ID3D12Resource) {
-    let redundant = LISTS
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .entry(list)
-        .or_default()
-        .retain_depth_uav(resource);
+    let redundant = LISTS.with(list, |state| state.retain_depth_uav(resource));
     drop(redundant);
 }
 
@@ -412,11 +403,9 @@ pub(in crate::hle::d3d12x) fn retain_depth_uav_resources(list: usize, resources:
     if resources.is_empty() {
         return;
     }
-    let redundant: Vec<ID3D12Resource> = {
-        let mut g = LISTS.lock().unwrap();
-        let state = g.get_or_insert_with(HashMap::new).entry(list).or_default();
+    let redundant: Vec<ID3D12Resource> = LISTS.with(list, |state| {
         resources.into_iter().filter_map(|r| state.retain_depth_uav(r)).collect()
-    };
+    });
     drop(redundant);
 }
 
@@ -439,11 +428,7 @@ impl EmissionBookkeepingBench {
         let lists = keys.iter().map(|key| (&**key as *const u8) as usize).collect::<Vec<_>>();
         let depth_lists = [lists[0], lists[1], lists[2], lists[3]];
         let worker_lists = lists[4..].to_vec();
-        assert!(LISTS
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_none_or(|states| lists.iter().all(|list| !states.contains_key(list))));
+        assert!(lists.iter().all(|&list| !LISTS.contains(list)));
         for (slot, depth) in [1usize, 16, 64, 256].into_iter().enumerate() {
             for index in 0..depth {
                 record_native_generation(depth_lists[slot], Some(generations.get(index)));
@@ -480,36 +465,33 @@ impl EmissionBookkeepingBench {
 #[cfg(feature = "pipeline-resolution-bench")]
 impl Drop for EmissionBookkeepingBench {
     fn drop(&mut self) {
-        let removed = {
-            let mut lists = LISTS.lock().unwrap();
-            let Some(lists) = lists.as_mut() else { return };
-            self.depth_lists
-                .iter()
-                .chain(&self.worker_lists)
-                .filter_map(|list| lists.remove(list))
-                .collect::<Vec<_>>()
-        };
+        let removed = self
+            .depth_lists
+            .iter()
+            .chain(&self.worker_lists)
+            .filter_map(|&list| LISTS.remove(list))
+            .collect::<Vec<_>>();
         drop(removed);
     }
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn native_generation_count_for_test(list: usize) -> usize {
-    LISTS.lock().unwrap().as_ref().and_then(|lists| lists.get(&list)).map_or(0, |state| state.native_generations.len())
+    LISTS.with_if_present(list, |state| state.native_generations.len()).unwrap_or(0)
 }
 
 #[cfg(test)]
 pub(super) fn depth_uav_retained_count_for_test(list: usize) -> usize {
-    LISTS.lock().unwrap().as_ref().and_then(|lists| lists.get(&list)).map_or(0, |state| state.depth_uav_retained.len())
+    LISTS.with_if_present(list, |state| state.depth_uav_retained.len()).unwrap_or(0)
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn bound_pipeline_for_test(list: usize) -> usize {
-    LISTS.lock().unwrap().as_ref().and_then(|lists| lists.get(&list)).map_or(0, |state| state.bound_pso)
+    LISTS.with_if_present(list, |state| state.bound_pso).unwrap_or(0)
 }
 
 pub(in crate::hle::d3d12x) fn poison_recording(list: usize) {
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().poisoned = true;
+    LISTS.with(list, |s| s.poisoned = true);
     POISONED_EVER.store(true, Ordering::Release);
 }
 
@@ -517,17 +499,14 @@ pub(in crate::hle::d3d12x) fn recording_poisoned(list: usize) -> bool {
     if !POISONED_EVER.load(Ordering::Acquire) {
         return false;
     }
-    LISTS.lock().unwrap().as_ref().and_then(|lists| lists.get(&list)).is_some_and(|s| s.poisoned)
+    LISTS.with_if_present(list, |s| s.poisoned).unwrap_or(false)
 }
 
 pub(in crate::hle::d3d12x) fn any_recording_poisoned(lists: &[*mut c_void]) -> bool {
     if !POISONED_EVER.load(Ordering::Acquire) {
         return false;
     }
-    let states = LISTS.lock().unwrap();
-    states.as_ref().is_some_and(|states| {
-        lists.iter().any(|list| states.get(&(*list as usize)).is_some_and(|s| s.poisoned))
-    })
+    lists.iter().any(|&list| LISTS.with_if_present(list as usize, |s| s.poisoned).unwrap_or(false))
 }
 
 pub(super) fn resolve_and_record_pipeline(list: usize, pso: usize) -> usize {
@@ -554,26 +533,47 @@ pub(in crate::hle::d3d12x) fn resolve_and_record_pipeline_wait(list: usize, pso:
 /// after `ExecuteBundle`.
 pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     super::super::bind::mark_uav_dirty(parent as *mut c_void);
+    super::super::bind::invalidate_pc_root_cache_both(parent as *mut c_void);
     let track_descriptors = super::super::vram::srv_tracking_enabled();
-    let mut g = LISTS.lock().unwrap();
-    let Some(m) = g.as_mut() else { return };
-    if let Some(parent_state) = m.get_mut(&parent) {
-        parent_state.bindings.fixed_dedup_valid = 0;
-    }
-    let (pins, depth_retained, poisoned) = m.get(&bundle)
-        .map(|s| (s.native_generations.clone(), s.depth_uav_retained.clone(), s.poisoned))
+    let (pins, depth_retained, poisoned, bundle_shared_view) = LISTS
+        .with_if_present(bundle, |s| {
+            (
+                s.native_generations.clone(),
+                s.depth_uav_retained.clone(),
+                s.poisoned,
+                s.uses_shared_view_heap,
+            )
+        })
         .unwrap_or_default();
-    if poisoned {
-        m.entry(parent).or_default().poisoned = true;
-    }
-    if !track_descriptors && pins.is_empty() && depth_retained.is_empty() { return }
-    if track_descriptors {
-        propagate_bundle_shared_view_use(m, parent, bundle);
-    }
-    let parent = m.entry(parent).or_default();
-    let redundant_pins = pins.into_iter().filter_map(|pin| parent.pin_native_generation(pin)).collect::<Vec<_>>();
-    let redundant_depth = depth_retained.into_iter().filter_map(|res| parent.retain_depth_uav(res)).collect::<Vec<_>>();
-    drop(g);
+    let need_parent_insert = poisoned
+        || (track_descriptors && bundle_shared_view)
+        || !pins.is_empty()
+        || !depth_retained.is_empty();
+    let (redundant_pins, redundant_depth) = if need_parent_insert {
+        LISTS.with(parent, |parent_state| {
+            parent_state.bindings.fixed_dedup_valid = 0;
+            if poisoned {
+                parent_state.poisoned = true;
+            }
+            if track_descriptors && bundle_shared_view {
+                parent_state.uses_shared_view_heap = true;
+            }
+            let rp = pins
+                .into_iter()
+                .filter_map(|pin| parent_state.pin_native_generation(pin))
+                .collect::<Vec<_>>();
+            let rd = depth_retained
+                .into_iter()
+                .filter_map(|res| parent_state.retain_depth_uav(res))
+                .collect::<Vec<_>>();
+            (rp, rd)
+        })
+    } else {
+        LISTS.with_if_present(parent, |parent_state| {
+            parent_state.bindings.fixed_dedup_valid = 0;
+        });
+        (Vec::new(), Vec::new())
+    };
     drop(redundant_pins);
     drop(redundant_depth);
 }
@@ -589,16 +589,16 @@ pub(in crate::hle::d3d12x) fn note_texture_transitions(list: usize, transitions:
     if captured.is_empty() {
         return;
     }
-    if let Some(state) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&list)) {
+    LISTS.with_if_present(list, |state| {
         state.texture_transitions.extend(captured);
-    }
+    });
 }
 
 /// Discard transitions when a translated physical list is about to be recorded from the start.
 pub(in crate::hle::d3d12x) fn clear_texture_transitions(list: usize) {
-    if let Some(state) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&list)) {
+    LISTS.with_if_present(list, |state| {
         state.texture_transitions.clear();
-    }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -609,15 +609,283 @@ pub(super) struct QueueInfo {
     pub(super) ty: D3D12_COMMAND_LIST_TYPE,
 }
 
-pub(super) static LISTS: Mutex<Option<HashMap<usize, ListState>>> = Mutex::new(None);
+pub(super) const LIST_SHARDS: usize = 64;
+pub(super) const LIST_CACHE_ENTRIES: usize = 4;
+
+pub(super) struct ListEntry {
+    pub(super) live: AtomicBool,
+    /// Cached `list_type` (`-1` = None, otherwise `D3D12_COMMAND_LIST_TYPE(v)`) for lock-free reads.
+    pub(super) list_type: std::sync::atomic::AtomicI32,
+    pub(super) state: Mutex<ListState>,
+}
+
+impl Default for ListEntry {
+    fn default() -> Self {
+        Self::from_state(ListState::default())
+    }
+}
+
+impl ListEntry {
+    fn from_state(state: ListState) -> Self {
+        let ty = state.list_type.map_or(-1, |t| t.0);
+        Self {
+            live: AtomicBool::new(true),
+            list_type: std::sync::atomic::AtomicI32::new(ty),
+            state: Mutex::new(state),
+        }
+    }
+}
+
+struct ListStateCache {
+    entries: [Option<(usize, std::sync::Weak<ListEntry>)>; LIST_CACHE_ENTRIES],
+    next: usize,
+}
+
+impl ListStateCache {
+    fn get(&mut self, key: usize) -> Option<Arc<ListEntry>> {
+        for slot in &mut self.entries {
+            let Some((cached_key, cached)) = slot else { continue };
+            if *cached_key != key {
+                continue;
+            }
+            let entry = cached.upgrade();
+            if entry.as_ref().is_some_and(|e| e.live.load(Ordering::Acquire)) {
+                return entry;
+            }
+            *slot = None;
+            return None;
+        }
+        None
+    }
+
+    fn insert(&mut self, key: usize, entry: &Arc<ListEntry>) {
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(cached, _)| *cached == key))
+        {
+            *slot = Some((key, Arc::downgrade(entry)));
+            return;
+        }
+        if let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((key, Arc::downgrade(entry)));
+            return;
+        }
+        self.entries[self.next] = Some((key, Arc::downgrade(entry)));
+        self.next = (self.next + 1) % LIST_CACHE_ENTRIES;
+    }
+
+    fn evict(&mut self, key: usize) {
+        for slot in &mut self.entries {
+            if slot.as_ref().is_some_and(|(cached, _)| *cached == key) {
+                *slot = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries = [const { None }; LIST_CACHE_ENTRIES];
+        self.next = 0;
+    }
+}
+
+thread_local! {
+    static LIST_CACHE: std::cell::RefCell<ListStateCache> = const {
+        std::cell::RefCell::new(ListStateCache {
+            entries: [const { None }; LIST_CACHE_ENTRIES],
+            next: 0,
+        })
+    };
+}
+
+#[inline]
+pub(super) fn list_shard_index(key: usize) -> usize {
+    let mut mixed = (key >> 4).wrapping_mul(0x9E37_79B1);
+    mixed ^= mixed >> 16;
+    mixed & (LIST_SHARDS - 1)
+}
+
+pub(super) struct ListStateRegistry {
+    shards: [Mutex<Option<HashMap<usize, Arc<ListEntry>>>>; LIST_SHARDS],
+}
+
+impl ListStateRegistry {
+    const fn new() -> Self {
+        Self { shards: [const { Mutex::new(None) }; LIST_SHARDS] }
+    }
+
+    fn get_from_shard(&self, key: usize) -> Option<Arc<ListEntry>> {
+        self.shards[list_shard_index(key)].lock().unwrap().as_ref()?.get(&key).cloned()
+    }
+
+    fn get_or_insert_in_shard(&self, key: usize) -> Arc<ListEntry> {
+        self.shards[list_shard_index(key)]
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
+    fn entry_or_insert(&self, key: usize) -> Arc<ListEntry> {
+        if let Some(entry) = LIST_CACHE.with(|cache| cache.borrow_mut().get(key)) {
+            return entry;
+        }
+        let entry = self.get_or_insert_in_shard(key);
+        LIST_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
+        entry
+    }
+
+    fn entry_if_present(&self, key: usize) -> Option<Arc<ListEntry>> {
+        if let Some(entry) = LIST_CACHE.with(|cache| cache.borrow_mut().get(key)) {
+            return Some(entry);
+        }
+        let entry = self.get_from_shard(key)?;
+        LIST_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
+        Some(entry)
+    }
+
+    pub(super) fn with<R>(&self, key: usize, f: impl FnOnce(&mut ListState) -> R) -> R {
+        loop {
+            let entry = self.entry_or_insert(key);
+            let mut state = entry.state.lock().unwrap();
+            if !entry.live.load(Ordering::Acquire) {
+                drop(state);
+                LIST_CACHE.with(|cache| cache.borrow_mut().evict(key));
+                continue;
+            }
+            let out = f(&mut state);
+            entry.list_type.store(state.list_type.map_or(-1, |t| t.0), Ordering::Release);
+            return out;
+        }
+    }
+
+    pub(super) fn with_if_present<R>(&self, key: usize, f: impl FnOnce(&mut ListState) -> R) -> Option<R> {
+        loop {
+            let entry = self.entry_if_present(key)?;
+            let mut state = entry.state.lock().unwrap();
+            if !entry.live.load(Ordering::Acquire) {
+                drop(state);
+                LIST_CACHE.with(|cache| cache.borrow_mut().evict(key));
+                continue;
+            }
+            let out = f(&mut state);
+            entry.list_type.store(state.list_type.map_or(-1, |t| t.0), Ordering::Release);
+            return Some(out);
+        }
+    }
+
+    pub(super) fn tracked_type(&self, key: usize) -> Option<D3D12_COMMAND_LIST_TYPE> {
+        let entry = self.entry_if_present(key)?;
+        let ty = entry.list_type.load(Ordering::Acquire);
+        (ty >= 0).then_some(D3D12_COMMAND_LIST_TYPE(ty))
+    }
+
+    pub(super) fn contains(&self, key: usize) -> bool {
+        if LIST_CACHE.with(|cache| cache.borrow_mut().get(key)).is_some() {
+            return true;
+        }
+        self.shards[list_shard_index(key)]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&key))
+    }
+
+    pub(super) fn replace(&self, key: usize, state: ListState) -> Option<ListState> {
+        let new_entry = Arc::new(ListEntry::from_state(state));
+        let old = {
+            let mut shard = self.shards[list_shard_index(key)].lock().unwrap();
+            let replaced = shard.get_or_insert_with(HashMap::new).insert(key, Arc::clone(&new_entry));
+            if let Some(ref old_entry) = replaced {
+                old_entry.live.store(false, Ordering::Release);
+            }
+            replaced
+        };
+        LIST_CACHE.with(|cache| cache.borrow_mut().insert(key, &new_entry));
+        old.map(|entry| {
+            let mut g = entry.state.lock().unwrap();
+            std::mem::take(&mut *g)
+        })
+    }
+
+    pub(super) fn remove(&self, key: usize) -> Option<ListState> {
+        let removed = {
+            let mut shard = self.shards[list_shard_index(key)].lock().unwrap();
+            let removed = shard.as_mut().and_then(|m| m.remove(&key));
+            if let Some(ref old_entry) = removed {
+                old_entry.live.store(false, Ordering::Release);
+            }
+            removed
+        };
+        LIST_CACHE.with(|cache| cache.borrow_mut().evict(key));
+        removed.map(|entry| {
+            let mut g = entry.state.lock().unwrap();
+            std::mem::take(&mut *g)
+        })
+    }
+
+    pub(super) fn try_reserve(&self, key: usize, additional: usize) -> bool {
+        let mut shard = self.shards[list_shard_index(key)].lock().unwrap();
+        shard.get_or_insert_with(HashMap::new).try_reserve(additional).is_ok()
+    }
+
+    pub(super) fn every(&self, mut f: impl FnMut(&mut ListState)) {
+        for shard in &self.shards {
+            let entries: Vec<Arc<ListEntry>> = {
+                let g = shard.lock().unwrap();
+                match g.as_ref() {
+                    Some(m) if !m.is_empty() => m.values().cloned().collect(),
+                    _ => continue,
+                }
+            };
+            for entry in entries {
+                let mut state = entry.state.lock().unwrap();
+                if entry.live.load(Ordering::Acquire) {
+                    f(&mut state);
+                    entry.list_type.store(state.list_type.map_or(-1, |t| t.0), Ordering::Release);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn all_locks_available(&self) -> bool {
+        for shard in &self.shards {
+            let Ok(g) = shard.try_lock() else { return false };
+            if let Some(m) = g.as_ref() {
+                for entry in m.values() {
+                    let Ok(s) = entry.state.try_lock() else { return false };
+                    drop(s);
+                }
+            }
+            drop(g);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_all_shards(
+        &self,
+    ) -> Vec<std::sync::MutexGuard<'_, Option<HashMap<usize, Arc<ListEntry>>>>> {
+        self.shards.iter().map(|s| s.lock().unwrap()).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_tls_cache_for_test(&self) {
+        LIST_CACHE.with(|cache| cache.borrow_mut().clear());
+    }
+}
+
+pub(super) static LISTS: ListStateRegistry = ListStateRegistry::new();
 
 static POISONED_EVER: AtomicBool = AtomicBool::new(false);
 
 /// `f` with what is kept of every list.
-pub(super) fn every_list(mut f: impl FnMut(&mut ListState)) {
-    if let Some(m) = LISTS.lock().unwrap().as_mut() {
-        m.values_mut().for_each(&mut f);
-    }
+pub(super) fn every_list(f: impl FnMut(&mut ListState)) {
+    LISTS.every(f);
 }
 
 pub(super) static LIVE_QUEUES: Mutex<Vec<QueueInfo>> = Mutex::new(Vec::new());
@@ -664,22 +932,19 @@ pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, a
     release_copy_scratch(key);
     super::super::real::dispatch_chain::list_reset(key);
     super::super::bind::mark_uav_dirty(list);
-    let old = {
-        let mut g = LISTS.lock().unwrap();
-        let m = g.get_or_insert_with(HashMap::new);
-        let old = m.remove(&key);
-        if let Some(ref old) = old {
-            if old.has_sparse() {
-                SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
-            }
-            if !old.write64_signals.is_empty() {
-                WRITE64_SIGNAL_LISTS.fetch_sub(1, Ordering::AcqRel);
-            }
+    super::super::alloc_pool::created_on(key, backing, ty.0);
+    let old = LISTS.replace(
+        key,
+        ListState { allocator: alloc, list_type: Some(ty), bound_pso: pso, ..Default::default() },
+    );
+    if let Some(ref old) = old {
+        if old.has_sparse() {
+            SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
         }
-        super::super::alloc_pool::created_on(key, backing, ty.0);
-        m.insert(key, ListState { allocator: alloc, list_type: Some(ty), bound_pso: pso, ..Default::default() });
-        old
-    };
+        if !old.write64_signals.is_empty() {
+            WRITE64_SIGNAL_LISTS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
     drop(old);
     super::super::lut3d::list_reset(key);
     // Dynamic-depth-bias PSOs ignore baked RasterizerState depth bias; seed the list with the
@@ -687,9 +952,9 @@ pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, a
     if ty != D3D12_COMMAND_LIST_TYPE_BUNDLE && pso != 0 {
         if let Some((true, static_bias)) = device_x::base_depth_bias_info(pso) {
             if !static_bias.is_zero() && try_native_depth_bias(list, static_bias) {
-                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
+                LISTS.with_if_present(key, |s| {
                     s.native_bias = static_bias;
-                }
+                });
             }
         }
     }
@@ -702,7 +967,7 @@ pub(in crate::hle::d3d12x) fn on_release(list: usize) {
     release_copy_scratch(list);
     super::super::real::dispatch_chain::list_reset(list);
     super::super::lut3d::list_reset(list);
-    let old = LISTS.lock().unwrap().as_mut().and_then(|m| m.remove(&list));
+    let old = LISTS.remove(list);
     if let Some(old) = old {
         if old.has_sparse() {
             SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
@@ -728,9 +993,7 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
     super::super::real::dispatch_chain::list_reset(list);
     super::super::lut3d::list_reset(list);
     super::super::bind::invalidate_caches_if_present(list as *mut c_void);
-    let (old_generations, old_depth_retained, old_castable) = {
-        let mut g = LISTS.lock().unwrap();
-        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&list)) else { return };
+    let Some((old_generations, old_depth_retained, old_castable)) = LISTS.with_if_present(list, |s| {
         s.occlusion = Occlusion::default();
         s.written_ranges.clear();
         s.segment_write_producers.clear();
@@ -751,6 +1014,8 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
         s.castable_pending_splits.clear();
         let old_castable = std::mem::take(&mut s.castable_transitions);
         (s.take_native_generations(), s.take_depth_uav_retained(), old_castable)
+    }) else {
+        return;
     };
     drop(old_generations);
     drop(old_depth_retained);
@@ -759,7 +1024,7 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn has_list_state(list: usize) -> bool {
-    LISTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&list))
+    LISTS.contains(list)
 }
 
 /// Forget a released command allocator so `KickoffX` will not reset a list with a dead allocator.
@@ -772,12 +1037,12 @@ pub(in crate::hle::d3d12x) fn on_allocator_release(alloc: usize) {
 }
 
 pub(super) fn note_write(list: usize, producer: WriteProducer, va: u64, size: u64) {
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().note_write(producer, va, size);
+    LISTS.with(list, |s| s.note_write(producer, va, size));
 }
 
 pub(super) fn note_texture_write(list: usize, res: usize, subresource: u32) {
     let Some(write) = super::super::title_textures::capture_gpu_write(res, subresource) else { return };
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().texture_writes.push(write);
+    LISTS.with(list, |s| s.texture_writes.push(write));
 }
 
 /// A PC copy into `[offset, offset + n)` of console buffer `dst` whose memory the GPU only has
@@ -839,7 +1104,7 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
     let prepared = super::super::bind::PreparedNativePipeline::new(pso);
     let resolved = prepared.raw();
     // (the PC allocator the title's allocator stands for now: `alloc_pool`)
-    let ty = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(this as usize))).and_then(|s| s.list_type).map_or(-1, |t| t.0);
+    let ty = LISTS.tracked_type(this as usize).map_or(-1, |t| t.0);
     if super::super::deferred_queue::wait_list_executed(this as usize, Duration::from_secs(5))
         == super::super::deferred_queue::WaitOutcome::Timeout
     {
@@ -862,9 +1127,7 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
 
     reset_copy_scratch(this);
     reset_own_alloc(this);
-    let (is_bundle, old_generations, old_depth_retained, old_castable) = {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
+    let (is_bundle, old_generations, old_depth_retained, old_castable) = LISTS.with(this as usize, |s| {
         s.allocator = alloc;
         s.bound_pso = pso;
         s.poisoned = false;
@@ -894,7 +1157,7 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
         s.castable_pending_splits.clear();
         let old_castable = std::mem::take(&mut s.castable_transitions);
         (s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE), old_generations, old_depth_retained, old_castable)
-    };
+    });
     drop(old_generations);
     drop(old_depth_retained);
     drop(old_castable);
@@ -912,9 +1175,9 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
     if !is_bundle && pso != 0 {
         if let Some((true, static_bias)) = device_x::base_depth_bias_info(pso) {
             if !static_bias.is_zero() && try_native_depth_bias(this, static_bias) {
-                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+                LISTS.with_if_present(this as usize, |s| {
                     s.native_bias = static_bias;
-                }
+                });
             }
         }
     }

@@ -46,22 +46,19 @@ fn timestamps_outside_unified_memory_land_after_the_queue() {
         // Unaligned and null targets are ignored without queueing CPU writes.
         write64_bottom_x(list_ptr, bottom_va + 4, 0, 0, BOTTOM_TIMESTAMPS);
         write64_bottom_x(list_ptr, 0, 0, 0, BOTTOM_TIMESTAMPS);
-        {
-            let g = LISTS.lock().unwrap();
-            assert!(g.as_ref().unwrap()[&(list_ptr as usize)].cpu_writes.is_empty());
-        }
+        LISTS.with_if_present(list_ptr as usize, |s| {
+            assert!(s.cpu_writes.is_empty());
+        }).unwrap();
 
         // Valid 8-byte aligned non-UMA targets record GPU timestamp queries + readback copies.
         write64_top_x(list_ptr, top_va, 0, TOP_TIMESTAMPS);
         write64_bottom_x(list_ptr, bottom_va, 0, 0, BOTTOM_TIMESTAMPS);
-        {
-            let g = LISTS.lock().unwrap();
-            let state = &g.as_ref().unwrap()[&(list_ptr as usize)];
+        LISTS.with_if_present(list_ptr as usize, |state| {
             assert_eq!(state.cpu_writes.len(), 2);
             assert!(state.written_ranges.overlaps(WriteProducer::CpuAfterSegment, top_va, 8));
             assert!(state.written_ranges.overlaps(WriteProducer::CpuAfterSegment, bottom_va, 8));
             assert!(!state.written_ranges.overlaps(WriteProducer::InSegmentGpu, top_va, 8));
-        }
+        }).unwrap();
 
         // Restore the real vtable before closing and executing on the PC queue.
         *(list_ptr as *mut *const usize) = orig_vt;
@@ -279,9 +276,11 @@ fn occlusion_tracks_dropped_draws_and_active_counter() {
 
     // End-to-end `note_dropped_draw` fast-path + LISTS integration.
     let fake_list = 0xDEAD_BEE0usize as *mut c_void;
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(fake_list as usize).or_default().occlusion.begin((7, 42), D3D12_QUERY_TYPE_OCCLUSION);
+    LISTS.with(fake_list as usize, |s| {
+        s.occlusion.begin((7, 42), D3D12_QUERY_TYPE_OCCLUSION);
+    });
     note_dropped_draw(fake_list);
-    let res = LISTS.lock().unwrap().as_mut().unwrap().remove(&(fake_list as usize)).unwrap().occlusion.end((7, 42));
+    let res = LISTS.remove(fake_list as usize).unwrap().occlusion.end((7, 42));
     assert_eq!(res, (true, true));
 }
 
@@ -339,11 +338,9 @@ fn resolve_query_data_x_notes_exact_result_bytes_for_all_query_types() {
     ];
 
     for (label, ty, count, expected_bytes) in cases {
-        if let Some(m) = LISTS.lock().unwrap().as_mut() {
-            m.remove(&list_id);
-        }
+        LISTS.remove(list_id);
         unsafe { resolve_query_data_x(list_ptr, 0x1000, ty, 0, count, dest, 64) };
-        let writes = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&list_id)).map(|l| l.sparse_writes.clone()).unwrap_or_default();
+        let writes = LISTS.with_if_present(list_id, |l| l.sparse_writes.clone()).unwrap_or_default();
         assert_eq!(writes, vec![(buf_va + 64, expected_bytes)], "{label}: recorded write span");
     }
     real::set_test_console_buffer(dest, None);

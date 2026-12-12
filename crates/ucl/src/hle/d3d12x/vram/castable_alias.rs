@@ -2114,30 +2114,178 @@ pub(in crate::hle::d3d12x) fn note_same_batch_uav_srv_conflict(primary_raw: usiz
     }
 }
 
+/// Maximum idle `(ID3D12CommandAllocator, ID3D12GraphicsCommandList)` pairs kept per
+/// `(device, queue_type)` bucket in [`FIXUP_POOL`].
+const FIXUP_POOL_CAP_PER_BUCKET: usize = 8;
+
+struct PooledFixup {
+    dev_raw: usize,
+    queue_type: D3D12_COMMAND_LIST_TYPE,
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+}
+unsafe impl Send for PooledFixup {}
+
 struct PendingFixupCommandList {
-    _alloc: ID3D12CommandAllocator,
-    _list: ID3D12GraphicsCommandList,
+    dev_raw: usize,
+    queue_type: D3D12_COMMAND_LIST_TYPE,
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
     receipt: super::super::alloc_pool::SubmissionReceipt,
 }
 unsafe impl Send for PendingFixupCommandList {}
 
-/// Retained fixup command allocators AND command lists waiting for GPU completion on their queue.
-static FIXUP_RETIRE: Mutex<Option<Vec<PendingFixupCommandList>>> = Mutex::new(None);
+#[derive(Default)]
+struct FixupPoolState {
+    in_flight: Vec<PendingFixupCommandList>,
+    free: Vec<PooledFixup>,
+}
+
+impl FixupPoolState {
+    /// Move GPU-completed in-flight fixup lists into the bounded per-`(device, queue_type)` free
+    /// pool and return any excess pairs so callers drop COM references outside the mutex.
+    fn reap_completed(&mut self) -> Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        let mut overflow = Vec::new();
+        let mut i = 0;
+        while i < self.in_flight.len() {
+            if self.in_flight[i].receipt.is_complete() {
+                let done = self.in_flight.swap_remove(i);
+                let bucket_count = self
+                    .free
+                    .iter()
+                    .filter(|f| f.dev_raw == done.dev_raw && f.queue_type == done.queue_type)
+                    .count();
+                if bucket_count < FIXUP_POOL_CAP_PER_BUCKET {
+                    self.free.push(PooledFixup {
+                        dev_raw: done.dev_raw,
+                        queue_type: done.queue_type,
+                        alloc: done.alloc,
+                        list: done.list,
+                    });
+                } else {
+                    overflow.push((done.alloc, done.list));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        overflow
+    }
+
+    fn take_free(
+        &mut self,
+        dev_raw: usize,
+        queue_type: D3D12_COMMAND_LIST_TYPE,
+    ) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        let pos = self
+            .free
+            .iter()
+            .rposition(|f| f.dev_raw == dev_raw && f.queue_type == queue_type)?;
+        let item = self.free.swap_remove(pos);
+        Some((item.alloc, item.list))
+    }
+}
+
+/// Per-`(device, queue_type)` free pool and GPU-retirement queue for castable-alias submit fixup
+/// command allocators and lists.
+static FIXUP_POOL: Mutex<Option<FixupPoolState>> = Mutex::new(None);
+
+unsafe fn acquire_fixup_list(
+    dev: &ID3D12Device,
+    queue_type: D3D12_COMMAND_LIST_TYPE,
+) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+    let dev_raw = dev.as_raw() as usize;
+    let (pooled, overflow) = {
+        let mut g = FIXUP_POOL.lock().unwrap();
+        if let Some(pool) = g.as_mut() {
+            let overflow = pool.reap_completed();
+            let pooled = pool.take_free(dev_raw, queue_type);
+            (pooled, overflow)
+        } else {
+            (None, Vec::new())
+        }
+    };
+    drop(overflow);
+    if let Some((alloc, list)) = pooled {
+        if alloc.Reset().is_ok() && list.Reset(&alloc, None).is_ok() {
+            return Some((alloc, list));
+        }
+        // Reset failed (e.g. device removed or unexpected list state): drop stale pair and create fresh.
+        drop((alloc, list));
+    }
+    super::super::title_textures::own_work(|| {
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(queue_type).ok()?;
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, queue_type, &alloc, None).ok()?;
+        Some((alloc, list))
+    })
+}
 
 fn retain_fixups(
+    dev_raw: usize,
+    queue_type: D3D12_COMMAND_LIST_TYPE,
     fixups: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     receipt: super::super::alloc_pool::SubmissionReceipt,
 ) {
-    let mut g = FIXUP_RETIRE.lock().unwrap();
-    let v = g.get_or_insert_with(Vec::new);
-    v.retain(|p| !p.receipt.is_complete());
-    for (alloc, list) in fixups {
-        v.push(PendingFixupCommandList {
-            _alloc: alloc,
-            _list: list,
-            receipt: receipt.clone(),
-        });
-    }
+    let overflow = {
+        let mut g = FIXUP_POOL.lock().unwrap();
+        let pool = g.get_or_insert_with(FixupPoolState::default);
+        let overflow = pool.reap_completed();
+        for (alloc, list) in fixups {
+            pool.in_flight.push(PendingFixupCommandList {
+                dev_raw,
+                queue_type,
+                alloc,
+                list,
+                receipt: receipt.clone(),
+            });
+        }
+        overflow
+    };
+    drop(overflow);
+}
+
+/// Drop all idle pooled castable fixup command allocators/lists (and any GPU-completed in-flight
+/// ones) cleanly outside the pool lock. Called under VRAM pressure and during device/title shutdown.
+pub(in crate::hle::d3d12x) fn drain_fixup_pool() -> usize {
+    let (dropped_free, dropped_overflow) = {
+        let mut g = FIXUP_POOL.lock().unwrap();
+        let Some(pool) = g.as_mut() else {
+            return 0;
+        };
+        let overflow = pool.reap_completed();
+        let free = std::mem::take(&mut pool.free);
+        (free, overflow)
+    };
+    let n = dropped_free.len() + dropped_overflow.len();
+    drop(dropped_free);
+    drop(dropped_overflow);
+    n
+}
+
+/// Drop all idle (and completed in-flight) pooled fixup lists belonging to `dev_raw`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::hle::d3d12x) fn drain_fixup_pool_for_device(dev_raw: usize) -> usize {
+    let (dropped_free, dropped_overflow) = {
+        let mut g = FIXUP_POOL.lock().unwrap();
+        let Some(pool) = g.as_mut() else {
+            return 0;
+        };
+        let overflow = pool.reap_completed();
+        let mut free = Vec::new();
+        let mut i = 0;
+        while i < pool.free.len() {
+            if pool.free[i].dev_raw == dev_raw {
+                free.push(pool.free.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        (free, overflow)
+    };
+    let n = dropped_free.len() + dropped_overflow.len();
+    drop(dropped_free);
+    drop(dropped_overflow);
+    n
 }
 
 enum CarriedState {
@@ -2170,6 +2318,8 @@ fn commit_carried_states(final_states: Vec<(Arc<CastablePrimary>, CarriedState)>
 pub(in crate::hle::d3d12x) struct CastableSubmitBatch {
     exec_lists: Vec<*mut c_void>,
     fixups: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    fixup_dev_raw: usize,
+    fixup_queue_type: D3D12_COMMAND_LIST_TYPE,
     final_states: Vec<(Arc<CastablePrimary>, CarriedState)>,
 }
 
@@ -2178,6 +2328,8 @@ impl CastableSubmitBatch {
         Self {
             exec_lists: Vec::new(),
             fixups: Vec::new(),
+            fixup_dev_raw: 0,
+            fixup_queue_type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             final_states: Vec::new(),
         }
     }
@@ -2191,14 +2343,15 @@ impl CastableSubmitBatch {
     }
 
     /// Commit carried `exec_state` updates after the submission executed, and fence-retire all
-    /// fixup allocators + command lists on `queue` (respecting deferred-queue ordering).
+    /// fixup allocators + command lists on `queue` into [`FIXUP_POOL`] for reuse after GPU
+    /// completion (respecting deferred-queue ordering).
     pub(in crate::hle::d3d12x) unsafe fn commit_and_retire(self, queue: *mut c_void) {
         commit_carried_states(self.final_states);
         if self.fixups.is_empty() {
             return;
         }
         if let Some(receipt) = super::super::alloc_pool::try_timing_receipt(queue) {
-            retain_fixups(self.fixups, receipt);
+            retain_fixups(self.fixup_dev_raw, self.fixup_queue_type, self.fixups, receipt);
             return;
         }
         for pair in self.fixups {
@@ -2389,14 +2542,7 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_castable_submit_batch(
                     let _ = q.GetDevice(&mut cached_dev);
                 }
                 if let Some(dev) = cached_dev.as_ref() {
-                    let created: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> =
-                        super::super::title_textures::own_work(|| {
-                            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(q_desc.Type).ok()?;
-                            let list: ID3D12GraphicsCommandList =
-                                dev.CreateCommandList(0, q_desc.Type, &alloc, None).ok()?;
-                            Some((alloc, list))
-                        });
-                    if let Some((alloc, list)) = created {
+                    if let Some((alloc, list)) = acquire_fixup_list(dev, q_desc.Type) {
                         let n_trans = barriers.iter().filter(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION).count() as u64;
                         super::super::barrier_stats::note_pc_barrier_batch(n_trans, 0);
                         list.ResourceBarrier(&barriers);
@@ -2418,9 +2564,12 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_castable_submit_batch(
         apply_carried_after_list(trs, &mut carried);
     }
 
+    let fixup_dev_raw = cached_dev.as_ref().map_or(0, |d| d.as_raw() as usize);
     CastableSubmitBatch {
         exec_lists,
         fixups,
+        fixup_dev_raw,
+        fixup_queue_type: q_desc.Type,
         final_states: carried.into_values().collect(),
     }
 }
@@ -3499,5 +3648,70 @@ mod tests {
         assert_eq!(multi_obj.refs.load(Ordering::SeqCst), 1);
         assert_eq!(single_obj.refs.load(Ordering::SeqCst), 1);
         assert_eq!(override_obj.refs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fixup_pool_reuses_completed_lists_enforces_cap_and_drains_cleanly() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+
+        let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        let dev_raw = dev.as_raw() as usize;
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        drain_fixup_pool_for_device(dev_raw);
+
+        unsafe {
+            // 1. Acquire a fixup (allocator, list), close it, and retain against an in-flight receipt.
+            let (alloc1, list1) = acquire_fixup_list(&dev, ty).expect("acquire first fixup");
+            let first_ptrs = (alloc1.as_raw() as usize, list1.as_raw() as usize);
+            list1.Close().expect("close list1");
+            let (receipt1, done1) = crate::hle::d3d12x::alloc_pool::submission_receipt_for_test(0, 1);
+            retain_fixups(dev_raw, ty, vec![(alloc1, list1)], receipt1);
+
+            // While receipt1 is incomplete, acquiring again MUST NOT reuse first_ptrs.
+            let (alloc2, list2) = acquire_fixup_list(&dev, ty).expect("acquire second fixup");
+            let second_ptrs = (alloc2.as_raw() as usize, list2.as_raw() as usize);
+            assert_ne!(second_ptrs, first_ptrs, "in-flight fixup pair must not be reused before GPU completion");
+            list2.Close().expect("close list2");
+            let (receipt2, done2) = crate::hle::d3d12x::alloc_pool::submission_receipt_for_test(0, 1);
+            retain_fixups(dev_raw, ty, vec![(alloc2, list2)], receipt2);
+
+            // 2. Completing receipt1 allows the next acquire to recycle the exact same (alloc1, list1).
+            done1.store(1, Ordering::Release);
+            let (reused_alloc, reused_list) = acquire_fixup_list(&dev, ty).expect("acquire recycled fixup");
+            assert_eq!(
+                (reused_alloc.as_raw() as usize, reused_list.as_raw() as usize),
+                first_ptrs,
+                "completed fixup allocator+list must be recycled from FIXUP_POOL"
+            );
+            reused_list.Close().expect("close reused list");
+
+            // 3. Enforce per-bucket cap (FIXUP_POOL_CAP_PER_BUCKET): retaining > cap completed
+            //    pairs retains at most FIXUP_POOL_CAP_PER_BUCKET entries in `free`.
+            done2.store(1, Ordering::Release);
+            let (done_r, done_f) = crate::hle::d3d12x::alloc_pool::submission_receipt_for_test(1, 1);
+            done_f.store(1, Ordering::Release);
+            let mut batch = vec![(reused_alloc, reused_list)];
+            for _ in 0..(FIXUP_POOL_CAP_PER_BUCKET + 2) {
+                let (a, l) = acquire_fixup_list(&dev, ty).expect("acquire cap test");
+                l.Close().expect("close cap test");
+                batch.push((a, l));
+            }
+            retain_fixups(dev_raw, ty, batch, done_r);
+            // Trigger reap via drain check: check free count for this bucket never exceeds cap.
+            let free_count_before_drain = {
+                let mut g = FIXUP_POOL.lock().unwrap();
+                let pool = g.as_mut().unwrap();
+                let _overflow = pool.reap_completed();
+                pool.free.iter().filter(|e| e.dev_raw == dev_raw && e.queue_type == ty).count()
+            };
+            assert_eq!(free_count_before_drain, FIXUP_POOL_CAP_PER_BUCKET);
+
+            // 4. Device drain drops all idle pooled entries for `dev_raw` cleanly.
+            let drained = drain_fixup_pool_for_device(dev_raw);
+            assert_eq!(drained, FIXUP_POOL_CAP_PER_BUCKET);
+            assert_eq!(drain_fixup_pool_for_device(dev_raw), 0);
+        }
     }
 }

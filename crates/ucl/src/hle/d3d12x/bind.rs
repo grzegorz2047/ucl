@@ -137,6 +137,18 @@ impl<const N: usize> SmallU64<N> {
     }
 }
 
+/// Cached PC-side root signature pointer and `[u64; 4]` static UMA window VAs (slots `2..6`)
+/// currently bound on the native PC command list for one pipeline side (compute or graphics).
+/// Invalidated on `Reset`, `ClearState`, mid-list split, `Close`, `ExecuteBundle`, and any
+/// non-ABI `Set{Compute,Graphics}RootSignature` (title PC graphics ops, two-pass stages,
+/// deferred runs, clamp/guard/slicer/D24Convert helpers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CachedPcRootState {
+    pub(super) rs: usize,
+    pub(super) windows: [u64; 4],
+    pub(super) windows_valid: bool,
+}
+
 #[derive(Default)]
 struct State {
     layout: Option<Arc<Layout>>,
@@ -168,6 +180,10 @@ struct State {
     /// cached `want_root_views` generation/path marks for compute and graphics root descriptors
     cached_want: Option<CachedWant>,
     cached_want_gfx: Option<CachedWant>,
+    /// cached active PC root signature pointer and static UMA window VAs (`views[2..6]`) on the
+    /// native PC command list, tracked separately for compute and graphics
+    pc_root_compute: CachedPcRootState,
+    pc_root_gfx: CachedPcRootState,
     /// a heap of views is bound (`list_x::ensure_view_heap`), and what that call said (the shared
     /// view heap is bound: `list_x::note_shared_view_heap_use`)
     heap_bound: bool,
@@ -316,9 +332,26 @@ impl State {
     }
 
     #[inline]
+    fn invalidate_pc_root_compute(&mut self) {
+        self.pc_root_compute = CachedPcRootState::default();
+    }
+
+    #[inline]
+    fn invalidate_pc_root_gfx(&mut self) {
+        self.pc_root_gfx = CachedPcRootState::default();
+    }
+
+    #[inline]
+    fn invalidate_pc_root_both(&mut self) {
+        self.pc_root_compute = CachedPcRootState::default();
+        self.pc_root_gfx = CachedPcRootState::default();
+    }
+
+    #[inline]
     fn invalidate_root_caches(&mut self) {
         self.invalidate_compute_caches();
         self.invalidate_gfx_caches();
+        self.invalidate_pc_root_both();
     }
 
     fn put_arg_bytes(&mut self, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
@@ -602,6 +635,24 @@ pub(super) fn invalidate_caches_if_present(list: *mut c_void) {
 /// Invalidate cached root argument tables / view wants on `Close` without inserting a `BindEntry`.
 pub(super) fn invalidate_root_caches_if_present(list: *mut c_void) {
     with_if_present(list, |s| s.invalidate_root_caches());
+}
+
+/// Invalidate the cached PC root signature and static UMA windows for one side (`gfx = true` for
+/// graphics, `false` for compute) whenever a non-ABI root signature or root slot is bound directly
+/// on the PC command list.
+pub(in crate::hle::d3d12x) fn invalidate_pc_root_cache(list: *mut c_void, gfx: bool) {
+    with_if_present(list, |s| {
+        if gfx {
+            s.invalidate_pc_root_gfx();
+        } else {
+            s.invalidate_pc_root_compute();
+        }
+    });
+}
+
+/// Invalidate both compute and graphics PC root signature / UMA window caches on `list`.
+pub(in crate::hle::d3d12x) fn invalidate_pc_root_cache_both(list: *mut c_void) {
+    with_if_present(list, |s| s.invalidate_pc_root_both());
 }
 
 #[inline]
@@ -1012,6 +1063,7 @@ fn resolve_pc_graphics_ops(ops: &mut [PcGfxOp], list: usize, rs: usize) -> Resul
 }
 
 unsafe fn replay_pc_graphics_ops(list: &ID3D12GraphicsCommandList, ops: Vec<PcGfxOp>) {
+    invalidate_pc_root_cache(list.as_raw(), true);
     for op in ops {
         match op {
             PcGfxOp::Table(i, handle) => {

@@ -32,13 +32,21 @@ const UNDEFINED: u32 = 0xFFFF_FFFF;
 /// D3D12_BARRIER_SYNC_SPLIT
 const SYNC_SPLIT: u32 = 0x8000_0000;
 /// D3D12_BARRIER_ACCESS_COMMON / NO_ACCESS / UNORDERED_ACCESS / all write bits
-const ACCESS_COMMON: u32 = 0;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
-const ACCESS_UNORDERED_ACCESS: u32 = 0x8;
-const ACCESS_WRITE_MASK: u32 =
-    0x4 | 0x8 | 0x10 | 0x200 | 0x800 | 0x1000 | 0x8000 | 0x2_0000 | 0x8_0000 | 0x20_0000;
+const ACCESS_COMMON: u32 = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+const ACCESS_NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+const ACCESS_UNORDERED_ACCESS: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+const ACCESS_WRITE_MASK: u32 = (D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+    | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+    | D3D12_BARRIER_ACCESS_COPY_DEST.0
+    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+    | D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE.0
+    | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE.0
+    | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE.0) as u32;
 /// D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
-const ACCESS_DEPTH_READ: u32 = 0x40;
+const ACCESS_DEPTH_READ: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
 
 #[inline]
 pub(super) fn sync_needs_barrier(sync_before: u32, sync_after: u32) -> bool {
@@ -764,6 +772,9 @@ pub(super) struct BarrierPlan {
     pub(super) tex_only_no_uav: bool,
     /// Diagnostic: `#146` call emitted at least one texture transition touching `UNORDERED_ACCESS`.
     pub(super) has_texture_uav_transition: bool,
+    /// Conservative PC `D3D12_GLOBAL_BARRIER` synthesized from `#146` `GLOBAL`/`BUFFER` groups
+    /// (or fail-closed fallback), used when `UCL_ENHANCED_BARRIERS` is active.
+    pub(super) enhanced_global: Option<D3D12_GLOBAL_BARRIER>,
 }
 
 /// Inspect all `n` `D3D12_BARRIER_GROUP`s at `groups` (`GLOBAL`, `BUFFER`, and `TEXTURE`) and
@@ -777,6 +788,12 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         has_undefined_or_uav_texture: false,
         tex_only_no_uav: false,
         has_texture_uav_transition: false,
+        enhanced_global: Some(D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        }),
     };
     if !enabled() || n == 0 || groups.is_null() {
         return fallback();
@@ -791,6 +808,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     let mut need_global_uav = false;
     let mut all_textures_only = true;
     let mut any_tex_uav_or_common = false;
+    let mut global_accum = super::list_x::enhanced_barriers::GlobalBarrierAccum::new();
     let mut push_scoped = |res: usize| {
         if res != 0 && !scoped_uav.contains(&res) {
             scoped_uav.push(res);
@@ -812,16 +830,17 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                     )
                 {
                     need_global_uav = true;
+                    global_accum.mark_fail_closed();
                     continue;
                 }
                 for gb in std::slice::from_raw_parts(p, nb) {
-                    if group_sync_access_needs_uav(
-                        gb.SyncBefore.0 as u32,
-                        gb.SyncAfter.0 as u32,
-                        gb.AccessBefore.0 as u32,
-                        gb.AccessAfter.0 as u32,
-                    ) {
+                    let sb = gb.SyncBefore.0 as u32;
+                    let sa = gb.SyncAfter.0 as u32;
+                    let ab = gb.AccessBefore.0 as u32;
+                    let aa = gb.AccessAfter.0 as u32;
+                    if group_sync_access_needs_uav(sb, sa, ab, aa) {
                         need_global_uav = true;
+                        global_accum.push(sb, sa, ab, aa, false);
                     }
                 }
             }
@@ -835,16 +854,17 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                     )
                 {
                     need_global_uav = true;
+                    global_accum.mark_fail_closed();
                     continue;
                 }
                 for bb in std::slice::from_raw_parts(p, nb) {
-                    if group_sync_access_needs_uav(
-                        bb.SyncBefore.0 as u32,
-                        bb.SyncAfter.0 as u32,
-                        bb.AccessBefore.0 as u32,
-                        bb.AccessAfter.0 as u32,
-                    ) {
+                    let sb = bb.SyncBefore.0 as u32;
+                    let sa = bb.SyncAfter.0 as u32;
+                    let ab = bb.AccessBefore.0 as u32;
+                    let aa = bb.AccessAfter.0 as u32;
+                    if group_sync_access_needs_uav(sb, sa, ab, aa) {
                         need_global_uav = true;
+                        global_accum.push(sb, sa, ab, aa, true);
                     }
                 }
             }
@@ -857,6 +877,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                     )
                 {
                     need_global_uav = true;
+                    global_accum.mark_fail_closed();
                     continue;
                 }
                 for tb in std::slice::from_raw_parts(p, nb) {
@@ -876,6 +897,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                         || (la != UNDEFINED && state_of(la, aa, true).is_none())
                     {
                         need_global_uav = true;
+                        global_accum.mark_fail_closed();
                     }
                     let access_has_uav = (ab | aa) & ACCESS_UNORDERED_ACCESS != 0;
                     if access_has_uav && !layout_is_uav(raw_lb) && !layout_is_uav(la) {
@@ -926,9 +948,11 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             _ => {
                 all_textures_only = false;
                 need_global_uav = true;
+                global_accum.mark_fail_closed();
             }
         }
     }
+    let enhanced_global = global_accum.finish(direct);
     if textures.is_empty() {
         return BarrierPlan {
             transitions: SmallBuf::new(),
@@ -938,6 +962,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             has_undefined_or_uav_texture: false,
             tex_only_no_uav: false,
             has_texture_uav_transition: false,
+            enhanced_global,
         };
     }
     let mut asked: SmallBuf<(usize, Asked), INLINE_PLAN_ITEMS> = SmallBuf::new();
@@ -1076,6 +1101,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         has_undefined_or_uav_texture,
         tex_only_no_uav,
         has_texture_uav_transition,
+        enhanced_global,
     }
 }
 

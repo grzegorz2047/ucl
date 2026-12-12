@@ -120,6 +120,7 @@ pub(super) struct StageBind {
 
 /// `stage` on `list`: root signature, root views, pipeline.
 pub(super) unsafe fn emit_two_pass_stage(list: &ID3D12GraphicsCommandList, stage: &StageBind, compute_pass: bool) {
+    invalidate_pc_root_cache(list.as_raw(), !compute_pass);
     let (rs_raw, pso_raw) = (stage.rs as *mut c_void, stage.pso as *mut c_void);
     let (Some(rs), Some(pc)) = (ID3D12RootSignature::from_raw_borrowed(&rs_raw), ID3D12PipelineState::from_raw_borrowed(&pso_raw)) else { return };
     if compute_pass {

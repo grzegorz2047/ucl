@@ -136,12 +136,7 @@ impl WriteTraceRing {
 pub(super) static WRITE_TRACE: Mutex<WriteTraceRing> = Mutex::new(WriteTraceRing::new());
 
 pub(super) fn record_write_trace(list: *mut c_void, va: u64, value: u64, flags: u32, what: &'static str) {
-    let ty = LISTS.lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&(list as usize)))
-        .and_then(|s| s.list_type)
-        .map_or(-1, |t| t.0);
+    let ty = LISTS.tracked_type(list as usize).map_or(-1, |t| t.0);
     WRITE_TRACE.lock().unwrap().push(WriteTraceEntry { va, value, flags, list_type: ty, what });
 }
 
@@ -180,14 +175,12 @@ pub(super) fn trace_list(list: usize, event: ListEvent) {
     if !sync_state_tracing() {
         return;
     }
-    let t = {
-        let mut g = LISTS.lock().unwrap();
-        let Some(state) = g.as_mut().and_then(|m| m.get_mut(&list)) else { return };
-        match event {
+    let t = LISTS
+        .with_if_present(list, |state| match event {
             ListEvent::Executed => state.write64_trace.clone(),
             ListEvent::Reset | ListEvent::Released => state.write64_trace.take(),
-        }
-    };
+        })
+        .flatten();
     if let Some(t) = t {
         mark_trace(&t, event);
     }

@@ -155,9 +155,7 @@ fn reset_commits_state_only_after_native_success_and_always_restores_vtable() {
     let key = list as usize;
 
     unsafe { on_create(list, 0x111, 0, D3D12_COMMAND_LIST_TYPE_DIRECT) };
-    {
-        let mut g = LISTS.lock().unwrap();
-        let s = g.as_mut().unwrap().get_mut(&key).unwrap();
+    LISTS.with_if_present(key, |s| {
         s.allocator = 0x111;
         s.bound_pso = 0x222;
         s.depth_bias = Some(DepthBias::new(-3.5, 0.25, 2.0));
@@ -171,7 +169,7 @@ fn reset_commits_state_only_after_native_success_and_always_restores_vtable() {
         });
         s.depth_bounds = Some((0.25, 0.75));
         s.written_ranges.insert(WriteProducer::InSegmentGpu, 0x6000, 0x10);
-    }
+    }).unwrap();
     super::super::super::bind::seed_reset_state_for_test(list, 0x111, 0x222, vec![0x4444]);
     RESET_TEST_REPLACEMENT_VT.store(replacement as u64, Ordering::SeqCst);
 
@@ -179,9 +177,7 @@ fn reset_commits_state_only_after_native_success_and_always_restores_vtable() {
     assert!(unsafe { reset_x(list, 0x333, 0x555) } < 0);
     let failed_backing = super::super::super::alloc_pool::recording_backing_for_test(key);
     assert_eq!(object[0], ext);
-    {
-        let g = LISTS.lock().unwrap();
-        let s = g.as_ref().unwrap().get(&key).unwrap();
+    LISTS.with_if_present(key, |s| {
         assert_eq!((s.allocator, s.bound_pso), (0x111, 0x222));
         assert_eq!(s.depth_bias, Some(DepthBias::new(-3.5, 0.25, 2.0)));
         assert_eq!(s.native_bias, DepthBias::new(-4.5, 0.5, 3.0));
@@ -189,7 +185,7 @@ fn reset_commits_state_only_after_native_success_and_always_restores_vtable() {
         assert_eq!(s.index_buffer.as_ref().unwrap().BufferLocation, 0x5000);
         assert_eq!(s.depth_bounds, Some((0.25, 0.75)));
         assert_eq!(s.written_ranges.in_segment_gpu.ranges, BTreeMap::from([(0x6000, 0x6010)]));
-    }
+    }).unwrap();
     assert_eq!(
         super::super::super::bind::reset_state_for_test(list),
         (0x111, 0x222, vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![0x4444])
@@ -200,20 +196,18 @@ fn reset_commits_state_only_after_native_success_and_always_restores_vtable() {
     assert_eq!(unsafe { reset_x(list, 0x333, 0x555) }, 0);
     let successful_backing = super::super::super::alloc_pool::recording_backing_for_test(key);
     assert_eq!(object[0], ext);
-    {
-        let g = LISTS.lock().unwrap();
-        let s = g.as_ref().unwrap().get(&key).unwrap();
+    LISTS.with_if_present(key, |s| {
         assert_eq!((s.allocator, s.bound_pso), (0x333, 0x555));
         assert!(s.depth_bias.is_none() && s.index_buffer.is_none() && s.depth_bounds.is_none());
         assert!(!s.pso_dirty && !s.using_fallback_pso && s.written_ranges.is_empty());
-    }
+    }).unwrap();
     assert_eq!(
         super::super::super::bind::reset_state_for_test(list),
         (0x333, 0x555, Vec::new(), Vec::new(), Vec::new())
     );
     assert_eq!(super::super::super::console_list::take_pending_for_test(0x111), vec![0x4444]);
 
-    LISTS.lock().unwrap().as_mut().unwrap().remove(&key);
+    LISTS.remove(key);
     super::super::super::bind::remove_state_for_test(list);
     // (the list first: an allocator it still records on would be released as a COM object once
     // a list of another test at this address goes)
@@ -256,7 +250,7 @@ fn a_recordings_memory_is_held_for_the_pc_allocator_it_is_on() {
     let held_for_pc = super::super::super::console_list::take_pending_for_test(pc);
     let held_for_title = super::super::super::console_list::take_pending_for_test(title);
 
-    LISTS.lock().unwrap().as_mut().unwrap().remove(&key);
+    LISTS.remove(key);
     super::super::super::bind::remove_state_for_test(list);
     super::super::super::alloc_pool::stand_in_for_test(title, title);
     super::super::super::alloc_pool::forget_list(key); // (before its allocators, which are no COM objects)
@@ -353,4 +347,83 @@ fn reset_while_the_last_submit_runs(dev: &ID3D12Device, newer_layout: bool) {
         assert_eq!(fourth, vec![primary], "{how}: once the GPU is done the list records on its own PC list");
         assert!(removed.is_ok());
     }
+}
+
+#[test]
+fn sharded_lists_concurrent_access_and_aba_release_safety() {
+    use std::sync::{Arc, Barrier};
+
+    // 1. Concurrent multi-thread insert/lookup/mutate/reset/release across all 64 shards.
+    const THREADS: usize = 8;
+    const LISTS_PER_THREAD: usize = 16;
+    const BASE: usize = 0x7A00_0000;
+    let start = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for t in 0..THREADS {
+        let start = Arc::clone(&start);
+        handles.push(std::thread::spawn(move || {
+            start.wait();
+            for iter in 0..4usize {
+                for i in 0..LISTS_PER_THREAD {
+                    let key = BASE + (t * LISTS_PER_THREAD + i) * 64 + 8;
+                    let ptr = key as *mut c_void;
+                    let alloc = 0xB000 + t * 100 + i;
+                    let ty = if (i + iter) % 2 == 0 {
+                        D3D12_COMMAND_LIST_TYPE_DIRECT
+                    } else {
+                        D3D12_COMMAND_LIST_TYPE_COMPUTE
+                    };
+                    unsafe { on_create(ptr, alloc, iter + 1, ty) };
+                    assert_eq!(LISTS.tracked_type(key), Some(ty));
+                    LISTS.with(key, |s| {
+                        assert_eq!(s.allocator, alloc);
+                        assert_eq!(s.bound_pso, iter + 1);
+                        s.bound_pso = iter + 100;
+                    });
+                    assert_eq!(LISTS.with_if_present(key, |s| s.bound_pso), Some(iter + 100));
+                    clear_segment_state(key);
+                    assert_eq!(LISTS.with_if_present(key, |s| s.bound_pso), Some(iter + 100));
+                    on_release(key);
+                    assert!(!LISTS.contains(key));
+                    assert_eq!(LISTS.tracked_type(key), None);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("sharded LISTS worker panicked");
+    }
+
+    // 2. Explicit ABA test: thread A caches key in its 4-entry TLS cache; thread B releases
+    //    `key` and re-creates a brand-new list at the exact same address. Thread A's next lookup
+    //    MUST detect `live == false` on the stale TLS entry and observe thread B's new state.
+    let aba_key = 0x7A99_0040usize;
+    let aba_ptr = aba_key as *mut c_void;
+    unsafe { on_create(aba_ptr, 0x1111, 0xAAAA, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    // Prime this thread's TLS cache with the first generation entry.
+    assert_eq!(LISTS.with_if_present(aba_key, |s| (s.allocator, s.bound_pso)), Some((0x1111, 0xAAAA)));
+
+    // Another thread releases the old list and re-creates a new list at the exact same pointer.
+    std::thread::spawn(move || {
+        on_release(aba_key);
+        unsafe { on_create(aba_key as *mut c_void, 0x2222, 0xBBBB, D3D12_COMMAND_LIST_TYPE_COMPUTE) };
+    })
+    .join()
+    .expect("ABA replacer thread");
+
+    // Current thread still held old Arc in TLS, but `live == false` forces shard refresh.
+    assert_eq!(LISTS.tracked_type(aba_key), Some(D3D12_COMMAND_LIST_TYPE_COMPUTE));
+    assert_eq!(
+        LISTS.with_if_present(aba_key, |s| {
+            let prev = (s.allocator, s.bound_pso);
+            s.bound_pso = 0xCCCC;
+            prev
+        }),
+        Some((0x2222, 0xBBBB))
+    );
+    // Mutation landed on the new live entry, not the dead one.
+    LISTS.clear_tls_cache_for_test();
+    assert_eq!(LISTS.with_if_present(aba_key, |s| s.bound_pso), Some(0xCCCC));
+    on_release(aba_key);
+    assert!(!LISTS.contains(aba_key));
 }

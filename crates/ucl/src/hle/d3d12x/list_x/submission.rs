@@ -40,13 +40,13 @@ impl SubmissionPlan {
         if lists.is_empty() {
             return Self { lists: Vec::new(), effects: Vec::new(), traces: Vec::new(), waits_after_cpu_write: Vec::new(), has_waits: false };
         }
-        let g = LISTS.lock().unwrap();
-        let effects: Vec<SegmentEffects> = lists
-            .iter()
-            .map(|&list| {
-                g.as_ref()
-                    .and_then(|m| m.get(&(list as usize)))
-                    .map(|s| SegmentEffects {
+        let tracing = sync_state_tracing();
+        let mut effects = Vec::with_capacity(lists.len());
+        let mut traces = if tracing { Vec::with_capacity(lists.len()) } else { Vec::new() };
+        for &list in lists {
+            let (eff, tr) = LISTS
+                .with_if_present(list as usize, |s| {
+                    let eff = SegmentEffects {
                         waits: s.pending_waits.clone(),
                         write_producers: s.segment_write_producers.clone(),
                         write64_signals: s.write64_signals.clone(),
@@ -58,19 +58,16 @@ impl SubmissionPlan {
                         cpu_writes: s.cpu_writes.clone(),
                         native_generations: s.native_generations.clone(),
                         depth_uav_retained: s.depth_uav_retained.clone(),
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-        let traces = if sync_state_tracing() {
-            lists
-                .iter()
-                .map(|&list| g.as_ref().and_then(|m| m.get(&(list as usize))).and_then(|s| s.write64_trace.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        drop(g);
+                    };
+                    let tr = tracing.then(|| s.write64_trace.clone()).flatten();
+                    (eff, tr)
+                })
+                .unwrap_or_else(|| (SegmentEffects::default(), None));
+            effects.push(eff);
+            if tracing {
+                traces.push(tr);
+            }
+        }
         let has_waits = effects.iter().any(|e| !e.waits.is_empty());
         let waits_after_cpu_write = if has_waits {
             let mut prior_cpu_writes = RecordedWrites::default();
@@ -180,21 +177,15 @@ pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk<'a>(
     }
     let per_list_castable: Vec<Vec<super::super::vram::CastableListTransition>> =
         if super::super::vram::any_castable_alias() && !lists.is_empty() {
-            let g = LISTS.lock().unwrap();
-            match g.as_ref() {
-                Some(m) => {
-                    let v: Vec<Vec<_>> = lists
-                        .iter()
-                        .map(|&l| {
-                            m.get(&(l as usize))
-                                .map(|s| s.castable_transitions.clone())
-                                .unwrap_or_default()
-                        })
-                        .collect();
-                    if v.iter().any(|x| !x.is_empty()) { v } else { Vec::new() }
-                }
-                None => Vec::new(),
-            }
+            let v: Vec<Vec<_>> = lists
+                .iter()
+                .map(|&l| {
+                    LISTS
+                        .with_if_present(l as usize, |s| s.castable_transitions.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
+            if v.iter().any(|x| !x.is_empty()) { v } else { Vec::new() }
         } else {
             Vec::new()
         };
@@ -434,13 +425,11 @@ pub(in crate::hle::d3d12x) fn forget_queue(id: super::super::present::QueueId) {
     };
     drop(scratch_fences);
     LIVE_QUEUES.lock().unwrap().retain(|info| info.queue != queue);
-    if let Some(lists) = LISTS.lock().unwrap().as_mut() {
-        for state in lists.values_mut() {
-            if state.last_queue == Some(queue) {
-                state.last_queue = None;
-            }
+    every_list(|state| {
+        if state.last_queue == Some(queue) {
+            state.last_queue = None;
         }
-    }
+    });
     let removed_waits = SYNC_GRAPH.lock().unwrap().as_mut().map_or(0, |graph| graph.forget_queue(queue));
     if removed_waits != 0 {
         ARMED_GPU_WAITS.fetch_sub(removed_waits, Ordering::AcqRel);
@@ -488,7 +477,7 @@ pub(in crate::hle::d3d12x) unsafe fn note_queue_for_lists(queue: usize, lists: &
     }
     for &l in lists {
         if !l.is_null() {
-            LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(l as usize).or_default().last_queue = Some(queue);
+            LISTS.with(l as usize, |s| s.last_queue = Some(queue));
         }
     }
 }
@@ -506,7 +495,7 @@ pub(super) fn pick_queue(last_queue: Option<usize>, device: usize, ty: D3D12_COM
 /// After `lists` went to `queue`: their writes into memory the GPU does not see (`cpu_writes`).
 pub(super) unsafe fn cpu_writes_after(queue: *mut c_void, lists: &[*mut c_void]) {
     let writes: Vec<super::super::cpu_writes::Write> = {
-        let of = |&l: &*mut c_void| LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(l as usize))).map(|s| s.cpu_writes.clone());
+        let of = |&l: &*mut c_void| LISTS.with_if_present(l as usize, |s| s.cpu_writes.clone());
         lists.iter().filter_map(of).flatten().collect()
     };
     super::super::cpu_writes::after(queue, writes);

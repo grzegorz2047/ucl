@@ -550,7 +550,7 @@ pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, 
             l.ResourceBarrier(&[std::ptr::read(&b0)]);
         }
         ManuallyDrop::drop(&mut (*b0.Anonymous.UAV).pResource);
-    } else {
+    } else if !super::list_x::enhanced_barriers::emit_pre_indirect_helper_barrier(list) {
         let written = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -561,6 +561,7 @@ pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, 
         l.ResourceBarrier(&[written]);
     }
     l.SetComputeRootSignature(&g.rs);
+    super::bind::invalidate_pc_root_cache(list, false);
     // (past the hook of a title's call: what the title bound stays the list's pipeline)
     super::list_x::set_compute_pipeline(list, g.pso.as_raw());
     // (the title's address, for the log; a buffer that is not in unified memory: the GPU's)

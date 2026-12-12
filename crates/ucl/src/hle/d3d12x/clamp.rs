@@ -253,28 +253,39 @@ unsafe fn pass(list: &ID3D12GraphicsCommandList, args: usize, off: u64, io_limit
     } else {
         None
     };
-    let mut uav_in = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(scoped_src),
-            }),
-        },
-    };
     // the counts were written as UAVs just before (by `indirect_guard`'s pass): read after that
-    if (*uav_in.Anonymous.UAV).pResource.is_some() {
+    if let Some(res_src) = scoped_src {
+        let mut uav_in = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res_src)),
+                }),
+            },
+        };
         super::barrier_stats::note_uav_scoped_two_pass();
         super::barrier_stats::note_uav_null_elided_scoped(1);
-    } else {
+        super::barrier_stats::note_pc_barrier_batch(0, 0);
+        list.ResourceBarrier(&[std::ptr::read(&uav_in)]);
+        std::mem::ManuallyDrop::drop(&mut (*uav_in.Anonymous.UAV).pResource);
+    } else if !super::list_x::enhanced_barriers::emit_pre_indirect_helper_barrier(list.as_raw()) {
+        let uav_in = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
         super::barrier_stats::note_uav_null(super::barrier_stats::UavNullOrigin::GuardClamp);
+        super::barrier_stats::note_pc_barrier_batch(0, 0);
+        list.ResourceBarrier(&[uav_in]);
     }
-    super::barrier_stats::note_pc_barrier_batch(0, 0);
-    list.ResourceBarrier(&[std::ptr::read(&uav_in)]);
-    std::mem::ManuallyDrop::drop(&mut (*uav_in.Anonymous.UAV).pResource);
-    let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE, Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) } };
     // COMMON at the list's start: promoted to UAV by its first use
     list.SetComputeRootSignature(&c.rs);
+    super::bind::invalidate_pc_root_cache(list.as_raw(), false);
     set_pipeline(list, &c.pso);
     list.SetComputeRoot32BitConstant(0, slot as u32, 0);
     // (as `bind::fold_counts_within` bounds the product)
@@ -284,11 +295,23 @@ unsafe fn pass(list: &ID3D12GraphicsCommandList, args: usize, off: u64, io_limit
     list.SetComputeRootUnorderedAccessView(3, io_limit);
     super::bind::mark_uav_dirty(list.as_raw());
     list.Dispatch(1, 1, 1);
-    // the slot for the dispatch's arguments; the io word for its program (a UAV barrier on all)
-    barrier(list, &c.buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    super::barrier_stats::note_uav_null(super::barrier_stats::UavNullOrigin::GuardClamp);
-    super::barrier_stats::note_pc_barrier_batch(0, 0);
-    list.ResourceBarrier(std::slice::from_ref(&uav));
+    // the slot for the dispatch's arguments (`c.buf` is private, COMMON-initial, never uses
+    // legacy ResourceBarrier when enhanced barriers are active); the io word for its program.
+    if !super::list_x::enhanced_barriers::emit_buffer_and_global_barrier(
+        list.as_raw(),
+        &c.buf,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        super::list_x::enhanced_barriers::split_chain_inter_piece_barrier(),
+    ) {
+        let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE, Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) } };
+        barrier(list, &c.buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        super::barrier_stats::note_uav_null(super::barrier_stats::UavNullOrigin::GuardClamp);
+        super::barrier_stats::note_pc_barrier_batch(0, 0);
+        list.ResourceBarrier(std::slice::from_ref(&uav));
+    }
     report(c);
     Some((c.buf.as_raw() as usize, HEADER + slot * 16))
 }
@@ -296,7 +319,16 @@ unsafe fn pass(list: &ID3D12GraphicsCommandList, args: usize, off: u64, io_limit
 /// After the dispatch `before` clamped: UCL's buffer back in UAV state.
 pub unsafe fn done(list: &ID3D12GraphicsCommandList) {
     if let Some(c) = get(list) {
-        barrier(list, &c.buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if !super::list_x::enhanced_barriers::emit_buffer_barrier(
+            list.as_raw(),
+            &c.buf,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ) {
+            barrier(list, &c.buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
     }
 }
 
