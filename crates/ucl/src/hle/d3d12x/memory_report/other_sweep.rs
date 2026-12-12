@@ -542,3 +542,326 @@ impl OtherMemorySweep {
         lines
     }
 }
+
+/// Elapsed seconds before recording the baseline `other` commit (aligned with the scheduled 300 s sweep).
+pub(crate) const GROWTH_BASELINE_SECS: u64 = 300;
+/// `other` commit growth above the 300 s baseline that triggers an automatic late-run attribution sweep.
+pub(crate) const GROWTH_TRIGGER_BYTES: u64 = 1536 << 20;
+/// Minimum interval between automatic growth-triggered sweeps (and after the 300 s baseline).
+pub(crate) const GROWTH_SWEEP_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+/// Maximum automatic growth-triggered extra sweeps per process lifetime.
+pub(crate) const MAX_GROWTH_SWEEPS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GrowthSweepDecision {
+    /// 1-based extra sweep number (`1..=MAX_GROWTH_SWEEPS`).
+    pub(crate) sweep_index: u32,
+    /// `other` commit growth in bytes above the 300 s baseline.
+    pub(crate) delta_bytes: u64,
+    /// Elapsed seconds since growth monitoring began.
+    pub(crate) elapsed_secs: u64,
+}
+
+impl GrowthSweepDecision {
+    pub(crate) fn tag(self) -> String {
+        format!(
+            "growth#{} +{}MB @{}s",
+            self.sweep_index,
+            self.delta_bytes >> 20,
+            self.elapsed_secs,
+        )
+    }
+}
+
+/// Clock-injectable late-run `other` commit growth trigger:
+/// - Records the `300 s` baseline `other` commit once elapsed time reaches `GROWTH_BASELINE_SECS`.
+/// - Triggers an extra attribution sweep whenever `other` commit grows by `>= GROWTH_TRIGGER_BYTES`
+///   (`1536 MiB`) above that `300 s` baseline, throttled to at most once every `300 s` and capped
+///   at `MAX_GROWTH_SWEEPS` (`3`) extra sweeps total.
+#[derive(Debug, Default)]
+pub(crate) struct GrowthSweepTrigger {
+    started_at: Option<std::time::Instant>,
+    baseline_other_commit: Option<i64>,
+    last_sweep_at: Option<std::time::Instant>,
+    extra_sweeps: u32,
+}
+
+impl GrowthSweepTrigger {
+    pub(crate) const fn new() -> Self {
+        Self {
+            started_at: None,
+            baseline_other_commit: None,
+            last_sweep_at: None,
+            extra_sweeps: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn exhausted(&self) -> bool {
+        self.extra_sweeps >= MAX_GROWTH_SWEEPS
+    }
+
+    /// Cheap pre-check run under the leaf monitor lock: returns `true` only when the caller needs
+    /// to sample current `other` commit (either to capture the 300 s baseline or after cooldown).
+    pub(crate) fn needs_sample(&mut self, now: std::time::Instant) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        let started = *self.started_at.get_or_insert(now);
+        if self.baseline_other_commit.is_none() {
+            return now.saturating_duration_since(started)
+                >= std::time::Duration::from_secs(GROWTH_BASELINE_SECS);
+        }
+        self.last_sweep_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= GROWTH_SWEEP_COOLDOWN)
+    }
+
+    /// Record a freshly sampled `other` commit value (computed strictly outside any monitor lock)
+    /// and return `Some(decision)` when an automatic late-run sweep should run now.
+    pub(crate) fn record_sample(
+        &mut self,
+        now: std::time::Instant,
+        other_commit: i64,
+    ) -> Option<GrowthSweepDecision> {
+        if self.exhausted() {
+            return None;
+        }
+        let started = *self.started_at.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(started);
+        if self.baseline_other_commit.is_none() {
+            if elapsed < std::time::Duration::from_secs(GROWTH_BASELINE_SECS) {
+                return None;
+            }
+            self.baseline_other_commit = Some(other_commit);
+            self.last_sweep_at = Some(now);
+            return None;
+        }
+        if self
+            .last_sweep_at
+            .is_some_and(|t| now.saturating_duration_since(t) < GROWTH_SWEEP_COOLDOWN)
+        {
+            return None;
+        }
+        let baseline = self.baseline_other_commit?;
+        let delta = other_commit.saturating_sub(baseline);
+        if delta >= GROWTH_TRIGGER_BYTES as i64 {
+            self.extra_sweeps = self.extra_sweeps.saturating_add(1);
+            self.last_sweep_at = Some(now);
+            return Some(GrowthSweepDecision {
+                sweep_index: self.extra_sweeps,
+                delta_bytes: delta as u64,
+                elapsed_secs: elapsed.as_secs(),
+            });
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe(
+        &mut self,
+        now: std::time::Instant,
+        probe: impl FnOnce() -> Option<i64>,
+    ) -> Option<GrowthSweepDecision> {
+        if !self.needs_sample(now) {
+            return None;
+        }
+        let other_commit = probe()?;
+        self.record_sample(now, other_commit)
+    }
+}
+
+static GROWTH_SWEEP_EXHAUSTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static GROWTH_MONITOR: std::sync::Mutex<GrowthSweepTrigger> =
+    std::sync::Mutex::new(GrowthSweepTrigger::new());
+
+fn current_other_commit_bytes(
+    local: Option<super::Segment>,
+    non_local: Option<super::Segment>,
+) -> Option<i64> {
+    let commit = super::process_commit()?;
+    let device = super::super::real::device_raw() as usize;
+    let uma = crate::gpu::uma::existing()
+        .map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
+    let (_, _, _, sparse_commit, _) = super::super::sparse::memory_bytes_for(device);
+    let (uma_non_local, uma_local) = super::super::real::uma_dxgi_bytes_for(device);
+    let uma_dxgi_shared = uma_non_local.saturating_add(uma_local);
+    let heaps = super::heap_charge(local, non_local, uma_dxgi_shared);
+    let counted = uma
+        .saturating_add(u64::try_from(sparse_commit).unwrap_or(u64::MAX))
+        .saturating_add(heaps);
+    let diff = i128::from(commit) - i128::from(counted);
+    Some(diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
+/// Called from the 2-second background sampler when `UCL_ACTIVITY` is active (zero hot-path
+/// overhead): records the `300 s` `other` commit baseline and runs up to 3 automatic late-run
+/// `other_sweep::capture()` attribution reports (throttled to once every `300 s`) whenever
+/// `other` commit grows `>= 1536 MiB` above the `300 s` baseline.
+pub(in crate::hle::d3d12x) fn maybe_run_growth_sweep(
+    local: Option<super::Segment>,
+    non_local: Option<super::Segment>,
+) -> bool {
+    if !super::enabled() || GROWTH_SWEEP_EXHAUSTED.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let need = match GROWTH_MONITOR.try_lock() {
+        Ok(mut m) => m.needs_sample(now),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().needs_sample(now),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if !need {
+        return false;
+    }
+    let Some(other_commit) = current_other_commit_bytes(local, non_local) else {
+        return false;
+    };
+    let (decision, exhausted) = match GROWTH_MONITOR.try_lock() {
+        Ok(mut m) => (m.record_sample(now, other_commit), m.exhausted()),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut m = e.into_inner();
+            (m.record_sample(now, other_commit), m.exhausted())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if exhausted {
+        GROWTH_SWEEP_EXHAUSTED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let Some(decision) = decision else {
+        return false;
+    };
+    let sweep = capture();
+    let tag = decision.tag();
+    for line in sweep.format_lines(&tag) {
+        crate::xlog_info!("{line}");
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const MIB: i64 = 1 << 20;
+
+    #[test]
+    fn growth_sweep_trigger_respects_baseline_threshold_cooldown_and_max_cap() {
+        let mut trig = GrowthSweepTrigger::new();
+        let t0 = Instant::now();
+        let mut probe_calls = 0usize;
+
+        // 1. Before 300 s baseline: never probes or triggers.
+        for secs in [0u64, 60, 180, 299] {
+            let decision = trig.observe(t0 + Duration::from_secs(secs), || {
+                probe_calls += 1;
+                Some(4000 * MIB)
+            });
+            assert_eq!(decision, None);
+        }
+        assert_eq!(probe_calls, 0, "must not sample other commit before 300 s baseline");
+
+        // 2. At 300 s: captures baseline (1000 MiB) without firing an extra sweep.
+        let base_res = trig.observe(t0 + Duration::from_secs(300), || {
+            probe_calls += 1;
+            Some(1000 * MIB)
+        });
+        assert_eq!(base_res, None);
+        assert_eq!(probe_calls, 1);
+
+        // 3. During 300 s post-baseline cooldown (e.g. t = 450 s, 599 s): throttled even on +3000 MiB spike.
+        for secs in [302u64, 450, 599] {
+            let decision = trig.observe(t0 + Duration::from_secs(secs), || {
+                probe_calls += 1;
+                Some(4000 * MIB)
+            });
+            assert_eq!(decision, None);
+        }
+        assert_eq!(probe_calls, 1, "must not probe during 300 s cooldown window");
+
+        // 4. At 600 s with growth 1 byte below 1536 MiB -> no trigger.
+        let just_below = trig.observe(t0 + Duration::from_secs(600), || {
+            probe_calls += 1;
+            Some(1000 * MIB + (GROWTH_TRIGGER_BYTES as i64) - 1)
+        });
+        assert_eq!(just_below, None);
+        assert_eq!(probe_calls, 2);
+
+        // 5. At 1140 s with +1536 MiB exact threshold -> triggers extra sweep #1 immediately.
+        let d1 = trig
+            .observe(t0 + Duration::from_secs(1140), || {
+                probe_calls += 1;
+                Some(1000 * MIB + GROWTH_TRIGGER_BYTES as i64)
+            })
+            .expect("expected growth sweep #1 at >= 1536 MiB above 300 s baseline");
+        assert_eq!(
+            d1,
+            GrowthSweepDecision {
+                sweep_index: 1,
+                delta_bytes: GROWTH_TRIGGER_BYTES,
+                elapsed_secs: 1140,
+            }
+        );
+        assert_eq!(d1.tag(), "growth#1 +1536MB @1140s");
+
+        // 6. Within 300 s after sweep #1 (1142 s, 1439 s): throttled despite +3750 MiB spike.
+        for secs in [1142u64, 1439] {
+            assert_eq!(
+                trig.observe(t0 + Duration::from_secs(secs), || {
+                    probe_calls += 1;
+                    Some(4750 * MIB)
+                }),
+                None
+            );
+        }
+        assert_eq!(probe_calls, 3, "must not probe while throttled after sweep #1");
+
+        // 7. At 1440 s (+300 s cooldown elapsed, +3750 MiB spike) -> sweep #2.
+        let d2 = trig
+            .observe(t0 + Duration::from_secs(1440), || {
+                probe_calls += 1;
+                Some(4750 * MIB)
+            })
+            .expect("expected growth sweep #2 after 300 s cooldown");
+        assert_eq!(d2.sweep_index, 2);
+        assert_eq!(d2.delta_bytes >> 20, 3750);
+        assert_eq!(d2.tag(), "growth#2 +3750MB @1440s");
+
+        // 8. At 1740 s (+300 s cooldown elapsed, +3840 MiB spike) -> sweep #3 (max).
+        let d3 = trig
+            .observe(t0 + Duration::from_secs(1740), || {
+                probe_calls += 1;
+                Some(4840 * MIB)
+            })
+            .expect("expected growth sweep #3");
+        assert_eq!(d3.sweep_index, 3);
+        assert!(trig.exhausted());
+
+        // 9. After MAX_GROWTH_SWEEPS (3): permanently suppressed, zero further probes even +1000 s later.
+        let probes_at_cap = probe_calls;
+        assert_eq!(
+            trig.observe(t0 + Duration::from_secs(3000), || {
+                probe_calls += 1;
+                Some(9000 * MIB)
+            }),
+            None
+        );
+        assert_eq!(probe_calls, probes_at_cap);
+    }
+
+    #[test]
+    fn growth_sweep_trigger_handles_negative_baseline_without_underflow() {
+        let mut trig = GrowthSweepTrigger::new();
+        let t0 = Instant::now();
+        assert_eq!(trig.observe(t0, || Some(0)), None);
+        // Baseline at 300 s is -100 MiB (possible when Snapshot::other aliases).
+        assert_eq!(trig.observe(t0 + Duration::from_secs(300), || Some(-100 * MIB)), None);
+        // At 600 s, +1436 MiB is exactly 1536 MiB above -100 MiB -> triggers.
+        let d = trig
+            .observe(t0 + Duration::from_secs(600), || Some(1436 * MIB))
+            .expect("signed delta from negative baseline must trigger cleanly");
+        assert_eq!(d.sweep_index, 1);
+        assert_eq!(d.delta_bytes, GROWTH_TRIGGER_BYTES);
+    }
+}

@@ -1520,35 +1520,51 @@ fn removed_device_fence_u64_max_is_treated_as_in_flight() {
 fn idle_aside_trim_policy_env_parsers_and_oldest_first_selection() {
     use std::time::{Duration, Instant};
 
-    // Opt-in switch (default OFF) & tunable parsers.
-    assert!(!parse_reclaim_enabled(None));
-    assert!(!parse_reclaim_enabled(Some("")));
-    assert!(!parse_reclaim_enabled(Some("   ")));
-    assert!(!parse_reclaim_enabled(Some("0")));
-    assert!(!parse_reclaim_enabled(Some(" FALSE ")));
-    assert!(!parse_reclaim_enabled(Some("off")));
-    assert!(!parse_reclaim_enabled(Some("yes")));
+    // Default-ON switch with explicit opt-out (`0`/`false`/`off`) & explicit opt-in (`1`/`true`/`on`).
+    assert!(parse_reclaim_enabled(None));
+    assert!(parse_reclaim_enabled(Some("")));
+    assert!(parse_reclaim_enabled(Some("   ")));
+    assert!(parse_reclaim_enabled(Some("yes")));
     assert!(parse_reclaim_enabled(Some("1")));
     assert!(parse_reclaim_enabled(Some(" 1 ")));
     assert!(parse_reclaim_enabled(Some("true")));
     assert!(parse_reclaim_enabled(Some(" TRUE ")));
     assert!(parse_reclaim_enabled(Some("on")));
     assert!(parse_reclaim_enabled(Some(" ON ")));
-    assert_eq!(parse_idle_secs(None), 5);
+    assert!(!parse_reclaim_enabled(Some("0")));
+    assert!(!parse_reclaim_enabled(Some(" 0 ")));
+    assert!(!parse_reclaim_enabled(Some("false")));
+    assert!(!parse_reclaim_enabled(Some(" FALSE ")));
+    assert!(!parse_reclaim_enabled(Some("off")));
+    assert!(!parse_reclaim_enabled(Some(" OFF ")));
+    if std::env::var_os("UCL_ALLOC_POOL_RECLAIM").is_none() {
+        assert!(reclaim_aside_enabled(), "UCL_ALLOC_POOL_RECLAIM must default ON when unset");
+    }
+
+    // Tunable idle-age and warm-keep parsers.
+    assert_eq!(parse_idle_secs(None), DEFAULT_IDLE_SECS);
+    assert_eq!(parse_idle_secs(None), 15);
     assert_eq!(parse_idle_secs(Some("0")), 1);
     assert_eq!(parse_idle_secs(Some("999")), 300);
+    assert_eq!(parse_keep_idle_per_type(None), DEFAULT_KEEP_IDLE_PER_TYPE);
     assert_eq!(parse_keep_idle_per_type(None), 8);
     assert_eq!(parse_keep_idle_per_type(Some("0")), 0);
     assert_eq!(parse_keep_idle_per_type(Some("500")), 256);
 
-    assert_eq!(aside_trim_policy(false, 8, 5), (8, Duration::from_secs(5), MAX_TRIM_PER_PASS));
-    assert_eq!(aside_trim_policy(true, 8, 5), (1, HARD_IDLE_AGE, MAX_TRIM_PER_PASS));
-    assert_eq!(aside_trim_policy(true, 0, 5), (0, HARD_IDLE_AGE, MAX_TRIM_PER_PASS));
+    assert_eq!(aside_trim_policy(false, 8, 15), (8, Duration::from_secs(15), MAX_TRIM_PER_PASS));
+    assert_eq!(
+        aside_trim_policy(true, 8, 15),
+        (HARD_KEEP_IDLE_PER_TYPE, HARD_IDLE_AGE, MAX_TRIM_PER_PASS)
+    );
+    assert_eq!(aside_trim_policy(true, 2, 15), (2, HARD_IDLE_AGE, MAX_TRIM_PER_PASS));
+    assert_eq!(aside_trim_policy(true, 0, 15), (0, HARD_IDLE_AGE, MAX_TRIM_PER_PASS));
+    assert_eq!(aside_trim_policy(true, 8, 1), (HARD_KEEP_IDLE_PER_TYPE, Duration::from_secs(1), MAX_TRIM_PER_PASS));
 
     let t0 = Instant::now();
     let t1 = t0 + Duration::from_secs(1);
     let t2 = t0 + Duration::from_secs(2);
     let t3 = t0 + Duration::from_secs(8);
+    let t4 = t0 + Duration::from_secs(9);
     let now = t0 + Duration::from_secs(10);
     let cands = vec![
         // Direct (ty=0): 4 spares -> keep 2 newest (0x14, 0x13); oldest 2 (0x11 age 10s, 0x12 age 9s) eligible.
@@ -1556,19 +1572,21 @@ fn idle_aside_trim_policy_env_parsers_and_oldest_first_selection() {
         TrimCandidate { owner: 0x100, raw: 0x12, ty: 0, idle_since: t1 },
         TrimCandidate { owner: 0x100, raw: 0x13, ty: 0, idle_since: t2 },
         TrimCandidate { owner: 0x100, raw: 0x14, ty: 0, idle_since: t3 },
-        // Compute (ty=2): 3 spares -> keep 2 newest (0x23, 0x22); oldest 0x21 has age 2s (< 5s min_idle) -> NOT trimmed!
+        // Compute (ty=2): 4 spares -> keep 2 newest (0x24, 0x23); 0x21 (age 2s) and 0x22 (age 1s) < 5s -> NOT trimmed!
         TrimCandidate { owner: 0x200, raw: 0x21, ty: 2, idle_since: t3 },
-        TrimCandidate { owner: 0x200, raw: 0x22, ty: 2, idle_since: t3 },
+        TrimCandidate { owner: 0x200, raw: 0x22, ty: 2, idle_since: t4 },
         TrimCandidate { owner: 0x200, raw: 0x23, ty: 2, idle_since: now },
+        TrimCandidate { owner: 0x200, raw: 0x24, ty: 2, idle_since: now },
     ];
     let picked = select_idle_aside_to_trim(&cands, now, 2, Duration::from_secs(5), 16);
-    assert_eq!(picked, vec![(0x100, 0x11), (0x100, 0x12)], "oldest excess past min_idle released; compute spare too young");
+    assert_eq!(picked, vec![(0x100, 0x11), (0x100, 0x12)], "oldest excess past min_idle released; compute spares too young");
 
-    // Hard pressure (`keep=1`, `min_idle=500ms`) also releases 0x13 and 0x21,0x22 up to max_release.
+    // Hard pressure (`keep=1`, `HARD_IDLE_AGE=2s`) releases 0x11..0x13 and 0x21 (age 2s) while
+    // protecting 0x22 (age 1s < HARD_IDLE_AGE) against frame-to-frame churn.
     let picked_cap = select_idle_aside_to_trim(&cands, now, 1, HARD_IDLE_AGE, 2);
     assert_eq!(picked_cap, vec![(0x100, 0x11), (0x100, 0x12)], "max_release caps oldest-first");
     let picked_hard = select_idle_aside_to_trim(&cands, now, 1, HARD_IDLE_AGE, 16);
-    assert_eq!(picked_hard, vec![(0x100, 0x11), (0x100, 0x12), (0x100, 0x13), (0x200, 0x21), (0x200, 0x22)]);
+    assert_eq!(picked_hard, vec![(0x100, 0x11), (0x100, 0x12), (0x100, 0x13), (0x200, 0x21)]);
 }
 
 #[test]

@@ -405,34 +405,52 @@ pub(super) fn aside_count() -> usize {
 /// Cumulative count of idle put-aside pool-created PC allocators released back to the driver.
 static TRIMMED_ASIDE: AtomicU64 = AtomicU64::new(0);
 
+/// Default idle age (seconds) before releasing excess put-aside allocators during routine trims.
+const DEFAULT_IDLE_SECS: u64 = 15;
+/// Default warm put-aside allocators retained per command-list type during routine trims.
+const DEFAULT_KEEP_IDLE_PER_TYPE: usize = 8;
+/// Warm put-aside allocators retained per command-list type under hard VRAM pressure (capped by
+/// `normal_keep`), avoiding frame-to-frame `CreateCommandAllocator` churn while draining bursts.
+const HARD_KEEP_IDLE_PER_TYPE: usize = 4;
 /// Minimum idle age before releasing excess put-aside allocators under hard VRAM pressure.
-const HARD_IDLE_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+const HARD_IDLE_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Minimum interval between routine (non-pressure) global aside trims.
 const NORMAL_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Upper bound on native `ID3D12CommandAllocator::Release` calls per trim pass.
 const MAX_TRIM_PER_PASS: usize = 16;
 
-/// Opt-in parser for `UCL_ALLOC_POOL_RECLAIM` (default OFF).
+/// Opt-out parser for `UCL_ALLOC_POOL_RECLAIM` (default ON).
 ///
-/// Releasing idle put-aside allocators under hard pressure triggered fresh
-/// `CreateCommandAllocator` churn in the driver, increasing driver `other` VRAM instead of
-/// shrinking it. Keep reclaim opt-in (`1`/`true`/`on`) so default runs stay warm.
+/// Releases GPU-completed, idle, pool-created put-aside `ID3D12CommandAllocator`s past their idle
+/// age and per-type warm-keep ring so the driver frees high-water per-allocator GPU pushbuffers
+/// (`LOCAL`) and CPU templates (`other` commit) that `Reset` never shrinks. Set
+/// `UCL_ALLOC_POOL_RECLAIM=0` (`false`/`off`) to opt out.
 fn parse_reclaim_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+/// Whether releasing idle put-aside pool-created PC allocators is enabled (default ON; opt out
+/// with `UCL_ALLOC_POOL_RECLAIM=0`/`false`/`off`).
+fn reclaim_aside_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_reclaim_enabled(std::env::var("UCL_ALLOC_POOL_RECLAIM").ok().as_deref());
+        if !on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_ALLOC_POOL_RECLAIM=0 - idle put-aside PC command allocator reclaim disabled"
+            );
+        }
+        on
     })
 }
 
-/// `UCL_ALLOC_POOL_RECLAIM=1` opts in to releasing idle put-aside pool-created PC allocators
-/// (default OFF; see `parse_reclaim_enabled`).
-fn reclaim_aside_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_reclaim_enabled(std::env::var("UCL_ALLOC_POOL_RECLAIM").ok().as_deref()))
-}
-
 fn parse_idle_secs(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(5).clamp(1, 300)
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_SECS)
+        .clamp(1, 300)
 }
 
 fn idle_secs() -> u64 {
@@ -441,7 +459,9 @@ fn idle_secs() -> u64 {
 }
 
 fn parse_keep_idle_per_type(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8).clamp(0, 256)
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_KEEP_IDLE_PER_TYPE)
+        .clamp(0, 256)
 }
 
 fn keep_idle_per_type() -> usize {
@@ -450,10 +470,11 @@ fn keep_idle_per_type() -> usize {
 }
 
 fn aside_trim_policy(hard: bool, normal_keep: usize, normal_idle_secs: u64) -> (usize, std::time::Duration, usize) {
+    let normal_idle = std::time::Duration::from_secs(normal_idle_secs);
     if hard {
-        (normal_keep.min(1), HARD_IDLE_AGE, MAX_TRIM_PER_PASS)
+        (normal_keep.min(HARD_KEEP_IDLE_PER_TYPE), HARD_IDLE_AGE.min(normal_idle), MAX_TRIM_PER_PASS)
     } else {
-        (normal_keep, std::time::Duration::from_secs(normal_idle_secs), MAX_TRIM_PER_PASS)
+        (normal_keep, normal_idle, MAX_TRIM_PER_PASS)
     }
 }
 

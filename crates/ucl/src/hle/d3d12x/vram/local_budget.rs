@@ -102,6 +102,84 @@ pub(super) const fn reclaim_backoff_cooldown(zero_yield_streak: u32) -> Duration
     }
 }
 
+/// Exponential backoff cooldown for consecutive zero/low-yield WDDM `OS_TRIM` passes so
+/// continuous `TRIM_TO_BUDGET` callbacks while over OS budget cannot stall every 250 ms holding
+/// `stall_hold()` when nothing remains reclaimable:
+/// - `TRIM_TO_BUDGET`: `0 -> 250 ms`, `1 -> 1 s`, `2 -> 2 s`, `3 -> 4 s`, `>= 4 -> 8 s`;
+/// - periodic OS trim: follows `reclaim_backoff_cooldown`.
+pub(super) const fn os_trim_backoff_cooldown(is_budget_trim: bool, zero_yield_streak: u32) -> Duration {
+    if is_budget_trim {
+        match zero_yield_streak {
+            0 => Duration::from_millis(250),
+            1 => Duration::from_secs(1),
+            2 => Duration::from_secs(2),
+            3 => Duration::from_secs(4),
+            _ => Duration::from_secs(8),
+        }
+    } else {
+        reclaim_backoff_cooldown(zero_yield_streak)
+    }
+}
+
+/// Proactive margin below `effective_local_ceiling` where `observe_segments` begins trimming
+/// unreferenced `view-at` textures BEFORE local VRAM hits `local_budget` / `os_budget` (384 MiB).
+pub(super) const PROACTIVE_VIEW_AT_MARGIN_BYTES: u64 = 384 << 20;
+/// Fraction of `soft_l0_cap` (`3/4`) above which proactive `view-at` trimming reclaims idle
+/// `CUSTOM(L0)` textures ahead of `l0_withheld(cap)` pressure.
+pub(super) const PROACTIVE_L0_CAP_NUM: u64 = 3;
+pub(super) const PROACTIVE_L0_CAP_DEN: u64 = 4;
+/// Conservative idle age (ms) used for proactive `view-at` trim while local VRAM is approaching
+/// soft budget (before crossing `local_budget`).
+const PROACTIVE_VIEW_AT_SOFT_IDLE: Duration = Duration::from_millis(2500);
+/// Idle age (ms) used for urgent `view-at` trim once local VRAM exceeds `local_budget` / `os_budget`.
+const PROACTIVE_VIEW_AT_OVER_IDLE: Duration = Duration::from_millis(1500);
+
+/// Proactive `view-at` trim tier resolved from a periodic DXGI segment observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProactiveViewAtTrim {
+    None,
+    SoftApproach,
+    OverBudget,
+}
+
+/// Pure classifier deciding whether periodic `observe_segments` should proactively trim idle,
+/// unnamed, fence-retired `view-at` textures:
+/// - `OverBudget` when `hard_level` is active or `local_usage > effective_local_ceiling`;
+/// - `SoftApproach` when `local_usage` enters `[effective_local_ceiling - margin, ceiling]`
+///   (`margin = max(PROACTIVE_VIEW_AT_MARGIN_BYTES, soft_l0_margin + 192 MiB)`) OR `live_l0_bytes`
+///   reaches `>= 75%` of `soft_l0_cap`;
+/// - `None` otherwise.
+pub(super) fn evaluate_proactive_view_at_trim(
+    sample: MemorySample,
+    config: BudgetConfig,
+    hard_level: HardPressureLevel,
+    live_l0_bytes: u64,
+    soft_l0_cap: Option<u64>,
+    soft_l0_margin: Option<u64>,
+) -> ProactiveViewAtTrim {
+    if hard_level.is_active() || evaluate_local_over_budget(sample, config) {
+        return ProactiveViewAtTrim::OverBudget;
+    }
+    let near_local = effective_local_ceiling(sample, config).is_some_and(|ceiling| {
+        let from_soft = soft_l0_margin
+            .unwrap_or(DEFAULT_SOFT_L0_MARGIN_BYTES)
+            .saturating_add(DEFAULT_SOFT_L0_MARGIN_BYTES);
+        let margin = from_soft.max(PROACTIVE_VIEW_AT_MARGIN_BYTES);
+        let threshold = ceiling.saturating_sub(margin);
+        threshold > 0 && sample.local_usage >= threshold
+    });
+    let near_l0_cap = soft_l0_cap.is_some_and(|cap| {
+        cap > 0
+            && live_l0_bytes.saturating_mul(PROACTIVE_L0_CAP_DEN)
+                >= cap.saturating_mul(PROACTIVE_L0_CAP_NUM)
+    });
+    if near_local || near_l0_cap {
+        ProactiveViewAtTrim::SoftApproach
+    } else {
+        ProactiveViewAtTrim::None
+    }
+}
+
 /// Minimum interval between refusal warning log lines.
 pub(super) const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -424,10 +502,47 @@ pub(super) const fn soft_l0_cap_allows(
     }
 }
 
+/// Effective live-L0 cap for proactive cold-texture spilling:
+/// - At or below OS `local.Budget` (or when `local_os_budget == 0`), enforce the strict
+///   `soft_cap_bytes` (`UCL_LOCAL_SOFT_L0_CAP_MB`, default 512 MiB) so 16 GiB host RAM stays safe.
+/// - Once adapter local usage strictly exceeds OS `local.Budget` (where withholding a cold
+///   lazy-level texture forces it onto `zero_heap` and causes BLACK textures under budget refusal)
+///   AND host physical RAM retains `>= 2x host_floor_bytes` free headroom (default `>= 512 MiB`
+///   free physical RAM alongside `commit_floor_bytes`), permit a bounded `2x` emergency cap
+///   (default `1024 MiB`) while keeping RAM safety floors strictly intact.
+pub(super) const fn effective_soft_l0_cap_bytes(
+    sample: MemorySample,
+    alloc_bytes: u64,
+    soft_cap_bytes: Option<u64>,
+    host_mem: Option<HostMemoryAvail>,
+    host_floor_bytes: Option<u64>,
+    commit_floor_bytes: Option<u64>,
+) -> Option<u64> {
+    let Some(cap) = soft_cap_bytes else {
+        return None;
+    };
+    if cap == 0 {
+        return Some(0);
+    }
+    let over_os_local = sample.local_os_budget > 0 && sample.local_usage > sample.local_os_budget;
+    if !over_os_local {
+        return Some(cap);
+    }
+    let emergency_phys_floor = match host_floor_bytes {
+        Some(f) if f > 0 => Some(f.saturating_mul(2)),
+        other => other,
+    };
+    if host_memory_allows_l0(host_mem, alloc_bytes, emergency_phys_floor, commit_floor_bytes) {
+        Some(cap.saturating_mul(2))
+    } else {
+        Some(cap)
+    }
+}
+
 /// Pure policy deciding whether a newly materialized cold sampled texture should proactively
 /// spill into `CUSTOM(L0)` non-local RAM once projected local usage enters the soft margin
-/// (`effective_local_ceiling - soft_margin_bytes`) while combined OS residency, the live soft-L0
-/// cap, and the host physical-RAM + system-commit safety floors all hold.
+/// (`effective_local_ceiling - soft_margin_bytes`) while combined OS residency, the effective
+/// live soft-L0 cap, and the host physical-RAM + system-commit safety floors all hold.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn should_soft_spill_to_l0(
     sample: MemorySample,
@@ -451,7 +566,15 @@ pub(super) fn should_soft_spill_to_l0(
     if !l0_enabled || is_uma || !is_cold_l0_eligible(is_buffer, flags) {
         return false;
     }
-    if !soft_l0_cap_allows(live_l0_bytes, alloc_bytes, soft_cap_bytes)
+    let effective_cap = effective_soft_l0_cap_bytes(
+        sample,
+        alloc_bytes,
+        soft_cap_bytes,
+        host_mem,
+        host_floor_bytes,
+        commit_floor_bytes,
+    );
+    if !soft_l0_cap_allows(live_l0_bytes, alloc_bytes, effective_cap)
         || !host_memory_allows_l0(host_mem, alloc_bytes, host_floor_bytes, commit_floor_bytes)
     {
         return false;
@@ -1327,9 +1450,11 @@ unsafe fn device_is_uma(dev: &ID3D12Device) -> bool {
 ///   reclaim first when `budget_refused` is true.
 /// - Cold sampled textures (`!is_buffer && no RT/DS/UAV`) spill to `CUSTOM(NOT_AVAILABLE, L0)`
 ///   on discrete GPUs when `budget_refused` is true, `UCL_LOCAL_BUDGET_L0_FALLBACK` is enabled,
-///   and `local + non_local + alloc_bytes` fits under the OS total residency ceiling.
-/// - When `total_over` is `true`, the combined OS `local + non_local` ceiling is also full, so
-///   callers should reclaim before falling back.
+///   `local + non_local + alloc_bytes` fits under the OS total residency ceiling, live `CUSTOM(L0)`
+///   bytes fit within `effective_soft_l0_cap_bytes`, and host physical-RAM / commit floors hold.
+/// - When `total_over` is `true`, either the combined OS `local + non_local` ceiling is full or an
+///   L0 cap/RAM safety guard withheld L0, so callers reclaim cold pools / `view-at` textures first
+///   before falling back.
 pub(in crate::hle::d3d12x) unsafe fn fallback_heap_properties(
     dev: &ID3D12Device,
     budget_refused: bool,
@@ -1345,28 +1470,35 @@ pub(in crate::hle::d3d12x) unsafe fn fallback_heap_properties(
         return (default_heap_properties(), false, false);
     }
     let now = Instant::now();
-    let cached_fit = {
+    let cached_state = {
         let tracker = TRACKER.lock().unwrap();
         match tracker.cached {
-            Some(c) if now.saturating_duration_since(c.at) < CACHE_TTL => {
-                Some(total_residency_fits(c.sample, tracker.in_flight_bytes, alloc_bytes, config))
-            }
+            Some(c) if now.saturating_duration_since(c.at) < CACHE_TTL => Some((
+                c.sample,
+                total_residency_fits(c.sample, tracker.in_flight_bytes, alloc_bytes, config),
+                tracker.live_l0_bytes,
+            )),
             _ => None,
         }
     };
-    let total_fits = match cached_fit {
-        Some(fits) => fits,
+    let (sample_opt, total_fits, live_l0) = match cached_state {
+        Some((s, fits, l0)) => (Some(s), fits, l0),
         None => match query_memory_sample(dev) {
             Some(sample) => {
-                let in_flight = TRACKER.lock().unwrap().in_flight_bytes;
-                total_residency_fits(sample, in_flight, alloc_bytes, config)
+                let tracker = TRACKER.lock().unwrap();
+                let fits = total_residency_fits(sample, tracker.in_flight_bytes, alloc_bytes, config);
+                (Some(sample), fits, tracker.live_l0_bytes)
             }
-            None => true,
+            None => {
+                let l0 = TRACKER.lock().unwrap().live_l0_bytes;
+                (None, true, l0)
+            }
         },
     };
     if !l0_on || !is_cold_l0_eligible(is_buffer, flags) {
         return (default_heap_properties(), false, !total_fits);
     }
+    let soft_cap = soft_l0_cap_bytes();
     let phys_floor = soft_l0_host_floor_bytes();
     let commit_floor = soft_l0_commit_floor_bytes();
     let host_mem = if phys_floor.is_some() || commit_floor.is_some() {
@@ -1374,10 +1506,34 @@ pub(in crate::hle::d3d12x) unsafe fn fallback_heap_properties(
     } else {
         None
     };
-    let withhold = host_memory_withhold_reason(host_mem, alloc_bytes, phys_floor, commit_floor);
-    let host_ok = withhold.is_none();
+    let effective_cap = match sample_opt {
+        Some(sample) => effective_soft_l0_cap_bytes(
+            sample,
+            alloc_bytes,
+            soft_cap,
+            host_mem,
+            phys_floor,
+            commit_floor,
+        ),
+        None => soft_cap,
+    };
+    let cap_ok = soft_l0_cap_allows(live_l0, alloc_bytes, effective_cap);
+    let withhold = if !cap_ok {
+        Some(L0WithholdReason::Cap)
+    } else {
+        host_memory_withhold_reason(host_mem, alloc_bytes, phys_floor, commit_floor)
+    };
+    let l0_guards_ok = withhold.is_none();
     let is_uma = device_is_uma(dev);
-    if should_use_l0_fallback(active, budget_refused, l0_on, is_uma, is_buffer, flags, total_fits && host_ok) {
+    if should_use_l0_fallback(
+        active,
+        budget_refused,
+        l0_on,
+        is_uma,
+        is_buffer,
+        flags,
+        total_fits && l0_guards_ok,
+    ) {
         (l0_heap_properties(), true, false)
     } else {
         if !is_uma && total_fits {
@@ -1385,7 +1541,7 @@ pub(in crate::hle::d3d12x) unsafe fn fallback_heap_properties(
                 note_l0_withheld(reason);
             }
         }
-        (default_heap_properties(), false, !total_fits || !host_ok)
+        (default_heap_properties(), false, !total_fits || !l0_guards_ok)
     }
 }
 
@@ -1513,6 +1669,10 @@ pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -
 /// `RECLAIM_COOLDOWN` and never blocking on `TRACKER` via `try_lock`) when usage exceeds an active
 /// residency ceiling or OS hard-pressure threshold.
 pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segment>) -> bool {
+    let _ = super::super::memory_report::other_sweep::maybe_run_growth_sweep(
+        live_local,
+        live_non_local,
+    );
     let Some(local) = live_local else {
         return hard_reclaim_active();
     };
@@ -1524,6 +1684,49 @@ pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segm
     };
     let config = configured_config();
     let level = update_hard_pressure(sample, config);
+    // Proactively trim idle, unnamed, fence-retired `view-at` textures once local VRAM approaches
+    // soft budget or `live_l0_bytes` nears `soft_l0_cap` so dead `no descriptor` textures release
+    // BEFORE hitting `local_budget` / `os_budget` and triggering WDDM paging or L0 cap starvation.
+    if hard_reclaim_enabled() && super::super::real::view_at_release_active() {
+        let trim = evaluate_proactive_view_at_trim(
+            sample,
+            config,
+            level,
+            live_l0_bytes(),
+            soft_l0_cap_bytes(),
+            soft_l0_margin_bytes(),
+        );
+        let (swept, bytes) = match trim {
+            ProactiveViewAtTrim::None => (0, 0),
+            ProactiveViewAtTrim::SoftApproach => {
+                super::super::real::sweep_view_at_under_pressure_bounded(
+                    PROACTIVE_VIEW_AT_SOFT_IDLE,
+                    512,
+                    false,
+                    Some(Instant::now() + Duration::from_millis(15)),
+                )
+            }
+            ProactiveViewAtTrim::OverBudget => {
+                super::super::real::sweep_view_at_under_pressure_bounded(
+                    PROACTIVE_VIEW_AT_OVER_IDLE,
+                    super::super::real::VIEW_AT_HARD_SWEEP_BATCH,
+                    true,
+                    Some(Instant::now() + Duration::from_millis(20)),
+                )
+            }
+        };
+        if swept > 0 {
+            unsafe {
+                super::super::late_release::flush_wait_bounded(
+                    Duration::ZERO,
+                    Instant::now() + Duration::from_millis(5),
+                );
+            }
+            if matches!(trim, ProactiveViewAtTrim::OverBudget) {
+                record_hard_reclaim(false, 0, swept as u64, bytes, 0, 0);
+            }
+        }
+    }
     let dev = observe_device();
     let now = Instant::now();
     let wake = match TRACKER.try_lock() {
@@ -1866,10 +2069,6 @@ pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
         return false;
     }
     let soft_cap = soft_l0_cap_bytes();
-    if !soft_l0_cap_allows(live_l0, alloc_bytes, soft_cap) {
-        note_l0_withheld(L0WithholdReason::Cap);
-        return false;
-    }
     let host_floor = soft_l0_host_floor_bytes();
     let commit_floor = soft_l0_commit_floor_bytes();
     let host_mem = if host_floor.is_some() || commit_floor.is_some() {
@@ -1877,6 +2076,18 @@ pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
     } else {
         None
     };
+    let effective_cap = effective_soft_l0_cap_bytes(
+        sample,
+        alloc_bytes,
+        soft_cap,
+        host_mem,
+        host_floor,
+        commit_floor,
+    );
+    if !soft_l0_cap_allows(live_l0, alloc_bytes, effective_cap) {
+        note_l0_withheld(L0WithholdReason::Cap);
+        return false;
+    }
     if let Some(reason) = host_memory_withhold_reason(host_mem, alloc_bytes, host_floor, commit_floor) {
         note_l0_withheld(reason);
         return false;
@@ -3186,10 +3397,40 @@ unsafe fn reclaim_scope_for_request(
     )
 }
 
+/// Bounded upfront `view-at` sweep run on `ucl-local-reclaim` strictly BEFORE
+/// `reclaim_under_pressure_scoped_with_need` on `local-only` passes so unreferenced `no descriptor`
+/// `view-at` textures (both `Pages`-backed and `CUSTOM(L0)` / committed) drop and flush into
+/// `late_release` BEFORE `barrier_cutoff` and `force_reclaim_before_class` run, allowing emptied
+/// pool heaps to seal in the same pass and relieving `live_l0_bytes` immediately.
+unsafe fn pre_sweep_view_at_for_local_reclaim(scope: super::ReclaimScope) -> u64 {
+    if !scope.local
+        || scope.trims_non_local()
+        || !hard_reclaim_enabled()
+        || !super::super::real::view_at_release_active()
+    {
+        return 0;
+    }
+    let (swept, bytes) = super::super::real::sweep_view_at_under_pressure_bounded(
+        PROACTIVE_VIEW_AT_OVER_IDLE,
+        super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 2,
+        true,
+        Some(Instant::now() + Duration::from_millis(12)),
+    );
+    if swept > 0 {
+        super::super::late_release::flush_wait_bounded(
+            Duration::ZERO,
+            Instant::now() + Duration::from_millis(5),
+        );
+        record_hard_reclaim(false, 0, swept as u64, bytes, 0, 0);
+    }
+    bytes
+}
+
 fn reclaim_worker_loop() {
     let sig = reclaim_signal();
     let mut last_small_retry: Option<Instant> = None;
     let mut last_os_trim_reclaim: Option<Instant> = None;
+    let mut os_trim_zero_yield_streak: u32 = 0;
     let mut poll_deadline: Option<Instant> = None;
     loop {
         let mut dropped_poll: Option<PollTarget> = None;
@@ -3316,11 +3557,7 @@ fn reclaim_worker_loop() {
             WorkerWake::Disarm => continue,
             WorkerWake::OsTrim { flags, num_bytes_to_trim } => {
                 let is_budget_trim = (flags & 0x4) != 0; // D3D12_TRIM_NOTIFICATION_FLAG_TRIM_TO_BUDGET
-                let cooldown = if is_budget_trim {
-                    Duration::from_millis(250)
-                } else {
-                    RECLAIM_COOLDOWN
-                };
+                let cooldown = os_trim_backoff_cooldown(is_budget_trim, os_trim_zero_yield_streak);
                 let run_reclaim = last_os_trim_reclaim.is_none_or(|t| t.elapsed() >= cooldown);
                 if run_reclaim {
                     if let Some(dev) = observe_device() {
@@ -3375,7 +3612,7 @@ fn reclaim_worker_loop() {
                                         host_ram: false,
                                     }
                                 };
-                                if is_budget_trim {
+                                if is_budget_trim && os_trim_zero_yield_streak == 0 {
                                     TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset_reclaim_backoff();
                                 }
                                 let over_need = before
@@ -3394,12 +3631,13 @@ fn reclaim_worker_loop() {
                                 };
                                 let local_freed = {
                                     let _stall_hold = super::super::present::stall_hold();
-                                    super::reclaim_under_pressure_scoped_with_need(
+                                    let pre_va = pre_sweep_view_at_for_local_reclaim(scope);
+                                    pre_va.saturating_add(super::reclaim_under_pressure_scoped_with_need(
                                         &dev,
                                         dev.as_raw() as usize,
                                         scope,
                                         local_need,
-                                    )
+                                    ))
                                 };
                                 let after = query_memory_sample(&dev);
                                 if let Some(s) = after {
@@ -3412,6 +3650,20 @@ fn reclaim_worker_loop() {
                                     });
                                 } else {
                                     TRACKER.lock().unwrap_or_else(|e| e.into_inner()).invalidate_cache();
+                                }
+                                let measured_drop = before
+                                    .zip(after)
+                                    .map_or(0, |(b, a)| b.local_usage.saturating_sub(a.local_usage));
+                                let effective_freed = local_freed.max(measured_drop);
+                                let still_over = after.is_none_or(|s| {
+                                    (s.local_os_budget > 0 && s.local_usage > s.local_os_budget)
+                                        || evaluate_local_over_budget(s, config)
+                                });
+                                if !still_over || effective_freed >= RECLAIM_GOOD_YIELD_BYTES {
+                                    os_trim_zero_yield_streak = 0;
+                                } else if effective_freed < RECLAIM_LOW_YIELD_BYTES {
+                                    os_trim_zero_yield_streak =
+                                        os_trim_zero_yield_streak.saturating_add(1);
                                 }
                                 crate::xlog_info!(
                                     "D3D12.X: OS trim reclaim (flags={flags:#x}, requested={} MB, scope={}) freed {} MB local",
@@ -3484,12 +3736,13 @@ fn reclaim_worker_loop() {
                             );
                             let local_freed = {
                                 let _stall_hold = super::super::present::stall_hold();
-                                super::reclaim_under_pressure_scoped_with_need(
+                                let pre_va = pre_sweep_view_at_for_local_reclaim(scope);
+                                pre_va.saturating_add(super::reclaim_under_pressure_scoped_with_need(
                                     &req.dev.0,
                                     req.dev.0.as_raw() as usize,
                                     scope,
                                     local_need,
-                                )
+                                ))
                             };
                             let seq = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
                             (query_memory_sample(&req.dev.0), seq, local_freed)
@@ -3997,6 +4250,10 @@ pub(in crate::hle::d3d12x) fn note_buffer_tiles_refused(dev: &ID3D12Device, tile
 
 /// Periodic 2-second status line while local or total residency capping is active.
 pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>) -> Option<String> {
+    let _ = super::super::memory_report::other_sweep::maybe_run_growth_sweep(
+        live_local,
+        live_non_local,
+    );
     let config = configured_config();
     if !config.is_active() {
         return None;
@@ -4091,6 +4348,210 @@ mod over_budget_policy_tests {
         let under = MemorySample { local_usage: 4900 << 20, ..band };
         assert_eq!(update_hard_pressure(under, cfg), HardPressureLevel::None);
         assert!(!local_over_budget_active());
+        reset_global_tracker_for_test();
+    }
+
+    #[test]
+    fn proactive_view_at_trim_engages_before_local_budget_and_on_l0_cap_approach() {
+        const MB: u64 = 1 << 20;
+        let cfg = resolve_config_with_os_margin(Some("auto"), None, None);
+        // OS local budget 5226 MB -> auto ceiling 5034 MB; proactive margin 384 MB -> engage at 4650 MB.
+        let make = |local_mb: u64| MemorySample {
+            local_usage: local_mb * MB,
+            local_os_budget: 5226 * MB,
+            non_local_usage: 2000 * MB,
+            non_local_os_budget: 7395 * MB,
+        };
+        let cap = Some(DEFAULT_SOFT_L0_CAP_BYTES);
+        let soft_margin = Some(DEFAULT_SOFT_L0_MARGIN_BYTES);
+
+        // Well under budget and under 75% L0 cap -> None.
+        assert_eq!(
+            evaluate_proactive_view_at_trim(make(4400), cfg, HardPressureLevel::None, 200 * MB, cap, soft_margin),
+            ProactiveViewAtTrim::None
+        );
+        assert_eq!(
+            evaluate_proactive_view_at_trim(make(4649), cfg, HardPressureLevel::None, 383 * MB, cap, soft_margin),
+            ProactiveViewAtTrim::None
+        );
+
+        // Approaching local budget (4650..5034 MB) -> SoftApproach BEFORE crossing 5034 MB / 5226 MB!
+        assert_eq!(
+            evaluate_proactive_view_at_trim(make(4650), cfg, HardPressureLevel::None, 0, cap, soft_margin),
+            ProactiveViewAtTrim::SoftApproach
+        );
+        assert_eq!(
+            evaluate_proactive_view_at_trim(make(5034), cfg, HardPressureLevel::None, 0, cap, soft_margin),
+            ProactiveViewAtTrim::SoftApproach
+        );
+
+        // Reaching 75% of soft-L0 cap (384 MB / 512 MB) triggers SoftApproach even with low local VRAM.
+        assert_eq!(
+            evaluate_proactive_view_at_trim(make(4000), cfg, HardPressureLevel::None, 384 * MB, cap, soft_margin),
+            ProactiveViewAtTrim::SoftApproach
+        );
+
+        // Over effective local budget (5035 MB) or over OS budget (5318 MB) -> OverBudget.
+        assert_eq!(
+            evaluate_proactive_view_at_trim(make(5035), cfg, HardPressureLevel::None, 0, cap, soft_margin),
+            ProactiveViewAtTrim::OverBudget
+        );
+        assert_eq!(
+            evaluate_proactive_view_at_trim(
+                make(5318),
+                cfg,
+                HardPressureLevel::LocalOverOsBudget,
+                512 * MB,
+                cap,
+                soft_margin,
+            ),
+            ProactiveViewAtTrim::OverBudget
+        );
+    }
+
+    #[test]
+    fn emergency_over_os_l0_cap_prevents_black_texture_starvation_while_keeping_ram_floors() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
+        const MB: u64 = 1 << 20;
+        let cfg = resolve_config_with_os_margin(Some("auto"), None, None);
+        let cap = Some(512 * MB);
+        let phys_floor = Some(256 * MB);
+        let commit_floor = Some(4096 * MB);
+        let soft_margin = Some(192 * MB);
+        let healthy_mem = Some(HostMemoryAvail { avail_phys: 700 * MB, avail_commit: 9000 * MB });
+        let tight_phys = Some(HostMemoryAvail { avail_phys: 400 * MB, avail_commit: 9000 * MB });
+        let low_commit = Some(HostMemoryAvail { avail_phys: 700 * MB, avail_commit: 3500 * MB });
+
+        // At or under OS local.Budget (5100 MB <= 5226 MB): strict 512 MB cap holds.
+        let under_os = MemorySample {
+            local_usage: 5100 * MB,
+            local_os_budget: 5226 * MB,
+            non_local_usage: 2000 * MB,
+            non_local_os_budget: 7395 * MB,
+        };
+        assert_eq!(
+            effective_soft_l0_cap_bytes(under_os, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
+            Some(512 * MB)
+        );
+        assert!(!should_soft_spill_to_l0(
+            under_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
+        ));
+
+        // Strictly over OS local.Budget (5318 MB > 5226 MB) with strong host RAM headroom (>= 512 MB phys, >= 4096 MB commit):
+        // bounded 2x (1024 MB) relief allows cold texture spill instead of zero_heap black refusal.
+        let over_os = MemorySample { local_usage: 5318 * MB, ..under_os };
+        assert_eq!(
+            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
+            Some(1024 * MB)
+        );
+        assert!(should_soft_spill_to_l0(
+            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
+        ));
+        // Still strictly bounded at 2x (1024 MB) so L0 cannot grow unbounded.
+        assert!(!should_soft_spill_to_l0(
+            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            1024 * MB, cap, healthy_mem, phys_floor, commit_floor,
+        ));
+
+        // Tight physical RAM (< 2x host_floor = 512 MB) or low system commit (< 4096 MB) keeps
+        // strict 512 MB cap / withholds cleanly.
+        assert_eq!(
+            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, tight_phys, phys_floor, commit_floor),
+            Some(512 * MB)
+        );
+        assert!(!should_soft_spill_to_l0(
+            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            512 * MB, cap, tight_phys, phys_floor, commit_floor,
+        ));
+        assert!(!should_soft_spill_to_l0(
+            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            512 * MB, cap, low_commit, phys_floor, commit_floor,
+        ));
+    }
+
+    #[test]
+    fn os_trim_backoff_cooldown_prevents_250ms_zero_yield_stall_storms() {
+        assert_eq!(os_trim_backoff_cooldown(true, 0), Duration::from_millis(250));
+        assert_eq!(os_trim_backoff_cooldown(true, 1), Duration::from_secs(1));
+        assert_eq!(os_trim_backoff_cooldown(true, 2), Duration::from_secs(2));
+        assert_eq!(os_trim_backoff_cooldown(true, 3), Duration::from_secs(4));
+        assert_eq!(os_trim_backoff_cooldown(true, 4), Duration::from_secs(8));
+        assert_eq!(os_trim_backoff_cooldown(true, 99), Duration::from_secs(8));
+        assert_eq!(os_trim_backoff_cooldown(false, 0), RECLAIM_COOLDOWN);
+        assert_eq!(os_trim_backoff_cooldown(false, 4), RECLAIM_COOLDOWN_MAX);
+    }
+
+    #[test]
+    fn fallback_heap_properties_respects_soft_l0_cap_consistently() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
+        const MB: u64 = 1 << 20;
+
+        let Ok(dev) = crate::gpu::agility::create_device(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+        ) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        let _global = test_global_lock();
+        reset_global_tracker_for_test();
+
+        let cfg = BudgetConfig {
+            local_bytes: Some(5000 * MB),
+            local_os_margin_bytes: None,
+            total_headroom_bytes: Some(512 * MB),
+        };
+        let under_os = MemorySample {
+            local_usage: 5100 * MB,
+            local_os_budget: 5226 * MB,
+            non_local_usage: 2000 * MB,
+            non_local_os_budget: 7395 * MB,
+        };
+        let _budget = set_test_residency_budget(cfg, Some(Box::new(move || Some(under_os))));
+        let _l0_on = set_test_l0_fallback_enabled(true);
+        let _discrete = set_test_device_uma(false);
+        let _ok_ram = set_test_host_memory_avail(Some(HostMemoryAvail {
+            avail_phys: 700 * MB,
+            avail_commit: 9000 * MB,
+        }));
+
+        // At 512 MB live L0 while <= OS local.Budget: fallback_heap_properties MUST withhold L0
+        // (matching prefer_soft_l0_for_cold_texture), flag pressure so callers reclaim first,
+        // and count L0WithholdReason::Cap instead of silently overshooting live_l0 past 512 MB.
+        note_live_l0(0xB101, 512 * MB);
+        let (props, used_l0, pressure) =
+            unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+        assert!(!used_l0 && pressure, "fallback_heap_properties must respect soft_l0_cap at <= OS budget");
+        assert_eq!(props.Type, D3D12_HEAP_TYPE_DEFAULT);
+        assert_eq!(l0_withheld_counts().2, 1);
+
+        // Once dead L0 textures are released below cap, fallback_heap_properties allows L0 cleanly.
+        release_live_l0(0xB101);
+        let (props2, used_l0_2, pressure2) =
+            unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+        assert!(used_l0_2 && !pressure2, "releasing live L0 must re-open fallback L0");
+        assert_eq!(props2.Type, D3D12_HEAP_TYPE_CUSTOM);
+
+        // Strictly over OS local.Budget (5318 > 5226) with strong host RAM headroom: bounded 2x
+        // emergency cap allows 512 MB -> 528 MB, then strictly withholds at 1024 MB.
+        let over_os = MemorySample { local_usage: 5318 * MB, ..under_os };
+        let _budget_over = set_test_residency_budget(cfg, Some(Box::new(move || Some(over_os))));
+        note_live_l0(0xB102, 512 * MB);
+        let (props3, used_l0_3, pressure3) =
+            unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+        assert!(used_l0_3 && !pressure3, "over OS budget with healthy RAM permits bounded 2x L0 relief");
+        assert_eq!(props3.Type, D3D12_HEAP_TYPE_CUSTOM);
+
+        note_live_l0(0xB103, 512 * MB); // 1024 MB total live L0 -> hits 2x emergency ceiling
+        let (props4, used_l0_4, pressure4) =
+            unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+        assert!(!used_l0_4 && pressure4, "2x emergency L0 ceiling must still cap fallback L0");
+        assert_eq!(props4.Type, D3D12_HEAP_TYPE_DEFAULT);
+        assert_eq!(l0_withheld_counts().2, 2);
+
+        release_live_l0(0xB102);
+        release_live_l0(0xB103);
         reset_global_tracker_for_test();
     }
 }
