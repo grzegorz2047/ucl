@@ -141,6 +141,7 @@ struct Op {
 #[derive(Clone, Copy, Debug)]
 struct Span {
     start: u32,
+    dispatch: Option<u32>,
     end: u32,
     op: Op,
 }
@@ -151,7 +152,7 @@ struct Rec {
     /// the stamp after the last call (or the opening one): the next call's start
     last: Option<u32>,
     /// the call begun and not ended
-    open: Option<(u32, Op)>,
+    open: Option<(u32, Option<u32>, Op)>,
     spans: Vec<Span>,
     /// its queries: blocks (first, used)
     runs: Vec<(u32, u32)>,
@@ -263,18 +264,28 @@ unsafe fn stamp(heap: &Heap, r: &mut Rec, list: *mut c_void) -> Option<u32> {
 /// Before call `op`: it starts at the stamp after the list's last call, or at one made now.
 /// False: the heap is used up.
 unsafe fn open(heap: &Heap, r: &mut Rec, list: *mut c_void, op: Op) -> bool {
+    open_with_split(heap, r, list, op, split_compute_times())
+}
+
+unsafe fn open_with_split(heap: &Heap, r: &mut Rec, list: *mut c_void, op: Op, split: bool) -> bool {
+    let previous = r.last;
     let Some(start) = r.last.or_else(|| stamp(heap, r, list)) else { return false };
+    let dispatch = if split && op.program.kind == Kind::Compute {
+        if previous.is_some() { stamp(heap, r, list) } else { Some(start) }
+    } else {
+        None
+    };
     r.last = Some(start);
-    r.open = Some((start, op));
+    r.open = Some((start, dispatch, op));
     true
 }
 
 /// After the call `open` began: its end stamp, the next call's start. False: the heap is used up.
 unsafe fn shut(heap: &Heap, r: &mut Rec, list: *mut c_void) -> bool {
-    let Some((start, op)) = r.open.take() else { return true };
+    let Some((start, dispatch, op)) = r.open.take() else { return true };
     let end = stamp(heap, r, list);
     if let Some(end) = end {
-        r.spans.push(Span { start, end, op });
+        r.spans.push(Span { start, dispatch, end, op });
     }
     r.last = end;
     end.is_some()
@@ -484,13 +495,57 @@ pub(super) unsafe fn present(present: u64) {
     let _ = std::thread::Builder::new().name("ucl-gpu-times".into()).spawn(move || report(frames, c, full));
 }
 
+fn split_compute_times() -> bool {
+    static SPLIT: OnceLock<bool> = OnceLock::new();
+    *SPLIT.get_or_init(|| std::env::var("UCL_GPU_COMPUTE_SPLIT").is_ok_and(|s| s.trim() == "1"))
+}
+
+fn split_ns(start: u64, middle: u64, end: u64, hz: u64) -> Option<(u64, u64)> {
+    if hz == 0 || start == 0 || middle < start || end < middle { return None; }
+    Some((ticks_ns(middle - start, hz), ticks_ns(end - middle, hz)))
+}
+
+// Preserve the original interval, call counts and ranking. An extra timestamp
+// immediately before compute separates the preceding commands on the same list.
+// Never combine timestamps from different queues or from different recordings.
+fn report_compute_split(frames: &[Taken], heap: &Heap) {
+    let mut by_program: HashMap<Program, (u64, u64, u64, u64)> = HashMap::new();
+    for sub in frames.iter().flat_map(|f| &f.submits) {
+        for sp in &sub.spans {
+            let Some(mid) = sp.dispatch else { continue };
+            let totals = by_program.entry(sp.op.program).or_default();
+            if let Some((lead, work)) = split_ns(heap.word(sp.start), heap.word(mid), heap.word(sp.end), sub.hz) {
+                totals.0 += lead;
+                totals.1 += work;
+                totals.2 += 1;
+            } else {
+                totals.3 += 1;
+            }
+        }
+    }
+    let mut rows: Vec<_> = by_program.into_iter().collect();
+    rows.sort_unstable_by_key(|(p, t)| (std::cmp::Reverse(t.0 + t.1), *p));
+    let divisor = 1e6 * frames.len().max(1) as f64;
+    for (p, (lead, body, valid, bad)) in rows.into_iter().take(12) {
+        crate::xlog_info!(
+            "D3D12.X: GPU compute split: {} lead={:.3} dispatch={:.3} ms/frame pairs={valid} invalid={bad}",
+            program_text(&p, &super::gpu_profile::wave_of), lead as f64 / divisor, body as f64 / divisor
+        );
+    }
+}
+
 /// Waits for the GPU to write the frames' stamps (`READ_WAIT` at most) and logs the table.
 fn report(frames: Vec<Taken>, c: Config, full: bool) {
     let Some(heap) = HEAP.get() else { return };
     let deadline = Instant::now() + READ_WAIT;
-    let all = || frames.iter().flat_map(|f| &f.submits).flat_map(|s| &s.spans).all(|s| heap.word(s.start) != 0 && heap.word(s.end) != 0);
+    let all = || frames.iter().flat_map(|f| &f.submits).flat_map(|s| &s.spans).all(|s| {
+        heap.word(s.start) != 0 && heap.word(s.end) != 0 && s.dispatch.is_none_or(|mid| heap.word(mid) != 0)
+    });
     while !all() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if split_compute_times() {
+        report_compute_split(&frames, heap);
     }
     let reads: Vec<FrameRead> = frames
         .iter()

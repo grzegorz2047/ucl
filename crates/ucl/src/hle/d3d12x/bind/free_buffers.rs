@@ -276,8 +276,13 @@ pub(in crate::hle::d3d12x) fn release_allocator_res(allocator: usize) {
     let bufs = ALLOC_RES.lock().unwrap().as_mut().and_then(|m| m.remove(&allocator));
     let bufs: Vec<_> = bufs.into_iter().flatten().chain(aged).collect();
     if bufs.is_empty() {
-        let idle = effective_free_res_idle(super::super::vram::hard_reclaim_active());
-        let gone = free_res().take_idle(std::time::Instant::now(), idle);
+        let free_cap = two_pass_cap().min(FREE_RES_CAP);
+        let gone = {
+            let (mut free, idle) = free_res_with_policy(free_cap);
+            let mut gone = free.take_idle(std::time::Instant::now(), idle);
+            gone.extend(free.trim_to_cap());
+            gone
+        };
         let_go_tagged(gone, "allocator reset: idle");
     } else {
         put_free_bufs_tagged(bufs, "allocator reset: free pool idle/over cap");
@@ -311,10 +316,13 @@ pub(in crate::hle::d3d12x) fn drain_free_res() -> u64 {
 /// A buffer of `FREE_RES` on the device `dev` of `min..=max` bytes, for a recording to take.
 pub(super) fn take_free(dev: usize, min: u64, max: u64) -> Option<TwoPassBuf> {
     reclaim_fenced();
-    let idle = effective_free_res_idle(super::super::vram::hard_reclaim_active());
+    let free_cap = two_pass_cap().min(FREE_RES_CAP);
     let (gone, picked) = {
-        let mut free = free_res();
-        (free.take_idle(std::time::Instant::now(), idle), free.take(dev, min, max))
+        let (mut free, idle) = free_res_with_policy(free_cap);
+        let mut gone = free.take_idle(std::time::Instant::now(), idle);
+        let picked = free.take(dev, min, max);
+        gone.extend(free.trim_to_cap());
+        (gone, picked)
     };
     // (outside the lock)
     let_go_tagged(gone, "take_free: idle");
@@ -391,11 +399,8 @@ impl<T> FreePool<T> {
         FreePool { free: Vec::new(), bytes: 0, cap, presents: 0, keep: 0 }
     }
 
-    /// Keep `item` of `bytes` on the device `dev` from `now`. Past the cap the oldest go (what
-    /// is returned).
-    pub(super) fn put(&mut self, now: std::time::Instant, bytes: u64, dev: usize, item: T) -> Vec<T> {
-        self.bytes += bytes;
-        self.free.push(((now, self.presents), bytes, dev, item));
+    /// Evict the oldest kept items while `self.bytes > self.cap`.
+    pub(super) fn trim_to_cap(&mut self) -> Vec<T> {
         let mut over = Vec::new();
         while self.bytes > self.cap && !self.free.is_empty() {
             let (_, b, _, t) = self.free.remove(0);
@@ -403,6 +408,14 @@ impl<T> FreePool<T> {
             over.push(t);
         }
         over
+    }
+
+    /// Keep `item` of `bytes` on the device `dev` from `now`. Past the cap the oldest go (what
+    /// is returned).
+    pub(super) fn put(&mut self, now: std::time::Instant, bytes: u64, dev: usize, item: T) -> Vec<T> {
+        self.bytes += bytes;
+        self.free.push(((now, self.presents), bytes, dev, item));
+        self.trim_to_cap()
     }
 
     /// The smallest kept on `dev` of `min..=max` bytes, of those the last handed back (so the

@@ -12,8 +12,13 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_classified(
     this: *mut c_void, sig: usize, max: u32, args: usize, args_off: u64,
     count_buf: usize, count_off: u64, signature: IndirectSignatureInfo,
 ) {
+    let inputs = (max != 0 && args != 0 && producer_links::enabled())
+        .then(|| producer_links::read_addresses(args, args_off, count_buf, count_off));
     let (pso, resolution) = with(this, |state| {
         state.reads_indirect |= max != 0 && args != 0;
+        if let Some(inputs) = inputs {
+            state.indirect_inputs.extend(inputs.into_iter().flatten());
+        }
         (state.pso, state.resolution.clone())
     });
     execute_indirect_snapshot(

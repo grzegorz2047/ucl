@@ -115,7 +115,23 @@ pub(super) fn plan_batch_indirect_slices(
 
 const FEEDBACK_HEADER_U32S: usize = 2;
 const FEEDBACK_SLOTS: usize = 4096;
-const FEEDBACK_BYTES: u64 = ((FEEDBACK_HEADER_U32S + FEEDBACK_SLOTS) as u64) * 4;
+// Append counters after the last possible slot, preserving the original header ABI.
+pub(super) const SLICE_STATS_WORD: usize = FEEDBACK_HEADER_U32S + FEEDBACK_SLOTS;
+const _: () = assert!(SLICE_STATS_WORD <= u16::MAX as usize);
+const FEEDBACK_BYTES: u64 = (SLICE_STATS_WORD as u64 + 2) * 4;
+
+pub(super) fn slice_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("UCL_INDIRECT_SLICE_STATS").is_ok_and(|s| s.trim() == "1"))
+}
+
+pub(super) fn feedback_word(slot: u32, slices: u32, enabled: bool) -> u32 {
+    if enabled && slices > 1 && slot != 0 {
+        slot | ((SLICE_STATS_WORD as u32) << 16)
+    } else {
+        slot
+    }
+}
 /// Warm async feedback readback cadence (64 ms ≈ 2–4 frames at 30–60 FPS): fast enough that a
 /// sudden visibility spike learns its new `peak_ever` within a few frames instead of clamping
 /// across 8–15 consecutive frames, while still throttling warm 16 KiB copybacks.
@@ -349,6 +365,7 @@ pub(super) struct IndirectFeedback {
     pub(super) slots: Vec<IndirectFeedbackSlot>,
     by_pso: HashMap<(usize, usize), usize>,
     reusable: Vec<usize>,
+    slice_totals: [u64; 3],
 }
 
 impl Drop for IndirectFeedback {
@@ -431,6 +448,7 @@ impl IndirectFeedback {
             slots: Vec::new(),
             by_pso: HashMap::new(),
             reusable: Vec::new(),
+            slice_totals: [0; 3],
         })
     }
 
@@ -451,12 +469,24 @@ impl IndirectFeedback {
         if len == 0 {
             return true;
         }
-        let total = FEEDBACK_HEADER_U32S + len;
+        let total = if slice_stats_enabled() { SLICE_STATS_WORD + 2 } else { FEEDBACK_HEADER_U32S + len };
         let range = D3D12_RANGE { Begin: 0, End: total * 4 };
         let mut ptr = std::ptr::null_mut();
         if self.readback.Map(0, Some(&range), Some(&mut ptr)).is_ok() {
             let vals = std::slice::from_raw_parts(ptr.cast::<u32>(), total);
             let (clamped_cmds, clamped_groups) = (vals[0] as u64, vals[1] as u64);
+            if total > SLICE_STATS_WORD && vals[SLICE_STATS_WORD] != 0 {
+                self.slice_totals[0] += 1;
+                self.slice_totals[1] += vals[SLICE_STATS_WORD] as u64;
+                self.slice_totals[2] += vals[SLICE_STATS_WORD + 1] as u64;
+                let [windows, planned, used] = self.slice_totals;
+                if windows.is_power_of_two() || windows % 64 == 0 {
+                    crate::xlog_info!(
+                        "D3D12.X: multi-slice GPU feedback windows={windows} planned={planned} active={used} empty={}",
+                        planned.saturating_sub(used)
+                    );
+                }
+            }
             if clamped_cmds > 0 {
                 note_two_pass_add(TP_INDIRECT_CLAMPED, clamped_cmds);
             }

@@ -653,7 +653,10 @@ fn gpu_scale_args_multi_slice_partitions_groups_and_reports_total_cap_feedback()
             let cnt = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);
             let rb = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, dst_bytes);
 
-            let io_words: [u32; 12] = [1, 16, 4, split, cap, 0, 0, 1, 0, 1, 0, slices];
+            assert_eq!(feedback_word(0, slices, true), 0);
+            assert_eq!(feedback_word(1, slices, false), 1);
+            assert_eq!(feedback_word(1, 1, true), 1);
+            let io_words: [u32; 12] = [1, 16, 4, split, cap, 0, 0, 1, 0, feedback_word(1, slices, true), 0, slices];
             let src_words: [u32; 4] = [0xBEEF, raw_n, 1, 1];
             let mut p = std::ptr::null_mut();
             upload.Map(0, None, Some(&mut p)).unwrap();
@@ -703,10 +706,13 @@ fn gpu_scale_args_multi_slice_partitions_groups_and_reports_total_cap_feedback()
             rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
 
             let mut fp = std::ptr::null_mut();
-            fb.readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 12 }), Some(&mut fp)).unwrap();
-            let hdr_and_slot = std::slice::from_raw_parts(fp.cast::<u32>(), 3);
+            let words = SLICE_STATS_WORD + 2;
+            fb.readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: words * 4 }), Some(&mut fp)).unwrap();
+            let hdr_and_slot = std::slice::from_raw_parts(fp.cast::<u32>(), words);
+            let stats = [hdr_and_slot[SLICE_STATS_WORD], hdr_and_slot[SLICE_STATS_WORD + 1]];
             let out_fb = [hdr_and_slot[0], hdr_and_slot[1], hdr_and_slot[2]];
             fb.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            assert_eq!(stats, [slices, raw_n.div_ceil(cap).min(slices)]);
             (dst_words, out_fb)
         };
 

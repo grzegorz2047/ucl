@@ -1477,6 +1477,17 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
     }
 }
 
+fn requeue_deferred_rewrites(live: Vec<(usize, std::time::Instant)>) {
+    if live.is_empty() { return; }
+    let mut pending = PENDING_DEFERRED_REWRITES.lock().unwrap();
+    let pending = pending.get_or_insert_with(HashMap::new);
+    for (resource, since) in live {
+        let at = pending.entry(resource).or_insert(since);
+        *at = since.min(*at);
+    }
+    PENDING_DEFERRED_REWRITES_ANY.store(true, std::sync::atomic::Ordering::Release);
+}
+
 unsafe fn flush_deferred_srv_rewrites_with_limit(
     limit: std::time::Duration,
     gate_new_reserves: bool,
@@ -1486,7 +1497,7 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(
         // this flush ran; iterate once more if any slot raced before `TRACKED_SRV_WRITES`.
         let mut total_rewritten = 0u64;
         let mut done_pairs: HashSet<(SrvSlot, u64)> = HashSet::new();
-        for _ in 0..2 {
+        for pass in 0..2 {
             let candidates: Vec<(SrvSlot, u64)> = TRACKED_SRVS
                 .lock()
                 .unwrap()
@@ -1524,19 +1535,21 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(
                             m.heap.pc_srv,
                         );
                         super::super::console_heap::republish_leased_srv(m.heap, m.entry.resource);
+                        // Only the generation actually published under write exclusion is done.
+                        done_pairs.insert((m.slot, m.entry.generation));
                         count += 1;
                     }
                     count
                 },
             )
             .unwrap_or(0);
-            if !remove_after || super::super::real::view_at_release_active() {
-                if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_ref() {
-                    tracked.mark_done_pairs_for_resources(targets, &mut done_pairs);
-                }
-            }
             total_rewritten += rewritten;
-            if rewritten == 0 {
+            if pass == 1 || rewritten == 0 {
+                // Keep the original age of replacements for the next quiescent epoch.
+                let retry = TRACKED_SRVS.lock().unwrap().as_ref().map(|tracked| {
+                    tracked.pending_generation_targets(targets, &done_pairs)
+                }).unwrap_or_default();
+                requeue_deferred_rewrites(retry);
                 break;
             }
         }
@@ -1610,15 +1623,7 @@ pub(super) unsafe fn flush_deferred_srv_rewrites_with_gate(
             };
             note_rewrite_age(live.iter().map(|(_, since)| since));
             let waiting = live.len();
-            if !live.is_empty() {
-                let mut pending = PENDING_DEFERRED_REWRITES.lock().unwrap();
-                let pending = pending.get_or_insert_with(HashMap::new);
-                for (resource, since) in live {
-                    let at = pending.entry(resource).or_insert(since);
-                    *at = since.min(*at);
-                }
-                PENDING_DEFERRED_REWRITES_ANY.store(true, std::sync::atomic::Ordering::Release);
-            }
+            requeue_deferred_rewrites(live);
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if k <= 4 || k.is_power_of_two() {

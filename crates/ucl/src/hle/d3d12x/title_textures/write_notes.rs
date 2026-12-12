@@ -83,13 +83,10 @@ pub(in crate::hle::d3d12x) fn mark_hot(at: usize, len: usize) {
     if len == 0 || !hot_looks() {
         return;
     }
+    let now = std::time::Instant::now();
+    let frame = super::super::present::frames();
     let mut g = HOT.lock().unwrap_or_else(|e| e.into_inner());
     // (nothing looked yet: blocks new to the ranges start hot)
     let Some(h) = g.as_mut() else { return };
-    let now = std::time::Instant::now();
-    let mut b = at & !(HOT_BLOCK - 1);
-    while b < at + len {
-        h.hot.insert(b, now);
-        b += HOT_BLOCK;
-    }
+    seed_hot_range_in_at(h, at, len, now, frame);
 }

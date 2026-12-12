@@ -409,6 +409,8 @@ pub(super) struct CachedPcRootState {
 struct State {
     // Per physical recording. No resource address survives Reset or a recording split.
     reads_indirect: bool,
+    root_uavs: u64,
+    indirect_inputs: Vec<(u64, u8)>,
     layout: Option<Arc<Layout>>,
     args: Vec<u8>,
     /// the graphics root signature's layout and arguments
@@ -496,7 +498,7 @@ struct State {
 
 mod two_pass_buffers;
 use two_pass_buffers::*;
-pub(super) use two_pass_buffers::two_pass_submitted;
+pub(super) use two_pass_buffers::{sample_scratch_pressure, two_pass_submitted};
 
 mod two_pass_holders;
 use two_pass_holders::*;
@@ -554,6 +556,8 @@ fn install_reset(
         let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
         s.ei_refs.clear();
         s.reads_indirect = false;
+        s.indirect_inputs.clear();
+        s.root_uavs = 0;
         s.arena = Default::default();
         s.invalidate_root_caches();
         s.heap_bound = false;
@@ -772,6 +776,7 @@ fn install_clear_state(
 ) {
     let old_resolution = with(list, |s| {
         s.heap_bound = false;
+        s.root_uavs = 0;
         s.invalidate_root_caches();
         s.pso = pso;
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
@@ -792,6 +797,7 @@ fn install_clear_state(
 /// two-pass buffers and deferred run), so installation cannot allocate.
 pub(super) struct PreparedSplit {
     to: usize,
+    root_uavs: u64,
     allocator: usize,
     layout: Option<Arc<Layout>>,
     args: Vec<u8>,
@@ -835,15 +841,17 @@ pub(super) fn initial_pipeline(list: *mut c_void) -> (usize, Option<super::pso_a
 /// allocates and retires, before the split commits (`install_prepared_split` stores it).
 pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize) -> PreparedSplit {
     let backing = native_backing(to, allocator);
-    let (layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps) = with(from, |s| {
+    let (layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs) = with(from, |s| {
         (s.layout.clone(), s.args.clone(), s.layout_gfx.clone(), s.args_gfx.clone(), s.rs_gfx, s.pc_gfx_ops.clone(), s.pso,
-            s.resolution.clone(), s.heaps)
+            s.resolution.clone(), s.heaps, s.root_uavs)
     });
     let (old, old_serial, blocks, res_bufs, res_marks, res_untracked, had_fb, old_shared) = with(to, |s| {
         let old = std::mem::replace(&mut s.allocator, 0);
         let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
         s.ei_refs.clear();
         s.reads_indirect = false;
+        s.indirect_inputs.clear();
+        s.root_uavs = 0;
         s.arena = Default::default();
         s.invalidate_root_caches();
         s.heap_bound = false;
@@ -871,18 +879,19 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
     console_list::hold_until_reset(old, blocks);
     retire_recording_res_for(to as usize, old_serial, old, res_bufs, res_marks, res_untracked);
     mark_uav_dirty(to);
-    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps }
+    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs }
 }
 
 /// Install a preflighted split state without cloning or growing the state map.
 pub(super) fn install_prepared_split(prepared: PreparedSplit) {
-    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps } = prepared;
+    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs } = prepared;
     let entry = STATES.get(to).expect("prepared split destination state");
     let old_resolution = {
         let mut s = entry.state.lock().unwrap();
         debug_assert_eq!(s.allocator, 0);
         debug_assert!(s.uma.is_empty());
         s.allocator = allocator;
+        s.root_uavs = root_uavs;
         s.layout = layout;
         s.args = args;
         s.layout_gfx = layout_gfx;
@@ -1428,6 +1437,7 @@ pub(super) use deferred_commands::{
 };
 
 mod indirect_feedback;
+pub(super) mod producer_links;
 use indirect_feedback::*;
 pub(super) use indirect_feedback::poll_two_pass_feedback;
 
@@ -2017,6 +2027,7 @@ pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_voi
     let layout = console_list::layout_of(rs as usize);
     with(this, |s| {
         if !console_list::same_layout(&s.layout, &layout) {
+            s.root_uavs = 0;
             let size = layout.as_ref().map_or(0, |l| l.size as usize);
             s.args.clear();
             s.args.resize(size, 0);
@@ -2052,16 +2063,25 @@ pub(super) unsafe extern "system" fn set_compute_root_constants(this: *mut c_voi
 
 /// #41 / #43 SetComputeRoot{ConstantBuffer,ShaderResource}View (PC #37 / #39): the 64-bit GPU address
 pub(super) unsafe extern "system" fn set_compute_root_descriptor(this: *mut c_void, i: u32, va: u64) {
+    put_compute_view(this, i, va, false);
+}
+
+fn put_compute_view(this: *mut c_void, i: u32, va: u64, uav: bool) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
-    put(this, i, 0, &va.to_le_bytes());
+    with(this, |s| {
+        s.put_arg_bytes(false, i, 0, &va.to_le_bytes());
+        if let Some(bit) = 1u64.checked_shl(i) {
+            s.root_uavs = (s.root_uavs & !bit) | if uav && va != 0 { bit } else { 0 };
+        }
+    });
 }
 
 /// #45 SetComputeRootUnorderedAccessView (PC #41): the 64-bit GPU address
 pub(super) unsafe extern "system" fn set_compute_root_uav(this: *mut c_void, i: u32, va: u64) {
     super::sparse::note_gpu_write_range(va as usize, 1);
-    set_compute_root_descriptor(this, i, va);
+    put_compute_view(this, i, va, true);
 }
 
 mod pipeline_binds;

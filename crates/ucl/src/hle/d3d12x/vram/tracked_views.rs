@@ -526,8 +526,25 @@ impl TrackedSrvs {
         out
     }
 
+    pub(super) fn pending_generation_targets(
+        &self, targets: &HashMap<usize, std::time::Instant>, done: &HashSet<(SrvSlot, u64)>,
+    ) -> Vec<(usize, std::time::Instant)> {
+        let mut retry = Vec::new();
+        for (&res, &since) in targets {
+            let Some(slots) = self.by_resource.get(&res) else { continue };
+            let mut pending = false;
+            slots.for_each(|slot| {
+                pending |= self.by_slot.get(&slot)
+                    .is_some_and(|entry| !done.contains(&(slot, entry.generation)));
+            });
+            if pending { retry.push((res, since)); }
+        }
+        retry
+    }
+
     /// Record all currently tracked `(slot, generation)` pairs naming a resource in `targets` into
     /// `done_pairs` in `O(|targets| * views_per_target)` via `by_resource`.
+    #[cfg(test)]
     pub(super) fn mark_done_pairs_for_resources(
         &self,
         targets: &HashMap<usize, std::time::Instant>,
@@ -1099,6 +1116,7 @@ pub(super) fn with_exact_tracked_srv_mutation_on<T, Resource, Heap>(
 /// use during a batch mutation.
 #[allow(dead_code)] // consumed by the later descriptor-rewrite policy
 pub(super) struct ExactSrvMutation<'a, Resource, Heap> {
+    pub(super) slot: SrvSlot,
     pub(super) entry: TrackedSrv,
     pub(super) resource: &'a Resource,
     pub(super) heap: &'a Heap,
@@ -1189,7 +1207,7 @@ pub(super) fn run_exact_tracked_srv_mutations_locked<T, Resource, Heap>(
             if remove_after && !super::super::real::view_at_tracks_srvs(entry.resource) {
                 rewritten_slots.push((*slot, entry.generation));
             }
-            valid.push(ExactSrvMutation { entry, resource, heap });
+            valid.push(ExactSrvMutation { slot: *slot, entry, resource, heap });
         }
     }
     if valid.is_empty() {

@@ -118,6 +118,32 @@ pub(super) fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Ve
     runs
 }
 
+// The returned page list can never exceed the number of intersected
+// 4 KiB pages (including both partial endpoints). Keep the scratch buffer
+// and its large-range pagination, but avoid asking the OS for 512 KiB of
+// output for a one-block query. Use the same guest page floor as the reset.
+fn watch_page_limit(at: usize, end: usize, capacity: usize) -> usize {
+    if at >= end { return 0; }
+    capacity.min(((end - 1) >> 12) - (at >> 12) + 1)
+}
+
+fn bound_watch_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_WATCH_BOUND_PAGES").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[test]
+fn watch_page_capacity_covers_partial_endpoints_and_paginates() {
+    assert_eq!(watch_page_limit(0, 0, WATCH_BUF_LEN), 0);
+    assert_eq!(watch_page_limit(0x1000, 0x2000, WATCH_BUF_LEN), 1);
+    assert_eq!(watch_page_limit(0x1fff, 0x2001, WATCH_BUF_LEN), 2);
+    assert_eq!(watch_page_limit(0, 256 << 10, WATCH_BUF_LEN), 64);
+    assert_eq!(watch_page_limit(0, (256 << 20) + 1, WATCH_BUF_LEN), WATCH_BUF_LEN);
+    assert_eq!(watch_page_limit(usize::MAX - 4096, usize::MAX, WATCH_BUF_LEN), 2);
+    assert_eq!(watch_page_limit(0, usize::MAX, 2), 2);
+    assert_eq!(watch_page_limit(0, usize::MAX, 0), 0);
+}
+
 pub(super) unsafe fn take_written_with_options(
     base: usize,
     size: usize,
@@ -133,8 +159,11 @@ pub(super) unsafe fn take_written_with_options(
     // (`UCL_LOOK_STATS=2`: each call timed, for the look split)
     let split = super::super::look_stats::deep();
     let watch_flags = if split_reset { 0 } else { WRITE_WATCH_FLAG_RESET };
+    let bounded = bound_watch_pages();
     while at < end {
-        let mut n = buf.len();
+        let capacity = if bounded { watch_page_limit(at, end, buf.len()) } else { buf.len() };
+        if capacity == 0 { return false; }
+        let mut n = capacity;
         let t = (split || measurement.is_some()).then(std::time::Instant::now);
         let failed = GetWriteWatch(watch_flags, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, page) != 0;
         if !failed && split_reset && n > 0 {
@@ -162,7 +191,7 @@ pub(super) unsafe fn take_written_with_options(
             return false;
         }
         dirty.extend(buf[..n].iter().map(|&p| p as usize));
-        if n == 0 || n < buf.len() {
+        if n == 0 || n < capacity {
             break;
         }
         let Some(next) = (buf[n - 1] as usize).checked_add(*page as usize) else { return false };

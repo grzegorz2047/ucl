@@ -1767,6 +1767,39 @@ unsafe fn emit_sliced_execute_indirect(
     true
 }
 
+// Reserve by record count too. A fixed byte floor protects fewer groups for
+// large mesh records. A burst can precede its feedback by several frames.
+fn burst_region(region: u64, record: u64, split: u32, batch: u64, groups: u32) -> u64 {
+    if groups == 0 || record == 0 { return region; }
+    let limit = indirect_record_need(record, split).min(batch);
+    let bytes = record.saturating_mul(groups as u64).min(limit);
+    region.max(batch_region_bytes(bytes).min(batch))
+}
+
+fn burst_groups() -> u32 {
+    static GROUPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *GROUPS.get_or_init(|| std::env::var("UCL_BATCH_INDIRECT_MIN_GROUPS").ok()
+        .and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(65535))
+}
+
+#[test]
+fn burst_floor_protects_large_mesh_records_before_feedback() {
+    let batch = 64 << 20;
+    for (record, need, count) in [(21008, 12 << 20, 710), (21008, 12 << 20, 803), (23056, 23056 * 592, 806)] {
+        let region = batch_region_bytes(need);
+        assert!(record_groups(region, record, 1) < count);
+        let protected = burst_region(region, record, 1, batch, 1024);
+        assert_eq!(record_groups(protected, record, 1), 1024);
+        assert_eq!(protected % 256, 0);
+        assert_eq!(burst_region(region, record, 1, batch, 0), region);
+        assert!(protected <= batch / 2);
+    }
+    assert_eq!(burst_region(12 << 20, 256, 1, batch, 1024), 12 << 20);
+    assert_eq!(burst_region(256, 256, 65535, batch, u32::MAX), 256);
+    assert_eq!(burst_region(256, u64::MAX, 1, 4 << 20, u32::MAX), 4 << 20);
+    assert_eq!(burst_region(48 << 20, 65536, 1, batch, 1024), 48 << 20);
+}
+
 /// A two-pass ExecuteIndirect of one command deferred (`defer_dispatch_mesh`): `sig` with the
 /// DispatchMesh signature `msig`, its command at UMA address `src`, its count at `count`.
 #[allow(clippy::too_many_arguments)]
@@ -1786,6 +1819,11 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
     let split = tp.mesh_groups_per_record;
     let can_slice = tp.kind == "MS";
     let (region, slices) = plan_batch_indirect_slices(record_bytes, split, hint, batch_cap, mb, can_slice);
+    let region = if can_slice && slices == 1 && max == 1 {
+        burst_region(region, record_bytes, split, batch_cap, burst_groups())
+    } else {
+        region
+    };
     let ty = super::super::list_x::tracked_list_type(this);
     if defer_check(true, ty, super::super::capture::on(), max, region, batch_cap).is_err() {
         return false;
