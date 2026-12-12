@@ -151,20 +151,27 @@ impl TilePool {
         }
     }
 
-    /// Pick a pool heap in the requested allocation class to take up to `rem` tiles from:
-    /// 1. `preferred` if it fits all `rem` tiles (keeps partial-overlap placements on 1 heap),
-    /// 2. otherwise best-fit heap with `len >= rem` (fewest free tiles that still fit `rem`,
-    ///    tie-breaking by lowest heap index, packing into fuller pools without splitting),
-    /// 3. otherwise the non-empty eligible heap with the fewest free tiles (tie-breaking by
-    ///    lowest heap index) so nearly-full lower-index heaps top off first and nearly-empty
-    ///    higher-index heaps can drain completely and seal via `reclaim_empty_heaps_with_class`.
+    /// Steady-state maximum fuller heaps combined by `pick_heap_for_pool` before touching a
+    /// draining (`>= 3/4` free) or empty sealable heap.
+    pub(super) const STEADY_PACK_HEAPS: usize = 4;
+    /// Under local/hard VRAM pressure, combine up to 8 fuller heaps so draining and empty heaps
+    /// stay untouched and seal back to the OS instead of staying fragmented across 300+ pools.
+    pub(super) const PRESSURE_PACK_HEAPS: usize = 8;
+
+    /// Pick a pool heap in the requested allocation class to take up to `rem` tiles from (legacy
+    /// single-heap best-fit + compact-fallback helper preserved for direct unit tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn pick_heap(&self, rem: usize, preferred: Option<u32>, evictable: bool) -> Option<usize> {
         if self.free_total == 0 {
             return None;
         }
         if let Some(p) = preferred
             .map(|h| h as usize)
-            .filter(|&h| h < self.free_by_heap.len() && self.heap_evictable.get(h).copied() == Some(evictable))
+            .filter(|&h| {
+                h < self.free_by_heap.len()
+                    && self.live.get(h).copied() == Some(true)
+                    && self.heap_evictable.get(h).copied() == Some(evictable)
+            })
         {
             if self.free_by_heap[p].len() >= rem {
                 return Some(p);
@@ -173,7 +180,9 @@ impl TilePool {
         let mut best_fit: Option<(usize, usize)> = None;
         let mut compact_fallback: Option<(usize, usize)> = None;
         for (h, tiles) in self.free_by_heap.iter().enumerate() {
-            if self.heap_evictable.get(h).copied() != Some(evictable) {
+            if self.live.get(h).copied() != Some(true)
+                || self.heap_evictable.get(h).copied() != Some(evictable)
+            {
                 continue;
             }
             let len = tiles.len();
@@ -191,9 +200,170 @@ impl TilePool {
         best_fit.or(compact_fallback).map(|(h, _)| h)
     }
 
-    /// Allocate `count` tiles in one allocation class, preferring a single heap and ascending
-    /// contiguous offsets. `make_heap` allocates a new backing pool heap when the class has no
-    /// free tiles. On failure, any tiles already taken are returned untouched.
+    /// Pool-aware heap picker that prevents medium/large allocations from contaminating nearly-empty
+    /// draining heaps (`>= 3/4` free) or completely-empty sealable heaps (`pool_pages` free) when
+    /// fuller heaps can pack the request within `max_pack_heaps` chunks:
+    ///
+    /// Note on live tile evacuation (`CopyTiles` + `UpdateTileMappings` compaction): deliberately
+    /// NOT performed on background workers because:
+    /// 1. `vram::before_execute` drops `PAGES` before calling native `ExecuteCommandLists`, so a
+    ///    concurrent title submit can read live reserved tiles while `pages.queue` runs
+    ///    `CopyTiles` + `UpdateTileMappings` unless every title queue's submit lease is held across
+    ///    GPU work/waits (stalling frames and inverting lock order).
+    /// 2. `Pages` does not own per-subresource D3D12 resource states (explicit
+    ///    `PIXEL_SHADER_RESOURCE` does not decay to `COMMON`), so transitioning live title
+    ///    resources into `COPY_SOURCE`/`COPY_DEST` on `pages.queue` violates D3D12 barrier rules,
+    ///    and raw `CopyBufferRegion` placed-buffer aliasing corrupts hardware swizzle/DCC metadata.
+    /// Instead, packing new allocations tightly into fuller heaps while leaving draining and empty
+    /// heaps untouched lets natural texture lifetimes drain and seal heaps with zero GPU hazards.
+    ///
+    /// Selection tiers (all restricted to live heaps matching `evictable` with `len > 0`):
+    /// 0. `preferred` if `rem <= len < pool_pages` (keeps partial-overlap placements together);
+    /// 1. Best-fit among non-draining fuller heaps (`rem <= len < drain_threshold`, smallest `len`,
+    ///    lowest `h`);
+    /// 2. Bounded multi-heap pack into non-draining fuller heaps (`0 < len < drain_threshold`):
+    ///    if the top `max_pack_heaps` largest non-draining heaps sum to `>= rem`, pick the largest
+    ///    such heap (tie-break lowest `h`), topping fuller heaps to 100% full without touching any
+    ///    draining (`>= 3/4` free) or completely-empty sealable heap;
+    /// 3. Best-fit among non-empty draining heaps (`rem <= len < pool_pages`, smallest `len`,
+    ///    lowest `h`, leaving the emptiest draining heaps and completely-empty heaps untouched);
+    /// 4. If all non-empty partial heaps (`0 < len < pool_pages`) together hold `>= rem` free
+    ///    tiles, pick the non-empty partial heap with the fewest free tiles (lowest `h`), keeping
+    ///    completely-empty (`len == pool_pages`) heaps untouched so they seal;
+    /// 5. Otherwise, if a completely-empty heap (`len == pool_pages`) fits `rem <= pool_pages`,
+    ///    reuse the lowest-index empty heap in one contiguous chunk;
+    /// 6. Otherwise compact fallback: fewest free tiles among all live non-empty class heaps.
+    pub(super) fn pick_heap_for_pool(
+        &self,
+        rem: usize,
+        preferred: Option<u32>,
+        evictable: bool,
+        pool_pages: u32,
+        max_pack_heaps: usize,
+    ) -> Option<usize> {
+        if self.free_total == 0 {
+            return None;
+        }
+        let full_heap = pool_pages as usize;
+        let drain_threshold = if full_heap >= 4 { (full_heap * 3) / 4 } else { full_heap };
+
+        if let Some(p) = preferred
+            .map(|h| h as usize)
+            .filter(|&h| {
+                h < self.free_by_heap.len()
+                    && self.live.get(h).copied() == Some(true)
+                    && self.heap_evictable.get(h).copied() == Some(evictable)
+            })
+        {
+            let len = self.free_by_heap[p].len();
+            if len >= rem && (full_heap == 0 || len < full_heap) {
+                return Some(p);
+            }
+        }
+
+        let mut best_fuller: Option<(usize, usize)> = None;
+        let mut best_draining: Option<(usize, usize)> = None;
+        let mut fewest_partial: Option<(usize, usize)> = None;
+        let mut first_empty: Option<usize> = None;
+        let mut compact_any: Option<(usize, usize)> = None;
+        let mut partial_free_sum = 0usize;
+        // Track the top `max_pack_heaps` largest non-draining heaps (`0 < len < drain_threshold`)
+        // using a small stack/inline buffer (no heap allocation on hot path for <= 8).
+        let pack_cap = max_pack_heaps.min(8);
+        let mut top_fuller: [(usize, usize); 8] = [(0, 0); 8];
+        let mut top_fuller_len = 0usize;
+
+        for (h, tiles) in self.free_by_heap.iter().enumerate() {
+            if self.live.get(h).copied() != Some(true)
+                || self.heap_evictable.get(h).copied() != Some(evictable)
+            {
+                continue;
+            }
+            let len = tiles.len();
+            if len == 0 {
+                continue;
+            }
+            if compact_any.is_none_or(|(_, flen)| len < flen) {
+                compact_any = Some((h, len));
+            }
+            if full_heap > 0 && len >= full_heap {
+                if first_empty.is_none() {
+                    first_empty = Some(h);
+                }
+                continue;
+            }
+            partial_free_sum = partial_free_sum.saturating_add(len);
+            if fewest_partial.is_none_or(|(_, flen)| len < flen) {
+                fewest_partial = Some((h, len));
+            }
+            if len < drain_threshold {
+                if len >= rem {
+                    if best_fuller.is_none_or(|(_, blen)| len < blen) {
+                        best_fuller = Some((h, len));
+                    }
+                } else if pack_cap > 0 {
+                    // Maintain `top_fuller[..top_fuller_len]` sorted descending by `len`,
+                    // tie-breaking by lowest `h`.
+                    let mut pos = top_fuller_len;
+                    while pos > 0
+                        && (len > top_fuller[pos - 1].1
+                            || (len == top_fuller[pos - 1].1 && h < top_fuller[pos - 1].0))
+                    {
+                        if pos < pack_cap {
+                            top_fuller[pos] = top_fuller[pos - 1];
+                        }
+                        pos -= 1;
+                    }
+                    if pos < pack_cap {
+                        top_fuller[pos] = (h, len);
+                        if top_fuller_len < pack_cap {
+                            top_fuller_len += 1;
+                        }
+                    }
+                }
+            } else if len >= rem && best_draining.is_none_or(|(_, blen)| len < blen) {
+                best_draining = Some((h, len));
+            }
+        }
+
+        // Tier 1: best-fit non-draining fuller heap (`rem <= len < drain_threshold`).
+        if let Some((h, _)) = best_fuller {
+            return Some(h);
+        }
+        // Tier 2: pack across <= `max_pack_heaps` non-draining fuller heaps if they cover `rem`.
+        if top_fuller_len > 0 {
+            let fuller_sum: usize = top_fuller[..top_fuller_len]
+                .iter()
+                .fold(0usize, |acc, &(_, l)| acc.saturating_add(l));
+            if fuller_sum >= rem {
+                return Some(top_fuller[0].0);
+            }
+        }
+        // Tier 3: best-fit non-empty draining heap (`rem <= len < pool_pages`).
+        if let Some((h, _)) = best_draining {
+            return Some(h);
+        }
+        // Tier 4: pack partial heaps (`0 < len < pool_pages`) if they together cover `rem`,
+        // leaving completely-empty heaps untouched so they seal cleanly.
+        if partial_free_sum >= rem {
+            if let Some((h, _)) = fewest_partial {
+                return Some(h);
+            }
+        }
+        // Tier 5: reuse one completely-empty heap in a single contiguous chunk when `rem` fits.
+        if let Some(h) = first_empty {
+            if full_heap > 0 && rem <= full_heap {
+                return Some(h);
+            }
+        }
+        // Tier 6: compact fallback across any live non-empty class heap.
+        compact_any.map(|(h, _)| h)
+    }
+
+    /// Allocate `count` tiles in one allocation class, preferring a single fuller heap and
+    /// ascending contiguous offsets while keeping draining and empty heaps uncontaminated so they
+    /// can seal. `make_heap` allocates a new backing pool heap when the class has no free tiles.
+    /// On failure, any tiles already taken are returned untouched.
     pub(super) fn take_batch(
         &mut self,
         count: usize,
@@ -201,6 +371,25 @@ impl TilePool {
         evictable: bool,
         now: std::time::Instant,
         pool_pages: u32,
+        make_heap: impl FnMut() -> Option<u32>,
+    ) -> Option<Vec<Tile>> {
+        let max_pack_heaps =
+            if local_budget::local_over_budget_active() || local_budget::hard_reclaim_active() {
+                Self::PRESSURE_PACK_HEAPS
+            } else {
+                Self::STEADY_PACK_HEAPS
+            };
+        self.take_batch_with_pack_limit(count, preferred, evictable, now, pool_pages, max_pack_heaps, make_heap)
+    }
+
+    pub(super) fn take_batch_with_pack_limit(
+        &mut self,
+        count: usize,
+        preferred: Option<u32>,
+        evictable: bool,
+        now: std::time::Instant,
+        pool_pages: u32,
+        max_pack_heaps: usize,
         mut make_heap: impl FnMut() -> Option<u32>,
     ) -> Option<Vec<Tile>> {
         if count == 0 {
@@ -208,9 +397,11 @@ impl TilePool {
         }
         self.drain_cooling(now);
         let mut out = Vec::with_capacity(count);
+        let mut chunks_used = 0usize;
         while out.len() < count {
             let rem = count - out.len();
-            let h = match self.pick_heap(rem, preferred, evictable) {
+            let pack_budget = max_pack_heaps.saturating_sub(chunks_used);
+            let h = match self.pick_heap_for_pool(rem, preferred, evictable, pool_pages, pack_budget) {
                 Some(h) => h,
                 None => {
                     let Some(new_h) = make_heap() else {
@@ -221,6 +412,7 @@ impl TilePool {
                     new_h as usize
                 }
             };
+            chunks_used = chunks_used.saturating_add(1);
             if self.dirty_sort[h] {
                 self.free_by_heap[h].sort_unstable_by(|a, b| b.cmp(a));
                 self.dirty_sort[h] = false;

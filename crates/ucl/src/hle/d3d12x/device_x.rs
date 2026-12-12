@@ -1485,19 +1485,22 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                     None => (default_heap, false, false),
                 };
                 if budget_refused_place && (total_over || !used_l0) {
-                    // Either OS total residency ceiling is full, or this is a hot RT/DS/UAV/buffer
-                    // resource that must not be placed on L0: reclaim cold pools first.
-                    super::vram::reclaim_under_pressure_for(this);
-                    if let Some(dev) = dev {
-                        if super::vram::local_budget_all_default_enabled() {
-                            if let Ok(res) = super::vram::reserve_local_budget(dev, est_bytes) {
-                                local_res = Some(res);
-                                budget_refused_place = false;
+                    // Soft budget refusal (not driver E_OUTOFMEMORY): run at most one rate-limited,
+                    // segment-scoped reclaim pass per burst/cooldown window; skip redundant double
+                    // reserve/fallback checks when suppressed. Real E_OUTOFMEMORY below still always
+                    // runs full recovery.
+                    if super::vram::reclaim_for_soft_budget_refusal_for(this, est_bytes) {
+                        if let Some(dev) = dev {
+                            if super::vram::local_budget_all_default_enabled() {
+                                if let Ok(res) = super::vram::reserve_local_budget(dev, est_bytes) {
+                                    local_res = Some(res);
+                                    budget_refused_place = false;
+                                }
                             }
+                            let (h, l0, _) = super::vram::fallback_heap_properties(dev, budget_refused_place, buffer, res_flags, est_bytes);
+                            heap = h;
+                            used_l0 = l0;
                         }
-                        let (h, l0, _) = super::vram::fallback_heap_properties(dev, budget_refused_place, buffer, res_flags, est_bytes);
-                        heap = h;
-                        used_l0 = l0;
                     }
                 }
                 let pc_desc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);

@@ -213,17 +213,19 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     };
     // Reserve the units first. The heap stays in the pool while the resource is made unlocked.
     // Track budget refusal locally across `take_units`'s reclaim retry so TLS is only marked if
-    // placement actually falls through to `None` (never leaked onto a subsequent call on success).
-    let mut budget_refused = false;
+    // placement actually falls through to `None` (never leaked onto a subsequent call on success),
+    // and soft budget refusals route to the rate-limited reclaim path instead of full OOM recovery.
+    let budget_refused = std::cell::Cell::new(false);
     let Some((heap_raw, heap_index, first)) = take_units(
         this as usize,
         n,
         || {
+            budget_refused.set(false);
             let budget_reservation = if super::vram::local_budget_all_default_enabled() {
                 match super::vram::reserve_local_budget(dev, HEAP_BYTES) {
                     Ok(res) => Some(res),
                     Err(_) => {
-                        budget_refused = true;
+                        budget_refused.set(true);
                         return None;
                     }
                 }
@@ -236,13 +238,18 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
             if let Some(res) = budget_reservation {
                 res.commit(HEAP_BYTES);
             }
-            budget_refused = false;
             super::residency_priority::set_heap(dev, &heap, super::residency_priority::ResidencyTier::Normal);
             Some(heap)
         },
-        || super::vram::reclaim_under_pressure_for(this),
+        || {
+            if budget_refused.get() {
+                let _ = super::vram::reclaim_for_soft_budget_refusal_for(this, HEAP_BYTES);
+            } else {
+                super::vram::reclaim_under_pressure_for(this);
+            }
+        },
     ) else {
-        if budget_refused {
+        if budget_refused.get() {
             super::vram::mark_local_budget_refused_place();
         }
         return None;

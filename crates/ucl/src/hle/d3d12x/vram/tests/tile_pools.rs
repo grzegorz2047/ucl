@@ -648,3 +648,101 @@ fn hard_total_pressure_active_ignores_local_only_pressure() {
         assert!(hard_total_pressure_active());
     }
 }
+
+#[test]
+fn tile_pool_packing_preserves_draining_and_empty_sealable_heaps_and_expands_under_pressure() {
+    let t0 = Instant::now();
+    const P: u32 = 64;
+
+    // 1. Steady-state (`max_pack_heaps = 4`): a 24-tile request must pack across 3 fuller heaps
+    //    (10 free each, `< 48` drain threshold) instead of contaminating a nearly-empty draining
+    //    heap (56/64 free) or a completely-empty sealable heap (64/64 free).
+    let mut pool = TilePool::new();
+    pool.add_heap_at(0, P, true); // draining: 56 free (8 live)
+    pool.add_heap_at(1, P, true); // empty sealable: 64 free (0 live)
+    pool.add_heap_at(2, P, true); // fuller: 10 free
+    pool.add_heap_at(3, P, true); // fuller: 10 free
+    pool.add_heap_at(4, P, true); // fuller: 10 free
+    for _ in 0..8 {
+        pool.free_by_heap[0].pop();
+    }
+    for h in [2usize, 3, 4] {
+        for _ in 0..54 {
+            pool.free_by_heap[h].pop();
+        }
+    }
+    pool.free_total = 56 + 64 + 10 + 10 + 10;
+
+    let taken = pool
+        .take_batch_with_pack_limit(24, None, true, t0, P, TilePool::STEADY_PACK_HEAPS, || {
+            panic!("no new heap needed")
+        })
+        .unwrap();
+    assert_eq!(taken.len(), 24);
+    assert_eq!(
+        taken.iter().filter(|&&(h, _)| h == 0).count(),
+        0,
+        "draining heap (56/64 free) must stay uncontaminated when fuller heaps can pack the batch"
+    );
+    assert_eq!(
+        taken.iter().filter(|&&(h, _)| h == 1).count(),
+        0,
+        "empty sealable heap (64/64 free) must stay untouched when fuller heaps can pack the batch"
+    );
+    assert_eq!(pool.free_by_heap[2].len(), 0, "fuller heap 2 packed to 100%");
+    assert_eq!(pool.free_by_heap[3].len(), 0, "fuller heap 3 packed to 100%");
+    assert_eq!(pool.free_by_heap[4].len(), 6, "remaining 4 tiles taken from fuller heap 4");
+    assert_eq!(
+        pool.reclaim_empty_heaps(0, P),
+        vec![1],
+        "untouched empty heap 1 seals cleanly with keep_spare = 0"
+    );
+
+    // 2. Under VRAM pressure (`PRESSURE_PACK_HEAPS = 8` vs `STEADY_PACK_HEAPS = 4`):
+    //    6 fuller heaps with 6 free tiles each (36 total) + 1 draining heap (56 free), rem = 32.
+    let build_six_fuller = || {
+        let mut p = TilePool::new();
+        p.add_heap_at(0, P, true); // draining: 56 free
+        for _ in 0..8 {
+            p.free_by_heap[0].pop();
+        }
+        for h in 1..=6u32 {
+            p.add_heap_at(h, P, true); // fuller: 6 free each
+            for _ in 0..58 {
+                p.free_by_heap[h as usize].pop();
+            }
+        }
+        p.free_total = 56 + 6 * 6;
+        p
+    };
+
+    // Steady-state (`max_pack_heaps = 4`, top-4 sum = 24 < 32): avoids a 6-way split and uses the
+    // draining heap in 1 chunk.
+    let mut steady_pool = build_six_fuller();
+    let steady_taken = steady_pool
+        .take_batch_with_pack_limit(32, None, true, t0, P, TilePool::STEADY_PACK_HEAPS, || {
+            panic!("no new heap needed")
+        })
+        .unwrap();
+    assert!(steady_taken.iter().all(|&(h, _)| h == 0));
+
+    // Pressure mode (`local_over_budget_active = true` -> `PRESSURE_PACK_HEAPS = 8`, top-6 sum = 36 >= 32):
+    // packs into the 6 fuller heaps and leaves the draining heap completely untouched!
+    let _over = crate::hle::d3d12x::vram::local_budget::set_test_local_over_budget(true);
+    let mut pressure_pool = build_six_fuller();
+    let pressure_taken = pressure_pool
+        .take_batch(32, None, true, t0, P, || panic!("no new heap needed"))
+        .unwrap();
+    assert_eq!(pressure_taken.len(), 32);
+    assert_eq!(
+        pressure_taken.iter().filter(|&&(h, _)| h == 0).count(),
+        0,
+        "under local_over_budget pressure, 8-heap packing must protect draining heap 0"
+    );
+    assert_eq!(pressure_pool.free_by_heap[0].len(), 56);
+    assert_eq!(
+        (1..=6).filter(|&h| pressure_pool.free_by_heap[h].is_empty()).count(),
+        5,
+        "5 of 6 fuller heaps packed to 100% full"
+    );
+}

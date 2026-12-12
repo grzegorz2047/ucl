@@ -1393,6 +1393,7 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
         }
         Some(winner)
     };
+    let mut arena_budget_refused = false;
     if taken.is_none() {
         // Retire expired non-matching arenas only when a Ready device queue snapshot is available,
         // reconciling against `QUEUES` state generation after detachment (with rollback on failure).
@@ -1412,13 +1413,17 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
                 super::super::late_release::drain_known(false);
             }
         }
-        taken = take_or_make_unlocked(true, &mut created_arena, &mut budget_refused);
+        taken = take_or_make_unlocked(true, &mut created_arena, &mut arena_budget_refused);
+        budget_refused |= arena_budget_refused;
     }
     if taken.is_none() {
-        // Under VRAM pressure, synchronously flush late releases, wait for pre-cutoff GPU work,
-        // and reclaim all idle `Pages` pool heaps, idle arenas, and completed retired sparse pools
-        // before retrying CreateHeap.
-        reclaim_under_pressure(dev, dev_key);
+        // Soft budget refusal uses the rate-limited, segment-scoped reclaim path; genuine
+        // `CreateHeap` failures still run full unconditional OOM reclaim before retrying.
+        if arena_budget_refused {
+            let _ = reclaim_for_soft_budget_refusal(dev, dev_key, arena_size as u64);
+        } else {
+            reclaim_under_pressure(dev, dev_key);
+        }
         taken = take_or_make_unlocked(false, &mut created_arena, &mut budget_refused);
     }
     let Some((heap, offset, id)) = taken else {

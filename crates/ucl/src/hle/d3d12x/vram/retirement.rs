@@ -747,6 +747,7 @@ unsafe fn sweep_completed_batches_with_probes(
     }
     if done_arena != 0 || done_pool != 0 {
         adjust_retire_bytes(dev_key, -(done_arena as i128), -(done_pool as i128));
+        RETIRED_HEAPS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
     RETIRING_BATCHES.fetch_sub(done.len(), std::sync::atomic::Ordering::AcqRel);
     // (the finished heaps go as a resource the title released does: a texture the title released
@@ -893,6 +894,20 @@ impl ReclaimScope {
 pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_for(this: *mut c_void) {
     let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else { return };
     reclaim_under_pressure(dev, dev.as_raw() as usize);
+}
+
+/// Rate-limited soft-budget refusal reclaim entry point for external callers (`device_x`,
+/// `small_tex`). Returns `true` when one reclaim pass ran, or `false` when suppressed or `this`
+/// is null. Genuine `E_OUTOFMEMORY` failures must still call [`reclaim_under_pressure_for`].
+pub(in crate::hle::d3d12x) unsafe fn reclaim_for_soft_budget_refusal_for(
+    this: *mut c_void,
+    need_bytes: u64,
+) -> bool {
+    let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else { return false };
+    matches!(
+        reclaim_for_soft_budget_refusal(dev, dev.as_raw() as usize, need_bytes),
+        SoftReclaimOutcome::Ran { .. }
+    )
 }
 
 /// Gentle idle-page / periodic-reclaim window when adapter local usage exceeds `UCL_LOCAL_BUDGET`
@@ -1047,12 +1062,297 @@ pub(super) fn periodic_reclaim_policy(hard_active: bool, default_keep_spare: usi
     periodic_reclaim_policy_for(hard_active, false, default_keep_spare)
 }
 
-/// Synchronous VRAM OOM recovery path: runs [`reclaim_under_pressure_scoped_with_need`] with
-/// [`ReclaimScope::ALL`] and resets `local_budget`'s zero-yield backoff streak so a fresh OOM
-/// never inherits a prior local-only backoff delay.
+/// Cause classifying why [`reclaim_under_pressure_scoped_with_cause`] ran, keeping genuine
+/// driver `E_OUTOFMEMORY` recovery strictly distinct from soft residency-budget refusal reclaim
+/// and asynchronous worker / OS-trim reclaim in both control flow and telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReclaimCause {
+    /// Real D3D12 `E_OUTOFMEMORY` / binding failure: unconditional full `ReclaimScope::ALL`.
+    Oom,
+    /// Soft `budget_refused_bind` fallback (no driver OOM): rate-limited via
+    /// [`SoftBudgetReclaimGate`] and scoped via `local_budget::soft_reclaim_scope`.
+    SoftBudget,
+    /// Asynchronous `ucl-local-reclaim` worker request.
+    Worker,
+    /// Asynchronous WDDM `ID3D12Device15` OS trim notification.
+    OsTrim,
+}
+
+impl ReclaimCause {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Oom => "oom",
+            Self::SoftBudget => "soft-budget",
+            Self::Worker => "worker",
+            Self::OsTrim => "os-trim",
+        }
+    }
+}
+
+/// Separate lock-free telemetry counters distinguishing genuine `E_OUTOFMEMORY` reclaims from
+/// soft `budget_refused_bind` reclaims (run vs suppressed).
+static OOM_RECLAIMS_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SOFT_BUDGET_RECLAIMS_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SOFT_BUDGET_RECLAIMS_SUPPRESSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Monotonic epoch bumped whenever GPU-retired pool heaps or arenas complete and detach into
+/// `late_release`, immediately lifting any active soft-budget reclaim backoff.
+static RETIRED_HEAPS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of `(oom_reclaims_run, soft_budget_reclaims_run, soft_budget_reclaims_suppressed)`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn soft_budget_reclaim_stats() -> (u64, u64, u64) {
+    (
+        OOM_RECLAIMS_RUN.load(std::sync::atomic::Ordering::Relaxed),
+        SOFT_BUDGET_RECLAIMS_RUN.load(std::sync::atomic::Ordering::Relaxed),
+        SOFT_BUDGET_RECLAIMS_SUPPRESSED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Progress epochs observed by [`SoftBudgetReclaimGate`]: any advance proves budget reopened,
+/// backoff reset (recovery / fresh OOM), or GPU-retired heaps finished freeing, immediately
+/// lifting soft-budget reclaim suppression.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SoftReclaimEpochs {
+    pub(super) reclaim_open: u64,
+    pub(super) backoff_reset: u64,
+    pub(super) retired_heaps: u64,
+}
+
+impl SoftReclaimEpochs {
+    pub(super) fn current() -> Self {
+        Self {
+            reclaim_open: local_budget::reclaim_open_epoch(),
+            backoff_reset: local_budget::backoff_reset_epoch(),
+            retired_heaps: RETIRED_HEAPS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+}
+
+/// Outcome of a soft `budget_refused_bind` reclaim check in `vram/deferred.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SoftReclaimOutcome {
+    /// Executed one rate-limited, segment-scoped soft reclaim pass and freed `freed_bytes`.
+    Ran { freed_bytes: u64 },
+    /// Suppressed a redundant synchronous soft reclaim during an active pass or zero-yield
+    /// cooldown window with no progress epoch change.
+    Suppressed,
+}
+
+/// Short burst guard (250 ms) after a useful/partial soft-budget reclaim so a multi-texture
+/// submit/refresh burst never storms repeated synchronous reclaims within a single frame.
+pub(super) const SOFT_RECLAIM_BURST_GUARD: std::time::Duration = std::time::Duration::from_millis(250);
+/// Shorter zero-yield cooldown cap (2 s) when combined OS residency or host RAM is tight
+/// (`trims_non_local`), stopping 20+ back-to-back zero-yield calls in one frame while retrying
+/// promptly if pressure persists.
+pub(super) const SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+pub(super) const fn soft_budget_reclaim_cooldown(
+    zero_yield_streak: u32,
+    trims_non_local: bool,
+) -> std::time::Duration {
+    if zero_yield_streak == 0 {
+        return SOFT_RECLAIM_BURST_GUARD;
+    }
+    let base = local_budget::reclaim_backoff_cooldown(zero_yield_streak);
+    if trims_non_local && base.as_nanos() > SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN.as_nanos() {
+        SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN
+    } else {
+        base
+    }
+}
+
+/// Per-device clock- and epoch-injectable gate preventing soft `budget_refused_bind` bursts from
+/// running dozens of back-to-back synchronous reclaims after a zero/low-yield pass while never
+/// affecting genuine `E_OUTOFMEMORY` recovery.
+#[derive(Debug, Default)]
+pub(super) struct SoftBudgetReclaimGate {
+    in_flight: bool,
+    last_run: Option<std::time::Instant>,
+    zero_yield_streak: u32,
+    seen_epochs: SoftReclaimEpochs,
+    runs: u64,
+    suppressed: u64,
+}
+
+impl SoftBudgetReclaimGate {
+    pub(super) const fn new() -> Self {
+        Self {
+            in_flight: false,
+            last_run: None,
+            zero_yield_streak: 0,
+            seen_epochs: SoftReclaimEpochs { reclaim_open: 0, backoff_reset: 0, retired_heaps: 0 },
+            runs: 0,
+            suppressed: 0,
+        }
+    }
+
+    /// Try to claim the synchronous soft-budget reclaim slot at `now`. Returns `Ok(())` when the
+    /// caller owns the slot (and must call `finish` or `cancel`), or `Err((suppressed, runs, streak))`
+    /// when the attempt is suppressed.
+    pub(super) fn try_begin(
+        &mut self,
+        now: std::time::Instant,
+        epochs: SoftReclaimEpochs,
+        trims_non_local: bool,
+    ) -> Result<(), (u64, u64, u32)> {
+        if self.in_flight {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return Err((self.suppressed, self.runs, self.zero_yield_streak));
+        }
+        if epochs != self.seen_epochs {
+            self.zero_yield_streak = 0;
+            self.last_run = None;
+            self.seen_epochs = epochs;
+        }
+        if let Some(last) = self.last_run {
+            let cooldown = soft_budget_reclaim_cooldown(self.zero_yield_streak, trims_non_local);
+            if now.saturating_duration_since(last) < cooldown {
+                self.suppressed = self.suppressed.saturating_add(1);
+                return Err((self.suppressed, self.runs, self.zero_yield_streak));
+            }
+        }
+        self.in_flight = true;
+        self.runs = self.runs.saturating_add(1);
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        finished_at: std::time::Instant,
+        freed_bytes: u64,
+        need_bytes: u64,
+        epochs_after: SoftReclaimEpochs,
+    ) {
+        self.in_flight = false;
+        let epoch_progressed = epochs_after != self.seen_epochs;
+        self.seen_epochs = epochs_after;
+        let low_yield_target = need_bytes
+            .max(4 << 20)
+            .min(local_budget::RECLAIM_LOW_YIELD_BYTES);
+        if epoch_progressed {
+            self.zero_yield_streak = 0;
+            self.last_run = None;
+        } else if freed_bytes >= local_budget::RECLAIM_GOOD_YIELD_BYTES
+            || (need_bytes > 0 && freed_bytes >= need_bytes)
+        {
+            self.zero_yield_streak = 0;
+            self.last_run = Some(finished_at);
+        } else if freed_bytes < low_yield_target {
+            self.zero_yield_streak = self.zero_yield_streak.saturating_add(1);
+            self.last_run = Some(finished_at);
+        } else {
+            self.zero_yield_streak = 0;
+            self.last_run = Some(finished_at);
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.in_flight = false;
+    }
+
+    #[cfg(test)]
+    pub(super) const fn zero_yield_streak(&self) -> u32 {
+        self.zero_yield_streak
+    }
+
+    #[cfg(test)]
+    pub(super) const fn counts(&self) -> (u64, u64) {
+        (self.runs, self.suppressed)
+    }
+}
+
+fn soft_budget_reclaim_gates() -> &'static Mutex<HashMap<usize, SoftBudgetReclaimGate>> {
+    static GATES: OnceLock<Mutex<HashMap<usize, SoftBudgetReclaimGate>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct SoftReclaimInFlightGuard {
+    dev_key: usize,
+    armed: bool,
+}
+
+impl Drop for SoftReclaimInFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut gates = soft_budget_reclaim_gates()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(gate) = gates.get_mut(&self.dev_key) {
+                gate.cancel();
+            }
+        }
+    }
+}
+
+/// Rate-limited, segment-scoped reclaim path for soft `budget_refused_bind` fallbacks (non-OOM).
+/// Runs strictly outside any gate lock and never calls `local_budget::reset_reclaim_backoff`, so
+/// repeated deferred textures under tight VRAM cannot storm synchronous reclaims when zero bytes
+/// are reclaimable. Real `E_OUTOFMEMORY` still calls [`reclaim_under_pressure`] unconditionally.
+pub(super) unsafe fn reclaim_for_soft_budget_refusal(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    need_bytes: u64,
+) -> SoftReclaimOutcome {
+    let scope = local_budget::soft_reclaim_scope(dev, need_bytes);
+    let now = std::time::Instant::now();
+    let epochs_before = SoftReclaimEpochs::current();
+    let begin = {
+        let mut gates = soft_budget_reclaim_gates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gates
+            .entry(dev_key)
+            .or_insert_with(SoftBudgetReclaimGate::new)
+            .try_begin(now, epochs_before, scope.trims_non_local())
+    };
+    if let Err((suppressed, runs, streak)) = begin {
+        let total_suppressed =
+            SOFT_BUDGET_RECLAIMS_SUPPRESSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if total_suppressed == 1 || total_suppressed.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: soft-budget deferred reclaim suppressed ({suppressed} suppressed, {runs} run on device; total suppressed {total_suppressed}, streak={streak}, scope={})",
+                scope.label(),
+            );
+        }
+        return SoftReclaimOutcome::Suppressed;
+    }
+    SOFT_BUDGET_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut guard = SoftReclaimInFlightGuard { dev_key, armed: true };
+    let freed_bytes = reclaim_under_pressure_scoped_with_cause(
+        dev,
+        dev_key,
+        scope,
+        need_bytes,
+        ReclaimCause::SoftBudget,
+    );
+    let finished_at = std::time::Instant::now();
+    let epochs_after = SoftReclaimEpochs::current();
+    {
+        let mut gates = soft_budget_reclaim_gates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(gate) = gates.get_mut(&dev_key) {
+            gate.finish(finished_at, freed_bytes, need_bytes, epochs_after);
+        }
+    }
+    guard.armed = false;
+    SoftReclaimOutcome::Ran { freed_bytes }
+}
+
+/// Synchronous VRAM OOM recovery path: runs [`reclaim_under_pressure_scoped_with_cause`] with
+/// [`ReclaimScope::ALL`] and [`ReclaimCause::Oom`] unconditionally, and resets `local_budget`'s
+/// zero-yield backoff streak so a fresh OOM never inherits a prior local-only backoff delay.
 pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) {
     local_budget::reset_reclaim_backoff();
-    let _ = reclaim_under_pressure_scoped_with_need(dev, dev_key, ReclaimScope::ALL, u64::MAX);
+    let _ = reclaim_under_pressure_scoped_with_cause(
+        dev,
+        dev_key,
+        ReclaimScope::ALL,
+        u64::MAX,
+        ReclaimCause::Oom,
+    );
 }
 
 /// Drain late releases while strictly honoring `total_deadline` when present (avoiding
@@ -1088,13 +1388,17 @@ unsafe fn flush_late_release_with_cap(
 /// Returns local-VRAM bytes reclaimed directly by this pass (sealed pool/arena heaps, swept
 /// `view_at` textures, trimmed mips, sparse default pools, and default transient scratch).
 /// Never holds any lock across COM calls or waits.
-pub(super) unsafe fn reclaim_under_pressure_scoped_with_need(
+pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     dev: &ID3D12Device,
     dev_key: usize,
     scope: ReclaimScope,
     local_need: u64,
+    cause: ReclaimCause,
 ) -> u64 {
     let _reclaim = part(Part::Reclaim);
+    if cause == ReclaimCause::Oom {
+        OOM_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let hard = local_budget::hard_reclaim_enabled();
     let reclaim_non_local = scope.trims_non_local();
     let budgets = reclaim_wait_budgets(scope);
@@ -1396,7 +1700,8 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_need(
             extra.push_str(", sparse lock busy");
         }
         crate::xlog_info!(
-            "D3D12.X: VRAM pressure reclaim [{}]: {} pooled reserved resource(s), {} pool heap(s) sealed ({} rolled back), {} idle arena(s) sealed ({} rolled back), {} MiB sparse pool(s), {} MiB upload/staging/two-pass/split-scratch{extra}",
+            "D3D12.X: VRAM pressure reclaim [{}/{}]: {} pooled reserved resource(s), {} pool heap(s) sealed ({} rolled back), {} idle arena(s) sealed ({} rolled back), {} MiB sparse pool(s), {} MiB upload/staging/two-pass/split-scratch{extra}",
+            cause.label(),
             scope.label(),
             reserved_drained,
             pool_heaps_sealed,

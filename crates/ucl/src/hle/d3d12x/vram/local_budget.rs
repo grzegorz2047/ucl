@@ -68,6 +68,14 @@ pub(super) const DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES: u64 = DEFAULT_SOFT_L0_COMMI
 pub(super) const DEFAULT_SOFT_L0_CAP_MB: u64 = 512;
 pub(super) const DEFAULT_SOFT_L0_CAP_BYTES: u64 = DEFAULT_SOFT_L0_CAP_MB << 20;
 
+/// Proximity margin below OS `local.Budget` where adaptive soft-L0 headroom engages proactively
+/// while DXGI `non_local` has ample free space, spilling cold textures to `CUSTOM(L0)` before
+/// local VRAM overflows the OS cliff and triggers WDDM PCIe paging.
+pub(super) const ADAPTIVE_L0_LOCAL_MARGIN_BYTES: u64 = 64 << 20;
+/// Minimum free DXGI `non_local` headroom required (`1 GiB`) before expanding the soft-L0 cap
+/// above `UCL_LOCAL_SOFT_L0_CAP_MB`.
+pub(super) const ADAPTIVE_L0_NON_LOCAL_HEADROOM_BYTES: u64 = 1024 << 20;
+
 /// Cache TTL for `GlobalMemoryStatusEx().ullAvailPhys` host-RAM safety checks.
 pub(super) const HOST_RAM_CACHE_TTL: Duration = Duration::from_millis(250);
 
@@ -645,14 +653,18 @@ pub(super) const fn soft_l0_cap_allows(
     }
 }
 
-/// Effective live-L0 cap for proactive cold-texture spilling:
-/// - At or below OS `local.Budget` (or when `local_os_budget == 0`), enforce the strict
+/// Effective live-L0 cap for proactive cold-texture spilling and fallback placement:
+/// - Below `local.Budget - 64 MiB` (or when `local_os_budget == 0`), enforce the strict
 ///   `soft_cap_bytes` (`UCL_LOCAL_SOFT_L0_CAP_MB`, default 512 MiB) so 16 GiB host RAM stays safe.
-/// - Once adapter local usage strictly exceeds OS `local.Budget` (where withholding a cold
-///   lazy-level texture forces it onto `zero_heap` and causes BLACK textures under budget refusal)
-///   AND host physical RAM retains `>= 2x host_floor_bytes` free headroom (default `>= 512 MiB`
-///   free physical RAM alongside `commit_floor_bytes`), permit a bounded `2x` emergency cap
-///   (default `1024 MiB`) while keeping RAM safety floors strictly intact.
+/// - Once local usage approaches or exceeds OS `local.Budget` (`local_usage > local_os_budget - 64 MiB`)
+///   AND DXGI `non_local` retains `>= 1 GiB` free headroom (or strictly over OS `local.Budget`
+///   when `non_local_os_budget == 0`), expand smoothly in two RAM-guarded tiers while keeping the
+///   strict `host_floor_bytes` (`256 MiB`) and `commit_floor_bytes` (`4096 MiB`) floors intact:
+///   - Tier 2 (`2.0x` cap, default `1024 MiB`): host physical RAM retains `>= 2x host_floor` (`512 MiB`)
+///     after `alloc_bytes`, alongside `commit_floor_bytes`.
+///   - Tier 1 (`1.5x` cap, default `768 MiB`): `non_local` has `>= 1 GiB` free and host physical
+///     RAM retains `>= 1.5x host_floor` (`384 MiB`) after `alloc_bytes`, alongside `commit_floor_bytes`.
+///   - Otherwise fall back to strict `soft_cap_bytes` (`512 MiB`).
 pub(super) const fn effective_soft_l0_cap_bytes(
     sample: MemorySample,
     alloc_bytes: u64,
@@ -664,22 +676,38 @@ pub(super) const fn effective_soft_l0_cap_bytes(
     let Some(cap) = soft_cap_bytes else {
         return None;
     };
-    if cap == 0 {
-        return Some(0);
-    }
-    let over_os_local = sample.local_os_budget > 0 && sample.local_usage > sample.local_os_budget;
-    if !over_os_local {
+    if cap == 0 || sample.local_os_budget == 0 {
         return Some(cap);
     }
-    let emergency_phys_floor = match host_floor_bytes {
+    let near_os_local =
+        sample.local_usage > sample.local_os_budget.saturating_sub(ADAPTIVE_L0_LOCAL_MARGIN_BYTES);
+    if !near_os_local {
+        return Some(cap);
+    }
+    let over_os_local = sample.local_usage > sample.local_os_budget;
+    let non_local_ample = sample.non_local_os_budget > 0
+        && sample.non_local_os_budget.saturating_sub(sample.non_local_usage)
+            >= ADAPTIVE_L0_NON_LOCAL_HEADROOM_BYTES;
+    if !non_local_ample && !(over_os_local && sample.non_local_os_budget == 0) {
+        return Some(cap);
+    }
+    let tier2_phys_floor = match host_floor_bytes {
         Some(f) if f > 0 => Some(f.saturating_mul(2)),
         other => other,
     };
-    if host_memory_allows_l0(host_mem, alloc_bytes, emergency_phys_floor, commit_floor_bytes) {
-        Some(cap.saturating_mul(2))
-    } else {
-        Some(cap)
+    if host_memory_allows_l0(host_mem, alloc_bytes, tier2_phys_floor, commit_floor_bytes) {
+        return Some(cap.saturating_mul(2));
     }
+    if non_local_ample {
+        let tier1_phys_floor = match host_floor_bytes {
+            Some(f) if f > 0 => Some(f.saturating_add(f / 2)),
+            other => other,
+        };
+        if host_memory_allows_l0(host_mem, alloc_bytes, tier1_phys_floor, commit_floor_bytes) {
+            return Some(cap.saturating_add(cap / 2));
+        }
+    }
+    Some(cap)
 }
 
 /// Pure policy deciding whether a newly materialized cold sampled texture should proactively
@@ -1808,6 +1836,50 @@ pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -
     level
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OBSERVE_ALLOC_TRIM_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestObserveAllocTrimGuard;
+
+#[cfg(test)]
+impl Drop for TestObserveAllocTrimGuard {
+    fn drop(&mut self) {
+        TEST_OBSERVE_ALLOC_TRIM_HOOK.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_observe_alloc_trim_hook(
+    hook: impl FnMut(bool) + 'static,
+) -> TestObserveAllocTrimGuard {
+    TEST_OBSERVE_ALLOC_TRIM_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    TestObserveAllocTrimGuard
+}
+
+/// Run periodic non-backoff `alloc_pool::trim_idle_aside` from `observe_segments` (the 2 s
+/// background sampler thread, never on title/render threads and strictly outside `TRACKER`).
+/// In unit tests, dispatches to a thread-local hook so parallel `alloc_pool` tests that inject
+/// synthetic non-COM pointers into global `alloc_pool::STATE` cannot be raced by unrelated
+/// `local_budget` tests.
+fn maybe_trim_alloc_pool_from_observe(hard: bool) {
+    #[cfg(test)]
+    {
+        TEST_OBSERVE_ALLOC_TRIM_HOOK.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(hard);
+            }
+        });
+    }
+    #[cfg(not(test))]
+    unsafe {
+        let _ = super::super::alloc_pool::trim_idle_aside(hard);
+    }
+}
+
 /// Feed a periodic DXGI segment observation (called only from `host.rs`'s 2 s background sampler
 /// thread, never from the present path) into both the lock-free hard-pressure state and
 /// `TRACKER.cached`, waking `ucl-local-reclaim` asynchronously (strictly respecting
@@ -1819,7 +1891,9 @@ pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segm
         live_non_local,
     );
     let Some(local) = live_local else {
-        return hard_reclaim_active();
+        let active = hard_reclaim_active();
+        maybe_trim_alloc_pool_from_observe(active);
+        return active;
     };
     let sample = MemorySample {
         local_usage: local.usage,
@@ -1829,6 +1903,10 @@ pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segm
     };
     let config = configured_config();
     let level = update_hard_pressure(sample, config);
+    // Drain aged idle put-aside PC command allocators steadily from this 2 s background sampler
+    // thread without gating on `os_trim_backoff` or `reclaim_backoff`.
+    let hard_alloc_trim = level.is_active() || evaluate_local_over_budget(sample, config);
+    maybe_trim_alloc_pool_from_observe(hard_alloc_trim);
     // Proactively trim idle, unnamed, fence-retired `view-at` textures once local VRAM approaches
     // soft budget or `live_l0_bytes` nears `soft_l0_cap` so dead `no descriptor` textures release
     // BEFORE hitting `local_budget` / `os_budget` and triggering WDDM paging or L0 cap starvation.
@@ -1884,6 +1962,7 @@ pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segm
         Err(std::sync::TryLockError::WouldBlock) => {
             if !level.is_active() && check_ceilings(sample, 0, config).is_none() {
                 OS_TRIM_BACKOFF_RESET_EPOCH.fetch_add(1, Ordering::AcqRel);
+                BACKOFF_RESET_EPOCH.fetch_add(1, Ordering::AcqRel);
             }
             None
         }
@@ -2444,6 +2523,7 @@ impl LocalBudgetTracker {
 
     fn bump_backoff_reset_epoch(&mut self) {
         self.reclaim_backoff_reset_epoch = self.reclaim_backoff_reset_epoch.wrapping_add(1);
+        BACKOFF_RESET_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) const fn reclaim_backoff_reset_epoch(&self) -> u64 {
@@ -2935,9 +3015,7 @@ impl LocalBudgetTracker {
         } else {
             match hard_level {
                 HardPressureLevel::None => {
-                    if !suppress_reclaim {
-                        self.clear_reclaim_cooldown();
-                    }
+                    self.clear_reclaim_cooldown();
                     return None;
                 }
                 HardPressureLevel::LocalOverOsBudget | HardPressureLevel::Both => {
@@ -3155,12 +3233,20 @@ static RECLAIM_OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// sparse-pool owed buffer tiles, strictly BEFORE scanning `sparse::OWED_BUFFERS`.
 static SPARSE_RECLAIM_OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// Lock-free monotonic epoch incremented whenever local VRAM drops back under budget or reclaim
+/// backoff is explicitly reset (e.g. fresh recovery or direct `E_OUTOFMEMORY`).
+static BACKOFF_RESET_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 pub(in crate::hle::d3d12x) fn reclaim_open_epoch() -> u64 {
     RECLAIM_OPEN_EPOCH.load(Ordering::SeqCst)
 }
 
 pub(in crate::hle::d3d12x) fn sparse_reclaim_open_epoch() -> u64 {
     SPARSE_RECLAIM_OPEN_EPOCH.load(Ordering::SeqCst)
+}
+
+pub(in crate::hle::d3d12x) fn backoff_reset_epoch() -> u64 {
+    BACKOFF_RESET_EPOCH.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -3541,6 +3627,75 @@ pub(super) fn reclaim_scope_for_sample(
     scope
 }
 
+/// Pure helper resolving segment scope for a soft `budget_refused_bind` reclaim from actual
+/// segment budgets and host-RAM / commit headroom (strictly independent of L0 cap withholding in
+/// `fallback_heap_properties`, which also sets its third return flag when `live_l0 >= cap`).
+pub(super) fn soft_reclaim_scope_for_sample(
+    is_uma: bool,
+    sample: Option<MemorySample>,
+    in_flight: u64,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    host_mem: Option<HostMemoryAvail>,
+    hard_total_active: bool,
+    non_local_low_flag: bool,
+) -> super::ReclaimScope {
+    if is_uma {
+        return super::ReclaimScope::ALL;
+    }
+    let host_phys_low = host_mem.is_some_and(|m| m.avail_phys < super::HOST_RAM_STAGING_KEEP_FLOOR);
+    let host_commit_low = host_mem.is_some_and(|m| m.avail_commit < HARD_COMMIT_LOW_BYTES);
+    let sample_non_local_low = sample.is_some_and(|s| {
+        s.non_local_os_budget > 0
+            && s.non_local_os_budget.saturating_sub(s.non_local_usage)
+                < super::NON_LOCAL_STAGING_KEEP_HEADROOM
+    });
+    let sample_total_over = sample.is_some_and(|s| !total_residency_fits(s, in_flight, alloc_bytes, config));
+    let non_local_pressure = hard_total_active
+        || host_commit_low
+        || sample_total_over
+        || if sample.is_some() { sample_non_local_low } else { non_local_low_flag };
+    super::ReclaimScope {
+        local: true,
+        non_local: non_local_pressure,
+        host_ram: host_phys_low,
+    }
+}
+
+/// Choose the reclaim segment scope for a soft `budget_refused_bind` reclaim (non-OOM).
+/// Keeps non-local `UPLOAD` staging rings warm (`local-only`, bounded `<= 45 ms`) on discrete GPUs
+/// whenever actual combined OS residency fits, non-local headroom is healthy (`>= 512 MiB`), and
+/// host physical RAM (`>= 384 MiB`) + system commit (`>= 2048 MiB`) hold.
+pub(super) unsafe fn soft_reclaim_scope(dev: &ID3D12Device, alloc_bytes: u64) -> super::ReclaimScope {
+    let is_uma = device_is_uma(dev);
+    if is_uma {
+        return super::ReclaimScope::ALL;
+    }
+    let now = Instant::now();
+    let config = configured_config();
+    let (cached_sample, in_flight) = TRACKER
+        .try_lock()
+        .ok()
+        .map_or((None, 0), |t| {
+            let fresh = t
+                .cached
+                .filter(|c| now.saturating_duration_since(c.at) < CACHE_TTL)
+                .map(|c| c.sample);
+            (fresh, t.in_flight_bytes)
+        });
+    let sample = cached_sample.or_else(|| query_memory_sample(dev));
+    soft_reclaim_scope_for_sample(
+        false,
+        sample,
+        in_flight,
+        alloc_bytes,
+        config,
+        cached_host_memory_avail(now),
+        hard_total_pressure_active(),
+        non_local_headroom_low(),
+    )
+}
+
 unsafe fn reclaim_scope_for_request(
     dev: &ID3D12Device,
     before: MemorySample,
@@ -3849,11 +4004,12 @@ fn reclaim_worker_loop() {
                                 let local_freed = {
                                     let _stall_hold = super::super::present::stall_hold();
                                     let pre_va = pre_sweep_view_at_for_local_reclaim(scope);
-                                    pre_va.saturating_add(super::reclaim_under_pressure_scoped_with_need(
+                                    pre_va.saturating_add(super::reclaim_under_pressure_scoped_with_cause(
                                         &dev,
                                         dev.as_raw() as usize,
                                         scope,
                                         local_need,
+                                        super::ReclaimCause::OsTrim,
                                     ))
                                 };
                                 let after = query_memory_sample(&dev);
@@ -3966,11 +4122,12 @@ fn reclaim_worker_loop() {
                             let local_freed = {
                                 let _stall_hold = super::super::present::stall_hold();
                                 let pre_va = pre_sweep_view_at_for_local_reclaim(scope);
-                                pre_va.saturating_add(super::reclaim_under_pressure_scoped_with_need(
+                                pre_va.saturating_add(super::reclaim_under_pressure_scoped_with_cause(
                                     &req.dev.0,
                                     req.dev.0.as_raw() as usize,
                                     scope,
                                     local_need,
+                                    super::ReclaimCause::Worker,
                                 ))
                             };
                             let seq = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
@@ -4663,10 +4820,12 @@ mod over_budget_policy_tests {
         let commit_floor = Some(4096 * MB);
         let soft_margin = Some(192 * MB);
         let healthy_mem = Some(HostMemoryAvail { avail_phys: 700 * MB, avail_commit: 9000 * MB });
-        let tight_phys = Some(HostMemoryAvail { avail_phys: 400 * MB, avail_commit: 9000 * MB });
+        let moderate_phys = Some(HostMemoryAvail { avail_phys: 420 * MB, avail_commit: 9000 * MB });
+        let tight_phys = Some(HostMemoryAvail { avail_phys: 340 * MB, avail_commit: 9000 * MB });
+        let critical_phys = Some(HostMemoryAvail { avail_phys: 260 * MB, avail_commit: 9000 * MB });
         let low_commit = Some(HostMemoryAvail { avail_phys: 700 * MB, avail_commit: 3500 * MB });
 
-        // At or under OS local.Budget (5100 MB <= 5226 MB): strict 512 MB cap holds.
+        // Well below OS local.Budget - 64 MB (5100 MB <= 5162 MB): strict 512 MB cap holds.
         let under_os = MemorySample {
             local_usage: 5100 * MB,
             local_os_budget: 5226 * MB,
@@ -4682,8 +4841,20 @@ mod over_budget_policy_tests {
             512 * MB, cap, healthy_mem, phys_floor, commit_floor,
         ));
 
-        // Strictly over OS local.Budget (5318 MB > 5226 MB) with strong host RAM headroom (>= 512 MB phys, >= 4096 MB commit):
-        // bounded 2x (1024 MB) relief allows cold texture spill instead of zero_heap black refusal.
+        // Near OS local.Budget (5180 MB > 5226 - 64 MB) with >= 1 GiB free non-local & strong RAM:
+        // proactively expands to Tier 2 (1024 MB) before crossing OS budget.
+        let near_os = MemorySample { local_usage: 5180 * MB, ..under_os };
+        assert_eq!(
+            effective_soft_l0_cap_bytes(near_os, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
+            Some(1024 * MB)
+        );
+        assert!(should_soft_spill_to_l0(
+            near_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
+        ));
+
+        // Strictly over OS local.Budget (5318 MB > 5226 MB) with >= 1 GiB free non-local:
+        // Tier 2 (1024 MB) at >= 512 MB free phys, bounded strictly at 1024 MB.
         let over_os = MemorySample { local_usage: 5318 * MB, ..under_os };
         assert_eq!(
             effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
@@ -4693,14 +4864,28 @@ mod over_budget_policy_tests {
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
             512 * MB, cap, healthy_mem, phys_floor, commit_floor,
         ));
-        // Still strictly bounded at 2x (1024 MB) so L0 cannot grow unbounded.
         assert!(!should_soft_spill_to_l0(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
             1024 * MB, cap, healthy_mem, phys_floor, commit_floor,
         ));
 
-        // Tight physical RAM (< 2x host_floor = 512 MB) or low system commit (< 4096 MB) keeps
-        // strict 512 MB cap / withholds cleanly.
+        // Moderate host physical RAM (420 MB: 404 MB after alloc >= 384 MB Tier 1 floor, < 512 MB Tier 2)
+        // with >= 1 GiB free non-local: smoothly expands to Tier 1 (768 MB) and strictly caps at 768 MB.
+        assert_eq!(
+            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, moderate_phys, phys_floor, commit_floor),
+            Some(768 * MB)
+        );
+        assert!(should_soft_spill_to_l0(
+            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            512 * MB, cap, moderate_phys, phys_floor, commit_floor,
+        ));
+        assert!(!should_soft_spill_to_l0(
+            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            768 * MB, cap, moderate_phys, phys_floor, commit_floor,
+        ));
+
+        // Tight physical RAM (< 1.5x host_floor = 384 MB) stays strictly at 512 MB; critical RAM
+        // (< 256 MB floor) and low commit (< 4096 MB) withhold L0 completely.
         assert_eq!(
             effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, tight_phys, phys_floor, commit_floor),
             Some(512 * MB)
@@ -4711,7 +4896,27 @@ mod over_budget_policy_tests {
         ));
         assert!(!should_soft_spill_to_l0(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            0, cap, critical_phys, phys_floor, commit_floor,
+        ));
+        assert!(!should_soft_spill_to_l0(
+            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
             512 * MB, cap, low_commit, phys_floor, commit_floor,
+        ));
+
+        // Insufficient non-local headroom (< 1 GiB free) keeps the strict 512 MB cap even when
+        // local is over OS budget and host RAM is healthy.
+        let low_non_local = MemorySample {
+            non_local_usage: 6500 * MB,
+            non_local_os_budget: 7395 * MB,
+            ..over_os
+        };
+        assert_eq!(
+            effective_soft_l0_cap_bytes(low_non_local, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
+            Some(512 * MB)
+        );
+        assert!(!should_soft_spill_to_l0(
+            low_non_local, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
         ));
     }
 

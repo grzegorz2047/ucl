@@ -1334,6 +1334,15 @@ pub(super) fn srv_recorded_mip_range(
     }
 }
 
+/// Whether proactive mip-clamp / mip-trim pressure is active: engages as soon as adapter local
+/// usage crosses `UCL_LOCAL_BUDGET` (`local_over_budget_active`) OR OS hard VRAM reclaim engages
+/// (`hard_reclaim_active`), matching `present`, `view_at`, `retirement`, and `TilePool` so newly
+/// streamed textures clamp and skip mip 0 BEFORE local VRAM hits the OS paging cliff.
+#[inline]
+fn mip_pressure_active() -> bool {
+    local_budget::hard_reclaim_active() || local_budget::local_over_budget_active()
+}
+
 /// Atomically prepare a mip-clamped SRV description (when `trimmed_min_mip > 0` or hard VRAM
 /// pressure is active) AND record the resulting SRV's minimum readable mip (`min_srv_mip`) under
 /// the same `DEFERRED` or `PAGES` lock. Combining both eliminates the race where a concurrent
@@ -1356,7 +1365,7 @@ pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim(
     if LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0 && !any_deferred() {
         return None;
     }
-    let hard_active = mip_trim && local_budget::hard_reclaim_active();
+    let hard_active = mip_trim && mip_pressure_active();
     let pclamp = if hard_active { pressure_mip_clamp() } else { 0 };
     let may_clamp = pclamp > 0
         || (mip_trim && TRIMMED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0)
@@ -1579,7 +1588,7 @@ pub(super) unsafe fn trim_levels_under_pressure_with_wait(
         return (0, 0);
     }
     let _levels = part(Part::Levels);
-    let hard_active = local_budget::hard_reclaim_active();
+    let hard_active = mip_pressure_active();
     let pclamp = pressure_mip_clamp();
     let (mut leased, adopted_keys) = {
         let g = lock_pages();
@@ -1826,7 +1835,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                     upload_skip_below_mip(
                         lv,
                         mip_trim_pressure_enabled(),
-                        local_budget::hard_reclaim_active(),
+                        mip_pressure_active(),
                         pressure_mip_clamp(),
                     )
                 } else {
@@ -2320,5 +2329,28 @@ mod level_retry_clamp_tests {
         assert_eq!(lv.finest_mapped_mip(), Some(0));
         lv.set_refused_min_mip(0);
         assert_eq!(REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed), base);
+    }
+
+    #[test]
+    fn local_over_budget_engages_proactive_mip_pressure_while_preserving_unclamped_srv_safety() {
+        let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _hard_off = local_budget::set_test_hard_pressure_level(local_budget::HardPressureLevel::None);
+        let _over_off = local_budget::set_test_local_over_budget(false);
+        assert!(!mip_pressure_active(), "idle local & hard state must not engage mip pressure");
+
+        let _over_on = local_budget::set_test_local_over_budget(true);
+        assert!(
+            mip_pressure_active(),
+            "local_over_budget_active must engage proactive mip pressure before crossing OS budget"
+        );
+
+        // Fresh unviewed texture skips mip 0 under proactive local-over-budget pressure when
+        // pressure clamp >= 1, while an already-viewed texture with live unclamped `min_srv_mip == Some(0)`
+        // stays strictly protected (zero black tiles).
+        let mut lv = Levels::new(&[(0, 16), (16, 4), (20, 1)], Some((21, 1)), 22, 6).unwrap();
+        assert_eq!(upload_skip_below_mip(&lv, true, mip_pressure_active(), 1), 1);
+        lv.min_srv_mip = Some(0);
+        assert_eq!(upload_skip_below_mip(&lv, true, mip_pressure_active(), 1), 0);
+        assert_eq!(trim_cutoff_mip(&lv, mip_pressure_active(), 1), 0);
     }
 }
