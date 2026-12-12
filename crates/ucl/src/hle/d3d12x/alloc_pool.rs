@@ -397,9 +397,19 @@ submit_counters!(
     state_lock_wait_ns, state_lock_hold_ns,
 );
 
-/// Number of PC command allocators currently put aside across all title allocators.
+/// Count UCL-owned extra PC command allocators (`raw != owner`) currently put aside across all
+/// title allocators. Excludes each title's own allocator (`raw == owner`), which UCL never frees.
+fn aside_spare_count_in(s: &State) -> usize {
+    s.aside
+        .iter()
+        .map(|(&owner, aside)| aside.iter().filter(|&&raw| raw != owner).count())
+        .sum()
+}
+
+/// Number of UCL-owned extra PC command allocators (`raw != owner`) currently put aside across
+/// all title allocators.
 pub(super) fn aside_count() -> usize {
-    STATE.lock().unwrap().as_ref().map_or(0, |s| s.aside.values().map(Vec::len).sum())
+    STATE.lock().unwrap().as_ref().map_or(0, aside_spare_count_in)
 }
 
 /// Cumulative count of idle put-aside pool-created PC allocators released back to the driver.
@@ -411,7 +421,7 @@ const DEFAULT_IDLE_SECS: u64 = 15;
 const DEFAULT_KEEP_IDLE_PER_TYPE: usize = 8;
 /// Warm put-aside allocators retained per command-list type under hard VRAM pressure (capped by
 /// `normal_keep`), avoiding frame-to-frame `CreateCommandAllocator` churn while draining bursts.
-const HARD_KEEP_IDLE_PER_TYPE: usize = 4;
+const HARD_KEEP_IDLE_PER_TYPE: usize = 1;
 /// Minimum idle age before releasing excess put-aside allocators under hard VRAM pressure.
 const HARD_IDLE_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Minimum interval between routine (non-pressure) global aside trims (1.5 s so a 2 s background
@@ -631,6 +641,97 @@ fn detach_trimmed_aside_in(
     detached
 }
 
+fn collect_repatriate_probes_in(
+    s: &State,
+) -> Vec<(usize, usize, Option<BackingProbe>, BackingProbe)> {
+    let mut out = Vec::new();
+    for (&owner, aside) in &s.aside {
+        if s.resetting.contains_key(&owner) || !aside.contains(&owner) {
+            continue;
+        }
+        let Some(&cur) = s.cur.get(&owner) else { continue };
+        if cur == owner {
+            continue;
+        }
+        let Some(cur_backing) = s.backings.get(&cur) else { continue };
+        if !cur_backing.users.is_empty()
+            || cur_backing.submit_pins != 0
+            || cur_backing.release_owner.is_some()
+            || cur_backing.retire_when_free
+        {
+            continue;
+        }
+        let owner_probe = match s.backings.get(&owner) {
+            None => None,
+            Some(ob) => {
+                if !ob.already_reset
+                    || !ob.users.is_empty()
+                    || ob.submit_pins != 0
+                    || ob.release_owner.is_some()
+                    || ob.retire_when_free
+                {
+                    continue;
+                }
+                Some(BackingProbe::new(owner, ob))
+            }
+        };
+        out.push((owner, cur, owner_probe, BackingProbe::new(cur, cur_backing)));
+    }
+    out
+}
+
+fn commit_repatriate_idle_owners_in(
+    s: &mut State,
+    ready: &[(usize, usize, Option<BackingProbe>, BackingProbe)],
+    now: std::time::Instant,
+) -> usize {
+    let mut moved = 0usize;
+    for (owner, cur, owner_probe, cur_probe) in ready {
+        if s.resetting.contains_key(owner)
+            || s.cur.get(owner).copied() != Some(*cur)
+            || s.aside.get(owner).is_none_or(|a| !a.contains(owner))
+        {
+            continue;
+        }
+        let owner_ok = match (owner_probe, s.backings.get(owner)) {
+            (None, None) => true,
+            (Some(probe), Some(b)) => {
+                probe.matches(b)
+                    && b.already_reset
+                    && b.release_owner.is_none()
+                    && !b.retire_when_free
+            }
+            _ => false,
+        };
+        if !owner_ok {
+            continue;
+        }
+        let cur_ok = s.backings.get(cur).is_some_and(|b| {
+            cur_probe.matches(b) && b.release_owner.is_none() && !b.retire_when_free
+        });
+        if !cur_ok {
+            continue;
+        }
+        if let Some(aside) = s.aside.get_mut(owner) {
+            if let Some(pos) = aside.iter().position(|&r| r == *owner) {
+                aside.remove(pos);
+            }
+            if !aside.contains(cur) {
+                aside.push(*cur);
+            }
+        }
+        s.cur.remove(owner);
+        if let Some(ob) = s.backings.get_mut(owner) {
+            ob.idle_since = None;
+        }
+        if let Some(cb) = s.backings.get_mut(cur) {
+            cb.idle_since.get_or_insert(now);
+        }
+        moved += 1;
+    }
+    moved
+}
+
 fn trim_idle_aside_with(
     now: std::time::Instant,
     keep_per_type: usize,
@@ -639,9 +740,27 @@ fn trim_idle_aside_with(
     mut is_free: impl FnMut(&BackingProbe) -> bool,
     mut release_backing: impl FnMut(usize),
 ) -> usize {
-    let probes = {
+    // First repatriate any idle, already-reset title-owned allocator (`owner` sitting in
+    // `s.aside[owner]`) whose active stand-in (`s.cur[owner] = spare`) is also completely idle, so
+    // the pool-created `spare` moves into `s.aside` and becomes reclaimable instead of staying
+    // pinned in `s.cur` indefinitely after a loading burst.
+    let repat_probes = {
         let g = STATE.lock().unwrap();
         let Some(s) = g.as_ref() else { return 0 };
+        collect_repatriate_probes_in(s)
+    };
+    let ready_repat: Vec<_> = repat_probes
+        .into_iter()
+        .filter(|(_, _, owner_probe, cur_probe)| {
+            is_free(cur_probe) && owner_probe.as_ref().is_none_or(&mut is_free)
+        })
+        .collect();
+    let probes = {
+        let mut g = STATE.lock().unwrap();
+        let Some(s) = g.as_mut() else { return 0 };
+        if !ready_repat.is_empty() {
+            let _ = commit_repatriate_idle_owners_in(s, &ready_repat, now);
+        }
         collect_trim_probes_in(s)
     };
     if probes.is_empty() {
@@ -2914,6 +3033,21 @@ fn take_shared_aside(
     false
 }
 
+/// Whether a free reset on a swapped stand-in (`current != alloc`) should repatriate back to the
+/// title's own allocator (`alloc` sitting free in `s.aside[alloc]`) so the pool-created spare
+/// moves into `aside` (becoming trimmable) and subsequent resets take the `current == alloc` fast
+/// path.
+fn should_repatriate_owner_on_free_reset(
+    s: &State,
+    alloc: usize,
+    current: usize,
+    free: &HashSet<usize>,
+) -> bool {
+    current != alloc
+        && s.aside.get(&alloc).is_some_and(|aside| aside.contains(&alloc))
+        && (!s.backings.contains_key(&alloc) || free.contains(&alloc))
+}
+
 /// The title resets its allocator `alloc`. `None`: reset it as it is (nothing holds a
 /// recording on it, or this is off). `Some(hr)`: done here – the PC allocator in use was put
 /// aside with its recordings and another one took its place.
@@ -2964,6 +3098,13 @@ pub unsafe fn title_reset(alloc: *mut c_void) -> Option<HRESULT> {
                 drop(probes);
                 reclaim_idle_aside(alloc);
                 return None;
+            }
+            if should_repatriate_owner_on_free_reset(s, a, current, &free) {
+                let raw = a as *mut c_void;
+                let Some(owner) = ID3D12CommandAllocator::from_raw_borrowed(&raw).cloned() else { return Some(crate::util::E_FAIL) };
+                let token = reserve_reset(s, a).unwrap();
+                let needed = s.backings.get(&a).is_none_or(|backing| !backing.already_reset);
+                break ResetClaim { alloc: a, current, token, mine, probes, work: ResetWork::Reset { owner, swap: true, needed } };
             }
             let raw = current as *mut c_void;
             let Some(owner) = ID3D12CommandAllocator::from_raw_borrowed(&raw).cloned() else { return Some(crate::util::E_FAIL) };
@@ -3087,12 +3228,16 @@ fn commit_reset(
     if let Some(old_backing) = s.backings.get_mut(&current) {
         stamp_idle_if_unused(old_backing);
     }
-    s.cur.insert(alloc, candidate);
+    if candidate == alloc {
+        s.cur.remove(&alloc);
+    } else {
+        s.cur.insert(alloc, candidate);
+    }
     if created { s.made += 1; }
     s.swaps += 1;
     cancel_reset(s, alloc, token);
     if s.swaps.is_power_of_two() {
-        let aside: usize = s.aside.values().map(|v| v.len()).sum();
+        let aside = aside_spare_count_in(s);
         crate::xlog_info!(
             "D3D12.X: {} allocator resets so far with recordings still held or on the GPU – another PC allocator took its place ({} made, {aside} put aside now)",
             s.swaps,

@@ -1066,7 +1066,14 @@ fn legacy_resource_barrier_uav_null_and_uav_trans_route_through_enhanced_barrier
             resource_barrier_x(ptr, 1, &uav_null);
             assert!(list.take_sent().is_empty(), "standalone legacy UAV(NULL) must not emit legacy ResourceBarrier");
             assert_eq!(std::mem::take(&mut *recorded.lock().unwrap()), vec![expected_gb]);
-            assert!(is_uav_dirty(ptr), "non-SYNC_ALL enhanced global barrier must not clear uav_dirty");
+            assert!(
+                !is_uav_dirty(ptr),
+                "slot146_fallback_global_barrier must clear uav_dirty so subsequent clean barriers can elide"
+            );
+            assert!(
+                !enhanced_barriers::clears_uav_dirty(&enhanced_barriers::pre_compute_helper_global_barrier()),
+                "narrow pre_compute_helper_global_barrier must not clear uav_dirty"
+            );
 
             // Mixed legacy #26 [UAV(NULL), transition] splits cleanly into enhanced global + legacy transition.
             let mixed = [uav_null, copy_tr];

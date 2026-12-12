@@ -76,11 +76,52 @@ pub(super) fn hot_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| hot_gap_for(std::env::var("UCL_WATCH_GAP_MB").ok().as_deref()))
 }
+/// Default wall-clock TTL (ms) before a hot block cools (`UCL_WATCH_HOT_MS`, default `1500`).
+pub(super) const DEFAULT_HOT_MS: u64 = 1500;
+/// Default frame-count TTL before a hot block cools (`UCL_WATCH_HOT_FRAMES`, default `16`).
+/// At low FPS (e.g. 2 FPS = 500 ms/frame), 1,500 ms is only 3 frames, causing multi-frame dynamic
+/// ring buffers in sparse windows to expire between CPU writes; keeping a block hot until BOTH
+/// `elapsed >= hot_ms` AND `frames_elapsed >= hot_frames` (capped at `MAX_HOT_MS`) eliminates the
+/// low-FPS blind window while tightening back to `hot_ms` automatically above ~11 FPS.
+pub(super) const DEFAULT_HOT_FRAMES: u64 = 16;
+/// Upper clamp for `UCL_WATCH_HOT_FRAMES`.
+pub(super) const MAX_HOT_FRAMES: u64 = 256;
+/// Safety wall-clock ceiling (ms) so stalled or paused menus (where the frame counter stops
+/// advancing) still cool stale hot blocks after 10 s.
+pub(super) const MAX_HOT_MS: u64 = 10_000;
+
 /// a block nothing was written to for this long is left to the walk again (`UCL_WATCH_HOT_MS`,
 /// 1500 unless given)
 pub(super) fn hot_for() -> std::time::Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    std::time::Duration::from_millis(*MS.get_or_init(|| std::env::var("UCL_WATCH_HOT_MS").ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v >= 20).unwrap_or(1500)))
+    std::time::Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("UCL_WATCH_HOT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&v| v >= 20)
+            .unwrap_or(DEFAULT_HOT_MS)
+    }))
+}
+
+/// Parse `UCL_WATCH_HOT_FRAMES` (`0` disables frame-count extension and uses pure wall-clock
+/// `UCL_WATCH_HOT_MS`; defaults to `16` frames, clamped to `<= MAX_HOT_FRAMES`).
+pub(super) fn hot_frames_for(env: Option<&str>) -> u64 {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HOT_FRAMES)
+        .min(MAX_HOT_FRAMES)
+}
+
+/// Minimum present frames a hot block stays hot before cooling (`UCL_WATCH_HOT_FRAMES`, default
+/// `16`; `0` disables frame-count extension).
+pub(super) fn hot_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| hot_frames_for(std::env::var("UCL_WATCH_HOT_FRAMES").ok().as_deref()))
+}
+
+/// Safety wall-clock ceiling for frame-aware hot TTL (`max(keep, MAX_HOT_MS)`).
+#[inline]
+pub(super) fn max_hot_for(keep: std::time::Duration) -> std::time::Duration {
+    keep.max(std::time::Duration::from_millis(MAX_HOT_MS))
 }
 
 /// Safety margin before `hot_for()` expiry during which `ucl-watch-walk` resumes scanning a
@@ -94,10 +135,65 @@ pub(super) fn walk_hot_margin(keep: std::time::Duration) -> Option<std::time::Du
     Some((keep / 3).clamp(std::time::Duration::from_millis(250), std::time::Duration::from_millis(500)))
 }
 
+/// Safety margin (in frames) before `hot_frames()` expiry during which `ucl-watch-walk` resumes
+/// scanning a cooling block so a frame flip between walk and submit can never leave a blind
+/// window. Returns `None` when `keep_frames < 3` (too tight for frame-extended walk skipping).
+pub(super) fn walk_hot_frame_margin(keep_frames: u64) -> Option<u64> {
+    if keep_frames < 3 {
+        return None;
+    }
+    Some((keep_frames / 4).clamp(2, 4))
+}
+
+/// Whether a hot block written `elapsed` ago (`frames_elapsed` present frames ago) remains hot:
+/// - Always hot while `elapsed < keep` (wall-time floor, e.g. 1,500 ms at high FPS).
+/// - Also stays hot while `keep_frames > 0 && frames_elapsed < keep_frames && elapsed < ceiling`
+///   (frame-count floor at low FPS, capped by `ceiling = max(keep, max_keep)` so stalled/paused
+///   menus still cool).
+#[inline]
+pub(super) fn block_is_hot(
+    elapsed: std::time::Duration,
+    frames_elapsed: u64,
+    keep: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
+) -> bool {
+    if elapsed < keep {
+        return true;
+    }
+    keep_frames > 0 && frames_elapsed < keep_frames && elapsed < max_keep.max(keep)
+}
+
+/// Whether a hot block is guaranteed to remain hot across both `margin` wall time and
+/// `walk_hot_frame_margin(keep_frames)` frames, so `ucl-watch-walk` can safely skip scanning it
+/// with zero blind window (`fresh_hot ⊆ hot`).
+#[inline]
+pub(super) fn block_is_fresh_for_walk(
+    elapsed: std::time::Duration,
+    frames_elapsed: u64,
+    keep: std::time::Duration,
+    margin: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
+) -> bool {
+    if elapsed < keep.saturating_sub(margin) {
+        return true;
+    }
+    if let Some(frame_margin) = walk_hot_frame_margin(keep_frames) {
+        return frames_elapsed < keep_frames.saturating_sub(frame_margin)
+            && elapsed < max_keep.max(keep).saturating_sub(margin);
+    }
+    false
+}
+
 #[derive(Default)]
 pub(super) struct HotBlocks {
     /// block -> when a look or the walk last found a written page in it
     pub(super) hot: BTreeMap<usize, std::time::Instant>,
+    /// companion `(last_instant, present_frame)` per hot block for frame-aware TTL; verified
+    /// against `hot[&b]` so direct inserts into `hot` (e.g. `write_notes::mark_hot`) are detected
+    /// automatically without changing `hot`'s type.
+    hot_frames: BTreeMap<usize, (std::time::Instant, u64)>,
     /// the ranges `known` was made for
     ranges: Option<Arc<Vec<(usize, usize)>>>,
     /// sorted, deduplicated `HOT_BLOCK` (256 KiB) block bases of `ranges` (a block new to `ranges` starts hot)
@@ -109,6 +205,12 @@ pub(super) struct HotBlocks {
     /// entries inside the same OS allocation without ever crossing an allocation boundary
     alloc_regions: Vec<(usize, usize)>,
     alloc_regions_gen: Option<u64>,
+}
+
+#[inline]
+fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
+    h.hot.insert(b, now);
+    h.hot_frames.insert(b, (now, frame));
 }
 
 pub(super) static HOT: Mutex<Option<HotBlocks>> = Mutex::new(None);
@@ -134,17 +236,22 @@ pub(super) fn same_alloc(alloc_regions: &[(usize, usize)], prev_start: usize, ne
         .is_some_and(|&(a_base, a_size)| a_base <= prev_start && next_end <= a_base.saturating_add(a_size))
 }
 
-/// Pure core of `hot_runs` with optional underlying `VirtualAlloc` bounds (`alloc_regions`):
-/// updates known blocks without reallocating/hashing in steady state, expires cold blocks older
-/// than `keep`, and returns coalesced runs bridging gaps up to `gap` within the same watched range
-/// OR across adjacent `WATCH_GAP`-split ranges that belong to the same `VirtualAlloc` allocation
-/// (never crossing an allocation boundary), plus the live hot-block count.
-pub(super) fn hot_runs_in_allocs(
+/// Pure core of `hot_runs` with optional underlying `VirtualAlloc` bounds (`alloc_regions`) and
+/// frame-aware TTL (`keep`, `keep_frames`, `max_keep`): updates known blocks without
+/// reallocating/hashing in steady state, expires cold blocks past BOTH `keep` and `keep_frames`
+/// (or past `max_keep`), and returns coalesced runs bridging gaps up to `gap` within the same
+/// watched range OR across adjacent `WATCH_GAP`-split ranges that belong to the same `VirtualAlloc`
+/// allocation (never crossing an allocation boundary), plus the live hot-block count.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hot_runs_in_allocs_framed(
     h: &mut HotBlocks,
     ranges: &Arc<Vec<(usize, usize)>>,
     alloc_regions: &[(usize, usize)],
     now: std::time::Instant,
+    frame: u64,
     keep: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
     gap: usize,
 ) -> (Vec<(usize, usize)>, usize) {
     // a block new to the ranges starts hot: memory just mapped is often written and used at once
@@ -166,7 +273,7 @@ pub(super) fn hot_runs_in_allocs(
                         Some(prev) if b < prev => {
                             unsorted = true;
                             if h.known.binary_search(&b).is_err() {
-                                h.hot.insert(b, now);
+                                touch_hot(h, b, now, frame);
                             }
                             h.known_scratch.push(b);
                         }
@@ -175,7 +282,7 @@ pub(super) fn hot_runs_in_allocs(
                                 old_idx += 1;
                             }
                             if h.known.get(old_idx).copied() != Some(b) {
-                                h.hot.insert(b, now);
+                                touch_hot(h, b, now, frame);
                             }
                             h.known_scratch.push(b);
                             last_pushed = Some(b);
@@ -183,7 +290,7 @@ pub(super) fn hot_runs_in_allocs(
                     }
                 } else {
                     if h.known.binary_search(&b).is_err() {
-                        h.hot.insert(b, now);
+                        touch_hot(h, b, now, frame);
                     }
                     h.known_scratch.push(b);
                 }
@@ -200,7 +307,35 @@ pub(super) fn hot_runs_in_allocs(
         std::mem::swap(&mut h.known, &mut h.known_scratch);
         h.ranges = Some(Arc::clone(ranges));
     }
-    h.hot.retain(|_, t| now.saturating_duration_since(*t) < keep);
+    let ceiling = max_keep.max(keep);
+    h.hot.retain(|&b, &mut t| {
+        let elapsed = now.saturating_duration_since(t);
+        let recorded_frame = match h.hot_frames.get(&b).copied() {
+            Some((saved_t, f)) if saved_t == t => f,
+            _ => {
+                // Entry was inserted or refreshed directly into `h.hot` (e.g. `write_notes::mark_hot`).
+                // Adopt `frame` while still within wall-time `keep`; otherwise expire on wall time.
+                if elapsed < keep {
+                    if keep_frames > 0 {
+                        h.hot_frames.insert(b, (t, frame));
+                    }
+                    frame
+                } else {
+                    h.hot_frames.remove(&b);
+                    return false;
+                }
+            }
+        };
+        let frames_elapsed = frame.saturating_sub(recorded_frame);
+        let alive = block_is_hot(elapsed, frames_elapsed, keep, keep_frames, ceiling);
+        if !alive {
+            h.hot_frames.remove(&b);
+        }
+        alive
+    });
+    if h.hot_frames.len() > h.hot.len() {
+        h.hot_frames.retain(|b, _| h.hot.contains_key(b));
+    }
     // `watch_ranges` always yields sorted ranges in production (zero-allocation fast path), but
     // defend against unsorted callers so `range_cursor` can never skip ranges or underflow `hi - last.0`.
     let sorted_ranges: std::borrow::Cow<'_, [(usize, usize)]> =
@@ -245,6 +380,19 @@ pub(super) fn hot_runs_in_allocs(
         }
     }
     (runs, h.hot.len())
+}
+
+/// Pure core of `hot_runs` with wall-clock-only expiry (`keep_frames = 0`).
+#[cfg(test)]
+pub(super) fn hot_runs_in_allocs(
+    h: &mut HotBlocks,
+    ranges: &Arc<Vec<(usize, usize)>>,
+    alloc_regions: &[(usize, usize)],
+    now: std::time::Instant,
+    keep: std::time::Duration,
+    gap: usize,
+) -> (Vec<(usize, usize)>, usize) {
+    hot_runs_in_allocs_framed(h, ranges, alloc_regions, now, 0, keep, 0, keep, gap)
 }
 
 /// Pure core of `hot_runs` without separate allocation bounds (treats each `ranges` entry as its
@@ -315,12 +463,15 @@ pub(super) fn group_runs_by_alloc(
 /// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
 /// write-watch call covers one allocation), how many blocks are hot, and contiguous per-allocation
 /// index groups over `runs` for contention-free parallel `GetWriteWatch` dispatch.
-pub(super) fn hot_runs_with_groups(
+pub(super) fn hot_runs_with_groups_at(
     ranges: &Arc<Vec<(usize, usize)>>,
     now: std::time::Instant,
+    frame: u64,
 ) -> (Vec<(usize, usize)>, usize, Vec<std::ops::Range<usize>>) {
     let res_gen = crate::hle::kernelx::graphics_reservations_gen();
     let keep = hot_for();
+    let keep_frames = hot_frames();
+    let max_keep = max_hot_for(keep);
     let gap = hot_gap();
     {
         let mut g = HOT.lock().unwrap();
@@ -329,7 +480,17 @@ pub(super) fn hot_runs_with_groups(
                 && h.ranges.as_ref().is_some_and(|r| Arc::ptr_eq(r, ranges))
             {
                 let allocs = std::mem::take(&mut h.alloc_regions);
-                let (runs, hot_now) = hot_runs_in_allocs(h, ranges, &allocs, now, keep, gap);
+                let (runs, hot_now) = hot_runs_in_allocs_framed(
+                    h,
+                    ranges,
+                    &allocs,
+                    now,
+                    frame,
+                    keep,
+                    keep_frames,
+                    max_keep,
+                    gap,
+                );
                 let groups = group_runs_by_alloc(&runs, &allocs);
                 h.alloc_regions = allocs;
                 return (runs, hot_now, groups);
@@ -345,45 +506,89 @@ pub(super) fn hot_runs_with_groups(
     let h = g.get_or_insert_with(HotBlocks::default);
     update_alloc_regions_monotonic(h, res_gen, allocs);
     let active = std::mem::take(&mut h.alloc_regions);
-    let (runs, hot_now) = hot_runs_in_allocs(h, ranges, &active, now, keep, gap);
+    let (runs, hot_now) = hot_runs_in_allocs_framed(
+        h,
+        ranges,
+        &active,
+        now,
+        frame,
+        keep,
+        keep_frames,
+        max_keep,
+        gap,
+    );
     let groups = group_runs_by_alloc(&runs, &active);
     h.alloc_regions = active;
     (runs, hot_now, groups)
 }
 
 /// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
-/// write-watch call covers one allocation), and how many blocks are hot.
-pub(super) fn hot_runs(ranges: &Arc<Vec<(usize, usize)>>, now: std::time::Instant) -> (Vec<(usize, usize)>, usize) {
-    let (runs, hot_now, _) = hot_runs_with_groups(ranges, now);
+/// write-watch call covers one allocation), and how many blocks are hot, at `(now, frame)`.
+pub(super) fn hot_runs_at(
+    ranges: &Arc<Vec<(usize, usize)>>,
+    now: std::time::Instant,
+    frame: u64,
+) -> (Vec<(usize, usize)>, usize) {
+    let (runs, hot_now, _) = hot_runs_with_groups_at(ranges, now, frame);
     (runs, hot_now)
 }
 
-/// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot (`age < keep - margin`) into
-/// `out` without reallocating in steady state. Returns `false` when `walk_hot_margin(keep)` is
-/// `None` (`keep < 500 ms`), signalling `ucl-watch-walk` to bypass hot-block skipping.
-pub(super) fn fresh_hot_blocks_into_in(
+/// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot across BOTH wall-time and
+/// frame-count safety margins into `out` without reallocating in steady state. Returns `false`
+/// when `walk_hot_margin(keep)` is `None` (`keep < 500 ms`), signalling `ucl-watch-walk` to bypass
+/// hot-block skipping.
+pub(super) fn fresh_hot_blocks_into_in_framed(
     h: &HotBlocks,
     now: std::time::Instant,
+    frame: u64,
     keep: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
     out: &mut Vec<usize>,
 ) -> bool {
     out.clear();
     let Some(margin) = walk_hot_margin(keep) else {
         return false;
     };
-    let fresh_limit = keep.saturating_sub(margin);
-    out.extend(
-        h.hot
-            .iter()
-            .filter_map(|(&b, &t)| (now.saturating_duration_since(t) < fresh_limit).then_some(b)),
-    );
+    let ceiling = max_keep.max(keep);
+    for (&b, &t) in h.hot.iter() {
+        let elapsed = now.saturating_duration_since(t);
+        let is_fresh = match h.hot_frames.get(&b).copied() {
+            Some((saved_t, f)) if saved_t == t => block_is_fresh_for_walk(
+                elapsed,
+                frame.saturating_sub(f),
+                keep,
+                margin,
+                keep_frames,
+                ceiling,
+            ),
+            _ => {
+                // Directly-inserted entry without a recorded frame: only skip while strictly
+                // inside the wall-time fresh window (`elapsed < keep - margin`).
+                elapsed < keep.saturating_sub(margin)
+            }
+        };
+        if is_fresh {
+            out.push(b);
+        }
+    }
     true
 }
 
-/// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot (`age < keep - margin`) and will
-/// remain covered by per-submit `take_hot` throughout a walk pass. Returns `None` when
-/// `walk_hot_margin(keep)` is `None` (`keep < 500 ms`), signalling `ucl-watch-walk` to bypass
-/// hot-block skipping and scan every watched range.
+/// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot (`age < keep - margin`,
+/// wall-clock-only `keep_frames = 0`) into `out`.
+#[cfg(test)]
+pub(super) fn fresh_hot_blocks_into_in(
+    h: &HotBlocks,
+    now: std::time::Instant,
+    keep: std::time::Duration,
+    out: &mut Vec<usize>,
+) -> bool {
+    fresh_hot_blocks_into_in_framed(h, now, 0, keep, 0, keep, out)
+}
+
+/// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot (`age < keep - margin`,
+/// wall-clock-only `keep_frames = 0`).
 #[cfg(test)]
 pub(super) fn fresh_hot_blocks_in(
     h: &HotBlocks,
@@ -394,18 +599,25 @@ pub(super) fn fresh_hot_blocks_in(
     fresh_hot_blocks_into_in(h, now, keep, &mut out).then_some(out)
 }
 
-/// Snapshot sorted `HOT_BLOCK` bases currently guaranteed hot across `walk_hot_margin` into `out`
-/// so `ucl-watch-walk` skips redundant kernel `GetWriteWatch(0)` calls on hot blocks without
-/// per-pass heap allocations. Returns `false` when `keep < 500 ms`, bypassing hot-block skipping.
-pub(super) fn fresh_hot_blocks_into(now: std::time::Instant, out: &mut Vec<usize>) -> bool {
+/// Snapshot sorted `HOT_BLOCK` bases currently guaranteed hot across `walk_hot_margin` and
+/// `walk_hot_frame_margin` into `out` so `ucl-watch-walk` skips redundant kernel `GetWriteWatch(0)`
+/// calls on hot blocks without per-pass heap allocations. Returns `false` when `keep < 500 ms`,
+/// bypassing hot-block skipping.
+pub(super) fn fresh_hot_blocks_into_at(
+    now: std::time::Instant,
+    frame: u64,
+    out: &mut Vec<usize>,
+) -> bool {
     out.clear();
     let keep = hot_for();
     if walk_hot_margin(keep).is_none() {
         return false;
     }
+    let keep_frames = hot_frames();
+    let max_keep = max_hot_for(keep);
     let g = HOT.lock().unwrap();
     let Some(h) = g.as_ref() else { return true };
-    fresh_hot_blocks_into_in(h, now, keep, out)
+    fresh_hot_blocks_into_in_framed(h, now, frame, keep, keep_frames, max_keep, out)
 }
 
 /// Subtract sorted `HOT_BLOCK` `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
@@ -470,35 +682,56 @@ pub(super) fn cold_walk_ranges(ranges: &[(usize, usize)], hot_blocks: &[usize]) 
     out
 }
 
-/// Promote cold `HOT_BLOCK` blocks discovered by `ucl-watch-walk` into `h.hot` (returning how many
-/// newly became hot), and refresh existing near-expiry entries so a cooling block with a fresh
-/// write cannot expire before the next submit scans it.
-pub(super) fn promote_walk_blocks(h: &mut HotBlocks, blocks: &[usize], now: std::time::Instant) -> u64 {
+/// Promote cold `HOT_BLOCK` blocks discovered by `ucl-watch-walk` into `h.hot` at `(now, frame)`
+/// (returning how many newly became hot), and refresh existing near-expiry entries so a cooling
+/// block with a fresh write cannot expire before the next submit scans it.
+pub(super) fn promote_walk_blocks_at(
+    h: &mut HotBlocks,
+    blocks: &[usize],
+    now: std::time::Instant,
+    frame: u64,
+) -> u64 {
     let mut promoted = 0u64;
     for &b in blocks {
         match h.hot.entry(b) {
             std::collections::btree_map::Entry::Vacant(v) => {
                 v.insert(now);
+                h.hot_frames.insert(b, (now, frame));
                 promoted += 1;
             }
             std::collections::btree_map::Entry::Occupied(mut o) => {
                 let slot = o.get_mut();
-                if now > *slot {
+                let next_t = if now > *slot {
                     *slot = now;
-                }
+                    now
+                } else {
+                    *slot
+                };
+                let next_frame = match h.hot_frames.get(&b).copied() {
+                    Some((st, f)) if st == next_t => f.max(frame),
+                    _ => frame,
+                };
+                h.hot_frames.insert(b, (next_t, next_frame));
             }
         }
     }
     promoted
 }
 
-/// Mark every `HOT_BLOCK` inside each `block_size`-aligned group touched by `pages` as hot from
-/// `now` on. `block_size` must be a non-zero power-of-two multiple of `HOT_BLOCK`.
+/// Promote cold `HOT_BLOCK` blocks discovered by `ucl-watch-walk` into `h.hot` (frame `0`).
 #[cfg(test)]
-pub(super) fn mark_pages_hot_in(
+pub(super) fn promote_walk_blocks(h: &mut HotBlocks, blocks: &[usize], now: std::time::Instant) -> u64 {
+    promote_walk_blocks_at(h, blocks, now, 0)
+}
+
+/// Mark every `HOT_BLOCK` inside each `block_size`-aligned group touched by `pages` as hot from
+/// `(now, frame)` on. `block_size` must be a non-zero power-of-two multiple of `HOT_BLOCK`.
+#[cfg(test)]
+pub(super) fn mark_pages_hot_in_at(
     h: &mut HotBlocks,
     pages: &[usize],
     now: std::time::Instant,
+    frame: u64,
     block_size: usize,
 ) {
     debug_assert!(block_size >= HOT_BLOCK && block_size.is_power_of_two());
@@ -513,7 +746,7 @@ pub(super) fn mark_pages_hot_in(
         let mut b = group;
         let end = group.saturating_add(block_size);
         while b < end {
-            h.hot.insert(b, now);
+            touch_hot(h, b, now, frame);
             match b.checked_add(HOT_BLOCK) {
                 Some(next) => b = next,
                 None => break,
@@ -522,29 +755,60 @@ pub(super) fn mark_pages_hot_in(
     }
 }
 
+/// Mark every `HOT_BLOCK` inside each `block_size`-aligned group touched by `pages` as hot from
+/// `now` on (frame `0`). `block_size` must be a non-zero power-of-two multiple of `HOT_BLOCK`.
+#[cfg(test)]
+pub(super) fn mark_pages_hot_in(
+    h: &mut HotBlocks,
+    pages: &[usize],
+    now: std::time::Instant,
+    block_size: usize,
+) {
+    mark_pages_hot_in_at(h, pages, now, 0, block_size);
+}
+
 /// Refresh only the exact `HOT_BLOCK` (256 KiB) blocks of `pages` that a look actually scanned
-/// and found written. Never expands to coarser `hot_block_bytes()` groups during a submit look:
-/// promoting an unscanned sibling `HOT_BLOCK` into `h.hot` before `upload_all` checks `all_hot`
-/// would make `upload_all` skip `written_pages` on a texture spanning that unscanned sibling.
-pub(super) fn keep_hot_in(h: &mut HotBlocks, pages: &[usize], now: std::time::Instant) {
+/// and found written at `(now, frame)`. Never expands to coarser `hot_block_bytes()` groups during
+/// a submit look: promoting an unscanned sibling `HOT_BLOCK` into `h.hot` before `upload_all`
+/// checks `all_hot` would make `upload_all` skip `written_pages` on a texture spanning that
+/// unscanned sibling.
+pub(super) fn keep_hot_in_at(
+    h: &mut HotBlocks,
+    pages: &[usize],
+    now: std::time::Instant,
+    frame: u64,
+) {
     let mut last = usize::MAX;
     for &p in pages {
         let b = p & !(HOT_BLOCK - 1);
         if b != last {
-            h.hot.insert(b, now);
+            touch_hot(h, b, now, frame);
             last = b;
         }
     }
 }
 
-/// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `now` on.
-pub(super) fn keep_hot(pages: &[usize], now: std::time::Instant) {
+/// Refresh only the exact `HOT_BLOCK` (256 KiB) blocks of `pages` (frame `0`).
+#[cfg(test)]
+pub(super) fn keep_hot_in(h: &mut HotBlocks, pages: &[usize], now: std::time::Instant) {
+    keep_hot_in_at(h, pages, now, 0);
+}
+
+/// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `(now, frame)` on.
+pub(super) fn keep_hot_at(pages: &[usize], now: std::time::Instant, frame: u64) {
     if pages.is_empty() {
         return;
     }
     if let Some(h) = HOT.lock().unwrap().as_mut() {
-        keep_hot_in(h, pages, now);
+        keep_hot_in_at(h, pages, now, frame);
     }
+}
+
+/// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `now` on at the
+/// current present frame.
+#[cfg(test)]
+pub(super) fn keep_hot(pages: &[usize], now: std::time::Instant) {
+    keep_hot_at(pages, now, super::super::present::activity().0);
 }
 
 #[cfg(test)]

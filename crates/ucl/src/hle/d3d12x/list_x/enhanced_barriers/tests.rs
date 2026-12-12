@@ -2759,3 +2759,56 @@ void main() {
         }
     }
 }
+
+#[test]
+fn clears_uav_dirty_accepts_full_and_fallback_globals_and_rejects_narrow_barriers() {
+    // Full SYNC_ALL / ACCESS_COMMON clears uav_dirty.
+    let full = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    };
+    assert!(clears_uav_dirty(&full));
+
+    // Full-scope explicit presets (used by #146 fallback, #26, compute flush, and
+    // emit_scaled_args_global_barrier) MUST clear uav_dirty so clean-list elision and
+    // scoped indirect probes work.
+    assert!(clears_uav_dirty(&slot146_fallback_global_barrier(true)));
+    assert!(clears_uav_dirty(&slot146_fallback_global_barrier(false)));
+    assert!(clears_uav_dirty(&compute_flush_barrier()));
+
+    // Narrow presets MUST NOT clear uav_dirty (would prematurely elide broader barriers).
+    assert!(
+        !clears_uav_dirty(&pre_compute_helper_global_barrier()),
+        "pre_compute_helper_global_barrier (SyncAfter = COMPUTE_SHADING only) must not clear uav_dirty"
+    );
+    assert!(!clears_uav_dirty(&split_chain_inter_piece_barrier()));
+    assert!(!clears_uav_dirty(&split_chain_trailing_barrier(true)));
+    assert!(!clears_uav_dirty(&split_chain_trailing_barrier(false)));
+    assert!(!clears_uav_dirty(&copy_queue_global_barrier()));
+
+    // Narrow #146 barriers (compute-only or shading-only without COPY/CLEAR_UAV/RT_AS) must NOT clear uav_dirty.
+    let mut acc_cs = GlobalBarrierAccum::new();
+    acc_cs.push(
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+        true,
+    );
+    assert!(!clears_uav_dirty(&acc_cs.finish(true).unwrap()));
+
+    let mut acc_shading = GlobalBarrierAccum::new();
+    acc_shading.push(
+        D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32,
+        D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+        false,
+    );
+    assert!(
+        !clears_uav_dirty(&acc_shading.finish(true).unwrap()),
+        "ALL_SHADING-only barrier missing COPY/CLEAR_UAV/RT_AS must not clear uav_dirty"
+    );
+}
