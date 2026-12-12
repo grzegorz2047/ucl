@@ -121,6 +121,149 @@ pub(super) const fn os_trim_backoff_cooldown(is_budget_trim: bool, zero_yield_st
     }
 }
 
+/// Local-VRAM allocation / usage jump above the last low-yield `OS_TRIM` pass that resets
+/// `os_trim_zero_yield_streak` immediately so legitimate new pressure spikes are never suppressed
+/// behind an 8–15 s zero-yield backoff.
+pub(super) const OS_TRIM_SPIKE_RESET_BYTES: u64 = 64 << 20;
+
+/// Outcome of probing a fresh DXGI sample while `OsTrimBackoffState` is inside a zero-yield
+/// backoff window (`base_cooldown <= elapsed < backoff_cooldown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FreshProbeAction {
+    /// Local usage dropped back under both OS and local ceilings; streak cleared and stale wake skipped.
+    RecoveredUnderCeiling,
+    /// Local usage jumped by at least `OS_TRIM_SPIKE_RESET_BYTES` above the last low-yield trim;
+    /// streak cleared and the wake should run immediately using the probed sample.
+    SpikeDetected,
+    /// Still over ceiling without a meaningful jump; remain in zero-yield backoff.
+    StayInBackoff,
+}
+
+/// Worker-side backoff state for WDDM `OS_TRIM` callbacks, pairing exponential zero-yield backoff
+/// with automatic reset on under-ceiling recovery (via reset epoch) or `>= 64 MiB` local-VRAM
+/// growth since the last low-yield trim.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct OsTrimBackoffState {
+    last_reclaim: Option<Instant>,
+    zero_yield_streak: u32,
+    seen_reset_epoch: u64,
+    last_zero_yield_local: Option<u64>,
+    last_zero_yield_committed_seq: u64,
+}
+
+impl OsTrimBackoffState {
+    pub(super) const fn zero_yield_streak(&self) -> u32 {
+        self.zero_yield_streak
+    }
+
+    /// Observe tracker recovery epoch, cumulative committed-alloc sequence, and latest cached
+    /// local usage before evaluating `os_trim_backoff_cooldown`. Resets `zero_yield_streak` to `0`
+    /// on any under-ceiling recovery / explicit reset OR `>= 64 MiB` local allocation/usage jump.
+    pub(super) fn sync_reset_signals(
+        &mut self,
+        reset_epoch: u64,
+        committed_seq: u64,
+        observed_local: Option<u64>,
+    ) -> bool {
+        let mut reset = false;
+        if reset_epoch != self.seen_reset_epoch {
+            self.seen_reset_epoch = reset_epoch;
+            if self.zero_yield_streak > 0 {
+                self.zero_yield_streak = 0;
+                self.last_zero_yield_local = None;
+                reset = true;
+            }
+        }
+        if self.zero_yield_streak > 0 {
+            let alloc_jump = committed_seq.wrapping_sub(self.last_zero_yield_committed_seq)
+                >= OS_TRIM_SPIKE_RESET_BYTES;
+            let usage_jump = self.last_zero_yield_local.zip(observed_local).is_some_and(
+                |(base, cur)| cur >= base.saturating_add(OS_TRIM_SPIKE_RESET_BYTES),
+            );
+            if alloc_jump || usage_jump {
+                self.zero_yield_streak = 0;
+                self.last_zero_yield_local = None;
+                self.last_zero_yield_committed_seq = committed_seq;
+                reset = true;
+            }
+        }
+        reset
+    }
+
+    pub(super) fn should_run(&self, now: Instant, is_budget_trim: bool) -> bool {
+        let cooldown = os_trim_backoff_cooldown(is_budget_trim, self.zero_yield_streak);
+        self.last_reclaim
+            .is_none_or(|t| now.saturating_duration_since(t) >= cooldown)
+    }
+
+    /// Whether a fresh unlocked DXGI sample should be queried to check for untracked recovery or
+    /// a `>= 64 MiB` spike while suppressed inside `base_cooldown <= elapsed < backoff_cooldown`.
+    pub(super) fn should_probe_fresh_sample(&self, now: Instant, is_budget_trim: bool) -> bool {
+        if self.zero_yield_streak == 0 {
+            return false;
+        }
+        let Some(last) = self.last_reclaim else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        elapsed >= os_trim_backoff_cooldown(is_budget_trim, 0)
+            && elapsed < os_trim_backoff_cooldown(is_budget_trim, self.zero_yield_streak)
+    }
+
+    /// Evaluate a fresh DXGI sample probed while in backoff.
+    pub(super) fn apply_fresh_probe(
+        &mut self,
+        sample: MemorySample,
+        config: BudgetConfig,
+    ) -> FreshProbeAction {
+        let still_over = (sample.local_os_budget > 0 && sample.local_usage > sample.local_os_budget)
+            || evaluate_local_over_budget(sample, config);
+        if !still_over {
+            self.zero_yield_streak = 0;
+            self.last_zero_yield_local = None;
+            return FreshProbeAction::RecoveredUnderCeiling;
+        }
+        if self.last_zero_yield_local.is_some_and(|base| {
+            sample.local_usage >= base.saturating_add(OS_TRIM_SPIKE_RESET_BYTES)
+        }) {
+            self.zero_yield_streak = 0;
+            self.last_zero_yield_local = None;
+            return FreshProbeAction::SpikeDetected;
+        }
+        FreshProbeAction::StayInBackoff
+    }
+
+    pub(super) fn record_outcome(
+        &mut self,
+        now: Instant,
+        still_over: bool,
+        effective_freed: u64,
+        after_local: Option<u64>,
+        reset_epoch: u64,
+        committed_seq: u64,
+    ) {
+        self.last_reclaim = Some(now);
+        self.seen_reset_epoch = reset_epoch;
+        if !still_over || effective_freed >= RECLAIM_GOOD_YIELD_BYTES {
+            self.zero_yield_streak = 0;
+            self.last_zero_yield_local = None;
+            self.last_zero_yield_committed_seq = committed_seq;
+        } else if effective_freed < RECLAIM_LOW_YIELD_BYTES {
+            self.zero_yield_streak = self.zero_yield_streak.saturating_add(1);
+            self.last_zero_yield_local = after_local;
+            self.last_zero_yield_committed_seq = committed_seq;
+        } else if self.zero_yield_streak > 0 {
+            self.last_zero_yield_local = after_local;
+            self.last_zero_yield_committed_seq = committed_seq;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_test_hook_run(&mut self, now: Instant) {
+        self.last_reclaim = Some(now);
+    }
+}
+
 /// Proactive margin below `effective_local_ceiling` where `observe_segments` begins trimming
 /// unreferenced `view-at` textures BEFORE local VRAM hits `local_budget` / `os_budget` (384 MiB).
 pub(super) const PROACTIVE_VIEW_AT_MARGIN_BYTES: u64 = 384 << 20;
@@ -726,6 +869,7 @@ static HARD_VIEW_AT_BYTES: AtomicU64 = AtomicU64::new(0);
 static HARD_SPARSE_BYTES: AtomicU64 = AtomicU64::new(0);
 static HARD_STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static OS_TRIM_BACKOFF_RESET_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Active video-memory ceiling configuration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1062,6 +1206,7 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     HARD_SPARSE_BYTES.store(0, Ordering::Release);
     HARD_STAGING_BYTES.store(0, Ordering::Release);
     LIVE_L0_BYTES.store(0, Ordering::Release);
+    OS_TRIM_BACKOFF_RESET_EPOCH.store(0, Ordering::Release);
     L0_WITHHELD_PHYS.store(0, Ordering::Release);
     L0_WITHHELD_COMMIT.store(0, Ordering::Release);
     L0_WITHHELD_CAP.store(0, Ordering::Release);
@@ -1736,7 +1881,12 @@ pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segm
         Err(std::sync::TryLockError::Poisoned(e)) => {
             e.into_inner().observe_sample_and_check(now, sample, config, level, dev.is_none())
         }
-        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if !level.is_active() && check_ceilings(sample, 0, config).is_none() {
+                OS_TRIM_BACKOFF_RESET_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
+            None
+        }
     };
     if let (Some(dev), Some((reason, wake_config))) = (dev, wake) {
         signal_reclaim_worker(&dev, sample, 1, wake_config, Some(reason));
@@ -2233,6 +2383,7 @@ pub(super) struct LocalBudgetTracker {
     reclaim_in_flight: bool,
     reclaim_blocked_at: Option<Instant>,
     zero_yield_streak: u32,
+    reclaim_backoff_reset_epoch: u64,
     reclaimed_bytes: u64,
     refusals: u64,
     total_refusals: u64,
@@ -2264,6 +2415,7 @@ impl LocalBudgetTracker {
             reclaim_in_flight: false,
             reclaim_blocked_at: None,
             zero_yield_streak: 0,
+            reclaim_backoff_reset_epoch: 0,
             reclaimed_bytes: 0,
             refusals: 0,
             total_refusals: 0,
@@ -2290,13 +2442,23 @@ impl LocalBudgetTracker {
         reclaim_backoff_cooldown(self.zero_yield_streak)
     }
 
+    fn bump_backoff_reset_epoch(&mut self) {
+        self.reclaim_backoff_reset_epoch = self.reclaim_backoff_reset_epoch.wrapping_add(1);
+    }
+
+    pub(super) const fn reclaim_backoff_reset_epoch(&self) -> u64 {
+        self.reclaim_backoff_reset_epoch
+    }
+
     fn clear_reclaim_cooldown(&mut self) {
         self.reclaim_blocked_at = None;
         self.zero_yield_streak = 0;
+        self.bump_backoff_reset_epoch();
     }
 
     pub(super) fn reset_reclaim_backoff(&mut self) {
         self.zero_yield_streak = 0;
+        self.bump_backoff_reset_epoch();
     }
 
     #[cfg(test)]
@@ -2561,7 +2723,7 @@ impl LocalBudgetTracker {
                 if local_freed < RECLAIM_LOW_YIELD_BYTES {
                     self.zero_yield_streak = self.zero_yield_streak.saturating_add(1);
                 } else if local_freed >= RECLAIM_GOOD_YIELD_BYTES {
-                    self.zero_yield_streak = 0;
+                    self.reset_reclaim_backoff();
                 }
             }
         } else {
@@ -2638,10 +2800,12 @@ impl LocalBudgetTracker {
     /// total-residency ceiling.
     pub(super) fn note_poll_under_ceiling(&mut self, sample: MemorySample, config: BudgetConfig) {
         let effective = with_in_flight(sample, self.in_flight_bytes);
-        if check_ceilings(effective, 0, config).is_none()
+        let under_os_local =
+            sample.local_os_budget == 0 || effective.local_usage <= sample.local_os_budget;
+        if (check_ceilings(effective, 0, config).is_none() && under_os_local)
             || !total_residency_fits(sample, self.in_flight_bytes, 0, config)
         {
-            self.zero_yield_streak = 0;
+            self.reset_reclaim_backoff();
         }
     }
 
@@ -3429,8 +3593,7 @@ unsafe fn pre_sweep_view_at_for_local_reclaim(scope: super::ReclaimScope) -> u64
 fn reclaim_worker_loop() {
     let sig = reclaim_signal();
     let mut last_small_retry: Option<Instant> = None;
-    let mut last_os_trim_reclaim: Option<Instant> = None;
-    let mut os_trim_zero_yield_streak: u32 = 0;
+    let mut os_trim_backoff = OsTrimBackoffState::default();
     let mut poll_deadline: Option<Instant> = None;
     loop {
         let mut dropped_poll: Option<PollTarget> = None;
@@ -3557,10 +3720,61 @@ fn reclaim_worker_loop() {
             WorkerWake::Disarm => continue,
             WorkerWake::OsTrim { flags, num_bytes_to_trim } => {
                 let is_budget_trim = (flags & 0x4) != 0; // D3D12_TRIM_NOTIFICATION_FLAG_TRIM_TO_BUDGET
-                let cooldown = os_trim_backoff_cooldown(is_budget_trim, os_trim_zero_yield_streak);
-                let run_reclaim = last_os_trim_reclaim.is_none_or(|t| t.elapsed() >= cooldown);
+                let now = Instant::now();
+                let (cur_reset_epoch, cur_committed_seq, cached_local) = {
+                    let tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        tracker
+                            .reclaim_backoff_reset_epoch()
+                            .wrapping_add(OS_TRIM_BACKOFF_RESET_EPOCH.load(Ordering::Acquire)),
+                        tracker.committed_bytes_seq,
+                        tracker.cached.map(|c| c.sample.local_usage),
+                    )
+                };
+                os_trim_backoff.sync_reset_signals(cur_reset_epoch, cur_committed_seq, cached_local);
+                let mut pre_probed_before: Option<MemorySample> = None;
+                let mut run_reclaim = os_trim_backoff.should_run(now, is_budget_trim);
+                let mut dev_opt = None;
+                if !run_reclaim && os_trim_backoff.should_probe_fresh_sample(now, is_budget_trim) {
+                    #[cfg(test)]
+                    let has_test_hook = TEST_RECLAIM_HOOK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some();
+                    #[cfg(not(test))]
+                    let has_test_hook = false;
+                    if !has_test_hook {
+                        if let Some(dev) = observe_device() {
+                            let config = configured_config();
+                            let fresh = unsafe { query_memory_sample(&dev) };
+                            if let Some(s) = fresh {
+                                let _ = update_hard_pressure(s, config);
+                                {
+                                    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracker.cached = Some(CachedSample {
+                                        sample: s,
+                                        at: Instant::now(),
+                                        estimated: false,
+                                    });
+                                    tracker.note_poll_under_ceiling(s, config);
+                                }
+                                match os_trim_backoff.apply_fresh_probe(s, config) {
+                                    FreshProbeAction::RecoveredUnderCeiling => {}
+                                    FreshProbeAction::SpikeDetected => {
+                                        pre_probed_before = Some(s);
+                                        run_reclaim = os_trim_backoff.should_run(now, is_budget_trim);
+                                    }
+                                    FreshProbeAction::StayInBackoff => {}
+                                }
+                            }
+                            if run_reclaim {
+                                dev_opt = Some(dev);
+                            }
+                        }
+                    }
+                }
                 if run_reclaim {
-                    if let Some(dev) = observe_device() {
+                    if let Some(dev) = dev_opt.or_else(observe_device) {
                         #[cfg(test)]
                         let hooked = {
                             let hook = TEST_RECLAIM_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3582,10 +3796,13 @@ fn reclaim_worker_loop() {
                         let hooked: Option<Option<MemorySample>> = None;
 
                         match hooked {
-                            Some(_) => {}
+                            Some(_) => {
+                                #[cfg(test)]
+                                os_trim_backoff.record_test_hook_run(Instant::now());
+                            }
                             None => unsafe {
                                 let config = configured_config();
-                                let before = query_memory_sample(&dev);
+                                let before = pre_probed_before.or_else(|| query_memory_sample(&dev));
                                 if let Some(s) = before {
                                     let _ = update_hard_pressure(s, config);
                                 }
@@ -3612,7 +3829,7 @@ fn reclaim_worker_loop() {
                                         host_ram: false,
                                     }
                                 };
-                                if is_budget_trim && os_trim_zero_yield_streak == 0 {
+                                if is_budget_trim && os_trim_backoff.zero_yield_streak() == 0 {
                                     TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset_reclaim_backoff();
                                 }
                                 let over_need = before
@@ -3642,15 +3859,26 @@ fn reclaim_worker_loop() {
                                 let after = query_memory_sample(&dev);
                                 if let Some(s) = after {
                                     let _ = update_hard_pressure(s, config);
-                                    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-                                    tracker.cached = Some(CachedSample {
-                                        sample: s,
-                                        at: Instant::now(),
-                                        estimated: false,
-                                    });
-                                } else {
-                                    TRACKER.lock().unwrap_or_else(|e| e.into_inner()).invalidate_cache();
                                 }
+                                let (after_reset_epoch, after_committed_seq) = {
+                                    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(s) = after {
+                                        tracker.cached = Some(CachedSample {
+                                            sample: s,
+                                            at: Instant::now(),
+                                            estimated: false,
+                                        });
+                                        tracker.note_poll_under_ceiling(s, config);
+                                    } else {
+                                        tracker.invalidate_cache();
+                                    }
+                                    (
+                                        tracker
+                                            .reclaim_backoff_reset_epoch()
+                                            .wrapping_add(OS_TRIM_BACKOFF_RESET_EPOCH.load(Ordering::Acquire)),
+                                        tracker.committed_bytes_seq,
+                                    )
+                                };
                                 let measured_drop = before
                                     .zip(after)
                                     .map_or(0, |(b, a)| b.local_usage.saturating_sub(a.local_usage));
@@ -3659,12 +3887,14 @@ fn reclaim_worker_loop() {
                                     (s.local_os_budget > 0 && s.local_usage > s.local_os_budget)
                                         || evaluate_local_over_budget(s, config)
                                 });
-                                if !still_over || effective_freed >= RECLAIM_GOOD_YIELD_BYTES {
-                                    os_trim_zero_yield_streak = 0;
-                                } else if effective_freed < RECLAIM_LOW_YIELD_BYTES {
-                                    os_trim_zero_yield_streak =
-                                        os_trim_zero_yield_streak.saturating_add(1);
-                                }
+                                os_trim_backoff.record_outcome(
+                                    Instant::now(),
+                                    still_over,
+                                    effective_freed,
+                                    after.map(|s| s.local_usage),
+                                    after_reset_epoch,
+                                    after_committed_seq,
+                                );
                                 crate::xlog_info!(
                                     "D3D12.X: OS trim reclaim (flags={flags:#x}, requested={} MB, scope={}) freed {} MB local",
                                     num_bytes_to_trim >> 20,
@@ -3674,7 +3904,6 @@ fn reclaim_worker_loop() {
                             },
                         }
                         drop(dev);
-                        last_os_trim_reclaim = Some(Instant::now());
                     }
                 }
                 OS_TRIM_HANDLED_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -4181,13 +4410,28 @@ pub(in crate::hle::d3d12x) fn note_live_l0(key: usize, bytes: u64) {
 
 /// Release a tracked live `CUSTOM(L0)` cold texture on final resource destroy.
 pub(in crate::hle::d3d12x) fn release_live_l0(key: usize) {
-    if key == 0 || LIVE_L0_BYTES.load(Ordering::Relaxed) == 0 {
+    if key == 0 || LIVE_L0_BYTES.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut tracker = TRACKER.lock().unwrap();
     if tracker.release_live_l0(key) > 0 {
         LIVE_L0_BYTES.store(tracker.live_l0_bytes, Ordering::Release);
     }
+}
+
+/// Track a non-deferred committed `CUSTOM(L0)` fallback resource (e.g. `device_x`
+/// `CreatePlacedResourceX`) against `effective_soft_l0_cap_bytes`. Any prior entry at `raw`
+/// (ABA address reuse) is replaced cleanly without double-counting or underflow.
+#[inline]
+pub(in crate::hle::d3d12x) fn track_live_l0_resource(raw: usize, bytes: u64) {
+    note_live_l0(raw, bytes);
+}
+
+/// Untrack a committed `CUSTOM(L0)` resource on final `Release` or `adopt` ABA reuse.
+/// Idempotent: no-op if `raw` was not tracked or was already released by `deferred.rs`.
+#[inline]
+pub(in crate::hle::d3d12x) fn untrack_live_l0_resource(raw: usize) {
+    release_live_l0(raw);
 }
 
 /// Total bytes currently held by live tracked `CUSTOM(L0)` cold textures (`memory_report`).
@@ -4553,5 +4797,196 @@ mod over_budget_policy_tests {
         release_live_l0(0xB102);
         release_live_l0(0xB103);
         reset_global_tracker_for_test();
+    }
+
+    #[test]
+    fn track_and_untrack_live_l0_resource_enforces_cap_and_handles_aba_reuse() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
+        const MB: u64 = 1 << 20;
+
+        let Ok(dev) = crate::gpu::agility::create_device(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+        ) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        let _global = test_global_lock();
+        reset_global_tracker_for_test();
+
+        let cfg = BudgetConfig {
+            local_bytes: Some(5000 * MB),
+            local_os_margin_bytes: None,
+            total_headroom_bytes: Some(512 * MB),
+        };
+        let under_os = MemorySample {
+            local_usage: 5100 * MB,
+            local_os_budget: 5226 * MB,
+            non_local_usage: 1500 * MB,
+            non_local_os_budget: 7395 * MB,
+        };
+        let _budget = set_test_residency_budget(cfg, Some(Box::new(move || Some(under_os))));
+        let _l0_on = set_test_l0_fallback_enabled(true);
+        let _discrete = set_test_device_uma(false);
+        let _ok_ram = set_test_host_memory_avail(Some(HostMemoryAvail {
+            avail_phys: 700 * MB,
+            avail_commit: 9000 * MB,
+        }));
+
+        // 1. Track two non-deferred committed L0 resources up to the 512 MiB cap.
+        track_live_l0_resource(0xD001, 256 * MB);
+        track_live_l0_resource(0xD002, 256 * MB);
+        assert_eq!(live_l0_bytes(), 512 * MB);
+        let (_, used_l0, pressure) =
+            unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+        assert!(!used_l0 && pressure, "tracked non-deferred L0 resources must enforce soft_l0_cap");
+
+        // 2. ABA address reuse overwrite: re-tracking 0xD001 with 64 MiB replaces 256 MiB cleanly
+        //    without double-counting or underflowing, reopening headroom below 512 MiB.
+        track_live_l0_resource(0xD001, 64 * MB);
+        assert_eq!(live_l0_bytes(), 320 * MB);
+        let (_, used_l0_reopened, pressure_reopened) =
+            unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+        assert!(used_l0_reopened && !pressure_reopened);
+
+        // 3. Adopt-style ABA clear + release idempotency (e.g. deferred forget followed by res_release).
+        untrack_live_l0_resource(0xD001);
+        assert_eq!(live_l0_bytes(), 256 * MB);
+        untrack_live_l0_resource(0xD001); // idempotent double untrack
+        assert_eq!(live_l0_bytes(), 256 * MB);
+        untrack_live_l0_resource(0xD002);
+        assert_eq!(live_l0_bytes(), 0);
+        untrack_live_l0_resource(0xD002); // idempotent at zero
+        assert_eq!(live_l0_bytes(), 0);
+
+        reset_global_tracker_for_test();
+    }
+
+    #[test]
+    fn os_trim_zero_yield_streak_resets_on_recovery_and_significant_vram_spike() {
+        const MB: u64 = 1 << 20;
+        let cfg = BudgetConfig {
+            local_bytes: Some(5034 * MB),
+            local_os_margin_bytes: Some(192 * MB),
+            total_headroom_bytes: Some(512 * MB),
+        };
+        let over_sample = MemorySample {
+            local_usage: 5300 * MB,
+            local_os_budget: 5226 * MB,
+            non_local_usage: 1500 * MB,
+            non_local_os_budget: 7395 * MB,
+        };
+        let recovered_sample = MemorySample {
+            local_usage: 4800 * MB,
+            ..over_sample
+        };
+
+        let mut tracker = LocalBudgetTracker::new();
+        let mut backoff = OsTrimBackoffState::default();
+        let t0 = Instant::now();
+
+        // Climb to streak=4 (8s TRIM_TO_BUDGET / 15s periodic cooldown) via 4 zero-yield trims.
+        for i in 0..4u64 {
+            let ti = t0 + Duration::from_secs(i * 10);
+            assert!(backoff.should_run(ti, true));
+            backoff.record_outcome(
+                ti,
+                true,
+                0,
+                Some(over_sample.local_usage),
+                tracker.reclaim_backoff_reset_epoch(),
+                tracker.committed_bytes_seq,
+            );
+        }
+        assert_eq!(backoff.zero_yield_streak(), 4);
+        let t_base = t0 + Duration::from_secs(30);
+        // 500 ms later with no recovery and only tiny 64 KiB alloc: stays suppressed (cooldown 8 s).
+        tracker.note_alloc(64 << 10);
+        assert!(!backoff.sync_reset_signals(
+            tracker.reclaim_backoff_reset_epoch(),
+            tracker.committed_bytes_seq,
+            Some(over_sample.local_usage + (64 << 10)),
+        ));
+        assert_eq!(backoff.zero_yield_streak(), 4);
+        assert!(!backoff.should_run(t_base + Duration::from_millis(500), true));
+        assert!(backoff.should_probe_fresh_sample(t_base + Duration::from_millis(500), true));
+
+        // 1. Under-ceiling recovery via note_poll_under_ceiling bumps reset epoch -> immediate reset!
+        tracker.note_poll_under_ceiling(recovered_sample, cfg);
+        assert!(backoff.sync_reset_signals(
+            tracker.reclaim_backoff_reset_epoch(),
+            tracker.committed_bytes_seq,
+            Some(over_sample.local_usage),
+        ));
+        assert_eq!(backoff.zero_yield_streak(), 0);
+        // Fresh TRIM_TO_BUDGET at +500 ms now runs immediately (>= 250 ms base cooldown, NOT 8 s)!
+        assert!(backoff.should_run(t_base + Duration::from_millis(500), true));
+
+        // 2. Climb back to streak=4, then verify >= 64 MiB committed alloc jump resets immediately.
+        for i in 0..4u64 {
+            let ti = t_base + Duration::from_secs(10 + i * 10);
+            backoff.record_outcome(
+                ti,
+                true,
+                0,
+                Some(over_sample.local_usage),
+                tracker.reclaim_backoff_reset_epoch(),
+                tracker.committed_bytes_seq,
+            );
+        }
+        assert_eq!(backoff.zero_yield_streak(), 4);
+        let t_base2 = t_base + Duration::from_secs(40);
+        tracker.note_alloc(32 * MB); // < 64 MiB: still suppressed
+        assert!(!backoff.sync_reset_signals(
+            tracker.reclaim_backoff_reset_epoch(),
+            tracker.committed_bytes_seq,
+            Some(over_sample.local_usage + 32 * MB),
+        ));
+        assert!(!backoff.should_run(t_base2 + Duration::from_millis(500), true));
+
+        tracker.note_alloc(32 * MB); // cumulative +64 MiB -> resets streak immediately!
+        assert!(backoff.sync_reset_signals(
+            tracker.reclaim_backoff_reset_epoch(),
+            tracker.committed_bytes_seq,
+            Some(over_sample.local_usage + 64 * MB),
+        ));
+        assert_eq!(backoff.zero_yield_streak(), 0);
+        assert!(backoff.should_run(t_base2 + Duration::from_millis(500), true));
+
+        // 3. Fresh DXGI probe during backoff: +16 MiB stays in backoff; +64 MiB triggers SpikeDetected;
+        //    under-ceiling returns RecoveredUnderCeiling and resets streak without stalling.
+        backoff.record_outcome(
+            t_base2 + Duration::from_secs(1),
+            true,
+            0,
+            Some(5300 * MB),
+            tracker.reclaim_backoff_reset_epoch(),
+            tracker.committed_bytes_seq,
+        );
+        assert_eq!(backoff.zero_yield_streak(), 1);
+        assert_eq!(
+            backoff.apply_fresh_probe(MemorySample { local_usage: 5316 * MB, ..over_sample }, cfg),
+            FreshProbeAction::StayInBackoff
+        );
+        assert_eq!(backoff.zero_yield_streak(), 1);
+        assert_eq!(
+            backoff.apply_fresh_probe(MemorySample { local_usage: 5364 * MB, ..over_sample }, cfg),
+            FreshProbeAction::SpikeDetected
+        );
+        assert_eq!(backoff.zero_yield_streak(), 0);
+
+        backoff.record_outcome(
+            t_base2 + Duration::from_secs(2),
+            true,
+            0,
+            Some(5364 * MB),
+            tracker.reclaim_backoff_reset_epoch(),
+            tracker.committed_bytes_seq,
+        );
+        assert_eq!(backoff.zero_yield_streak(), 1);
+        assert_eq!(
+            backoff.apply_fresh_probe(recovered_sample, cfg),
+            FreshProbeAction::RecoveredUnderCeiling
+        );
+        assert_eq!(backoff.zero_yield_streak(), 0);
     }
 }

@@ -1049,10 +1049,11 @@ pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
     }
     if kind == Kind::Resource {
         // Evict any residual barrier-group layout/desc metadata (and any stale `late_release` UMA
-        // buffer range) from a prior resource lifetime at this address before the newly adopted
-        // pointer becomes visible to the title.
+        // buffer range / tracked live-L0 entry) from a prior resource lifetime at this address
+        // before the newly adopted pointer becomes visible to the title.
         super::barrier_groups::forget(obj as usize);
         super::depth_uav::forget(obj as usize);
+        super::vram::untrack_live_l0_resource(obj as usize);
         forget_late_release_uma_buffer(obj as usize);
         if !PLACING_UMA_BUFFER.with(|c| c.get()) {
             note_adopted_pc_buffer(obj);

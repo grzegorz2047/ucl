@@ -67,6 +67,8 @@ pub(in crate::hle::d3d12x) use local_budget::{
     reserve as reserve_local_budget,
     sparse_reclaim_open_epoch as local_budget_sparse_reclaim_open_epoch,
     take_budget_refused_place,
+    track_live_l0_resource,
+    untrack_live_l0_resource,
 };
 #[cfg(test)]
 pub(in crate::hle::d3d12x) use local_budget::{
@@ -420,6 +422,7 @@ fn forget_resource_backing(resource: usize) {
         drop(real_res);
         return;
     }
+    untrack_live_l0_resource(resource);
     let _ = forget_for_recycle(resource, false);
 }
 

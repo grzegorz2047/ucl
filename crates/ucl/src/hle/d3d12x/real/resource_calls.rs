@@ -558,6 +558,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         committed_default = take_committed_default(this as usize);
         super::super::vram::forget_castable_primary(this as usize);
         deferred_real = super::super::vram::forget_deferred_with_bytes(this as usize);
+        super::super::vram::untrack_live_l0_resource(this as usize);
         let recycle = super::super::vram::forget_for_recycle(this as usize, held);
         // (a held one is gone when `late_release` lets it go)
         if !held {
