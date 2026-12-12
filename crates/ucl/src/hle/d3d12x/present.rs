@@ -2938,6 +2938,16 @@ fn needs_compositor(planes: &[(ID3D12Resource, D3D12_RESOURCE_DESC, [f32; 4])]) 
     planes.len() > 1 || planes.first().is_some_and(|(_, _, uv)| *uv != [0.0, 0.0, 1.0, 1.0])
 }
 
+/// Snapshot `(queue, cloned_resource)` from `CANDIDATE` while holding `CANDIDATE`'s lock so
+/// concurrent replacement or `quiesce_queue` cannot release the raw resource before `AddRef`.
+unsafe fn clone_fallback_candidate() -> Option<(usize, ID3D12Resource)> {
+    let candidate = CANDIDATE.lock().unwrap();
+    let (queue, raw_res) = (*candidate)?;
+    let raw = raw_res as *mut c_void;
+    let res = ID3D12Resource::from_raw_borrowed(&raw)?.clone();
+    Some((queue, res))
+}
+
 unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, Option<[i32; 4]>)>)>) {
     if IN_PRESENT.with(|c| c.replace(true)) {
         return;
@@ -2950,6 +2960,36 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     }
     let _reset = Reset;
     let is_frame = frame.is_some();
+    // Acquire `_queue_pin` and resolve/clone source resources BEFORE acquiring `PRESENT_GATE` or
+    // `PRESENTER` so Rust's LIFO drop order ALWAYS drops `guard` (`PRESENTER`) -> `_present_stall`
+    // -> `_gate` (`PRESENT_GATE`) -> `_queue_pin` LAST, preventing a same-thread
+    // `q_release -> retire_released_queue -> quiesce_queue` self-deadlock on early return or unwind.
+    let (queue, _queue_pin, resolved): (usize, ID3D12CommandQueue, Vec<(ID3D12Resource, D3D12_RESOURCE_DESC, [f32; 4])>) =
+        if let Some((queue, raw_planes)) = frame {
+            let Some(queue_pin) = pin_queue_for_internal_work(queue) else { return };
+            let resolved: Vec<_> = raw_planes
+                .into_iter()
+                .filter_map(|(res, rect)| {
+                    let desc = backbuffer_like(res)?;
+                    let raw = res as *mut c_void;
+                    let r = ID3D12Resource::from_raw_borrowed(&raw)?.clone();
+                    let uv = source_uv_rect(rect, desc.Width as u32, desc.Height);
+                    Some((r, desc, uv))
+                })
+                .collect();
+            (queue, queue_pin, resolved)
+        } else {
+            if PRESENTX.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some((queue, res)) = clone_fallback_candidate() else { return };
+            let Some(queue_pin) = pin_queue_for_internal_work(queue) else { return };
+            let Some(desc) = backbuffer_like(res.as_raw() as usize) else { return };
+            (queue, queue_pin, vec![(res, desc, [0.0, 0.0, 1.0, 1.0])])
+        };
+    if resolved.is_empty() {
+        return;
+    }
     let _gate = if is_frame {
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         PRESENT_GATE.acquire()
@@ -2958,32 +2998,16 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         gate
     };
     let _present_stall = PresentStallGuard::enter();
-    let (queue, raw_planes, mut guard) = if let Some((queue, planes)) = frame {
+    let mut guard = if is_frame {
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
-        (queue, planes, PRESENTER.lock().unwrap())
+        PRESENTER.lock().unwrap()
     } else {
-        let Ok(guard) = PRESENTER.try_lock() else { return };
         if PRESENTX.load(Ordering::Relaxed) {
             return;
         }
-        let candidate = CANDIDATE.lock().unwrap();
-        let Some((queue, res)) = *candidate else { return };
-        (queue, vec![(res, None)], guard)
+        let Ok(guard) = PRESENTER.try_lock() else { return };
+        guard
     };
-    let Some(_queue_pin) = pin_queue_for_internal_work(queue) else { return };
-    let resolved: Vec<(ID3D12Resource, D3D12_RESOURCE_DESC, [f32; 4])> = raw_planes
-        .into_iter()
-        .filter_map(|(res, rect)| {
-            let desc = backbuffer_like(res)?;
-            let raw = res as *mut c_void;
-            let r = ID3D12Resource::from_raw_borrowed(&raw)?.clone();
-            let uv = source_uv_rect(rect, desc.Width as u32, desc.Height);
-            Some((r, desc, uv))
-        })
-        .collect();
-    if resolved.is_empty() {
-        return;
-    }
     // PresentX on another queue than the presenter was made for (the fallback presented once from
     // a queue before the title's first PresentX, issue #103): the swap chain belongs to a queue –
     // a new presenter for the title's present queue, after the old one's copy is done
@@ -3525,11 +3549,36 @@ unsafe fn present_overlay_refresh() {
     if !snap.visible || !snap.stalled {
         return;
     }
+    // Peek `queue` under a short `PRESENTER.try_lock()` BEFORE pinning `_queue_pin` and acquiring
+    // `PRESENT_GATE`, so Rust's LIFO drop order is strictly `guard` (`PRESENTER`) ->
+    // `_present_stall` -> `_gate` (`PRESENT_GATE`) -> `_queue_pin` LAST (preventing a same-thread
+    // `q_release -> retire_released_queue -> quiesce_queue` self-deadlock on early return or unwind).
+    let queue = {
+        let Ok(guard) = PRESENTER.try_lock() else { return };
+        let Some(p) = guard.as_ref() else { return };
+        if p.disabled || p.w == 0 || p.h == 0 || p.last.elapsed() < min_stall {
+            return;
+        }
+        if p.last_overlay_refresh.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
+            return;
+        }
+        let has_snapshot = p.last_frame_copy.as_ref().is_some_and(|s| s.valid && s.w == p.w && s.h == p.h && s.fmt == p.fmt);
+        if !has_snapshot && PRESENTS.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+        p.queue
+    };
+    let Some(_queue_pin) = pin_queue_for_internal_work(queue) else { return };
     let Some(_gate) = PRESENT_GATE.try_acquire() else { return };
     let _present_stall = PresentStallGuard::enter();
+    // Non-blocking deferred-queue check strictly OUTSIDE `PRESENTER`: never block `ucl-window`'s
+    // `WM_TIMER` on `DONE_CV` while `ucl-defer-flush` may be executing DXGI `Present` on `hwnd`.
+    if !super::deferred_queue::try_begin_present_nonblocking(queue) {
+        return;
+    }
     let Ok(mut guard) = PRESENTER.try_lock() else { return };
     let Some(p) = guard.as_mut() else { return };
-    if p.disabled || p.w == 0 || p.h == 0 || p.last.elapsed() < min_stall {
+    if p.queue != queue || p.disabled || p.w == 0 || p.h == 0 || p.last.elapsed() < min_stall {
         return;
     }
     if p.last_overlay_refresh.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
@@ -3541,13 +3590,6 @@ unsafe fn present_overlay_refresh() {
         return;
     }
     let Some(sc) = p.sc.clone() else { return };
-    let queue = p.queue;
-    let Some(_queue_pin) = pin_queue_for_internal_work(queue) else { return };
-    if super::deferred_queue::enabled()
-        && (super::deferred_queue::is_queue_held(queue) || !super::deferred_queue::try_begin_present(queue))
-    {
-        return;
-    }
     if !prepare_pipelined_slot_nonblocking(p) {
         return;
     }
@@ -4164,6 +4206,41 @@ mod fastpath_tests {
         // Hard safety cap (>= 120,000 ms) releases hold so true infinite deadlocks surface.
         assert!(!present_stall_held_at(1_000 + STALL_HOLD_MAX_MS, 1_000));
         assert!(!present_stall_held_at(1_000 + STALL_HOLD_MAX_MS + 60_000, 1_000));
+    }
+
+    #[test]
+    fn outer_queue_pin_drop_after_gate_and_presenter_cannot_self_deadlock() {
+        let gate = PresentGate::new();
+        let presenter: Mutex<Option<usize>> = Mutex::new(Some(0x1234));
+        let retired = AtomicBool::new(false);
+
+        struct SimQueuePin<'a> {
+            gate: &'a PresentGate,
+            presenter: &'a Mutex<Option<usize>>,
+            retired: &'a AtomicBool,
+        }
+        impl Drop for SimQueuePin<'_> {
+            fn drop(&mut self) {
+                // Simulates `q_release -> retire_released_queue -> quiesce_queue(p.queue)`
+                // firing synchronously on the same thread when the pin drops.
+                let _g = self.gate.acquire();
+                let _p = self.presenter.lock().unwrap();
+                self.retired.store(true, Ordering::Release);
+            }
+        }
+
+        // LIFO order required by `present_now` and `present_overlay_refresh`:
+        // declare `_queue_pin` BEFORE `_gate` and `guard` so `guard` -> `_gate` -> `_queue_pin`
+        // drops safely even on early return.
+        let run_early_return = || {
+            let _queue_pin = SimQueuePin { gate: &gate, presenter: &presenter, retired: &retired };
+            let _gate = gate.acquire();
+            let _guard = presenter.lock().unwrap();
+            return;
+        };
+        run_early_return();
+        assert!(retired.load(Ordering::Acquire));
+        assert!(!gate.is_busy());
     }
 
     #[test]
