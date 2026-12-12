@@ -131,10 +131,30 @@ pub(super) unsafe fn run_two_pass_plan(
     half: u64,
     mut pass: impl FnMut(u32, bool, u64) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut prev_was_compute = false;
     for &step in plan {
         match step {
-            TwoPassStep::Barrier => emit_uav_barrier(list, Some(res)),
-            TwoPassStep::Pass { k, compute, region } => pass(k, compute, res_va + if region == HALF_1 { half } else { 0 })?,
+            TwoPassStep::Barrier => {
+                let open_now = with(this, |s| s.record_open);
+                let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
+                let params = match (prev_was_compute, open_now.is_some()) {
+                    (true, true) => {
+                        super::super::list_x::enhanced_barriers::two_pass_records_halves_barrier(direct)
+                    }
+                    (true, false) => {
+                        super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct)
+                    }
+                    (false, _) => {
+                        super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct)
+                    }
+                };
+                emit_uav_barrier_with_params(list, res, params);
+                prev_was_compute = false;
+            }
+            TwoPassStep::Pass { k, compute, region } => {
+                pass(k, compute, res_va + if region == HALF_1 { half } else { 0 })?;
+                prev_was_compute = compute;
+            }
         }
         with(this, |s| s.record_open = open_after(s.record_open, step));
     }
@@ -221,4 +241,121 @@ pub(super) fn batch_records_bytes() -> u64 {
         return bytes;
     }
     default_batch_records_bytes(two_pass_cap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    #[test]
+    fn run_two_pass_plan_selects_exact_scoped_buffer_barriers_for_whole_and_halves() {
+        let Ok(dev) = crate::gpu::recomp::runner::device() else {
+            crate::gpu::recomp::runner::skip_test("no GPU for two_pass_plans test");
+            return;
+        };
+
+        #[repr(C)]
+        struct FakeList {
+            vt: *const usize,
+        }
+        unsafe extern "system" fn fake_addref(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn fake_release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn fake_get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        }
+        unsafe extern "system" fn fake_rb(_: *mut c_void, _: u32, _: *const D3D12_RESOURCE_BARRIER) {}
+
+        let mut vt = [0usize; 64];
+        vt[1] = fake_addref as usize;
+        vt[2] = fake_release as usize;
+        vt[8] = fake_get_type as usize;
+        vt[26] = fake_rb as usize;
+        let fake_list = FakeList { vt: vt.as_ptr() };
+        let list_raw = (&fake_list as *const FakeList) as *mut c_void;
+
+        let recorded: Arc<Mutex<Vec<(D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let rec_cb = recorded.clone();
+        let _spy = super::super::super::list_x::enhanced_barriers::set_barrier_spy_for_test(
+            move |_list, groups| {
+                let mut out = rec_cb.lock().unwrap();
+                for g in groups {
+                    if g.Type == D3D12_BARRIER_TYPE_BUFFER && g.NumBarriers > 0 {
+                        let b = unsafe { &*g.Anonymous.pBufferBarriers };
+                        out.push((b.SyncBefore, b.SyncAfter));
+                    }
+                }
+                true
+            },
+        );
+        let _on = super::super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(
+            Some(true),
+        );
+
+        unsafe {
+            let list = ID3D12GraphicsCommandList::from_raw_borrowed(&list_raw).unwrap();
+            let bdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 4096,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut rec: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &bdesc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut rec,
+            )
+            .expect("records buffer");
+            let rec = rec.unwrap();
+
+            // 1. Records::Whole with initial open = Some(WHOLE) and 1 command:
+            //    Barrier 0 (mesh->compute), Compute, Barrier 1 (compute->mesh), Mesh, Barrier 2 (mesh->compute).
+            reset(list_raw, 0x2001, 0);
+            with(list_raw, |s| s.record_open = Some(WHOLE));
+            let plan_whole = two_pass_plan(1, Records::Whole, Some(WHOLE));
+            run_two_pass_plan(list_raw, list, &plan_whole, &rec, 0x10000, 2048, |_, _, _| Ok(()))
+                .unwrap();
+            let ev_whole = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(
+                ev_whole,
+                vec![
+                    (D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                    (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING),
+                    (D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                ]
+            );
+
+            // 2. Records::Halves with open = None and 2 commands:
+            //    cmd 0 compute -> Barrier 0 (compute->mesh only, since open is None) -> cmd 0 mesh (open = HALF_0) ->
+            //    cmd 1 compute -> Barrier 1 (COMPUTE|VERTEX -> COMPUTE|VERTEX, retiring BOTH cmd 1 compute AND cmd 0 mesh!) ->
+            //    cmd 1 mesh.
+            with(list_raw, |s| s.record_open = None);
+            let plan_halves = two_pass_plan(2, Records::Halves, None);
+            run_two_pass_plan(list_raw, list, &plan_halves, &rec, 0x10000, 2048, |_, _, _| Ok(()))
+                .unwrap();
+            let ev_halves = std::mem::take(&mut *recorded.lock().unwrap());
+            let both = D3D12_BARRIER_SYNC(
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_VERTEX_SHADING.0,
+            );
+            assert_eq!(
+                ev_halves,
+                vec![
+                    (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING),
+                    (both, both),
+                ]
+            );
+            forget(list_raw);
+        }
+    }
 }
