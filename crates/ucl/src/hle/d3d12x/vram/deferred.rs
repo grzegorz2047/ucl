@@ -1061,9 +1061,14 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                         let mut actual_desc = r.GetDesc();
                         actual_desc.Alignment = desc.Alignment;
                         let info = within(Part::Driver, || dev.GetResourceAllocationInfo(0, &[actual_desc])).SizeInBytes;
-                        let bytes = if info != 0 && info != u64::MAX { info } else { deferred_bytes };
+                        let bytes = if info != 0 && info != u64::MAX {
+                            info
+                        } else if deferred_bytes > 0 {
+                            deferred_bytes
+                        } else {
+                            est
+                        };
                         if used_l0 {
-                            local_budget::note_fallback_l0(bytes);
                             (Some(bytes), bytes)
                         } else if budget_refused_bind {
                             local_budget::note_fallback_committed(bytes);
@@ -1172,6 +1177,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
     }
 
     if live_l0_bytes > 0 {
+        local_budget::note_fallback_l0(live_l0_bytes);
         local_budget::note_live_l0(placeholder_raw, live_l0_bytes);
     }
 

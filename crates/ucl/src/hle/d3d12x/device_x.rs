@@ -1571,7 +1571,9 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                 }
                 if hr >= 0 && !(*ppv).is_null() {
                     if used_l0 {
-                        super::vram::note_local_budget_fallback_l0(fallback_bytes_hint);
+                        let l0_bytes = if fallback_bytes_hint > 0 { fallback_bytes_hint } else { est_bytes };
+                        super::vram::note_local_budget_fallback_l0(l0_bytes);
+                        super::vram::track_live_l0_resource(*ppv as usize, l0_bytes);
                     } else if budget_refused_place {
                         super::vram::note_local_budget_fallback_committed(fallback_bytes_hint);
                     } else if let Some(res) = local_res {

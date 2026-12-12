@@ -52,8 +52,18 @@ pub(super) const OVER_BUDGET_MIN_IDLE_FRAMES: u64 = 2;
 /// over-budget pressure: once idle `>= 2` frames AND `>= 1500 ms`, allow release so 0.5-2 FPS
 /// frames free idle VRAM in ~2-4 s instead of stalling 16-32 s.
 pub(super) const OVER_BUDGET_TIME_AWARE_IDLE_MS: u64 = 1500;
-/// Chunk size used when draining `view_at` resources against a shared `local-only` pass deadline.
-const BOUNDED_PRESSURE_SWEEP_CHUNK: usize = 32;
+/// Chunk size used when draining `view_at` resources against a shared pass deadline.
+const BOUNDED_PRESSURE_SWEEP_CHUNK: usize = 64;
+/// Maximum consecutive zero-release chunks that only deferred `still_named` entries before a
+/// bounded sweep stops scanning further into `idle_queue`.
+const MAX_DEFERRED_ONLY_CHUNKS: usize = 4;
+/// Idle `no descriptor` backlog thresholds above which periodic `sweep_now` lifts the small
+/// `128 / 4` incremental throttle even while under budget (preserving conservative idle/frame
+/// floors while preventing multi-thousand backlogs from accumulating before budget pressure).
+pub(super) const PROACTIVE_BACKLOG_COUNT: usize = 512;
+pub(super) const PROACTIVE_BACKLOG_BYTES: u64 = 64 << 20;
+/// Wall-clock deadline cap for elevated periodic `sweep_now` passes on the 2 s sampler thread.
+const PERIODIC_BACKLOG_DEADLINE: Duration = Duration::from_millis(20);
 /// Wall-clock ceiling (seconds) after which stale resources still sweep even if presents are paused
 /// (e.g. during a long loading screen).
 pub(super) const FRAME_FLOOR_WALL_CEILING: Duration = Duration::from_secs(30);
@@ -75,6 +85,40 @@ pub(super) fn effective_periodic_sweep_policy(base_idle: Duration, hard_active: 
         )
     } else {
         (base_idle, SWEEP_BATCH_LIMIT)
+    }
+}
+
+/// Backlog-aware periodic `sweep_now` policy returning `(idle_age, max_batch, incremental)`:
+/// - under active local/hard pressure (`pressure == true`), tighten idle age to at most
+///   `PERIODIC_HARD_IDLE_MS`, disable incremental `/4` throttling, and scale the batch cap from
+///   `PERIODIC_HARD_SWEEP_BATCH_LIMIT` (512) up to `HARD_PRESSURE_SWEEP_BATCH_LIMIT` (1024) when
+///   `idle_len > 512`;
+/// - while under budget (`pressure == false`), if an unreferenced `no descriptor` backlog reaches
+///   `PROACTIVE_BACKLOG_COUNT` (512) or `PROACTIVE_BACKLOG_BYTES` (64 MiB), keep the conservative
+///   `base_idle` and `PERIODIC_MIN_IDLE_FRAMES` floors intact while lifting the batch cap to
+///   `PERIODIC_HARD_SWEEP_BATCH_LIMIT` (512) and disabling `/4` throttling so dead backlogs drain
+///   before VRAM hits budget;
+/// - otherwise keep steady-state `(base_idle, SWEEP_BATCH_LIMIT, inc_enabled)`.
+pub(super) fn effective_periodic_sweep_policy_with_backlog(
+    base_idle: Duration,
+    pressure: bool,
+    idle_len: usize,
+    no_desc_bytes: u64,
+    inc_enabled: bool,
+) -> (Duration, usize, bool) {
+    if pressure {
+        let (idle, base_batch) = effective_periodic_sweep_policy(base_idle, true);
+        let max_batch = if idle_len > base_batch {
+            HARD_PRESSURE_SWEEP_BATCH_LIMIT
+        } else {
+            base_batch
+        };
+        (idle, max_batch, false)
+    } else if idle_len >= PROACTIVE_BACKLOG_COUNT || no_desc_bytes >= PROACTIVE_BACKLOG_BYTES {
+        (base_idle, PERIODIC_HARD_SWEEP_BATCH_LIMIT, false)
+    } else {
+        let (idle, max_batch) = effective_periodic_sweep_policy(base_idle, false);
+        (idle, max_batch, inc_enabled)
     }
 }
 
@@ -900,11 +944,51 @@ impl ViewAtRegistry {
         over_budget: bool,
         max_batch: usize,
     ) -> Vec<(usize, u64)> {
-        let mut out = Vec::new();
-        let scan_cap = max_batch.saturating_mul(4).max(max_batch);
+        if !over_budget {
+            let mut out = Vec::new();
+            let scan_cap = max_batch.saturating_mul(4).max(max_batch);
+            let mut scanned = 0usize;
+            for (&(last_hit, seq), &res) in &self.idle_queue {
+                if out.len() >= max_batch || scanned >= scan_cap {
+                    break;
+                }
+                let elapsed = now.saturating_duration_since(last_hit);
+                if elapsed < idle {
+                    break;
+                }
+                scanned += 1;
+                if min_idle_frames > 0 && now_frame > 0 && elapsed < FRAME_FLOOR_WALL_CEILING {
+                    let frame_ok = self
+                        .by_res
+                        .get(&res)
+                        .and_then(|key| self.by_key.get(key))
+                        .is_some_and(|e| {
+                            Self::frame_floor_satisfied(
+                                elapsed,
+                                now_frame,
+                                e.last_hit_frame,
+                                min_idle_frames,
+                                false,
+                            )
+                        });
+                    if !frame_ok {
+                        continue;
+                    }
+                }
+                out.push((res, seq));
+            }
+            return out;
+        }
+
+        // Under active over-budget VRAM pressure, prioritize eligible materialized (`bytes > 0`)
+        // idle textures oldest-first ahead of `0`-byte unmaterialized placeholders so bounded
+        // pressure sweeps reclaim real VRAM/L0 bytes immediately instead of choking on placeholders.
+        let scan_cap = max_batch.saturating_mul(8).max(max_batch);
+        let mut backed = Vec::new();
+        let mut zero_bytes = Vec::new();
         let mut scanned = 0usize;
         for (&(last_hit, seq), &res) in &self.idle_queue {
-            if out.len() >= max_batch || scanned >= scan_cap {
+            if backed.len() >= max_batch || scanned >= scan_cap {
                 break;
             }
             let elapsed = now.saturating_duration_since(last_hit);
@@ -912,27 +996,32 @@ impl ViewAtRegistry {
                 break;
             }
             scanned += 1;
+            let entry = self.by_res.get(&res).and_then(|key| self.by_key.get(key));
             if min_idle_frames > 0 && now_frame > 0 && elapsed < FRAME_FLOOR_WALL_CEILING {
-                let frame_ok = self
-                    .by_res
-                    .get(&res)
-                    .and_then(|key| self.by_key.get(key))
-                    .is_some_and(|e| {
-                        Self::frame_floor_satisfied(
-                            elapsed,
-                            now_frame,
-                            e.last_hit_frame,
-                            min_idle_frames,
-                            over_budget,
-                        )
-                    });
+                let frame_ok = entry.is_some_and(|e| {
+                    Self::frame_floor_satisfied(
+                        elapsed,
+                        now_frame,
+                        e.last_hit_frame,
+                        min_idle_frames,
+                        true,
+                    )
+                });
                 if !frame_ok {
                     continue;
                 }
             }
-            out.push((res, seq));
+            if entry.is_some_and(|e| e.bytes > 0) {
+                backed.push((res, seq));
+            } else if backed.len() + zero_bytes.len() < max_batch {
+                zero_bytes.push((res, seq));
+            }
         }
-        out
+        let rem = max_batch.saturating_sub(backed.len());
+        if rem > 0 {
+            backed.extend(zero_bytes.into_iter().take(rem));
+        }
+        backed
     }
 
     /// Commit a 2-step sweep: record & defer any candidates caught as still named in
@@ -1661,7 +1750,7 @@ pub(super) fn incremental_view_at_budget(idle_len: usize, max_batch: usize) -> u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sweep_at_inner(
+fn sweep_at_inner_detailed(
     now: Instant,
     idle: Duration,
     now_frame: u64,
@@ -1673,12 +1762,12 @@ fn sweep_at_inner(
     deadline: Option<Instant>,
     mut is_named: impl FnMut(usize) -> bool,
     release_fn: impl FnOnce(&[SweptEntry]),
-) -> (usize, u64) {
+) -> (usize, u64, usize) {
     if !active() || max_batch == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     if deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let _sweep_guard = if blocking && deadline.is_none() {
         VIEW_AT_SWEEP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -1686,24 +1775,24 @@ fn sweep_at_inner(
         match VIEW_AT_SWEEP_LOCK.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return (0, 0),
+            Err(std::sync::TryLockError::WouldBlock) => return (0, 0, 0),
         }
     };
     let candidates = {
         let made = MADE.lock().unwrap();
-        let Some(reg) = made.as_ref() else { return (0, 0) };
+        let Some(reg) = made.as_ref() else { return (0, 0, 0) };
         let limit = if incremental {
             incremental_view_at_budget(reg.idle_queue.len(), max_batch)
         } else {
             max_batch
         };
         if limit == 0 {
-            return (0, 0);
+            return (0, 0, 0);
         }
         reg.peek_releasable_with_policy(now, idle, now_frame, min_idle_frames, over_budget, limit)
     };
     if candidates.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let mut ready = Vec::with_capacity(candidates.len());
     let mut still_named = Vec::new();
@@ -1717,12 +1806,13 @@ fn sweep_at_inner(
             ready.push((res, seq));
         }
     }
+    let deferred = still_named.len();
     if ready.is_empty() && still_named.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let to_release = {
         let mut made = MADE.lock().unwrap();
-        let Some(reg) = made.as_mut() else { return (0, 0) };
+        let Some(reg) = made.as_mut() else { return (0, 0, 0) };
         reg.commit_releasable_with_policy(
             now,
             idle,
@@ -1735,7 +1825,7 @@ fn sweep_at_inner(
     };
     let count = to_release.len();
     if count == 0 {
-        return (0, 0);
+        return (0, 0, deferred);
     }
     let mut swept_bytes: u64 = to_release
         .iter()
@@ -1755,7 +1845,83 @@ fn sweep_at_inner(
         }
     }
     release_fn(&to_release);
-    (count, swept_bytes)
+    (count, swept_bytes, deferred)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_at_inner(
+    now: Instant,
+    idle: Duration,
+    now_frame: u64,
+    min_idle_frames: u64,
+    over_budget: bool,
+    max_batch: usize,
+    incremental: bool,
+    blocking: bool,
+    deadline: Option<Instant>,
+    is_named: impl FnMut(usize) -> bool,
+    release_fn: impl FnOnce(&[SweptEntry]),
+) -> (usize, u64) {
+    let (count, bytes, _) = sweep_at_inner_detailed(
+        now,
+        idle,
+        now_frame,
+        min_idle_frames,
+        over_budget,
+        max_batch,
+        incremental,
+        blocking,
+        deadline,
+        is_named,
+        release_fn,
+    );
+    (count, bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_bounded_chunks_with(
+    now_fn: impl Fn() -> Instant,
+    idle: Duration,
+    now_frame: u64,
+    min_idle_frames: u64,
+    over_budget: bool,
+    max_batch: usize,
+    deadline: Instant,
+    mut is_named: impl FnMut(usize) -> bool,
+    mut release_fn: impl FnMut(&[SweptEntry]),
+) -> (usize, u64) {
+    let mut total_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut remaining = max_batch;
+    let mut zero_release_deferred_chunks = 0usize;
+    while remaining > 0 && Instant::now() < deadline {
+        let chunk = remaining.min(BOUNDED_PRESSURE_SWEEP_CHUNK);
+        let (count, bytes, deferred) = sweep_at_inner_detailed(
+            now_fn(),
+            idle,
+            now_frame,
+            min_idle_frames,
+            over_budget,
+            chunk,
+            false,
+            false,
+            Some(deadline),
+            &mut is_named,
+            &mut release_fn,
+        );
+        if count == 0 {
+            if deferred > 0 && zero_release_deferred_chunks < MAX_DEFERRED_ONLY_CHUNKS {
+                zero_release_deferred_chunks += 1;
+                continue;
+            }
+            break;
+        }
+        zero_release_deferred_chunks = 0;
+        total_count = total_count.saturating_add(count);
+        total_bytes = total_bytes.saturating_add(bytes);
+        remaining = remaining.saturating_sub(count);
+    }
+    (total_count, total_bytes)
 }
 
 /// Release up to `max_batch` eligible idle view-at resources at `now` with cutoff `idle`.
@@ -1899,32 +2065,17 @@ pub(in crate::hle::d3d12x) fn sweep_under_pressure_bounded(
             release_swept_resources,
         );
     };
-    let mut total_count = 0usize;
-    let mut total_bytes = 0u64;
-    let mut remaining = max_batch;
-    while remaining > 0 && Instant::now() < dl {
-        let chunk = remaining.min(BOUNDED_PRESSURE_SWEEP_CHUNK);
-        let (count, bytes) = sweep_at_inner(
-            Instant::now(),
-            effective_idle,
-            now_frame,
-            HARD_MIN_IDLE_FRAMES,
-            over_budget,
-            chunk,
-            false,
-            false,
-            Some(dl),
-            super::super::super::console_heap::is_named,
-            release_swept_resources,
-        );
-        if count == 0 {
-            break;
-        }
-        total_count = total_count.saturating_add(count);
-        total_bytes = total_bytes.saturating_add(bytes);
-        remaining = remaining.saturating_sub(count);
-    }
-    (total_count, total_bytes)
+    sweep_bounded_chunks_with(
+        Instant::now,
+        effective_idle,
+        now_frame,
+        HARD_MIN_IDLE_FRAMES,
+        over_budget,
+        max_batch,
+        dl,
+        super::super::super::console_heap::is_named,
+        release_swept_resources,
+    )
 }
 
 pub fn sweep_now() -> usize {
@@ -1934,27 +2085,64 @@ pub fn sweep_now() -> usize {
     let hard = super::super::super::vram::hard_reclaim_active();
     let over_local = super::super::super::vram::local_over_budget_active();
     let pressure = hard || over_local;
-    let (idle, max_batch) = effective_periodic_sweep_policy(idle_duration(), pressure);
+    let (idle_len, no_desc_bytes) = {
+        let made = MADE.lock().unwrap();
+        made.as_ref()
+            .map_or((0, 0), |reg| (reg.idle_queue.len(), reg.stats.no_desc_bytes))
+    };
+    let inc_enabled = super::super::super::console_heap::inc_desc_sweep_enabled();
+    let (idle, max_batch, incremental) = effective_periodic_sweep_policy_with_backlog(
+        idle_duration(),
+        pressure,
+        idle_len,
+        no_desc_bytes,
+        inc_enabled,
+    );
     let min_frames = if pressure { HARD_MIN_IDLE_FRAMES } else { PERIODIC_MIN_IDLE_FRAMES };
     let now_frame = super::super::super::present::presents();
-    // Under normal periodic sweeps (under budget), pace reclamation to ceil(idle_len / 4) when
-    // enabled (`UCL_INC_DESC_SWEEP!=0`); under active local/hard over-budget pressure, drain up to
-    // the elevated cap with time-aware frame protection while keeping periodic ticks non-blocking
-    // via `VIEW_AT_SWEEP_LOCK.try_lock()`.
-    let incremental = !pressure && super::super::super::console_heap::inc_desc_sweep_enabled();
-    let (count, bytes) = sweep_at_inner(
-        Instant::now(),
-        idle,
-        now_frame,
-        min_frames,
-        pressure,
-        max_batch,
-        incremental,
-        false,
-        None,
-        super::super::super::console_heap::is_named,
-        release_swept_resources,
-    );
+    // Under normal periodic sweeps (under budget, small backlog), pace reclamation to
+    // ceil(idle_len / 4) when enabled (`UCL_INC_DESC_SWEEP!=0`); under elevated `no descriptor`
+    // backlogs or active local/hard pressure, drain in deadline-bounded chunks up to the elevated
+    // cap while keeping periodic ticks non-blocking via `VIEW_AT_SWEEP_LOCK.try_lock()`.
+    let (count, bytes) = if !incremental && max_batch > SWEEP_BATCH_LIMIT {
+        let dl = Instant::now() + PERIODIC_BACKLOG_DEADLINE;
+        sweep_bounded_chunks_with(
+            Instant::now,
+            idle,
+            now_frame,
+            min_frames,
+            pressure,
+            max_batch,
+            dl,
+            super::super::super::console_heap::is_named,
+            release_swept_resources,
+        )
+    } else {
+        sweep_at_inner(
+            Instant::now(),
+            idle,
+            now_frame,
+            min_frames,
+            pressure,
+            max_batch,
+            incremental,
+            false,
+            None,
+            super::super::super::console_heap::is_named,
+            release_swept_resources,
+        )
+    };
+    if count > 0 {
+        // Non-blocking fence-retired reap + seal so swept view-at resources (including
+        // `CUSTOM(L0)` textures) return VRAM and `live_l0_bytes` promptly without waiting
+        // for a budget refusal or OOM.
+        unsafe {
+            super::super::super::late_release::flush_wait_bounded(
+                Duration::ZERO,
+                Instant::now() + Duration::from_millis(5),
+            );
+        }
+    }
     if pressure && count > 0 {
         super::super::super::vram::record_hard_reclaim(false, 0, count as u64, bytes, 0, 0);
     }
@@ -2477,5 +2665,226 @@ mod pressure_thrash_protection_tests {
             ),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn proactive_backlog_policy_lifts_small_choke_and_scales_under_pressure() {
+        let base = Duration::from_millis(DEFAULT_IDLE_MS);
+        // Steady state: under budget, small backlog -> conservative 128 cap + incremental on.
+        assert_eq!(
+            effective_periodic_sweep_policy_with_backlog(base, false, 100, 16 << 20, true),
+            (base, SWEEP_BATCH_LIMIT, true)
+        );
+        // Under budget with large count backlog -> keeps conservative 5000 ms idle, lifts batch to 512, disables /4 choke.
+        assert_eq!(
+            effective_periodic_sweep_policy_with_backlog(
+                base,
+                false,
+                PROACTIVE_BACKLOG_COUNT,
+                16 << 20,
+                true,
+            ),
+            (base, PERIODIC_HARD_SWEEP_BATCH_LIMIT, false)
+        );
+        // Under budget with large byte backlog -> keeps conservative 5000 ms idle, lifts batch to 512, disables /4 choke.
+        assert_eq!(
+            effective_periodic_sweep_policy_with_backlog(
+                base,
+                false,
+                64,
+                PROACTIVE_BACKLOG_BYTES,
+                true,
+            ),
+            (base, PERIODIC_HARD_SWEEP_BATCH_LIMIT, false)
+        );
+        // Active pressure with moderate backlog -> 1500 ms idle, 512 cap, incremental off.
+        assert_eq!(
+            effective_periodic_sweep_policy_with_backlog(base, true, 200, 100 << 20, true),
+            (
+                Duration::from_millis(PERIODIC_HARD_IDLE_MS),
+                PERIODIC_HARD_SWEEP_BATCH_LIMIT,
+                false,
+            )
+        );
+        // Active pressure with deep backlog (> 512) -> scales to HARD_PRESSURE_SWEEP_BATCH_LIMIT (1024).
+        assert_eq!(
+            effective_periodic_sweep_policy_with_backlog(base, true, 10_046, 585 << 20, true),
+            (
+                Duration::from_millis(PERIODIC_HARD_IDLE_MS),
+                HARD_PRESSURE_SWEEP_BATCH_LIMIT,
+                false,
+            )
+        );
+    }
+
+    #[test]
+    fn over_budget_peek_prioritizes_materialized_bytes_while_protecting_bound_and_pinned() {
+        let mut reg = ViewAtRegistry::default();
+        let t0 = Instant::now();
+        let idle = Duration::from_millis(PERIODIC_HARD_IDLE_MS);
+
+        let make_key = |va: u64, tag: u8| {
+            let mut d = [0u8; 0x38];
+            d[0] = 3;
+            d[0x10] = tag;
+            (va, view_at_key(d))
+        };
+
+        // 10 older 0-byte unmaterialized placeholders at t0.
+        for i in 0..10usize {
+            let k = make_key(0xA100_0000 + (i as u64) * 0x1000, i as u8);
+            let res = 0xA1000 + i;
+            assert_eq!(
+                reg.finish_miss(k, 1, res, BackingKind::Pages, 0, PinFlags::NONE, t0, idle, false),
+                FinishMiss::Inserted(res)
+            );
+            reg.by_key.get_mut(&k).unwrap().last_hit_frame = 10;
+        }
+        // 4 slightly newer materialized (4 MiB) textures at t0 + 100 ms (all eligible at t0 + 2s).
+        for i in 0..4usize {
+            let k = make_key(0xA200_0000 + (i as u64) * 0x1000, i as u8);
+            let res = 0xA2000 + i;
+            assert_eq!(
+                reg.finish_miss(
+                    k,
+                    1,
+                    res,
+                    BackingKind::Committed,
+                    4 << 20,
+                    PinFlags::NONE,
+                    t0 + Duration::from_millis(100 + i as u64),
+                    idle,
+                    false,
+                ),
+                FinishMiss::Inserted(res)
+            );
+            reg.by_key.get_mut(&k).unwrap().last_hit_frame = 10;
+        }
+        // Protected materialized entries: pinned UAV, bound live_descs, named_descs, in_flight, and fresh (< 2 frames).
+        let k_pin = make_key(0xA300_0000, 1);
+        reg.finish_miss(k_pin, 1, 0xA3001, BackingKind::Committed, 8 << 20, PinFlags::UAV, t0, idle, false);
+        let k_live = make_key(0xA300_1000, 2);
+        reg.finish_miss(k_live, 1, 0xA3002, BackingKind::Committed, 8 << 20, PinFlags::NONE, t0, idle, false);
+        reg.adjust_descs(&[(0xA3002, 1)]);
+        let k_named = make_key(0xA300_2000, 3);
+        reg.finish_miss(k_named, 1, 0xA3003, BackingKind::Committed, 8 << 20, PinFlags::NONE, t0, idle, false);
+        reg.adjust_named_descs(&[(0xA3003, 1)], t0);
+        let k_flight = make_key(0xA300_3000, 4);
+        reg.finish_miss(k_flight, 1, 0xA3004, BackingKind::Committed, 8 << 20, PinFlags::NONE, t0, idle, true);
+        let k_fresh = make_key(0xA300_4000, 5);
+        reg.finish_miss(k_fresh, 1, 0xA3005, BackingKind::Committed, 8 << 20, PinFlags::NONE, t0, idle, false);
+        reg.by_key.get_mut(&k_fresh).unwrap().last_hit_frame = 11; // only 1 frame old at frame 12
+
+        let now = t0 + Duration::from_secs(2);
+        // Under-budget (`over_budget = false`) at frame 40 keeps pure oldest-first (placeholders first).
+        let under = reg.peek_releasable_with_policy(now, idle, 40, HARD_MIN_IDLE_FRAMES, false, 4);
+        assert_eq!(
+            under.iter().map(|&(r, _)| r).collect::<Vec<_>>(),
+            vec![0xA1000, 0xA1001, 0xA1002, 0xA1003],
+        );
+
+        // Over-budget (`over_budget = true`) at frame 12 (2 frames idle, 2000 ms): selects the 4
+        // materialized textures first (oldest-first) and pads remaining 2 slots with oldest
+        // placeholders, while strictly skipping pinned/live/named/in-flight/fresh (< 2 frames).
+        let over = reg.peek_releasable_with_policy(now, idle, 12, HARD_MIN_IDLE_FRAMES, true, 6);
+        assert_eq!(
+            over.iter().map(|&(r, _)| r).collect::<Vec<_>>(),
+            vec![0xA2000, 0xA2001, 0xA2002, 0xA2003, 0xA1000, 0xA1001],
+        );
+        for protected in [0xA3001usize, 0xA3002, 0xA3003, 0xA3004, 0xA3005] {
+            assert!(
+                !over.iter().any(|&(r, _)| r == protected),
+                "protected entry {protected:#x} must never be selected under pressure"
+            );
+        }
+        reg.assert_invariants();
+    }
+
+    #[test]
+    fn bounded_chunks_continue_past_still_named_cluster() {
+        struct Cleanup(Vec<usize>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for &r in &self.0 {
+                    test_remove_synthetic(r);
+                }
+                crate::hle::d3d12x::vram::set_srv_tracking_for_test(false);
+            }
+        }
+
+        let _vram_lock = crate::hle::d3d12x::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _va_guard = TestViewAtGuard::enable(1500, false);
+        crate::hle::d3d12x::vram::set_srv_tracking_for_test(true);
+        test_reset_registry();
+
+        // Insert a full chunk of older `still_named` entries followed by 6 unnamed releasable entries.
+        let mut all_ids = Vec::new();
+        let named_base = 0x7910_0000usize;
+        let free_base = 0x7920_0000usize;
+        let t0 = Instant::now();
+        {
+            let mut made = MADE.lock().unwrap();
+            let reg = made.get_or_insert_with(ViewAtRegistry::default);
+            for i in 0..BOUNDED_PRESSURE_SWEEP_CHUNK {
+                let res = named_base + i;
+                all_ids.push(res);
+                let mut d = [0u8; 0x38];
+                d[0] = 3;
+                d[0x10..0x18].copy_from_slice(&(res as u64).to_le_bytes());
+                let _ = reg.finish_miss(
+                    (res as u64, d),
+                    1,
+                    res,
+                    BackingKind::Committed,
+                    64 << 10,
+                    PinFlags::NONE,
+                    t0,
+                    Duration::from_millis(1500),
+                    false,
+                );
+            }
+            for i in 0..6usize {
+                let res = free_base + i;
+                all_ids.push(res);
+                let mut d = [0u8; 0x38];
+                d[0] = 3;
+                d[0x10..0x18].copy_from_slice(&(res as u64).to_le_bytes());
+                let _ = reg.finish_miss(
+                    (res as u64, d),
+                    1,
+                    res,
+                    BackingKind::Committed,
+                    1 << 20,
+                    PinFlags::NONE,
+                    t0 + Duration::from_millis(10 + i as u64),
+                    Duration::from_millis(1500),
+                    false,
+                );
+            }
+        }
+        let _cleanup = Cleanup(all_ids);
+
+        let now = t0 + Duration::from_secs(60);
+        let dl = Instant::now() + Duration::from_secs(2);
+        let mut released = Vec::new();
+        let (count, bytes) = sweep_bounded_chunks_with(
+            || now,
+            Duration::from_millis(1500),
+            0,
+            0,
+            true,
+            BOUNDED_PRESSURE_SWEEP_CHUNK * 2,
+            dl,
+            |res| res >= named_base && res < named_base + BOUNDED_PRESSURE_SWEEP_CHUNK,
+            |entries| released.extend(entries.iter().map(|e| e.res)),
+        );
+        assert_eq!(count, 6, "bounded sweep must continue past a deferred still_named chunk");
+        assert_eq!(bytes, 6 << 20);
+        assert_eq!(
+            released,
+            (0..6).map(|i| free_base + i).collect::<Vec<_>>(),
+            "only unnamed entries may be released; still_named entries stay deferred"
+        );
+        test_assert_registry_invariants();
     }
 }
