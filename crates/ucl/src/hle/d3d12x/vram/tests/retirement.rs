@@ -1964,6 +1964,10 @@ fn soft_budget_reclaim_telemetry_separates_soft_suppressed_from_oom_recovery() {
 
     // Verify external wrapper returns false on null device, true on first pass for the real
     // device raw pointer, and false when immediately suppressed on the same device.
+    // Pre-flush any pooled reserved resources or empty pools left on the shared singleton CI
+    // device by earlier tests so the first soft reclaim does not seal a pool heap and bump
+    // `RETIRED_HEAPS_EPOCH` (which intentionally permits an immediate follow-up retry).
+    unsafe { reclaim_under_pressure(&dev, dev.as_raw() as usize) };
     let _ = drain_empty_pools_for_test(dev.as_raw() as usize);
     reset_soft_budget_reclaim_gate_for_test(dev.as_raw() as usize);
     assert!(!unsafe { reclaim_for_soft_budget_refusal_for(std::ptr::null_mut(), 4 << 20) });
