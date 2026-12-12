@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn sparse_cpu_defaults_only_on_ps5_and_respects_explicit_settings() {
+    assert!(lazy::sparse_cpu_policy(None, true));
+    assert!(!lazy::sparse_cpu_policy(None, false));
+    for ps5 in [false, true] {
+        assert!(lazy::sparse_cpu_policy(Some(" 1 "), ps5));
+        for value in ["0", " off ", "", "invalid"] {
+            assert!(!lazy::sparse_cpu_policy(Some(value), ps5));
+        }
+    }
+}
+
+#[test]
+fn sparse_cpu_default_commits_only_touched_pages_on_ps5() {
+    let _lazy_lock = lazy_sparse_test_guard();
+    unsafe {
+        if crate::gpu::uma::get().is_none_or(|u| !u.has_sparse()) {
+            return crate::gpu::recomp::runner::skip_test("no sparse windows");
+        }
+        const PAGES: usize = 256;
+        const P: usize = PHYS_PAGE;
+        for ps5 in [false, true] {
+            lazy::set_sparse_cpu_for_tests(Some(lazy::sparse_cpu_policy(None, ps5)));
+            let block = crate::hle::d3d12x::sparse::alloc_lazy(PAGES * P, P);
+            lazy::set_sparse_cpu_for_tests(None);
+            let (base, len) = block.expect("sparse block");
+            let committed = || (0..PAGES).filter(|i| committed_page(base + i * P)).count();
+            let initial = committed();
+            for i in (0..PAGES).step_by(4) {
+                let ptr = (base + i * P) as *mut u32;
+                assert_eq!(std::ptr::read_volatile(ptr), 0);
+                std::ptr::write_volatile(ptr, 42);
+            }
+            let touched = committed();
+            assert!(crate::hle::d3d12x::sparse::free(base));
+            assert!(!lazy::sparse_any(base, len));
+            eprintln!("sparse CPU ps5={ps5}: {initial} -> {touched} committed pages of {PAGES}");
+            assert_eq!(initial, if ps5 { 0 } else { PAGES });
+            assert_eq!(touched, if ps5 { PAGES / 4 } else { PAGES });
+        }
+    }
+}
+
 /// The title's graphics memory in the sparse windows, committed on first use
 /// (`UCL_SPARSE_LAZY_CPU`): to the title it is committed read-write memory – queried,
 /// protected read-write, read, written by a kernel call – while only what it uses is.

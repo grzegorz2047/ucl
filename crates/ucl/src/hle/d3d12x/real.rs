@@ -477,6 +477,9 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         crate::gpu::nv_shader_heap::start(vendor, warp);
         // Read-only startup log of the active NVIDIA DRS shader-heap quota (0x001ABC0F).
         crate::gpu::nv_drs::log_shader_heap_quota_once(vendor, warp);
+        crate::hle::kernelx::lazy::init_sparse_cpu(
+            !warp && crate::util::under_wine() && super::vram::adapter_is_ps5(&name),
+        );
         let raw = device.into_raw(); // one reference kept for the process lifetime
         adopt(raw, Kind::Device);
         DEVICE.store(raw as usize, Ordering::Release);

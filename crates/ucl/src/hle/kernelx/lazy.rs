@@ -118,10 +118,33 @@ fn install() {
     });
 }
 
-/// `UCL_SPARSE_LAZY_CPU=1` (read once): the CPU copy of the sparse windows' title memory is
-/// committed on first use (`d3d12x::sparse::alloc_lazy`). On the PS5 most of it is never written
-/// by the CPU (render targets, GPU-written buffers): committed up front it took half a gigabyte
-/// of direct memory a retail game ran out of.
+static SPARSE_CPU: OnceLock<bool> = OnceLock::new();
+
+fn sparse_cpu_setting() -> Option<&'static str> {
+    static SETTING: OnceLock<Option<String>> = OnceLock::new();
+    SETTING.get_or_init(|| std::env::var("UCL_SPARSE_LAZY_CPU").ok()).as_deref()
+}
+
+/// Keep the existing explicit switch on every host. Only an absent setting follows the adapter.
+pub(super) fn sparse_cpu_policy(setting: Option<&str>, ps5: bool) -> bool {
+    setting.map_or(ps5, |v| v.trim() == "1")
+}
+
+/// Latch before publishing the device and running the title. On PS5 the unused CPU copy of
+/// GPU-written sparse pages competes with the GPU for the same direct memory.
+pub(crate) fn init_sparse_cpu(ps5: bool) {
+    SPARSE_CPU.get_or_init(|| {
+        let setting = sparse_cpu_setting();
+        let on = sparse_cpu_policy(setting, ps5);
+        if ps5 && setting.is_none() {
+            crate::xlog_info!("kernelx::lazy: sparse CPU pages committed on first use (PS5 default, UCL_SPARSE_LAZY_CPU=0 disables)");
+        } else if on {
+            crate::xlog_info!("kernelx::lazy: the sparse windows' title memory is committed on first use (UCL_SPARSE_LAZY_CPU=1)");
+        }
+        on
+    });
+}
+
 pub(crate) fn sparse_cpu_enabled() -> bool {
     #[cfg(test)]
     match SPARSE_CPU_FOR_TESTS.with(|c| c.get()) {
@@ -129,14 +152,8 @@ pub(crate) fn sparse_cpu_enabled() -> bool {
         2 => return false,
         _ => {}
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("UCL_SPARSE_LAZY_CPU").is_ok_and(|v| v.trim() == "1");
-        if on {
-            crate::xlog_info!("kernelx::lazy: the sparse windows' title memory is committed on first use (UCL_SPARSE_LAZY_CPU=1)");
-        }
-        on
-    })
+    // A pre-device query must not latch the non-PS5 default before adapter selection.
+    SPARSE_CPU.get().copied().unwrap_or_else(|| sparse_cpu_policy(sparse_cpu_setting(), false))
 }
 
 #[cfg(test)]
