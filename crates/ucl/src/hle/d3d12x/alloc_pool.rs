@@ -414,10 +414,11 @@ const DEFAULT_KEEP_IDLE_PER_TYPE: usize = 8;
 const HARD_KEEP_IDLE_PER_TYPE: usize = 4;
 /// Minimum idle age before releasing excess put-aside allocators under hard VRAM pressure.
 const HARD_IDLE_AGE: std::time::Duration = std::time::Duration::from_secs(2);
-/// Minimum interval between routine (non-pressure) global aside trims.
-const NORMAL_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Minimum interval between routine (non-pressure) global aside trims (1.5 s so a 2 s background
+/// sampler never skips alternate ticks due to timer jitter).
+const NORMAL_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Upper bound on native `ID3D12CommandAllocator::Release` calls per trim pass.
-const MAX_TRIM_PER_PASS: usize = 16;
+const MAX_TRIM_PER_PASS: usize = 64;
 
 /// Opt-out parser for `UCL_ALLOC_POOL_RECLAIM` (default ON).
 ///
@@ -948,6 +949,12 @@ struct ResubmitWaitReport {
     late: usize,
 }
 
+fn stamp_idle_if_unused(backing: &mut Backing) {
+    if backing.users.is_empty() && backing.submit_pins == 0 {
+        backing.idle_since.get_or_insert_with(std::time::Instant::now);
+    }
+}
+
 fn release_submit_pins(s: &mut State, entries: &[SubmitEntry]) {
     for entry in entries {
         let key = (entry.list, entry.lifetime);
@@ -959,6 +966,7 @@ fn release_submit_pins(s: &mut State, entries: &[SubmitEntry]) {
         }
         if let Some(backing) = entry.backing.and_then(|b| s.backings.get_mut(&b)) {
             backing.submit_pins = backing.submit_pins.saturating_sub(1);
+            stamp_idle_if_unused(backing);
         }
     }
 }
@@ -971,6 +979,7 @@ fn record_submit(s: &mut State, entries: &[SubmitEntry], queue: usize, fence: &I
             backing_mark_writes += 1;
             let backing = backing_mut(s, backing);
             backing.already_reset = false;
+            backing.idle_since = None;
             if let Some((old, _)) = backing.marks.insert(queue, (fence.clone(), value)) {
                 replaced.push(old);
             }
@@ -1025,7 +1034,9 @@ pub(super) fn begin_submit(lists: &[*mut c_void]) -> Option<BeginSubmit> {
     for entry in &entries {
         *s.submit_pins.entry((entry.list, entry.lifetime)).or_default() += 1;
         if let Some(backing) = entry.backing {
-            s.backings.get_mut(&backing).unwrap().submit_pins += 1;
+            let b = s.backings.get_mut(&backing).unwrap();
+            b.submit_pins += 1;
+            b.idle_since = None;
         }
     }
     Some(BeginSubmit { entries })
@@ -1634,6 +1645,7 @@ fn move_list(s: &mut State, list: usize, backing: usize) {
         if old != backing {
             if let Some(b) = s.backings.get_mut(&old) {
                 b.users.remove(&list);
+                stamp_idle_if_unused(b);
             }
         }
     }
@@ -1657,6 +1669,7 @@ fn retire_recording_in(s: &mut State, list: usize) {
     if let Some(backing) = s.of_list.remove(&list) {
         if let Some(backing) = s.backings.get_mut(&backing) {
             backing.users.remove(&list);
+            stamp_idle_if_unused(backing);
         }
     }
 }
@@ -1674,6 +1687,7 @@ pub(super) fn forget_list(list: usize) {
     if let Some(backing) = s.of_list.remove(&list) {
         if let Some(b) = s.backings.get_mut(&backing) {
             b.users.remove(&list);
+            stamp_idle_if_unused(b);
         }
     }
     drop(g);
@@ -2644,6 +2658,7 @@ fn unpin_users_in(s: &mut State, alloc: usize) {
             for l in std::mem::take(&mut b.users) {
                 s.of_list.remove(&l);
             }
+            stamp_idle_if_unused(b);
         }
     }
 }
@@ -2823,16 +2838,47 @@ fn commit_idle_resets(
     valid
 }
 
-/// Free spares owned by another title allocator of the same type. The backing snapshot lets the
-/// caller ask the driver fences outside STATE, then reject a candidate whose use changed meanwhile.
+/// Free spares owned by another title allocator of the same type, ordered most-recently-idle first
+/// so borrowing reuses the warmest working set and lets older excess spares age out for trim.
+/// The backing snapshot lets the caller ask the driver fences outside STATE, then reject a
+/// candidate whose use changed meanwhile.
 fn shared_aside_probes(s: &State, alloc: usize, ty: i32) -> Vec<(usize, usize, Option<BackingProbe>)> {
-    s.aside.iter().filter(|(owner, _)| {
-        **owner != alloc && s.types.get(owner) == Some(&ty) && !s.resetting.contains_key(owner)
-    }).flat_map(|(&owner, aside)| {
-        aside.iter().copied().filter(move |&raw| raw != owner).map(move |raw| {
-            (owner, raw, s.backings.get(&raw).map(|backing| BackingProbe::new(raw, backing)))
+    let mut entries: Vec<(Option<std::time::Instant>, usize, usize, Option<BackingProbe>)> = s
+        .aside
+        .iter()
+        .filter(|(owner, _)| {
+            **owner != alloc && s.types.get(owner) == Some(&ty) && !s.resetting.contains_key(owner)
         })
-    }).collect()
+        .flat_map(|(&owner, aside)| {
+            aside.iter().rev().copied().filter(move |&raw| raw != owner).map(move |raw| {
+                let backing = s.backings.get(&raw);
+                let idle_since = backing.and_then(|b| b.idle_since);
+                (idle_since, owner, raw, backing.map(|b| BackingProbe::new(raw, b)))
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| match (a.0, b.0) {
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(ta), Some(tb)) => tb.cmp(&ta),
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    entries.into_iter().map(|(_, owner, raw, probe)| (owner, raw, probe)).collect()
+}
+
+/// Pick a free aside candidate for title allocator `alloc` without FIFO-carousel starvation:
+/// 1. Prefer the title's own allocator (`raw == alloc`) when free so pool-created spares move
+///    into `aside` (where they can be trimmed) and future resets hit the `current == alloc` fast
+///    path.
+/// 2. Otherwise pick LIFO / MRU from the back of `aside` (where `commit_reset` pushes displaced
+///    backings) so the active working set stays small while older excess spares age out untouched.
+fn pick_aside_candidate(s: &State, alloc: usize, free: &HashSet<usize>) -> Option<usize> {
+    let values = s.aside.get(&alloc)?;
+    let is_free = |raw: &usize| !s.backings.contains_key(raw) || free.contains(raw);
+    if values.iter().any(|raw| *raw == alloc && is_free(raw)) {
+        return Some(alloc);
+    }
+    values.iter().rev().copied().find(|raw| is_free(raw))
 }
 
 /// Transfer one still-free shared spare into `alloc`'s namespace. A donor with a reset in progress
@@ -2908,7 +2954,10 @@ pub unsafe fn title_reset(alloc: *mut c_void) -> Option<HRESULT> {
         if !s.backings.contains_key(&current) || free.contains(&current) {
             if current == a {
                 let retired = s.backings.get_mut(&current)
-                    .map(|backing| backing.marks.drain().map(|(_, (fence, _))| fence).collect::<Vec<_>>())
+                    .map(|backing| {
+                        backing.idle_since = None;
+                        backing.marks.drain().map(|(_, (fence, _))| fence).collect::<Vec<_>>()
+                    })
                     .unwrap_or_default();
                 drop(g);
                 drop(retired);
@@ -2923,7 +2972,7 @@ pub unsafe fn title_reset(alloc: *mut c_void) -> Option<HRESULT> {
             break ResetClaim { alloc: a, current, token, mine, probes, work: ResetWork::Reset { owner, swap: false, needed } };
         }
         let Some(&ty) = s.types.get(&a) else { return Some(crate::util::E_FAIL) };
-        if let Some(candidate) = s.aside.get(&a).and_then(|values| values.iter().copied().find(|raw| !s.backings.contains_key(raw) || free.contains(raw))) {
+        if let Some(candidate) = pick_aside_candidate(s, a, &free) {
             let raw = candidate as *mut c_void;
             let Some(owner) = ID3D12CommandAllocator::from_raw_borrowed(&raw).cloned() else { return Some(crate::util::E_FAIL) };
             let token = reserve_reset(s, a).unwrap();
@@ -3035,6 +3084,9 @@ fn commit_reset(
         return true;
     }
     s.aside.entry(alloc).or_default().push(current);
+    if let Some(old_backing) = s.backings.get_mut(&current) {
+        stamp_idle_if_unused(old_backing);
+    }
     s.cur.insert(alloc, candidate);
     if created { s.made += 1; }
     s.swaps += 1;

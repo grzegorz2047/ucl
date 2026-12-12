@@ -3088,3 +3088,144 @@ fn resubmit_check_pins_session_identities_even_when_revalidation_returns_pending
         MockResubmitFence::destroy(newer_raw);
     }
 }
+
+#[test]
+fn eager_idle_since_stamped_on_unused_and_cleared_on_reuse() {
+    let mut s = State::default();
+    let owner = 0x7ffe_a100usize;
+    let spare_a = 0x7ffe_a101usize;
+    let spare_b = 0x7ffe_a102usize;
+    let list_1 = 0x7ffe_a201usize;
+    let list_2 = 0x7ffe_a202usize;
+
+    // Recording on `spare_a` leaves `idle_since == None`.
+    move_list(&mut s, list_1, spare_a);
+    move_list(&mut s, list_2, spare_a);
+    assert_eq!(s.backings[&spare_a].idle_since, None);
+
+    // Moving only one of two users leaves `spare_a` still busy (`idle_since == None`).
+    move_list(&mut s, list_1, spare_b);
+    assert_eq!(s.backings[&spare_a].idle_since, None);
+    assert_eq!(s.backings[&spare_b].idle_since, None);
+
+    // Moving the last user off `spare_a` eagerly stamps `idle_since = Some(...)`.
+    move_list(&mut s, list_2, spare_b);
+    let first_stamp = s.backings[&spare_a].idle_since;
+    assert!(first_stamp.is_some(), "draining last user via move_list must eagerly stamp idle_since");
+
+    // Reusing `spare_a` clears `idle_since` immediately.
+    move_list(&mut s, list_2, spare_a);
+    assert_eq!(s.backings[&spare_a].idle_since, None, "reusing backing via move_list must clear idle_since");
+
+    // A backing with active `submit_pins` must NOT be stamped idle when its last user retires,
+    // and MUST be stamped once `release_submit_pins` drops `submit_pins` to 0.
+    s.list_lifetimes.insert(list_2, 1);
+    s.submit_pins.insert((list_2, 1), 1);
+    s.backings.get_mut(&spare_a).unwrap().submit_pins = 1;
+    retire_recording_in(&mut s, list_2);
+    assert!(s.backings[&spare_a].users.is_empty());
+    assert_eq!(s.backings[&spare_a].idle_since, None, "submit_pins > 0 must prevent idle_since stamping");
+
+    release_submit_pins(&mut s, &[SubmitEntry { list: list_2, backing: Some(spare_a), recording: 1, lifetime: 1 }]);
+    assert_eq!(s.backings[&spare_a].submit_pins, 0);
+    assert!(
+        s.backings[&spare_a].idle_since.is_some(),
+        "releasing last submit_pin on userless backing must eagerly stamp idle_since"
+    );
+
+    // `commit_reset` clears `idle_since` on the promoted candidate and stamps the displaced current
+    // backing if unused.
+    s.types.insert(owner, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    s.cur.insert(owner, spare_b);
+    s.aside.insert(owner, vec![spare_a]);
+    unpin_users_in(&mut s, owner);
+    assert!(s.backings[&spare_b].idle_since.is_some(), "unpin_users_in must eagerly stamp idle_since");
+    s.backings.get_mut(&spare_b).unwrap().idle_since = None; // simulate freshly cleared before swap
+    let (mine, probes) = namespace_probes(&s, owner);
+    let token = reserve_reset(&mut s, owner).unwrap();
+    let mut retired = Vec::new();
+    assert!(commit_reset(&mut s, owner, spare_b, spare_a, token, &mine, &probes, true, false, &mut retired));
+    assert_eq!(s.backings[&spare_a].idle_since, None, "promoted candidate must clear idle_since");
+    assert!(
+        s.backings[&spare_b].idle_since.is_some(),
+        "displaced unused current backing pushed to aside must eagerly stamp idle_since"
+    );
+}
+
+#[test]
+fn aside_selection_prefers_own_and_mru_to_avoid_fifo_carousel_starvation() {
+    use std::time::{Duration, Instant};
+
+    let mut s = State::default();
+    let owner = 0x7ffe_b100usize;
+    let donor = 0x7ffe_b200usize;
+    let old_spare = 0x7ffe_b101usize;
+    let mid_spare = 0x7ffe_b102usize;
+    let new_spare = 0x7ffe_b103usize;
+    let donor_old = 0x7ffe_b201usize;
+    let donor_new = 0x7ffe_b202usize;
+
+    s.types.insert(owner, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    s.types.insert(donor, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    s.cur.insert(owner, 0x7ffe_b1ff);
+    s.aside.insert(owner, vec![old_spare, mid_spare, new_spare]);
+    for raw in [old_spare, mid_spare, new_spare, owner, donor_old, donor_new] {
+        backing_mut(&mut s, raw);
+    }
+
+    let free_all: HashSet<usize> = [old_spare, mid_spare, new_spare, owner].into_iter().collect();
+    // Without `owner` in aside, MRU (back of `aside`) is chosen so `old_spare` stays untouched.
+    assert_eq!(pick_aside_candidate(&s, owner, &free_all), Some(new_spare));
+
+    // When `owner` (the title's own allocator) is free in `aside`, prefer it first so pool-created
+    // spares move into `aside` and become trimmable.
+    s.aside.get_mut(&owner).unwrap().insert(0, owner);
+    assert_eq!(pick_aside_candidate(&s, owner, &free_all), Some(owner));
+
+    // Shared spares across allocators of the same type are also ordered newest-idle first so older
+    // excess spares age out cleanly instead of rotating FIFO.
+    let now = Instant::now();
+    s.backings.get_mut(&donor_old).unwrap().idle_since = Some(now - Duration::from_secs(30));
+    s.backings.get_mut(&donor_new).unwrap().idle_since = Some(now - Duration::from_secs(1));
+    s.aside.insert(donor, vec![donor_old, donor_new]);
+    let shared = shared_aside_probes(&s, owner, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    let shared_raws: Vec<usize> = shared.iter().map(|(_, raw, _)| *raw).collect();
+    assert_eq!(shared_raws, vec![donor_new, donor_old], "shared spares must prefer newest-idle first");
+}
+
+#[test]
+fn max_trim_per_pass_64_drains_large_backlog_safely() {
+    use std::time::{Duration, Instant};
+
+    assert_eq!(MAX_TRIM_PER_PASS, 64, "MAX_TRIM_PER_PASS must be 64 to drain large backlogs promptly");
+    let mut s = State::default();
+    let owner = 0x7ffe_c000usize;
+    let cur = 0x7ffe_c001usize;
+    s.types.insert(owner, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    s.cur.insert(owner, cur);
+
+    let now = Instant::now();
+    let mut aside_list = vec![owner];
+    for i in 0..100usize {
+        let raw = 0x7ffe_c100 + i;
+        aside_list.push(raw);
+        let b = backing_mut(&mut s, raw);
+        // Distinct timestamps so oldest-first selection order is deterministic.
+        b.idle_since = Some(now - Duration::from_secs(120 - i as u64));
+    }
+    s.aside.insert(owner, aside_list);
+
+    // First pass with `keep_per_type = 4` drains 64 oldest excess spares (leaving 36 + owner).
+    let probes_1 = collect_trim_probes_in(&s);
+    assert_eq!(probes_1.len(), 100);
+    let d1 = detach_trimmed_aside_in(&mut s, &probes_1, now, 4, Duration::from_secs(15), MAX_TRIM_PER_PASS);
+    assert_eq!(d1.len(), 64, "first pass must release MAX_TRIM_PER_PASS=64 excess spares");
+    assert_eq!(s.aside[&owner].len(), 1 + 36, "title owner + 36 remaining spares after first pass");
+
+    // Second pass drains the remaining 32 excess spares down to the warm keep ring (4 spares + owner).
+    let probes_2 = collect_trim_probes_in(&s);
+    let d2 = detach_trimmed_aside_in(&mut s, &probes_2, now, 4, Duration::from_secs(15), MAX_TRIM_PER_PASS);
+    assert_eq!(d2.len(), 32, "second pass must drain remaining 32 excess spares down to keep=4");
+    assert_eq!(s.aside[&owner].len(), 1 + 4, "title owner + 4 kept warm spares");
+    assert!(s.aside[&owner].contains(&owner), "title's own allocator must never be trimmed");
+}

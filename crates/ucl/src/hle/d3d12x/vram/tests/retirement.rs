@@ -1810,3 +1810,155 @@ fn held_unmap_completions_empty_fast_path_skips_pages_lock() {
         assert!(completions.is_empty());
     }
 }
+
+#[test]
+fn soft_budget_reclaim_gate_backoff_epochs_concurrency_and_scope_isolation() {
+    use crate::hle::d3d12x::vram::local_budget::{
+        soft_reclaim_scope_for_sample, BudgetConfig, HostMemoryAvail, MemorySample,
+    };
+    use std::time::{Duration, Instant};
+
+    const MB: u64 = 1 << 20;
+
+    // 1. Exponential zero-yield cooldown on local-only vs capped 2 s cooldown on non-local pressure.
+    assert_eq!(soft_budget_reclaim_cooldown(0, false), SOFT_RECLAIM_BURST_GUARD);
+    assert_eq!(soft_budget_reclaim_cooldown(1, false), Duration::from_secs(2));
+    assert_eq!(soft_budget_reclaim_cooldown(2, false), Duration::from_secs(4));
+    assert_eq!(soft_budget_reclaim_cooldown(3, false), Duration::from_secs(8));
+    assert_eq!(soft_budget_reclaim_cooldown(4, false), Duration::from_secs(15));
+    assert_eq!(soft_budget_reclaim_cooldown(4, true), SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN);
+
+    // 2. Gate progression: burst suppression, in_flight concurrency guard, cancel on unwind,
+    //    cooldown expiry advancing streak, and immediate reset on any progress epoch.
+    let mut gate = SoftBudgetReclaimGate::new();
+    let t0 = Instant::now();
+    let mut epochs = SoftReclaimEpochs { reclaim_open: 1, backoff_reset: 1, retired_heaps: 1 };
+
+    assert!(gate.try_begin(t0, epochs, false).is_ok());
+    // Concurrent caller while in_flight is suppressed immediately.
+    assert!(gate.try_begin(t0, epochs, false).is_err());
+    // Unwind cancel releases `in_flight` cleanly without advancing streak.
+    gate.cancel();
+    assert_eq!(gate.zero_yield_streak(), 0);
+
+    // First zero-yield pass -> streak = 1 (2 s cooldown).
+    assert!(gate.try_begin(t0, epochs, false).is_ok());
+    gate.finish(t0, 0, 4 * MB, epochs);
+    assert_eq!(gate.zero_yield_streak(), 1);
+    assert!(gate.try_begin(t0 + Duration::from_millis(1999), epochs, false).is_err());
+
+    // After 2 s cooldown, second zero-yield pass -> streak = 2 (4 s cooldown).
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(gate.try_begin(t1, epochs, false).is_ok());
+    gate.finish(t1, 0, 4 * MB, epochs);
+    assert_eq!(gate.zero_yield_streak(), 2);
+    assert!(gate.try_begin(t1 + Duration::from_secs(3), epochs, false).is_err());
+
+    // Advancing `reclaim_open` or `backoff_reset` or `retired_heaps` immediately resets streak!
+    epochs.reclaim_open += 1;
+    let t2 = t1 + Duration::from_millis(50);
+    assert!(gate.try_begin(t2, epochs, false).is_ok(), "reclaim_open epoch must reset backoff");
+    assert_eq!(gate.zero_yield_streak(), 0);
+    gate.finish(t2, 0, 4 * MB, epochs);
+    assert_eq!(gate.zero_yield_streak(), 1);
+
+    epochs.backoff_reset += 1;
+    assert!(gate.try_begin(t2 + Duration::from_millis(10), epochs, false).is_ok(), "backoff_reset epoch must reset backoff");
+    gate.finish(t2 + Duration::from_millis(10), 0, 4 * MB, epochs);
+    assert_eq!(gate.zero_yield_streak(), 1);
+
+    // Real retirement finishing DURING a reclaim pass leaves `last_run = None` and `streak = 0`.
+    let t3 = t2 + Duration::from_secs(3);
+    assert!(gate.try_begin(t3, epochs, false).is_ok());
+    let epochs_after = SoftReclaimEpochs { retired_heaps: epochs.retired_heaps + 1, ..epochs };
+    gate.finish(t3, 0, 4 * MB, epochs_after);
+    assert_eq!(gate.zero_yield_streak(), 0);
+    assert!(
+        gate.try_begin(t3, epochs_after, false).is_ok(),
+        "progress epoch advancing during reclaim must allow immediate retry"
+    );
+    gate.finish(t3, 16 * MB, 4 * MB, epochs_after);
+    assert_eq!(gate.zero_yield_streak(), 0);
+    // Even after a good-yield pass, the 250 ms burst guard suppresses immediate same-frame storms.
+    assert!(gate.try_begin(t3 + Duration::from_millis(100), epochs_after, false).is_err());
+    assert!(gate.try_begin(t3 + SOFT_RECLAIM_BURST_GUARD, epochs_after, false).is_ok());
+    gate.cancel();
+
+    // 3. Soft reclaim scope uses actual segment budgets & host RAM/commit floors (never conflating
+    //    `L0 cap` withholding with combined OS total pressure): when local is over OS budget
+    //    (5285 / 5226 MB) while non-local has 2.59 GB free (4806 / 7395 MB) and host RAM is 498 MB
+    //    (>= 384 MB floor) with 9 GB commit, scope MUST stay `local-only` (`<= 45 ms`).
+    let cfg = BudgetConfig {
+        local_bytes: None,
+        local_os_margin_bytes: Some(192 * MB),
+        total_headroom_bytes: Some(512 * MB),
+    };
+    let sample_local_only = MemorySample {
+        local_usage: 5285 * MB,
+        local_os_budget: 5226 * MB,
+        non_local_usage: 4806 * MB,
+        non_local_os_budget: 7395 * MB,
+    };
+    let host_498 = Some(HostMemoryAvail { avail_phys: 498 * MB, avail_commit: 9000 * MB });
+    assert_eq!(
+        soft_reclaim_scope_for_sample(false, Some(sample_local_only), 0, 4 * MB, cfg, host_498, false, false),
+        ReclaimScope { local: true, non_local: false, host_ram: false },
+        "local-over-budget with 2.59 GB free non-local and 498 MB host RAM must stay local-only"
+    );
+    // Dropping host physical RAM below 384 MB floor enables `host_ram` trim.
+    let host_350 = Some(HostMemoryAvail { avail_phys: 350 * MB, avail_commit: 9000 * MB });
+    assert_eq!(
+        soft_reclaim_scope_for_sample(false, Some(sample_local_only), 0, 4 * MB, cfg, host_350, false, false),
+        ReclaimScope { local: true, non_local: false, host_ram: true }
+    );
+    // Combined OS residency tight or non-local headroom < 512 MB enables `non_local` trim.
+    let sample_total_tight = MemorySample { non_local_usage: 6950 * MB, ..sample_local_only };
+    assert_eq!(
+        soft_reclaim_scope_for_sample(false, Some(sample_total_tight), 0, 4 * MB, cfg, host_498, false, false),
+        ReclaimScope { local: true, non_local: true, host_ram: false }
+    );
+    // Distinct cause labels for telemetry logs.
+    assert_eq!(ReclaimCause::Oom.label(), "oom");
+    assert_eq!(ReclaimCause::SoftBudget.label(), "soft-budget");
+    assert_eq!(ReclaimCause::Worker.label(), "worker");
+    assert_eq!(ReclaimCause::OsTrim.label(), "os-trim");
+}
+
+#[test]
+fn soft_budget_reclaim_telemetry_separates_soft_suppressed_from_oom_recovery() {
+    let Ok(dev) = crate::gpu::agility::create_device(
+        None,
+        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+    ) else {
+        return crate::gpu::recomp::runner::skip_test("no GPU");
+    };
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _global = crate::hle::d3d12x::vram::local_budget::test_global_lock();
+    // Use an isolated synthetic device key so parallel/prior tests do not share a gate entry.
+    let dev_key = 0x7ffe_d312_50f7usize;
+    let (oom0, soft0, sup0) = soft_budget_reclaim_stats();
+
+    let first = unsafe { reclaim_for_soft_budget_refusal(&dev, dev_key, 4 << 20) };
+    assert_eq!(first, SoftReclaimOutcome::Ran { freed_bytes: 0 });
+    let second = unsafe { reclaim_for_soft_budget_refusal(&dev, dev_key, 4 << 20) };
+    assert_eq!(second, SoftReclaimOutcome::Suppressed);
+
+    let (oom1, soft1, sup1) = soft_budget_reclaim_stats();
+    assert_eq!(oom1, oom0, "soft-budget reclaim must NOT increment OOM counter");
+    assert_eq!(soft1, soft0 + 1, "first soft-budget attempt runs once");
+    assert_eq!(sup1, sup0 + 1, "immediate repeat soft-budget attempt is suppressed");
+
+    // Genuine OOM recovery ALWAYS runs unconditionally even while the soft gate is in backoff,
+    // increments OOM_RECLAIMS_RUN, and resets backoff_reset_epoch so soft reclaim re-opens cleanly.
+    unsafe { reclaim_under_pressure(&dev, dev_key) };
+    let (oom2, soft2, sup2) = soft_budget_reclaim_stats();
+    assert_eq!(oom2, oom1 + 1, "real E_OUTOFMEMORY recovery must increment OOM counter");
+    assert_eq!(soft2, soft1);
+    assert_eq!(sup2, sup1);
+
+    let after_oom = unsafe { reclaim_for_soft_budget_refusal(&dev, dev_key, 4 << 20) };
+    assert!(
+        matches!(after_oom, SoftReclaimOutcome::Ran { .. }),
+        "reclaim_under_pressure advancing backoff_reset_epoch must re-open soft gate"
+    );
+}

@@ -4715,3 +4715,69 @@ fn local_reason_with_total_over_ceiling_resets_backoff_and_enables_non_local_rec
     tracker.note_poll_under_ceiling(both_over, cfg);
     assert_eq!(tracker.zero_yield_streak(), 0);
 }
+
+#[test]
+fn observe_segments_runs_periodic_alloc_pool_trim_without_backoff_gating() {
+    use crate::hle::d3d12x::vram::local_budget::{
+        backoff_reset_epoch, observe_segments, reset_global_tracker_for_test,
+        set_test_hard_reclaim_enabled, set_test_observe_alloc_trim_hook,
+        set_test_residency_budget, test_global_lock,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let _global = test_global_lock();
+    reset_global_tracker_for_test();
+    let cfg = BudgetConfig {
+        local_bytes: None,
+        local_os_margin_bytes: Some(192 * MB),
+        total_headroom_bytes: Some(512 * MB),
+    };
+    let _budget = set_test_residency_budget(cfg, None);
+    let _hard_on = set_test_hard_reclaim_enabled(true);
+
+    let calls = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let calls_cb = Rc::clone(&calls);
+    let _hook = set_test_observe_alloc_trim_hook(move |hard| calls_cb.borrow_mut().push(hard));
+
+    // 1. Healthy local & non-local usage (< 5034 MB local ceiling): calls routine trim (`hard = false`).
+    let _ = observe_segments(
+        Some(Segment { usage: 4500 * MB, budget: 5226 * MB }),
+        Some(Segment { usage: 3000 * MB, budget: 7395 * MB }),
+    );
+    // 2. Over effective local ceiling (`5100 > 5226 - 192 = 5034 MB`) but still <= OS budget:
+    //    escalates allocator trim to `hard = true` immediately.
+    let _ = observe_segments(
+        Some(Segment { usage: 5100 * MB, budget: 5226 * MB }),
+        Some(Segment { usage: 3000 * MB, budget: 7395 * MB }),
+    );
+    // 3. Repeated ticks while over OS budget (`5285 > 5226 MB`) STILL run allocator trim every tick
+    //    (not suppressed by `reclaim_backoff` or `os_trim_backoff`).
+    let _ = observe_segments(
+        Some(Segment { usage: 5285 * MB, budget: 5226 * MB }),
+        Some(Segment { usage: 4806 * MB, budget: 7395 * MB }),
+    );
+    let _ = observe_segments(
+        Some(Segment { usage: 5285 * MB, budget: 5226 * MB }),
+        Some(Segment { usage: 4806 * MB, budget: 7395 * MB }),
+    );
+    assert_eq!(
+        *calls.borrow(),
+        vec![false, true, true, true],
+        "observe_segments must invoke alloc_pool trim on every tick with hard=(hard_active || local_over_budget)"
+    );
+
+    // 4. Recovery back below ceiling bumps `backoff_reset_epoch` and returns to `hard = false`.
+    let epoch_before = backoff_reset_epoch();
+    let _ = observe_segments(
+        Some(Segment { usage: 4600 * MB, budget: 5226 * MB }),
+        Some(Segment { usage: 3000 * MB, budget: 7395 * MB }),
+    );
+    assert!(
+        backoff_reset_epoch() > epoch_before,
+        "dropping back under ceilings must bump lock-free backoff_reset_epoch"
+    );
+    assert_eq!(*calls.borrow(), vec![false, true, true, true, false]);
+
+    reset_global_tracker_for_test();
+}

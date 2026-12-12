@@ -1016,19 +1016,25 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                 let (mut heap_props, mut used_l0, total_over) =
                     local_budget::fallback_heap_properties(dev, budget_refused_bind, false, desc.Flags, est);
                 if budget_refused_bind && (total_over || !used_l0) {
-                    // Either combined OS local + non-local ceiling is full, or L0 fallback is disabled/
-                    // ineligible (e.g. UMA or RT/DS/UAV): reclaim cold pools first before falling back.
-                    reclaim_under_pressure(dev, dev_key);
-                    if local_budget::all_default_enabled() {
-                        if let Ok(res) = local_budget::reserve(dev, est) {
-                            local_res = Some(res);
-                            budget_refused_bind = false;
+                    // Soft budget refusal (not driver E_OUTOFMEMORY): run at most one rate-limited,
+                    // segment-scoped reclaim pass per burst/cooldown window so a batch of deferred
+                    // textures under tight VRAM cannot storm synchronous reclaims when zero bytes
+                    // are reclaimable. Real E_OUTOFMEMORY below still always runs full recovery.
+                    if matches!(
+                        reclaim_for_soft_budget_refusal(dev, dev_key, est),
+                        SoftReclaimOutcome::Ran { .. }
+                    ) {
+                        if local_budget::all_default_enabled() {
+                            if let Ok(res) = local_budget::reserve(dev, est) {
+                                local_res = Some(res);
+                                budget_refused_bind = false;
+                            }
                         }
+                        let (p, l0, _) =
+                            local_budget::fallback_heap_properties(dev, budget_refused_bind, false, desc.Flags, est);
+                        heap_props = p;
+                        used_l0 = l0;
                     }
-                    let (p, l0, _) =
-                        local_budget::fallback_heap_properties(dev, budget_refused_bind, false, desc.Flags, est);
-                    heap_props = p;
-                    used_l0 = l0;
                 }
                 (heap_props, used_l0)
             };
@@ -1821,4 +1827,130 @@ pub fn deferred_lazy_summary() -> Option<String> {
         w(2) / 1000,
         w(3),
     ))
+}
+
+#[cfg(test)]
+mod deferred_soft_reclaim_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    /// Pure model of `deferred.rs`'s fallback control flow (soft `budget_refused_bind` vs real
+    /// `E_OUTOFMEMORY` at resource creation): soft refusals go through `SoftBudgetReclaimGate` and
+    /// skip redundant post-reclaim reserve/fallback retries when suppressed, whereas real
+    /// `E_OUTOFMEMORY` ALWAYS executes full synchronous reclaim unconditionally.
+    #[allow(clippy::too_many_arguments)]
+    fn run_deferred_fallback_step(
+        gate: &mut SoftBudgetReclaimGate,
+        now: Instant,
+        epochs: SoftReclaimEpochs,
+        budget_refused_bind: bool,
+        fallback_pressure: bool,
+        need_bytes: u64,
+        trims_non_local: bool,
+        create_hr: Result<(), HRESULT>,
+        mut run_soft_reclaim: impl FnMut() -> u64,
+        mut retry_reserve: impl FnMut(),
+        mut run_oom_reclaim: impl FnMut(),
+    ) -> SoftReclaimOutcome {
+        let mut soft_outcome = SoftReclaimOutcome::Suppressed;
+        if budget_refused_bind && fallback_pressure {
+            if gate.try_begin(now, epochs, trims_non_local).is_ok() {
+                let freed = run_soft_reclaim();
+                gate.finish(now, freed, need_bytes, epochs);
+                soft_outcome = SoftReclaimOutcome::Ran { freed_bytes: freed };
+                retry_reserve();
+            }
+        }
+        if create_hr == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
+            run_oom_reclaim();
+        }
+        soft_outcome
+    }
+
+    #[test]
+    fn repeated_soft_budget_refusals_do_not_storm_reclaim_while_real_oom_always_runs_full_reclaim() {
+        let mut gate = SoftBudgetReclaimGate::new();
+        let t0 = Instant::now();
+        let mut epochs = SoftReclaimEpochs { reclaim_open: 1, backoff_reset: 1, retired_heaps: 1 };
+        let soft_runs = Cell::new(0u32);
+        let reserve_retries = Cell::new(0u32);
+        let oom_runs = Cell::new(0u32);
+
+        // Simulate a 23-texture refresh burst where every texture hits soft `budget_refused_bind`
+        // and the first reclaim yields 0 bytes: only 1 synchronous soft reclaim runs; the other 22
+        // are suppressed immediately with zero duplicate reserve retries.
+        for i in 0..23u64 {
+            let outcome = run_deferred_fallback_step(
+                &mut gate,
+                t0 + Duration::from_millis(i * 2),
+                epochs,
+                true,
+                true,
+                1 << 20,
+                false,
+                Ok(()),
+                || {
+                    soft_runs.set(soft_runs.get() + 1);
+                    0
+                },
+                || reserve_retries.set(reserve_retries.get() + 1),
+                || oom_runs.set(oom_runs.get() + 1),
+            );
+            if i == 0 {
+                assert_eq!(outcome, SoftReclaimOutcome::Ran { freed_bytes: 0 });
+            } else {
+                assert_eq!(outcome, SoftReclaimOutcome::Suppressed);
+            }
+        }
+        assert_eq!(soft_runs.get(), 1, "zero-yield soft refusal burst must run at most 1 reclaim");
+        assert_eq!(reserve_retries.get(), 1, "suppressed refusals must skip redundant double-reserve");
+        assert_eq!(oom_runs.get(), 0);
+        assert_eq!(gate.counts(), (1, 22));
+
+        // While soft-budget reclaim is STILL suppressed in backoff, a real `E_OUTOFMEMORY` on
+        // committed resource creation MUST STILL invoke full synchronous OOM reclaim unconditionally!
+        let oom_step = run_deferred_fallback_step(
+            &mut gate,
+            t0 + Duration::from_millis(100),
+            epochs,
+            true,
+            true,
+            1 << 20,
+            false,
+            Err(windows::Win32::Foundation::E_OUTOFMEMORY.0),
+            || {
+                soft_runs.set(soft_runs.get() + 1);
+                0
+            },
+            || reserve_retries.set(reserve_retries.get() + 1),
+            || oom_runs.set(oom_runs.get() + 1),
+        );
+        assert_eq!(oom_step, SoftReclaimOutcome::Suppressed, "soft gate stays suppressed in cooldown");
+        assert_eq!(oom_runs.get(), 1, "real E_OUTOFMEMORY must ALWAYS run full synchronous reclaim");
+
+        // Once a progress epoch advances (e.g. GPU retirement completed or budget reopened), soft
+        // budget reclaim immediately re-opens without waiting out the cooldown.
+        epochs.retired_heaps += 1;
+        let reopened = run_deferred_fallback_step(
+            &mut gate,
+            t0 + Duration::from_millis(110),
+            epochs,
+            true,
+            true,
+            1 << 20,
+            false,
+            Ok(()),
+            || {
+                soft_runs.set(soft_runs.get() + 1);
+                16 << 20
+            },
+            || reserve_retries.set(reserve_retries.get() + 1),
+            || oom_runs.set(oom_runs.get() + 1),
+        );
+        assert_eq!(reopened, SoftReclaimOutcome::Ran { freed_bytes: 16 << 20 });
+        assert_eq!(soft_runs.get(), 2);
+        assert_eq!(reserve_retries.get(), 2);
+        assert_eq!(gate.zero_yield_streak(), 0);
+    }
 }
