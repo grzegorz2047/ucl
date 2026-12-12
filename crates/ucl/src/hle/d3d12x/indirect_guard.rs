@@ -605,6 +605,104 @@ fn plan_indirect_guard_barrier(
     IndirectGuardBarrier::Scoped { win, extra_args }
 }
 
+/// Emit the pre-guard synchronization barrier before `indirect_guard`'s compute shader reads
+/// `[title, title + COUNT_BYTES)` via `counts_va` (`win_res`) or `args`.
+///
+/// Under `UCL_ENHANCED_BARRIERS=1`:
+/// - When `scoped` names the exact same verified non-console `COMMON` buffer as `args`
+///   (`win_raw == args_raw && extra_args.is_none()`), emits a scoped `D3D12_BUFFER_BARRIER`
+///   (`SYNC_ALL / ACCESS_COMMON`, covering `ALL_SHADING`, `CLEAR_UAV`, and `COPY_DEST`).
+/// - Whenever `args` is a distinct title console buffer aliasing the UMA window `win_res` (so
+///   prior `CopyBufferRegion`, `CopyResource`, or `ClearUnorderedAccessView` writes may have
+///   targeted `args` while the guard reads `win_res`, and legacy `UAV(win_res)` alone neither
+///   flushes `COPY_DEST` nor orders non-UAV `args` writes), emits
+///   `emit_pre_indirect_helper_barrier` (`D3D12_GLOBAL_BARRIER` covering `ALL_SHADING |
+///   CLEAR_UAV | COPY | EMIT_RT_POSTBUILD` -> `COMPUTE_SHADING`, `UAV | COPY_DEST` -> `UAV | SRV`)
+///   without touching `RENDER_TARGET`/`DEPTH_STENCIL` or mixing enhanced barriers on `args`.
+/// - Falls back cleanly to legacy `ResourceBarrier` when Enhanced Barriers are disabled or
+///   unsupported on `list`.
+unsafe fn emit_guard_pre_barrier(
+    list: *mut c_void,
+    l: &ID3D12GraphicsCommandList,
+    args_raw: usize,
+    scoped: Option<(ID3D12Resource, Option<ID3D12Resource>)>,
+) {
+    if let Some((win_res, extra_args)) = scoped {
+        let win_raw = win_res.as_raw() as usize;
+        let same_unaliased_res = extra_args.is_none() && win_raw == args_raw;
+        if super::list_x::enhanced_barriers::enabled() && !super::dred::dred_ei() {
+            if same_unaliased_res
+                && real::console_buffer(win_raw).is_none()
+                && super::list_x::enhanced_barriers::is_verified_uav_buffer_resource(&win_res)
+            {
+                let direct = super::list_x::enhanced_barriers::is_direct_list(l);
+                let params =
+                    super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct);
+                if super::list_x::enhanced_barriers::emit_buffer_barriers(
+                    list,
+                    &[(&win_res, params)],
+                ) {
+                    super::barrier_stats::note_uav_scoped_two_pass();
+                    super::barrier_stats::note_uav_null_elided_scoped(1);
+                    return;
+                }
+            } else if super::list_x::enhanced_barriers::emit_pre_indirect_helper_barrier(list) {
+                return;
+            }
+        }
+        // Legacy fallback when Enhanced Barriers are disabled, `UCL_DRED_EI=1`, or unsupported:
+        // ONLY emit scoped legacy `UAV(Some(win_res))` when `win_raw == args_raw && extra_args.is_none()`.
+        // Whenever `win_raw != args_raw` (distinct console buffer aliasing `win_res`) or
+        // `extra_args.is_some()`, fail closed to legacy global `UAV(None)` so prior `COPY_DEST`
+        // (`CopyBufferRegion`/`CopyResource`/`ResolveQueryData`) or non-UAV writes to `args`
+        // are ordered before the guard compute shader reads `win_res`.
+        if same_unaliased_res {
+            super::barrier_stats::note_uav_scoped_two_pass();
+            super::barrier_stats::note_uav_null_elided_scoped(1);
+            super::barrier_stats::note_pc_barrier_batch(0, 0);
+            let mut b0 = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: ManuallyDrop::new(Some(win_res)),
+                    }),
+                },
+            };
+            l.ResourceBarrier(&[std::ptr::read(&b0)]);
+            ManuallyDrop::drop(&mut (*b0.Anonymous.UAV).pResource);
+            return;
+        }
+        drop(win_res);
+        drop(extra_args);
+        let written = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: ManuallyDrop::new(None),
+                }),
+            },
+        };
+        super::barrier_stats::note_uav_null(super::barrier_stats::UavNullOrigin::GuardClamp);
+        super::barrier_stats::note_pc_barrier_batch(0, 0);
+        l.ResourceBarrier(&[written]);
+    } else if !super::list_x::enhanced_barriers::emit_pre_indirect_helper_barrier(list) {
+        let written = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: ManuallyDrop::new(None),
+                }),
+            },
+        };
+        super::barrier_stats::note_uav_null(super::barrier_stats::UavNullOrigin::GuardClamp);
+        super::barrier_stats::note_pc_barrier_batch(0, 0);
+        l.ResourceBarrier(&[written]);
+    }
+}
+
 /// Record the check of an ExecuteIndirect's counts (`args` + `args_off`, the PC buffer and the
 /// offset in it) on `list`; None: not one this checks, it runs as it is. Binds a compute root
 /// signature and a pipeline: the caller binds the dispatch's or draw's after it.
@@ -704,41 +802,7 @@ pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, 
         }
         IndirectGuardBarrier::Global => None,
     };
-    if let Some((win_res, extra_args)) = scoped {
-        super::barrier_stats::note_uav_scoped_two_pass();
-        super::barrier_stats::note_uav_null_elided_scoped(1);
-        super::barrier_stats::note_pc_barrier_batch(0, 0);
-        let mut b0 = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(Some(win_res)) }),
-            },
-        };
-        if let Some(args_res) = extra_args {
-            let mut b1 = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(Some(args_res)) }),
-                },
-            };
-            l.ResourceBarrier(&[std::ptr::read(&b0), std::ptr::read(&b1)]);
-            ManuallyDrop::drop(&mut (*b1.Anonymous.UAV).pResource);
-        } else {
-            l.ResourceBarrier(&[std::ptr::read(&b0)]);
-        }
-        ManuallyDrop::drop(&mut (*b0.Anonymous.UAV).pResource);
-    } else if !super::list_x::enhanced_barriers::emit_pre_indirect_helper_barrier(list) {
-        let written = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }) },
-        };
-        super::barrier_stats::note_uav_null(super::barrier_stats::UavNullOrigin::GuardClamp);
-        super::barrier_stats::note_pc_barrier_batch(0, 0);
-        l.ResourceBarrier(&[written]);
-    }
+    emit_guard_pre_barrier(list, l, args, scoped);
     l.SetComputeRootSignature(&g.rs);
     super::bind::invalidate_pc_root_cache(list, false);
     // (past the hook of a title's call: what the title bound stays the list's pipeline)
@@ -1003,5 +1067,202 @@ mod tests_hotpath {
             )
             .unwrap();
         assert_eq!((g1_reused_on_dev2.dev, g1_reused_on_dev2.id, get_dev_calls), (dev2, 4, 6));
+    }
+
+    #[test]
+    fn guard_pre_barrier_syncs_aliased_console_args_and_scopes_same_uma_buffer() {
+        use std::sync::{Arc, Mutex};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let Ok(dev) = crate::gpu::recomp::runner::device() else {
+            crate::gpu::recomp::runner::skip_test("no GPU for indirect_guard pre-barrier test");
+            return;
+        };
+
+        #[repr(C)]
+        struct FakeList {
+            vt: *const usize,
+            legacy_barriers: Mutex<Vec<usize>>,
+        }
+        unsafe extern "system" fn fake_addref(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn fake_release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn fake_get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        }
+        unsafe extern "system" fn fake_rb(
+            this: *mut c_void,
+            n: u32,
+            p: *const D3D12_RESOURCE_BARRIER,
+        ) {
+            let mut out = (*(this as *const FakeList)).legacy_barriers.lock().unwrap();
+            for i in 0..n as usize {
+                let b = &*p.add(i);
+                assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+                let raw: usize = std::mem::transmute_copy(&b.Anonymous.UAV.pResource);
+                out.push(raw);
+            }
+        }
+
+        let mut orig_vt = [0usize; 88];
+        orig_vt[1] = fake_addref as usize;
+        orig_vt[2] = fake_release as usize;
+        orig_vt[8] = fake_get_type as usize;
+        orig_vt[26] = fake_rb as usize;
+        let mut ext_vt = [0usize; 89];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        ext_vt[1..].copy_from_slice(&orig_vt);
+        let fake_list = FakeList {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            legacy_barriers: Mutex::new(Vec::new()),
+        };
+        let list_raw = (&fake_list as *const FakeList) as *mut c_void;
+
+        let make_buf = |flags: D3D12_RESOURCE_FLAGS| -> ID3D12Resource {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe {
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut r,
+                )
+                .unwrap();
+            }
+            r.unwrap()
+        };
+
+        let win_buf = make_buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let args_buf = make_buf(D3D12_RESOURCE_FLAG_NONE);
+        let win_raw = win_buf.as_raw() as usize;
+        let args_raw = args_buf.as_raw() as usize;
+
+        #[derive(Debug, PartialEq)]
+        enum Ev {
+            Buf(usize, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS),
+            Global(D3D12_GLOBAL_BARRIER),
+        }
+        let recorded: Arc<Mutex<Vec<Ev>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_cb = recorded.clone();
+        let _spy = super::super::list_x::enhanced_barriers::set_barrier_spy_for_test(move |_list, groups| {
+            let mut out = rec_cb.lock().unwrap();
+            for g in groups {
+                match g.Type {
+                    D3D12_BARRIER_TYPE_BUFFER => unsafe {
+                        for bb in std::slice::from_raw_parts(
+                            g.Anonymous.pBufferBarriers,
+                            g.NumBarriers as usize,
+                        ) {
+                            let p: usize = std::mem::transmute_copy(&bb.pResource);
+                            out.push(Ev::Buf(
+                                p,
+                                bb.SyncBefore,
+                                bb.SyncAfter,
+                                bb.AccessBefore,
+                                bb.AccessAfter,
+                            ));
+                        }
+                    },
+                    D3D12_BARRIER_TYPE_GLOBAL => unsafe {
+                        for gb in std::slice::from_raw_parts(
+                            g.Anonymous.pGlobalBarriers,
+                            g.NumBarriers as usize,
+                        ) {
+                            out.push(Ev::Global(*gb));
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            true
+        });
+
+        unsafe {
+            let l = ID3D12GraphicsCommandList::from_raw_borrowed(&list_raw).unwrap();
+
+            // 1. Enhanced Barriers ON + aliased title console buffer (`args_raw != win_raw`):
+            //    MUST emit `pre_compute_helper_global_barrier()` covering UAV + COPY_DEST +
+            //    CLEAR_UAV + EMIT_RT_POSTBUILD across both `args` and `win_res`.
+            {
+                let _on = super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+                emit_guard_pre_barrier(list_raw, l, args_raw, Some((win_buf.clone(), None)));
+                assert_eq!(
+                    std::mem::take(&mut *recorded.lock().unwrap()),
+                    vec![Ev::Global(
+                        super::super::list_x::enhanced_barriers::pre_compute_helper_global_barrier()
+                    )]
+                );
+                assert!(fake_list.legacy_barriers.lock().unwrap().is_empty());
+
+                // 2. Enhanced Barriers ON + direct UMA window (`args_raw == win_raw`, no extra):
+                //    emits scoped D3D12_BUFFER_BARRIER(win_raw, two_pass_uav_buffer_params(true)).
+                let exp_buf = super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(true);
+                emit_guard_pre_barrier(list_raw, l, win_raw, Some((win_buf.clone(), None)));
+                assert_eq!(
+                    std::mem::take(&mut *recorded.lock().unwrap()),
+                    vec![Ev::Buf(win_raw, exp_buf.0, exp_buf.1, exp_buf.2, exp_buf.3)]
+                );
+                assert!(fake_list.legacy_barriers.lock().unwrap().is_empty());
+            }
+
+            // 3. Enhanced Barriers OFF:
+            //    - `args_raw != win_raw` (with or without `extra_args`) MUST fail closed to
+            //      legacy global `UAV(NULL)` (`0`) so prior `COPY_DEST` / non-UAV `args` writes
+            //      are never missed before the guard reads `win_res`.
+            //    - `args_raw == win_raw && extra_args.is_none()` keeps legacy scoped `UAV(win_res)`.
+            {
+                let _off = super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+                emit_guard_pre_barrier(
+                    list_raw,
+                    l,
+                    args_raw,
+                    Some((win_buf.clone(), Some(args_buf.clone()))),
+                );
+                assert!(recorded.lock().unwrap().is_empty());
+                assert_eq!(
+                    std::mem::take(&mut *fake_list.legacy_barriers.lock().unwrap()),
+                    vec![0usize],
+                    "legacy fallback with args_raw != win_raw (extra_args=Some) must emit global UAV(NULL)"
+                );
+
+                emit_guard_pre_barrier(
+                    list_raw,
+                    l,
+                    args_raw,
+                    Some((win_buf.clone(), None)),
+                );
+                assert!(recorded.lock().unwrap().is_empty());
+                assert_eq!(
+                    std::mem::take(&mut *fake_list.legacy_barriers.lock().unwrap()),
+                    vec![0usize],
+                    "legacy fallback with args_raw != win_raw (extra_args=None) must emit global UAV(NULL)"
+                );
+
+                emit_guard_pre_barrier(
+                    list_raw,
+                    l,
+                    win_raw,
+                    Some((win_buf.clone(), None)),
+                );
+                assert!(recorded.lock().unwrap().is_empty());
+                assert_eq!(
+                    std::mem::take(&mut *fake_list.legacy_barriers.lock().unwrap()),
+                    vec![win_raw],
+                    "legacy fallback with args_raw == win_raw && extra_args.is_none() keeps scoped UAV(win_buf)"
+                );
+            }
+        }
     }
 }

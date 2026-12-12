@@ -10,7 +10,7 @@ pub(super) unsafe fn is_safe_enhanced_two_pass_buffer(res: &ID3D12Resource) -> b
     super::super::list_x::enhanced_barriers::enabled()
         && !super::super::dred::dred_ei()
         && super::super::real::console_buffer(res.as_raw() as usize).is_none()
-        && super::super::list_x::enhanced_barriers::is_verified_buffer_resource(res)
+        && super::super::list_x::enhanced_barriers::is_verified_uav_buffer_resource(res)
 }
 
 /// Emit a scoped `D3D12_BUFFER_BARRIER` on a verified non-console buffer with explicit stage
@@ -110,8 +110,9 @@ unsafe fn emit_transition_legacy(list: &ID3D12GraphicsCommandList, res: &ID3D12R
 }
 
 /// Emit scoped UAV barriers on `uavs` plus a transition of `dst` (`before -> after`), batching
-/// into a single `D3D12_BUFFER_BARRIER` group whenever every resource is a verified non-console
-/// buffer and `before -> after` maps cleanly, else falling back safely per resource.
+/// verified non-console buffers into a single `D3D12_BUFFER_BARRIER` group (and keeping any
+/// console buffers strictly on legacy `ResourceBarrier(UAV)` so `dst` never mixes enhanced and
+/// legacy states), else falling back safely per resource.
 pub(super) unsafe fn emit_scoped_uavs_and_transition(
     list: &ID3D12GraphicsCommandList,
     uavs: &[ID3D12Resource],
@@ -119,10 +120,7 @@ pub(super) unsafe fn emit_scoped_uavs_and_transition(
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) {
-    if !uavs.is_empty()
-        && is_safe_enhanced_two_pass_buffer(dst)
-        && uavs.iter().all(|r| is_safe_enhanced_two_pass_buffer(r))
-    {
+    if !uavs.is_empty() && is_safe_enhanced_two_pass_buffer(dst) {
         if let Some(dst_params) =
             super::super::list_x::enhanced_barriers::two_pass_scratch_transition_params(before, after)
         {
@@ -130,11 +128,19 @@ pub(super) unsafe fn emit_scoped_uavs_and_transition(
             let uav_params = super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct);
             let mut specs: Vec<(&ID3D12Resource, super::super::list_x::enhanced_barriers::BufferBarrierParams)> =
                 Vec::with_capacity(uavs.len() + 1);
+            let mut leg_uavs: Vec<&ID3D12Resource> = Vec::new();
             for r in uavs {
-                specs.push((r, uav_params));
+                if is_safe_enhanced_two_pass_buffer(r) {
+                    specs.push((r, uav_params));
+                } else {
+                    leg_uavs.push(r);
+                }
             }
             specs.push((dst, dst_params));
             if super::super::list_x::enhanced_barriers::emit_buffer_barriers(list.as_raw(), &specs) {
+                for r in leg_uavs {
+                    emit_uav_barrier_legacy(list, Some(r));
+                }
                 super::super::barrier_stats::note_uav_scoped_two_pass();
                 return;
             }
@@ -165,6 +171,9 @@ pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, u
                     &[(res, params)],
                     gb,
                 ) {
+                    if super::super::list_x::enhanced_barriers::is_full_global_sync(&gb) {
+                        clear_uav_dirty(list.as_raw());
+                    }
                     return;
                 }
             }
@@ -176,17 +185,25 @@ pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, u
         super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::ScaledArgs);
     } else {
         let u = uav.unwrap();
-        if is_safe_enhanced_two_pass_buffer(u) && is_safe_enhanced_two_pass_buffer(res) {
+        if is_safe_enhanced_two_pass_buffer(res) {
             if let Some(tr_params) =
                 super::super::list_x::enhanced_barriers::two_pass_scratch_transition_params(before, after)
             {
-                let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
-                let uav_params = super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct);
-                if super::super::list_x::enhanced_barriers::emit_buffer_barriers(
+                if is_safe_enhanced_two_pass_buffer(u) {
+                    let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
+                    let uav_params = super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct);
+                    if super::super::list_x::enhanced_barriers::emit_buffer_barriers(
+                        list.as_raw(),
+                        &[(u, uav_params), (res, tr_params)],
+                    ) {
+                        super::super::barrier_stats::note_uav_scoped_two_pass();
+                        return;
+                    }
+                } else if super::super::list_x::enhanced_barriers::emit_buffer_barriers(
                     list.as_raw(),
-                    &[(u, uav_params), (res, tr_params)],
+                    &[(res, tr_params)],
                 ) {
-                    super::super::barrier_stats::note_uav_scoped_two_pass();
+                    emit_uav_barrier_legacy(list, Some(u));
                     return;
                 }
             }
@@ -425,9 +442,49 @@ mod tests {
             let raw_a = buf_a.as_raw() as usize;
             super::super::super::real::set_test_console_buffer(raw_a, Some((0x6E58_0000, 256)));
             emit_uav_barrier(list, Some(&buf_a));
-            super::super::super::real::set_test_console_buffer(raw_a, None);
             assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 4);
             assert!(recorded.lock().unwrap().is_empty());
+
+            // 2b. Mixed [console_buf_a, buf_c] + transition(buf_b): enhanced-safe buffers
+            //     stay on D3D12_BUFFER_BARRIER while ONLY console_buf_a goes to legacy UAV(a),
+            //     never mixing legacy transitions onto `buf_b`.
+            let mut buf_c: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &bdesc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buf_c,
+            )
+            .expect("buf_c");
+            let buf_c = buf_c.unwrap();
+            emit_scoped_uavs_and_transition(
+                list,
+                &[buf_a.clone(), buf_c.clone()],
+                &buf_b,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 5);
+            assert_eq!(
+                std::mem::take(&mut *recorded.lock().unwrap()),
+                vec![(D3D12_BARRIER_TYPE_BUFFER, 2)],
+                "mixed scoped UAVs + scratch transition must keep enhanced-safe buffers + dst on D3D12_BUFFER_BARRIER"
+            );
+            emit_uav_and_transition(
+                list,
+                Some(&buf_a),
+                &buf_b,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+            super::super::super::real::set_test_console_buffer(raw_a, None);
+            assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 6);
+            assert_eq!(
+                std::mem::take(&mut *recorded.lock().unwrap()),
+                vec![(D3D12_BARRIER_TYPE_BUFFER, 1)]
+            );
 
             // 3. Opt-out (`UCL_ENHANCED_BARRIERS=0`) fails closed cleanly to legacy.
             drop(_on);
@@ -436,7 +493,7 @@ mod tests {
             );
             emit_uav_barrier(list, Some(&buf_a));
             emit_transition(list, &buf_b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 6);
+            assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 8);
             assert!(recorded.lock().unwrap().is_empty());
         }
     }

@@ -273,8 +273,9 @@ use copies::*;
 pub(super) use copies::{
     clear_depth_stencil_x, clear_uav_float_x, clear_uav_uint_x, copy_buffer_region_x,
     copy_resource_flags_x, copy_resource_x, copy_texture_region_flags_x, copy_texture_region_x,
-    dma_close_x, flush_cache_range_x, flush_pipeline_x, resolve_subresource_region_x,
-    resolve_subresource_x, resource_barrier_x, uav_barrier_x, uav_clear_target, UavClearTarget,
+    dma_close_x, flush_cache_range_x, flush_pipeline_x, note_pending_direct_console_buf_write,
+    resolve_subresource_region_x, resolve_subresource_x, resource_barrier_x, uav_barrier_x,
+    uav_clear_target, UavClearTarget,
 };
 
 mod va_bindings;
