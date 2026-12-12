@@ -60,8 +60,10 @@ const ZERO_BUF: usize = 1 << 20;
 const READBACK_STAGING: usize = 16 << 20;
 
 /// changed runs of fewer bytes go up together in a compute dispatch (`scatter`) when there are
-/// this many of them, of this many chunks at most (4 MiB, so the ring fills in pieces)
-const SCATTER_RUN: usize = 4 << 10;
+/// this many of them, of this many chunks at most (4 MiB, so the ring fills in pieces).
+/// At 32 KiB, full 4–28 KiB dirty page runs batch through GPU scatter instead of falling back to
+/// individual `CopyBufferRegion` calls (511 chunks max/run << `SCATTER_CHUNKS` << `MAX_CHUNKS`).
+const SCATTER_RUN: usize = 32 << 10;
 const SCATTER_FROM: usize = 16;
 const SCATTER_CHUNKS: usize = 1 << 16;
 

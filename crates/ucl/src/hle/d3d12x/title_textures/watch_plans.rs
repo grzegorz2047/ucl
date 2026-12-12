@@ -114,6 +114,103 @@ pub(super) fn watch_ranges(regions: &[(usize, usize)], wanted: Vec<(usize, usize
     watch_ranges_with_gap(regions, wanted, WATCH_GAP)
 }
 
+/// Default intra-allocation coalescing gap (MiB) when building the Windows `GetWriteWatch` call
+/// list from `WATCH_GAP`-split watched ranges. Bridging adjacent ranges inside the SAME OS
+/// `MEM_WRITE_WATCH` allocation (`Uma::watch_regions()` / `kernelx::graphics_reservations()`)
+/// collapses hundreds of separate kernel transitions and multi-core TLB shootdown IPIs into a
+/// handful of calls while still avoiding multi-GiB empty gaps between distant sparse regions.
+/// Overridable via `UCL_WATCH_COALESCE_GAP_MB` (`0` disables extra coalescing beyond `WATCH_GAP`).
+pub(super) const WINDOWS_WATCH_COALESCE_GAP_MB: usize = 256;
+
+pub(super) fn watch_coalesce_gap_for(env: Option<&str>, under_wine: bool) -> usize {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .unwrap_or(if under_wine { 0 } else { WINDOWS_WATCH_COALESCE_GAP_MB })
+            .saturating_mul(1 << 20),
+        None => {
+            if under_wine {
+                0
+            } else {
+                WINDOWS_WATCH_COALESCE_GAP_MB << 20
+            }
+        }
+    }
+}
+
+pub(super) fn watch_coalesce_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        watch_coalesce_gap_for(
+            std::env::var("UCL_WATCH_COALESCE_GAP_MB").ok().as_deref(),
+            crate::util::under_wine(),
+        )
+    })
+}
+
+/// Coalesce watched `ranges` (`(base, size)`) that lie inside the SAME OS `MEM_WRITE_WATCH`
+/// allocation in `alloc_regions` (`(base, size)`) when separated by at most `max_gap` bytes.
+///
+/// Guarantees:
+/// - Never crosses a distinct `VirtualAlloc` allocation boundary (each coalesced span stays
+///   strictly inside one valid entry of `alloc_regions`).
+/// - Strict superset of all non-empty input `ranges` (ZERO dropped ranges / ZERO missed writes).
+/// - Unmatched ranges (not covered by `alloc_regions`) are preserved unmerged.
+pub(super) fn coalesce_ranges_in_allocs(
+    ranges: &[(usize, usize)],
+    alloc_regions: &[(usize, usize)],
+    max_gap: usize,
+) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    if max_gap == 0 || alloc_regions.is_empty() {
+        return ranges.iter().copied().filter(|&(_, s)| s > 0).collect();
+    }
+    let mut allocs: Vec<(usize, usize)> = alloc_regions
+        .iter()
+        .filter_map(|&(base, size)| base.checked_add(size).filter(|&end| end > base).map(|end| (base, end)))
+        .collect();
+    if allocs.is_empty() {
+        return ranges.iter().copied().filter(|&(_, s)| s > 0).collect();
+    }
+    allocs.sort_unstable();
+    let sorted_ranges: std::borrow::Cow<'_, [(usize, usize)]> =
+        if ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+            std::borrow::Cow::Borrowed(ranges)
+        } else {
+            let mut v = ranges.to_vec();
+            v.sort_unstable();
+            std::borrow::Cow::Owned(v)
+        };
+    let mut merged: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(sorted_ranges.len());
+    for &(base, size) in sorted_ranges.iter() {
+        if size == 0 {
+            continue;
+        }
+        let Some(end) = base.checked_add(size).filter(|&e| e > base) else {
+            continue;
+        };
+        let idx = allocs.partition_point(|&(_, a_end)| a_end <= base);
+        let alloc = allocs
+            .get(idx)
+            .and_then(|&(a_base, a_end)| (a_base <= base && end <= a_end).then_some(idx));
+        match merged.last_mut() {
+            Some((last_base, last_size, last_alloc))
+                if alloc.is_some()
+                    && *last_alloc == alloc
+                    && base >= *last_base
+                    && base.saturating_sub(last_base.saturating_add(*last_size)) <= max_gap =>
+            {
+                *last_size = (*last_size).max(end - *last_base);
+            }
+            _ => merged.push((base, size, alloc)),
+        }
+    }
+    merged.into_iter().map(|(base, size, _)| (base, size)).collect()
+}
+
 #[cfg(test)]
 mod watch_gap_tests {
     use super::*;
@@ -146,5 +243,77 @@ mod watch_gap_tests {
         // With 16 MiB gap: 100..102 and 114..116 merge inside region 1 while region boundary stays intact.
         let r16 = watch_ranges_with_gap(&regions, wanted, 16 * m);
         assert_eq!(r16, vec![(100 * m, 16 * m), (162 * m, 2 * m), (164 * m, 4 * m)]);
+    }
+
+    #[test]
+    fn watch_coalesce_gap_defaults_to_256m_on_windows_and_zero_under_wine() {
+        assert_eq!(watch_coalesce_gap_for(None, false), WINDOWS_WATCH_COALESCE_GAP_MB << 20);
+        assert_eq!(watch_coalesce_gap_for(None, true), 0);
+        assert_eq!(watch_coalesce_gap_for(Some("0"), false), 0);
+        assert_eq!(watch_coalesce_gap_for(Some("512"), false), 512 << 20);
+        assert_eq!(watch_coalesce_gap_for(Some("128"), true), 128 << 20);
+    }
+
+    #[test]
+    fn coalesce_ranges_in_allocs_merges_within_alloc_never_crosses_alloc_and_preserves_unmatched() {
+        let m = 1usize << 20;
+        // Two adjacent 1 GiB allocations (A = [1000M, 2024M), B = [2024M, 3048M)) plus invalid entries.
+        let allocs = [
+            (2024 * m, 1024 * m), // intentionally unsorted
+            (1000 * m, 1024 * m),
+            (500 * m, 0),
+            (usize::MAX - 0x1000, 0x4000),
+        ];
+        // Ranges inside A separated by 12M, 200M, and 400M; range inside B 2M after A's end;
+        // plus one range outside all known allocations (must be preserved unmerged!).
+        let ranges = [
+            (1000 * m, 2 * m),  // A0
+            (1014 * m, 2 * m),  // A1 (12M gap from A0)
+            (1216 * m, 4 * m),  // A2 (200M gap from A1)
+            (1620 * m, 2 * m),  // A3 (400M gap from A2 -> splits at 256M, merges at usize::MAX)
+            (2020 * m, 4 * m),  // A4 (398M gap from A3 -> splits at 256M)
+            (2026 * m, 4 * m),  // B0 (2M past A4, distinct alloc B -> MUST NEVER merge with A4!)
+            (4000 * m, 2 * m),  // unmatched -> MUST NEVER be dropped!
+        ];
+
+        // 256 MiB intra-alloc coalescing: A0..A2 collapse into 1 span; A3, A4 stay split; B0 never
+        // bridges across alloc boundary; unmatched 4000M is preserved.
+        let c256 = coalesce_ranges_in_allocs(&ranges, &allocs, 256 * m);
+        assert_eq!(
+            c256,
+            vec![
+                (1000 * m, 220 * m),
+                (1620 * m, 2 * m),
+                (2020 * m, 4 * m),
+                (2026 * m, 4 * m),
+                (4000 * m, 2 * m),
+            ]
+        );
+
+        // Full per-allocation bounding span (`usize::MAX`): A0..A4 collapse to ONE span inside A,
+        // B0 stays in B, unmatched 4000M stays separate.
+        let cfull = coalesce_ranges_in_allocs(&ranges, &allocs, usize::MAX);
+        assert_eq!(
+            cfull,
+            vec![
+                (1000 * m, 1024 * m),
+                (2026 * m, 4 * m),
+                (4000 * m, 2 * m),
+            ]
+        );
+
+        // Strict superset invariant: every original range is wholly covered by both coalesced plans.
+        for plan in [&c256, &cfull] {
+            for &(rb, rs) in &ranges {
+                assert!(
+                    plan.iter().any(|&(pb, ps)| pb <= rb && rb + rs <= pb + ps),
+                    "range [{rb:#x}, {:#x}) missed by coalesced plan",
+                    rb + rs
+                );
+            }
+        }
+
+        // Disabled gap (0) preserves original ranges verbatim.
+        assert_eq!(coalesce_ranges_in_allocs(&ranges, &allocs, 0), ranges.to_vec());
     }
 }

@@ -102,13 +102,14 @@ pub(super) fn start_look_ahead() {
 }
 
 /// The written pages of the hot blocks inside `ranges` (see `hot_looks`).
+/// Returns `(covered_bytes, run_count)` actually submitted to `GetWriteWatch`.
 pub(super) unsafe fn take_hot(
     ranges: &Arc<Vec<(usize, usize)>>,
     buf: &mut [*mut c_void],
     dirty: &mut Vec<usize>,
     page: &mut u32,
     mut measurement: Option<&mut WatchMeasurement>,
-) {
+) -> (usize, usize) {
     start_walk(ranges);
     let now = std::time::Instant::now();
     let (runs, hot_now) = hot_runs(ranges, now);
@@ -134,6 +135,7 @@ pub(super) unsafe fn take_hot(
             HOT_STATS[3].load(Ordering::Relaxed)
         );
     }
+    (covered, runs.len())
 }
 
 pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
@@ -157,7 +159,7 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
 /// reported until a look takes them); a block with a written page is hot from then on.
 unsafe fn walk() {
     crate::hle::thread_priority::boost_xcl_frame_thread("ucl-watch-walk");
-    const STEP: usize = 32 << 20;
+    const STEP: usize = 128 << 20;
     let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); 8192];
     let mut found: Vec<usize> = Vec::new();
     loop {

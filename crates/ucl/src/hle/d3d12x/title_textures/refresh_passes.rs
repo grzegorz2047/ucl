@@ -104,7 +104,7 @@ unsafe fn refresh_parts(
     // (frame before `began`, and both before ranges: memory new after that is not in this look)
     let frame = super::super::present::activity().0;
     let began = now_us();
-    let ranges = cached_watch_ranges(u, sample.is_some());
+    let (ranges, call_ranges) = cached_watch_ranges(u, sample.is_some());
     // (also of a submit without a look: memory that is new is walked from now on)
     if hot_looks() {
         start_walk(&ranges);
@@ -117,6 +117,8 @@ unsafe fn refresh_parts(
     let watch_t0 = std::time::Instant::now();
     let mut ahead = 0usize;
     let mut measurement = sample.is_some().then(WatchMeasurement::default);
+    let mut scanned_bytes = 0usize;
+    let mut scanned_ranges = 0usize;
     let dirty_len = DIRTY_BUF.with(|dcell| {
         let mut dirty = dcell.borrow_mut();
         dirty.clear();
@@ -149,11 +151,13 @@ unsafe fn refresh_parts(
             }
             if hot_looks() {
                 start_look_ahead();
-                take_hot(&ranges, &mut buf, &mut dirty, &mut page, measurement.as_mut());
+                (scanned_bytes, scanned_ranges) = take_hot(&ranges, &mut buf, &mut dirty, &mut page, measurement.as_mut());
             } else {
-                for &(base, size) in ranges.iter() {
-                    take_written(base, size, &mut buf, &mut dirty, &mut page, measurement.as_mut());
+                for &(base, size) in call_ranges.iter() {
+                    scanned_bytes = scanned_bytes.saturating_add(size);
+                    take_written_with_fallback(base, size, ranges.as_slice(), &mut buf, &mut dirty, &mut page, measurement.as_mut());
                 }
+                scanned_ranges = call_ranges.len();
             }
         });
         dirty.sort_unstable();
@@ -165,7 +169,7 @@ unsafe fn refresh_parts(
         note_dirty_regions(u);
         DIRTY_BUF.with(|d| super::super::look_stats::look(&d.borrow(), ahead, watch_t0.elapsed(), CLOSED_AGO.with(|c| c.take())));
         if let Some(measurement) = &measurement {
-            note_watch_measurement(&ranges, measurement);
+            note_watch_measurement(&call_ranges, measurement);
         }
     }
     if let Some(sample) = sample.as_deref_mut() {
@@ -173,8 +177,8 @@ unsafe fn refresh_parts(
             sample,
             watch_t0.elapsed(),
             dirty_len,
-            ranges.iter().fold(0usize, |bytes, range| bytes.saturating_add(range.1)),
-            ranges.len(),
+            scanned_bytes,
+            scanned_ranges,
         );
     }
     if super::super::present::trace_frame() {

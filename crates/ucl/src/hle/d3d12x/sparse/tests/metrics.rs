@@ -98,8 +98,16 @@ fn small_runs_go_up_in_dispatches_and_leave_what_lies_between() {
         let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) as usize;
         assert!(base != 0 && base % TILE == 0);
         let mut s = new_state(&dev, vec![(base, window.clone())]).expect("state");
-        // (the 1 GiB a dispatch reaches from its base ends between the third and the fourth)
-        let tiles = [base, base + TILE, base + (1 << 30) - TILE, base + (1 << 30), base + SIZE - TILE];
+        // (the 1 GiB a dispatch reaches from its base ends between the fourth and the fifth)
+        let tiles = [
+            base,
+            base + TILE,
+            base + 2 * TILE,
+            base + (1 << 30) - TILE,
+            base + (1 << 30),
+            base + (1 << 30) + TILE,
+            base + SIZE - TILE,
+        ];
         let mut seed = 0x1234_5678_9ABC_DEF1u64;
         let mut random = || {
             seed ^= seed << 13;
@@ -119,14 +127,27 @@ fn small_runs_go_up_in_dispatches_and_leave_what_lies_between() {
         s.upload_dirty(&all);
         let on_gpu: Vec<Vec<u8>> = tiles.iter().map(|&t| std::slice::from_raw_parts(t as *const u8, TILE).to_vec()).collect();
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        for &t in &tiles {
+        for (idx, &t) in tiles.iter().enumerate() {
             for i in 0..TILE / 8 {
                 *(t as *mut u64).add(i) = random();
             }
             let mut o = 0;
+            // Emit a large (>= SCATTER_RUN) copy on two tiles and a 4 KiB full-page scatter run on
+            // two tiles alongside hundreds of smaller runs so both GPU scatter (64 B..32 KiB) and
+            // CopyBufferRegion (>= 32 KiB) paths are verified end-to-end on the GPU.
+            if idx == 1 || idx == 6 {
+                o += CHUNK * (1 + random() as usize % 4);
+                let n = SCATTER_RUN + CHUNK * (random() as usize % 16);
+                runs.push((t + o, n));
+                o += n;
+            } else if idx == 0 || idx == 4 {
+                o += CHUNK * (1 + random() as usize % 4);
+                runs.push((t + o, PAGE));
+                o += PAGE;
+            }
             loop {
                 o += CHUNK * (1 + random() as usize % 9);
-                let n = if random() % 23 == 0 { SCATTER_RUN + CHUNK * (random() as usize % 40) } else { CHUNK * (1 + random() as usize % 12) };
+                let n = CHUNK * (1 + random() as usize % 12);
                 if o + n > TILE {
                     break;
                 }

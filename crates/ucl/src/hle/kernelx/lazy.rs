@@ -27,7 +27,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -66,17 +66,48 @@ static LAZY: RwLock<Sets> = RwLock::new(Sets {
 });
 /// Set once any sparse page has been marked: the queries below answer without the lock until then.
 static SPARSE_USED: AtomicBool = AtomicBool::new(false);
+/// Exact count of currently marked lazy sparse pages (`sparse.len() + sparse_phys.len()`), updated
+/// atomically before every `LAZY.write()` guard releases so hot submit loops skip `LAZY.read()`
+/// completely whenever no sparse page is currently lazy-marked.
+static SPARSE_MARKED_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Sparse pages committed so far: by their first use (a fault: the title's or UCL's access), and
 /// by `ensure` (before a kernel call or one of UCL's writes).
 static SPARSE_FIRST_USE: AtomicU64 = AtomicU64::new(0);
 static SPARSE_ENSURED: AtomicU64 = AtomicU64::new(0);
 
+struct LazyWriteGuard(std::sync::RwLockWriteGuard<'static, Sets>);
+
+impl std::ops::Deref for LazyWriteGuard {
+    type Target = Sets;
+    #[inline]
+    fn deref(&self) -> &Sets {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LazyWriteGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Sets {
+        &mut self.0
+    }
+}
+
+impl Drop for LazyWriteGuard {
+    fn drop(&mut self) {
+        let count = self.0.sparse.len() + self.0.sparse_phys.len();
+        SPARSE_MARKED_COUNT.store(count, Ordering::Release);
+        if count > 0 {
+            SPARSE_USED.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn read() -> std::sync::RwLockReadGuard<'static, Sets> {
     LAZY.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn write() -> std::sync::RwLockWriteGuard<'static, Sets> {
-    LAZY.write().unwrap_or_else(|e| e.into_inner())
+fn write() -> LazyWriteGuard {
+    LazyWriteGuard(LAZY.write().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn install() {
@@ -671,9 +702,41 @@ pub(crate) fn mark_kind(p: usize) -> &'static str {
     }
 }
 
+/// Lock-free check whether any 64 KiB sparse page is currently marked lazy (`sparse` or
+/// `sparse_phys`).
+#[inline]
+pub(crate) fn any_sparse_marked() -> bool {
+    SPARSE_MARKED_COUNT.load(Ordering::Acquire) != 0
+}
+
+/// Shared read guard over `LAZY` for batch per-tile checks on the sparse submit hot path.
+/// Callers must drop this before reading title memory (a lazy page fault acquires `LAZY.write()`).
+pub(crate) struct SparseMarks(std::sync::RwLockReadGuard<'static, Sets>);
+
+impl SparseMarks {
+    #[inline]
+    pub(crate) fn is_marked(&self, p: usize) -> bool {
+        is_sparse_page(&self.0, p & !(PAGE - 1))
+    }
+}
+
+/// Acquire a single `LAZY.read()` guard only when at least one lazy sparse page is currently
+/// marked; returns `None` lock-free when none are marked.
+#[inline]
+pub(crate) fn sparse_marks_if_any() -> Option<SparseMarks> {
+    if !any_sparse_marked() {
+        return None;
+    }
+    let g = read();
+    if g.sparse.is_empty() && g.sparse_phys.is_empty() {
+        return None;
+    }
+    Some(SparseMarks(g))
+}
+
 /// Whether the 64 KiB page holding `p` is a lazy sparse page (`sparse` or `sparse_phys`).
 pub(crate) fn sparse_is_marked(p: usize) -> bool {
-    SPARSE_USED.load(Ordering::Acquire) && is_sparse_page(&read(), p & !(PAGE - 1))
+    any_sparse_marked() && is_sparse_page(&read(), p & !(PAGE - 1))
 }
 
 /// The end of the run of lazy sparse pages from the one holding `p` (marked itself), at most
