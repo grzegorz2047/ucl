@@ -285,9 +285,10 @@ fn windows_for_mode(n: u32, heap: bool) -> u32 {
     }
 }
 
-/// `HEAP_FLAT` changes only compute translation; other stages keep their existing cache identity.
+/// `HEAP_FLAT` applies to Compute and two-pass Mesh (`cs_6_6`) translations; Vertex, Pixel, and
+/// Geometry stages keep their existing cache identity without `HEAP_FLAT`.
 fn windows_for_stage(windows: u32, stage: Stage) -> u32 {
-    if stage == Stage::Compute { windows } else { windows & !super::HEAP_FLAT }
+    if matches!(stage, Stage::Compute | Stage::Mesh) { windows } else { windows & !super::HEAP_FLAT }
 }
 
 thread_local! {
@@ -378,8 +379,57 @@ pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wa
     console_to_dxil_in_with(blob, stage, sampler_base, split_wave64, windows, 0)
 }
 
+/// UCL_HEAP_FLAT=wave32 reuses the flat read lowering only for one full
+/// native wave per group. No speculative stores, atomics or graphics stages.
+fn single_wave_windows(windows: u32, wave64: bool, threads: [u32; 3]) -> u32 {
+    let count = threads.into_iter().try_fold(1u32, u32::checked_mul);
+    if !wave64 && count == Some(32) && windows & super::HEAP_WINDOWS != 0 {
+        windows | super::HEAP_FLAT
+    } else {
+        windows
+    }
+}
+
+pub(crate) fn compute_windows_for_blob(blob: &[u8], windows: u32) -> u32 {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if windows & super::HEAP_WINDOWS == 0 || windows & super::HEAP_FLAT != 0
+        || !*ENABLED.get_or_init(|| std::env::var("UCL_HEAP_FLAT").is_ok_and(|s| s.trim() == "wave32"))
+        || !crate::gpu::dxil::kernel::enabled()
+    {
+        return windows;
+    }
+    let Some(sh) = xbox::parse(blob) else { return windows };
+    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)) else { return windows };
+    let Some(Mode::Compute(cs)) = interface(blob, &sh, f) else { return windows };
+    let Some(p) = f.programs.first() else { return windows };
+    let Some(code) = f.data.get(p.offset..p.offset.saturating_add(p.len)) else { return windows };
+    single_wave_windows(windows, super::fssm_wave64(f, code), cs.threads)
+}
+
+#[test]
+fn flat_compute_only_for_one_native_wave_and_distinct_cache_windows() {
+    let heap = 16 | super::HEAP_WINDOWS;
+    let flat = heap | super::HEAP_FLAT;
+    for dims in [[32, 1, 1], [4, 4, 2]] {
+        assert_eq!(single_wave_windows(heap, false, dims), flat);
+        assert_eq!(single_wave_windows(heap, true, dims), heap);
+        assert_eq!(single_wave_windows(4, false, dims), 4);
+    }
+    for dims in [[64, 1, 1], [16, 1, 1], [0, 1, 1], [u32::MAX, 2, 1]] {
+        assert_eq!(single_wave_windows(heap, false, dims), heap);
+    }
+    assert_eq!(windows_for_stage(flat, Stage::Mesh), flat);
+    assert_eq!(windows_for_stage(flat, Stage::Vertex), heap);
+    assert_eq!(windows_for_stage(flat, Stage::Pixel), heap);
+    assert_eq!(windows_for_stage(flat, Stage::Geometry), heap);
+    assert_eq!(windows_for_stage(flat, Stage::Compute), flat);
+    let path = |w| translated::file(std::path::Path::new("tmp"), 9, b"test", Stage::Compute, 0, w, false);
+    assert_ne!(path(heap), path(flat));
+}
+
 fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32, rt32_mask: u8) -> Result<Compiled, String> {
     let windows = windows_for_stage(windows, stage);
+    let windows = if stage == Stage::Compute { compute_windows_for_blob(blob, windows) } else { windows };
     let rt32_mask = if stage == Stage::Pixel { rt32_mask } else { 0 };
     let compile_one = || compile_console_shader(blob, stage, sampler_base, windows, split_wave64, rt32_mask);
     // (the compute shader `UCL_DEBUG_CS_SUB` names: neither the memory nor the disk entry of its
@@ -897,7 +947,12 @@ mod translated {
         native_16bit_wanted: bool,
         shader_uses_native_16bit: bool,
     ) -> u64 {
-        if ident != 0 && stage == Stage::Compute && direct_backend && native_16bit_wanted && shader_uses_native_16bit {
+        if ident != 0
+            && matches!(stage, Stage::Compute | Stage::Mesh | Stage::Vertex | Stage::Pixel)
+            && direct_backend
+            && native_16bit_wanted
+            && shader_uses_native_16bit
+        {
             identity_for(&ident.to_string(), "ucl-native-16bit-store-1")
         } else {
             ident
@@ -940,7 +995,11 @@ mod translated {
             native_16bit_wanted,
             shader_uses_native_16bit,
         );
-        if out != 0 && stage == Stage::Compute && direct_backend && uniform_mem_handles {
+        if out != 0
+            && matches!(stage, Stage::Compute | Stage::Mesh | Stage::Vertex | Stage::Pixel)
+            && direct_backend
+            && uniform_mem_handles
+        {
             out = identity_for(&out.to_string(), "ucl-uniform-mem-handles-1");
         }
         if out != 0 && stage == Stage::Compute && direct_backend && x64_lds_mask_demand {
@@ -1005,12 +1064,34 @@ mod translated {
     /// Per-shader cache identity: keeps the base `ident` (preserving warm translated DXIL and
     /// driver PSO caches) unless a selective opt-in translator switch affects this shader.
     pub(super) fn effective_identity(ident: u64, blob: &[u8], stage: Stage) -> u64 {
-        let direct = Backend::current() != Backend::Hlsl;
+        let direct = match stage {
+            Stage::Vertex | Stage::Pixel => Backend::current() == Backend::DirectAll,
+            _ => Backend::current() != Backend::Hlsl,
+        };
+        effective_identity_for(ident, blob, stage, direct)
+    }
+
+    pub(super) fn effective_identity_for(ident: u64, blob: &[u8], stage: Stage, direct: bool) -> u64 {
+        let hw_16 = match stage {
+            Stage::Vertex => Some(4),
+            Stage::Pixel => Some(5),
+            Stage::Compute => Some(6),
+            Stage::Mesh => Some(7),
+            Stage::Geometry => None,
+        };
         let wanted_16 = ident != 0
-            && stage == Stage::Compute
+            && hw_16.is_some()
             && direct
             && crate::gpu::recomp::emit::native_16bit_store_wanted();
-        let uses_16 = wanted_16 && crate::gpu::dxil::compute_blob_uses_native_16bit_store(blob);
+        let uses_16 = wanted_16
+            && hw_16.is_some_and(|hw| {
+                if hw == 6 {
+                    if let Some(f) = super::fspx(blob) {
+                        return crate::gpu::dxil::code_uses_native_16bit_store(f.code);
+                    }
+                }
+                crate::gpu::dxil::stage_blob_uses_native_16bit_store(blob, hw)
+            });
         let uniform = crate::gpu::recomp::emit::uniform_mem_handles_wanted();
         let lds_mask = crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
         let pure_lane = ident != 0
@@ -1052,7 +1133,8 @@ mod translated {
             return translate().map(|(c, _)| c);
         }
         let ident = effective_identity(ident, blob, stage);
-        let rerouted = rerouted_identity(ident, direct);
+        let rerouted_direct = effective_identity_for(direct, blob, stage, true);
+        let rerouted = rerouted_identity(ident, rerouted_direct);
         for id in [ident, rerouted] {
             if let Some(c) = load_in(&file_for(dir, id, blob, stage, sampler_base, windows, split, rt32_mask), id, blob) {
                 super::dxc::note_memory_hit();
@@ -1508,7 +1590,6 @@ fn cache_allowed(stage: Stage, present: impl Fn(&str) -> bool) -> bool {
         "UCL_SAFE_BARRIER",
         "UCL_DXIL_NO_OPT",
         "UCL_POINT_SAMPLE_BIAS",
-        "UCL_EXACT_RCP",
     ]
         .iter()
         .any(|name| present(name))

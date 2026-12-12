@@ -1421,3 +1421,50 @@ fn graphics_64_uavs_flag_tracks_static_uav_count() {
         (Stage::Pixel, &[8][..], 0, RAW, "ps_single_u8"),
     ] { assert_flags(&run(st, slots), sfi, meta, lbl); }
 }
+
+#[test]
+fn graphics_prunes_unused_native_low_precision_and_retains_when_used() {
+    use crate::gpu::dxil::shader::Feature;
+    const SFI0_NATIVE16: u64 = 0x40000;
+    const FLAG_NATIVE16: u64 = (1 << 23) | (1 << 5);
+    const FLAG_RAW_UAV: u64 = 1 << 4;
+    const SFI0_VS_UAV: u64 = 0x4;
+    const FLAG_VS_UAV: u64 = 1 << 16;
+
+    let build = |stage: Stage, emit_i16_store: bool| -> Vec<u8> {
+        let (mut s, mut io) = (Shader::new(stage, (6, 6)), GraphicsIo::new(stage));
+        s.require(Feature::NativeLowPrecision);
+        let u0 = s.raw_uav(0, 0);
+        let z = s.m.i32c(0);
+        if emit_i16_store {
+            let v = s.m.i32c(0x1234);
+            s.raw_store_i16(u0, z, v);
+        }
+        if stage == Stage::Pixel {
+            let t = io.output(SigElement::new("SV_Target", 0, SemKind::Target, CompType::F32, 4));
+            let one = f(&mut s, 1.0);
+            for c in 0..4 {
+                io.store_output(&mut s, t, 0, c, one);
+            }
+            return s.finish_graphics(io, StageInfo::Pixel { early_depth_stencil: false });
+        }
+        let one = f(&mut s, 1.0);
+        if stage == Stage::Mesh {
+            return finish_ms_with(s, io, one, None);
+        }
+        let p = io.output(SigElement::new("SV_Position", 0, SemKind::Position, CompType::F32, 4));
+        for c in 0..4 {
+            io.store_output(&mut s, p, 0, c, one);
+        }
+        s.finish_graphics(io, StageInfo::Vertex)
+    };
+
+    for stage in [Stage::Vertex, Stage::Pixel, Stage::Mesh] {
+        let (vs_sfi, vs_flag) = if stage == Stage::Vertex { (SFI0_VS_UAV, FLAG_VS_UAV) } else { (0, 0) };
+        let unused = build(stage, false);
+        assert_flags(&unused, vs_sfi, FLAG_RAW_UAV | vs_flag, &format!("{stage:?}_unused_native16"));
+
+        let used = build(stage, true);
+        assert_flags(&used, vs_sfi | SFI0_NATIVE16, FLAG_RAW_UAV | vs_flag | FLAG_NATIVE16, &format!("{stage:?}_used_native16"));
+    }
+}

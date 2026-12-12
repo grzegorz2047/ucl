@@ -260,19 +260,44 @@ impl Lw {
         u
     }
 
-    /// Correctly-rounded IEEE-754 `1.0f / x` via exact `fpext` -> `fdiv double` -> `fptrunc`.
-    /// For every `f32` input (`±0`, `±inf`, `NaN`, subnormals, and normals), `1.0 / (double)x`
-    /// has 29 extra significand bits and cannot double-round on a binary reciprocal, preventing
-    /// drivers from substituting an approximate `rcp` when the value feeds an integer rounding op.
+    /// Refined IEEE-754 `1.0f / x` in pure FP32 without `Feature::Doubles`,
+    /// `Feature::DoubleExtensions`, or `FMad` (preserving `Feature::DisableMathRefactoring`,
+    /// since DXIL `Fma` op 47 is f64-only and `FMad` op 46 has unspecified fusion and clears
+    /// `DisableMathRefactoring`):
+    ///   - Splits `x = x_hi + x_lo` and `r = r_hi + r_lo` via 12-bit mantissa mask `& 0xFFFF_F000`,
+    ///     so all four 12×12-bit partial products fit in 24 bits with zero rounding error.
+    ///   - Computes `err = ((1.0f - x_hi*r_hi) - (x_hi*r_lo + x_lo*r_hi)) - x_lo*r_lo` and
+    ///     `r1 = r + r * err`, guaranteeing exact cancellation even without hardware FMA fusion.
+    ///   - Guards `|x| in [2^-103, 2^102]` (`0x0C00_0000..=0x7280_0000`) so `x_lo`, `r_lo`,
+    ///     all partial products, and `r * err` stay strictly normal (no FTZ, no overflow/NaN).
+    ///     Outside that band (including `2^125`, `2^126`, `2^-126`, subnormals, `±0`, `±Inf`,
+    ///     `NaN`), returns `r = fdiv(1.0f, x)` directly.
     fn exact_rcp_f32(&mut self, x: Value) -> Value {
-        self.s.require(super::shader::Feature::Doubles);
-        self.s.require(super::shader::Feature::DoubleExtensions);
-        let f64t = self.f64ty();
-        let f32t = self.s.m.f32();
-        let xd = self.s.m.cast(super::module::CastOp::FPExt, x, f64t);
-        let one = self.dc(1.0);
-        let qd = self.fdiv(one, xd);
-        self.s.m.cast(super::module::CastOp::FPTrunc, qd, f32t)
+        let one = self.fc(1.0);
+        let r = self.fdiv(one, x);
+        let xb = self.bits(x);
+        let abs_bits = self.andc(xb, 0x7FFF_FFFF);
+        let ge_lo = self.cmpc(Pred::UGe, abs_bits, 0x0C00_0000);
+        let le_hi = self.cmpc(Pred::ULe, abs_bits, 0x7280_0000);
+        let safe = self.land(ge_lo, le_hi);
+        let x_hi_b = self.andc(xb, 0xFFFF_F000);
+        let x_hi = self.f(x_hi_b);
+        let x_lo = self.fsub(x, x_hi);
+        let rb = self.bits(r);
+        let r_hi_b = self.andc(rb, 0xFFFF_F000);
+        let r_hi = self.f(r_hi_b);
+        let r_lo = self.fsub(r, r_hi);
+        let p0 = self.fmul(x_hi, r_hi);
+        let p1 = self.fmul(x_hi, r_lo);
+        let p2 = self.fmul(x_lo, r_hi);
+        let p3 = self.fmul(x_lo, r_lo);
+        let e0 = self.fsub(one, p0);
+        let p12 = self.fadd(p1, p2);
+        let e1 = self.fsub(e0, p12);
+        let err = self.fsub(e1, p3);
+        let corr = self.fmul(r, err);
+        let r1 = self.fadd(r, corr);
+        self.sel(safe, r1, r)
     }
 
     /// Float result with output modifiers, as dword bits.
@@ -598,7 +623,17 @@ impl Lw {
             return self.valu16(d, name);
         }
         let m = Self::mods(d);
-        let u = self.sources(d, &ins, src_f16)?;
+        let u = if mix {
+            let hi2 = Self::fv(d, "OP_SEL_HI") | Self::fv(d, "OP_SEL_HI_2") << 2;
+            let mut v = Vec::with_capacity(ins.len());
+            for (i, o) in ins.iter().enumerate() {
+                let is_f16 = (hi2 >> i) & 1 == 1;
+                v.push(Src::W(self.read(d, o, is_f16).ok_or_else(|| format!("{}: op", rdna2::format(d)))?));
+            }
+            v
+        } else {
+            self.sources(d, &ins, src_f16)?
+        };
         if let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) {
             return self.vopc(d, rest, name.starts_with("v_cmpx_"), &ins, &outs, &u, &m);
         }
@@ -685,7 +720,14 @@ impl Lw {
                 fr!(self.uitof(x))
             }
             "v_cvt_f32_f16" => {
-                let h = if m.opsel & 1 == 1 { self.lshrc(a, 16) } else { self.andc(a, 0xFFFF) };
+                let mut h = if m.opsel & 1 == 1 { self.lshrc(a, 16) } else { self.andc(a, 0xFFFF) };
+                if m.abs[0] {
+                    h = self.andc(h, 0x7FFF);
+                }
+                if m.neg[0] {
+                    let k = self.c(0x8000);
+                    h = self.xor(h, k);
+                }
                 fr!(self.s.f16_to_f32(h))
             }
             "v_cvt_f16_f32" => {
@@ -1706,7 +1748,7 @@ impl Lw {
     /// IsNaN of a float or double (doubles from their bits: DXC narrows `isnan`).
     pub fn isnan_any(&mut self, x: Value) -> Value {
         let t = self.s.m.type_of(x);
-        if t == self.s.m.f64() {
+        if self.s.m.is_f64_ty(t) {
             self.isnan_d(x)
         } else {
             self.isnan(x)

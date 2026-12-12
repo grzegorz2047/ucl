@@ -62,11 +62,6 @@ fn is_noop(name: &str, coherent_images: bool) -> bool {
     if name == "S_WAITCNT_VSCNT" && coherent_images {
         return false;
     }
-    if matches!(name, "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT")
-        && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted()
-    {
-        return false;
-    }
     matches!(
         name,
         "S_NOP"
@@ -1083,7 +1078,7 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
     }
 
     let live_in = scalar_live_in(cfg, seeds, wave64);
-    let mut collapsed_blocks: Vec<(usize, usize, Vec<usize>, Vec<(u64, u64)>)> = Vec::new();
+    let mut collapsed_blocks: Vec<(usize, usize, Vec<usize>, Vec<(u64, u64)>, Option<usize>)> = Vec::new();
 
     for &b in &cfg.rpo {
         let Term::Cond(br_idx, taken, fallthrough) = cfg.blocks[b].term else { continue };
@@ -1314,11 +1309,21 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
             continue;
         }
 
-        collapsed_blocks.push((b, fallthrough, body, hdr.rfls));
+        // Preserve one zero-count global wait (`s_waitcnt vmcnt(0)` / `s_waitcnt_vscnt 0` /
+        // `s_waitcnt_vmcnt 0`) if the original loop contained one, so `global_waitcnt_order`
+        // under `UCL_X64_LDS_MASK_DEMAND=1` still fences any preceding global store/atomic
+        // before the collapsed waterfall reads execute (zero cost when `track_global_order`
+        // is off, since `s_waitcnt*` is a no-op during lowering).
+        let wait_idx = cfg.blocks[b]
+            .insts
+            .iter()
+            .copied()
+            .find(|&i| super::lanes::is_zero_global_waitcnt(&cfg.insts[i]));
+        collapsed_blocks.push((b, fallthrough, body, hdr.rfls, wait_idx));
     }
 
     let mut collapsed_set = HashSet::new();
-    for (b, fallthrough, body, rfls) in collapsed_blocks {
+    for (b, fallthrough, body, rfls, wait_idx) in collapsed_blocks {
         let first_pc = cfg.insts[body[0]].pc;
         let entry = seeds.entry(first_pc).or_default();
         // Prepend outer seeds before any pre-existing inner seeds at the same PC.
@@ -1326,7 +1331,15 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
         combined.extend(entry.iter().copied());
         *entry = combined;
 
-        cfg.blocks[b].insts = body;
+        cfg.blocks[b].insts = match wait_idx {
+            Some(wi) => {
+                let mut v = Vec::with_capacity(body.len() + 1);
+                v.push(wi);
+                v.extend(body);
+                v
+            }
+            None => body,
+        };
         cfg.blocks[b].term = Term::Jump(fallthrough);
         cfg.blocks[b].preds.retain(|&p| p != b);
         cfg.headers.remove(&b);
@@ -2860,5 +2873,73 @@ mod tests {
                 "{label}: uncollapsed SMEM should keep uniform heap handle (nonunif={nonunif_r}, unif={unif_r}):\n{dis_ref}"
             );
         }
+    }
+
+    #[test]
+    fn waterfall_with_s_waitcnt_still_collapses_under_x64_lds_mask_demand() {
+        let mut code = Vec::new();
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        let lp = code.len();
+        code.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 0)]));
+        code.extend(enc("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 0)]));
+        code.extend(enc("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 106)]));
+        code.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 0), ("SOFFSET", 12), ("OFFSET", 0)]));
+        code.extend(enc("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]));
+        code.extend(enc("S_WAITCNT_VMCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        code.extend(enc("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        code.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 16)]));
+        code.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+        let bp = code.len();
+        let rel = ((lp as isize) - ((bp + 4) as isize)) / 4;
+        code.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel as i16) as u16 as u64)]));
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(true);
+        let mut cfg = Cfg::build(&code).expect("cfg");
+        assert!(!cfg.headers.is_empty(), "expected waterfall loop header before collapse");
+        let seeds = collapse_for_stage(&mut cfg, false, false, None, false);
+        assert!(!seeds.is_empty(), "read-only waterfall containing S_WAITCNT* must still collapse with UCL_X64_LDS_MASK_DEMAND=1");
+        assert!(cfg.headers.is_empty(), "collapsed waterfall must remove self-loop header");
+
+        // End-to-end split-wave64 compute shader: GLOBAL_STORE_DWORD -> bindless read-only
+        // waterfall loop containing S_WAITCNT vmcnt(0) -> BUFFER_LOAD_DWORD.
+        // Under UCL_X64_LDS_MASK_DEMAND=1 (`track_global_order = true`), the loop MUST both
+        // collapse AND preserve `barrier(UAV_FENCE_GLOBAL)` before the collapsed read!
+        let mut gcode = Vec::new();
+        gcode.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]));
+        gcode.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]));
+        gcode.extend(enc("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 0), ("SADDR", 0x7D)]));
+        gcode.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        let lp2 = gcode.len();
+        gcode.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 0)]));
+        gcode.extend(enc("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 0)]));
+        gcode.extend(enc("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 32), ("SSRC0", 106)]));
+        gcode.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 0), ("SOFFSET", 12), ("OFFSET", 0)]));
+        gcode.extend(enc("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]));
+        gcode.extend(enc("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 5), ("VADDR", 2), ("SRSRC", 16 / 4), ("SOFFSET", 128)]));
+        gcode.extend(enc("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 32), ("SSRC1", 126)]));
+        let bp2 = gcode.len();
+        let rel2 = ((lp2 as isize) - ((bp2 + 4) as isize)) / 4;
+        gcode.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel2 as i16) as u16 as u64)]));
+        gcode.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        gcode.extend(enc("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 5), ("SADDR", 0x7D), ("OFFSET", 4)]));
+        gcode.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let mut gcfg = Cfg::build(&gcode).expect("gcfg");
+        assert!(!gcfg.headers.is_empty(), "expected waterfall header in gcode before collapse");
+        let gseeds = collapse_for_stage(&mut gcfg, true, true, None, false);
+        assert!(!gseeds.is_empty() && gcfg.headers.is_empty(), "split-w64 global+waterfall loop must collapse");
+
+        let cs = crate::gpu::recomp::CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let ko = super::super::kernel::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let k = super::super::kernel::translate_compute(&gcode, ko, &cs).expect("translate split-w64 global+waterfall");
+        super::super::validate::validate(&k.dxil).expect("validate split-w64 global+waterfall");
+        let dis = super::super::validate::disassemble(&k.dxil).expect("disasm split-w64 global+waterfall");
+        assert!(!dis.contains("@dx.op.waveReadLaneAt"), "waterfall loop must still collapse:\n{dis}");
+        assert!(
+            dis.contains("call void @dx.op.barrier(i32 80, i32 8)"),
+            "collapsed waterfall S_WAITCNT vmcnt(0) must still emit UAV_FENCE_GLOBAL under track_global_order:\n{dis}"
+        );
     }
 }

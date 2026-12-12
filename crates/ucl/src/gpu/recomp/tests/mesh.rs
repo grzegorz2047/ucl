@@ -298,6 +298,37 @@ impl PassScene {
     }
 }
 
+#[test]
+#[ignore = "requires UCL_TWO_PASS_FINITE_POS=drop and D3D12"]
+fn gpu_drop_invalid_corners_keeps_the_neighbouring_primitive() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_CULL_MODE_NONE;
+    use super::super::{emit, MESH_HEADER};
+    assert_eq!(emit::position_mode_from(std::env::var("UCL_TWO_PASS_FINITE_POS").ok().as_deref()), 3);
+    eprintln!("clip guard: {} mesh={:?}", runner::adapter().unwrap(), runner::mesh_shaders_supported());
+    for (mv, mp, extra, split) in [(64, 12, 0, 1), (128, 64, 15, 2)] {
+        let mut scene = PassScene::new(1, mv, mp, extra);
+        let ins = scene.inputs();
+        for src in [emit::mesh_passthrough_for(&scene.ms, Some(&ins)), emit::vertex_passthrough_for(&scene.ms, Some(&ins))] {
+            assert!(src.contains("uint4 rawPos = res.Load4"));
+        }
+        scene.counts(0, 12, 4);
+        for i in 0..4u32 {
+            let v = 3 * i;
+            scene.triangle(0, v as usize, (i, 0), true, 1.0, 10, [1.0; 3], 1.0);
+            scene.primitive(0, i as usize, v | (v + 1) << 10 | (v + 2) << 20);
+        }
+        let vd = scene.ms.vert_dwords();
+        scene.dwords[MESH_HEADER + 3 * vd] = f(f32::NAN);
+        scene.dwords[MESH_HEADER + 7 * vd + 1] = f(f32::INFINITY);
+        scene.dwords[MESH_HEADER + 11 * vd..MESH_HEADER + 11 * vd + 4].fill(f(-0.0));
+        let pixels = scene.draw(D3D12_CULL_MODE_NONE, split);
+        assert_eq!(PassScene::at(&pixels, (0, 0), 1, 1), [1.0, 10.0]);
+        for i in 1..4 {
+            assert_eq!(PassScene::at(&pixels, (i, 0), 1, 1), [-1.0; 2]);
+        }
+    }
+}
+
 /// The vertex form of the second pass draws what the records say and nothing else: triangles in
 /// record and primitive order, their winding, corner 0's integers, clip and cull distances; and
 /// no null, out-of-range or left-over triangle. All of those have vertices that would show.

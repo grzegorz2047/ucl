@@ -25,9 +25,10 @@ mod lower_geom;
 mod lower_gfx;
 pub(crate) mod lower_image;
 mod lower_mem;
-pub(crate) use lower_mem::compute_blob_uses_native_16bit_store;
-#[cfg(test)]
-pub(crate) use lower_mem::code_uses_native_16bit_store;
+pub(crate) use lower_mem::{
+    code_uses_native_16bit_store, compute_blob_uses_native_16bit_store,
+    stage_blob_uses_native_16bit_store,
+};
 mod lower_round;
 mod lower_valu;
 mod lower_wide;

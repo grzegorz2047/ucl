@@ -337,14 +337,17 @@ pub struct Lw {
     /// `UCL_NATIVE_16BIT_STORE=1` (and host `Native16BitShaderOpsSupported`): emit SM 6.2
     /// `rawBufferStore.i16` for 2-byte-aligned 16-bit stores instead of atomic RMW pairs.
     pub native_16bit_store: bool,
-    /// `UCL_UNIFORM_MEM_HANDLES=1` (compute entries only): mark provably wave-uniform heap
-    /// memory-window handles (`scalar_flat_read` SMEM and constant window slots) as uniform
-    /// (`nonuniform = false`), and share one block-local handle across `st_part`'s AND+OR pair.
+    /// `UCL_UNIFORM_MEM_HANDLES=1` (compute/mesh/vertex/pixel entries): mark provably
+    /// wave-uniform heap memory-window and image/sampler handles as uniform (`nonuniform = false`),
+    /// and share one block-local handle across `st_part`'s AND+OR pair.
     pub uniform_mem_handles: bool,
+    /// Graphics shader may hold wave-divergent SGPR values (Pixel shader with
+    /// `V_READFIRSTLANE_B32`/`V_READLANE_B32` or `ps_masks` `Form::Local`).
+    pub gfx_sgpr_divergent: bool,
     /// True while lowering an instruction whose active memory window (`VAR_WIN`) is provably
     /// wave-uniform (e.g. RDNA2 SMEM `s_load_*` / `s_buffer_load_*`).
     pub cur_win_uniform: bool,
-    /// Heap windows read without a branch (`recomp::HEAP_FLAT`; compute programs only).
+    /// Heap windows read without a branch (`recomp::HEAP_FLAT`; compute and two-pass mesh programs).
     pub heap_flat: bool,
     pub res: Option<RawUav>,
     /// the buffer format table (`FMT_INFO`), created on first use
@@ -489,6 +492,23 @@ pub struct Lw {
 }
 
 impl Lw {
+    /// True when SGPRs are provably wave-uniform across the shader:
+    /// - no collapsed waterfall per-lane seeds (`waterfall_seeds.is_empty()`),
+    /// - no Wave32-in-Wave64 graphics half emulation (`gfx_half.is_none()`, where two
+    ///   independent console waves share one hardware wave64),
+    /// - no Pixel shader lane-to-SGPR reads (`V_READFIRSTLANE_B32`/`V_READLANE_B32`) or
+    ///   `ps_masks` `Form::Local` divergence (`!gfx_sgpr_divergent`).
+    pub(super) fn sgprs_uniform(&self) -> bool {
+        self.waterfall_seeds.is_empty() && !self.gfx_sgpr_divergent && self.gfx_half.is_none()
+    }
+
+    /// Whether heap image/sampler handles must carry `NonUniformResourceIndex`.
+    /// All RDNA2 MIMG `srsrc`/`ssamp` descriptors come from SGPRs, so when
+    /// `UCL_UNIFORM_MEM_HANDLES=1` is active and `sgprs_uniform()` holds, handles are uniform.
+    pub(super) fn image_handle_nonuniform(&self) -> bool {
+        !self.uniform_mem_handles || !self.sgprs_uniform()
+    }
+
     // ------------------------------------------------------------ SSA access
 
     pub fn cur(&self) -> Block {
@@ -776,7 +796,7 @@ impl Lw {
     }
     pub fn bits(&mut self, a: Value) -> Value {
         let t = self.s.m.type_of(a);
-        if t == self.s.m.f64() {
+        if self.s.m.is_f64_ty(t) {
             panic!("bits of a double");
         }
         let i = self.s.m.i32();
@@ -804,7 +824,7 @@ impl Lw {
     /// HLSL `-x` (`fsub -0.0, x`)
     pub fn fneg(&mut self, a: Value) -> Value {
         let t = self.s.m.type_of(a);
-        let bits = if t == self.s.m.f64() { 1u64 << 63 } else if t == self.s.m.f16() { 0x8000 } else { 0x8000_0000 };
+        let bits = if self.s.m.is_f64_ty(t) { 1u64 << 63 } else if self.s.m.is_f16_ty(t) { 0x8000 } else { 0x8000_0000 };
         let z = self.s.m.const_float(t, bits);
         self.fsub(z, a)
     }

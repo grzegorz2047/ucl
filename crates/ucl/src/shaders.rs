@@ -347,6 +347,66 @@ fn used_compute(blob: &[u8], used: &std::collections::HashSet<u64>) -> bool {
     used.contains(&pipeline_key(blob))
 }
 
+// Optional, read-only A/B on a small list of user-selected compute programs.
+// Never run a captured program without its bindings. Only translate, validate
+// and build the native pipeline. No shader data goes into the report.
+#[test]
+#[ignore = "requires UCL_SAMPLE_COMPUTE_SOURCE, UCL_SAMPLE_COMPUTE_HASHES, UCL_HEAP_FLAT=wave32 and D3D12"]
+fn sample_compare_single_wave_compute() {
+    let path = std::env::var_os("UCL_SAMPLE_COMPUTE_SOURCE").unwrap();
+    let mut keys: HashSet<_> = std::env::var("UCL_SAMPLE_COMPUTE_HASHES").unwrap().split(',')
+        .map(|s| u64::from_str_radix(s.trim(), 16).unwrap()).collect();
+    assert!((1..=8).contains(&keys.len()));
+    let data = std::fs::read(path).unwrap();
+    let mut selected = Vec::new();
+    // A user-selected raw DXBC file or a binary containing multiple containers.
+    // Only the requested identities are passed to the translator.
+    for (offset, _) in data.windows(4).enumerate().filter(|(_, s)| *s == b"DXBC") {
+        if keys.is_empty() { break; }
+        let tail = &data[offset..];
+        let Some(bytes) = tail.get(24..28) else { continue };
+        let size = u32::from_le_bytes(bytes.try_into().unwrap()) as usize;
+        if !(32..=64 << 20).contains(&size) { continue; }
+        let Some(blob) = tail.get(..size) else { continue };
+        let key = shader::fnv64(blob);
+        if keys.remove(&key) { selected.push((key, blob.to_vec())); }
+    }
+    drop(data);
+    assert!(keys.is_empty(), "requested compute programs missing");
+    std::thread::Builder::new().stack_size(32 << 20).spawn(move || {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let dev = recomp::runner::device().expect("compute A/B requires a D3D12 device");
+        eprintln!("compute A/B adapter={}", recomp::runner::adapter().unwrap());
+        let rs = recomp::pso::abi_root_signature(&dev, false).unwrap();
+        let base = recomp::pso::windows_for(16);
+        assert_ne!(base & recomp::HEAP_WINDOWS, 0);
+        for (key, blob) in selected {
+            let chosen = recomp::pso::compute_windows_for_blob(&blob, base);
+            assert_ne!(chosen, base, "expected a single-wave compute variant");
+            for windows in [base, chosen] {
+                let k = recomp::pso::direct_compute(&blob, 0, windows, true).unwrap();
+                assert!(k.dispatch_chain.is_none());
+                crate::gpu::dxil::validate::validate(&k.dxil).unwrap();
+                let dis = crate::gpu::dxil::validate::disassemble(&k.dxil).unwrap();
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: k.dxil.as_ptr().cast(), BytecodeLength: k.dxil.len() },
+                    ..Default::default()
+                };
+                let pso: windows::core::Result<ID3D12PipelineState> = unsafe { dev.CreateComputePipelineState(&desc) };
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature); }
+                let built = pso.unwrap();
+                assert!(!built.as_raw().is_null());
+                eprintln!("compute A/B {key:016x} windows={windows} bytes={} branches={} phi={} loads={} stores={} atomics={} PSO=ok",
+                    k.dxil.len(), dis.matches("\n  br ").count(), dis.matches(" = phi ").count(),
+                    dis.matches("call %dx.types.ResRet.i32 @dx.op.rawBufferLoad").count(),
+                    dis.matches("call void @dx.op.rawBufferStore").count(), dis.matches("call i32 @dx.op.atomicBinOp").count());
+            }
+        }
+    }).unwrap().join().unwrap();
+}
+
 #[cfg(test)]
 mod pipeline_selection_tests;
 

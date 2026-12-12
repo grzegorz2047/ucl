@@ -563,7 +563,7 @@ pub fn mesh_passthrough(ms: &MsInterface) -> String {
 pub fn mesh_passthrough_for(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> String {
     let h = mesh_passthrough_body(ms, ps_inputs);
     let h = match position_mode() {
-        0 => h,
+        0 | 3 => h,
         mode => with_positions(&h, mode),
     };
     if empty_mesh_output() { without_mesh_output(&h) } else { h }
@@ -572,12 +572,14 @@ pub fn mesh_passthrough_for(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) 
 /// `UCL_TWO_PASS_FINITE_POS` (diagnostic), to see whether the positions the compute pass writes
 /// are what hangs the GPU when the pass-through's triangles are rasterised: `1` puts a vertex
 /// whose position is not finite, has |w| < 1e-6 or a coordinate past 1e6 at (0, 0, 0.5, 1); `2`
-/// puts every vertex there (the counts and triangles stay).
+/// puts every vertex there. "drop" suppresses triangles with invalid clip positions.
 fn position_mode() -> u32 {
     static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = position_mode_from(std::env::var("UCL_TWO_PASS_FINITE_POS").ok().as_deref());
-        if mode != 0 {
+        if mode == 3 {
+            crate::xlog_warn!("Recompiler: reject nonfinite or all-zero triangles (UCL_TWO_PASS_FINITE_POS=drop)");
+        } else if mode != 0 {
             crate::xlog_warn!("Recompiler: the mesh pass-through moves {} vertices to (0, 0, 0.5, 1) (UCL_TWO_PASS_FINITE_POS={mode})", if mode == 1 { "out-of-range" } else { "all" });
         }
         mode
@@ -588,6 +590,7 @@ pub(crate) fn position_mode_from(env: Option<&str>) -> u32 {
     match env.map(str::trim) {
         Some("1") => 1,
         Some("2") => 2,
+        Some("drop") => 3,
         _ => 0,
     }
 }
@@ -665,6 +668,10 @@ fn passthrough_vertex(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> Pas
     decl.push_str("};\n");
     // one vertex from record byte address `b` into `o`
     let mut fill = String::from("        UclVert o;\n        o.pos = asfloat(res.Load4(b));\n");
+    if position_mode() == 3 {
+        // The shared-vertex mesh path also exports unreferenced vertices.
+        fill.push_str("        uint4 bits = asuint(o.pos);\n        if (any((bits & 0x7f800000u) == 0x7f800000u) || all((bits & 0x7fffffffu) == 0u)) o.pos = float4(0, 0, 0, -1);\n");
+    }
     for (k, (_, e, slot)) in elems.iter().enumerate() {
         let n = if ps_inputs.is_some() && !matches!(e.system_value, 2 | 3) { 4 } else { out_comps(e) };
         let sw = ["x", "y", "z", "w"][..n].concat();
@@ -680,6 +687,21 @@ fn passthrough_vertex(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> Pas
         let _ = writeln!(fill, "        o.p{k} = {v};");
     }
     PassVertex { decl, fill, elements: elems.len() }
+}
+
+// Optional diagnostic. Reject the primitive as a unit so a bad corner
+// cannot stretch it to the centre of the screen. Work on raw bits even
+// with finite-math optimizations. Keep finite off-screen positions and
+// valid near-plane crossings (including a nonzero vector with w = 0).
+fn guard_triangle_positions(h: &mut String, vd: usize) {
+    if position_mode() != 3 { return; }
+    let _ = writeln!(h, "        if (!bad) {{
+            [unroll] for (uint corner = 0u; corner < 3u; corner++) {{
+                uint4 rawPos = res.Load4((rec + {MESH_HEADER}u + min(x[corner], nv - 1u) * {vd}u) * 4u);
+                bad = or(bad, any((rawPos & 0x7f800000u) == 0x7f800000u));
+                bad = or(bad, all((rawPos & 0x7fffffffu) == 0u));
+            }}
+        }}");
 }
 
 fn mesh_passthrough_body(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> String {
@@ -719,6 +741,7 @@ fn mesh_passthrough_body(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> 
         // per-edge flags at [9], [19], [29] and null_prim at [31].
         h.push_str("        uint3 x = uint3(p & 0x1FFu, (p >> 10) & 0x1FFu, (p >> 20) & 0x1FFu);\n");
         h.push_str("        bool bad = or((p >> 31) != 0u, any(x >= nv));\n");
+        guard_triangle_positions(&mut h, vd);
         h.push_str("        tris[j] = select(bad, uint3(0u, 0u, 0u), x);\n    }\n}\n");
         return h;
     }
@@ -739,6 +762,7 @@ fn mesh_passthrough_body(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> 
     let _ = writeln!(h, "        uint p = res.Load((rec + {tri_base}u + first + j) * 4u);");
     h.push_str("        uint3 x = uint3(p & 0x1FFu, (p >> 10) & 0x1FFu, (p >> 20) & 0x1FFu);\n");
     h.push_str("        bool bad = or((p >> 31) != 0u, any(x >= nv));\n");
+    guard_triangle_positions(&mut h, vd);
     h.push_str("        [unroll] for (uint c = 0u; c < 3u; c++) {\n");
     let _ = writeln!(h, "        uint b = (rec + {MESH_HEADER}u + select(bad, 0u, x[c]) * {vd}u) * 4u;");
     h.push_str(&vertex.fill);
@@ -757,7 +781,7 @@ fn mesh_passthrough_body(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> 
 pub fn vertex_passthrough_for(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> String {
     let h = vertex_passthrough_body(ms, ps_inputs);
     let h = match position_mode() {
-        0 => h,
+        0 | 3 => h,
         mode => with_positions(&h, mode),
     };
     if empty_mesh_output() { without_mesh_output(&h) } else { h }
@@ -783,7 +807,9 @@ fn vertex_passthrough_body(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -
     h.push_str("    bool bad = j >= np;\n    uint3 x = uint3(0u, 0u, 0u);\n    if (!bad) {\n");
     let _ = writeln!(h, "        uint p = res.Load((rec + {tri_base}u + j) * 4u);");
     h.push_str("        x = uint3(p & 0x1FFu, (p >> 10) & 0x1FFu, (p >> 20) & 0x1FFu);\n");
-    h.push_str("        bad = or((p >> 31) != 0u, any(x >= nv));\n    }\n");
+    h.push_str("        bad = or((p >> 31) != 0u, any(x >= nv));\n");
+    guard_triangle_positions(&mut h, vd);
+    h.push_str("    }\n");
     h.push_str("    if (bad) {\n        UclVert none = (UclVert)0;\n        none.pos = float4(0.0f, 0.0f, 0.0f, -1.0f);\n        return none;\n    }\n");
     let _ = writeln!(h, "    uint b = (rec + {MESH_HEADER}u + x[c] * {vd}u) * 4u;");
     h.push_str(&vertex.fill);

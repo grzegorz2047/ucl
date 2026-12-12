@@ -23,8 +23,10 @@ fn the_switch_form_never_asks_for_more_windows_than_root_uavs() {
 #[test]
 fn heap_flat_partitions_only_compute_cache_keys() {
     let windows = 4 | super::super::HEAP_WINDOWS | super::super::HEAP_FLAT;
-    assert_eq!(windows_for_stage(windows, Stage::Compute), windows);
-    for stage in [Stage::Vertex, Stage::Pixel, Stage::Mesh] {
+    for stage in [Stage::Compute, Stage::Mesh] {
+        assert_eq!(windows_for_stage(windows, stage), windows);
+    }
+    for stage in [Stage::Vertex, Stage::Pixel, Stage::Geometry] {
         assert_eq!(windows_for_stage(windows, stage), windows & !super::super::HEAP_FLAT);
     }
 }
@@ -1036,15 +1038,19 @@ fn native_16bit_store_salts_only_affected_compute_shaders() {
     };
     assert_eq!(base_id, on_id, "global translated identity must stay stable across UCL_NATIVE_16BIT_STORE");
 
-    // Per-shader identity salts ONLY direct-DXIL compute shaders that actually contain 16-bit /
-    // formatted buffer stores.
+    // Per-shader identity salts direct-DXIL compute, mesh, vertex, and pixel shaders that
+    // actually contain 16-bit / formatted buffer stores (Geometry remains unsalted).
     let salted = translated::effective_identity_with(base_id, Stage::Compute, true, true, true);
     assert_ne!(salted, base_id);
     assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, true, true, false), base_id);
     assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, true, false, true), base_id);
     assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, false, true, true), base_id);
-    assert_eq!(translated::effective_identity_with(base_id, Stage::Pixel, true, true, true), base_id);
-    assert_eq!(translated::effective_identity_with(base_id, Stage::Vertex, true, true, true), base_id);
+    for stage in [Stage::Mesh, Stage::Vertex, Stage::Pixel] {
+        assert_eq!(translated::effective_identity_with(base_id, stage, true, true, true), salted);
+        assert_eq!(translated::effective_identity_with(base_id, stage, true, true, false), base_id);
+        assert_eq!(translated::effective_identity_with(base_id, stage, false, true, true), base_id);
+    }
+    assert_eq!(translated::effective_identity_with(base_id, Stage::Geometry, true, true, true), base_id);
     assert_eq!(translated::effective_identity_with(0, Stage::Compute, true, true, true), 0);
 
     // Encoded RDNA2 microcode check: plain ALU + s_endpgm vs global_store_short + s_endpgm.
@@ -1075,8 +1081,11 @@ fn uniform_mem_handles_salts_only_direct_compute_shaders() {
     assert_ne!(both, n_only);
     assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Compute, true, false, false, false), base_id);
     assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Compute, false, false, false, true), base_id);
-    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Vertex, true, false, false, true), base_id);
-    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Pixel, true, false, false, true), base_id);
+    for stage in [Stage::Mesh, Stage::Vertex, Stage::Pixel] {
+        assert_eq!(translated::effective_identity_with_flags(base_id, stage, true, false, false, true), u_only);
+        assert_eq!(translated::effective_identity_with_flags(base_id, stage, false, false, false, true), base_id);
+    }
+    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Geometry, true, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_flags(0, Stage::Compute, true, false, false, true), 0);
 }
 
@@ -1137,9 +1146,12 @@ fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
     assert_eq!(translated::exact_rcp_ident(0, false), 0);
 
     // Diagnostic kill switches disable disk caching so modified translations never pollute it.
+    // `UCL_EXACT_RCP` is explicitly keyed in `ShaderKey`, `exact_rcp_ident`, and `warm_settings`,
+    // so it stays cache-allowed.
     assert!(cache_allowed(Stage::Pixel, |_| false));
     assert!(!cache_allowed(Stage::Pixel, |name| name == "UCL_POINT_SAMPLE_BIAS"));
-    assert!(!cache_allowed(Stage::Compute, |name| name == "UCL_EXACT_RCP"));
+    assert!(cache_allowed(Stage::Compute, |name| name == "UCL_EXACT_RCP"));
+    assert!(cache_allowed(Stage::Pixel, |name| name == "UCL_EXACT_RCP"));
 }
 
 fn synthetic_fspx_blob(code: &[u8]) -> Vec<u8> {
@@ -1382,4 +1394,51 @@ fn coherent_images_sync_salts_only_selected_non_graphics_shaders() {
         assert!(compute_policy_key_for_shader(&ro_blob).coherent_images);
         assert!(compute_policy_key_for_shader(&sync_blob).coherent_images);
     }
+}
+
+#[test]
+fn rerouted_compute_under_hlsl_backend_salts_direct_switches() {
+    use crate::gpu::rdna2;
+    let mut code = Vec::new();
+    code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 128)], None).unwrap());
+    code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)], None).unwrap());
+    code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 129)], None).unwrap());
+    code.extend(rdna2::encode("GLOBAL_STORE_SHORT", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 2), ("SADDR", 0x7D)], None).unwrap());
+    code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let blob = synthetic_fspx_blob(&code);
+    let base_hlsl = 0x1111_2222_3333_4444u64;
+    let base_direct = 0xAAAA_BBBB_CCCC_DDDDu64;
+
+    let (hlsl_off, rerouted_off) = {
+        let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
+        let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
+        let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
+        let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);
+        (h, translated::rerouted_identity(h, d))
+    };
+    let (hlsl_uni, rerouted_uni) = {
+        let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
+        let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(true);
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
+        let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
+        let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);
+        (h, translated::rerouted_identity(h, d))
+    };
+    let (hlsl_n16, rerouted_n16) = {
+        let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(true);
+        let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
+        let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
+        let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);
+        (h, translated::rerouted_identity(h, d))
+    };
+    assert_eq!(hlsl_off, hlsl_uni, "HLSL entry must not salt UCL_UNIFORM_MEM_HANDLES");
+    assert_eq!(hlsl_off, hlsl_n16, "HLSL entry must not salt UCL_NATIVE_16BIT_STORE");
+    assert_ne!(rerouted_off, rerouted_uni, "rerouted direct compute must salt UCL_UNIFORM_MEM_HANDLES");
+    assert_ne!(rerouted_off, rerouted_n16, "rerouted direct compute must salt UCL_NATIVE_16BIT_STORE");
+    assert_ne!(rerouted_uni, rerouted_n16, "distinct direct switches must yield distinct rerouted identities");
 }

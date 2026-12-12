@@ -7,7 +7,7 @@
 
 use super::lower::{err, LResult, Lw, VAR_VGPR, VAR_WIN};
 use super::module::{BinOp, Pred, Value};
-use super::ops::{AtomicOp, CompType, Sampler, TexKind, Texture};
+use super::ops::{AtomicOp, CompType, Deriv, QuadDir, Sampler, TexKind, Texture};
 use super::ops_core::op;
 use crate::gpu::rdna2::{self, Decoded};
 
@@ -107,7 +107,8 @@ impl Lw {
             },
             None => {
                 let si = self.andc(s3, SAMPLER_HEAP_MASK);
-                self.s.heap_sampler(si, has_c, true)
+                let nu = self.image_handle_nonuniform();
+                self.s.heap_sampler(si, has_c, nu)
             }
         }
     }
@@ -432,6 +433,323 @@ impl Lw {
         self.uitof(c)
     }
 
+    /// Converts RDNA2 2D cube face-space gradients `(ds, dt)` on `face` into 3D cube direction
+    /// derivatives matching `cube_dir` (`u = 2*(s - 1.5)`, `v = 2*(t - 1.5)`).
+    fn cube_face_grad(&mut self, face: Value, ds: Value, dt: Value) -> [Value; 3] {
+        let k2 = self.fc(2.0);
+        let du = self.fmul(ds, k2);
+        let dv = self.fmul(dt, k2);
+        let ndu = self.fneg(du);
+        let ndv = self.fneg(dv);
+        let zf = self.fc(0.0);
+        let r = self.un(op::ROUND_NE, face);
+        let fi = self.ftoui(r);
+        let f = self.andc(fi, 7);
+        let table: [[Value; 3]; 6] = [
+            [zf, ndv, ndu],
+            [zf, ndv, du],
+            [du, zf, dv],
+            [du, zf, ndv],
+            [du, ndv, zf],
+            [ndu, ndv, zf],
+        ];
+        let mut out = table[5];
+        for k in (0..5).rev() {
+            let is = self.cmpc(Pred::Eq, f, k as u32);
+            for c in 0..3 {
+                out[c] = self.sel(is, table[k][c], out[c]);
+            }
+        }
+        out
+    }
+
+    /// Quad-uniform OR of an `i1` condition across all four lanes of a 2x2 pixel quad.
+    fn quad_any_i1(&mut self, cond: Value) -> Value {
+        let u = self.u(cond);
+        let x = self.s.quad_op(u, QuadDir::ReadAcrossX);
+        let y = self.s.quad_op(u, QuadDir::ReadAcrossY);
+        let d = self.s.quad_op(u, QuadDir::ReadAcrossDiagonal);
+        let o1 = self.or(u, x);
+        let o2 = self.or(y, d);
+        let o = self.or(o1, o2);
+        self.nz(o)
+    }
+
+    /// When `!self.sgprs_uniform()` (e.g. collapsed waterfall), borrows a valid descriptor
+    /// word from an active lane in the same 2x2 quad for inactive sibling lanes so
+    /// quad-convergent sampling never indexes invalid heap descriptors on masked-off lanes.
+    fn quad_active_u32(&mut self, run: Value, val: Value, fallback: Value) -> Value {
+        if self.sgprs_uniform() {
+            return fallback;
+        }
+        let run_u = self.u(run);
+        let mut q_val = fallback;
+        for q in (0u32..4).rev() {
+            let q_c = self.c(q);
+            let rq = self.s.quad_read_lane_at(run_u, q_c);
+            let rq_b = self.nz(rq);
+            let vq = self.s.quad_read_lane_at(val, q_c);
+            q_val = self.sel(rq_b, vq, q_val);
+        }
+        self.sel(run, val, q_val)
+    }
+
+    /// Applies min-LOD clamp `cl` to 3D cube direction gradients `(dx, dy)` (since DXIL
+    /// `SampleCmp` forbids the `clamp` operand on `TextureCubeArray`): when `max(|dx|, |dy|)`
+    /// is smaller than the isotropic gradient for `cl` (`2 * exp2(cl) / mip0_size`), replaces
+    /// `(dx, dy)` with the face-aligned isotropic gradients for `cl`.
+    fn clamp_cube_cmp_grads(
+        &mut self,
+        tex: Texture,
+        face: Value,
+        dx: &[Value],
+        dy: &[Value],
+        cl: Value,
+    ) -> ([Value; 3], [Value; 3]) {
+        let z0 = self.c(0);
+        let one = self.c(1);
+        let zf = self.fc(0.0);
+        let dims = self.s.get_dimensions(tex.handle, Some(z0));
+        let sz = self.s.m.extract(dims, 0);
+        let sz = self.umax(sz, one);
+        let sf = self.uitof(sz);
+        let s = self.un(op::EXP, cl);
+        let step = self.fdiv(s, sf);
+        let k2 = self.fc(2.0);
+        let min_len = self.fmul(step, k2);
+        let min_dx = self.cube_face_grad(face, step, zf);
+        let min_dy = self.cube_face_grad(face, zf, step);
+        let dx3 = [dx[0], dx[1], dx[2]];
+        let dy3 = [dy[0], dy[1], dy[2]];
+        let lx2 = self.dot3(dx3, dx3);
+        let ly2 = self.dot3(dy3, dy3);
+        let lx = self.un(op::SQRT, lx2);
+        let ly = self.un(op::SQRT, ly2);
+        let cur = self.fmax(lx, ly);
+        let too_small = self.fcmp(Pred::FOLt, cur, min_len);
+        let out_dx = [
+            self.sel(too_small, min_dx[0], dx3[0]),
+            self.sel(too_small, min_dx[1], dx3[1]),
+            self.sel(too_small, min_dx[2], dx3[2]),
+        ];
+        let out_dy = [
+            self.sel(too_small, min_dy[0], dy3[0]),
+            self.sel(too_small, min_dy[1], dy3[1]),
+            self.sel(too_small, min_dy[2], dy3[2]),
+        ];
+        (out_dx, out_dy)
+    }
+
+    /// SM 6.6 has no comparison sample with explicit bias, gradients, or LOD.
+    /// Reconstruct each active quad lane's 2x2 coordinate footprint from `(coord, dx, dy)`
+    /// and evaluate `SampleCmp` convergently across the quad (skipping inactive lanes via
+    /// quad-uniform `QuadReadLaneAt(run, q)` so non-WQM divergent PS branches never feed
+    /// uninitialized/NaN neighbor coords or gradients into `SampleCmp`).
+    /// For Cube/CubeArray (`dim == 3`), keeps the face's major axis fixed and steps minor
+    /// axes inward toward `0` clamped to `[-0.999 * major, +0.999 * major]` so sibling lanes
+    /// never jump onto an adjacent cube face near edges or at coarse mips.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cmp_grad(
+        &mut self,
+        tex: Texture,
+        smp: Sampler,
+        dim: u64,
+        cube_face: Option<Value>,
+        run: Value,
+        coord: &[Value],
+        dx: &[Value],
+        dy: &[Value],
+        cmp_z: Value,
+        cl: Option<Value>,
+    ) -> LResult<[Value; 4]> {
+        let (pos_x, pos_y) = {
+            let g = self.gfx.as_mut().expect("pixel shader");
+            let pos = g.ps_pos.expect("PS SV_Position");
+            (g.io.load_input(&mut self.s, pos, 0, 0), g.io.load_input(&mut self.s, pos, 0, 1))
+        };
+        let px_across = self.s.quad_op(pos_x, QuadDir::ReadAcrossX);
+        let py_across = self.s.quad_op(pos_y, QuadDir::ReadAcrossY);
+        let qx_b = self.fcmp(Pred::FOGt, pos_x, px_across);
+        let qy_b = self.fcmp(Pred::FOGt, pos_y, py_across);
+        let qx = self.u(qx_b);
+        let qy = self.u(qy_b);
+        let qy2 = self.shlc(qy, 1);
+        let my_q = self.or(qx, qy2);
+
+        let run_u = self.u(run);
+        let z0 = self.c(0);
+        let tmps = [self.tmp_var(), self.tmp_var(), self.tmp_var(), self.tmp_var()];
+        for &t in &tmps {
+            self.wr(t, z0);
+        }
+        for q in 0u32..4 {
+            let q_val = self.c(q);
+            let rq = self.s.quad_read_lane_at(run_u, q_val);
+            let q_active = self.nz(rq);
+            self.guarded(q_active, &mut |lw| {
+                let qx_c = lw.c(q & 1);
+                let qy_c = lw.c(q >> 1);
+                let dx_i = lw.sub(qx, qx_c);
+                let dy_i = lw.sub(qy, qy_c);
+                let dx_nz = lw.nz(dx_i);
+                let dy_nz = lw.nz(dy_i);
+                let dx_f = lw.sitof(dx_i);
+                let dy_f = lw.sitof(dy_i);
+                let cmp_q = lw.s.quad_read_lane_at(cmp_z, q_val);
+                let cl_q = cl.map(|c| lw.s.quad_read_lane_at(c, q_val));
+                let mut p = Vec::with_capacity(coord.len());
+                if dim == 3 {
+                    let d0 = lw.s.quad_read_lane_at(coord[0], q_val);
+                    let d1 = lw.s.quad_read_lane_at(coord[1], q_val);
+                    let d2 = lw.s.quad_read_lane_at(coord[2], q_val);
+                    let a0 = lw.fabs(d0);
+                    let a1 = lw.fabs(d1);
+                    let a2 = lw.fabs(d2);
+                    let m01 = lw.fmax(a0, a1);
+                    let major = lw.fmax(m01, a2);
+                    let k_lim = lw.fc(0.999);
+                    let lim = lw.fmul(major, k_lim);
+                    let neg_lim = lw.fneg(lim);
+                    let zf = lw.fc(0.0);
+                    let one_f = lw.fc(1.0);
+                    let neg_one_f = lw.fc(-1.0);
+                    let any_step = lw.lor(dx_nz, dy_nz);
+                    let dir = [d0, d1, d2];
+                    let is_maj = if let Some(face) = cube_face {
+                        let fq = lw.s.quad_read_lane_at(face, q_val);
+                        let fr = lw.un(op::ROUND_NE, fq);
+                        let fi = lw.ftoui(fr);
+                        let f = lw.andc(fi, 7);
+                        let maj0 = lw.cmpc(Pred::ULt, f, 2);
+                        let lt4 = lw.cmpc(Pred::ULt, f, 4);
+                        let not_maj0 = lw.lnot(maj0);
+                        let maj1 = lw.land(not_maj0, lt4);
+                        let maj2 = lw.lnot(lt4);
+                        [maj0, maj1, maj2]
+                    } else {
+                        let x_ge_y = lw.fcmp(Pred::FOGe, a0, a1);
+                        let x_ge_z = lw.fcmp(Pred::FOGe, a0, a2);
+                        let maj0 = lw.land(x_ge_y, x_ge_z);
+                        let not_maj0 = lw.lnot(maj0);
+                        let y_ge_z = lw.fcmp(Pred::FOGe, a1, a2);
+                        let maj1 = lw.land(not_maj0, y_ge_z);
+                        let maj01 = lw.lor(maj0, maj1);
+                        let maj2 = lw.lnot(maj01);
+                        [maj0, maj1, maj2]
+                    };
+                    for k in 0..3 {
+                        let dk = dir[k];
+                        let gxk = lw.s.quad_read_lane_at(dx[k], q_val);
+                        let gyk = lw.s.quad_read_lane_at(dy[k], q_val);
+                        let nonneg = lw.fcmp(Pred::FOGe, dk, zf);
+                        let sgn = lw.sel(nonneg, neg_one_f, one_f);
+                        let ax = lw.fabs(gxk);
+                        let ay = lw.fabs(gyk);
+                        let sx = lw.fmul(sgn, ax);
+                        let sy = lw.fmul(sgn, ay);
+                        let mut moved = dk;
+                        let mx = lw.fadd(moved, sx);
+                        moved = lw.sel(dx_nz, mx, moved);
+                        let my = lw.fadd(moved, sy);
+                        moved = lw.sel(dy_nz, my, moved);
+                        let hi_c = lw.fmin(moved, lim);
+                        let clamped = lw.fmax(hi_c, neg_lim);
+                        let not_maj = lw.lnot(is_maj[k]);
+                        let do_move = lw.land(any_step, not_maj);
+                        p.push(lw.sel(do_move, clamped, dk));
+                    }
+                    if coord.len() > 3 {
+                        p.push(lw.s.quad_read_lane_at(coord[3], q_val));
+                    }
+                } else {
+                    for (k, &ck) in coord.iter().enumerate() {
+                        let mut pk = lw.s.quad_read_lane_at(ck, q_val);
+                        if k < dx.len() {
+                            let gxk = lw.s.quad_read_lane_at(dx[k], q_val);
+                            let gyk = lw.s.quad_read_lane_at(dy[k], q_val);
+                            // Keep the coordinate on each stationary axis even for a nonfinite gradient (0 * inf is NaN).
+                            let step_x = lw.fmul(dx_f, gxk);
+                            let moved_x = lw.fadd(pk, step_x);
+                            pk = lw.sel(dx_nz, moved_x, pk);
+                            let step_y = lw.fmul(dy_f, gyk);
+                            let moved_y = lw.fadd(pk, step_y);
+                            pk = lw.sel(dy_nz, moved_y, pk);
+                        }
+                        p.push(pk);
+                    }
+                }
+                let s_q = lw.s.sample_cmp(tex, smp, &p, &[], cmp_q, if dim == 3 { None } else { cl_q })[0];
+                let sb = lw.bits(s_q);
+                lw.wr(tmps[q as usize], sb);
+                Ok(())
+            })?;
+        }
+        let vals = tmps.map(|t| {
+            let b = self.rd(t);
+            self.f(b)
+        });
+        let mut out = vals[0];
+        for q in 1u32..4 {
+            let is_q = self.cmpc(Pred::Eq, my_q, q);
+            out = self.sel(is_q, vals[q as usize], out);
+        }
+        Ok([out; 4])
+    }
+
+    /// Emulates explicit-LOD comparison sampling (`image_sample_c_l*`) in pixel shaders
+    /// by converting `lod` into isotropic screen-space gradients `exp2(lod) / mip0_size`
+    /// and routing through convergent `sample_cmp_grad`.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cmp_lod(
+        &mut self,
+        tex: Texture,
+        smp: Sampler,
+        dim: u64,
+        run: Value,
+        coord: &[Value],
+        face: Option<Value>,
+        lod: Value,
+        cmp_z: Value,
+        cl: Option<Value>,
+    ) -> LResult<[Value; 4]> {
+        let l = match cl {
+            Some(c) => self.fmax(lod, c),
+            None => lod,
+        };
+        let s = self.un(op::EXP, l);
+        let z0 = self.c(0);
+        let one = self.c(1);
+        let zf = self.fc(0.0);
+        let dims = self.s.get_dimensions(tex.handle, Some(z0));
+        let w = self.s.m.extract(dims, 0);
+        let w = self.umax(w, one);
+        let wf = self.uitof(w);
+        let (dx, dy) = match dim {
+            0 | 4 => (vec![self.fdiv(s, wf)], vec![zf]),
+            1 | 5 => {
+                let h = self.s.m.extract(dims, 1);
+                let h = self.umax(h, one);
+                let hf = self.uitof(h);
+                (vec![self.fdiv(s, wf), zf], vec![zf, self.fdiv(s, hf)])
+            }
+            2 => {
+                let h = self.s.m.extract(dims, 1);
+                let h = self.umax(h, one);
+                let hf = self.uitof(h);
+                (vec![self.fdiv(s, wf), zf, zf], vec![zf, self.fdiv(s, hf), zf])
+            }
+            3 => {
+                let step = self.fdiv(s, wf);
+                let f = face.expect("cube face");
+                let dx3 = self.cube_face_grad(f, step, zf);
+                let dy3 = self.cube_face_grad(f, zf, step);
+                (dx3.to_vec(), dy3.to_vec())
+            }
+            _ => (vec![self.fdiv(s, wf)], vec![zf]),
+        };
+        self.sample_cmp_grad(tex, smp, dim, face, run, coord, &dx, &dy, cmp_z, if dim == 3 { None } else { cl })
+    }
+
     fn smin_i32(&mut self, a: Value, b: Value) -> Value {
         let lt = self.cmp(Pred::SLt, a, b);
         self.sel(lt, a, b)
@@ -562,7 +880,8 @@ impl Lw {
             self.wr(t, z);
         }
         self.guarded(run, &mut |lw| {
-            let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, true);
+            let nu = lw.image_handle_nonuniform();
+            let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, nu);
 
             // Explicit LOD + S# signed 5.8 LOD_BIAS (s2[13:0] / 256.0), clamped by optional `cl`,
             // S# [min_lod, max_lod], and raised to T# MIN_LOD (tw1[19:8], u4.8 / 256.0).
@@ -750,11 +1069,23 @@ impl Lw {
     ) -> LResult<()> {
         let ps = self.gfx.as_ref().is_some_and(|g| g.ps.is_some());
         let s3 = self.mimg_s3(d.pc, ssamp);
-        let implicit_lod = ps && !gather && !has_lz && grads.is_none() && lod.is_none();
-        let unorm_body = |lw: &mut Lw, idx: Value| -> LResult<[Value; 4]> {
+        let cmp_lod_zero = cmp.is_some()
+            && grads.is_none()
+            && bias.is_none()
+            && cl.is_none()
+            && lod.is_some_and(|l| self.s.m.const_f32(l) == Some(0.0));
+        let use_quad_cmp = ps
+            && !gather
+            && !has_lz
+            && cmp.is_some()
+            && !cmp_lod_zero
+            && (grads.is_some() || lod.is_some() || bias.is_some());
+        let implicit_lod = (ps && !gather && !has_lz && grads.is_none() && lod.is_none()) || use_quad_cmp;
+        let unorm_body = |lw: &mut Lw, idx: Value, s3_use: Value| -> LResult<[Value; 4]> {
             let mut coords = coords.clone();
-            let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, true);
-            let smp: Sampler = lw.mimg_sampler(d.pc, has_c, s3);
+            let nu = lw.image_handle_nonuniform();
+            let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, nu);
+            let smp: Sampler = lw.mimg_sampler(d.pc, has_c, s3_use);
 
             let level = match (&lod, has_lz || gather) {
                 (_, true) => lw.c(0),
@@ -781,7 +1112,10 @@ impl Lw {
                 2 => 3,
                 _ => 2,
             };
+            let mut unmoved_spatial = Vec::with_capacity(spatial_n);
             for k in 0..spatial_n.min(coords.len()) {
+                let sf = lw.uitof(sizes[k]);
+                unmoved_spatial.push(lw.fdiv(coords[k], sf));
                 let mut c = coords[k];
                 if let Some(o) = ovgpr {
                     let x = lw.shlc(o, shifts[k]);
@@ -789,7 +1123,6 @@ impl Lw {
                     let xf = lw.sitof(x);
                     c = lw.fadd(c, xf);
                 }
-                let sf = lw.uitof(sizes[k]);
                 coords[k] = lw.fdiv(c, sf);
             }
             let coord: Vec<Value> = match dim {
@@ -811,11 +1144,49 @@ impl Lw {
                 }
             } else {
                 match (&cmp, &grads, &lod, &bias) {
-                    (Some(z), _, _, _) if has_lz || !ps => {
+                    (Some(z), _, _, _) if has_lz || !ps || cmp_lod_zero => {
                         let v = lw.s.sample_cmp_level_zero(tex, smp, &coord, &[], *z);
                         [v[0]; 4]
                     }
-                    (Some(z), _, _, _) => {
+                    (Some(z), Some((dx, dy)), _, _) => {
+                        let dx_n: Vec<Value> = dx
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &g)| {
+                                let sf = lw.uitof(sizes[k.min(2)]);
+                                lw.fdiv(g, sf)
+                            })
+                            .collect();
+                        let dy_n: Vec<Value> = dy
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &g)| {
+                                let sf = lw.uitof(sizes[k.min(2)]);
+                                lw.fdiv(g, sf)
+                            })
+                            .collect();
+                        lw.sample_cmp_grad(tex, smp, dim, None, run, &coord, &dx_n, &dy_n, *z, cl)?
+                    }
+                    (Some(z), None, Some(l), _) => lw.sample_cmp_lod(tex, smp, dim, run, &coord, None, *l, *z, cl)?,
+                    (Some(z), None, None, Some(b)) => {
+                        let scale = lw.un(op::EXP, *b);
+                        let dx: Vec<Value> = unmoved_spatial
+                            .iter()
+                            .map(|&c| {
+                                let g = lw.s.deriv(Deriv::CoarseX, c);
+                                lw.fmul(g, scale)
+                            })
+                            .collect();
+                        let dy: Vec<Value> = unmoved_spatial
+                            .iter()
+                            .map(|&c| {
+                                let g = lw.s.deriv(Deriv::CoarseY, c);
+                                lw.fmul(g, scale)
+                            })
+                            .collect();
+                        lw.sample_cmp_grad(tex, smp, dim, None, run, &coord, &dx, &dy, *z, cl)?
+                    }
+                    (Some(z), None, None, None) => {
                         let v = lw.s.sample_cmp(tex, smp, &coord, &[], *z, cl);
                         [v[0]; 4]
                     }
@@ -836,8 +1207,30 @@ impl Lw {
             };
             Ok(r)
         };
-        let (r, rb): ([Value; 4], [Value; 4]) = if implicit_lod {
-            let raw = unorm_body(self, safe_tw0)?;
+        let (r, rb): ([Value; 4], [Value; 4]) = if use_quad_cmp {
+            let quad_any_run = self.quad_any_i1(run);
+            let q_idx = self.quad_active_u32(run, tw0, safe_tw0);
+            let q_s3 = self.quad_active_u32(run, s3, s3);
+            let tmps = [self.tmp_var(), self.tmp_var(), self.tmp_var(), self.tmp_var()];
+            let z = self.c(0);
+            for &t in &tmps {
+                self.wr(t, z);
+            }
+            self.guarded(quad_any_run, &mut |lw| {
+                let raw = unorm_body(lw, q_idx, q_s3)?;
+                let zf = lw.fc(0.0);
+                for k in 0..4 {
+                    let v = lw.sel(valid, raw[k], zf);
+                    let b = lw.bits(v);
+                    lw.wr(tmps[k], b);
+                }
+                Ok(())
+            })?;
+            let rb = tmps.map(|t| self.rd(t));
+            let r = rb.map(|b| self.f(b));
+            (r, rb)
+        } else if implicit_lod {
+            let raw = unorm_body(self, safe_tw0, s3)?;
             let zf = self.fc(0.0);
             let r = raw.map(|v| self.sel(valid, v, zf));
             let rb = r.map(|v| self.bits(v));
@@ -849,7 +1242,7 @@ impl Lw {
                 self.wr(t, z);
             }
             self.guarded(run, &mut |lw| {
-                let res = unorm_body(lw, tw0)?;
+                let res = unorm_body(lw, tw0, s3)?;
                 for k in 0..4 {
                     let b = lw.bits(res[k]);
                     lw.wr(tmps[k], b);
@@ -1119,7 +1512,7 @@ impl Lw {
         let sampling = base.starts_with("sample") || base.starts_with("gather4");
         let rest = base.trim_start_matches("sample").trim_start_matches("gather4");
         let mods: Vec<&str> = if sampling { rest.split('_').filter(|x| !x.is_empty()).collect() } else { Vec::new() };
-        let (has_cl, has_o) = (mods.contains(&"cl"), mods.contains(&"o"));
+        let (has_cl, has_o, has_g16) = (mods.contains(&"cl"), mods.contains(&"o"), mods.contains(&"g16"));
         let (has_b, has_c, has_d, has_l, has_lz) =
             (mods.contains(&"b"), mods.contains(&"c"), mods.contains(&"d") || mods.contains(&"cd"), mods.contains(&"l"), mods.contains(&"lz"));
         let grad_n = if has_d { [1u64, 2, 3, 2, 1, 2, 2, 2][dim as usize] } else { 0 };
@@ -1139,8 +1532,18 @@ impl Lw {
                 shape.push((32, true));
             }
             i_grad = shape.len();
-            for _ in 0..2 * grad_n {
-                shape.push((32, true));
+            if has_g16 {
+                // RDNA2 G16: d/dh and d/dv each pack f16 gradients starting on a dword boundary.
+                for k in 0..grad_n {
+                    shape.push((16, k == 0));
+                }
+                for k in 0..grad_n {
+                    shape.push((16, k == 0));
+                }
+            } else {
+                for _ in 0..2 * grad_n {
+                    shape.push((32, true));
+                }
             }
             i_body = shape.len();
             for k in 0..body {
@@ -1310,15 +1713,28 @@ impl Lw {
                 None
             };
             let ps = self.gfx.as_ref().is_some_and(|g| g.ps.is_some());
-            // Keep pixel-shader implicit-LOD samples convergent for quad derivatives (clamp
-            // the heap index to 0 and zero invalid results); guard all other samples/gathers
-            // so inactive lanes and invalid/OOB T#s never invoke `createHandleFromHeap`.
-            let implicit_lod = ps && !gather && !has_lz && grads.is_none() && lod.is_none();
-            let sample_body = |lw: &mut Lw, idx: Value| -> LResult<[Value; 4]> {
+            // Keep pixel-shader implicit-LOD samples and SampleCmp-based comparison samples
+            // convergent for quad derivatives (clamp the heap index to 0 and zero invalid
+            // results); guard all other samples/gathers so inactive lanes and invalid/OOB
+            // T#s never invoke `createHandleFromHeap`.
+            let cmp_lod_zero = cmp.is_some()
+                && grads.is_none()
+                && bias.is_none()
+                && cl.is_none()
+                && lod.is_some_and(|l| self.s.m.const_f32(l) == Some(0.0));
+            let use_quad_cmp = ps
+                && !gather
+                && !has_lz
+                && cmp.is_some()
+                && !cmp_lod_zero
+                && (grads.is_some() || lod.is_some() || bias.is_some() || (dim == 3 && cl.is_some()));
+            let implicit_lod = (ps && !gather && !has_lz && grads.is_none() && lod.is_none()) || use_quad_cmp;
+            let sample_body = |lw: &mut Lw, idx: Value, s3_use: Value| -> LResult<[Value; 4]> {
                 let mut coords = coords.clone();
                 let spatial: Vec<Value> = coords[..kind.grads().min(coords.len())].to_vec();
-                let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, true);
-                let smp: Sampler = lw.mimg_sampler(d.pc, has_c, s3);
+                let nu = lw.image_handle_nonuniform();
+                let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, nu);
+                let smp: Sampler = lw.mimg_sampler(d.pc, has_c, s3_use);
                 let floor = |lw: &mut Lw, l: Value| match cl {
                     Some(c) => lw.fmax(l, c),
                     None => l,
@@ -1447,11 +1863,54 @@ impl Lw {
                     }
                 } else {
                     match (&cmp, &grads, &lod, &bias) {
-                        (Some(z), _, _, _) if has_lz || !ps => {
+                        (Some(z), _, _, _) if has_lz || !ps || cmp_lod_zero => {
                             let v = lw.s.sample_cmp_level_zero(tex, smp, &coord, &[], *z);
                             [v[0]; 4]
                         }
-                        (Some(z), _, _, _) => {
+                        (Some(z), Some((dx, dy)), _, _) if dim == 3 => {
+                            let zf = lw.fc(0.0);
+                            let mut dx3 = lw.cube_face_grad(coords[2], dx[0], dx.get(1).copied().unwrap_or(zf));
+                            let mut dy3 = lw.cube_face_grad(coords[2], dy[0], dy.get(1).copied().unwrap_or(zf));
+                            if let Some(c) = cl {
+                                (dx3, dy3) = lw.clamp_cube_cmp_grads(tex, coords[2], &dx3, &dy3, c);
+                            }
+                            lw.sample_cmp_grad(tex, smp, dim, Some(coords[2]), run, &coord, &dx3, &dy3, *z, None)?
+                        }
+                        (Some(z), Some((dx, dy)), _, _) => lw.sample_cmp_grad(tex, smp, dim, None, run, &coord, dx, dy, *z, cl)?,
+                        (Some(z), None, Some(l), _) => lw.sample_cmp_lod(tex, smp, dim, run, &coord, (dim == 3).then(|| coords[2]), *l, *z, cl)?,
+                        (Some(z), None, None, Some(b)) => {
+                            let unmoved = if dim == 3 { &coord[..3] } else { &spatial[..] };
+                            let scale = lw.un(op::EXP, *b);
+                            let mut dx: Vec<Value> = unmoved
+                                .iter()
+                                .map(|&c| {
+                                    let g = lw.s.deriv(Deriv::CoarseX, c);
+                                    lw.fmul(g, scale)
+                                })
+                                .collect();
+                            let mut dy: Vec<Value> = unmoved
+                                .iter()
+                                .map(|&c| {
+                                    let g = lw.s.deriv(Deriv::CoarseY, c);
+                                    lw.fmul(g, scale)
+                                })
+                                .collect();
+                            if dim == 3 {
+                                if let Some(c) = cl {
+                                    let (cdx, cdy) = lw.clamp_cube_cmp_grads(tex, coords[2], &dx, &dy, c);
+                                    dx = cdx.to_vec();
+                                    dy = cdy.to_vec();
+                                }
+                            }
+                            lw.sample_cmp_grad(tex, smp, dim, (dim == 3).then(|| coords[2]), run, &coord, &dx, &dy, *z, if dim == 3 { None } else { cl })?
+                        }
+                        (Some(z), None, None, None) if dim == 3 && cl.is_some() => {
+                            let dx: Vec<Value> = coord[..3].iter().map(|&c| lw.s.deriv(Deriv::CoarseX, c)).collect();
+                            let dy: Vec<Value> = coord[..3].iter().map(|&c| lw.s.deriv(Deriv::CoarseY, c)).collect();
+                            let (cdx, cdy) = lw.clamp_cube_cmp_grads(tex, coords[2], &dx, &dy, cl.unwrap());
+                            lw.sample_cmp_grad(tex, smp, dim, Some(coords[2]), run, &coord, &cdx, &cdy, *z, None)?
+                        }
+                        (Some(z), None, None, None) => {
                             let v = lw.s.sample_cmp(tex, smp, &coord, &[], *z, if dim == 3 { None } else { cl });
                             [v[0]; 4]
                         }
@@ -1494,8 +1953,30 @@ impl Lw {
                 };
                 Ok(r)
             };
-            let (r, rb): ([Value; 4], [Value; 4]) = if implicit_lod {
-                let raw = sample_body(self, safe_tw0)?;
+            let (r, rb): ([Value; 4], [Value; 4]) = if use_quad_cmp {
+                let quad_any_run = self.quad_any_i1(run);
+                let q_idx = self.quad_active_u32(run, tw0, safe_tw0);
+                let q_s3 = self.quad_active_u32(run, s3, s3);
+                let tmps = [self.tmp_var(), self.tmp_var(), self.tmp_var(), self.tmp_var()];
+                let z = self.c(0);
+                for &t in &tmps {
+                    self.wr(t, z);
+                }
+                self.guarded(quad_any_run, &mut |lw| {
+                    let raw = sample_body(lw, q_idx, q_s3)?;
+                    let zf = lw.fc(0.0);
+                    for k in 0..4 {
+                        let v = lw.sel(valid, raw[k], zf);
+                        let b = lw.bits(v);
+                        lw.wr(tmps[k], b);
+                    }
+                    Ok(())
+                })?;
+                let rb = tmps.map(|t| self.rd(t));
+                let r = rb.map(|b| self.f(b));
+                (r, rb)
+            } else if implicit_lod {
+                let raw = sample_body(self, safe_tw0, s3)?;
                 let zf = self.fc(0.0);
                 let r = raw.map(|v| self.sel(valid, v, zf));
                 let rb = r.map(|v| self.bits(v));
@@ -1507,7 +1988,7 @@ impl Lw {
                     self.wr(t, z);
                 }
                 self.guarded(run, &mut |lw| {
-                    let res = sample_body(lw, tw0)?;
+                    let res = sample_body(lw, tw0, s3)?;
                     for k in 0..4 {
                         let b = lw.bits(res[k]);
                         lw.wr(tmps[k], b);
@@ -1544,7 +2025,8 @@ impl Lw {
                 _ => coords[..kind.grads().min(coords.len())].to_vec(),
             };
             let s3 = self.mimg_s3(d.pc, ssamp);
-            let tex = self.s.heap_texture(safe_tw0, kind, false, CompType::F32, 4, true);
+            let nu = self.image_handle_nonuniform();
+            let tex = self.s.heap_texture(safe_tw0, kind, false, CompType::F32, 4, nu);
             let smp = self.mimg_sampler(d.pc, false, s3);
             let a = self.s.calculate_lod(tex, smp, &spatial, true);
             let b = self.s.calculate_lod(tex, smp, &spatial, false);
@@ -1569,7 +2051,8 @@ impl Lw {
                 self.wr(t, z);
             }
             self.guarded(run, &mut |lw| {
-                let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, true);
+                let nu = lw.image_handle_nonuniform();
+                let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, nu);
                 let dims = lw.s.get_dimensions(tex.handle, None);
                 let one = lw.c(1);
                 let w = lw.s.m.extract(dims, 0);
@@ -1605,7 +2088,8 @@ impl Lw {
                     let is = self.cmpc(Pred::Eq, rtype, ty);
                     let go = self.land(run, is);
                     self.guarded(go, &mut |lw| {
-                        let tex = lw.s.heap_texture(tw0, mkind, false, CompType::F32, 4, true);
+                        let nu = lw.image_handle_nonuniform();
+                        let tex = lw.s.heap_texture(tw0, mkind, false, CompType::F32, 4, nu);
                         let dims = lw.s.get_dimensions(tex.handle, None);
                         let w = lw.s.m.extract(dims, 0);
                         let hh = lw.s.m.extract(dims, 1);
@@ -1621,7 +2105,8 @@ impl Lw {
                 run = self.land(run, not_ms);
             }
             self.guarded(run, &mut |lw| {
-                let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, true);
+                let nu = lw.image_handle_nonuniform();
+                let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, nu);
                 let dims = lw.s.get_dimensions(tex.handle, Some(mipv));
                 let one = lw.c(1);
                 let zero = lw.c(0);
@@ -1724,7 +2209,8 @@ impl Lw {
                         None => (c, None),
                     };
                     self.guarded(c_srv, &mut |lw| {
-                        let tex: Texture = lw.s.heap_texture(tw0, lkind, false, ct, 4, true);
+                        let nu = lw.image_handle_nonuniform();
+                        let tex: Texture = lw.s.heap_texture(tw0, lkind, false, ct, 4, nu);
                         let r = lw.s.texture_load(tex, Some(mip), &ic, &[]);
                         for k in 0..4 {
                             let b = lw.bits(r[k]);
@@ -1735,7 +2221,8 @@ impl Lw {
                     if let Some(cu) = c_uav {
                         self.guarded(cu, &mut |lw| {
                             lw.s.typed_uav_load_additional_formats();
-                            let tex: Texture = lw.s.heap_texture_coherent(ui, lkind, true, coherent_op, ct, 4, true);
+                            let nu = lw.image_handle_nonuniform();
+                            let tex: Texture = lw.s.heap_texture_coherent(ui, lkind, true, coherent_op, ct, 4, nu);
                             let r = lw.s.texture_load(tex, None, &ic, &[]);
                             for k in 0..4 {
                                 let b = lw.bits(r[k]);
@@ -1793,7 +2280,8 @@ impl Lw {
                     let is = self.cmpc(Pred::Eq, cls, cv);
                     let c = self.land(run, is);
                     self.guarded(c, &mut |lw| {
-                        let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_store, ct, 4, true);
+                        let nu = lw.image_handle_nonuniform();
+                        let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_store, ct, 4, nu);
                         let v4 = if ct == CompType::F32 { vals.map(|v| lw.f(v)) } else { vals };
                         lw.s.texture_store(tex, &ic, v4);
                         Ok(())
@@ -1833,7 +2321,8 @@ impl Lw {
                 let ic2 = ic.clone();
                 let coh_atomic = self.coherent_images;
                 self.guarded(run, &mut |lw| {
-                    let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_atomic, ct, 1, true);
+                    let nu = lw.image_handle_nonuniform();
+                    let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_atomic, ct, 1, nu);
                     let old = match aop {
                         Some(o) => lw.s.atomic_binop(tex.handle, o, &ic2, v),
                         None if opn == "cmpswap" => lw.s.atomic_cmpxchg(tex.handle, &ic2, cmpv, v),
@@ -1881,7 +2370,8 @@ impl Lw {
             let coords = coords.clone();
             let tmps = tmps.clone();
             self.guarded(c, &mut |lw| {
-                let tex: Texture = lw.s.heap_texture(tw0, kind, false, ct, 4, true);
+                let nu = lw.image_handle_nonuniform();
+                let tex: Texture = lw.s.heap_texture(tw0, kind, false, ct, 4, nu);
                 // The sample count comes first, in its own block: an out-of-range `ld2dms`
                 // index is undefined and faults on RDNA4, so lanes at or past the count load
                 // sample 0 (the result is still zeroed below). The loads then start a new
@@ -2056,7 +2546,8 @@ impl Lw {
         let coh_atomic = self.coherent_images;
         self.guarded(run, &mut |lw| {
             lw.s.heap_typed_atomic64();
-            let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_atomic, ct, 1, true);
+            let nu = lw.image_handle_nonuniform();
+            let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_atomic, ct, 1, nu);
             let old = match aop {
                 Some(o) => lw.s.atomic_binop(tex.handle, o, &ic2, v),
                 None if opn == "sub" => {
@@ -2612,6 +3103,162 @@ mod heap_bounds_tests {
                 assert_eq!(out[0], written_val, "{mode_label}/{tag}: reader group must observe writer group's GLC image_store");
                 assert_eq!(out[1], srv_sentinel, "{mode_label}/{tag}: GLC load on SRV-only T# (bit 29 clear) must fall back to SRV");
             }
+        }
+    }
+
+    #[test]
+    fn uniform_mem_handles_drops_nonuniform_on_all_stages_and_guards_waterfall_and_ps_readlane() {
+        use crate::gpu::dxbc::SigElement;
+        use crate::gpu::dxil::{kernel, validate};
+        use crate::gpu::rdna2;
+        use crate::gpu::recomp::{self, CsInterface, MsInterface, PsInterface, VsInterface};
+
+        let enc = |n: &str, e: &str, f: &[(&str, u64)]| {
+            rdna2::encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"))
+        };
+        let sig = |name: &str, system_value: u32, register: u32| SigElement {
+            name: name.into(),
+            index: 0,
+            system_value,
+            component_type: 3,
+            register,
+            mask: 0xF,
+            rw_mask: 0xF,
+            stream: 0,
+        };
+        // Dynamic heap-indexed IMAGE_SAMPLE_LZ (SRSRC = s[8..15], SSAMP = s[16..19]) so both
+        // texture and sampler come from ResourceDescriptorHeap / SamplerDescriptorHeap.
+        let sample_prog = |prefix: &[(&str, &str, &[(&str, u64)])], suffix: &[(&str, &str, &[(&str, u64)])]| {
+            let mut c = Vec::new();
+            for &(n, e, f) in prefix {
+                c.extend(enc(n, e, f));
+            }
+            c.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 240)])); // 0.5
+            c.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 240)])); // 0.5
+            c.extend(enc(
+                "IMAGE_SAMPLE_LZ",
+                "ENC_MIMG",
+                &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 8 / 4), ("SSAMP", 16 / 4), ("DMASK", 0xF), ("DIM", 1)],
+            ));
+            for &(n, e, f) in suffix {
+                c.extend(enc(n, e, f));
+            }
+            c.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+            c
+        };
+        let cs_store = [
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 128)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)]),
+            ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 4), ("SADDR", 0x7D)]),
+        ];
+        let exp_pos = [("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1)][..])];
+        let exp_mrt = [("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)][..])];
+
+        let opts_w32 = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let opts_w64 = kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+        let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 20, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let ms = MsInterface { outputs: vec![sig("SV_Position", 1, 0)], threads: 32, max_vertices: 32, max_primitives: 32, params: None };
+        let vs = VsInterface { inputs: vec![], outputs: vec![sig("SV_Position", 1, 0)], attr_base: 4, params: None };
+        let ps = PsInterface { inputs: vec![sig("SV_Position", 1, 0)], outputs: vec![sig("SV_Target", 64, 0)], input_ena: 0x2, attrs: None };
+
+        let count_handles = |dxil: &[u8]| -> (usize, usize) {
+            validate::validate(dxil).expect("valid DXIL");
+            let dis = validate::disassemble(dxil).expect("disasm");
+            let unif = dis.lines().filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 false)")).count();
+            let nonunif = dis.lines().filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 true)")).count();
+            (unif, nonunif)
+        };
+
+        // 1. With UCL_UNIFORM_MEM_HANDLES=1 and no waterfall/lane-read/gfx_half/Form::Local taint:
+        //    Compute (w32), Mesh (w32), Wave64 Vertex, and Wave64 Pixel all drop NonUniformResourceIndex.
+        {
+            let _on = recomp::emit::set_uniform_mem_handles_for_test(true);
+            for (label, dxil) in [
+                ("Compute", kernel::translate_compute(&sample_prog(&[], &cs_store), opts_w32, &cs).unwrap().dxil),
+                ("Mesh", kernel::translate_mesh(&sample_prog(&[], &exp_pos), opts_w32, &ms).unwrap().dxil),
+                ("Vertex-w64", kernel::translate_vertex(&sample_prog(&[], &exp_pos), opts_w64, &vs).unwrap().dxil),
+                ("Pixel-w64", kernel::translate_pixel(&sample_prog(&[], &exp_mrt), opts_w64, &ps).unwrap().dxil),
+            ] {
+                let (unif, nonunif) = count_handles(&dxil);
+                assert!(unif >= 2 && nonunif == 0, "{label}: expected uniform texture+sampler handles (unif={unif}, nonunif={nonunif})");
+            }
+
+            // 1b. Wave32 Vertex / Wave32 Pixel (emulated via `gfx_half` on wave64 hardware) MUST fail closed.
+            for (label, dxil) in [
+                ("Vertex-w32-gfx_half", kernel::translate_vertex(&sample_prog(&[], &exp_pos), opts_w32, &vs).unwrap().dxil),
+                ("Pixel-w32-gfx_half", kernel::translate_pixel(&sample_prog(&[], &exp_mrt), opts_w32, &ps).unwrap().dxil),
+            ] {
+                let (unif, nonunif) = count_handles(&dxil);
+                assert!(nonunif >= 2 && unif == 0, "{label}: must fail closed under gfx_half (unif={unif}, nonunif={nonunif})");
+            }
+
+            // 2. Wave64 Pixel shader with V_READFIRSTLANE_B32 or V_READLANE_B32 MUST keep NonUniformResourceIndex.
+            for (label, rfl) in [
+                ("Pixel+V_READFIRSTLANE_B32", ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)][..])),
+                ("Pixel+V_READLANE_B32", ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 256), ("SRC1", 128)][..])),
+            ] {
+                let code = sample_prog(&[rfl], &exp_mrt);
+                let dxil = kernel::translate_pixel(&code, opts_w64, &ps).expect(label).dxil;
+                let (unif, nonunif) = count_handles(&dxil);
+                assert!(nonunif >= 2 && unif == 0, "{label}: must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+            }
+
+            // 2b. Wave64 Pixel shader with `ps_masks` `Form::Local` MUST fail closed.
+            let mut ps_local = Vec::new();
+            ps_local.extend(enc("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]));
+            ps_local.extend(enc("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 2)]));
+            ps_local.extend(enc("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 22), ("SSRC0", 106)]));
+            ps_local.extend(enc("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 4)]));
+            ps_local.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 240)]));
+            ps_local.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 240)]));
+            ps_local.extend(enc(
+                "IMAGE_SAMPLE_LZ",
+                "ENC_MIMG",
+                &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 8 / 4), ("SSAMP", 16 / 4), ("DMASK", 0xF), ("DIM", 1)],
+            ));
+            ps_local.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 22)]));
+            ps_local.extend(enc("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)]));
+            ps_local.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+            let ps_local_dxil = kernel::translate_pixel(&ps_local, opts_w64, &ps).expect("translate ps Form::Local").dxil;
+            let (unif, nonunif) = count_handles(&ps_local_dxil);
+            assert!(nonunif >= 2 && unif == 0, "Pixel with ps_masks Form::Local must fail closed (unif={unif}, nonunif={nonunif})");
+
+            // 3. Collapsed bindless waterfall loop (`waterfall_seeds` non-empty) MUST keep NonUniformResourceIndex.
+            let mut wf = Vec::new();
+            wf.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+            let lp = wf.len();
+            wf.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 0)]));
+            wf.extend(enc("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 8), ("VSRC1", 0)]));
+            wf.extend(enc("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 106)]));
+            wf.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 240)]));
+            wf.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 240)]));
+            wf.extend(enc(
+                "IMAGE_SAMPLE_LZ",
+                "ENC_MIMG",
+                &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 8 / 4), ("SSAMP", 16 / 4), ("DMASK", 0xF), ("DIM", 1)],
+            ));
+            wf.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+            let bp = wf.len();
+            let rel = ((lp as isize) - ((bp + 4) as isize)) / 4;
+            wf.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel as i16) as u16 as u64)]));
+            wf.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+            for &(n, e, f) in &cs_store {
+                wf.extend(enc(n, e, f));
+            }
+            wf.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+            let wf_dxil = kernel::translate_compute(&wf, opts_w32, &cs).expect("translate waterfall image").dxil;
+            let wf_dis = validate::disassemble(&wf_dxil).expect("disasm wf");
+            assert!(!wf_dis.contains("dx.op.waveReadLaneAt"), "waterfall must collapse:\n{wf_dis}");
+            let (unif, nonunif) = count_handles(&wf_dxil);
+            assert!(nonunif >= 2 && unif == 0, "collapsed waterfall must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+        }
+
+        // 4. With UCL_UNIFORM_MEM_HANDLES=0: NonUniformResourceIndex stays true.
+        {
+            let _off = recomp::emit::set_uniform_mem_handles_for_test(false);
+            let dxil = kernel::translate_compute(&sample_prog(&[], &cs_store), opts_w32, &cs).unwrap().dxil;
+            let (unif, nonunif) = count_handles(&dxil);
+            assert!(nonunif >= 2 && unif == 0, "off mode must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
         }
     }
 }

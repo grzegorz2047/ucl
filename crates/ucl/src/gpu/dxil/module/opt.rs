@@ -205,6 +205,86 @@ enum Cse {
     Block,
 }
 
+pub(in crate::gpu::dxil) const FLOAT_RANGE_DEPTH: u8 = 6;
+const FLOAT_RANGE_BUDGET: u8 = 48;
+
+fn f64_to_f32_down(x: f64) -> f32 {
+    let y = x as f32;
+    if (y as f64) > x {
+        if y == 0.0 {
+            -f32::from_bits(1)
+        } else if y > 0.0 {
+            f32::from_bits(y.to_bits() - 1)
+        } else {
+            f32::from_bits(y.to_bits() + 1)
+        }
+    } else {
+        y
+    }
+}
+
+fn f64_to_f32_up(x: f64) -> f32 {
+    let y = x as f32;
+    if (y as f64) < x {
+        if y == 0.0 {
+            f32::from_bits(1)
+        } else if y > 0.0 {
+            f32::from_bits(y.to_bits() + 1)
+        } else {
+            f32::from_bits(y.to_bits() - 1)
+        }
+    } else {
+        y
+    }
+}
+
+/// Widens a derived FP32 range to account for D3D12 SM 6.6 flush-to-zero (FTZ),
+/// where any subnormal (`|x| < f32::MIN_POSITIVE`) can flush to sign-preserved `±0.0`
+/// on input or output of an FP32 operation.
+fn widen_ftz(mut r: FloatRange) -> FloatRange {
+    if !r.no_nan {
+        return r;
+    }
+    if r.lo > 0.0 && r.lo < f32::MIN_POSITIVE {
+        r.lo = 0.0;
+    }
+    if r.hi > -f32::MIN_POSITIVE && r.hi < 0.0 {
+        r.hi = 0.0;
+        r.no_neg_zero = false;
+    }
+    if r.lo < 0.0 && r.hi > -f32::MIN_POSITIVE {
+        r.no_neg_zero = false;
+    }
+    r
+}
+
+fn finite_float_range(lo64: f64, hi64: f64, extra_no_neg_zero: bool) -> FloatRange {
+    const MAX: f64 = f32::MAX as f64;
+    if !lo64.is_finite() || !hi64.is_finite() || lo64 < -MAX || hi64 > MAX {
+        return FloatRange::unknown();
+    }
+    let lo = f64_to_f32_down(lo64);
+    let hi = f64_to_f32_up(hi64);
+    if !lo.is_finite() || !hi.is_finite() {
+        return FloatRange::unknown();
+    }
+    let no_neg_zero = lo >= f32::MIN_POSITIVE || hi <= -f32::MIN_POSITIVE || extra_no_neg_zero;
+    widen_ftz(FloatRange { lo, hi, no_nan: true, no_neg_zero })
+}
+
+fn f32_ulp_at(mag: f32) -> f64 {
+    if mag == 0.0 {
+        0.0
+    } else if mag < f32::MIN_POSITIVE {
+        f32::MIN_POSITIVE as f64
+    } else if mag.is_finite() {
+        let next = f32::from_bits(mag.to_bits() + 1);
+        (next as f64) - (mag as f64)
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Conservative `f32` interval facts derived from pure SSA definitions (FTZ-safe: subnormals
 /// flush to sign-preserved `±0.0` under default D3D12 SM 6.6 float mode).
 /// `no_nan` guarantees the value is never NaN; `no_neg_zero` guarantees the value never has
@@ -395,8 +475,8 @@ impl Module {
         if self.same_f32_value(a, b) {
             return true;
         }
-        let ra = self.float_range_f32(a, 4);
-        let rb = self.float_range_f32(b, 4);
+        let ra = self.float_range_f32(a, FLOAT_RANGE_DEPTH);
+        let rb = self.float_range_f32(b, FLOAT_RANGE_DEPTH);
         (ra.is_nonzero() && rb.is_nonzero())
             || (ra.is_nonneg_finite() && rb.is_nonneg_finite())
             || (ra.is_pos_finite() && rb.no_neg_zero)
@@ -407,12 +487,12 @@ impl Module {
     /// of RDNA2 `fma_legacy(a, b, c)`: true iff `fmad(a, b, c)` always produces identical bits
     /// (preserving `c = -0.0` whenever either `a` or `b` could flush to `±0.0`).
     pub(in crate::gpu::dxil) fn can_elide_fma_legacy_guard(&self, a: Value, b: Value, c: Value) -> bool {
-        let ra = self.float_range_f32(a, 4);
-        let rb = self.float_range_f32(b, 4);
+        let ra = self.float_range_f32(a, FLOAT_RANGE_DEPTH);
+        let rb = self.float_range_f32(b, FLOAT_RANGE_DEPTH);
         if ra.is_nonzero() && rb.is_nonzero() {
             return true;
         }
-        let rc = self.float_range_f32(c, 4);
+        let rc = self.float_range_f32(c, FLOAT_RANGE_DEPTH);
         rc.no_neg_zero
             && (self.same_f32_value(a, b)
                 || ra.is_finite_nonzero()
@@ -420,27 +500,35 @@ impl Module {
                 || (ra.is_finite() && rb.is_finite()))
     }
 
-    /// Conservative `f32` interval analysis over pure DXIL definitions (bounded recursion).
+    /// Conservative `f32` interval analysis over pure DXIL definitions (bounded recursion & work).
     pub(in crate::gpu::dxil) fn float_range_f32(&self, v: Value, depth: u8) -> FloatRange {
+        let mut budget = FLOAT_RANGE_BUDGET;
+        self.float_range_f32_bounded(v, depth, &mut budget)
+    }
+
+    fn float_range_f32_bounded(&self, v: Value, depth: u8, budget: &mut u8) -> FloatRange {
         let v = self.peel_f32_value(v);
         if let Some(c) = self.const_f32(v) {
             if c.is_finite() {
-                return FloatRange {
+                return widen_ftz(FloatRange {
                     lo: c,
                     hi: c,
                     no_nan: true,
                     // Negative subnormals flush to `-0.0` under D3D12 FTZ.
                     no_neg_zero: !c.is_sign_negative() || c <= -f32::MIN_POSITIVE,
-                };
+                });
             }
             return FloatRange::unknown();
         }
-        if depth == 0 {
+        if depth == 0 || *budget == 0 {
             return FloatRange::unknown();
         }
+        *budget -= 1;
         let Value::Inst(j) = v else { return FloatRange::unknown() };
         let d = depth - 1;
-        match &self.insts[j as usize].op {
+        let inst = &self.insts[j as usize];
+        let is_f32 = matches!(self.types[inst.ty.0 as usize], super::TypeDef::Float);
+        match &inst.op {
             Op::Cast(CastOp::UIToFP, inner, _) => {
                 if self.int_width(self.value_ty(*inner)).is_some_and(|w| w <= 32) {
                     FloatRange { lo: 0.0, hi: 4_294_967_296.0, no_nan: true, no_neg_zero: true }
@@ -455,9 +543,47 @@ impl Module {
                     FloatRange::unknown()
                 }
             }
+            Op::Bin(BinOp::Add, a, b, _) if is_f32 => {
+                let ra = self.float_range_f32_bounded(*a, d, budget);
+                let rb = self.float_range_f32_bounded(*b, d, budget);
+                if ra.is_finite() && rb.is_finite() {
+                    let lo64 = ra.lo as f64 + rb.lo as f64;
+                    let hi64 = ra.hi as f64 + rb.hi as f64;
+                    let nonneg_nz = ra.lo >= 0.0 && rb.lo >= 0.0 && (ra.no_neg_zero || rb.no_neg_zero);
+                    finite_float_range(lo64, hi64, nonneg_nz)
+                } else {
+                    FloatRange::unknown()
+                }
+            }
+            Op::Bin(BinOp::Sub, a, b, _) if is_f32 => {
+                let ra = self.float_range_f32_bounded(*a, d, budget);
+                let rb = self.float_range_f32_bounded(*b, d, budget);
+                if ra.is_finite() && rb.is_finite() {
+                    let lo64 = ra.lo as f64 - rb.hi as f64;
+                    let hi64 = ra.hi as f64 - rb.lo as f64;
+                    let nonneg_nz = ra.lo >= 0.0 && rb.hi <= 0.0 && ra.no_neg_zero;
+                    finite_float_range(lo64, hi64, nonneg_nz)
+                } else {
+                    FloatRange::unknown()
+                }
+            }
+            Op::Bin(BinOp::Mul, a, b, _) if is_f32 => {
+                let ra = self.float_range_f32_bounded(*a, d, budget);
+                let rb = self.float_range_f32_bounded(*b, d, budget);
+                if ra.is_finite() && rb.is_finite() {
+                    let (al, ah, bl, bh) = (ra.lo as f64, ra.hi as f64, rb.lo as f64, rb.hi as f64);
+                    let (p0, p1, p2, p3) = (al * bl, al * bh, ah * bl, ah * bh);
+                    let lo64 = p0.min(p1).min(p2).min(p3);
+                    let hi64 = p0.max(p1).max(p2).max(p3);
+                    let nonneg_nz = ra.lo >= 0.0 && ra.no_neg_zero && rb.lo >= 0.0 && rb.no_neg_zero;
+                    finite_float_range(lo64, hi64, nonneg_nz)
+                } else {
+                    FloatRange::unknown()
+                }
+            }
             Op::Select(_, t, f) => {
-                let rt = self.float_range_f32(*t, d);
-                let rf = self.float_range_f32(*f, d);
+                let rt = self.float_range_f32_bounded(*t, d, budget);
+                let rf = self.float_range_f32_bounded(*f, d, budget);
                 if rt.no_nan && rf.no_nan {
                     FloatRange {
                         lo: rt.lo.min(rf.lo),
@@ -476,7 +602,7 @@ impl Module {
                     Some(7) => FloatRange { lo: 0.0, hi: 1.0, no_nan: true, no_neg_zero: false },
                     // FAbs: clears sign bit (`no_neg_zero = true`); finite iff operand is finite.
                     Some(6) => {
-                        let rx = self.float_range_f32(args[1], d);
+                        let rx = self.float_range_f32_bounded(args[1], d, budget);
                         if rx.no_nan {
                             let lo = if rx.lo >= f32::MIN_POSITIVE {
                                 rx.lo
@@ -497,8 +623,8 @@ impl Module {
                 match self.const_u64(args[0]) {
                     // FMax (D3D12 maxNum: returns the non-NaN operand if one is NaN).
                     Some(35) => {
-                        let rx = self.float_range_f32(args[1], d);
-                        let ry = self.float_range_f32(args[2], d);
+                        let rx = self.float_range_f32_bounded(args[1], d, budget);
+                        let ry = self.float_range_f32_bounded(args[2], d, budget);
                         match (rx.no_nan, ry.no_nan) {
                             (true, true) => FloatRange {
                                 lo: rx.lo.max(ry.lo),
@@ -515,8 +641,8 @@ impl Module {
                     }
                     // FMin (D3D12 minNum: returns the non-NaN operand if one is NaN).
                     Some(36) => {
-                        let rx = self.float_range_f32(args[1], d);
-                        let ry = self.float_range_f32(args[2], d);
+                        let rx = self.float_range_f32_bounded(args[1], d, budget);
+                        let ry = self.float_range_f32_bounded(args[2], d, budget);
                         match (rx.no_nan, ry.no_nan) {
                             (true, true) => FloatRange {
                                 lo: rx.lo.min(ry.lo),
@@ -533,6 +659,94 @@ impl Module {
                     }
                     _ => FloatRange::unknown(),
                 }
+            }
+            // FMad (`dx.op.tertiary.f32`, op 46): encloses both fused and unfused `a * b + c`,
+            // including FTZ on subnormal intermediate products.
+            Op::Call(f, args)
+                if args.len() == 4
+                    && self.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && self.const_u64(args[0]) == Some(46) =>
+            {
+                let ra = self.float_range_f32_bounded(args[1], d, budget);
+                let rb = self.float_range_f32_bounded(args[2], d, budget);
+                let rc = self.float_range_f32_bounded(args[3], d, budget);
+                if ra.is_finite() && rb.is_finite() && rc.is_finite() {
+                    let (al, ah, bl, bh) = (ra.lo as f64, ra.hi as f64, rb.lo as f64, rb.hi as f64);
+                    let (p0, p1, p2, p3) = (al * bl, al * bh, ah * bl, ah * bh);
+                    let plo = p0.min(p1).min(p2).min(p3);
+                    let phi = p0.max(p1).max(p2).max(p3);
+                    let prod_nonneg_nz = ra.lo >= 0.0 && ra.no_neg_zero && rb.lo >= 0.0 && rb.no_neg_zero;
+                    let prod = finite_float_range(plo, phi, prod_nonneg_nz);
+                    if !prod.is_finite() {
+                        return FloatRange::unknown();
+                    }
+                    let lo64 = prod.lo as f64 + rc.lo as f64;
+                    let hi64 = prod.hi as f64 + rc.hi as f64;
+                    let nonneg_nz = prod.lo >= 0.0 && rc.lo >= 0.0 && (rc.no_neg_zero || prod.no_neg_zero);
+                    finite_float_range(lo64, hi64, nonneg_nz)
+                } else {
+                    FloatRange::unknown()
+                }
+            }
+            // Dot2 / Dot3 / Dot4 (`dx.op.dot{2,3,4}.f32`, ops 54..=56): encloses every hardware
+            // reduction tree, FMA fusion, and FTZ subnormal flush by widening each product term
+            // via `finite_float_range` and adding order-independent FP32 intermediate rounding
+            // slack `±(n - 1) * ulp(abs_sum)`.
+            Op::Call(f, args)
+                if matches!(
+                    (self.funcs[*f as usize].name.as_str(), self.const_u64(args[0]), args.len()),
+                    ("dx.op.dot2.f32", Some(54), 5)
+                        | ("dx.op.dot3.f32", Some(55), 7)
+                        | ("dx.op.dot4.f32", Some(56), 9)
+                ) =>
+            {
+                let n = (args.len() - 1) / 2;
+                const MAX: f64 = f32::MAX as f64;
+                let (mut lo64, mut hi64, mut abs_sum) = (0.0f64, 0.0f64, 0.0f64);
+                let mut all_nonneg = true;
+                let mut all_nonpos = true;
+                let mut any_nonneg_nz = false;
+                for k in 0..n {
+                    let ra = self.float_range_f32_bounded(args[1 + k], d, budget);
+                    let rb = self.float_range_f32_bounded(args[1 + n + k], d, budget);
+                    if !ra.is_finite() || !rb.is_finite() {
+                        return FloatRange::unknown();
+                    }
+                    let (al, ah, bl, bh) = (ra.lo as f64, ra.hi as f64, rb.lo as f64, rb.hi as f64);
+                    let (p0, p1, p2, p3) = (al * bl, al * bh, ah * bl, ah * bh);
+                    let plo = p0.min(p1).min(p2).min(p3);
+                    let phi = p0.max(p1).max(p2).max(p3);
+                    let term_nonneg_nz = ra.lo >= 0.0 && ra.no_neg_zero && rb.lo >= 0.0 && rb.no_neg_zero;
+                    let term = finite_float_range(plo, phi, term_nonneg_nz);
+                    if !term.is_finite() {
+                        return FloatRange::unknown();
+                    }
+                    let tlo = term.lo as f64;
+                    let thi = term.hi as f64;
+                    abs_sum += tlo.abs().max(thi.abs());
+                    if abs_sum > MAX {
+                        return FloatRange::unknown();
+                    }
+                    lo64 += tlo;
+                    hi64 += thi;
+                    all_nonneg &= term.lo >= 0.0;
+                    all_nonpos &= term.hi <= 0.0;
+                    any_nonneg_nz |= term.lo >= 0.0 && term.no_neg_zero;
+                }
+                let abs_f32 = f64_to_f32_up(abs_sum);
+                if !abs_f32.is_finite() {
+                    return FloatRange::unknown();
+                }
+                let slack = (n.saturating_sub(1) as f64) * f32_ulp_at(abs_f32);
+                let mut dlo = lo64 - slack;
+                let mut dhi = hi64 + slack;
+                if all_nonneg {
+                    dlo = dlo.max(0.0);
+                }
+                if all_nonpos {
+                    dhi = dhi.min(0.0);
+                }
+                finite_float_range(dlo, dhi, all_nonneg && any_nonneg_nz)
             }
             _ => FloatRange::unknown(),
         }
@@ -829,10 +1043,10 @@ impl Module {
                                 };
                                 let can_elide = if let Some(x) = is_eq_zero(c) {
                                     if self.same_f32_value(x, a) {
-                                        self.float_range_f32(a, 4).is_nonzero()
+                                        self.float_range_f32(a, FLOAT_RANGE_DEPTH).is_nonzero()
                                             || self.can_elide_mul_legacy_guard(a, b)
                                     } else if self.same_f32_value(x, b) {
-                                        self.float_range_f32(b, 4).is_nonzero()
+                                        self.float_range_f32(b, FLOAT_RANGE_DEPTH).is_nonzero()
                                             || self.can_elide_mul_legacy_guard(a, b)
                                     } else {
                                         false
@@ -1030,9 +1244,9 @@ impl Module {
                 if matches!(self.types[at.0 as usize], super::TypeDef::Float) {
                     if matches!(p, Pred::FOEq | Pred::FONe) {
                         let nonz = if self.const_f32(b) == Some(0.0) {
-                            self.float_range_f32(a, 4).is_nonzero()
+                            self.float_range_f32(a, FLOAT_RANGE_DEPTH).is_nonzero()
                         } else if self.const_f32(a) == Some(0.0) {
-                            self.float_range_f32(b, 4).is_nonzero()
+                            self.float_range_f32(b, FLOAT_RANGE_DEPTH).is_nonzero()
                         } else {
                             false
                         };
@@ -6325,6 +6539,101 @@ mod int_minmax_tests {
             2,
             "second GROUP_SYNC across UAV store must NOT be eliminated:\n{dis2}"
         );
+    }
+
+    #[test]
+    fn float_range_f32_propagates_finite_arithmetic_and_guards_overflow_or_unknown() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::module::{BinOp, FnAttrs};
+        use crate::gpu::dxil::ops::FUnary;
+        use crate::gpu::dxil::shader::Shader;
+
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let uav = s.raw_uav(0, 0);
+        let z0 = s.m.i32c(0);
+        let raw = s.raw_load(uav, z0, 0xF);
+        let f32t = s.m.f32();
+        let x0 = s.m.bitcast(raw[0], f32t);
+        let x1 = s.m.bitcast(raw[1], f32t);
+        let x2 = s.m.bitcast(raw[2], f32t);
+        let x3 = s.m.bitcast(raw[3], f32t);
+
+        // 1. Saturate -> FMul -> FAdd -> strictly positive finite `[1.0, 3.0]` (`no_neg_zero = true`).
+        let sat0 = s.funary(FUnary::Saturate, x0);
+        let sat1 = s.funary(FUnary::Saturate, x1);
+        let two = s.m.f32c(2.0f32.to_bits());
+        let one = s.m.f32c(1.0f32.to_bits());
+        let mul_sat = s.m.bin(BinOp::Mul, sat0, two); // [0, 2], finite, no_neg_zero=false
+        let add_sat = s.m.bin(BinOp::Add, mul_sat, one); // [1, 3], pos_finite, no_neg_zero=true
+        let sub_sat = s.m.bin(BinOp::Sub, add_sat, sat1); // [0, 3], finite, no_neg_zero=false
+        let abs_sat = s.funary(FUnary::FAbs, sat1); // [0, 1], finite, no_neg_zero=true
+
+        let r_mul = s.m.float_range_f32(mul_sat, FLOAT_RANGE_DEPTH);
+        assert!(r_mul.is_finite() && r_mul.lo == 0.0 && r_mul.hi == 2.0 && !r_mul.no_neg_zero);
+        let r_add = s.m.float_range_f32(add_sat, FLOAT_RANGE_DEPTH);
+        assert!(r_add.is_pos_finite() && r_add.lo == 1.0 && r_add.hi == 3.0 && r_add.no_neg_zero);
+        let r_sub = s.m.float_range_f32(sub_sat, FLOAT_RANGE_DEPTH);
+        assert!(r_sub.is_finite() && r_sub.lo == 0.0 && r_sub.hi == 3.0);
+
+        // `mul_legacy(add_sat, abs_sat)` and `fma_legacy(mul_sat, sub_sat, 1.0)`: safe to elide!
+        // `mul_legacy(add_sat, x2)` must NOT elide because `x2` could be `-0.0` (`add_sat * -0.0 = -0.0 != +0.0`).
+        assert!(s.m.can_elide_mul_legacy_guard(add_sat, abs_sat), "pos_finite * no_neg_zero must elide");
+        assert!(!s.m.can_elide_mul_legacy_guard(add_sat, x2), "pos_finite * unknown must not elide");
+        assert!(s.m.can_elide_fma_legacy_guard(mul_sat, sub_sat, one), "finite * finite + 1.0 must elide");
+
+        // 2. Dot3 / Dot4 of finite `Saturate` chains propagate finite bounds `[0, 3+eps]` / `[0, 4+eps]`.
+        let dot3 = s.op(55, "dot3", Some(f32t), f32t, &[sat0, sat1, sat0, one, one, one], FnAttrs::ReadNone);
+        let dot4 = s.op(56, "dot4", Some(f32t), f32t, &[sat0, sat1, sat0, sat1, one, one, one, one], FnAttrs::ReadNone);
+        let r_d3 = s.m.float_range_f32(dot3, FLOAT_RANGE_DEPTH);
+        let r_d4 = s.m.float_range_f32(dot4, FLOAT_RANGE_DEPTH);
+        assert!(r_d3.is_finite() && r_d3.lo == 0.0 && r_d3.hi >= 3.0 && r_d3.hi <= 3.01);
+        assert!(r_d4.is_finite() && r_d4.lo == 0.0 && r_d4.hi >= 4.0 && r_d4.hi <= 4.01);
+        assert!(s.m.can_elide_fma_legacy_guard(dot3, dot4, one), "finite dot3 * dot4 + 1.0 must elide");
+
+        // 2b. FTZ subnormal widening: `[-2^-126, -2^-128] * 4.0` can flush `-2^-128 -> -0.0` before mul,
+        //     so it MUST NOT be marked `is_nonzero()` or `no_neg_zero`!
+        let neg_min_norm = s.m.f32c((-f32::MIN_POSITIVE).to_bits());
+        let neg_subnorm = s.m.f32c((-f32::from_bits(0x0020_0000)).to_bits()); // -2^-128
+        let cond = s.m.cmp(Pred::Ne, raw[0], z0);
+        let sub_range = s.m.select(cond, neg_min_norm, neg_subnorm);
+        let four = s.m.f32c(4.0f32.to_bits());
+        let sub_mul4 = s.m.bin(BinOp::Mul, sub_range, four);
+        let r_sub4 = s.m.float_range_f32(sub_mul4, FLOAT_RANGE_DEPTH);
+        assert!(r_sub4.is_finite(), "sub_mul4 must stay finite");
+        assert!(!r_sub4.is_nonzero(), "FTZ subnormal [-2^-126, -2^-128]*4 must NOT be marked nonzero: {r_sub4:?}");
+        assert!(!r_sub4.no_neg_zero, "FTZ negative subnormal [-2^-126, -2^-128]*4 must NOT be no_neg_zero: {r_sub4:?}");
+        assert!(!s.m.can_elide_mul_legacy_guard(sub_mul4, one), "must NOT elide mul_legacy on FTZ-zeroable product");
+
+        // 2c. Dot3 intermediate FP32 rounding cancellation (order-independent):
+        //     `Dot3(1.0, 2^-25, -1.0)` can round `(1.0 + 2^-25) - 1.0 == 0.0` in FP32 regardless of lane order!
+        let tiny = s.m.f32c(f32::from_bits(0x3300_0000).to_bits()); // 2^-25
+        let neg_one = s.m.f32c((-1.0f32).to_bits());
+        let dot3_cancel_a = s.op(55, "dot3", Some(f32t), f32t, &[one, tiny, neg_one, one, one, one], FnAttrs::ReadNone);
+        let dot3_cancel_b = s.op(55, "dot3", Some(f32t), f32t, &[one, neg_one, tiny, one, one, one], FnAttrs::ReadNone);
+        for (lbl, d3) in [("order_a", dot3_cancel_a), ("order_b", dot3_cancel_b)] {
+            let r = s.m.float_range_f32(d3, FLOAT_RANGE_DEPTH);
+            assert!(r.is_finite(), "{lbl} must stay finite: {r:?}");
+            assert!(!r.is_pos_finite(), "{lbl} Dot3(1, 2^-25, -1) must NOT be pos_finite: {r:?}");
+            assert!(!r.is_nonzero(), "{lbl} Dot3(1, 2^-25, -1) must NOT be nonzero: {r:?}");
+            assert!(!s.m.can_elide_mul_legacy_guard(d3, x2), "{lbl} must NOT elide mul_legacy");
+        }
+
+        // 3. Overflowing `f32::MAX + f32::MAX` or `f32::MAX * 2.0` -> MUST stay unknown (never elide!).
+        let max_v = s.m.f32c(f32::MAX.to_bits());
+        let ovf_add = s.m.bin(BinOp::Add, max_v, max_v);
+        let ovf_mul = s.m.bin(BinOp::Mul, max_v, two);
+        let ovf_dot3 = s.op(55, "dot3", Some(f32t), f32t, &[max_v, max_v, sat0, one, one, one], FnAttrs::ReadNone);
+        assert!(!s.m.float_range_f32(ovf_add, FLOAT_RANGE_DEPTH).is_finite());
+        assert!(!s.m.float_range_f32(ovf_mul, FLOAT_RANGE_DEPTH).is_finite());
+        assert!(!s.m.float_range_f32(ovf_dot3, FLOAT_RANGE_DEPTH).is_finite());
+        assert!(!s.m.can_elide_mul_legacy_guard(ovf_add, x3));
+        assert!(!s.m.can_elide_fma_legacy_guard(ovf_mul, sat0, one));
+
+        // 4. Unbounded/unknown operand (`x3`) -> MUST NOT elide!
+        let unk_add = s.m.bin(BinOp::Add, x3, one);
+        assert!(!s.m.float_range_f32(unk_add, FLOAT_RANGE_DEPTH).no_nan);
+        assert!(!s.m.can_elide_mul_legacy_guard(unk_add, sat0));
+        assert!(!s.m.can_elide_fma_legacy_guard(unk_add, sat0, one));
     }
 
 }
