@@ -13,11 +13,11 @@
 //! `UCL_INDIRECT_MAX_GROUPS` is the most groups one ExecuteIndirect may run (4 Mi: a 4K target
 //! in 8x8 groups has 130 thousand).
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{transmute_copy, ManuallyDrop};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -92,7 +92,7 @@ pub(super) fn max_groups() -> u32 {
 }
 
 /// command signatures of one dispatch or draw and nothing else (its counts come first)
-static PLAIN: Mutex<Option<HashMap<usize, Counts>>> = Mutex::new(None);
+static PLAIN: super::sharded::Sharded<Counts> = super::sharded::Sharded::new();
 
 /// A command signature was made from arguments of the types `types` (at each creation: one at a
 /// freed one's address does not keep what that was).
@@ -103,21 +103,19 @@ pub(super) fn note_signature(sig: usize, types: &[i32]) {
         [t] if *t == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 => Some(Counts::DrawIndexed),
         _ => None,
     };
-    let mut g = PLAIN.lock().unwrap();
-    let g = g.get_or_insert_with(Default::default);
     match counts {
         Some(c) => {
-            g.insert(sig, c);
+            PLAIN.insert(sig, c);
         }
         None => {
-            g.remove(&sig);
+            PLAIN.remove(sig);
         }
     }
 }
 
 /// Whether `sig` is a signature of one dispatch and nothing else (its group counts first).
 pub(super) fn plain_dispatch(sig: usize) -> bool {
-    PLAIN.lock().unwrap().as_ref().and_then(|g| g.get(&sig).copied()) == Some(Counts::Dispatch)
+    PLAIN.get(sig) == Some(Counts::Dispatch)
 }
 
 pub(super) const fn guard_config() -> super::builtin_shaders::IndirectGuardConfig {
@@ -211,33 +209,214 @@ impl Guard {
     }
 }
 
-static GUARD: Mutex<Option<Arc<Guard>>> = Mutex::new(None);
+trait HasDevice {
+    fn dev_raw(&self) -> usize;
+}
+
+impl HasDevice for Guard {
+    #[inline]
+    fn dev_raw(&self) -> usize {
+        self.dev
+    }
+}
+
+const GUARD_CACHE_SLOTS: usize = 4;
+
+struct GuardTlsCache<G> {
+    entries: [Option<(usize, u64, Weak<G>)>; GUARD_CACHE_SLOTS],
+    next: usize,
+}
+
+impl<G: HasDevice> GuardTlsCache<G> {
+    const fn new() -> Self {
+        Self { entries: [const { None }; GUARD_CACHE_SLOTS], next: 0 }
+    }
+
+    #[inline]
+    fn get(&mut self, list_raw: usize, gen: u64, expected_dev: usize) -> Option<Arc<G>> {
+        for slot in &mut self.entries {
+            let Some((cached_list, cached_gen, weak)) = slot else { continue };
+            if *cached_list != list_raw {
+                continue;
+            }
+            if *cached_gen == gen {
+                if let Some(g) = weak.upgrade().filter(|g| g.dev_raw() == expected_dev) {
+                    return Some(g);
+                }
+            }
+            *slot = None;
+            return None;
+        }
+        None
+    }
+
+    fn insert(&mut self, list_raw: usize, gen: u64, g: &Arc<G>) {
+        if let Some(slot) = self.entries.iter_mut().find(|s| s.as_ref().is_some_and(|(k, _, _)| *k == list_raw)) {
+            *slot = Some((list_raw, gen, Arc::downgrade(g)));
+            return;
+        }
+        if let Some(slot) = self.entries.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((list_raw, gen, Arc::downgrade(g)));
+            return;
+        }
+        self.entries[self.next] = Some((list_raw, gen, Arc::downgrade(g)));
+        self.next = (self.next + 1) % GUARD_CACHE_SLOTS;
+    }
+}
+
+/// Active guard store with an `RwLock`, atomic active-device tag, sharded adopted-list -> device
+/// map, and monotonic eviction generation so hot-path `guard_of` skips both `ID3D12CommandList::GetDevice`
+/// and the global lock while staying ABA-safe and multi-device-safe.
+struct GuardStore<G> {
+    guard: RwLock<Option<Arc<G>>>,
+    guard_dev: AtomicUsize,
+    list_dev: super::sharded::Sharded<usize>,
+    list_dev_active: AtomicBool,
+    forget_gen: AtomicU64,
+    failed: AtomicU32,
+}
+
+impl<G: HasDevice> GuardStore<G> {
+    const fn new() -> Self {
+        Self {
+            guard: RwLock::new(None),
+            guard_dev: AtomicUsize::new(0),
+            list_dev: super::sharded::Sharded::new(),
+            list_dev_active: AtomicBool::new(false),
+            forget_gen: AtomicU64::new(0),
+            failed: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn current(&self) -> Option<Arc<G>> {
+        self.guard.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    fn lock(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, Option<Arc<G>>>> {
+        self.guard.read()
+    }
+
+    fn forget_list(&self, list_raw: usize) {
+        if list_raw == 0 || !self.list_dev_active.load(Ordering::SeqCst) {
+            return;
+        }
+        self.list_dev.remove_and(list_raw, |_| {
+            self.forget_gen.fetch_add(1, Ordering::AcqRel);
+        });
+    }
+
+    fn resolve_with<D>(
+        &self,
+        list_raw: usize,
+        adopted: bool,
+        tls: &mut GuardTlsCache<G>,
+        get_device: impl FnOnce() -> Option<(usize, D)>,
+        make_guard: impl FnOnce(&D) -> Result<G, String>,
+        on_error: impl FnOnce(&str),
+    ) -> Option<Arc<G>> {
+        if self.failed.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let gen = self.forget_gen.load(Ordering::Acquire);
+        let active_dev = self.guard_dev.load(Ordering::Acquire);
+        if active_dev != 0 && list_raw != 0 {
+            if let Some(g) = tls.get(list_raw, gen, active_dev) {
+                return Some(g);
+            }
+            if self.list_dev_active.load(Ordering::Acquire) && self.list_dev.get(list_raw) == Some(active_dev) {
+                let cached = self
+                    .guard
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|g| g.dev_raw() == active_dev)
+                    .cloned();
+                if let Some(g) = cached {
+                    if self.forget_gen.load(Ordering::Acquire) == gen {
+                        tls.insert(list_raw, gen, &g);
+                    }
+                    return Some(g);
+                }
+            }
+        }
+        let (dev_raw, dev) = get_device()?;
+        // Release the read guard before acquiring the write guard in the `None` branch (an inline
+        // `if let Some(_) = self.guard.read()...` extends the read guard temporary across `else`).
+        let existing = self
+            .guard
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|g| g.dev_raw() == dev_raw)
+            .cloned();
+        let g = if let Some(existing) = existing {
+            existing
+        } else {
+            let mut slot = self.guard.write().unwrap();
+            if let Some(existing) = slot.as_ref().filter(|g| g.dev_raw() == dev_raw).cloned() {
+                existing
+            } else {
+                match make_guard(&dev) {
+                    Ok(n) => {
+                        let n = Arc::new(n);
+                        *slot = Some(n.clone());
+                        self.guard_dev.store(dev_raw, Ordering::Release);
+                        n
+                    }
+                    Err(e) => {
+                        self.failed.store(1, Ordering::Relaxed);
+                        on_error(&e);
+                        return None;
+                    }
+                }
+            }
+        };
+        if adopted && list_raw != 0 {
+            if !self.list_dev_active.load(Ordering::Acquire) {
+                self.list_dev_active.store(true, Ordering::SeqCst);
+            }
+            if self.list_dev.insert_if(list_raw, dev_raw, |_| self.forget_gen.load(Ordering::Acquire) == gen) {
+                tls.insert(list_raw, gen, &g);
+            }
+        }
+        Some(g)
+    }
+}
+
+static GUARD: GuardStore<Guard> = GuardStore::new();
+
+thread_local! {
+    static GUARD_TLS: RefCell<GuardTlsCache<Guard>> = const { RefCell::new(GuardTlsCache::new()) };
+}
+
+/// Evict any cached command-list -> device association when an adopted command list is created or
+/// released (`real::adopt` / `real::forget_command_list`).
+pub(super) fn forget_list(list_raw: usize) {
+    GUARD.forget_list(list_raw);
+}
 
 /// The device's guard, made on first use; None: not possible (logged once)
 unsafe fn guard_of(list: &ID3D12GraphicsCommandList) -> Option<Arc<Guard>> {
-    static FAILED: AtomicU32 = AtomicU32::new(0);
-    if FAILED.load(Ordering::Relaxed) != 0 {
-        return None;
-    }
-    let mut dev: Option<ID3D12Device> = None;
-    list.GetDevice(&mut dev).ok()?;
-    let dev = dev?;
-    let mut g = GUARD.lock().unwrap();
-    if let Some(g) = g.as_ref().filter(|g| g.dev == dev.as_raw() as usize) {
-        return Some(g.clone());
-    }
-    match super::title_textures::own_work(|| make(&dev)) {
-        Ok(n) => {
-            let n = Arc::new(n);
-            *g = Some(n.clone());
-            Some(n)
-        }
-        Err(e) => {
-            FAILED.store(1, Ordering::Relaxed);
-            crate::xlog_warn!("D3D12.X: ExecuteIndirect: the counts are not checked ({e})");
-            None
-        }
-    }
+    let list_raw = list.as_raw() as usize;
+    let adopted = real::is_adopted_known_readable(list.as_raw());
+    GUARD_TLS.with(|tls| {
+        let mut tls = tls.borrow_mut();
+        GUARD.resolve_with(
+            list_raw,
+            adopted,
+            &mut tls,
+            || {
+                let mut dev: Option<ID3D12Device> = None;
+                list.GetDevice(&mut dev).ok()?;
+                let dev = dev?;
+                Some((dev.as_raw() as usize, dev))
+            },
+            |dev| super::title_textures::own_work(|| make(dev)),
+            |e| crate::xlog_warn!("D3D12.X: ExecuteIndirect: the counts are not checked ({e})"),
+        )
+    })
 }
 
 unsafe fn make(dev: &ID3D12Device) -> Result<Guard, String> {
@@ -433,7 +612,7 @@ pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, 
     if max != 1 || count_buf != 0 {
         return None;
     }
-    let kind = *PLAIN.lock().unwrap().as_ref()?.get(&sig)?;
+    let kind = PLAIN.get(sig)?;
     if !on(kind) {
         return None;
     }
@@ -605,7 +784,7 @@ impl Checked {
 /// The counts slot `slot`'s ExecuteIndirect was asked to run (groups; vertices or indices,
 /// instances, the first of them), once the GPU has read them.
 pub(super) fn counts(slot: u32) -> Option<[u32; 3]> {
-    let g = GUARD.lock().unwrap().clone()?;
+    let g = GUARD.current()?;
     let at = SEEN_AT + slot * SLOT;
     (g.word(at + 4 * SEEN_WORD).load(Ordering::Acquire) != 0).then(|| std::array::from_fn(|k| g.word(at + 4 * k as u32).load(Ordering::Relaxed)))
 }
@@ -623,7 +802,7 @@ fn logged_again(last: u64, now: u64) -> bool {
 
 /// `report` from elsewhere (the GPU wait watchdog: nothing may be recorded any more).
 pub(super) fn report_now() {
-    let g = GUARD.lock().unwrap().clone();
+    let g = GUARD.current();
     if let Some(g) = g {
         report(&g);
     }
@@ -667,3 +846,162 @@ fn report(g: &Guard) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_hotpath {
+    use super::*;
+
+    struct MockGuard {
+        dev: usize,
+        id: u32,
+    }
+
+    impl HasDevice for MockGuard {
+        fn dev_raw(&self) -> usize {
+            self.dev
+        }
+    }
+
+    #[test]
+    fn guard_store_fast_path_skips_get_device_and_handles_multi_device_and_eviction() {
+        let store: GuardStore<MockGuard> = GuardStore::new();
+        let mut tls_a: GuardTlsCache<MockGuard> = GuardTlsCache::new();
+        let mut tls_b: GuardTlsCache<MockGuard> = GuardTlsCache::new();
+        let mut next_id = 1u32;
+        let mut get_dev_calls = 0u32;
+
+        let list1 = 0x7E57_A001usize;
+        let list2 = 0x7E57_A002usize;
+        let unadopted = 0x7E57_A003usize;
+        let dev1 = 0xD000_0001usize;
+        let dev2 = 0xD000_0002usize;
+
+        // 1. First adopted call queries device and creates guard for dev1.
+        let g1 = store
+            .resolve_with(
+                list1,
+                true,
+                &mut tls_a,
+                || {
+                    get_dev_calls += 1;
+                    Some((dev1, dev1))
+                },
+                |&d| {
+                    let id = next_id;
+                    next_id += 1;
+                    Ok(MockGuard { dev: d, id })
+                },
+                |_| panic!("unexpected error"),
+            )
+            .unwrap();
+        assert_eq!((g1.dev, g1.id, get_dev_calls), (dev1, 1, 1));
+
+        // 2. Repeated call on same thread hits TLS: zero GetDevice calls.
+        let g1_tls = store
+            .resolve_with(
+                list1,
+                true,
+                &mut tls_a,
+                || -> Option<(usize, usize)> { panic!("TLS hit must skip GetDevice") },
+                |_| panic!("TLS hit must not rebuild guard"),
+                |_| panic!("unexpected error"),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&g1, &g1_tls));
+
+        // 3. Call on another thread for the same adopted list hits sharded LIST_DEV + RwLock read: zero GetDevice calls.
+        let g1_other_thread = store
+            .resolve_with(
+                list1,
+                true,
+                &mut tls_b,
+                || -> Option<(usize, usize)> { panic!("LIST_DEV hit must skip GetDevice") },
+                |_| panic!("LIST_DEV hit must not rebuild guard"),
+                |_| panic!("unexpected error"),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&g1, &g1_other_thread));
+
+        // 4. Unadopted list never populates LIST_DEV / TLS and always calls GetDevice (safe for test fakes).
+        for _ in 0..2 {
+            let gu = store
+                .resolve_with(
+                    unadopted,
+                    false,
+                    &mut tls_a,
+                    || {
+                        get_dev_calls += 1;
+                        Some((dev1, dev1))
+                    },
+                    |_| panic!("existing dev1 guard must be reused"),
+                    |_| panic!("unexpected error"),
+                )
+                .unwrap();
+            assert!(Arc::ptr_eq(&g1, &gu));
+        }
+        assert_eq!(get_dev_calls, 3);
+
+        // 5. Multi-device fallback: list2 on dev2 calls GetDevice and builds a distinct guard for dev2.
+        let g2 = store
+            .resolve_with(
+                list2,
+                true,
+                &mut tls_a,
+                || {
+                    get_dev_calls += 1;
+                    Some((dev2, dev2))
+                },
+                |&d| {
+                    let id = next_id;
+                    next_id += 1;
+                    Ok(MockGuard { dev: d, id })
+                },
+                |_| panic!("unexpected error"),
+            )
+            .unwrap();
+        assert_eq!((g2.dev, g2.id, get_dev_calls), (dev2, 2, 4));
+
+        // 6. Calling list1 (still cached for dev1 in tls_a/LIST_DEV) after dev2 became active must
+        //    NOT return dev2's guard or stale dev1 guard — it must re-query GetDevice and rebuild for dev1.
+        let g1_rebuilt = store
+            .resolve_with(
+                list1,
+                true,
+                &mut tls_a,
+                || {
+                    get_dev_calls += 1;
+                    Some((dev1, dev1))
+                },
+                |&d| {
+                    let id = next_id;
+                    next_id += 1;
+                    Ok(MockGuard { dev: d, id })
+                },
+                |_| panic!("unexpected error"),
+            )
+            .unwrap();
+        assert_eq!((g1_rebuilt.dev, g1_rebuilt.id, get_dev_calls), (dev1, 3, 5));
+
+        // 7. `forget_list(list1)` evicts LIST_DEV and bumps forget_gen so reusing address `list1`
+        //    on dev2 forces GetDevice and never returns dev1's guard.
+        store.forget_list(list1);
+        let g1_reused_on_dev2 = store
+            .resolve_with(
+                list1,
+                true,
+                &mut tls_a,
+                || {
+                    get_dev_calls += 1;
+                    Some((dev2, dev2))
+                },
+                |&d| {
+                    let id = next_id;
+                    next_id += 1;
+                    Ok(MockGuard { dev: d, id })
+                },
+                |_| panic!("unexpected error"),
+            )
+            .unwrap();
+        assert_eq!((g1_reused_on_dev2.dev, g1_reused_on_dev2.id, get_dev_calls), (dev2, 4, 6));
+    }
+}

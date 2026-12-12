@@ -556,8 +556,118 @@ struct Class {
     scanned: usize,
 }
 
+const EXT_FAST_CAP: usize = 64;
+
+/// Extended vtable registry with a lock-free atomic fast mirror.
+///
+/// `slow` is the write-side source of truth; every write guard syncs removals (clearing matching
+/// fast slots in place to `0` so live entries never move) and insertions into `fast` before
+/// releasing the mutex. `overflow` is monotonic (`false -> true` only), eliminating any backfill
+/// race against concurrent lock-free readers.
+struct ExtTable {
+    slow: Mutex<Option<HashSet<usize>>>,
+    fast: [AtomicUsize; EXT_FAST_CAP],
+    fast_len: AtomicUsize,
+    overflow: AtomicBool,
+}
+
+struct ExtGuard<'a> {
+    table: &'a ExtTable,
+    guard: std::sync::MutexGuard<'a, Option<HashSet<usize>>>,
+}
+
+impl std::ops::Deref for ExtGuard<'_> {
+    type Target = Option<HashSet<usize>>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ExtGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for ExtGuard<'_> {
+    fn drop(&mut self) {
+        self.table.sync_fast_locked(self.guard.as_ref());
+    }
+}
+
+impl ExtTable {
+    const fn new() -> Self {
+        Self {
+            slow: Mutex::new(None),
+            fast: [const { AtomicUsize::new(0) }; EXT_FAST_CAP],
+            fast_len: AtomicUsize::new(0),
+            overflow: AtomicBool::new(false),
+        }
+    }
+
+    fn lock(&self) -> std::sync::LockResult<ExtGuard<'_>> {
+        match self.slow.lock() {
+            Ok(guard) => Ok(ExtGuard { table: self, guard }),
+            Err(poison) => Err(std::sync::PoisonError::new(ExtGuard {
+                table: self,
+                guard: poison.into_inner(),
+            })),
+        }
+    }
+
+    fn sync_fast_locked(&self, set: Option<&HashSet<usize>>) {
+        let mut len = self.fast_len.load(Ordering::Relaxed).min(EXT_FAST_CAP);
+        for slot in &self.fast[..len] {
+            let cur = slot.load(Ordering::Relaxed);
+            if cur != 0 && !set.is_some_and(|s| s.contains(&cur)) {
+                slot.store(0, Ordering::Release);
+            }
+        }
+        let Some(set) = set else { return };
+        for &v in set {
+            if v == 0 {
+                continue;
+            }
+            if self.fast[..len].iter().any(|slot| slot.load(Ordering::Relaxed) == v) {
+                continue;
+            }
+            if let Some(idx) = self.fast.iter().position(|slot| slot.load(Ordering::Relaxed) == 0) {
+                self.fast[idx].store(v, Ordering::Release);
+                if idx + 1 > len {
+                    len = idx + 1;
+                    self.fast_len.store(len, Ordering::Release);
+                }
+            } else {
+                self.overflow.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, v: usize) -> bool {
+        if v == 0 {
+            return false;
+        }
+        let len = self.fast_len.load(Ordering::Acquire).min(EXT_FAST_CAP);
+        for slot in &self.fast[..len] {
+            if slot.load(Ordering::Acquire) == v {
+                return true;
+            }
+        }
+        if !self.overflow.load(Ordering::Acquire) {
+            return false;
+        }
+        self.slow
+            .lock()
+            .map(|g| g.as_ref().is_some_and(|s| s.contains(&v)))
+            .unwrap_or(false)
+    }
+}
+
 static CLASSES: Mutex<Vec<Class>> = Mutex::new(Vec::new());
-static EXTS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static EXTS: ExtTable = ExtTable::new();
 
 #[cfg(test)]
 pub(super) struct TestCommandListClass {
@@ -827,6 +937,16 @@ pub(super) unsafe fn is_adopted(obj: *mut c_void) -> bool {
     !obj.is_null() && crate::gpu::shader::readable(obj as usize, 8) && is_ext(*(obj as *const usize))
 }
 
+/// Whether `obj` is an object UCL adopted (its vtable is one of UCL's), skipping the
+/// `VirtualQuery` readability probe for callers that already hold a live COM interface pointer.
+///
+/// # Safety
+/// When non-null, `obj` must point to at least 8 readable bytes.
+#[inline]
+pub(super) unsafe fn is_adopted_known_readable(obj: *mut c_void) -> bool {
+    !obj.is_null() && is_ext(*(obj as *const usize))
+}
+
 /// A struct-returning method's first two arguments: true when `a` is the object (the C++ way:
 /// this, return buffer, …), false when `b` is (the C way: return buffer, this, …). A return
 /// buffer on the stack can hold a stale copy of an object's vtable pointer and look adopted
@@ -855,8 +975,9 @@ pub(super) unsafe fn this_first(a: *mut c_void, b: *mut c_void) -> bool {
     }
 }
 
+#[inline]
 fn is_ext(v: usize) -> bool {
-    EXTS.lock().map(|g| g.as_ref().map(|s| s.contains(&v)).unwrap_or(false)).unwrap_or(false)
+    EXTS.contains(v)
 }
 
 #[cfg(test)]
@@ -922,6 +1043,9 @@ pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
     }
     if dred_on() {
         name_for_report(obj, kind);
+    }
+    if kind == Kind::CommandList {
+        super::indirect_guard::forget_list(obj as usize);
     }
     if kind == Kind::Resource {
         // Evict any residual barrier-group layout/desc metadata (and any stale `late_release` UMA
@@ -2527,7 +2651,7 @@ pub(super) unsafe fn native_create_reserved_resource(
     let raw = dev.as_raw();
     let mut out: *mut c_void = std::ptr::null_mut();
     let iid = &ID3D12Resource::IID as *const _ as *const GUID;
-    if is_adopted(raw) {
+    if is_adopted_known_readable(raw) {
         type F = unsafe extern "system" fn(
             *mut c_void,
             *const D3D12_RESOURCE_DESC,
@@ -2600,7 +2724,7 @@ unsafe fn native_create_committed_resource_raw(
     let raw = dev.as_raw();
     let mut out: *mut c_void = std::ptr::null_mut();
     let iid = &ID3D12Resource::IID as *const _ as *const GUID;
-    if is_adopted(raw) {
+    if is_adopted_known_readable(raw) {
         type F = unsafe extern "system" fn(
             *mut c_void,
             *const D3D12_HEAP_PROPERTIES,
@@ -2671,7 +2795,7 @@ pub(super) unsafe fn native_create_srv(
 ) {
     let desc_ptr = desc.map_or(std::ptr::null(), |d| d as *const _);
     let raw = dev.as_raw();
-    if is_adopted(raw) {
+    if is_adopted_known_readable(raw) {
         let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) =
             std::mem::transmute(orig_fn(raw, 18));
         f(raw, res, desc_ptr, cpu);
@@ -3575,6 +3699,7 @@ pub(super) fn cl_release_ptr_for_test() -> usize {
 }
 
 fn forget_command_list(list: *mut c_void) {
+    super::indirect_guard::forget_list(list as usize);
     super::list_x::on_release(list as usize);
     super::bind::forget(list);
     super::dred::forget_list(list);
@@ -4308,5 +4433,100 @@ mod mesh_stream_tests;
 
 #[cfg(test)]
 mod list_release_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_ext_lockfree_insert_lookup_and_unregister_sync() {
+        let v1 = 0x7E57_E001usize;
+        let v2 = 0x7E57_E002usize;
+        unregister_test_ext_vtable(v1);
+        unregister_test_ext_vtable(v2);
+
+        assert!(!is_ext(0), "zero vtable pointer is never extended");
+        assert!(!is_ext(v1));
+        assert!(!is_ext(v2));
+
+        register_test_ext_vtable(v1);
+        assert!(is_ext(v1));
+        assert!(!is_ext(v2));
+
+        // Duplicate insert must stay idempotent and visible.
+        register_test_ext_vtable(v1);
+        register_test_ext_vtable(v2);
+        assert!(is_ext(v1));
+        assert!(is_ext(v2));
+
+        // Unregistering clears the fast slot immediately.
+        unregister_test_ext_vtable(v1);
+        assert!(!is_ext(v1));
+        assert!(is_ext(v2));
+
+        // `is_adopted_known_readable` matches live object vtables without VirtualQuery.
+        let obj_live = v2;
+        let obj_gone = v1;
+        unsafe {
+            assert!(!is_adopted_known_readable(std::ptr::null_mut()));
+            assert!(is_adopted_known_readable((&obj_live as *const usize) as *mut c_void));
+            assert!(!is_adopted_known_readable((&obj_gone as *const usize) as *mut c_void));
+        }
+
+        unregister_test_ext_vtable(v2);
+        assert!(!is_ext(v2));
+    }
+
+    #[test]
+    fn ext_table_fast_slots_reuse_and_overflow_fallback() {
+        let table = ExtTable::new();
+        assert!(!table.contains(0));
+        assert!(!table.overflow.load(Ordering::Acquire));
+
+        // Fill all 64 fast slots without triggering overflow.
+        for i in 1..=EXT_FAST_CAP {
+            let v = 0x1000_0000 + i * 8;
+            table.lock().unwrap().get_or_insert_with(HashSet::new).insert(v);
+            assert!(table.contains(v));
+        }
+        assert_eq!(table.fast_len.load(Ordering::Acquire), EXT_FAST_CAP);
+        assert!(!table.overflow.load(Ordering::Acquire));
+
+        // Removing a slot and inserting a replacement reuses the freed fast slot without overflow.
+        let removed = 0x1000_0000 + 8;
+        let replacement = 0x2000_0008;
+        table.lock().unwrap().as_mut().unwrap().remove(&removed);
+        assert!(!table.contains(removed));
+        table.lock().unwrap().get_or_insert_with(HashSet::new).insert(replacement);
+        assert!(table.contains(replacement));
+        assert!(!table.overflow.load(Ordering::Acquire));
+
+        // Inserting a 65th distinct entry triggers overflow and falls back cleanly to `slow`.
+        let extra1 = 0x3000_0008;
+        let extra2 = 0x3000_0010;
+        {
+            let mut g = table.lock().unwrap();
+            let set = g.get_or_insert_with(HashSet::new);
+            set.insert(extra1);
+            set.insert(extra2);
+        }
+        assert!(table.overflow.load(Ordering::Acquire));
+        assert!(table.contains(extra1));
+        assert!(table.contains(extra2));
+        assert!(table.contains(replacement));
+        assert!(!table.contains(0x9999_9998));
+
+        // Removing both a fast-resident entry and an overflow entry leaves neither visible.
+        {
+            let mut g = table.lock().unwrap();
+            let set = g.as_mut().unwrap();
+            set.remove(&replacement);
+            set.remove(&extra1);
+        }
+        assert!(!table.contains(replacement));
+        assert!(!table.contains(extra1));
+        assert!(table.contains(extra2));
+    }
+}
 
 

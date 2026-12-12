@@ -643,19 +643,20 @@ pub(super) fn note_legacy_state(res: usize, sub: u32, after: u32) {
         return;
     }
     let res = super::vram::castable_primary_raw_or_self(res);
-    let Some(mut cur) = LAST.get(res) else { return };
-    if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
-        cur.states[0] = Some(after);
-        if cur.states[1].is_some() {
-            cur.states[1] = Some(after);
+    let _ = LAST.modify_if_present(res, |cur| {
+        if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+            cur.states[0] = Some(after);
+            if cur.states[1].is_some() {
+                cur.states[1] = Some(after);
+            }
+        } else if cur.plane_stride > 0 {
+            let p = (sub / cur.plane_stride) as usize;
+            if p < 2 {
+                cur.states[p] = Some(after);
+            }
         }
-    } else if cur.plane_stride > 0 {
-        let p = (sub / cur.plane_stride) as usize;
-        if p < 2 {
-            cur.states[p] = Some(after);
-        }
-    }
-    LAST.insert(res, cur);
+        false
+    });
 }
 
 /// Evict any `DescSlot::Cached` entry for `res` and bump [`FORGET_GEN`] under `res`'s shard lock
@@ -777,6 +778,29 @@ pub(super) struct BarrierPlan {
     pub(super) enhanced_global: Option<D3D12_GLOBAL_BARRIER>,
 }
 
+/// Fast userspace readability check for `#146` barrier structs/arrays: active stack frames between
+/// the current stack pointer and the thread's stack base are guaranteed committed and readable
+/// (Windows places the stack guard page strictly below the committed limit). Non-stack pointers
+/// fall back to `crate::gpu::shader::readable`.
+#[inline]
+fn fast_readable(p: usize, len: usize) -> bool {
+    if p == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = p.checked_add(len) else {
+        return false;
+    };
+    let sp = (&end as *const usize) as usize;
+    let (mut lo, mut hi) = (0usize, 0usize);
+    unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
+    }
+    if p >= sp && end <= hi {
+        return true;
+    }
+    crate::gpu::shader::readable(p, len)
+}
+
 /// Inspect all `n` `D3D12_BARRIER_GROUP`s at `groups` (`GLOBAL`, `BUFFER`, and `TEXTURE`) and
 /// produce the legacy transitions, same-state texture UAV targets, and global-UAV requirement.
 pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) -> BarrierPlan {
@@ -799,7 +823,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         return fallback();
     }
     let count = (n as usize).min(256);
-    if !crate::gpu::shader::readable(groups as usize, count * std::mem::size_of::<D3D12_BARRIER_GROUP>()) {
+    if !fast_readable(groups as usize, count * std::mem::size_of::<D3D12_BARRIER_GROUP>()) {
         return fallback();
     }
     let mut textures: SmallBuf<Texture, INLINE_PLAN_ITEMS> = SmallBuf::new();
@@ -824,7 +848,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                 all_textures_only = false;
                 let p = grp.Anonymous.pGlobalBarriers;
                 if p.is_null()
-                    || !crate::gpu::shader::readable(
+                    || !fast_readable(
                         p as usize,
                         nb * std::mem::size_of::<D3D12_GLOBAL_BARRIER>(),
                     )
@@ -848,7 +872,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                 all_textures_only = false;
                 let p = grp.Anonymous.pBufferBarriers;
                 if p.is_null()
-                    || !crate::gpu::shader::readable(
+                    || !fast_readable(
                         p as usize,
                         nb * std::mem::size_of::<D3D12_BUFFER_BARRIER>(),
                     )
@@ -871,7 +895,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             D3D12_BARRIER_TYPE_TEXTURE => {
                 let p = grp.Anonymous.pTextureBarriers;
                 if p.is_null()
-                    || !crate::gpu::shader::readable(
+                    || !fast_readable(
                         p as usize,
                         nb * std::mem::size_of::<D3D12_TEXTURE_BARRIER>(),
                     )
@@ -972,7 +996,9 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         &mut |res| {
             let desc = resolve_tex_desc(
                 res,
-                || super::real::is_adopted(res as *mut c_void),
+                // `resolve_tex_desc` invokes `adopted` strictly after `query` verified
+                // readability and invoked `GetDesc()`, so no duplicate `VirtualQuery` is needed.
+                || super::real::is_adopted_known_readable(res as *mut c_void),
                 || {
                     if !crate::gpu::shader::readable(res, 8) {
                         return None;
@@ -996,10 +1022,10 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             )
         },
         &mut |res, plane, state, stride| {
-            let mut cur = LAST.get(res).unwrap_or_default();
-            cur.states[plane] = Some(state);
-            cur.plane_stride = stride;
-            LAST.insert(res, cur);
+            LAST.with(res, |cur| {
+                cur.states[plane] = Some(state);
+                cur.plane_stride = stride;
+            });
         },
         &mut |res| super::vram::is_multisub_castable_alias(res),
         &mut |idx| {
@@ -1127,3 +1153,146 @@ fn log_each() -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_hotpath {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn fast_readable_accepts_stack_and_rejects_invalid_low_pointers() {
+        let local = [0u64; 8];
+        assert!(fast_readable(local.as_ptr() as usize, std::mem::size_of_val(&local)));
+        assert!(!fast_readable(0, 8));
+        assert!(!fast_readable(local.as_ptr() as usize, 0));
+        assert!(!fast_readable(0x1000, 8));
+    }
+
+    #[test]
+    fn plan_barriers_adopted_desc_cache_hit_skips_get_desc_and_evicts_on_forget() {
+        #[repr(C)]
+        struct CountingTex {
+            vt: *const usize,
+            calls: AtomicU32,
+        }
+        unsafe extern "system" fn get_desc(
+            this: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_DESC {
+            (*this.cast::<CountingTex>()).calls.fetch_add(1, Ordering::SeqCst);
+            out.write(D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 128,
+                Height: 128,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            });
+            out
+        }
+
+        let mut vt = Box::new([0usize; 16]);
+        vt[10] = get_desc as usize;
+        let vt_addr = vt.as_ptr() as usize;
+        super::super::real::register_test_ext_vtable(vt_addr);
+
+        let tex = Box::new(CountingTex { vt: vt.as_ptr(), calls: AtomicU32::new(0) });
+        let raw = &*tex as *const CountingTex as usize;
+        let ptr = raw as *mut c_void;
+        forget(raw);
+
+        let make_grp = |tb: &D3D12_TEXTURE_BARRIER| D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: tb },
+        };
+
+        unsafe {
+            let tb = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(0x100),
+                SyncAfter: D3D12_BARRIER_SYNC(0x100),
+                AccessBefore: D3D12_BARRIER_ACCESS(0x4),
+                AccessAfter: D3D12_BARRIER_ACCESS(0x80),
+                LayoutBefore: D3D12_BARRIER_LAYOUT(2), // RENDER_TARGET
+                LayoutAfter: D3D12_BARRIER_LAYOUT(6),  // SHADER_RESOURCE
+                pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(ptr))),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+            };
+            let grp = make_grp(&tb);
+
+            // Miss populates sharded DESC_CACHE via lock-free `is_adopted_known_readable`.
+            let p1 = plan_barriers(1, &grp as *const _ as *const c_void, true);
+            assert_eq!(p1.transitions.len(), 1);
+            assert_eq!(tex.calls.load(Ordering::SeqCst), 1);
+
+            // Second barrier hits DESC_CACHE without invoking GetDesc or is_adopted.
+            let p2 = plan_barriers(1, &grp as *const _ as *const c_void, true);
+            assert_eq!(p2.transitions.len(), 1);
+            assert_eq!(tex.calls.load(Ordering::SeqCst), 1);
+
+            // Eviction forces a re-query on the next barrier.
+            evict_desc_cache(raw);
+            let p3 = plan_barriers(1, &grp as *const _ as *const c_void, true);
+            assert_eq!(p3.transitions.len(), 1);
+            assert_eq!(tex.calls.load(Ordering::SeqCst), 2);
+        }
+
+        forget(raw);
+        super::super::real::unregister_test_ext_vtable(vt_addr);
+    }
+
+    #[test]
+    fn sharded_desc_cache_spreads_keys_and_forgets_independently() {
+        let make_desc = |mips: u16| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            MipLevels: mips,
+            DepthOrArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let keys: Vec<usize> = (0..128).map(|i| 0x7E57_D000 + i * 0x40).collect();
+        for &k in &keys {
+            forget(k);
+        }
+        for (i, &k) in keys.iter().enumerate() {
+            let d = resolve_tex_desc(k, || true, || Some(make_desc((i % 7 + 1) as u16))).unwrap();
+            assert_eq!(d.mips, (i % 7 + 1) as u16);
+        }
+        // Evicting even keys must leave odd keys cached.
+        for (i, &k) in keys.iter().enumerate() {
+            if i % 2 == 0 {
+                forget(k);
+            }
+        }
+        for (i, &k) in keys.iter().enumerate() {
+            if i % 2 == 1 {
+                let hit = resolve_tex_desc(
+                    k,
+                    || panic!("odd key must stay cached"),
+                    || panic!("odd key must stay cached"),
+                )
+                .unwrap();
+                assert_eq!(hit.mips, (i % 7 + 1) as u16);
+            } else {
+                let mut queried = false;
+                let _ = resolve_tex_desc(k, || true, || {
+                    queried = true;
+                    Some(make_desc(9))
+                });
+                assert!(queried, "forgotten even key must re-query");
+            }
+        }
+        for &k in &keys {
+            forget(k);
+        }
+    }
+}

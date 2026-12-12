@@ -882,10 +882,104 @@ fn enqueue_whole(job: WholeJob) -> bool {
     })
 }
 
-static CHAINS: LazyLock<Mutex<HashMap<usize, Arc<Chain>>>> = LazyLock::new(Default::default);
+static CHAINS_LEN: AtomicUsize = AtomicUsize::new(0);
+static WHOLE_ONLY_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// `CHAINS` map guarded by a `RwLock` whose write guard keeps `len` atomically synchronized on
+/// drop so empty-table dispatch fast paths execute with zero locks.
+struct TrackedMap<V> {
+    inner: std::sync::RwLock<HashMap<usize, V>>,
+    len: &'static AtomicUsize,
+}
+
+struct TrackedMapGuard<'a, V> {
+    guard: std::sync::RwLockWriteGuard<'a, HashMap<usize, V>>,
+    len: &'static AtomicUsize,
+}
+
+impl<V> std::ops::Deref for TrackedMapGuard<'_, V> {
+    type Target = HashMap<usize, V>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<V> std::ops::DerefMut for TrackedMapGuard<'_, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<V> Drop for TrackedMapGuard<'_, V> {
+    fn drop(&mut self) {
+        self.len.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl<V: Clone> TrackedMap<V> {
+    fn new(len: &'static AtomicUsize) -> Self {
+        Self { inner: std::sync::RwLock::new(HashMap::new()), len }
+    }
+
+    fn lock(&self) -> std::sync::LockResult<TrackedMapGuard<'_, V>> {
+        match self.inner.write() {
+            Ok(guard) => Ok(TrackedMapGuard { guard, len: self.len }),
+            Err(poison) => Err(std::sync::PoisonError::new(TrackedMapGuard {
+                guard: poison.into_inner(),
+                len: self.len,
+            })),
+        }
+    }
+
+    #[inline]
+    fn get_cloned(&self, key: usize) -> Option<V> {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.inner.read().unwrap().get(&key).cloned()
+    }
+
+    #[inline]
+    fn contains_key(&self, key: usize) -> bool {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.inner.read().unwrap().contains_key(&key)
+    }
+}
+
+static CHAINS: LazyLock<TrackedMap<Arc<Chain>>> = LazyLock::new(|| TrackedMap::new(&CHAINS_LEN));
 /// Whole-only PSOs loaded directly from the `DirectChain` cache namespace (`build_cached_whole`)
 /// without creating split pieces; still need `set_unused_roots` for root params 6 & 7.
-static DIRECT_CHAIN_WHOLE_ONLY: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Default::default);
+static DIRECT_CHAIN_WHOLE_ONLY: super::super::sharded::Sharded<()> = super::super::sharded::Sharded::new();
+
+#[inline]
+fn insert_whole_only(pso: usize) {
+    DIRECT_CHAIN_WHOLE_ONLY.insert_and(pso, (), |prev| {
+        if prev.is_none() {
+            WHOLE_ONLY_LEN.fetch_add(1, Ordering::Release);
+        }
+    });
+}
+
+#[inline]
+fn remove_whole_only(pso: usize) {
+    if WHOLE_ONLY_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    DIRECT_CHAIN_WHOLE_ONLY.remove_and(pso, |prev| {
+        if prev.is_some() {
+            WHOLE_ONLY_LEN.fetch_sub(1, Ordering::AcqRel);
+        }
+    });
+}
+
+#[inline]
+fn contains_whole_only(pso: usize) -> bool {
+    WHOLE_ONLY_LEN.load(Ordering::Acquire) != 0 && DIRECT_CHAIN_WHOLE_ONLY.contains(pso)
+}
 /// Shared for the process lifetime so chains with a common piece also share its driver blob.
 static SIGNATURES: LazyLock<Mutex<HashMap<(usize, Vec<u32>), ID3D12RootSignature>>> = LazyLock::new(Default::default);
 
@@ -941,7 +1035,7 @@ pub(super) unsafe fn build_cached_whole(
         ComputeBuild::CachedDirectChain,
     );
     if res.0 >= 0 && !(*result).is_null() {
-        DIRECT_CHAIN_WHOLE_ONLY.lock().unwrap().insert(*result as usize);
+        insert_whole_only(*result as usize);
         static LOADED: AtomicUsize = AtomicUsize::new(0);
         let n = LOADED.fetch_add(1, Ordering::Relaxed) + 1;
         crate::xlog_info!(
@@ -1020,13 +1114,17 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
 }
 
 pub(super) fn forget(pso: usize) {
-    DIRECT_CHAIN_WHOLE_ONLY.lock().unwrap().remove(&pso);
-    let gone = CHAINS.lock().unwrap().remove(&pso);
+    remove_whole_only(pso);
+    let gone = if CHAINS_LEN.load(Ordering::Acquire) != 0 {
+        CHAINS.lock().unwrap().remove(&pso)
+    } else {
+        None
+    };
     drop(gone); // releasing a tail PSO also goes through forget_pso
 }
 
 pub(in crate::hle::d3d12x) unsafe fn whole(pso: usize) -> Result<Option<ID3D12PipelineState>, String> {
-    let chain = CHAINS.lock().unwrap().get(&pso).cloned();
+    let chain = CHAINS.get_cloned(pso);
     chain.map(|c| c.whole(true)).transpose()
 }
 
@@ -1036,8 +1134,10 @@ pub(in crate::hle::d3d12x) unsafe fn whole(pso: usize) -> Result<Option<ID3D12Pi
 /// NVIDIA (0x887A0006, as in `bind::scale_views`). So with `pso` a split program's, they get
 /// `view` (a valid GPU address) and zeros; the pieces set their own over them.
 pub(in crate::hle::d3d12x) unsafe fn set_unused_roots(list: &ID3D12GraphicsCommandList, pso: usize, view: u64) {
-    let needs_chain_roots = CHAINS.lock().unwrap().contains_key(&pso)
-        || DIRECT_CHAIN_WHOLE_ONLY.lock().unwrap().contains(&pso);
+    if CHAINS_LEN.load(Ordering::Acquire) == 0 && WHOLE_ONLY_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let needs_chain_roots = CHAINS.contains_key(pso) || contains_whole_only(pso);
     if needs_chain_roots {
         list.SetComputeRootUnorderedAccessView(6, view);
         list.SetComputeRoot32BitConstants(7, 8, [0u32; 8].as_ptr().cast(), 0);
@@ -1061,7 +1161,10 @@ pub(in crate::hle::d3d12x) enum Whole {
 /// in the driver's compiler for it (1.1 MB of DXIL) and every other thread that dispatched it
 /// stood behind its build: no frame for over two minutes after its first world frame.
 pub(in crate::hle::d3d12x) unsafe fn whole_ready(pso: usize) -> Result<Whole, String> {
-    let chain = CHAINS.lock().unwrap().get(&pso).cloned();
+    if CHAINS_LEN.load(Ordering::Acquire) == 0 {
+        return Ok(Whole::Plain);
+    }
+    let chain = CHAINS.get_cloned(pso);
     let Some(chain) = chain else { return Ok(Whole::Plain) };
     if chain.whole.ready().is_some() {
         return chain.whole(false).map(Whole::Ready);
@@ -1870,7 +1973,7 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch(
         return Err("dispatch group count exceeds 65535 on one axis".into());
     }
     let [x, y, z] = grid;
-    let chain = CHAINS.lock().unwrap().get(&pso).cloned();
+    let chain = CHAINS.get_cloned(pso);
     let Some(chain) = chain else {
         match remapped_grid(grid, super::pso_dispatch_remap_exact(pso)) {
             Some([x, y, z]) => list.Dispatch(x, y, z),
@@ -1954,16 +2057,14 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch(
 
 /// Whether `pso` is a split compute program's first piece.
 pub(in crate::hle::d3d12x) fn is_split(pso: usize) -> bool {
-    CHAINS.lock().unwrap().contains_key(&pso)
+    CHAINS.contains_key(pso)
 }
 
 /// Whether `dispatch()` would currently route split program `pso` directly to its `whole` form.
 pub(in crate::hle::d3d12x) fn direct_uses_whole(pso: usize) -> bool {
     prefer_whole_enabled()
         && CHAINS
-            .lock()
-            .unwrap()
-            .get(&pso)
+            .get_cloned(pso)
             .is_some_and(|c| matches!(c.whole.ready(), Some(Ok(_))))
 }
 
@@ -2006,7 +2107,7 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
     on_record: impl FnOnce(),
     bind: impl FnOnce(usize) -> Result<(), String>,
 ) -> Result<Indirect, String> {
-    let Some(chain) = CHAINS.lock().unwrap().get(&pso).cloned() else { return Ok(Indirect::Whole) };
+    let Some(chain) = CHAINS.get_cloned(pso) else { return Ok(Indirect::Whole) };
     note_indirect_use(&chain);
     if prefer_whole_enabled() && matches!(chain.whole.ready(), Some(Ok(_))) {
         INDIRECT_WHOLE.fetch_add(1, Ordering::Relaxed);
@@ -2302,3 +2403,132 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) mod tests;
+
+#[cfg(test)]
+mod tests_hotpath {
+    use super::*;
+
+    #[test]
+    fn tracked_map_keeps_atomic_len_synced_across_insert_remove_and_clear() {
+        static TEST_LEN: AtomicUsize = AtomicUsize::new(0);
+        let map = TrackedMap::<u32>::new(&TEST_LEN);
+        assert_eq!(TEST_LEN.load(Ordering::Acquire), 0);
+        assert!(!map.contains_key(0x1111));
+        assert_eq!(map.get_cloned(0x1111), None);
+
+        {
+            let mut g = map.lock().unwrap();
+            g.insert(0x1111, 10);
+            g.insert(0x2222, 20);
+        }
+        assert_eq!(TEST_LEN.load(Ordering::Acquire), 2);
+        assert!(map.contains_key(0x1111));
+        assert_eq!(map.get_cloned(0x2222), Some(20));
+
+        // Duplicate insert must not inflate len.
+        map.lock().unwrap().insert(0x1111, 11);
+        assert_eq!(TEST_LEN.load(Ordering::Acquire), 2);
+        assert_eq!(map.get_cloned(0x1111), Some(11));
+
+        map.lock().unwrap().remove(&0x1111);
+        assert_eq!(TEST_LEN.load(Ordering::Acquire), 1);
+        assert!(!map.contains_key(0x1111));
+        assert!(map.contains_key(0x2222));
+
+        map.lock().unwrap().clear();
+        assert_eq!(TEST_LEN.load(Ordering::Acquire), 0);
+        assert!(!map.contains_key(0x2222));
+    }
+
+    #[test]
+    fn whole_only_len_syncs_with_insert_duplicate_and_forget() {
+        let pso_a = 0x7E57_C001usize;
+        let pso_b = 0x7E57_C002usize;
+        forget(pso_a);
+        forget(pso_b);
+
+        let base = WHOLE_ONLY_LEN.load(Ordering::Acquire);
+        assert!(!contains_whole_only(pso_a));
+
+        insert_whole_only(pso_a);
+        assert_eq!(WHOLE_ONLY_LEN.load(Ordering::Acquire), base + 1);
+        assert!(contains_whole_only(pso_a));
+
+        // Duplicate insert must not double-count.
+        insert_whole_only(pso_a);
+        assert_eq!(WHOLE_ONLY_LEN.load(Ordering::Acquire), base + 1);
+
+        insert_whole_only(pso_b);
+        assert_eq!(WHOLE_ONLY_LEN.load(Ordering::Acquire), base + 2);
+        assert!(contains_whole_only(pso_b));
+
+        // Forgetting removes cleanly and never underflows on repeated forget.
+        forget(pso_a);
+        assert_eq!(WHOLE_ONLY_LEN.load(Ordering::Acquire), base + 1);
+        assert!(!contains_whole_only(pso_a));
+        forget(pso_a);
+        assert_eq!(WHOLE_ONLY_LEN.load(Ordering::Acquire), base + 1);
+
+        forget(pso_b);
+        assert_eq!(WHOLE_ONLY_LEN.load(Ordering::Acquire), base);
+        assert!(!contains_whole_only(pso_b));
+    }
+
+    #[test]
+    fn set_unused_roots_and_whole_ready_fast_path_respect_whole_only_entries() {
+        #[repr(C)]
+        struct FakeList {
+            vt: *const usize,
+            uav_calls: AtomicU32,
+            const_calls: AtomicU32,
+        }
+        unsafe extern "system" fn set_cs_consts(
+            this: *mut c_void,
+            slot: u32,
+            count: u32,
+            _data: *const c_void,
+            _offset: u32,
+        ) {
+            assert_eq!(slot, 7);
+            assert_eq!(count, 8);
+            (*this.cast::<FakeList>()).const_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "system" fn set_cs_uav(this: *mut c_void, slot: u32, _va: u64) {
+            assert_eq!(slot, 6);
+            (*this.cast::<FakeList>()).uav_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut vt = [0usize; 64];
+        vt[35] = set_cs_consts as usize;
+        vt[41] = set_cs_uav as usize;
+        let fake = FakeList {
+            vt: vt.as_ptr(),
+            uav_calls: AtomicU32::new(0),
+            const_calls: AtomicU32::new(0),
+        };
+        let raw = (&fake as *const FakeList) as *mut c_void;
+        let pso = 0x7E57_C100usize;
+        forget(pso);
+
+        unsafe {
+            let list = ID3D12GraphicsCommandList::from_raw_borrowed(&raw).unwrap();
+            // Absent PSO skips both root calls (and takes zero-lock path when empty).
+            set_unused_roots(list, pso, 0xABCD_0000);
+            assert_eq!(fake.uav_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(fake.const_calls.load(Ordering::SeqCst), 0);
+            assert!(matches!(whole_ready(pso), Ok(Whole::Plain)));
+
+            // Registering in WHOLE_ONLY activates root params 6 & 7.
+            insert_whole_only(pso);
+            set_unused_roots(list, pso, 0xABCD_0000);
+            assert_eq!(fake.uav_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fake.const_calls.load(Ordering::SeqCst), 1);
+
+            // Forgetting deactivates them again.
+            forget(pso);
+            set_unused_roots(list, pso, 0xABCD_0000);
+            assert_eq!(fake.uav_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fake.const_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
