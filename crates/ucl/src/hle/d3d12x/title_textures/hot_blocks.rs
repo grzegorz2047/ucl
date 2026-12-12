@@ -204,6 +204,13 @@ pub(super) const fn effective_keep_frames(keep_frames: u64, write_frames: u8) ->
     if write_frames >= 2 { keep_frames } else { 0 }
 }
 
+/// Retention window for remembering recently-evicted one-shot blocks (`write_frames == 1`) so a
+/// slow dynamic ring buffer written every 2–5 s promotes directly to Tier 2 on its second real
+/// write instead of oscillating `1 -> evicted -> 0 -> 1`, while keeping `h.hot` cold in between.
+pub(super) const RECENT_EVICTED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Hard cap on `HotBlocks::recent_evicted_one_shot` entries (~128 KiB worst-case memory).
+pub(super) const RECENT_EVICTED_MAX: usize = 4096;
+
 /// Per-block frame metadata for two-tier hot TTL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HotFrameMeta {
@@ -224,6 +231,10 @@ pub(super) struct HotBlocks {
     /// companion two-tier frame metadata per hot block; verified against `hot[&b]` so direct
     /// inserts into `hot` (e.g. unit tests) are detected automatically without changing `hot`'s type.
     hot_frames: BTreeMap<usize, HotFrameMeta>,
+    /// bounded recent-eviction memory `(evict_now, last_frame)` for expired one-shot (`write_frames == 1`)
+    /// blocks so slow multi-frame ring buffers written every 2–5 s promote cleanly to Tier 2 on
+    /// their second real consumed write while remaining evicted (zero scan cost) while cold.
+    recent_evicted_one_shot: std::collections::HashMap<usize, (std::time::Instant, u64)>,
     /// the ranges `known` was made for
     ranges: Option<Arc<Vec<(usize, usize)>>>,
     /// sorted, deduplicated `HOT_BLOCK` (256 KiB) block bases of `ranges` (a block new to `ranges` starts hot)
@@ -235,6 +246,22 @@ pub(super) struct HotBlocks {
     /// entries inside the same OS allocation without ever crossing an allocation boundary
     alloc_regions: Vec<(usize, usize)>,
     alloc_regions_gen: Option<u64>,
+}
+
+fn prune_recent_evicted(
+    recent: &mut std::collections::HashMap<usize, (std::time::Instant, u64)>,
+    now: std::time::Instant,
+) {
+    recent.retain(|_, &mut (evict_at, _)| now.saturating_duration_since(evict_at) <= RECENT_EVICTED_TTL);
+    if recent.len() > RECENT_EVICTED_MAX {
+        let excess = recent.len() - RECENT_EVICTED_MAX;
+        let mut oldest: Vec<(std::time::Instant, usize)> =
+            recent.iter().map(|(&b, &(at, _))| (at, b)).collect();
+        oldest.select_nth_unstable_by_key(excess, |&(at, b)| (at, b));
+        for &(_, b) in &oldest[..excess] {
+            recent.remove(&b);
+        }
+    }
 }
 
 /// Seed a block as hot without counting a consumed CPU write (newly mapped `ranges` entry or
@@ -293,7 +320,10 @@ pub(super) fn seed_hot_range_in_at(
 }
 
 /// Record a consumed CPU write to `HOT_BLOCK` `b` at `(now, frame)`:
-/// - First observed write (`Absent` or `write_frames == 0`): sets `write_frames = 1`, `last_frame = frame`.
+/// - First observed write (`Absent` or `write_frames == 0`): checks `recent_evicted_one_shot` and
+///   promotes directly to `write_frames = 2` (Tier 2) if `b` recently expired as a `write_frames == 1`
+///   block within `RECENT_EVICTED_TTL` (`30 s`) on an earlier frame (`frame > prev_frame`); otherwise
+///   starts at `write_frames = 1`, `last_frame = frame`.
 /// - Subsequent write on a strictly newer present frame (`frame > last_frame`, which also implies
 ///   `frame > 0`): increments `write_frames` (promoting `1 -> 2` into Tier 2) and updates `last_frame`.
 /// - Same frame (`frame == last_frame`) or `frame == 0`: refreshes `instant` while keeping `write_frames` unchanged.
@@ -304,11 +334,18 @@ fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
         .get(&b)
         .copied()
         .and_then(|prev_t| h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t));
+    let remembered = h.recent_evicted_one_shot.remove(&b);
+    let promoted_from_evicted = remembered.is_some_and(|(evict_at, prev_frame)| {
+        frame > prev_frame && now.saturating_duration_since(evict_at) <= RECENT_EVICTED_TTL
+    });
     let (last_frame, write_frames) = match prev_meta {
-        Some(m) if m.write_frames == 0 => (frame, 1),
+        Some(m) if m.write_frames == 0 => (frame, if promoted_from_evicted { 2 } else { 1 }),
         Some(m) if frame > m.last_frame => (frame, m.write_frames.saturating_add(1)),
-        Some(m) => (m.last_frame, m.write_frames),
-        None => (frame, 1),
+        Some(m) => {
+            let wf = if m.write_frames < 2 && promoted_from_evicted { 2 } else { m.write_frames };
+            (m.last_frame, wf)
+        }
+        None => (frame, if promoted_from_evicted { 2 } else { 1 }),
     };
     h.hot.insert(b, now);
     h.hot_frames.insert(b, HotFrameMeta { instant: now, last_frame, write_frames });
@@ -409,15 +446,17 @@ pub(super) fn hot_runs_in_allocs_framed(
         h.ranges = Some(Arc::clone(ranges));
     }
     let ceiling = max_keep.max(keep);
+    let mut evicted_one_shot = false;
     h.hot.retain(|&b, &mut t| {
         let elapsed = now.saturating_duration_since(t);
-        let alive = match h.hot_frames.get(&b).copied() {
-            Some(meta) if meta.instant == t => {
+        let meta = h.hot_frames.get(&b).copied().filter(|m| m.instant == t);
+        let alive = match meta {
+            Some(meta) => {
                 let eff_frames = effective_keep_frames(keep_frames, meta.write_frames);
                 let frames_elapsed = frame.saturating_sub(meta.last_frame);
                 block_is_hot(elapsed, frames_elapsed, keep, eff_frames, ceiling)
             }
-            _ => {
+            None => {
                 // Entry was inserted directly into `h.hot` without matching frame metadata:
                 // treat as one-shot (strict wall-clock `keep`), matching `fresh_hot_blocks_into_in_framed`.
                 elapsed < keep
@@ -425,9 +464,18 @@ pub(super) fn hot_runs_in_allocs_framed(
         };
         if !alive {
             h.hot_frames.remove(&b);
+            if let Some(m) = meta {
+                if m.write_frames == 1 {
+                    h.recent_evicted_one_shot.insert(b, (now, m.last_frame));
+                    evicted_one_shot = true;
+                }
+            }
         }
         alive
     });
+    if evicted_one_shot {
+        prune_recent_evicted(&mut h.recent_evicted_one_shot, now);
+    }
     if h.hot_frames.len() > h.hot.len() {
         h.hot_frames.retain(|b, _| h.hot.contains_key(b));
     }
@@ -925,10 +973,10 @@ pub(super) fn keep_hot_at(pages: &[usize], now: std::time::Instant, frame: u64) 
 }
 
 /// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `now` on at the
-/// current present frame.
+/// current frame counter (`present::frames()`, covering both `Present` and `PresentX` boundaries).
 #[cfg(test)]
 pub(super) fn keep_hot(pages: &[usize], now: std::time::Instant) {
-    keep_hot_at(pages, now, super::super::present::activity().0);
+    keep_hot_at(pages, now, super::super::present::frames());
 }
 
 #[cfg(test)]
@@ -1202,5 +1250,117 @@ mod hot_alloc_coalesce_tests {
         assert_eq!(n_f16, 0);
         assert!(runs_f16.is_empty());
         assert!(hb.hot_frames.is_empty());
+    }
+
+    #[test]
+    fn evicted_one_shot_promotes_slow_dynamic_ring_on_second_write_while_staying_cold_and_bounded() {
+        use std::time::{Duration, Instant};
+
+        let keep = Duration::from_millis(DEFAULT_HOT_MS);
+        let max_keep = max_hot_for(keep);
+        let base = 0xA_0000_0000usize;
+        let b_ring_direct = base;
+        let b_ring_via_walk = base + 2 * HOT_BLOCK;
+        let b_true_one_shot = base + 4 * HOT_BLOCK;
+        let b_same_frame = base + 6 * HOT_BLOCK;
+        let b_stale = base + 8 * HOT_BLOCK;
+        let ranges = Arc::new(vec![(base, 10 * HOT_BLOCK)]);
+        let allocs = [(base, 16 << 20)];
+
+        let t_seed = Instant::now();
+        let mut hb = HotBlocks::default();
+        // Seed `known` and expire seeded blocks cleanly.
+        let _ = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_seed, 1, keep, 16, max_keep, 0);
+        let t0 = t_seed + Duration::from_secs(2);
+        let _ = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t0, 1, keep, 16, max_keep, 0);
+        assert!(hb.hot.is_empty());
+        assert!(
+            hb.recent_evicted_one_shot.is_empty(),
+            "never-written seeded blocks (write_frames == 0) must not populate recent_evicted_one_shot"
+        );
+
+        // 1. Write all 5 blocks once at t=0, frame=1 -> all enter Tier 1 (`write_frames == 1`).
+        keep_hot_in_at(
+            &mut hb,
+            &[
+                b_ring_direct + 0x1000,
+                b_ring_via_walk + 0x1000,
+                b_true_one_shot + 0x1000,
+                b_same_frame + 0x1000,
+                b_stale + 0x1000,
+            ],
+            t0,
+            1,
+        );
+
+        // 2. Evict at t=2.0 s (frame 1): all 5 leave `h.hot` / `h.hot_frames` (zero scan cost while cold)
+        //    and are remembered in `recent_evicted_one_shot` with `last_frame = 1`.
+        let t_evict = t0 + Duration::from_secs(2);
+        let (runs_evict, n_evict) =
+            hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_evict, 1, keep, 16, max_keep, 0);
+        assert_eq!(n_evict, 0);
+        assert!(runs_evict.is_empty());
+        assert!(hb.hot.is_empty() && hb.hot_frames.is_empty());
+        assert_eq!(hb.recent_evicted_one_shot.len(), 5);
+
+        // 3. At t=2.5 s, frame=2:
+        //    - `b_ring_direct`: written directly via `keep_hot_in_at` -> promotes directly to Tier 2!
+        //    - `b_ring_via_walk`: walk peeks + `seed_hot` first (MUST NOT promote alone!), then real
+        //      consumed write via `keep_hot_in_at` -> promotes directly to Tier 2!
+        //    - `b_same_frame`: written again on the SAME frame (1 == 1) -> stays Tier 1 (`write_frames == 1`).
+        //    - `b_true_one_shot`: never written again -> stays cold (`!hb.hot.contains_key`), zero scan cost!
+        let t_rew = t0 + Duration::from_millis(2500);
+        keep_hot_in_at(&mut hb, &[b_ring_direct + 0x1000], t_rew, 2);
+        assert_eq!(hb.hot_frames.get(&b_ring_direct).map(|m| m.write_frames), Some(2));
+
+        assert_eq!(promote_walk_blocks_at(&mut hb, &[b_ring_via_walk], t_rew, 2), 1);
+        seed_hot_range_in_at(&mut hb, b_ring_via_walk, HOT_BLOCK, t_rew, 2);
+        assert_eq!(
+            hb.hot_frames.get(&b_ring_via_walk).map(|m| m.write_frames),
+            Some(0),
+            "walk peek / seed_hot must never promote without a real consumed write"
+        );
+        keep_hot_in_at(&mut hb, &[b_ring_via_walk + 0x1000], t_rew, 2);
+        assert_eq!(hb.hot_frames.get(&b_ring_via_walk).map(|m| m.write_frames), Some(2));
+
+        keep_hot_in_at(&mut hb, &[b_same_frame + 0x1000], t_rew, 1);
+        assert_eq!(hb.hot_frames.get(&b_same_frame).map(|m| m.write_frames), Some(1));
+        assert!(!hb.hot.contains_key(&b_true_one_shot), "one-shot block must stay cold");
+
+        // 4. Slow-frame check at t_rew + 2.0 s, frame=4 (2 frames elapsed < 16):
+        //    Both slow ring blocks stay hot AND fresh for walk, `b_same_frame` cools, and
+        //    `b_true_one_shot` remains cold!
+        let t_slow = t_rew + Duration::from_secs(2);
+        let (runs_slow, n_slow) =
+            hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_slow, 4, keep, 16, max_keep, 0);
+        assert_eq!(n_slow, 2);
+        assert_eq!(runs_slow, vec![(b_ring_direct, HOT_BLOCK), (b_ring_via_walk, HOT_BLOCK)]);
+        assert!(!hb.hot.contains_key(&b_true_one_shot));
+        assert!(!hb.hot.contains_key(&b_same_frame));
+
+        // 5. Stale evicted entry (`> RECENT_EVICTED_TTL = 30 s`): does NOT promote on second write.
+        let t_stale = t_evict + RECENT_EVICTED_TTL + Duration::from_secs(1);
+        keep_hot_in_at(&mut hb, &[b_stale + 0x1000], t_stale, 50);
+        assert_eq!(
+            hb.hot_frames.get(&b_stale).map(|m| m.write_frames),
+            Some(1),
+            "evicted entry older than RECENT_EVICTED_TTL must not promote to Tier 2"
+        );
+
+        // 6. Capacity bound check: `prune_recent_evicted` enforces `<= RECENT_EVICTED_MAX` (4096)
+        //    and evicts the oldest entries first while keeping the newest.
+        let mut recent = std::collections::HashMap::new();
+        for i in 0..(RECENT_EVICTED_MAX + 500) {
+            let at = t_stale + Duration::from_millis(i as u64);
+            recent.insert(i * HOT_BLOCK, (at, i as u64 + 1));
+        }
+        let now_cap = t_stale + Duration::from_millis((RECENT_EVICTED_MAX + 500) as u64);
+        prune_recent_evicted(&mut recent, now_cap);
+        assert_eq!(recent.len(), RECENT_EVICTED_MAX);
+        assert!(!recent.contains_key(&0), "oldest entries must be pruned first");
+        assert!(
+            recent.contains_key(&((RECENT_EVICTED_MAX + 499) * HOT_BLOCK)),
+            "newest entries must be retained"
+        );
     }
 }

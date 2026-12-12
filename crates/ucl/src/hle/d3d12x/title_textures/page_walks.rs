@@ -43,7 +43,7 @@ unsafe fn take_piece_in(
         LOOKING.store(false, Ordering::Release);
         ahead.lock().unwrap().extend_from_slice(&found);
     }
-    keep_hot_at(&found, std::time::Instant::now(), super::super::present::activity().0);
+    keep_hot_at(&found, std::time::Instant::now(), super::super::present::frames());
     found.len()
 }
 
@@ -53,10 +53,11 @@ unsafe fn take_round(buf: &mut [*mut c_void]) -> usize {
     // (frame before `began`: guarantees `began` is never earlier than `frame`'s start,
     // and both precede asking for ranges so memory new after that is not in the round)
     let frame = super::super::present::activity().0;
+    let hot_frame = super::super::present::frames();
     let began = now_us();
     let Some((ranges, all)) = last_watch_ranges() else { return 0 };
     let mut n = 0;
-    for (base, size) in hot_runs_at(&ranges, std::time::Instant::now(), frame).0 {
+    for (base, size) in hot_runs_at(&ranges, std::time::Instant::now(), hot_frame).0 {
         for at in (base..base + size).step_by(PIECE) {
             n += take_piece_in(at, PIECE.min(base + size - at), ranges.as_slice(), buf, &AHEAD);
         }
@@ -593,7 +594,7 @@ pub(super) unsafe fn take_hot(
 ) -> (usize, usize) {
     start_walk(ranges);
     let now = std::time::Instant::now();
-    let frame = super::super::present::activity().0;
+    let frame = super::super::present::frames();
     let (runs, hot_now, alloc_groups) = hot_runs_with_groups_at(ranges, now, frame);
     let covered: usize = runs.iter().map(|r| r.1).sum();
     let first = dirty.len();
@@ -714,7 +715,7 @@ unsafe fn walk() {
         // cooling. When `keep < 500 ms`, `fresh_hot_blocks_into` returns `false` and we bypass
         // skipping to scan every watched range.
         let walk_now = std::time::Instant::now();
-        let walk_frame = super::super::present::activity().0;
+        let walk_frame = super::super::present::frames();
         let scan_ranges: &[(usize, usize)] =
             if fresh_hot_blocks_into_at(walk_now, walk_frame, &mut hot_scratch) && !hot_scratch.is_empty() {
                 cold_walk_ranges_into(&ranges, &hot_scratch, &mut cold_scratch);
@@ -731,7 +732,7 @@ unsafe fn walk() {
             true,
             |blocks| {
                 let now = std::time::Instant::now();
-                let frame = super::super::present::activity().0;
+                let frame = super::super::present::frames();
                 let mut g = HOT.lock().unwrap();
                 let h = g.get_or_insert_with(HotBlocks::default);
                 let promoted = promote_walk_blocks_at(h, blocks, now, frame);

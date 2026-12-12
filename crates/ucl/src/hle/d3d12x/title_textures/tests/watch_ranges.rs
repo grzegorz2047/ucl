@@ -1072,13 +1072,14 @@ fn frame_aware_hot_ttl_protects_low_fps_tightens_high_fps_respects_cap_and_walk_
     assert_eq!(n_zero_frames, 0, "UCL_WATCH_HOT_FRAMES=0 must expire at wall-clock keep");
 
     // 6. Exact `cold_walk_ranges(ranges, fresh_hot) ∪ (fresh_hot ∩ ranges) == ranges` invariant
-    //    AND `fresh_hot ⊆ hot_runs` across mixed repeated-fresh, repeated-frame-cooling,
-    //    one-shot wall-cooling, and cold blocks!
+    //    AND `fresh_hot ⊆ hot_runs` across mixed repeated-fresh (`b0`), repeated-frame-cooling
+    //    (`b1`), cold evicted one-shot (`b2`), and brand-new one-shot wall-cooling (`b3`)!
+    let b3 = base + 3 * HOT_BLOCK;
     keep_hot_in_at(&mut hb, &[b0 + 0x1000], t_start + Duration::from_millis(4500), 509);
     keep_hot_in_at(&mut hb, &[b0 + 0x1000], t_start + Duration::from_millis(5000), 510); // repeated, 2 frames old -> fresh
     keep_hot_in_at(&mut hb, &[b1 + 0x1000], t_prev, 499);
     keep_hot_in_at(&mut hb, &[b1 + 0x1000], t_start, 500); // repeated, 12 frames old -> cooling margin (hot, not fresh)
-    keep_hot_in_at(&mut hb, &[b2 + 0x1000], t_start + Duration::from_millis(4900), 511); // 1-shot, 1100 ms old -> wall cooling margin (hot, not fresh)
+    keep_hot_in_at(&mut hb, &[b3 + 0x1000], t_start + Duration::from_millis(4900), 511); // brand-new 1-shot, 1100 ms old -> wall cooling margin (hot, not fresh)
     let t_check = t_start + Duration::from_millis(6000);
     let (hot_runs, hot_n) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_check, 512, keep, 16, max_keep, 0);
     assert_eq!(hot_n, 3);

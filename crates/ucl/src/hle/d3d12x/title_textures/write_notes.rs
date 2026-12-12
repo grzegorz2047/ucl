@@ -84,7 +84,7 @@ pub(in crate::hle::d3d12x) fn mark_hot(at: usize, len: usize) {
         return;
     }
     let now = std::time::Instant::now();
-    let frame = super::super::present::activity().0;
+    let frame = super::super::present::frames();
     let mut g = HOT.lock().unwrap_or_else(|e| e.into_inner());
     // (nothing looked yet: blocks new to the ranges start hot)
     let Some(h) = g.as_mut() else { return };
