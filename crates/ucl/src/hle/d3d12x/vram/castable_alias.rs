@@ -590,11 +590,35 @@ impl Default for CastableRegistry {
     }
 }
 
+impl CastableRegistry {
+    /// Recompute O(1) atomic fast-path gates from live registry contents so releasing an alias
+    /// never clears `CASTABLE_ANY_ALIAS` while a multi-subresource, override-initial-COMMON, or
+    /// previously-aliased primary remains live, and `is_multisub_castable_alias` never locks
+    /// `CASTABLE_REG` when no multi-subresource castables exist.
+    fn refresh_fast_gates(&self) {
+        let any_primary = !self.by_primary_raw.is_empty() || !self.by_key.is_empty();
+        let any_alias = !self.by_alias_raw.is_empty()
+            || self.by_primary_raw.values().any(|p| {
+                p.total_subresources > 1
+                    || p.override_initial_common
+                    || p.has_alias.load(Ordering::Acquire)
+            });
+        let any_multisub = self.by_primary_raw.values().any(|p| p.is_multi_sub())
+            || self.by_alias_raw.values().any(|a| a.primary.is_multi_sub());
+        CASTABLE_ANY_PRIMARY.store(any_primary, Ordering::Release);
+        CASTABLE_ANY_ALIAS.store(any_alias, Ordering::Release);
+        CASTABLE_ANY_MULTISUB.store(any_multisub, Ordering::Release);
+    }
+}
+
 static CASTABLE_REG: Mutex<Option<CastableRegistry>> = Mutex::new(None);
 /// O(1) fast-path gate: false until the first castable primary is registered.
 static CASTABLE_ANY_PRIMARY: AtomicBool = AtomicBool::new(false);
-/// O(1) fast-path gate: false until the first castable alias is created.
+/// O(1) fast-path gate: true iff any castable alias OR tracked primary (multi-subresource,
+/// override-initial-COMMON, or previously aliased) currently requires castable barrier handling.
 static CASTABLE_ANY_ALIAS: AtomicBool = AtomicBool::new(false);
+/// O(1) fast-path gate: true iff any multi-subresource castable primary or alias of one is live.
+static CASTABLE_ANY_MULTISUB: AtomicBool = AtomicBool::new(false);
 /// Per-device 64 KiB placeholder heap for zero-VRAM alias handles (never touched by the GPU).
 static CASTABLE_PLACEHOLDER_HEAPS: Mutex<Option<HashMap<usize, ID3D12Heap>>> = Mutex::new(None);
 
@@ -660,10 +684,7 @@ pub(in crate::hle::d3d12x) unsafe fn register_castable_primary_with_override(
         });
         reg.by_key.insert(key, entry.clone());
         reg.by_primary_raw.insert(primary_raw, entry.clone());
-        CASTABLE_ANY_PRIMARY.store(true, Ordering::Release);
-        if override_initial_common {
-            CASTABLE_ANY_ALIAS.store(true, Ordering::Release);
-        }
+        reg.refresh_fast_gates();
         entry
     };
     // Reverse-order safety: if an unmaterialized deferred sampled placeholder already exists at
@@ -759,7 +780,7 @@ unsafe fn attach_reverse_deferred_aliases(primary: &Arc<CastablePrimary>, primar
                 },
             );
         }
-        CASTABLE_ANY_ALIAS.store(true, Ordering::Release);
+        reg.refresh_fast_gates();
     }
     for (placeholder_raw, alias_fmt, desc, has_srvs) in attached {
         // Remove the placeholder from `PLACED_TEXTURES` and `placements` so it cannot supersede
@@ -807,9 +828,7 @@ pub(in crate::hle::d3d12x) fn forget_castable_primary(primary_raw: usize) {
         {
             reg.by_key.remove(&entry.key);
         }
-        if reg.by_primary_raw.is_empty() && reg.by_key.is_empty() {
-            CASTABLE_ANY_PRIMARY.store(false, Ordering::Release);
-        }
+        reg.refresh_fast_gates();
         entry
     };
     drop(removed);
@@ -823,9 +842,7 @@ pub(super) fn forget_castable_alias(alias_raw: usize) {
         let mut g = CASTABLE_REG.lock().unwrap();
         let Some(reg) = g.as_mut() else { return };
         let entry = reg.by_alias_raw.remove(&alias_raw);
-        if reg.by_alias_raw.is_empty() {
-            CASTABLE_ANY_ALIAS.store(false, Ordering::Release);
-        }
+        reg.refresh_fast_gates();
         entry
     };
     drop(removed);
@@ -985,7 +1002,11 @@ pub(in crate::hle::d3d12x) unsafe fn place_as_castable_alias(
                 alias_format: desc.Format,
             },
         );
-        CASTABLE_ANY_ALIAS.store(true, Ordering::Release);
+        reg.refresh_fast_gates();
+    }
+    let mut alias_desc = *desc;
+    if alias_desc.MipLevels == 0 {
+        alias_desc.MipLevels = key.mips;
     }
     lock_deferred()
         .get_or_insert_with(HashMap::new)
@@ -994,7 +1015,7 @@ pub(in crate::hle::d3d12x) unsafe fn place_as_castable_alias(
             DeferredEntry {
                 dev_key,
                 va,
-                desc: *desc,
+                desc: alias_desc,
                 initial_state: state,
                 console_bytes: None,
                 placeholder_array: 1,
@@ -1097,13 +1118,14 @@ pub(in crate::hle::d3d12x) fn castable_primary_raw_or_self(resource: usize) -> u
         .unwrap_or(resource)
 }
 
-/// True iff `resource` is a multi-subresource castable alias OR a tracked multi-subresource
-/// castable primary (`total_subresources > 1`, with an attached alias or initial-state override).
+/// True iff `resource` is a multi-subresource castable alias OR any registered multi-subresource
+/// castable primary (`total_subresources > 1`, even before the first alias attaches).
 /// Accepts either the alias handle or the resolved primary pointer (`castable_primary_raw_or_self`)
-/// so `barrier_groups` can bypass stale per-plane `LAST` drops/refusals cleanly.
+/// so `barrier_groups` always bypasses scalar per-plane `LAST` collapsing on multi-subresource
+/// castable primaries.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn is_multisub_castable_alias(resource: usize) -> bool {
-    if resource == 0 || !any_castable_alias() {
+    if resource == 0 || !CASTABLE_ANY_MULTISUB.load(Ordering::Acquire) {
         return false;
     }
     let g = CASTABLE_REG.lock().unwrap();
@@ -1115,14 +1137,14 @@ pub(in crate::hle::d3d12x) fn is_multisub_castable_alias(resource: usize) -> boo
     }
     reg.by_primary_raw
         .get(&resource)
-        .is_some_and(|p| p.is_multi_sub() && (p.has_alias.load(Ordering::Acquire) || p.override_initial_common))
+        .is_some_and(|p| p.is_multi_sub())
 }
 
-/// True iff `resource` is any castable alias OR tracked castable primary (single- or
-/// multi-subresource, with an attached alias or initial-state override).
+/// True iff `resource` is any castable alias OR tracked castable primary (multi-subresource,
+/// attached alias, or initial-state override).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn is_castable_alias_or_primary(resource: usize) -> bool {
-    if resource == 0 || !any_castable_alias() {
+    if resource == 0 || !CASTABLE_ANY_ALIAS.load(Ordering::Acquire) {
         return false;
     }
     let g = CASTABLE_REG.lock().unwrap();
@@ -1134,33 +1156,35 @@ pub(in crate::hle::d3d12x) fn is_castable_alias_or_primary(resource: usize) -> b
     }
     reg.by_primary_raw
         .get(&resource)
-        .is_some_and(|p| p.has_alias.load(Ordering::Acquire) || p.override_initial_common)
+        .is_some_and(|p| p.is_multi_sub() || p.has_alias.load(Ordering::Acquire) || p.override_initial_common)
 }
 
-/// Initial state of a castable primary that currently has at least one alias (used by
-/// `barrier_groups` when the first barrier on the pair starts from `UNDEFINED`).
+/// Current recorded subresource-0 state of a registered castable primary (used by
+/// `barrier_groups` when the first `#146` barrier on the resource starts from `UNDEFINED`).
+/// Reads live `load_record_state(0)` (initialized to `initial_state` and kept up to date across
+/// legacy transitions) so `#146` never sees a stale creation-time `initial_state` after legacy
+/// `#26` transitions.
 pub(in crate::hle::d3d12x) fn castable_primary_initial_state(resource: usize) -> Option<u32> {
-    if resource == 0 || !any_castable_alias() {
+    if resource == 0 || !CASTABLE_ANY_PRIMARY.load(Ordering::Acquire) {
         return None;
     }
     let g = CASTABLE_REG.lock().unwrap();
     let reg = g.as_ref()?;
     if let Some(info) = reg.by_alias_raw.get(&resource) {
-        return Some(info.primary.initial_state);
+        return Some(info.primary.load_record_state(0));
     }
     reg.by_primary_raw
         .get(&resource)
-        .filter(|p| p.has_alias.load(Ordering::Acquire) || p.override_initial_common)
-        .map(|p| p.initial_state)
+        .map(|p| p.load_record_state(0))
 }
 
-/// Look up whether `resource` is a castable alias OR a tracked primary (aliased or promoted to
-/// `COMMON` at creation).
+/// Look up whether `resource` is a castable alias OR a tracked primary (multi-subresource,
+/// aliased, or promoted to `COMMON` at creation).
 /// Returns `Some((primary, primary_res, is_alias))` when barrier reconciliation is required.
 pub(in crate::hle::d3d12x) unsafe fn castable_barrier_target(
     resource: usize,
 ) -> Option<(Arc<CastablePrimary>, ID3D12Resource, bool)> {
-    if resource == 0 || !any_castable_alias() {
+    if resource == 0 || !CASTABLE_ANY_ALIAS.load(Ordering::Acquire) {
         return None;
     }
     let g = CASTABLE_REG.lock().unwrap();
@@ -1171,7 +1195,7 @@ pub(in crate::hle::d3d12x) unsafe fn castable_barrier_target(
     let p = reg
         .by_primary_raw
         .get(&resource)
-        .filter(|p| p.has_alias.load(Ordering::Acquire) || p.override_initial_common)?
+        .filter(|p| p.is_multi_sub() || p.has_alias.load(Ordering::Acquire) || p.override_initial_common)?
         .clone();
     let raw = p.primary_raw as *mut c_void;
     let res = ID3D12Resource::from_raw_borrowed(&raw)?.clone();
@@ -2402,6 +2426,108 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_castable_submit_batch(
 }
 
 #[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestCastableAliasGuard {
+    placeholder_raw: usize,
+    primary_raw: usize,
+}
+
+#[cfg(test)]
+impl Drop for TestCastableAliasGuard {
+    fn drop(&mut self) {
+        let removed = {
+            let mut d = lock_deferred();
+            d.as_mut().and_then(|m| m.remove(&self.placeholder_raw))
+        };
+        if let Some(entry) = removed {
+            DEFERRED_LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+            drop(entry);
+        }
+        forget_castable_alias(self.placeholder_raw);
+        forget_castable_primary(self.primary_raw);
+    }
+}
+
+/// Register a fake castable alias placeholder redirected to `primary_raw` (`materialized = Some(primary_res)`)
+/// with a deliberately `4x4` `dummy_desc` stored in `DEFERRED` so view tests prove `real_res.GetDesc()`
+/// (not `res.GetDesc()` or `dummy_desc`) drives NULL-desc view creation and T#/U# emission.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) unsafe fn register_test_castable_alias(
+    placeholder_raw: usize,
+    primary_raw: usize,
+    primary_desc: &D3D12_RESOURCE_DESC,
+    alias_format: DXGI_FORMAT,
+    va: usize,
+) -> TestCastableAliasGuard {
+    let p_ptr = primary_raw as *mut c_void;
+    let primary_res = ID3D12Resource::from_raw_borrowed(&p_ptr).unwrap().clone();
+    register_castable_primary_with_override(
+        0x7E57_D000,
+        va,
+        primary_desc,
+        0,
+        false,
+        &primary_res,
+        CASTABLE_32,
+    );
+    let primary = {
+        let g = CASTABLE_REG.lock().unwrap();
+        g.as_ref().unwrap().by_primary_raw.get(&primary_raw).unwrap().clone()
+    };
+    primary.has_alias.store(true, Ordering::Release);
+    {
+        let mut g = CASTABLE_REG.lock().unwrap();
+        let reg = g.get_or_insert_with(CastableRegistry::default);
+        reg.by_alias_raw.insert(
+            placeholder_raw,
+            CastableAliasInfo {
+                primary,
+                primary_res: primary_res.clone(),
+                alias_format,
+            },
+        );
+        reg.refresh_fast_gates();
+    }
+    let dummy_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    lock_deferred()
+        .get_or_insert_with(HashMap::new)
+        .insert(
+            placeholder_raw,
+            DeferredEntry {
+                dev_key: 0x7E57_D000,
+                va,
+                desc: dummy_desc,
+                initial_state: 0,
+                console_bytes: None,
+                placeholder_array: 1,
+                prefer_committed: false,
+                is_castable_alias: true,
+                deferred_bytes: 0,
+                committed_bytes: 0,
+                materialized: Some(primary_res),
+                materialized_reserved: false,
+                materialized_l0: false,
+                texels: None,
+                touch_mask: 0,
+                min_srv_mip: None,
+                whole_upload_due: false,
+            },
+        );
+    DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+    TestCastableAliasGuard { placeholder_raw, primary_raw }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -2866,7 +2992,7 @@ mod tests {
             let mut g = CASTABLE_REG.lock().unwrap();
             let reg = g.get_or_insert_with(CastableRegistry::default);
             reg.by_primary_raw.insert(raw, h.primary.clone());
-            CASTABLE_ANY_PRIMARY.store(true, Ordering::Release);
+            reg.refresh_fast_gates();
         }
 
         // Transition mip 0 only before any alias attaches: mips 1..3 must remain COMMON (0).
@@ -3069,5 +3195,309 @@ mod tests {
         }
 
         assert_eq!(h.refs(), 1);
+    }
+
+    #[test]
+    fn multisub_castable_primary_bypasses_last_before_first_alias_and_avoids_stale_initial_state() {
+        // Fake COM resource whose `GetDesc()` returns `2048x120 mips=4` so `barrier_groups::plan_barriers`
+        // can inspect its shape directly.
+        #[repr(C)]
+        struct FakeDescRes {
+            vt: *const usize,
+            refs: AtomicUsize,
+            desc: D3D12_RESOURCE_DESC,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*(this as *mut FakeDescRes)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            ((*(this as *mut FakeDescRes)).refs.fetch_sub(1, Ordering::SeqCst) - 1) as u32
+        }
+        unsafe extern "system" fn get_desc(
+            this: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_DESC {
+            out.write((*(this as *const FakeDescRes)).desc);
+            out
+        }
+        let mut vt = Box::new([0usize; 16]);
+        vt[1] = add_ref as usize;
+        vt[2] = release as usize;
+        vt[10] = get_desc as usize;
+
+        let desc4 = tex2d_desc(2048, 120, 1, 4, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let obj = Box::new(FakeDescRes {
+            vt: vt.as_ptr(),
+            refs: AtomicUsize::new(1),
+            desc: desc4,
+        });
+        let raw = &*obj as *const FakeDescRes as usize;
+        let ptr = raw as *mut c_void;
+        super::super::super::barrier_groups::forget(raw);
+
+        unsafe {
+            let res_ref = ID3D12Resource::from_raw_borrowed(&ptr).unwrap();
+            register_castable_primary_with_override(0x7E57_C100, 0x7900_0000, &desc4, 0, false, res_ref, CASTABLE_32);
+
+            // Even BEFORE any alias attaches (`has_alias == false`, `override_initial_common == false`),
+            // a registered multi-subresource castable primary MUST bypass scalar `#146 LAST[P]` collapsing
+            // and resolve through `castable_barrier_target`.
+            assert!(is_multisub_castable_alias(raw), "multi-sub primary must bypass LAST even before first alias");
+            assert!(is_castable_alias_or_primary(raw));
+            assert_eq!(castable_primary_initial_state(raw), Some(0));
+            let target0 = castable_barrier_target(raw).expect("multi-sub primary must reconcile before first alias");
+            assert!(!target0.0.has_alias.load(Ordering::Acquire));
+            drop(target0);
+
+            // Sequentially run `#146` `LayoutBefore=UNDEFINED -> UNORDERED_ACCESS` on mips 0, 1, 2, 3.
+            // Mip 0 sets scalar `LAST[P] = Some(UAV)`; mips 1..3 MUST still emit transitions (never dropped!)
+            // and reconcile each mip from COMMON (0) -> UAV (8).
+            let (mut list_state, mut pending_splits, mut list_tr) = (HashMap::new(), HashMap::new(), Vec::new());
+            for mip in 0..4u32 {
+                let tb = D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(0x100),
+                    SyncAfter: D3D12_BARRIER_SYNC(0x100),
+                    AccessBefore: D3D12_BARRIER_ACCESS(0x8000_0000u32 as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(0x8),
+                    LayoutBefore: D3D12_BARRIER_LAYOUT(0xFFFF_FFFFu32 as i32), // UNDEFINED
+                    LayoutAfter: D3D12_BARRIER_LAYOUT(3),                      // UNORDERED_ACCESS
+                    pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(ptr))),
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: mip,
+                        NumMipLevels: 0,
+                        ..Default::default()
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+                };
+                let grp = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb },
+                };
+                let plan = super::super::super::barrier_groups::plan_barriers(
+                    1,
+                    &grp as *const _ as *const c_void,
+                    true,
+                );
+                assert_eq!(
+                    plan.transitions.len(),
+                    1,
+                    "mip {mip} must NOT be dropped by scalar LAST[P] collapsing before first alias"
+                );
+                let w = plan.transitions[0];
+                assert_eq!(w[4], mip, "emitted transition must target exact mip {mip}");
+                let target = castable_barrier_target(raw).expect("castable target");
+                let act = reconcile_castable_transition_expanded_with_target(
+                    target, w[4], w[5], w[6], w[1], true, &mut list_state, &mut pending_splits, &mut list_tr,
+                );
+                assert_eq!(
+                    act,
+                    CastableBarrierExpandedAction::Emit {
+                        primary_raw: raw,
+                        before: 0,
+                        after: 8,
+                        need_uav_flush: true,
+                    },
+                    "mip {mip} must reconcile from its true initial state COMMON (0) -> UAV (8)"
+                );
+            }
+            // After transitioning mip 0 to UAV (8), `castable_primary_initial_state` must report live
+            // state 8 rather than stale creation-time `initial_state` 0.
+            assert_eq!(castable_primary_initial_state(raw), Some(8));
+            drop(list_tr);
+        }
+        forget_castable_primary(raw);
+        super::super::super::barrier_groups::forget(raw);
+        assert_eq!(obj.refs.load(Ordering::SeqCst), 1);
+
+        // Single-subresource primary: legacy transition via `note_castable_primary_subresource_state`
+        // updates `castable_primary_initial_state` so `#146` never sees stale `initial_state`.
+        let desc1 = tex2d_desc(64, 64, 1, 1, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let obj1 = Box::new(FakeDescRes {
+            vt: vt.as_ptr(),
+            refs: AtomicUsize::new(1),
+            desc: desc1,
+        });
+        let raw1 = &*obj1 as *const FakeDescRes as usize;
+        let ptr1 = raw1 as *mut c_void;
+        unsafe {
+            let res1 = ID3D12Resource::from_raw_borrowed(&ptr1).unwrap();
+            register_castable_primary_with_override(0x7E57_C101, 0x7910_0000, &desc1, 0, false, res1, CASTABLE_32);
+            assert!(!is_multisub_castable_alias(raw1));
+            assert_eq!(castable_primary_initial_state(raw1), Some(0));
+            note_castable_primary_subresource_state(raw1, 0, 0, 8);
+            assert_eq!(
+                castable_primary_initial_state(raw1),
+                Some(8),
+                "castable_primary_initial_state must return live post-legacy-transition state, not stale initial_state"
+            );
+        }
+        forget_castable_primary(raw1);
+        assert_eq!(obj1.refs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn forget_last_alias_keeps_any_castable_alias_true_while_multisub_primary_lives() {
+        #[repr(C)]
+        struct FakeRes {
+            vt: *const usize,
+            refs: AtomicUsize,
+            desc: D3D12_RESOURCE_DESC,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*(this as *const FakeRes)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            (*(this as *const FakeRes)).refs.fetch_sub(1, Ordering::SeqCst) as u32 - 1
+        }
+        unsafe extern "system" fn get_desc(
+            this: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_DESC {
+            out.write((*(this as *const FakeRes)).desc);
+            out
+        }
+
+        let mut vt = Box::new([0usize; 16]);
+        vt[1] = add_ref as usize;
+        vt[2] = release as usize;
+        vt[10] = get_desc as usize;
+
+        let multi_desc = tex2d_desc(
+            2048,
+            120,
+            1,
+            4,
+            DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let multi_obj = Box::new(FakeRes {
+            vt: vt.as_ptr(),
+            refs: AtomicUsize::new(1),
+            desc: multi_desc,
+        });
+        let multi_raw = &*multi_obj as *const FakeRes as usize;
+        let multi_ptr = multi_raw as *mut c_void;
+
+        let single_desc = tex2d_desc(
+            64,
+            64,
+            1,
+            1,
+            DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let single_obj = Box::new(FakeRes {
+            vt: vt.as_ptr(),
+            refs: AtomicUsize::new(1),
+            desc: single_desc,
+        });
+        let single_raw = &*single_obj as *const FakeRes as usize;
+        let single_ptr = single_raw as *mut c_void;
+
+        let override_obj = Box::new(FakeRes {
+            vt: vt.as_ptr(),
+            refs: AtomicUsize::new(1),
+            desc: single_desc,
+        });
+        let override_raw = &*override_obj as *const FakeRes as usize;
+        let override_ptr = override_raw as *mut c_void;
+
+        let alias_raw = 0x7E57_FA11_0001usize;
+
+        unsafe {
+            let multi_res = ID3D12Resource::from_raw_borrowed(&multi_ptr).unwrap();
+            let single_res = ID3D12Resource::from_raw_borrowed(&single_ptr).unwrap();
+            let override_res = ID3D12Resource::from_raw_borrowed(&override_ptr).unwrap();
+
+            register_castable_primary_with_override(
+                0x7E57_C200,
+                0x7920_0000,
+                &multi_desc,
+                0,
+                false,
+                multi_res,
+                CASTABLE_32,
+            );
+            register_castable_primary_with_override(
+                0x7E57_C200,
+                0x7921_0000,
+                &single_desc,
+                0,
+                false,
+                single_res,
+                CASTABLE_32,
+            );
+            register_castable_primary_with_override(
+                0x7E57_C200,
+                0x7922_0000,
+                &single_desc,
+                0,
+                true,
+                override_res,
+                CASTABLE_32,
+            );
+
+            assert!(any_castable_alias());
+            assert!(CASTABLE_ANY_MULTISUB.load(Ordering::Acquire));
+            assert!(is_multisub_castable_alias(multi_raw));
+            assert!(!is_multisub_castable_alias(single_raw));
+            assert!(castable_barrier_target(multi_raw).is_some());
+            assert!(castable_barrier_target(override_raw).is_some());
+
+            // Attach an alias on `single_raw`, then release that last alias via `forget_castable_alias`.
+            {
+                let mut g = CASTABLE_REG.lock().unwrap();
+                let reg = g.as_mut().unwrap();
+                let p = reg.by_primary_raw.get(&single_raw).unwrap().clone();
+                p.has_alias.store(true, Ordering::Release);
+                reg.by_alias_raw.insert(
+                    alias_raw,
+                    CastableAliasInfo {
+                        primary: p,
+                        primary_res: single_res.clone(),
+                        alias_format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    },
+                );
+                reg.refresh_fast_gates();
+            }
+            forget_castable_alias(alias_raw);
+
+            // Releasing the last alias MUST keep `any_castable_alias()` true while the
+            // multi-subresource (or override_initial_common) primary stays live!
+            assert!(
+                any_castable_alias(),
+                "forget_castable_alias must not clear CASTABLE_ANY_ALIAS while a multi-sub primary is live"
+            );
+            assert!(
+                CASTABLE_ANY_MULTISUB.load(Ordering::Acquire),
+                "CASTABLE_ANY_MULTISUB must stay true while a multi-sub primary is live"
+            );
+            assert!(is_multisub_castable_alias(multi_raw));
+            assert!(
+                castable_barrier_target(multi_raw).is_some(),
+                "multi-sub primary must still resolve via castable_barrier_target after last alias is forgotten"
+            );
+            assert!(
+                castable_barrier_target(override_raw).is_some(),
+                "override_initial_common primary must still resolve after last alias is forgotten"
+            );
+
+            // Releasing the multi-sub primary cleans up cleanly while leaving `override_raw` tracked.
+            forget_castable_primary(multi_raw);
+            assert!(!is_multisub_castable_alias(multi_raw));
+            assert!(castable_barrier_target(multi_raw).is_none());
+            assert!(
+                any_castable_alias(),
+                "CASTABLE_ANY_ALIAS must remain true while override_initial_common primary is still live"
+            );
+            assert!(castable_barrier_target(override_raw).is_some());
+        }
+
+        forget_castable_primary(single_raw);
+        forget_castable_primary(override_raw);
+        assert_eq!(multi_obj.refs.load(Ordering::SeqCst), 1);
+        assert_eq!(single_obj.refs.load(Ordering::SeqCst), 1);
+        assert_eq!(override_obj.refs.load(Ordering::SeqCst), 1);
     }
 }

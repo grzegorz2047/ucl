@@ -88,7 +88,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
                 emit_uav_barrier_pc(this, super::super::barrier_stats::UavNullOrigin::Slot146);
             }
             if !plan.transitions.is_empty() {
-                resource_barrier_x_inner(this, plan.transitions.len() as u32, plan.transitions.as_ptr(), false);
+                resource_barrier_x_inner(this, plan.transitions.len() as u32, plan.transitions.as_ptr(), false, false);
             }
             return;
         }
@@ -113,7 +113,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
             if plan.has_texture_uav_transition {
                 super::super::barrier_stats::note_uav_null_elided_scoped(1);
             }
-            resource_barrier_x_inner(this, combined.len() as u32, combined.as_ptr(), true);
+            resource_barrier_x_inner(this, combined.len() as u32, combined.as_ptr(), true, false);
             return;
         }
         super::super::barrier_stats::ScopedBarriersMode::Full => {}
@@ -122,7 +122,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
     for &b in plan.transitions.as_slice() {
         combined.push(b);
     }
-    let mut need_global = plan.need_global_uav;
+    let mut need_global = plan.need_global_uav || plan.had_unemitted_undefined_or_uav;
     let mut scoped_targets: super::super::barrier_groups::SmallBuf<usize, { super::super::barrier_groups::INLINE_PLAN_ITEMS }> =
         super::super::barrier_groups::SmallBuf::new();
     for &r in plan.scoped_uav.as_slice() {
@@ -155,10 +155,21 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
         for &t in scoped_targets.as_slice() {
             combined.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);
         }
-        super::super::barrier_stats::note_uav_null_elided_scoped(1);
     }
-    if !combined.is_empty() {
-        resource_barrier_x_inner(this, combined.len() as u32, combined.as_ptr(), true);
+    let emitted_any = !combined.is_empty();
+    let fell_back_to_global = if emitted_any {
+        resource_barrier_x_inner(
+            this,
+            combined.len() as u32,
+            combined.as_ptr(),
+            true,
+            plan.has_undefined_or_uav_texture,
+        )
+    } else {
+        false
+    };
+    if !need_global && emitted_any && !fell_back_to_global {
+        super::super::barrier_stats::note_uav_null_elided_scoped(1);
     }
 }
 
@@ -332,20 +343,62 @@ impl std::ops::DerefMut for InlineBarriers {
     }
 }
 
+/// Per-primary subresource-aware same-batch UAV+SRV conflict tracker for castable aliases.
+/// Disjoint concrete subresources (e.g. mip 0 -> UAV, mip 1 -> SRV) do not conflict; the same
+/// concrete subresource or any overlap with `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` does.
+#[derive(Default)]
+struct PrimaryBatchUse {
+    all_bits: u32,
+    any_sub_bits: u32,
+    per_sub: HashMap<u32, u32>,
+}
+
+#[derive(Default)]
+pub(super) struct CastableBatchConflictTracker {
+    by_primary: HashMap<usize, PrimaryBatchUse>,
+}
+
+impl CastableBatchConflictTracker {
+    pub(super) fn record(&mut self, primary: usize, sub: u32, after: u32) -> bool {
+        const UAV_SRV_MASK: u32 = UNORDERED_ACCESS | 0xC0;
+        let bits = after & UAV_SRV_MASK;
+        if bits == 0 {
+            return false;
+        }
+        let entry = self.by_primary.entry(primary).or_default();
+        let combined = if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+            entry.all_bits |= bits;
+            entry.all_bits | entry.any_sub_bits
+        } else {
+            entry.any_sub_bits |= bits;
+            let slot = entry.per_sub.entry(sub).or_insert(0);
+            *slot |= bits;
+            entry.all_bits | *slot
+        };
+        (combined & UNORDERED_ACCESS) != 0 && (combined & 0xC0) != 0
+    }
+}
+
 /// #26 ResourceBarrier(count, barriers): console barriers (D3D12_RESOURCE_BARRIER, 32 bytes) as
 /// PC ones – state bits the PC does not know are dropped (logged: the console's own), a
 /// transition left with nothing to do goes, aliasing barriers name placed textures
 pub(in crate::hle::d3d12x) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u32, barriers: *const [u32; 8]) {
-    resource_barrier_x_inner(this, n, barriers, false);
+    resource_barrier_x_inner(this, n, barriers, false, false);
 }
 
-unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [u32; 8], from_enhanced: bool) {
+unsafe fn resource_barrier_x_inner(
+    this: *mut c_void,
+    n: u32,
+    barriers: *const [u32; 8],
+    from_enhanced: bool,
+    fail_closed_on_skip: bool,
+) -> bool {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Barrier);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBarrier);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     static N: AtomicU64 = AtomicU64::new(0);
     if barriers.is_null() || n == 0 {
-        return;
+        return false;
     }
     let scoped = super::super::barrier_stats::scoped_barriers_enabled();
     let capture = super::super::capture::op(this, || Some(super::super::capture::barrier(&(0..n as usize).map(|k| barriers.add(k).read_unaligned()).collect::<Vec<_>>())));
@@ -367,7 +420,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
         Vec<super::super::vram::CastableListTransition>,
         usize,
     )> = None;
-    let mut castable_batch_flags: Option<HashMap<usize, u32>> = None;
+    let mut castable_batch_conflicts: Option<CastableBatchConflictTracker> = None;
     for k in 0..n as usize {
         let mut b = barriers.add(k).read_unaligned();
         let (ty, flags) = (b[0], b[1]);
@@ -561,11 +614,16 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                         super::super::barrier_groups::note_legacy_state(orig_res, b[4], b[6]);
                     }
                     super::super::vram::CastableBarrierExpandedAction::Skip { need_uav_flush } => {
-                        uav_transition |= need_uav_flush;
+                        // On `#146` batches with `LayoutBefore == UNDEFINED` or UAV involvement,
+                        // multi-subresource castables retain `w[5] == w[6]` through `barrier_groups`
+                        // via `force_keep_noop`; if per-subresource reconciliation then hits `Skip`,
+                        // fail closed to global `UAV(NULL)` so we never drop the barrier to 0 ops.
+                        uav_transition |= need_uav_flush || fail_closed_on_skip;
                         let p = super::super::vram::castable_primary_raw_or_self(orig_res);
-                        let seen = castable_batch_flags.get_or_insert_with(HashMap::new).entry(p).or_insert(0);
-                        *seen |= b[6] & (UNORDERED_ACCESS | 0xC0);
-                        if (*seen & UNORDERED_ACCESS) != 0 && (*seen & 0xC0) != 0 {
+                        if castable_batch_conflicts
+                            .get_or_insert_with(CastableBatchConflictTracker::default)
+                            .record(p, b[4], b[6])
+                        {
                             super::super::vram::note_same_batch_uav_srv_conflict(p);
                         }
                         continue;
@@ -581,9 +639,10 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                         b[5] = new_before;
                         b[6] = new_after;
                         uav_transition |= need_uav_flush;
-                        let seen = castable_batch_flags.get_or_insert_with(HashMap::new).entry(primary_raw).or_insert(0);
-                        *seen |= new_after & (UNORDERED_ACCESS | 0xC0);
-                        if (*seen & UNORDERED_ACCESS) != 0 && (*seen & 0xC0) != 0 {
+                        if castable_batch_conflicts
+                            .get_or_insert_with(CastableBatchConflictTracker::default)
+                            .record(primary_raw, b[4], new_after)
+                        {
                             super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
                         }
                         super::super::barrier_groups::note_legacy_state(primary_raw, b[4], new_after);
@@ -594,12 +653,12 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
                         need_uav_flush,
                     } => {
                         uav_transition |= need_uav_flush;
-                        let seen = castable_batch_flags.get_or_insert_with(HashMap::new).entry(primary_raw).or_insert(0);
+                        let tracker = castable_batch_conflicts
+                            .get_or_insert_with(CastableBatchConflictTracker::default);
                         let lo = primary_raw as u32;
                         let hi = (primary_raw as u64 >> 32) as u32;
                         for (sub, new_before, new_after) in transitions {
-                            *seen |= new_after & (UNORDERED_ACCESS | 0xC0);
-                            if (*seen & UNORDERED_ACCESS) != 0 && (*seen & 0xC0) != 0 {
+                            if tracker.record(primary_raw, sub, new_after) {
                                 super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
                             }
                             out.push([0, b[1], lo, hi, sub, new_before, new_after, 0]);
@@ -634,7 +693,11 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
         }
         out.push(b);
     }
-    if uav_transition && !any_uav {
+    if fail_closed_on_skip && out.is_empty() && !any_uav {
+        uav_transition = true;
+    }
+    let fell_back_to_global = uav_transition && !any_uav;
+    if fell_back_to_global {
         let origin = if from_enhanced {
             super::super::barrier_stats::UavNullOrigin::Slot146
         } else {
@@ -834,6 +897,7 @@ unsafe fn resource_barrier_x_inner(this: *mut c_void, n: u32, barriers: *const [
     if let Some(p) = plane_copies {
         retain_depth_uav_resources(this as usize, p.into_retained_resources());
     }
+    fell_back_to_global
 }
 
 /// The copies between stencil planes and their twins around a title's barriers

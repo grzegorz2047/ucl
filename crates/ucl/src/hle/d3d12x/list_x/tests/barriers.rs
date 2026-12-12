@@ -494,12 +494,29 @@ fn scoped_uav_barrier_keeps_list_dirty_for_subsequent_global_uav() {
     let global_uav = [2, 0, 0, 0, 0, 0, 0, 0];
 
     unsafe {
+        // Without positive `PAGES` ownership, an unknown texture pointer MUST fail closed to global UAV(NULL).
+        assert!(is_uav_dirty(ptr));
+        resource_barrier_x(ptr, 1, &scoped_uav);
+        assert_eq!(
+            list.take_sent(),
+            vec![global_uav],
+            "untracked texture outside PAGES must fail closed to global UAV(NULL) under Full mode"
+        );
+        assert!(!is_uav_dirty(ptr));
+
+        // Re-dirty list and register `tex_raw` as a positively proven exclusive `PAGES` texture.
+        super::super::super::bind::mark_uav_dirty(ptr);
+        let _page_guard = super::super::super::vram::register_test_page_target_for_unaliased(
+            tex_raw,
+            0x7E57_4000_0000,
+            1,
+        );
         assert!(is_uav_dirty(ptr));
         resource_barrier_x(ptr, 1, &scoped_uav);
         assert_eq!(
             list.take_sent(),
             vec![scoped_uav],
-            "unaliased ALLOW_UNORDERED_ACCESS texture must emit scoped UAV(Some(r)) under Full mode"
+            "unaliased ALLOW_UNORDERED_ACCESS texture in PAGES must emit scoped UAV(Some(r)) under Full mode"
         );
         assert!(
             is_uav_dirty(ptr),
@@ -651,4 +668,353 @@ fn full_and_elide_only_clean_list_global_plus_uav_transition_counts_elided_once(
     }
 
     super::super::super::barrier_groups::forget(tex_raw);
+}
+
+#[test]
+fn scoped_full_slot146_undefined_with_missing_or_matching_last_never_emits_zero_barriers() {
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+    };
+    use super::super::super::bind::mark_uav_dirty;
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let _scoped = set_scoped_barriers_mode_for_test(ScopedBarriersMode::Full);
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let (_tex_vt, tex_obj) = make_fake_resource(true);
+    let tex_raw = &*tex_obj as *const *const usize as usize;
+    let uav_null = [2, 0, 0, 0, 0, 0, 0, 0];
+
+    let make_grp = |layout_after: u32, access_after: u32| unsafe {
+        D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(0x8000_0000u32 as i32), // NO_ACCESS
+            AccessAfter: D3D12_BARRIER_ACCESS(access_after as i32),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(0xFFFF_FFFFu32 as i32), // UNDEFINED
+            LayoutAfter: D3D12_BARRIER_LAYOUT(layout_after as i32),
+            pResource: ManuallyDrop::new(Some(ID3D12Resource::from_raw(tex_raw as *mut c_void))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        }
+    };
+
+    unsafe {
+        // 1. UNDEFINED -> SHADER_RESOURCE with missing LAST (`None`): MUST emit global UAV(NULL), never 0 barriers.
+        super::super::super::barrier_groups::forget(tex_raw);
+        let tb_srv = make_grp(6, 0x80);
+        let grp_srv = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_srv },
+        };
+        mark_uav_dirty(ptr);
+        uav_barrier_x(ptr, 1, &grp_srv as *const _ as *const c_void);
+        assert_eq!(
+            list.take_sent(),
+            vec![uav_null],
+            "#146 UNDEFINED -> SRV with missing LAST must fail closed to UAV(NULL), never emit 0 barriers"
+        );
+
+        // 2. Repeat UNDEFINED -> SHADER_RESOURCE now that LAST == Some(SHADER_RESOURCE): MUST still emit UAV(NULL).
+        mark_uav_dirty(ptr);
+        uav_barrier_x(ptr, 1, &grp_srv as *const _ as *const c_void);
+        assert_eq!(
+            list.take_sent(),
+            vec![uav_null],
+            "#146 UNDEFINED -> SRV with matching LAST must fail closed to UAV(NULL), never emit 0 barriers"
+        );
+
+        // 3. UNDEFINED -> UNORDERED_ACCESS with missing LAST, then matching LAST: MUST emit UAV(NULL) in both.
+        super::super::super::barrier_groups::forget(tex_raw);
+        let tb_uav = make_grp(3, 0x8);
+        let grp_uav = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_uav },
+        };
+        mark_uav_dirty(ptr);
+        uav_barrier_x(ptr, 1, &grp_uav as *const _ as *const c_void);
+        assert_eq!(list.take_sent(), vec![uav_null]);
+
+        mark_uav_dirty(ptr);
+        uav_barrier_x(ptr, 1, &grp_uav as *const _ as *const c_void);
+        assert_eq!(list.take_sent(), vec![uav_null]);
+    }
+
+    super::super::super::barrier_groups::forget(tex_raw);
+}
+
+#[test]
+fn castable_batch_conflict_tracker_is_subresource_aware() {
+    const ALL: u32 = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    const UAV: u32 = 0x8;
+    const NPSR: u32 = 0x40;
+    const PSR: u32 = 0x80;
+
+    // 1. Disjoint concrete subresources (mip 0 -> UAV, mip 1 -> SRV) do NOT conflict.
+    let mut t = CastableBatchConflictTracker::default();
+    assert!(!t.record(0x1000, 0, UAV));
+    assert!(!t.record(0x1000, 1, NPSR));
+    assert!(!t.record(0x1000, 2, PSR));
+    assert!(!t.record(0x1000, 3, UAV));
+
+    // 2. Overlapping same concrete subresource (mip 0 -> SRV after mip 0 -> UAV) DOES conflict.
+    assert!(t.record(0x1000, 0, NPSR));
+    // And mip 1 -> UAV after mip 1 -> SRV DOES conflict.
+    assert!(t.record(0x1000, 1, UAV));
+
+    // 3. Concrete subresource then ALL_SUBRESOURCES with opposite UAV/SRV state DOES conflict.
+    let mut t2 = CastableBatchConflictTracker::default();
+    assert!(!t2.record(0x2000, 2, UAV));
+    assert!(!t2.record(0x2000, ALL, UAV), "same UAV state across sub and ALL does not conflict");
+    assert!(t2.record(0x2000, ALL, PSR), "ALL -> SRV conflicts with prior sub 2 -> UAV");
+
+    // 4. ALL_SUBRESOURCES then concrete subresource with opposite UAV/SRV state DOES conflict.
+    let mut t3 = CastableBatchConflictTracker::default();
+    assert!(!t3.record(0x3000, ALL, NPSR));
+    assert!(!t3.record(0x3000, 3, PSR), "same SRV state across ALL and sub does not conflict");
+    assert!(t3.record(0x3000, 3, UAV), "sub 3 -> UAV conflicts with prior ALL -> SRV");
+
+    // 5. ALL_SUBRESOURCES UAV + ALL_SUBRESOURCES SRV on same primary conflicts; distinct primaries never conflict.
+    let mut t4 = CastableBatchConflictTracker::default();
+    assert!(!t4.record(0x4000, ALL, UAV));
+    assert!(!t4.record(0x5000, ALL, NPSR));
+    assert!(t4.record(0x4000, ALL, NPSR));
+}
+
+#[test]
+fn scoped_full_slot146_multisub_castable_skip_and_non_uav_layout_uav_access_never_drop_uav_null() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+    };
+    use super::super::super::bind::mark_uav_dirty;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    };
+
+    #[repr(C)]
+    struct FakeTexRes {
+        vt: *const usize,
+        refs: AtomicUsize,
+        desc: D3D12_RESOURCE_DESC,
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const FakeTexRes)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        (*(this as *const FakeTexRes)).refs.fetch_sub(1, Ordering::SeqCst) as u32 - 1
+    }
+    unsafe extern "system" fn get_desc(
+        this: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write((*(this as *const FakeTexRes)).desc);
+        out
+    }
+
+    let mut vt = Box::new([0usize; 16]);
+    vt[1] = add_ref as usize;
+    vt[2] = release as usize;
+    vt[10] = get_desc as usize;
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let _scoped = set_scoped_barriers_mode_for_test(ScopedBarriersMode::Full);
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let uav_null = [2, 0, 0, 0, 0, 0, 0, 0];
+
+    // Hole 1: multi-subresource castable primary where `force_keep_noop` keeps `w[5] == w[6]`
+    // into `plan.transitions`, and downstream castable reconciliation hits `Skip { need_uav_flush: false }`.
+    let multi_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 2048,
+        Height: 120,
+        DepthOrArraySize: 1,
+        MipLevels: 4,
+        Format: DXGI_FORMAT_R32_UINT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let multi_obj = Box::new(FakeTexRes {
+        vt: vt.as_ptr(),
+        refs: AtomicUsize::new(1),
+        desc: multi_desc,
+    });
+    let multi_raw = &*multi_obj as *const FakeTexRes as usize;
+    let multi_ptr = multi_raw as *mut c_void;
+    let multi_lo = multi_raw as u32;
+    let multi_hi = (multi_raw as u64 >> 32) as u32;
+    const CASTABLE_PAIR: &[DXGI_FORMAT] = &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
+
+    // Non-castable RT+UAV texture for Hole 2 (`RENDER_TARGET -> SHADER_RESOURCE` with `AccessBefore = UAV`).
+    let rt_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let rt_obj = Box::new(FakeTexRes {
+        vt: vt.as_ptr(),
+        refs: AtomicUsize::new(1),
+        desc: rt_desc,
+    });
+    let rt_raw = &*rt_obj as *const FakeTexRes as usize;
+    let rt_lo = rt_raw as u32;
+    let rt_hi = (rt_raw as u64 >> 32) as u32;
+
+    unsafe {
+        let multi_res = ID3D12Resource::from_raw_borrowed(&multi_ptr).unwrap();
+        super::super::super::vram::register_castable_primary_with_override(
+            0x7E57_C300,
+            0x7930_0000,
+            &multi_desc,
+            0,
+            false,
+            multi_res,
+            CASTABLE_PAIR,
+        );
+        super::super::super::barrier_groups::forget(multi_raw);
+        super::super::super::barrier_groups::forget(rt_raw);
+
+        // Seed mip 0 into SHADER_RESOURCE (0xC0) via `#146 COMMON -> SHADER_RESOURCE`.
+        let tb_mip0_init = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(0x8000_0000u32 as i32), // NO_ACCESS
+            AccessAfter: D3D12_BARRIER_ACCESS(0x80),                   // SHADER_RESOURCE
+            LayoutBefore: D3D12_BARRIER_LAYOUT(0),                     // COMMON
+            LayoutAfter: D3D12_BARRIER_LAYOUT(6),                      // SHADER_RESOURCE
+            pResource: ManuallyDrop::new(Some(ID3D12Resource::from_raw(multi_ptr))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: 0,
+                NumMipLevels: 0,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        };
+        let grp_init = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_mip0_init },
+        };
+        mark_uav_dirty(ptr);
+        uav_barrier_x(ptr, 1, &grp_init as *const _ as *const c_void);
+        assert_eq!(list.take_sent(), vec![[0, 0, multi_lo, multi_hi, 0, 0, 0xC0, 0]]);
+
+        // Now send `#146 LayoutBefore == UNDEFINED -> SHADER_RESOURCE` on mip 0 (which is ALREADY 0xC0).
+        // `force_keep_noop` keeps `[0, 0, multi, 0, 0xC0, 0xC0, 0]`, then castable reconciliation hits
+        // `Skip { need_uav_flush: false }`. Under Full mode we MUST fail closed to global UAV(NULL),
+        // NEVER emit 0 barriers!
+        let tb_mip0_undef = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(0x8000_0000u32 as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(0x80),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(0xFFFF_FFFFu32 as i32), // UNDEFINED
+            LayoutAfter: D3D12_BARRIER_LAYOUT(6),                      // SHADER_RESOURCE
+            pResource: ManuallyDrop::new(Some(ID3D12Resource::from_raw(multi_ptr))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: 0,
+                NumMipLevels: 0,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        };
+        let grp_mip0_undef = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_mip0_undef },
+        };
+        mark_uav_dirty(ptr);
+        uav_barrier_x(ptr, 1, &grp_mip0_undef as *const _ as *const c_void);
+        assert_eq!(
+            list.take_sent(),
+            vec![uav_null],
+            "multi-sub castable #146 UNDEFINED hitting Skip must fail closed to UAV(NULL), never 0 barriers"
+        );
+
+        // Control: mip 1 is still in COMMON (0), so `#146 UNDEFINED -> SHADER_RESOURCE` on mip 1
+        // reconciles to a real `0 -> 0xC0` transition without emitting global UAV(NULL).
+        let tb_mip1_undef = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(0x8000_0000u32 as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(0x80),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(0xFFFF_FFFFu32 as i32), // UNDEFINED
+            LayoutAfter: D3D12_BARRIER_LAYOUT(6),                      // SHADER_RESOURCE
+            pResource: ManuallyDrop::new(Some(ID3D12Resource::from_raw(multi_ptr))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: 1,
+                NumMipLevels: 0,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        };
+        let grp_mip1_undef = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_mip1_undef },
+        };
+        mark_uav_dirty(ptr);
+        uav_barrier_x(ptr, 1, &grp_mip1_undef as *const _ as *const c_void);
+        assert_eq!(
+            list.take_sent(),
+            vec![[0, 0, multi_lo, multi_hi, 1, 0, 0xC0, 0]],
+            "mip 1 truly moving 0 -> 0xC0 must emit its transition without spurious global UAV(NULL)"
+        );
+
+        // Hole 2 end-to-end: `#146 RENDER_TARGET (2) -> SHADER_RESOURCE (6)` with `AccessBefore = UAV`
+        // MUST emit BOTH the RT -> SRV transition AND global UAV(NULL).
+        let tb_rt_uav = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(0x8), // UNORDERED_ACCESS
+            AccessAfter: D3D12_BARRIER_ACCESS(0x80), // SHADER_RESOURCE
+            LayoutBefore: D3D12_BARRIER_LAYOUT(2),   // RENDER_TARGET
+            LayoutAfter: D3D12_BARRIER_LAYOUT(6),    // SHADER_RESOURCE
+            pResource: ManuallyDrop::new(Some(ID3D12Resource::from_raw(rt_raw as *mut c_void))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        };
+        let grp_rt_uav = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_rt_uav },
+        };
+        mark_uav_dirty(ptr);
+        uav_barrier_x(ptr, 1, &grp_rt_uav as *const _ as *const c_void);
+        assert_eq!(
+            list.take_sent(),
+            vec![
+                [0, 0, rt_lo, rt_hi, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x4, 0xC0, 0],
+                uav_null,
+            ],
+            "UAV access on non-UAV layouts (RT -> SRV) must append global UAV(NULL)"
+        );
+
+        // Release list-held strong COM clones of `multi_res` before dropping `multi_obj`.
+        if let Some(m) = LISTS.lock().unwrap().as_mut() {
+            m.remove(&(ptr as usize));
+        }
+    }
+
+    super::super::super::vram::forget_castable_primary(multi_raw);
+    super::super::super::barrier_groups::forget(multi_raw);
+    super::super::super::barrier_groups::forget(rt_raw);
+    assert_eq!(multi_obj.refs.load(Ordering::SeqCst), 1);
+    assert_eq!(rt_obj.refs.load(Ordering::SeqCst), 1);
 }

@@ -18,12 +18,29 @@ fn view_dim_to_image_type(dim: i32) -> Option<crate::gpu::desc::ImageType> {
     }
 }
 
-/// What a console view slot describes: (GFX10 format, image type, width, height, depth, mips)
-/// from the view (or the resource when the view is NULL); None for buffers.
-unsafe fn view_shape(res: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, dim: i32, array: u32, mips: u32) -> Option<(u32, crate::gpu::desc::ImageType, u32, u32, u32, u32)> {
-    let r = res.GetDesc();
-    let (fmt, ty, w, h, depth, _, last_level, _) = view_shape_desc(&r, format, dim, array, 0, mips)?;
-    Some((fmt, ty, w, h, depth, last_level + 1))
+/// Resolve the true `D3D12_RESOURCE_DESC` for a view target `res`, preferring `real_res`
+/// whenever a deferred/castable alias redirected `res` off its `4x4` placeholder, and preserving
+/// the castable alias's format (`castable_fmt`) so format-sensitive view mapping never sees the
+/// primary's base format (e.g. `R11G11B10_FLOAT` overriding an `R9G9B9E5_SHAREDEXP` alias).
+unsafe fn resource_desc_for_view(
+    res: *mut c_void,
+    real_res: Option<&ID3D12Resource>,
+    castable_fmt: Option<u32>,
+) -> Option<D3D12_RESOURCE_DESC> {
+    if let Some(real) = real_res {
+        let mut d = real.GetDesc();
+        if let Some(afmt) = castable_fmt {
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(afmt as i32);
+        }
+        return Some(d);
+    }
+    if let Some(mut d) = super::super::vram::deferred_desc(res as usize) {
+        if let Some(afmt) = castable_fmt {
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(afmt as i32);
+        }
+        return Some(d);
+    }
+    ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc())
 }
 
 /// Pure-desc shape and mip/sample-level breakdown for a console texture view:
@@ -674,8 +691,13 @@ unsafe fn dev_create_uav_checked_inner(
     desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
     cpu: u64,
 ) {
-    if let Some(r) = ID3D12Resource::from_raw_borrowed(&res) {
-        let rd = r.GetDesc();
+    let alias_uav_fmt = if !res.is_null() {
+        super::super::vram::castable_alias_format(res as usize)
+    } else {
+        None
+    };
+    let materialized_res = super::super::vram::materialized_resource(res as usize);
+    if let Some(rd) = resource_desc_for_view(res, materialized_res.as_ref(), alias_uav_fmt) {
         let is_tex = rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
         let has_uav_flag = rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
         if is_tex && has_uav_flag {
@@ -729,14 +751,22 @@ pub(super) unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *m
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DEPTH_STENCIL_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 21));
+    let held_real = super::super::vram::materialize_deferred(res as usize, true, super::super::vram::MaterializeWhy::View);
+    let pc_res = held_real.as_ref().map_or(res, |r| r.as_raw());
+    let rd_opt = ID3D12Resource::from_raw_borrowed(&pc_res).map(|r| r.GetDesc());
     let mut copy = desc.as_ref().copied();
     if let Some(c) = copy.as_mut() {
+        if c.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN {
+            if let Some(fmt) = rd_opt.as_ref().and_then(|rd| concrete_depth_format(rd.Format.0)) {
+                c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(fmt);
+            }
+        }
         c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::super::device_x::pc_target_format(c.Format.0 as u32) as i32);
     }
     // no description: the resource's format – which a depth buffer made typeless
     // (`device_x::pc_resource_desc`) is not one a view can have
     if copy.is_none() {
-        copy = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| default_dsv(&r.GetDesc()));
+        copy = rd_opt.as_ref().and_then(default_dsv);
     }
     // `UCL_DUMP_TARGETS`: the depth buffer a DSV names, kept with the RTVs' resources (DSV
     // and RTV handles are in different heaps)
@@ -749,7 +779,7 @@ pub(super) unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *m
     // `UCL_TRACE_FRAME`: the first 64 DSVs of depth buffers at least 1920 wide (flags 1: read-only
     // depth, 2: read-only stencil)
     if super::super::present::trace_frame() {
-        if let Some(d) = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc()).filter(|d| d.Width >= 1920 && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0) {
+        if let Some(d) = rd_opt.filter(|d| d.Width >= 1920 && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0) {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 64 {
                 let (vf, flags) = copy.as_ref().map_or((0, 0), |c| (c.Format.0, c.Flags.0));
@@ -761,7 +791,6 @@ pub(super) unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *m
         }
     }
     let flags = copy.as_ref().map_or(0, |c| c.Flags.0 as u32);
-    let pc_res = super::super::vram::materialize_deferred_raw_or_self(res as usize, true, super::super::vram::MaterializeWhy::View) as *mut c_void;
     f(this, pc_res, copy.as_ref().map_or(desc, |c| c as *const _), cpu);
     if super::super::memory_report::tile_telemetry_enabled() && !res.is_null() {
         super::super::vram::note_touch(res as usize, super::super::vram::TOUCH_WRITE);
@@ -774,23 +803,48 @@ pub(super) unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *m
     super::super::depth_uav::note_dsv(cpu as usize, res as usize, flags);
 }
 
+/// Concrete depth-stencil format for a typeless depth resource (`device_x::pc_resource_desc`).
+fn concrete_depth_format(res_fmt: i32) -> Option<i32> {
+    match res_fmt {
+        19 => Some(20),
+        39 => Some(40),
+        44 => Some(45),
+        53 => Some(55),
+        _ => None,
+    }
+}
+
 /// The view a DSV without a description has, for a depth buffer `pc_resource_desc` made
-/// typeless (None: the resource's own format is a depth one).
+/// typeless (None: the resource's own format is a depth one, or unsupported dimension).
 fn default_dsv(d: &D3D12_RESOURCE_DESC) -> Option<D3D12_DEPTH_STENCIL_VIEW_DESC> {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-    let format = match d.Format.0 {
-        19 => 20,
-        39 => 40,
-        44 => 45,
-        53 => 55,
-        _ => return None,
-    };
+    let format = concrete_depth_format(d.Format.0)?;
     let mut v = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT(format), ..Default::default() };
-    if d.DepthOrArraySize > 1 {
-        v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-        v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: d.DepthOrArraySize as u32 };
-    } else {
-        v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    let slices = u32::from(d.DepthOrArraySize);
+    match d.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            if slices > 1 {
+                v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
+                v.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices };
+            } else {
+                v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            match (d.SampleDesc.Count > 1, slices > 1) {
+                (true, true) => {
+                    v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+                    v.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_DSV { FirstArraySlice: 0, ArraySize: slices };
+                }
+                (true, false) => v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS,
+                (false, true) => {
+                    v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                    v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices };
+                }
+                (false, false) => v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D,
+            }
+        }
+        _ => return None,
     }
     Some(v)
 }
@@ -931,6 +985,48 @@ fn default_srv_desc_with_format(rd: &D3D12_RESOURCE_DESC, fmt: u32) -> Option<D3
     Some(v)
 }
 
+/// If a resource resolved to a castable alias after initial SRV desc setup (e.g. after
+/// `materialize_deferred` or concurrent reverse-deferred attachment), synthesize a default SRV
+/// desc when `desc` is `None` OR fill `Format = afmt` when `desc` is non-NULL with
+/// `DXGI_FORMAT_UNKNOWN`, then normalize via `pc_view_format` / `pc_srv` (and `cube_as_cube_array`
+/// when writing a console descriptor slot).
+unsafe fn fill_late_castable_srv_desc(
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    real_res: Option<&ID3D12Resource>,
+    afmt: u32,
+    rewrite_cube: bool,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
+    let mut v = match desc {
+        None => {
+            let real = real_res?;
+            let mut rd = real.GetDesc();
+            rd.Format = DXGI_FORMAT(afmt as i32);
+            default_srv_desc_with_format(&rd, afmt)?
+        }
+        Some(d) if d.Format == DXGI_FORMAT_UNKNOWN => {
+            let mut c = *d;
+            c.Format = DXGI_FORMAT(afmt as i32);
+            c
+        }
+        Some(_) => return None,
+    };
+    v.Format = DXGI_FORMAT(super::super::device_x::pc_view_format(v.Format.0 as u32) as i32);
+    if let Some(real) = real_res {
+        let mut rd = real.GetDesc();
+        rd.Format = DXGI_FORMAT(afmt as i32);
+        if let Some(pv) = pc_srv(&rd, Some(&v)) {
+            v = pv;
+        }
+    }
+    if rewrite_cube {
+        if let Some(c) = cube_as_cube_array(&v) {
+            v = c;
+        }
+    }
+    Some(v)
+}
+
 unsafe fn dev_create_srv_inner(
     this: *mut c_void,
     res: *mut c_void,
@@ -939,12 +1035,14 @@ unsafe fn dev_create_srv_inner(
     mut lease: Option<view_at::ViewAtLease>,
 ) {
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
-    let format_override = super::super::device_x::promoted_srgb_format(res as usize)
-        .or_else(|| super::super::vram::castable_alias_format(res as usize));
+    let mut castable_fmt = super::super::vram::castable_alias_format(res as usize);
+    let mut materialized_res = super::super::vram::materialized_resource(res as usize);
+    let format_override = super::super::device_x::promoted_srgb_format(res as usize).or(castable_fmt);
+    let rdesc_init = resource_desc_for_view(res, materialized_res.as_ref(), castable_fmt);
     let mut copy = desc.as_ref().copied();
     if copy.is_none() {
         if let Some(fmt) = format_override {
-            copy = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| default_srv_desc_with_format(&r.GetDesc(), fmt));
+            copy = rdesc_init.as_ref().and_then(|rd| default_srv_desc_with_format(rd, fmt));
         }
     }
     if let Some(c) = copy.as_mut() {
@@ -963,16 +1061,31 @@ unsafe fn dev_create_srv_inner(
     }
     // a depth buffer's view in the formats the PC has for it (a D24S8 format itself, R16_UNORM of
     // a D16S8 buffer …: an invalid call, the device removed)
-    if let Some(v) = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| pc_srv(&r.GetDesc(), copy.as_ref())) {
+    if let Some(v) = rdesc_init.as_ref().and_then(|rd| pc_srv(rd, copy.as_ref())) {
         copy = Some(v);
     }
     let desc = copy.as_ref().map_or(desc, |c| c as *const _);
     let Some(slot) = super::super::console_heap::slot(cpu) else {
         pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NO_CONSOLE_SLOT, &mut lease);
-        let pc_res = super::super::vram::materialize_deferred_raw_or_self(res as usize, false, super::super::vram::MaterializeWhy::View) as *mut c_void;
+        let held_real = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
+        let pc_res = held_real.as_ref().map_or(res, |r| r.as_raw());
+        let desc_real = held_real.as_ref().or(materialized_res.as_ref());
+        if castable_fmt.is_none() {
+            castable_fmt = super::super::vram::castable_alias_format(res as usize);
+        }
+        let mut late_no_slot_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
+        let desc = if let Some(afmt) = castable_fmt {
+            if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), desc_real, afmt, false) {
+                late_no_slot_desc.insert(filled) as *const _
+            } else {
+                desc
+            }
+        } else {
+            desc
+        };
         let mip_clamped = if !res.is_null() {
             super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
-                ID3D12Resource::from_raw_borrowed(&pc_res).map(|r| r.GetDesc())
+                resource_desc_for_view(res, desc_real, castable_fmt)
             })
         } else {
             None
@@ -982,12 +1095,31 @@ unsafe fn dev_create_srv_inner(
     };
     // Non-shared console slots cannot be tracked/rewritten via `GLOBAL`; pin view-at resources
     // and materialize deferred textures upfront.
-    if slot.shared_srv == 0 {
+    let mut non_shared_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
+    let desc = if slot.shared_srv == 0 {
         pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NON_SHARED_SLOT, &mut lease);
         if super::super::vram::is_deferred(res as usize) {
-            let _ = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
+            if let Some(real) = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View) {
+                materialized_res = Some(real);
+            }
+            if castable_fmt.is_none() {
+                castable_fmt = super::super::vram::castable_alias_format(res as usize);
+            }
+            if let Some(afmt) = castable_fmt {
+                if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), materialized_res.as_ref(), afmt, false) {
+                    non_shared_alias_desc.insert(filled) as *const _
+                } else {
+                    desc
+                }
+            } else {
+                desc
+            }
+        } else {
+            desc
         }
-    }
+    } else {
+        desc
+    };
     let mut tracked_write_lock = super::super::vram::lock_tracked_srv_write();
     super::super::vram::clear_tracked_srv(&slot);
     // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
@@ -1057,12 +1189,13 @@ unsafe fn dev_create_srv_inner(
     // emission so shaders never sample unmapped top mips and concurrent trimming cannot race.
     let mut mip_clamped = if !res.is_null() && !buf_delta_null {
         super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
-            ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc())
+            resource_desc_for_view(res, materialized_res.as_ref(), castable_fmt)
         })
     } else {
         None
     };
     let mut desc = mip_clamped.as_ref().map_or(desc, |v| v as *const _);
+    let mut late_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
     if buf_delta_null {
         let null_buf = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
@@ -1079,10 +1212,17 @@ unsafe fn dev_create_srv_inner(
             let _ = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
             tracked_write_lock = super::super::vram::lock_tracked_srv_write();
             super::super::vram::clear_tracked_srv(&slot);
+            materialized_res = super::super::vram::materialized_resource(res as usize);
+            castable_fmt = super::super::vram::castable_alias_format(res as usize);
+            if let Some(afmt) = castable_fmt {
+                if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), materialized_res.as_ref(), afmt, true) {
+                    desc = late_alias_desc.insert(filled) as *const _;
+                }
+            }
             // Re-run atomic clamp + min-mip note against the newly materialized target in case
             // an upload or pressure trim ran while `tracked_write_lock` was released.
             if let Some(clamped) = super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
-                ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc())
+                resource_desc_for_view(res, materialized_res.as_ref(), castable_fmt)
             }) {
                 mip_clamped = Some(clamped);
                 desc = mip_clamped.as_ref().unwrap() as *const _;
@@ -1096,8 +1236,17 @@ unsafe fn dev_create_srv_inner(
                 super::super::console_heap::publish_with_ticket(&slot, false, ticket);
             }
             super::super::vram::DeferredSrvAction::Materialized(real_res) => {
+                if castable_fmt.is_none() {
+                    castable_fmt = super::super::vram::castable_alias_format(res as usize);
+                }
+                if let Some(afmt) = castable_fmt {
+                    if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), Some(&real_res), afmt, true) {
+                        desc = late_alias_desc.insert(filled) as *const _;
+                    }
+                }
                 f(this, real_res.as_raw(), desc, slot.pc_srv);
                 super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+                materialized_res = Some(real_res);
             }
             super::super::vram::DeferredSrvAction::Deferred(clamped) => {
                 f(this, res, &clamped, slot.pc_srv);
@@ -1116,7 +1265,7 @@ unsafe fn dev_create_srv_inner(
     if super::super::present::trace_frame() && super::super::title_textures::address(res as usize).is_some() {
         static N: AtomicU64 = AtomicU64::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 24 {
-            let rd = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
+            let rd = resource_desc_for_view(res, materialized_res.as_ref(), castable_fmt);
             let v = desc.as_ref().map(|v| (v.Format.0, v.ViewDimension.0, v.Shader4ComponentMapping, v.Anonymous.Texture2D.MostDetailedMip, v.Anonymous.Texture2D.MipLevels, v.Anonymous.Texture2D.ResourceMinLODClamp));
             crate::xlog_info!(
                 "frame trace: SRV of title texture {res:p} {:?}: view (format, dimension, mapping, mip, mips, clamp) {v:x?}",
@@ -1124,7 +1273,7 @@ unsafe fn dev_create_srv_inner(
             );
         }
     }
-    let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else {
+    let Some(_r) = ID3D12Resource::from_raw_borrowed(&res) else {
         // A null image SRV was already created and published at `slot.index`. Writing `[0; 8]`
         // would point shaders at `ResourceDescriptorHeap[0]` (memory window 0 / uninitialized),
         // so write a valid T# referencing `slot.index` with the view's format class and type.
@@ -1142,7 +1291,7 @@ unsafe fn dev_create_srv_inner(
         let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
         super::super::console_heap::write(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw));
     } else {
-        let rdesc = r.GetDesc();
+        let rdesc = resource_desc_for_view(res, materialized_res.as_ref(), castable_fmt).unwrap();
         super::super::lut3d::viewed(res as usize, &rdesc, desc.as_ref(), slot.index, cpu);
         if super::super::tiny_uav_probe::follow_enabled() {
             let va = title_address(res as usize)
@@ -1532,7 +1681,15 @@ unsafe fn dev_create_uav_inner(
     if !already_pinned_uav && !res.is_null() {
         view_at::pin_resource(res as usize, view_at::PinFlags::UAV);
     }
-    let rd_opt = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
+    let alias_uav_fmt = if !res.is_null() {
+        super::super::vram::castable_alias_format(res as usize)
+    } else {
+        None
+    };
+    let mut rd_opt = {
+        let initial_real = super::super::vram::materialized_resource(res as usize);
+        resource_desc_for_view(res, initial_real.as_ref(), alias_uav_fmt)
+    };
     // a UAV of a depth buffer with unordered access: native Agility 1.621.0 depth+UAV resources
     // bind the depth resource directly with a spec-valid concrete UAV format and `PlaneSlice = 0`;
     // depth-only fallback resources redirect to their plane's twin (`depth_uav`).
@@ -1544,6 +1701,9 @@ unsafe fn dev_create_uav_inner(
             if !super::super::device_x::pc_typed_uav_supported(this, view.Format.0) {
                 Some("native depth UAV format lacks TYPED_UNORDERED_ACCESS_VIEW")
             } else {
+                if native_res != res {
+                    rd_opt = ID3D12Resource::from_raw_borrowed(&native_res).map(|r| r.GetDesc());
+                }
                 res = native_res;
                 counter = std::ptr::null_mut();
                 native_view = Some(view);
@@ -1562,11 +1722,6 @@ unsafe fn dev_create_uav_inner(
     // the view's format as the PC's for the resource (B5G5R5A1 of a target made R8G8B8A8,
     // `device_x::pc_resource_desc`: an invalid call, the device removed)
     let mut copy = native_view.or_else(|| desc.as_ref().copied());
-    let alias_uav_fmt = if !res.is_null() {
-        super::super::vram::castable_alias_format(res as usize)
-    } else {
-        None
-    };
     if let (None, Some(afmt), Some(rd)) = (&copy, alias_uav_fmt, rd_opt.as_ref()) {
         // NULL UAV desc on a castable alias: synthesize an explicit desc carrying the alias's
         // format since the redirected PC primary has the primary's format.
@@ -1651,11 +1806,15 @@ unsafe fn dev_create_uav_inner(
     let no_uav = null_why.is_some()
         || rd_opt.is_some_and(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0);
     let null_desc = null_uav_desc(desc.as_ref(), rd_opt.as_ref());
-    let pc_res = if !no_uav {
-        super::super::vram::materialize_deferred_raw_or_self(res as usize, true, super::super::vram::MaterializeWhy::View) as *mut c_void
+    let held_real = if !no_uav {
+        super::super::vram::materialize_deferred(res as usize, true, super::super::vram::MaterializeWhy::View)
     } else {
-        res
+        None
     };
+    if let Some(real) = held_real.as_ref() {
+        rd_opt = resource_desc_for_view(res, Some(real), alias_uav_fmt);
+    }
+    let pc_res = held_real.as_ref().map_or(res, |r| r.as_raw());
     let pc_uav = |at: u64| {
         if no_uav {
             static N: AtomicU64 = AtomicU64::new(0);
@@ -1685,7 +1844,7 @@ unsafe fn dev_create_uav_inner(
     super::super::lut3d::slot_reused(slot.index, cpu, res as usize, || format!("an unordered access view of {res:p} (its companion view)"));
     super::super::console_heap::publish_with_ticket(&slot, true, uav_ticket);
     super::super::console_heap::note_resource(&slot, res as usize);
-    let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else {
+    let Some(_r) = ID3D12Resource::from_raw_borrowed(&res) else {
         // A null image UAV was already created and published at `slot.index + 1`. Create a
         // matching null companion SRV at `slot.index` and write a valid T# referencing
         // `slot.index` so shaders never fall back to `ResourceDescriptorHeap[0]` / `[1]`.
@@ -1736,7 +1895,7 @@ unsafe fn dev_create_uav_inner(
         let first = desc.as_ref().filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D).map_or(0, |v| v.Anonymous.Texture3D.FirstWSlice);
         format!("an unordered access view made in console slot {cpu:#x} (T# index {}, the UAV at + 1): format {}, mip {mip}, depth slices {first} (+{})", slot.index, format.0, array as i32)
     });
-    let Some((fmt, ty, w, h, d, _)) = view_shape(r, format, dim, array, 1) else {
+    let Some((fmt, ty, w, h, d, _, _, _)) = view_shape_desc(&rd, format, dim, array, 0, 1) else {
         note_buffer_view();
         return super::super::console_heap::write(&slot, &[0; 8]);
     };

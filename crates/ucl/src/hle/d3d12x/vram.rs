@@ -154,7 +154,7 @@ pub(super) use castable_alias::{
     CastableBarrierExpandedAction, CastableListTransition, CastableSplitState, CastableSubmitBatch,
 };
 #[cfg(test)]
-pub(super) use castable_alias::reconcile_castable_transition;
+pub(super) use castable_alias::{reconcile_castable_transition, register_test_castable_alias};
 
 mod levels;
 use levels::*;
@@ -320,8 +320,9 @@ pub(super) fn is_placed_texture(resource: usize) -> bool {
 
 /// Conservative, non-blocking check whether texture `resource` is provably unaliased across all
 /// UCL memory-aliasing paths (not deferred, not a castable alias or primary with a live alias,
-/// not in an arena, not sharing tiled pages with another resource, and not overlapping any live
-/// console buffer in unified memory). Returns `false` on any lock contention or unknown placement
+/// not in an arena, positively tracked in `PAGES` with exclusive `users == 1` tiled pages, and
+/// not overlapping any live console buffer in unified memory). Fails closed (`false`) on any
+/// lock contention, unknown pointer, title-heap placement, or committed fallback outside `PAGES`
 /// so callers safely fall back to global `UAV(NULL)` without stalling recording threads.
 pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
     if resource == 0 {
@@ -347,13 +348,30 @@ pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
         for slot in devs.values() {
             let Some(p) = slot.as_ref() else { continue };
             let Some(t) = p.targets.get(&resource) else { continue };
-            if !t.mapped && t.used.is_empty() && t.used_extra.is_empty() {
+            if !t.mapped {
                 return false;
             }
+            let mut any_tile = !t.used.is_empty() || !t.used_extra.is_empty();
             if t.used.iter().any(|pk| p.pages.get(pk).is_none_or(|pg| pg.users != 1)) {
                 return false;
             }
             if t.used_extra.iter().any(|ek| p.extra_pages.get(ek).is_none_or(|pg| pg.users != 1)) {
+                return false;
+            }
+            if let Some(lv) = &t.levels {
+                for (u, ue) in &lv.group_tiles {
+                    if !u.is_empty() || !ue.is_empty() {
+                        any_tile = true;
+                    }
+                    if u.iter().any(|pk| p.pages.get(pk).is_none_or(|pg| pg.users != 1)) {
+                        return false;
+                    }
+                    if ue.iter().any(|ek| p.extra_pages.get(ek).is_none_or(|pg| pg.users != 1)) {
+                        return false;
+                    }
+                }
+            }
+            if !any_tile {
                 return false;
             }
             let span = t
@@ -365,16 +383,13 @@ pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
         }
         found
     };
-    if let Some((va, span)) = page_span {
-        return !super::real::try_any_console_buffer_overlaps_va(va, span).unwrap_or(true);
-    }
-    // Not in `PAGES`: allow exclusively-owned PC committed textures; conservatively reject
-    // placed textures tracked outside `PAGES` (e.g., small-texture heaps or other placements).
-    let placed = match PLACED_TEXTURES.try_lock() {
-        Ok(g) => g.as_ref().is_some_and(|s| s.contains(&resource)),
-        Err(_) => return false,
+    // Fail closed whenever the texture is absent from `PAGES` (unknown pointers, title-heap
+    // `CreatePlacedResource` placements, small-texture heaps, or committed fallbacks that may
+    // alias a title VA or overlapping console buffer).
+    let Some((va, span)) = page_span else {
+        return false;
     };
-    !placed
+    !super::real::try_any_console_buffer_overlaps_va(va, span).unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -412,6 +427,109 @@ fn forget_resource_backing(resource: usize) {
 /// depth buffer, UAV).
 pub fn gpu_owned(flags: u32) -> bool {
     flags & 0x7 != 0
+}
+
+#[cfg(test)]
+pub(super) struct TestPageTargetGuard {
+    dev_key: usize,
+    _vt: Box<[usize; 8]>,
+    _queue_obj: Box<*const usize>,
+    _fence_obj: Box<*const usize>,
+}
+
+#[cfg(test)]
+impl Drop for TestPageTargetGuard {
+    fn drop(&mut self) {
+        let removed = pages::PAGES.lock().unwrap().remove(&self.dev_key);
+        // Drop `Pages` (whose queue/fence Release vtable entries are no-ops) BEFORE `_vt`/`_queue_obj`/`_fence_obj`.
+        drop(removed);
+    }
+}
+
+/// Register `resource` in a synthetic `PAGES` table with a single mapped page at `va` having
+/// `page_users` owners, returning an RAII guard that removes the entry on drop.
+#[cfg(test)]
+pub(super) unsafe fn register_test_page_target_for_unaliased(
+    resource: usize,
+    va: usize,
+    page_users: u32,
+) -> TestPageTargetGuard {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_DEV: AtomicUsize = AtomicUsize::new(0x7E57_9000);
+    unsafe extern "system" fn noop_ref(_: *mut c_void) -> u32 {
+        1
+    }
+    let mut vt = Box::new([0usize; 8]);
+    vt[1] = noop_ref as usize;
+    vt[2] = noop_ref as usize;
+    let queue_obj = Box::new(vt.as_ptr());
+    let fence_obj = Box::new(vt.as_ptr());
+    let q_raw = &*queue_obj as *const *const usize as *mut c_void;
+    let f_raw = &*fence_obj as *const *const usize as *mut c_void;
+    let queue = ID3D12CommandQueue::from_raw(q_raw);
+    let fence = ID3D12Fence::from_raw(f_raw);
+    let dev_key = NEXT_DEV.fetch_add(1, Ordering::Relaxed);
+
+    let mut page_map = std::collections::HashMap::new();
+    page_map.insert(va, Page { tile: (0, 0), users: page_users, idle_since: None });
+    let mut targets = std::collections::HashMap::new();
+    targets.insert(
+        resource,
+        Target {
+            va,
+            console_bytes: Some(PAGE as u64),
+            total: 1,
+            mapped: true,
+            used: vec![va],
+            used_extra: Vec::new(),
+            levels: None,
+            texels: None,
+            recycle: None,
+            touch_mask: 0,
+        },
+    );
+    let p = Pages {
+        queue,
+        fence,
+        value: 0,
+        tiled_tier: 2,
+        zero_heap: None,
+        tier1_lazy_enabled: false,
+        placeholder_heap: None,
+        placeholder_size_cache: std::collections::HashMap::new(),
+        pool_pages: 1,
+        sampled_min_bytes: PAGE as u64,
+        last_reclaim: std::time::Instant::now(),
+        pools: PoolHeaps::new(),
+        pool: TilePool::new(),
+        pages: page_map,
+        gpu_pages: HashSet::new(),
+        extra_pages: std::collections::HashMap::new(),
+        idle: std::collections::VecDeque::new(),
+        targets,
+        target_va_buckets: std::collections::HashMap::new(),
+        alias_meta: std::collections::HashMap::new(),
+        mapped_dirty: MappedDirtySet::new(),
+        mapped_dirty_retry_epoch: None,
+        last_remap_seq: 0,
+        waited: std::collections::HashMap::new(),
+        held_unmaps: HeldUnmapList::new(),
+        reservable_cache: std::collections::HashMap::new(),
+        reserved_pool: ReservedPool::new(0),
+        pending_recycles: std::collections::VecDeque::new(),
+        scratch_heaps: Vec::new(),
+        scratch_flags: Vec::new(),
+        scratch_offsets: Vec::new(),
+        scratch_counts: Vec::new(),
+        pending_priorities: Vec::new(),
+    };
+    pages::PAGES.lock().unwrap().insert(dev_key, Some(p));
+    TestPageTargetGuard {
+        dev_key,
+        _vt: vt,
+        _queue_obj: queue_obj,
+        _fence_obj: fence_obj,
+    }
 }
 
 #[cfg(test)]
