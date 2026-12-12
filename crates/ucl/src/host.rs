@@ -486,7 +486,8 @@ pub fn host_main(boot_path: &Path) -> i32 {
                         crate::xlog_info!("{hist_line}");
                     }
                 }
-                if next_other_sweep_idx < OTHER_MEM_SWEEP_SECS.len()
+                if crate::hle::d3d12x::memory_report::other_sweep::other_mem_sweep_enabled()
+                    && next_other_sweep_idx < OTHER_MEM_SWEEP_SECS.len()
                     && sampler_started_at.elapsed().as_secs() >= OTHER_MEM_SWEEP_SECS[next_other_sweep_idx]
                 {
                     let tag = format!("{}s", OTHER_MEM_SWEEP_SECS[next_other_sweep_idx]);

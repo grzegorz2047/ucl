@@ -51,6 +51,10 @@ pub struct AllocationBaseSummary {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OtherMemorySweep {
     pub elapsed_ms: u64,
+    pub heap_summary_ms: u64,
+    pub known_ranges_ms: u64,
+    pub va_regions_ms: u64,
+    pub classify_ms: u64,
     pub va_commit_private: u64,
     pub va_commit_mapped: u64,
     pub va_commit_image: u64,
@@ -428,17 +432,73 @@ fn snapshot_known_ranges() -> KnownRanges {
     known
 }
 
+/// Parse `UCL_OTHER_MEM_SWEEP`: default ON when unset/empty for backwards compatibility;
+/// `"0"`, `"false"`, or `"off"` (trimmed, ASCII case-insensitive) disables both scheduled
+/// (`host.rs`) and growth-triggered (`maybe_run_growth_sweep`) `other-mem` sweeps.
+pub fn parse_other_mem_sweep_enabled(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_OTHER_MEM_SWEEP_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub struct OtherMemSweepGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for OtherMemSweepGuard {
+    fn drop(&mut self) {
+        TEST_OTHER_MEM_SWEEP_ENABLED.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub fn set_other_mem_sweep_enabled_for_test(val: bool) -> OtherMemSweepGuard {
+    let prev = TEST_OTHER_MEM_SWEEP_ENABLED.with(|c| c.replace(Some(val)));
+    OtherMemSweepGuard(prev)
+}
+
+/// Whether scheduled and growth-triggered `other-mem` sweeps are enabled (`UCL_OTHER_MEM_SWEEP`,
+/// default ON; `"0"`, `"false"`, or `"off"` disables).
+pub fn other_mem_sweep_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_OTHER_MEM_SWEEP_ENABLED.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_other_mem_sweep_enabled(std::env::var("UCL_OTHER_MEM_SWEEP").ok().as_deref());
+        if !on {
+            crate::xlog_info!("D3D12.X: UCL_OTHER_MEM_SWEEP=0 – disabling scheduled and growth other-mem sweeps");
+        }
+        on
+    })
+}
+
 /// Capture one non-intrusive default-heap `HeapSummary` + `VirtualQuery` attribution snapshot.
 /// Never initializes UMA, never calls `HeapWalk`, never dereferences private `GetProcessHeaps()`
 /// handles, and never reads process pages.
 pub fn capture() -> OtherMemorySweep {
     let t0 = std::time::Instant::now();
     let (heaps, heap_roots) = capture_heap_summaries();
+    let t1 = std::time::Instant::now();
     let known = snapshot_known_ranges();
+    let t2 = std::time::Instant::now();
     let regions = snapshot_va_regions();
+    let t3 = std::time::Instant::now();
     let mut sweep = classify_va_regions(&regions, &known, &heap_roots);
+    let t4 = std::time::Instant::now();
     sweep.heaps = heaps;
-    sweep.elapsed_ms = t0.elapsed().as_millis() as u64;
+    sweep.heap_summary_ms = t1.duration_since(t0).as_millis() as u64;
+    sweep.known_ranges_ms = t2.duration_since(t1).as_millis() as u64;
+    sweep.va_regions_ms = t3.duration_since(t2).as_millis() as u64;
+    sweep.classify_ms = t4.duration_since(t3).as_millis() as u64;
+    sweep.elapsed_ms = t4.duration_since(t0).as_millis() as u64;
     sweep
 }
 
@@ -489,7 +549,7 @@ impl OtherMemorySweep {
             None => "unavailable".to_string(),
         };
         lines.push(format!(
-            "other-mem sweep ({tag}, {} ms): va_commit {} MB (private {} MB, mapped {} MB, image {} MB; priv_reserve {} MB); private_owners(uma {} MB, sparse {} MB, uma_other {} MB, gpu_fallback {} MB, cpu_plain {} MB, phys_pool {} MB, unknown_private {} MB across {} bases); default_heap({default_str}; total_heaps {})",
+            "other-mem sweep ({tag}, {} ms): va_commit {} MB (private {} MB, mapped {} MB, image {} MB; priv_reserve {} MB); private_owners(uma {} MB, sparse {} MB, uma_other {} MB, gpu_fallback {} MB, cpu_plain {} MB, phys_pool {} MB, unknown_private {} MB across {} bases); default_heap({default_str}; total_heaps {}); phases_ms(heap={}, known={}, va={}, classify={})",
             self.elapsed_ms,
             mb(self.total_va_committed()),
             mb(self.va_commit_private),
@@ -505,6 +565,10 @@ impl OtherMemorySweep {
             mb(self.unknown_private),
             self.unknown_private_base_count,
             self.heaps.heap_count,
+            self.heap_summary_ms,
+            self.known_ranges_ms,
+            self.va_regions_ms,
+            self.classify_ms,
         ));
         lines.push(format!(
             "other-mem sweep ({tag}) unknown_priv_by_prot: RW {} MB, RW+WC {} MB, RX {} MB, RO {} MB, other {} MB",
@@ -702,7 +766,10 @@ pub(in crate::hle::d3d12x) fn maybe_run_growth_sweep(
     local: Option<super::Segment>,
     non_local: Option<super::Segment>,
 ) -> bool {
-    if !super::enabled() || GROWTH_SWEEP_EXHAUSTED.load(std::sync::atomic::Ordering::Acquire) {
+    if !other_mem_sweep_enabled()
+        || !super::enabled()
+        || GROWTH_SWEEP_EXHAUSTED.load(std::sync::atomic::Ordering::Acquire)
+    {
         return false;
     }
     let now = std::time::Instant::now();
@@ -863,5 +930,50 @@ mod tests {
             .expect("signed delta from negative baseline must trigger cleanly");
         assert_eq!(d.sweep_index, 1);
         assert_eq!(d.delta_bytes, GROWTH_TRIGGER_BYTES);
+    }
+
+    #[test]
+    fn other_mem_sweep_env_parser_defaults_on_and_disables_zero_false_off() {
+        assert!(parse_other_mem_sweep_enabled(None));
+        assert!(parse_other_mem_sweep_enabled(Some("")));
+        assert!(parse_other_mem_sweep_enabled(Some("1")));
+        assert!(parse_other_mem_sweep_enabled(Some("true")));
+        assert!(parse_other_mem_sweep_enabled(Some("on")));
+        assert!(!parse_other_mem_sweep_enabled(Some("0")));
+        assert!(!parse_other_mem_sweep_enabled(Some(" 0 ")));
+        assert!(!parse_other_mem_sweep_enabled(Some("false")));
+        assert!(!parse_other_mem_sweep_enabled(Some("FALSE")));
+        assert!(!parse_other_mem_sweep_enabled(Some("off")));
+        assert!(!parse_other_mem_sweep_enabled(Some(" OFF ")));
+
+        let _off = set_other_mem_sweep_enabled_for_test(false);
+        assert!(!other_mem_sweep_enabled());
+        assert!(
+            !maybe_run_growth_sweep(None, None),
+            "growth sweep must be skipped when UCL_OTHER_MEM_SWEEP is disabled"
+        );
+        {
+            let _on = set_other_mem_sweep_enabled_for_test(true);
+            assert!(other_mem_sweep_enabled());
+        }
+        assert!(!other_mem_sweep_enabled());
+    }
+
+    #[test]
+    fn other_mem_sweep_format_lines_reports_phase_timings() {
+        let sweep = OtherMemorySweep {
+            elapsed_ms: 42,
+            heap_summary_ms: 3,
+            known_ranges_ms: 11,
+            va_regions_ms: 21,
+            classify_ms: 7,
+            ..Default::default()
+        };
+        let lines = sweep.format_lines("60s");
+        assert!(
+            lines[0].contains("phases_ms(heap=3, known=11, va=21, classify=7)"),
+            "{}",
+            lines[0]
+        );
     }
 }

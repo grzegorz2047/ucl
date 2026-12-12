@@ -821,6 +821,9 @@ fn record_page_map_phase_split(map_ns: u64, give_back_ns: u64) {
 
 pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
     let _cost = super::super::api_cost::time(super::super::api_cost::Call::PhysicalPages);
+    let _phys_span = crate::hle::d3d12x::barrier_stats::title_other_span(
+        crate::hle::d3d12x::barrier_stats::TitleOtherPart::Phys,
+    );
     let mut g = AWAY.lock().unwrap();
     let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
     let changing = changing_pages(&away, [(va as usize, n, if arr.is_null() || n == 0 { 0 } else { *arr })]);
@@ -1258,6 +1261,9 @@ pub unsafe extern "system" fn XMemMapPhysicalPages(va: *mut c_void, n: usize, ar
 /// call fails.
 pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut c_void, n: usize, pages: *mut u64) -> BOOL {
     let _cost = super::super::api_cost::time(super::super::api_cost::Call::PhysicalPages);
+    let _phys_span = crate::hle::d3d12x::barrier_stats::title_other_span(
+        crate::hle::d3d12x::barrier_stats::TitleOtherPart::Phys,
+    );
     if addresses.is_null() {
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;

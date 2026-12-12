@@ -2,9 +2,86 @@
 use super::*;
 
 /// fences created through the device (AddRef'd: they are released at the end only)
-/// (a read-write lock: `is_fence` reads it on every queue call, and `end_title` reads it with
-/// the title's threads suspended – a reader that holds it then blocks no other reader)
+/// (a read-write lock: `end_title` reads it with the title's threads suspended – a reader that
+/// holds it then blocks no other reader)
 pub(super) static FENCES: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+
+const FAST_FENCES_CAP: usize = 256;
+
+/// Append-only lock-free mirror of `FENCES` for O(1) hot-fence and out-of-envelope checks in
+/// `is_fence` without acquiring `FENCES.read()` on every queue `Signal`/`Wait`.
+struct FastFenceTable {
+    count: AtomicUsize,
+    min_ptr: AtomicUsize,
+    max_ptr: AtomicUsize,
+    overflowed: std::sync::atomic::AtomicBool,
+    hot: AtomicUsize,
+    ptrs: [AtomicUsize; FAST_FENCES_CAP],
+}
+
+impl FastFenceTable {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            min_ptr: AtomicUsize::new(usize::MAX),
+            max_ptr: AtomicUsize::new(0),
+            overflowed: std::sync::atomic::AtomicBool::new(false),
+            hot: AtomicUsize::new(0),
+            ptrs: [const { AtomicUsize::new(0) }; FAST_FENCES_CAP],
+        }
+    }
+
+    /// Insert `p` while the caller holds `FENCES.write()`.
+    fn insert(&self, p: usize) {
+        if p == 0 {
+            return;
+        }
+        self.min_ptr.fetch_min(p, Ordering::Relaxed);
+        self.max_ptr.fetch_max(p, Ordering::Relaxed);
+        let n = self.count.load(Ordering::Relaxed);
+        if n < FAST_FENCES_CAP {
+            self.ptrs[n].store(p, Ordering::Relaxed);
+            self.count.store(n + 1, Ordering::Release);
+            self.hot.store(p, Ordering::Relaxed);
+        } else {
+            self.overflowed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Lock-free lookup: returns `Some(true)` on hit, `Some(false)` on definitive miss when
+    /// `!overflowed`, or `None` when more than `FAST_FENCES_CAP` fences exist and the caller must
+    /// fall back to `FENCES.read()`.
+    #[inline]
+    fn contains(&self, p: usize) -> Option<bool> {
+        if p == 0 {
+            return Some(false);
+        }
+        if self.hot.load(Ordering::Relaxed) == p {
+            return Some(true);
+        }
+        let n = self.count.load(Ordering::Acquire);
+        if n == 0 {
+            return Some(false);
+        }
+        let overflowed = self.overflowed.load(Ordering::Acquire);
+        if !overflowed
+            && (p < self.min_ptr.load(Ordering::Relaxed) || p > self.max_ptr.load(Ordering::Relaxed))
+        {
+            return Some(false);
+        }
+        for slot in &self.ptrs[..n] {
+            if slot.load(Ordering::Relaxed) == p {
+                if self.hot.load(Ordering::Relaxed) != p {
+                    self.hot.store(p, Ordering::Relaxed);
+                }
+                return Some(true);
+            }
+        }
+        if overflowed { None } else { Some(false) }
+    }
+}
+
+static FAST_FENCES: FastFenceTable = FastFenceTable::new();
 
 const PC_FENCE_FLAGS_MASK: u32 = (D3D12_FENCE_FLAG_SHARED.0
     | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER.0
@@ -32,6 +109,7 @@ pub(super) unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: 
         let n = {
             let mut g = FENCES.write().unwrap();
             g.push(*ppv as usize);
+            FAST_FENCES.insert(*ppv as usize);
             g.len()
         };
         // `UCL_WATCH_FENCE=n`: writes over the n-th fence's first 8 bytes (its vtable) are logged
@@ -45,7 +123,14 @@ pub(super) unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: 
 
 /// Whether `p` is a fence the title created.
 pub(super) fn is_fence(p: usize) -> bool {
-    p != 0 && FENCES.read().unwrap_or_else(|e| e.into_inner()).contains(&p)
+    if p == 0 {
+        return false;
+    }
+    #[cfg(not(test))]
+    if let Some(hit) = FAST_FENCES.contains(p) {
+        return hit;
+    }
+    FENCES.read().unwrap_or_else(|e| e.into_inner()).contains(&p)
 }
 
 /// GetCompletedValue of `fence` as the PC has it, without what the hook below does for the title
@@ -69,6 +154,7 @@ pub(in crate::hle::d3d12x) unsafe fn fence_completed(fence: &ID3D12Fence) -> u64
 /// Fence::GetCompletedValue. What the title's lists wrote into its sparse memory comes back
 /// asynchronously (`sparse::readback_after_execute`): the copies back the value covers land first.
 pub(super) unsafe extern "system" fn fence_get_completed_value(this: *mut c_void) -> u64 {
+    let _fence_span = super::super::barrier_stats::title_other_span(super::super::barrier_stats::TitleOtherPart::Fence);
     let f: unsafe extern "system" fn(*mut c_void) -> u64 = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12Fence", "GetCompletedValue")));
     let v = f(this);
     super::super::sparse::settle_readbacks_try();
@@ -105,6 +191,7 @@ unsafe extern "system" fn fence_wait_fired(ctx: *mut c_void, _timed_out: bool) {
 /// (a blocking wait) settles them after it.
 pub(super) unsafe extern "system" fn fence_set_event_on_completion(this: *mut c_void, value: u64, event: *mut c_void) -> HRESULT {
     use windows_sys::Win32::System::Threading::{CreateEventW, RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, WT_EXECUTEONLYONCE};
+    let _fence_span = super::super::barrier_stats::title_other_span(super::super::barrier_stats::TitleOtherPart::Fence);
     let f: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> HRESULT = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12Fence", "SetEventOnCompletion")));
     if event.is_null() || !super::super::sparse::readbacks_async() {
         let hr = {
@@ -157,3 +244,37 @@ pub(super) unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64)
 
 #[cfg(test)]
 mod fence_flags_tests;
+
+#[cfg(test)]
+mod fast_fence_tests {
+    use super::*;
+
+    #[test]
+    fn fast_fence_table_handles_empty_hot_envelope_and_overflow() {
+        let t = FastFenceTable::new();
+        assert_eq!(t.contains(0), Some(false));
+        assert_eq!(t.contains(0x1000), Some(false));
+
+        t.insert(0x2000);
+        t.insert(0x4000);
+        assert_eq!(t.contains(0x1000), Some(false)); // below min_ptr
+        assert_eq!(t.contains(0x5000), Some(false)); // above max_ptr
+        assert_eq!(t.contains(0x3000), Some(false)); // inside envelope, absent
+        assert_eq!(t.contains(0x4000), Some(true));  // hot hit
+        assert_eq!(t.contains(0x2000), Some(true));  // table scan hit + promotes hot
+        assert_eq!(t.hot.load(Ordering::Relaxed), 0x2000);
+
+        for k in 2..FAST_FENCES_CAP {
+            t.insert(0x1_0000 + k * 0x100);
+        }
+        assert!(!t.overflowed.load(Ordering::Acquire));
+        assert_eq!(t.contains(0x9_9999), Some(false));
+
+        // Inserting past capacity sets overflowed: known entries still hit, unknown returns None.
+        t.insert(0x8_0000);
+        assert!(t.overflowed.load(Ordering::Acquire));
+        assert_eq!(t.contains(0x2000), Some(true));
+        assert_eq!(t.contains(0x8_0000), None);
+        assert_eq!(t.contains(0x9_9999), None);
+    }
+}

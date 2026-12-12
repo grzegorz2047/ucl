@@ -1,6 +1,12 @@
 //! One refresh: the dirty regions, and the textures they make stale.
 use super::*;
 
+thread_local! {
+    /// Reusable candidate resource-handle buffer for `refresh_parts`, avoiding a per-submit
+    /// `BTreeSet` heap allocation when scanning `TEXTURES`.
+    static NAMES_BUF: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Diagnostic: where the written pages of the looks are, in 64 MiB pieces. The 12 with the most
 /// pages are logged every 4096 looks, each with its UMA window and that window's kind.
 fn note_dirty_regions(u: &crate::gpu::uma::Uma) {
@@ -294,95 +300,120 @@ unsafe fn refresh_parts(
         let mut t = super::super::texture_cost::within(super::super::texture_cost::Part::TableWait, || TEXTURES.lock().unwrap());
         let locked_at = wait_started.map(|_| std::time::Instant::now());
         let (mut visited, mut dirty_tests, mut matches, mut retained) = (0usize, 0usize, 0usize, 0usize);
-        let mut names = t.touched_by(&dirty);
-        names.extend(std::mem::take(&mut t.pending_res));
-        let waiting = std::mem::take(&mut *AGAIN.lock().unwrap());
-        names.extend(waiting.iter().copied());
-        let mut later = std::collections::BTreeSet::new();
+        let waiting = {
+            let mut ag = AGAIN.lock().unwrap();
+            if ag.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                std::mem::take(&mut *ag)
+            }
+        };
+        let mut later = Vec::new();
         let mut todo = Vec::new();
-        for res in names {
-            let Some(e) = t.by_res.get_mut(&res) else { continue };
-            if e.unmapped {
-                // Tiles are still unmapped after a deferred budget refusal; clear `pending` now so
-                // the `PENDING == 0` early return stays intact while over budget (`retry_pending_remaps`
-                // re-marks `pending` and re-queues `pending_res` once tiles are mapped again).
+        NAMES_BUF.with(|ncell| {
+            let mut names = ncell.borrow_mut();
+            names.clear();
+            t.touched_by_into(&dirty, page as usize, &mut names);
+            if !t.pending_res.is_empty() {
+                names.extend(std::mem::take(&mut t.pending_res));
+            }
+            if !waiting.is_empty() {
+                names.extend(waiting.iter().copied());
+            }
+            if names.len() > 1 {
+                names.sort_unstable();
+                names.dedup();
+            }
+            for &res in names.iter() {
+                let Some(e) = t.by_res.get_mut(&res) else { continue };
+                if e.unmapped {
+                    // Tiles are still unmapped after a deferred budget refusal; clear `pending` now so
+                    // the `PENDING == 0` early return stays intact while over budget (`retry_pending_remaps`
+                    // re-marks `pending` and re-queues `pending_res` once tiles are mapped again).
+                    if e.pending {
+                        e.pending = false;
+                        PENDING.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if measure_selection {
+                    visited += 1;
+                }
+                let mut again = texture_upload::Change::None;
+                if !waiting.is_empty() && waiting.contains(&res) && e.cpu_backed && !e.gpu_written {
+                    let (queue, waited) = target.on(e.device);
+                    match texture_upload::take_again(&e.known, queue, waited) {
+                        texture_upload::Again::Now(c) => again = c,
+                        texture_upload::Again::NotYet => later.push(res),
+                        texture_upload::Again::Nothing => {}
+                    }
+                }
+                if measure_selection && e.cpu_backed && !e.pending && !e.gpu_written {
+                    dirty_tests += 1;
+                }
+                // (a GPU-owned texture is never uploaded: `texture_needs_upload`)
+                let wanted = texture_needs_upload(
+                    e.cpu_backed,
+                    e.pending || again != texture_upload::Change::None,
+                    e.gpu_written,
+                    || {
+                        let i = dirty.partition_point(|&p| p + page as usize <= e.src);
+                        dirty.get(i).is_some_and(|&p| p < e.src + e.tex.size() as usize)
+                    },
+                );
+                if !wanted {
+                    continue;
+                }
+                if measure_selection {
+                    matches += 1;
+                }
+                let whole = e.pending;
                 if e.pending {
                     e.pending = false;
                     PENDING.fetch_sub(1, Ordering::Relaxed);
                 }
-                continue;
-            }
-            if measure_selection {
-                visited += 1;
-            }
-            let mut again = texture_upload::Change::None;
-            if waiting.contains(&res) && e.cpu_backed && !e.gpu_written {
-                let (queue, waited) = target.on(e.device);
-                match texture_upload::take_again(&e.known, queue, waited) {
-                    texture_upload::Again::Now(c) => again = c,
-                    texture_upload::Again::NotYet => drop(later.insert(res)),
-                    texture_upload::Again::Nothing => {}
+                let p = res as *mut c_void;
+                // (its pages resolved once, for all reads of this upload)
+                let pages = if e.paged { super::super::texture_cost::within(super::super::texture_cost::Part::Pages, || page_map(e.va, e.tex.size() as usize, true)) } else { None };
+                if let Some(r) = ID3D12Resource::from_raw_borrowed(&p) {
+                    let is_fallback = !e.placed && e.committed_reason.fallback_log_slot().is_some();
+                    let due_device = e.device;
+                    let due_src = e.src;
+                    let due_tex = Arc::clone(&e.tex);
+                    let due_states = e.states.clone();
+                    let due_known = Arc::clone(&e.known);
+                    let due_target = e.target;
+                    let due_generation = e.generation;
+                    let fallback_upload_diag = is_fallback.then(|| {
+                        !t.fallback_uploads.get(&res).is_some_and(|st| st.generation == due_generation && st.uploaded_nonzero)
+                    });
+                    todo.push(Due {
+                        res: r.clone(),
+                        device: due_device,
+                        src: due_src,
+                        tex: due_tex,
+                        states: due_states,
+                        known: due_known,
+                        whole,
+                        again,
+                        target: due_target,
+                        pages,
+                        generation: due_generation,
+                        fallback_upload_diag,
+                    });
+                    if measure_selection {
+                        retained += 1;
+                    }
                 }
             }
-            if measure_selection && e.cpu_backed && !e.pending && !e.gpu_written {
-                dirty_tests += 1;
+            names.clear();
+            if names.capacity() > 65536 {
+                names.shrink_to(4096);
             }
-            // (a GPU-owned texture is never uploaded: `texture_needs_upload`)
-            let wanted = texture_needs_upload(
-                e.cpu_backed,
-                e.pending || again != texture_upload::Change::None,
-                e.gpu_written,
-                || {
-                    let i = dirty.partition_point(|&p| p + page as usize <= e.src);
-                    dirty.get(i).is_some_and(|&p| p < e.src + e.tex.size() as usize)
-                },
-            );
-            if !wanted {
-                continue;
-            }
-            if measure_selection {
-                matches += 1;
-            }
-            let whole = e.pending;
-            if e.pending {
-                e.pending = false;
-                PENDING.fetch_sub(1, Ordering::Relaxed);
-            }
-            let p = res as *mut c_void;
-            // (its pages resolved once, for all reads of this upload)
-            let pages = if e.paged { super::super::texture_cost::within(super::super::texture_cost::Part::Pages, || page_map(e.va, e.tex.size() as usize, true)) } else { None };
-            if let Some(r) = ID3D12Resource::from_raw_borrowed(&p) {
-                let is_fallback = !e.placed && e.committed_reason.fallback_log_slot().is_some();
-                let due_device = e.device;
-                let due_src = e.src;
-                let due_tex = Arc::clone(&e.tex);
-                let due_states = e.states.clone();
-                let due_known = Arc::clone(&e.known);
-                let due_target = e.target;
-                let due_generation = e.generation;
-                let fallback_upload_diag = is_fallback.then(|| {
-                    !t.fallback_uploads.get(&res).is_some_and(|st| st.generation == due_generation && st.uploaded_nonzero)
-                });
-                todo.push(Due {
-                    res: r.clone(),
-                    device: due_device,
-                    src: due_src,
-                    tex: due_tex,
-                    states: due_states,
-                    known: due_known,
-                    whole,
-                    again,
-                    target: due_target,
-                    pages,
-                    generation: due_generation,
-                    fallback_upload_diag,
-                });
-                if measure_selection {
-                    retained += 1;
-                }
-            }
+        });
+        if !later.is_empty() {
+            AGAIN.lock().unwrap().extend(later);
         }
-        AGAIN.lock().unwrap().extend(later);
         drop(t);
         let finished_at = locked_at.map(|_| std::time::Instant::now());
         let measurement = wait_started.zip(locked_at).zip(finished_at).map(|((started, locked), finished)| {

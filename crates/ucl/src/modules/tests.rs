@@ -173,3 +173,53 @@ fn same_base_unregister_waits_for_registration_publication() {
     assert!(find_mapped_by_base(base).is_none());
     assert_eq!(image_base_for_addr(base + 0x100), None);
 }
+
+#[test]
+fn range_table_primary_and_recent_fast_paths_invalidate_on_unload_and_reregister() {
+    let t = RangeTable::new();
+    assert_eq!(t.primary_idx.load(Ordering::Relaxed), usize::MAX);
+    assert_eq!(t.recent_idx.load(Ordering::Relaxed), usize::MAX);
+
+    let b0 = 0x1_4000_0000usize;
+    let b1 = 0x1_5000_0000usize;
+    let b2 = 0x1_6000_0000usize;
+    assert!(!t.insert(b0, 0x10_0000));
+    assert!(!t.insert(b1, 0x20_0000));
+    assert!(!t.insert(b2, 0x30_0000));
+    assert_eq!(t.primary_idx.load(Ordering::Relaxed), 0);
+    assert_eq!(t.recent_idx.load(Ordering::Relaxed), 2);
+
+    // Primary hit and explicit `set_primary` switching to b2.
+    assert_eq!(t.lookup(b0 + 0x1234), Some(b0));
+    t.set_primary(b2);
+    assert_eq!(t.primary_idx.load(Ordering::Relaxed), 2);
+    assert_eq!(t.lookup(b2 + 0x2F_FFFF), Some(b2));
+    assert_eq!(t.lookup(b2 + 0x30_0000), None);
+
+    // Secondary lookup caches b1 in `recent_idx`.
+    assert_eq!(t.lookup(b1 + 0x400), Some(b1));
+    assert_eq!(t.recent_idx.load(Ordering::Relaxed), 1);
+
+    // Unloading primary (`b2`) invalidates primary_idx to a live entry and returns None for `b2`.
+    t.remove(b2);
+    assert_eq!(t.lookup(b2 + 0x100), None);
+    assert_eq!(t.primary_idx.load(Ordering::Relaxed), 0);
+
+    // Unloading cached recent (`b1`) clears recent_idx and returns None for `b1`.
+    t.remove(b1);
+    assert_eq!(t.lookup(b1 + 0x400), None);
+    assert_eq!(t.recent_idx.load(Ordering::Relaxed), usize::MAX);
+
+    // Re-registering `b2` at the same base with a smaller size reflects ONLY the new bounds.
+    assert!(!t.insert(b2, 0x4000));
+    assert_eq!(t.lookup(b2 + 0x3FFF), Some(b2));
+    assert_eq!(t.lookup(b2 + 0x4000), None);
+
+    // Removing all entries resets both fast-path indices to `usize::MAX`.
+    t.remove(b0);
+    t.remove(b2);
+    assert_eq!(t.primary_idx.load(Ordering::Relaxed), usize::MAX);
+    assert_eq!(t.recent_idx.load(Ordering::Relaxed), usize::MAX);
+    assert_eq!(t.lookup(b0 + 0x10), None);
+    assert_eq!(t.lookup(b2 + 0x10), None);
+}

@@ -255,6 +255,7 @@ pub fn wrap_vulkan_proc(name: &str, real: usize) -> usize {
 /// the frame; S_OK always (a console present does not fail for the title).
 pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, planes: *const u8, _params: *const u8) -> i32 {
     crate::hle::thread_priority::boost_title_record_thread();
+    super::barrier_stats::note_present_thread();
     let present_span = super::barrier_stats::begin_present_span();
     // (`UCL_LOOK_STATS=2`: a frame's time on the thread that submits, added up)
     let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::Present));
