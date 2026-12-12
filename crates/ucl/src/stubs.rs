@@ -35,7 +35,9 @@ pub type StubHook = fn(&StubInfo, usize);
 
 static ALL: Mutex<Vec<&'static StubInfo>> = Mutex::new(Vec::new());
 static ARENA: Mutex<(usize, usize)> = Mutex::new((0, 0)); // (next, end)
+static ALLOCATED_CODE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static BY_KEY: OnceLock<Mutex<HashMap<String, (usize, &'static StubInfo)>>> = OnceLock::new();
+static GUARD_INFOS: OnceLock<Mutex<HashMap<(String, String, u64), &'static StubInfo>>> = OnceLock::new();
 
 const ARENA_CHUNK: usize = 64 * 1024;
 
@@ -79,6 +81,21 @@ pub fn new_info(dll: &str, name: &str, ret: u64) -> &'static StubInfo {
     info
 }
 
+/// Create (or reuse) a guard `StubInfo` (not backed by a stub thunk) for `(dll, name, ret)`.
+/// Used by D3D12.X slot guards so distinct classes sharing an interface/slot do not
+/// leak duplicate `StubInfo` entries or guard thunks.
+pub fn guard_info(dll: &str, name: &str, ret: u64) -> &'static StubInfo {
+    let key = (dll.to_ascii_lowercase(), name.to_owned(), ret);
+    let map = GUARD_INFOS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap();
+    if let Some(&info) = g.get(&key) {
+        return info;
+    }
+    let info = new_info(dll, name, ret);
+    g.insert(key, info);
+    info
+}
+
 /// Allocate `size` bytes of executable memory for generated thunks.
 pub fn alloc_code(size: usize) -> *mut u8 {
     use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE};
@@ -93,7 +110,13 @@ pub fn alloc_code(size: usize) -> *mut u8 {
     }
     let p = a.0;
     a.0 += size;
+    ALLOCATED_CODE_BYTES.fetch_add(size, Ordering::Relaxed);
     p as *mut u8
+}
+
+#[cfg(test)]
+pub fn allocated_code_bytes() -> usize {
+    ALLOCATED_CODE_BYTES.load(Ordering::Relaxed)
 }
 
 /// Allocate executable memory for `code`, append 4-byte-aligned x64 `UNWIND_INFO` and

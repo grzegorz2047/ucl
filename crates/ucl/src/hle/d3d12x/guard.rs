@@ -17,6 +17,9 @@
 //! stub: xor eax,eax ; ret
 //! ```
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use crate::stubs::{self, StubInfo};
 
 unsafe extern "system" fn classify(caller: usize, info: *const StubInfo) -> usize {
@@ -29,7 +32,10 @@ unsafe extern "system" fn classify(caller: usize, info: *const StubInfo) -> usiz
 }
 
 pub fn make_guard(original: usize, info: &'static StubInfo) -> usize {
-    thunk(Tail::GuardOr(original), info as *const StubInfo as u64, classify as usize)
+    static CACHE: LazyLock<Mutex<HashMap<(usize, usize), usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = (original, info as *const StubInfo as usize);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *g.entry(key).or_insert_with(|| thunk(Tail::GuardOr(original), key.1 as u64, classify as usize))
 }
 
 unsafe extern "system" fn pick(caller: usize, targets: *const [usize; 2]) -> usize {
@@ -43,7 +49,11 @@ unsafe extern "system" fn pick(caller: usize, targets: *const [usize; 2]) -> usi
 /// A slot whose console method differs from the PC one: calls from a game image go to
 /// `console`, everything else (the runtime) to `pc`.
 pub fn make_split(console: usize, pc: usize) -> usize {
-    thunk(Tail::JumpToResult, Box::leak(Box::new([console, pc])) as *const [usize; 2] as u64, pick as usize)
+    static CACHE: LazyLock<Mutex<HashMap<(usize, usize), usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *g.entry((console, pc)).or_insert_with(|| {
+        thunk(Tail::JumpToResult, Box::leak(Box::new([console, pc])) as *const [usize; 2] as u64, pick as usize)
+    })
 }
 
 /// The targets of a slot whose console method depends on the title's runtime layout.
@@ -72,7 +82,13 @@ unsafe extern "system" fn pick_layout(caller: usize, t: *const LayoutTargets) ->
 /// call (the layout is found out while the title runs), the argument registers untouched
 /// (floating-point ones too).
 pub fn make_layout_split(t: LayoutTargets) -> usize {
-    thunk(Tail::JumpToResult, Box::leak(Box::new(t)) as *const LayoutTargets as u64, pick_layout as usize)
+    static CACHE: LazyLock<Mutex<HashMap<(usize, usize, usize, usize), usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = (t.older, t.newer, t.pc, t.newer_layout as *const std::sync::atomic::AtomicBool as usize);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *g.entry(key).or_insert_with(|| {
+        thunk(Tail::JumpToResult, Box::leak(Box::new(t)) as *const LayoutTargets as u64, pick_layout as usize)
+    })
 }
 
 enum Tail {
@@ -213,7 +229,10 @@ pub fn make_call_tracer(original: usize, name: String) -> usize {
 /// floating-point ones and the stack) as the caller passed it; `before` returns 0. `frame`: the
 /// saved r9, r8, rdx, rcx at +0x68, +0x70, +0x78, +0x80.
 pub fn make_before(original: usize, data: u64, before: unsafe extern "system" fn(usize, u64, *const u64) -> usize) -> usize {
-    thunk(Tail::GuardOr(original), data, before as usize)
+    static CACHE: LazyLock<Mutex<HashMap<(usize, u64, usize), usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let before_addr = before as usize;
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *g.entry((original, data, before_addr)).or_insert_with(|| thunk(Tail::GuardOr(original), data, before_addr))
 }
 
 /// Thunk: `decide(return address, data)` with all argument registers preserved, then `tail`.

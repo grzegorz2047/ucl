@@ -166,7 +166,7 @@ fn own_work_execute_command_lists_bypasses_note_execute_and_drain() {
     impl Drop for ClassCleanup {
         fn drop(&mut self) {
             let mut exts = Vec::new();
-            CLASSES.lock().unwrap().retain(|c| {
+            CLASSES.write().unwrap_or_else(|e| e.into_inner()).retain(|c| {
                 if c.orig == self.0 {
                     exts.push(c.ext);
                     false
@@ -174,11 +174,9 @@ fn own_work_execute_command_lists_bypasses_note_execute_and_drain() {
                     true
                 }
             });
-            if let Some(set) = EXTS.lock().unwrap().as_mut() {
-                for e in exts {
-                    set.remove(&e);
-                }
-            };
+            for e in exts {
+                EXTS.remove(e);
+            }
         }
     }
     let _cleanup = ClassCleanup(orig);

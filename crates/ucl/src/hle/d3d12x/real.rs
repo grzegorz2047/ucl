@@ -20,8 +20,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use serde::Serialize;
 use windows::core::{Interface, PCSTR};
@@ -228,7 +228,7 @@ pub(crate) use uma_windows::console_buffer_ranges;
 
 pub fn stats() -> D3d12Stats {
     let classes = CLASSES
-        .lock()
+        .read()
         .map(|g| {
             g.iter()
                 .map(|c| ClassStat { interface: c.iface.name.to_string(), public_methods: c.public, internal_slots: c.scanned - c.public })
@@ -549,6 +549,20 @@ pub unsafe fn create_device(riid: *const c_void, ppv: *mut *mut c_void) -> HRESU
 
 struct Class {
     orig: usize,
+    /// True when `orig` resides inside a loaded PE image (`module_of(orig) != 0`), so matching by
+    /// `(orig, kind)` address alone is immutable and ABA-safe. Non-module (per-instance/heap)
+    /// vtables must match by slot contents so freed/reused or mutated addresses are never aliased.
+    orig_in_module: bool,
+    /// Loaded module base (`HMODULE`) of `*orig` (slot 0), or `0` if slot 0 is outside loaded modules.
+    slot0_module: usize,
+    /// Contiguous `[base, end)` PE image span for `slot0_module`, or `None` to fall back to `module_of`.
+    slot0_span: Option<(usize, usize)>,
+    /// True when the original scan walked all `0..scanned` slots inside `slot0_module` and stopped at
+    /// a non-`slot0_module` boundary word at `orig[scanned]` (below `public + MAX_SCAN`).
+    scan_at_boundary: bool,
+    /// Immutable static snapshot of the `scanned` original vtable entries (`&[]` for synthetic
+    /// test-only classes inserted outside `class_for`, which never participate in content dedup).
+    orig_slots: &'static [usize],
     kind: Kind,
     ext: usize,
     iface: &'static Iface,
@@ -556,92 +570,233 @@ struct Class {
     scanned: usize,
 }
 
-const EXT_FAST_CAP: usize = 64;
+#[cfg(test)]
+impl Class {
+    fn synthetic(orig: usize, kind: Kind, ext: usize, iface: &'static Iface) -> Self {
+        Self {
+            orig,
+            orig_in_module: false,
+            slot0_module: 0,
+            slot0_span: None,
+            scan_at_boundary: false,
+            orig_slots: &[],
+            kind,
+            ext,
+            iface,
+            public: iface.methods.len(),
+            scanned: iface.methods.len(),
+        }
+    }
+}
 
-/// Extended vtable registry with a lock-free atomic fast mirror.
+const EXT_INITIAL_CAP: usize = 256;
+const EXT_TOMBSTONE: usize = usize::MAX;
+
+#[inline]
+fn hash_vtable(v: usize) -> usize {
+    let mut x = v as u64;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x as usize
+}
+
+struct ExtBucketTable {
+    mask: usize,
+    slots: Box<[AtomicUsize]>,
+}
+
+impl ExtBucketTable {
+    fn new(cap: usize) -> *mut Self {
+        debug_assert!(cap.is_power_of_two() && cap >= EXT_INITIAL_CAP);
+        let slots = (0..cap).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        Box::into_raw(Box::new(Self { mask: cap - 1, slots }))
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        self.mask + 1
+    }
+}
+
+struct OwnedBucketTable(*mut ExtBucketTable);
+// SAFETY: `OwnedBucketTable` owns the allocation exclusively for deallocation on `ExtTable::drop`,
+// while concurrent lock-free readers only read immutable `mask` and `AtomicUsize` slots.
+unsafe impl Send for OwnedBucketTable {}
+
+struct ExtState {
+    set: Option<HashSet<usize>>,
+    current: *mut ExtBucketTable,
+    live: usize,
+    tombstones: usize,
+    retired: Vec<OwnedBucketTable>,
+}
+
+// SAFETY: `ExtState` is only accessed while holding `ExtTable::write_lock`.
+unsafe impl Send for ExtState {}
+
+/// Lock-free dynamic open-addressed hash set of extended vtable pointers.
 ///
-/// `slow` is the write-side source of truth; every write guard syncs removals (clearing matching
-/// fast slots in place to `0` so live entries never move) and insertions into `fast` before
-/// releasing the mutex. `overflow` is monotonic (`false -> true` only), eliminating any backfill
-/// race against concurrent lock-free readers.
+/// `contains` is unconditionally lock-free (O(1) atomic probe) at any cardinality, with no
+/// fixed-size fast cap and no global mutex fallback. Writers serialize under `write_lock`,
+/// mutating slots in place (`EXT_TOMBSTONE` preserves concurrent probe chains on removal, and
+/// tombstone slots are reused on insert) and publishing a freshly rehashed power-of-two table
+/// via `AtomicPtr::store(..., Ordering::Release)` whenever `live + tombstones` would exceed
+/// 50% load. Retired tables remain live until `Drop` so lock-free readers never observe freed
+/// memory.
 struct ExtTable {
-    slow: Mutex<Option<HashSet<usize>>>,
-    fast: [AtomicUsize; EXT_FAST_CAP],
-    fast_len: AtomicUsize,
-    overflow: AtomicBool,
+    write_lock: Mutex<ExtState>,
+    table: AtomicPtr<ExtBucketTable>,
+    has_max: AtomicBool,
 }
 
-struct ExtGuard<'a> {
-    table: &'a ExtTable,
-    guard: std::sync::MutexGuard<'a, Option<HashSet<usize>>>,
-}
-
-impl std::ops::Deref for ExtGuard<'_> {
-    type Target = Option<HashSet<usize>>;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for ExtGuard<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
-    }
-}
-
-impl Drop for ExtGuard<'_> {
+impl Drop for ExtTable {
     fn drop(&mut self) {
-        self.table.sync_fast_locked(self.guard.as_ref());
+        let state = self.write_lock.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !state.current.is_null() {
+            // SAFETY: `&mut self` guarantees no concurrent readers exist.
+            unsafe { drop(Box::from_raw(state.current)) };
+            state.current = std::ptr::null_mut();
+        }
+        for old in state.retired.drain(..) {
+            // SAFETY: `&mut self` guarantees no concurrent readers exist.
+            unsafe { drop(Box::from_raw(old.0)) };
+        }
     }
 }
 
 impl ExtTable {
     const fn new() -> Self {
         Self {
-            slow: Mutex::new(None),
-            fast: [const { AtomicUsize::new(0) }; EXT_FAST_CAP],
-            fast_len: AtomicUsize::new(0),
-            overflow: AtomicBool::new(false),
+            write_lock: Mutex::new(ExtState {
+                set: None,
+                current: std::ptr::null_mut(),
+                live: 0,
+                tombstones: 0,
+                retired: Vec::new(),
+            }),
+            table: AtomicPtr::new(std::ptr::null_mut()),
+            has_max: AtomicBool::new(false),
         }
     }
 
-    fn lock(&self) -> std::sync::LockResult<ExtGuard<'_>> {
-        match self.slow.lock() {
-            Ok(guard) => Ok(ExtGuard { table: self, guard }),
-            Err(poison) => Err(std::sync::PoisonError::new(ExtGuard {
-                table: self,
-                guard: poison.into_inner(),
-            })),
-        }
-    }
-
-    fn sync_fast_locked(&self, set: Option<&HashSet<usize>>) {
-        let mut len = self.fast_len.load(Ordering::Relaxed).min(EXT_FAST_CAP);
-        for slot in &self.fast[..len] {
-            let cur = slot.load(Ordering::Relaxed);
-            if cur != 0 && !set.is_some_and(|s| s.contains(&cur)) {
-                slot.store(0, Ordering::Release);
-            }
-        }
-        let Some(set) = set else { return };
-        for &v in set {
-            if v == 0 {
-                continue;
-            }
-            if self.fast[..len].iter().any(|slot| slot.load(Ordering::Relaxed) == v) {
-                continue;
-            }
-            if let Some(idx) = self.fast.iter().position(|slot| slot.load(Ordering::Relaxed) == 0) {
-                self.fast[idx].store(v, Ordering::Release);
-                if idx + 1 > len {
-                    len = idx + 1;
-                    self.fast_len.store(len, Ordering::Release);
+    fn rehash_locked(&self, state: &mut ExtState) {
+        let table_items = state
+            .set
+            .as_ref()
+            .map_or(0, |s| s.len() - usize::from(s.contains(&EXT_TOMBSTONE)));
+        let new_cap = table_items
+            .saturating_mul(3)
+            .next_power_of_two()
+            .max(EXT_INITIAL_CAP);
+        let new_ptr = ExtBucketTable::new(new_cap);
+        // SAFETY: `new_ptr` was just allocated exclusively and has not been published yet.
+        let new_buf = unsafe { &*new_ptr };
+        let mask = new_buf.mask;
+        let mut inserted = 0usize;
+        if let Some(set) = state.set.as_ref() {
+            for &v in set {
+                if v == 0 || v == EXT_TOMBSTONE {
+                    continue;
                 }
-            } else {
-                self.overflow.store(true, Ordering::Release);
+                let mut idx = hash_vtable(v) & mask;
+                while new_buf.slots[idx].load(Ordering::Relaxed) != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                new_buf.slots[idx].store(v, Ordering::Relaxed);
+                inserted += 1;
             }
+        }
+        self.table.store(new_ptr, Ordering::Release);
+        if !state.current.is_null() {
+            state.retired.push(OwnedBucketTable(state.current));
+        }
+        state.current = new_ptr;
+        state.live = inserted;
+        state.tombstones = 0;
+    }
+
+    fn insert(&self, v: usize) {
+        if v == 0 {
+            return;
+        }
+        let mut state = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let set = state.set.get_or_insert_with(HashSet::new);
+        if !set.insert(v) {
+            return;
+        }
+        if v == EXT_TOMBSTONE {
+            self.has_max.store(true, Ordering::Release);
+            return;
+        }
+        if state.current.is_null() {
+            self.rehash_locked(&mut state);
+            return;
+        }
+        // SAFETY: `state.current` is non-null and owned by `state` under `write_lock`.
+        let buf = unsafe { &*state.current };
+        let mask = buf.mask;
+        let mut idx = hash_vtable(v) & mask;
+        let mut first_tombstone = None;
+        loop {
+            let cur = buf.slots[idx].load(Ordering::Relaxed);
+            if cur == v {
+                return;
+            }
+            if cur == EXT_TOMBSTONE && first_tombstone.is_none() {
+                first_tombstone = Some(idx);
+            }
+            if cur == 0 {
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        if let Some(tomb) = first_tombstone {
+            buf.slots[tomb].store(v, Ordering::Release);
+            state.live += 1;
+            state.tombstones -= 1;
+        } else if (state.live + state.tombstones + 1) * 2 <= buf.cap() {
+            buf.slots[idx].store(v, Ordering::Release);
+            state.live += 1;
+        } else {
+            self.rehash_locked(&mut state);
+        }
+    }
+
+    fn remove(&self, v: usize) {
+        if v == 0 {
+            return;
+        }
+        let mut state = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(set) = state.set.as_mut() else { return };
+        if !set.remove(&v) {
+            return;
+        }
+        if v == EXT_TOMBSTONE {
+            self.has_max.store(false, Ordering::Release);
+            return;
+        }
+        if state.current.is_null() {
+            return;
+        }
+        // SAFETY: `state.current` is non-null and owned by `state` under `write_lock`.
+        let buf = unsafe { &*state.current };
+        let mask = buf.mask;
+        let mut idx = hash_vtable(v) & mask;
+        loop {
+            let cur = buf.slots[idx].load(Ordering::Relaxed);
+            if cur == v {
+                buf.slots[idx].store(EXT_TOMBSTONE, Ordering::Release);
+                state.live -= 1;
+                state.tombstones += 1;
+                return;
+            }
+            if cur == 0 {
+                return;
+            }
+            idx = (idx + 1) & mask;
         }
     }
 
@@ -650,23 +805,56 @@ impl ExtTable {
         if v == 0 {
             return false;
         }
-        let len = self.fast_len.load(Ordering::Acquire).min(EXT_FAST_CAP);
-        for slot in &self.fast[..len] {
-            if slot.load(Ordering::Acquire) == v {
-                return true;
-            }
+        if v == EXT_TOMBSTONE {
+            return self.has_max.load(Ordering::Acquire);
         }
-        if !self.overflow.load(Ordering::Acquire) {
+        let ptr = self.table.load(Ordering::Acquire);
+        if ptr.is_null() {
             return false;
         }
-        self.slow
+        // SAFETY: Any non-null pointer published to `self.table` stays alive (in `current` or
+        // `retired`) for the entire lifetime of `&self`, and at least half of its slots are `0`
+        // so the probe loop always terminates.
+        let buf = unsafe { &*ptr };
+        let mask = buf.mask;
+        let slots = &buf.slots;
+        let mut idx = hash_vtable(v) & mask;
+        loop {
+            let cur = slots[idx].load(Ordering::Acquire);
+            if cur == v {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.write_lock
             .lock()
-            .map(|g| g.as_ref().is_some_and(|s| s.contains(&v)))
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .set
+            .as_ref()
+            .map_or(0, HashSet::len)
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        let ptr = self.table.load(Ordering::Acquire);
+        if ptr.is_null() {
+            0
+        } else {
+            // SAFETY: Published table remains alive for `&self`.
+            unsafe { (*ptr).cap() }
+        }
     }
 }
 
-static CLASSES: Mutex<Vec<Class>> = Mutex::new(Vec::new());
+static CLASSES: RwLock<Vec<Class>> = RwLock::new(Vec::new());
+static CLASS_BUILD_LOCK: Mutex<()> = Mutex::new(());
 static EXTS: ExtTable = ExtTable::new();
 
 #[cfg(test)]
@@ -677,7 +865,7 @@ pub(super) struct TestCommandListClass {
 #[cfg(test)]
 impl Drop for TestCommandListClass {
     fn drop(&mut self) {
-        CLASSES.lock().unwrap().retain(|c| c.ext != self.ext);
+        CLASSES.write().unwrap_or_else(|e| e.into_inner()).retain(|c| c.ext != self.ext);
     }
 }
 
@@ -686,14 +874,10 @@ impl Drop for TestCommandListClass {
 #[cfg(test)]
 pub(super) fn test_command_list_class(orig: usize, ext: usize) -> TestCommandListClass {
     let iface = layout::find("ID3D12GraphicsCommandList").expect("command-list layout");
-    CLASSES.lock().unwrap().push(Class {
-        orig,
-        kind: Kind::CommandList,
-        ext,
-        iface,
-        public: iface.methods.len(),
-        scanned: iface.methods.len(),
-    });
+    CLASSES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Class::synthetic(orig, Kind::CommandList, ext, iface));
     TestCommandListClass { ext }
 }
 
@@ -705,10 +889,8 @@ pub(super) struct TestDeviceClass {
 #[cfg(test)]
 impl Drop for TestDeviceClass {
     fn drop(&mut self) {
-        CLASSES.lock().unwrap().retain(|c| c.ext != self.ext);
-        if let Some(s) = EXTS.lock().unwrap().as_mut() {
-            s.remove(&self.ext);
-        }
+        CLASSES.write().unwrap_or_else(|e| e.into_inner()).retain(|c| c.ext != self.ext);
+        EXTS.remove(self.ext);
     }
 }
 
@@ -717,15 +899,11 @@ impl Drop for TestDeviceClass {
 #[cfg(test)]
 pub(super) fn test_device_class(orig: usize, ext: usize) -> TestDeviceClass {
     let iface = layout::find("ID3D12Device").expect("device layout");
-    CLASSES.lock().unwrap().push(Class {
-        orig,
-        kind: Kind::Device,
-        ext,
-        iface,
-        public: iface.methods.len(),
-        scanned: iface.methods.len(),
-    });
-    EXTS.lock().unwrap().get_or_insert_with(HashSet::new).insert(ext);
+    CLASSES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Class::synthetic(orig, Kind::Device, ext, iface));
+    EXTS.insert(ext);
     TestDeviceClass { ext }
 }
 
@@ -916,9 +1094,11 @@ pub(crate) unsafe fn native_fence_completed(fence: &ID3D12Fence) -> u64 {
 
 #[cfg(test)]
 pub(super) fn register_test_queue_vtable(ext: usize, add: bool) {
-    let mut tables = EXTS.lock().unwrap();
-    let tables = tables.get_or_insert_with(HashSet::new);
-    if add { tables.insert(ext); } else { tables.remove(&ext); }
+    if add {
+        EXTS.insert(ext);
+    } else {
+        EXTS.remove(ext);
+    }
 }
 
 pub(super) fn module_of(addr: usize) -> usize {
@@ -930,6 +1110,89 @@ pub(super) fn module_of(addr: usize) -> usize {
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut h);
     }
     h as usize
+}
+
+/// Contiguous `[base, base + SizeOfImage)` range of a loaded PE64 module (`HMODULE`), or `None`
+/// when `base` is null, overflows, or its PE64 headers cannot be validated.
+unsafe fn module_span(base: usize) -> Option<(usize, usize)> {
+    if base == 0 || !crate::gpu::shader::readable(base, 0x40) {
+        return None;
+    }
+    if std::ptr::read_unaligned(base as *const u16) != 0x5A4D {
+        return None;
+    }
+    let lfanew = std::ptr::read_unaligned((base + 0x3C) as *const u32) as usize;
+    if !(0x40..0x10000).contains(&lfanew) {
+        return None;
+    }
+    let nt = base.checked_add(lfanew)?;
+    if !crate::gpu::shader::readable(nt, 0x54) {
+        return None;
+    }
+    if std::ptr::read_unaligned(nt as *const u32) != 0x0000_4550
+        || std::ptr::read_unaligned((nt + 0x18) as *const u16) != 0x020B
+    {
+        return None;
+    }
+    let size = std::ptr::read_unaligned((nt + 0x50) as *const u32) as usize;
+    if !(0x1000..=0x8000_0000).contains(&size) {
+        return None;
+    }
+    let end = base.checked_add(size)?;
+    Some((base, end))
+}
+
+#[inline]
+fn in_slot0_module(addr: usize, slot0_module: usize, slot0_span: Option<(usize, usize)>) -> bool {
+    if slot0_module == 0 {
+        return false;
+    }
+    let raw = super::gpu_history::runtimes_own(addr);
+    if let Some((base, end)) = slot0_span {
+        raw >= base && raw < end
+    } else {
+        module_of(raw) == slot0_module
+    }
+}
+
+/// Return true if canonical class `c` matches incoming native vtable `orig` for `(kind, iface)`.
+unsafe fn class_matches_orig(c: &Class, orig: usize, kind: Kind, iface: &'static Iface) -> bool {
+    if c.kind != kind {
+        return false;
+    }
+    if c.orig_in_module && c.orig == orig {
+        return true;
+    }
+    if !std::ptr::eq(c.iface, iface) || c.orig_slots.is_empty() {
+        return false;
+    }
+    let word = std::mem::size_of::<usize>();
+    let Some(bytes) = c.orig_slots.len().checked_mul(word) else {
+        return false;
+    };
+    if !crate::gpu::shader::readable(orig, bytes) {
+        return false;
+    }
+    let ot = orig as *const usize;
+    for (i, &expected) in c.orig_slots.iter().enumerate() {
+        if std::ptr::read_unaligned(ot.add(i)) != expected {
+            return false;
+        }
+    }
+    if c.scan_at_boundary {
+        if let Some(boundary_addr) = orig.checked_add(bytes) {
+            if crate::gpu::shader::readable(boundary_addr, word)
+                && in_slot0_module(
+                    std::ptr::read_unaligned(boundary_addr as *const usize),
+                    c.slot0_module,
+                    c.slot0_span,
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether `obj` is an object UCL adopted (its vtable is one of UCL's).
@@ -982,14 +1245,12 @@ fn is_ext(v: usize) -> bool {
 
 #[cfg(test)]
 pub(super) fn register_test_ext_vtable(ext: usize) {
-    EXTS.lock().unwrap().get_or_insert_with(HashSet::new).insert(ext);
+    EXTS.insert(ext);
 }
 
 #[cfg(test)]
 pub(super) fn unregister_test_ext_vtable(ext: usize) {
-    if let Some(s) = EXTS.lock().unwrap().as_mut() {
-        s.remove(&ext);
-    }
+    EXTS.remove(ext);
 }
 
 #[cfg(test)]
@@ -1003,7 +1264,7 @@ pub(super) unsafe fn dev_create_descriptor_heap_x_for_test(
 }
 
 fn kind_of(ext: usize) -> Option<Kind> {
-    CLASSES.lock().unwrap().iter().find(|c| c.ext == ext).map(|c| c.kind)
+    CLASSES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.ext == ext).map(|c| c.kind)
 }
 
 /// If a native D3D12 method (such as `Close` or `Reset` on Agility SDK 1.620+, or copy-list
@@ -1132,18 +1393,72 @@ pub(super) unsafe fn interface_of(obj: *mut c_void, kind: Kind) -> &'static Ifac
 }
 
 unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
-    if let Some(c) = CLASSES.lock().unwrap().iter().find(|c| c.orig == orig && c.kind == kind) {
-        return c.ext;
+    // Fast path for static PE-backed vtables: exact `(orig, kind)` match without COM calls.
+    {
+        let classes = CLASSES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = classes.iter().find(|c| c.kind == kind && c.orig_in_module && c.orig == orig) {
+            return c.ext;
+        }
+    }
+    // Content-dedup path: resolve `iface` once so `this`-inspecting `QueryInterface` objects
+    // sharing identical slot addresses can never alias different derived interfaces.
+    let iface = interface_of(obj, kind);
+    {
+        let classes = CLASSES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = classes.iter().find(|c| class_matches_orig(c, orig, kind, iface)) {
+            return c.ext;
+        }
     }
     let ot = orig as *const usize;
-    let iface = interface_of(obj, kind);
     let public = iface.methods.len();
-    let m0 = module_of(*ot);
-    let mut scanned = 0;
-    while scanned < public + MAX_SCAN && module_of(super::gpu_history::runtimes_own(*ot.add(scanned))) == m0 {
-        scanned += 1;
+    let word = std::mem::size_of::<usize>();
+    let raw0 = super::gpu_history::runtimes_own(std::ptr::read_unaligned(ot));
+    let m0 = module_of(raw0);
+    let slot0_span = module_span(m0).filter(|&(base, end)| raw0 >= base && raw0 < end);
+    let mut raw_scanned = 0;
+    if m0 != 0 {
+        while raw_scanned < public + MAX_SCAN {
+            let Some(slot_addr) = orig.checked_add(raw_scanned * word) else {
+                break;
+            };
+            if !crate::gpu::shader::readable(slot_addr, word) {
+                break;
+            }
+            if !in_slot0_module(std::ptr::read_unaligned(slot_addr as *const usize), m0, slot0_span) {
+                break;
+            }
+            raw_scanned += 1;
+        }
     }
-    let scanned = scanned.max(public);
+    let scanned = raw_scanned.max(public);
+    let scan_at_boundary = m0 != 0 && raw_scanned == scanned && scanned < public + MAX_SCAN;
+    let orig_slots_vec: Vec<usize> = (0..scanned).map(|i| std::ptr::read_unaligned(ot.add(i))).collect();
+
+    let _build = CLASS_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let classes = CLASSES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = classes.iter().find(|c| {
+            c.kind == kind
+                && std::ptr::eq(c.iface, iface)
+                && c.scanned == scanned
+                && c.orig_slots == orig_slots_vec.as_slice()
+        }) {
+            return c.ext;
+        }
+    }
+
+    let orig_in_module = module_of(orig) != 0;
+    // Persist an immutable snapshot `[orig[0..scanned], 0]` once per unique canonical class.
+    // Non-module (per-instance/heap) vtables store this snapshot in `ext[-1]` rather than the first
+    // instance's ephemeral heap buffer so `orig_fn` stays safe even after that instance is freed or
+    // mutated; the trailing `0` sentinel terminates `readopt` scanning cleanly at `scanned`.
+    let mut snap = Vec::with_capacity(scanned + 1);
+    snap.extend_from_slice(&orig_slots_vec);
+    snap.push(0);
+    let orig_snapshot: &'static [usize] = Box::leak(snap.into_boxed_slice());
+    let orig_slots: &'static [usize] = &orig_snapshot[..scanned];
+    let orig_table_ptr = if orig_in_module { orig } else { orig_snapshot.as_ptr() as usize };
+
     let max_console = console_slots(kind)
         .iter()
         .map(|e| e.0 + 1)
@@ -1152,13 +1467,11 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
         .unwrap_or(0);
     let total = (scanned + EXTRA_SLOTS).max(max_console);
     let mut v: Vec<usize> = Vec::with_capacity(total + 1);
-    v.push(orig);
-    for i in 0..scanned {
-        v.push(*ot.add(i));
-    }
+    v.push(orig_table_ptr);
+    v.extend_from_slice(orig_slots);
     let hook = if kind == Kind::CommandQueue { super::present::on_queue_console_method as usize } else { 0 };
     for i in public..scanned {
-        let info = stubs::new_info(DLL, &format!("{}::#{i} (not on PC)", iface.name), 0);
+        let info = stubs::guard_info(DLL, &format!("{}::#{i} (not on PC)", iface.name), 0);
         info.hook.store(hook, Ordering::Release);
         v[1 + i] = super::guard::make_guard(v[1 + i], info);
     }
@@ -1180,7 +1493,7 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
         if x < public {
             v[1 + x] = super::guard::make_split(pc[1 + p], pc[1 + x]);
         } else if x < scanned {
-            v[1 + x] = super::guard::make_split(pc[1 + p], *ot.add(x));
+            v[1 + x] = super::guard::make_split(pc[1 + p], orig_slots[x]);
         } else if x < total {
             v[1 + x] = pc[1 + p];
         }
@@ -1192,7 +1505,7 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
         } else if slot < scanned {
             // an internal method of the runtime there (e.g. queue #30 = PresentX): the title
             // gets the console method, the runtime keeps its own
-            v[1 + slot] = super::guard::make_split(f, *ot.add(slot));
+            v[1 + slot] = super::guard::make_split(f, orig_slots[slot]);
         } else if slot < total {
             v[1 + slot] = f;
         }
@@ -1214,7 +1527,7 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
             if newer >= total {
                 continue;
             }
-            let pc = if newer < scanned { *ot.add(newer) } else { v[1 + newer] };
+            let pc = if newer < scanned { orig_slots[newer] } else { v[1 + newer] };
             v[1 + newer] = super::guard::make_layout_split(super::guard::LayoutTargets { older: v[1 + newer], newer: f, pc, newer_layout: &QUEUE_SHIFTED });
         }
     }
@@ -1234,14 +1547,27 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
     }
     let leaked: &'static [usize] = Box::leak(v.into_boxed_slice());
     let ext = leaked.as_ptr() as usize + 8;
-    EXTS.lock().unwrap().get_or_insert_with(HashSet::new).insert(ext);
+    EXTS.insert(ext);
+    CLASSES.write().unwrap_or_else(|e| e.into_inner()).push(Class {
+        orig,
+        orig_in_module,
+        slot0_module: m0,
+        slot0_span,
+        scan_at_boundary,
+        orig_slots,
+        kind,
+        ext,
+        iface,
+        public,
+        scanned,
+    });
+    drop(_build);
     crate::xlog_info!(
         "D3D12.X: {} – {public} PC methods, {} internal slots under the guard, +{EXTRA_SLOTS} stubs ({kind:?}, PC vtable {})",
         iface.name,
         scanned - public,
         crate::modules::describe_address(orig)
     );
-    CLASSES.lock().unwrap().push(Class { orig, kind, ext, iface, public, scanned });
     ext
 }
 
@@ -1984,7 +2310,7 @@ fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
 /// Slot of `method` in the class of an adopted object.
 unsafe fn slot_of(this: *mut c_void, method: &str) -> usize {
     let ext = vt(this) as usize;
-    let g = CLASSES.lock().unwrap();
+    let g = CLASSES.read().unwrap_or_else(|e| e.into_inner());
     let c = g.iter().find(|c| c.ext == ext).expect("adopted class");
     layout::slot(c.iface, method).expect("method in layout")
 }
@@ -1992,7 +2318,7 @@ unsafe fn slot_of(this: *mut c_void, method: &str) -> usize {
 /// Non-panicking check for whether an adopted object's interface exposes `method`.
 unsafe fn has_slot(this: *mut c_void, method: &str) -> bool {
     let ext = vt(this) as usize;
-    let g = CLASSES.lock().unwrap();
+    let g = CLASSES.read().unwrap_or_else(|e| e.into_inner());
     g.iter()
         .find(|c| c.ext == ext)
         .and_then(|c| layout::slot(c.iface, method))
@@ -4478,54 +4804,745 @@ mod tests {
     }
 
     #[test]
-    fn ext_table_fast_slots_reuse_and_overflow_fallback() {
+    fn ext_table_lockfree_scales_beyond_64_without_mutex_fallback() {
         let table = ExtTable::new();
         assert!(!table.contains(0));
-        assert!(!table.overflow.load(Ordering::Acquire));
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.capacity(), 0);
 
-        // Fill all 64 fast slots without triggering overflow.
-        for i in 1..=EXT_FAST_CAP {
-            let v = 0x1000_0000 + i * 8;
-            table.lock().unwrap().get_or_insert_with(HashSet::new).insert(v);
+        // Insert 512 distinct entries (far beyond the old 64-slot cap and initial 256-slot table)
+        // plus `usize::MAX` (which collides with `EXT_TOMBSTONE` if not special-cased).
+        const COUNT: usize = 512;
+        for i in 1..=COUNT {
+            let v = 0x1000_0000 + i * 0x1810;
+            table.insert(v);
             assert!(table.contains(v));
         }
-        assert_eq!(table.fast_len.load(Ordering::Acquire), EXT_FAST_CAP);
-        assert!(!table.overflow.load(Ordering::Acquire));
+        table.insert(usize::MAX);
+        assert_eq!(table.len(), COUNT + 1);
+        assert!(table.capacity() >= 1024, "expected dynamic growth, cap={}", table.capacity());
 
-        // Removing a slot and inserting a replacement reuses the freed fast slot without overflow.
-        let removed = 0x1000_0000 + 8;
-        let replacement = 0x2000_0008;
-        table.lock().unwrap().as_mut().unwrap().remove(&removed);
-        assert!(!table.contains(removed));
-        table.lock().unwrap().get_or_insert_with(HashSet::new).insert(replacement);
-        assert!(table.contains(replacement));
-        assert!(!table.overflow.load(Ordering::Acquire));
-
-        // Inserting a 65th distinct entry triggers overflow and falls back cleanly to `slow`.
-        let extra1 = 0x3000_0008;
-        let extra2 = 0x3000_0010;
+        // Proof of unconditional lock-free reads: `contains` must succeed for every live entry
+        // (including entries well past #64 and `usize::MAX`) and absent keys EVEN WHILE
+        // `write_lock` is held on the current thread (any mutex fallback would deadlock here).
         {
-            let mut g = table.lock().unwrap();
-            let set = g.get_or_insert_with(HashSet::new);
-            set.insert(extra1);
-            set.insert(extra2);
+            let _held = table.write_lock.lock().unwrap();
+            for i in 1..=COUNT {
+                let v = 0x1000_0000 + i * 0x1810;
+                assert!(table.contains(v), "entry {i} missing under held write_lock");
+            }
+            assert!(table.contains(usize::MAX));
+            assert!(!table.contains(0));
+            assert!(!table.contains(0x9999_9998));
         }
-        assert!(table.overflow.load(Ordering::Acquire));
-        assert!(table.contains(extra1));
-        assert!(table.contains(extra2));
-        assert!(table.contains(replacement));
-        assert!(!table.contains(0x9999_9998));
 
-        // Removing both a fast-resident entry and an overflow entry leaves neither visible.
-        {
-            let mut g = table.lock().unwrap();
-            let set = g.as_mut().unwrap();
-            set.remove(&replacement);
-            set.remove(&extra1);
+        // Removing half the entries leaves tombstones without breaking probe chains for live keys.
+        for i in (1..=COUNT).step_by(2) {
+            table.remove(0x1000_0000 + i * 0x1810);
         }
-        assert!(!table.contains(replacement));
-        assert!(!table.contains(extra1));
-        assert!(table.contains(extra2));
+        table.remove(usize::MAX);
+        assert!(!table.contains(usize::MAX));
+        for i in 1..=COUNT {
+            let v = 0x1000_0000 + i * 0x1810;
+            assert_eq!(table.contains(v), i % 2 == 0, "wrong visibility after remove at i={i}");
+        }
+
+        // Re-inserting removed entries (reusing tombstones) plus 256 fresh entries works cleanly.
+        for i in (1..=COUNT).step_by(2) {
+            table.insert(0x1000_0000 + i * 0x1810);
+        }
+        for i in (COUNT + 1)..=(COUNT + 256) {
+            table.insert(0x1000_0000 + i * 0x1810);
+        }
+        assert_eq!(table.len(), COUNT + 256);
+        for i in 1..=(COUNT + 256) {
+            assert!(table.contains(0x1000_0000 + i * 0x1810));
+        }
+        assert!(!table.contains(0xDEAD_BEE8));
+
+        // Concurrent lock-free readers across multiple dynamic rehashes.
+        let shared = Arc::new(ExtTable::new());
+        let pinned: Vec<usize> = (1..=80).map(|i| 0x4000_0000 + i * 0x100).collect();
+        for &v in &pinned {
+            shared.insert(v);
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|tid| {
+                let shared = Arc::clone(&shared);
+                let pinned = pinned.clone();
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let absent = 0x7FFF_0000 + tid * 0x10;
+                    while !done.load(Ordering::Acquire) {
+                        for &v in &pinned {
+                            assert!(shared.contains(v), "pinned key vanished during concurrent rehash");
+                        }
+                        assert!(!shared.contains(absent), "absent key falsely matched");
+                    }
+                })
+            })
+            .collect();
+        for i in 1..=350usize {
+            let v = 0x5000_0000 + i * 0x1810;
+            shared.insert(v);
+            assert!(shared.contains(v));
+            if i % 3 == 0 {
+                shared.remove(v);
+                assert!(!shared.contains(v));
+            }
+        }
+        done.store(true, Ordering::Release);
+        for h in readers {
+            h.join().unwrap();
+        }
+    }
+
+    struct SyntheticClassCleanup(Vec<usize>);
+    impl Drop for SyntheticClassCleanup {
+        fn drop(&mut self) {
+            CLASSES
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|c| !self.0.contains(&c.ext));
+            for &ext in &self.0 {
+                EXTS.remove(ext);
+            }
+        }
+    }
+
+    fn guid_eq(a: &GUID, b: &GUID) -> bool {
+        (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+    }
+
+    #[test]
+    fn adopt_200_per_instance_0x1810_spaced_identical_vtables_deduplicates_to_one_class() {
+        static CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn qi_dedup(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            let want = pc_iid(Kind::CommandList);
+            if !riid.is_null() && guid_eq(&*riid, &want) {
+                *ppv = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        unsafe extern "system" fn ref_dedup(_this: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn close_dedup(_this: *mut c_void) -> HRESULT {
+            CLOSE_CALLS.fetch_add(1, Ordering::Relaxed);
+            S_OK
+        }
+        unsafe extern "system" fn noop_dedup(_this: *mut c_void) {}
+        unsafe extern "system" fn internal_dedup(_this: *mut c_void) -> u64 { 0x1234 }
+
+        let iface = layout::find("ID3D12GraphicsCommandList").expect("CL layout");
+        let public = iface.methods.len();
+        let close_slot = layout::slot(iface, "Close").expect("Close slot");
+        let internal_slots = 4usize;
+        let vtbl_words = public + internal_slots + 1;
+
+        let mut template = vec![noop_dedup as usize; vtbl_words];
+        template[0] = qi_dedup as usize;
+        template[1] = ref_dedup as usize;
+        template[2] = ref_dedup as usize;
+        template[close_slot] = close_dedup as usize;
+        for i in 0..internal_slots {
+            template[public + i] = internal_dedup as usize;
+        }
+        template[public + internal_slots] = 0;
+
+        // Adopt instance #0 from a heap Vec, then corrupt & drop its orig buffer to verify
+        // `ext[-1]` uses the immutable snapshot and never dangles on freed per-instance vtables.
+        let mut orig0 = template.clone();
+        let mut obj0 = orig0.as_ptr() as usize;
+        let obj0_ptr = &mut obj0 as *mut usize as *mut c_void;
+        unsafe { adopt(obj0_ptr, Kind::CommandList) };
+        let ext0 = obj0;
+        let _cleanup = SyntheticClassCleanup(vec![ext0]);
+
+        assert!(is_ext(ext0), "first per-instance CL vtable must be registered in EXTS");
+        orig0.fill(0xDEAD_BEEF_DEAD_BEEFusize);
+        drop(orig0);
+
+        // Allocate 199 more distinct per-instance vtables spaced by 0x1810 bytes.
+        const STRIDE_BYTES: usize = 0x1810;
+        const STRIDE_WORDS: usize = STRIDE_BYTES / std::mem::size_of::<usize>();
+        assert_eq!(STRIDE_WORDS * std::mem::size_of::<usize>(), STRIDE_BYTES);
+        assert!(STRIDE_WORDS >= vtbl_words);
+        const EXTRA: usize = 199;
+        let mut slab = vec![0usize; EXTRA * STRIDE_WORDS];
+        let mut orig_addrs = Vec::with_capacity(EXTRA);
+        let mut objs = vec![0usize; EXTRA];
+        for i in 0..EXTRA {
+            let base = i * STRIDE_WORDS;
+            slab[base..base + vtbl_words].copy_from_slice(&template);
+            let addr = unsafe { slab.as_ptr().add(base) } as usize;
+            if i > 0 {
+                assert_eq!(addr - orig_addrs[i - 1], STRIDE_BYTES);
+            }
+            orig_addrs.push(addr);
+            objs[i] = addr;
+        }
+
+        for obj in &mut objs {
+            let ptr = obj as *mut usize as *mut c_void;
+            unsafe { adopt(ptr, Kind::CommandList) };
+            assert_eq!(*obj, ext0, "identical 0x1810-spaced per-instance vtable must reuse canonical ext");
+        }
+
+        // Only 1 canonical Class exists for all 200 distinct orig addresses.
+        {
+            let classes = CLASSES.read().unwrap();
+            assert_eq!(classes.iter().filter(|c| c.ext == ext0).count(), 1);
+            assert_eq!(classes.iter().filter(|c| orig_addrs.contains(&c.orig)).count(), 0);
+        }
+        assert!(is_ext(ext0));
+
+        // Verify `orig_fn` on the 200th instance still dispatches to `close_dedup` even though
+        // instance #0's orig buffer was overwritten with 0xDEAD_BEEF and freed.
+        let before = CLOSE_CALLS.load(Ordering::Relaxed);
+        unsafe {
+            let last_ptr = &mut objs[EXTRA - 1] as *mut usize as *mut c_void;
+            let orig_close = orig_fn(last_ptr, close_slot);
+            assert_eq!(orig_close, close_dedup as usize);
+            let f: unsafe extern "system" fn(*mut c_void) -> HRESULT = std::mem::transmute(orig_close);
+            assert_eq!(f(last_ptr), S_OK);
+        }
+        assert_eq!(CLOSE_CALLS.load(Ordering::Relaxed), before + 1);
+
+        // Guard thunk & StubInfo caching: repeat calls with identical inputs reuse the same
+        // thunk/info without allocating additional RWX code.
+        let ginfo1 = stubs::guard_info("unit_dedup.dll", "IClDedup::#99", 0);
+        let ginfo2 = stubs::guard_info("UNIT_DEDUP.dll", "IClDedup::#99", 0);
+        assert!(std::ptr::eq(ginfo1, ginfo2));
+        let g1 = super::super::guard::make_guard(internal_dedup as usize, ginfo1);
+        let g2 = super::super::guard::make_guard(internal_dedup as usize, ginfo2);
+        assert_eq!(g1, g2);
+        let s1 = super::super::guard::make_split(close_dedup as usize, noop_dedup as usize);
+        let s2 = super::super::guard::make_split(close_dedup as usize, noop_dedup as usize);
+        assert_eq!(s1, s2);
+        let s3 = super::super::guard::make_split(noop_dedup as usize, close_dedup as usize);
+        assert_ne!(s1, s3);
+        let ls1 = super::super::guard::make_layout_split(super::super::guard::LayoutTargets {
+            older: close_dedup as usize,
+            newer: noop_dedup as usize,
+            pc: internal_dedup as usize,
+            newer_layout: &QUEUE_SHIFTED,
+        });
+        let ls2 = super::super::guard::make_layout_split(super::super::guard::LayoutTargets {
+            older: close_dedup as usize,
+            newer: noop_dedup as usize,
+            pc: internal_dedup as usize,
+            newer_layout: &QUEUE_SHIFTED,
+        });
+        assert_eq!(ls1, ls2);
+        let _ = stubs::allocated_code_bytes();
+    }
+
+    #[test]
+    fn adopt_distinct_vtable_contents_dispatches_each_original_and_handles_inplace_swap() {
+        unsafe extern "system" fn qi_diff(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            let want = pc_iid(Kind::CommandList);
+            if !riid.is_null() && guid_eq(&*riid, &want) {
+                *ppv = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        unsafe extern "system" fn ref_diff(_this: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn noop_diff(_this: *mut c_void) {}
+        unsafe extern "system" fn open_close(_this: *mut c_void) -> HRESULT { 0x101 }
+        unsafe extern "system" fn closed_close(_this: *mut c_void) -> HRESULT { 0x202 }
+        unsafe extern "system" fn internal_a(_this: *mut c_void) -> u64 { 0xAAAA }
+        unsafe extern "system" fn internal_b(_this: *mut c_void) -> u64 { 0xBBBB }
+        unsafe extern "system" fn internal_c(_this: *mut c_void) -> u64 { 0xCCCC }
+
+        let iface = layout::find("ID3D12GraphicsCommandList").expect("CL layout");
+        let public = iface.methods.len();
+        let close_slot = layout::slot(iface, "Close").expect("Close slot");
+        let len = public + 2; // 1 internal slot + trailing 0 sentinel
+
+        let make_vtbl = |close_fn: usize, internal_fn: usize| -> Vec<usize> {
+            let mut v = vec![noop_diff as usize; len];
+            v[0] = qi_diff as usize;
+            v[1] = ref_diff as usize;
+            v[2] = ref_diff as usize;
+            v[close_slot] = close_fn;
+            v[public] = internal_fn;
+            v[public + 1] = 0;
+            v
+        };
+
+        let mut vtbl_open = make_vtbl(open_close as usize, internal_a as usize);
+        let vtbl_closed = make_vtbl(closed_close as usize, internal_b as usize);
+        let vtbl_internal_diff = make_vtbl(open_close as usize, internal_c as usize);
+
+        let mut obj_open = vtbl_open.as_ptr() as usize;
+        let mut obj_closed = vtbl_closed.as_ptr() as usize;
+        let mut obj_internal = vtbl_internal_diff.as_ptr() as usize;
+        let p_open = &mut obj_open as *mut usize as *mut c_void;
+        let p_closed = &mut obj_closed as *mut usize as *mut c_void;
+        let p_internal = &mut obj_internal as *mut usize as *mut c_void;
+
+        unsafe {
+            adopt(p_open, Kind::CommandList);
+            adopt(p_closed, Kind::CommandList);
+            adopt(p_internal, Kind::CommandList);
+        }
+        let (ext_open, ext_closed, ext_internal) = (obj_open, obj_closed, obj_internal);
+        let _cleanup = SyntheticClassCleanup(vec![ext_open, ext_closed, ext_internal]);
+
+        assert_ne!(ext_open, ext_closed, "open vs closed vtables must get distinct ext tables");
+        assert_ne!(
+            ext_open, ext_internal,
+            "vtables differing only at an internal slot must get distinct ext tables"
+        );
+        assert_ne!(ext_closed, ext_internal);
+
+        // Verify `orig_fn` dispatches to each vtable's exact original method, and guarded internal
+        // slots forward non-game calls to each vtable's exact internal method.
+        unsafe {
+            let f_open: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(orig_fn(p_open, close_slot));
+            let f_closed: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(orig_fn(p_closed, close_slot));
+            assert_eq!(f_open(p_open), 0x101);
+            assert_eq!(f_closed(p_closed), 0x202);
+
+            let g_open: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(*(ext_open as *const usize).add(public));
+            let g_internal: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(*(ext_internal as *const usize).add(public));
+            assert_eq!(g_open(p_open), 0xAAAA);
+            assert_eq!(g_internal(p_internal), 0xCCCC);
+
+            // In-place heap vtable mutation + `preserve_vtable`: even when the runtime reuses the
+            // exact same heap vtable address (`vtbl_open`) with new closed-state function pointers,
+            // content-based lookup must re-adopt to `ext_closed` rather than stale `ext_open`.
+            vtbl_open.copy_from_slice(&vtbl_closed);
+            *(p_open as *mut usize) = vtbl_open.as_ptr() as usize;
+            preserve_vtable(p_open, ext_open);
+            assert_eq!(obj_open, ext_closed, "in-place mutated heap vtable must re-match by content");
+            let f_after: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(orig_fn(p_open, close_slot));
+            assert_eq!(f_after(p_open), 0x202);
+        }
+    }
+
+    #[test]
+    fn live_agility_1621_command_lists_adopt_close_reset_release_deduplicate() {
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory6,
+        };
+
+        let agility_ver = match crate::gpu::agility::state() {
+            crate::gpu::agility::State::Loaded { version, .. } => Some(*version),
+            _ => None,
+        };
+        let factory: IDXGIFactory6 = match unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+            Ok(f) => f,
+            Err(_) => return crate::gpu::recomp::runner::skip_test("no DXGI factory"),
+        };
+        let candidates = crate::gpu::adapter::candidates(&factory, &crate::gpu::adapter::Selector::Auto);
+        let crate::gpu::adapter::Device { device, name, .. } =
+            match crate::gpu::adapter::create_device(&factory, &candidates) {
+                Ok(d) => d,
+                Err(_) => return crate::gpu::recomp::runner::skip_test("no GPU"),
+            };
+
+        const N: usize = 32;
+        let close_slot = pc_slot!("ID3D12GraphicsCommandList", "Close");
+        let reset_slot = pc_slot!("ID3D12GraphicsCommandList", "Reset");
+
+        unsafe {
+            let mut allocs: Vec<ID3D12CommandAllocator> = Vec::with_capacity(N);
+            let mut lists: Vec<*mut c_void> = Vec::with_capacity(N);
+            let mut raw_open_origs: Vec<usize> = Vec::with_capacity(N);
+            for _ in 0..N {
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .expect("CreateCommandAllocator");
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .expect("CreateCommandList");
+                let raw = list.into_raw();
+                raw_open_origs.push(*(raw as *const usize));
+                allocs.push(alloc);
+                lists.push(raw);
+            }
+
+            let unique_raw_open: BTreeSet<usize> = raw_open_origs.iter().copied().collect();
+            let first_stride = if raw_open_origs.len() >= 2 {
+                raw_open_origs[1].abs_diff(raw_open_origs[0])
+            } else {
+                0
+            };
+
+            let mut open_exts: BTreeSet<usize> = BTreeSet::new();
+            for &raw in &lists {
+                adopt(raw, Kind::CommandList);
+                let ext = *(raw as *const usize);
+                assert!(is_ext(ext), "adopted open CL vtable must be in EXTS");
+                open_exts.insert(ext);
+            }
+            assert_eq!(
+                open_exts.len(),
+                1,
+                "all {N} live DIRECT open CLs must deduplicate to 1 canonical ext (raw unique={})",
+                unique_raw_open.len()
+            );
+            let ext_open = *open_exts.iter().next().unwrap();
+
+            // Close all 32 through adopted `cl_close` (triggers Agility 1.621 Close vtable swap + preserve_vtable).
+            let mut closed_exts: BTreeSet<usize> = BTreeSet::new();
+            for &raw in &lists {
+                let vt_ptr = *(raw as *const *const usize);
+                let close_fn: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+                    std::mem::transmute(*vt_ptr.add(close_slot));
+                let hr = close_fn(raw);
+                assert!(hr >= 0, "adopted Close failed: {hr:#x}");
+                let ext = *(raw as *const usize);
+                assert!(is_ext(ext), "closed CL must remain adopted via preserve_vtable");
+                closed_exts.insert(ext);
+            }
+            assert_eq!(
+                closed_exts.len(),
+                1,
+                "all {N} live DIRECT closed CLs must deduplicate to 1 canonical ext"
+            );
+            let ext_closed = *closed_exts.iter().next().unwrap();
+
+            // Release list #0 completely (freeing its per-instance vtable) while lists #1..#31 remain live.
+            {
+                let vt_ptr = *(lists[0] as *const *const usize);
+                let rel_fn: RefFn = std::mem::transmute(*vt_ptr.add(2));
+                assert_eq!(rel_fn(lists[0]), 0, "final Release of list 0 must return 0");
+                super::super::title_textures::forget_list_closed(lists[0] as usize);
+            }
+
+            // Reset lists #1..#31 through adopted `cl_reset` and confirm they return to `ext_open`
+            // cleanly even after list #0 was freed, then Close and Release every remaining list.
+            for i in 1..N {
+                allocs[i].Reset().expect("allocator Reset");
+                let raw = lists[i];
+                let vt_ptr = *(raw as *const *const usize);
+                let reset_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT =
+                    std::mem::transmute(*vt_ptr.add(reset_slot));
+                let hr = reset_fn(raw, allocs[i].as_raw(), std::ptr::null_mut());
+                assert!(hr >= 0, "adopted Reset failed on list {i}: {hr:#x}");
+                assert_eq!(
+                    *(raw as *const usize),
+                    ext_open,
+                    "reset CL {i} must re-adopt to canonical ext_open"
+                );
+                let vt_ptr = *(raw as *const *const usize);
+                let close_fn: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+                    std::mem::transmute(*vt_ptr.add(close_slot));
+                assert!(close_fn(raw) >= 0, "second Close failed on list {i}");
+                assert_eq!(*(raw as *const usize), ext_closed);
+                let vt_ptr = *(raw as *const *const usize);
+                let rel_fn: RefFn = std::mem::transmute(*vt_ptr.add(2));
+                assert_eq!(rel_fn(raw), 0, "final Release of list {i} must return 0");
+                super::super::title_textures::forget_list_closed(raw as usize);
+            }
+
+            // Also verify COMPUTE and COPY command lists deduplicate across instances.
+            for list_ty in [D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY] {
+                let mut ty_allocs = Vec::new();
+                let mut ty_lists = Vec::new();
+                let mut ty_open_exts = BTreeSet::new();
+                let mut ty_closed_exts = BTreeSet::new();
+                for _ in 0..4 {
+                    let alloc: ID3D12CommandAllocator = device
+                        .CreateCommandAllocator(list_ty)
+                        .expect("CreateCommandAllocator");
+                    let list: ID3D12GraphicsCommandList = device
+                        .CreateCommandList(0, list_ty, &alloc, None)
+                        .expect("CreateCommandList");
+                    let raw = list.into_raw();
+                    adopt(raw, Kind::CommandList);
+                    ty_open_exts.insert(*(raw as *const usize));
+                    ty_allocs.push(alloc);
+                    ty_lists.push(raw);
+                }
+                assert_eq!(ty_open_exts.len(), 1, "list type {:?} open CLs must deduplicate", list_ty);
+                for &raw in &ty_lists {
+                    let vt_ptr = *(raw as *const *const usize);
+                    let close_fn: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+                        std::mem::transmute(*vt_ptr.add(close_slot));
+                    assert!(close_fn(raw) >= 0);
+                    ty_closed_exts.insert(*(raw as *const usize));
+                }
+                assert_eq!(ty_closed_exts.len(), 1, "list type {:?} closed CLs must deduplicate", list_ty);
+                for &raw in &ty_lists {
+                    let vt_ptr = *(raw as *const *const usize);
+                    let rel_fn: RefFn = std::mem::transmute(*vt_ptr.add(2));
+                    assert_eq!(rel_fn(raw), 0);
+                    super::super::title_textures::forget_list_closed(raw as usize);
+                }
+            }
+
+            let cl_classes = CLASSES
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|c| c.kind == Kind::CommandList && !c.orig_slots.is_empty())
+                .count();
+            eprintln!(
+                "live_agility_1621_cl_dedup: adapter={name:?} agility={agility_ver:?} raw_open_unique={} stride={first_stride:#x} orig0_in_mod={} open_ext={ext_open:#x} closed_ext={ext_closed:#x} cl_classes={cl_classes} exts_len={}",
+                unique_raw_open.len(),
+                module_of(raw_open_origs[0]) != 0,
+                EXTS.len()
+            );
+            assert!(
+                cl_classes <= 12,
+                "expected canonical CommandList classes <= 12, got {cl_classes}"
+            );
+        }
+    }
+
+    #[test]
+    fn class_matches_orig_guards_page_boundary_and_distinguishes_iface() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_NOACCESS, PAGE_READWRITE,
+        };
+
+        struct GuardedPages(*mut c_void);
+        impl Drop for GuardedPages {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+                }
+            }
+        }
+
+        unsafe extern "system" fn qi_page(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            let want = pc_iid(Kind::CommandList);
+            if !riid.is_null() && guid_eq(&*riid, &want) {
+                *ppv = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        unsafe extern "system" fn ref_page(_this: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn noop_page(_this: *mut c_void) {}
+        unsafe extern "system" fn internal_page(_this: *mut c_void) -> u64 { 0x55AA }
+
+        let iface0 = layout::find("ID3D12GraphicsCommandList").expect("CL0 layout");
+        let iface1 = layout::find("ID3D12GraphicsCommandList1").expect("CL1 layout");
+        let public0 = iface0.methods.len();
+        let word = std::mem::size_of::<usize>();
+
+        // Reserve 2 pages and mark page 2 PAGE_NOACCESS so reading past page 1 would AV if unguarded.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!base.is_null(), "VirtualAlloc for page-bounded vtable test failed");
+        let _pages = GuardedPages(base);
+        let mut old_prot = 0u32;
+        let ok = unsafe {
+            VirtualProtect(
+                (base as *const u8).add(0x1000) as *const c_void,
+                0x1000,
+                PAGE_NOACCESS,
+                &mut old_prot,
+            )
+        };
+        assert_ne!(ok, 0, "VirtualProtect(PAGE_NOACCESS) failed");
+
+        // Place a 60-slot vtable right at the end of page 1 so slot 60 sits on PAGE_NOACCESS.
+        let vtbl_bytes = public0 * word;
+        assert!(vtbl_bytes < 0x1000);
+        let page_end_vtbl = (base as usize) + 0x1000 - vtbl_bytes;
+        let mut base_slots = vec![noop_page as usize; public0];
+        base_slots[0] = qi_page as usize;
+        base_slots[1] = ref_page as usize;
+        base_slots[2] = ref_page as usize;
+        unsafe {
+            std::ptr::copy_nonoverlapping(base_slots.as_ptr(), page_end_vtbl as *mut usize, public0);
+        }
+
+        // First register a LONGER (public0 + 4) class whose prefix matches `base_slots`.
+        let mut longer_vtbl = base_slots.clone();
+        longer_vtbl.extend_from_slice(&[internal_page as usize; 4]);
+        longer_vtbl.push(0);
+        let mut obj_longer = longer_vtbl.as_ptr() as usize;
+        let p_longer = &mut obj_longer as *mut usize as *mut c_void;
+        unsafe { adopt(p_longer, Kind::CommandList) };
+        let ext_longer = obj_longer;
+
+        // Adopt the page-bounded 60-slot vtable: `class_matches_orig` against `ext_longer` must
+        // fail closed via `shader::readable` without touching PAGE_NOACCESS, and `class_for`'s
+        // scan loop must also stop cleanly at PAGE_NOACCESS.
+        let mut obj_page1 = page_end_vtbl;
+        let p_page1 = &mut obj_page1 as *mut usize as *mut c_void;
+        unsafe { adopt(p_page1, Kind::CommandList) };
+        let ext_page = obj_page1;
+        assert_ne!(ext_page, ext_longer, "shorter page-bounded vtable must not match longer class");
+
+        // Adopting a second object pointing at the page-bounded vtable must match `ext_page`
+        // (boundary slot at PAGE_NOACCESS is unreadable -> treated as end-of-vtable).
+        let mut obj_page2 = page_end_vtbl;
+        let p_page2 = &mut obj_page2 as *mut usize as *mut c_void;
+        unsafe { adopt(p_page2, Kind::CommandList) };
+        assert_eq!(obj_page2, ext_page, "second page-bounded vtable must deduplicate to ext_page");
+
+        // A readable 61-slot vtable (with slot 60 inside the test module) must NOT match `ext_page`
+        // because `scan_at_boundary` sees the extra module slot.
+        let mut vtbl_61 = base_slots.clone();
+        vtbl_61.push(internal_page as usize);
+        vtbl_61.push(0);
+        let mut obj_61 = vtbl_61.as_ptr() as usize;
+        let p_61 = &mut obj_61 as *mut usize as *mut c_void;
+        unsafe { adopt(p_61, Kind::CommandList) };
+        let ext_61 = obj_61;
+        assert_ne!(ext_61, ext_page, "longer 61-slot vtable must not match 60-slot boundary class");
+        assert_ne!(ext_61, ext_longer);
+
+        // `this`-inspecting QueryInterface: two objects with identical heap vtable contents
+        // exposing different derived interfaces (`CL` vs `CL1`) must NOT alias.
+        #[repr(C)]
+        struct VersionedObj {
+            vtbl: usize,
+            allow_v1: bool,
+        }
+        unsafe extern "system" fn qi_versioned(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = &*(this as *const VersionedObj);
+            let iid0 = layout::parse_guid(layout::find("ID3D12GraphicsCommandList").unwrap().iid);
+            let iid1 = layout::parse_guid(layout::find("ID3D12GraphicsCommandList1").unwrap().iid);
+            if !riid.is_null() && (guid_eq(&*riid, &iid0) || (obj.allow_v1 && guid_eq(&*riid, &iid1))) {
+                *ppv = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        let mut shared_v1_slots = vec![noop_page as usize; iface1.methods.len() + 1];
+        shared_v1_slots[0] = qi_versioned as usize;
+        shared_v1_slots[1] = ref_page as usize;
+        shared_v1_slots[2] = ref_page as usize;
+        shared_v1_slots[iface1.methods.len()] = 0;
+        let vtbl_copy_a = shared_v1_slots.clone();
+        let vtbl_copy_b = shared_v1_slots.clone();
+        let vtbl_copy_c = shared_v1_slots;
+
+        let mut obj_v0 = VersionedObj { vtbl: vtbl_copy_a.as_ptr() as usize, allow_v1: false };
+        let mut obj_v1 = VersionedObj { vtbl: vtbl_copy_b.as_ptr() as usize, allow_v1: true };
+        let mut obj_v1_dup = VersionedObj { vtbl: vtbl_copy_c.as_ptr() as usize, allow_v1: true };
+        let p_v0 = &mut obj_v0 as *mut VersionedObj as *mut c_void;
+        let p_v1 = &mut obj_v1 as *mut VersionedObj as *mut c_void;
+        let p_v1_dup = &mut obj_v1_dup as *mut VersionedObj as *mut c_void;
+
+        unsafe {
+            adopt(p_v0, Kind::CommandList);
+            adopt(p_v1, Kind::CommandList);
+            adopt(p_v1_dup, Kind::CommandList);
+        }
+        let _cleanup = SyntheticClassCleanup(vec![
+            ext_longer,
+            ext_page,
+            ext_61,
+            obj_v0.vtbl,
+            obj_v1.vtbl,
+        ]);
+
+        assert_ne!(
+            obj_v0.vtbl, obj_v1.vtbl,
+            "identical slot contents with different derived interfaces must not alias"
+        );
+        assert_eq!(
+            obj_v1_dup.vtbl, obj_v1.vtbl,
+            "identical slot contents with matching derived interface must deduplicate"
+        );
+        unsafe {
+            assert!(!has_slot(p_v0, "AtomicCopyBufferUINT"));
+            assert!(has_slot(p_v1, "AtomicCopyBufferUINT"));
+        }
+    }
+
+    #[test]
+    fn module_span_validates_live_module_and_rejects_unaligned_invalid_or_overflowing_headers() {
+        unsafe {
+            // Live test executable module must resolve to a valid span covering our code address.
+            let fn_addr = module_span as *const () as usize;
+            let m = module_of(fn_addr);
+            assert_ne!(m, 0);
+            let (base, end) = module_span(m).expect("live PE64 module span");
+            assert_eq!(base, m);
+            assert!(end > base && fn_addr >= base && fn_addr < end);
+            assert_eq!(module_span(0), None);
+
+            // Synthetic PE64 header at a strictly unaligned (odd) base address.
+            let mut buf = vec![0u8; 0x200];
+            let write_pe = |buf: &mut [u8], lfanew: u32, sig: u32, magic: u16, size: u32| -> usize {
+                buf.fill(0);
+                let off = 1usize; // odd address -> unaligned u16/u32 reads
+                buf[off..off + 2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+                buf[off + 0x3C..off + 0x40].copy_from_slice(&lfanew.to_le_bytes());
+                if (lfanew as usize) + 0x54 + off <= buf.len() {
+                    let nt = off + lfanew as usize;
+                    buf[nt..nt + 4].copy_from_slice(&sig.to_le_bytes());
+                    buf[nt + 0x18..nt + 0x1A].copy_from_slice(&magic.to_le_bytes());
+                    buf[nt + 0x50..nt + 0x54].copy_from_slice(&size.to_le_bytes());
+                }
+                buf.as_ptr() as usize + off
+            };
+
+            let b = write_pe(&mut buf, 0x40, 0x0000_4550, 0x020B, 0x4000);
+            assert_eq!(module_span(b), Some((b, b + 0x4000)));
+
+            // Reject lfanew < 0x40 and lfanew >= 0x10000.
+            let b = write_pe(&mut buf, 0x38, 0x0000_4550, 0x020B, 0x4000);
+            assert_eq!(module_span(b), None);
+            let b = write_pe(&mut buf, 0x10000, 0x0000_4550, 0x020B, 0x4000);
+            assert_eq!(module_span(b), None);
+
+            // Reject SizeOfImage < 0x1000 and SizeOfImage > 0x8000_0000.
+            let b = write_pe(&mut buf, 0x40, 0x0000_4550, 0x020B, 0x0800);
+            assert_eq!(module_span(b), None);
+            let b = write_pe(&mut buf, 0x40, 0x0000_4550, 0x020B, 0x8000_1000);
+            assert_eq!(module_span(b), None);
+
+            // Reject bad PE signature and non-PE32+ optional magic.
+            let b = write_pe(&mut buf, 0x40, 0x0000_4551, 0x020B, 0x4000);
+            assert_eq!(module_span(b), None);
+            let b = write_pe(&mut buf, 0x40, 0x0000_4550, 0x010B, 0x4000);
+            assert_eq!(module_span(b), None);
+        }
+    }
+
+    #[test]
+    fn guard_info_keys_by_dll_name_and_ret_without_delimiter_collision() {
+        let a = stubs::guard_info("review_guard_key.dll", "Slot#7", 0);
+        let b = stubs::guard_info("review_guard_key.dll", "Slot#7", 1);
+        let b_upper = stubs::guard_info("REVIEW_GUARD_KEY.DLL", "Slot#7", 1);
+        assert!(!std::ptr::eq(a, b), "distinct ret values must return distinct StubInfo");
+        assert_eq!(a.ret, 0);
+        assert_eq!(b.ret, 1);
+        assert!(std::ptr::eq(b, b_upper), "DLL comparison must remain ASCII case-insensitive");
+
+        let c1 = stubs::guard_info("delim!left", "right", 0);
+        let c2 = stubs::guard_info("delim", "left!right", 0);
+        assert!(!std::ptr::eq(c1, c2), "'!' inside dll or name must not collide");
     }
 }
 

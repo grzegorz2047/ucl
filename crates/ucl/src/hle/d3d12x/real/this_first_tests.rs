@@ -8,7 +8,7 @@ fn a_return_buffer_with_a_stale_vtable_copy_is_not_the_object() {
     let pc = [0usize; 32];
     let ext = [pc.as_ptr() as usize, 0];
     let vtbl = ext.as_ptr() as usize + 8;
-    EXTS.lock().unwrap().get_or_insert_with(HashSet::new).insert(vtbl);
+    EXTS.insert(vtbl);
     let plain = 0x1234_5678usize;
     let p = &plain as *const usize as *mut c_void;
     // an object off the stack (as a real device is), and a stack buffer holding a stale copy
@@ -36,7 +36,5 @@ fn a_return_buffer_with_a_stale_vtable_copy_is_not_the_object() {
         assert!(this_first(b, s) && this_first(s, b));
         drop(Box::from_raw(obj as *mut [usize; 1]));
     }
-    if let Some(g) = EXTS.lock().unwrap().as_mut() {
-        g.remove(&vtbl);
-    };
+    EXTS.remove(vtbl);
 }

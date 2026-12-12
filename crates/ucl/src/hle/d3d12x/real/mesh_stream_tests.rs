@@ -167,20 +167,16 @@ fn finish_two_pass_rejects_null_mesh_out_pointer() {
     }
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            CLASSES.lock().unwrap().retain(|c| c.ext != self.ext);
+            CLASSES.write().unwrap_or_else(|e| e.into_inner()).retain(|c| c.ext != self.ext);
             if let Some(m) = ABI_RS_SAMPLERS.lock().unwrap().as_mut() {
                 for key in &self.keys { m.remove(key); }
             };
         }
     }
-    CLASSES.lock().unwrap().push(Class {
-        orig: pc.as_ptr() as usize,
-        kind: Kind::Device,
-        ext: ext_vtbl,
-        iface,
-        public: iface.methods.len(),
-        scanned: iface.methods.len(),
-    });
+    CLASSES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Class::synthetic(pc.as_ptr() as usize, Kind::Device, ext_vtbl, iface));
     {
         let mut roots = ABI_RS_SAMPLERS.lock().unwrap();
         let roots = roots.get_or_insert_with(HashMap::new);
