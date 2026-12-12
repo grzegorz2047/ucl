@@ -378,8 +378,55 @@ pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wa
     console_to_dxil_in_with(blob, stage, sampler_base, split_wave64, windows, 0)
 }
 
+/// UCL_HEAP_FLAT=wave32 reuses the flat read lowering only for one full
+/// native wave per group. No speculative stores, atomics or graphics stages.
+fn single_wave_windows(windows: u32, wave64: bool, threads: [u32; 3]) -> u32 {
+    let count = threads.into_iter().try_fold(1u32, u32::checked_mul);
+    if !wave64 && count == Some(32) && windows & super::HEAP_WINDOWS != 0 {
+        windows | super::HEAP_FLAT
+    } else {
+        windows
+    }
+}
+
+pub(crate) fn compute_windows_for_blob(blob: &[u8], windows: u32) -> u32 {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if windows & super::HEAP_WINDOWS == 0 || windows & super::HEAP_FLAT != 0
+        || !*ENABLED.get_or_init(|| std::env::var("UCL_HEAP_FLAT").is_ok_and(|s| s.trim() == "wave32"))
+        || !crate::gpu::dxil::kernel::enabled()
+    {
+        return windows;
+    }
+    let Some(sh) = xbox::parse(blob) else { return windows };
+    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)) else { return windows };
+    let Some(Mode::Compute(cs)) = interface(blob, &sh, f) else { return windows };
+    let Some(p) = f.programs.first() else { return windows };
+    let Some(code) = f.data.get(p.offset..p.offset.saturating_add(p.len)) else { return windows };
+    single_wave_windows(windows, super::fssm_wave64(f, code), cs.threads)
+}
+
+#[test]
+fn flat_compute_only_for_one_native_wave_and_distinct_cache_windows() {
+    let heap = 16 | super::HEAP_WINDOWS;
+    let flat = heap | super::HEAP_FLAT;
+    for dims in [[32, 1, 1], [4, 4, 2]] {
+        assert_eq!(single_wave_windows(heap, false, dims), flat);
+        assert_eq!(single_wave_windows(heap, true, dims), heap);
+        assert_eq!(single_wave_windows(4, false, dims), 4);
+    }
+    for dims in [[64, 1, 1], [16, 1, 1], [0, 1, 1], [u32::MAX, 2, 1]] {
+        assert_eq!(single_wave_windows(heap, false, dims), heap);
+    }
+    assert_eq!(windows_for_stage(flat, Stage::Mesh), heap);
+    assert_eq!(windows_for_stage(flat, Stage::Pixel), heap);
+    assert_eq!(windows_for_stage(flat, Stage::Compute), flat);
+    let path = |w| translated::file(std::path::Path::new("tmp"), 9, b"test", Stage::Compute, 0, w, false);
+    assert_ne!(path(heap), path(flat));
+}
+
 fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32, rt32_mask: u8) -> Result<Compiled, String> {
     let windows = windows_for_stage(windows, stage);
+    let windows = if stage == Stage::Compute { compute_windows_for_blob(blob, windows) } else { windows };
     let rt32_mask = if stage == Stage::Pixel { rt32_mask } else { 0 };
     let compile_one = || compile_console_shader(blob, stage, sampler_base, windows, split_wave64, rt32_mask);
     // (the compute shader `UCL_DEBUG_CS_SUB` names: neither the memory nor the disk entry of its
