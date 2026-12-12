@@ -71,8 +71,10 @@ fn main() {
         Ok("gnu") => println!("cargo:rustc-link-arg-bin=ucl=-Wl,--disable-high-entropy-va"),
         _ => {}
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let layout = preparation_layout_id(root);
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
+    );
+    let layout = preparation_layout_id(&root);
     println!("cargo:rustc-env=UCL_PIPELINE_LAYOUT_ID={layout:016x}");
     println!("cargo:rustc-env=UCL_LEGACY_PIPELINE_LAYOUT_ID={LEGACY_PIPELINE_LAYOUT_ID}");
     println!("cargo:rustc-env=UCL_NATIVE_PREPARATION_ID={:016x}", preparation_source_id(layout));
@@ -105,7 +107,7 @@ fn main() {
     sources.sort();
     let mut d = 0xcbf2_9ce4_8422_2325u64;
     for path in &sources {
-        add(&mut d, path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/").as_bytes());
+        add(&mut d, path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/").as_bytes());
         add(&mut d, &[0]);
         add_code(&mut d, &std::fs::read(path).expect("read direct DXIL source"));
         add(&mut d, &[0]);
