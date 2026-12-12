@@ -301,5 +301,6 @@ fn expected_groups_mirrors_scale_args_hlsl() {
     assert_eq!(expected_groups([2, 2, 2], 100, false), 0);
     let hlsl = crate::hle::d3d12x::bind::SCALE_ARGS_HLSL;
     assert!(hlsl.contains("0xFFFFFFFDu"));
-    assert!(hlsl.contains("n = min(raw_n, cap)"));
+    assert!(hlsl.contains("n0 = min(raw_n, cap)"));
+    assert!(hlsl.contains("min(raw_n - start, cap)"));
 }

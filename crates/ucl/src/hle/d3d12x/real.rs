@@ -768,6 +768,7 @@ impl ExtTable {
         }
     }
 
+    #[cfg(test)]
     fn remove(&self, v: usize) {
         if v == 0 {
             return;

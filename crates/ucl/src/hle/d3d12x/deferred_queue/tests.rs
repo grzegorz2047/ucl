@@ -547,6 +547,7 @@ fn signal_under_external_lock_flushes_off_caller_thread_and_unblocks_wait_list_e
             "wait_list_executed must time out while list is still deferred"
         );
 
+        let waits_before = RAW_LIST_WAITS.load(Ordering::Relaxed);
         let barrier = Arc::new(Barrier::new(2));
         let b2 = Arc::clone(&barrier);
         let list_waiter = std::thread::spawn(move || {
@@ -556,6 +557,16 @@ fn signal_under_external_lock_flushes_off_caller_thread_and_unblocks_wait_list_e
         });
 
         barrier.wait();
+        // Wait until `list_waiter` has actually registered inside `wait_list_executed` before
+        // signaling `q0`, so a slow scheduler cannot flush `q1` before `wait_list_executed` enters.
+        let waiter_deadline = Instant::now() + Duration::from_secs(2);
+        while RAW_LIST_WAITS.load(Ordering::Relaxed) == waits_before && Instant::now() < waiter_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            RAW_LIST_WAITS.load(Ordering::Relaxed) > waits_before,
+            "list_waiter must enter wait_list_executed before signal"
+        );
         // Hold BOTH an outer queue_submit lease AND a non-reentrant caller lock across
         // native_queue_signal: flushing runs strictly on `ucl-defer-flush` (never inline on the
         // signaling thread), so `q1` drains even while the caller holds its own locks!
