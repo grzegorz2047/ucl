@@ -679,73 +679,169 @@ fn hot_gap_default_and_override_cover_all_hot_blocks() {
     assert_eq!(hot_gap_for(Some("256")), 256 << 20);
     assert_eq!(hot_gap_for(Some("0")), 0);
 
+    const MB: usize = 1 << 20;
     let base = 0x1_0000_0000usize;
-    let ranges = Arc::new(vec![(base, 512 << 20), (base + (512 << 20), 16 << 20)]);
+    let ranges = Arc::new(vec![(base, 512 * MB), (base + 512 * MB, 16 * MB)]);
     let keep = std::time::Duration::from_millis(1500);
     let t0 = std::time::Instant::now();
     let mut hb = HotBlocks::default();
     // Seed `known` at `t0`, then advance past `keep` so only explicitly hot blocks remain.
     let _ = hot_runs_in(&mut hb, &ranges, t0, keep, hot_gap_for(None));
     let t1 = t0 + std::time::Duration::from_millis(2000);
-    let hot_offsets_mb = [0usize, 4, 44, 54, 240, 510, 512];
-    for mb in hot_offsets_mb {
-        hb.hot.insert(base + (mb << 20), t1);
+    // Block offsets chosen relative to `HOT_BLOCK` (256 KiB) to test exact gap boundaries:
+    // - 0 and 4 MiB: 3.75 MiB gap (<= 8 MiB) -> merged
+    // - 44 MiB and 52 MiB + HOT_BLOCK: exact 8 MiB gap -> merged at default 8 MiB
+    // - 512 MiB - HOT_BLOCK and 512 MiB: 0-byte gap across allocation boundary -> never merged
+    let hot_offsets = [
+        0usize,
+        4 * MB,
+        44 * MB,
+        52 * MB + HOT_BLOCK,
+        240 * MB,
+        512 * MB - HOT_BLOCK,
+        512 * MB,
+    ];
+    for off in hot_offsets {
+        hb.hot.insert(base + off, t1);
     }
 
-    // Default 8 MiB gap keeps 0+4 MiB (2 MiB gap) and 44+54 MiB (8 MiB gap) merged without
-    // bridging cold gaps ([6, 44) = 38M, [56, 240) = 184M, [242, 510) = 268M), and never bridges
-    // across the allocation boundary at 512 MiB.
+    // Default 8 MiB gap merges 0+4 MiB and 44+(52M+HOT_BLOCK) (exact 8 MiB gap) without bridging
+    // wider cold gaps, and never bridges across the allocation boundary at 512 MiB.
     let (default_runs, count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(None));
-    assert_eq!(count, hot_offsets_mb.len());
+    assert_eq!(count, hot_offsets.len());
     assert_eq!(
         default_runs,
         vec![
-            (base, 6 << 20),
-            (base + (44 << 20), 12 << 20),
-            (base + (240 << 20), 2 << 20),
-            (base + (510 << 20), 2 << 20),
-            (base + (512 << 20), 2 << 20),
+            (base, 4 * MB + HOT_BLOCK),
+            (base + 44 * MB, 8 * MB + 2 * HOT_BLOCK),
+            (base + 240 * MB, HOT_BLOCK),
+            (base + 512 * MB - HOT_BLOCK, HOT_BLOCK),
+            (base + 512 * MB, HOT_BLOCK),
         ]
     );
-    let cold_mid = base + (24 << 20);
+    let cold_mid = base + 24 * MB;
     assert!(!default_runs.iter().any(|&(r_base, r_len)| r_base <= cold_mid && cold_mid < r_base + r_len));
-    let cold_far = base + (120 << 20);
+    let cold_far = base + 120 * MB;
     assert!(!default_runs.iter().any(|&(r_base, r_len)| r_base <= cold_far && cold_far < r_base + r_len));
 
-    // Opt-in `UCL_WATCH_GAP_MB=64` bridges [6, 44) = 38M while splitting [56, 240) = 184M.
+    // Opt-in `UCL_WATCH_GAP_MB=64` bridges [4M+HOT_BLOCK, 44M) (~39.75M) while splitting [52M+2*HOT_BLOCK, 240M).
     let (mid_runs, mid_count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(Some("64")));
-    assert_eq!(mid_count, hot_offsets_mb.len());
+    assert_eq!(mid_count, hot_offsets.len());
     assert_eq!(
         mid_runs,
         vec![
-            (base, 56 << 20),
-            (base + (240 << 20), 2 << 20),
-            (base + (510 << 20), 2 << 20),
-            (base + (512 << 20), 2 << 20),
+            (base, 52 * MB + 2 * HOT_BLOCK),
+            (base + 240 * MB, HOT_BLOCK),
+            (base + 512 * MB - HOT_BLOCK, HOT_BLOCK),
+            (base + 512 * MB, HOT_BLOCK),
         ]
     );
 
     // Opt-in `UCL_WATCH_GAP_MB=256` bridges gaps up to 256 MiB while still respecting the
-    // 268 MiB gap [242, 510) and the allocation boundary at 512 MiB.
+    // ~271.5 MiB gap [240M+HOT_BLOCK, 512M-HOT_BLOCK) and the allocation boundary at 512 MiB.
     let (wide_runs, wide_count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(Some("256")));
-    assert_eq!(wide_count, hot_offsets_mb.len());
+    assert_eq!(wide_count, hot_offsets.len());
     assert_eq!(
         wide_runs,
         vec![
-            (base, 242 << 20),
-            (base + (510 << 20), 2 << 20),
-            (base + (512 << 20), 2 << 20),
+            (base, 240 * MB + HOT_BLOCK),
+            (base + 512 * MB - HOT_BLOCK, HOT_BLOCK),
+            (base + 512 * MB, HOT_BLOCK),
         ]
     );
 
     for runs in [&default_runs, &mid_runs, &wide_runs] {
-        for mb in hot_offsets_mb {
-            let lo = base + (mb << 20);
+        for off in hot_offsets {
+            let lo = base + off;
             let hi = lo + HOT_BLOCK;
             assert!(
                 runs.iter().any(|&(r_base, r_len)| r_base <= lo && hi <= r_base + r_len),
-                "hot block at +{mb} MiB was missed: {runs:x?}"
+                "hot block at +{off:#x} was missed: {runs:x?}"
             );
+        }
+    }
+}
+
+#[test]
+fn hot_block_granularity_env_and_cold_walk_union_invariant() {
+    assert_eq!(HOT_BLOCK, 256 << 10);
+    assert_eq!(hot_block_bytes_for(None), 256 << 10);
+    assert_eq!(hot_block_bytes_for(Some("")), 256 << 10);
+    assert_eq!(hot_block_bytes_for(Some("0")), 256 << 10);
+    assert_eq!(hot_block_bytes_for(Some("64")), 256 << 10);
+    assert_eq!(hot_block_bytes_for(Some("256")), 256 << 10);
+    assert_eq!(hot_block_bytes_for(Some("300")), 512 << 10);
+    assert_eq!(hot_block_bytes_for(Some("512")), 512 << 10);
+    assert_eq!(hot_block_bytes_for(Some("1024")), 1024 << 10);
+    assert_eq!(hot_block_bytes_for(Some("2048")), 2048 << 10);
+    assert_eq!(hot_block_bytes_for(Some("4096")), 2048 << 10);
+
+    const MB: usize = 1 << 20;
+    const STEP: usize = 0x1_0000;
+    let base = 0x2_0000_0000usize;
+    let ranges = Arc::new(vec![
+        (base + 0x1_0000, 12 * MB - 0x2_0000),
+        (base + 24 * MB, 8 * MB),
+    ]);
+    let allocs = [(base, 64 * MB)];
+    let keep = std::time::Duration::from_millis(1500);
+    let t0 = std::time::Instant::now();
+    let t1 = t0 + std::time::Duration::from_millis(2000);
+    // Two sparse 4 KiB dirty pages far apart (> 8 MiB gap).
+    let dirty_pages = [base + 2 * MB + 0x3000, base + 26 * MB + 0x5000];
+
+    let mut covered_by_size = Vec::new();
+    for block_size in [256 << 10, 512 << 10, 1024 << 10, 2048 << 10] {
+        let mut hb = HotBlocks::default();
+        let _ = hot_runs_in_allocs(&mut hb, &ranges, &allocs, t0, keep, hot_gap_for(None));
+        // Expire seeded blocks and promote only the sparse dirty pages at `block_size`.
+        let _ = hot_runs_in_allocs(&mut hb, &ranges, &allocs, t1, keep, hot_gap_for(None));
+        mark_pages_hot_in(&mut hb, &dirty_pages, t1, block_size);
+
+        let (hot_runs, hot_units) = hot_runs_in_allocs(&mut hb, &ranges, &allocs, t1, keep, 0);
+        assert_eq!(hot_units, dirty_pages.len() * (block_size / HOT_BLOCK));
+        let fresh_hot = fresh_hot_blocks_in(&hb, t1, keep).expect("keep = 1500 ms enables hot skip");
+        assert_eq!(fresh_hot.len(), hot_units);
+
+        let mut cold_into = Vec::new();
+        cold_walk_ranges_into(&ranges, &fresh_hot, &mut cold_into);
+        // Exact coverage invariant: `cold_walk_ranges(ranges, fresh_hot) ∪ (fresh_hot ∩ ranges) == ranges`,
+        // with zero blind spots and zero overlap.
+        for &(r_base, r_len) in ranges.iter() {
+            let mut at = r_base;
+            while at < r_base + r_len {
+                let in_hot = hot_runs.iter().any(|&(hb_base, hb_len)| hb_base <= at && at < hb_base + hb_len);
+                let in_cold = cold_into.iter().any(|&(c_base, c_len)| c_base <= at && at < c_base + c_len);
+                assert!(
+                    in_hot ^ in_cold,
+                    "coverage mismatch at {at:#x} for block_size={block_size}: hot={in_hot}, cold={in_cold}"
+                );
+                at += STEP;
+            }
+        }
+        // Every dirty page must be covered by the hot runs.
+        for &p in &dirty_pages {
+            assert!(hot_runs.iter().any(|&(hb_base, hb_len)| hb_base <= p && p < hb_base + hb_len));
+        }
+        let covered_bytes: usize = hot_runs.iter().map(|r| r.1).sum();
+        assert_eq!(covered_bytes, dirty_pages.len() * block_size);
+        covered_by_size.push(covered_bytes);
+    }
+    // 256 KiB scans 8x less memory than 2048 KiB on isolated dirty pages!
+    assert_eq!(covered_by_size, vec![512 << 10, 1024 << 10, 2048 << 10, 4096 << 10]);
+
+    // Verify `cold_walk_ranges_into` handles unsorted/overlapping ranges identically to `partition_point`.
+    let unsorted = vec![(base + 4 * MB, 2 * MB), (base, 2 * MB), (base + 1 * MB, 2 * MB)];
+    let hot = vec![base + HOT_BLOCK, base + 4 * MB + 2 * HOT_BLOCK];
+    let mut out = Vec::new();
+    cold_walk_ranges_into(&unsorted, &hot, &mut out);
+    for &(r_base, r_len) in &unsorted {
+        let mut at = r_base;
+        while at < r_base + r_len {
+            let in_hot = hot.iter().any(|&b| b <= at && at < b + HOT_BLOCK);
+            let in_cold = out.iter().any(|&(c_base, c_len)| c_base <= at && at < c_base + c_len);
+            assert!(in_hot ^ in_cold, "unsorted range coverage mismatch at {at:#x}");
+            at += STEP;
         }
     }
 }

@@ -218,19 +218,24 @@ pub(super) fn prepare_abi_state(
     })
 }
 
-/// The user SGPRs of a bind (`io`). `groups`: the thread groups of a dispatch whose counts are
-/// known here (`IO_LOOP_BUDGET`: the console's, also when folded). `group_limit`: a folded
-/// dispatch's group count in X (`recomp::IO_GROUP_LIMIT`), 0 for any other. `limits`: a
-/// `DispatchX` with thread dimensions' thread counts (`IO_THREAD_LIMIT`, compute only).
-pub(super) fn prepared_abi_io(
-    layout: Option<&Layout>, args: &[u8], table_at: usize, gfx: bool,
-    user_sgprs: Option<u32>, uma_base: usize, heaps: [u32; 2], limits: [u32; 3],
-    groups: Option<[u32; 3]>, group_limit: u32,
-) -> [u32; crate::gpu::recomp::KERNEL_SGPRS] {
-    let mut io = [0u32; crate::gpu::recomp::KERNEL_SGPRS];
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fill_abi_io_into(
+    io: &mut [u32; crate::gpu::recomp::KERNEL_SGPRS],
+    layout: Option<&Layout>,
+    args: &[u8],
+    table_at: usize,
+    gfx: bool,
+    user_sgprs: Option<u32>,
+    uma_base: usize,
+    heaps: [u32; 2],
+    limits: [u32; 3],
+    groups: Option<[u32; 3]>,
+    group_limit: u32,
+) {
     match layout {
-        Some(layout) if gfx => console_list::fill_user_data_gfx(layout, args, table_at as u64, heaps, &mut io),
-        Some(layout) => console_list::fill_user_data_for(layout, user_sgprs, args, table_at as u64, heaps, &mut io),
+        Some(layout) if gfx => console_list::fill_user_data_gfx(layout, args, table_at as u64, heaps, io),
+        Some(layout) => console_list::fill_user_data_for(layout, user_sgprs, args, table_at as u64, heaps, io),
         None => {
             io[0] = table_at as u32;
             io[1] = (table_at >> 32) as u32;
@@ -246,6 +251,20 @@ pub(super) fn prepared_abi_io(
             io[crate::gpu::recomp::IO_THREAD_LIMIT[k]] = limit;
         }
     }
+}
+
+/// The user SGPRs of a bind (`io`). `groups`: the thread groups of a dispatch whose counts are
+/// known here (`IO_LOOP_BUDGET`: the console's, also when folded). `group_limit`: a folded
+/// dispatch's group count in X (`recomp::IO_GROUP_LIMIT`), 0 for any other. `limits`: a
+/// `DispatchX` with thread dimensions' thread counts (`IO_THREAD_LIMIT`, compute only).
+#[cfg_attr(all(not(test), target_endian = "little"), allow(dead_code))]
+pub(super) fn prepared_abi_io(
+    layout: Option<&Layout>, args: &[u8], table_at: usize, gfx: bool,
+    user_sgprs: Option<u32>, uma_base: usize, heaps: [u32; 2], limits: [u32; 3],
+    groups: Option<[u32; 3]>, group_limit: u32,
+) -> [u32; crate::gpu::recomp::KERNEL_SGPRS] {
+    let mut io = [0u32; crate::gpu::recomp::KERNEL_SGPRS];
+    fill_abi_io_into(&mut io, layout, args, table_at, gfx, user_sgprs, uma_base, heaps, limits, groups, group_limit);
     io
 }
 
@@ -275,7 +294,7 @@ pub(super) struct LockedAbiPrep {
     pub(super) io_at: usize,
     pub(super) res_at: usize,
     pub(super) allocator: usize,
-    pub(super) shared_view_bound: bool,
+    pub(super) note_shared_view_use: bool,
     pub(super) root_plan: AbiRootBindPlan,
     pub(super) diag: Option<(Option<Arc<Layout>>, Vec<u8>)>,
 }
@@ -288,12 +307,19 @@ pub(super) fn resolve_abi_windows(u: &crate::gpu::uma::Uma, first: u64, check_va
     let mut missing_mask = 0u8;
     // (every window slot gets a buffer: direct DXIL compute reads all four, `with_mem_raw_loads`)
     let checked_windows = if check_va { u.shader_windows().min(4) } else { 0 };
-    for (k, dst) in win_vas.iter_mut().enumerate() {
+    if first == 0 {
+        let win_va = super::super::real::uma_window_va(0).filter(|&v| v != 0);
+        if win_va.is_none() && 0 < checked_windows {
+            missing_mask |= 1u8;
+        }
+        win_vas[0] = win_va.unwrap_or(first);
+    }
+    for k in 1..4 {
         let win_va = super::super::real::uma_window_va(k).filter(|&v| v != 0);
         if win_va.is_none() && k < checked_windows {
             missing_mask |= 1u8 << k;
         }
-        *dst = win_va.unwrap_or(first);
+        win_vas[k] = win_va.unwrap_or(first);
     }
     (win_vas, missing_mask)
 }
@@ -409,12 +435,29 @@ pub(super) unsafe fn prepare_abi_bind_locked(
         s.cached_res_at = p;
         p
     };
-    let io = if gfx {
-        prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
-    } else {
-        prepared_abi_io(s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
-    };
-    write_abi_io(&io, io_at as *mut u8);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `s.arena.take(u, io_bytes, 256, ...)` returns a 256-byte-aligned exclusive slot
+        // of `KERNEL_SGPRS * 4` bytes in write-back UMA RAM. Filling directly in place avoids a
+        // 512-byte stack zero-init + 512-byte memcpy on every draw and dispatch.
+        debug_assert_eq!(io_at % std::mem::align_of::<u32>(), 0);
+        let io = &mut *(io_at as *mut [u32; crate::gpu::recomp::KERNEL_SGPRS]);
+        io.fill(0);
+        if gfx {
+            fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit);
+        } else {
+            fill_abi_io_into(io, s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let io = if gfx {
+            prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
+        } else {
+            prepared_abi_io(s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
+        };
+        write_abi_io(&io, io_at as *mut u8);
+    }
     collect_want_views_locked(s, gfx, span, vw_gen, super::super::view_want::Path::RootView, out_views);
     let diag = (check_va || any_superseded).then(|| {
         if gfx {
@@ -425,11 +468,17 @@ pub(super) unsafe fn prepare_abi_bind_locked(
     });
     let cache = if gfx { &mut s.pc_root_gfx } else { &mut s.pc_root_compute };
     let root_plan = AbiRootBindPlan::plan_and_update(cache, rs_raw, win_vas);
+    let note_shared_view_use = shared_view_bound
+        && !s.shared_view_noted
+        && super::super::vram::srv_tracking_enabled();
+    if note_shared_view_use {
+        s.shared_view_noted = true;
+    }
     Ok(Some(LockedAbiPrep {
         io_at,
         res_at,
         allocator: s.allocator,
-        shared_view_bound,
+        note_shared_view_use,
         root_plan,
         diag,
     }))
@@ -468,19 +517,29 @@ pub(super) unsafe fn finish_abi_bind_borrowed(
     for &va in wanted_views.as_slice() {
         super::super::view_want::want(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES);
     }
-    let va = |p: usize| match super::super::real::uma_va_of(p) {
-        Some(v) => v,
-        None => {
-            super::super::va_checks::note(abi_site, super::super::va_checks::Reason::IoFallback, || super::super::va_checks::Detail {
-                console: p as u64,
-                pc: first,
-                bytes: 256,
-                cover: super::super::va_checks::Cover::None,
-                list: this as usize,
-                label: super::super::va_checks::pso_label(pso),
-                cause: None,
-            });
-            first
+    let w0_base = u.base();
+    let w0_size = u.buffer_size(0);
+    let va = |p: usize| {
+        if first != 0 && p >= w0_base {
+            let off = p - w0_base;
+            if off < w0_size {
+                return first + off as u64;
+            }
+        }
+        match super::super::real::uma_va_of(p) {
+            Some(v) => v,
+            None => {
+                super::super::va_checks::note(abi_site, super::super::va_checks::Reason::IoFallback, || super::super::va_checks::Detail {
+                    console: p as u64,
+                    pc: first,
+                    bytes: 256,
+                    cover: super::super::va_checks::Cover::None,
+                    list: this as usize,
+                    label: super::super::va_checks::pso_label(pso),
+                    cause: None,
+                });
+                first
+            }
         }
     };
     let views = [va(prep.io_at), va(prep.res_at), win_vas[0], win_vas[1], win_vas[2], win_vas[3]];
@@ -488,7 +547,7 @@ pub(super) unsafe fn finish_abi_bind_borrowed(
     if root == 0 {
         super::super::real::bind_pipeline_exact(this, original, pso);
     }
-    if prep.shared_view_bound && super::super::vram::srv_tracking_enabled() {
+    if prep.note_shared_view_use {
         super::super::list_x::note_shared_view_heap_use(this);
     }
     Ok(views)
@@ -619,36 +678,90 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
             return Err(e);
         }
     };
-    // Resolve the PC root signature, PSO, and static UMA window VAs before taking the single
-    // `State` lock so `AbiRootBindPlan::plan_and_update` runs inside the same lock with zero
-    // extra lock acquisition and zero chance of returning `Err` after updating the cache.
-    let rs_raw = (root != 0).then_some(root)
-        .or_else(|| super::super::real::pso_root_signature_exact(pso))
-        .or_else(|| super::super::real::abi_rs_cached().map(|p| p as usize))
-        .ok_or("no UCL ABI root signature")?;
-    let rs_ptr = rs_raw as *mut c_void;
-    let rs = ID3D12RootSignature::from_raw_borrowed(&rs_ptr).ok_or("root signature")?.clone();
-    let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
+    if pso == 0 {
+        return Err("pipeline".into());
+    }
     let abi_site = if gfx { super::super::va_checks::Site::AbiGfx } else { super::super::va_checks::Site::AbiCompute };
     let check_va = super::super::va_checks::on();
     let (win_vas, missing_mask) = resolve_abi_windows(u, first, check_va);
     if missing_mask != 0 {
         note_missing_abi_windows(u, first, missing_mask, abi_site, this as usize, pso);
     }
-    // a compute shader takes no more arguments from registers than it has (`inline_for`)
-    let user_sgprs = if gfx { None } else { super::super::real::pso_user_sgprs_exact(pso) };
     let span = view_span();
     let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
     let any_superseded = super::super::placements::any_superseded();
     let mut wanted_views = SmallU64::<16>::new();
-    let prep = match with(this, |s| {
-        prepare_abi_bind_locked(
+
+    // Resolve `(rs_raw, user_sgprs)` inside the single `BindEntry::state` lock, reusing
+    // `s.cached_cs_pso` on repeated dispatches with the same pinned `NativeGeneration` (skipping
+    // `PSO_RS` and `PSO_USER_SGPRS` sharded locks). Defer COM `AddRef` clones on `rs` and `pso`
+    // until after preparation and binding succeed so error paths perform zero refcount traffic.
+    enum CsPrep {
+        Ready(usize, LockedAbiPrep),
+        NeedHeap(usize, Option<u32>),
+        NoRs,
+        ArenaFull(usize),
+    }
+
+    let mut dropped_gen: Option<super::super::pso_async::NativeGeneration> = None;
+    let first_try = with(this, |s| {
+        let (rs_raw, user_sgprs) = if root != 0 {
+            let us = if gfx { None } else { super::super::real::pso_user_sgprs_exact(pso) };
+            (root, us)
+        } else if !gfx {
+            let gen_id = match s.resolution.as_ref().and_then(|r| r.ready_for_reset()) {
+                Some((raw, generation)) if raw == pso => {
+                    let id = generation.identity();
+                    dropped_gen = Some(generation);
+                    id
+                }
+                Some((_, generation)) => {
+                    dropped_gen = Some(generation);
+                    0
+                }
+                None => 0,
+            };
+            if gen_id != 0 && s.cached_cs_pso.0 == gen_id && s.cached_cs_pso.1 == pso {
+                (s.cached_cs_pso.2, s.cached_cs_pso.3)
+            } else {
+                let Some(r) = super::super::real::pso_root_signature_exact(pso)
+                    .or_else(|| super::super::real::abi_rs_cached().map(|p| p as usize))
+                    .filter(|&r| r != 0)
+                else {
+                    return CsPrep::NoRs;
+                };
+                let us = super::super::real::pso_user_sgprs_exact(pso);
+                if gen_id != 0 {
+                    s.cached_cs_pso = (gen_id, pso, r, us);
+                }
+                (r, us)
+            }
+        } else {
+            let Some(r) = super::super::real::pso_root_signature_exact(pso)
+                .or_else(|| super::super::real::abi_rs_cached().map(|p| p as usize))
+                .filter(|&r| r != 0)
+            else {
+                return CsPrep::NoRs;
+            };
+            (r, None)
+        };
+        if rs_raw == 0 {
+            return CsPrep::NoRs;
+        }
+        match prepare_abi_bind_locked(
             s, u, gfx, user_sgprs, rs_raw, win_vas, limits, groups, group_limit, span, vw_gen, check_va,
             any_superseded, None, &mut wanted_views,
-        )
-    }) {
-        Ok(Some(prep)) => prep,
-        Ok(None) => {
+        ) {
+            Ok(Some(prep)) => CsPrep::Ready(rs_raw, prep),
+            Ok(None) => CsPrep::NeedHeap(rs_raw, user_sgprs),
+            Err(asked) => CsPrep::ArenaFull(asked),
+        }
+    });
+    drop(dropped_gen);
+
+    let (rs_raw, prep) = match first_try {
+        CsPrep::Ready(rs_raw, prep) => (rs_raw, prep),
+        CsPrep::NeedHeap(rs_raw, user_sgprs) => {
             let shared = super::super::list_x::ensure_view_heap(this);
             match with(this, |s| {
                 prepare_abi_bind_locked(
@@ -656,7 +769,7 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
                     any_superseded, Some(shared), &mut wanted_views,
                 )
             }) {
-                Ok(Some(prep)) => prep,
+                Ok(Some(prep)) => (rs_raw, prep),
                 Ok(None) => unreachable!("prepare_abi_bind_locked with Some(shared) always returns Some"),
                 Err(asked) => {
                     note_arena_full(u, asked);
@@ -664,7 +777,8 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
                 }
             }
         }
-        Err(asked) => {
+        CsPrep::NoRs => return Err("no UCL ABI root signature".into()),
+        CsPrep::ArenaFull(asked) => {
             note_arena_full(u, asked);
             return Err("unified memory is full".into());
         }
@@ -673,6 +787,9 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
     let views = finish_abi_bind_borrowed(
         this, list, u, original, pso, gfx, root, rs_raw, first, win_vas, prep, &wanted_views, check_va, any_superseded,
     )?;
+    let rs_ptr = rs_raw as *mut c_void;
+    let rs = ID3D12RootSignature::from_raw_borrowed(&rs_ptr).ok_or("root signature")?.clone();
+    let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
     Ok(Bound { rs, views, original, pso: pc, io: views[0], allocator })
 }
 

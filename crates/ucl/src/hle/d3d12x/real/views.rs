@@ -295,6 +295,99 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_sampler_x(this: 
 
 const INLINE_COPY_RUNS: usize = 4;
 const INLINE_COPY_SRC_INDICES: usize = 16;
+const INLINE_TRACKED_COPIES: usize = 8;
+
+type TrackedCopy = (
+    super::super::console_heap::Slot,
+    super::super::console_heap::Slot,
+    [u32; 8],
+    [u32; 8],
+);
+
+enum InlineTrackedCopies {
+    Inline { items: [TrackedCopy; INLINE_TRACKED_COPIES], len: usize },
+    Heap(Vec<TrackedCopy>),
+}
+
+impl InlineTrackedCopies {
+    #[inline]
+    fn new(seed_s: super::super::console_heap::Slot, seed_d: super::super::console_heap::Slot) -> Self {
+        Self::Inline {
+            items: [(seed_s, seed_d, [0; 8], [0; 8]); INLINE_TRACKED_COPIES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: TrackedCopy) {
+        match self {
+            Self::Inline { items, len } => {
+                if *len < INLINE_TRACKED_COPIES {
+                    items[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_TRACKED_COPIES * 2);
+                    v.extend_from_slice(&items[..*len]);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[TrackedCopy] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Advance a view `Slot` by `j` slots within the same `console_heap::own_run` page without
+/// re-locking `HEAPS` or `GLOBAL`. Returns `None` for samplers with `j > 0` or the ambiguous
+/// `j > 0 && base.shared_srv == 0 && base.k == 0` case so callers fall back to `console_heap::slot`.
+#[inline]
+fn advance_view_slot(base: &super::super::console_heap::Slot, j: u32) -> Option<super::super::console_heap::Slot> {
+    if j == 0 {
+        return Some(*base);
+    }
+    if base.sampler || (base.shared_srv == 0 && base.k == 0) {
+        return None;
+    }
+    let inc = base.pc_uav.wrapping_sub(base.pc_srv);
+    let delta_bytes = (2 * j as u64).wrapping_mul(inc);
+    let (index, pc_gpu_uav, shared_srv) = if base.shared_srv != 0 {
+        (
+            base.index.wrapping_add(2 * j),
+            base.pc_gpu_uav.wrapping_add(delta_bytes),
+            base.shared_srv.wrapping_add(delta_bytes),
+        )
+    } else if base.index != 0 {
+        // Non-shared view heap (`h.pages.is_empty()`): `index == 2 * k`, `shared_srv == 0`.
+        (
+            base.index.wrapping_add(2 * j),
+            if base.pc_gpu_uav == 0 { 0 } else { base.pc_gpu_uav.wrapping_add(delta_bytes) },
+            0,
+        )
+    } else {
+        // Overflowed shared-heap page (`base.k > 0 && base.index == 0`): all slots on page map to 0.
+        (0, 0, 0)
+    };
+    Some(super::super::console_heap::Slot {
+        generation: base.generation,
+        at: base.at + (j as usize) * super::super::console_heap::SLOT as usize,
+        index,
+        pc_srv: base.pc_srv.wrapping_add(delta_bytes),
+        pc_uav: base.pc_uav.wrapping_add(delta_bytes),
+        pc_gpu_uav,
+        sampler: false,
+        shared_srv,
+        k: base.k + j,
+        remaining: base.remaining - j,
+    })
+}
 
 enum InlineRuns {
     Inline { items: [(super::super::console_heap::Slot, super::super::console_heap::Slot, u32); INLINE_COPY_RUNS], len: usize },
@@ -399,6 +492,9 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     let step = if d0.sampler { SAMPLER_SLOT } else { SLOT } as u64;
     // (slots past a heap's end are left out: what lies there may be another heap's)
     let n = n.min(d0.remaining).min(s0.remaining);
+    if n == 0 {
+        return true;
+    }
     // Where the slots' own descriptors lie one after the other: a run ends with a page of either
     // view heap. Found before the write gate, as a page may have to be made.
     let mut runs = InlineRuns::new(d0, s0);
@@ -414,14 +510,28 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
         }
     }
     let n = runs.as_slice().iter().map(|r| r.2).sum::<u32>();
-    let _tracked_write_lock = (!d0.sampler).then(super::super::vram::lock_tracked_srv_write).flatten();
+    let (mut has_shared_dst, mut has_shared_src, mut has_shared_to_non_shared, mut has_shared_to_shared) =
+        (false, false, false, false);
+    if !d0.sampler {
+        for &(d, s, _) in runs.as_slice() {
+            let d_sh = d.shared_srv != 0;
+            let s_sh = s.shared_srv != 0;
+            has_shared_dst |= d_sh;
+            has_shared_src |= s_sh;
+            has_shared_to_non_shared |= !d_sh && s_sh;
+            has_shared_to_shared |= d_sh && s_sh;
+        }
+    }
+    let has_any_shared = has_shared_dst || has_shared_src;
+    // Non-shared slots are never entered in `TRACKED_SRVS`, so copies touching zero shared-heap
+    // view slots skip `TRACKED_SRV_WRITES` and all SRV-tracking locks/allocations completely.
+    let _tracked_write_lock = has_any_shared.then(super::super::vram::lock_tracked_srv_write).flatten();
     let ty = pc_heap_type(ty);
     // Capture source shared-heap indices, resource names, and retirement generations under
     // `SLOT_WRITES` before the CPU-only descriptor copy only when at least one destination slot
     // publishes into the shared heap (`shared_srv != 0`). Keep registration even when all source
     // slots are non-shared staging slots (`None`) so a placeholder retired between `publish_range`
     // and `republish_copied_srv` is still caught.
-    let has_shared_dst = !d0.sampler && runs.as_slice().iter().any(|&(d, _, _)| d.shared_srv != 0);
     let mut sources = if !has_shared_dst {
         super::super::console_heap::CopySources::empty()
     } else if (n as usize) <= INLINE_COPY_SRC_INDICES {
@@ -447,27 +557,42 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     for (d, s, run) in runs.as_slice() {
         f(this, if d.sampler { *run } else { 2 * run }, d.pc_srv, s.pc_srv, ty);
     }
-    let tracking = !d0.sampler && super::super::vram::srv_tracking_enabled();
-    let may_republish_direct = tracking && has_shared_dst && super::super::vram::any_deferred();
-    super::super::console_heap::publish_range_for_copy(&d0, n, &mut sources, may_republish_direct);
+    let tracking = has_any_shared && super::super::vram::srv_tracking_enabled();
+    // `materialized_shared_deferred_copies` only matches shared->shared copies (`src.shared_srv != 0
+    // && dst.shared_srv != 0`), so staging->shared copies can release `sources` immediately during
+    // `publish_range_for_copy` and skip the `TRACKED_SRVS` scan altogether.
+    let may_republish_direct = tracking && has_shared_to_shared && super::super::vram::any_deferred();
+    if d0.shared_srv != 0 || has_shared_dst {
+        super::super::console_heap::publish_range_for_copy(&d0, n, &mut sources, may_republish_direct);
+    }
     #[cfg(test)]
     srv_tests::observe_post_publish_in_flight();
-    let mut tracked_copies = tracking.then(Vec::new);
-    for k in 0..n as u64 {
-        if let (Some(d), Some(s)) = (slot(dst + k * step), slot(src + k * step)) {
-            if let Some(copies) = tracked_copies.as_mut() {
-                let (source_words, destination_words) = copy_words_captured(&s, &d);
-                copies.push((s, d, source_words, destination_words));
-            } else {
-                copy_words(&s, &d);
+    let mut tracked_copies = tracking.then(|| InlineTrackedCopies::new(s0, d0));
+    let mut copied = 0u64;
+    for &(run_d, run_s, run) in runs.as_slice() {
+        for j in 0..run {
+            let k = copied + j as u64;
+            let d = advance_view_slot(&run_d, j).or_else(|| slot(dst + k * step));
+            let s = advance_view_slot(&run_s, j).or_else(|| slot(src + k * step));
+            if let (Some(d), Some(s)) = (d, s) {
+                if let Some(copies) = tracked_copies.as_mut() {
+                    let (source_words, destination_words) = copy_words_captured(&s, &d);
+                    copies.push((s, d, source_words, destination_words));
+                } else {
+                    copy_words(&s, &d);
+                }
             }
         }
+        copied += run as u64;
     }
     let mut rebinds = Vec::new();
     if let Some(copies) = tracked_copies {
-        rebinds = super::super::vram::untracked_deferred_copies(&copies);
+        let copies = copies.as_slice();
+        if has_shared_to_non_shared {
+            rebinds = super::super::vram::untracked_deferred_copies(copies);
+        }
         let direct_real = if may_republish_direct {
-            super::super::vram::materialized_shared_deferred_copies(&copies)
+            super::super::vram::materialized_shared_deferred_copies(copies)
         } else {
             Vec::new()
         };
@@ -476,7 +601,7 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
         }
         #[cfg(test)]
         srv_tests::observe_pre_copy_tracked_srvs_in_flight();
-        super::super::vram::copy_tracked_srvs(this as usize, &copies);
+        super::super::vram::copy_tracked_srvs(this as usize, copies);
         if !direct_real.is_empty() {
             if let Some(dev) = ID3D12Device::from_raw_borrowed(&this) {
                 let drop_tracked = !super::super::vram::budget_evict_enabled();
@@ -1958,8 +2083,9 @@ mod descriptor_range_walk_tests {
     use std::sync::Mutex;
 
     use super::{
-        classify_copy_descriptors, dev_copy_descriptors_x, walk_descriptor_copy_ranges,
-        CopyDescriptorsRoute,
+        advance_view_slot, classify_copy_descriptors, dev_copy_descriptors_x,
+        walk_descriptor_copy_ranges, CopyDescriptorsRoute, InlineTrackedCopies,
+        INLINE_TRACKED_COPIES,
     };
 
     #[test]
@@ -2146,5 +2272,75 @@ mod descriptor_range_walk_tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn advance_view_slot_and_inline_tracked_copies_match_console_heap_arithmetic() {
+        use super::super::super::console_heap::{Slot, SLOT};
+        let inc = 32u64;
+        // 1. Shared view slot advances index, pc_srv, pc_uav, pc_gpu_uav, shared_srv, at, k, remaining.
+        let shared = Slot {
+            generation: 7,
+            at: 0x1000,
+            index: 100,
+            pc_srv: 0x2000,
+            pc_uav: 0x2000 + inc,
+            pc_gpu_uav: 0x3000 + inc,
+            sampler: false,
+            shared_srv: 0x4000,
+            k: 4,
+            remaining: 12,
+        };
+        let s3 = advance_view_slot(&shared, 3).expect("shared view slot advances inline");
+        assert_eq!(s3.at, 0x1000 + 3 * SLOT as usize);
+        assert_eq!(s3.index, 106);
+        assert_eq!(s3.pc_srv, 0x2000 + 6 * inc);
+        assert_eq!(s3.pc_uav, 0x2000 + 7 * inc);
+        assert_eq!(s3.pc_gpu_uav, 0x3000 + 7 * inc);
+        assert_eq!(s3.shared_srv, 0x4000 + 6 * inc);
+        assert_eq!((s3.k, s3.remaining), (7, 9));
+
+        // 2. Non-shared view slot with k > 0 advances index by 2*j and keeps shared_srv == 0.
+        let non_shared = Slot {
+            generation: 8,
+            at: 0x5000,
+            index: 6,
+            pc_srv: 0x6000,
+            pc_uav: 0x6000 + inc,
+            pc_gpu_uav: 0,
+            sampler: false,
+            shared_srv: 0,
+            k: 3,
+            remaining: 10,
+        };
+        let ns2 = advance_view_slot(&non_shared, 2).expect("non-shared k>0 advances inline");
+        assert_eq!((ns2.index, ns2.pc_gpu_uav, ns2.shared_srv, ns2.k, ns2.remaining), (10, 0, 0, 5, 8));
+
+        // 3. Overflowed shared-heap page (k > 0, index == 0, shared_srv == 0) keeps index == 0.
+        let overflow = Slot { index: 0, ..non_shared };
+        let ov2 = advance_view_slot(&overflow, 2).expect("overflowed page advances with zero index");
+        assert_eq!((ov2.index, ov2.pc_gpu_uav, ov2.shared_srv, ov2.k), (0, 0, 0, 5));
+
+        // 4. Ambiguous k == 0 && shared_srv == 0 && j > 0 and samplers with j > 0 return None (fallback).
+        let k0_non_shared = Slot { k: 0, index: 0, ..non_shared };
+        assert!(advance_view_slot(&k0_non_shared, 0).is_some());
+        assert!(advance_view_slot(&k0_non_shared, 1).is_none());
+        let sampler = Slot { sampler: true, ..shared };
+        assert!(advance_view_slot(&sampler, 0).is_some());
+        assert!(advance_view_slot(&sampler, 1).is_none());
+
+        // 5. InlineTrackedCopies stays inline up to INLINE_TRACKED_COPIES and spills cleanly past it.
+        let mut copies = InlineTrackedCopies::new(shared, non_shared);
+        for i in 0..(INLINE_TRACKED_COPIES + 3) {
+            copies.push((shared, non_shared, [i as u32; 8], [i as u32 + 1; 8]));
+            if i < INLINE_TRACKED_COPIES {
+                assert!(matches!(copies, InlineTrackedCopies::Inline { .. }));
+            } else {
+                assert!(matches!(copies, InlineTrackedCopies::Heap(_)));
+            }
+        }
+        assert_eq!(copies.as_slice().len(), INLINE_TRACKED_COPIES + 3);
+        assert_eq!(copies.as_slice()[0].2[0], 0);
+        assert_eq!(copies.as_slice()[INLINE_TRACKED_COPIES + 2].3[0], (INLINE_TRACKED_COPIES + 3) as u32);
     }
 }
