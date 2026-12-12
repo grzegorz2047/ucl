@@ -1121,3 +1121,20 @@ fn legacy_resource_barrier_uav_null_and_uav_trans_route_through_enhanced_barrier
         }
     }
 }
+
+#[test]
+fn full_mode_scoped_uav_transition_elision_does_not_double_count_from_enhanced() {
+    // `#146` (`from_enhanced == true`) owns its single batch-level `note_uav_null_elided_scoped(1)`
+    // count in `uav_barrier_x`; `resource_barrier_x_inner` must never add a second count.
+    assert!(!should_count_scoped_uav_trans_elided(true, true, false, false));
+    assert!(!should_count_scoped_uav_trans_elided(true, true, true, false));
+    assert!(!should_count_scoped_uav_trans_elided(true, true, false, true));
+
+    // Direct `#26` (`from_enhanced == false`) counts once per batch only when an unaliased
+    // texture UAV transition actually elided the fallback global sync (no aliased fallback and no
+    // explicit global UAV barrier in the same batch).
+    assert!(should_count_scoped_uav_trans_elided(false, true, false, false));
+    assert!(!should_count_scoped_uav_trans_elided(false, false, false, false));
+    assert!(!should_count_scoped_uav_trans_elided(false, true, true, false));
+    assert!(!should_count_scoped_uav_trans_elided(false, true, false, true));
+}

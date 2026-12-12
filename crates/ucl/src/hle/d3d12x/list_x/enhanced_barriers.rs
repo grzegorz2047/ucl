@@ -423,67 +423,71 @@ pub(crate) const fn pre_compute_helper_global_barrier() -> D3D12_GLOBAL_BARRIER 
 }
 
 /// Compute-queue `FlushGpuCacheRangeX` / `FlushShaderCacheRangeX` / `FlushPipelineX` barrier
-/// (also used as the compute-queue `#146` fallback global barrier).
+/// (also used as the compute-queue `#146`, legacy `#26`, and scaled-args fallback global barrier).
+///
+/// Covers both write-to-read / write-to-write and read-to-write (WAR) hazards across compute
+/// shading, `ClearUnorderedAccessView`, `ExecuteIndirect`, `Copy*`, and `Predication` on
+/// `COMMON` / UMA buffers without any direct-only bits.
 #[inline]
 pub(crate) const fn compute_flush_barrier() -> D3D12_GLOBAL_BARRIER {
+    const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+            | D3D12_BARRIER_SYNC_ALL_SHADING.0
+            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+            | D3D12_BARRIER_SYNC_COPY.0
+            | D3D12_BARRIER_SYNC_PREDICATION.0,
+    );
+    const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+            | D3D12_BARRIER_ACCESS_COPY_DEST.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+            | D3D12_BARRIER_ACCESS_PREDICATION.0,
+    );
     D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC(
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-                | D3D12_BARRIER_SYNC_COPY.0,
-        ),
-        SyncAfter: D3D12_BARRIER_SYNC(
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        SyncBefore: SYNC,
+        SyncAfter: SYNC,
+        AccessBefore: ACCESS,
+        AccessAfter: ACCESS,
+    }
+}
+
+/// Conservative fallback global barrier replacing legacy `UAV(NULL)` for `#146`, legacy `#26`,
+/// and two-pass / scaled-args calls.
+///
+/// Covers RAW, WAW, and WAR hazards across all shading stages (including raytracing via
+/// `ALL_SHADING`), `ClearUnorderedAccessView`, `ExecuteIndirect`, `IndexInput` (on `DIRECT`),
+/// `Copy*` (both `COPY_SOURCE` and `COPY_DEST`), and `Predication`.
+#[inline]
+pub(crate) const fn slot146_fallback_global_barrier(direct: bool) -> D3D12_GLOBAL_BARRIER {
+    if direct {
+        const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_ALL_SHADING.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
                 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                | D3D12_BARRIER_SYNC_INDEX_INPUT.0
                 | D3D12_BARRIER_SYNC_COPY.0
                 | D3D12_BARRIER_SYNC_PREDICATION.0,
-        ),
-        AccessBefore: D3D12_BARRIER_ACCESS(
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
-        ),
-        AccessAfter: D3D12_BARRIER_ACCESS(
+        );
+        const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
                 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
                 | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
                 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+                | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
                 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
                 | D3D12_BARRIER_ACCESS_PREDICATION.0,
-        ),
-    }
-}
-
-/// Conservative fallback global barrier replacing legacy `UAV(NULL)` for `#146` calls that had
-/// no explicit GLOBAL/BUFFER sync bits (e.g. aliased texture UAV fallback or `Off`/`ElideOnly`
-/// upfront UAV barrier).
-#[inline]
-pub(crate) const fn slot146_fallback_global_barrier(direct: bool) -> D3D12_GLOBAL_BARRIER {
-    if direct {
+        );
         D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC(
-                D3D12_BARRIER_SYNC_ALL_SHADING.0
-                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-                    | D3D12_BARRIER_SYNC_COPY.0,
-            ),
-            SyncAfter: D3D12_BARRIER_SYNC(
-                D3D12_BARRIER_SYNC_ALL_SHADING.0
-                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
-                    | D3D12_BARRIER_SYNC_INDEX_INPUT.0
-                    | D3D12_BARRIER_SYNC_COPY.0,
-            ),
-            AccessBefore: D3D12_BARRIER_ACCESS(
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
-            ),
-            AccessAfter: D3D12_BARRIER_ACCESS(
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
-                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
-                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
-                    | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
-                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
-                    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
-            ),
+            SyncBefore: SYNC,
+            SyncAfter: SYNC,
+            AccessBefore: ACCESS,
+            AccessAfter: ACCESS,
         }
     } else {
         compute_flush_barrier()

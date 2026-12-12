@@ -162,53 +162,52 @@ fn global_barrier_accum_translates_slot146_conservatively_and_fails_closed() {
 
 #[test]
 fn global_barrier_presets_cover_required_sync_and_access_scopes() {
-    // 1. slot146_fallback_global_barrier(true) (DIRECT)
+    // 1. slot146_fallback_global_barrier(true) (DIRECT: symmetric RAW/WAW/WAR including PREDICATION & COPY_DEST)
     let fb_dir = slot146_fallback_global_barrier(true);
-    let exp_fb_sb = D3D12_BARRIER_SYNC_ALL_SHADING.0
+    let exp_fb_sync = D3D12_BARRIER_SYNC_ALL_SHADING.0
         | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-        | D3D12_BARRIER_SYNC_COPY.0;
-    let exp_fb_ab =
-        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0;
-    let exp_fb_sa = D3D12_BARRIER_SYNC_ALL_SHADING.0
         | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
         | D3D12_BARRIER_SYNC_INDEX_INPUT.0
-        | D3D12_BARRIER_SYNC_COPY.0;
-    let exp_fb_aa = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_PREDICATION.0;
+    let exp_fb_access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
         | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
         | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
         | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
         | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
         | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
-        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0;
-    assert_eq!(fb_dir.SyncBefore.0 & exp_fb_sb, exp_fb_sb);
-    assert_eq!(fb_dir.AccessBefore.0 & exp_fb_ab, exp_fb_ab);
-    assert_eq!(fb_dir.SyncAfter.0 & exp_fb_sa, exp_fb_sa);
-    assert_eq!(fb_dir.AccessAfter.0 & exp_fb_aa, exp_fb_aa);
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+        | D3D12_BARRIER_ACCESS_PREDICATION.0;
+    assert_eq!(fb_dir.SyncBefore.0 & exp_fb_sync, exp_fb_sync);
+    assert_eq!(fb_dir.SyncAfter.0 & exp_fb_sync, exp_fb_sync);
+    assert_eq!(fb_dir.AccessBefore.0 & exp_fb_access, exp_fb_access);
+    assert_eq!(fb_dir.AccessAfter.0 & exp_fb_access, exp_fb_access);
 
-    // 2. compute_flush_barrier() (COMPUTE, zero direct-only bits)
+    // 2. compute_flush_barrier() (COMPUTE: symmetric RAW/WAW/WAR, zero direct-only bits)
     let cf = compute_flush_barrier();
     assert_eq!(cf, slot146_fallback_global_barrier(false));
     assert_eq!(cf.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
     assert_eq!(cf.SyncAfter.0 as u32 & SYNC_DIRECT_ONLY, 0);
     assert_eq!(cf.AccessBefore.0 as u32 & ACCESS_DIRECT_ONLY, 0);
     assert_eq!(cf.AccessAfter.0 as u32 & ACCESS_DIRECT_ONLY, 0);
-    let exp_cf_sb = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+    let exp_cf_sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_ALL_SHADING.0
         | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-        | D3D12_BARRIER_SYNC_COPY.0;
-    let exp_cf_sa = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
         | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
         | D3D12_BARRIER_SYNC_COPY.0
         | D3D12_BARRIER_SYNC_PREDICATION.0;
-    let exp_cf_aa = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+    let exp_cf_access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
         | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
         | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
         | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
         | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
         | D3D12_BARRIER_ACCESS_PREDICATION.0;
-    assert_eq!(cf.SyncBefore.0 & exp_cf_sb, exp_cf_sb);
-    assert_eq!(cf.AccessBefore.0 & exp_fb_ab, exp_fb_ab);
-    assert_eq!(cf.SyncAfter.0 & exp_cf_sa, exp_cf_sa);
-    assert_eq!(cf.AccessAfter.0 & exp_cf_aa, exp_cf_aa);
+    assert_eq!(cf.SyncBefore.0 & exp_cf_sync, exp_cf_sync);
+    assert_eq!(cf.SyncAfter.0 & exp_cf_sync, exp_cf_sync);
+    assert_eq!(cf.AccessBefore.0 & exp_cf_access, exp_cf_access);
+    assert_eq!(cf.AccessAfter.0 & exp_cf_access, exp_cf_access);
 
     // 3. split_chain_trailing_barrier(true / false)
     let tr_dir = split_chain_trailing_barrier(true);
@@ -217,8 +216,15 @@ fn global_barrier_presets_cover_required_sync_and_access_scopes() {
         | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
         | D3D12_BARRIER_SYNC_INDEX_INPUT.0
         | D3D12_BARRIER_SYNC_COPY.0;
+    let exp_tr_aa = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0;
     assert_eq!(tr_dir.SyncAfter.0 & exp_tr_sa, exp_tr_sa);
-    assert_eq!(tr_dir.AccessAfter.0 & exp_fb_aa, exp_fb_aa);
+    assert_eq!(tr_dir.AccessAfter.0 & exp_tr_aa, exp_tr_aa);
 
     let tr_comp = split_chain_trailing_barrier(false);
     assert_eq!(tr_comp.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
@@ -231,8 +237,13 @@ fn global_barrier_presets_cover_required_sync_and_access_scopes() {
 
     // 4. pre_compute_helper_global_barrier()
     let pre = pre_compute_helper_global_barrier();
-    assert_eq!(pre.SyncBefore.0 & exp_fb_sb, exp_fb_sb);
-    assert_eq!(pre.AccessBefore.0 & exp_fb_ab, exp_fb_ab);
+    let exp_pre_sb = D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+        | D3D12_BARRIER_SYNC_COPY.0;
+    let exp_pre_ab =
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0;
+    assert_eq!(pre.SyncBefore.0 & exp_pre_sb, exp_pre_sb);
+    assert_eq!(pre.AccessBefore.0 & exp_pre_ab, exp_pre_ab);
     assert_eq!(pre.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
     assert_eq!(pre.SyncAfter.0 as u32 & SYNC_DIRECT_ONLY, 0);
 }
@@ -1067,6 +1078,30 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
         .expect("private buf");
         let priv_buf = priv_buf.unwrap();
 
+        let mut work_src: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &bdesc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut work_src,
+        )
+        .expect("work src");
+        let work_src = work_src.unwrap();
+
+        let mut work_dst: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &bdesc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut work_dst,
+        )
+        .expect("work dst");
+        let work_dst = work_dst.unwrap();
+
         let mut copy_vb = GlobalBarrierAccum::new();
         copy_vb.push(
             D3D12_BARRIER_SYNC_COPY.0 as u32,
@@ -1088,12 +1123,14 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
         let widened_dir = slot146_global_for_plan(cs_uav.finish(true), true, true);
         let widened_comp = slot146_global_for_plan(cs_uav.finish(false), true, false);
 
-        // 1. DIRECT list: every direct preset + translated COPY_DEST->VB + widened + private buffer.
+        // 1. DIRECT list: every direct preset + translated COPY_DEST->VB + widened + private buffer,
+        //    bracketed by real GPU copy work so ExecuteCommandLists validates active synchronization.
         let da: ID3D12CommandAllocator =
             dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("da");
         let dl: ID3D12GraphicsCommandList =
             dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &da, None).expect("dl");
         on_create(dl.as_raw(), da.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        dl.CopyBufferRegion(&work_dst, 0, &work_src, 0, 16);
         assert!(emit_split_chain_inter_piece(&dl));
         assert!(emit_split_chain_trailing(&dl));
         assert!(emit_pre_indirect_helper_barrier(dl.as_raw()));
@@ -1117,15 +1154,16 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
             D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         ));
+        dl.CopyBufferRegion(&work_dst, 0, &work_src, 0, 16);
         dl.Close().expect("DIRECT close");
-        on_release(dl.as_raw() as usize);
 
-        // 2. COMPUTE list: every compute preset + widened + full global sync.
+        // 2. COMPUTE list: every compute preset + widened + full global sync, bracketed by copy work.
         let ca: ID3D12CommandAllocator =
             dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("ca");
         let cl: ID3D12GraphicsCommandList =
             dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ca, None).expect("cl");
         on_create(cl.as_raw(), ca.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        cl.CopyBufferRegion(&work_dst, 0, &work_src, 0, 16);
         assert!(emit_split_chain_inter_piece(&cl));
         assert!(emit_split_chain_trailing(&cl));
         assert!(emit_pre_indirect_helper_barrier(cl.as_raw()));
@@ -1141,7 +1179,34 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             },
         ));
+        cl.CopyBufferRegion(&work_dst, 0, &work_src, 0, 16);
         cl.Close().expect("COMPUTE close");
+
+        // Execute both DIRECT and COMPUTE lists on live queues so the D3D12 Debug Layer validates
+        // every preset at both record time AND submit time with 0 errors and 0 warnings.
+        let dq: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .expect("dq");
+        let cq: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })
+            .expect("cq");
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+        let dcl: ID3D12CommandList = dl.cast().unwrap();
+        dq.ExecuteCommandLists(&[Some(dcl)]);
+        dq.Signal(&fence, 1).expect("dq signal");
+        crate::gpu::fence::wait(&fence, 1, &dev, None, 5000).expect("dq wait");
+        on_release(dl.as_raw() as usize);
+
+        let ccl: ID3D12CommandList = cl.cast().unwrap();
+        cq.ExecuteCommandLists(&[Some(ccl)]);
+        cq.Signal(&fence, 2).expect("cq signal");
+        crate::gpu::fence::wait(&fence, 2, &dev, None, 5000).expect("cq wait");
         on_release(cl.as_raw() as usize);
 
         if let Ok(iq) = dev.cast::<ID3D12InfoQueue>() {
@@ -1152,18 +1217,23 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
                 let mut buf = vec![0u8; len];
                 if iq.GetMessage(i, Some(buf.as_mut_ptr() as *mut D3D12_MESSAGE), &mut len).is_ok() {
                     let msg = &*(buf.as_ptr() as *const D3D12_MESSAGE);
-                    if matches!(msg.Severity, D3D12_MESSAGE_SEVERITY_CORRUPTION | D3D12_MESSAGE_SEVERITY_ERROR) {
+                    if matches!(
+                        msg.Severity,
+                        D3D12_MESSAGE_SEVERITY_CORRUPTION
+                            | D3D12_MESSAGE_SEVERITY_ERROR
+                            | D3D12_MESSAGE_SEVERITY_WARNING
+                    ) {
                         let s = std::slice::from_raw_parts(
                             msg.pDescription,
                             msg.DescriptionByteLength.saturating_sub(1),
                         );
-                        errors.push(String::from_utf8_lossy(s).into_owned());
+                        errors.push(format!("[{:?}] {}", msg.Severity, String::from_utf8_lossy(s)));
                     }
                 }
             }
-            assert!(errors.is_empty(), "Agility 1.621 D3D12 Debug Layer reported errors: {errors:#?}");
+            assert!(errors.is_empty(), "Agility 1.621 D3D12 Debug Layer reported errors/warnings: {errors:#?}");
             eprintln!(
-                "gpu_agility_1621_enhanced_barriers_debug_layer_clean: InfoQueue verified 0 errors/corruptions across {} messages",
+                "gpu_agility_1621_enhanced_barriers_debug_layer_clean: InfoQueue verified 0 errors/warnings across {} messages",
                 iq.GetNumStoredMessages()
             );
         } else {
