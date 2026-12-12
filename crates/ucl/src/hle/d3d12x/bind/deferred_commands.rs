@@ -99,6 +99,10 @@ pub(super) enum Cmd {
 /// Pure planner for Barrier 1 (pre-rewrite / pre-batch) scoped UAV targets of a deferred two-pass
 /// run containing one or more `ExecuteIndirect` draws.
 ///
+/// - Whenever `uav_dirty` is `true` (any prior GPU work since the last global `UAV(NULL)`, or a
+///   fresh/reset/split list), returns `None` immediately so Barrier 1 fails closed to global
+///   `UAV(NULL)` (`all: true`) and never drops a pre-batch flush of prior GPU skinning, bone-matrix,
+///   morph, or vertex-generation UAV writes.
 /// - Every indirect draw's `per_draw_uavs` entry MUST be `Some(non_empty_list)` (planned via
 ///   [`plan_scaled_args_barriers`]); if ANY draw is `None` (placement overlap, aliased console
 ///   buffers, lock contention, or missing UMA window) or empty/zero, returns `None` so the batch
@@ -110,8 +114,9 @@ pub(super) fn plan_batch_indirect_uavs(
     per_draw_uavs: &[Option<Vec<usize>>],
     records: usize,
     open: bool,
+    uav_dirty: bool,
 ) -> Option<Vec<usize>> {
-    if per_draw_uavs.is_empty() {
+    if uav_dirty || per_draw_uavs.is_empty() {
         return None;
     }
     let mut out: Vec<usize> = Vec::with_capacity(per_draw_uavs.len() * 2 + usize::from(open));
@@ -142,17 +147,19 @@ pub(super) fn plan_batch_indirect_uavs(
 
 /// Probe and collect strong COM handles for every non-UMA-window console buffer referenced by
 /// scoped pre-rewrite UAV barriers across all deferred `ExecuteIndirect` draws in `draws` when
-/// `UCL_SCOPED_BATCH_INDIRECT_BARRIERS=1` is active.
-/// Returns `(retain_console_bufs, Some(uav_raws))` only when every indirect draw's inputs are
-/// provably unaliased; otherwise returns `(Vec::new(), None)` to fall back to global `UAV(NULL)`.
+/// `UCL_SCOPED_BATCH_INDIRECT_BARRIERS=1` is active AND `!is_uav_dirty(this)`.
+/// Returns `(retain_console_bufs, Some(uav_raws))` only when the list is UAV-clean and every
+/// indirect draw's inputs are provably unaliased; otherwise returns `(Vec::new(), None)` to fail
+/// closed to global `UAV(NULL)`.
 /// Callers MUST retain `retain_console_bufs` on the command list until GPU execution/reset
 /// (`list_x::retain_depth_uav_resources`) rather than dropping them immediately after `emit_commands`.
 pub(super) unsafe fn probe_batch_indirect_uavs(
+    this: *mut c_void,
     draws: &[&DeferredDraw],
     records: usize,
     open: bool,
 ) -> (Vec<ID3D12Resource>, Option<Vec<usize>>) {
-    if !super::super::barrier_stats::scoped_batch_indirect_barriers_enabled() {
+    if !super::super::barrier_stats::scoped_batch_indirect_barriers_enabled() || is_uav_dirty(this) {
         return (Vec::new(), None);
     }
     let mut has_indirect = false;
@@ -181,7 +188,7 @@ pub(super) unsafe fn probe_batch_indirect_uavs(
     if !has_indirect {
         return (Vec::new(), None);
     }
-    match plan_batch_indirect_uavs(&per_draw, records, open) {
+    match plan_batch_indirect_uavs(&per_draw, records, open, false) {
         Some(uavs) => (retain, Some(uavs)),
         None => (Vec::new(), None),
     }
@@ -189,21 +196,22 @@ pub(super) unsafe fn probe_batch_indirect_uavs(
 
 /// The commands of a run of `steps` with their records in `records`, after a run whose mesh
 /// passes may still read them (`open`): the argument rewrites (after a UAV barrier on all
-/// resources – or scoped input UAV targets plus `records` when `open`, `plan_batch_indirect_uavs`
-/// – and the argument blocks to UNORDERED_ACCESS in the same call), the blocks to
-/// INDIRECT_ARGUMENT, every compute pass, one UAV barrier on the records, every mesh pass in the
-/// title's order with the title's pipeline sets between them where they came. A root signature or
-/// pipeline is set where it changes (and a pipeline after each of the title's); every pass sets
-/// all its root views.
+/// resources – or scoped input UAV targets plus `records` when `open` and `!uav_dirty`,
+/// `plan_batch_indirect_uavs` – and the argument blocks to UNORDERED_ACCESS in the same call),
+/// the blocks to INDIRECT_ARGUMENT, every compute pass, one UAV barrier on the records, every
+/// mesh pass in the title's order with the title's pipeline sets between them where they came.
+/// A root signature or pipeline is set where it changes (and a pipeline after each of the
+/// title's); every pass sets all its root views.
 #[cfg(test)]
 pub(super) fn batch_commands(steps: &[Step], records: usize, open: bool) -> Vec<Cmd> {
-    batch_commands_with(steps, records, open, None)
+    batch_commands_with(steps, records, open, true, None)
 }
 
 pub(super) fn batch_commands_with(
     steps: &[Step],
     records: usize,
     open: bool,
+    uav_dirty: bool,
     scoped_indirect_uavs: Option<&[usize]>,
 ) -> Vec<Cmd> {
     use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
@@ -220,7 +228,9 @@ pub(super) fn batch_commands_with(
     }
     if !blocks.is_empty() {
         let transitions = blocks.iter().map(|&(b, s)| (b, s, UAV)).collect();
-        if let Some(uavs) = scoped_indirect_uavs
+        if let Some(uavs) = (!uav_dirty)
+            .then_some(scoped_indirect_uavs)
+            .flatten()
             .filter(|u| !u.is_empty() && (!open || records != 0) && u.iter().all(|&r| r != 0))
         {
             let mut scoped = Vec::with_capacity(uavs.len() + usize::from(open));
@@ -557,8 +567,9 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
     let (Some(list), Some(records)) = (ID3D12GraphicsCommandList::from_raw_borrowed(&this), records) else { return };
     RUN_ENDS[run_end_index(why)].fetch_add(1, Ordering::Relaxed);
     let steps: Vec<Step> = items.iter().map(RunItem::step).collect();
-    let (retain_scoped, scoped_raws) = probe_batch_indirect_uavs(&draws, records.as_raw() as usize, open);
-    let cmds = batch_commands_with(&steps, records.as_raw() as usize, open, scoped_raws.as_deref());
+    let uav_dirty = is_uav_dirty(this);
+    let (retain_scoped, scoped_raws) = probe_batch_indirect_uavs(this, &draws, records.as_raw() as usize, open);
+    let cmds = batch_commands_with(&steps, records.as_raw() as usize, open, uav_dirty, scoped_raws.as_deref());
     let binds: Vec<(usize, Option<&super::super::pso_async::PipelineResolution>)> =
         items.iter().filter_map(|i| if let RunItem::Bind { pso, resolution, .. } = i { Some((*pso, resolution.as_ref())) } else { None }).collect();
     emit_commands(this, list, &cmds, &draws, &binds, ei_ctx);

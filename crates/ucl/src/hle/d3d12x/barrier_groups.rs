@@ -374,7 +374,7 @@ pub(super) fn transitions_of(
     last: &mut dyn FnMut(usize) -> PlaneStates,
     moved: &mut dyn FnMut(usize, usize, u32, u32),
 ) -> SmallBuf<[u32; 8], INLINE_PLAN_ITEMS> {
-    transitions_of_with_noop(b, shape, last, moved, &mut |_| false)
+    transitions_of_with_noop(b, shape, last, moved, &mut |_| false, &mut |_| {})
 }
 
 fn transitions_of_with_noop(
@@ -383,91 +383,98 @@ fn transitions_of_with_noop(
     last: &mut dyn FnMut(usize) -> PlaneStates,
     moved: &mut dyn FnMut(usize, usize, u32, u32),
     keep_noop: &mut dyn FnMut(usize) -> bool,
+    on_unemitted: &mut dyn FnMut(usize),
 ) -> SmallBuf<[u32; 8], INLINE_PLAN_ITEMS> {
     let mut out = SmallBuf::with_capacity(b.len());
-    for t in b {
-        if t.res == 0 {
-            continue;
-        }
-        let Some((depth, mips, array, planes)) = shape(t.res) else { continue };
-        let stride = mips.max(1) * array.max(1);
-        let after = state_of(t.layout.1, t.access.1, depth);
-        let explicit_before = match t.layout.0 {
-            UNDEFINED => None,
-            l => state_of(l, t.access.0, depth),
-        };
-        if t.layout.1 != UNDEFINED && after.is_none() || t.layout.0 != UNDEFINED && explicit_before.is_none() {
-            unknown_layout(t.layout);
-            continue;
-        }
-        let touched = touched_planes(t.range, mips, array, planes);
-        // a barrier split over two lists: its first half ends in SYNC_SPLIT, its second starts there
-        let flags = if t.sync.1 == SYNC_SPLIT { BEGIN_ONLY } else if t.sync.0 == SYNC_SPLIT { END_ONLY } else { 0 };
-        let force_keep_noop = keep_noop(t.res);
-        let push_range = |out: &mut SmallBuf<[u32; 8], INLINE_PLAN_ITEMS>, range: [u32; 6], before: u32, after: u32| {
-            if before == after && !force_keep_noop {
-                return;
+    for (idx, t) in b.iter().enumerate() {
+        let len_before = out.len();
+        'barrier: {
+            if t.res == 0 {
+                break 'barrier;
             }
-            let word = |sub: u32| [0, flags, t.res as u32, (t.res as u64 >> 32) as u32, sub, before, after, 0];
-            match subresources(range, mips, array, planes) {
-                None => out.push(word(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)),
-                Some(subs) => out.extend(subs.as_slice().iter().copied().map(word)),
+            let Some((depth, mips, array, planes)) = shape(t.res) else { break 'barrier };
+            let stride = mips.max(1) * array.max(1);
+            let after = state_of(t.layout.1, t.access.1, depth);
+            let explicit_before = match t.layout.0 {
+                UNDEFINED => None,
+                l => state_of(l, t.access.0, depth),
+            };
+            if t.layout.1 != UNDEFINED && after.is_none() || t.layout.0 != UNDEFINED && explicit_before.is_none() {
+                unknown_layout(t.layout);
+                break 'barrier;
             }
-        };
-        if t.layout.0 != UNDEFINED {
-            let before = explicit_before.unwrap();
-            match after {
-                Some(a) => {
-                    for p in 0..2 {
-                        if touched[p] {
-                            moved(t.res, p, a, stride);
+            let touched = touched_planes(t.range, mips, array, planes);
+            // a barrier split over two lists: its first half ends in SYNC_SPLIT, its second starts there
+            let flags = if t.sync.1 == SYNC_SPLIT { BEGIN_ONLY } else if t.sync.0 == SYNC_SPLIT { END_ONLY } else { 0 };
+            let force_keep_noop = keep_noop(t.res);
+            let push_range = |out: &mut SmallBuf<[u32; 8], INLINE_PLAN_ITEMS>, range: [u32; 6], before: u32, after: u32| {
+                if before == after && !force_keep_noop {
+                    return;
+                }
+                let word = |sub: u32| [0, flags, t.res as u32, (t.res as u64 >> 32) as u32, sub, before, after, 0];
+                match subresources(range, mips, array, planes) {
+                    None => out.push(word(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)),
+                    Some(subs) => out.extend(subs.as_slice().iter().copied().map(word)),
+                }
+            };
+            if t.layout.0 != UNDEFINED {
+                let before = explicit_before.unwrap();
+                match after {
+                    Some(a) => {
+                        for p in 0..2 {
+                            if touched[p] {
+                                moved(t.res, p, a, stride);
+                            }
+                        }
+                        push_range(&mut out, t.range, before, a);
+                    }
+                    // to the undefined layout: the texture stays where it is
+                    None => {
+                        for p in 0..2 {
+                            if touched[p] {
+                                moved(t.res, p, before, stride);
+                            }
                         }
                     }
-                    push_range(&mut out, t.range, before, a);
                 }
-                // to the undefined layout: the texture stays where it is
-                None => {
+                break 'barrier;
+            }
+            // from the undefined layout: start from the last tracked state of each touched plane
+            let Some(a) = after else { break 'barrier };
+            let prev = last(t.res);
+            for p in 0..2 {
+                if touched[p] {
+                    moved(t.res, p, a, stride);
+                }
+            }
+            match (touched[0], touched[1]) {
+                (true, true) if prev[0] == prev[1] => {
+                    if let Some(before) = prev[0] {
+                        push_range(&mut out, t.range, before, a);
+                    }
+                }
+                (true, true) => {
                     for p in 0..2 {
-                        if touched[p] {
-                            moved(t.res, p, before, stride);
+                        if let Some(before) = prev[p] {
+                            push_range(&mut out, range_for_plane(t.range, mips, array, p as u32), before, a);
                         }
                     }
                 }
-            }
-            continue;
-        }
-        // from the undefined layout: start from the last tracked state of each touched plane
-        let Some(a) = after else { continue };
-        let prev = last(t.res);
-        for p in 0..2 {
-            if touched[p] {
-                moved(t.res, p, a, stride);
-            }
-        }
-        match (touched[0], touched[1]) {
-            (true, true) if prev[0] == prev[1] => {
-                if let Some(before) = prev[0] {
-                    push_range(&mut out, t.range, before, a);
-                }
-            }
-            (true, true) => {
-                for p in 0..2 {
-                    if let Some(before) = prev[p] {
-                        push_range(&mut out, range_for_plane(t.range, mips, array, p as u32), before, a);
+                (true, false) => {
+                    if let Some(before) = prev[0] {
+                        push_range(&mut out, t.range, before, a);
                     }
                 }
-            }
-            (true, false) => {
-                if let Some(before) = prev[0] {
-                    push_range(&mut out, t.range, before, a);
+                (false, true) => {
+                    if let Some(before) = prev[1] {
+                        push_range(&mut out, t.range, before, a);
+                    }
                 }
+                (false, false) => {}
             }
-            (false, true) => {
-                if let Some(before) = prev[1] {
-                    push_range(&mut out, t.range, before, a);
-                }
-            }
-            (false, false) => {}
+        }
+        if out.len() == len_before {
+            on_unemitted(idx);
         }
     }
     out
@@ -726,14 +733,28 @@ struct Asked {
     format: i32,
 }
 
+/// Per-texture metadata tracked in parallel with `textures` in `plan_barriers` to detect any
+/// `LayoutBefore == UNDEFINED` or UAV-involved texture barrier that produced no emitted transition
+/// or scoped UAV barrier (forcing fail-closed `need_global_uav = true`).
+#[derive(Clone, Copy, Default)]
+struct TexBarrierMeta {
+    res: usize,
+    layout_before_undefined: bool,
+    uav_involved: bool,
+}
+
 /// Result of inspecting a title's `#146 Barrier(n, groups)` call.
 pub(super) struct BarrierPlan {
     pub(super) transitions: SmallBuf<[u32; 8], INLINE_PLAN_ITEMS>,
     /// Texture handles requiring a same-state write-sync barrier (dropped by `transitions_of`
     /// because `before == after`, e.g., `UAV -> UAV` or `COMMON -> COMMON` write sync).
     pub(super) scoped_uav: SmallBuf<usize, INLINE_PLAN_ITEMS>,
-    /// True when any `GLOBAL`/`BUFFER`/unknown/unreadable barrier group requires a global `UAV(NULL)`.
+    /// True when any `GLOBAL`/`BUFFER`/unknown/unreadable barrier group, or any unemitted
+    /// `LayoutBefore == UNDEFINED` / UAV-involved texture barrier, requires a global `UAV(NULL)`.
     pub(super) need_global_uav: bool,
+    /// True when at least one `#146` `TEXTURE` barrier with `LayoutBefore == UNDEFINED` or UAV
+    /// involvement produced no emitted transition/scoped UAV barrier (forces `need_global_uav`).
+    pub(super) had_unemitted_undefined_or_uav: bool,
     /// Diagnostic: `#146` call contained only `TEXTURE` barriers with no UAV/write-same-state needs.
     pub(super) tex_only_no_uav: bool,
     /// Diagnostic: `#146` call emitted at least one texture transition touching `UNORDERED_ACCESS`.
@@ -747,6 +768,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         transitions: SmallBuf::new(),
         scoped_uav: SmallBuf::new(),
         need_global_uav: true,
+        had_unemitted_undefined_or_uav: false,
         tex_only_no_uav: false,
         has_texture_uav_transition: false,
     };
@@ -758,6 +780,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         return fallback();
     }
     let mut textures: SmallBuf<Texture, INLINE_PLAN_ITEMS> = SmallBuf::new();
+    let mut tex_meta: SmallBuf<TexBarrierMeta, INLINE_PLAN_ITEMS> = SmallBuf::new();
     let mut scoped_uav: SmallBuf<usize, INLINE_PLAN_ITEMS> = SmallBuf::new();
     let mut need_global_uav = false;
     let mut all_textures_only = true;
@@ -868,12 +891,22 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                             push_scoped(res);
                         }
                     }
+                    let layout_before_undefined = raw_lb == UNDEFINED || layout_before == UNDEFINED;
+                    let uav_involved = layout_is_uav(raw_lb)
+                        || layout_is_uav(la)
+                        || (ab | aa) & ACCESS_UNORDERED_ACCESS != 0
+                        || (group_sync_access_needs_uav(sb, sa, ab, aa) && touches_uav_or_common);
                     textures.push(Texture {
                         sync: (sb, sa),
                         access: (ab, aa),
                         layout: (layout_before, la),
                         res,
                         range: [r.IndexOrFirstMipLevel, r.NumMipLevels, r.FirstArraySlice, r.NumArraySlices, r.FirstPlane, r.NumPlanes],
+                    });
+                    tex_meta.push(TexBarrierMeta {
+                        res,
+                        layout_before_undefined,
+                        uav_involved,
                     });
                 }
             }
@@ -888,11 +921,13 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             transitions: SmallBuf::new(),
             scoped_uav,
             need_global_uav,
+            had_unemitted_undefined_or_uav: false,
             tex_only_no_uav: false,
             has_texture_uav_transition: false,
         };
     }
     let mut asked: SmallBuf<(usize, Asked), INLINE_PLAN_ITEMS> = SmallBuf::new();
+    let mut had_unemitted_undefined_or_uav = false;
     let mut out = transitions_of_with_noop(
         &textures,
         &mut |res| {
@@ -928,11 +963,32 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             LAST.insert(res, cur);
         },
         &mut |res| super::vram::is_multisub_castable_alias(res),
+        &mut |idx| {
+            let m = tex_meta[idx];
+            if m.layout_before_undefined
+                || (m.uav_involved && (m.res == 0 || !scoped_uav.contains(&m.res)))
+            {
+                had_unemitted_undefined_or_uav = true;
+            }
+        },
     );
     out.retain_mut(|w| {
         let res = (w[2] as u64 | (w[3] as u64) << 32) as usize;
-        let Some(a) = asked.iter().find(|a| a.0 == res).map(|a| a.1) else { return false };
+        let note_dropped = |had: &mut bool| {
+            if tex_meta.iter().any(|m| {
+                m.res == res
+                    && (m.layout_before_undefined
+                        || (m.uav_involved && !scoped_uav.contains(&res)))
+            }) {
+                *had = true;
+            }
+        };
+        let Some(a) = asked.iter().find(|a| a.0 == res).map(|a| a.1) else {
+            note_dropped(&mut had_unemitted_undefined_or_uav);
+            return false;
+        };
         if w[4] != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && w[4] >= a.subresources {
+            note_dropped(&mut had_unemitted_undefined_or_uav);
             return refused(w, a, "a subresource the texture does not have");
         }
         // Multi-subresource castable aliases track exact per-subresource states in
@@ -956,11 +1012,21 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             match legal(w[i], a.flags, direct) {
                 Some(s) => w[i] = s,
                 None if i == 5 && multisub_castable => w[i] = 0,
-                None => return refused(w, a, if direct { "a state the PC's texture cannot be in" } else { "a state a compute list cannot move a texture to or from" }),
+                None => {
+                    note_dropped(&mut had_unemitted_undefined_or_uav);
+                    return refused(w, a, if direct { "a state the PC's texture cannot be in" } else { "a state a compute list cannot move a texture to or from" });
+                }
             }
         }
-        w[5] != w[6] || multisub_castable
+        let keep = w[5] != w[6] || multisub_castable;
+        if !keep {
+            note_dropped(&mut had_unemitted_undefined_or_uav);
+        }
+        keep
     });
+    if had_unemitted_undefined_or_uav {
+        need_global_uav = true;
+    }
     let read = COUNTS[0].fetch_add(textures.len() as u64, Ordering::Relaxed) + textures.len() as u64;
     let made = COUNTS[1].fetch_add(out.len() as u64, Ordering::Relaxed) + out.len() as u64;
     if (read - textures.len() as u64).leading_zeros() != read.leading_zeros() && read >= 1024 {
@@ -989,6 +1055,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         transitions: out,
         scoped_uav,
         need_global_uav,
+        had_unemitted_undefined_or_uav,
         tex_only_no_uav,
         has_texture_uav_transition,
     }

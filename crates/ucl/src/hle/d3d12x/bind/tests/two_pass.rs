@@ -1415,3 +1415,68 @@ fn gpu_two_pass_pooled_scratch_respects_remaining_budget() {
         assert!(taken <= SCRATCH_CAP, "pooled block exceeds recording budget: {taken} > {SCRATCH_CAP}");
     }
 }
+
+/// Regression guard: Barrier 1 before a deferred two-pass indirect batch MUST fail closed to
+/// global `UAV(NULL)` (`all: true`) whenever `uav_dirty` is true (even when
+/// `UCL_SCOPED_BATCH_INDIRECT_BARRIERS=1` is enabled), preserving pre-batch skinning/vertex-gen
+/// UAV flushes while keeping Barrier 2 (Pass 1 -> Pass 2) scoped to `records`.
+#[test]
+fn two_pass_barrier1_fails_closed_when_uav_dirty() {
+    use super::super::super::barrier_stats;
+    use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
+    use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
+
+    let _guard = barrier_stats::set_scoped_batch_indirect_barriers_for_test(true);
+    let clean = plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(None)), false, None, false, None);
+    assert_eq!(
+        plan_batch_indirect_uavs(&[clean.clone()], 0x900, false, true),
+        None,
+        "uav_dirty=true must fail Barrier 1 planner closed even with switch enabled"
+    );
+    assert_eq!(
+        plan_batch_indirect_uavs(&[clean], 0x900, false, false),
+        Some(vec![0x10]),
+        "uav_dirty=false allows scoped Barrier 1 when opted in"
+    );
+
+    let pass = StageBind { rs: 1, pso: 2, views: [0; 6] };
+    let rewrite = Rewrite { rs: 3, pso: 4, views: [(0, 0x100); 5], groups: 1 };
+    let draw = DrawSnap {
+        compute: pass,
+        mesh: pass,
+        work: DeferredWork::Indirect {
+            rewrite,
+            block: 0xB1,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            companion: 0xC1,
+            sig: 0xD1,
+            compute_at: 0,
+            mesh_at: 16,
+        },
+    };
+    let steps = [Step::Draw(draw)];
+
+    let cmds_dirty = batch_commands_with(&steps, 0x900, false, true, Some(&[0x10]));
+    let barriers_dirty: Vec<&Cmd> = cmds_dirty.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).collect();
+    assert_eq!(
+        barriers_dirty,
+        [
+            &Cmd::Barriers {
+                all: true,
+                uavs: vec![],
+                transitions: vec![(0xB1, D3D12_RESOURCE_STATE_COMMON, UAV)],
+            },
+            &Cmd::Barriers {
+                all: false,
+                uavs: vec![],
+                transitions: vec![(0xB1, UAV, ARGS)],
+            },
+            &Cmd::Barriers {
+                all: false,
+                uavs: vec![0x900],
+                transitions: vec![],
+            },
+        ],
+        "Barrier 1 must emit all:true when uav_dirty=true while preserving scoped Pass 1->Pass 2 Barrier 2"
+    );
+}

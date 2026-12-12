@@ -371,3 +371,70 @@ fn held_unmap_rebind_and_materialized_ranges_refresh_placements_after_pre_bind_r
     );
     assert!(placements::is_superseded(placeholder_raw), "new physical home H2 must supersede remapped materialized target");
 }
+
+#[test]
+fn texture_is_known_unaliased_fails_closed_outside_pages_and_on_sharing_or_overlap() {
+    // 1. Null and unknown / title-heap / committed-fallback pointers absent from both PAGES and
+    //    PLACED_TEXTURES MUST fail closed (`false`).
+    assert!(!texture_is_known_unaliased(0));
+    let unknown_title_heap = 0x7E57_A100_0001usize;
+    let committed_fallback = 0x7E57_A100_0002usize;
+    assert!(
+        !texture_is_known_unaliased(unknown_title_heap),
+        "title-heap / unknown placement absent from PAGES and PLACED_TEXTURES must fail closed"
+    );
+    assert!(
+        !texture_is_known_unaliased(committed_fallback),
+        "committed fallback absent from PAGES and PLACED_TEXTURES must fail closed"
+    );
+
+    // 2. Resource in PLACED_TEXTURES only (absent from PAGES) MUST fail closed (`false`).
+    let placed_only = 0x7E57_A100_0003usize;
+    PLACED_TEXTURES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashSet::new)
+        .insert(placed_only);
+    assert!(
+        !texture_is_known_unaliased(placed_only),
+        "PLACED_TEXTURES entry absent from PAGES must fail closed"
+    );
+    if let Some(s) = PLACED_TEXTURES.lock().unwrap().as_mut() {
+        s.remove(&placed_only);
+    }
+
+    // 3. Resource positively tracked in PAGES with exclusive `users == 1` page and zero overlapping
+    //    console buffers returns `true`.
+    let exclusive_res = 0x7E57_A100_0004usize;
+    let exclusive_va = 0x7E57_B000_0000usize;
+    unsafe {
+        let _excl_guard = register_test_page_target_for_unaliased(exclusive_res, exclusive_va, 1);
+        assert!(
+            texture_is_known_unaliased(exclusive_res),
+            "exclusively owned PAGES target with no overlapping console buffer must return true"
+        );
+
+        // 4. Adding an overlapping console buffer at `exclusive_va` MUST flip it back to `false`.
+        let fake_buf = 0x7E57_A100_00F0usize;
+        crate::hle::d3d12x::real::note_test_late_release_uma_buffer(fake_buf, exclusive_va + 256, 4096);
+        assert!(
+            !texture_is_known_unaliased(exclusive_res),
+            "PAGES target overlapping a console buffer must fail closed"
+        );
+        crate::hle::d3d12x::real::forget_late_release_uma_buffer(fake_buf);
+        assert!(texture_is_known_unaliased(exclusive_res));
+    }
+    // Once removed from PAGES (guard dropped), it must fail closed again.
+    assert!(!texture_is_known_unaliased(exclusive_res));
+
+    // 5. Resource in PAGES whose page is shared (`users == 2`) MUST fail closed (`false`).
+    let shared_res = 0x7E57_A100_0005usize;
+    let shared_va = 0x7E57_B100_0000usize;
+    unsafe {
+        let _shared_guard = register_test_page_target_for_unaliased(shared_res, shared_va, 2);
+        assert!(
+            !texture_is_known_unaliased(shared_res),
+            "PAGES target sharing a page (users > 1) must fail closed"
+        );
+    }
+}

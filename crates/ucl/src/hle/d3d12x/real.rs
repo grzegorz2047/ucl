@@ -3183,12 +3183,21 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
     let f: F = std::mem::transmute(orig_fn(this, slot_of(this, "CreateRenderTargetView")));
     // a view in a console-only format, of a target made R8G8B8A8, of an sRGB+UAV target
     // promoted to *_TYPELESS (`device_x::pc_resource_desc`), or of a castable alias handle
-    let format_override = super::device_x::promoted_srgb_format(res as usize)
-        .or_else(|| super::vram::castable_alias_format(res as usize));
+    let castable_fmt = super::vram::castable_alias_format(res as usize);
+    let format_override = super::device_x::promoted_srgb_format(res as usize).or(castable_fmt);
+    let held_real = super::vram::materialize_deferred(res as usize, true, super::vram::MaterializeWhy::View);
+    let pc_res = held_real.as_ref().map_or(res, |r| r.as_raw());
+    let rdesc_opt = ID3D12Resource::from_raw_borrowed(&pc_res).map(|r| {
+        let mut d = r.GetDesc();
+        if let Some(afmt) = castable_fmt {
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(afmt as i32);
+        }
+        d
+    });
     let mut copy = (!desc.is_null()).then(|| (desc as *const D3D12_RENDER_TARGET_VIEW_DESC).read_unaligned());
     if copy.is_none() {
         if let Some(fmt) = format_override {
-            copy = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| default_rtv_desc_with_format(&r.GetDesc(), fmt));
+            copy = rdesc_opt.as_ref().and_then(|rd| default_rtv_desc_with_format(rd, fmt));
         }
     }
     if let Some(c) = copy.as_mut() {
@@ -3197,11 +3206,10 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
                 c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(fmt as i32);
             }
         }
-        let rf = ID3D12Resource::from_raw_borrowed(&res).map_or(0, |r| r.GetDesc().Format.0 as u32);
+        let rf = rdesc_opt.as_ref().map_or(0, |d| d.Format.0 as u32);
         c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::device_x::pc_shader_view_format(rf, c.Format.0 as u32) as i32);
     }
     let desc = copy.as_ref().map_or(desc, |c| c as *const _ as *const c_void);
-    let pc_res = super::vram::materialize_deferred_raw_or_self(res as usize, true, super::vram::MaterializeWhy::View) as *mut c_void;
     f(this, pc_res, desc, handle);
     super::present::note_rtv(handle, res);
     if super::memory_report::tile_telemetry_enabled() && !res.is_null() {
@@ -3222,7 +3230,7 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
     if super::present::trace_frame() {
         static N: AtomicU64 = AtomicU64::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 12 {
-            let d = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc()).map(|d| (d.Width, d.Height, d.Format.0));
+            let d = rdesc_opt.map(|d| (d.Width, d.Height, d.Format.0));
             crate::xlog_info!("frame trace: CreateRenderTargetView {handle:#x} → {res:p} {d:?}");
         }
     }

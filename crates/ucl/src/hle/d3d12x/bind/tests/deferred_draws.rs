@@ -481,11 +481,11 @@ fn batched_indirect_scoped_barriers_cover_all_inputs_and_open_records() {
     let d1 = plan_scaled_args_barriers(true, Some(0x20), false, Some(Ok(Some((0xA1, true)))), true, Some(0x10), false, Some(Ok(Some((0xA0, true)))));
     let draws: Vec<DrawSnap> = vec![snap(0, Some(0xB1)), snap(1, None), snap(2, Some(0xB2))];
 
-    // 1. open == false: Barrier 1 scopes strictly to deduplicated input UMA windows + UAV console buffers,
+    // 1. open == false, uav_dirty == false: Barrier 1 scopes strictly to deduplicated input UMA windows + UAV console buffers,
     //    coalesced with block transitions; Barrier 2 transitions blocks UAV -> ARGS; Barrier 3 scopes to records.
-    let uavs_closed = plan_batch_indirect_uavs(&[d0.clone(), d1.clone()], 0x900, false).expect("clean scoped plan");
+    let uavs_closed = plan_batch_indirect_uavs(&[d0.clone(), d1.clone()], 0x900, false, false).expect("clean scoped plan");
     assert_eq!(uavs_closed, vec![0x10, 0xA0, 0x20, 0xA1]);
-    let cmds_closed = batch_commands_with(&steps(&draws), 0x900, false, Some(&uavs_closed));
+    let cmds_closed = batch_commands_with(&steps(&draws), 0x900, false, false, Some(&uavs_closed));
     let barriers_closed: Vec<&Cmd> = cmds_closed.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).collect();
     assert_eq!(
         barriers_closed,
@@ -508,11 +508,11 @@ fn batched_indirect_scoped_barriers_cover_all_inputs_and_open_records() {
         ]
     );
 
-    // 2. open == true: previous run's mesh passes may still read `records` (0x900), so Barrier 1 MUST
+    // 2. open == true, uav_dirty == false: previous run's mesh passes may still read `records` (0x900), so Barrier 1 MUST
     //    include `records` alongside every indirect input target (both in planner and in batch_commands_with).
-    let uavs_open = plan_batch_indirect_uavs(&[d0, d1], 0x900, true).expect("clean scoped plan with open records");
+    let uavs_open = plan_batch_indirect_uavs(&[d0, d1], 0x900, true, false).expect("clean scoped plan with open records");
     assert_eq!(uavs_open, vec![0x10, 0xA0, 0x20, 0xA1, 0x900]);
-    let cmds_open = batch_commands_with(&steps(&draws), 0x900, true, Some(&uavs_closed));
+    let cmds_open = batch_commands_with(&steps(&draws), 0x900, true, false, Some(&uavs_closed));
     let barriers_open: Vec<&Cmd> = cmds_open.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).collect();
     assert_eq!(
         barriers_open[0],
@@ -533,23 +533,30 @@ fn batched_indirect_scoped_barriers_fail_closed_on_aliased_or_ambiguous_draw() {
     let placed_overlap = plan_scaled_args_barriers(true, Some(0x20), true, Some(Ok(None)), false, None, false, None);
     let multi_alias = plan_scaled_args_barriers(true, Some(0x20), false, Some(Err(())), false, None, false, None);
 
-    // Any single aliased / placed-overlapping / empty / zero draw fails the whole batch closed to None.
-    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), placed_overlap], 0x900, false), None);
-    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), multi_alias], 0x900, true), None);
-    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), Some(vec![])], 0x900, false), None);
-    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), Some(vec![0])], 0x900, false), None);
-    assert_eq!(plan_batch_indirect_uavs(&[clean], 0, true), None, "open without valid records must fail closed");
-    assert_eq!(plan_batch_indirect_uavs(&[], 0x900, false), None);
+    // Any single aliased / placed-overlapping / empty / zero / dirty-UAV draw fails the whole batch closed to None.
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), placed_overlap], 0x900, false, false), None);
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), multi_alias], 0x900, true, false), None);
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), Some(vec![])], 0x900, false, false), None);
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone(), Some(vec![0])], 0x900, false, false), None);
+    assert_eq!(plan_batch_indirect_uavs(&[clean.clone()], 0, true, false), None, "open without valid records must fail closed");
+    assert_eq!(plan_batch_indirect_uavs(&[], 0x900, false, false), None);
+    assert_eq!(
+        plan_batch_indirect_uavs(&[clean], 0x900, false, true),
+        None,
+        "uav_dirty=true must ALWAYS fail Barrier 1 closed to global UAV(NULL)"
+    );
 
-    // batch_commands_with also fails closed to `all: true` on None, empty slice, zero handle, or open with records == 0.
+    // batch_commands_with also fails closed to `all: true` on uav_dirty=true, None, empty slice, zero handle, or open with records == 0.
     let draws: Vec<DrawSnap> = vec![snap(0, Some(0xB1))];
-    for (records, open, arg) in [
-        (0x900, false, None),
-        (0x900, false, Some(&[][..])),
-        (0x900, false, Some(&[0x10, 0][..])),
-        (0, true, Some(&[0x10][..])),
+    for (records, open, uav_dirty, arg) in [
+        (0x900, false, false, None),
+        (0x900, false, false, Some(&[][..])),
+        (0x900, false, false, Some(&[0x10, 0][..])),
+        (0, true, false, Some(&[0x10][..])),
+        (0x900, false, true, Some(&[0x10][..])),
+        (0x900, true, true, Some(&[0x10, 0x900][..])),
     ] {
-        let cmds = batch_commands_with(&steps(&draws), records, open, arg);
+        let cmds = batch_commands_with(&steps(&draws), records, open, uav_dirty, arg);
         assert_eq!(
             cmds[0],
             Cmd::Barriers {
@@ -576,19 +583,34 @@ fn scoped_batch_indirect_barriers_switch_defaults_off_and_toggles_independently(
     assert!(barrier_stats::parse_scoped_batch_indirect_barriers(Some(" 1 ")));
 
     // With switch off, `probe_batch_indirect_uavs` immediately returns (empty, None).
+    let list_key = 0x7E57_D101usize as *mut c_void;
+    forget(list_key);
     let mut indirect_draw = dummy_draw();
     indirect_draw.snap = snap(0, Some(0xB1));
     indirect_draw.indirect_input = Some((0x1000, 16, None));
-    let (retain_off, uavs_off) = unsafe { probe_batch_indirect_uavs(&[&indirect_draw], 0x900, false) };
+    let (retain_off, uavs_off) = unsafe { probe_batch_indirect_uavs(list_key, &[&indirect_draw], 0x900, false) };
     assert!(retain_off.is_empty());
     assert_eq!(uavs_off, None);
 
-    // Enabling the independent test guard flips `scoped_batch_indirect_barriers_enabled()` on
-    // without touching `scoped_indirect_barriers_enabled()`, and restores off on drop.
+    // Even with `UCL_SCOPED_BATCH_INDIRECT_BARRIERS=1`, a dirty list (`is_uav_dirty(this) == true`,
+    // e.g. fresh list or after skinning/vertex-gen dispatches) MUST fail Barrier 1 closed to `None` (`all: true`).
     {
         let _guard = barrier_stats::set_scoped_batch_indirect_barriers_for_test(true);
         assert!(barrier_stats::scoped_batch_indirect_barriers_enabled());
         assert!(!barrier_stats::scoped_indirect_barriers_enabled());
+
+        assert!(is_uav_dirty(list_key), "fresh list must start uav_dirty");
+        let (retain_dirty, uavs_dirty) = unsafe { probe_batch_indirect_uavs(list_key, &[&indirect_draw], 0x900, false) };
+        assert!(retain_dirty.is_empty());
+        assert_eq!(uavs_dirty, None, "dirty list must fail Barrier 1 closed even with switch enabled");
+
+        clear_uav_dirty(list_key);
+        mark_uav_dirty(list_key);
+        assert!(is_uav_dirty(list_key));
+        let (retain_redirty, uavs_redirty) = unsafe { probe_batch_indirect_uavs(list_key, &[&indirect_draw], 0x900, true) };
+        assert!(retain_redirty.is_empty());
+        assert_eq!(uavs_redirty, None, "re-dirtied list after GPU work must fail Barrier 1 closed");
     }
+    forget(list_key);
     assert!(!barrier_stats::scoped_batch_indirect_barriers_enabled());
 }
