@@ -149,6 +149,17 @@ pub(super) fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<
         return resolve_spared(p, pso);
     }
     if let Some(budget) = budget {
+        // Only non-spared, not-yet-late compute at submission. Explicit overrides
+        // and the normal 16 ms floor survive an exhausted shared window.
+        let budget = if p.compute && put_off::producer_candidate()
+            && !p.late.load(Ordering::Acquire) && !p.spared.load(Ordering::Acquire)
+            && budget == std::time::Duration::from_millis(DEFAULT_CS_WAIT_MS)
+            && wait_budget().is_none() && cs_wait_setting() == GfxWaitSetting::DefaultPhaseAware
+        {
+            producer_wait_budget(budget)
+        } else {
+            budget
+        };
         return resolve_within(p, pso, budget);
     }
     if *p.build.done.lock().unwrap() {
@@ -575,6 +586,42 @@ pub(super) fn image_skip_active_now() -> bool {
 }
 
 // One shared deadline per Present. A second pending pipeline does not restart the window.
+fn producer_wait_budget(normal: std::time::Duration) -> std::time::Duration {
+    use std::time::Instant;
+    static MS: OnceLock<u64> = OnceLock::new();
+    static WINDOW: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let ms = *MS.get_or_init(|| std::env::var("UCL_INDIRECT_PRODUCER_WAIT_MS")
+        .ok().and_then(|v| v.trim().parse().ok()).unwrap_or(48));
+    if ms <= DEFAULT_CS_WAIT_MS {
+        return normal;
+    }
+    let mut window = WINDOW.lock().unwrap();
+    let left = image_window_left(&mut window, super::super::present::presents(), Instant::now(), ms);
+    normal.max(left)
+}
+
+#[test]
+fn producer_scope_is_nested_and_the_extra_window_expires() {
+    use std::time::{Duration, Instant};
+    assert!(!put_off::producer_candidate());
+    {
+        let mut submit = at_submit();
+        submit.indirect_follows(true);
+        {
+            let _nested = at_submit();
+            assert!(!put_off::producer_candidate());
+        }
+        assert!(put_off::producer_candidate());
+    }
+    assert!(!put_off::producer_candidate());
+    let mut window = None;
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(image_window_left(&mut window, 4, t, 48), ms(48));
+    assert_eq!(image_window_left(&mut window, 4, t + ms(38), 48).max(ms(16)), ms(16));
+    assert_eq!(image_window_left(&mut window, 5, t + ms(39), 48), ms(48));
+}
+
 fn image_window_left(
     state: &mut Option<(u64, std::time::Instant)>,
     frame: u64,

@@ -174,7 +174,7 @@ pub(in crate::hle::d3d12x) unsafe fn two_pass_submitted(queue: *mut c_void, fenc
     let q = queue as usize;
     let check_holders = super::super::dred::dred_ei();
     let mut submit_checks: Vec<(usize, u64, Vec<usize>)> = Vec::new();
-    let mut fb_pending: Vec<(usize, u32, u32)> = Vec::new();
+    let mut fb_pending = Vec::new();
     let mut learned_devs: Vec<usize> = Vec::new();
     let mut saw_two_pass_buf = false;
     for l in tracked {
@@ -246,7 +246,7 @@ pub(in crate::hle::d3d12x) unsafe fn two_pass_submitted(queue: *mut c_void, fenc
     }
     if !fb_pending.is_empty() {
         let fb_fence = fence.map(|f| (f, value));
-        for (dev_key, fb_slot, cap) in fb_pending {
+        for (dev_key, fb_slot, cap, _generation) in fb_pending {
             mark_indirect_feedback_used(dev_key, fb_slot, cap, q, fb_fence);
         }
     }

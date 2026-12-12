@@ -161,6 +161,13 @@ pub(super) fn classify_window_clamp(raw_n: u32, cap_min: u32, cap_max: u32) -> C
 }
 
 pub(super) struct IndirectFeedbackSlot {
+    // Both the pipeline and every recording which can replay this GPU index own the token.
+    // Weak keeps the identity unique even after the last strong reference is gone.
+    owner: Option<std::sync::Weak<()>>,
+    unfenced: bool,
+    quiet: u8,
+    reduced: bool,
+    recurrent: bool,
     history: [u32; FEEDBACK_HISTORY],
     hist_valid: u8,
     hist_idx: usize,
@@ -190,6 +197,11 @@ impl IndirectFeedbackSlot {
 
     pub(super) fn for_pso(pso: usize, record_bytes: u64, split: u32) -> Self {
         Self {
+            owner: None,
+            unfenced: false,
+            quiet: 0,
+            reduced: false,
+            recurrent: false,
             history: [0; FEEDBACK_HISTORY],
             hist_valid: 0,
             hist_idx: 0,
@@ -239,7 +251,32 @@ impl IndirectFeedbackSlot {
         })
     }
 
+    // Keep ordinary peaks (including culled/idle windows) and never reduce a second time
+    // after a rebound. Only a long run of *observed* small, nonzero windows qualifies.
+    fn batch_hint(&mut self, batch: u64, adaptive: bool) -> Option<u32> {
+        let peak = self.hint()?;
+        if adaptive && !self.recurrent && self.quiet >= QUIET_WINDOWS {
+            let single = record_groups(batch, self.record_bytes, self.split);
+            if single != 0 && peak > single {
+                self.reduced = true;
+                return Some(single);
+            }
+        }
+        Some(peak)
+    }
+
+    fn retire_after_clear(&mut self) -> Option<(usize, usize)> {
+        let owner = self.owner.as_ref()?;
+        if self.dirty || self.unfenced || owner.strong_count() != 0 {
+            return None;
+        }
+        let key = (self.pso, owner.as_ptr() as usize);
+        self.owner = None;
+        Some(key)
+    }
+
     fn clear_hint(&mut self) {
+        self.quiet = 0;
         self.hist_valid = 0;
         self.hist_idx = 0;
     }
@@ -265,6 +302,14 @@ impl IndirectFeedbackSlot {
         self.ever_nonzero = true;
         self.peak_ever = self.peak_ever.max(raw);
         let attribution = classify_window_clamp(raw, cap_min, cap_max);
+        if attribution != ClampAttribution::None || cap_min == u32::MAX || raw > cap_min / 8 {
+            if self.reduced {
+                self.recurrent = true;
+            }
+            self.quiet = 0;
+        } else {
+            self.quiet = self.quiet.saturating_add(1);
+        }
         if attribution == ClampAttribution::Confirmed {
             self.history = [raw; FEEDBACK_HISTORY];
             self.hist_valid = FEEDBACK_HISTORY as u8;
@@ -276,6 +321,14 @@ impl IndirectFeedbackSlot {
         }
         attribution
     }
+}
+
+const QUIET_WINDOWS: u8 = 64;
+
+// Experimental. A previously unseen return to a high count can still clip the first draw.
+fn adaptive_slices() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_INDIRECT_SLICE_DECAY").is_ok_and(|v| v.trim() == "1"))
 }
 
 pub(super) struct IndirectFeedback {
@@ -294,7 +347,8 @@ pub(super) struct IndirectFeedback {
     pub(super) deferred_since: Option<std::time::Instant>,
     pub(super) pending_fences: Vec<(usize, ID3D12Fence, u64)>,
     pub(super) slots: Vec<IndirectFeedbackSlot>,
-    by_pso: HashMap<usize, usize>,
+    by_pso: HashMap<(usize, usize), usize>,
+    reusable: Vec<usize>,
 }
 
 impl Drop for IndirectFeedback {
@@ -376,6 +430,7 @@ impl IndirectFeedback {
             pending_fences: Vec::new(),
             slots: Vec::new(),
             by_pso: HashMap::new(),
+            reusable: Vec::new(),
         })
     }
 
@@ -409,6 +464,13 @@ impl IndirectFeedback {
                 note_two_pass_add(TP_INDIRECT_GROUPS_DROPPED, clamped_groups);
             }
             for (slot_idx, (slot, &encoded)) in self.slots.iter_mut().zip(&vals[FEEDBACK_HEADER_U32S..]).enumerate() {
+                // This copy's fence covers the corresponding GPU zero-fill. Never reuse
+                // an index when another write arrived after the snapshot, or without a fence.
+                if let Some(key) = slot.retire_after_clear() {
+                    self.by_pso.remove(&key);
+                    self.reusable.push(slot_idx);
+                    continue;
+                }
                 let cap_min = slot.in_flight_cap;
                 let cap_max = slot.in_flight_cap_max.max(if cap_min == u32::MAX { 0 } else { cap_min });
                 let f_min = slot.in_flight_frame_min;
@@ -491,33 +553,63 @@ impl IndirectFeedback {
         Some((cl, self.copy_fence.clone(), self.copy_val))
     }
 
+    #[cfg(test)]
     pub(super) fn slot_for(&mut self, pso: usize) -> Option<(u64, u32, Option<u32>)> {
+        self.slot_for_generation(pso, None, 0, 0, false)
+    }
+
+    fn slot_for_generation(
+        &mut self, pso: usize, generation: Option<&Arc<()>>, record_bytes: u64, split: u32, batch: bool,
+    ) -> Option<(u64, u32, Option<u32>)> {
         if self.removed {
             return None;
         }
-        let idx = if let Some(&i) = self.by_pso.get(&pso) {
-            i
-        } else if self.slots.len() < FEEDBACK_SLOTS {
-            let i = self.slots.len();
-            let (record_bytes, split) = super::super::real::two_pass_of_exact(pso)
-                .map(|tp| (tp.record.record_dwords() as u64 * 4, tp.mesh_groups_per_record))
-                .unwrap_or((0, 0));
-            self.slots.push(IndirectFeedbackSlot::for_pso(pso, record_bytes, split));
-            self.by_pso.insert(pso, i);
+        let key = (pso, generation.map_or(0, |g| Arc::as_ptr(g) as usize));
+        let idx = if let Some(&i) = self.by_pso.get(&key) {
             i
         } else {
-            return None;
+            let mut slot = IndirectFeedbackSlot::for_pso(pso, record_bytes, split);
+            slot.owner = generation.map(Arc::downgrade);
+            let i = if let Some(i) = self.reusable.pop() {
+                self.slots[i] = slot;
+                i
+            } else {
+                if self.slots.len() >= FEEDBACK_SLOTS {
+                    return None;
+                }
+                self.slots.push(slot);
+                self.slots.len() - 1
+            };
+            self.by_pso.insert(key, i);
+            i
         };
-        Some((self.gpu_va, idx as u32 + 1, self.slots[idx].hint()))
+        let hint = if batch && adaptive_slices() {
+            self.slots[idx].batch_hint(batch_records_bytes(), true)
+        } else {
+            self.slots[idx].hint()
+        };
+        Some((self.gpu_va, idx as u32 + 1, hint))
     }
 }
 
+#[cfg(test)]
 pub(super) unsafe fn prepare_indirect_feedback(dev: &ID3D12Device, pso: usize) -> Option<(u64, u32, Option<u32>)> {
+    feedback_for_pipeline(dev, pso, None, false)
+}
+
+pub(super) unsafe fn feedback_for_pipeline(
+    dev: &ID3D12Device, pso: usize, tp: Option<&super::super::real::TwoPassPso>, batch: bool,
+) -> Option<(u64, u32, Option<u32>)> {
+    let lookup = |fb: &mut IndirectFeedback| {
+        fb.slot_for_generation(pso, tp.map(|t| &t.feedback_generation),
+            tp.map_or(0, |t| t.record.record_dwords() as u64 * 4),
+            tp.map_or(0, |t| t.mesh_groups_per_record), batch)
+    };
     let dev_key = dev.as_raw() as usize;
     {
         let mut g = FEEDBACK.lock().unwrap();
         if let Some(fb) = g.as_mut().and_then(|m| m.get_mut(&dev_key)) {
-            return fb.slot_for(pso);
+            return lookup(fb);
         }
     }
     let created = match IndirectFeedback::new(dev) {
@@ -532,7 +624,7 @@ pub(super) unsafe fn prepare_indirect_feedback(dev: &ID3D12Device, pso: usize) -
     };
     FEEDBACK_ACTIVE.store(true, Ordering::Release);
     let mut g = FEEDBACK.lock().unwrap();
-    g.get_or_insert_with(HashMap::new).entry(dev_key).or_insert(created).slot_for(pso)
+    lookup(g.get_or_insert_with(HashMap::new).entry(dev_key).or_insert(created))
 }
 
 pub(super) fn mark_indirect_feedback_used(dev_key: usize, fb_slot: u32, cap: u32, queue: usize, fence: Option<(&ID3D12Fence, u64)>) {
@@ -547,6 +639,8 @@ pub(super) fn mark_indirect_feedback_used(dev_key: usize, fb_slot: u32, cap: u32
             fb.dirty = true;
             if let Some((f, v)) = fence {
                 record_queue_fence(&mut fb.pending_fences, queue, f, v);
+            } else {
+                slot.unfenced = true;
             }
         }
     }
@@ -587,6 +681,84 @@ pub(in crate::hle::d3d12x) unsafe fn poll_two_pass_feedback(queue: *mut c_void) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_feedback_requires_no_recordings_no_dirty_writes_and_a_tracked_fence() {
+        let owner = Arc::new(());
+        let recording = owner.clone();
+        let mut slot = IndirectFeedbackSlot::for_pso(17, 256, 1);
+        slot.owner = Some(Arc::downgrade(&owner));
+        drop(owner);
+        assert!(slot.retire_after_clear().is_none());
+        drop(recording);
+        slot.dirty = true;
+        assert!(slot.retire_after_clear().is_none());
+        slot.dirty = false;
+        slot.unfenced = true;
+        assert!(slot.retire_after_clear().is_none());
+        slot.unfenced = false;
+        assert_eq!(slot.retire_after_clear().unwrap().0, 17);
+        assert!(slot.retire_after_clear().is_none());
+    }
+
+    #[test]
+    fn batch_hints_require_new_nonzero_windows_and_restore_full_peak_on_rebound() {
+        let batch = 64 << 20;
+        let record = 12816;
+        let single = record_groups(batch, record, 1);
+        let mut s = IndirectFeedbackSlot::for_pso(1, record, 1);
+        let sample = |s: &mut IndirectFeedbackSlot, n, cap| {
+            s.note_use(cap, 1);
+            s.snapshot_for_copy();
+            s.apply_window(n + 1u32)
+        };
+        assert_eq!(sample(&mut s, 32768, 1688), ClampAttribution::Confirmed);
+        for _ in 0..128 {
+            sample(&mut s, 0, 36652);
+        }
+        assert_eq!(s.batch_hint(batch, true), Some(32768));
+        for _ in 1..QUIET_WINDOWS {
+            sample(&mut s, 10, 36652);
+        }
+        assert_eq!(s.batch_hint(batch, true), Some(32768));
+        sample(&mut s, 10, 36652);
+        assert_eq!(s.batch_hint(batch, false), Some(32768));
+        assert_eq!(s.batch_hint(batch, true), Some(single));
+        assert_eq!(plan_batch_indirect_slices(record, 1, s.batch_hint(batch, true), batch, 12, true).1, 1);
+        assert_eq!(sample(&mut s, 32768, single), ClampAttribution::Confirmed);
+        for _ in 0..128 {
+            sample(&mut s, 10, 36652);
+        }
+        assert_eq!(s.batch_hint(batch, true), Some(32768));
+        assert_eq!(plan_batch_indirect_slices(record, 1, s.hint(), batch, 12, true).1, 7);
+    }
+
+    #[test]
+    fn same_address_new_pipeline_does_not_inherit_the_old_feedback_or_late_result() {
+        let Ok(dev) = crate::gpu::recomp::runner::device() else {
+            crate::gpu::recomp::runner::skip_test("no device for feedback generation test");
+            return;
+        };
+        let mut fb = unsafe { IndirectFeedback::new(&dev).unwrap() };
+        let a = Arc::new(());
+        let b = Arc::new(());
+        let (_, i, _) = fb.slot_for_generation(17, Some(&a), 12816, 1, false).unwrap();
+        fb.slots[i as usize - 1].apply_window(32769);
+        assert_eq!(fb.slot_for_generation(17, Some(&a), 12816, 1, false).unwrap().2, Some(32768));
+        drop(a);
+        let (_, j, h) = fb.slot_for_generation(17, Some(&b), 21008, 1, false).unwrap();
+        assert_ne!(i, j);
+        assert_eq!(h, None);
+        fb.slots[i as usize - 1].apply_window(65536);
+        assert_eq!(fb.slots[j as usize - 1].record_bytes, 21008);
+        assert_eq!(fb.slots[j as usize - 1].hint(), None);
+        let owners: Vec<_> = (2..FEEDBACK_SLOTS).map(|_| Arc::new(())).collect();
+        for owner in &owners {
+            assert!(fb.slot_for_generation(17, Some(owner), 256, 1, false).is_some());
+        }
+        assert!(fb.slot_for_generation(17, Some(&Arc::new(())), 256, 1, false).is_none());
+        assert_eq!(fb.slot_for_generation(17, Some(&b), 21008, 1, false).unwrap().1, j);
+    }
 
     #[test]
     fn batch_indirect_min_8mib_and_fast_feedback_window() {

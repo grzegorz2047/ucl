@@ -407,6 +407,8 @@ pub(super) struct CachedPcRootState {
 
 #[derive(Default)]
 struct State {
+    // Per physical recording. No resource address survives Reset or a recording split.
+    reads_indirect: bool,
     layout: Option<Arc<Layout>>,
     args: Vec<u8>,
     /// the graphics root signature's layout and arguments
@@ -465,7 +467,7 @@ struct State {
     res_retired: Vec<TwoPassBuf>,
     res_marks: Vec<(usize, ID3D12Fence, u64)>,
     res_untracked: bool,
-    fb_uses: Vec<(usize, u32, u32)>,
+    fb_uses: Vec<(usize, u32, u32, Arc<()>)>,
     /// rewritten indirect arguments (`scratch_args`): the block (and its bytes), its bytes in
     /// use, the bytes of blocks this recording took, and the current block's history id
     scratch: Option<(ID3D12Resource, u64)>,
@@ -551,6 +553,7 @@ fn install_reset(
         let old = std::mem::replace(&mut s.allocator, backing);
         let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
         s.ei_refs.clear();
+        s.reads_indirect = false;
         s.arena = Default::default();
         s.invalidate_root_caches();
         s.heap_bound = false;
@@ -840,6 +843,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         let old = std::mem::replace(&mut s.allocator, 0);
         let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
         s.ei_refs.clear();
+        s.reads_indirect = false;
         s.arena = Default::default();
         s.invalidate_root_caches();
         s.heap_bound = false;
@@ -1004,6 +1008,10 @@ pub(super) fn inherit_for_split(from: *mut c_void, to: *mut c_void, allocator: u
 /// The pipeline the title has bound on `this` (a stand-in while its build goes on).
 pub(super) fn bound_pso(this: *mut c_void) -> usize {
     with(this, |s| s.pso)
+}
+
+pub(super) fn reads_indirect(this: *mut c_void) -> bool {
+    with_if_present(this, |s| s.reads_indirect).unwrap_or(false)
 }
 
 /// Remap any superseded targets named in the first 256 slots of each descriptor table in `layout`

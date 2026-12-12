@@ -291,8 +291,12 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         && local_pipeline_library::enabled()
         && !progress.cancel.load(Ordering::Relaxed)
     {
-        let freshly_compiled = summary.compute.compiled > 0 || summary.graphics.compiled > 0;
-        local_pipeline_library::consolidate_best_effort(&inputs, progress, freshly_compiled);
+        local_pipeline_library::consolidate_best_effort(
+            &inputs,
+            progress,
+            summary.compute.compiled > 0,
+            summary.graphics.compiled > 0,
+        );
     }
     Ok(())
 }

@@ -1605,7 +1605,7 @@ unsafe fn emit_sliced_execute_indirect(
     if let Some(d) = fb_dev {
         if fb_slot != 0 {
             let dk = d.as_raw() as usize;
-            with(this, |s| s.fb_uses.push((dk, fb_slot, total_cap)));
+            with(this, |s| s.fb_uses.push((dk, fb_slot, total_cap, tp.feedback_generation.clone())));
             track_two_pass_list(this as usize);
         }
     }
@@ -1773,7 +1773,7 @@ unsafe fn emit_sliced_execute_indirect(
 pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::super::real::TwoPassPso>, pso: usize, raw_pso: usize, sig: usize, msig: DispatchMeshSig, max: u32, src: usize, count: Option<usize>) -> bool {
     let record_bytes = tp.record.record_dwords() as u64 * 4;
     let fb_dev = super::super::real::list_device(this);
-    let (fb_va, fb_slot, hint) = match fb_dev.as_ref().and_then(|d| prepare_indirect_feedback(d, pso)) {
+    let (fb_va, fb_slot, hint) = match fb_dev.as_ref().and_then(|d| feedback_for_pipeline(d, pso, Some(tp), true)) {
         Some((va, slot, h)) => (Some(va), slot, h),
         None => (None, 0, None),
     };
@@ -1830,7 +1830,7 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
     if let Some(d) = &fb_dev {
         if fb_slot != 0 {
             let dk = d.as_raw() as usize;
-            with(this, |s| s.fb_uses.push((dk, fb_slot, cap)));
+            with(this, |s| s.fb_uses.push((dk, fb_slot, cap, tp.feedback_generation.clone())));
             track_two_pass_list(this as usize);
         }
     }

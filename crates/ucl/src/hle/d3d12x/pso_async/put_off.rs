@@ -42,19 +42,31 @@ pub(in crate::hle::d3d12x) fn note_put_off(what: PutOff) {
 thread_local! {
     /// this thread records the put-off calls of a submit (`at_submit`)
     static AT_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INDIRECT_FOLLOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While it lives this thread records a submit's put-off calls: its waits for their pipelines
 /// are the submit's (`put_off_line`).
-pub(in crate::hle::d3d12x) struct AtSubmit(bool);
+pub(in crate::hle::d3d12x) struct AtSubmit(bool, bool);
 
 pub(in crate::hle::d3d12x) fn at_submit() -> AtSubmit {
-    AtSubmit(AT_SUBMIT.with(|a| a.replace(true)))
+    AtSubmit(AT_SUBMIT.with(|a| a.replace(true)), INDIRECT_FOLLOWS.with(|v| v.replace(false)))
+}
+
+impl AtSubmit {
+    pub(in crate::hle::d3d12x) fn indirect_follows(&mut self, follows: bool) {
+        INDIRECT_FOLLOWS.with(|v| v.set(follows));
+    }
+}
+
+pub(super) fn producer_candidate() -> bool {
+    INDIRECT_FOLLOWS.with(|v| v.get())
 }
 
 impl Drop for AtSubmit {
     fn drop(&mut self) {
         AT_SUBMIT.with(|a| a.set(self.0));
+        INDIRECT_FOLLOWS.with(|v| v.set(self.1));
     }
 }
 

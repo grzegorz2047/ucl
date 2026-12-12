@@ -222,7 +222,7 @@ fn set_descriptor_heaps_between_deferred_draws_records_the_run_first() {
 fn dummy_draw() -> DeferredDraw {
     DeferredDraw {
         snap: snap(0, None),
-        _tp: Arc::new(super::super::super::real::TwoPassPso { compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" }),
+        _tp: Arc::new(super::super::super::real::TwoPassPso { feedback_generation: Default::default(), compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" }),
         _mesh_pso: None,
         _block: None,
         raw_pso: 0,
@@ -399,7 +399,7 @@ fn a_recording_that_ends_drops_its_deferred_draws() {
     let list = 0x7500_0031usize as *mut c_void;
     let draw = || DeferredDraw {
         snap: snap(0, None),
-        _tp: Arc::new(super::super::super::real::TwoPassPso { compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" }),
+        _tp: Arc::new(super::super::super::real::TwoPassPso { feedback_generation: Default::default(), compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" }),
         _mesh_pso: None,
         _block: None,
         raw_pso: 0,

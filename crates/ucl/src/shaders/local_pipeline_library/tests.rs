@@ -32,6 +32,41 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn component_reuse_requires_matching_input_driver_budget_and_contents() {
+    let temp = TempDir::new("component-reuse");
+    let dir = temp.path();
+    let compat = LocalCompatibility { layout: 1, translation: 2, settings: 3, windows: 4, driver: 5 };
+    let bytes = [1u8, 2, 3];
+    let component = LocalComponent { bytes: 3, count: 1, hash: shader::fnv64(&bytes) };
+    let mut r = LocalReceipt {
+        version: RECEIPT_VERSION, compatibility: compat.clone(),
+        compute: Some(component.clone()), graphics: Some(component.clone()),
+        source_fingerprint: Some(11), compute_source: Some(21), graphics_source: Some(31),
+    };
+    for (compute, name, key) in [(true, COMPUTE_FILE, 21), (false, GRAPHICS_FILE, 31)] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let check = |compat, source, fresh, budget| {
+            reusable_component(Some(&r), compat, compute, source, fresh, dir, budget)
+        };
+        assert_eq!(check(&compat, key, false, 3), Some(component.clone()));
+        assert_eq!(check(&compat, key + 1, false, 3), None);
+        assert_eq!(check(&compat, key, true, 3), None);
+        assert_eq!(check(&compat, key, false, 2), None);
+        let mut changed = compat.clone();
+        changed.driver += 1;
+        assert_eq!(check(&changed, key, false, 3), None);
+        std::fs::write(&path, [3, 2, 1]).unwrap();
+        assert_eq!(check(&compat, key, false, 3), None);
+        std::fs::write(&path, bytes).unwrap();
+    }
+    r.graphics_source = None;
+    assert_eq!(reusable_component(Some(&r), &compat, false, 31, false, dir, 3), None);
+    r.source_fingerprint = None;
+    assert_eq!(reusable_component(Some(&r), &compat, true, 21, false, dir, 3), None);
+}
+
+#[test]
 fn env_parsing_and_budget_helpers_behave_safely() {
     assert!(!parse_enabled(None));
     assert!(!parse_enabled(Some("")));
@@ -110,6 +145,8 @@ fn receipt_round_trips_and_invalidates_on_every_mismatch_and_cap() {
             hash: graphics_hash,
         }),
         source_fingerprint: Some(0x1234_5678),
+        compute_source: None,
+        graphics_source: None,
     };
     write_receipt_atomic(dir, &receipt).unwrap();
 
@@ -280,6 +317,27 @@ fn publish_plan_preserves_prior_library_and_omits_fingerprint_on_failure_or_over
     };
     let cap = 16 * 1024u64;
     let fp = 0xABCD_EF01_2345_6789;
+
+    for (cs, gfx) in [
+        (PassResult::Built(new_compute_stats), PassResult::Reused),
+        (PassResult::Reused, PassResult::Built(new_graphics_stats)),
+    ] {
+        let plan = plan_publish(PublishInputs {
+            compat: compat.clone(), max_bytes: cap, fingerprint: fp,
+            preserve_graphics_if_not_requested: false, history_load_failed: false,
+            compute_pass: cs, graphics_pass: gfx,
+            existing_compute: Some(old_compute.clone()), existing_graphics: Some(old_graphics.clone()),
+        });
+        assert_eq!(plan.compute.is_pending(), cs != PassResult::Reused);
+        assert_eq!(plan.graphics.is_pending(), gfx != PassResult::Reused);
+        let receipt = plan.receipt.unwrap();
+        assert_eq!(receipt.source_fingerprint, Some(fp));
+        if cs == PassResult::Reused {
+            assert_eq!(receipt.compute, Some(old_compute.clone()));
+        } else {
+            assert_eq!(receipt.graphics, Some(old_graphics.clone()));
+        }
+    }
 
     // 1. Both passes succeed -> both published and source_fingerprint stamped.
     let full = plan_publish(PublishInputs {
@@ -682,6 +740,8 @@ void main() { output.Store(0, 77); }
         }),
         graphics: None,
         source_fingerprint: None,
+        compute_source: None,
+        graphics_source: None,
     };
     write_receipt_atomic(dir, &receipt).expect("write receipt");
 

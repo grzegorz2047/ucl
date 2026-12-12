@@ -123,6 +123,11 @@ pub(super) struct LocalReceipt {
     pub(super) graphics: Option<LocalComponent>,
     #[serde(default)]
     pub(super) source_fingerprint: Option<u64>,
+    // Older receipts can still take the whole-library fast path.
+    #[serde(default)]
+    compute_source: Option<u64>,
+    #[serde(default)]
+    graphics_source: Option<u64>,
 }
 
 pub(super) fn compatibility_changes(
@@ -667,6 +672,27 @@ fn verified_existing_component(
     file_matches_component_verified(path, comp, max_bytes).then(|| comp.clone())
 }
 
+fn reusable_component(
+    existing: Option<&LocalReceipt>,
+    compat: &LocalCompatibility,
+    compute: bool,
+    source: u64,
+    fresh: bool,
+    dir: &Path,
+    budget: u64,
+) -> Option<LocalComponent> {
+    let receipt = existing?;
+    let (saved, name) = if compute {
+        (receipt.compute_source, COMPUTE_FILE)
+    } else {
+        (receipt.graphics_source, GRAPHICS_FILE)
+    };
+    if fresh || saved != Some(source) || receipt.source_fingerprint.is_none() {
+        return None;
+    }
+    verified_existing_component(existing, compat, compute, &dir.join(name), budget)
+}
+
 fn existing_receipt_is_valid(dir: &Path, receipt: &LocalReceipt, max_bytes: u64) -> bool {
     if receipt.version != RECEIPT_VERSION {
         return false;
@@ -699,6 +725,7 @@ const DRIVER_CACHE_DISABLED_ERR: &str = "driver blob disk cache is disabled for 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PassResult {
     NotRequested,
+    Reused,
     Built(FinishStats),
     Empty,
     FailedOrOvershot,
@@ -755,7 +782,7 @@ fn action_for_pass(
             count: s.count,
             hash: s.hash,
         }),
-        PassResult::FailedOrOvershot | PassResult::Empty => {
+        PassResult::Reused | PassResult::FailedOrOvershot | PassResult::Empty => {
             existing.map_or(ComponentAction::LeaveUntouched, ComponentAction::KeepExisting)
         }
         PassResult::NotRequested => {
@@ -832,8 +859,10 @@ pub(super) fn plan_publish(inputs: PublishInputs) -> PublishPlan {
 
     let all_passes_complete = !inputs.history_load_failed
         && !cap_downgraded
-        && matches!(inputs.compute_pass, PassResult::Built(_) | PassResult::NotRequested)
-        && matches!(inputs.graphics_pass, PassResult::Built(_) | PassResult::NotRequested);
+        && (inputs.compute_pass != PassResult::Reused || compute_comp.is_some())
+        && (inputs.graphics_pass != PassResult::Reused || graphics_comp.is_some())
+        && matches!(inputs.compute_pass, PassResult::Built(_) | PassResult::Reused | PassResult::NotRequested)
+        && matches!(inputs.graphics_pass, PassResult::Built(_) | PassResult::Reused | PassResult::NotRequested);
 
     let receipt = LocalReceipt {
         version: RECEIPT_VERSION,
@@ -841,6 +870,8 @@ pub(super) fn plan_publish(inputs: PublishInputs) -> PublishPlan {
         compute: compute_comp,
         graphics: graphics_comp,
         source_fingerprint: all_passes_complete.then_some(inputs.fingerprint),
+        compute_source: None,
+        graphics_source: None,
     };
 
     PublishPlan {
@@ -983,6 +1014,7 @@ fn consolidate_compute_pass(
             break;
         }
         let (_, Some(blob)) = inputs[cand.input_idx].get(cand.rec_idx) else {
+            counts.skipped_missing += 1;
             continue;
         };
         let (compiled, missed) = recomp::dxc::cached_only(|| match cand.kind {
@@ -994,9 +1026,11 @@ fn consolidate_compute_pass(
             }
         });
         let Ok(compiled) = compiled else {
+            counts.skipped_missing += 1;
             continue;
         };
         if missed {
+            counts.skipped_missing += 1;
             continue;
         }
         if let Err(e) = pipelines.consolidate_compiled_compute(
@@ -1158,7 +1192,8 @@ fn consolidate_graphics_pass(
 pub(super) fn consolidate_best_effort(
     inputs: &[Input],
     progress: &LaunchPreparation,
-    freshly_compiled: bool,
+    fresh_compute: bool,
+    fresh_graphics: bool,
 ) {
     let started = std::time::Instant::now();
     let max_bytes = max_library_bytes();
@@ -1220,12 +1255,10 @@ pub(super) fn consolidate_best_effort(
         max_bytes,
     );
     let existing = warm_replay::read_receipt::<LocalReceipt>(&dir.join(RECEIPT_FILE));
-    if !freshly_compiled && !history_load_failed {
-        if let (Some(existing_receipt), Some(adapter_driver)) = (
-            existing.as_ref(),
-            crate::hle::d3d12x::real::preparation_driver_cache_scope_for_adapter(&progress.adapter)
-                .digest(),
-        ) {
+    let adapter = crate::hle::d3d12x::real::preparation_driver_cache_scope_for_adapter(&progress.adapter)
+        .digest();
+    if !fresh_compute && !fresh_graphics && !history_load_failed {
+        if let (Some(existing_receipt), Some(adapter_driver)) = (existing.as_ref(), adapter) {
             let expected = LocalCompatibility::current(adapter_driver, windows);
             if existing_receipt.compatibility == expected
                 && existing_receipt.source_fingerprint == Some(fingerprint)
@@ -1254,11 +1287,21 @@ pub(super) fn consolidate_best_effort(
 
     let has_graphics = prepare_graphics && !graphics_history.buildable.is_empty();
     let compute_budget = compute_budget_bytes(max_bytes, has_graphics);
+    let cs_source = source_fingerprint(&compute_candidates, &[], has_graphics, max_bytes);
+    let gfx_source = source_fingerprint(&[], &graphics_history.recipe_keys, prepare_graphics, max_bytes);
+    let cs_start = std::time::Instant::now();
     let mut driver: Option<u64> = None;
     let mut compute_pass = PassResult::NotRequested;
     let mut compute_counts = ComputeConsolidateCounts::default();
 
-    if !compute_candidates.is_empty() {
+    let reuse_cs = adapter.and_then(|d| reusable_component(
+        existing.as_ref(), &LocalCompatibility::current(d, windows), true, cs_source,
+        fresh_compute || history_load_failed || compute_candidates.is_empty(), &dir, compute_budget,
+    ));
+    if reuse_cs.is_some() {
+        driver = adapter;
+        compute_pass = PassResult::Reused;
+    } else if !compute_candidates.is_empty() {
         let existing_ref = existing.as_ref();
         let res = on_worker_stack("ucl-local-plib-cs", || {
             consolidate_compute_pass(
@@ -1298,10 +1341,7 @@ pub(super) fn consolidate_best_effort(
         return;
     }
 
-    let known_driver = driver.or_else(|| {
-        crate::hle::d3d12x::real::preparation_driver_cache_scope_for_adapter(&progress.adapter)
-            .digest()
-    });
+    let known_driver = driver.or(adapter);
     let mut existing_compute =
         if matches!(compute_pass, PassResult::FailedOrOvershot | PassResult::Empty) {
             known_driver.and_then(|d| {
@@ -1316,20 +1356,32 @@ pub(super) fn consolidate_best_effort(
         } else {
             None
         };
+    if compute_pass == PassResult::Reused {
+        existing_compute = reuse_cs;
+    }
     let reserved_compute_bytes = match compute_pass {
         PassResult::Built(s) => s.bytes,
-        PassResult::FailedOrOvershot | PassResult::Empty => {
+        PassResult::Reused | PassResult::FailedOrOvershot | PassResult::Empty => {
             existing_compute.as_ref().map_or(0u64, |c| c.bytes)
         }
         PassResult::NotRequested => 0u64,
     };
     let graphics_budget = max_bytes.saturating_sub(reserved_compute_bytes);
+    let cs_ms = cs_start.elapsed().as_millis();
+    let gfx_start = std::time::Instant::now();
     let mut graphics_pass = PassResult::NotRequested;
     let mut gfx_replayed_ok = 0usize;
     let mut gfx_replayed_failed = 0usize;
     let mut gfx_capped = false;
 
-    if has_graphics {
+    let reuse_gfx = known_driver.and_then(|d| reusable_component(
+        existing.as_ref(), &LocalCompatibility::current(d, windows), false, gfx_source,
+        fresh_graphics || history_load_failed || !has_graphics, &dir, graphics_budget,
+    ));
+    if reuse_gfx.is_some() {
+        graphics_pass = PassResult::Reused;
+        driver = known_driver;
+    } else if has_graphics {
         if graphics_budget == 0 {
             crate::xlog_warn!(
                 "Local pipeline library: no remaining byte budget for graphics library after compute ({:.1} MiB / cap {:.1} MiB)",
@@ -1400,7 +1452,9 @@ pub(super) fn consolidate_best_effort(
         );
     }
     let preserve_graphics = !prepare_graphics || history_load_failed;
-    let existing_graphics = if matches!(graphics_pass, PassResult::FailedOrOvershot | PassResult::Empty)
+    let existing_graphics = if graphics_pass == PassResult::Reused {
+        reuse_gfx
+    } else if matches!(graphics_pass, PassResult::FailedOrOvershot | PassResult::Empty)
         || (matches!(graphics_pass, PassResult::NotRequested) && preserve_graphics)
     {
         verified_existing_component(
@@ -1414,7 +1468,11 @@ pub(super) fn consolidate_best_effort(
         None
     };
 
-    let plan = plan_publish(PublishInputs {
+    crate::xlog_info!(
+        "Local pipeline library: compute_ms={cs_ms} compute_reused={} graphics_ms={} graphics_reused={}",
+        compute_pass == PassResult::Reused, gfx_start.elapsed().as_millis(), graphics_pass == PassResult::Reused,
+    );
+    let mut plan = plan_publish(PublishInputs {
         compat,
         max_bytes,
         fingerprint,
@@ -1426,6 +1484,18 @@ pub(super) fn consolidate_best_effort(
         existing_graphics,
     });
 
+    if let Some(r) = plan.receipt.as_mut().filter(|r| r.source_fingerprint.is_some()) {
+        if compute_pass == PassResult::Reused || (matches!(compute_pass, PassResult::Built(_))
+            && !compute_counts.capped && compute_counts.skipped_missing == 0 && compute_counts.skipped_refused == 0)
+        {
+            r.compute_source = Some(cs_source);
+        }
+        if graphics_pass == PassResult::Reused || (matches!(graphics_pass, PassResult::Built(_))
+            && !gfx_capped && gfx_replayed_failed == 0 && gfx_replayed_ok == graphics_history.buildable.len())
+        {
+            r.graphics_source = Some(gfx_source);
+        }
+    }
     let Some(receipt) = plan.receipt.as_ref() else {
         crate::xlog_info!(
             "Local pipeline library: no new library published (compute skipped_missing={} skipped_refused={}, graphics ok={} failed={}, {} ms)",

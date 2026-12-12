@@ -206,6 +206,43 @@ static PRESENT_ESCALATE_STATE: Mutex<EscalateBackoff> = Mutex::new(EscalateBacko
     consecutive_timeouts: 0,
 });
 
+// Between long drains a perpetually busy queue can starve a writer for many
+// seconds. Briefly gate new readers at Present only. Never reset or postpone
+// the normal retry deadline on a failed short probe.
+static LAST_STALE_PROBE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn stale_probe_limit(
+    now: std::time::Instant, age: std::time::Duration, escalate_ms: u64,
+    last: &mut Option<std::time::Instant>,
+) -> std::time::Duration {
+    use std::time::Duration;
+    if escalate_ms == 0 || age < Duration::from_millis(escalate_ms.max(5000))
+        || last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500))
+    {
+        return Duration::ZERO;
+    }
+    *last = Some(now);
+    Duration::from_millis(2)
+}
+
+#[test]
+fn stale_srv_probes_are_throttled_and_do_not_postpone_the_long_drain() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    let mut last = None;
+    assert_eq!(stale_probe_limit(now, ms(4999), 500, &mut last), ms(0));
+    assert_eq!(stale_probe_limit(now, ms(8000), 0, &mut last), ms(0));
+    assert_eq!(stale_probe_limit(now, ms(8000), 9000, &mut last), ms(0));
+    assert_eq!(stale_probe_limit(now, ms(8000), 500, &mut last), ms(2));
+    assert_eq!(stale_probe_limit(now + ms(499), ms(9000), 500, &mut last), ms(0));
+    assert_eq!(stale_probe_limit(now + ms(500), ms(9000), 500, &mut last), ms(2));
+    let mut state = EscalateBackoff { last_escalated: Some(now), consecutive_timeouts: 2 };
+    assert_eq!(select_present_rewrite_wait_limit_with_backoff(
+        now + ms(8000), Some(ms(16000)), false, 500, &mut state,
+    ), PRESENT_REWRITE_WAIT);
+}
+
 /// Choose the quiescence wait limit for a `PresentX` deferred SRV rewrite drain with adaptive
 /// exponential backoff after consecutive timeouts.
 pub(super) fn select_present_rewrite_wait_limit_with_backoff(
@@ -1411,8 +1448,23 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
             &mut state,
         )
     };
-    let gate = !limit.is_zero() && !blocked_by_sync && srv_rewrite_drain_gate_enabled();
-    match flush_deferred_srv_rewrites_with_limit(limit, gate) {
+    let gate_allowed = !blocked_by_sync && srv_rewrite_drain_gate_enabled();
+    let probe = if limit.is_zero() && gate_allowed && oldest_age >= std::time::Duration::from_secs(5) {
+        stale_probe_limit(now, oldest_age, rewrite_escalate_ms(), &mut LAST_STALE_PROBE.lock().unwrap())
+    } else {
+        std::time::Duration::ZERO
+    };
+    let wait = limit.max(probe);
+    let result = flush_deferred_srv_rewrites_with_limit(wait, gate_allowed && !wait.is_zero());
+    if !probe.is_zero() {
+        static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() || matches!(result, Ok(count) if count > 0) {
+            crate::xlog_info!("D3D12.X: stale SRV probe #{n} age_ms={} rewritten={:?}",
+                oldest_age.as_millis(), result.as_ref().ok());
+        }
+    }
+    match result {
         Ok(_) => {
             ESCALATE_STATE.lock().unwrap().consecutive_timeouts = 0;
             PRESENT_ESCALATE_STATE.lock().unwrap().consecutive_timeouts = 0;

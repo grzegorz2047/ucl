@@ -25,9 +25,12 @@ void main(uint tid : SV_DispatchThreadID) {
     uint live = io.Load(28) != 0u ? min(count, cnt.Load(io.Load(32))) : count;
     uint s = io.Load(20) + tid * stride;
     uint dst_base = io.Load(24);
-    uint3 g = src.Load3(s + offset);
+    uint3 g = 0u;
+    // An inactive command can have undefined dimensions. Keep all lanes in the feedback
+    // reduction and preserve non-dispatch words such as root constants for the companion.
+    [branch] if (tid < live) g = src.Load3(s + offset);
     uint raw_n = 0u;
-    if (tid < live && g.x != 0u && g.y != 0u && g.z != 0u) {
+    if (g.x != 0u && g.y != 0u && g.z != 0u) {
         uint lim = 0xFFFFFFFDu;
         raw_n = min(g.x, lim);
         raw_n = g.y > lim / raw_n ? lim : raw_n * g.y;
@@ -56,6 +59,7 @@ void main(uint tid : SV_DispatchThreadID) {
         uint d = base + tid * stride;
         uint m = d + count * stride;
         for (uint i = 0u; i < stride; i += 4u) {
+            if (i >= offset && i - offset < 12u) continue;
             uint w = src.Load(s + i);
             dst.Store(d + i, w);
             dst.Store(m + i, w);

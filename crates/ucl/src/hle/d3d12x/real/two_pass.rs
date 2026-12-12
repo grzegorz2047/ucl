@@ -5,6 +5,9 @@ use super::*;
 /// mesh pipeline state (pass-through MS + PS); the draw first runs `compute` (the console
 /// program, one record per thread group into `res`), then the mesh pipeline over the records.
 pub struct TwoPassPso {
+    /// Also held by recordings that can still write this generation's indirect feedback.
+    /// A token does not retain the native PSO or run its destructor under a list lock.
+    pub feedback_generation: std::sync::Arc<()>,
     /// compute pipeline state, owned here, and its root signature (static samplers)
     pub compute: usize,
     pub compute_rs: usize,
@@ -62,6 +65,7 @@ pub(in crate::hle::d3d12x) fn register_two_pass_for_test(pso: usize, kind: &'sta
         TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(
             pso,
             std::sync::Arc::new(TwoPassPso {
+                feedback_generation: Default::default(),
                 compute: 0,
                 compute_rs: 0,
                 mesh_rs: 0,
@@ -549,7 +553,7 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
     note_live_pso(mesh_pso as usize, NativePsoKind::TwoPassMesh, mesh_bytes);
     note_live_pso(compute as usize, NativePsoKind::TwoPassCompute, tp.cs.len());
     note_pso_rs(mesh_pso, mesh_rs);
-    TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, draw: tp.draw, kind }));
+    TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { feedback_generation: Default::default(), compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, draw: tp.draw, kind }));
     let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     if n < 5 || n % 1000 == 0 || pso_trace() {
         crate::xlog_info!("D3D12.X: pipeline from the console {kind} in two passes (compute {} B + {:?} {} B DXIL; blobs reused: compute {creused}, mesh {greused})", tp.cs.len(), tp.draw, tp.ms.len());

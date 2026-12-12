@@ -332,7 +332,7 @@ fn indirect_feedback_waits_for_submit_before_copyback() {
         let list = ids.as_ptr() as *mut c_void;
         reset(list, ids.as_ptr() as usize + 1, 0);
         let (_va, fb_slot, _) = prepare_indirect_feedback(&dev, 0x7700_0002).unwrap();
-        with(list, |s| s.fb_uses.push((dev_key, fb_slot, 64)));
+        with(list, |s| s.fb_uses.push((dev_key, fb_slot, 64, Default::default())));
         track_two_pass_list(list as usize);
 
         // Recording without submission must not trigger copyback.

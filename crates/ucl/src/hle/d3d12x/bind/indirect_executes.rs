@@ -12,7 +12,10 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_classified(
     this: *mut c_void, sig: usize, max: u32, args: usize, args_off: u64,
     count_buf: usize, count_off: u64, signature: IndirectSignatureInfo,
 ) {
-    let (pso, resolution) = with(this, |state| (state.pso, state.resolution.clone()));
+    let (pso, resolution) = with(this, |state| {
+        state.reads_indirect |= max != 0 && args != 0;
+        (state.pso, state.resolution.clone())
+    });
     execute_indirect_snapshot(
         this, sig, max, args, args_off, count_buf, count_off, signature, pso, resolution, true,
     )
@@ -179,7 +182,7 @@ unsafe fn execute_indirect_snapshot(
                 let record_bytes = tp.record.record_dwords() as u64 * 4;
                 let batch = two_pass_batch();
                 let fb_dev = super::super::real::list_device(this);
-                let (fb_va, fb_slot, hint) = match fb_dev.as_ref().and_then(|d| prepare_indirect_feedback(d, pso)) {
+                let (fb_va, fb_slot, hint) = match fb_dev.as_ref().and_then(|d| feedback_for_pipeline(d, pso, Some(&tp), false)) {
                     Some((va, slot, h)) => (Some(va), slot, h),
                     None => (None, 0, None),
                 };
@@ -211,7 +214,7 @@ unsafe fn execute_indirect_snapshot(
                     let dk = fb_dev.as_ref().map_or(0, |d| d.as_raw() as usize);
                     let ctx = with(this, |s| {
                         if dk != 0 && fb_slot != 0 {
-                            s.fb_uses.push((dk, fb_slot, cap));
+                            s.fb_uses.push((dk, fb_slot, cap, tp.feedback_generation.clone()));
                         }
                         dred_ei.then(|| {
                             let (rec_id, rec_shared) = if let Some(sh) = s.shared.as_ref().filter(|sh| sh.buf.res.as_raw() as usize == res_raw) {

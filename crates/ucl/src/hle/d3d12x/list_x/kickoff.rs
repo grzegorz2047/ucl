@@ -304,12 +304,58 @@ pub(super) fn defer_pipeline_wait(waits_bounded: bool, demand: impl FnOnce(), sp
     split()
 }
 
+// The list need not expose UAV addresses (e.g. descriptor indexing). A later indirect
+// read makes earlier deferred dispatches possible producers, never the reader itself.
+#[derive(Default)]
+struct ProducerPrefix {
+    deferred: usize,
+    before_read: usize,
+}
+
+impl ProducerPrefix {
+    fn visit(&mut self, deferred: bool, reads_indirect: bool) {
+        if reads_indirect {
+            self.before_read = self.deferred;
+        }
+        self.deferred += usize::from(deferred);
+    }
+}
+
+#[test]
+fn indirect_reads_protect_only_the_preceding_deferred_segments() {
+    let mut prefix = ProducerPrefix::default();
+    prefix.visit(false, true);
+    prefix.visit(true, false);
+    assert_eq!(prefix.before_read, 0);
+    prefix.visit(false, true);
+    assert_eq!(prefix.before_read, 1);
+    prefix.visit(true, false);
+    prefix.visit(true, true);
+    prefix.visit(true, false);
+    assert_eq!(prefix.before_read, 2);
+    assert_eq!(prefix.deferred, 4);
+    assert_eq!(ProducerPrefix::default().before_read, 0);
+}
+
 /// Records the deferred dispatches of `wrapper`'s recording, waiting for their pipelines as a bind did.
 pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
     let mut segs = Vec::new();
     super::super::title_list::push_segments(wrapper, &mut segs);
     let Some(&first) = segs.first() else { return };
-    segs.retain(|&seg| seg == first || LISTS.with_if_present(seg as usize, |s| s.deferred.is_some()).unwrap_or(false));
+    let mut prefix = ProducerPrefix::default();
+    segs.retain(|&seg| {
+        if seg == first {
+            return true;
+        }
+        let reader = LISTS.with_if_present(seg as usize, |s| s.deferred.as_ref().map(|what| {
+            matches!(what, Deferred::Indirect { max, args, .. } if *max != 0 && *args != 0)
+        })).flatten();
+        // Never nest the list and bind locks. Most recordings have no deferred work.
+        let reads = prefix.deferred != 0
+            && reader.unwrap_or_else(|| super::super::bind::reads_indirect(seg));
+        prefix.visit(reader.is_some(), reads);
+        reader.is_some()
+    });
     if segs.len() < 2 {
         return;
     }
@@ -317,9 +363,10 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
     let own = super::super::title_list::backing(wrapper)
         .and_then(|p| LISTS.with_if_present(p as usize, |s| s.own_alloc.clone()).flatten());
     // (its waits and own builds are the submit's: the put-off line)
-    let _at_submit = super::super::pso_async::at_submit();
+    let mut at_submit = super::super::pso_async::at_submit();
     let mut last: Option<*mut c_void> = None;
-    for &seg in segs.iter().skip(1) {
+    for (index, &seg) in segs.iter().skip(1).enumerate() {
+        at_submit.indirect_follows(index < prefix.before_read);
         let Some((what, ty, heaps)) = LISTS
             .with_if_present(seg as usize, |s| Some((s.deferred.take()?, s.list_type?, s.bindings.heaps.clone())))
             .flatten()
