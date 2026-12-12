@@ -561,6 +561,85 @@ fn update_alloc_regions_monotonic(h: &mut HotBlocks, res_gen: u64, allocs: Vec<(
     }
 }
 
+// Cut the largest whole cold gaps inside existing runs. Never join two runs or
+// cut a partially hot block. At most one extra GetWriteWatch call per cut.
+fn bounded_watch_runs(
+    runs: Vec<(usize, usize)>,
+    hot: &BTreeMap<usize, std::time::Instant>,
+    budget: usize,
+) -> Vec<(usize, usize)> {
+    if budget == 0 || hot.len() < 2 { return runs; }
+    use std::cmp::Reverse;
+    let mut holes = std::collections::BinaryHeap::new();
+    let mut prev = None;
+    let mut j = 0;
+    for &b in hot.keys() {
+        let start = prev.replace(b.saturating_add(HOT_BLOCK));
+        let Some(a) = start else { continue };
+        if b.saturating_sub(a) < (2 << 20) { continue; }
+        while j < runs.len() && runs[j].0.saturating_add(runs[j].1) <= a { j += 1; }
+        let Some(&(base, bytes)) = runs.get(j) else { break };
+        if base < a && b < base.saturating_add(bytes) {
+            holes.push(Reverse((b - a, a, b)));
+            if holes.len() > budget { holes.pop(); }
+        }
+    }
+    if holes.is_empty() { return runs; }
+    let mut cuts: Vec<_> = holes.into_iter().map(|Reverse((_, a, b))| (a, b)).collect();
+    cuts.sort_unstable();
+    let mut cuts = cuts.into_iter().peekable();
+    let mut out = Vec::with_capacity(runs.len() + cuts.len());
+    for (mut base, bytes) in runs {
+        let end = base.saturating_add(bytes);
+        while let Some(&(a, b)) = cuts.peek() {
+            if a >= end { break; }
+            debug_assert!(base < a && b < end);
+            out.push((base, a - base));
+            base = b;
+            cuts.next();
+        }
+        out.push((base, end - base));
+    }
+    out
+}
+
+fn watch_cut_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        if std::env::var_os("UCL_WATCH_GAP_MB").is_some() { return 0; }
+        std::env::var("UCL_WATCH_EXTRA_CALLS").ok()
+            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(64)
+    })
+}
+
+#[cfg(test)]
+mod bounded_run_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_refresh_splits_largest_cold_gaps_with_no_coverage_loss() {
+        let mb = 1usize << 20;
+        let base = 1usize << 30;
+        let t = std::time::Instant::now();
+        let hot: BTreeMap<_, _> = [0, 3, 10, 14, 21, 24].map(|i| (base + i * mb, t)).into();
+        let runs = vec![(base, 14 * mb + HOT_BLOCK), (base + 21 * mb, 3 * mb + HOT_BLOCK)];
+        let before: usize = runs.iter().map(|x| x.1).sum();
+        for budget in [0, 1, 2, 4, 64] {
+            let got = bounded_watch_runs(runs.clone(), &hot, budget);
+            assert_eq!(got.len(), runs.len() + budget.min(4));
+            for &b in hot.keys() {
+                assert!(got.iter().any(|&(a, n)| a <= b && b + HOT_BLOCK <= a + n));
+            }
+            assert!(got.iter().all(|&(a, n)| n > 0 && runs.iter().any(|&(p, size)| p <= a && a + n <= p + size)));
+            let after: usize = got.iter().map(|x| x.1).sum();
+            if budget == 0 { assert_eq!(got, runs); }
+            if budget == 1 { assert_eq!(before - after, 7 * mb - HOT_BLOCK); }
+            if budget >= 4 { assert_eq!(after, hot.len() * HOT_BLOCK); }
+            eprintln!("bounded refresh extra={budget} bytes={after} calls={}", got.len());
+        }
+    }
+}
+
 /// Group sorted, disjoint `runs` into contiguous index ranges belonging to the same underlying OS
 /// `VirtualAlloc` allocation in sorted, disjoint `alloc_regions`. Never splits a single OS
 /// allocation across two groups so parallel `GetWriteWatch` workers never contend on a per-VAD
@@ -655,6 +734,7 @@ pub(super) fn hot_runs_with_groups_at(
                     max_keep,
                     gap,
                 );
+                let runs = bounded_watch_runs(runs, &h.hot, watch_cut_budget());
                 let groups = group_runs_by_alloc(&runs, &allocs);
                 h.alloc_regions = allocs;
                 return (runs, hot_now, groups);
@@ -681,6 +761,7 @@ pub(super) fn hot_runs_with_groups_at(
         max_keep,
         gap,
     );
+    let runs = bounded_watch_runs(runs, &h.hot, watch_cut_budget());
     let groups = group_runs_by_alloc(&runs, &active);
     h.alloc_regions = active;
     (runs, hot_now, groups)

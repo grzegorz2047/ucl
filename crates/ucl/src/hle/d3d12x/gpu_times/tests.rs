@@ -111,6 +111,20 @@ fn the_table_ranks_programs_by_time() {
 /// stamps them get two intervals that share their middle query, both read back in order.
 #[test]
 fn two_dispatches_get_two_intervals() {
+    check_dispatch_intervals(false);
+}
+
+#[test]
+fn compute_split_keeps_call_count_and_resolves_the_middle_timestamp() {
+    assert_eq!(split_ns(100, 103, 110, 1_000_000), Some((3000, 7000)));
+    assert_eq!(split_ns(100, 100, 110, 1_000_000), Some((0, 10000)));
+    for (a, b, c, hz) in [(0, 2, 3, 10), (1, 0, 3, 10), (1, 3, 2, 10), (1, 2, 3, 0)] {
+        assert_eq!(split_ns(a, b, c, hz), None);
+    }
+    check_dispatch_intervals(true);
+}
+
+fn check_dispatch_intervals(split: bool) {
     use crate::gpu::{fence, recomp::runner::skip_test};
     use std::mem::transmute_copy;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -143,13 +157,20 @@ fn two_dispatches_get_two_intervals() {
         let mut r = Rec::default();
         let c = op(Kind::Compute, 0xc5, [1024, 1, 1]);
         for _ in 0..2 {
-            assert!(open(&heap, &mut r, raw, c));
+            assert!(open_with_split(&heap, &mut r, raw, c, split));
             list.Dispatch(1024, 1, 1);
             assert!(shut(&heap, &mut r, raw));
         }
         assert_eq!(r.spans.len(), 2);
         assert_eq!(r.spans[0].end, r.spans[1].start, "one query between the two calls");
-        assert_eq!(r.runs, vec![(0, 3)]);
+        if split {
+            assert_eq!(r.spans[0].dispatch, Some(0));
+            assert_eq!(r.spans[1].dispatch, Some(2));
+            assert_eq!(r.runs, vec![(0, 4)]);
+        } else {
+            assert_eq!(r.runs, vec![(0, 3)]);
+            assert!(r.spans.iter().all(|s| s.dispatch.is_none()));
+        }
         assert_eq!(resolve(&heap, &mut r, raw), 0);
         list.Close().unwrap();
         queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -159,6 +180,11 @@ fn two_dispatches_get_two_intervals() {
         let hz = frequency(queue.as_raw());
         assert!(hz > 0);
         let spans = r.closed.take().unwrap();
+        if split {
+            for s in &spans {
+                assert!(split_ns(heap.word(s.start), heap.word(s.dispatch.unwrap()), heap.word(s.end), hz).is_some());
+            }
+        }
         let read = FrameRead {
             present: 1,
             wall: Duration::ZERO,
