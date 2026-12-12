@@ -92,6 +92,10 @@ impl SubmissionPlan {
         self.effects.iter().flat_map(|e| e.sparse_writes.iter().copied()).collect()
     }
 
+    pub(in crate::hle::d3d12x) fn has_waits(&self) -> bool {
+        self.has_waits
+    }
+
     pub(super) fn cpu_producer_overlaps(&self, waits: &[PendingWait], before: usize) -> bool {
         self.effects[..before].iter().any(|e| {
             waits.iter().any(|w| e.producer_overlaps(WriteProducer::CpuAfterSegment, w.va, w.width as u64))

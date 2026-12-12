@@ -2010,6 +2010,7 @@ fn resubmit_gate_timeout_pending_never_executes_or_retires_and_resumes_in_strict
                 None,
                 &[list_a as *mut c_void],
                 None,
+                1,
                 Duration::from_millis(20),
                 |f| super::super::real::fence_completed(f),
                 || false,
@@ -2085,6 +2086,7 @@ fn resubmit_gate_timeout_pending_never_executes_or_retires_and_resumes_in_strict
     let lists_a = [list_a as *mut c_void];
     let (ok_a, tag_a) = run_resubmit_gated_chunk(
         &mut gate,
+        Duration::from_secs(5),
         |gate, session| {
             super::super::queue_submit::with(queue_id, || {
                 let mut ran_tag = None;
@@ -2109,7 +2111,7 @@ fn resubmit_gate_timeout_pending_never_executes_or_retires_and_resumes_in_strict
                 (outcome, ran_tag)
             })
         },
-        |session| {
+        |session, remaining| {
             wait_slices.fetch_add(1, Ordering::AcqRel);
             entered_wait.store(true, Ordering::Release);
             let report = unsafe {
@@ -2117,7 +2119,8 @@ fn resubmit_gate_timeout_pending_never_executes_or_retires_and_resumes_in_strict
                     None,
                     &lists_a,
                     Some(session),
-                    Duration::from_millis(25),
+                    0,
+                    Duration::from_millis(25).min(remaining),
                     |f| super::super::real::fence_completed(f),
                     || false,
                 )
@@ -2128,11 +2131,13 @@ fn resubmit_gate_timeout_pending_never_executes_or_retires_and_resumes_in_strict
             report.outcome
         },
         std::thread::yield_now,
+        |_| panic!("chunk A should resume before max_wait"),
     );
 
     let lists_b = [list_b as *mut c_void];
     let (ok_b, tag_b) = run_resubmit_gated_chunk(
         &mut gate,
+        Duration::from_secs(5),
         |gate, session| {
             super::super::queue_submit::with(queue_id, || {
                 let mut ran_tag = None;
@@ -2157,8 +2162,9 @@ fn resubmit_gate_timeout_pending_never_executes_or_retires_and_resumes_in_strict
                 (outcome, ran_tag)
             })
         },
-        |_| unreachable!("chunk B has no prior submit and must not enter unlocked wait"),
+        |_, _| unreachable!("chunk B has no prior submit and must not enter unlocked wait"),
         std::thread::yield_now,
+        |_| unreachable!("chunk B has no prior submit"),
     );
 
     signaler.join().unwrap();
@@ -2204,6 +2210,7 @@ fn resubmit_gate_lifetime_and_recording_change_invalidates_stale_pending_attempt
     let mut mutated = false;
     let (ok, _) = run_resubmit_gated_chunk(
         &mut gate,
+        Duration::from_secs(5),
         |gate, session| {
             let outcome = reserve_and_execute_with(
                 &mut gate.failed,
@@ -2222,7 +2229,7 @@ fn resubmit_gate_lifetime_and_recording_change_invalidates_stale_pending_attempt
             );
             (outcome, Some(()))
         },
-        |session| {
+        |session, remaining| {
             if !mutated {
                 mutated = true;
                 // Title resets/re-records the list while the stale submit attempt was Pending.
@@ -2234,7 +2241,8 @@ fn resubmit_gate_lifetime_and_recording_change_invalidates_stale_pending_attempt
                     None,
                     &lists,
                     Some(session),
-                    Duration::from_millis(50),
+                    0,
+                    Duration::from_millis(50).min(remaining),
                     |f| super::super::real::fence_completed(f),
                     || false,
                 )
@@ -2242,6 +2250,7 @@ fn resubmit_gate_lifetime_and_recording_change_invalidates_stale_pending_attempt
             }
         },
         std::thread::yield_now,
+        |_| panic!("recording invalidation should abort before max_wait"),
     );
     assert!(!ok, "recording change must invalidate stale pending submission");
     assert!(gate.failed(), "aborted submission must mark gate failed");
@@ -2306,6 +2315,7 @@ fn resubmit_gate_lifetime_and_recording_change_invalidates_stale_pending_attempt
             None,
             &lists,
             Some(&mut session3),
+            0,
             Duration::from_secs(5),
             |f| super::super::real::fence_completed(f),
             || false,
@@ -2340,6 +2350,7 @@ fn resubmit_gate_device_removal_aborts_cleanly_without_hanging_or_dual_submittin
     let t0 = Instant::now();
     let (ok, _) = run_resubmit_gated_chunk(
         &mut gate,
+        Duration::from_secs(5),
         |gate, session| {
             let outcome = reserve_and_execute_with(
                 &mut gate.failed,
@@ -2358,8 +2369,9 @@ fn resubmit_gate_device_removal_aborts_cleanly_without_hanging_or_dual_submittin
             );
             (outcome, Some(()))
         },
-        |_| unreachable!("u64::MAX must abort immediately without entering wait"),
+        |_, _| unreachable!("u64::MAX must abort immediately without entering wait"),
         std::thread::yield_now,
+        |_| unreachable!("u64::MAX must abort immediately"),
     );
     assert!(!ok);
     assert!(gate.failed());
@@ -2380,6 +2392,7 @@ fn resubmit_gate_device_removal_aborts_cleanly_without_hanging_or_dual_submittin
     let t1 = Instant::now();
     let (ok_b, _) = run_resubmit_gated_chunk(
         &mut gate_b,
+        Duration::from_secs(5),
         |gate, session| {
             let outcome = reserve_and_execute_with(
                 &mut gate.failed,
@@ -2397,18 +2410,20 @@ fn resubmit_gate_device_removal_aborts_cleanly_without_hanging_or_dual_submittin
             );
             (outcome, Some(()))
         },
-        |session| unsafe {
+        |session, remaining| unsafe {
             wait_for_previous_submits_with(
                 None,
                 &lists,
                 Some(session),
-                Duration::from_secs(5),
+                0,
+                Duration::from_secs(5).min(remaining),
                 |f| super::super::real::fence_completed(f),
                 || false,
             )
             .outcome
         },
         std::thread::yield_now,
+        |_| panic!("mid-wait u64::MAX should abort before max_wait"),
     );
     remover.join().unwrap();
     assert!(!ok_b);
@@ -2431,6 +2446,7 @@ fn resubmit_gate_device_removal_aborts_cleanly_without_hanging_or_dual_submittin
             None,
             &lists,
             Some(&mut session_c),
+            0,
             Duration::from_secs(5),
             |f| super::super::real::fence_completed(f),
             || dev_removed.load(Ordering::Acquire),
@@ -2447,6 +2463,7 @@ fn resubmit_gate_device_removal_aborts_cleanly_without_hanging_or_dual_submittin
             None,
             &lists,
             None,
+            0,
             Duration::ZERO,
             |f| super::super::real::fence_completed(f),
             || true,
@@ -2609,4 +2626,447 @@ fn submission_gate_gated_methods_preserve_gate_on_pending_and_abort_on_removed()
     assert_eq!(exec_count, 0);
 
     cleanup_resubmit_test_entries(&[list], &[]);
+}
+
+#[test]
+fn resubmit_gate_cross_queue_submit_pins_blocks_dual_submit() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let (alloc, list, q1, q2) = (0x7ffe_9601usize, 0x7ffe_9602usize, 0x7ffe_9603usize, 0x7ffe_9604usize);
+    let (fence, fence_raw) = MockResubmitFence::new(0);
+    created_on(list, alloc, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    let lists = [list as *mut c_void];
+
+    // Thread B on Q2 has armed PendingSubmit (`submit_pins == 1`, BEFORE `record_submit`!).
+    // `last_submit` is still None — ONLY `submit_pins` marks the list in flight.
+    let armed_on_q2 = begin_submit(&lists).unwrap().execution_possible();
+
+    // Thread A on Q1 enters `reserve_and_execute_with` (its own `BeginSubmit` brings pins to 2;
+    // `check_resubmit_ready` passes `self_pins = 1`): MUST see `2 > 1` -> Pending with 0 execute!
+    let mut failed = false;
+    let mut executed = 0usize;
+    let mut session = ResubmitSession::default();
+    let outcome = reserve_and_execute_with(
+        &mut failed,
+        || begin_submit(&lists),
+        || unsafe { check_resubmit_ready(q1 as *mut c_void, &lists, &mut session) },
+        BeginSubmit::execution_possible,
+        || executed += 1,
+        |pending| {
+            pending.finish_with_mark(q1, &fence, 99);
+            true
+        },
+        |run| {
+            let _ = run();
+        },
+    );
+    assert_eq!(outcome, ResubmitWaitOutcome::Pending, "cross-queue armed submit_pins > self_pins must block dual-submit");
+    assert_eq!(executed, 0);
+    assert!(!failed);
+    assert!(session.identities.is_some(), "Pending from submit_pins must capture session identities");
+
+    // Unlocked wait (`self_pins = 0`) while Q2 still holds PendingSubmit (`pins == 1 > 0`): times out -> Pending.
+    let report = unsafe {
+        wait_for_previous_submits_with(
+            None,
+            &lists,
+            Some(&mut session),
+            0,
+            Duration::from_millis(20),
+            |f| super::super::real::fence_completed(f),
+            || false,
+        )
+    };
+    assert_eq!(report.outcome, ResubmitWaitOutcome::Pending);
+
+    // Background thread finishes Q2's PendingSubmit (releasing its pin and publishing `last_submit`
+    // at fence value 1), then signals fence = 1 after a short delay. Q1's gated loop must wait
+    // through BOTH the pin release AND the newly published fence before executing once.
+    let q2_published = Arc::new(AtomicBool::new(false));
+    let q2_pub_bg = Arc::clone(&q2_published);
+    let fence_bg = fence.clone();
+    let fence_ptr_usize = fence_raw as usize;
+    let q2_worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        armed_on_q2.finish_with_mark(q2, &fence_bg, 1);
+        q2_pub_bg.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(25));
+        unsafe { &*(fence_ptr_usize as *const MockResubmitFence) }
+            .value
+            .store(1, Ordering::Release);
+    });
+
+    let mut gate = SubmissionGate::default();
+    let mut exec_count = 0usize;
+    let mut exec_saw_fence_done = false;
+    let (ok, _) = run_resubmit_gated_chunk_with(
+        &mut gate,
+        &mut session,
+        Duration::from_secs(5),
+        |gate, session| {
+            let outcome = reserve_and_execute_with(
+                &mut gate.failed,
+                || begin_submit(&lists),
+                || unsafe { check_resubmit_ready(q1 as *mut c_void, &lists, session) },
+                BeginSubmit::execution_possible,
+                || {
+                    exec_count += 1;
+                    exec_saw_fence_done =
+                        q2_published.load(Ordering::Acquire) && unsafe { (*fence_raw).value.load(Ordering::Acquire) >= 1 };
+                },
+                |pending| {
+                    pending.finish_with_mark(q1, &fence, 2);
+                    true
+                },
+                |run| {
+                    let _ = run();
+                },
+            );
+            (outcome, Some(()))
+        },
+        |session, remaining| unsafe {
+            wait_for_previous_submits_with(
+                None,
+                &lists,
+                Some(session),
+                0,
+                Duration::from_millis(20).min(remaining),
+                |f| super::super::real::fence_completed(f),
+                || false,
+            )
+            .outcome
+        },
+        std::thread::yield_now,
+        |_| panic!("Q1 should resume after Q2's pin and fence complete"),
+    );
+    q2_worker.join().unwrap();
+    assert!(ok);
+    assert_eq!(exec_count, 1);
+    assert!(exec_saw_fence_done, "Q1 must not execute until Q2's armed pin AND published GPU fence complete");
+
+    // A permanently leaked pin (as after a failed native_queue_signal) must hit finite max_wait and
+    // abort with Removed (0 execute, no infinite hang).
+    let leaked_pin = begin_submit(&lists).unwrap().execution_possible();
+    let mut gate_leaked = SubmissionGate::default();
+    let mut exec_leaked = 0usize;
+    let mut max_wait_hit = false;
+    let t0 = Instant::now();
+    let (ok_leaked, _) = run_resubmit_gated_chunk(
+        &mut gate_leaked,
+        Duration::from_millis(50),
+        |gate, session| {
+            let outcome = reserve_and_execute_with(
+                &mut gate.failed,
+                || begin_submit(&lists),
+                || unsafe { check_resubmit_ready(q1 as *mut c_void, &lists, session) },
+                BeginSubmit::execution_possible,
+                || exec_leaked += 1,
+                |pending| {
+                    pending.finish_with_mark(q1, &fence, 3);
+                    true
+                },
+                |run| {
+                    let _ = run();
+                },
+            );
+            (outcome, Some(()))
+        },
+        |session, remaining| unsafe {
+            wait_for_previous_submits_with(
+                None,
+                &lists,
+                Some(session),
+                0,
+                Duration::from_millis(20).min(remaining),
+                |f| super::super::real::fence_completed(f),
+                || false,
+            )
+            .outcome
+        },
+        std::thread::yield_now,
+        |waited| {
+            max_wait_hit = true;
+            unsafe { log_resubmit_max_wait_abort(q1 as *mut c_void, &lists, waited, Duration::from_millis(50)) };
+        },
+    );
+    drop(leaked_pin);
+    assert!(!ok_leaked);
+    assert!(gate_leaked.failed());
+    assert!(max_wait_hit);
+    assert_eq!(exec_leaked, 0);
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(!unsafe { (*fence_raw).called_under_state.load(Ordering::Acquire) });
+
+    cleanup_resubmit_test_entries(&[list], &[alloc]);
+    drop(fence);
+    unsafe { MockResubmitFence::destroy(fence_raw) };
+}
+
+#[test]
+fn resubmit_gate_finite_max_wait_aborts_cleanly_without_dual_submitting() {
+    use std::time::{Duration, Instant};
+
+    let (alloc, list, queue_id) = (0x7ffe_9701usize, 0x7ffe_9702usize, 0x7ffe_9703usize);
+    let (fence, fence_raw) = MockResubmitFence::new(0);
+    created_on(list, alloc, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    let first = begin_submit(&[list as *mut c_void]).unwrap().execution_possible();
+    first.finish_with_mark(queue_id, &fence, 1);
+
+    let lists = [list as *mut c_void];
+    let max_wait = Duration::from_millis(60);
+    let mut gate = SubmissionGate::default();
+    let mut armed = 0usize;
+    let mut executed = 0usize;
+    let mut retired = 0usize;
+    let mut max_wait_logged = false;
+
+    let t0 = Instant::now();
+    let (ok, res) = run_resubmit_gated_chunk(
+        &mut gate,
+        max_wait,
+        |gate, session| {
+            let outcome = reserve_and_execute_with(
+                &mut gate.failed,
+                || begin_submit(&lists),
+                || unsafe { check_resubmit_ready(queue_id as *mut c_void, &lists, session) },
+                |begin| {
+                    armed += 1;
+                    begin.execution_possible()
+                },
+                || executed += 1,
+                |pending| {
+                    retired += 1;
+                    pending.finish_with_mark(queue_id, &fence, 2);
+                    true
+                },
+                |run| {
+                    let _ = run();
+                },
+            );
+            (outcome, Some(()))
+        },
+        |session, remaining| unsafe {
+            wait_for_previous_submits_with(
+                None,
+                &lists,
+                Some(session),
+                0,
+                Duration::from_millis(20).min(remaining),
+                |f| super::super::real::fence_completed(f),
+                || false,
+            )
+            .outcome
+        },
+        std::thread::yield_now,
+        |waited| {
+            max_wait_logged = true;
+            unsafe { log_resubmit_max_wait_abort(queue_id as *mut c_void, &lists, waited, max_wait) };
+        },
+    );
+    let elapsed = t0.elapsed();
+
+    assert!(!ok && res.is_none(), "exhausting max_wait must abort cleanly as Removed");
+    assert!(gate.failed(), "max_wait abort must fail SubmissionGate so later chunks do not run");
+    assert!(max_wait_logged, "max_wait abort callback must run");
+    assert_eq!((armed, executed, retired), (0, 0, 0), "max_wait abort must never dual-submit or retire");
+    assert!(elapsed >= Duration::from_millis(50) && elapsed < Duration::from_secs(1));
+    assert!(!unsafe { (*fence_raw).called_under_state.load(Ordering::Acquire) });
+
+    cleanup_resubmit_test_entries(&[list], &[alloc]);
+    drop(fence);
+    unsafe { MockResubmitFence::destroy(fence_raw) };
+}
+
+#[test]
+fn resubmit_gate_title_fifo_preserves_same_queue_order_without_blocking_internal_queue_ops() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let (alloc_a, list_a, alloc_b, list_b, queue_id) =
+        (0x7ffe_9801usize, 0x7ffe_9802usize, 0x7ffe_9803usize, 0x7ffe_9804usize, 0x7ffe_9805usize);
+    let (fence, fence_raw) = MockResubmitFence::new(0);
+    created_on(list_a, alloc_a, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    created_on(list_b, alloc_b, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    let first = begin_submit(&[list_a as *mut c_void]).unwrap().execution_possible();
+    first.finish_with_mark(queue_id, &fence, 1);
+
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let t1_in_wait = Arc::new(AtomicBool::new(false));
+    let t2_started = Arc::new(AtomicBool::new(false));
+
+    // Title Thread 1 submits [list_a] (in flight) holding the per-queue title FIFO lock across
+    // its unlocked resubmit wait (while releasing `queue_submit(queue_id)`).
+    let order_1 = Arc::clone(&order);
+    let t1_wait_flag = Arc::clone(&t1_in_wait);
+    let fence_1 = fence.clone();
+    let t1 = std::thread::spawn(move || {
+        let lists_a = [list_a as *mut c_void];
+        let mut gate = SubmissionGate::default();
+        let (ok, _) = with_title_queue_fifo(queue_id, || {
+            run_resubmit_gated_chunk(
+                &mut gate,
+                Duration::from_secs(5),
+                |gate, session| {
+                    super::super::queue_submit::with(queue_id, || {
+                        let outcome = reserve_and_execute_with(
+                            &mut gate.failed,
+                            || begin_submit(&lists_a),
+                            || unsafe { check_resubmit_ready(queue_id as *mut c_void, &lists_a, session) },
+                            BeginSubmit::execution_possible,
+                            || order_1.lock().unwrap().push("A"),
+                            |pending| {
+                                pending.finish_with_mark(queue_id, &fence_1, 2);
+                                true
+                            },
+                            |run| {
+                                let _ = run();
+                            },
+                        );
+                        (outcome, Some(()))
+                    })
+                },
+                |session, remaining| {
+                    t1_wait_flag.store(true, Ordering::Release);
+                    unsafe {
+                        wait_for_previous_submits_with(
+                            None,
+                            &lists_a,
+                            Some(session),
+                            0,
+                            Duration::from_millis(20).min(remaining),
+                            |f| super::super::real::fence_completed(f),
+                            || false,
+                        )
+                        .outcome
+                    }
+                },
+                std::thread::yield_now,
+                |_| panic!("thread 1 should resume once fence signals"),
+            )
+        });
+        assert!(ok);
+    });
+
+    while !t1_in_wait.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+
+    // While Thread 1 is waiting on [list_a]:
+    // 1. An internal `queue_submit` caller (e.g. `q_signal_x` / `sparse` / `present`) MUST NOT block.
+    assert!(
+        super::super::queue_submit::try_with(queue_id, || ()).is_some(),
+        "internal queue_submit callers must remain unblocked while title FIFO waits on a resubmit",
+    );
+
+    // 2. Title Thread 2 submits ready [list_b] on the same queue: MUST wait behind Thread 1 in FIFO order.
+    let order_2 = Arc::clone(&order);
+    let t2_flag = Arc::clone(&t2_started);
+    let fence_2 = fence.clone();
+    let t2 = std::thread::spawn(move || {
+        let lists_b = [list_b as *mut c_void];
+        let mut gate = SubmissionGate::default();
+        t2_flag.store(true, Ordering::Release);
+        let (ok, _) = with_title_queue_fifo(queue_id, || {
+            run_resubmit_gated_chunk(
+                &mut gate,
+                Duration::from_secs(5),
+                |gate, session| {
+                    super::super::queue_submit::with(queue_id, || {
+                        let outcome = reserve_and_execute_with(
+                            &mut gate.failed,
+                            || begin_submit(&lists_b),
+                            || unsafe { check_resubmit_ready(queue_id as *mut c_void, &lists_b, session) },
+                            BeginSubmit::execution_possible,
+                            || order_2.lock().unwrap().push("B"),
+                            |pending| {
+                                pending.finish_with_mark(queue_id, &fence_2, 3);
+                                true
+                            },
+                            |run| {
+                                let _ = run();
+                            },
+                        );
+                        (outcome, Some(()))
+                    })
+                },
+                |_, _| unreachable!("list_b has no prior submit"),
+                std::thread::yield_now,
+                |_| unreachable!("list_b has no prior submit"),
+            )
+        });
+        assert!(ok);
+    });
+
+    while !t2_started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        order.lock().unwrap().is_empty(),
+        "same-queue title Thread 2 must not jump ahead of waiting Thread 1",
+    );
+
+    // Signal [list_a]'s prior fence: Thread 1 executes "A", then Thread 2 executes "B".
+    unsafe { (*fence_raw).value.store(1, Ordering::Release) };
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    assert_eq!(*order.lock().unwrap(), vec!["A", "B"], "same-queue title submits must stay strictly FIFO");
+
+    forget_queue(super::super::present::QueueId::for_test(queue_id));
+    cleanup_resubmit_test_entries(&[list_a, list_b], &[alloc_a, alloc_b]);
+    drop(fence);
+    unsafe { MockResubmitFence::destroy(fence_raw) };
+}
+
+#[test]
+fn resubmit_check_pins_session_identities_even_when_revalidation_returns_pending() {
+    let (alloc, list, queue_id) = (0x7ffe_9901usize, 0x7ffe_9902usize, 0x7ffe_9903usize);
+    let (fence, fence_raw) = MockResubmitFence::new(1);
+    let (newer_fence, newer_raw) = MockResubmitFence::new(0);
+    created_on(list, alloc, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
+    let first = begin_submit(&[list as *mut c_void]).unwrap().execution_possible();
+    first.finish_with_mark(queue_id, &fence, 1);
+
+    // Initial fence is already complete (1 >= 1), so `pending` is empty; during the unlocked poll,
+    // another thread publishes a newer `last_submit`, causing `revalidate_probes_in` to return Pending.
+    let newer_clone = newer_fence.clone();
+    *unsafe { (*fence_raw).on_poll.lock().unwrap() } = Some(Box::new(move || {
+        let mut g = STATE.lock().unwrap();
+        let s = g.as_mut().unwrap();
+        let recording = s.recordings[&list];
+        s.last_submit.insert(
+            list,
+            LastSubmit { queue: queue_id + 1, fence: newer_clone, value: 2, recording },
+        );
+    }));
+
+    let lists = [list as *mut c_void];
+    let mut session = ResubmitSession::default();
+    let _own_pin = begin_submit(&lists).unwrap();
+    let outcome = unsafe { check_resubmit_ready(queue_id as *mut c_void, &lists, &mut session) };
+    drop(_own_pin);
+    assert_eq!(outcome, ResubmitWaitOutcome::Pending);
+    assert!(
+        session.identities.is_some(),
+        "session.identities must be pinned even when Pending originates from revalidation",
+    );
+
+    // If the list is reset/re-recorded before retry (and the newer fence completes), the pinned
+    // session identities must reject the stale attempt as Removed!
+    assert_eq!(reset_list(list, alloc, D3D12_COMMAND_LIST_TYPE_DIRECT.0, |_| 0), 0);
+    unsafe { (*newer_raw).value.store(2, Ordering::Release) };
+    let _own_pin2 = begin_submit(&lists).unwrap();
+    let retry_outcome = unsafe { check_resubmit_ready(queue_id as *mut c_void, &lists, &mut session) };
+    drop(_own_pin2);
+    assert_eq!(retry_outcome, ResubmitWaitOutcome::Removed);
+
+    cleanup_resubmit_test_entries(&[list], &[alloc]);
+    drop(fence);
+    drop(newer_fence);
+    unsafe {
+        MockResubmitFence::destroy(fence_raw);
+        MockResubmitFence::destroy(newer_raw);
+    }
 }
