@@ -16,8 +16,17 @@ pub(super) const FREE_RES_LATEST: std::time::Duration = std::time::Duration::fro
 
 /// Default presents to retain idle two-pass buffers in `FREE_RES` when VRAM is healthy and the
 /// title is actively presenting (still capped at `FREE_RES_LATEST` = 30 s and `two_pass_cap()`,
-/// and drops immediately to `0` under VRAM pressure so VRAM never grows under pressure).
+/// and drops immediately to `0` under severe/OOM VRAM pressure so VRAM never grows under pressure).
 pub(super) const HEALTHY_KEEP_PRESENTS: u64 = 240;
+/// Bounded working-set floor retained in `FREE_RES` when local VRAM sits over its budget
+/// (`local_over_budget_active()` / `LocalOverOsBudget`) without total-residency or host-RAM
+/// exhaustion: ~1% of a 6 GiB GPU prevents per-frame `CreateCommittedResource` churn while still
+/// trimming excess idle scratch immediately and letting explicit `drain_free_res()` reclaim 100%.
+pub(super) const OVER_BUDGET_KEEP_BYTES: u64 = 64 << 20;
+/// Present-frame retention floor for the `OVER_BUDGET_KEEP_BYTES` working set under ordinary
+/// local over-budget so slow frames (< 4 FPS) still reuse their active two-pass buffers across
+/// consecutive presents without recreating them every frame.
+pub(super) const OVER_BUDGET_KEEP_PRESENTS: u64 = 8;
 
 pub(super) fn parse_keep_override(env: Option<&str>) -> Option<u64> {
     env.and_then(|v| v.trim().parse().ok())
@@ -57,11 +66,14 @@ pub(in crate::hle::d3d12x) fn sample_scratch_pressure() {
         return;
     }
     let level = governor::level();
-    let pressure = if level >= governor::Level::Hard || vram::hard_reclaim_active()
-        || vram::local_over_budget_active() || vram::hard_total_pressure_active() || vram::host_phys_low()
-    {
+    // Hard (2) is reserved for total/host OOM pressure (`governor::Level::Hard`, combined OS
+    // residency near ceiling, or low physical RAM); ordinary local-only over-budget maps to soft
+    // (1) so `resolve_free_res_policy` still retains the bounded 64 MiB / 8-present working set.
+    let pressure = if level >= governor::Level::Hard || vram::hard_total_pressure_active() || vram::host_phys_low() {
         2
-    } else if level >= governor::Level::Soft || vram::non_local_headroom_low() {
+    } else if level >= governor::Level::Soft || vram::non_local_headroom_low()
+        || vram::local_over_budget_active() || vram::hard_reclaim_active()
+    {
         1
     } else {
         0
@@ -79,16 +91,9 @@ fn idle_policy(cap: u64, keep: u64, pressure: u64) -> (u64, u64) {
     }
 }
 
-#[inline]
-pub(super) fn two_pass_vram_pressured() -> bool {
-    super::super::vram::hard_reclaim_active() || super::super::vram::local_over_budget_active()
-        || SCRATCH_PRESSURE.load(Ordering::Relaxed) >= 2
-}
-
-/// Effective present-retention count for `FREE_RES`: drops immediately to `0` under VRAM pressure
-/// (`hard_reclaim_active()` or `local_over_budget_active()`), honors explicit `UCL_TWO_PASS_KEEP`
-/// when VRAM is healthy, and otherwise keeps idle buffers for `HEALTHY_KEEP_PRESENTS` presents
-/// once the title is presenting (`active_presenting`).
+/// Effective present-retention count for `FREE_RES`: drops immediately to `0` under hard VRAM
+/// pressure, honors explicit `UCL_TWO_PASS_KEEP` when VRAM is healthy, and otherwise keeps idle
+/// buffers for `HEALTHY_KEEP_PRESENTS` presents once the title is presenting (`active_presenting`).
 pub(super) fn effective_two_pass_keep(
     explicit_keep: Option<u64>,
     active_presenting: bool,
@@ -104,18 +109,72 @@ pub(super) fn effective_two_pass_keep(
     }
 }
 
+/// Resolve `(cap_bytes, keep_presents, idle_age)` for `FREE_RES` across healthy, adaptive-soft,
+/// ordinary local-over-budget, and severe/hard OOM pressure tiers:
+/// - Healthy (`!local_over_budget && !severe_pressure`, `adaptive_pressure == 0`): full `free_cap`,
+///   `effective_two_pass_keep(explicit_keep, active_presenting, false)`, `FREE_RES_IDLE`.
+/// - Adaptive soft (`UCL_ADAPTIVE_SCRATCH=1`, `adaptive_pressure == 1`, not local over-budget):
+///   `idle_policy(..., 1)` (`<= 256 MiB / <= 8 presents`, `FREE_RES_IDLE`).
+/// - Ordinary local over-budget (`local_over_budget && !severe_pressure && adaptive_pressure < 2`):
+///   bounded working-set floor `<= 64 MiB` (`OVER_BUDGET_KEEP_BYTES`) / `<= 8` presents
+///   (`OVER_BUDGET_KEEP_PRESENTS`, still `0` when not presenting or `UCL_TWO_PASS_KEEP=0`), with
+///   `HARD_IDLE` (`250 ms`) expiry once unused past `keep` presents.
+/// - Severe / hard pressure (`severe_pressure` = total residency near OS wall or low host RAM, or
+///   `adaptive_pressure >= 2` from `governor::Level::Hard`): `<= 64 MiB` / `0` extra presents /
+///   `HARD_IDLE` (`250 ms`).
+/// - Explicit OOM recovery (`reclaim_under_pressure` -> `drain_free_res()`) always calls
+///   `drain_all()` to release 100% down to `0 MiB` immediately.
+pub(super) fn resolve_free_res_policy(
+    free_cap: u64,
+    explicit_keep: Option<u64>,
+    active_presenting: bool,
+    local_over_budget: bool,
+    severe_pressure: bool,
+    adaptive_pressure: u64,
+) -> (u64, u64, std::time::Duration) {
+    let hard = severe_pressure || adaptive_pressure >= 2;
+    let pressured = hard || local_over_budget;
+    let idle = effective_free_res_idle(pressured);
+    if hard {
+        let cap = idle_policy(free_cap, 0, 2).0;
+        return (cap, 0, idle);
+    }
+    let healthy_keep = effective_two_pass_keep(explicit_keep, active_presenting, false);
+    let (mut cap, mut keep) = idle_policy(free_cap, healthy_keep, adaptive_pressure);
+    if local_over_budget {
+        cap = cap.min(OVER_BUDGET_KEEP_BYTES);
+        keep = keep.min(OVER_BUDGET_KEEP_PRESENTS);
+    }
+    (cap, keep, idle)
+}
+
 pub(super) static ALLOC_RES: Mutex<Option<HashMap<usize, Vec<TwoPassBuf>>>> = Mutex::new(None);
 pub(super) static FREE_RES: Mutex<FreePool<TwoPassBuf>> = Mutex::new(FreePool::new(FREE_RES_CAP));
 
-/// `FREE_RES` with the presents so far and VRAM-pressure-aware idle keep count.
-pub(super) fn free_res() -> std::sync::MutexGuard<'static, FreePool<TwoPassBuf>> {
-    let mut free = FREE_RES.lock().unwrap();
+/// Lock `FREE_RES` after reading counters outside the lock and apply the active retention policy
+/// (`presents`, `cap`, `keep`), returning the guard plus the active idle-expiry duration.
+pub(super) fn free_res_with_policy(
+    free_cap: u64,
+) -> (std::sync::MutexGuard<'static, FreePool<TwoPassBuf>>, std::time::Duration) {
+    use super::super::vram;
     let (presents, boundaries) = super::super::present::counters();
     let active_presenting = boundaries > 0 || presents >= 4;
+    let local_over_budget = vram::local_over_budget_active() || vram::hard_reclaim_active();
+    let severe_pressure = vram::hard_total_pressure_active() || vram::host_phys_low();
+    let adaptive_pressure = SCRATCH_PRESSURE.load(Ordering::Relaxed);
+    let (cap, keep, idle) = resolve_free_res_policy(
+        free_cap,
+        two_pass_keep_override(),
+        active_presenting,
+        local_over_budget,
+        severe_pressure,
+        adaptive_pressure,
+    );
+    let mut free = FREE_RES.lock().unwrap();
     free.presents = presents.max(boundaries);
-    let keep = effective_two_pass_keep(two_pass_keep_override(), active_presenting, two_pass_vram_pressured());
-    free.keep = idle_policy(FREE_RES_CAP, keep, SCRATCH_PRESSURE.load(Ordering::Relaxed)).1;
-    free
+    free.cap = cap;
+    free.keep = keep;
+    (free, idle)
 }
 
 pub(super) static TWO_PASS_LIST_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -620,10 +679,8 @@ pub(super) fn add_free_bufs(bufs: Vec<TwoPassBuf>) -> Vec<TwoPassBuf> {
     #[cfg(test)]
     tests::BEFORE_FREE.with_borrow(|f| if let Some(f) = f { f() });
     let free_cap = two_pass_cap().min(FREE_RES_CAP);
-    let mut free = free_res();
-    free.cap = idle_policy(free_cap, 0, SCRATCH_PRESSURE.load(Ordering::Relaxed)).0;
+    let (mut free, idle) = free_res_with_policy(free_cap);
     let now = std::time::Instant::now();
-    let idle = effective_free_res_idle(two_pass_vram_pressured());
     let mut gone = free.take_idle(now, idle);
     for b in bufs {
         gone.extend(free.put(now, b.bytes, b.dev, b));
@@ -690,6 +747,92 @@ mod healthy_reuse_tests {
         let (drained, freed) = pool.drain_all();
         assert_eq!(drained, vec![91, 92]);
         assert_eq!(freed, 12 * mib);
+        assert_eq!((pool.bytes, pool.free.len()), (0, 0));
+    }
+
+    #[test]
+    fn local_over_budget_keeps_64mib_working_set_across_slow_frames_while_severe_and_drain_reclaim() {
+        let mib = 1u64 << 20;
+        let hard_idle = super::super::super::vram::HARD_IDLE;
+
+        // 1. Healthy VRAM: full cap, HEALTHY_KEEP_PRESENTS, FREE_RES_IDLE.
+        assert_eq!(
+            resolve_free_res_policy(512 * mib, None, true, false, false, 0),
+            (512 * mib, HEALTHY_KEEP_PRESENTS, FREE_RES_IDLE)
+        );
+        // 2. Adaptive soft without local over-budget: Codex's 256 MiB / 8 presents tier.
+        assert_eq!(
+            resolve_free_res_policy(512 * mib, None, true, false, false, 1),
+            (256 * mib, 8, FREE_RES_IDLE)
+        );
+        // 3. Ordinary local over-budget under BOTH UCL_ADAPTIVE_SCRATCH=0 (adaptive=0) and =1
+        //    (adaptive=1): bounded 64 MiB / 8 presents working set, HARD_IDLE once past 8 presents.
+        for adaptive in [0u64, 1] {
+            assert_eq!(
+                resolve_free_res_policy(512 * mib, None, true, true, false, adaptive),
+                (OVER_BUDGET_KEEP_BYTES, OVER_BUDGET_KEEP_PRESENTS, hard_idle)
+            );
+            // Never raises a smaller free_cap or explicit UCL_TWO_PASS_KEEP=0 / non-presenting 0.
+            assert_eq!(
+                resolve_free_res_policy(32 * mib, Some(4), true, true, false, adaptive),
+                (32 * mib, 4, hard_idle)
+            );
+            assert_eq!(
+                resolve_free_res_policy(512 * mib, Some(0), true, true, false, adaptive),
+                (OVER_BUDGET_KEEP_BYTES, 0, hard_idle)
+            );
+            assert_eq!(
+                resolve_free_res_policy(512 * mib, None, false, true, false, adaptive),
+                (OVER_BUDGET_KEEP_BYTES, 0, hard_idle)
+            );
+        }
+        // 4. Severe total/host pressure or adaptive hard (pressure >= 2): 64 MiB cap, 0 extra presents.
+        assert_eq!(
+            resolve_free_res_policy(512 * mib, None, true, true, true, 0),
+            (OVER_BUDGET_KEEP_BYTES, 0, hard_idle)
+        );
+        assert_eq!(
+            resolve_free_res_policy(512 * mib, None, true, false, false, 2),
+            (OVER_BUDGET_KEEP_BYTES, 0, hard_idle)
+        );
+
+        // 5. Behavioral pool simulation: under local over-budget at 2 FPS (500 ms/frame > 250 ms
+        //    HARD_IDLE), a <= 64 MiB working set survives consecutive slow frames for reuse, excess
+        //    above 64 MiB trims immediately, idle buffers expire after 8 presents, and explicit OOM
+        //    `drain_all()` still releases 100% down to 0 MiB immediately.
+        let t0 = Instant::now();
+        let (cap, keep, idle) = resolve_free_res_policy(512 * mib, None, true, true, false, 0);
+        let mut pool: FreePool<u32> = FreePool::new(512 * mib);
+        pool.presents = 100;
+        // Start with 96 MiB (three 32 MiB buffers) accumulated while healthy, then apply over-budget policy.
+        assert!(pool.put(t0, 32 * mib, 1, 1).is_empty());
+        assert!(pool.put(t0, 32 * mib, 1, 2).is_empty());
+        assert!(pool.put(t0, 32 * mib, 1, 3).is_empty());
+        pool.cap = cap;
+        pool.keep = keep;
+        // Excess above 64 MiB trims oldest buffer #1 immediately, leaving 64 MiB working set (#2, #3).
+        assert_eq!(pool.trim_to_cap(), vec![1]);
+        assert_eq!(pool.bytes, 64 * mib);
+
+        // Slow frame (+500 ms > 250 ms HARD_IDLE, +1 present < 8): working set stays intact for reuse!
+        pool.presents = 101;
+        assert!(
+            pool.take_idle(t0 + Duration::from_millis(500), idle).is_empty(),
+            "<= 64 MiB working set must survive slow frames under ordinary local over-budget"
+        );
+        assert_eq!(pool.take(1, 32 * mib, 32 * mib), Some(3));
+        assert!(pool.put(t0 + Duration::from_millis(500), 32 * mib, 1, 3).is_empty());
+
+        // Buffer #2 (unused since present 100) expires cleanly at present 108 (8 presents >= 8),
+        // while recently-reused buffer #3 (present 101, 7 presents elapsed) remains available!
+        pool.presents = 108;
+        assert_eq!(pool.take_idle(t0 + Duration::from_secs(4), idle), vec![2]);
+        assert_eq!(pool.bytes, 32 * mib);
+
+        // Explicit OOM reclaim (`drain_free_res` -> `drain_all`) immediately drains to 0 MiB.
+        let (drained, freed) = pool.drain_all();
+        assert_eq!(drained, vec![3]);
+        assert_eq!(freed, 32 * mib);
         assert_eq!((pool.bytes, pool.free.len()), (0, 0));
     }
 }

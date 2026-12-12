@@ -78,11 +78,13 @@ pub(super) fn hot_gap() -> usize {
 }
 /// Default wall-clock TTL (ms) before a hot block cools (`UCL_WATCH_HOT_MS`, default `1500`).
 pub(super) const DEFAULT_HOT_MS: u64 = 1500;
-/// Default frame-count TTL before a hot block cools (`UCL_WATCH_HOT_FRAMES`, default `16`).
-/// At low FPS (e.g. 2 FPS = 500 ms/frame), 1,500 ms is only 3 frames, causing multi-frame dynamic
-/// ring buffers in sparse windows to expire between CPU writes; keeping a block hot until BOTH
-/// `elapsed >= hot_ms` AND `frames_elapsed >= hot_frames` (capped at `MAX_HOT_MS`) eliminates the
-/// low-FPS blind window while tightening back to `hot_ms` automatically above ~11 FPS.
+/// Default frame-count TTL before a **repeatedly written** hot block cools (`UCL_WATCH_HOT_FRAMES`,
+/// default `16`). At low FPS (e.g. 2 FPS = 500 ms/frame), 1,500 ms is only 3 frames, causing
+/// multi-frame dynamic ring buffers in sparse windows to expire between CPU writes; keeping a
+/// block written across 2+ distinct frames hot until BOTH `elapsed >= hot_ms` AND
+/// `frames_elapsed >= hot_frames` (capped at `MAX_HOT_MS`) eliminates the low-FPS blind window
+/// while one-shot streaming uploads (`write_frames <= 1`) still expire strictly at `hot_ms`
+/// (`1,500 ms`) and dynamic blocks tighten back to `hot_ms` automatically above ~11 FPS.
 pub(super) const DEFAULT_HOT_FRAMES: u64 = 16;
 /// Upper clamp for `UCL_WATCH_HOT_FRAMES`.
 pub(super) const MAX_HOT_FRAMES: u64 = 256;
@@ -186,14 +188,42 @@ pub(super) fn block_is_fresh_for_walk(
     false
 }
 
+/// Effective frame-count TTL for a block under the two-tier expiry rule:
+/// - **Tier 1 (one-shot / seeded, `write_frames <= 1`):** `0` -> expires strictly at wall-clock
+///   `HOT_MS` (`1,500 ms`), so one-shot streaming texture/buffer uploads cool off promptly instead
+///   of staying pinned hot for up to `MAX_HOT_MS` (`10 s`).
+/// - **Tier 2 (repeated / dynamic, `write_frames >= 2`):** `keep_frames` (`UCL_WATCH_HOT_FRAMES`,
+///   default `16`, capped at `MAX_HOT_MS`), preserving zero cold-block blind windows for dynamic
+///   vertex/bone/CBV ring buffers written across frames even at low FPS.
+///
+/// Both `hot_runs_in_allocs_framed` (`take_hot`) and `fresh_hot_blocks_into_in_framed`
+/// (`cold_walk_ranges`) derive their per-block frame TTL from this exact predicate so `fresh_hot`
+/// and `hot_runs` never disagree.
+#[inline]
+pub(super) const fn effective_keep_frames(keep_frames: u64, write_frames: u8) -> u64 {
+    if write_frames >= 2 { keep_frames } else { 0 }
+}
+
+/// Per-block frame metadata for two-tier hot TTL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HotFrameMeta {
+    instant: std::time::Instant,
+    /// Last present frame on which a counted write occurred (or seed frame while `write_frames == 0`).
+    last_frame: u64,
+    /// Distinct present frames on which actual CPU writes were consumed for this block while hot:
+    /// - `0`: newly mapped/registered/walk-peeked (not yet consumed by a write-watch reset look)
+    /// - `1`: observed written in a single frame (one-shot Tier 1 -> expires at `HOT_MS`)
+    /// - `>= 2`: observed written across 2+ distinct frames (repeated Tier 2 -> frame-aware TTL)
+    write_frames: u8,
+}
+
 #[derive(Default)]
 pub(super) struct HotBlocks {
     /// block -> when a look or the walk last found a written page in it
     pub(super) hot: BTreeMap<usize, std::time::Instant>,
-    /// companion `(last_instant, present_frame)` per hot block for frame-aware TTL; verified
-    /// against `hot[&b]` so direct inserts into `hot` (e.g. `write_notes::mark_hot`) are detected
-    /// automatically without changing `hot`'s type.
-    hot_frames: BTreeMap<usize, (std::time::Instant, u64)>,
+    /// companion two-tier frame metadata per hot block; verified against `hot[&b]` so direct
+    /// inserts into `hot` (e.g. unit tests) are detected automatically without changing `hot`'s type.
+    hot_frames: BTreeMap<usize, HotFrameMeta>,
     /// the ranges `known` was made for
     ranges: Option<Arc<Vec<(usize, usize)>>>,
     /// sorted, deduplicated `HOT_BLOCK` (256 KiB) block bases of `ranges` (a block new to `ranges` starts hot)
@@ -207,10 +237,81 @@ pub(super) struct HotBlocks {
     alloc_regions_gen: Option<u64>,
 }
 
+/// Seed a block as hot without counting a consumed CPU write (newly mapped `ranges` entry or
+/// pre-write `write_notes::mark_hot` hint). Preserves an existing block's `write_frames` tier
+/// (and keeps `last_frame` intact while `write_frames <= 1` so a subsequent write on a newer frame
+/// still promotes `1 -> 2`).
+#[inline]
+fn seed_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
+    let next_meta = match h.hot.get(&b).copied() {
+        Some(prev_t) => {
+            let next_t = prev_t.max(now);
+            match h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t) {
+                Some(m) => HotFrameMeta {
+                    instant: next_t,
+                    last_frame: if m.write_frames >= 2 { m.last_frame.max(frame) } else { m.last_frame },
+                    write_frames: m.write_frames,
+                },
+                None => HotFrameMeta {
+                    instant: next_t,
+                    last_frame: frame,
+                    write_frames: 0,
+                },
+            }
+        }
+        None => HotFrameMeta {
+            instant: now,
+            last_frame: frame,
+            write_frames: 0,
+        },
+    };
+    h.hot.insert(b, next_meta.instant);
+    h.hot_frames.insert(b, next_meta);
+}
+
+/// Seed every `HOT_BLOCK` overlapping `[at, at + len)` as hot at `(now, frame)` without falsely
+/// promoting one-shot blocks to the repeated-write tier.
+pub(super) fn seed_hot_range_in_at(
+    h: &mut HotBlocks,
+    at: usize,
+    len: usize,
+    now: std::time::Instant,
+    frame: u64,
+) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut b = at & !(HOT_BLOCK - 1);
+    while b < end {
+        seed_hot(h, b, now, frame);
+        match b.checked_add(HOT_BLOCK) {
+            Some(next) => b = next,
+            None => break,
+        }
+    }
+}
+
+/// Record a consumed CPU write to `HOT_BLOCK` `b` at `(now, frame)`:
+/// - First observed write (`Absent` or `write_frames == 0`): sets `write_frames = 1`, `last_frame = frame`.
+/// - Subsequent write on a strictly newer present frame (`frame > last_frame`, which also implies
+///   `frame > 0`): increments `write_frames` (promoting `1 -> 2` into Tier 2) and updates `last_frame`.
+/// - Same frame (`frame == last_frame`) or `frame == 0`: refreshes `instant` while keeping `write_frames` unchanged.
 #[inline]
 fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
+    let prev_meta = h
+        .hot
+        .get(&b)
+        .copied()
+        .and_then(|prev_t| h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t));
+    let (last_frame, write_frames) = match prev_meta {
+        Some(m) if m.write_frames == 0 => (frame, 1),
+        Some(m) if frame > m.last_frame => (frame, m.write_frames.saturating_add(1)),
+        Some(m) => (m.last_frame, m.write_frames),
+        None => (frame, 1),
+    };
     h.hot.insert(b, now);
-    h.hot_frames.insert(b, (now, frame));
+    h.hot_frames.insert(b, HotFrameMeta { instant: now, last_frame, write_frames });
 }
 
 pub(super) static HOT: Mutex<Option<HotBlocks>> = Mutex::new(None);
@@ -273,7 +374,7 @@ pub(super) fn hot_runs_in_allocs_framed(
                         Some(prev) if b < prev => {
                             unsorted = true;
                             if h.known.binary_search(&b).is_err() {
-                                touch_hot(h, b, now, frame);
+                                seed_hot(h, b, now, frame);
                             }
                             h.known_scratch.push(b);
                         }
@@ -282,7 +383,7 @@ pub(super) fn hot_runs_in_allocs_framed(
                                 old_idx += 1;
                             }
                             if h.known.get(old_idx).copied() != Some(b) {
-                                touch_hot(h, b, now, frame);
+                                seed_hot(h, b, now, frame);
                             }
                             h.known_scratch.push(b);
                             last_pushed = Some(b);
@@ -290,7 +391,7 @@ pub(super) fn hot_runs_in_allocs_framed(
                     }
                 } else {
                     if h.known.binary_search(&b).is_err() {
-                        touch_hot(h, b, now, frame);
+                        seed_hot(h, b, now, frame);
                     }
                     h.known_scratch.push(b);
                 }
@@ -310,24 +411,18 @@ pub(super) fn hot_runs_in_allocs_framed(
     let ceiling = max_keep.max(keep);
     h.hot.retain(|&b, &mut t| {
         let elapsed = now.saturating_duration_since(t);
-        let recorded_frame = match h.hot_frames.get(&b).copied() {
-            Some((saved_t, f)) if saved_t == t => f,
+        let alive = match h.hot_frames.get(&b).copied() {
+            Some(meta) if meta.instant == t => {
+                let eff_frames = effective_keep_frames(keep_frames, meta.write_frames);
+                let frames_elapsed = frame.saturating_sub(meta.last_frame);
+                block_is_hot(elapsed, frames_elapsed, keep, eff_frames, ceiling)
+            }
             _ => {
-                // Entry was inserted or refreshed directly into `h.hot` (e.g. `write_notes::mark_hot`).
-                // Adopt `frame` while still within wall-time `keep`; otherwise expire on wall time.
-                if elapsed < keep {
-                    if keep_frames > 0 {
-                        h.hot_frames.insert(b, (t, frame));
-                    }
-                    frame
-                } else {
-                    h.hot_frames.remove(&b);
-                    return false;
-                }
+                // Entry was inserted directly into `h.hot` without matching frame metadata:
+                // treat as one-shot (strict wall-clock `keep`), matching `fresh_hot_blocks_into_in_framed`.
+                elapsed < keep
             }
         };
-        let frames_elapsed = frame.saturating_sub(recorded_frame);
-        let alive = block_is_hot(elapsed, frames_elapsed, keep, keep_frames, ceiling);
         if !alive {
             h.hot_frames.remove(&b);
         }
@@ -575,17 +670,20 @@ pub(super) fn fresh_hot_blocks_into_in_framed(
     for (&b, &t) in h.hot.iter() {
         let elapsed = now.saturating_duration_since(t);
         let is_fresh = match h.hot_frames.get(&b).copied() {
-            Some((saved_t, f)) if saved_t == t => block_is_fresh_for_walk(
-                elapsed,
-                frame.saturating_sub(f),
-                keep,
-                margin,
-                keep_frames,
-                ceiling,
-            ),
+            Some(meta) if meta.instant == t => {
+                let eff_frames = effective_keep_frames(keep_frames, meta.write_frames);
+                block_is_fresh_for_walk(
+                    elapsed,
+                    frame.saturating_sub(meta.last_frame),
+                    keep,
+                    margin,
+                    eff_frames,
+                    ceiling,
+                )
+            }
             _ => {
-                // Directly-inserted entry without a recorded frame: only skip while strictly
-                // inside the wall-time fresh window (`elapsed < keep - margin`).
+                // Directly-inserted entry without matching frame metadata: only skip while strictly
+                // inside the one-shot wall-time fresh window (`elapsed < keep - margin`).
                 elapsed < keep.saturating_sub(margin)
             }
         };
@@ -703,9 +801,12 @@ pub(super) fn cold_walk_ranges(ranges: &[(usize, usize)], hot_blocks: &[usize]) 
     out
 }
 
-/// Promote cold `HOT_BLOCK` blocks discovered by `ucl-watch-walk` into `h.hot` at `(now, frame)`
-/// (returning how many newly became hot), and refresh existing near-expiry entries so a cooling
-/// block with a fresh write cannot expire before the next submit scans it.
+/// Promote cold `HOT_BLOCK` blocks discovered by `ucl-watch-walk` (`GetWriteWatch(0)` peek) into
+/// `h.hot` at `(now, frame)` (returning how many newly became hot), and refresh existing
+/// near-expiry entries so a cooling block with a fresh write cannot expire before the next submit
+/// scans it. Because `walk()` peeks without resetting dirty bits, it never inflates `write_frames`
+/// (newly promoted blocks start at `write_frames = 0` and existing `write_frames <= 1` blocks keep
+/// their `last_frame` so the subsequent `take_hot` reset look accurately counts distinct write frames).
 pub(super) fn promote_walk_blocks_at(
     h: &mut HotBlocks,
     blocks: &[usize],
@@ -717,22 +818,20 @@ pub(super) fn promote_walk_blocks_at(
         match h.hot.entry(b) {
             std::collections::btree_map::Entry::Vacant(v) => {
                 v.insert(now);
-                h.hot_frames.insert(b, (now, frame));
+                h.hot_frames.insert(b, HotFrameMeta { instant: now, last_frame: frame, write_frames: 0 });
                 promoted += 1;
             }
             std::collections::btree_map::Entry::Occupied(mut o) => {
-                let slot = o.get_mut();
-                let next_t = if now > *slot {
-                    *slot = now;
-                    now
-                } else {
-                    *slot
+                let prev_t = *o.get();
+                let prev_meta = h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t);
+                let next_t = prev_t.max(now);
+                *o.get_mut() = next_t;
+                let (last_frame, write_frames) = match prev_meta {
+                    Some(m) if m.write_frames >= 2 => (m.last_frame.max(frame), m.write_frames),
+                    Some(m) => (m.last_frame, m.write_frames),
+                    None => (frame, 0),
                 };
-                let next_frame = match h.hot_frames.get(&b).copied() {
-                    Some((st, f)) if st == next_t => f.max(frame),
-                    _ => frame,
-                };
-                h.hot_frames.insert(b, (next_t, next_frame));
+                h.hot_frames.insert(b, HotFrameMeta { instant: next_t, last_frame, write_frames });
             }
         }
     }
@@ -988,5 +1087,120 @@ mod hot_alloc_coalesce_tests {
         update_alloc_regions_monotonic(&mut hb, 7, vec![(100 * m, 32 * m), (132 * m, 32 * m), (200 * m, 64 * m)]);
         assert_eq!(hb.alloc_regions_gen, Some(7));
         assert_eq!(hb.alloc_regions.len(), 3);
+    }
+
+    #[test]
+    fn two_tier_hot_ttl_cools_one_shot_uploads_at_hot_ms_and_keeps_repeated_blocks_across_slow_frames() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(effective_keep_frames(16, 0), 0);
+        assert_eq!(effective_keep_frames(16, 1), 0);
+        assert_eq!(effective_keep_frames(16, 2), 16);
+        assert_eq!(effective_keep_frames(16, u8::MAX), 16);
+
+        let keep = Duration::from_millis(DEFAULT_HOT_MS);
+        let max_keep = max_hot_for(keep);
+        let base = 0x9_0000_0000usize;
+        let b_one_shot = base;
+        let b_same_frame = base + HOT_BLOCK;
+        let b_frame_zero = base + 2 * HOT_BLOCK;
+        let b_walk_peek = base + 3 * HOT_BLOCK;
+        let b_repeated = base + 4 * HOT_BLOCK;
+        let b_cooling_promote = base + 5 * HOT_BLOCK;
+        let ranges = Arc::new(vec![(base, 6 * HOT_BLOCK)]);
+        let allocs = [(base, 16 << 20)];
+
+        let t0 = Instant::now();
+        let mut hb = HotBlocks::default();
+        // Initial seeding of `ranges` at frame 10 starts at write_frames == 0 (one-shot tier)
+        // and MUST cool at HOT_MS (1,500 ms) even when only 2 frames have elapsed.
+        let (_, n_seed) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t0, 10, keep, 16, max_keep, 0);
+        assert_eq!(n_seed, 6);
+        let t1 = t0 + Duration::from_millis(2000);
+        let (_, n_after_seed) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t1, 12, keep, 16, max_keep, 0);
+        assert_eq!(n_after_seed, 0, "newly seeded ranges must cool at HOT_MS without 10 s extension");
+
+        // 1. Streaming one-shot: pre-write `mark_hot` (`seed_hot_range_in_at`) at frame 20, then
+        //    ONE CPU write consumed at frame 21 -> stays write_frames == 1 (one-shot).
+        seed_hot_range_in_at(&mut hb, b_one_shot, HOT_BLOCK, t1, 20);
+        keep_hot_in_at(&mut hb, &[b_one_shot + 0x1000], t1 + Duration::from_millis(100), 21);
+        assert_eq!(hb.hot_frames.get(&b_one_shot).map(|m| m.write_frames), Some(1));
+
+        // 2. Multiple submits writing the same block within the SAME frame 21 -> stays write_frames == 1.
+        keep_hot_in_at(&mut hb, &[b_same_frame + 0x1000], t1 + Duration::from_millis(50), 21);
+        keep_hot_in_at(&mut hb, &[b_same_frame + 0x2000], t1 + Duration::from_millis(100), 21);
+        assert_eq!(hb.hot_frames.get(&b_same_frame).map(|m| m.write_frames), Some(1));
+
+        // 3. Boot/loading writes at frame == 0 (even repeated submits) -> stays write_frames == 1.
+        keep_hot_in_at(&mut hb, &[b_frame_zero + 0x1000], t1 + Duration::from_millis(50), 0);
+        keep_hot_in_at(&mut hb, &[b_frame_zero + 0x2000], t1 + Duration::from_millis(100), 0);
+        assert_eq!(hb.hot_frames.get(&b_frame_zero).map(|m| m.write_frames), Some(1));
+
+        // 4. Non-destructive walk peeks across frame boundaries followed by ONE consumed write
+        //    must NOT falsely promote a one-shot block to write_frames >= 2.
+        assert_eq!(promote_walk_blocks_at(&mut hb, &[b_walk_peek], t1, 20), 1);
+        assert_eq!(promote_walk_blocks_at(&mut hb, &[b_walk_peek], t1 + Duration::from_millis(50), 21), 0);
+        keep_hot_in_at(&mut hb, &[b_walk_peek + 0x1000], t1 + Duration::from_millis(100), 21);
+        assert_eq!(hb.hot_frames.get(&b_walk_peek).map(|m| m.write_frames), Some(1));
+
+        // 5. Repeated / dynamic block written across 2 distinct frames (20 -> 21) -> write_frames == 2.
+        //    Subsequent pre-write `seed_hot_range_in_at` must preserve Tier 2 (never demote).
+        keep_hot_in_at(&mut hb, &[b_repeated + 0x1000], t1, 20);
+        keep_hot_in_at(&mut hb, &[b_repeated + 0x1000], t1 + Duration::from_millis(100), 21);
+        seed_hot_range_in_at(&mut hb, b_repeated, HOT_BLOCK, t1 + Duration::from_millis(100), 21);
+        assert_eq!(hb.hot_frames.get(&b_repeated).map(|m| m.write_frames), Some(2));
+
+        // 6. Cooling-margin walk peek on a 1-shot block (written at frame 20) followed by a real
+        //    consumed write on frame 21 MUST still promote 1 -> 2 (walk peek preserves last_frame).
+        keep_hot_in_at(&mut hb, &[b_cooling_promote + 0x1000], t1, 20);
+        let _ = promote_walk_blocks_at(&mut hb, &[b_cooling_promote], t1 + Duration::from_millis(90), 21);
+        assert_eq!(hb.hot_frames.get(&b_cooling_promote).map(|m| m.write_frames), Some(1));
+        keep_hot_in_at(&mut hb, &[b_cooling_promote + 0x2000], t1 + Duration::from_millis(100), 21);
+        assert_eq!(hb.hot_frames.get(&b_cooling_promote).map(|m| m.write_frames), Some(2));
+
+        let t_write = t1 + Duration::from_millis(100);
+        // Check soundness invariant at wall-time cooling margin edge (t_write + 1,000 ms, frame 22):
+        // all 6 blocks are still hot, ONLY the 2 repeated blocks remain fresh for walk while the
+        // 4 one-shot blocks enter walk's cold_walk_ranges so there is zero blind window!
+        let t_margin = t_write + Duration::from_millis(1000);
+        let (runs_margin, n_margin) =
+            hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_margin, 22, keep, 16, max_keep, 0);
+        assert_eq!(n_margin, 6);
+        let mut fresh = Vec::new();
+        assert!(fresh_hot_blocks_into_in_framed(&hb, t_margin, 22, keep, 16, max_keep, &mut fresh));
+        assert_eq!(fresh, vec![b_repeated, b_cooling_promote]);
+        let cold_margin = cold_walk_ranges(&ranges, &fresh);
+        for blk_idx in 0..6usize {
+            let addr = base + blk_idx * HOT_BLOCK;
+            let in_fresh = fresh.contains(&addr);
+            let in_cold = cold_margin.iter().any(|&(cb, cl)| cb <= addr && addr + HOT_BLOCK <= cb + cl);
+            let in_hot = runs_margin.iter().any(|&(rb, rl)| rb <= addr && addr + HOT_BLOCK <= rb + rl);
+            assert!(in_fresh ^ in_cold, "exact walk partition failed at block {blk_idx}");
+            assert!(!in_fresh || in_hot, "fresh_hot must be subset of hot_runs at block {blk_idx}");
+            assert!(in_hot || in_cold, "zero blind spot invariant failed at block {blk_idx}");
+        }
+
+        // At t_write + 2,000 ms with only 2 frames elapsed (frame 23, frame_delta = 2 < 16):
+        // ALL 4 one-shot blocks MUST expire; ONLY the 2 repeated blocks survive (coalesced because
+        // `b_repeated` and `b_cooling_promote` are contiguous with 0-byte gap)!
+        let t_after_oneshot = t_write + Duration::from_millis(2000);
+        let (runs_2s, n_2s) =
+            hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_after_oneshot, 23, keep, 16, max_keep, 0);
+        assert_eq!(n_2s, 2, "all 4 one-shot blocks must cool after HOT_MS even at 2 frames elapsed");
+        assert_eq!(runs_2s, vec![(b_repeated, 2 * HOT_BLOCK)]);
+        assert_eq!(hb.hot.keys().copied().collect::<Vec<_>>(), vec![b_repeated, b_cooling_promote]);
+        assert!(fresh_hot_blocks_into_in_framed(&hb, t_after_oneshot, 23, keep, 16, max_keep, &mut fresh));
+        assert_eq!(fresh, vec![b_repeated, b_cooling_promote]);
+
+        // Repeated blocks stay hot through 15 slow frames (frame 36, 7.5 s < 10 s), and expire cleanly
+        // once frame 37 (16 frames >= 16 AND >= 1,500 ms) arrives.
+        let t_f15 = t_write + Duration::from_millis(7500);
+        let (_, n_f15) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_f15, 36, keep, 16, max_keep, 0);
+        assert_eq!(n_f15, 2);
+        let t_f16 = t_write + Duration::from_millis(8000);
+        let (runs_f16, n_f16) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_f16, 37, keep, 16, max_keep, 0);
+        assert_eq!(n_f16, 0);
+        assert!(runs_f16.is_empty());
+        assert!(hb.hot_frames.is_empty());
     }
 }

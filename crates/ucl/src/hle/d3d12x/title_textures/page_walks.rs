@@ -650,7 +650,7 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
         let _ = std::thread::Builder::new().name("ucl-watch-walk".into()).spawn(|| unsafe { walk() });
         let keep = hot_for();
         crate::xlog_info!(
-            "D3D12.X: a look for CPU writes takes the {} KiB blocks written in the last {} ms / {} frames (max {} ms, gap {} MiB); a thread walks the rest (UCL_WATCH_HOT=0: every look walks everything)",
+            "D3D12.X: a look for CPU writes takes the {} KiB blocks written in the last {} ms (1-shot) / {} frames (repeated, max {} ms, gap {} MiB); a thread walks the rest (UCL_WATCH_HOT=0: every look walks everything)",
             hot_block_bytes() >> 10,
             keep.as_millis(),
             hot_frames(),
