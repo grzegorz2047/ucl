@@ -14,31 +14,72 @@ pub(super) const FREE_RES_IDLE: std::time::Duration = std::time::Duration::from_
 /// … and when `two_pass_keep` keeps it longer, at the latest (a loading screen may not present).
 pub(super) const FREE_RES_LATEST: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `UCL_TWO_PASS_KEEP=<presents>` (0): a buffer no recording took again also stays in `FREE_RES`
-/// until this many frames were shown since it was handed back (`FREE_RES_LATEST` at most). With
-/// frames of seconds, 2 s is less than one, and each frame let go of the buffers the next one made.
-fn two_pass_keep() -> u64 {
-    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// Default presents to retain idle two-pass buffers in `FREE_RES` when VRAM is healthy and the
+/// title is actively presenting (still capped at `FREE_RES_LATEST` = 30 s and `two_pass_cap()`,
+/// and drops immediately to `0` under VRAM pressure so VRAM never grows under pressure).
+pub(super) const HEALTHY_KEEP_PRESENTS: u64 = 240;
+
+pub(super) fn parse_keep_override(env: Option<&str>) -> Option<u64> {
+    env.and_then(|v| v.trim().parse().ok())
+}
+
+/// `UCL_TWO_PASS_KEEP=<presents>`: explicit override for how many presented frames an idle buffer
+/// stays in `FREE_RES` while VRAM is healthy (`FREE_RES_LATEST` at most). When unset and VRAM is
+/// healthy on an actively presenting title, defaults to `HEALTHY_KEEP_PRESENTS` so slow or
+/// intermittent frames reuse buffers instead of churning `CreateCommittedResource`/`Release`.
+fn two_pass_keep_override() -> Option<u64> {
+    static KEEP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
-        let keep = keep_from(std::env::var("UCL_TWO_PASS_KEEP").ok().as_deref());
-        if keep > 0 {
-            crate::xlog_info!("D3D12.X: idle two-pass buffers are kept for {keep} presents, {} s at most (UCL_TWO_PASS_KEEP)", FREE_RES_LATEST.as_secs());
+        let keep = parse_keep_override(std::env::var("UCL_TWO_PASS_KEEP").ok().as_deref());
+        if let Some(k) = keep {
+            crate::xlog_info!(
+                "D3D12.X: idle two-pass buffers are kept for {k} presents, {} s at most (UCL_TWO_PASS_KEEP)",
+                FREE_RES_LATEST.as_secs()
+            );
         }
         keep
     })
 }
 
+#[cfg(test)]
 pub(super) fn keep_from(env: Option<&str>) -> u64 {
-    env.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    parse_keep_override(env).unwrap_or(0)
+}
+
+#[inline]
+fn two_pass_vram_pressured() -> bool {
+    super::super::vram::hard_reclaim_active() || super::super::vram::local_over_budget_active()
+}
+
+/// Effective present-retention count for `FREE_RES`: drops immediately to `0` under VRAM pressure
+/// (`hard_reclaim_active()` or `local_over_budget_active()`), honors explicit `UCL_TWO_PASS_KEEP`
+/// when VRAM is healthy, and otherwise keeps idle buffers for `HEALTHY_KEEP_PRESENTS` presents
+/// once the title is presenting (`active_presenting`).
+pub(super) fn effective_two_pass_keep(
+    explicit_keep: Option<u64>,
+    active_presenting: bool,
+    vram_pressured: bool,
+) -> u64 {
+    if vram_pressured {
+        return 0;
+    }
+    match explicit_keep {
+        Some(k) => k,
+        None if active_presenting => HEALTHY_KEEP_PRESENTS,
+        None => 0,
+    }
 }
 
 pub(super) static ALLOC_RES: Mutex<Option<HashMap<usize, Vec<TwoPassBuf>>>> = Mutex::new(None);
 pub(super) static FREE_RES: Mutex<FreePool<TwoPassBuf>> = Mutex::new(FreePool::new(FREE_RES_CAP));
 
-/// `FREE_RES` with the presents so far, for its idle rule.
+/// `FREE_RES` with the presents so far and VRAM-pressure-aware idle keep count.
 pub(super) fn free_res() -> std::sync::MutexGuard<'static, FreePool<TwoPassBuf>> {
     let mut free = FREE_RES.lock().unwrap();
-    (free.presents, free.keep) = (super::super::present::presents(), two_pass_keep());
+    let (presents, boundaries) = super::super::present::counters();
+    let active_presenting = boundaries > 0 || presents >= 4;
+    free.presents = presents.max(boundaries);
+    free.keep = effective_two_pass_keep(two_pass_keep_override(), active_presenting, two_pass_vram_pressured());
     free
 }
 
@@ -235,6 +276,9 @@ impl TwoPassBuf {
     }
 
     pub(super) unsafe fn try_make_with_cap(dev: &ID3D12Device, bytes: u64, what: &str, cap: u64) -> Result<Option<Self>, String> {
+        let _def_span = super::super::barrier_stats::title_other_span(
+            super::super::barrier_stats::TitleOtherPart::DefDraw,
+        );
         if !reserve(&TWO_PASS[TP_ALIVE], bytes, cap) {
             reclaim_fenced();
             if !reserve(&TWO_PASS[TP_ALIVE], bytes, cap) {
@@ -544,10 +588,58 @@ pub(super) fn add_free_bufs(bufs: Vec<TwoPassBuf>) -> Vec<TwoPassBuf> {
     let mut free = free_res();
     free.cap = free_cap;
     let now = std::time::Instant::now();
-    let idle = effective_free_res_idle(super::super::vram::hard_reclaim_active());
+    let idle = effective_free_res_idle(two_pass_vram_pressured());
     let mut gone = free.take_idle(now, idle);
     for b in bufs {
         gone.extend(free.put(now, b.bytes, b.dev, b));
     }
     gone
+}
+
+#[cfg(test)]
+mod healthy_reuse_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn healthy_two_pass_keep_extends_reuse_and_drops_to_zero_under_vram_pressure() {
+        assert_eq!(effective_two_pass_keep(None, false, false), 0);
+        assert_eq!(effective_two_pass_keep(None, true, false), HEALTHY_KEEP_PRESENTS);
+        assert_eq!(effective_two_pass_keep(Some(0), true, false), 0);
+        assert_eq!(effective_two_pass_keep(Some(12), false, false), 12);
+        // Under VRAM pressure, retention always collapses to 0 immediately.
+        assert_eq!(effective_two_pass_keep(None, true, true), 0);
+        assert_eq!(effective_two_pass_keep(Some(500), true, true), 0);
+
+        let t0 = Instant::now();
+        let mib = 1u64 << 20;
+        let mut pool: FreePool<u32> = FreePool::new(FREE_RES_CAP);
+        pool.presents = 10;
+        pool.keep = effective_two_pass_keep(None, true, false);
+        assert!(pool.put(t0, 4 * mib, 1, 42).is_empty());
+
+        // Healthy VRAM: buffer survives slow-frame gaps well past 2 s `FREE_RES_IDLE` for reuse.
+        pool.presents = 25;
+        assert!(pool.take_idle(t0 + Duration::from_secs(10), FREE_RES_IDLE).is_empty());
+        assert_eq!(pool.take(1, 4 * mib, 4 * mib), Some(42));
+
+        // Re-park at `t0`, then verify VRAM pressure immediately expires idle buffers on `HARD_IDLE`
+        // AND `drain_all` (used by `drain_free_res` / `reclaim_under_pressure`) reclaims 100% at t0.
+        assert!(pool.put(t0, 4 * mib, 1, 77).is_empty());
+        assert!(pool.put(t0, 8 * mib, 1, 88).is_empty());
+        pool.keep = effective_two_pass_keep(None, true, true);
+        let pressure_idle = effective_free_res_idle(true);
+        assert!(pool.take_idle(t0 + pressure_idle - Duration::from_millis(1), pressure_idle).is_empty());
+        assert_eq!(pool.take_idle(t0 + pressure_idle, pressure_idle), vec![77, 88]);
+        assert_eq!((pool.bytes, pool.free.len()), (0, 0));
+
+        // Fresh buffers under healthy keep still drain 100% immediately on `drain_all()`.
+        pool.keep = effective_two_pass_keep(None, true, false);
+        assert!(pool.put(t0, 4 * mib, 1, 91).is_empty());
+        assert!(pool.put(t0, 8 * mib, 1, 92).is_empty());
+        let (drained, freed) = pool.drain_all();
+        assert_eq!(drained, vec![91, 92]);
+        assert_eq!(freed, 12 * mib);
+        assert_eq!((pool.bytes, pool.free.len()), (0, 0));
+    }
 }

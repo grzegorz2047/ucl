@@ -61,6 +61,15 @@ pub(super) static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 // raw COM pointers of the title's objects; uploads hold a reference while they run
 unsafe impl Send for Entry {}
 
+/// Compact inline source-range record stored in `Table::src_pieces` so `touched_by_into`
+/// pre-filters non-overlapping textures in L1 cache without touching `by_res`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SrcPieceEntry {
+    res: usize,
+    src: usize,
+    end: usize,
+}
+
 pub(super) struct Table {
     /// Active PC textures (newest at each range) → its place in the title's memory
     pub(super) by_res: BTreeMap<usize, Entry>,
@@ -91,7 +100,7 @@ pub(super) struct Table {
     /// the active textures by the 1 MiB pieces of their source (`Entry::src`) they cover: which of
     /// them lie under a written page. A title has tens of thousands of textures; a submit asks
     /// about the few its dirty pages touch
-    src_pieces: BTreeMap<usize, Vec<usize>>,
+    src_pieces: BTreeMap<usize, Vec<SrcPieceEntry>>,
     /// textures whose first upload is still to come (`Entry::pending`; may name ones that went)
     pub(super) pending_res: std::collections::BTreeSet<usize>,
     /// 2 MiB blocks of active CPU-backed textures' sources -> how many cover it: the part of
@@ -175,11 +184,14 @@ impl Table {
     }
 
     pub(super) fn link_src_with(&mut self, res: usize, src: usize, size: usize, view_window: bool) {
-        for p in (src >> SRC_PIECE_SHIFT)..=((src + size.max(1) - 1) >> SRC_PIECE_SHIFT) {
-            self.src_pieces.entry(p).or_default().push(res);
+        let end = src.saturating_add(size);
+        let entry = SrcPieceEntry { res, src, end };
+        let last_addr = src.saturating_add(size.max(1) - 1);
+        for p in (src >> SRC_PIECE_SHIFT)..=(last_addr >> SRC_PIECE_SHIFT) {
+            self.src_pieces.entry(p).or_default().push(entry);
         }
         let map = if view_window { &mut self.view_coarse } else { &mut self.coarse };
-        for b in (src >> SRC_COARSE_SHIFT)..=((src + size.max(1) - 1) >> SRC_COARSE_SHIFT) {
+        for b in (src >> SRC_COARSE_SHIFT)..=(last_addr >> SRC_COARSE_SHIFT) {
             let c = map.entry(b).or_insert(0);
             *c += 1;
             if *c == 1 {
@@ -189,16 +201,17 @@ impl Table {
     }
 
     pub(super) fn unlink_src(&mut self, res: usize, src: usize, size: usize, view_window: bool) {
-        for p in (src >> SRC_PIECE_SHIFT)..=((src + size.max(1) - 1) >> SRC_PIECE_SHIFT) {
+        let last_addr = src.saturating_add(size.max(1) - 1);
+        for p in (src >> SRC_PIECE_SHIFT)..=(last_addr >> SRC_PIECE_SHIFT) {
             if let Some(v) = self.src_pieces.get_mut(&p) {
-                v.retain(|&r| r != res);
+                v.retain(|e| e.res != res);
                 if v.is_empty() {
                     self.src_pieces.remove(&p);
                 }
             }
         }
         let map = if view_window { &mut self.view_coarse } else { &mut self.coarse };
-        for b in (src >> SRC_COARSE_SHIFT)..=((src + size.max(1) - 1) >> SRC_COARSE_SHIFT) {
+        for b in (src >> SRC_COARSE_SHIFT)..=(last_addr >> SRC_COARSE_SHIFT) {
             let gone = match map.get_mut(&b) {
                 Some(c) if *c > 1 => {
                     *c -= 1;
@@ -220,20 +233,88 @@ impl Table {
         self.coarse.keys().chain(self.view_coarse.keys()).copied().collect()
     }
 
-    /// The textures (active) whose source the dirty pages `dirty` (sorted) may touch.
-    pub(super) fn touched_by(&self, dirty: &[usize]) -> std::collections::BTreeSet<usize> {
-        let mut out = std::collections::BTreeSet::new();
-        let mut last = usize::MAX;
-        for &p in dirty {
-            let piece = p >> SRC_PIECE_SHIFT;
-            if piece != last {
-                last = piece;
-                if let Some(v) = self.src_pieces.get(&piece) {
-                    out.extend(v.iter().copied());
+    /// Append active CPU-backed texture handles whose `[src, src + size)` source range overlaps at
+    /// least one sorted dirty page `[p, p + page)` into `out` (may contain duplicates for
+    /// multi-piece textures; caller sorts/dedups).
+    ///
+    /// Uses `src_pieces`'s `[min_va, max_end)` bounds and galloping `BTreeMap::range` +
+    /// `partition_point` jumps so non-overlapping dirty pages (e.g. sparse UMA buffers) skip
+    /// `src_pieces` in O(log P + log D), and pre-filters inline `(res, src, end)` spans in L1
+    /// cache before any `by_res` lookup.
+    pub(super) fn touched_by_into(&self, dirty: &[usize], page: usize, out: &mut Vec<usize>) {
+        if dirty.is_empty() || self.src_pieces.is_empty() {
+            return;
+        }
+        let page = page.max(1);
+        let piece_bytes = 1usize << SRC_PIECE_SHIFT;
+        let Some((&first_piece, _)) = self.src_pieces.first_key_value() else { return };
+        let Some((&last_piece, _)) = self.src_pieces.last_key_value() else { return };
+        let min_va = first_piece << SRC_PIECE_SHIFT;
+        let max_end = last_piece.saturating_add(1).saturating_mul(piece_bytes);
+
+        let mut i = dirty.partition_point(|&p| p.saturating_add(page) <= min_va);
+        if i >= dirty.len() || dirty[i] >= max_end {
+            return;
+        }
+        let limit = i + dirty[i..].partition_point(|&p| p < max_end);
+        let dirty = &dirty[..limit];
+
+        let mut piece = dirty[i] >> SRC_PIECE_SHIFT;
+        while i < dirty.len() {
+            let Some((&next_piece, entries)) = self.src_pieces.range(piece..).next() else {
+                break;
+            };
+            let piece_start = next_piece << SRC_PIECE_SHIFT;
+            let piece_end = next_piece.saturating_add(1).saturating_mul(piece_bytes);
+            if dirty[i].saturating_add(page) <= piece_start {
+                i += dirty[i..].partition_point(|&p| p.saturating_add(page) <= piece_start);
+                if i >= dirty.len() {
+                    break;
                 }
             }
+            if dirty[i] >= piece_end {
+                piece = dirty[i] >> SRC_PIECE_SHIFT;
+                continue;
+            }
+            let j = i + dirty[i..].partition_point(|&p| p < piece_end);
+            let piece_dirty = &dirty[i..j];
+            let d_lo = piece_dirty[0];
+            let d_hi = piece_dirty[piece_dirty.len() - 1].saturating_add(page);
+            if piece_dirty.len() == 1 {
+                for e in entries {
+                    if e.src < d_hi && e.end > d_lo {
+                        out.push(e.res);
+                    }
+                }
+            } else {
+                for e in entries {
+                    if e.src >= d_hi || e.end <= d_lo {
+                        continue;
+                    }
+                    let k = piece_dirty.partition_point(|&p| p.saturating_add(page) <= e.src);
+                    if piece_dirty.get(k).is_some_and(|&p| p < e.end) {
+                        out.push(e.res);
+                    }
+                }
+            }
+            i = if piece_dirty[piece_dirty.len() - 1].saturating_add(page) > piece_end {
+                j - 1
+            } else {
+                j
+            };
+            let Some(next) = next_piece.checked_add(1) else {
+                break;
+            };
+            piece = next;
         }
-        out
+    }
+
+    /// The textures (active) whose source the dirty pages `dirty` (sorted) overlap (4 KiB page).
+    #[cfg(test)]
+    pub(super) fn touched_by(&self, dirty: &[usize]) -> std::collections::BTreeSet<usize> {
+        let mut out = Vec::new();
+        self.touched_by_into(dirty, 0x1000, &mut out);
+        out.into_iter().collect()
     }
 
     /// `by_res` gets and loses its entries here alone, with the count of those the CPU backs.
@@ -620,4 +701,106 @@ pub(super) unsafe fn clone_resources(ptrs: &[usize]) -> Vec<ID3D12Resource> {
             ID3D12Resource::from_raw_borrowed(&p).map(|r| r.clone())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod touched_by_tests {
+    use super::*;
+
+    fn brute_force_matches(entries: &[(usize, usize, usize)], dirty: &[usize], page: usize) -> BTreeSet<usize> {
+        let mut want = BTreeSet::new();
+        for &(res, src, size) in entries {
+            let i = dirty.partition_point(|&p| p.saturating_add(page) <= src);
+            if dirty.get(i).is_some_and(|&p| p < src.saturating_add(size)) {
+                want.insert(res);
+            }
+        }
+        want
+    }
+
+    #[test]
+    fn touched_by_into_matches_brute_force_across_boundaries_overlaps_and_sparse_gaps() {
+        const PAGE: usize = 0x1000;
+        const MIB: usize = 1 << 20;
+        let specs: Vec<(usize, usize, usize)> = vec![
+            // Packed small textures inside one 1 MiB piece (simulating the 3.5% hit-rate slab)
+            (1, 0x10_0000_0000, 0x4000),
+            (2, 0x10_0000_4000, 0x4000),
+            (3, 0x10_0000_8000, 0x1000),
+            (4, 0x10_0000_9000, 0x2000),
+            // Exact-range alias
+            (5, 0x10_0000_4000, 0x4000),
+            // Unaligned sub-page start/end
+            (6, 0x10_0002_1800, 0x1000),
+            // Texture ending right on a 1 MiB piece boundary, and adjacent texture starting there
+            (7, 0x10_000F_E000, 0x2000),
+            (8, 0x10_0010_0000, 0x3000),
+            // Multi-piece texture spanning 3 pieces (3.5 MiB)
+            (9, 0x10_0028_0000, 3 * MIB + 0x8_0000),
+            // Distant second region across a huge sparse buffer gap (0x20_0000_0000..0x20_8000_0000)
+            (10, 0x30_0000_0000, 0x1_0000),
+            (11, 0x30_0004_0000, 0x4000),
+        ];
+        let mut tbl = Table::new();
+        for &(res, src, size) in &specs {
+            tbl.link_src_with(res, src, size, false);
+        }
+
+        let cases: Vec<(&str, Vec<usize>)> = vec![
+            ("empty dirty", vec![]),
+            ("all below min_va", vec![0x01_0000_0000, 0x0F_FFFF_F000]),
+            ("all above max_end", vec![0x30_0010_0000, 0x40_0000_0000]),
+            (
+                "sparse-only middle gap (4096 dirty pages, 0 textures)",
+                (0..4096).map(|k| 0x20_0000_0000 + k * PAGE).collect(),
+            ),
+            (
+                "adjacent non-overlapping boundaries",
+                vec![
+                    0x0F_FFFF_F000, // ends right at tex 1 start
+                    0x10_0000_B000, // starts right at tex 4 end
+                    0x10_0002_0000, // ends at 0x2_1000 < tex 6 start 0x2_1800
+                    0x10_0002_3000, // starts > tex 6 end 0x2_2800
+                    0x10_000F_D000, // ends right at tex 7 start
+                    0x10_0010_3000, // starts right at tex 8 end
+                ],
+            ),
+            (
+                "single page hitting exact alias pair + skipping 6 siblings in same 1 MiB piece",
+                vec![0x10_0000_5000],
+            ),
+            (
+                "piece-boundary straddling page (unaligned synthetic)",
+                vec![0x10_000F_F800],
+            ),
+            (
+                "multi-piece texture hit in two pieces + distant region + sparse gap noise",
+                vec![
+                    0x10_0002_1000, // overlaps tex 6 [0x2_1800, 0x2_2800)
+                    0x10_0030_0000, // inside tex 9 piece 2
+                    0x10_0050_0000, // inside tex 9 piece 4
+                    0x20_1000_0000, // sparse buffer noise
+                    0x20_2000_0000, // sparse buffer noise
+                    0x30_0000_F000, // last page of tex 10
+                    0x30_0001_0000, // right after tex 10 (miss)
+                    0x30_0004_2000, // inside tex 11
+                ],
+            ),
+        ];
+
+        let mut buf = Vec::new();
+        for (name, dirty) in cases {
+            buf.clear();
+            tbl.touched_by_into(&dirty, PAGE, &mut buf);
+            buf.sort_unstable();
+            buf.dedup();
+            let got: BTreeSet<usize> = buf.iter().copied().collect();
+            let want = brute_force_matches(&specs, &dirty, PAGE);
+            assert_eq!(got, want, "case {name:?} mismatch");
+        }
+
+        // Unlinking removes the texture from pre-filtered results while keeping siblings intact.
+        tbl.unlink_src(2, 0x10_0000_4000, 0x4000, false);
+        assert_eq!(tbl.touched_by(&[0x10_0000_5000]), BTreeSet::from([5]));
+    }
 }

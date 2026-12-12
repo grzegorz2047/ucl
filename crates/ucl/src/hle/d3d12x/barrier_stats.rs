@@ -7,8 +7,8 @@
 //! submit/present CPU phase timings. Counters use relaxed atomics (<2 ns, zero locks) and report
 //! per-frame averages at `PresentX` boundaries when `UCL_BARRIER_STATS=1` or `UCL_ACTIVITY=1`.
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -197,7 +197,32 @@ pub(super) fn scoped_batch_indirect_barriers_enabled() -> bool {
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LOGGING_ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+struct LoggingEnabledGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for LoggingEnabledGuard {
+    fn drop(&mut self) {
+        TEST_LOGGING_ENABLED.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+fn set_logging_enabled_for_test(val: bool) -> LoggingEnabledGuard {
+    let prev = TEST_LOGGING_ENABLED.with(|c| c.replace(Some(val)));
+    LoggingEnabledGuard(prev)
+}
+
 fn logging_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_LOGGING_ENABLED.with(|c| c.get()) {
+        return v;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("UCL_BARRIER_STATS").is_ok_and(|v| v.trim() != "0")
@@ -255,6 +280,123 @@ static CPU_SUBMIT_EXEC_US: AtomicU64 = AtomicU64::new(0);
 static CPU_PRESENT_US: AtomicU64 = AtomicU64::new(0);
 const PRESENT_PARTS: usize = 9;
 static PRESENT_US: [AtomicU64; PRESENT_PARTS] = [const { AtomicU64::new(0) }; PRESENT_PARTS];
+
+/// Coarse `title_other` and worker (`rec`) sub-phase buckets (nanosecond accumulators, zero locks,
+/// zero allocations). Split by `PRESENT_TID` (the thread calling `PresentX`) vs all other threads.
+pub(crate) const TITLE_OTHER_PARTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum TitleOtherPart {
+    WaitFe = 0,
+    Fence = 1,
+    Phys = 2,
+    DefDraw = 3,
+}
+
+static PRESENT_TID: AtomicU32 = AtomicU32::new(0);
+static TITLE_OTHER_NS: [AtomicU64; TITLE_OTHER_PARTS] = [const { AtomicU64::new(0) }; TITLE_OTHER_PARTS];
+static REC_OTHER_NS: [AtomicU64; TITLE_OTHER_PARTS] = [const { AtomicU64::new(0) }; TITLE_OTHER_PARTS];
+
+#[inline]
+fn current_tid() -> u32 {
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// Record the current thread as the `PresentX`-owning thread (check-before-store so steady-state
+/// frames perform zero atomic writes).
+#[inline]
+pub(crate) fn note_present_thread() {
+    let tid = current_tid();
+    if PRESENT_TID.load(Ordering::Relaxed) != tid {
+        PRESENT_TID.store(tid, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn is_present_thread() -> bool {
+    let ptid = PRESENT_TID.load(Ordering::Relaxed);
+    ptid != 0 && ptid == current_tid()
+}
+
+/// RAII nanosecond span for high-value boundaries outside `Submit`/`Present` (`WaitFrameEventX`,
+/// title fence queries/waits, `MapTitlePhysicalPages`, deferred-draw flushes / two-pass buffer
+/// creation). Returns `None` when telemetry is off, inside an active `Submit`/`Present` span, or
+/// nested inside an outer `TitleOtherSpan` on the same thread (preventing double-counting).
+pub(crate) struct TitleOtherSpan {
+    part: TitleOtherPart,
+    start: Instant,
+}
+
+#[inline]
+pub(crate) fn title_other_span(part: TitleOtherPart) -> Option<TitleOtherSpan> {
+    if !logging_enabled() {
+        return None;
+    }
+    let enter = IN_CPU_SPAN_DEPTH.with(|d| d.get() == 0)
+        && IN_TITLE_OTHER_PART.with(|in_part| {
+            if in_part.get() {
+                false
+            } else {
+                in_part.set(true);
+                true
+            }
+        });
+    if !enter {
+        return None;
+    }
+    Some(TitleOtherSpan { part, start: Instant::now() })
+}
+
+impl Drop for TitleOtherSpan {
+    #[inline]
+    fn drop(&mut self) {
+        IN_TITLE_OTHER_PART.with(|in_part| in_part.set(false));
+        let ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if is_present_thread() {
+            TITLE_OTHER_NS[self.part as usize].fetch_add(ns, Ordering::Relaxed);
+        } else {
+            REC_OTHER_NS[self.part as usize].fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+fn title_other_suffix(
+    title_other_ms: f64,
+    parts_ns: [u64; TITLE_OTHER_PARTS],
+    frames: u64,
+    always: bool,
+) -> String {
+    if frames == 0 {
+        return String::new();
+    }
+    let accounted_ns = parts_ns.iter().copied().fold(0u64, u64::saturating_add);
+    if !always && accounted_ns == 0 {
+        return String::new();
+    }
+    let ms = |ns: u64| ns as f64 / (1_000_000.0 * frames as f64);
+    let [wait_fe, fence, phys, def_draw] = parts_ns.map(ms);
+    let other = (title_other_ms - wait_fe - fence - phys - def_draw).max(0.0);
+    format!(
+        " | title_other_parts_ms(wait_fe={wait_fe:.2} fence={fence:.2} phys={phys:.2} def_draw={def_draw:.2} other={other:.2})"
+    )
+}
+
+fn rec_parts_suffix(parts_ns: [u64; TITLE_OTHER_PARTS], frames: u64, always: bool) -> String {
+    if frames == 0 {
+        return String::new();
+    }
+    let fence_ns = parts_ns[TitleOtherPart::Fence as usize];
+    let phys_ns = parts_ns[TitleOtherPart::Phys as usize];
+    let def_draw_ns = parts_ns[TitleOtherPart::DefDraw as usize];
+    let accounted_ns = fence_ns.saturating_add(phys_ns).saturating_add(def_draw_ns);
+    if !always && accounted_ns == 0 {
+        return String::new();
+    }
+    let ms = |ns: u64| ns as f64 / (1_000_000.0 * frames as f64);
+    let (fence, phys, def_draw) = (ms(fence_ns), ms(phys_ns), ms(def_draw_ns));
+    format!(" | rec_parts_ms(fence={fence:.2} phys={phys:.2} def_draw={def_draw:.2})")
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum PresentPart {
@@ -454,6 +596,11 @@ thread_local! {
     /// inclusive duration is subtracted from the enclosing `Present` span so `present + submit +
     /// title_other == wall` without double-counting `prev_wait`/`exec` into `present`.
     static ACTIVE_CPU_SPANS: RefCell<Vec<ActiveCpuSpan>> = const { RefCell::new(Vec::new()) };
+    /// Fast scalar mirror of `ACTIVE_CPU_SPANS.len()` so `title_other_span` skips time inside
+    /// `Present` or `Submit` without borrowing the `RefCell`.
+    static IN_CPU_SPAN_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// True while a `TitleOtherSpan` is active on this thread (prevents nested double-counting).
+    static IN_TITLE_OTHER_PART: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) struct CpuPhaseSpan {
@@ -465,6 +612,7 @@ pub(super) struct CpuPhaseSpan {
 impl CpuPhaseSpan {
     #[inline]
     fn enter(kind: CpuSpanKind) -> Self {
+        IN_CPU_SPAN_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
         ACTIVE_CPU_SPANS.with(|stack| {
             stack.borrow_mut().push(ActiveCpuSpan { kind, nested_child_us: 0 });
         });
@@ -487,6 +635,7 @@ impl CpuPhaseSpan {
             return (0, false);
         }
         self.active = false;
+        IN_CPU_SPAN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         let inclusive_us = to_us(inclusive);
         let (exclusive_us, in_present) = ACTIVE_CPU_SPANS.with(|stack| {
             let mut s = stack.borrow_mut();
@@ -522,6 +671,7 @@ impl Drop for CpuPhaseSpan {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
+            IN_CPU_SPAN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             ACTIVE_CPU_SPANS.with(|stack| {
                 let mut s = stack.borrow_mut();
                 let popped = s.pop();
@@ -536,6 +686,7 @@ impl Drop for CpuPhaseSpan {
 
 #[inline]
 pub(super) fn begin_present_span() -> CpuPhaseSpan {
+    note_present_thread();
     CpuPhaseSpan::enter(CpuSpanKind::Present)
 }
 
@@ -607,6 +758,8 @@ struct Snap {
     sub_ex: u64,
     pres: u64,
     pres_parts: [u64; PRESENT_PARTS],
+    title_other_ns: [u64; TITLE_OTHER_PARTS],
+    rec_other_ns: [u64; TITLE_OTHER_PARTS],
     pres_reentry_n: u64,
     pres_reentry_us: u64,
 }
@@ -653,6 +806,8 @@ impl Snap {
             sub_ex: CPU_SUBMIT_EXEC_US.load(Ordering::Relaxed),
             pres: CPU_PRESENT_US.load(Ordering::Relaxed),
             pres_parts: std::array::from_fn(|i| PRESENT_US[i].load(Ordering::Relaxed)),
+            title_other_ns: std::array::from_fn(|i| TITLE_OTHER_NS[i].load(Ordering::Relaxed)),
+            rec_other_ns: std::array::from_fn(|i| REC_OTHER_NS[i].load(Ordering::Relaxed)),
             pres_reentry_n: CPU_PRESENT_REENTRY_COUNT.load(Ordering::Relaxed),
             pres_reentry_us: CPU_PRESENT_REENTRY_US.load(Ordering::Relaxed),
         }
@@ -696,6 +851,8 @@ impl Snap {
             sub_ex: self.sub_ex.saturating_sub(prev.sub_ex),
             pres: self.pres.saturating_sub(prev.pres),
             pres_parts: std::array::from_fn(|i| self.pres_parts[i].saturating_sub(prev.pres_parts[i])),
+            title_other_ns: std::array::from_fn(|i| self.title_other_ns[i].saturating_sub(prev.title_other_ns[i])),
+            rec_other_ns: std::array::from_fn(|i| self.rec_other_ns[i].saturating_sub(prev.rec_other_ns[i])),
             pres_reentry_n: self.pres_reentry_n.saturating_sub(prev.pres_reentry_n),
             pres_reentry_us: self.pres_reentry_us.saturating_sub(prev.pres_reentry_us),
         }
@@ -773,7 +930,10 @@ fn format_slow_frame_line(frames: u64, wall_ms: f64, fd: Snap) -> String {
     } else {
         String::new()
     };
-    let reentry = reentry + &present_suffix(fd.pres, fd.pres_parts, 1);
+    let reentry = reentry
+        + &present_suffix(fd.pres, fd.pres_parts, 1)
+        + &title_other_suffix(title_oth, fd.title_other_ns, 1, false)
+        + &rec_parts_suffix(fd.rec_other_ns, 1, false);
     format!(
         "D3D12.X: slow frame #{frames} (wall={wall_ms:.1} ms): dominant={dom} (submits={}: defer_pso={sub_pso:.1} refresh={sub_ref:.1} [ref_lock={ref_lock:.1} ref_tex={ref_tex:.1} ref_sparse={ref_sparse:.1} ref_look={ref_look:.1} ref_other={ref_oth:.1}] srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} sub_rest={sub_oth:.1} | present={pres_ms:.1} | title_other={title_oth:.1} ms{reentry})",
         fd.submits,
@@ -900,6 +1060,8 @@ pub(super) fn on_present(frames: u64) {
                     suffix.push_str(&format!(" | sparse_tile_none={sparse_none}"));
                 }
                 suffix.push_str(&present_suffix(d.pres, d.pres_parts, df));
+                suffix.push_str(&title_other_suffix(title_oth, d.title_other_ns, df, true));
+                suffix.push_str(&rec_parts_suffix(d.rec_other_ns, df, true));
                 crate::xlog_info!(
                     "D3D12.X: frame CPU ({df} f, wall={wall_ms:.1} ms/f, {:.2} fps): submit={sub_tot:.1} ms ({:.1}/f: defer_pso={sub_pso:.1} refresh={sub_ref:.1} srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} rest={sub_oth:.1}) | present={pres_ms:.1} ms | title_other={title_oth:.1} ms{suffix}",
                     f / dt,
@@ -1068,5 +1230,129 @@ mod slow_frame_tests {
         assert!(line.contains("present=600.0"), "line={line}");
         assert!(line.contains("title_other=0.0 ms"), "line={line}");
         assert!(line.contains("present_reentry=2000.0 ms (1)"), "line={line}");
+    }
+
+    #[test]
+    fn title_other_and_rec_parts_format_window_reset_and_clamp_underflow() {
+        let mut start = Snap::default();
+        start.title_other_ns = [10_000_000, 20_000_000, 30_000_000, 40_000_000];
+        start.rec_other_ns = [0, 5_000_000, 15_000_000, 25_000_000];
+
+        let mut end = start;
+        end.title_other_ns[TitleOtherPart::WaitFe as usize] += 100_000_000; // +50.00 ms/f over 2f
+        end.title_other_ns[TitleOtherPart::Fence as usize] += 40_000_000;   // +20.00 ms/f
+        end.title_other_ns[TitleOtherPart::Phys as usize] += 15_000_000;    // +7.50 ms/f
+        end.title_other_ns[TitleOtherPart::DefDraw as usize] += 5_000_000;  // +2.50 ms/f
+        end.rec_other_ns[TitleOtherPart::Fence as usize] += 12_000_000;     // +6.00 ms/f
+        end.rec_other_ns[TitleOtherPart::Phys as usize] += 8_000_000;       // +4.00 ms/f
+        end.rec_other_ns[TitleOtherPart::DefDraw as usize] += 2_500_000;    // +1.25 ms/f
+
+        let d = end.sub(start);
+        assert_eq!(
+            title_other_suffix(182.0, d.title_other_ns, 2, true),
+            " | title_other_parts_ms(wait_fe=50.00 fence=20.00 phys=7.50 def_draw=2.50 other=102.00)"
+        );
+        assert_eq!(
+            rec_parts_suffix(d.rec_other_ns, 2, true),
+            " | rec_parts_ms(fence=6.00 phys=4.00 def_draw=1.25)"
+        );
+
+        // Zero-underflow clamp when relaxed sum exceeds `title_other_ms`.
+        assert_eq!(
+            title_other_suffix(10.0, d.title_other_ns, 2, true),
+            " | title_other_parts_ms(wait_fe=50.00 fence=20.00 phys=7.50 def_draw=2.50 other=0.00)"
+        );
+
+        // Window reset: delta against itself yields all zeros cleanly.
+        let reset = end.sub(end);
+        assert_eq!(
+            title_other_suffix(182.0, reset.title_other_ns, 2, true),
+            " | title_other_parts_ms(wait_fe=0.00 fence=0.00 phys=0.00 def_draw=0.00 other=182.00)"
+        );
+        assert_eq!(
+            rec_parts_suffix(reset.rec_other_ns, 2, true),
+            " | rec_parts_ms(fence=0.00 phys=0.00 def_draw=0.00)"
+        );
+        assert!(title_other_suffix(182.0, reset.title_other_ns, 2, false).is_empty());
+        assert!(rec_parts_suffix(reset.rec_other_ns, 2, false).is_empty());
+        assert!(title_other_suffix(182.0, d.title_other_ns, 0, true).is_empty());
+        assert!(rec_parts_suffix(d.rec_other_ns, 0, true).is_empty());
+
+        // Slow-frame line includes parts only when non-zero.
+        let mut slow = Snap::default();
+        slow.pres = 50_000;
+        slow.title_other_ns[TitleOtherPart::WaitFe as usize] = 300_000_000;
+        slow.rec_other_ns[TitleOtherPart::Phys as usize] = 120_000_000;
+        let slow_line = format_slow_frame_line(99, 1200.0, slow);
+        assert!(
+            slow_line.contains("title_other_parts_ms(wait_fe=300.00 fence=0.00 phys=0.00 def_draw=0.00 other=850.00)"),
+            "{slow_line}"
+        );
+        assert!(
+            slow_line.contains("rec_parts_ms(fence=0.00 phys=120.00 def_draw=0.00)"),
+            "{slow_line}"
+        );
+    }
+
+    #[test]
+    fn title_other_span_routes_present_vs_worker_and_excludes_nested_or_submit_spans() {
+        static PRESENT_TID_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = PRESENT_TID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_tid = PRESENT_TID.swap(current_tid(), Ordering::SeqCst);
+        struct RestoreTid(u32);
+        impl Drop for RestoreTid {
+            fn drop(&mut self) {
+                PRESENT_TID.store(self.0, Ordering::SeqCst);
+            }
+        }
+        let _restore = RestoreTid(prev_tid);
+        let _on = set_logging_enabled_for_test(true);
+
+        let before = Snap::read();
+        {
+            let outer = title_other_span(TitleOtherPart::WaitFe);
+            assert!(outer.is_some(), "present thread outside Submit/Present must record");
+            assert!(
+                title_other_span(TitleOtherPart::Fence).is_none(),
+                "nested TitleOtherSpan on same thread must be suppressed"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+            drop(outer);
+        }
+        {
+            let _submit = begin_submit_span();
+            assert!(
+                title_other_span(TitleOtherPart::Fence).is_none(),
+                "TitleOtherSpan inside Submit must be suppressed to avoid double-counting"
+            );
+        }
+        {
+            let _present = begin_present_span();
+            assert!(
+                title_other_span(TitleOtherPart::Phys).is_none(),
+                "TitleOtherSpan inside Present must be suppressed to avoid double-counting"
+            );
+        }
+
+        // Spawn a worker thread (different TID from PRESENT_TID): must accumulate in REC_OTHER_NS.
+        std::thread::spawn(|| {
+            let _worker_on = set_logging_enabled_for_test(true);
+            let span = title_other_span(TitleOtherPart::Phys);
+            assert!(span.is_some(), "worker thread must record into rec_parts_ms");
+            std::thread::sleep(Duration::from_millis(2));
+            drop(span);
+        })
+        .join()
+        .unwrap();
+
+        let after = Snap::read().sub(before);
+        assert!(
+            after.title_other_ns[TitleOtherPart::WaitFe as usize] > 0,
+            "present thread WaitFe span must land in TITLE_OTHER_NS"
+        );
+        assert!(
+            after.rec_other_ns[TitleOtherPart::Phys as usize] > 0,
+            "worker thread Phys span must land in REC_OTHER_NS"
+        );
     }
 }

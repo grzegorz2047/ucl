@@ -50,6 +50,12 @@ struct RangeTable {
     count: AtomicUsize,
     min_addr: AtomicUsize,
     max_inclusive: AtomicUsize,
+    /// Cached slot index of the primary image (first registered or `set_main`), checked in O(1)
+    /// without scanning `entries`. `usize::MAX` when empty.
+    primary_idx: AtomicUsize,
+    /// Cached slot index of the most-recently-matched or most-recently-registered secondary image,
+    /// checked in O(1) before falling back to a scan. `usize::MAX` when unset.
+    recent_idx: AtomicUsize,
     overflow_warned: AtomicBool,
     entries: [RangeEntry; MAX_RANGES],
 }
@@ -60,9 +66,26 @@ impl RangeTable {
             count: AtomicUsize::new(0),
             min_addr: AtomicUsize::new(usize::MAX),
             max_inclusive: AtomicUsize::new(0),
+            primary_idx: AtomicUsize::new(usize::MAX),
+            recent_idx: AtomicUsize::new(usize::MAX),
             overflow_warned: AtomicBool::new(false),
             entries: [const { RangeEntry { base: AtomicUsize::new(0), size: AtomicUsize::new(0) } }; MAX_RANGES],
         }
+    }
+
+    #[inline]
+    fn check_slot(&self, idx: usize, addr: usize) -> Option<usize> {
+        if idx < MAX_RANGES {
+            let entry = &self.entries[idx];
+            let b = entry.base.load(Ordering::Acquire);
+            if b != 0 && addr >= b {
+                let s = entry.size.load(Ordering::Relaxed);
+                if addr - b < s {
+                    return Some(b);
+                }
+            }
+        }
+        None
     }
 
     fn insert(&self, base: usize, size: usize) -> bool {
@@ -74,11 +97,27 @@ impl RangeTable {
             return !self.overflow_warned.swap(true, Ordering::Relaxed);
         }
         self.entries[n].size.store(size, Ordering::Relaxed);
-        self.entries[n].base.store(base, Ordering::Relaxed);
+        // Release pairs with Acquire in `check_slot`/`lookup` so `size` is visible whenever `base != 0`.
+        self.entries[n].base.store(base, Ordering::Release);
         self.min_addr.fetch_min(base, Ordering::Relaxed);
         self.max_inclusive.fetch_max(base.saturating_add(size - 1), Ordering::Relaxed);
         self.count.store(n + 1, Ordering::Release);
+        let _ = self.primary_idx.compare_exchange(usize::MAX, n, Ordering::Release, Ordering::Relaxed);
+        self.recent_idx.store(n, Ordering::Release);
         false
+    }
+
+    fn set_primary(&self, base: usize) {
+        if base == 0 {
+            return;
+        }
+        let n = self.count.load(Ordering::Acquire);
+        for (i, entry) in self.entries[..n].iter().enumerate() {
+            if entry.base.load(Ordering::Acquire) == base {
+                self.primary_idx.store(i, Ordering::Release);
+                return;
+            }
+        }
     }
 
     fn remove(&self, base: usize) {
@@ -91,9 +130,26 @@ impl RangeTable {
                 entry.base.store(0, Ordering::Release);
             }
         }
+        let recent = self.recent_idx.load(Ordering::Relaxed);
+        if recent < n && self.entries[recent].base.load(Ordering::Relaxed) == 0 {
+            self.recent_idx.store(usize::MAX, Ordering::Release);
+        }
+        let primary = self.primary_idx.load(Ordering::Relaxed);
+        if primary < n && self.entries[primary].base.load(Ordering::Relaxed) == 0 {
+            let replacement = self.entries[..n]
+                .iter()
+                .position(|e| e.base.load(Ordering::Relaxed) != 0)
+                .unwrap_or(usize::MAX);
+            self.primary_idx.store(replacement, Ordering::Release);
+        }
     }
 
+    #[inline]
     fn lookup(&self, addr: usize) -> Option<usize> {
+        let primary = self.primary_idx.load(Ordering::Acquire);
+        if let Some(b) = self.check_slot(primary, addr) {
+            return Some(b);
+        }
         let n = self.count.load(Ordering::Acquire);
         if n == 0 {
             return None;
@@ -103,11 +159,21 @@ impl RangeTable {
         if addr < lo || addr > hi {
             return None;
         }
-        for entry in &self.entries[..n] {
+        let recent = self.recent_idx.load(Ordering::Acquire);
+        if recent != primary {
+            if let Some(b) = self.check_slot(recent, addr) {
+                return Some(b);
+            }
+        }
+        for (i, entry) in self.entries[..n].iter().enumerate() {
+            if i == primary || i == recent {
+                continue;
+            }
             let b = entry.base.load(Ordering::Acquire);
             if b != 0 && addr >= b {
                 let s = entry.size.load(Ordering::Relaxed);
                 if addr - b < s {
+                    self.recent_idx.store(i, Ordering::Release);
                     return Some(b);
                 }
             }
@@ -166,7 +232,11 @@ pub fn find_mapped_by_addr(addr: usize) -> Option<Arc<MappedModule>> {
 }
 
 pub fn set_main(m: Arc<MappedModule>) {
+    let base = m.base;
     *MAIN.write().unwrap() = Some(m);
+    if let Ok(_g) = MAPPED.read() {
+        RANGES.set_primary(base);
+    }
 }
 
 pub fn main_module() -> Option<Arc<MappedModule>> {

@@ -232,11 +232,42 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn before_list_call(caller: us
     if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 {
         return 0;
     }
+    let slot = slot as usize;
+    let newer = super::super::real::QUEUE_SHIFTED.load(Ordering::Acquire);
+    // Cheap slot + lock-free caller checks run BEFORE hashing the sharded `DEFERRING` map so
+    // kept root/pipeline/draw calls and UCL/runtime internal list calls take zero locks.
+    if keeps_two_pass_batch(slot, newer) || crate::modules::image_base_for_addr(caller).is_none() {
+        return 0;
+    }
     let this = *frame.add(0x80 / 8) as *mut c_void;
     let deferring = DEFERRING.contains(this as usize);
-    let newer = super::super::real::QUEUE_SHIFTED.load(Ordering::Acquire);
-    if flush_wanted(slot as usize, newer, deferring && crate::modules::image_base_for_addr(caller).is_some(), deferring) {
-        flush_two_pass(this, RunEnd::Call(slot as usize));
+    if flush_wanted(slot, newer, true, deferring) {
+        let _def_span = super::super::barrier_stats::title_other_span(
+            super::super::barrier_stats::TitleOtherPart::DefDraw,
+        );
+        flush_two_pass(this, RunEnd::Call(slot));
     }
     0
+}
+
+#[cfg(test)]
+mod before_list_call_fast_skip_tests {
+    use super::*;
+
+    #[test]
+    fn before_list_call_skips_kept_slots_and_non_title_callers_without_reading_frame() {
+        let list = 0x7500_00F1usize as *mut c_void;
+        mark_deferring(list);
+        unsafe {
+            // Kept slot (e.g. SetGraphicsRoot32BitConstants #36, SetPipelineState #25):
+            // returns before dereferencing `frame` or touching `DEFERRING`.
+            assert_eq!(before_list_call(0x1_4000_1234, 36, std::ptr::null()), 0);
+            assert_eq!(before_list_call(0x1_4000_1234, 25, std::ptr::null()), 0);
+            // Non-kept slot (ResourceBarrier #26) from a non-title caller address (not mapped):
+            // returns before dereferencing `frame` or locking `DEFERRING`.
+            assert_eq!(before_list_call(0x0000_0000_0000_1234, 26, std::ptr::null()), 0);
+        }
+        assert!(DEFERRING.contains(list as usize), "skipped calls must not flush or unmark");
+        unmark_deferring(list);
+    }
 }
