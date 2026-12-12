@@ -1016,3 +1016,108 @@ fn scoped_full_slot146_multisub_castable_skip_and_non_uav_layout_uav_access_neve
     assert_eq!(multi_obj.refs.load(Ordering::SeqCst), 1);
     assert_eq!(rt_obj.refs.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn legacy_resource_barrier_uav_null_and_uav_trans_route_through_enhanced_barriers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use super::super::super::barrier_stats::{
+        ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
+    };
+    use super::super::super::bind::{is_uav_dirty, mark_uav_dirty};
+    use super::super::enhanced_barriers;
+
+    let _elide = set_elide_clean_uav_barriers_for_test(true);
+    let _scoped = set_scoped_barriers_mode_for_test(ScopedBarriersMode::Off);
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let (_buf_vt, buf_obj) = make_fake_resource(false);
+    let buf_raw = &*buf_obj as *const *const usize as usize;
+    let buf_lo = buf_raw as u32;
+    let buf_hi = (buf_raw as u64 >> 32) as u32;
+
+    let uav_null = [2u32, 0, 0, 0, 0, 0, 0, 0];
+    let copy_tr = [0u32, 0, buf_lo, buf_hi, u32::MAX, 0x400, 0x800, 0];
+    let uav_tr = [0u32, 0, buf_lo, buf_hi, u32::MAX, 0x8, 0x400, 0];
+
+    let spy_allow = Arc::new(AtomicBool::new(true));
+    let spy_allow_cb = spy_allow.clone();
+    let recorded: Arc<Mutex<Vec<D3D12_GLOBAL_BARRIER>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_cb = recorded.clone();
+    let _spy = enhanced_barriers::set_barrier_spy_for_test(move |_list, groups| {
+        if !spy_allow_cb.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut out = rec_cb.lock().unwrap();
+        for g in groups {
+            assert_eq!(g.Type, D3D12_BARRIER_TYPE_GLOBAL);
+            out.push(unsafe { *g.Anonymous.pGlobalBarriers });
+        }
+        true
+    });
+
+    let expected_gb = enhanced_barriers::slot146_fallback_global_barrier(true);
+
+    unsafe {
+        // 1. Enabled: standalone legacy #26 UAV(NULL) emits enhanced global barrier and 0 legacy barriers.
+        {
+            let _on = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, 1, &uav_null);
+            assert!(list.take_sent().is_empty(), "standalone legacy UAV(NULL) must not emit legacy ResourceBarrier");
+            assert_eq!(std::mem::take(&mut *recorded.lock().unwrap()), vec![expected_gb]);
+            assert!(is_uav_dirty(ptr), "non-SYNC_ALL enhanced global barrier must not clear uav_dirty");
+
+            // Mixed legacy #26 [UAV(NULL), transition] splits cleanly into enhanced global + legacy transition.
+            let mixed = [uav_null, copy_tr];
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, mixed.len() as u32, mixed.as_ptr());
+            assert_eq!(list.take_sent(), vec![copy_tr], "mixed batch must emit ONLY the transition via legacy ResourceBarrier");
+            assert_eq!(std::mem::take(&mut *recorded.lock().unwrap()), vec![expected_gb]);
+
+            // Legacy #26 UAV-touching transition emits enhanced global + legacy transition (zero UAV(NULL)).
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, 1, &uav_tr);
+            assert_eq!(list.take_sent(), vec![uav_tr], "UAV transition must emit ONLY the transition via legacy ResourceBarrier");
+            assert_eq!(std::mem::take(&mut *recorded.lock().unwrap()), vec![expected_gb]);
+        }
+
+        // 2. Disabled: all three fall back cleanly to legacy UAV(NULL).
+        {
+            let _off = enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, 1, &uav_null);
+            assert_eq!(list.take_sent(), vec![uav_null]);
+            assert!(recorded.lock().unwrap().is_empty());
+
+            let mixed = [uav_null, copy_tr];
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, mixed.len() as u32, mixed.as_ptr());
+            assert_eq!(list.take_sent(), vec![uav_null, copy_tr]);
+            assert!(recorded.lock().unwrap().is_empty());
+
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, 1, &uav_tr);
+            assert_eq!(list.take_sent(), vec![uav_tr, uav_null]);
+            assert!(recorded.lock().unwrap().is_empty());
+        }
+
+        // 3. Enabled but unsupported list (spy returns false): falls back cleanly to legacy UAV(NULL).
+        {
+            let _on = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+            spy_allow.store(false, Ordering::SeqCst);
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, 1, &uav_null);
+            assert_eq!(list.take_sent(), vec![uav_null]);
+
+            let mixed = [uav_null, copy_tr];
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, mixed.len() as u32, mixed.as_ptr());
+            assert_eq!(list.take_sent(), vec![copy_tr, uav_null]);
+
+            mark_uav_dirty(ptr);
+            resource_barrier_x(ptr, 1, &uav_tr);
+            assert_eq!(list.take_sent(), vec![uav_tr, uav_null]);
+        }
+    }
+}

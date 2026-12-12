@@ -513,7 +513,13 @@ unsafe fn resource_barrier_x_inner(
         } else {
             None
         };
-    let mut emit_enhanced_global = if can_elide_clean { None } else { enhanced_slot146_global };
+    let use_enhanced = enhanced_barriers::enabled();
+    let mut emit_enhanced_global: Option<(D3D12_GLOBAL_BARRIER, super::super::barrier_stats::UavNullOrigin)> =
+        if can_elide_clean {
+            None
+        } else {
+            enhanced_slot146_global.map(|gb| (gb, super::super::barrier_stats::UavNullOrigin::Slot146))
+        };
     let any_castable = super::super::vram::any_castable_alias();
     let mut direct_cached: Option<bool> = None;
     let mut castable: Option<(
@@ -633,6 +639,15 @@ unsafe fn resource_barrier_x_inner(
             };
             if can_elide_clean {
                 elided_global_uav = Some(origin);
+                continue;
+            }
+            if use_enhanced {
+                let direct = *direct_cached.get_or_insert_with(|| {
+                    tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                        == D3D12_COMMAND_LIST_TYPE_DIRECT
+                });
+                emit_enhanced_global =
+                    Some((enhanced_barriers::slot146_fallback_global_barrier(direct), origin));
                 continue;
             }
             super::super::barrier_stats::note_uav_null(origin);
@@ -805,6 +820,13 @@ unsafe fn resource_barrier_x_inner(
         };
         if can_elide_clean {
             elided_global_uav = Some(origin);
+        } else if use_enhanced {
+            let direct = *direct_cached.get_or_insert_with(|| {
+                tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                    == D3D12_COMMAND_LIST_TYPE_DIRECT
+            });
+            emit_enhanced_global =
+                Some((enhanced_barriers::slot146_fallback_global_barrier(direct), origin));
         } else {
             out.push([2, 0, 0, 0, 0, 0, 0, 0]);
             super::super::barrier_stats::note_uav_null(origin);
@@ -815,7 +837,14 @@ unsafe fn resource_barrier_x_inner(
         if need_depth_plan {
             // Fail closed when `depth_uav` may inject pre-barrier plane copies.
             if let Some(gb) = enhanced_slot146_global {
-                emit_enhanced_global = Some(gb);
+                emit_enhanced_global = Some((gb, origin));
+            } else if use_enhanced {
+                let direct = *direct_cached.get_or_insert_with(|| {
+                    tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                        == D3D12_COMMAND_LIST_TYPE_DIRECT
+                });
+                emit_enhanced_global =
+                    Some((enhanced_barriers::slot146_fallback_global_barrier(direct), origin));
             } else {
                 out.push([2, 0, 0, 0, 0, 0, 0, 0]);
                 super::super::barrier_stats::note_uav_null(origin);
@@ -939,14 +968,14 @@ unsafe fn resource_barrier_x_inner(
         stencil_copies_on(this, &p.stencil_to_plane, false);
         plane_copies_on(this, &p.to_plane, false);
     }
-    if let Some(gb) = emit_enhanced_global {
+    if let Some((gb, origin)) = emit_enhanced_global {
         if enhanced_barriers::emit_global_barrier(this, gb) {
             if enhanced_barriers::is_full_global_sync(&gb) {
                 super::super::bind::clear_uav_dirty(this);
             }
         } else {
             out.push([2, 0, 0, 0, 0, 0, 0, 0]);
-            super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::Slot146);
+            super::super::barrier_stats::note_uav_null(origin);
         }
     }
     if !out.is_empty() {

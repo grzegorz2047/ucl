@@ -3,6 +3,9 @@ use super::*;
 
 pub(super) unsafe fn emit_uav_barrier(list: &ID3D12GraphicsCommandList, res: Option<&ID3D12Resource>) {
     if res.is_none() {
+        if super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list) {
+            return;
+        }
         super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::ScaledArgs);
     } else {
         super::super::barrier_stats::note_uav_scoped_two_pass();
@@ -42,10 +45,14 @@ pub(super) unsafe fn emit_transition(list: &ID3D12GraphicsCommandList, res: &ID3
     std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.Transition).pResource);
 }
 
-/// A UAV barrier on `res` (None: on all resources) and a transition of `res` from `before` to
-/// `after`, in one ResourceBarrier call.
+/// A UAV barrier on `uav` (None: global sync via Enhanced `D3D12_GLOBAL_BARRIER` when enabled,
+/// else legacy `UAV(NULL)`) and a transition of `res` from `before` to `after`.
 pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, uav: Option<&ID3D12Resource>, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
     if uav.is_none() {
+        if super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list) {
+            emit_transition(list, res, before, after);
+            return;
+        }
         super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::ScaledArgs);
     } else {
         super::super::barrier_stats::note_uav_scoped_two_pass();

@@ -363,7 +363,7 @@ pub(super) fn batch_commands_with(
 
 /// `cmds` (`batch_commands` of `draws`) on the list `this`.
 /// `binds`: the run's pipeline sets (`RunItem::Bind`), in the order of their `Cmd::Bind`s.
-unsafe fn emit_commands(
+pub(super) unsafe fn emit_commands(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,
     cmds: &[Cmd],
@@ -395,7 +395,7 @@ unsafe fn emit_commands(
                         if let Some(r) = res(raw) {
                             held_uavs.push(r);
                         } else {
-                            // Fail closed to global UAV(NULL) if any required scoped target
+                            // Fail closed to global sync if any required scoped target
                             // could not be borrowed.
                             force_all = true;
                             held_uavs.clear();
@@ -403,20 +403,26 @@ unsafe fn emit_commands(
                         }
                     }
                 }
-                if force_all {
+                let held: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
+                    transitions.iter().filter_map(|&(r, a, b)| Some((res(r)?, a, b))).collect();
+                let t: Vec<_> = held.iter().map(|(r, a, b)| (r, *a, *b)).collect();
+                let enhanced_handled = force_all
+                    && super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list);
+                let legacy_all = force_all && !enhanced_handled;
+                if legacy_all {
                     super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::ScaledArgs);
-                } else if !held_uavs.is_empty() {
+                } else if !force_all && !held_uavs.is_empty() {
                     super::super::barrier_stats::note_uav_scoped_two_pass();
                     if !transitions.is_empty() {
                         super::super::barrier_stats::note_uav_null_elided_scoped(1);
                     }
                 }
-                super::super::barrier_stats::note_pc_barrier_batch(transitions.len() as u64, 0);
                 let uav_refs: Vec<&ID3D12Resource> = held_uavs.iter().collect();
-                let held: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = transitions.iter().filter_map(|&(r, a, b)| Some((res(r)?, a, b))).collect();
-                let t: Vec<_> = held.iter().map(|(r, a, b)| (r, *a, *b)).collect();
-                emit_barrier_set(list, force_all, &uav_refs, &t);
-                if force_all {
+                if legacy_all || !uav_refs.is_empty() || !t.is_empty() {
+                    super::super::barrier_stats::note_pc_barrier_batch(t.len() as u64, 0);
+                    emit_barrier_set(list, legacy_all, &uav_refs, &t);
+                }
+                if legacy_all {
                     clear_uav_dirty(this);
                 }
             }

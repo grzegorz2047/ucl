@@ -548,14 +548,12 @@ pub(crate) unsafe fn emit_split_chain_inter_piece(list: &ID3D12GraphicsCommandLi
     emit_global_barrier(list.as_raw(), split_chain_inter_piece_barrier())
 }
 
-/// Emit split-chain trailing `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
+/// Safely determine whether `list` is a `DIRECT` command list without calling `GetType()` on
+/// minimal mock vtables where slot 8 is null.
 #[inline]
-pub(crate) unsafe fn emit_split_chain_trailing(list: &ID3D12GraphicsCommandList) -> bool {
-    if !enabled() {
-        return false;
-    }
+unsafe fn is_direct_list(list: &ID3D12GraphicsCommandList) -> bool {
     let raw = list.as_raw();
-    let direct = if let Some(ty) = super::tracked_list_type(raw) {
+    if let Some(ty) = super::tracked_list_type(raw) {
         ty == D3D12_COMMAND_LIST_TYPE_DIRECT
     } else {
         let vt = *(raw as *const *const usize);
@@ -564,8 +562,35 @@ pub(crate) unsafe fn emit_split_chain_trailing(list: &ID3D12GraphicsCommandList)
         } else {
             list.GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT
         }
-    };
-    emit_global_barrier(raw, split_chain_trailing_barrier(direct))
+    }
+}
+
+/// Emit split-chain trailing `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
+#[inline]
+pub(crate) unsafe fn emit_split_chain_trailing(list: &ID3D12GraphicsCommandList) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let direct = is_direct_list(list);
+    emit_global_barrier(list.as_raw(), split_chain_trailing_barrier(direct))
+}
+
+/// Emit a global `D3D12_GLOBAL_BARRIER` replacing legacy `UAV(NULL)` for two-pass / scaled-args
+/// barriers (`Cmd::Barriers { all: true }`, `emit_uav_barrier(None)`, and
+/// `emit_uav_and_transition(None, ...)`).
+///
+/// Covers `ALL_SHADING | CLEAR_UAV | COPY -> ALL_SHADING | CLEAR_UAV | EXECUTE_INDIRECT |
+/// INDEX_INPUT | COPY` (`UAV | COPY_DEST -> UAV | SRV | CBV | INDIRECT_ARGUMENT | VERTEX_BUFFER |
+/// INDEX_BUFFER | COPY_SOURCE`) on `DIRECT` lists and the compute-legal equivalent on `COMPUTE`
+/// lists. Returns `false` if Enhanced Barriers are disabled or unsupported so callers fall back
+/// cleanly to legacy `ResourceBarrier(UAV(NULL))`.
+#[inline]
+pub(crate) unsafe fn emit_scaled_args_global_barrier(list: &ID3D12GraphicsCommandList) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let direct = is_direct_list(list);
+    emit_global_barrier(list.as_raw(), slot146_fallback_global_barrier(direct))
 }
 
 /// Emit split-chain pre-slicer `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
