@@ -801,6 +801,18 @@ fn fast_readable(p: usize, len: usize) -> bool {
     crate::gpu::shader::readable(p, len)
 }
 
+#[inline]
+fn fast_readable_slice<T>(p: *const T, count: usize) -> bool {
+    let addr = p as usize;
+    if addr == 0 || (addr & (std::mem::align_of::<T>() - 1)) != 0 {
+        return false;
+    }
+    let Some(bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
+        return false;
+    };
+    fast_readable(addr, bytes)
+}
+
 /// Inspect all `n` `D3D12_BARRIER_GROUP`s at `groups` (`GLOBAL`, `BUFFER`, and `TEXTURE`) and
 /// produce the legacy transitions, same-state texture UAV targets, and global-UAV requirement.
 pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) -> BarrierPlan {
@@ -823,7 +835,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         return fallback();
     }
     let count = (n as usize).min(256);
-    if !fast_readable(groups as usize, count * std::mem::size_of::<D3D12_BARRIER_GROUP>()) {
+    if !fast_readable_slice(groups as *const D3D12_BARRIER_GROUP, count) {
         return fallback();
     }
     let mut textures: SmallBuf<Texture, INLINE_PLAN_ITEMS> = SmallBuf::new();
@@ -847,12 +859,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             D3D12_BARRIER_TYPE_GLOBAL => {
                 all_textures_only = false;
                 let p = grp.Anonymous.pGlobalBarriers;
-                if p.is_null()
-                    || !fast_readable(
-                        p as usize,
-                        nb * std::mem::size_of::<D3D12_GLOBAL_BARRIER>(),
-                    )
-                {
+                if !fast_readable_slice(p, nb) {
                     need_global_uav = true;
                     global_accum.mark_fail_closed();
                     continue;
@@ -871,12 +878,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             D3D12_BARRIER_TYPE_BUFFER => {
                 all_textures_only = false;
                 let p = grp.Anonymous.pBufferBarriers;
-                if p.is_null()
-                    || !fast_readable(
-                        p as usize,
-                        nb * std::mem::size_of::<D3D12_BUFFER_BARRIER>(),
-                    )
-                {
+                if !fast_readable_slice(p, nb) {
                     need_global_uav = true;
                     global_accum.mark_fail_closed();
                     continue;
@@ -894,12 +896,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             }
             D3D12_BARRIER_TYPE_TEXTURE => {
                 let p = grp.Anonymous.pTextureBarriers;
-                if p.is_null()
-                    || !fast_readable(
-                        p as usize,
-                        nb * std::mem::size_of::<D3D12_TEXTURE_BARRIER>(),
-                    )
-                {
+                if !fast_readable_slice(p, nb) {
                     need_global_uav = true;
                     global_accum.mark_fail_closed();
                     continue;
