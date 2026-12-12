@@ -28,10 +28,10 @@ pub(super) fn hot_looks_for(env: Option<&str>, under_wine: bool) -> bool {
 
 pub(super) const HOT_BLOCK: usize = 2 << 20;
 /// Default coalescing gap (MiB) for adjacent hot blocks inside one `MEM_WRITE_WATCH` allocation:
-/// keeps `take_hot` kernel transitions and multi-core TLB shootdowns low under contention by
-/// coalescing nearby hot islands inside the same allocation while avoiding multi-GiB empty gaps.
-/// Overridable via `UCL_WATCH_GAP_MB` (e.g. `8` or `64` for tighter opt-in A/B testing).
-pub(super) const DEFAULT_HOT_GAP_MB: usize = 256;
+/// keeps hot-block runs tight so `take_hot` does not walk hundreds of MiB of cold gaps between
+/// sparse hot islands, while still coalescing closely spaced blocks (<= 8 MiB apart) inside the
+/// same OS allocation. Overridable via `UCL_WATCH_GAP_MB`.
+pub(super) const DEFAULT_HOT_GAP_MB: usize = 8;
 
 pub(super) fn hot_gap_for(env: Option<&str>) -> usize {
     env.and_then(|v| v.trim().parse::<usize>().ok())
@@ -39,9 +39,9 @@ pub(super) fn hot_gap_for(env: Option<&str>) -> usize {
         .saturating_mul(1 << 20)
 }
 
-/// the gap up to which hot blocks go into one write-watch call (`UCL_WATCH_GAP_MB`, 256 MiB unless
-/// given): a call waits for the process's memory lock, which is busy while the title loads, and
-/// triggers a cross-core TLB shootdown IPI when dirty pages are reset
+/// the gap up to which hot blocks go into one write-watch call (`UCL_WATCH_GAP_MB`, 8 MiB unless
+/// given): bridges small cold gaps inside one OS allocation without scanning hundreds of MiB of
+/// cold memory between distant hot islands
 fn hot_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| hot_gap_for(std::env::var("UCL_WATCH_GAP_MB").ok().as_deref()))
@@ -240,9 +240,55 @@ fn update_alloc_regions_monotonic(h: &mut HotBlocks, res_gen: u64, allocs: Vec<(
     }
 }
 
+/// Group sorted, disjoint `runs` into contiguous index ranges belonging to the same underlying OS
+/// `VirtualAlloc` allocation in sorted, disjoint `alloc_regions`. Never splits a single OS
+/// allocation across two groups so parallel `GetWriteWatch` workers never contend on a per-VAD
+/// kernel lock. Returns empty when `alloc_regions` is empty (unknown allocation boundaries -> stay
+/// sequential).
+pub(super) fn group_runs_by_alloc(
+    runs: &[(usize, usize)],
+    alloc_regions: &[(usize, usize)],
+) -> Vec<std::ops::Range<usize>> {
+    if runs.is_empty() || alloc_regions.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut alloc_cursor = 0usize;
+    let mut last_alloc: Option<usize> = None;
+    for (i, &(base, size)) in runs.iter().enumerate() {
+        let end = base.saturating_add(size);
+        while alloc_cursor < alloc_regions.len()
+            && alloc_regions[alloc_cursor]
+                .0
+                .saturating_add(alloc_regions[alloc_cursor].1)
+                <= base
+        {
+            alloc_cursor += 1;
+        }
+        let cur_alloc = alloc_regions
+            .get(alloc_cursor)
+            .filter(|&&(a_base, a_size)| a_base <= base && end <= a_base.saturating_add(a_size))
+            .map(|_| alloc_cursor);
+        match (groups.last_mut(), cur_alloc, last_alloc) {
+            (Some(last), Some(a), Some(prev)) if a == prev => {
+                last.end = i + 1;
+            }
+            _ => {
+                groups.push(i..i + 1);
+                last_alloc = cur_alloc;
+            }
+        }
+    }
+    groups
+}
+
 /// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
-/// write-watch call covers one allocation), and how many blocks are hot.
-pub(super) fn hot_runs(ranges: &Arc<Vec<(usize, usize)>>, now: std::time::Instant) -> (Vec<(usize, usize)>, usize) {
+/// write-watch call covers one allocation), how many blocks are hot, and contiguous per-allocation
+/// index groups over `runs` for contention-free parallel `GetWriteWatch` dispatch.
+pub(super) fn hot_runs_with_groups(
+    ranges: &Arc<Vec<(usize, usize)>>,
+    now: std::time::Instant,
+) -> (Vec<(usize, usize)>, usize, Vec<std::ops::Range<usize>>) {
     let res_gen = crate::hle::kernelx::graphics_reservations_gen();
     let keep = hot_for();
     let gap = hot_gap();
@@ -253,9 +299,10 @@ pub(super) fn hot_runs(ranges: &Arc<Vec<(usize, usize)>>, now: std::time::Instan
                 && h.ranges.as_ref().is_some_and(|r| Arc::ptr_eq(r, ranges))
             {
                 let allocs = std::mem::take(&mut h.alloc_regions);
-                let out = hot_runs_in_allocs(h, ranges, &allocs, now, keep, gap);
+                let (runs, hot_now) = hot_runs_in_allocs(h, ranges, &allocs, now, keep, gap);
+                let groups = group_runs_by_alloc(&runs, &allocs);
                 h.alloc_regions = allocs;
-                return out;
+                return (runs, hot_now, groups);
             }
         }
     }
@@ -268,51 +315,83 @@ pub(super) fn hot_runs(ranges: &Arc<Vec<(usize, usize)>>, now: std::time::Instan
     let h = g.get_or_insert_with(HotBlocks::default);
     update_alloc_regions_monotonic(h, res_gen, allocs);
     let active = std::mem::take(&mut h.alloc_regions);
-    let out = hot_runs_in_allocs(h, ranges, &active, now, keep, gap);
+    let (runs, hot_now) = hot_runs_in_allocs(h, ranges, &active, now, keep, gap);
+    let groups = group_runs_by_alloc(&runs, &active);
     h.alloc_regions = active;
-    out
+    (runs, hot_now, groups)
+}
+
+/// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
+/// write-watch call covers one allocation), and how many blocks are hot.
+pub(super) fn hot_runs(ranges: &Arc<Vec<(usize, usize)>>, now: std::time::Instant) -> (Vec<(usize, usize)>, usize) {
+    let (runs, hot_now, _) = hot_runs_with_groups(ranges, now);
+    (runs, hot_now)
+}
+
+/// Snapshot sorted 2 MiB block bases in `h` that are freshly hot (`age < keep - margin`) into
+/// `out` without reallocating in steady state. Returns `false` when `walk_hot_margin(keep)` is
+/// `None` (`keep < 500 ms`), signalling `ucl-watch-walk` to bypass hot-block skipping.
+pub(super) fn fresh_hot_blocks_into_in(
+    h: &HotBlocks,
+    now: std::time::Instant,
+    keep: std::time::Duration,
+    out: &mut Vec<usize>,
+) -> bool {
+    out.clear();
+    let Some(margin) = walk_hot_margin(keep) else {
+        return false;
+    };
+    let fresh_limit = keep.saturating_sub(margin);
+    out.extend(
+        h.hot
+            .iter()
+            .filter_map(|(&b, &t)| (now.saturating_duration_since(t) < fresh_limit).then_some(b)),
+    );
+    true
 }
 
 /// Snapshot sorted 2 MiB block bases in `h` that are freshly hot (`age < keep - margin`) and will
 /// remain covered by per-submit `take_hot` throughout a walk pass. Returns `None` when
 /// `walk_hot_margin(keep)` is `None` (`keep < 500 ms`), signalling `ucl-watch-walk` to bypass
 /// hot-block skipping and scan every watched range.
+#[cfg(test)]
 pub(super) fn fresh_hot_blocks_in(
     h: &HotBlocks,
     now: std::time::Instant,
     keep: std::time::Duration,
 ) -> Option<Vec<usize>> {
-    let margin = walk_hot_margin(keep)?;
-    let fresh_limit = keep.saturating_sub(margin);
-    Some(
-        h.hot
-            .iter()
-            .filter_map(|(&b, &t)| (now.saturating_duration_since(t) < fresh_limit).then_some(b))
-            .collect(),
-    )
+    let mut out = Vec::new();
+    fresh_hot_blocks_into_in(h, now, keep, &mut out).then_some(out)
 }
 
-/// Snapshot sorted 2 MiB block bases currently guaranteed hot across `walk_hot_margin` so
-/// `ucl-watch-walk` skips redundant kernel `GetWriteWatch(0)` calls on hot blocks.
-/// Returns `None` when `keep < 500 ms`, bypassing hot-block skipping altogether.
-pub(super) fn fresh_hot_blocks(now: std::time::Instant) -> Option<Vec<usize>> {
+/// Snapshot sorted 2 MiB block bases currently guaranteed hot across `walk_hot_margin` into `out`
+/// so `ucl-watch-walk` skips redundant kernel `GetWriteWatch(0)` calls on hot blocks without
+/// per-pass heap allocations. Returns `false` when `keep < 500 ms`, bypassing hot-block skipping.
+pub(super) fn fresh_hot_blocks_into(now: std::time::Instant, out: &mut Vec<usize>) -> bool {
+    out.clear();
     let keep = hot_for();
     if walk_hot_margin(keep).is_none() {
-        return None;
+        return false;
     }
     let g = HOT.lock().unwrap();
-    let Some(h) = g.as_ref() else { return Some(Vec::new()) };
-    fresh_hot_blocks_in(h, now, keep)
+    let Some(h) = g.as_ref() else { return true };
+    fresh_hot_blocks_into_in(h, now, keep, out)
 }
 
 /// Subtract sorted 2 MiB `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
-/// `ranges` (`(base, size)`). Every returned span stays strictly inside one input allocation and
-/// `cold_walk_ranges(ranges, hot) ∪ (hot ∩ ranges) == ranges`.
-pub(super) fn cold_walk_ranges(ranges: &[(usize, usize)], hot_blocks: &[usize]) -> Vec<(usize, usize)> {
+/// `ranges` (`(base, size)`) into `out` (reusing its capacity). Every returned span stays strictly
+/// inside one input allocation and `out ∪ (hot ∩ ranges) == ranges`.
+pub(super) fn cold_walk_ranges_into(
+    ranges: &[(usize, usize)],
+    hot_blocks: &[usize],
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
     if hot_blocks.is_empty() {
-        return ranges.to_vec();
+        out.extend_from_slice(ranges);
+        return;
     }
-    let mut out = Vec::with_capacity(ranges.len());
+    out.reserve(ranges.len());
     for &(base, size) in ranges {
         if size == 0 {
             continue;
@@ -337,6 +416,15 @@ pub(super) fn cold_walk_ranges(ranges: &[(usize, usize)], hot_blocks: &[usize]) 
             out.push((cur, end - cur));
         }
     }
+}
+
+/// Subtract sorted 2 MiB `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
+/// `ranges` (`(base, size)`). Every returned span stays strictly inside one input allocation and
+/// `cold_walk_ranges(ranges, hot) ∪ (hot ∩ ranges) == ranges`.
+#[cfg(test)]
+pub(super) fn cold_walk_ranges(ranges: &[(usize, usize)], hot_blocks: &[usize]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    cold_walk_ranges_into(ranges, hot_blocks, &mut out);
     out
 }
 

@@ -670,11 +670,13 @@ fn watch_cache_exact_plan_runs_only_on_diagnostic_tick() {
 
 #[test]
 fn hot_gap_default_and_override_cover_all_hot_blocks() {
-    assert_eq!(DEFAULT_HOT_GAP_MB, 256);
-    assert_eq!(hot_gap_for(None), 256 << 20);
-    assert_eq!(hot_gap_for(Some("")), 256 << 20);
+    assert_eq!(DEFAULT_HOT_GAP_MB, 8);
+    assert_eq!(WINDOWS_WATCH_COALESCE_GAP_MB, 8);
+    assert_eq!(watch_coalesce_gap_for(None, false), 8 << 20);
+    assert_eq!(hot_gap_for(None), 8 << 20);
+    assert_eq!(hot_gap_for(Some("")), 8 << 20);
     assert_eq!(hot_gap_for(Some("64")), 64 << 20);
-    assert_eq!(hot_gap_for(Some("8")), 8 << 20);
+    assert_eq!(hot_gap_for(Some("256")), 256 << 20);
     assert_eq!(hot_gap_for(Some("0")), 0);
 
     let base = 0x1_0000_0000usize;
@@ -690,18 +692,25 @@ fn hot_gap_default_and_override_cover_all_hot_blocks() {
         hb.hot.insert(base + (mb << 20), t1);
     }
 
-    // Default 256 MiB gap bridges gaps up to 256 MiB ([6, 44) = 38M, [56, 240) = 184M),
-    // splits the 268 MiB gap [242, 510), and never bridges across the allocation boundary at 512 MiB.
+    // Default 8 MiB gap keeps 0+4 MiB (2 MiB gap) and 44+54 MiB (8 MiB gap) merged without
+    // bridging cold gaps ([6, 44) = 38M, [56, 240) = 184M, [242, 510) = 268M), and never bridges
+    // across the allocation boundary at 512 MiB.
     let (default_runs, count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(None));
     assert_eq!(count, hot_offsets_mb.len());
     assert_eq!(
         default_runs,
         vec![
-            (base, 242 << 20),
+            (base, 6 << 20),
+            (base + (44 << 20), 12 << 20),
+            (base + (240 << 20), 2 << 20),
             (base + (510 << 20), 2 << 20),
             (base + (512 << 20), 2 << 20),
         ]
     );
+    let cold_mid = base + (24 << 20);
+    assert!(!default_runs.iter().any(|&(r_base, r_len)| r_base <= cold_mid && cold_mid < r_base + r_len));
+    let cold_far = base + (120 << 20);
+    assert!(!default_runs.iter().any(|&(r_base, r_len)| r_base <= cold_far && cold_far < r_base + r_len));
 
     // Opt-in `UCL_WATCH_GAP_MB=64` bridges [6, 44) = 38M while splitting [56, 240) = 184M.
     let (mid_runs, mid_count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(Some("64")));
@@ -716,21 +725,20 @@ fn hot_gap_default_and_override_cover_all_hot_blocks() {
         ]
     );
 
-    // Opt-in `UCL_WATCH_GAP_MB=8` keeps 0+4 MiB (2 MiB gap) and 44+54 MiB (8 MiB gap) merged
-    // without bridging the 38 MiB cold gap [6 MiB, 44 MiB), while covering every hot block.
-    let (tight_runs, tight_count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(Some("8")));
-    assert_eq!(tight_count, hot_offsets_mb.len());
+    // Opt-in `UCL_WATCH_GAP_MB=256` bridges gaps up to 256 MiB while still respecting the
+    // 268 MiB gap [242, 510) and the allocation boundary at 512 MiB.
+    let (wide_runs, wide_count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(Some("256")));
+    assert_eq!(wide_count, hot_offsets_mb.len());
     assert_eq!(
-        tight_runs,
+        wide_runs,
         vec![
-            (base, 6 << 20),
-            (base + (44 << 20), 12 << 20),
-            (base + (240 << 20), 2 << 20),
+            (base, 242 << 20),
             (base + (510 << 20), 2 << 20),
             (base + (512 << 20), 2 << 20),
         ]
     );
-    for runs in [&default_runs, &mid_runs, &tight_runs] {
+
+    for runs in [&default_runs, &mid_runs, &wide_runs] {
         for mb in hot_offsets_mb {
             let lo = base + (mb << 20);
             let hi = lo + HOT_BLOCK;
@@ -740,6 +748,4 @@ fn hot_gap_default_and_override_cover_all_hot_blocks() {
             );
         }
     }
-    let cold_mid = base + (24 << 20);
-    assert!(!tight_runs.iter().any(|&(r_base, r_len)| r_base <= cold_mid && cold_mid < r_base + r_len));
 }

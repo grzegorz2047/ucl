@@ -42,6 +42,10 @@ pub(in crate::hle::d3d12x) unsafe fn refresh_for_with_writes(
     (outcome, tracked_guard)
 }
 
+/// Reusable `GetWriteWatch` output buffer length (65536 pointers = 512 KiB, covering up to
+/// 256 MiB of 100%-dirty 4 KiB pages in a single kernel call instead of looping).
+pub(super) const WATCH_BUF_LEN: usize = 65536;
+
 /// The pages of `[base, base + size)` written since the last look, added to `dirty` and reset
 /// (`page`: their size). A full `buf` goes on after the last page it reported: starting again at
 /// `base` walked the pages already reset each time (4 GiB with every page written: 105 ms a
@@ -114,7 +118,7 @@ pub(super) fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Ve
     runs
 }
 
-pub(super) unsafe fn take_written_with_reset_mode(
+pub(super) unsafe fn take_written_with_options(
     base: usize,
     size: usize,
     buf: &mut [*mut c_void],
@@ -122,6 +126,7 @@ pub(super) unsafe fn take_written_with_reset_mode(
     page: &mut u32,
     mut measurement: Option<&mut WatchMeasurement>,
     split_reset: bool,
+    mut deep_log: Option<&mut Vec<(std::time::Duration, usize, usize)>>,
 ) -> bool {
     let Some(end) = base.checked_add(size) else { return false };
     let mut at = base;
@@ -141,7 +146,12 @@ pub(super) unsafe fn take_written_with_reset_mode(
         if let Some(t) = t {
             let took = t.elapsed();
             if split {
-                super::super::look_stats::watch_call(took, end - at, if failed { 0 } else { n });
+                let pages = if failed { 0 } else { n };
+                if let Some(log) = deep_log.as_deref_mut() {
+                    log.push((took, end - at, pages));
+                } else {
+                    super::super::look_stats::watch_call(took, end - at, pages);
+                }
             }
             if let Some(m) = measurement.as_mut() {
                 m.calls += 1;
@@ -161,6 +171,20 @@ pub(super) unsafe fn take_written_with_reset_mode(
     true
 }
 
+#[cfg(test)]
+pub(super) unsafe fn take_written_with_reset_mode(
+    base: usize,
+    size: usize,
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    measurement: Option<&mut WatchMeasurement>,
+    split_reset: bool,
+) -> bool {
+    take_written_with_options(base, size, buf, dirty, page, measurement, split_reset, None)
+}
+
+#[cfg(test)]
 pub(super) unsafe fn take_written(
     base: usize,
     size: usize,
@@ -216,6 +240,35 @@ pub(super) fn scan_coalesced_or_fallback(
 
 /// Take written pages for a hot run `(base, size)` that may bridge intra-allocation `WATCH_GAP`
 /// cold gaps, falling back to the underlying individual `ranges` slices if `GetWriteWatch` fails
+/// on the bridged span. When `deep_log` is `Some`, `UCL_LOOK_STATS=2` records are appended there
+/// instead of touching thread-local stats on a worker thread.
+pub(super) unsafe fn take_written_with_fallback_recorded(
+    base: usize,
+    size: usize,
+    ranges: &[(usize, usize)],
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    mut measurement: Option<&mut WatchMeasurement>,
+    mut deep_log: Option<&mut Vec<(std::time::Duration, usize, usize)>>,
+) -> bool {
+    let split_reset = split_reset_write_watch();
+    scan_coalesced_or_fallback(base, size, ranges, |lo, len| unsafe {
+        take_written_with_options(
+            lo,
+            len,
+            buf,
+            dirty,
+            page,
+            measurement.as_deref_mut(),
+            split_reset,
+            deep_log.as_deref_mut(),
+        )
+    })
+}
+
+/// Take written pages for a hot run `(base, size)` that may bridge intra-allocation `WATCH_GAP`
+/// cold gaps, falling back to the underlying individual `ranges` slices if `GetWriteWatch` fails
 /// on the bridged span.
 pub(super) unsafe fn take_written_with_fallback(
     base: usize,
@@ -224,11 +277,9 @@ pub(super) unsafe fn take_written_with_fallback(
     buf: &mut [*mut c_void],
     dirty: &mut Vec<usize>,
     page: &mut u32,
-    mut measurement: Option<&mut WatchMeasurement>,
+    measurement: Option<&mut WatchMeasurement>,
 ) -> bool {
-    scan_coalesced_or_fallback(base, size, ranges, |lo, len| unsafe {
-        take_written(lo, len, buf, dirty, page, measurement.as_deref_mut())
-    })
+    take_written_with_fallback_recorded(base, size, ranges, buf, dirty, page, measurement, None)
 }
 
 static WATCH_TRACE_TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
