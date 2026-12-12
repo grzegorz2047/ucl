@@ -62,11 +62,6 @@ fn is_noop(name: &str, coherent_images: bool) -> bool {
     if name == "S_WAITCNT_VSCNT" && coherent_images {
         return false;
     }
-    if matches!(name, "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT")
-        && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted()
-    {
-        return false;
-    }
     matches!(
         name,
         "S_NOP"
@@ -2860,5 +2855,33 @@ mod tests {
                 "{label}: uncollapsed SMEM should keep uniform heap handle (nonunif={nonunif_r}, unif={unif_r}):\n{dis_ref}"
             );
         }
+    }
+
+    #[test]
+    fn waterfall_with_s_waitcnt_still_collapses_under_x64_lds_mask_demand() {
+        let mut code = Vec::new();
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+        let lp = code.len();
+        code.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 256 + 0)]));
+        code.extend(enc("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 12), ("VSRC1", 0)]));
+        code.extend(enc("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 106)]));
+        code.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 0), ("SOFFSET", 12), ("OFFSET", 0)]));
+        code.extend(enc("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]));
+        code.extend(enc("S_WAITCNT_VMCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        code.extend(enc("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        code.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 16)]));
+        code.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+        let bp = code.len();
+        let rel = ((lp as isize) - ((bp + 4) as isize)) / 4;
+        code.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel as i16) as u16 as u64)]));
+        code.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+        code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(true);
+        let mut cfg = Cfg::build(&code).expect("cfg");
+        assert!(!cfg.headers.is_empty(), "expected waterfall loop header before collapse");
+        let seeds = collapse_for_stage(&mut cfg, false, false, None, false);
+        assert!(!seeds.is_empty(), "read-only waterfall containing S_WAITCNT* must still collapse with UCL_X64_LDS_MASK_DEMAND=1");
+        assert!(cfg.headers.is_empty(), "collapsed waterfall must remove self-loop header");
     }
 }

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use super::bitstream::{signed, AbbrevOp, BitWriter};
 
 mod opt;
-pub(in crate::gpu::dxil) use opt::FxHashMap;
+pub(in crate::gpu::dxil) use opt::{FxHashMap, FLOAT_RANGE_DEPTH};
 #[cfg(test)]
 pub(crate) use opt::NO_SELECT_FOLD;
 pub(super) mod split;
@@ -387,6 +387,28 @@ impl Module {
 
     pub fn is_float(&self, t: Ty) -> bool {
         matches!(self.types[t.0 as usize], TypeDef::Half | TypeDef::Float | TypeDef::Double)
+    }
+    pub fn is_f16_ty(&self, t: Ty) -> bool {
+        matches!(self.types[t.0 as usize], TypeDef::Half)
+    }
+    pub fn is_f64_ty(&self, t: Ty) -> bool {
+        matches!(self.types[t.0 as usize], TypeDef::Double)
+    }
+    pub fn is_i64_ty(&self, t: Ty) -> bool {
+        matches!(self.types[t.0 as usize], TypeDef::Int(64))
+    }
+    pub fn scalar_suffix(&self, t: Ty) -> Option<&'static str> {
+        match self.types[t.0 as usize] {
+            TypeDef::Half => Some("f16"),
+            TypeDef::Float => Some("f32"),
+            TypeDef::Double => Some("f64"),
+            TypeDef::Int(1) => Some("i1"),
+            TypeDef::Int(8) => Some("i8"),
+            TypeDef::Int(16) => Some("i16"),
+            TypeDef::Int(32) => Some("i32"),
+            TypeDef::Int(64) => Some("i64"),
+            _ => None,
+        }
     }
     pub fn int_width(&self, t: Ty) -> Option<u32> {
         match self.types[t.0 as usize] {

@@ -219,25 +219,12 @@ impl Shader {
     }
 
     pub(super) fn type_suffix(&mut self, t: Ty) -> &'static str {
-        if t == self.m.f16() {
-            "f16"
-        } else if t == self.m.f32() {
-            "f32"
-        } else if t == self.m.f64() {
-            "f64"
-        } else if t == self.m.i1() {
-            "i1"
-        } else if t == self.m.int(16) {
-            "i16"
-        } else if t == self.m.i32() {
-            "i32"
-        } else if t == self.m.i64() {
-            "i64"
-        } else if t == self.m.i8() {
-            "i8"
-        } else {
-            self.m.fail(format!("no dx.op overload suffix for type {t:?}"));
-            "i32"
+        match self.m.scalar_suffix(t) {
+            Some(s) => s,
+            None => {
+                self.m.fail(format!("no dx.op overload suffix for type {t:?}"));
+                "i32"
+            }
         }
     }
 

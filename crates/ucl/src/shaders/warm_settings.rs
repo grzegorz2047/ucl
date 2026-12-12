@@ -19,7 +19,8 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_RECOMP_DXIL" | "UCL_RECOMP_NO_STRUCTURED" | "UCL_SAFE_BARRIER" |
         "UCL_SPLIT_WAVE64" | "UCL_TWO_PASS_DRAW" | "UCL_TWO_PASS_EMPTY_MESH" |
         "UCL_TWO_PASS_FINITE_POS" | "UCL_TWO_PASS_NO_VIEW_INSTANCING" |
-        "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_WAVE64_SPIN" | "UCL_WT" | "UCL_X64_ALL_MASKS" |
+        "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_UNIFORM_MEM_HANDLES" | "UCL_WAVE64_SPIN" | "UCL_WT" |
+        "UCL_X64_ALL_MASKS" | "UCL_X64_LDS_MASK_DEMAND" | "UCL_X64_PURE_LANE_W32" |
         "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
         "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
         || matches!(name, "UCL_DXIL_OPT_V2" | "UCL_WATERFALL_COLLAPSE")
@@ -114,6 +115,18 @@ mod tests {
             key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WATERFALL_COLLAPSE", "0")]),
             "UCL_WATERFALL_COLLAPSE=0 must partition warm-library settings key"
         );
+        for var in [
+            "UCL_UNIFORM_MEM_HANDLES",
+            "UCL_X64_LDS_MASK_DEMAND",
+            "UCL_X64_PURE_LANE_W32",
+        ] {
+            assert!(semantic_pipeline_setting(var), "{var} must be a semantic pipeline setting");
+            assert_ne!(
+                plain,
+                key(&[("UCL_DIRECT_DXIL", "1"), (var, "1")]),
+                "{var}=1 must partition warm-library settings key"
+            );
+        }
     }
 
     #[test]

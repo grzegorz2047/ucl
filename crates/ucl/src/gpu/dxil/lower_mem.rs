@@ -164,14 +164,15 @@ pub(crate) fn code_uses_native_16bit_store(code: &[u8]) -> bool {
     false
 }
 
-/// Scan a console compute shader container's RDNA2 microcode to determine whether
-/// `UCL_NATIVE_16BIT_STORE=1` can alter its translated DXIL. Shaders with zero 16-bit or
-/// formatted buffer stores return `false` and keep the base cache identity and warm driver PSOs.
-pub(crate) fn compute_blob_uses_native_16bit_store(blob: &[u8]) -> bool {
+/// Scan a console shader container's RDNA2 microcode for hardware stage `hw` (`4` = VS, `5` = PS,
+/// `6` = CS, `7` = MS) to determine whether `UCL_NATIVE_16BIT_STORE=1` can alter its translated
+/// DXIL. Shaders with zero 16-bit or formatted buffer stores return `false` and keep the base cache
+/// identity and warm driver PSOs.
+pub(crate) fn stage_blob_uses_native_16bit_store(blob: &[u8], hw: u8) -> bool {
     let Some(sh) = crate::gpu::xbox::parse(blob) else {
         return false;
     };
-    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)) else {
+    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == hw)) else {
         return false;
     };
     let Some(p) = f.programs.first() else {
@@ -181,6 +182,12 @@ pub(crate) fn compute_blob_uses_native_16bit_store(blob: &[u8]) -> bool {
         return false;
     };
     code_uses_native_16bit_store(code)
+}
+
+/// Scan a console compute shader container's RDNA2 microcode (`hw == 6`) to determine whether
+/// `UCL_NATIVE_16BIT_STORE=1` can alter its translated DXIL.
+pub(crate) fn compute_blob_uses_native_16bit_store(blob: &[u8]) -> bool {
+    stage_blob_uses_native_16bit_store(blob, 6)
 }
 
 /// Hoisted descriptor-level format info for `FormatLoad` / `FormatStore`.
@@ -1396,8 +1403,9 @@ impl Lw {
         let [(ok0, slot0), (ok1, slot1)] = cases;
         let slot = self.sel(carry, slot1, slot0);
         // SMEM (`s_load_*` / `s_buffer_load_*`) addresses are SGPR-only and wave-uniform by ISA,
-        // except when collapsed waterfalls seed per-lane SGPR values into the shader.
-        let nonuniform = !self.uniform_mem_handles || !self.waterfall_seeds.is_empty();
+        // except when collapsed waterfalls seed per-lane SGPR values or a Pixel shader uses
+        // lane-to-SGPR reads.
+        let nonuniform = !self.uniform_mem_handles || !self.sgprs_uniform();
         let m = self.s.heap_raw_buffer_uav_with_uniform(slot, coherent, nonuniform);
         let mut vals = Vec::with_capacity(count as usize);
         for (at, mask) in self.dword_chunks(aligned, count) {
@@ -1465,7 +1473,7 @@ impl Lw {
                 self.scalar_flat_read(hi, carry, base_aligned, count, lim, coherent)
             } else {
                 let prev_unif = self.cur_win_uniform;
-                self.cur_win_uniform = self.waterfall_seeds.is_empty();
+                self.cur_win_uniform = self.sgprs_uniform();
                 let raw = self.mem_ld_chunks(base_aligned, count);
                 self.cur_win_uniform = prev_unif;
                 let raw = if self.windowed() { self.rodata_loads(base_aligned, raw) } else { raw };
@@ -1498,7 +1506,7 @@ impl Lw {
             let a = self.add(a, soff);
             let base_aligned = self.andc(a, !3);
             let prev_unif = self.cur_win_uniform;
-            self.cur_win_uniform = self.waterfall_seeds.is_empty();
+            self.cur_win_uniform = self.sgprs_uniform();
             let raw = self.mem_ld_chunks(base_aligned, count);
             self.cur_win_uniform = prev_unif;
             // (constant data in the code)
@@ -2897,15 +2905,15 @@ impl Lw {
             let m = self.mesh.as_ref().expect("mesh");
             (m.vtx, m.prm, m.vok, m.pok)
         };
-        // (dword index in res, value)
-        let mut st: Vec<(Value, Value)> = Vec::new();
+        // (dword offset from `base`, value) where `base` is `prm` for `tgt == 20`, else `vtx`.
+        let base = if tgt == 20 { prm } else { vtx };
+        let mut st: Vec<(u32, Value)> = Vec::new();
         match tgt {
             12 => {
                 for c in 0..4 {
                     if enabled(c) {
-                        let at = self.addc(vtx, c as u32);
                         let v = comp(self, c);
-                        st.push((at, v));
+                        st.push((c as u32, v));
                     }
                 }
             }
@@ -2916,9 +2924,8 @@ impl Lw {
                 };
                 for (j, comp_idx, chan) in crate::gpu::recomp::pos_clip_exports(&outputs, clip_base, tgt) {
                     if enabled(chan) {
-                        let a = self.addc(vtx, (4 * (j + 1) + comp_idx) as u32);
                         let v = comp(self, chan);
-                        st.push((a, v));
+                        st.push(((4 * (j + 1) + comp_idx) as u32, v));
                     }
                 }
             }
@@ -2957,8 +2964,7 @@ impl Lw {
                                         };
                                         let f = self.s.f16_to_f32(raw16);
                                         let v = self.bits(f);
-                                        let a = self.addc(vtx, (4 * (j + 1) + comp_idx) as u32);
-                                        st.push((a, v));
+                                        st.push(((4 * (j + 1) + comp_idx) as u32, v));
                                     }
                                 }
                             }
@@ -2975,8 +2981,7 @@ impl Lw {
                                         let raw16 = self.andc(raw, 0xFFFF);
                                         let f = self.s.f16_to_f32(raw16);
                                         let v = self.bits(f);
-                                        let a = self.addc(vtx, (4 * (j + 1) + comp_idx) as u32);
-                                        st.push((a, v));
+                                        st.push(((4 * (j + 1) + comp_idx) as u32, v));
                                     }
                                 }
                             }
@@ -2998,8 +3003,7 @@ impl Lw {
                                             (2 | 5, true) => self.sx16(raw),
                                             _ => raw,
                                         };
-                                        let a = self.addc(vtx, (4 * (j + 1) + comp_idx) as u32);
-                                        st.push((a, v));
+                                        st.push(((4 * (j + 1) + comp_idx) as u32, v));
                                     }
                                 }
                             }
@@ -3007,20 +3011,37 @@ impl Lw {
                     }
                 }
             }
-            20 => st.push((prm, srcs[0])),
+            20 => st.push((0, srcs[0])),
             _ => return err(d, "export target"),
         }
         if st.is_empty() {
             return Ok(());
         }
+        // Keep the last write on any duplicate offset and sort by dword offset so contiguous
+        // components coalesce into 2/3/4-dword (up to 128-bit) `rawBufferStore` ops.
+        let mut by_off = std::collections::BTreeMap::new();
+        for (off, v) in st {
+            by_off.insert(off, v);
+        }
+        let sorted: Vec<(u32, Value)> = by_off.into_iter().collect();
         let res = self.res.expect("res");
         let act = self.act();
         // (only into this thread's own slot of the record: `MeshCtx::vok` / `pok`)
         let act = self.land(act, if tgt == 20 { pok } else { vok });
         self.guarded(act, &mut |lw| {
-            for &(at, v) in &st {
+            let mut i = 0usize;
+            while i < sorted.len() {
+                let start_off = sorted[i].0;
+                let mut vals = [sorted[i].1; 4];
+                let mut len = 1usize;
+                while i + len < sorted.len() && len < 4 && sorted[i + len].0 == start_off + len as u32 {
+                    vals[len] = sorted[i + len].1;
+                    len += 1;
+                }
+                let at = if start_off == 0 { base } else { lw.addc(base, start_off) };
                 let off = lw.shlc(at, 2);
-                lw.s.raw_store(res, off, &[v]);
+                lw.s.raw_store(res, off, &vals[..len]);
+                i += len;
             }
             Ok(())
         })

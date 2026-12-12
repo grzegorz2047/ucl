@@ -285,9 +285,10 @@ fn windows_for_mode(n: u32, heap: bool) -> u32 {
     }
 }
 
-/// `HEAP_FLAT` changes only compute translation; other stages keep their existing cache identity.
+/// `HEAP_FLAT` applies to Compute and two-pass Mesh (`cs_6_6`) translations; Vertex, Pixel, and
+/// Geometry stages keep their existing cache identity without `HEAP_FLAT`.
 fn windows_for_stage(windows: u32, stage: Stage) -> u32 {
-    if stage == Stage::Compute { windows } else { windows & !super::HEAP_FLAT }
+    if matches!(stage, Stage::Compute | Stage::Mesh) { windows } else { windows & !super::HEAP_FLAT }
 }
 
 thread_local! {
@@ -417,8 +418,10 @@ fn flat_compute_only_for_one_native_wave_and_distinct_cache_windows() {
     for dims in [[64, 1, 1], [16, 1, 1], [0, 1, 1], [u32::MAX, 2, 1]] {
         assert_eq!(single_wave_windows(heap, false, dims), heap);
     }
-    assert_eq!(windows_for_stage(flat, Stage::Mesh), heap);
+    assert_eq!(windows_for_stage(flat, Stage::Mesh), flat);
+    assert_eq!(windows_for_stage(flat, Stage::Vertex), heap);
     assert_eq!(windows_for_stage(flat, Stage::Pixel), heap);
+    assert_eq!(windows_for_stage(flat, Stage::Geometry), heap);
     assert_eq!(windows_for_stage(flat, Stage::Compute), flat);
     let path = |w| translated::file(std::path::Path::new("tmp"), 9, b"test", Stage::Compute, 0, w, false);
     assert_ne!(path(heap), path(flat));
@@ -944,7 +947,12 @@ mod translated {
         native_16bit_wanted: bool,
         shader_uses_native_16bit: bool,
     ) -> u64 {
-        if ident != 0 && stage == Stage::Compute && direct_backend && native_16bit_wanted && shader_uses_native_16bit {
+        if ident != 0
+            && matches!(stage, Stage::Compute | Stage::Mesh | Stage::Vertex | Stage::Pixel)
+            && direct_backend
+            && native_16bit_wanted
+            && shader_uses_native_16bit
+        {
             identity_for(&ident.to_string(), "ucl-native-16bit-store-1")
         } else {
             ident
@@ -987,7 +995,11 @@ mod translated {
             native_16bit_wanted,
             shader_uses_native_16bit,
         );
-        if out != 0 && stage == Stage::Compute && direct_backend && uniform_mem_handles {
+        if out != 0
+            && matches!(stage, Stage::Compute | Stage::Mesh | Stage::Vertex | Stage::Pixel)
+            && direct_backend
+            && uniform_mem_handles
+        {
             out = identity_for(&out.to_string(), "ucl-uniform-mem-handles-1");
         }
         if out != 0 && stage == Stage::Compute && direct_backend && x64_lds_mask_demand {
@@ -1052,12 +1064,30 @@ mod translated {
     /// Per-shader cache identity: keeps the base `ident` (preserving warm translated DXIL and
     /// driver PSO caches) unless a selective opt-in translator switch affects this shader.
     pub(super) fn effective_identity(ident: u64, blob: &[u8], stage: Stage) -> u64 {
-        let direct = Backend::current() != Backend::Hlsl;
+        let direct = match stage {
+            Stage::Vertex | Stage::Pixel => Backend::current() == Backend::DirectAll,
+            _ => Backend::current() != Backend::Hlsl,
+        };
+        let hw_16 = match stage {
+            Stage::Vertex => Some(4),
+            Stage::Pixel => Some(5),
+            Stage::Compute => Some(6),
+            Stage::Mesh => Some(7),
+            Stage::Geometry => None,
+        };
         let wanted_16 = ident != 0
-            && stage == Stage::Compute
+            && hw_16.is_some()
             && direct
             && crate::gpu::recomp::emit::native_16bit_store_wanted();
-        let uses_16 = wanted_16 && crate::gpu::dxil::compute_blob_uses_native_16bit_store(blob);
+        let uses_16 = wanted_16
+            && hw_16.is_some_and(|hw| {
+                if hw == 6 {
+                    if let Some(f) = super::fspx(blob) {
+                        return crate::gpu::dxil::code_uses_native_16bit_store(f.code);
+                    }
+                }
+                crate::gpu::dxil::stage_blob_uses_native_16bit_store(blob, hw)
+            });
         let uniform = crate::gpu::recomp::emit::uniform_mem_handles_wanted();
         let lds_mask = crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
         let pure_lane = ident != 0
@@ -1555,7 +1585,6 @@ fn cache_allowed(stage: Stage, present: impl Fn(&str) -> bool) -> bool {
         "UCL_SAFE_BARRIER",
         "UCL_DXIL_NO_OPT",
         "UCL_POINT_SAMPLE_BIAS",
-        "UCL_EXACT_RCP",
     ]
         .iter()
         .any(|name| present(name))

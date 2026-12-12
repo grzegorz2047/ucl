@@ -107,7 +107,8 @@ impl Lw {
             },
             None => {
                 let si = self.andc(s3, SAMPLER_HEAP_MASK);
-                self.s.heap_sampler(si, has_c, true)
+                let nu = self.image_handle_nonuniform();
+                self.s.heap_sampler(si, has_c, nu)
             }
         }
     }
@@ -562,7 +563,8 @@ impl Lw {
             self.wr(t, z);
         }
         self.guarded(run, &mut |lw| {
-            let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, true);
+            let nu = lw.image_handle_nonuniform();
+            let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, nu);
 
             // Explicit LOD + S# signed 5.8 LOD_BIAS (s2[13:0] / 256.0), clamped by optional `cl`,
             // S# [min_lod, max_lod], and raised to T# MIN_LOD (tw1[19:8], u4.8 / 256.0).
@@ -753,7 +755,8 @@ impl Lw {
         let implicit_lod = ps && !gather && !has_lz && grads.is_none() && lod.is_none();
         let unorm_body = |lw: &mut Lw, idx: Value| -> LResult<[Value; 4]> {
             let mut coords = coords.clone();
-            let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, true);
+            let nu = lw.image_handle_nonuniform();
+            let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, nu);
             let smp: Sampler = lw.mimg_sampler(d.pc, has_c, s3);
 
             let level = match (&lod, has_lz || gather) {
@@ -1317,7 +1320,8 @@ impl Lw {
             let sample_body = |lw: &mut Lw, idx: Value| -> LResult<[Value; 4]> {
                 let mut coords = coords.clone();
                 let spatial: Vec<Value> = coords[..kind.grads().min(coords.len())].to_vec();
-                let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, true);
+                let nu = lw.image_handle_nonuniform();
+                let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, nu);
                 let smp: Sampler = lw.mimg_sampler(d.pc, has_c, s3);
                 let floor = |lw: &mut Lw, l: Value| match cl {
                     Some(c) => lw.fmax(l, c),
@@ -1544,7 +1548,8 @@ impl Lw {
                 _ => coords[..kind.grads().min(coords.len())].to_vec(),
             };
             let s3 = self.mimg_s3(d.pc, ssamp);
-            let tex = self.s.heap_texture(safe_tw0, kind, false, CompType::F32, 4, true);
+            let nu = self.image_handle_nonuniform();
+            let tex = self.s.heap_texture(safe_tw0, kind, false, CompType::F32, 4, nu);
             let smp = self.mimg_sampler(d.pc, false, s3);
             let a = self.s.calculate_lod(tex, smp, &spatial, true);
             let b = self.s.calculate_lod(tex, smp, &spatial, false);
@@ -1569,7 +1574,8 @@ impl Lw {
                 self.wr(t, z);
             }
             self.guarded(run, &mut |lw| {
-                let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, true);
+                let nu = lw.image_handle_nonuniform();
+                let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, nu);
                 let dims = lw.s.get_dimensions(tex.handle, None);
                 let one = lw.c(1);
                 let w = lw.s.m.extract(dims, 0);
@@ -1605,7 +1611,8 @@ impl Lw {
                     let is = self.cmpc(Pred::Eq, rtype, ty);
                     let go = self.land(run, is);
                     self.guarded(go, &mut |lw| {
-                        let tex = lw.s.heap_texture(tw0, mkind, false, CompType::F32, 4, true);
+                        let nu = lw.image_handle_nonuniform();
+                        let tex = lw.s.heap_texture(tw0, mkind, false, CompType::F32, 4, nu);
                         let dims = lw.s.get_dimensions(tex.handle, None);
                         let w = lw.s.m.extract(dims, 0);
                         let hh = lw.s.m.extract(dims, 1);
@@ -1621,7 +1628,8 @@ impl Lw {
                 run = self.land(run, not_ms);
             }
             self.guarded(run, &mut |lw| {
-                let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, true);
+                let nu = lw.image_handle_nonuniform();
+                let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, nu);
                 let dims = lw.s.get_dimensions(tex.handle, Some(mipv));
                 let one = lw.c(1);
                 let zero = lw.c(0);
@@ -1724,7 +1732,8 @@ impl Lw {
                         None => (c, None),
                     };
                     self.guarded(c_srv, &mut |lw| {
-                        let tex: Texture = lw.s.heap_texture(tw0, lkind, false, ct, 4, true);
+                        let nu = lw.image_handle_nonuniform();
+                        let tex: Texture = lw.s.heap_texture(tw0, lkind, false, ct, 4, nu);
                         let r = lw.s.texture_load(tex, Some(mip), &ic, &[]);
                         for k in 0..4 {
                             let b = lw.bits(r[k]);
@@ -1735,7 +1744,8 @@ impl Lw {
                     if let Some(cu) = c_uav {
                         self.guarded(cu, &mut |lw| {
                             lw.s.typed_uav_load_additional_formats();
-                            let tex: Texture = lw.s.heap_texture_coherent(ui, lkind, true, coherent_op, ct, 4, true);
+                            let nu = lw.image_handle_nonuniform();
+                            let tex: Texture = lw.s.heap_texture_coherent(ui, lkind, true, coherent_op, ct, 4, nu);
                             let r = lw.s.texture_load(tex, None, &ic, &[]);
                             for k in 0..4 {
                                 let b = lw.bits(r[k]);
@@ -1793,7 +1803,8 @@ impl Lw {
                     let is = self.cmpc(Pred::Eq, cls, cv);
                     let c = self.land(run, is);
                     self.guarded(c, &mut |lw| {
-                        let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_store, ct, 4, true);
+                        let nu = lw.image_handle_nonuniform();
+                        let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_store, ct, 4, nu);
                         let v4 = if ct == CompType::F32 { vals.map(|v| lw.f(v)) } else { vals };
                         lw.s.texture_store(tex, &ic, v4);
                         Ok(())
@@ -1833,7 +1844,8 @@ impl Lw {
                 let ic2 = ic.clone();
                 let coh_atomic = self.coherent_images;
                 self.guarded(run, &mut |lw| {
-                    let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_atomic, ct, 1, true);
+                    let nu = lw.image_handle_nonuniform();
+                    let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_atomic, ct, 1, nu);
                     let old = match aop {
                         Some(o) => lw.s.atomic_binop(tex.handle, o, &ic2, v),
                         None if opn == "cmpswap" => lw.s.atomic_cmpxchg(tex.handle, &ic2, cmpv, v),
@@ -1881,7 +1893,8 @@ impl Lw {
             let coords = coords.clone();
             let tmps = tmps.clone();
             self.guarded(c, &mut |lw| {
-                let tex: Texture = lw.s.heap_texture(tw0, kind, false, ct, 4, true);
+                let nu = lw.image_handle_nonuniform();
+                let tex: Texture = lw.s.heap_texture(tw0, kind, false, ct, 4, nu);
                 // The sample count comes first, in its own block: an out-of-range `ld2dms`
                 // index is undefined and faults on RDNA4, so lanes at or past the count load
                 // sample 0 (the result is still zeroed below). The loads then start a new
@@ -2056,7 +2069,8 @@ impl Lw {
         let coh_atomic = self.coherent_images;
         self.guarded(run, &mut |lw| {
             lw.s.heap_typed_atomic64();
-            let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_atomic, ct, 1, true);
+            let nu = lw.image_handle_nonuniform();
+            let tex = lw.s.heap_texture_coherent(ui, lkind, true, coh_atomic, ct, 1, nu);
             let old = match aop {
                 Some(o) => lw.s.atomic_binop(tex.handle, o, &ic2, v),
                 None if opn == "sub" => {
@@ -2612,6 +2626,132 @@ mod heap_bounds_tests {
                 assert_eq!(out[0], written_val, "{mode_label}/{tag}: reader group must observe writer group's GLC image_store");
                 assert_eq!(out[1], srv_sentinel, "{mode_label}/{tag}: GLC load on SRV-only T# (bit 29 clear) must fall back to SRV");
             }
+        }
+    }
+
+    #[test]
+    fn uniform_mem_handles_drops_nonuniform_on_all_stages_and_guards_waterfall_and_ps_readlane() {
+        use crate::gpu::dxbc::SigElement;
+        use crate::gpu::dxil::{kernel, validate};
+        use crate::gpu::rdna2;
+        use crate::gpu::recomp::{self, CsInterface, MsInterface, PsInterface, VsInterface};
+
+        let enc = |n: &str, e: &str, f: &[(&str, u64)]| {
+            rdna2::encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"))
+        };
+        let sig = |name: &str, system_value: u32, register: u32| SigElement {
+            name: name.into(),
+            index: 0,
+            system_value,
+            component_type: 3,
+            register,
+            mask: 0xF,
+            rw_mask: 0xF,
+            stream: 0,
+        };
+        // Dynamic heap-indexed IMAGE_SAMPLE_LZ (SRSRC = s[8..15], SSAMP = s[16..19]) so both
+        // texture and sampler come from ResourceDescriptorHeap / SamplerDescriptorHeap.
+        let sample_prog = |prefix: &[(&str, &str, &[(&str, u64)])], suffix: &[(&str, &str, &[(&str, u64)])]| {
+            let mut c = Vec::new();
+            for &(n, e, f) in prefix {
+                c.extend(enc(n, e, f));
+            }
+            c.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 240)])); // 0.5
+            c.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 240)])); // 0.5
+            c.extend(enc(
+                "IMAGE_SAMPLE_LZ",
+                "ENC_MIMG",
+                &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 8 / 4), ("SSAMP", 16 / 4), ("DMASK", 0xF), ("DIM", 1)],
+            ));
+            for &(n, e, f) in suffix {
+                c.extend(enc(n, e, f));
+            }
+            c.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+            c
+        };
+        let cs_store = [
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 128)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)]),
+            ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 4), ("SADDR", 0x7D)]),
+        ];
+        let exp_pos = [("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1)][..])];
+        let exp_mrt = [("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)][..])];
+
+        let opts = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 20, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let ms = MsInterface { outputs: vec![sig("SV_Position", 1, 0)], threads: 32, max_vertices: 32, max_primitives: 32, params: None };
+        let vs = VsInterface { inputs: vec![], outputs: vec![sig("SV_Position", 1, 0)], attr_base: 4, params: None };
+        let ps = PsInterface { inputs: vec![sig("SV_Position", 1, 0)], outputs: vec![sig("SV_Target", 64, 0)], input_ena: 0x2, attrs: None };
+
+        let count_handles = |dxil: &[u8]| -> (usize, usize) {
+            validate::validate(dxil).expect("valid DXIL");
+            let dis = validate::disassemble(dxil).expect("disasm");
+            let unif = dis.lines().filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 false)")).count();
+            let nonunif = dis.lines().filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 true)")).count();
+            (unif, nonunif)
+        };
+
+        // 1. With UCL_UNIFORM_MEM_HANDLES=1 and no waterfall/lane-read taint: Compute, Mesh,
+        //    Vertex, and Pixel all drop NonUniformResourceIndex on BOTH texture and sampler handles.
+        {
+            let _on = recomp::emit::set_uniform_mem_handles_for_test(true);
+            for (label, dxil) in [
+                ("Compute", kernel::translate_compute(&sample_prog(&[], &cs_store), opts, &cs).unwrap().dxil),
+                ("Mesh", kernel::translate_mesh(&sample_prog(&[], &exp_pos), opts, &ms).unwrap().dxil),
+                ("Vertex", kernel::translate_vertex(&sample_prog(&[], &exp_pos), opts, &vs).unwrap().dxil),
+                ("Pixel", kernel::translate_pixel(&sample_prog(&[], &exp_mrt), opts, &ps).unwrap().dxil),
+            ] {
+                let (unif, nonunif) = count_handles(&dxil);
+                assert!(unif >= 2 && nonunif == 0, "{label}: expected uniform texture+sampler handles (unif={unif}, nonunif={nonunif})");
+            }
+
+            // 2. Pixel shader with V_READFIRSTLANE_B32 or V_READLANE_B32 MUST keep NonUniformResourceIndex.
+            for (label, rfl) in [
+                ("Pixel+V_READFIRSTLANE_B32", ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)][..])),
+                ("Pixel+V_READLANE_B32", ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 256), ("SRC1", 128)][..])),
+            ] {
+                let code = sample_prog(&[rfl], &exp_mrt);
+                let dxil = kernel::translate_pixel(&code, opts, &ps).expect(label).dxil;
+                let (unif, nonunif) = count_handles(&dxil);
+                assert!(nonunif >= 2 && unif == 0, "{label}: must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+            }
+
+            // 3. Collapsed bindless waterfall loop (`waterfall_seeds` non-empty) MUST keep NonUniformResourceIndex.
+            let mut wf = Vec::new();
+            wf.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
+            let lp = wf.len();
+            wf.extend(enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 0)]));
+            wf.extend(enc("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 8), ("VSRC1", 0)]));
+            wf.extend(enc("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 106)]));
+            wf.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 240)]));
+            wf.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 240)]));
+            wf.extend(enc(
+                "IMAGE_SAMPLE_LZ",
+                "ENC_MIMG",
+                &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 8 / 4), ("SSAMP", 16 / 4), ("DMASK", 0xF), ("DIM", 1)],
+            ));
+            wf.extend(enc("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 31), ("SSRC1", 126)]));
+            let bp = wf.len();
+            let rel = ((lp as isize) - ((bp + 4) as isize)) / 4;
+            wf.extend(enc("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (rel as i16) as u16 as u64)]));
+            wf.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)]));
+            for &(n, e, f) in &cs_store {
+                wf.extend(enc(n, e, f));
+            }
+            wf.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+            let wf_dxil = kernel::translate_compute(&wf, opts, &cs).expect("translate waterfall image").dxil;
+            let wf_dis = validate::disassemble(&wf_dxil).expect("disasm wf");
+            assert!(!wf_dis.contains("dx.op.waveReadLaneAt"), "waterfall must collapse:\n{wf_dis}");
+            let (unif, nonunif) = count_handles(&wf_dxil);
+            assert!(nonunif >= 2 && unif == 0, "collapsed waterfall must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+        }
+
+        // 4. With UCL_UNIFORM_MEM_HANDLES=0: NonUniformResourceIndex stays true.
+        {
+            let _off = recomp::emit::set_uniform_mem_handles_for_test(false);
+            let dxil = kernel::translate_compute(&sample_prog(&[], &cs_store), opts, &cs).unwrap().dxil;
+            let (unif, nonunif) = count_handles(&dxil);
+            assert!(nonunif >= 2 && unif == 0, "off mode must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
         }
     }
 }

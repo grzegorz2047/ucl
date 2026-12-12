@@ -528,17 +528,31 @@ fn exact_rcp_emits_double_precision_div_only_when_feeding_round() {
         kernel::translate(&fast_prog, ko).expect("unrelated rcp")
     };
 
-    // Rounding-fed v_rcp_f32 with feature ON uses fpext -> fdiv double -> fptrunc + SFI0 flags.
+    // Rounding-fed v_rcp_f32 with feature ON uses pure FP32 `fdiv` + 1 guarded `FMad` Newton-Raphson
+    // step — NEVER `Feature::Doubles` / `Feature::DoubleExtensions` / `fpext` / `fptrunc`!
     let bc_exact = bitcode_root(&exact_on);
     let flags_exact = sfi0_flags(&exact_on);
-    assert_eq!(flags_exact & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS);
-    assert!(has_double_type(&bc_exact));
-    assert!(has_const_float_bits(&bc_exact, one_f64_bits));
-    assert!(has_cast_op(&bc_exact, CastOp::FPExt));
-    assert!(has_cast_op(&bc_exact, CastOp::FPTrunc));
+    assert_eq!(flags_exact & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
+    assert!(!has_double_type(&bc_exact));
+    assert!(!has_const_float_bits(&bc_exact, one_f64_bits));
+    assert!(!has_cast_op(&bc_exact, CastOp::FPExt));
+    assert!(!has_cast_op(&bc_exact, CastOp::FPTrunc));
     maybe_validate(&exact_on);
+    if crate::gpu::recomp::dxc::create_instance().is_some() {
+        let dis = validate::disassemble(&exact_on).expect("disasm exact_on");
+        assert_eq!(
+            dis.matches("@dx.op.tertiary.f32(i32 46,").count(),
+            2,
+            "exact_rcp_f32 must emit 2 FP32 FMads for the guarded NR step:\n{dis}"
+        );
+        assert!(dis.contains("8388608") && dis.contains("2122317824"), "exact_rcp_f32 must guard 0x00800000..=0x7E800000:\n{dis}");
+        let dis_off = validate::disassemble(&exact_off).expect("disasm exact_off");
+        assert_eq!(dis_off.matches("@dx.op.tertiary.f32(i32 46,").count(), 0, "exact_rcp off must stay plain fdiv:\n{dis_off}");
+        let dis_fast = validate::disassemble(&unrelated_on).expect("disasm unrelated_on");
+        assert_eq!(dis_fast.matches("@dx.op.tertiary.f32(i32 46,").count(), 0, "unrelated rcp must stay plain fdiv:\n{dis_fast}");
+    }
 
-    // Kill switch OFF keeps fast f32 reciprocal (no double constant, casts, or SFI0 double flags).
+    // Kill switch OFF keeps fast f32 reciprocal (no double flags or casts).
     let bc_off = bitcode_root(&exact_off);
     assert_eq!(sfi0_flags(&exact_off) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
     assert!(!has_const_float_bits(&bc_off, one_f64_bits));
@@ -553,4 +567,123 @@ fn exact_rcp_emits_double_precision_div_only_when_feeding_round() {
     assert!(!has_cast_op(&bc_fast, CastOp::FPExt));
     assert!(!has_cast_op(&bc_fast, CastOp::FPTrunc));
     maybe_validate(&unrelated_on);
+}
+
+#[test]
+fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
+    use crate::gpu::recomp::{runner, CsInterface};
+    if !matches!(runner::wave32_supported(), Ok(true)) {
+        runner::skip_test("no wave32 GPU");
+        return;
+    }
+
+    // 1. Compute kernel testing n = 1..=2048 (64 groups x 32 lanes):
+    //    v1 = uitof(gid.x * 32 + tid.x + 1)
+    //    v2 = v_rcp_f32(v1)            (feeds v_floor_f32 -> exact_rcp_f32!)
+    //    v3 = v_mul_f32(v1, v2)
+    //    v4 = v_floor_f32(v3)
+    //    mem[idx * 2] = v2, mem[idx * 2 + 1] = v4
+    let mut cs_code = Vec::new();
+    for (name, enc, fields) in [
+        ("S_LSHL_B32", "ENC_SOP2", &[("SDST", 2), ("SSRC0", 0), ("SSRC1", 133)][..]), // s2 = gid.x << 5
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 2), ("VSRC1", 0)]),      // v5 = idx (0..2047)
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 129), ("VSRC1", 5)]),    // v6 = n (1..2048)
+        ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 1), ("SRC0", V + 6)]),               // v1 = float(n)
+        ("V_RCP_F32", "ENC_VOP1", &[("VDST", 2), ("SRC0", V + 1)]),                   // v2 = exact_rcp(n)
+        ("V_MUL_F32", "ENC_VOP2", &[("VDST", 3), ("SRC0", V + 1), ("VSRC1", 2)]),     // v3 = n * rcp(n)
+        ("V_FLOOR_F32", "ENC_VOP1", &[("VDST", 4), ("SRC0", V + 3)]),                 // v4 = floor(n * rcp(n))
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 8), ("SRC0", 131), ("VSRC1", 5)]),   // v8 = idx * 8 (byte off)
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 128)]),                     // v9 = 0
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 2), ("SADDR", 0x7D), ("OFFSET", 0)]),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 4), ("SADDR", 0x7D), ("OFFSET", 4)]),
+        ("S_ENDPGM", "ENC_SOPP", &[]),
+    ] {
+        cs_code.extend(encode(name, enc, fields, None).unwrap());
+    }
+    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let ko = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let k = {
+        let _g = OverrideGuard::set(&EXACT_RCP_OVERRIDE, Some(true));
+        kernel::translate_compute(&cs_code, ko, &cs).expect("translate exact_rcp sweep")
+    };
+    assert_eq!(sfi0_flags(&k.dxil) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0, "must have zero FP64 flags");
+    validate::validate(&k.dxil).expect("validate exact_rcp sweep");
+
+    let mem = vec![0u32; 2048 * 2];
+    let out = runner::dispatch(&k.dxil, [64, 1, 1], &[], &mem).expect("GPU run exact_rcp 1..=2048");
+    let mut max_ulp = 0u32;
+    for n in 1u32..=2048 {
+        let idx = (n - 1) as usize;
+        let got_bits = out[idx * 2];
+        let got_floor = f32::from_bits(out[idx * 2 + 1]);
+        let nf = n as f32;
+        let want = 1.0f32 / nf;
+        let ulp = got_bits.abs_diff(want.to_bits());
+        max_ulp = max_ulp.max(ulp);
+        assert!(
+            ulp <= 1,
+            "exact_rcp({n}) exceeded 1 ULP: got={:#010x} ({}) want={:#010x} ({want}) ulp={ulp}",
+            got_bits,
+            f32::from_bits(got_bits),
+            want.to_bits()
+        );
+        let ieee_floor = (nf * want).floor();
+        assert_eq!(
+            got_floor, ieee_floor,
+            "floor({n} * exact_rcp({n})) mismatch: got={got_floor} want={ieee_floor}"
+        );
+        if n.is_power_of_two() || n <= 40 {
+            assert_eq!(got_floor, 1.0, "floor({n} * exact_rcp({n})) must be 1.0");
+        }
+    }
+    eprintln!("gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials: n=1..=2048 max_ulp={max_ulp}");
+
+    // 2. Special values: ±0, ±Inf, NaN, MIN_POSITIVE, MAX, subnormal 1e-40, boundary 2^126.
+    let spec_code = prog(&[
+        ("V_RCP_F32", "ENC_VOP1", &[("VDST", 1), ("SRC0", V)], None),
+        ("V_FLOOR_F32", "ENC_VOP1", &[("VDST", 2), ("SRC0", V + 1)], None),
+    ]);
+    let spec_dxil = {
+        let _g = OverrideGuard::set(&EXACT_RCP_OVERRIDE, Some(true));
+        kernel::translate(&spec_code, ko).expect("translate exact_rcp specials")
+    };
+    assert_eq!(sfi0_flags(&spec_dxil) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
+    validate::validate(&spec_dxil).expect("validate exact_rcp specials");
+
+    let specials: [f32; 14] = [
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::MAX,
+        -f32::MAX,
+        1e-40_f32,
+        -1e-40_f32,
+        f32::from_bits(0x7E80_0000), // 2^126 (upper guard boundary, 1/x = MIN_POSITIVE)
+        f32::from_bits(0x7E80_0001), // 2^126 + 1 ULP (just outside guard)
+        f32::from_bits(0x007F_FFFF), // max positive subnormal
+    ];
+    let mut st = runner::KernelState::default();
+    for (i, &x) in specials.iter().enumerate() {
+        st.vgpr[i][0] = x.to_bits();
+    }
+    let r = runner::run(&spec_dxil, &st, &[]).expect("GPU run exact_rcp specials");
+    let got = |i: usize| f32::from_bits(r.vgpr[i][1]);
+    assert_eq!(got(0).to_bits(), f32::INFINITY.to_bits(), "+0.0 -> +Inf");
+    assert_eq!(got(1).to_bits(), f32::NEG_INFINITY.to_bits(), "-0.0 -> -Inf");
+    assert_eq!(got(2).to_bits(), 0.0f32.to_bits(), "+Inf -> +0.0");
+    assert_eq!(got(3).to_bits(), (-0.0f32).to_bits(), "-Inf -> -0.0");
+    assert!(got(4).is_nan(), "NaN -> NaN");
+    assert!(got(5).to_bits().abs_diff((1.0f32 / f32::MIN_POSITIVE).to_bits()) <= 1, "MIN_POSITIVE: got={}", got(5));
+    assert!(got(6).to_bits().abs_diff((1.0f32 / -f32::MIN_POSITIVE).to_bits()) <= 1, "-MIN_POSITIVE: got={}", got(6));
+    assert!(!got(7).is_nan() && got(7) >= 0.0 && got(7) <= 1e-37, "f32::MAX must not produce NaN/Inf: got={}", got(7));
+    assert!(!got(8).is_nan() && got(8) <= 0.0 && got(8) >= -1e-37, "-f32::MAX must not produce NaN/Inf: got={}", got(8));
+    assert!(!got(9).is_nan() && (got(9).is_infinite() && got(9).is_sign_positive() || got(9) > 1e38), "1e-40 subnormal: got={}", got(9));
+    assert!(!got(10).is_nan() && (got(10).is_infinite() && got(10).is_sign_negative() || got(10) < -1e38), "-1e-40 subnormal: got={}", got(10));
+    assert!(got(11).to_bits().abs_diff(f32::MIN_POSITIVE.to_bits()) <= 1, "2^126 -> MIN_POSITIVE: got={}", got(11));
+    assert!(!got(12).is_nan() && got(12) >= 0.0 && got(12) <= f32::MIN_POSITIVE, "2^126 + 1 ULP: got={}", got(12));
+    assert!(!got(13).is_nan() && (got(13).is_infinite() && got(13).is_sign_positive() || got(13) > 1e37), "max subnormal: got={}", got(13));
 }

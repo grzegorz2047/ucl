@@ -211,10 +211,12 @@ pub(crate) fn translate_geometry_unrefused(code: &[u8], o: KernelOptions, g: &Gs
     translate_entry(code, KernelOptions { wave64: true, ..o }, Entry::Geometry(g.clone()), None, None)
 }
 
-/// Whether `entry` uses the measured, one-path heap-window read form. Graphics, mesh and
-/// geometry stages retain the guarded form until they have stage-specific measurements.
+/// Whether `entry` uses the measured, one-path heap-window read form (`HEAP_FLAT`).
+/// Compute and two-pass Mesh (`cs_6_6`) entries allow flat reads; Vertex, Pixel, and Geometry
+/// stages retain the guarded form.
 fn reads_heap_flat(entry: &Entry, heap: bool, mem_windows: u32) -> bool {
-    heap && matches!(entry, Entry::Kernel | Entry::Compute(_)) && mem_windows & crate::gpu::recomp::HEAP_FLAT != 0
+    heap && matches!(entry, Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_))
+        && mem_windows & crate::gpu::recomp::HEAP_FLAT != 0
 }
 
 #[cfg(test)]
@@ -224,26 +226,35 @@ fn only_compute_programs_read_heap_windows_flat() {
     let flat = 4 | HEAP_WINDOWS | HEAP_FLAT;
     assert!(reads_heap_flat(&Entry::Kernel, true, flat));
     assert!(reads_heap_flat(&Entry::Compute(CsInterface::default()), true, flat));
-    assert!(!reads_heap_flat(&Entry::Mesh(MsInterface::default()), true, flat));
+    assert!(reads_heap_flat(&Entry::Mesh(MsInterface::default()), true, flat));
     assert!(!reads_heap_flat(&Entry::Geometry(GsInterface::default()), true, flat));
     assert!(!reads_heap_flat(&Entry::Vertex(VsInterface::default()), true, flat));
     assert!(!reads_heap_flat(&Entry::Pixel(PsInterface::default()), true, flat));
     assert!(!reads_heap_flat(&Entry::Compute(CsInterface::default()), true, 4 | HEAP_WINDOWS));
+    assert!(!reads_heap_flat(&Entry::Mesh(MsInterface::default()), true, 4 | HEAP_WINDOWS));
     assert!(!reads_heap_flat(&Entry::Compute(CsInterface::default()), false, flat));
 }
 
 /// Whether `entry` uses SM 6.2 native 16-bit buffer stores (`UCL_NATIVE_16BIT_STORE=1`).
-/// Only compute entries (`Entry::Kernel` / `Entry::Compute`) get the per-shader cache key salt
-/// in `pso::translated::effective_identity`, so graphics/mesh/geometry entries must stay on the
-/// atomic RMW store path to keep unsalted cache entries coherent across A/B toggles.
+/// Enabled for Compute, Mesh, Vertex, and Pixel stages (matching `pso::translated::effective_identity`);
+/// Geometry remains on the atomic RMW path.
 fn uses_native_16bit_store(entry: &Entry, wanted: bool) -> bool {
-    wanted && matches!(entry, Entry::Kernel | Entry::Compute(_))
+    wanted
+        && matches!(
+            entry,
+            Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_) | Entry::Vertex(_) | Entry::Pixel(_)
+        )
 }
 
-/// Whether `entry` uses uniform memory-window heap handles & `st_part` handle sharing
-/// (`UCL_UNIFORM_MEM_HANDLES=1`). Compute-only to match `pso::translated::effective_identity`.
+/// Whether `entry` uses uniform memory-window / image heap handles & `st_part` handle sharing
+/// (`UCL_UNIFORM_MEM_HANDLES=1`). Enabled for Compute, Mesh, Vertex, and Pixel stages (matching
+/// `pso::translated::effective_identity`).
 fn uses_uniform_mem_handles(entry: &Entry, wanted: bool) -> bool {
-    wanted && matches!(entry, Entry::Kernel | Entry::Compute(_))
+    wanted
+        && matches!(
+            entry,
+            Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_) | Entry::Vertex(_) | Entry::Pixel(_)
+        )
 }
 
 #[cfg(test)]
@@ -255,15 +266,15 @@ fn only_compute_entries_emit_native_16bit_stores() {
 
     assert!(uses_native_16bit_store(&Entry::Kernel, true));
     assert!(uses_native_16bit_store(&Entry::Compute(CsInterface::default()), true));
-    assert!(!uses_native_16bit_store(&Entry::Vertex(VsInterface::default()), true));
-    assert!(!uses_native_16bit_store(&Entry::Pixel(PsInterface::default()), true));
-    assert!(!uses_native_16bit_store(&Entry::Mesh(MsInterface::default()), true));
+    assert!(uses_native_16bit_store(&Entry::Vertex(VsInterface::default()), true));
+    assert!(uses_native_16bit_store(&Entry::Pixel(PsInterface::default()), true));
+    assert!(uses_native_16bit_store(&Entry::Mesh(MsInterface::default()), true));
     assert!(!uses_native_16bit_store(&Entry::Geometry(GsInterface::default()), true));
     assert!(!uses_native_16bit_store(&Entry::Compute(CsInterface::default()), false));
 
     // End-to-end translation check: the same 2-byte-aligned GLOBAL_STORE_SHORT emits
-    // `rawBufferStore.i16` in compute, and stays on atomic RMW (no `rawBufferStore.i16`)
-    // in vertex and pixel stages even with `UCL_NATIVE_16BIT_STORE=1` active.
+    // `rawBufferStore.i16` in compute, mesh, vertex, and pixel stages when
+    // `UCL_NATIVE_16BIT_STORE=1` is active, and stays on atomic RMW when off.
     let store_body = |extra: Option<(&str, &str, &[(&str, u64)])>| {
         let mut code = Vec::new();
         for (name, enc, fields) in [
@@ -292,6 +303,13 @@ fn only_compute_entries_emit_native_16bit_stores() {
     };
     let opts = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
     let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let msi = MsInterface {
+        outputs: vec![sig("SV_Position", 1, 0)],
+        threads: 32,
+        max_vertices: 32,
+        max_primitives: 32,
+        params: None,
+    };
     let vsi = VsInterface { inputs: vec![], outputs: vec![sig("SV_Position", 1, 0)], attr_base: 4, params: None };
     let psi = PsInterface {
         inputs: vec![sig("SV_Position", 1, 0)],
@@ -304,16 +322,15 @@ fn only_compute_entries_emit_native_16bit_stores() {
 
     let _guard = crate::gpu::recomp::emit::set_native_16bit_store_for_test(true);
     let cs_k = translate_compute(&store_body(None), opts, &cs).expect("translate compute");
+    let ms_k = translate_mesh(&store_body(None), opts, &msi).expect("translate mesh");
     let vs_k = translate_vertex(&store_body(Some(vs_exp)), opts, &vsi).expect("translate vertex");
     let ps_k = translate_pixel(&store_body(Some(ps_exp)), opts, &psi).expect("translate pixel");
 
-    let cs_dis = super::validate::disassemble(&cs_k.dxil).expect("disassemble compute");
-    let vs_dis = super::validate::disassemble(&vs_k.dxil).expect("disassemble vertex");
-    let ps_dis = super::validate::disassemble(&ps_k.dxil).expect("disassemble pixel");
-
-    assert!(cs_dis.contains("@dx.op.rawBufferStore.i16("), "compute stage should emit native 16-bit store");
-    assert!(!vs_dis.contains("@dx.op.rawBufferStore.i16("), "vertex stage must not emit native 16-bit store");
-    assert!(!ps_dis.contains("@dx.op.rawBufferStore.i16("), "pixel stage must not emit native 16-bit store");
+    for (label, dxil) in [("compute", &cs_k.dxil), ("mesh", &ms_k.dxil), ("vertex", &vs_k.dxil), ("pixel", &ps_k.dxil)] {
+        super::validate::validate(dxil).unwrap_or_else(|e| panic!("validate {label} 16-bit store: {e}"));
+        let dis = super::validate::disassemble(dxil).expect("disassemble");
+        assert!(dis.contains("@dx.op.rawBufferStore.i16("), "{label} stage should emit native 16-bit store:\n{dis}");
+    }
 }
 
 #[cfg(test)]
@@ -324,9 +341,9 @@ fn uniform_mem_handles_marks_smem_uniform_and_dedups_st_part_handles() {
 
     assert!(uses_uniform_mem_handles(&Entry::Kernel, true));
     assert!(uses_uniform_mem_handles(&Entry::Compute(CsInterface::default()), true));
-    assert!(!uses_uniform_mem_handles(&Entry::Vertex(VsInterface::default()), true));
-    assert!(!uses_uniform_mem_handles(&Entry::Pixel(PsInterface::default()), true));
-    assert!(!uses_uniform_mem_handles(&Entry::Mesh(MsInterface::default()), true));
+    assert!(uses_uniform_mem_handles(&Entry::Vertex(VsInterface::default()), true));
+    assert!(uses_uniform_mem_handles(&Entry::Pixel(PsInterface::default()), true));
+    assert!(uses_uniform_mem_handles(&Entry::Mesh(MsInterface::default()), true));
     assert!(!uses_uniform_mem_handles(&Entry::Geometry(GsInterface::default()), true));
     assert!(!uses_uniform_mem_handles(&Entry::Compute(CsInterface::default()), false));
 
@@ -1045,6 +1062,8 @@ impl Lw {
             cur_mem_coherent: true,
             native_16bit_store: uses_native_16bit_store(entry, crate::gpu::recomp::emit::native_16bit_store_wanted()),
             uniform_mem_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted()),
+            ps_lane_to_sgpr: matches!(entry, Entry::Pixel(_))
+                && insts.iter().any(|d| matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32")),
             cur_win_uniform: false,
             heap_flat: reads_heap_flat(entry, heap_mem.is_some(), o.mem_windows),
             res,
@@ -1701,16 +1720,17 @@ pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::R
         pos_clip_base,
         params: ms.params.clone(),
     });
-    mesh_preclear_record(lw, ms, rec, slot, prm, pok);
+    mesh_preclear_record(lw, ms, rec, slot);
 }
 
 /// Pre-clear a two-pass mesh record before the translated program runs: recycled `FREE_RES`
 /// buffers retain previous draws' headers and primitive indices, so an early-exiting group or
 /// any primitive slot never exported by a lane would otherwise emit stale stretched triangles.
-/// Thread `slot == 0` zeroes `(nv, np)` and every thread marks its stride of primitive slots
-/// with bit 31 (`null_prim`, `0x8000_0000`); multi-wave groups sync with `ALL_SYNC` before the
-/// body can execute `s_sendmsg(GS_ALLOC_REQ)` or `exp prim`.
-fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value, prm: Value, pok: Value) {
+/// Thread `slot == 0` zeroes `(nv, np)` and clears any `1..=3` tail primitive slots, while threads
+/// clear full 4-primitive quads (`4 * q_idx..4 * q_idx + 4`) with 128-bit `rawBufferStore`
+/// (`0x8000_0000`, `null_prim`). Synchronizes with `ALL_SYNC` whenever multiple hardware waves
+/// run or cross-lane preclear writes another lane's primitive slot.
+fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value) {
     const NULL_PRIM: u32 = 0x8000_0000;
     let res = lw.res.expect("mesh res");
     let is_first = lw.cmpc(Pred::Eq, slot, 0);
@@ -1723,53 +1743,54 @@ fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value, 
 
     let tri_base = (MESH_HEADER + ms.max_vertices as usize * ms.vert_dwords()) as u32;
     let threads = ms.threads.max(1);
-    let passes = ms.max_primitives.div_ceil(threads);
-    if passes <= 4 {
-        for pass in 0..passes {
-            if pass == 0 {
-                lw.guarded(pok, &mut |lw| {
-                    let off = lw.shlc(prm, 2);
-                    let null = lw.c(NULL_PRIM);
-                    lw.s.raw_store(res, off, &[null]);
-                    Ok(())
-                }).expect("mesh prim preclear pass 0");
-            } else {
-                let idx = lw.addc(slot, pass * threads);
-                let ok = lw.cmpc(Pred::ULt, idx, ms.max_primitives);
-                lw.guarded(ok, &mut |lw| {
-                    let base = lw.addc(rec, tri_base);
-                    let at = lw.add(base, idx);
-                    let off = lw.shlc(at, 2);
-                    let null = lw.c(NULL_PRIM);
-                    lw.s.raw_store(res, off, &[null]);
-                    Ok(())
-                }).expect("mesh prim preclear stride");
-            }
-        }
-    } else {
-        let n = lw.c(passes);
-        lw.counted_loop(n, &mut |lw, k| {
-            let step = lw.c(threads);
-            let off_t = lw.mul(k, step);
-            let idx = lw.add(slot, off_t);
-            let ok = lw.cmpc(Pred::ULt, idx, ms.max_primitives);
+    let vec_quads = ms.max_primitives / 4;
+    let vec_end = vec_quads * 4;
+    let tail = ms.max_primitives - vec_end;
+
+    if vec_quads > 0 {
+        let vec_passes = vec_quads.div_ceil(threads);
+        let emit_quad = |lw: &mut Lw, q_idx: Value| {
+            let ok = lw.cmpc(Pred::ULt, q_idx, vec_quads);
             lw.guarded(ok, &mut |lw| {
+                let prim = lw.shlc(q_idx, 2);
                 let base = lw.addc(rec, tri_base);
-                let at = lw.add(base, idx);
+                let at = lw.add(base, prim);
                 let off = lw.shlc(at, 2);
                 let null = lw.c(NULL_PRIM);
-                lw.s.raw_store(res, off, &[null]);
+                lw.s.raw_store(res, off, &[null, null, null, null]);
                 Ok(())
-            }).expect("mesh prim preclear loop");
-        });
+            }).expect("mesh prim preclear quad");
+        };
+        if vec_passes <= 4 {
+            for pass in 0..vec_passes {
+                let q_idx = if pass == 0 { slot } else { lw.addc(slot, pass * threads) };
+                emit_quad(lw, q_idx);
+            }
+        } else {
+            let n = lw.c(vec_passes);
+            lw.counted_loop(n, &mut |lw, k| {
+                let step = lw.c(threads);
+                let off_t = lw.mul(k, step);
+                let q_idx = lw.add(slot, off_t);
+                emit_quad(lw, q_idx);
+            });
+        }
     }
 
-    // Single-wave groups (`threads <= hw_lanes`) omit the barrier because program order within
-    // the same lane orders both writes: lane 0 zeroes `(nv, np)` and later writes `GS_ALLOC_REQ`,
-    // and lane `j` marks primitive slot `j` null before exporting slot `j`. If `GS_ALLOC_REQ`
-    // ever switches to a different lane (e.g. `first_lane_live`), add a UAV memory barrier here.
+    if tail > 0 {
+        lw.guarded(is_first, &mut |lw| {
+            let at = lw.addc(rec, tri_base + vec_end);
+            let off = lw.shlc(at, 2);
+            let null = lw.c(NULL_PRIM);
+            let vals = [null; 3];
+            lw.s.raw_store(res, off, &vals[..tail as usize]);
+            Ok(())
+        }).expect("mesh prim preclear tail");
+    }
+
     let hw_lanes: u32 = if lw.wave64 && !lw.split { 64 } else { 32 };
-    if ms.threads > hw_lanes {
+    let cross_lane = ms.threads > 1 && (vec_quads > 0 || (tail > 0 && vec_end < ms.threads));
+    if ms.threads > hw_lanes || cross_lane {
         lw.s.barrier(super::ops::barrier::ALL_SYNC);
     }
 }

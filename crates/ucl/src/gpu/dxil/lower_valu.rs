@@ -260,19 +260,26 @@ impl Lw {
         u
     }
 
-    /// Correctly-rounded IEEE-754 `1.0f / x` via exact `fpext` -> `fdiv double` -> `fptrunc`.
-    /// For every `f32` input (`±0`, `±inf`, `NaN`, subnormals, and normals), `1.0 / (double)x`
-    /// has 29 extra significand bits and cannot double-round on a binary reciprocal, preventing
-    /// drivers from substituting an approximate `rcp` when the value feeds an integer rounding op.
+    /// Refined IEEE-754 `1.0f / x` in pure FP32 (`fdiv` + 1 guarded `FMad` Newton-Raphson step)
+    /// without `Feature::Doubles` / `Feature::DoubleExtensions`:
+    ///   `r = 1.0f / x`
+    ///   `err = fmad(-x, r, 1.0f)`
+    ///   `r1 = fmad(r, err, r)`
+    ///   `select(safe, r1, r)` where `safe = (|x| >= 2^-126) & (|x| <= 2^126)` (`0x0080_0000..=0x7E80_0000`).
+    /// Outside the normal finite range, `r` preserves exact `±0`, `±Inf`, `NaN`, subnormal, and
+    /// extreme-exponent behavior without risking `0 * Inf` NaN or intermediate overflow.
     fn exact_rcp_f32(&mut self, x: Value) -> Value {
-        self.s.require(super::shader::Feature::Doubles);
-        self.s.require(super::shader::Feature::DoubleExtensions);
-        let f64t = self.f64ty();
-        let f32t = self.s.m.f32();
-        let xd = self.s.m.cast(super::module::CastOp::FPExt, x, f64t);
-        let one = self.dc(1.0);
-        let qd = self.fdiv(one, xd);
-        self.s.m.cast(super::module::CastOp::FPTrunc, qd, f32t)
+        let one = self.fc(1.0);
+        let r = self.fdiv(one, x);
+        let xb = self.bits(x);
+        let abs_bits = self.andc(xb, 0x7FFF_FFFF);
+        let ge_lo = self.cmpc(Pred::UGe, abs_bits, 0x0080_0000);
+        let le_hi = self.cmpc(Pred::ULe, abs_bits, 0x7E80_0000);
+        let safe = self.land(ge_lo, le_hi);
+        let neg_x = self.fneg(x);
+        let err = self.fmad(neg_x, r, one);
+        let r1 = self.fmad(r, err, r);
+        self.sel(safe, r1, r)
     }
 
     /// Float result with output modifiers, as dword bits.
@@ -1706,7 +1713,7 @@ impl Lw {
     /// IsNaN of a float or double (doubles from their bits: DXC narrows `isnan`).
     pub fn isnan_any(&mut self, x: Value) -> Value {
         let t = self.s.m.type_of(x);
-        if t == self.s.m.f64() {
+        if self.s.m.is_f64_ty(t) {
             self.isnan_d(x)
         } else {
             self.isnan(x)

@@ -23,8 +23,10 @@ fn the_switch_form_never_asks_for_more_windows_than_root_uavs() {
 #[test]
 fn heap_flat_partitions_only_compute_cache_keys() {
     let windows = 4 | super::super::HEAP_WINDOWS | super::super::HEAP_FLAT;
-    assert_eq!(windows_for_stage(windows, Stage::Compute), windows);
-    for stage in [Stage::Vertex, Stage::Pixel, Stage::Mesh] {
+    for stage in [Stage::Compute, Stage::Mesh] {
+        assert_eq!(windows_for_stage(windows, stage), windows);
+    }
+    for stage in [Stage::Vertex, Stage::Pixel, Stage::Geometry] {
         assert_eq!(windows_for_stage(windows, stage), windows & !super::super::HEAP_FLAT);
     }
 }
@@ -1036,15 +1038,19 @@ fn native_16bit_store_salts_only_affected_compute_shaders() {
     };
     assert_eq!(base_id, on_id, "global translated identity must stay stable across UCL_NATIVE_16BIT_STORE");
 
-    // Per-shader identity salts ONLY direct-DXIL compute shaders that actually contain 16-bit /
-    // formatted buffer stores.
+    // Per-shader identity salts direct-DXIL compute, mesh, vertex, and pixel shaders that
+    // actually contain 16-bit / formatted buffer stores (Geometry remains unsalted).
     let salted = translated::effective_identity_with(base_id, Stage::Compute, true, true, true);
     assert_ne!(salted, base_id);
     assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, true, true, false), base_id);
     assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, true, false, true), base_id);
     assert_eq!(translated::effective_identity_with(base_id, Stage::Compute, false, true, true), base_id);
-    assert_eq!(translated::effective_identity_with(base_id, Stage::Pixel, true, true, true), base_id);
-    assert_eq!(translated::effective_identity_with(base_id, Stage::Vertex, true, true, true), base_id);
+    for stage in [Stage::Mesh, Stage::Vertex, Stage::Pixel] {
+        assert_eq!(translated::effective_identity_with(base_id, stage, true, true, true), salted);
+        assert_eq!(translated::effective_identity_with(base_id, stage, true, true, false), base_id);
+        assert_eq!(translated::effective_identity_with(base_id, stage, false, true, true), base_id);
+    }
+    assert_eq!(translated::effective_identity_with(base_id, Stage::Geometry, true, true, true), base_id);
     assert_eq!(translated::effective_identity_with(0, Stage::Compute, true, true, true), 0);
 
     // Encoded RDNA2 microcode check: plain ALU + s_endpgm vs global_store_short + s_endpgm.
@@ -1075,8 +1081,11 @@ fn uniform_mem_handles_salts_only_direct_compute_shaders() {
     assert_ne!(both, n_only);
     assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Compute, true, false, false, false), base_id);
     assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Compute, false, false, false, true), base_id);
-    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Vertex, true, false, false, true), base_id);
-    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Pixel, true, false, false, true), base_id);
+    for stage in [Stage::Mesh, Stage::Vertex, Stage::Pixel] {
+        assert_eq!(translated::effective_identity_with_flags(base_id, stage, true, false, false, true), u_only);
+        assert_eq!(translated::effective_identity_with_flags(base_id, stage, false, false, false, true), base_id);
+    }
+    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Geometry, true, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_flags(0, Stage::Compute, true, false, false, true), 0);
 }
 
@@ -1137,9 +1146,12 @@ fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
     assert_eq!(translated::exact_rcp_ident(0, false), 0);
 
     // Diagnostic kill switches disable disk caching so modified translations never pollute it.
+    // `UCL_EXACT_RCP` is explicitly keyed in `ShaderKey`, `exact_rcp_ident`, and `warm_settings`,
+    // so it stays cache-allowed.
     assert!(cache_allowed(Stage::Pixel, |_| false));
     assert!(!cache_allowed(Stage::Pixel, |name| name == "UCL_POINT_SAMPLE_BIAS"));
-    assert!(!cache_allowed(Stage::Compute, |name| name == "UCL_EXACT_RCP"));
+    assert!(cache_allowed(Stage::Compute, |name| name == "UCL_EXACT_RCP"));
+    assert!(cache_allowed(Stage::Pixel, |name| name == "UCL_EXACT_RCP"));
 }
 
 fn synthetic_fspx_blob(code: &[u8]) -> Vec<u8> {
