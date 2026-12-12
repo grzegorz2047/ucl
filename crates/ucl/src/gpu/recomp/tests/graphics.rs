@@ -518,6 +518,89 @@ fn gpu_ps_p0_reads_flat_integer_selectors() {
 /// LOD 0 plus one and LOD 1 minus one must select opposite mips. Bias zero is the control.
 #[test]
 fn gpu_ps_compare_mip_bias() {
+    compare_mip_bias(false);
+}
+
+#[test]
+fn gpu_ps_compare_mip_bias_direct_dxil() {
+    compare_mip_bias(true);
+}
+
+/// Direct DXIL `IMAGE_SAMPLE_C_L`, `IMAGE_SAMPLE_C_D`, and `IMAGE_SAMPLE_C_D_G16` must honor
+/// explicit LOD / gradients (including packed f16 gradients) and keep `dx.op.sampleCmp`
+/// convergent outside divergent `guarded(run)` blocks across both full and partial quads.
+#[test]
+fn gpu_ps_compare_explicit_lod_and_grad_direct_dxil() {
+    if !gpu_ready() {
+        return;
+    }
+    let scale = 0.125f32;
+    let mut failures = Vec::new();
+    // 1. IMAGE_SAMPLE_C_L: v8=cmp(0.5), v9=u, v10=v, v11=lod (0.0 -> mip 0, 1.0 -> mip 1)
+    for (lod, mip) in [(0.0f32, 0u32), (1.0f32, 1u32)] {
+        let ps = prog(&[
+            ("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 240)], None),
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 9), ("SRC0", 255), ("VSRC1", 2)], Some(scale.to_bits())),
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 255), ("VSRC1", 3)], Some(scale.to_bits())),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 11), ("SRC0", 255)], Some(lod.to_bits())),
+            ("IMAGE_SAMPLE_C_L", "ENC_MIMG", &[("VDATA", 20), ("VADDR", 8), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 1), ("DIM", 1)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 1), ("VSRC0", 20), ("DONE", 1), ("VM", 1)], None),
+        ]);
+        if lod == 1.0 {
+            let ko = crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+            let dx = crate::gpu::dxil::kernel::translate_pixel(&ps, ko, &draw_psi()).expect("translate IMAGE_SAMPLE_C_L");
+            let dis = crate::gpu::dxil::validate::disassemble(&dx.dxil).expect("disasm IMAGE_SAMPLE_C_L");
+            assert!(dis.contains("@dx.op.quadReadLaneAt"), "IMAGE_SAMPLE_C_L must use convergent sample_cmp_grad:\n{dis}");
+            let before_first_branch = dis.split("br i1 ").next().unwrap_or("");
+            assert_eq!(
+                before_first_branch.matches("call %dx.types.ResRet.f32 @dx.op.sampleCmp.").count(),
+                4,
+                "IMAGE_SAMPLE_C_L must emit all 4 sampleCmp calls convergently before any conditional branch:\n{dis}"
+            );
+        }
+        if let Err(error) = check_ps_depth_mip(&ps, scale, |_| mip, true) {
+            failures.push(format!("IMAGE_SAMPLE_C_L lod={lod}: {error}"));
+        }
+    }
+    // 2. IMAGE_SAMPLE_C_D: v8=cmp(0.5), v9=dx.x, v10=dx.y(0), v11=dy.x(0), v12=dy.y, v13=u, v14=v
+    for (grad, mip) in [(0.125f32, 0u32), (0.25f32, 1u32)] {
+        let ps = prog(&[
+            ("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 240)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 255)], Some(grad.to_bits())),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 128)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 11), ("SRC0", 128)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 255)], Some(grad.to_bits())),
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 13), ("SRC0", 255), ("VSRC1", 2)], Some(scale.to_bits())),
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 14), ("SRC0", 255), ("VSRC1", 3)], Some(scale.to_bits())),
+            ("IMAGE_SAMPLE_C_D", "ENC_MIMG", &[("VDATA", 20), ("VADDR", 8), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 1), ("DIM", 1)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 1), ("VSRC0", 20), ("DONE", 1), ("VM", 1)], None),
+        ]);
+        if let Err(error) = check_ps_depth_mip(&ps, scale, |_| mip, true) {
+            failures.push(format!("IMAGE_SAMPLE_C_D grad={grad}: {error}"));
+        }
+    }
+    // 3. IMAGE_SAMPLE_C_D_G16: v8=cmp(0.5), v9=pack_f16(grad,0), v10=pack_f16(0,grad), v11=u, v12=v
+    for (grad_h, mip) in [(0x3000u32, 0u32), (0x3400u32, 1u32)] {
+        let ps = prog(&[
+            ("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 240)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 255)], Some(grad_h)),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 255)], Some(grad_h << 16)),
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 11), ("SRC0", 255), ("VSRC1", 2)], Some(scale.to_bits())),
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 12), ("SRC0", 255), ("VSRC1", 3)], Some(scale.to_bits())),
+            ("IMAGE_SAMPLE_C_D_G16", "ENC_MIMG", &[("VDATA", 20), ("VADDR", 8), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 1), ("DIM", 1)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 1), ("VSRC0", 20), ("DONE", 1), ("VM", 1)], None),
+        ]);
+        if let Err(error) = check_ps_depth_mip(&ps, scale, |_| mip, true) {
+            failures.push(format!("IMAGE_SAMPLE_C_D_G16 grad_h={grad_h:#x}: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn compare_mip_bias(direct: bool) {
     if !gpu_ready() {
         return;
     }
@@ -546,8 +629,8 @@ fn gpu_ps_compare_mip_bias() {
             ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 1), ("VSRC0", 20), ("DONE", 1), ("VM", 1)], None),
         ]);
         let want = |x| if slope == 0.0 { mip } else { u32::from(x > 0) };
-        if let Err(error) = check_ps_depth_mip(&ps, scale, want) {
-            failures.push(format!("{op}, scale {scale}, slope {slope}: {error}"));
+        if let Err(error) = check_ps_depth_mip(&ps, scale, want, direct) {
+            failures.push(format!("{op}, scale {scale}, bias {bias}, slope {slope}, direct {direct}: {error}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -555,7 +638,7 @@ fn gpu_ps_compare_mip_bias() {
 
 /// Both depth mips contain a checkerboard, in opposite phases. Check the comparison result at
 /// each pixel so that selecting a neighbor's coordinates is distinguishable from selecting its mip.
-fn check_ps_depth_mip(ps: &[u8], coord_scale: f32, mip_at: impl Fn(usize) -> u32) -> Result<(), String> {
+fn check_ps_depth_mip(ps: &[u8], coord_scale: f32, mip_at: impl Fn(usize) -> u32, direct: bool) -> Result<(), String> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
     let mut data = Vec::new();
@@ -589,7 +672,26 @@ fn check_ps_depth_mip(ps: &[u8], coord_scale: f32, mip_at: impl Fn(usize) -> u32
     // no pixel center lies exactly on it. Uncovered pixels must retain the clear value.
     for (width, height) in [(32.0, 32.0), (12.0, 16.0)] {
         let tri = [[0.0, 0.0], [0.0, height], [width, 0.0]];
-        let pixels = draw_console_views(None, Some(ps), &tri, &sgprs, std::slice::from_ref(&tex), &samplers);
+        let pixels = if direct {
+            use crate::gpu::dxil::kernel::{translate_pixel, KernelOptions};
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+            // Same VS, viewport, state and reference as draw_console_views.
+            // Only the PS goes through the direct DXIL translator.
+            let t = translate(&draw_passthrough_vs(), &runner::options(Mode::Vertex(draw_vsi())))?;
+            assert!(t.complete(), "{:?}", t.unsupported_why);
+            let vs = super::super::dxc::compile(&t.hlsl, "main", "vs_6_6", &[])?;
+            let opts = KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+            let dx = translate_pixel(ps, opts, &draw_psi())?;
+            crate::gpu::dxil::validate::validate(&dx.dxil)?;
+            let verts: Vec<f32> = tri.iter().flat_map(|p| [p[0] / 8.0 - 1.0, 1.0 - p[1] / 8.0, 0.0, 0.0, 0.0, 0.0]).collect();
+            let layout = [
+                runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 },
+                runner::VertexElement { semantic: "COLOR", index: 0, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 8 },
+            ];
+            runner::draw_views(&vs, &dx.dxil, &layout, &verts, 24, &sgprs, &[], std::slice::from_ref(&tex), &samplers, 16, [-1.0; 4])?
+        } else {
+            draw_console_views(None, Some(ps), &tri, &sgprs, std::slice::from_ref(&tex), &samplers)
+        };
         for (i, pixel) in pixels.iter().enumerate() {
             let (x, y) = (i % 16, i / 16);
             let mip = mip_at(x);

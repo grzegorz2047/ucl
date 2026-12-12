@@ -605,7 +605,17 @@ impl Lw {
             return self.valu16(d, name);
         }
         let m = Self::mods(d);
-        let u = self.sources(d, &ins, src_f16)?;
+        let u = if mix {
+            let hi2 = Self::fv(d, "OP_SEL_HI") | Self::fv(d, "OP_SEL_HI_2") << 2;
+            let mut v = Vec::with_capacity(ins.len());
+            for (i, o) in ins.iter().enumerate() {
+                let is_f16 = (hi2 >> i) & 1 == 1;
+                v.push(Src::W(self.read(d, o, is_f16).ok_or_else(|| format!("{}: op", rdna2::format(d)))?));
+            }
+            v
+        } else {
+            self.sources(d, &ins, src_f16)?
+        };
         if let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) {
             return self.vopc(d, rest, name.starts_with("v_cmpx_"), &ins, &outs, &u, &m);
         }
@@ -692,7 +702,14 @@ impl Lw {
                 fr!(self.uitof(x))
             }
             "v_cvt_f32_f16" => {
-                let h = if m.opsel & 1 == 1 { self.lshrc(a, 16) } else { self.andc(a, 0xFFFF) };
+                let mut h = if m.opsel & 1 == 1 { self.lshrc(a, 16) } else { self.andc(a, 0xFFFF) };
+                if m.abs[0] {
+                    h = self.andc(h, 0x7FFF);
+                }
+                if m.neg[0] {
+                    let k = self.c(0x8000);
+                    h = self.xor(h, k);
+                }
                 fr!(self.s.f16_to_f32(h))
             }
             "v_cvt_f16_f32" => {

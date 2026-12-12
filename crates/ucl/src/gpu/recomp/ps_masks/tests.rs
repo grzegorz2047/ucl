@@ -132,9 +132,9 @@ fn mimg_quad_ops_in_conditional_branch_refuse_local_form() {
         (name, "ENC_MIMG", f)
     };
 
-    // Implicit-LOD samples, IMAGE_GET_LOD, and comparison-with-gradient samples depend on 2x2
-    // quad neighbors -> conditional branch around them must keep the per-quad form (`None`).
-    for op in ["IMAGE_SAMPLE", "IMAGE_SAMPLE_B", "IMAGE_GET_LOD", "IMAGE_SAMPLE_C_D", "IMAGE_SAMPLE_C_CD"] {
+    // Implicit-LOD samples, IMAGE_GET_LOD, and comparison-with-gradient/explicit-LOD samples
+    // depend on 2x2 quad neighbors -> conditional branch around them must keep the per-quad form (`None`).
+    for op in ["IMAGE_SAMPLE", "IMAGE_SAMPLE_B", "IMAGE_GET_LOD", "IMAGE_SAMPLE_C_D", "IMAGE_SAMPLE_C_CD", "IMAGE_SAMPLE_C_L"] {
         let p = [wqm.clone(), cmp(3), save.clone(), skip_mimg.clone(), mimg(op, true), restore.clone()];
         assert_eq!(forms_of(&p), [None], "{op} must refuse Form::Local in conditional branch");
     }

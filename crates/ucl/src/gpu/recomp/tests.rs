@@ -15,6 +15,7 @@ mod float64;
 mod geometry;
 mod graphics;
 mod images;
+mod isa_probes;
 mod lds;
 mod memory_windows;
 mod mesh;

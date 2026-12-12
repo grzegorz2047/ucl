@@ -7,7 +7,7 @@
 
 use super::lower::{err, LResult, Lw, VAR_VGPR, VAR_WIN};
 use super::module::{BinOp, Pred, Value};
-use super::ops::{AtomicOp, CompType, Sampler, TexKind, Texture};
+use super::ops::{AtomicOp, CompType, Deriv, QuadDir, Sampler, TexKind, Texture};
 use super::ops_core::op;
 use crate::gpu::rdna2::{self, Decoded};
 
@@ -433,6 +433,155 @@ impl Lw {
         self.uitof(c)
     }
 
+    /// Converts RDNA2 2D cube face-space gradients `(ds, dt)` on `face` into 3D cube direction
+    /// derivatives matching `cube_dir` (`u = 2*(s - 1.5)`, `v = 2*(t - 1.5)`).
+    fn cube_face_grad(&mut self, face: Value, ds: Value, dt: Value) -> [Value; 3] {
+        let k2 = self.fc(2.0);
+        let du = self.fmul(ds, k2);
+        let dv = self.fmul(dt, k2);
+        let ndu = self.fneg(du);
+        let ndv = self.fneg(dv);
+        let zf = self.fc(0.0);
+        let r = self.un(op::ROUND_NE, face);
+        let fi = self.ftoui(r);
+        let f = self.andc(fi, 7);
+        let table: [[Value; 3]; 6] = [
+            [zf, ndv, ndu],
+            [zf, ndv, du],
+            [du, zf, dv],
+            [du, zf, ndv],
+            [du, ndv, zf],
+            [ndu, ndv, zf],
+        ];
+        let mut out = table[5];
+        for k in (0..5).rev() {
+            let is = self.cmpc(Pred::Eq, f, k as u32);
+            for c in 0..3 {
+                out[c] = self.sel(is, table[k][c], out[c]);
+            }
+        }
+        out
+    }
+
+    /// SM 6.6 has no comparison sample with explicit bias, gradients, or LOD.
+    /// Reconstruct each quad lane's 2x2 coordinate footprint from `(coord, dx, dy)`
+    /// and evaluate all four `SampleCmp` calls convergently so hardware computes
+    /// exact screen derivatives and PCF filtering for every lane in the quad.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cmp_grad(
+        &mut self,
+        tex: Texture,
+        smp: Sampler,
+        coord: &[Value],
+        dx: &[Value],
+        dy: &[Value],
+        cmp_z: Value,
+        cl: Option<Value>,
+    ) -> [Value; 4] {
+        let (pos_x, pos_y) = {
+            let g = self.gfx.as_mut().expect("pixel shader");
+            let pos = g.ps_pos.expect("PS SV_Position");
+            (g.io.load_input(&mut self.s, pos, 0, 0), g.io.load_input(&mut self.s, pos, 0, 1))
+        };
+        let px_across = self.s.quad_op(pos_x, QuadDir::ReadAcrossX);
+        let py_across = self.s.quad_op(pos_y, QuadDir::ReadAcrossY);
+        let qx_b = self.fcmp(Pred::FOGt, pos_x, px_across);
+        let qy_b = self.fcmp(Pred::FOGt, pos_y, py_across);
+        let qx = self.u(qx_b);
+        let qy = self.u(qy_b);
+        let qy2 = self.shlc(qy, 1);
+        let my_q = self.or(qx, qy2);
+
+        let mut vals = [cmp_z; 4];
+        for q in 0u32..4 {
+            let q_val = self.c(q);
+            let qx_c = self.c(q & 1);
+            let qy_c = self.c(q >> 1);
+            let dx_i = self.sub(qx, qx_c);
+            let dy_i = self.sub(qy, qy_c);
+            let dx_nz = self.nz(dx_i);
+            let dy_nz = self.nz(dy_i);
+            let dx_f = self.sitof(dx_i);
+            let dy_f = self.sitof(dy_i);
+            let mut p = Vec::with_capacity(coord.len());
+            for (k, &ck) in coord.iter().enumerate() {
+                let mut pk = self.s.quad_read_lane_at(ck, q_val);
+                if k < dx.len() {
+                    let gxk = self.s.quad_read_lane_at(dx[k], q_val);
+                    let gyk = self.s.quad_read_lane_at(dy[k], q_val);
+                    // Keep the coordinate on each stationary axis even for a nonfinite gradient (0 * inf is NaN).
+                    let step_x = self.fmul(dx_f, gxk);
+                    let moved_x = self.fadd(pk, step_x);
+                    pk = self.sel(dx_nz, moved_x, pk);
+                    let step_y = self.fmul(dy_f, gyk);
+                    let moved_y = self.fadd(pk, step_y);
+                    pk = self.sel(dy_nz, moved_y, pk);
+                }
+                p.push(pk);
+            }
+            vals[q as usize] = self.s.sample_cmp(tex, smp, &p, &[], cmp_z, cl)[0];
+        }
+        let mut out = vals[0];
+        for q in 1u32..4 {
+            let is_q = self.cmpc(Pred::Eq, my_q, q);
+            out = self.sel(is_q, vals[q as usize], out);
+        }
+        [out; 4]
+    }
+
+    /// Emulates explicit-LOD comparison sampling (`image_sample_c_l*`) in pixel shaders
+    /// by converting `lod` into isotropic screen-space gradients `exp2(lod) / mip0_size`
+    /// and routing through convergent `sample_cmp_grad`.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cmp_lod(
+        &mut self,
+        tex: Texture,
+        smp: Sampler,
+        dim: u64,
+        coord: &[Value],
+        face: Option<Value>,
+        lod: Value,
+        cmp_z: Value,
+        cl: Option<Value>,
+    ) -> [Value; 4] {
+        let l = match cl {
+            Some(c) => self.fmax(lod, c),
+            None => lod,
+        };
+        let s = self.un(op::EXP, l);
+        let z0 = self.c(0);
+        let one = self.c(1);
+        let zf = self.fc(0.0);
+        let dims = self.s.get_dimensions(tex.handle, Some(z0));
+        let w = self.s.m.extract(dims, 0);
+        let w = self.umax(w, one);
+        let wf = self.uitof(w);
+        let (dx, dy) = match dim {
+            0 | 4 => (vec![self.fdiv(s, wf)], vec![zf]),
+            1 | 5 => {
+                let h = self.s.m.extract(dims, 1);
+                let h = self.umax(h, one);
+                let hf = self.uitof(h);
+                (vec![self.fdiv(s, wf), zf], vec![zf, self.fdiv(s, hf)])
+            }
+            2 => {
+                let h = self.s.m.extract(dims, 1);
+                let h = self.umax(h, one);
+                let hf = self.uitof(h);
+                (vec![self.fdiv(s, wf), zf, zf], vec![zf, self.fdiv(s, hf), zf])
+            }
+            3 => {
+                let step = self.fdiv(s, wf);
+                let f = face.expect("cube face");
+                let dx3 = self.cube_face_grad(f, step, zf);
+                let dy3 = self.cube_face_grad(f, zf, step);
+                (dx3.to_vec(), dy3.to_vec())
+            }
+            _ => (vec![self.fdiv(s, wf)], vec![zf]),
+        };
+        self.sample_cmp_grad(tex, smp, coord, &dx, &dy, cmp_z, if dim == 3 { None } else { cl })
+    }
+
     fn smin_i32(&mut self, a: Value, b: Value) -> Value {
         let lt = self.cmp(Pred::SLt, a, b);
         self.sel(lt, a, b)
@@ -752,7 +901,12 @@ impl Lw {
     ) -> LResult<()> {
         let ps = self.gfx.as_ref().is_some_and(|g| g.ps.is_some());
         let s3 = self.mimg_s3(d.pc, ssamp);
-        let implicit_lod = ps && !gather && !has_lz && grads.is_none() && lod.is_none();
+        let cmp_lod_zero = cmp.is_some()
+            && grads.is_none()
+            && bias.is_none()
+            && cl.is_none()
+            && lod.is_some_and(|l| self.s.m.const_f32(l) == Some(0.0));
+        let implicit_lod = ps && !gather && !has_lz && ((grads.is_none() && lod.is_none()) || (cmp.is_some() && !cmp_lod_zero));
         let unorm_body = |lw: &mut Lw, idx: Value| -> LResult<[Value; 4]> {
             let mut coords = coords.clone();
             let nu = lw.image_handle_nonuniform();
@@ -784,7 +938,10 @@ impl Lw {
                 2 => 3,
                 _ => 2,
             };
+            let mut unmoved_spatial = Vec::with_capacity(spatial_n);
             for k in 0..spatial_n.min(coords.len()) {
+                let sf = lw.uitof(sizes[k]);
+                unmoved_spatial.push(lw.fdiv(coords[k], sf));
                 let mut c = coords[k];
                 if let Some(o) = ovgpr {
                     let x = lw.shlc(o, shifts[k]);
@@ -792,7 +949,6 @@ impl Lw {
                     let xf = lw.sitof(x);
                     c = lw.fadd(c, xf);
                 }
-                let sf = lw.uitof(sizes[k]);
                 coords[k] = lw.fdiv(c, sf);
             }
             let coord: Vec<Value> = match dim {
@@ -814,11 +970,49 @@ impl Lw {
                 }
             } else {
                 match (&cmp, &grads, &lod, &bias) {
-                    (Some(z), _, _, _) if has_lz || !ps => {
+                    (Some(z), _, _, _) if has_lz || !ps || cmp_lod_zero => {
                         let v = lw.s.sample_cmp_level_zero(tex, smp, &coord, &[], *z);
                         [v[0]; 4]
                     }
-                    (Some(z), _, _, _) => {
+                    (Some(z), Some((dx, dy)), _, _) => {
+                        let dx_n: Vec<Value> = dx
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &g)| {
+                                let sf = lw.uitof(sizes[k.min(2)]);
+                                lw.fdiv(g, sf)
+                            })
+                            .collect();
+                        let dy_n: Vec<Value> = dy
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &g)| {
+                                let sf = lw.uitof(sizes[k.min(2)]);
+                                lw.fdiv(g, sf)
+                            })
+                            .collect();
+                        lw.sample_cmp_grad(tex, smp, &coord, &dx_n, &dy_n, *z, cl)
+                    }
+                    (Some(z), None, Some(l), _) => lw.sample_cmp_lod(tex, smp, dim, &coord, None, *l, *z, cl),
+                    (Some(z), None, None, Some(b)) => {
+                        let scale = lw.un(op::EXP, *b);
+                        let dx: Vec<Value> = unmoved_spatial
+                            .iter()
+                            .map(|&c| {
+                                let g = lw.s.deriv(Deriv::CoarseX, c);
+                                lw.fmul(g, scale)
+                            })
+                            .collect();
+                        let dy: Vec<Value> = unmoved_spatial
+                            .iter()
+                            .map(|&c| {
+                                let g = lw.s.deriv(Deriv::CoarseY, c);
+                                lw.fmul(g, scale)
+                            })
+                            .collect();
+                        lw.sample_cmp_grad(tex, smp, &coord, &dx, &dy, *z, cl)
+                    }
+                    (Some(z), None, None, None) => {
                         let v = lw.s.sample_cmp(tex, smp, &coord, &[], *z, cl);
                         [v[0]; 4]
                     }
@@ -1122,7 +1316,7 @@ impl Lw {
         let sampling = base.starts_with("sample") || base.starts_with("gather4");
         let rest = base.trim_start_matches("sample").trim_start_matches("gather4");
         let mods: Vec<&str> = if sampling { rest.split('_').filter(|x| !x.is_empty()).collect() } else { Vec::new() };
-        let (has_cl, has_o) = (mods.contains(&"cl"), mods.contains(&"o"));
+        let (has_cl, has_o, has_g16) = (mods.contains(&"cl"), mods.contains(&"o"), mods.contains(&"g16"));
         let (has_b, has_c, has_d, has_l, has_lz) =
             (mods.contains(&"b"), mods.contains(&"c"), mods.contains(&"d") || mods.contains(&"cd"), mods.contains(&"l"), mods.contains(&"lz"));
         let grad_n = if has_d { [1u64, 2, 3, 2, 1, 2, 2, 2][dim as usize] } else { 0 };
@@ -1142,8 +1336,18 @@ impl Lw {
                 shape.push((32, true));
             }
             i_grad = shape.len();
-            for _ in 0..2 * grad_n {
-                shape.push((32, true));
+            if has_g16 {
+                // RDNA2 G16: d/dh and d/dv each pack f16 gradients starting on a dword boundary.
+                for k in 0..grad_n {
+                    shape.push((16, k == 0));
+                }
+                for k in 0..grad_n {
+                    shape.push((16, k == 0));
+                }
+            } else {
+                for _ in 0..2 * grad_n {
+                    shape.push((32, true));
+                }
             }
             i_body = shape.len();
             for k in 0..body {
@@ -1313,10 +1517,16 @@ impl Lw {
                 None
             };
             let ps = self.gfx.as_ref().is_some_and(|g| g.ps.is_some());
-            // Keep pixel-shader implicit-LOD samples convergent for quad derivatives (clamp
-            // the heap index to 0 and zero invalid results); guard all other samples/gathers
-            // so inactive lanes and invalid/OOB T#s never invoke `createHandleFromHeap`.
-            let implicit_lod = ps && !gather && !has_lz && grads.is_none() && lod.is_none();
+            // Keep pixel-shader implicit-LOD samples and SampleCmp-based comparison samples
+            // convergent for quad derivatives (clamp the heap index to 0 and zero invalid
+            // results); guard all other samples/gathers so inactive lanes and invalid/OOB
+            // T#s never invoke `createHandleFromHeap`.
+            let cmp_lod_zero = cmp.is_some()
+                && grads.is_none()
+                && bias.is_none()
+                && cl.is_none()
+                && lod.is_some_and(|l| self.s.m.const_f32(l) == Some(0.0));
+            let implicit_lod = ps && !gather && !has_lz && ((grads.is_none() && lod.is_none()) || (cmp.is_some() && !cmp_lod_zero));
             let sample_body = |lw: &mut Lw, idx: Value| -> LResult<[Value; 4]> {
                 let mut coords = coords.clone();
                 let spatial: Vec<Value> = coords[..kind.grads().min(coords.len())].to_vec();
@@ -1451,11 +1661,38 @@ impl Lw {
                     }
                 } else {
                     match (&cmp, &grads, &lod, &bias) {
-                        (Some(z), _, _, _) if has_lz || !ps => {
+                        (Some(z), _, _, _) if has_lz || !ps || cmp_lod_zero => {
                             let v = lw.s.sample_cmp_level_zero(tex, smp, &coord, &[], *z);
                             [v[0]; 4]
                         }
-                        (Some(z), _, _, _) => {
+                        (Some(z), Some((dx, dy)), _, _) if dim == 3 => {
+                            let zf = lw.fc(0.0);
+                            let dx3 = lw.cube_face_grad(coords[2], dx[0], dx.get(1).copied().unwrap_or(zf));
+                            let dy3 = lw.cube_face_grad(coords[2], dy[0], dy.get(1).copied().unwrap_or(zf));
+                            lw.sample_cmp_grad(tex, smp, &coord, &dx3, &dy3, *z, None)
+                        }
+                        (Some(z), Some((dx, dy)), _, _) => lw.sample_cmp_grad(tex, smp, &coord, dx, dy, *z, cl),
+                        (Some(z), None, Some(l), _) => lw.sample_cmp_lod(tex, smp, dim, &coord, (dim == 3).then(|| coords[2]), *l, *z, cl),
+                        (Some(z), None, None, Some(b)) => {
+                            let unmoved = if dim == 3 { &coord[..3] } else { &spatial[..] };
+                            let scale = lw.un(op::EXP, *b);
+                            let dx: Vec<Value> = unmoved
+                                .iter()
+                                .map(|&c| {
+                                    let g = lw.s.deriv(Deriv::CoarseX, c);
+                                    lw.fmul(g, scale)
+                                })
+                                .collect();
+                            let dy: Vec<Value> = unmoved
+                                .iter()
+                                .map(|&c| {
+                                    let g = lw.s.deriv(Deriv::CoarseY, c);
+                                    lw.fmul(g, scale)
+                                })
+                                .collect();
+                            lw.sample_cmp_grad(tex, smp, &coord, &dx, &dy, *z, if dim == 3 { None } else { cl })
+                        }
+                        (Some(z), None, None, None) => {
                             let v = lw.s.sample_cmp(tex, smp, &coord, &[], *z, if dim == 3 { None } else { cl });
                             [v[0]; 4]
                         }
