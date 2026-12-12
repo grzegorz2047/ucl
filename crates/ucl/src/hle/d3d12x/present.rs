@@ -1515,14 +1515,23 @@ fn quiesce_queue(raw: usize) {
         let mut candidate = CANDIDATE.lock().unwrap();
         candidate.is_some_and(|(queue, _)| queue == raw).then(|| candidate.take().unwrap().1)
     };
-    let presenter = {
-        let mut presenter = PRESENTER.lock().unwrap();
-        presenter.as_ref().is_some_and(|p| p.queue == raw).then(|| presenter.take().unwrap())
-    };
+    // Fast lock-only check: unrelated queues return immediately without waiting on
+    // `PRESENT_GATE` while another thread is inside `sc.Present` or a slot fence wait.
+    let matches_presenter = PRESENTER.lock().unwrap().as_ref().is_some_and(|p| p.queue == raw);
+    if matches_presenter {
+        // Hold `PRESENT_GATE` across `drop(presenter)` (while NOT holding `PRESENTER`) so no
+        // concurrent `sc.Present`, `ResizeBuffers`, or `CreateSwapChainForHwnd` can race with
+        // swapchain teardown.
+        let _gate = PRESENT_GATE.acquire();
+        let presenter = {
+            let mut presenter = PRESENTER.lock().unwrap();
+            presenter.as_ref().is_some_and(|p| p.queue == raw).then(|| presenter.take().unwrap())
+        };
+        drop(presenter);
+    }
     if let Some(resource) = candidate {
         unsafe { release(resource) };
     }
-    drop(presenter);
 }
 
 /// Remove every cache keyed by this queue's raw address after its retirement mark completes and
@@ -2068,7 +2077,16 @@ fn present_slot_count() -> usize {
     }
 }
 
-unsafe fn prepare_pipelined_slot(p: &mut Presenter, is_present_x: bool) -> Result<(), FenceError> {
+struct PendingSlotWait {
+    slot: usize,
+    wait_val: u64,
+    fence: ID3D12Fence,
+    dev: ID3D12Device,
+    event: HANDLE,
+    timeout_ms: u32,
+}
+
+unsafe fn rotate_pipelined_slot(p: &mut Presenter, is_present_x: bool) -> Option<PendingSlotWait> {
     let (slot, wait_val, rotated) = p.ring.begin_present(p.value);
     if let Some(prev) = rotated {
         p.slot_sources[prev] = std::mem::take(&mut p.copy_sources);
@@ -2081,12 +2099,17 @@ unsafe fn prepare_pipelined_slot(p: &mut Presenter, is_present_x: bool) -> Resul
     }
     if wait_val > 0 {
         let timeout_ms = if is_present_x { 2000 } else { 100 };
-        fence::wait(&p.fence, wait_val, &p.dev, Some(p.event), timeout_ms)?;
-        p.ring.mark_slot_reusable(slot);
-        p.slot_sources[slot].clear();
-        p.slot_dumps[slot].clear();
+        Some(PendingSlotWait {
+            slot,
+            wait_val,
+            fence: p.fence.clone(),
+            dev: p.dev.clone(),
+            event: p.event,
+            timeout_ms,
+        })
+    } else {
+        None
     }
-    Ok(())
 }
 
 /// Non-blocking variant of [`prepare_pipelined_slot`] for the window timer's compile-overlay
@@ -2501,6 +2524,267 @@ impl Compositor {
     }
 }
 
+/// Idle duration after which an unused `last_frame_copy` snapshot texture is dropped to reclaim VRAM.
+const LAST_FRAME_COPY_IDLE_DROP: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastFrameCopyAction {
+    /// Allocate (if needed) and copy the clean frame into `last_frame_copy` this present.
+    Capture,
+    /// Skip the per-frame GPU copy and mark any retained texture invalid, keeping the allocation
+    /// warm until idle timeout or VRAM pressure.
+    SkipKeepWarm,
+    /// Skip the per-frame GPU copy and release any `last_frame_copy` allocation immediately.
+    SkipAndDrop,
+}
+
+fn last_frame_copy_policy(
+    overlay_enabled: bool,
+    overlay_visible: bool,
+    in_bulk: bool,
+    title_held: bool,
+    vram_pressured: bool,
+    idle_for: Option<Duration>,
+) -> LastFrameCopyAction {
+    if !overlay_enabled {
+        return LastFrameCopyAction::SkipAndDrop;
+    }
+    if overlay_visible || in_bulk || title_held {
+        return LastFrameCopyAction::Capture;
+    }
+    if vram_pressured || idle_for.is_some_and(|d| d >= LAST_FRAME_COPY_IDLE_DROP) {
+        LastFrameCopyAction::SkipAndDrop
+    } else {
+        LastFrameCopyAction::SkipKeepWarm
+    }
+}
+
+struct LastFrameCopy {
+    tex: ID3D12Resource,
+    w: u32,
+    h: u32,
+    fmt: DXGI_FORMAT,
+    /// True iff `tex` contains a freshly captured clean frame from the active compile/overlay
+    /// episode (not a warm idle allocation from an earlier burst).
+    valid: bool,
+    /// When `tex` was last written or displayed; used to drop idle allocations after
+    /// `LAST_FRAME_COPY_IDLE_DROP`.
+    last_used: Instant,
+}
+
+/// Exclusive serialization gate for `IDXGISwapChain3` and `Presenter` pipeline operations
+/// (`rotate_pipelined_slot` fence waits, `ResizeBuffers`, `CreateSwapChainForHwnd`,
+/// `GetCurrentBackBufferIndex`, `sc.Present`, `Presenter::drop`), strictly ordered OUTSIDE
+/// `PRESENTER`.
+///
+/// Lock hierarchy: `PRESENTX_LOCK` -> `PRESENT_GATE` -> `PRESENTER`.
+/// Holding a `PresentGateGuard` guarantees zero concurrent DXGI / swapchain / ring-slot access
+/// while allowing `PRESENTER` to be released across blocking GPU fence waits, `sc.Present(0, 0)`,
+/// and `UCL_FRAME_DUMP` disk I/O so unrelated queue retirements (`quiesce_queue`) never stall on
+/// an in-flight present.
+struct PresentGate {
+    busy: Mutex<bool>,
+    cv: Condvar,
+}
+
+struct PresentGateGuard<'a> {
+    gate: &'a PresentGate,
+}
+
+impl PresentGate {
+    const fn new() -> Self {
+        Self { busy: Mutex::new(false), cv: Condvar::new() }
+    }
+
+    fn acquire(&self) -> PresentGateGuard<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy {
+            busy = self.cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy = true;
+        PresentGateGuard { gate: self }
+    }
+
+    fn try_acquire(&self) -> Option<PresentGateGuard<'_>> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(PresentGateGuard { gate: self })
+    }
+
+    #[cfg(test)]
+    fn is_busy(&self) -> bool {
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for PresentGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.gate.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = false;
+        self.gate.cv.notify_all();
+    }
+}
+
+static PRESENT_GATE: PresentGate = PresentGate::new();
+
+/// Minimum in-flight `Present` duration (1 s) before title `Sleep` watchdog holds engage.
+/// Healthy frames complete well under this threshold and incur zero watchdog holds.
+pub(crate) const PRESENT_STALL_HOLD_THRESHOLD_MS: u64 = 1_000;
+
+/// Maximum continuous duration (120 s) any non-PSO UCL stall hold (active VRAM/OS-trim reclaim
+/// or a stalled `Present`) may pause title `Sleep` calls before releasing as a safety cap so
+/// genuine infinite deadlocks are never masked forever.
+pub(crate) const STALL_HOLD_MAX_MS: u64 = 120_000;
+
+const STALL_COUNT_SHIFT: u32 = 48;
+const STALL_TS_MASK: u64 = (1u64 << STALL_COUNT_SHIFT) - 1;
+
+/// Lock-free bounded stall-hold tracker packing `(active_count: u16 << 48) | (since_ms: u48)`
+/// into a single `AtomicU64` so concurrent enters/exits cannot race or lose the episode timestamp.
+pub(crate) struct StallHoldState {
+    packed: AtomicU64,
+}
+
+impl StallHoldState {
+    pub(crate) const fn new() -> Self {
+        Self { packed: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn enter_at(&self, now_ms: u64) {
+        let ts = now_ms.max(1) & STALL_TS_MASK;
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let count = cur >> STALL_COUNT_SHIFT;
+            let next = if count == 0 {
+                (1u64 << STALL_COUNT_SHIFT) | ts
+            } else {
+                let next_count = count.saturating_add(1).min(u16::MAX as u64);
+                (next_count << STALL_COUNT_SHIFT) | (cur & STALL_TS_MASK)
+            };
+            match self.packed.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn exit(&self) {
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let count = cur >> STALL_COUNT_SHIFT;
+            if count == 0 {
+                return;
+            }
+            let next = if count == 1 {
+                0
+            } else {
+                ((count - 1) << STALL_COUNT_SHIFT) | (cur & STALL_TS_MASK)
+            };
+            match self.packed.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn is_held_at(&self, now_ms: u64, max_ms: u64) -> bool {
+        let cur = self.packed.load(Ordering::Acquire);
+        let count = cur >> STALL_COUNT_SHIFT;
+        if count == 0 {
+            return false;
+        }
+        let since = cur & STALL_TS_MASK;
+        let now = now_ms.max(1) & STALL_TS_MASK;
+        now.saturating_sub(since) < max_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> u64 {
+        self.packed.load(Ordering::Acquire) >> STALL_COUNT_SHIFT
+    }
+}
+
+static STALL_HOLD: StallHoldState = StallHoldState::new();
+
+/// Timestamp (`monotonic_ms()`, always `>= 1`) when the currently executing `Present` pipeline
+/// entered its exclusive window, or `0` when no `Present` is in flight. Written only while
+/// `PRESENT_GATE` is held, read lock-freely by `kernelx::Sleep`.
+static PRESENT_INFLIGHT_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    // Always >= 1 so `0` unambiguously denotes inactive/idle.
+    now_ms().saturating_add(1)
+}
+
+/// RAII guard marking an active UCL-side maintenance stall (such as VRAM/OS-trim reclaim) so
+/// title `Sleep` calls `>= SLEEP_HOLD_MIN_MS` pause for the duration of the stall (capped at
+/// `STALL_HOLD_MAX_MS`). Automatically releases on drop, including unwinding.
+pub(crate) struct StallHoldGuard {
+    _private: (),
+}
+
+impl Drop for StallHoldGuard {
+    fn drop(&mut self) {
+        STALL_HOLD.exit();
+    }
+}
+
+/// Enter a bounded non-PSO UCL stall hold for the lifetime of the returned RAII guard.
+pub(crate) fn stall_hold() -> StallHoldGuard {
+    STALL_HOLD.enter_at(monotonic_ms());
+    StallHoldGuard { _private: () }
+}
+
+/// Pure predicate deciding whether an in-flight `Present` starting at `since_ms` (`0` = idle)
+/// has exceeded `PRESENT_STALL_HOLD_THRESHOLD_MS` while staying strictly below `STALL_HOLD_MAX_MS`.
+pub(crate) const fn present_stall_held_at(now_ms: u64, since_ms: u64) -> bool {
+    if since_ms == 0 {
+        return false;
+    }
+    let elapsed = now_ms.saturating_sub(since_ms);
+    elapsed >= PRESENT_STALL_HOLD_THRESHOLD_MS && elapsed < STALL_HOLD_MAX_MS
+}
+
+/// True while an in-flight `Present` has been stalled for `>= 1 s` (and `< 120 s`).
+pub(crate) fn present_stall_held() -> bool {
+    let since = PRESENT_INFLIGHT_SINCE_MS.load(Ordering::Acquire);
+    since != 0 && present_stall_held_at(monotonic_ms(), since)
+}
+
+/// True while a bounded non-PSO UCL stall (active VRAM/OS-trim reclaim or `>= 1 s` stalled
+/// `Present`) is in progress and within `STALL_HOLD_MAX_MS`. Lock-free fast path (~2 ns when idle).
+pub(crate) fn ucl_stall_held() -> bool {
+    if STALL_HOLD.packed.load(Ordering::Acquire) != 0
+        && STALL_HOLD.is_held_at(monotonic_ms(), STALL_HOLD_MAX_MS)
+    {
+        return true;
+    }
+    present_stall_held()
+}
+
+/// Single-owner RAII timestamp guard for `PRESENT_INFLIGHT_SINCE_MS`; MUST be constructed and
+/// dropped strictly while `PRESENT_GATE` is held.
+struct PresentStallGuard {
+    _private: (),
+}
+
+impl PresentStallGuard {
+    fn enter() -> Self {
+        PRESENT_INFLIGHT_SINCE_MS.store(monotonic_ms(), Ordering::Release);
+        Self { _private: () }
+    }
+}
+
+impl Drop for PresentStallGuard {
+    fn drop(&mut self) {
+        PRESENT_INFLIGHT_SINCE_MS.store(0, Ordering::Release);
+    }
+}
+
 struct Presenter {
     queue: usize,
     dev: ID3D12Device,
@@ -2524,10 +2808,11 @@ struct Presenter {
     event: HANDLE,
     last: Instant,
     last_overlay_refresh: Option<Instant>,
-    /// Snapshot of the last clean rendered backbuffer (allocated lazily only while the compile
-    /// overlay is visible and dropped when idle) so `present_overlay_refresh` never wipes the live
-    /// game frame to a blank solid color.
-    last_frame_copy: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
+    /// Snapshot of the last clean rendered backbuffer (captured only while the compile overlay,
+    /// bulk compile, or a title-held stall is active, and released after idle timeout or under
+    /// VRAM pressure) so `present_overlay_refresh` never wipes the live game frame to a blank
+    /// solid color while idle gameplay pays zero extra `CopyResource` bandwidth.
+    last_frame_copy: Option<LastFrameCopy>,
 }
 
 struct FrameDump {
@@ -2601,7 +2886,7 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
             }
             mark_pipe_drained(p);
         }
-        if sc.ResizeBuffers(SWAP_BUFFERS, w, h, fmt, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
+        if super::title_textures::own_work(|| sc.ResizeBuffers(SWAP_BUFFERS, w, h, fmt, DXGI_SWAP_CHAIN_FLAG(0))).is_ok() {
             p.w = w;
             p.h = h;
             p.fmt = fmt;
@@ -2627,7 +2912,7 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
         ..Default::default()
     };
     SWAPCHAIN_ACTIVE.store(true, Ordering::Release);
-    match factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None) {
+    match super::title_textures::own_work(|| factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)) {
         Ok(sc1) => {
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             p.sc = sc1.cast::<IDXGISwapChain3>().ok();
@@ -2665,6 +2950,14 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     }
     let _reset = Reset;
     let is_frame = frame.is_some();
+    let _gate = if is_frame {
+        let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
+        PRESENT_GATE.acquire()
+    } else {
+        let Some(gate) = PRESENT_GATE.try_acquire() else { return };
+        gate
+    };
+    let _present_stall = PresentStallGuard::enter();
     let (queue, raw_planes, mut guard) = if let Some((queue, planes)) = frame {
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         (queue, planes, PRESENTER.lock().unwrap())
@@ -2713,46 +3006,74 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             }
         }
         crate::xlog_info!("D3D12.X: PresentX from another queue ({queue:#x}) – the UCL window's swap chain moves to it");
-        *guard = None;
+        let old_presenter = guard.take();
+        drop(guard);
+        drop(old_presenter);
+        guard = PRESENTER.lock().unwrap();
     }
     if guard.is_none() {
         *guard = new_presenter(queue);
     }
-    let Some(p) = guard.as_mut() else { return };
-    if p.disabled || p.last.elapsed() < min_interval {
-        return;
-    }
-    let (w, h) = if resolved.len() == 1 {
-        (resolved[0].1.Width as u32, resolved[0].1.Height)
-    } else {
-        let mw = resolved.iter().map(|(_, d, _)| d.Width as u32).max().unwrap_or(0);
-        let mh = resolved.iter().map(|(_, d, _)| d.Height).max().unwrap_or(0);
-        (mw, mh)
-    };
-    let Some(fmt) = swap_format(resolved[0].1.Format) else { return };
-    let Some(hwnd) = ensure_window() else { return };
-    if p.queue != queue {
-        return; // swap chain is bound to the first queue we presented from
-    }
-    if super::deferred_queue::enabled() && !super::deferred_queue::try_begin_present(queue) {
-        // Atomically waited for any running deferred Present and observed a queued Present still
-        // pending behind an unsatisfied GPU wait on this queue: skip overlapping present to avoid
-        // concurrent DXGI access, stale GetCurrentBackBufferIndex(), or stalling a producer.
-        // (`try_begin_present == false` records the drop for the 2 s status line.)
-        return;
-    }
-    // rotate to the oldest in-flight allocator slot and wait only for its fence (frame N-2)
-    let waited = {
-        let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentCopyWait));
-        prepare_pipelined_slot(p, is_frame)
-    };
-    if let Err(e) = waited {
-        p.disabled = matches!(&e, FenceError::Removed(_));
-        if !matches!(&e, FenceError::Timeout(_)) {
-            crate::xlog_error!("present: previous copy: {e}");
+    let (w, h, fmt, hwnd) = {
+        let Some(p) = guard.as_mut() else { return };
+        if p.disabled || p.last.elapsed() < min_interval {
+            return;
         }
-        return;
+        let (w, h) = if resolved.len() == 1 {
+            (resolved[0].1.Width as u32, resolved[0].1.Height)
+        } else {
+            let mw = resolved.iter().map(|(_, d, _)| d.Width as u32).max().unwrap_or(0);
+            let mh = resolved.iter().map(|(_, d, _)| d.Height).max().unwrap_or(0);
+            (mw, mh)
+        };
+        let Some(fmt) = swap_format(resolved[0].1.Format) else { return };
+        let Some(hwnd) = ensure_window() else { return };
+        if p.queue != queue {
+            return; // swap chain is bound to the first queue we presented from
+        }
+        (w, h, fmt, hwnd)
+    };
+    if super::deferred_queue::enabled() {
+        drop(guard);
+        if !super::deferred_queue::try_begin_present(queue) {
+            // Atomically waited for any running deferred Present and observed a queued Present still
+            // pending behind an unsatisfied GPU wait on this queue: skip overlapping present to avoid
+            // concurrent DXGI access, stale GetCurrentBackBufferIndex(), or stalling a producer.
+            // (`try_begin_present == false` records the drop for the 2 s status line.)
+            return;
+        }
+        guard = PRESENTER.lock().unwrap();
     }
+    // Rotate to the oldest in-flight allocator slot and wait only for its fence (frame N-2),
+    // releasing `PRESENTER` across the blocking GPU fence wait while `_gate` keeps the slot exclusive.
+    let pending_wait = {
+        let Some(p) = guard.as_mut() else { return };
+        rotate_pipelined_slot(p, is_frame)
+    };
+    if let Some(wait) = pending_wait {
+        drop(guard);
+        let waited = {
+            let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentCopyWait));
+            fence::wait(&wait.fence, wait.wait_val, &wait.dev, Some(wait.event), wait.timeout_ms)
+        };
+        guard = PRESENTER.lock().unwrap();
+        let Some(p) = guard.as_mut() else { return };
+        match waited {
+            Ok(()) => {
+                p.ring.mark_slot_reusable(wait.slot);
+                p.slot_sources[wait.slot].clear();
+                p.slot_dumps[wait.slot].clear();
+            }
+            Err(e) => {
+                p.disabled = matches!(&e, FenceError::Removed(_));
+                if !matches!(&e, FenceError::Timeout(_)) {
+                    crate::xlog_error!("present: previous copy: {e}");
+                }
+                return;
+            }
+        }
+    }
+    let Some(p) = guard.as_mut() else { return };
     p.copy_sources.clear();
     p.dumps.clear();
     if !ensure_swapchain(p, hwnd, w, h, fmt) {
@@ -2804,7 +3125,8 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             }
         }
     }
-    let overlay_snap = compile_overlay::enabled().then(compile_overlay::poll_snapshot);
+    let overlay_enabled = compile_overlay::enabled();
+    let overlay_snap = overlay_enabled.then(compile_overlay::poll_snapshot);
     let overlay_visible = overlay_snap.as_ref().is_some_and(|s| s.visible);
     if overlay_visible {
         if p.compositor.is_none() {
@@ -2814,35 +3136,63 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             p.compile_overlay = compile_overlay::CompileOverlay::new(&p.dev);
         }
     }
-    if compile_overlay::enabled() && w > 0 && h > 0 {
-        // Always retain a snapshot of the last presented title frame while the compile overlay is
-        // enabled (~8 MB at 1080p, one GPU CopyResource per present) so a sudden gameplay compile
-        // stall after an Idle frame still has the live game frame ready for `present_overlay_refresh`
-        // instead of suppressing the pill or clearing the screen.
-        let need_snap = p.last_frame_copy.as_ref().is_none_or(|(_, sw, sh, sfmt)| *sw != w || *sh != h || *sfmt != fmt);
-        if need_snap {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: w as u64,
-                Height: h,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: fmt,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                Flags: D3D12_RESOURCE_FLAG_NONE,
-                ..Default::default()
-            };
-            let mut tex: Option<ID3D12Resource> = None;
-            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let ok = super::title_textures::own_work(|| {
-                p.dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
-            });
-            p.last_frame_copy = ok.ok().and(tex).map(|t| (t, w, h, fmt));
+    let in_bulk = overlay_enabled
+        && !overlay_visible
+        && super::pso_async::compile_phase() == super::pso_async::COMPILE_PHASE_BULK_COMPILE;
+    let title_held = overlay_enabled && !overlay_visible && !in_bulk && super::pso_async::title_held();
+    let vram_pressured = super::vram::local_over_budget_active() || super::vram::hard_reclaim_active();
+    let snap_idle_for = p.last_frame_copy.as_ref().map(|s| s.last_used.elapsed());
+    let snap_action = last_frame_copy_policy(
+        overlay_enabled && w > 0 && h > 0,
+        overlay_visible,
+        in_bulk,
+        title_held,
+        vram_pressured,
+        snap_idle_for,
+    );
+    let capture_snap_tex: Option<ID3D12Resource> = match snap_action {
+        LastFrameCopyAction::Capture => {
+            let need_snap = p.last_frame_copy.as_ref().is_none_or(|s| s.w != w || s.h != h || s.fmt != fmt);
+            if need_snap {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                    ..Default::default()
+                };
+                let mut tex: Option<ID3D12Resource> = None;
+                let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let ok = super::title_textures::own_work(|| {
+                    p.dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                });
+                p.last_frame_copy = ok.ok().and(tex).map(|tex| LastFrameCopy {
+                    tex,
+                    w,
+                    h,
+                    fmt,
+                    valid: false,
+                    last_used: Instant::now(),
+                });
+            }
+            p.last_frame_copy.as_ref().map(|s| s.tex.clone())
         }
-    } else if p.last_frame_copy.is_some() {
-        p.last_frame_copy = None;
-    }
+        LastFrameCopyAction::SkipKeepWarm => {
+            if let Some(s) = p.last_frame_copy.as_mut() {
+                s.valid = false;
+            }
+            None
+        }
+        LastFrameCopyAction::SkipAndDrop => {
+            p.last_frame_copy = None;
+            None
+        }
+    };
     let overlay_draw = overlay_snap
         .as_ref()
         .filter(|s| s.visible)
@@ -2850,6 +3200,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
 
     let mut composited = false;
     let mut overlay_drawn = false;
+    let mut captured_snap = false;
     if needs_compositor(&resolved) {
         if p.compositor.is_none() {
             p.compositor = Compositor::new(&p.dev);
@@ -2866,11 +3217,12 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             }
             p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             if comp.record(&p.dev, &p.list, &bb, w, h, fmt, &resolved, p.ring.cur, None) {
-                let need_bb_copy = due || probe_luma || p.last_frame_copy.is_some();
+                let need_bb_copy = due || probe_luma || capture_snap_tex.is_some();
                 if need_bb_copy {
                     p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    if let Some((snap_tex, _, _, _)) = p.last_frame_copy.as_ref() {
+                    if let Some(snap_tex) = capture_snap_tex.as_ref() {
                         p.list.CopyResource(snap_tex, &bb);
+                        captured_snap = true;
                     }
                     if due || probe_luma {
                         let bb_desc = bb.GetDesc();
@@ -2927,9 +3279,10 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             let _ = ManuallyDrop::into_inner(dst.pResource);
             let _ = ManuallyDrop::into_inner(src_loc.pResource);
         }
-        if let Some((snap_tex, _, _, _)) = p.last_frame_copy.as_ref() {
+        if let Some(snap_tex) = capture_snap_tex.as_ref() {
             if desc.Width as u32 == p.w && desc.Height == p.h {
                 p.list.CopyResource(snap_tex, src);
+                captured_snap = true;
             } else if desc.Width > 0 && desc.Height > 0 && p.w > 0 && p.h > 0 {
                 let cw = (desc.Width as u32).min(p.w);
                 let ch = desc.Height.min(p.h);
@@ -2947,6 +3300,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
                 p.list.CopyTextureRegion(&dst, 0, 0, 0, &src_loc, Some(&box_));
                 let _ = ManuallyDrop::into_inner(dst.pResource);
                 let _ = ManuallyDrop::into_inner(src_loc.pResource);
+                captured_snap = true;
             }
         }
         if due || probe_luma {
@@ -2995,6 +3349,11 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&qraw) else { return };
     let Ok(cl) = p.list.cast::<ID3D12CommandList>() else { return };
     p.copy_sources = resolved.into_iter().map(|(r, _, _)| r).collect();
+    if let Some(snap_tex) = capture_snap_tex.filter(|_| captured_snap) {
+        // Keep `snap_tex` pinned on this ring slot until GPU completion so dropping
+        // `p.last_frame_copy` on a later idle frame can never free an in-flight GPU target.
+        p.copy_sources.push(snap_tex);
+    }
     p.dumps = dumps;
     p.value += 1;
     let mut deferred_present = false;
@@ -3021,6 +3380,12 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         crate::xlog_error!("present: submit copy: {e}");
         return;
     }
+    if captured_snap {
+        if let Some(s) = p.last_frame_copy.as_mut() {
+            s.valid = true;
+            s.last_used = Instant::now();
+        }
+    }
     if let Some(ov) = p.compile_overlay.as_mut() {
         ov.commit_upload();
     }
@@ -3028,48 +3393,50 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     if dumping_targets {
         super::targets::submitted();
     }
+    let dev = p.dev.clone();
+    let dump_wait = (!p.dumps.is_empty()).then(|| (p.fence.clone(), p.value, p.event));
+    // Release `PRESENTER` before invoking DXGI `sc.Present(0, 0)` while `_gate` remains held so
+    // unrelated queue retirements (`quiesce_queue`) never block on DXGI/WDDM stalls while
+    // `ResizeBuffers`, concurrent `Present`, and `Presenter::drop` remain strictly serialized.
+    drop(guard);
+
     let presented = if deferred_present {
         Ok(())
     } else {
         let _stall = crate::stall::span(crate::stall::StallKind::Present);
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentSwap));
         let _in_driver = super::watch::in_driver(super::watch::Call::Present);
-        sc.Present(0, DXGI_PRESENT(0)).ok()
+        // Run DXGI `Present` under `own_work` so internal `queue->ExecuteCommandLists` calls made
+        // by `dxgi.dll` take the native fast-path instead of re-entering the title submission
+        // pipeline (`present_reentry` / dirty-page refresh / resubmit waits).
+        super::title_textures::own_work(|| sc.Present(0, DXGI_PRESENT(0)).ok())
     };
     if let Err(e) = presented {
-        let e = fence::api_error(&p.dev, "Present", e);
-        p.disabled = matches!(&e, FenceError::Removed(_));
+        let e = fence::api_error(&dev, "Present", e);
+        let removed = matches!(&e, FenceError::Removed(_));
+        if removed {
+            if let Some(p) = PRESENTER.lock().unwrap().as_mut() {
+                p.disabled = true;
+            }
+        }
         crate::xlog_error!("present: {e}");
         return;
     }
-    p.last = Instant::now();
-    if !p.dumps.is_empty() {
+    let presented_at = Instant::now();
+    let ready_dumps = if let Some((fence, value, event)) = dump_wait {
         let copied = {
             let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentDumpWait));
-            fence::wait(&p.fence, p.value, &p.dev, Some(p.event), 2000)
+            fence::wait(&fence, value, &dev, Some(event), 2000)
         };
+        let mut guard = PRESENTER.lock().unwrap();
+        let Some(p) = guard.as_mut() else { return };
+        p.last = presented_at;
         match copied {
             Ok(()) => {
-                for dump in p.dumps.drain(..) {
-                    if dump.tag == "luma_probe" {
-                        super::targets::evaluate_luma_probe(&dump.buffer, &dump.footprint, dump.format, texel_rgb);
-                        continue;
-                    }
-                    if dump.tag.starts_with("twin") {
-                        super::depth_uav::log_values(&dump.buffer, &dump.footprint, &dump.tag);
-                        continue;
-                    }
-                    if dump.tag.starts_with("lut") {
-                        super::lut3d::log_values(&dump.buffer, &dump.footprint, &dump.tag);
-                        continue;
-                    }
-                    if dump.tag.starts_with("target") {
-                        super::targets::log_census(&dump.buffer, &dump.footprint, &dump.tag);
-                    }
-                    write_frame(&dump.buffer, &dump.footprint, dump.format, &dump.tag);
-                }
+                let drained: Vec<FrameDump> = p.dumps.drain(..).collect();
                 mark_pipe_drained(p);
                 p.copy_sources.clear();
+                Some(drained)
             }
             Err(e) => {
                 p.disabled = matches!(&e, FenceError::Removed(_));
@@ -3083,7 +3450,33 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
                 if p.disabled {
                     return;
                 }
+                None
             }
+        }
+    } else {
+        if let Some(p) = PRESENTER.lock().unwrap().as_mut() {
+            p.last = presented_at;
+        }
+        None
+    };
+    if let Some(dumps) = ready_dumps {
+        for dump in dumps {
+            if dump.tag == "luma_probe" {
+                super::targets::evaluate_luma_probe(&dump.buffer, &dump.footprint, dump.format, texel_rgb);
+                continue;
+            }
+            if dump.tag.starts_with("twin") {
+                super::depth_uav::log_values(&dump.buffer, &dump.footprint, &dump.tag);
+                continue;
+            }
+            if dump.tag.starts_with("lut") {
+                super::lut3d::log_values(&dump.buffer, &dump.footprint, &dump.tag);
+                continue;
+            }
+            if dump.tag.starts_with("target") {
+                super::targets::log_census(&dump.buffer, &dump.footprint, &dump.tag);
+            }
+            write_frame(&dump.buffer, &dump.footprint, dump.format, &dump.tag);
         }
     }
     let n = PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -3132,6 +3525,8 @@ unsafe fn present_overlay_refresh() {
     if !snap.visible || !snap.stalled {
         return;
     }
+    let Some(_gate) = PRESENT_GATE.try_acquire() else { return };
+    let _present_stall = PresentStallGuard::enter();
     let Ok(mut guard) = PRESENTER.try_lock() else { return };
     let Some(p) = guard.as_mut() else { return };
     if p.disabled || p.w == 0 || p.h == 0 || p.last.elapsed() < min_stall {
@@ -3140,7 +3535,7 @@ unsafe fn present_overlay_refresh() {
     if p.last_overlay_refresh.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
         return;
     }
-    let has_snapshot = p.last_frame_copy.as_ref().is_some_and(|(_, sw, sh, sfmt)| *sw == p.w && *sh == p.h && *sfmt == p.fmt);
+    let has_snapshot = p.last_frame_copy.as_ref().is_some_and(|s| s.valid && s.w == p.w && s.h == p.h && s.fmt == p.fmt);
     if !has_snapshot && PRESENTS.load(Ordering::Relaxed) > 0 {
         // Never overwrite an already-displayed title frame with a blank solid clear.
         return;
@@ -3171,19 +3566,23 @@ unsafe fn present_overlay_refresh() {
     if p.alloc.Reset().is_err() || super::submit_markers::reset_ucl_list(&p.dev, &p.list, &p.alloc, "present").is_err() {
         return;
     }
+    let used_snap = p
+        .last_frame_copy
+        .as_ref()
+        .filter(|s| s.valid && s.w == p.w && s.h == p.h && s.fmt == p.fmt)
+        .map(|s| s.tex.clone());
     let drew = {
-        let snap_tex = p.last_frame_copy.as_ref().filter(|(_, sw, sh, sfmt)| *sw == p.w && *sh == p.h && *sfmt == p.fmt).map(|(t, _, _, _)| t.clone());
         let Some(ov_state) = p.compile_overlay.as_mut() else { return };
         let Some(comp) = p.compositor.as_mut() else { return };
         let ov = ov_state.prepare(&p.list, &snap, p.ring.cur);
-        if let Some(bg_tex) = snap_tex {
+        if let Some(bg_tex) = used_snap.as_ref() {
             p.list.ResourceBarrier(&[
-                transition(&bg_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(bg_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
-            p.list.CopyResource(&bb, &bg_tex);
+            p.list.CopyResource(&bb, bg_tex);
             p.list.ResourceBarrier(&[
-                transition(&bg_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(bg_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
                 transition(&bb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
             ]);
             let ok = comp.record_overlay_only(&p.dev, &p.list, &bb, p.w, p.h, p.fmt, None, &ov, p.ring.cur);
@@ -3199,6 +3598,9 @@ unsafe fn present_overlay_refresh() {
     };
     if !drew || super::submit_markers::close_ucl_list(&p.list, super::submit_markers::OpKind::Draw).is_err() {
         return;
+    }
+    if let Some(bg_tex) = used_snap {
+        p.copy_sources.push(bg_tex);
     }
     let qraw = queue as *mut c_void;
     let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&qraw) else { return };
@@ -3219,16 +3621,27 @@ unsafe fn present_overlay_refresh() {
         crate::xlog_error!("present: overlay refresh submit: {e}");
         return;
     }
+    if let Some(s) = p.last_frame_copy.as_mut() {
+        s.last_used = Instant::now();
+    }
     if let Some(ov) = p.compile_overlay.as_mut() {
         ov.commit_upload();
     }
-    if let Err(e) = sc.Present(0, DXGI_PRESENT(0)).ok() {
-        let e = fence::api_error(&p.dev, "Present", e);
-        p.disabled = matches!(&e, FenceError::Removed(_));
+    let dev = p.dev.clone();
+    drop(guard);
+    if let Err(e) = super::title_textures::own_work(|| sc.Present(0, DXGI_PRESENT(0)).ok()) {
+        let e = fence::api_error(&dev, "Present", e);
+        if matches!(&e, FenceError::Removed(_)) {
+            if let Some(p) = PRESENTER.lock().unwrap().as_mut() {
+                p.disabled = true;
+            }
+        }
         crate::xlog_error!("present: overlay refresh: {e}");
         return;
     }
-    p.last_overlay_refresh = Some(Instant::now());
+    if let Some(p) = PRESENTER.lock().unwrap().as_mut() {
+        p.last_overlay_refresh = Some(Instant::now());
+    }
 }
 
 /// `UCL_FRAME_DUMP=1`: every 120th shown frame is written to the logs folder (`UCL_FRAME_DUMP=n`,
@@ -3289,23 +3702,25 @@ unsafe fn readback_copy(list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, 
     let mut total = 0u64;
     dev.GetCopyableFootprints(desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total));
     let mut rb: Option<ID3D12Resource> = None;
-    dev.CreateCommittedResource(
-        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-        D3D12_HEAP_FLAG_NONE,
-        &D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: total,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        },
-        D3D12_RESOURCE_STATE_COPY_DEST,
-        None,
-        &mut rb,
-    )
+    super::title_textures::own_work(|| {
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut rb,
+        )
+    })
     .ok()?;
     let rb = rb?;
     let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
@@ -3446,6 +3861,15 @@ pub(super) fn small_float(v: u32, mantissa_bits: u32) -> f32 {
     }
 }
 
+fn parse_frame_dump_full(val: Option<&str>) -> bool {
+    let Some(v) = val else { return false };
+    let trimmed = v.trim();
+    !(trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off"))
+}
+
 unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, format: DXGI_FORMAT, tag: &str) {
     let mut p: *mut c_void = std::ptr::null_mut();
     if rb.Map(0, None, Some(&mut p)).is_err() || p.is_null() {
@@ -3453,7 +3877,7 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
     }
     let (w, h, pitch) = (fp.Footprint.Width as usize, fp.Footprint.Height as usize, fp.Footprint.RowPitch as usize);
     // every 4th texel of every 4th row; `UCL_FRAME_DUMP_FULL=1`: every texel (1-pixel detail)
-    let step = if std::env::var_os("UCL_FRAME_DUMP_FULL").is_some() { 1 } else { 4 };
+    let step = if parse_frame_dump_full(std::env::var("UCL_FRAME_DUMP_FULL").ok().as_deref()) { 1 } else { 4 };
     let (ow, oh) = ((w / step).max(1), (h / step).max(1));
     let row = (ow * 3).div_ceil(4) * 4;
     let mut bmp = Vec::with_capacity(54 + row * oh);
@@ -3508,8 +3932,13 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     let Some(boot) = crate::state::boot() else { return };
-    let path = boot.logs_dir().join(format!("{tag}_{n}.bmp"));
-    let _ = std::fs::write(&path, &bmp);
+    let dir = boot.logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{tag}_{n}.bmp"));
+    if let Err(e) = std::fs::write(&path, &bmp) {
+        crate::xlog_warn!("present: failed to write {tag} {n} to {}: {e}", path.display());
+        return;
+    }
     crate::xlog_info!(
         "present: {tag} {n} ({w}x{h}, format {}) written to {} – {lit} of {} samples not black{}",
         format.0,
@@ -3541,3 +3970,211 @@ mod frame_dump_tests;
 
 #[cfg(test)]
 mod trinityxsx_tests;
+
+#[cfg(test)]
+mod fastpath_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    #[test]
+    fn last_frame_copy_policy_skips_idle_and_captures_active_overlay_or_stall() {
+        // Overlay disabled -> always drop immediately regardless of compile/stall flags.
+        assert_eq!(
+            last_frame_copy_policy(false, true, true, true, false, Some(Duration::ZERO)),
+            LastFrameCopyAction::SkipAndDrop
+        );
+
+        // Idle gameplay (< idle drop threshold, no VRAM pressure): skip CopyResource, keep warm.
+        assert_eq!(
+            last_frame_copy_policy(true, false, false, false, false, Some(Duration::from_secs(1))),
+            LastFrameCopyAction::SkipKeepWarm
+        );
+        assert_eq!(
+            last_frame_copy_policy(true, false, false, false, false, None),
+            LastFrameCopyAction::SkipKeepWarm
+        );
+
+        // Idle past timeout -> drop VRAM allocation.
+        assert_eq!(
+            last_frame_copy_policy(true, false, false, false, false, Some(LAST_FRAME_COPY_IDLE_DROP)),
+            LastFrameCopyAction::SkipAndDrop
+        );
+
+        // Idle under VRAM pressure -> drop immediately even at 0 ms idle.
+        assert_eq!(
+            last_frame_copy_policy(true, false, false, false, true, Some(Duration::ZERO)),
+            LastFrameCopyAction::SkipAndDrop
+        );
+
+        // Active overlay, bulk compile, or title-held stall -> capture clean snapshot (even under
+        // VRAM pressure) so `present_overlay_refresh` preserves freeze-frame repaints.
+        assert_eq!(
+            last_frame_copy_policy(true, true, false, false, true, Some(Duration::from_secs(60))),
+            LastFrameCopyAction::Capture
+        );
+        assert_eq!(
+            last_frame_copy_policy(true, false, true, false, true, None),
+            LastFrameCopyAction::Capture
+        );
+        assert_eq!(
+            last_frame_copy_policy(true, false, false, true, true, None),
+            LastFrameCopyAction::Capture
+        );
+    }
+
+    #[test]
+    fn present_gate_serializes_blocking_callers_and_rejects_nonblocking_overlap() {
+        let gate = Arc::new(PresentGate::new());
+        assert!(!gate.is_busy());
+
+        let g1 = gate.acquire();
+        assert!(gate.is_busy());
+        // Non-blocking overlay refresh / fallback callers skip immediately instead of racing.
+        assert!(gate.try_acquire().is_none());
+
+        let acquired = Arc::new(AtomicBool::new(false));
+        let gate2 = gate.clone();
+        let acquired2 = acquired.clone();
+        let handle = std::thread::spawn(move || {
+            let _g2 = gate2.acquire();
+            acquired2.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !acquired.load(Ordering::Acquire),
+            "second caller entered PresentGate while first guard was still held"
+        );
+        drop(g1);
+        handle.join().unwrap();
+        assert!(acquired.load(Ordering::Acquire));
+        assert!(!gate.is_busy());
+    }
+
+    #[test]
+    fn present_gate_enforces_strict_mutual_exclusion_under_contention() {
+        let gate = Arc::new(PresentGate::new());
+        let in_cs = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|s| {
+            for t in 0..6 {
+                let gate = gate.clone();
+                let in_cs = in_cs.clone();
+                let max_concurrent = max_concurrent.clone();
+                let completed = completed.clone();
+                s.spawn(move || {
+                    for i in 0..40 {
+                        let guard = if (t + i) % 3 == 0 {
+                            match gate.try_acquire() {
+                                Some(g) => g,
+                                None => continue,
+                            }
+                        } else {
+                            gate.acquire()
+                        };
+                        let prev = in_cs.fetch_add(1, Ordering::AcqRel);
+                        max_concurrent.fetch_max(prev + 1, Ordering::AcqRel);
+                        std::thread::yield_now();
+                        in_cs.fetch_sub(1, Ordering::AcqRel);
+                        completed.fetch_add(1, Ordering::Relaxed);
+                        drop(guard);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1, "concurrent PresentGate entry detected");
+        assert!(completed.load(Ordering::Acquire) >= 160);
+        assert!(!gate.is_busy());
+    }
+
+    #[test]
+    fn unrelated_quiesce_does_not_block_while_present_gate_is_held() {
+        // Hold PRESENT_GATE (simulating an in-flight `sc.Present` with `PRESENTER` released).
+        let _gate = PRESENT_GATE.acquire();
+        // Calling `quiesce_queue` for a sentinel queue address that does not match `PRESENTER`
+        // must acquire `PRESENTER`, observe a mismatch, and return immediately without blocking on
+        // `PRESENT_GATE`.
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let handle = std::thread::spawn(move || {
+            quiesce_queue(usize::MAX - 1);
+            done2.store(true, Ordering::Release);
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done.load(Ordering::Acquire), "unrelated quiesce_queue stalled on PRESENT_GATE");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn stall_hold_state_tracks_nesting_and_enforces_cap() {
+        let state = StallHoldState::new();
+        assert_eq!(state.active_count(), 0);
+        assert!(!state.is_held_at(100, STALL_HOLD_MAX_MS));
+
+        // Defensive exit when idle stays at 0.
+        state.exit();
+        assert_eq!(state.active_count(), 0);
+
+        // First enter starts the episode clock at t=1000.
+        state.enter_at(1_000);
+        assert_eq!(state.active_count(), 1);
+        assert!(state.is_held_at(1_000, STALL_HOLD_MAX_MS));
+        assert!(state.is_held_at(1_000 + STALL_HOLD_MAX_MS - 1, STALL_HOLD_MAX_MS));
+        assert!(!state.is_held_at(1_000 + STALL_HOLD_MAX_MS, STALL_HOLD_MAX_MS));
+
+        // Nested enter preserves original episode start so nesting cannot defeat the 120 s cap.
+        state.enter_at(50_000);
+        assert_eq!(state.active_count(), 2);
+        assert!(!state.is_held_at(1_000 + STALL_HOLD_MAX_MS, STALL_HOLD_MAX_MS));
+
+        state.exit();
+        assert_eq!(state.active_count(), 1);
+        assert!(state.is_held_at(60_000, STALL_HOLD_MAX_MS));
+
+        state.exit();
+        assert_eq!(state.active_count(), 0);
+        assert!(!state.is_held_at(60_000, STALL_HOLD_MAX_MS));
+
+        // Fresh episode after full release gets a fresh timestamp.
+        state.enter_at(200_000);
+        assert!(state.is_held_at(200_000 + STALL_HOLD_MAX_MS - 1, STALL_HOLD_MAX_MS));
+        assert!(!state.is_held_at(200_000 + STALL_HOLD_MAX_MS, STALL_HOLD_MAX_MS));
+        state.exit();
+        assert_eq!(state.active_count(), 0);
+    }
+
+    #[test]
+    fn present_stall_predicate_gates_below_1s_and_caps_at_120s() {
+        assert!(!present_stall_held_at(5_000, 0));
+        // Healthy frames (< 1,000 ms) never trigger a stall hold.
+        assert!(!present_stall_held_at(1_000, 1_000));
+        assert!(!present_stall_held_at(1_016, 1_000));
+        assert!(!present_stall_held_at(1_999, 1_000));
+        // Stalled Present (>= 1,000 ms and < 120,000 ms) engages watchdog hold.
+        assert!(present_stall_held_at(2_000, 1_000));
+        assert!(present_stall_held_at(3_300, 1_000));
+        assert!(present_stall_held_at(1_000 + STALL_HOLD_MAX_MS - 1, 1_000));
+        // Hard safety cap (>= 120,000 ms) releases hold so true infinite deadlocks surface.
+        assert!(!present_stall_held_at(1_000 + STALL_HOLD_MAX_MS, 1_000));
+        assert!(!present_stall_held_at(1_000 + STALL_HOLD_MAX_MS + 60_000, 1_000));
+    }
+
+    #[test]
+    fn parse_frame_dump_full_handles_enable_and_disable_values() {
+        assert!(!parse_frame_dump_full(None));
+        assert!(!parse_frame_dump_full(Some("")));
+        assert!(!parse_frame_dump_full(Some("0")));
+        assert!(!parse_frame_dump_full(Some("false")));
+        assert!(!parse_frame_dump_full(Some("OFF")));
+        assert!(parse_frame_dump_full(Some("1")));
+        assert!(parse_frame_dump_full(Some("true")));
+        assert!(parse_frame_dump_full(Some("full")));
+    }
+}

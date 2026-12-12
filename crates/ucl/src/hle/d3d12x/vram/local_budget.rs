@@ -3392,12 +3392,15 @@ fn reclaim_worker_loop() {
                                 } else {
                                     num_bytes_to_trim
                                 };
-                                let local_freed = super::reclaim_under_pressure_scoped_with_need(
-                                    &dev,
-                                    dev.as_raw() as usize,
-                                    scope,
-                                    local_need,
-                                );
+                                let local_freed = {
+                                    let _stall_hold = super::super::present::stall_hold();
+                                    super::reclaim_under_pressure_scoped_with_need(
+                                        &dev,
+                                        dev.as_raw() as usize,
+                                        scope,
+                                        local_need,
+                                    )
+                                };
                                 let after = query_memory_sample(&dev);
                                 if let Some(s) = after {
                                     let _ = update_hard_pressure(s, config);
@@ -3479,12 +3482,15 @@ fn reclaim_worker_loop() {
                                 req.config,
                                 req.reason,
                             );
-                            let local_freed = super::reclaim_under_pressure_scoped_with_need(
-                                &req.dev.0,
-                                req.dev.0.as_raw() as usize,
-                                scope,
-                                local_need,
-                            );
+                            let local_freed = {
+                                let _stall_hold = super::super::present::stall_hold();
+                                super::reclaim_under_pressure_scoped_with_need(
+                                    &req.dev.0,
+                                    req.dev.0.as_raw() as usize,
+                                    scope,
+                                    local_need,
+                                )
+                            };
                             let seq = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
                             (query_memory_sample(&req.dev.0), seq, local_freed)
                         },
