@@ -184,11 +184,13 @@ pub(super) fn probe_dynamic_depth_bias(dev: &ID3D12Device) -> bool {
         .is_ok()
             && opts.DynamicDepthBiasSupported.as_bool()
     };
-    DYN_DEPTH_BIAS.store(if supported { 1 } else { 0 }, Ordering::Release);
-    crate::xlog_info!(
-        "D3D12.X: native dynamic depth bias (OPTIONS16): {}",
-        if supported { "supported (ID3D12GraphicsCommandList9::RSSetDepthBias)" } else { "unsupported (using patched-PSO fallback)" }
-    );
+    let val = if supported { 1 } else { 0 };
+    if DYN_DEPTH_BIAS.swap(val, Ordering::AcqRel) != val {
+        crate::xlog_info!(
+            "D3D12.X: native dynamic depth bias (OPTIONS16): {}",
+            if supported { "supported (ID3D12GraphicsCommandList9::RSSetDepthBias)" } else { "unsupported (using patched-PSO fallback)" }
+        );
+    }
     supported
 }
 

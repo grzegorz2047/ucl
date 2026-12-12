@@ -192,7 +192,7 @@ pub(super) fn effective_worker_pipeline_threads(env_val: Option<&str>) -> usize 
 pub(super) fn pipeline_worker_command(me: &Path, pack: &Path, windows: u32, used_only: bool, slice: &str, series_s: bool, strict: bool) -> std::process::Command {
     let outer_workers = precompile_slice(false, Some(slice)).map_or(1, |(_, total)| total.max(1));
     let mut c = worker_command_for_workers(me, outer_workers);
-    c.arg("shaders").arg(pack).args(["--precompile", "--only", "cs", "--pipelines", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
+    c.arg("shaders").arg(pack).args(["--precompile", "--only", "cs", "--pipelines", "--windows"]).arg((windows & !(recomp::HEAP_WINDOWS | recomp::HEAP_FLAT)).to_string());
     if used_only { c.arg("--used-only"); }
     c.env("UCL_PRECOMPILE_SLICE", slice);
     c.env("UCL_DEVICE_TYPE", if series_s { "lockhart" } else { "anaconda" });

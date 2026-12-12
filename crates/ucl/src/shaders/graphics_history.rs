@@ -158,7 +158,7 @@ pub(super) fn graphics_worker_command(
     c.arg("shaders")
         .arg(job)
         .args(["--graphics-records", "--windows"])
-        .arg((windows & !recomp::HEAP_WINDOWS).to_string());
+        .arg((windows & !(recomp::HEAP_WINDOWS | recomp::HEAP_FLAT)).to_string());
     // (the title's adapter: its blobs are the ones it takes)
     if std::env::var_os("UCL_ADAPTER").is_none() && !adapter.is_empty() {
         c.env("UCL_ADAPTER", adapter);

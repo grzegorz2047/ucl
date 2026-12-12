@@ -245,6 +245,17 @@ fn pipeline_worker_command_forwards_console_profile() {
     // Phase 3 graphics worker command propagates outer-worker count and bounded defaults too.
     let gfx = super::graphics_worker_command(Path::new("ucl.exe"), Path::new("chunk.bin"), 4, 4, "auto");
     assert_eq!(get_env(&gfx, "UCL_PREPARE_OUTER_WORKERS").as_deref(), Some("4"));
+    // Both compute and graphics child workers must strip both HEAP_WINDOWS and HEAP_FLAT when
+    // serializing the raw `--windows <count>` CLI argument (child calls `windows_for` again).
+    let masked = 16 | recomp::HEAP_WINDOWS | recomp::HEAP_FLAT;
+    let cs_args: Vec<String> = super::pipeline_worker_command(Path::new("ucl.exe"), Path::new("shaders.rpf"), masked, false, "0/2", true, false)
+        .get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let cs_win_pos = cs_args.iter().position(|a| a == "--windows").expect("compute --windows arg");
+    assert_eq!(cs_args.get(cs_win_pos + 1).map(String::as_str), Some("16"));
+    let gfx_args: Vec<String> = super::graphics_worker_command(Path::new("ucl.exe"), Path::new("chunk.bin"), masked, 2, "auto")
+        .get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let gfx_win_pos = gfx_args.iter().position(|a| a == "--windows").expect("graphics --windows arg");
+    assert_eq!(gfx_args.get(gfx_win_pos + 1).map(String::as_str), Some("16"));
     if std::env::var("UCL_PIPELINE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_none() {
         assert_eq!(get_compute_env(false, false, "UCL_PIPELINE_THREADS").as_deref(), Some("1"));
         assert_eq!(get_env(&gfx, "UCL_PIPELINE_THREADS").as_deref(), Some("1"));
@@ -266,6 +277,48 @@ fn pipeline_worker_command_forwards_console_profile() {
     let fallback = super::worker_command_with_thread_envs(Path::new("ucl.exe"), 2, Some(" bad "), Some(" 0 "));
     assert_eq!(get_env(&fallback, "UCL_DXC_THREADS").as_deref(), Some("2"));
     assert_eq!(get_env(&fallback, "UCL_PIPELINE_THREADS").as_deref(), Some("1"));
+}
+
+#[test]
+fn open_preparation_device_probes_native_16bit_ops_matching_d3d12_options4() {
+    if std::env::var_os("UCL_TEST_PROBE_16BIT_CHILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shaders::tests::open_preparation_device_probes_native_16bit_ops_matching_d3d12_options4", "--nocapture"])
+            .env("UCL_TEST_PROBE_16BIT_CHILD", "1")
+            .env("UCL_NATIVE_16BIT_STORE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child probe test failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        return;
+    }
+    use windows::Win32::Graphics::Direct3D12::*;
+    assert!(
+        !crate::gpu::recomp::emit::native_16bit_store_wanted(),
+        "before device probe, native_16bit_store_wanted starts false",
+    );
+    let Ok((dev, _vendor)) = super::open_preparation_device("auto") else {
+        return;
+    };
+    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    let expected = unsafe {
+        dev.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            &mut o4 as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of_val(&o4) as u32,
+        )
+    }
+    .is_ok()
+        && o4.Native16BitShaderOpsSupported.as_bool();
+    assert_eq!(
+        crate::gpu::recomp::emit::native_16bit_store_wanted(),
+        expected,
+        "offline shader preparation must probe OPTIONS4 native 16-bit shader ops to match runtime cache keys",
+    );
 }
 
 use super::*;

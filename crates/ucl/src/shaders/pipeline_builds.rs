@@ -200,73 +200,84 @@ enum ConsolidateOutcome {
 // D3D12 devices and root signatures are free-threaded
 unsafe impl Sync for Pipelines {}
 
+/// Open a D3D12 device on `adapter` and record the adapter vendor and read-only capability flags
+/// (`OPTIONS4` native 16-bit shader ops, `OPTIONS` logic ops, stream caps, dynamic depth bias) so
+/// offline shader translation and pipeline preparation match the runtime device's cache identities.
+pub(super) fn open_preparation_device(
+    adapter: &str,
+) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Device, u32), String> {
+    use windows::Win32::Graphics::Dxgi::*;
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| e.to_string())?;
+        let sel = crate::gpu::adapter::Selector::from_env_or(adapter);
+        let (dev, vendor) = if sel == crate::gpu::adapter::Selector::Warp {
+            let warp: IDXGIAdapter = factory.EnumWarpAdapter().map_err(|e| e.to_string())?;
+            let dev = crate::gpu::adapter::LEVELS
+                .iter()
+                .find_map(|&lvl| crate::gpu::agility::create_device(&warp, lvl).ok())
+                .ok_or_else(|| "D3D12 device (WARP)".to_string())?;
+            (dev, 0x1414)
+        } else {
+            let candidates = crate::gpu::adapter::candidates(&factory, &sel);
+            if candidates.is_empty() {
+                return Err(crate::gpu::adapter::no_match(&factory, &sel));
+            }
+            let created = crate::gpu::adapter::create_device(&factory, &candidates)?;
+            (created.device, created.vendor)
+        };
+        crate::hle::d3d12x::real::driver_cache::note_vendor(vendor);
+        crate::gpu::dxil::kernel::note_target_vendor(vendor);
+        crate::hle::d3d12x::real::probe_preparation_device_caps(&dev);
+        Ok((dev, vendor))
+    }
+}
+
 impl Pipelines {
     pub(super) fn new() -> Result<Pipelines, String> { Self::for_adapter("auto") }
 
     pub(super) fn for_adapter(adapter: &str) -> Result<Pipelines, String> {
-        use windows::Win32::Graphics::Dxgi::*;
-        unsafe {
-            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| e.to_string())?;
-            let sel = crate::gpu::adapter::Selector::from_env_or(adapter);
-            let (dev, vendor) = if sel == crate::gpu::adapter::Selector::Warp {
-                let warp: IDXGIAdapter = factory.EnumWarpAdapter().map_err(|e| e.to_string())?;
-                let dev = crate::gpu::adapter::LEVELS
-                    .iter()
-                    .find_map(|&lvl| crate::gpu::agility::create_device(&warp, lvl).ok())
-                    .ok_or_else(|| "D3D12 device (WARP)".to_string())?;
-                (dev, 0)
-            } else {
-                let candidates = crate::gpu::adapter::candidates(&factory, &sel);
-                if candidates.is_empty() {
-                    return Err(crate::gpu::adapter::no_match(&factory, &sel));
-                }
-                let created = crate::gpu::adapter::create_device(&factory, &candidates)?;
-                (created.device, created.vendor)
-            };
-            crate::hle::d3d12x::real::driver_cache::note_vendor(vendor);
-            crate::gpu::dxil::kernel::note_target_vendor(vendor);
-            let scope = crate::hle::d3d12x::real::preparation_driver_cache_scope(&dev);
-            let mut signatures = std::collections::HashMap::new();
-            if let Ok(rs) = recomp::pso::abi_root_signature_with(&dev, true, &[]) {
-                signatures.insert((PipelineRoot::Whole, Vec::new()), rs);
-            }
-            for &sampler in crate::hle::d3d12x::real::canonical_preprime_samplers() {
-                let words: Vec<u32> = sampler.0.iter().copied().chain([sampler.1 as u32]).collect();
-                if let Ok(rs) = recomp::pso::abi_root_signature_with(&dev, true, &[sampler]) {
-                    signatures.insert((PipelineRoot::Whole, words), rs);
-                }
-            }
-            let most = pipeline_threads();
-            let max_dxil = pipeline_cap_kb(std::env::var("UCL_PIPELINE_MAX_KB").ok().as_deref()).saturating_mul(1024);
-            Ok(Pipelines {
-                dev,
-                scope,
-                signatures: Mutex::new(signatures),
-                warm_blobs: None,
-                #[cfg(test)]
-                native_creates: AtomicUsize::new(0),
-                verified: AtomicUsize::new(0),
-                made: AtomicUsize::new(0),
-                refused: AtomicUsize::new(0),
-                device_lost: AtomicBool::new(false),
-                reused: AtomicUsize::new(0),
-                created: AtomicUsize::new(0),
-                persistence: PersistenceCounters::default(),
-                persistence_warned: AtomicBool::new(false),
-                elsewhere: AtomicUsize::new(0),
-                split_programs: AtomicUsize::new(0),
-                split_pieces: AtomicUsize::new(0),
-                indirect_programs: AtomicUsize::new(0),
-                capped: AtomicUsize::new(0),
-                capped_bytes: AtomicUsize::new(0),
-                inflight: (Mutex::new(InflightBuilds::default()), std::sync::Condvar::new()),
-                running: (Mutex::new(0), std::sync::Condvar::new()),
-                most,
-                max_dxil,
-                #[cfg(test)]
-                cache_dir: None,
-            })
+        let (dev, _vendor) = open_preparation_device(adapter)?;
+        let scope = crate::hle::d3d12x::real::preparation_driver_cache_scope(&dev);
+        let mut signatures = std::collections::HashMap::new();
+        if let Ok(rs) = recomp::pso::abi_root_signature_with(&dev, true, &[]) {
+            signatures.insert((PipelineRoot::Whole, Vec::new()), rs);
         }
+        for &sampler in crate::hle::d3d12x::real::canonical_preprime_samplers() {
+            let words: Vec<u32> = sampler.0.iter().copied().chain([sampler.1 as u32]).collect();
+            if let Ok(rs) = recomp::pso::abi_root_signature_with(&dev, true, &[sampler]) {
+                signatures.insert((PipelineRoot::Whole, words), rs);
+            }
+        }
+        let most = pipeline_threads();
+        let max_dxil = pipeline_cap_kb(std::env::var("UCL_PIPELINE_MAX_KB").ok().as_deref()).saturating_mul(1024);
+        Ok(Pipelines {
+            dev,
+            scope,
+            signatures: Mutex::new(signatures),
+            warm_blobs: None,
+            #[cfg(test)]
+            native_creates: AtomicUsize::new(0),
+            verified: AtomicUsize::new(0),
+            made: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
+            device_lost: AtomicBool::new(false),
+            reused: AtomicUsize::new(0),
+            created: AtomicUsize::new(0),
+            persistence: PersistenceCounters::default(),
+            persistence_warned: AtomicBool::new(false),
+            elsewhere: AtomicUsize::new(0),
+            split_programs: AtomicUsize::new(0),
+            split_pieces: AtomicUsize::new(0),
+            indirect_programs: AtomicUsize::new(0),
+            capped: AtomicUsize::new(0),
+            capped_bytes: AtomicUsize::new(0),
+            inflight: (Mutex::new(InflightBuilds::default()), std::sync::Condvar::new()),
+            running: (Mutex::new(0), std::sync::Condvar::new()),
+            most,
+            max_dxil,
+            #[cfg(test)]
+            cache_dir: None,
+        })
     }
 
     /// The compute pipeline of `c` (made and released). When direct translation split the program

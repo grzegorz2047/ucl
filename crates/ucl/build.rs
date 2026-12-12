@@ -19,7 +19,7 @@ use source_hash::{
 // Bump when the native builder (including the D3D12.X glue in real.rs) changes the
 // mapping from a journal recipe to driver descriptors or blob acceptance. Shader
 // translator/toolchain, driver, adapter, settings and per-file stamps are keyed separately.
-const NATIVE_PREPARATION_ABI: &[u8] = b"ucl-native-preparation-v2";
+const NATIVE_PREPARATION_ABI: &[u8] = b"ucl-native-preparation-v3";
 const LEGACY_PIPELINE_LAYOUT_ID: &str = "8aeabcb8e2578671";
 
 fn preparation_layout_id(root: &Path) -> u64 {

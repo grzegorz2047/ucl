@@ -17,7 +17,7 @@ pub(super) fn build_graphics_in_process(
     progress.total.store(buildable.len(), Ordering::Relaxed);
     progress.workers.store(1, Ordering::Relaxed);
     progress.graphics.store(true, Ordering::Relaxed);
-    let gfx_windows = windows & !recomp::HEAP_WINDOWS;
+    let gfx_windows = windows;
     struct TitleWindowsGuard(u32);
     impl Drop for TitleWindowsGuard {
         fn drop(&mut self) {

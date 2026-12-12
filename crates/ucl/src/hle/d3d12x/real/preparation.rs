@@ -5,10 +5,22 @@ use super::*;
 /// every graphics pipeline it builds on disk, whatever its size and time, and none in memory.
 pub(super) static PREPARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Probe read-only D3D12 device capability flags that influence shader translation and PSO
+/// descriptors (`OPTIONS4` native 16-bit ops, `OPTIONS` logic ops, `OPTIONS2/3/14` stream caps,
+/// `OPTIONS16` dynamic depth bias) so offline preparation produces the exact same DXIL and PSO
+/// cache keys as the live runtime device.
+pub(crate) fn probe_preparation_device_caps(device: &ID3D12Device) {
+    super::super::device_x::probe_dynamic_depth_bias(device);
+    probe_native_16bit_ops(device);
+    probe_stream_caps(device);
+    probe_logic_op(device);
+}
+
 /// A shader preparation worker's device (`shaders::graphics_worker`), made on the title's adapter:
 /// adopted as the title's is, so `prepare_graphics` takes the title's path. Raw, kept for the
 /// process.
 pub(crate) fn prepare_device(device: ID3D12Device) -> usize {
+    probe_preparation_device_caps(&device);
     PREPARING.store(true, Ordering::Relaxed);
     let raw = device.into_raw();
     unsafe {
@@ -29,6 +41,7 @@ pub(crate) struct PreparedDevice {
 
 impl PreparedDevice {
     pub(crate) fn new(device: ID3D12Device) -> Self {
+        probe_preparation_device_caps(&device);
         let prev_preparing = PREPARING.swap(true, Ordering::AcqRel);
         let raw = device.into_raw();
         unsafe {

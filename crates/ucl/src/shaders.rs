@@ -275,6 +275,9 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
             selected.get_or_insert_with(Default::default).extend(crate::hle::d3d12x::pso_async::earlier_used_keys());
         }
         // the runtime's key: heap windows with `UCL_HEAP_WINDOWS=1` (`pso::mem_windows`)
+        if !opts.pipelines {
+            let _ = open_preparation_device("auto");
+        }
         let windows = runtime_windows();
         let coverage = match ComputeCoverage::worker() {
             Ok(coverage) => coverage,

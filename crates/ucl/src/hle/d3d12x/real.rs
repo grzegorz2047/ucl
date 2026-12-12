@@ -3469,7 +3469,7 @@ mod preparation;
 use preparation::*;
 pub(crate) use preparation::{
     PreparedDevice, preparation_driver_cache_scope, preparation_driver_cache_scope_for_adapter,
-    prepare_device, prepare_graphics,
+    prepare_device, prepare_graphics, probe_preparation_device_caps,
 };
 #[cfg(test)]
 pub(crate) use preparation::{preparation_driver_identity, preparation_driver_identity_for_adapter};

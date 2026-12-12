@@ -140,16 +140,22 @@ pub(super) fn sanitize_integer_rt_blend(
 /// probed, 0 = unsupported, 1 = supported.
 static LOGIC_OP: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
+/// Cached result of `probe_native_16bit_ops` logging: -1 = not yet logged, 0/1 = last value.
+static NATIVE_16BIT_LOGGED: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
 /// Query `D3D12_FEATURE_D3D12_OPTIONS4` for native 16-bit shader op support and cache it.
 pub(super) fn probe_native_16bit_ops(dev: &ID3D12Device) {
     let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
     let ok = unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &mut o4 as *mut _ as *mut c_void, std::mem::size_of_val(&o4) as u32) }.is_ok()
         && o4.Native16BitShaderOpsSupported.as_bool();
     crate::gpu::recomp::emit::set_native_16bit_ops_supported(ok);
-    crate::xlog_info!(
-        "D3D12.X: native 16-bit shader ops (OPTIONS4): {}",
-        if ok { "supported" } else { "unsupported" }
-    );
+    let val = if ok { 1 } else { 0 };
+    if NATIVE_16BIT_LOGGED.swap(val, Ordering::AcqRel) != val {
+        crate::xlog_info!(
+            "D3D12.X: native 16-bit shader ops (OPTIONS4): {}",
+            if ok { "supported" } else { "unsupported" }
+        );
+    }
 }
 
 /// Query `D3D12_FEATURE_D3D12_OPTIONS` for output-merger logic op support and cache it.

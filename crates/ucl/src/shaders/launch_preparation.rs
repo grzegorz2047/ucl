@@ -87,8 +87,8 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
     if let Some(options) = milestone::launch_options(cutoff.as_deref(), seconds.as_deref())? {
         let inputs = title_inputs(root)?;
         if inputs.is_empty() { return Err("No shader records are available for history preparation".into()) }
-        let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
-        if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
+        let _ = open_preparation_device(&progress.adapter);
+        let windows = recomp::pso::windows_for(crate::gpu::uma::configured_runtime_windows() as u32);
         let manifest = crate::gpu::recomp::dxc::cache_dir().join("pso-manifest.txt");
         let selected = milestone::launch_selection(&manifest, &options)?;
         progress.done.store(0, Ordering::Relaxed);
@@ -230,8 +230,8 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     let inputs = title_inputs(root)?;
     let pack = root.join("shaders.rpf");
     progress.total.store(inputs.iter().map(Input::len).sum(), Ordering::Relaxed);
-    let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
-    if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
+    let _ = open_preparation_device(&progress.adapter);
+    let windows = recomp::pso::windows_for(crate::gpu::uma::configured_runtime_windows() as u32);
     let workers = prepare_workers();
     let summary = run_prepared_phases(
         strict,
