@@ -429,8 +429,11 @@ const _: () = assert!(
         == PC_RESOURCE_GET_DESC * std::mem::size_of::<usize>()
 );
 
+/// Verified `D3D12_RESOURCE_DIMENSION_BUFFER` that also carries
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` (required whenever a `D3D12_BUFFER_BARRIER`
+/// includes `D3D12_BARRIER_ACCESS_UNORDERED_ACCESS`).
 #[inline]
-pub(crate) unsafe fn is_verified_buffer_resource(res: &ID3D12Resource) -> bool {
+pub(crate) unsafe fn is_verified_uav_buffer_resource(res: &ID3D12Resource) -> bool {
     let raw = res.as_raw();
     if raw.is_null() {
         return false;
@@ -439,7 +442,41 @@ pub(crate) unsafe fn is_verified_buffer_resource(res: &ID3D12Resource) -> bool {
     if vt.is_null() || *vt.add(PC_RESOURCE_GET_DESC) == 0 {
         return false;
     }
-    res.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+    let d = res.GetDesc();
+    d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && (d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0
+}
+
+/// Readability-safe check that a raw COM pointer `raw` points to a readable
+/// `D3D12_RESOURCE_DIMENSION_BUFFER` with a non-null `GetDesc` vtable slot (safe on synthetic
+/// test addresses or raw resource pointers read from console `#146` barrier structs).
+#[inline]
+pub(crate) unsafe fn is_readable_verified_buffer_raw(raw: usize) -> bool {
+    if raw == 0 || !crate::gpu::shader::readable(raw, std::mem::size_of::<usize>()) {
+        return false;
+    }
+    let vt = *(raw as *const *const usize);
+    let vt_bytes = (PC_RESOURCE_GET_DESC + 1) * std::mem::size_of::<usize>();
+    if vt.is_null() || !crate::gpu::shader::readable(vt as usize, vt_bytes) {
+        return false;
+    }
+    if *vt.add(PC_RESOURCE_GET_DESC) == 0 {
+        return false;
+    }
+    let p = raw as *mut c_void;
+    ID3D12Resource::from_raw_borrowed(&p)
+        .is_some_and(|r| r.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+}
+
+/// Readability-safe check that `raw` points to a readable `ALLOW_UNORDERED_ACCESS` buffer.
+#[inline]
+pub(crate) unsafe fn is_readable_verified_uav_buffer_raw(raw: usize) -> bool {
+    if !is_readable_verified_buffer_raw(raw) {
+        return false;
+    }
+    let p = raw as *mut c_void;
+    ID3D12Resource::from_raw_borrowed(&p)
+        .is_some_and(|r| (r.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0)
 }
 
 /// Exact `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` after Pass 1
@@ -509,20 +546,63 @@ pub(crate) const fn two_pass_records_halves_barrier(direct: bool) -> BufferBarri
     }
 }
 
-/// Full queue-legal scoped buffer barrier parameters for a verified `COMMON` buffer (including
-/// shared UMA window buffers passed through `probe_scaled_args_barriers` or general two-pass
-/// `emit_uav_barrier(Some(buf))`): `SYNC_ALL / ACCESS_COMMON` on BOTH sides covers 100% of legal
-/// buffer accesses for the active command list type (UAV, SRV, CBV, VB, IB, INDIRECT_ARGUMENT,
-/// COPY_SOURCE, COPY_DEST, PREDICATION, RT/BVH AS) without RAW/WAR gaps, while remaining strictly
-/// scoped to that single buffer (`pResource`) rather than flushing unrelated textures/RTs/DSVs.
+/// Full queue-legal scoped buffer barrier parameters for a verified `COMMON` UAV buffer
+/// (including shared UMA window buffers passed through `#146`, `#26`, `probe_scaled_args_barriers`,
+/// `indirect_guard`, or general two-pass `emit_uav_barrier(Some(buf))`): uses **explicit**
+/// non-zero queue-legal buffer sync and access bitmasks (covering UAV, SRV, CBV, VB/IB on
+/// `DIRECT`, `INDIRECT_ARGUMENT`, `COPY_DEST`, `COPY_SOURCE`, `PREDICATION`, and
+/// `EMIT_RT_POSTBUILD` without `RAYTRACING_ACCELERATION_STRUCTURE_READ/WRITE`, which D3D12
+/// forbids on non-AS `D3D12_BUFFER_BARRIER` resources).
+///
+/// Deliberately avoids `D3D12_BARRIER_ACCESS_COMMON` (`0`) in `D3D12_BUFFER_BARRIER`: live
+/// NVIDIA RTX 3060 + Agility SDK 1.621.0 testing proved `D3D12_BUFFER_BARRIER(SYNC_ALL, SYNC_ALL,
+/// ACCESS_COMMON, ACCESS_COMMON)` can fail to flush compute UAV writes before `CopyBufferRegion`
+/// (`COPY_SOURCE`) while emitting zero Debug Layer diagnostics.
 #[inline]
-pub(crate) const fn two_pass_uav_buffer_params(_direct: bool) -> BufferBarrierParams {
-    (
-        D3D12_BARRIER_SYNC_ALL,
-        D3D12_BARRIER_SYNC_ALL,
-        D3D12_BARRIER_ACCESS_COMMON,
-        D3D12_BARRIER_ACCESS_COMMON,
-    )
+pub(crate) const fn two_pass_uav_buffer_params(direct: bool) -> BufferBarrierParams {
+    if direct {
+        const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+                | D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_PREDICATION.0,
+        );
+        const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+                | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                | D3D12_BARRIER_ACCESS_PREDICATION.0,
+        );
+        (SYNC, SYNC, ACCESS, ACCESS)
+    } else {
+        const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                | D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_PREDICATION.0,
+        );
+        const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                | D3D12_BARRIER_ACCESS_PREDICATION.0,
+        );
+        (SYNC, SYNC, ACCESS, ACCESS)
+    }
 }
 
 /// Map a UCL-private two-pass argument-scratch buffer state transition (`before -> after`) to
@@ -660,12 +740,13 @@ pub(crate) const fn split_chain_trailing_barrier(direct: bool) -> D3D12_GLOBAL_B
 }
 
 /// Leading barrier before the indirect slicer / indirect guard / clamp compute dispatch reads
-/// prior UAV, ClearUAV, or copy writes from UMA windows or title buffers.
+/// prior UAV, ClearUAV, postbuild-info, or copy writes from UMA windows or title buffers.
 #[inline]
 pub(crate) const fn pre_compute_helper_global_barrier() -> D3D12_GLOBAL_BARRIER {
     D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
                 | D3D12_BARRIER_SYNC_COPY.0,
         ),
@@ -970,6 +1051,68 @@ const ACCESS_COMPUTE_LEGAL: u32 = (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
     | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0) as u32;
 
 const ACCESS_KNOWN_PC: u32 = ACCESS_DIRECT_ONLY | ACCESS_COMPUTE_LEGAL;
+
+/// Sync bits a `#146` `D3D12_BARRIER_TYPE_BUFFER` entry may carry while remaining strictly
+/// eligible for scoped UMA-window `D3D12_BUFFER_BARRIER(SYNC_ALL / ACCESS_COMMON)` emission (and
+/// strictly covered by `slot146_fallback_global_barrier` if a sibling barrier escalates to
+/// global). Restricts scoped `#146` buffer emission to pure shader + VB/IB scopes (which all
+/// access the UMA window resource directly on PC); excludes `SYNC_ALL`, `SYNC_DRAW`, `SYNC_COPY`,
+/// `SYNC_CLEAR_UNORDERED_ACCESS_VIEW`, `SYNC_EXECUTE_INDIRECT`, `SYNC_PREDICATION`, `SYNC_SPLIT`,
+/// RT/BVH builds, RT/DSV/Resolve, and unknown bits so any operation touching the console buffer
+/// handle directly fails closed cleanly to `D3D12_GLOBAL_BARRIER`.
+const SCOPED_SLOT146_BUF_SYNC_DIRECT: u32 = (D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+    | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+    | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+    | D3D12_BARRIER_SYNC_RAYTRACING.0
+    | D3D12_BARRIER_SYNC_ALL_SHADING.0
+    | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
+    | D3D12_BARRIER_SYNC_INDEX_INPUT.0) as u32;
+
+const SCOPED_SLOT146_BUF_SYNC_COMPUTE: u32 = SCOPED_SLOT146_BUF_SYNC_DIRECT & SYNC_COMPUTE_LEGAL;
+
+/// Access bits allowed on a scoped `#146` `D3D12_BARRIER_TYPE_BUFFER` entry (pure shader + VB/IB
+/// UMA accesses; excludes `ACCESS_COMMON`, `COPY_*`, `INDIRECT_ARGUMENT`, `PREDICATION`,
+/// `RT_AS_*`, `STREAM_OUTPUT`, RT/DSV/Resolve, and unknown bits).
+const SCOPED_SLOT146_BUF_ACCESS_DIRECT: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0) as u32;
+
+const SCOPED_SLOT146_BUF_ACCESS_COMPUTE: u32 =
+    SCOPED_SLOT146_BUF_ACCESS_DIRECT & ACCESS_COMPUTE_LEGAL;
+
+/// True iff a console `#146` `D3D12_BARRIER_TYPE_BUFFER` entry's sync/access scopes are eligible
+/// for scoped UMA-window `D3D12_BUFFER_BARRIER(SYNC_ALL / ACCESS_COMMON)` emission (pure shader
+/// and VB/IB scopes; zero `COPY`, `CLEAR_UAV`, `EXECUTE_INDIRECT`, `PREDICATION`, `COMMON`,
+/// `SYNC_ALL`, `SYNC_SPLIT`, `RT_AS`, `STREAM_OUTPUT`, direct-only bits on compute, or unknown
+/// bits).
+#[inline]
+pub(in crate::hle::d3d12x) const fn slot146_buffer_scopes_allow_scoped(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    direct: bool,
+) -> bool {
+    let sync_ok = if direct {
+        SCOPED_SLOT146_BUF_SYNC_DIRECT
+    } else {
+        SCOPED_SLOT146_BUF_SYNC_COMPUTE
+    };
+    let access_ok = if direct {
+        SCOPED_SLOT146_BUF_ACCESS_DIRECT
+    } else {
+        SCOPED_SLOT146_BUF_ACCESS_COMPUTE
+    };
+    let sb_ok = sync_before != 0 && (sync_before & !sync_ok) == 0;
+    let sa_ok = sync_after != 0 && (sync_after & !sync_ok) == 0;
+    let ab_ok = access_before == ACCESS_NO_ACCESS_BITS
+        || (access_before != ACCESS_COMMON_BITS && (access_before & !access_ok) == 0);
+    let aa_ok = access_after == ACCESS_NO_ACCESS_BITS
+        || (access_after != ACCESS_COMMON_BITS && (access_after & !access_ok) == 0);
+    sb_ok && sa_ok && ab_ok && aa_ok
+}
 
 /// Accumulator for translating console `#146` `GLOBAL` and `BUFFER` barrier groups into a single
 /// conservative PC `D3D12_GLOBAL_BARRIER`.

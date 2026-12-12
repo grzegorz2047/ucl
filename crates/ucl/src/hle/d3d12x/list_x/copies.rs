@@ -11,6 +11,79 @@ unsafe fn emit_uav_barrier_pc(this: *mut c_void, origin: super::super::barrier_s
     b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
     pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)>(this, PC_RESOURCE_BARRIER)(this, 1, &b);
     super::super::bind::clear_uav_dirty(this);
+    clear_pending_direct_console_buf_write(this);
+}
+
+/// Legacy `#26` buffer transition states whose producer and consumer both access UCL's UMA window
+/// resource directly on PC (shader UAV/SRV/CBV + VB/IB via `gpu_va`). Excludes `COMMON (0)`,
+/// `COPY_DEST`, `COPY_SOURCE`, `INDIRECT_ARGUMENT`, `PREDICATION`, `STREAM_OUTPUT`, and RT/BVH
+/// acceleration-structure states so any transition touching the console buffer handle directly
+/// fails closed cleanly to `D3D12_GLOBAL_BARRIER`.
+const PURE_UMA_BUFFER_STATES: u32 = 0x1 | 0x2 | UNORDERED_ACCESS | 0x40 | 0x80;
+
+/// Fast-path count + per-list set of command lists with an unflushed direct PC write
+/// (`CopyBufferRegion`, `CopyResource`, buffer-target `CopyTextureRegion`, or
+/// `ClearUnorderedAccessView*`) targeting a UMA console buffer handle. When non-empty for `this`,
+/// `#146` and `#26` fail closed to `D3D12_GLOBAL_BARRIER` so the direct write on `console_buf`
+/// and subsequent shader reads on `UMA_BUFFER[k]` are ordered atomically; zero lock overhead
+/// whenever no direct console-buffer write is pending.
+static PENDING_DIRECT_BUF_WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING_DIRECT_BUF_WRITE_LISTS: std::sync::OnceLock<Mutex<HashSet<usize>>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn note_pending_direct_console_buf_write(list: *mut c_void, res: usize) {
+    if res == 0 || real::console_buffer(res).is_none() {
+        return;
+    }
+    let set = PENDING_DIRECT_BUF_WRITE_LISTS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut g = set.lock().unwrap();
+    if g.insert(list as usize) {
+        PENDING_DIRECT_BUF_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn clear_pending_direct_console_buf_write(list: *mut c_void) {
+    if PENDING_DIRECT_BUF_WRITE_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some(set) = PENDING_DIRECT_BUF_WRITE_LISTS.get() {
+        let mut g = set.lock().unwrap();
+        if g.remove(&(list as usize)) {
+            PENDING_DIRECT_BUF_WRITE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn has_pending_direct_console_buf_write(list: *mut c_void) -> bool {
+    if PENDING_DIRECT_BUF_WRITE_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    if !super::super::bind::is_uav_dirty(list) {
+        clear_pending_direct_console_buf_write(list);
+        return false;
+    }
+    PENDING_DIRECT_BUF_WRITE_LISTS
+        .get()
+        .is_some_and(|set| set.lock().unwrap().contains(&(list as usize)))
+}
+
+#[inline]
+fn global_barrier_flushes_direct_buf_writes(gb: &D3D12_GLOBAL_BARRIER) -> bool {
+    if enhanced_barriers::is_full_global_sync(gb) {
+        return true;
+    }
+    let sb = gb.SyncBefore.0 as u32;
+    let ab = gb.AccessBefore.0 as u32;
+    let sync_ok = (sb & D3D12_BARRIER_SYNC_ALL.0 as u32) != 0
+        || ((sb & D3D12_BARRIER_SYNC_COPY.0 as u32) != 0
+            && (sb & D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32) != 0);
+    let access_ok = gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
+        || ((ab & D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32) != 0
+            && (ab & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32) != 0);
+    sync_ok && access_ok
 }
 
 #[inline]
@@ -24,6 +97,219 @@ fn fallback_global_for_list_type(ty: D3D12_COMMAND_LIST_TYPE) -> Option<D3D12_GL
     } else {
         None
     }
+}
+
+/// Choose the fallback `D3D12_GLOBAL_BARRIER` during `resource_barrier_x_inner` reconciliation:
+/// preserves `copy_queue_global_barrier()` on `COPY` lists and escalates to full
+/// `SYNC_ALL / ACCESS_COMMON` whenever `force_full_sync` is required (e.g., castable `Skip`/
+/// `Emit`/`EmitMany` needing a non-UAV/non-SRV flush, collapsed castable aliasing, or empty
+/// fail-closed `#146` skip under `UCL_SCOPED_BARRIERS=1` where `enhanced_slot146_global` started
+/// as `None`).
+#[inline]
+fn fallback_global_for_reconcile(
+    ty: D3D12_COMMAND_LIST_TYPE,
+    force_full_sync: bool,
+) -> Option<D3D12_GLOBAL_BARRIER> {
+    if ty == D3D12_COMMAND_LIST_TYPE_COPY {
+        return Some(enhanced_barriers::copy_queue_global_barrier());
+    }
+    if force_full_sync
+        && (ty == D3D12_COMMAND_LIST_TYPE_DIRECT || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    {
+        return Some(D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        });
+    }
+    fallback_global_for_list_type(ty)
+}
+
+/// Maximum deduplicated UMA-window `D3D12_BUFFER_BARRIER`s (or active `#146` buffer barrier
+/// entries) emitted per `#146` / `#26` call before failing closed to `D3D12_GLOBAL_BARRIER`.
+const SCOPED_ENHANCED_BUF_CAP: usize = 8;
+
+/// Scoped buffer barrier plan for `#146` / `#26` under `UCL_SCOPED_BARRIERS=1` +
+/// `UCL_ENHANCED_BARRIERS=1`: deduplicated `COMMON`-initial UMA window buffers emitted via
+/// `D3D12_BUFFER_BARRIER(SYNC_ALL / ACCESS_COMMON)`. Console buffer handles are NEVER mixed
+/// into `D3D12_BUFFER_BARRIER` (on `#146`, pure shader/VB/IB accesses hit the UMA window
+/// directly; on `#26`, any legacy `UAV(c)` / `Transition(c)` stays in-place in `out`).
+struct ScopedBufferPlan {
+    uma_windows: super::super::barrier_groups::SmallBuf<usize, SCOPED_ENHANCED_BUF_CAP>,
+}
+
+impl ScopedBufferPlan {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            uma_windows: super::super::barrier_groups::SmallBuf::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.uma_windows.is_empty()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.uma_windows = super::super::barrier_groups::SmallBuf::new();
+    }
+
+    #[inline]
+    fn try_push(&mut self, win_raw: usize) -> bool {
+        if !self.uma_windows.contains(&win_raw) {
+            if self.uma_windows.len() >= SCOPED_ENHANCED_BUF_CAP {
+                return false;
+            }
+            self.uma_windows.push(win_raw);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SCOPED_UMA_WINDOW: std::cell::RefCell<Option<Box<dyn Fn(usize, usize) -> Option<usize>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct ScopedUmaWindowGuard(Option<Box<dyn Fn(usize, usize) -> Option<usize>>>);
+
+#[cfg(test)]
+impl Drop for ScopedUmaWindowGuard {
+    fn drop(&mut self) {
+        TEST_SCOPED_UMA_WINDOW.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_scoped_uma_window_for_test(
+    f: impl Fn(usize, usize) -> Option<usize> + 'static,
+) -> ScopedUmaWindowGuard {
+    let prev = TEST_SCOPED_UMA_WINDOW.with(|c| c.borrow_mut().replace(Box::new(f)));
+    ScopedUmaWindowGuard(prev)
+}
+
+#[inline]
+fn lookup_scoped_uma_window(va: usize, len: usize) -> Option<usize> {
+    #[cfg(test)]
+    if let Some(win) = TEST_SCOPED_UMA_WINDOW.with(|c| c.borrow().as_ref().and_then(|f| f(va, len))) {
+        return Some(win);
+    }
+    real::uma_window_buffer_gpu(va, len).map(|(w, _)| w)
+}
+
+/// Resolve a console buffer handle `res` to `(uma_window_raw, res_has_uav)` ONLY when:
+/// - `res` is a live UMA console buffer (`real::console_buffer(res) == Some((va, len))`),
+/// - `[va, va + len)` lies completely inside ONE verified non-console `COMMON` UMA window buffer,
+/// - ZERO placed VRAM resources overlap `[va, va + len)`, and
+/// - ZERO other live or pending-`late_release` console buffers overlap `[va, va + len)`.
+///
+/// Fails closed (`None`) on NULL, non-UMA/unknown/unreadable handles, placement/console aliasing,
+/// lock contention, or non-buffer resources so callers emit `D3D12_GLOBAL_BARRIER`.
+unsafe fn resolve_scoped_uma_buffer_target(res: usize) -> Option<(usize, bool)> {
+    if res == 0 {
+        return None;
+    }
+    let (va, len) = real::console_buffer(res)?;
+    if len == 0 {
+        return None;
+    }
+    let win_raw = lookup_scoped_uma_window(va, len)?;
+    if win_raw == 0 || real::console_buffer(win_raw).is_some() {
+        return None;
+    }
+    if !enhanced_barriers::is_readable_verified_uav_buffer_raw(win_raw) {
+        return None;
+    }
+    if super::super::placements::try_any_placement_overlaps_va(va, len).unwrap_or(true) {
+        return None;
+    }
+    if real::try_any_other_console_buffer_overlaps_va(va, len, res).unwrap_or(true) {
+        return None;
+    }
+    if !enhanced_barriers::is_readable_verified_buffer_raw(res) {
+        return None;
+    }
+    let p = res as *mut c_void;
+    let has_uav = ID3D12Resource::from_raw_borrowed(&p)
+        .is_some_and(|r| (r.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0);
+    Some((win_raw, has_uav))
+}
+
+/// Attempt to plan scoped UMA-window `D3D12_BUFFER_BARRIER`s for `#146 Barrier(n, barriers)`
+/// under `UCL_SCOPED_BARRIERS=1` + `UCL_ENHANCED_BARRIERS=1`.
+///
+/// Succeeds (`Some(plan)`) ONLY when:
+/// - `groups` is readable with ZERO `GLOBAL` groups and ZERO unknown group types,
+/// - there are `1..=SCOPED_ENHANCED_BUF_CAP` active `BUFFER` barriers needing synchronization,
+/// - EVERY active `BUFFER` barrier has non-null `pResource`, clean non-COPY/non-COMMON/non-RT_AS
+///   scopes (`slot146_buffer_scopes_allow_scoped`), and resolves cleanly via
+///   [`resolve_scoped_uma_buffer_target`].
+/// Otherwise returns `None` so `uav_barrier_x` fails closed cleanly to `D3D12_GLOBAL_BARRIER`.
+unsafe fn try_plan_slot146_scoped_buffers(
+    n: u32,
+    barriers: *const c_void,
+    direct: bool,
+) -> Option<ScopedBufferPlan> {
+    if n == 0 || barriers.is_null() {
+        return None;
+    }
+    let count = (n as usize).min(256);
+    let grp_bytes = count.checked_mul(std::mem::size_of::<D3D12_BARRIER_GROUP>())?;
+    if (barriers as usize) % std::mem::align_of::<D3D12_BARRIER_GROUP>() != 0
+        || !crate::gpu::shader::readable(barriers as usize, grp_bytes)
+    {
+        return None;
+    }
+    let mut plan = ScopedBufferPlan::new();
+    let mut active_bufs = 0usize;
+    for grp in std::slice::from_raw_parts(barriers as *const D3D12_BARRIER_GROUP, count) {
+        let nb = (grp.NumBarriers as usize).min(4096);
+        if nb == 0 {
+            continue;
+        }
+        match grp.Type {
+            D3D12_BARRIER_TYPE_TEXTURE => {}
+            D3D12_BARRIER_TYPE_BUFFER => {
+                let p = grp.Anonymous.pBufferBarriers;
+                let bb_bytes = nb.checked_mul(std::mem::size_of::<D3D12_BUFFER_BARRIER>())?;
+                if p.is_null()
+                    || (p as usize) % std::mem::align_of::<D3D12_BUFFER_BARRIER>() != 0
+                    || !crate::gpu::shader::readable(p as usize, bb_bytes)
+                {
+                    return None;
+                }
+                for bb in std::slice::from_raw_parts(p, nb) {
+                    let sb = bb.SyncBefore.0 as u32;
+                    let sa = bb.SyncAfter.0 as u32;
+                    let ab = bb.AccessBefore.0 as u32;
+                    let aa = bb.AccessAfter.0 as u32;
+                    if !super::super::barrier_groups::group_sync_access_needs_uav(sb, sa, ab, aa) {
+                        continue;
+                    }
+                    active_bufs += 1;
+                    if active_bufs > SCOPED_ENHANCED_BUF_CAP {
+                        return None;
+                    }
+                    if !enhanced_barriers::slot146_buffer_scopes_allow_scoped(sb, sa, ab, aa, direct)
+                    {
+                        return None;
+                    }
+                    let r: usize = transmute_copy(&bb.pResource);
+                    let (win_raw, _) = resolve_scoped_uma_buffer_target(r)?;
+                    if !plan.try_push(win_raw) {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!plan.is_empty()).then_some(plan)
 }
 
 unsafe fn emit_slot146_global_or_legacy(
@@ -45,6 +331,9 @@ unsafe fn emit_slot146_global_or_legacy(
         if enhanced_barriers::emit_global_barrier(this, gb) {
             if enhanced_barriers::is_full_global_sync(&gb) {
                 super::super::bind::clear_uav_dirty(this);
+            }
+            if global_barrier_flushes_direct_buf_writes(&gb) {
+                clear_pending_direct_console_buf_write(this);
             }
             return;
         }
@@ -165,6 +454,8 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
                     false,
                     plan.has_undefined_or_uav_texture,
                     Some(gb),
+                    ScopedBufferPlan::new(),
+                    None,
                 );
                 return;
             }
@@ -174,7 +465,16 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
                 emit_uav_barrier_pc(this, super::super::barrier_stats::UavNullOrigin::Slot146);
             }
             if !plan.transitions.is_empty() {
-                let _ = resource_barrier_x_inner(this, plan.transitions.len() as u32, plan.transitions.as_ptr(), false, false, None);
+                let _ = resource_barrier_x_inner(
+                    this,
+                    plan.transitions.len() as u32,
+                    plan.transitions.as_ptr(),
+                    false,
+                    false,
+                    None,
+                    ScopedBufferPlan::new(),
+                    None,
+                );
             }
             return;
         }
@@ -199,6 +499,8 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
                     true,
                     plan.has_undefined_or_uav_texture,
                     Some(gb),
+                    ScopedBufferPlan::new(),
+                    None,
                 );
                 return;
             }
@@ -213,7 +515,16 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
             for &b in plan.transitions.as_slice() {
                 combined.push(b);
             }
-            let _ = resource_barrier_x_inner(this, combined.len() as u32, combined.as_ptr(), true, false, None);
+            let _ = resource_barrier_x_inner(
+                this,
+                combined.len() as u32,
+                combined.as_ptr(),
+                true,
+                false,
+                None,
+                ScopedBufferPlan::new(),
+                None,
+            );
             return;
         }
         super::super::barrier_stats::ScopedBarriersMode::Full => {}
@@ -222,7 +533,22 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
     for &b in plan.transitions.as_slice() {
         combined.push(b);
     }
+    let mut scoped_bufs = ScopedBufferPlan::new();
+    let mut slot146_fallback_gb = None;
     let mut need_global = plan.need_global_uav || plan.had_unemitted_undefined_or_uav;
+    if plan.need_global_uav
+        && !plan.had_unemitted_undefined_or_uav
+        && use_enhanced
+        && !is_copy
+        && !elide_clean
+        && !has_pending_direct_console_buf_write(this)
+    {
+        if let Some(buf_plan) = try_plan_slot146_scoped_buffers(n, barriers, direct) {
+            scoped_bufs = buf_plan;
+            slot146_fallback_gb = Some(plan_global());
+            need_global = false;
+        }
+    }
     let mut scoped_targets: super::super::barrier_groups::SmallBuf<usize, { super::super::barrier_groups::INLINE_PLAN_ITEMS }> =
         super::super::barrier_groups::SmallBuf::new();
     for &r in plan.scoped_uav.as_slice() {
@@ -235,11 +561,13 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
             }
         } else {
             need_global = true;
+            scoped_bufs.clear();
             super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
         }
     }
     let mut enhanced_slot146 = None;
     if need_global {
+        scoped_bufs.clear();
         let gb = plan_global();
         if combined.is_empty() {
             if elide_clean {
@@ -262,7 +590,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
             combined.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);
         }
     }
-    let emitted_any = !combined.is_empty() || enhanced_slot146.is_some();
+    let emitted_any = !combined.is_empty() || enhanced_slot146.is_some() || !scoped_bufs.is_empty();
     let fell_back_to_global = if emitted_any {
         resource_barrier_x_inner(
             this,
@@ -271,6 +599,8 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
             true,
             plan.has_undefined_or_uav_texture,
             enhanced_slot146,
+            scoped_bufs,
+            slot146_fallback_gb,
         )
     } else {
         false
@@ -534,9 +864,10 @@ pub(super) fn widen_enhanced_slot146_after_reconcile(
 /// PC ones – state bits the PC does not know are dropped (logged: the console's own), a
 /// transition left with nothing to do goes, aliasing barriers name placed textures
 pub(in crate::hle::d3d12x) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u32, barriers: *const [u32; 8]) {
-    let _ = resource_barrier_x_inner(this, n, barriers, false, false, None);
+    let _ = resource_barrier_x_inner(this, n, barriers, false, false, None, ScopedBufferPlan::new(), None);
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn resource_barrier_x_inner(
     this: *mut c_void,
     n: u32,
@@ -544,12 +875,14 @@ unsafe fn resource_barrier_x_inner(
     from_enhanced: bool,
     fail_closed_on_skip: bool,
     mut enhanced_slot146_global: Option<D3D12_GLOBAL_BARRIER>,
+    mut scoped_bufs: ScopedBufferPlan,
+    slot146_fallback_global: Option<D3D12_GLOBAL_BARRIER>,
 ) -> bool {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Barrier);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBarrier);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     static N: AtomicU64 = AtomicU64::new(0);
-    if (barriers.is_null() || n == 0) && enhanced_slot146_global.is_none() {
+    if (barriers.is_null() || n == 0) && enhanced_slot146_global.is_none() && scoped_bufs.is_empty() {
         return false;
     }
     let scoped = super::super::barrier_stats::scoped_barriers_enabled();
@@ -686,6 +1019,26 @@ unsafe fn resource_barrier_x_inner(
                         continue;
                     }
                     super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                } else if use_enhanced
+                    && !can_elide_clean
+                    && !has_pending_direct_console_buf_write(this)
+                {
+                    let list_ty = *list_ty_cached.get_or_insert_with(|| {
+                        tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                    });
+                    if list_ty != D3D12_COMMAND_LIST_TYPE_COPY {
+                        if let Some((win_raw, has_uav)) = resolve_scoped_uma_buffer_target(r) {
+                            if scoped_bufs.try_push(win_raw) {
+                                scoped_uav_trans_elided = true;
+                                if has_uav {
+                                    // Preserve `UAV(console_buf)` in-place in `out` so relative
+                                    // ordering with any sibling `Transition(console_buf)` is exact.
+                                    out.push(b);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
             b[2..4].fill(0);
@@ -872,6 +1225,30 @@ unsafe fn resource_barrier_x_inner(
                             uav_transition = true;
                             super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
                         }
+                    } else if scoped
+                        && use_enhanced
+                        && !can_elide_clean
+                        && !has_pending_direct_console_buf_write(this)
+                        && b[5] != 0
+                        && b[6] != 0
+                        && ((b[5] | b[6]) & !PURE_UMA_BUFFER_STATES) == 0
+                    {
+                        let list_ty = *list_ty_cached.get_or_insert_with(|| {
+                            tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                        });
+                        if list_ty != D3D12_COMMAND_LIST_TYPE_COPY {
+                            if let Some((win_raw, _)) = resolve_scoped_uma_buffer_target(orig_res) {
+                                if scoped_bufs.try_push(win_raw) {
+                                    scoped_uav_trans_elided = true;
+                                } else {
+                                    uav_transition = true;
+                                }
+                            } else {
+                                uav_transition = true;
+                            }
+                        } else {
+                            uav_transition = true;
+                        }
                     } else {
                         uav_transition = true;
                         if !scoped && (from_enhanced || super::super::real::console_buffer(orig_res).is_none()) {
@@ -928,7 +1305,7 @@ unsafe fn resource_barrier_x_inner(
     ) {
         super::super::barrier_stats::note_uav_null_elided_scoped(1);
     }
-    let fell_back_to_global = uav_transition && !any_uav;
+    let mut fell_back_to_global = uav_transition && !any_uav;
     if fell_back_to_global {
         let origin = if from_enhanced {
             super::super::barrier_stats::UavNullOrigin::Slot146
@@ -941,7 +1318,25 @@ unsafe fn resource_barrier_x_inner(
             let ty = *list_ty_cached.get_or_insert_with(|| {
                 tracked_list_type(this).unwrap_or_else(|| list_type(this))
             });
-            if let Some(gb) = use_enhanced.then(|| fallback_global_for_list_type(ty)).flatten() {
+            let force_full = castable_force_full_sync || empty_fail_closed;
+            let gb_opt = if use_enhanced {
+                if let Some(fb) = slot146_fallback_global {
+                    if ty == D3D12_COMMAND_LIST_TYPE_COPY {
+                        Some(enhanced_barriers::copy_queue_global_barrier())
+                    } else {
+                        Some(widen_enhanced_slot146_after_reconcile(
+                            fb,
+                            force_full,
+                            ty == D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ))
+                    }
+                } else {
+                    fallback_global_for_reconcile(ty, force_full)
+                }
+            } else {
+                None
+            };
+            if let Some(gb) = gb_opt {
                 emit_enhanced_global = Some((gb, origin));
             } else if ty != D3D12_COMMAND_LIST_TYPE_COPY {
                 out.push([2, 0, 0, 0, 0, 0, 0, 0]);
@@ -957,6 +1352,7 @@ unsafe fn resource_barrier_x_inner(
             let ty = *list_ty_cached.get_or_insert_with(|| {
                 tracked_list_type(this).unwrap_or_else(|| list_type(this))
             });
+            let force_full = castable_force_full_sync || empty_fail_closed;
             if let Some(gb) = enhanced_slot146_global {
                 let gb = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
                     enhanced_barriers::copy_queue_global_barrier()
@@ -964,7 +1360,24 @@ unsafe fn resource_barrier_x_inner(
                     gb
                 };
                 emit_enhanced_global = Some((gb, origin));
-            } else if let Some(gb) = use_enhanced.then(|| fallback_global_for_list_type(ty)).flatten() {
+            } else if let Some(gb) = use_enhanced
+                .then(|| {
+                    if let Some(fb) = slot146_fallback_global {
+                        if ty == D3D12_COMMAND_LIST_TYPE_COPY {
+                            Some(enhanced_barriers::copy_queue_global_barrier())
+                        } else {
+                            Some(widen_enhanced_slot146_after_reconcile(
+                                fb,
+                                force_full,
+                                ty == D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            ))
+                        }
+                    } else {
+                        fallback_global_for_reconcile(ty, force_full)
+                    }
+                })
+                .flatten()
+            {
                 emit_enhanced_global = Some((gb, origin));
             } else if ty != D3D12_COMMAND_LIST_TYPE_COPY {
                 out.push([2, 0, 0, 0, 0, 0, 0, 0]);
@@ -973,6 +1386,10 @@ unsafe fn resource_barrier_x_inner(
         } else {
             super::super::barrier_stats::note_uav_null_elided_clean(1);
         }
+    }
+    if any_uav || fell_back_to_global || emit_enhanced_global.is_some() {
+        // A global barrier (or clean elision thereof) subsumes any tentative scoped buffer barriers.
+        scoped_bufs.clear();
     }
     let mut depth_in_step: Option<Vec<u64>> = None;
     if castable.is_some() || need_depth_plan {
@@ -1091,10 +1508,53 @@ unsafe fn resource_barrier_x_inner(
             if enhanced_barriers::is_full_global_sync(&gb) {
                 super::super::bind::clear_uav_dirty(this);
             }
+            if global_barrier_flushes_direct_buf_writes(&gb) {
+                clear_pending_direct_console_buf_write(this);
+            }
         } else {
             let ty = *list_ty_cached.get_or_insert_with(|| {
                 tracked_list_type(this).unwrap_or_else(|| list_type(this))
             });
+            if ty != D3D12_COMMAND_LIST_TYPE_COPY {
+                out.push([2, 0, 0, 0, 0, 0, 0, 0]);
+                super::super::barrier_stats::note_uav_null(origin);
+            }
+        }
+    } else if !scoped_bufs.is_empty() {
+        let ty = *list_ty_cached.get_or_insert_with(|| {
+            tracked_list_type(this).unwrap_or_else(|| list_type(this))
+        });
+        let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let params = enhanced_barriers::two_pass_uav_buffer_params(direct);
+        let mut held_wins: Vec<ID3D12Resource> = Vec::with_capacity(scoped_bufs.uma_windows.len());
+        let mut all_borrowed = true;
+        for &win_raw in scoped_bufs.uma_windows.as_slice() {
+            let p = win_raw as *mut c_void;
+            if let Some(res) = ID3D12Resource::from_raw_borrowed(&p).cloned() {
+                held_wins.push(res);
+            } else {
+                all_borrowed = false;
+                break;
+            }
+        }
+        let emitted_bufs = if all_borrowed && !held_wins.is_empty() {
+            let specs: Vec<(&ID3D12Resource, enhanced_barriers::BufferBarrierParams)> =
+                held_wins.iter().map(|r| (r, params)).collect();
+            enhanced_barriers::emit_buffer_barriers(this, &specs)
+        } else {
+            false
+        };
+        if emitted_bufs {
+            super::super::barrier_stats::note_uav_scoped_title(held_wins.len() as u64);
+        } else {
+            // Fail closed if `ID3D12GraphicsCommandList7::Barrier` declined emission or a UMA window
+            // borrow failed: emit global sync so UMA window visibility is never dropped.
+            fell_back_to_global = true;
+            let origin = if from_enhanced {
+                super::super::barrier_stats::UavNullOrigin::Slot146
+            } else {
+                super::super::barrier_stats::UavNullOrigin::LegacyUav
+            };
             if ty != D3D12_COMMAND_LIST_TYPE_COPY {
                 out.push([2, 0, 0, 0, 0, 0, 0, 0]);
                 super::super::barrier_stats::note_uav_null(origin);
@@ -1157,6 +1617,7 @@ unsafe fn resource_barrier_x_inner(
         pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(this, PC_RESOURCE_BARRIER)(this, out.len() as u32, out.as_ptr());
         if emitted_global_uav {
             super::super::bind::clear_uav_dirty(this);
+            clear_pending_direct_console_buf_write(this);
         }
     }
     if let Some(p) = &plane_copies {
@@ -1540,6 +2001,7 @@ unsafe fn copy_buffer_region_inner(this: *mut c_void, dst: usize, dst_off: u64, 
         }
     }
     note_copy_into(this as usize, dst, dst_off, n);
+    note_pending_direct_console_buf_write(this, dst);
     super::super::bind::mark_uav_dirty(this);
     pc::<unsafe extern "system" fn(*mut c_void, usize, u64, usize, u64, u64)>(this, PC_COPY_BUFFER_REGION)(this, dst, dst_off + real::buffer_delta(dst), src, src_off + real::buffer_delta(src), n)
 }
@@ -1983,7 +2445,9 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this:
         // (the rows of the footprint: at most what the copy writes)
         let f = &l.Anonymous.PlacedFootprint;
         let n = f.Footprint.RowPitch as u64 * f.Footprint.Height.max(1) as u64 * f.Footprint.Depth.max(1) as u64;
-        note_copy_into(this as usize, transmute_copy::<_, usize>(&l.pResource), f.Offset, n);
+        let dst_raw: usize = transmute_copy(&l.pResource);
+        note_copy_into(this as usize, dst_raw, f.Offset, n);
+        note_pending_direct_console_buf_write(this, dst_raw);
     }
     let (Some(mut d), Some(mut s)) = (pc_location(dst), pc_location(src)) else { return };
     if super::super::vram::any_deferred() {
@@ -2174,6 +2638,7 @@ unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usi
             super::super::sparse::note_gpu_write_range(p, bytes);
         }
     }
+    note_pending_direct_console_buf_write(this, res);
     super::super::bind::mark_uav_dirty(this);
     pc::<unsafe extern "system" fn(*mut c_void, u64, u64, usize, *const c_void, u32, *const windows::Win32::Foundation::RECT)>(this, slot)(this, gpu, cpu, res, values, n, rects)
 }
@@ -2296,6 +2761,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut 
         if pc_dst != 0 && pc_dst == pc_src {
             return;
         }
+        note_pending_direct_console_buf_write(this, pc_dst);
         super::super::bind::mark_uav_dirty(this);
         return pc::<unsafe extern "system" fn(*mut c_void, usize, usize)>(this, PC_COPY_RESOURCE)(this, pc_dst, pc_src);
     }
@@ -2660,6 +3126,8 @@ mod tests {
                 true,
                 false,
                 Some(narrow_cs),
+                ScopedBufferPlan::new(),
+                None,
             );
             assert!(
                 list.legacy_barriers.lock().unwrap().is_empty(),
@@ -2793,6 +3261,343 @@ mod tests {
                 assert!(copy_list.legacy_barriers.lock().unwrap().is_empty());
             }
 
+            on_release(list_ptr as usize);
+            bind::forget(list_ptr);
+        }
+    }
+
+    #[test]
+    fn slot146_and_legacy26_scoped_uma_buffer_barriers_emit_scoped_and_fail_closed() {
+        let Ok(dev) = crate::gpu::recomp::runner::device() else {
+            crate::gpu::recomp::runner::skip_test("no GPU for scoped UMA buffer barrier test");
+            return;
+        };
+
+        #[repr(C)]
+        struct FakeDirectList {
+            vt: *const usize,
+            ty: D3D12_COMMAND_LIST_TYPE,
+            legacy_barriers: Mutex<Vec<[u32; 8]>>,
+        }
+        unsafe extern "system" fn fake_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            (*(this as *const FakeDirectList)).ty
+        }
+        unsafe extern "system" fn fake_resource_barrier(
+            this: *mut c_void,
+            n: u32,
+            p: *const [u32; 8],
+        ) {
+            let mut out = (*(this as *const FakeDirectList)).legacy_barriers.lock().unwrap();
+            for i in 0..n as usize {
+                out.push(p.add(i).read_unaligned());
+            }
+        }
+
+        let mut orig_vt = [0usize; 64];
+        orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+        orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
+        let mut ext_vt = [0usize; 65];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        ext_vt[1..].copy_from_slice(&orig_vt);
+
+        let mut list_obj = FakeDirectList {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            legacy_barriers: Mutex::new(Vec::new()),
+        };
+        let list_ptr = (&mut list_obj as *mut FakeDirectList).cast::<c_void>();
+
+        let make_buf = |flags: D3D12_RESOURCE_FLAGS| -> ID3D12Resource {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 4096,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let hp = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe {
+                dev.CreateCommittedResource(
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut out,
+                )
+                .unwrap();
+            }
+            out.unwrap()
+        };
+
+        let win_buf = make_buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let console_buf_a = make_buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let console_buf_b = make_buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let console_buf_overlap = make_buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let win_raw = win_buf.as_raw() as usize;
+        let raw_a = console_buf_a.as_raw() as usize;
+        let raw_b = console_buf_b.as_raw() as usize;
+        let raw_ov = console_buf_overlap.as_raw() as usize;
+
+        const VA_BASE: usize = 0x5A00_0000;
+        const VA_A: usize = VA_BASE + 0x1000;
+        const VA_B: usize = VA_BASE + 0x4000;
+
+        #[derive(Debug, Clone, PartialEq)]
+        enum Ev {
+            Buf(usize, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS),
+            Global(D3D12_GLOBAL_BARRIER),
+        }
+        let recorded: Arc<Mutex<Vec<Ev>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_cb = recorded.clone();
+        let _spy = enhanced_barriers::set_barrier_spy_for_test(move |_list, groups| {
+            let mut out = rec_cb.lock().unwrap();
+            for g in groups {
+                match g.Type {
+                    D3D12_BARRIER_TYPE_BUFFER => unsafe {
+                        for bb in std::slice::from_raw_parts(
+                            g.Anonymous.pBufferBarriers,
+                            g.NumBarriers as usize,
+                        ) {
+                            let p: usize = transmute_copy(&bb.pResource);
+                            out.push(Ev::Buf(
+                                p,
+                                bb.SyncBefore,
+                                bb.SyncAfter,
+                                bb.AccessBefore,
+                                bb.AccessAfter,
+                            ));
+                        }
+                    },
+                    D3D12_BARRIER_TYPE_GLOBAL => unsafe {
+                        for gb in std::slice::from_raw_parts(
+                            g.Anonymous.pGlobalBarriers,
+                            g.NumBarriers as usize,
+                        ) {
+                            out.push(Ev::Global(*gb));
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            true
+        });
+        let _mode = barrier_stats::set_scoped_barriers_mode_for_test(
+            barrier_stats::ScopedBarriersMode::Full,
+        );
+        let _enh = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+        let _win = set_scoped_uma_window_for_test(move |va, len| {
+            (va >= VA_BASE && va.saturating_add(len) <= VA_BASE + 0x10000).then_some(win_raw)
+        });
+
+        #[repr(C)]
+        struct ConsoleBufferBarrier {
+            sync_before: u32,
+            sync_after: u32,
+            access_before: u32,
+            access_after: u32,
+            resource: usize,
+            offset: u64,
+            size: u64,
+        }
+        #[repr(C)]
+        struct ConsoleBarrierGroup {
+            ty: u32,
+            num: u32,
+            ptr: *const c_void,
+        }
+
+        // Verify `fallback_global_for_reconcile` full-sync escalation & COPY preservation.
+        let full_gb = fallback_global_for_reconcile(D3D12_COMMAND_LIST_TYPE_DIRECT, true).unwrap();
+        assert!(enhanced_barriers::is_full_global_sync(&full_gb));
+        assert_eq!(
+            fallback_global_for_reconcile(D3D12_COMMAND_LIST_TYPE_COPY, true),
+            Some(enhanced_barriers::copy_queue_global_barrier())
+        );
+
+        unsafe {
+            on_create(list_ptr, 0x5C09_0001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            real::set_test_console_buffer(raw_a, Some((VA_A, 4096)));
+            real::set_test_console_buffer(raw_b, Some((VA_B, 4096)));
+
+            // 1. Clean #146 BUFFER (two unaliased console buffers in one UMA window):
+            //    deduplicates to 1 scoped D3D12_BUFFER_BARRIER(win_raw, SYNC_ALL/ACCESS_COMMON),
+            //    0 global barriers, 0 legacy barriers, and keeps uav_dirty = true.
+            let bbs = [
+                ConsoleBufferBarrier {
+                    sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                    access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+                    resource: raw_a,
+                    offset: 0,
+                    size: u64::MAX,
+                },
+                ConsoleBufferBarrier {
+                    sync_before: D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32,
+                    sync_after: D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32,
+                    access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                    access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+                    resource: raw_b,
+                    offset: 0,
+                    size: u64::MAX,
+                },
+            ];
+            let grp = ConsoleBarrierGroup {
+                ty: 2,
+                num: 2,
+                ptr: bbs.as_ptr().cast::<c_void>(),
+            };
+            let exp_uav = enhanced_barriers::two_pass_uav_buffer_params(true);
+            bind::mark_uav_dirty(list_ptr);
+            uav_barrier_x(list_ptr, 1, (&grp as *const ConsoleBarrierGroup).cast::<c_void>());
+            assert_eq!(
+                std::mem::take(&mut *recorded.lock().unwrap()),
+                vec![Ev::Buf(win_raw, exp_uav.0, exp_uav.1, exp_uav.2, exp_uav.3)],
+                "#146 clean UMA buffers must emit deduplicated scoped D3D12_BUFFER_BARRIER"
+            );
+            assert!(list_obj.legacy_barriers.lock().unwrap().is_empty());
+            assert!(bind::is_uav_dirty(list_ptr), "scoped buffer barrier must not clear uav_dirty");
+
+            // 2. Clean list (!is_uav_dirty): #146 BUFFER is elided cleanly (0 barriers).
+            bind::clear_uav_dirty(list_ptr);
+            uav_barrier_x(list_ptr, 1, (&grp as *const ConsoleBarrierGroup).cast::<c_void>());
+            assert!(recorded.lock().unwrap().is_empty());
+            assert!(list_obj.legacy_barriers.lock().unwrap().is_empty());
+
+            // 3. #146 BUFFER with COPY / CLEAR_UAV / EXECUTE_INDIRECT / ACCESS_COMMON / NULL
+            //    MUST fail closed to D3D12_GLOBAL_BARRIER.
+            for (label, sb, sa, ab, aa, res) in [
+                (
+                    "COPY_DEST",
+                    D3D12_BARRIER_SYNC_COPY.0 as u32,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                    raw_a,
+                ),
+                (
+                    "CLEAR_UAV",
+                    D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+                    raw_a,
+                ),
+                (
+                    "EXECUTE_INDIRECT",
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
+                    raw_a,
+                ),
+                (
+                    "ACCESS_COMMON",
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    D3D12_BARRIER_ACCESS_COMMON.0 as u32,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+                    raw_a,
+                ),
+                (
+                    "NULL_RES",
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+                    0,
+                ),
+            ] {
+                let bb = ConsoleBufferBarrier {
+                    sync_before: sb,
+                    sync_after: sa,
+                    access_before: ab,
+                    access_after: aa,
+                    resource: res,
+                    offset: 0,
+                    size: u64::MAX,
+                };
+                let g = ConsoleBarrierGroup {
+                    ty: 2,
+                    num: 1,
+                    ptr: (&bb as *const ConsoleBufferBarrier).cast::<c_void>(),
+                };
+                bind::mark_uav_dirty(list_ptr);
+                uav_barrier_x(list_ptr, 1, (&g as *const ConsoleBarrierGroup).cast::<c_void>());
+                let evs = std::mem::take(&mut *recorded.lock().unwrap());
+                assert!(
+                    evs.len() == 1 && matches!(evs[0], Ev::Global(_)),
+                    "#146 {label} must fail closed to D3D12_GLOBAL_BARRIER, got {evs:?}"
+                );
+            }
+
+            // 4. Overlapping console buffer aliases fail closed to D3D12_GLOBAL_BARRIER.
+            real::set_test_console_buffer(raw_ov, Some((VA_A + 256, 512)));
+            bind::mark_uav_dirty(list_ptr);
+            uav_barrier_x(list_ptr, 1, (&grp as *const ConsoleBarrierGroup).cast::<c_void>());
+            let ov_evs = std::mem::take(&mut *recorded.lock().unwrap());
+            assert!(
+                ov_evs.len() == 1 && matches!(ov_evs[0], Ev::Global(_)),
+                "overlapping console buffer must fail closed to D3D12_GLOBAL_BARRIER, got {ov_evs:?}"
+            );
+            real::set_test_console_buffer(raw_ov, None);
+
+            // 5. Pending direct console-buffer write (CopyBufferRegion / ClearUAV) forces
+            //    global fail-closed until flushed, then re-enables scoped buffer barriers.
+            bind::mark_uav_dirty(list_ptr);
+            note_pending_direct_console_buf_write(list_ptr, raw_a);
+            uav_barrier_x(list_ptr, 1, (&grp as *const ConsoleBarrierGroup).cast::<c_void>());
+            let dir_evs = std::mem::take(&mut *recorded.lock().unwrap());
+            assert!(
+                dir_evs.len() == 1 && matches!(dir_evs[0], Ev::Global(_)),
+                "pending direct console-buffer write must fail closed to D3D12_GLOBAL_BARRIER"
+            );
+            clear_pending_direct_console_buf_write(list_ptr);
+
+            // 6. Legacy #26 [UAV(console_buf_a), Transition(console_buf_a, UAV -> SRV)]:
+            //    emits scoped D3D12_BUFFER_BARRIER(win_raw) and preserves exact in-place
+            //    order [UAV(a), Transition(a, UAV -> SRV)] in legacy ResourceBarrier.
+            let lo_a = raw_a as u32;
+            let hi_a = (raw_a as u64 >> 32) as u32;
+            let legacy_pair = [
+                [2u32, 0, lo_a, hi_a, 0, 0, 0, 0],
+                [0u32, 0, lo_a, hi_a, 0, UNORDERED_ACCESS, 0x40, 0],
+            ];
+            bind::mark_uav_dirty(list_ptr);
+            resource_barrier_x(list_ptr, 2, legacy_pair.as_ptr());
+            assert_eq!(
+                std::mem::take(&mut *recorded.lock().unwrap()),
+                vec![Ev::Buf(win_raw, exp_uav.0, exp_uav.1, exp_uav.2, exp_uav.3)]
+            );
+            let leg_out = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
+            assert_eq!(leg_out.len(), 2);
+            assert_eq!(leg_out[0][0], 2, "UAV(a) must stay before Transition(a, UAV->SRV)");
+            assert_eq!(leg_out[1][0], 0);
+            assert_eq!(leg_out[1][5], UNORDERED_ACCESS);
+            assert_eq!(leg_out[1][6], 0x40);
+
+            // 7. Legacy #26 Transition(console_buf_a, COPY_DEST -> UAV) fails closed to global!
+            let copy_to_uav = [[0u32, 0, lo_a, hi_a, 0, 0x400, UNORDERED_ACCESS, 0]];
+            bind::mark_uav_dirty(list_ptr);
+            resource_barrier_x(list_ptr, 1, copy_to_uav.as_ptr());
+            let c2u_evs = std::mem::take(&mut *recorded.lock().unwrap());
+            assert!(
+                c2u_evs.len() == 1 && matches!(c2u_evs[0], Ev::Global(_)),
+                "#26 COPY_DEST -> UAV must fail closed to D3D12_GLOBAL_BARRIER, got {c2u_evs:?}"
+            );
+            let _ = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
+
+            real::set_test_console_buffer(raw_a, None);
+            real::set_test_console_buffer(raw_b, None);
             on_release(list_ptr as usize);
             bind::forget(list_ptr);
         }
