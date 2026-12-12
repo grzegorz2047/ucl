@@ -614,3 +614,299 @@ fn scoped_batch_indirect_barriers_switch_defaults_off_and_toggles_independently(
     forget(list_key);
     assert!(!barrier_stats::scoped_batch_indirect_barriers_enabled());
 }
+
+#[test]
+fn emit_commands_and_resource_barriers_route_global_uav_through_enhanced_barriers() {
+    use super::super::super::barrier_stats;
+    use super::super::super::list_x::enhanced_barriers;
+    use std::sync::atomic::AtomicUsize;
+
+    #[repr(C)]
+    struct FakeRes {
+        vt: *const usize,
+        refs: AtomicUsize,
+    }
+    unsafe extern "system" fn res_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const FakeRes)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+    }
+    unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
+        (*(this as *const FakeRes)).refs.fetch_sub(1, Ordering::SeqCst) as u32 - 1
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CapturedLegacyBarrier {
+        Uav(usize),
+        Transition {
+            res: usize,
+            subresource: u32,
+            before: D3D12_RESOURCE_STATES,
+            after: D3D12_RESOURCE_STATES,
+        },
+        Other(i32),
+    }
+
+    #[repr(C)]
+    struct FakeList {
+        vt: *const usize,
+        ty: D3D12_COMMAND_LIST_TYPE,
+        legacy_calls: AtomicUsize,
+        legacy_barriers: Mutex<Vec<CapturedLegacyBarrier>>,
+    }
+    unsafe extern "system" fn list_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        (*(this as *const FakeList)).ty
+    }
+    unsafe extern "system" fn list_resource_barrier(this: *mut c_void, n: u32, p: *const D3D12_RESOURCE_BARRIER) {
+        let obj = &*(this as *const FakeList);
+        obj.legacy_calls.fetch_add(1, Ordering::SeqCst);
+        let slice = std::slice::from_raw_parts(p, n as usize);
+        let mut out = obj.legacy_barriers.lock().unwrap();
+        for b in slice {
+            let item = if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+                let raw = (&*(*b.Anonymous.UAV).pResource as *const Option<ID3D12Resource>).cast::<usize>().read();
+                CapturedLegacyBarrier::Uav(raw)
+            } else if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                let tr = &*b.Anonymous.Transition;
+                let raw = (&*tr.pResource as *const Option<ID3D12Resource>).cast::<usize>().read();
+                CapturedLegacyBarrier::Transition {
+                    res: raw,
+                    subresource: tr.Subresource,
+                    before: tr.StateBefore,
+                    after: tr.StateAfter,
+                }
+            } else {
+                CapturedLegacyBarrier::Other(b.Type.0)
+            };
+            out.push(item);
+        }
+    }
+
+    let mut res_vt = Box::new([0usize; 16]);
+    res_vt[1] = res_add_ref as usize;
+    res_vt[2] = res_release as usize;
+    let res_obj = Box::new(FakeRes {
+        vt: res_vt.as_ptr(),
+        refs: AtomicUsize::new(1),
+    });
+    let res_raw = &*res_obj as *const FakeRes as usize;
+    let res_ptr = res_raw as *mut c_void;
+
+    // Include >= 82 slots so `emit_commands` reading `orig_fn(this, 59)` and `orig_fn(this, 79)`
+    // stays safely in bounds.
+    let mut orig_vt = Box::new([0usize; 82]);
+    orig_vt[8] = list_get_type as usize;
+    orig_vt[26] = list_resource_barrier as usize;
+    let mut ext_vt = Box::new([0usize; 83]);
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt[..]);
+
+    let direct_obj = Box::new(FakeList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        legacy_calls: AtomicUsize::new(0),
+        legacy_barriers: Mutex::new(Vec::new()),
+    });
+    let comp_obj = Box::new(FakeList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        legacy_calls: AtomicUsize::new(0),
+        legacy_barriers: Mutex::new(Vec::new()),
+    });
+    let direct_ptr = &*direct_obj as *const FakeList as *mut c_void;
+    let comp_ptr = &*comp_obj as *const FakeList as *mut c_void;
+    forget(direct_ptr);
+    forget(comp_ptr);
+
+    let take_legacy = |obj: &FakeList| -> (usize, Vec<CapturedLegacyBarrier>) {
+        (
+            obj.legacy_calls.swap(0, Ordering::SeqCst),
+            std::mem::take(&mut *obj.legacy_barriers.lock().unwrap()),
+        )
+    };
+
+    let spy_allow = Arc::new(AtomicBool::new(true));
+    let spy_allow_cb = spy_allow.clone();
+    let spy_events: Arc<Mutex<Vec<(usize, D3D12_BARRIER_TYPE, Option<D3D12_GLOBAL_BARRIER>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let spy_events_cb = spy_events.clone();
+    let _spy = enhanced_barriers::set_barrier_spy_for_test(move |list, groups| {
+        if !spy_allow_cb.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut out = spy_events_cb.lock().unwrap();
+        for g in groups {
+            assert_ne!(g.Type, D3D12_BARRIER_TYPE_TEXTURE, "must never emit texture enhanced barriers");
+            let gb = if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 0 {
+                Some(unsafe { *g.Anonymous.pGlobalBarriers })
+            } else {
+                None
+            };
+            out.push((list, g.Type, gb));
+        }
+        true
+    });
+
+    let uav_null = CapturedLegacyBarrier::Uav(0);
+    let scoped_uav = CapturedLegacyBarrier::Uav(res_raw);
+    let tr_common_uav = CapturedLegacyBarrier::Transition {
+        res: res_raw,
+        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        before: D3D12_RESOURCE_STATE_COMMON,
+        after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    };
+    let tr_args_uav = CapturedLegacyBarrier::Transition {
+        res: res_raw,
+        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        before: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    };
+
+    unsafe {
+        let direct_list = ID3D12GraphicsCommandList::from_raw_borrowed(&direct_ptr).unwrap();
+        let comp_list = ID3D12GraphicsCommandList::from_raw_borrowed(&comp_ptr).unwrap();
+        let block_res = ID3D12Resource::from_raw_borrowed(&res_ptr).unwrap();
+
+        // 1. Enhanced Barriers ENABLED: all global scaled-args sites emit D3D12_GLOBAL_BARRIER
+        //    with ZERO legacy UAV(NULL), keeping legacy buffer transitions intact.
+        {
+            let _on = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+            let enh_before = barrier_stats::enhanced_counts_total().0;
+
+            // (a) Cmd::Barriers { all: true } with transitions: enhanced global + legacy transition only.
+            mark_uav_dirty(direct_ptr);
+            let cmd_with_tr = [Cmd::Barriers {
+                all: true,
+                uavs: vec![],
+                transitions: vec![(res_raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+            }];
+            emit_commands(direct_ptr, direct_list, &cmd_with_tr, &[], &[], None);
+            let events = std::mem::take(&mut *spy_events.lock().unwrap());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0], (direct_ptr as usize, D3D12_BARRIER_TYPE_GLOBAL, Some(enhanced_barriers::slot146_fallback_global_barrier(true))));
+            let (calls, leg) = take_legacy(&direct_obj);
+            assert_eq!(calls, 1, "legacy transition batch must still emit once");
+            assert_eq!(leg, vec![tr_common_uav], "must emit ONLY the buffer transition, zero UAV(NULL)");
+            assert!(is_uav_dirty(direct_ptr), "non-SYNC_ALL enhanced global barrier must not clear uav_dirty");
+
+            // (b) Cmd::Barriers { all: true } without transitions: enhanced global only, 0 legacy calls.
+            let cmd_no_tr = [Cmd::Barriers { all: true, uavs: vec![], transitions: vec![] }];
+            emit_commands(direct_ptr, direct_list, &cmd_no_tr, &[], &[], None);
+            let events = std::mem::take(&mut *spy_events.lock().unwrap());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].2, Some(enhanced_barriers::slot146_fallback_global_barrier(true)));
+            let (calls, leg) = take_legacy(&direct_obj);
+            assert_eq!(calls, 0);
+            assert!(leg.is_empty());
+
+            // (c) emit_uav_barrier(None) on DIRECT and COMPUTE lists: enhanced global, 0 legacy calls.
+            emit_uav_barrier(direct_list, None);
+            let events = std::mem::take(&mut *spy_events.lock().unwrap());
+            assert_eq!(events, vec![(direct_ptr as usize, D3D12_BARRIER_TYPE_GLOBAL, Some(enhanced_barriers::slot146_fallback_global_barrier(true)))]);
+            assert_eq!(take_legacy(&direct_obj), (0, vec![]));
+
+            emit_uav_barrier(comp_list, None);
+            let events = std::mem::take(&mut *spy_events.lock().unwrap());
+            assert_eq!(events, vec![(comp_ptr as usize, D3D12_BARRIER_TYPE_GLOBAL, Some(enhanced_barriers::slot146_fallback_global_barrier(false)))]);
+            assert_eq!(take_legacy(&comp_obj), (0, vec![]));
+
+            // (d) emit_uav_and_transition(None, ...): enhanced global + legacy transition only.
+            emit_uav_and_transition(
+                direct_list,
+                None,
+                block_res,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let events = std::mem::take(&mut *spy_events.lock().unwrap());
+            assert_eq!(events, vec![(direct_ptr as usize, D3D12_BARRIER_TYPE_GLOBAL, Some(enhanced_barriers::slot146_fallback_global_barrier(true)))]);
+            assert_eq!(take_legacy(&direct_obj), (1, vec![tr_args_uav]));
+
+            // (e) Scoped emit_uav_barrier(Some) & emit_uav_and_transition(Some) stay legacy scoped.
+            emit_uav_barrier(direct_list, Some(block_res));
+            assert!(spy_events.lock().unwrap().is_empty());
+            assert_eq!(take_legacy(&direct_obj), (1, vec![scoped_uav]));
+
+            emit_uav_and_transition(
+                direct_list,
+                Some(block_res),
+                block_res,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            assert!(spy_events.lock().unwrap().is_empty());
+            assert_eq!(take_legacy(&direct_obj), (1, vec![scoped_uav, tr_common_uav]));
+
+            assert!(barrier_stats::enhanced_counts_total().0 >= enh_before + 5);
+        }
+
+        // 2. Enhanced Barriers DISABLED: all three sites fall back cleanly to legacy UAV(NULL).
+        {
+            let _off = enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+
+            mark_uav_dirty(direct_ptr);
+            let cmd = [Cmd::Barriers {
+                all: true,
+                uavs: vec![],
+                transitions: vec![(res_raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+            }];
+            emit_commands(direct_ptr, direct_list, &cmd, &[], &[], None);
+            assert!(spy_events.lock().unwrap().is_empty());
+            assert_eq!(take_legacy(&direct_obj), (1, vec![uav_null, tr_common_uav]));
+            assert!(!is_uav_dirty(direct_ptr));
+
+            mark_uav_dirty(direct_ptr);
+            emit_uav_barrier(direct_list, None);
+            assert!(spy_events.lock().unwrap().is_empty());
+            assert_eq!(take_legacy(&direct_obj), (1, vec![uav_null]));
+            assert!(!is_uav_dirty(direct_ptr));
+
+            mark_uav_dirty(direct_ptr);
+            emit_uav_and_transition(
+                direct_list,
+                None,
+                block_res,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            assert!(spy_events.lock().unwrap().is_empty());
+            assert_eq!(take_legacy(&direct_obj), (1, vec![uav_null, tr_args_uav]));
+            assert!(!is_uav_dirty(direct_ptr));
+        }
+
+        // 3. Enhanced Barriers ENABLED but list lacks ID3D12GraphicsCommandList7 (spy returns false):
+        //    all three sites fall back cleanly to legacy UAV(NULL).
+        {
+            let _on = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+            spy_allow.store(false, Ordering::SeqCst);
+
+            mark_uav_dirty(direct_ptr);
+            let cmd = [Cmd::Barriers {
+                all: true,
+                uavs: vec![],
+                transitions: vec![(res_raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+            }];
+            emit_commands(direct_ptr, direct_list, &cmd, &[], &[], None);
+            assert_eq!(take_legacy(&direct_obj), (1, vec![uav_null, tr_common_uav]));
+            assert!(!is_uav_dirty(direct_ptr));
+
+            mark_uav_dirty(direct_ptr);
+            emit_uav_barrier(direct_list, None);
+            assert_eq!(take_legacy(&direct_obj), (1, vec![uav_null]));
+            assert!(!is_uav_dirty(direct_ptr));
+
+            mark_uav_dirty(direct_ptr);
+            emit_uav_and_transition(
+                direct_list,
+                None,
+                block_res,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            assert_eq!(take_legacy(&direct_obj), (1, vec![uav_null, tr_args_uav]));
+            assert!(!is_uav_dirty(direct_ptr));
+        }
+    }
+
+    forget(direct_ptr);
+    forget(comp_ptr);
+    assert_eq!(res_obj.refs.load(Ordering::SeqCst), 1, "FakeRes COM refcount must stay balanced");
+}
