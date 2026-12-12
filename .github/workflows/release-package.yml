@@ -1,0 +1,134 @@
+# Build the release UCL binary and package UCL-Start.zip (+ UCL-Start.zip.sha256).
+# - Every push to main and manual workflow_dispatch uploads UCL-Start.zip + UCL-Start.zip.sha256
+#   as downloadable workflow artifacts.
+# - Pushing a tag matching `ucl-start-v*` or `v*` (or dispatching with a non-empty `release_tag`)
+#   also publishes/updates the corresponding GitHub Release with the archive assets and SHA-256 notes.
+name: Release Package (UCL-Start)
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'ucl-start-v*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag to create/update a GitHub Release (leave blank for artifact only)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-ucl-start:
+    name: Build and package UCL-Start (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (stable, MSVC)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            cargo-release-${{ runner.os }}-
+            cargo-${{ runner.os }}-
+          save-always: true
+
+      - name: Build release ucl.exe
+        shell: pwsh
+        run: |
+          cargo build --release -p ucl --bin ucl
+          ./target/release/ucl.exe --version
+
+      - name: Build and verify UCL-Start.zip
+        shell: pwsh
+        run: |
+          python scripts/package_ucl_start.py --ucl-exe target/release/ucl.exe --out-dir dist
+          Get-Item dist/UCL-Start.zip, dist/UCL-Start.zip.sha256 | Select-Object Name, Length
+          Get-Content dist/UCL-Start.zip.sha256
+
+      - name: Smoke-check packaged binaries
+        shell: pwsh
+        run: |
+          Expand-Archive -Path dist/UCL-Start.zip -DestinationPath dist/verify -Force
+          $ver = & dist/verify/UCL-Start/runtime/ucl.exe --version
+          if ($LASTEXITCODE -ne 0 -or "$ver" -notmatch '^ucl\s') { throw "Packaged ucl.exe --version failed: $ver" }
+          Write-Host "Packaged ucl.exe: $ver"
+          & dist/verify/UCL-Start/runtime/gpu-list.exe | Out-Host
+          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "Packaged gpu-list.exe failed with exit code $LASTEXITCODE" }
+
+      - name: Upload UCL-Start archive artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: UCL-Start-${{ github.sha }}
+          path: |
+            dist/UCL-Start.zip
+            dist/UCL-Start.zip.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF.Substring('refs/tags/'.Length) } else { '${{ inputs.release_tag }}' }
+          $shaLine = (Get-Content dist/UCL-Start.zip.sha256 -Raw).Trim()
+          $zipSha = ($shaLine -split '\s+')[0]
+          $fullSha = (git rev-parse HEAD).Trim()
+          $shortSha = $fullSha.Substring(0, 7)
+          $verStr = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text('utf-8'))['workspace']['package']['version'])").Trim()
+          $notesPath = 'dist/release-notes.md'
+          $notesLines = @(
+            "**[Download UCL-Start.zip](https://github.com/${{ github.repository }}/releases/download/$tag/UCL-Start.zip)** · [SHA-256 file](https://github.com/${{ github.repository }}/releases/download/$tag/UCL-Start.zip.sha256)",
+            "",
+            'UCL-Start launches an unpacked Xbox Series X|S GDK title directly through UCL. Download **UCL-Start.zip** and extract the entire folder, including `runtime`. The launcher prompts and bundled guide are in Polish.',
+            "",
+            '## Included in `UCL-Start.zip`',
+            "",
+            "- [UCL $verStr at ``$shortSha``](https://github.com/${{ github.repository }}/tree/$fullSha) (``runtime/ucl.exe``), commit stamp (``runtime/COMMIT.txt``), GPL-3.0-or-later license (``runtime/LICENSE``), third-party notices (``runtime/THIRD_PARTY.md``), and corresponding source archive (``runtime/ucl-source-$shortSha.zip``)",
+            '- Windows launcher (`Start-UCL.cmd`, `Start-UCL.ps1`) and Linux Wine launcher (`start-ucl.sh`, `linux.py`)',
+            '- DXGI GPU helper (`runtime/gpu-list.exe` and `runtime/gpu-list.c`)',
+            '- Full package manifest (`SHA256SUMS.txt`)',
+            "",
+            "**SHA-256** ``$zipSha``"
+          )
+          Set-Content -Path $notesPath -Value ($notesLines -join "`n") -Encoding utf8
+          $isPre = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.prerelease }}' -eq 'true' } else { $tag -match '(?i)(alpha|beta|rc|preview|ucl-start-v0\.)' }
+          $exists = $false
+          gh release view $tag --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          if ($exists) {
+            gh release upload $tag dist/UCL-Start.zip dist/UCL-Start.zip.sha256 --clobber --repo "${{ github.repository }}"
+            gh release edit $tag --notes-file $notesPath --repo "${{ github.repository }}"
+          } else {
+            $args = @('release', 'create', $tag, 'dist/UCL-Start.zip', 'dist/UCL-Start.zip.sha256', '--title', "UCL-Start $verStr ($shortSha)", '--notes-file', $notesPath, '--repo', "${{ github.repository }}")
+            if ($isPre) { $args += '--prerelease' }
+            & gh @args
+          }

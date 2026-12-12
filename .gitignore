@@ -43,3 +43,6 @@ frame_*.bmp
 
 # Python bytecode of the scripts
 __pycache__/
+
+# Release packaging output (UCL-Start.zip)
+/dist

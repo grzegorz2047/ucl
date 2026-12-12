@@ -55,3 +55,7 @@ jobs:
       - name: Build and test
         shell: pwsh
         run: ./scripts/test.ps1 --nocapture --skip test_title_runs_and_game_folder_is_untouched --skip test_title_runs_in_the_launchers_process
+
+      - name: Verify UCL-Start archive packaging
+        shell: pwsh
+        run: python -m unittest -v scripts/test_package_ucl_start.py
