@@ -35,6 +35,87 @@ pub(super) fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize
 /// address, bytes, whether UCL allocated the memory (not: the title's own, CreatePlacedResourceX)
 type UmaBuffer = (usize, usize, bool);
 
+/// Sorted interval index `(va, end, res)` with prefix-max-end for O(log N) VA-overlap queries
+/// without scanning every live or pending-`late_release` console buffer linearly.
+#[derive(Default)]
+struct VaOverlapIndex {
+    entries: Vec<(usize, usize, usize)>,
+    prefix_max_end: Vec<usize>,
+    dirty: bool,
+}
+
+impl VaOverlapIndex {
+    #[inline]
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn rebuild_from(&mut self, iter: impl Iterator<Item = (usize, usize, usize)>) {
+        self.entries.clear();
+        for (va, bytes, res) in iter {
+            if bytes > 0 {
+                let end = va.saturating_add(bytes);
+                if end > va {
+                    self.entries.push((va, end, res));
+                }
+            }
+        }
+        self.entries.sort_unstable();
+        self.prefix_max_end.clear();
+        self.prefix_max_end.reserve(self.entries.len());
+        let mut max_end = 0usize;
+        for &(_, end, _) in &self.entries {
+            if end > max_end {
+                max_end = end;
+            }
+            self.prefix_max_end.push(max_end);
+        }
+        self.dirty = false;
+    }
+
+    /// True iff any indexed entry (with `res != exclude` when `exclude != 0`) overlaps `[va, end)`.
+    fn any_overlap(&self, va: usize, end: usize, exclude: usize) -> bool {
+        debug_assert!(!self.dirty);
+        if self.entries.is_empty() || va >= end {
+            return false;
+        }
+        let hi = self.entries.partition_point(|&(p, _, _)| p < end);
+        if hi == 0 || self.prefix_max_end[hi - 1] <= va {
+            return false;
+        }
+        let lo = self.prefix_max_end[..hi].partition_point(|&m| m <= va);
+        if exclude == 0 || self.entries[lo].2 != exclude {
+            return true;
+        }
+        self.entries[lo + 1..hi]
+            .iter()
+            .any(|&(_, e, r)| r != exclude && e > va)
+    }
+
+    /// Find the unique entry overlapping `[va, end)`:
+    /// - `Ok(None)`: zero entries overlap
+    /// - `Ok(Some(res))`: exactly one entry overlaps
+    /// - `Err(())`: two or more distinct entries overlap (ambiguous)
+    fn unique_overlap(&self, va: usize, end: usize) -> Result<Option<usize>, ()> {
+        debug_assert!(!self.dirty);
+        if self.entries.is_empty() || va >= end {
+            return Ok(None);
+        }
+        let hi = self.entries.partition_point(|&(p, _, _)| p < end);
+        if hi == 0 || self.prefix_max_end[hi - 1] <= va {
+            return Ok(None);
+        }
+        let lo = self.prefix_max_end[..hi].partition_point(|&m| m <= va);
+        let first = self.entries[lo].2;
+        for &(_, e, r) in &self.entries[lo + 1..hi] {
+            if e > va && r != first {
+                return Err(());
+            }
+        }
+        Ok(Some(first))
+    }
+}
+
 /// Console buffers placed in unified memory (`live`) plus released console buffers still held in
 /// `late_release` for in-flight GPU work (`late_release`), both guarded by `UMA_BUFFERS` so
 /// `res_release` transfers an entry from `live` to `late_release` atomically with zero gap.
@@ -46,6 +127,38 @@ struct UmaBuffersState {
     /// writer buffer released before `flush_two_pass` / `make_scaled_args_buffer` /
     /// `indirect_guard` / `#146` cannot be missed while its GPU writes are still in flight.
     late_release: HashMap<usize, (usize, usize)>,
+    live_index: VaOverlapIndex,
+    late_index: VaOverlapIndex,
+}
+
+impl UmaBuffersState {
+    fn ensure_live_index(&mut self) {
+        if self.live_index.dirty {
+            self.live_index.rebuild_from(self.live.iter().map(|(&res, &(p, n, _))| (p, n, res)));
+        }
+    }
+
+    fn ensure_late_index(&mut self) {
+        if self.late_index.dirty {
+            self.late_index.rebuild_from(self.late_release.iter().map(|(&res, &(p, n))| (p, n, res)));
+        }
+    }
+
+    fn any_overlap(&mut self, va: usize, end: usize, exclude_live: usize) -> bool {
+        if !self.late_release.is_empty() {
+            self.ensure_late_index();
+            if self.late_index.any_overlap(va, end, 0) {
+                return true;
+            }
+        }
+        if !self.live.is_empty() {
+            self.ensure_live_index();
+            if self.live_index.any_overlap(va, end, exclude_live) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 static UMA_BUFFERS: Mutex<Option<UmaBuffersState>> = Mutex::new(None);
@@ -66,9 +179,11 @@ pub(super) fn record_uma_buffer(res: usize, p: usize, bytes: usize, owned: bool)
     let mut g = UMA_BUFFERS.lock().unwrap();
     let st = g.get_or_insert_with(UmaBuffersState::default);
     if st.late_release.remove(&res).is_some() {
+        st.late_index.mark_dirty();
         LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
     }
     st.live.insert(res, (p, bytes, owned));
+    st.live_index.mark_dirty();
     UMA_BUFFERS_INDEX.insert(res, ());
     UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
 }
@@ -102,6 +217,7 @@ pub(super) fn take_uma_buffer_locked(
     let st = g.0.as_mut()?;
     let gone = st.live.remove(&res);
     if gone.is_some() {
+        st.live_index.mark_dirty();
         UMA_BUFFERS_INDEX.remove(res);
         UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
     }
@@ -109,6 +225,7 @@ pub(super) fn take_uma_buffer_locked(
         if let Some((p, bytes, _)) = gone {
             if bytes > 0 {
                 st.late_release.insert(res, (p, bytes));
+                st.late_index.mark_dirty();
                 LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
             }
         }
@@ -125,6 +242,7 @@ pub(in crate::hle::d3d12x) fn forget_late_release_uma_buffer(res: usize) {
     let mut g = UMA_BUFFERS.lock().unwrap();
     if let Some(st) = g.as_mut() {
         if st.late_release.remove(&res).is_some() {
+            st.late_index.mark_dirty();
             LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
         }
     }
@@ -135,10 +253,12 @@ pub(super) fn remove_test_uma_buffer(res: usize) {
     let mut g = UMA_BUFFERS.lock().unwrap();
     if let Some(st) = g.as_mut() {
         if st.live.remove(&res).is_some() {
+            st.live_index.mark_dirty();
             UMA_BUFFERS_INDEX.remove(res);
             UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
         }
         if st.late_release.remove(&res).is_some() {
+            st.late_index.mark_dirty();
             LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
         }
     }
@@ -150,6 +270,7 @@ pub(in crate::hle::d3d12x) fn note_test_late_release_uma_buffer(res: usize, va: 
     let st = g.get_or_insert_with(UmaBuffersState::default);
     if bytes > 0 {
         st.late_release.insert(res, (va, bytes));
+        st.late_index.mark_dirty();
         LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
     }
 }
@@ -169,7 +290,15 @@ pub(in crate::hle::d3d12x) enum UniqueConsoleBuffer {
 }
 
 /// Where a console-created buffer lives in unified memory (its console GPU address).
+/// Uses the sharded `UMA_BUFFERS_INDEX` fast-reject so non-console handles (textures, UMA window
+/// buffers, UCL two-pass scratch buffers) exit without locking `UMA_BUFFERS`.
 pub fn console_buffer(res: usize) -> Option<(usize, usize)> {
+    if res == 0
+        || UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0
+        || !UMA_BUFFERS_INDEX.contains(res)
+    {
+        return None;
+    }
     UMA_BUFFERS.lock().unwrap().as_ref()?.live.get(&res).map(|&(p, n, _)| (p, n))
 }
 
@@ -191,11 +320,8 @@ pub(in crate::hle::d3d12x) fn try_any_console_buffer_overlaps_va(va: usize, byte
         return Some(false);
     }
     let end = va.saturating_add(bytes);
-    let g = UMA_BUFFERS.try_lock().ok()?;
-    let overlaps = g.as_ref().is_some_and(|st| {
-        st.live.values().any(|&(p, n, _)| n > 0 && p < end && p.saturating_add(n) > va)
-            || st.late_release.values().any(|&(p, n)| n > 0 && p < end && p.saturating_add(n) > va)
-    });
+    let mut g = UMA_BUFFERS.try_lock().ok()?;
+    let overlaps = g.as_mut().is_some_and(|st| st.any_overlap(va, end, 0));
     Some(overlaps)
 }
 
@@ -211,11 +337,8 @@ pub(in crate::hle::d3d12x) fn try_any_other_console_buffer_overlaps_va(
         return Some(false);
     }
     let end = va.saturating_add(bytes);
-    let g = UMA_BUFFERS.try_lock().ok()?;
-    let overlaps = g.as_ref().is_some_and(|st| {
-        st.live.iter().any(|(&res, &(p, n, _))| res != exclude && n > 0 && p < end && p.saturating_add(n) > va)
-            || st.late_release.values().any(|&(p, n)| n > 0 && p < end && p.saturating_add(n) > va)
-    });
+    let mut g = UMA_BUFFERS.try_lock().ok()?;
+    let overlaps = g.as_mut().is_some_and(|st| st.any_overlap(va, end, exclude));
     Some(overlaps)
 }
 
@@ -235,25 +358,24 @@ pub(in crate::hle::d3d12x) unsafe fn try_unique_console_buffer_at_va(
         return Some(UniqueConsoleBuffer::None);
     }
     let end = va.saturating_add(bytes);
-    let g = UMA_BUFFERS.try_lock().ok()?;
-    let Some(st) = g.as_ref() else {
+    let mut g = UMA_BUFFERS.try_lock().ok()?;
+    let Some(st) = g.as_mut() else {
         return Some(UniqueConsoleBuffer::None);
     };
-    if st.late_release.values().any(|&(p, n)| n > 0 && p < end && p.saturating_add(n) > va) {
-        return Some(UniqueConsoleBuffer::Ambiguous);
-    }
-    let mut found: Option<usize> = None;
-    for (&res, &(p, n, _)) in &st.live {
-        if n > 0 && p < end && p.saturating_add(n) > va {
-            if found.is_some() {
-                return Some(UniqueConsoleBuffer::Ambiguous);
-            }
-            found = Some(res);
+    if !st.late_release.is_empty() {
+        st.ensure_late_index();
+        if st.late_index.any_overlap(va, end, 0) {
+            return Some(UniqueConsoleBuffer::Ambiguous);
         }
     }
-    match found {
-        None => Some(UniqueConsoleBuffer::None),
-        Some(res) => {
+    if st.live.is_empty() {
+        return Some(UniqueConsoleBuffer::None);
+    }
+    st.ensure_live_index();
+    match st.live_index.unique_overlap(va, end) {
+        Err(()) => Some(UniqueConsoleBuffer::Ambiguous),
+        Ok(None) => Some(UniqueConsoleBuffer::None),
+        Ok(Some(res)) => {
             let p = res as *mut c_void;
             // SAFETY: `UMA_BUFFERS` is held across both this `AddRef` and `res_release`'s
             // `lock_uma_buffer_lifetime` refcount decrement + removal, so `res` has refcount >= 1
@@ -280,6 +402,9 @@ pub fn uma_window_vas() -> Vec<u64> {
 /// the windows' addresses again, for what asks for every draw and dispatch (0: no such window);
 /// one for each window of the widest layout (16: a GPU view at window 8 or past had no PC address)
 pub(super) static UMA_WINDOW_VAS: [AtomicU64; crate::gpu::uma::MAX_HEAP_WINDOWS] = [const { AtomicU64::new(0) }; crate::gpu::uma::MAX_HEAP_WINDOWS];
+/// Lock-free mirror of `UMA_BUFFER[k].0` (raw `ID3D12Resource*`, pinned for process lifetime) for
+/// hot-path barrier/indirect lookups without acquiring `UMA_BUFFER`.
+static UMA_WINDOW_RAWS: [AtomicUsize; crate::gpu::uma::MAX_HEAP_WINDOWS] = [const { AtomicUsize::new(0) }; crate::gpu::uma::MAX_HEAP_WINDOWS];
 /// how many there are
 static UMA_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -290,17 +415,28 @@ pub(in crate::hle::d3d12x) fn uma_window_va(k: usize) -> Option<u64> {
         .filter(|&va| va != 0)
 }
 
+/// `UMA_BUFFER[k].0` without acquiring `UMA_BUFFER` (None when unmaterialized / 0).
+#[inline]
+fn uma_window_raw(k: usize) -> Option<usize> {
+    (k < UMA_WINDOWS.load(Ordering::Acquire))
+        .then(|| UMA_WINDOW_RAWS[k].load(Ordering::Acquire))
+        .filter(|&raw| raw != 0)
+}
+
 fn set_uma_windows(bufs: Vec<(usize, u64)>) {
     UMA_WINDOWS.store(0, Ordering::Release);
-    for (k, at) in UMA_WINDOW_VAS.iter().enumerate() {
-        at.store(bufs.get(k).map_or(0, |b| b.1), Ordering::Release);
+    for (k, (raw_at, va_at)) in UMA_WINDOW_RAWS.iter().zip(UMA_WINDOW_VAS.iter()).enumerate() {
+        let (raw, va) = bufs.get(k).copied().unwrap_or((0, 0));
+        raw_at.store(raw, Ordering::Release);
+        va_at.store(va, Ordering::Release);
     }
     UMA_WINDOWS.store(bufs.len().min(UMA_WINDOW_VAS.len()), Ordering::Release);
     *UMA_BUFFER.lock().unwrap() = bufs;
 }
 
-/// Publish a lazily materialized sparse/view window `k` into `UMA_BUFFER` and `UMA_WINDOW_VAS`.
-/// Returns `false` if slot `k` is out of range or already populated (caller releases `buf_raw`).
+/// Publish a lazily materialized sparse/view window `k` into `UMA_BUFFER`, `UMA_WINDOW_RAWS`,
+/// and `UMA_WINDOW_VAS`. Returns `false` if slot `k` is out of range or already populated (caller
+/// releases `buf_raw`).
 pub(in crate::hle::d3d12x) fn set_uma_window(k: usize, buf_raw: usize, va: u64) -> bool {
     let mut guard = UMA_BUFFER.lock().unwrap();
     let Some(slot) = guard.get_mut(k) else { return false };
@@ -308,6 +444,9 @@ pub(in crate::hle::d3d12x) fn set_uma_window(k: usize, buf_raw: usize, va: u64) 
         return false;
     }
     *slot = (buf_raw, va);
+    if let Some(at) = UMA_WINDOW_RAWS.get(k) {
+        at.store(buf_raw, Ordering::Release);
+    }
     if let Some(at) = UMA_WINDOW_VAS.get(k) {
         at.store(va, Ordering::Release);
     }
@@ -325,9 +464,12 @@ pub(in crate::hle::d3d12x) fn uma_window_buffer(p: usize, len: usize) -> Option<
     if p - base + len > size {
         return None;
     }
+    if let Some(raw) = uma_window_raw(k) {
+        return Some((raw, (p - base) as u64));
+    }
     let mut raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
     if raw == 0 && u.is_sparse_window(k) && u.is_title_address(p) && unsafe { super::super::sparse::ensure_window(k) } {
-        raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
+        raw = uma_window_raw(k).unwrap_or_else(|| UMA_BUFFER.lock().ok().and_then(|g| g.get(k).map(|b| b.0)).unwrap_or(0));
     }
     (raw != 0).then_some((raw, (p - base) as u64))
 }
@@ -343,9 +485,12 @@ pub(in crate::hle::d3d12x) fn uma_window_buffer_gpu(p: usize, len: usize) -> Opt
     if p - base + len > size {
         return None;
     }
+    if let Some(raw) = uma_window_raw(k) {
+        return Some((raw, (p - base) as u64));
+    }
     let mut raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
     if raw == 0 && (u.is_sparse_window(k) || u.is_view_window(k)) && u.is_title_address(p) && unsafe { super::super::sparse::ensure_window(k) } {
-        raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
+        raw = uma_window_raw(k).unwrap_or_else(|| UMA_BUFFER.lock().ok().and_then(|g| g.get(k).map(|b| b.0)).unwrap_or(0));
     }
     (raw != 0).then_some((raw, (p - base) as u64))
 }
@@ -640,4 +785,190 @@ pub(super) unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
         }
     }
     set_uma_windows(bufs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn va_overlap_index_matches_linear_scan_across_edge_cases() {
+        // Includes disjoint, touching, identical-base, nested-large, and partial-overlap ranges.
+        let items: Vec<(usize, usize, usize)> = vec![
+            (0x1000, 0x4000, 1), // [0x1000, 0x5000) big enclosing
+            (0x2000, 0x0100, 2), // [0x2000, 0x2100) nested inside 1
+            (0x5000, 0x1000, 3), // [0x5000, 0x6000) touching 1's end (disjoint from 1)
+            (0x6000, 0x1000, 4), // [0x6000, 0x7000) same-VA pair with 5
+            (0x6000, 0x0800, 5), // [0x6000, 0x6800) same-VA pair with 4
+            (0x9000, 0x2000, 6), // [0x9000, 0xB000) isolated
+            (0xC000, 0x0000, 7), // zero-length ignored
+        ];
+        let mut idx = VaOverlapIndex::default();
+        idx.mark_dirty();
+        idx.rebuild_from(items.iter().copied());
+
+        let linear_any = |va: usize, end: usize, ex: usize| -> bool {
+            items
+                .iter()
+                .any(|&(p, n, r)| r != ex && n > 0 && p < end && p.saturating_add(n) > va)
+        };
+        let linear_unique = |va: usize, end: usize| -> Result<Option<usize>, ()> {
+            let mut found = None;
+            for &(p, n, r) in &items {
+                if n > 0 && p < end && p.saturating_add(n) > va {
+                    if found.is_some() {
+                        return Err(());
+                    }
+                    found = Some(r);
+                }
+            }
+            Ok(found)
+        };
+
+        let probes = [
+            (0x0000, 0x1000),
+            (0x0800, 0x1001),
+            (0x1000, 0x5000),
+            (0x2000, 0x2100),
+            (0x3000, 0x3100),
+            (0x4FFF, 0x5001),
+            (0x5000, 0x6000),
+            (0x6000, 0x6800),
+            (0x6800, 0x7000),
+            (0x7000, 0x9000),
+            (0x9000, 0xB000),
+            (0xAFFF, 0xC100),
+            (0xC000, 0xC100),
+        ];
+        for (va, end) in probes {
+            for ex in [0usize, 1, 2, 3, 4, 5, 6, 99] {
+                assert_eq!(
+                    idx.any_overlap(va, end, ex),
+                    linear_any(va, end, ex),
+                    "any_overlap mismatch for [{va:#x}, {end:#x}) exclude={ex}"
+                );
+            }
+            assert_eq!(
+                idx.unique_overlap(va, end),
+                linear_unique(va, end),
+                "unique_overlap mismatch for [{va:#x}, {end:#x})"
+            );
+        }
+    }
+
+    #[test]
+    fn uma_buffers_state_fail_closed_on_late_release_and_fast_rejects_non_console() {
+        let mut st = UmaBuffersState::default();
+        st.live.insert(0xAA01, (0x8_0000_1000, 0x1000, false));
+        st.live.insert(0xAA02, (0x8_0000_4000, 0x1000, false));
+        st.live_index.mark_dirty();
+        assert!(!st.any_overlap(0x8_0000_1000, 0x8_0000_2000, 0xAA01));
+        assert!(st.any_overlap(0x8_0000_1000, 0x8_0000_2000, 0));
+
+        // Even if the same raw handle is present in `late_release`, `any_overlap` fails closed.
+        st.late_release.insert(0xAA01, (0x8_0000_1000, 0x1000));
+        st.late_index.mark_dirty();
+        assert!(st.any_overlap(0x8_0000_1000, 0x8_0000_2000, 0xAA01));
+
+        // Non-console pointers fast-reject cleanly without locking.
+        assert_eq!(console_buffer(0), None);
+        assert_eq!(console_buffer(0xDEAD_B0FF), None);
+    }
+
+    #[test]
+    fn try_overlap_probes_fail_closed_during_last_live_to_late_release_handoff() {
+        // Regression test for Codex #1760: while `take_uma_buffer_locked` holds `UMA_BUFFERS`
+        // between removing the last live buffer (`UMA_BUFFERS_COUNT = 0`) and recording it in
+        // `late_release` (`LATE_RELEASE_UMA_BUFFERS_COUNT = 1`), concurrent `try_*` probes with
+        // `bytes > 0` MUST see lock contention (`None`), never a lock-free false negative.
+        let test_res = 0x7FFE_A110usize;
+        let test_va = 0x7100_0000_1000usize;
+        let test_len = 0x1000usize;
+
+        struct Cleanup(usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                remove_test_uma_buffer(self.0);
+            }
+        }
+        let _cleanup = Cleanup(test_res);
+
+        // Wait briefly for any concurrent test in this binary to leave `UMA_BUFFERS` empty so we
+        // observe the exact `(live=0, late=0)` mid-handoff atomic counts without perturbing any
+        // other test's entries.
+        let mut g = loop {
+            let guard = UMA_BUFFERS.lock().unwrap();
+            let empty = guard
+                .as_ref()
+                .is_none_or(|st| st.live.is_empty() && st.late_release.is_empty());
+            if empty {
+                break guard;
+            }
+            drop(guard);
+            std::thread::yield_now();
+        };
+
+        // Insert `test_res` as the sole live buffer, then perform Step 1 of
+        // `take_uma_buffer_locked` (remove from `live` -> `UMA_BUFFERS_COUNT = 0` while
+        // `LATE_RELEASE_UMA_BUFFERS_COUNT` is still `0`) while holding `UMA_BUFFERS`.
+        let st = g.get_or_insert_with(UmaBuffersState::default);
+        st.live.insert(test_res, (test_va, test_len, false));
+        st.live_index.mark_dirty();
+        UMA_BUFFERS_INDEX.insert(test_res, ());
+        UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
+
+        let gone = st.live.remove(&test_res);
+        assert!(gone.is_some());
+        st.live_index.mark_dirty();
+        UMA_BUFFERS_INDEX.remove(test_res);
+        UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
+        assert_eq!(UMA_BUFFERS_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(LATE_RELEASE_UMA_BUFFERS_COUNT.load(Ordering::Acquire), 0);
+
+        // While `UMA_BUFFERS` is held across the `(0, 0)` handoff window, another thread MUST get
+        // `None` (contended -> fail closed) from all three `try_*` overlap probes.
+        let (any_res, other_res, unique_is_none) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let a = try_any_console_buffer_overlaps_va(test_va + 64, 16);
+                let b = try_any_other_console_buffer_overlaps_va(test_va + 64, 16, test_res);
+                let c = unsafe { try_unique_console_buffer_at_va(test_va + 64, 16) }.is_none();
+                (a, b, c)
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(any_res, None, "try_any_console_buffer_overlaps_va must return None while locked");
+        assert_eq!(other_res, None, "try_any_other_console_buffer_overlaps_va must return None while locked");
+        assert!(unique_is_none, "try_unique_console_buffer_at_va must return None while locked");
+
+        // Complete Step 2 of `take_uma_buffer_locked`: record in `late_release` before unlocking.
+        let (p, bytes, _) = gone.unwrap();
+        st.late_release.insert(test_res, (p, bytes));
+        st.late_index.mark_dirty();
+        LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
+        drop(g);
+
+        // Once unlocked, all three probes observe the `late_release` overlap conservatively.
+        let retry_bool = |f: &dyn Fn() -> Option<bool>| -> bool {
+            for _ in 0..256 {
+                if let Some(v) = f() {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+            panic!("UMA_BUFFERS remained contended");
+        };
+        assert!(retry_bool(&|| try_any_console_buffer_overlaps_va(test_va + 64, 16)));
+        assert!(retry_bool(&|| try_any_other_console_buffer_overlaps_va(test_va + 64, 16, test_res)));
+        let unique = (0..256)
+            .find_map(|_| {
+                let r = unsafe { try_unique_console_buffer_at_va(test_va + 64, 16) };
+                if r.is_none() {
+                    std::thread::yield_now();
+                }
+                r
+            })
+            .expect("UMA_BUFFERS remained contended");
+        assert!(matches!(unique, UniqueConsoleBuffer::Ambiguous));
+    }
 }

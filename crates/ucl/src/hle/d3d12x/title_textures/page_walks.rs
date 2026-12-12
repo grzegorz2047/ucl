@@ -43,7 +43,7 @@ unsafe fn take_piece_in(
         LOOKING.store(false, Ordering::Release);
         ahead.lock().unwrap().extend_from_slice(&found);
     }
-    keep_hot(&found, std::time::Instant::now());
+    keep_hot_at(&found, std::time::Instant::now(), super::super::present::activity().0);
     found.len()
 }
 
@@ -56,7 +56,7 @@ unsafe fn take_round(buf: &mut [*mut c_void]) -> usize {
     let began = now_us();
     let Some((ranges, all)) = last_watch_ranges() else { return 0 };
     let mut n = 0;
-    for (base, size) in hot_runs(&ranges, std::time::Instant::now()).0 {
+    for (base, size) in hot_runs_at(&ranges, std::time::Instant::now(), frame).0 {
         for at in (base..base + size).step_by(PIECE) {
             n += take_piece_in(at, PIECE.min(base + size - at), ranges.as_slice(), buf, &AHEAD);
         }
@@ -593,7 +593,8 @@ pub(super) unsafe fn take_hot(
 ) -> (usize, usize) {
     start_walk(ranges);
     let now = std::time::Instant::now();
-    let (runs, hot_now, alloc_groups) = hot_runs_with_groups(ranges, now);
+    let frame = super::super::present::activity().0;
+    let (runs, hot_now, alloc_groups) = hot_runs_with_groups_at(ranges, now, frame);
     let covered: usize = runs.iter().map(|r| r.1).sum();
     let first = dirty.len();
     {
@@ -619,7 +620,7 @@ pub(super) unsafe fn take_hot(
             take_runs_sequential(&runs, ranges.as_slice(), buf, dirty, page, measurement.as_deref_mut());
         }
     }
-    keep_hot(&dirty[first..], now);
+    keep_hot_at(&dirty[first..], now, frame);
     let n = HOT_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
     let r = HOT_STATS[1].fetch_add(runs.len() as u64, Ordering::Relaxed) + runs.len() as u64;
     let bytes = HOT_STATS[2].fetch_add(covered as u64, Ordering::Relaxed) + covered as u64;
@@ -647,10 +648,13 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("ucl-watch-walk".into()).spawn(|| unsafe { walk() });
+        let keep = hot_for();
         crate::xlog_info!(
-            "D3D12.X: a look for CPU writes takes the {} KiB blocks written in the last {} ms (gap {} MiB); a thread walks the rest (UCL_WATCH_HOT=0: every look walks everything)",
+            "D3D12.X: a look for CPU writes takes the {} KiB blocks written in the last {} ms / {} frames (max {} ms, gap {} MiB); a thread walks the rest (UCL_WATCH_HOT=0: every look walks everything)",
             hot_block_bytes() >> 10,
-            hot_for().as_millis(),
+            keep.as_millis(),
+            hot_frames(),
+            max_hot_for(keep).as_millis(),
             hot_gap() >> 20
         );
     });
@@ -709,8 +713,10 @@ unsafe fn walk() {
         // while keeping 100% coverage of all cold blocks and blocks within `walk_hot_margin` of
         // cooling. When `keep < 500 ms`, `fresh_hot_blocks_into` returns `false` and we bypass
         // skipping to scan every watched range.
+        let walk_now = std::time::Instant::now();
+        let walk_frame = super::super::present::activity().0;
         let scan_ranges: &[(usize, usize)] =
-            if fresh_hot_blocks_into(std::time::Instant::now(), &mut hot_scratch) && !hot_scratch.is_empty() {
+            if fresh_hot_blocks_into_at(walk_now, walk_frame, &mut hot_scratch) && !hot_scratch.is_empty() {
                 cold_walk_ranges_into(&ranges, &hot_scratch, &mut cold_scratch);
                 &cold_scratch[..]
             } else {
@@ -725,9 +731,10 @@ unsafe fn walk() {
             true,
             |blocks| {
                 let now = std::time::Instant::now();
+                let frame = super::super::present::activity().0;
                 let mut g = HOT.lock().unwrap();
                 let h = g.get_or_insert_with(HotBlocks::default);
-                let promoted = promote_walk_blocks(h, blocks, now);
+                let promoted = promote_walk_blocks_at(h, blocks, now, frame);
                 if promoted > 0 {
                     HOT_STATS[3].fetch_add(promoted, Ordering::Relaxed);
                     WALK_FOUND.fetch_max(now_us(), Ordering::Release);

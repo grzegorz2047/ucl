@@ -248,6 +248,64 @@ pub(crate) fn is_full_global_sync(gb: &D3D12_GLOBAL_BARRIER) -> bool {
         && gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
 }
 
+/// True iff `gb` globally synchronizes all queue-appropriate shader, clear-UAV, RT/BVH, indirect,
+/// predication, index/vertex input (when `direct`), and copy UAV/UMA hazards (RAW, WAW, and WAR),
+/// so clearing `uav_dirty` after emitting `gb` cannot cause a later broader global barrier to be
+/// unsafely elided.
+///
+/// Accepts `is_full_global_sync(gb)` as well as UCL's queue-appropriate full-scope global barriers
+/// (`slot146_fallback_global_barrier(direct)`, `compute_flush_barrier()` on compute lists,
+/// `emit_scaled_args_global_barrier()`). Deliberately rejects narrower global barriers such as
+/// `pre_compute_helper_global_barrier()` (`SyncAfter = COMPUTE_SHADING` only),
+/// `split_chain_inter_piece_barrier()`, `split_chain_trailing_barrier()`,
+/// `copy_queue_global_barrier()`, and partial `#146` global barriers missing `INDEX_INPUT` /
+/// `VERTEX_BUFFER` / `INDEX_BUFFER` (on `DIRECT`), `PREDICATION`, `COPY_DEST` (after),
+/// `EXECUTE_INDIRECT`, `COPY`, or `RAYTRACING_ACCELERATION_STRUCTURE_READ/WRITE`.
+#[inline]
+pub(in crate::hle::d3d12x) fn clears_uav_dirty(gb: &D3D12_GLOBAL_BARRIER, direct: bool) -> bool {
+    if is_full_global_sync(gb) {
+        return true;
+    }
+    let sync_all = D3D12_BARRIER_SYNC_ALL.0 as u32;
+    let sb = gb.SyncBefore.0 as u32;
+    let sa = gb.SyncAfter.0 as u32;
+    let ab = gb.AccessBefore.0 as u32;
+    let aa = gb.AccessAfter.0 as u32;
+
+    const BASE_SYNC: u32 = (D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_PREDICATION.0) as u32;
+    const DIRECT_SYNC: u32 = BASE_SYNC | (D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
+
+    const BASE_ACCESS: u32 = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+        | D3D12_BARRIER_ACCESS_PREDICATION.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0) as u32;
+    const DIRECT_ACCESS: u32 = BASE_ACCESS
+        | (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0) as u32;
+
+    let req_sync = if direct { DIRECT_SYNC } else { BASE_SYNC };
+    let req_access = if direct { DIRECT_ACCESS } else { BASE_ACCESS };
+
+    let sb_ok = (sb & sync_all) != 0 || (sb & req_sync) == req_sync;
+    let sa_ok = (sa & sync_all) != 0 || (sa & req_sync) == req_sync;
+    let ab_ok = gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
+        || (ab & req_access) == req_access;
+    let aa_ok = gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
+        || (aa & req_access) == req_access;
+    sb_ok && sa_ok && ab_ok && aa_ok
+}
+
 /// Emit a single `D3D12_GLOBAL_BARRIER` via `ID3D12GraphicsCommandList7::Barrier` and record
 /// `enhanced_global` telemetry.
 pub(crate) unsafe fn emit_global_barrier(list: *mut c_void, barrier: D3D12_GLOBAL_BARRIER) -> bool {
@@ -447,36 +505,49 @@ pub(crate) unsafe fn is_verified_uav_buffer_resource(res: &ID3D12Resource) -> bo
         && (d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0
 }
 
-/// Readability-safe check that a raw COM pointer `raw` points to a readable
-/// `D3D12_RESOURCE_DIMENSION_BUFFER` with a non-null `GetDesc` vtable slot (safe on synthetic
-/// test addresses or raw resource pointers read from console `#146` barrier structs).
+/// Readability-safe single-`GetDesc()` check that a raw COM pointer `raw` points to a readable
+/// `D3D12_RESOURCE_DIMENSION_BUFFER` with a non-null `GetDesc` vtable slot, returning its
+/// `D3D12_RESOURCE_FLAGS` (safe on synthetic test addresses or raw resource pointers read from
+/// console `#146` barrier structs).
 #[inline]
-pub(crate) unsafe fn is_readable_verified_buffer_raw(raw: usize) -> bool {
+pub(crate) unsafe fn read_verified_buffer_flags(raw: usize) -> Option<D3D12_RESOURCE_FLAGS> {
     if raw == 0 || !crate::gpu::shader::readable(raw, std::mem::size_of::<usize>()) {
-        return false;
+        return None;
     }
     let vt = *(raw as *const *const usize);
     let vt_bytes = (PC_RESOURCE_GET_DESC + 1) * std::mem::size_of::<usize>();
     if vt.is_null() || !crate::gpu::shader::readable(vt as usize, vt_bytes) {
-        return false;
+        return None;
     }
     if *vt.add(PC_RESOURCE_GET_DESC) == 0 {
-        return false;
+        return None;
     }
     let p = raw as *mut c_void;
-    ID3D12Resource::from_raw_borrowed(&p)
-        .is_some_and(|r| r.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    let desc = ID3D12Resource::from_raw_borrowed(&p)?.GetDesc();
+    (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then_some(desc.Flags)
+}
+
+/// Single-`GetDesc()` buffer verification for a live UCL-adopted `ID3D12Resource*` (skips
+/// `K32QueryWorkingSetEx` syscalls because adoption already verified the object and vtable).
+#[inline]
+pub(crate) unsafe fn read_adopted_buffer_flags(raw: usize) -> Option<D3D12_RESOURCE_FLAGS> {
+    if raw == 0 {
+        return None;
+    }
+    let vt = *(raw as *const *const usize);
+    if vt.is_null() || *vt.add(PC_RESOURCE_GET_DESC) == 0 {
+        return None;
+    }
+    let p = raw as *mut c_void;
+    let desc = ID3D12Resource::from_raw_borrowed(&p)?.GetDesc();
+    (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then_some(desc.Flags)
 }
 
 /// Readability-safe check that `raw` points to a readable `ALLOW_UNORDERED_ACCESS` buffer.
 #[inline]
 pub(crate) unsafe fn is_readable_verified_uav_buffer_raw(raw: usize) -> bool {
-    if !is_readable_verified_buffer_raw(raw) {
-        return false;
-    }
-    let p = raw as *mut c_void;
-    ID3D12Resource::from_raw_borrowed(&p)
-        .is_some_and(|r| (r.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0)
+    read_verified_buffer_flags(raw)
+        .is_some_and(|flags| (flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0)
 }
 
 /// Exact `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` after Pass 1

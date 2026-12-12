@@ -785,7 +785,17 @@ fn emit_commands_and_resource_barriers_route_global_uav_through_enhanced_barrier
             let (calls, leg) = take_legacy(&direct_obj);
             assert_eq!(calls, 1, "legacy transition batch must still emit once");
             assert_eq!(leg, vec![tr_common_uav], "must emit ONLY the buffer transition, zero UAV(NULL)");
-            assert!(is_uav_dirty(direct_ptr), "non-SYNC_ALL enhanced global barrier must not clear uav_dirty");
+            assert!(
+                !is_uav_dirty(direct_ptr),
+                "slot146_fallback_global_barrier / emit_scaled_args_global_barrier must clear uav_dirty"
+            );
+            assert!(
+                !enhanced_barriers::clears_uav_dirty(
+                    &enhanced_barriers::pre_compute_helper_global_barrier(),
+                    true,
+                ),
+                "narrow pre_compute_helper_global_barrier must never clear uav_dirty"
+            );
 
             // (b) Cmd::Barriers { all: true } without transitions: enhanced global only, 0 legacy calls.
             let cmd_no_tr = [Cmd::Barriers { all: true, uavs: vec![], transitions: vec![] }];

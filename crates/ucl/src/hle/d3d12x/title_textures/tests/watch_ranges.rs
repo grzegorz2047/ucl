@@ -940,3 +940,140 @@ fn keep_hot_refreshes_only_scanned_hot_block_and_keeps_all_hot_false_for_cold_si
         }
     }
 }
+
+#[test]
+fn frame_aware_hot_ttl_protects_low_fps_tightens_high_fps_respects_cap_and_walk_union() {
+    use std::time::Duration;
+
+    // 1. Env parsing & constants.
+    assert_eq!(DEFAULT_HOT_MS, 1500);
+    assert_eq!(DEFAULT_HOT_FRAMES, 16);
+    assert_eq!(MAX_HOT_MS, 10_000);
+    assert_eq!(hot_frames_for(None), 16);
+    assert_eq!(hot_frames_for(Some("")), 16);
+    assert_eq!(hot_frames_for(Some("bad")), 16);
+    assert_eq!(hot_frames_for(Some("0")), 0);
+    assert_eq!(hot_frames_for(Some("24")), 24);
+    assert_eq!(hot_frames_for(Some("9999")), MAX_HOT_FRAMES);
+    assert_eq!(walk_hot_frame_margin(0), None);
+    assert_eq!(walk_hot_frame_margin(2), None);
+    assert_eq!(walk_hot_frame_margin(16), Some(4));
+
+    let keep = Duration::from_millis(DEFAULT_HOT_MS);
+    let max_keep = max_hot_for(keep);
+    assert_eq!(max_keep, Duration::from_millis(MAX_HOT_MS));
+    assert_eq!(max_hot_for(Duration::from_millis(15_000)), Duration::from_millis(15_000));
+
+    let base = 0x8_0000_0000usize;
+    let ranges = Arc::new(vec![(base, 4 * HOT_BLOCK)]);
+    let allocs = [(base, 16 << 20)];
+    let b0 = base;
+    let b1 = base + HOT_BLOCK;
+    let t0 = std::time::Instant::now();
+
+    // 2. Low FPS (2 FPS = 500 ms/frame): block written at frame 100 stays hot past 1,500 ms (3 frames!)
+    //    all the way through frame 115 (7,500 ms), and cools once frame 116 (8,000 ms) arrives.
+    let mut hb = HotBlocks::default();
+    let _ = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t0, 100, keep, 16, max_keep, 0);
+    // Advance past 10 s so seeded blocks cool, then write only b0 at frame 100.
+    let t_start = t0 + Duration::from_secs(12);
+    let _ = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_start, 100, keep, 16, max_keep, 0);
+    assert!(hb.hot.is_empty());
+    keep_hot_in_at(&mut hb, &[b0 + 0x1000], t_start, 100);
+
+    // Frame 103 (+1,500 ms, 3 frames at 2 FPS): MUST still be hot AND still fresh for walk (3 < 12).
+    let t_f3 = t_start + Duration::from_millis(1500);
+    let (runs_f3, n_f3) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_f3, 103, keep, 16, max_keep, 0);
+    assert_eq!(n_f3, 1);
+    assert_eq!(runs_f3, vec![(b0, HOT_BLOCK)]);
+    let mut fresh = Vec::new();
+    assert!(fresh_hot_blocks_into_in_framed(&hb, t_f3, 103, keep, 16, max_keep, &mut fresh));
+    assert_eq!(fresh, vec![b0], "3 frames elapsed (< 16 - 4) must remain fresh for walk");
+
+    // Frame 112 (+6,000 ms, 12 frames = 16 - 4 margin edge): still hot in submit looks,
+    // BUT enters walk cooling margin so ucl-watch-walk scans it with zero blind window!
+    let t_f12 = t_start + Duration::from_millis(6000);
+    let (runs_f12, n_f12) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_f12, 112, keep, 16, max_keep, 0);
+    assert_eq!(n_f12, 1);
+    assert_eq!(runs_f12, vec![(b0, HOT_BLOCK)]);
+    assert!(fresh_hot_blocks_into_in_framed(&hb, t_f12, 112, keep, 16, max_keep, &mut fresh));
+    assert!(fresh.is_empty(), "at 12 frames (margin edge) walk must resume scanning b0");
+
+    // Frame 115 (+7,500 ms, 15 frames): still hot!
+    let t_f15 = t_start + Duration::from_millis(7500);
+    let (_, n_f15) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_f15, 115, keep, 16, max_keep, 0);
+    assert_eq!(n_f15, 1);
+
+    // Frame 116 (+8,000 ms, 16 frames >= 16 AND >= 1,500 ms): cools cleanly!
+    let t_f16 = t_start + Duration::from_millis(8000);
+    let (runs_f16, n_f16) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_f16, 116, keep, 16, max_keep, 0);
+    assert_eq!(n_f16, 0);
+    assert!(runs_f16.is_empty());
+
+    // 3. High FPS (20 FPS = 50 ms/frame): 16 frames = 800 ms < 1,500 ms, so block stays hot until
+    //    1,500 ms (frame 30), automatically tightening back to the wall-time floor.
+    keep_hot_in_at(&mut hb, &[b1 + 0x1000], t_start, 200);
+    let t_hi_16 = t_start + Duration::from_millis(800);
+    let (_, n_hi_16) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_hi_16, 216, keep, 16, max_keep, 0);
+    assert_eq!(n_hi_16, 1, "at 20 FPS, 16 frames (800 ms) must still stay hot for 1,500 ms");
+    assert!(fresh_hot_blocks_into_in_framed(&hb, t_hi_16, 216, keep, 16, max_keep, &mut fresh));
+    assert_eq!(fresh, vec![b1], "800 ms < 1000 ms wall fresh limit stays fresh for walk");
+
+    let t_hi_29 = t_start + Duration::from_millis(1450);
+    let (_, n_hi_29) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_hi_29, 229, keep, 16, max_keep, 0);
+    assert_eq!(n_hi_29, 1);
+    let t_hi_30 = t_start + Duration::from_millis(1500);
+    let (_, n_hi_30) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_hi_30, 230, keep, 16, max_keep, 0);
+    assert_eq!(n_hi_30, 0, "at 20 FPS, 1,500 ms (>= 16 frames) must cool");
+
+    // 4. Stalled / paused menu (0 FPS, frame counter frozen at 300): safety cap MAX_HOT_MS = 10 s
+    //    keeps block hot at 9.4 s (fresh), enters walk margin at 9.6 s (still hot), and cools at 10 s.
+    keep_hot_in_at(&mut hb, &[b0 + 0x1000], t_start, 300);
+    let t_9400 = t_start + Duration::from_millis(9400);
+    assert!(fresh_hot_blocks_into_in_framed(&hb, t_9400, 300, keep, 16, max_keep, &mut fresh));
+    assert_eq!(fresh, vec![b0]);
+    let t_9600 = t_start + Duration::from_millis(9600);
+    let (_, n_9600) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_9600, 300, keep, 16, max_keep, 0);
+    assert_eq!(n_9600, 1);
+    assert!(fresh_hot_blocks_into_in_framed(&hb, t_9600, 300, keep, 16, max_keep, &mut fresh));
+    assert!(fresh.is_empty(), "within 500 ms of 10 s safety ceiling, walk must scan b0");
+    let t_10000 = t_start + Duration::from_millis(10_000);
+    let (_, n_10000) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_10000, 300, keep, 16, max_keep, 0);
+    assert_eq!(n_10000, 0, "stalled menu must cool at MAX_HOT_MS = 10 s safety cap");
+
+    // 5. Override `UCL_WATCH_HOT_FRAMES=0` reverts strictly to wall-clock `keep`.
+    keep_hot_in_at(&mut hb, &[b0 + 0x1000], t_start, 400);
+    let (_, n_zero_frames) = hot_runs_in_allocs_framed(
+        &mut hb,
+        &ranges,
+        &allocs,
+        t_start + Duration::from_millis(1500),
+        401, // only 1 frame elapsed, but keep_frames == 0!
+        keep,
+        hot_frames_for(Some("0")),
+        max_keep,
+        0,
+    );
+    assert_eq!(n_zero_frames, 0, "UCL_WATCH_HOT_FRAMES=0 must expire at wall-clock keep");
+
+    // 6. Exact `cold_walk_ranges(ranges, fresh_hot) ∪ (fresh_hot ∩ ranges) == ranges` invariant
+    //    AND `fresh_hot ⊆ hot_runs` across mixed freshly-hot, frame-cooling, and cold blocks!
+    keep_hot_in_at(&mut hb, &[b0 + 0x1000], t_start + Duration::from_millis(5000), 510); // 2 frames old -> fresh
+    keep_hot_in_at(&mut hb, &[b1 + 0x1000], t_start, 500); // 12 frames old -> in cooling margin (hot, not fresh)
+    let t_check = t_start + Duration::from_millis(6000);
+    let (hot_runs, hot_n) = hot_runs_in_allocs_framed(&mut hb, &ranges, &allocs, t_check, 512, keep, 16, max_keep, 0);
+    assert_eq!(hot_n, 2);
+    assert!(fresh_hot_blocks_into_in_framed(&hb, t_check, 512, keep, 16, max_keep, &mut fresh));
+    assert_eq!(fresh, vec![b0]);
+    let mut cold = Vec::new();
+    cold_walk_ranges_into(&ranges, &fresh, &mut cold);
+    for blk_idx in 0..4usize {
+        let addr = base + blk_idx * HOT_BLOCK;
+        let in_fresh = fresh.contains(&addr);
+        let in_cold = cold.iter().any(|&(cb, cl)| cb <= addr && addr + HOT_BLOCK <= cb + cl);
+        let in_hot = hot_runs.iter().any(|&(hb_b, hb_l)| hb_b <= addr && addr + HOT_BLOCK <= hb_b + hb_l);
+        assert!(in_fresh ^ in_cold, "exact partition failed at block {blk_idx}");
+        assert!(!in_fresh || in_hot, "fresh_hot must be a subset of hot_runs at block {blk_idx}");
+        assert!(in_hot || in_cold, "zero blind spot invariant failed at block {blk_idx}");
+    }
+}
