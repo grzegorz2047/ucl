@@ -1038,3 +1038,150 @@ fn readback_now_timeout_retires_job_and_reaps_after_late_completion() {
         assert!(page0_sync.iter().all(|&b| b == 0xAA), "synchronous cap fallback must still land VRAM bytes");
     }
 }
+
+/// Regression test for run-29 optimizations:
+/// 1. `take_overlapping_zeros` extracts and merges only clears overlapping `[lo, hi)`, leaving
+///    unrelated tile clears intact in `to_zero`.
+/// 2. Uploading two dirty 64-byte chunks (chunks 0 and 2) NEVER bridges or clobbers an unchanged
+///    GPU-written 64-byte gap (chunk 1) between them.
+/// 3. A subsequent `readback_now_locked_on` on already-synchronized identical bytes skips writing
+///    CPU memory (`sent_rev` stays unchanged, `MEM_WRITE_WATCH` is not dirtied) and reuses the TLS
+///    wait event cleanly across consecutive waits.
+#[test]
+fn readback_now_preserves_gpu_written_clean_gap_and_skips_unchanged_rewrites() {
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_RELEASE, MEM_RESERVE};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+
+    // Part 1: scoped `take_overlapping_zeros` unit check.
+    let mut to_zero: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+    to_zero.insert((0x10_0000, TILE));
+    to_zero.insert((0x11_0000, PAGE));
+    to_zero.insert((0x11_1000, PAGE));
+    to_zero.insert((0x20_0000, TILE));
+    let taken = take_overlapping_zeros(&mut to_zero, 0x11_0000, 0x11_2000);
+    assert_eq!(taken, vec![(0x11_0000, 2 * PAGE)], "adjacent overlapping clears must merge");
+    assert!(to_zero.contains(&(0x10_0000, TILE)), "unrelated lower tile clear must stay queued");
+    assert!(to_zero.contains(&(0x20_0000, TILE)), "unrelated upper tile clear must stay queued");
+    assert_eq!(to_zero.len(), 2);
+
+    // Part 2 & 3: end-to-end GPU test with real MEM_WRITE_WATCH pages.
+    unsafe {
+        let dev = test_device();
+        let base = VirtualAlloc(
+            std::ptr::null(),
+            2 * TILE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        ) as usize;
+        assert!(base != 0 && base % TILE == 0);
+        let mut reserved: Option<ID3D12Resource> = None;
+        dev.CreateReservedResource(&buffer_desc((2 * TILE) as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+            .expect("CreateReservedResource");
+        let win_res = reserved.expect("reserved buffer");
+        let mut s = new_state(&dev, vec![(base, win_res.clone())]).expect("state");
+        s.commit_range(base, 2 * TILE);
+        s.flush_pending();
+        let init_z = zero_runs(std::mem::take(&mut s.to_zero));
+        if !init_z.is_empty() {
+            assert!(matches!(s.upload_zeros(&init_z), UploadStep::Done(PreparationOutcome::Ready)));
+        }
+        assert!(s.wait_for(s.value));
+
+        // GPU writes 0x55 into chunk 1 (`base + CHUNK..base + 2 * CHUNK`) while CPU still has zeros.
+        let mut up: Option<ID3D12Resource> = None;
+        let mut d = buffer_desc(CHUNK as u64);
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &d,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut up,
+        )
+        .expect("upload buf");
+        let up = up.expect("upload buf");
+        let mut up_ptr: *mut c_void = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut up_ptr)).expect("Map");
+        std::ptr::write_bytes(up_ptr as *mut u8, 0x55, CHUNK);
+        up.Unmap(0, None);
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList =
+            dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+        list.CopyBufferRegion(&win_res, CHUNK as u64, &up, 0, CHUNK as u64);
+        list.Close().expect("close");
+        s.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        assert!(s.signal());
+        assert!(s.wait_for(s.value));
+
+        // CPU now writes chunks 0 (`0x11`) and 2 (`0x33`) of page 0, leaving chunk 1 untouched.
+        std::ptr::write_bytes(base as *mut u8, 0x11, CHUNK);
+        std::ptr::write_bytes((base + 2 * CHUNK) as *mut u8, 0x33, CHUNK);
+        let title_q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("title queue");
+        let _ = s.before_execute_on(&title_q, &[base], PAGE);
+        assert!(s.wait_for(s.value));
+
+        // Queue an unrelated clear on tile 1 to prove readback_now of tile 0 leaves tile 1's clear intact.
+        s.to_zero.insert((base + TILE, TILE));
+        let state = Arc::new(Mutex::new(Some(s)));
+        struct Cleanup {
+            state: Arc<Mutex<Option<State>>>,
+            base: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut old = self.state.lock().unwrap().take();
+                if let Some(s) = old.as_mut() {
+                    unsafe {
+                        let _ = s.wait_for(s.value);
+                    }
+                }
+                drop(old);
+                unsafe {
+                    let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _cleanup = Cleanup { state: Arc::clone(&state), base };
+
+        // First readback of `[base, base + 3 * CHUNK)`: must land GPU-written chunk 1 (`0x55`)
+        // intact between CPU-written chunks 0 (`0x11`) and 2 (`0x33`), and keep tile 1's clear.
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(true);
+        let (ex1, prio1) =
+            readback_now_locked_on(&state, base, 3 * CHUNK, READBACK_STAGING, 5000, &mut uploads, &mut timing, None);
+        drop(ex1);
+        apply_pending_priorities(prio1);
+        assert!(std::slice::from_raw_parts(base as *const u8, CHUNK).iter().all(|&b| b == 0x11));
+        assert!(
+            std::slice::from_raw_parts((base + CHUNK) as *const u8, CHUNK).iter().all(|&b| b == 0x55),
+            "GPU-written clean gap chunk 1 must NEVER be clobbered by uploading adjacent chunks 0 and 2"
+        );
+        assert!(std::slice::from_raw_parts((base + 2 * CHUNK) as *const u8, CHUNK).iter().all(|&b| b == 0x33));
+        assert!(
+            state.lock().unwrap().as_ref().unwrap().to_zero.contains(&(base + TILE, TILE)),
+            "readback_now on tile 0 must not flush unrelated tile 1 pending clear"
+        );
+
+        // Reset MEM_WRITE_WATCH on page 0 and capture `sent_rev`. A second readback of the same
+        // unchanged bytes must NOT write to `base` (zero MEM_WRITE_WATCH dirty pages, same `sent_rev`)!
+        let mut addrs = [std::ptr::null_mut::<c_void>(); 4];
+        let mut count = addrs.len();
+        let mut gran = 0u32;
+        assert_eq!(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base as *const c_void, PAGE, addrs.as_mut_ptr(), &mut count, &mut gran), 0);
+        let rev_before = state.lock().unwrap().as_ref().unwrap().mapped[&base].sent_rev;
+
+        let (ex2, prio2) =
+            readback_now_locked_on(&state, base, 3 * CHUNK, READBACK_STAGING, 5000, &mut uploads, &mut timing, None);
+        let _ = timing.finish();
+        drop(uploads.take());
+        drop(ex2);
+        apply_pending_priorities(prio2);
+
+        let rev_after = state.lock().unwrap().as_ref().unwrap().mapped[&base].sent_rev;
+        assert_eq!(rev_after, rev_before, "unchanged readback must not rewrite CPU memory or bump sent_rev");
+        let mut count2 = addrs.len();
+        assert_eq!(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base as *const c_void, PAGE, addrs.as_mut_ptr(), &mut count2, &mut gran), 0);
+        assert_eq!(count2, 0, "unchanged readback must NOT dirty MEM_WRITE_WATCH page");
+    }
+}

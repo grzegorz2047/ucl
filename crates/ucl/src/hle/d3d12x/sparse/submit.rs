@@ -134,6 +134,7 @@ pub(super) fn remember_metric_runs(seen: &mut BTreeMap<usize, usize>, runs: &[(u
     }
 }
 
+#[cfg(test)]
 pub(super) fn note_transfer_metrics(
     sample: Option<&mut LookSample>, seen: Option<&(BTreeMap<usize, usize>, BTreeMap<usize, usize>)>,
 ) {
@@ -141,6 +142,63 @@ pub(super) fn note_transfer_metrics(
     sample.add(RUNS, (zero.len() + dirty.len()) as u64);
     let bytes = zero.iter().chain(dirty).fold(0usize, |sum, (&a, &b)| sum.saturating_add(b.saturating_sub(a)));
     sample.add(TRANSFER_BYTES, bytes as u64);
+}
+
+/// Zero-allocation fast-path transfer-metric accumulator for `before_execute_locked_with_writes`.
+/// On the single-attempt common path (`will_retry == false` from `Fresh`), `zero_runs` and
+/// `dirty_runs` are already sorted and non-overlapping, so counting runs and bytes takes a single
+/// register loop with zero `BTreeMap` allocations. Only retries spill into `BTreeMap`s so retried
+/// ranges are still deduplicated identically.
+pub(super) enum MetricRunTracker {
+    Fresh,
+    Single { runs: u64, bytes: u64 },
+    Merged(BTreeMap<usize, usize>, BTreeMap<usize, usize>),
+}
+
+impl MetricRunTracker {
+    pub(super) fn record(&mut self, will_retry: bool, zero_runs: &[(usize, usize)], dirty_runs: &[(usize, usize)]) {
+        if !will_retry && matches!(self, Self::Fresh) {
+            let runs = (zero_runs.len() + dirty_runs.len()) as u64;
+            let bytes = zero_runs
+                .iter()
+                .chain(dirty_runs.iter())
+                .fold(0u64, |sum, &(_, n)| sum.saturating_add(n as u64));
+            *self = Self::Single { runs, bytes };
+            return;
+        }
+        if !matches!(self, Self::Merged(_, _)) {
+            *self = Self::Merged(BTreeMap::new(), BTreeMap::new());
+        }
+        if let Self::Merged(zero, dirty) = self {
+            remember_metric_runs(zero, zero_runs);
+            remember_metric_runs(dirty, dirty_runs);
+        }
+    }
+
+    pub(super) fn note(&self, sample: Option<&mut LookSample>) {
+        let Some(sample) = sample else { return };
+        match self {
+            Self::Fresh => {}
+            &Self::Single { runs, bytes } => {
+                sample.add(RUNS, runs);
+                sample.add(TRANSFER_BYTES, bytes);
+            }
+            Self::Merged(zero, dirty) => {
+                sample.add(RUNS, (zero.len() + dirty.len()) as u64);
+                let bytes = zero
+                    .iter()
+                    .chain(dirty)
+                    .fold(0usize, |sum, (&a, &b)| sum.saturating_add(b.saturating_sub(a)));
+                sample.add(TRANSFER_BYTES, bytes as u64);
+            }
+        }
+    }
+}
+
+pub(super) fn note_transfer_metrics_tracker(sample: Option<&mut LookSample>, tracker: Option<&MetricRunTracker>) {
+    if let Some(tracker) = tracker {
+        tracker.note(sample);
+    }
 }
 
 pub(super) fn rollback_queue_wait(waited: &mut FxHashMap<usize, u64>, queue: usize, value: u64, previous: Option<u64>) {
@@ -186,7 +244,7 @@ impl State {
         page: usize,
         observed: &[(ID3D12Fence, u64)],
         look: Option<&mut LookSample>,
-        metric_runs: &mut Option<(BTreeMap<usize, usize>, BTreeMap<usize, usize>)>,
+        metric_runs: &mut Option<MetricRunTracker>,
         t_started: Option<std::time::Instant>,
     ) -> (SubmitStep, Vec<RbJob>) {
         self.before_execute_on_with_uma(queue, dirty, page, observed, look, metric_runs, t_started, crate::gpu::uma::get())
@@ -200,7 +258,7 @@ impl State {
         page: usize,
         observed: &[(ID3D12Fence, u64)],
         mut look: Option<&mut LookSample>,
-        metric_runs: &mut Option<(BTreeMap<usize, usize>, BTreeMap<usize, usize>)>,
+        metric_runs: &mut Option<MetricRunTracker>,
         t_started: Option<std::time::Instant>,
         uma: Option<&crate::gpu::uma::Uma>,
     ) -> (SubmitStep, Vec<RbJob>) {
@@ -311,18 +369,23 @@ impl State {
         // with this submit's; one that lost its video memory meanwhile stays journaled
         let mut deferred = Vec::new();
         let retry_pages = std::mem::take(&mut s.retry_pages);
-        let mut pages: Vec<PageSlot> = Vec::with_capacity(dirty.len() + retry_pages.len());
+        let mut pages = std::mem::take(&mut s.upload_scratch.pages);
+        pages.clear();
+        pages.reserve(dirty.len() + retry_pages.len());
         // tiles that came to show a CPU view: all of it (what is committed there)
         let mut fill = std::mem::take(&mut s.fill);
-        fill.sort_unstable();
-        fill.dedup();
-        for &w in &fill {
-            let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src != 0) else { continue };
-            s.counts.fills += 1;
-            for idx in 0..PAGES_PER_TILE {
-                if entry.holes & (1u16 << idx) == 0 {
-                    pages.push(PageSlot { cpu: entry.src + idx * PAGE, win: w + idx * PAGE, slot: &mut entry.sent[idx] });
-                    s.counts.fill_bytes += PAGE as u64;
+        let had_fill = !fill.is_empty();
+        if had_fill {
+            fill.sort_unstable();
+            fill.dedup();
+            for &w in &fill {
+                let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src != 0) else { continue };
+                s.counts.fills += 1;
+                for idx in 0..PAGES_PER_TILE {
+                    if entry.holes & (1u16 << idx) == 0 {
+                        pages.push(PageSlot { cpu: entry.src + idx * PAGE, win: w + idx * PAGE, slot: &mut entry.sent[idx] });
+                        s.counts.fill_bytes += PAGE as u64;
+                    }
                 }
             }
         }
@@ -345,41 +408,26 @@ impl State {
         }
         // Hoist the `LAZY` read guard outside the dirty-page loop: zero locking when no lazy
         // sparse pages are marked, and at most one `LAZY.read()` (strictly respecting
-        // `STATE -> LAZY` lock order) with per-64 KiB tile caching when active. Dropped right
-        // after gathering `pages` before any title memory is read by `scan_pages`.
+        // `STATE -> LAZY` lock order) with per-64 KiB tile grouping so non-adjacent dirty 4 KiB
+        // pages inside the same tile do at most one `mapped` / `mirrors` / `lazy` lookup.
+        let mut pushed_mirror = false;
         {
             let lazy_marks = crate::hle::kernelx::lazy::sparse_marks_if_any();
-            let mut last_lazy_tile: Option<(usize, bool)> = None;
             let has_mirrors = !s.mirrors.is_empty();
-            let mut i = 0;
-            while i < dirty.len() {
-                let a = dirty[i];
-                let mut n = page;
-                i += 1;
-                while i < dirty.len() && dirty[i] == a + n {
-                    n += page;
+            if page == PAGE {
+                let mut i = 0;
+                while i < dirty.len() {
+                    let t = dirty[i] & !(TILE - 1);
+                    let tile_end = t.saturating_add(TILE);
+                    let tile_start_i = i;
                     i += 1;
-                }
-                // only what has video memory (committed tiles of a sparse window, and the tiles that
-                // show CPU memory written)
-                let mut x = a;
-                while x < a + n {
-                    let t = x & !(TILE - 1);
-                    let end = (t + TILE).min(a + n);
-                    // (a page committed on first use and still not, with zeros sent, that write-watch
-                    // names – a write before the address was decommitted and handed out again – holds
-                    // zeros, what went up: not read, which would commit it)
+                    while i < dirty.len() && dirty[i] >= t && dirty[i] < tile_end {
+                        i += 1;
+                    }
+                    let tile_pages = &dirty[tile_start_i..i];
                     if let Some(entry) = s.mapped.get_mut(&t).filter(|e| e.src == 0) {
                         let skip_lazy_zeros = if let Some(ref marks) = lazy_marks {
-                            let marked = match last_lazy_tile {
-                                Some((prev, m)) if prev == t => m,
-                                _ => {
-                                    let m = marks.is_marked(t);
-                                    last_lazy_tile = Some((t, m));
-                                    m
-                                }
-                            };
-                            marked
+                            marks.is_marked(t)
                                 && entry
                                     .sent
                                     .iter()
@@ -388,13 +436,19 @@ impl State {
                             false
                         };
                         if !skip_lazy_zeros {
-                            let mut pg = x & !(PAGE - 1);
-                            while pg < end {
-                                let idx = (pg - t) / PAGE;
-                                if entry.holes & (1u16 << idx) == 0 {
-                                    pages.push(PageSlot { cpu: pg, win: pg, slot: &mut entry.sent[idx] });
+                            let holes = entry.holes;
+                            let sent_ptr = entry.sent.as_mut_ptr();
+                            let mut last_pg = usize::MAX;
+                            for &raw_pg in tile_pages {
+                                let pg = raw_pg & !(PAGE - 1);
+                                if pg == last_pg {
+                                    continue;
                                 }
-                                pg += PAGE;
+                                last_pg = pg;
+                                let idx = (pg - t) / PAGE;
+                                if holes & (1u16 << idx) == 0 {
+                                    pages.push(PageSlot { cpu: pg, win: pg, slot: sent_ptr.add(idx) });
+                                }
                             }
                         }
                     }
@@ -402,18 +456,87 @@ impl State {
                         if let Some(over) = s.mirrors.get(&t) {
                             for &w in over {
                                 let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src == t) else { continue };
+                                let holes = entry.holes;
+                                let sent_ptr = entry.sent.as_mut_ptr();
+                                let mut last_pg = usize::MAX;
+                                for &raw_pg in tile_pages {
+                                    let pg = raw_pg & !(PAGE - 1);
+                                    if pg == last_pg {
+                                        continue;
+                                    }
+                                    last_pg = pg;
+                                    let idx = (pg - t) / PAGE;
+                                    if holes & (1u16 << idx) == 0 {
+                                        pages.push(PageSlot { cpu: pg, win: w + (pg - t), slot: sent_ptr.add(idx) });
+                                        pushed_mirror = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut last_lazy_tile: Option<(usize, bool)> = None;
+                let mut i = 0;
+                while i < dirty.len() {
+                    let a = dirty[i];
+                    let mut n = page;
+                    i += 1;
+                    while i < dirty.len() && dirty[i] == a + n {
+                        n += page;
+                        i += 1;
+                    }
+                    let mut x = a;
+                    while x < a + n {
+                        let t = x & !(TILE - 1);
+                        let end = (t + TILE).min(a + n);
+                        if let Some(entry) = s.mapped.get_mut(&t).filter(|e| e.src == 0) {
+                            let skip_lazy_zeros = if let Some(ref marks) = lazy_marks {
+                                let marked = match last_lazy_tile {
+                                    Some((prev, m)) if prev == t => m,
+                                    _ => {
+                                        let m = marks.is_marked(t);
+                                        last_lazy_tile = Some((t, m));
+                                        m
+                                    }
+                                };
+                                marked
+                                    && entry
+                                        .sent
+                                        .iter()
+                                        .all(|p| p.as_deref().is_none_or(|h| h.iter().all(|&c| c == ZERO_HASH)))
+                            } else {
+                                false
+                            };
+                            if !skip_lazy_zeros {
                                 let mut pg = x & !(PAGE - 1);
                                 while pg < end {
                                     let idx = (pg - t) / PAGE;
                                     if entry.holes & (1u16 << idx) == 0 {
-                                        pages.push(PageSlot { cpu: pg, win: w + (pg - t), slot: &mut entry.sent[idx] });
+                                        pages.push(PageSlot { cpu: pg, win: pg, slot: &mut entry.sent[idx] });
                                     }
                                     pg += PAGE;
                                 }
                             }
                         }
+                        if has_mirrors {
+                            if let Some(over) = s.mirrors.get(&t) {
+                                for &w in over {
+                                    let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src == t) else { continue };
+                                    let mut pg = x & !(PAGE - 1);
+                                    while pg < end {
+                                        let idx = (pg - t) / PAGE;
+                                        if entry.holes & (1u16 << idx) == 0 {
+                                            pages.push(PageSlot { cpu: pg, win: w + (pg - t), slot: &mut entry.sent[idx] });
+                                            pushed_mirror = true;
+                                        }
+                                        pg += PAGE;
+                                    }
+                                }
+                            }
+                        }
+                        x = end;
                     }
-                    x = end;
                 }
             }
         }
@@ -432,7 +555,7 @@ impl State {
             // (read at the tile's CPU address: a tile over a CPU view shows that view's bytes)
             pages.push(PageSlot { cpu: entry.cpu(t) + (pg - t), win: pg, slot: &mut entry.sent[idx] });
         }
-        if !s.mirrors.is_empty() || again || !retry_pages.is_empty() {
+        if had_fill || pushed_mirror || again || !retry_pages.is_empty() {
             // (in window order, for the runs; a page filled, written or retried is one slot,
             // scanned once)
             pages.sort_unstable_by_key(|p| p.win);
@@ -452,7 +575,8 @@ impl State {
             let (scanned, unchanged) = own_scanned(&found, &pages, &dirty_runs);
             super::super::look_stats::own_writes(written, found.len(), scanned, unchanged);
         }
-        drop(pages);
+        pages.clear();
+        s.upload_scratch.pages = pages;
         PHASES[1].fetch_add((t_scan_end - t_locked).as_micros() as u64, Ordering::Relaxed);
         PHASES[3].fetch_add((zero_runs.len() + dirty_runs.len()) as u64, Ordering::Relaxed);
         let t_scanned = t_started.map(|_| t_scan_end);
@@ -593,10 +717,6 @@ impl State {
         if let Some(parity) = legacy_parity {
             let _ = parity.obsolete();
         }
-        if let Some((zero, dirty)) = metric_runs.as_mut() {
-            remember_metric_runs(zero, &zero_runs);
-            remember_metric_runs(dirty, &dirty_runs);
-        }
         if let (Some(sample), Some(t_started), Some(t_maintained), Some(t_scanned)) =
             (look.as_deref_mut(), t_started, t_maintained, t_scanned)
         {
@@ -604,6 +724,9 @@ impl State {
             sample.add_time(MAINTENANCE_US, t_maintained.duration_since(t_started));
             sample.add_time(SCAN_US, t_scanned.duration_since(t_maintained));
             sample.add_time(UPLOAD_US, t_uploaded.duration_since(t_scanned));
+        }
+        if let Some(tracker) = metric_runs.as_mut() {
+            tracker.record(upload_wait.is_some(), &zero_runs, &dirty_runs);
         }
         dirty_runs.clear();
         s.scratch_runs = dirty_runs;
@@ -852,7 +975,7 @@ unsafe fn before_execute_locked_with_writes(
     tracked_writes: &[(usize, usize)],
 ) -> (PreparationOutcome, Option<TrackedWriteGuard>) {
     let is_global = std::ptr::eq(state_lock, &STATE);
-    let mut metric_runs = look.is_some().then(|| (BTreeMap::new(), BTreeMap::new()));
+    let mut metric_runs = look.is_some().then_some(MetricRunTracker::Fresh);
     'prepare: loop {
     let t_started = t0.map(|_| std::time::Instant::now());
     let observed = if is_global { poll_retirement_fences() } else { Vec::new() };
@@ -871,7 +994,7 @@ unsafe fn before_execute_locked_with_writes(
         if let (Some(sample), Some(t_started)) = (look.as_deref_mut(), t_started) {
             sample.add_time(MAINTENANCE_US, t_started.elapsed());
         }
-        note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
+        note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
         return (PreparationOutcome::Ready, None);
     };
     if !s.serves_queue(queue) {
@@ -880,7 +1003,7 @@ unsafe fn before_execute_locked_with_writes(
         if !TOLD.swap(true, Ordering::Relaxed) {
             crate::xlog_info!("sparse windows: a queue of another D3D12 device submitted; its lists cannot reach the windows, so nothing is uploaded or waited for there");
         }
-        note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
+        note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
         return (PreparationOutcome::Ready, None);
     }
     if is_global {
@@ -950,7 +1073,7 @@ unsafe fn before_execute_locked_with_writes(
                 if let (Some(sample), Some(wait_started)) = (look.as_deref_mut(), wait_started) {
                     sample.add_time(UPLOAD_WAIT_US, wait_started.elapsed());
                 }
-                note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
+                note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
                 return (PreparationOutcome::RetryRequired, None);
             }
             if let (Some(sample), Some(wait_started)) = (look.as_deref_mut(), wait_started) {
@@ -968,7 +1091,7 @@ unsafe fn before_execute_locked_with_writes(
         drop(excess);
         timing.release(uploads);
         apply_pending_priorities(pending_prio);
-        note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
+        note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
         return (outcome, None);
     }
     // the queue waits for the uploads and tile mappings (outside the lock; given back if it fails)
@@ -1006,7 +1129,7 @@ unsafe fn before_execute_locked_with_writes(
             if let Some(s) = g.as_mut().filter(|s| s.fence.as_raw() == fence.as_raw() && s.waited.get(&q) == Some(&value)) {
                 rollback_queue_wait(&mut s.waited, q, value, previous);
             }
-            note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
+            note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
             return (PreparationOutcome::RetryRequired, None);
         }
         super::super::list_x::note_internal_wait(q, "sparse uploads and tile mappings", &fence, value);
@@ -1018,7 +1141,7 @@ unsafe fn before_execute_locked_with_writes(
             record_ran_link_epoch(q, generation, link_epoch);
         });
     }
-    note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
+    note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
     return (PreparationOutcome::Ready, tracked_guard);
     }
 }
