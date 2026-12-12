@@ -659,18 +659,23 @@ fn walk_step_and_idle_pacing_avoid_blind_windows() {
     use std::time::Duration;
     assert_eq!(WALK_STEP, 32 << 20);
     assert_eq!(WALK_ACTIVE_PAUSE, Duration::from_millis(20));
+    assert_eq!(WALK_IDLE_THRESHOLD_US, 5_000_000);
+    assert_eq!(WALK_IDLE_POLL_INTERVAL, Duration::from_millis(50));
     assert_eq!(WATCH_BUF_LEN, 65536);
 
     // Before first submit (`last_submit == 0`), walk always runs.
     assert!(walk_should_run(0, 1_000_000, Duration::from_millis(0)));
-    // Active submissions (`<= 500 ms` since last submit) always run on every active tick.
-    assert!(walk_should_run(1_000_000, 1_500_000, Duration::from_millis(20)));
-    // Idle (`> 500 ms` since last submit) skips intermediate ticks to avoid VM-lock contention...
-    assert!(!walk_should_run(1_000_000, 1_600_000, Duration::from_millis(20)));
-    assert!(!walk_should_run(1_000_000, 1_600_000, Duration::from_millis(249)));
-    // ...yet still polls once `WALK_IDLE_POLL_INTERVAL` (250 ms) elapses so cold writes during
-    // long idle pauses never sit in an unbounded blind window.
-    assert!(walk_should_run(1_000_000, 1_600_000, Duration::from_millis(250)));
+    // Active submissions (`<= 5 s` since last submit, including low-FPS 550 ms frame spikes)
+    // always run on every active tick.
+    assert!(walk_should_run(1_000_000, 1_550_000, Duration::from_millis(20)));
+    assert!(walk_should_run(1_000_000, 6_000_000, Duration::from_millis(20)));
+    // Genuinely idle (`> 5 s` since last submit) skips intermediate ticks to avoid VM-lock
+    // contention...
+    assert!(!walk_should_run(1_000_000, 6_100_000, Duration::from_millis(20)));
+    assert!(!walk_should_run(1_000_000, 6_100_000, Duration::from_millis(49)));
+    // ...yet still polls once `WALK_IDLE_POLL_INTERVAL` (50 ms) elapses so cold writes during
+    // long idle pauses never sit in a wide blind window.
+    assert!(walk_should_run(1_000_000, 6_100_000, Duration::from_millis(50)));
 
     // Reusable scratch helpers produce identical results to allocating helpers without dropping blocks.
     let base = 0x5_0000_0000usize;

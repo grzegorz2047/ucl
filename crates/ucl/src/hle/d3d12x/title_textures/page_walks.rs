@@ -658,13 +658,13 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
 /// (`take_hot`) promptly and fits 100%-dirty 4 KiB pages into an 8192-slot buffer in one call.
 pub(super) const WALK_STEP: usize = 32 << 20;
 pub(super) const WALK_ACTIVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
-pub(super) const WALK_IDLE_THRESHOLD_US: u64 = 500_000;
-pub(super) const WALK_IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const WALK_IDLE_THRESHOLD_US: u64 = 5_000_000;
+pub(super) const WALK_IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Whether `ucl-watch-walk` should run a scan pass now. Runs every active tick while submits are
-/// recent (`<= 500 ms` since `LAST_SUBMIT`); while idle `> 500 ms`, skips most wakeups to avoid
-/// VM-lock contention yet still checks periodically (`250 ms`) so newly written cold blocks never
-/// sit in an unbounded blind window.
+/// recent (`<= 5 s` since `LAST_SUBMIT`, so low-FPS frames or frame spikes never back off); while
+/// genuinely idle `> 5 s`, skips intermediate wakeups to reduce VM-lock contention yet still polls
+/// every `50 ms` so newly written cold blocks never sit in a wide blind window.
 pub(super) fn walk_should_run(
     last_submit_us: u64,
     now_us_val: u64,
