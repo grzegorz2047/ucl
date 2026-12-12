@@ -345,6 +345,16 @@ pub(super) fn resolve_watch_ranges(
     (ranges, plan)
 }
 
+fn watch_coalesce_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        watch_coalesce_gap_for(
+            std::env::var("UCL_WATCH_COALESCE_GAP_MB").ok().as_deref(),
+            crate::util::under_wine(),
+        )
+    })
+}
+
 /// Returns `(exact_gap_ranges, call_ranges)` where `call_ranges` coalesces adjacent watched spans
 /// inside the same OS `MEM_WRITE_WATCH` allocation up to `watch_coalesce_gap()` while `ranges`
 /// preserves the fine-grained `WATCH_GAP` spans for `scan_coalesced_or_fallback` and hot tracking.

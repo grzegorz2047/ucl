@@ -139,16 +139,6 @@ pub(super) fn watch_coalesce_gap_for(env: Option<&str>, under_wine: bool) -> usi
     }
 }
 
-pub(super) fn watch_coalesce_gap() -> usize {
-    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *GAP.get_or_init(|| {
-        watch_coalesce_gap_for(
-            std::env::var("UCL_WATCH_COALESCE_GAP_MB").ok().as_deref(),
-            crate::util::under_wine(),
-        )
-    })
-}
-
 /// Coalesce watched `ranges` (`(base, size)`) that lie inside the SAME OS `MEM_WRITE_WATCH`
 /// allocation in `alloc_regions` (`(base, size)`) when separated by at most `max_gap` bytes.
 ///
