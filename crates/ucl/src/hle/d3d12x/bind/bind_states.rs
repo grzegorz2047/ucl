@@ -65,6 +65,47 @@ thread_local! {
         entries: [const { None }; STATE_CACHE_ENTRIES],
         next: 0,
     }) };
+    /// Single-slot strong MRU cache for the recording thread's active command list.
+    /// Accessed via `Cell::take` / `Cell::replace` so steady-state hits perform zero
+    /// `Weak::upgrade` / `Arc::drop` atomic refcount RMWs and stay panic- and reentrancy-safe.
+    static LAST_ENTRY: std::cell::Cell<Option<(usize, Arc<BindEntry>)>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn take_last_entry(key: usize) -> Option<Arc<BindEntry>> {
+    LAST_ENTRY.with(|cell| {
+        let slot = cell.take()?;
+        if slot.0 == key {
+            if slot.1.live.load(Ordering::Acquire) {
+                return Some(slot.1);
+            }
+            return None;
+        }
+        cell.set(Some(slot));
+        None
+    })
+}
+
+#[inline]
+fn restore_last_entry(key: usize, entry: Arc<BindEntry>) {
+    if entry.live.load(Ordering::Acquire) {
+        let prev = LAST_ENTRY.with(|cell| cell.replace(Some((key, entry))));
+        drop(prev);
+    }
+}
+
+/// Evict any thread-local strong MRU reference to `key` on the calling thread immediately upon
+/// removal/replacement (other threads evict lazily on their next access via `entry.live`).
+#[inline]
+fn evict_tls_entry(key: usize) {
+    let evicted = LAST_ENTRY.with(|cell| match cell.take() {
+        Some((k, e)) if k == key => Some(e),
+        other => {
+            cell.set(other);
+            None
+        }
+    });
+    drop(evicted);
 }
 
 pub(super) struct BindStateRegistry {
@@ -97,6 +138,10 @@ impl BindStateRegistry {
         if let Some(entry) = &replaced {
             entry.live.store(false, Ordering::Release);
         }
+        drop(shard);
+        if replaced.is_some() {
+            evict_tls_entry(key);
+        }
         replaced
     }
 
@@ -105,6 +150,10 @@ impl BindStateRegistry {
         let removed = shard.as_mut()?.remove(&key);
         if let Some(entry) = &removed {
             entry.live.store(false, Ordering::Release);
+        }
+        drop(shard);
+        if removed.is_some() {
+            evict_tls_entry(key);
         }
         removed
     }
@@ -119,7 +168,11 @@ pub(super) fn state_shard_index(key: usize) -> usize {
 
 pub(super) static STATES: BindStateRegistry = BindStateRegistry::new();
 
+#[inline]
 fn state_entry(key: usize) -> Arc<BindEntry> {
+    if let Some(entry) = take_last_entry(key) {
+        return entry;
+    }
     if let Some(entry) = STATE_CACHE.with(|cache| cache.borrow_mut().get(key)) {
         return entry;
     }
@@ -162,14 +215,18 @@ pub(super) fn count(k: usize) {
 }
 
 pub(super) fn with<R>(list: *mut c_void, f: impl FnOnce(&mut State) -> R) -> R {
+    let key = list as usize;
     loop {
-        let entry = state_entry(list as usize);
+        let entry = state_entry(key);
         let mut state = entry.state.lock().unwrap();
         if !entry.live.load(Ordering::Acquire) {
             drop(state);
             continue;
         }
-        return f(&mut state);
+        let out = f(&mut state);
+        drop(state);
+        restore_last_entry(key, entry);
+        return out;
     }
 }
 
@@ -179,7 +236,9 @@ pub(super) fn with_if_present<R>(list: *mut c_void, f: impl FnOnce(&mut State) -
     }
     let key = list as usize;
     loop {
-        let entry = match STATE_CACHE.with(|cache| cache.borrow_mut().get(key)) {
+        let entry = match take_last_entry(key)
+            .or_else(|| STATE_CACHE.with(|cache| cache.borrow_mut().get(key)))
+        {
             Some(entry) => entry,
             None => {
                 let entry = STATES.get(key)?;
@@ -192,7 +251,10 @@ pub(super) fn with_if_present<R>(list: *mut c_void, f: impl FnOnce(&mut State) -
             drop(state);
             continue;
         }
-        return Some(f(&mut state));
+        let out = f(&mut state);
+        drop(state);
+        restore_last_entry(key, entry);
+        return Some(out);
     }
 }
 
@@ -204,12 +266,21 @@ pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
         return;
     }
     let key = list as usize;
-    if let Some(entry) = STATE_CACHE.with(|cache| cache.borrow_mut().get(key)) {
-        entry.uav_dirty.store(true, Ordering::Release);
+    if let Some(entry) = take_last_entry(key)
+        .or_else(|| STATE_CACHE.with(|cache| cache.borrow_mut().get(key)))
+    {
+        if !entry.uav_dirty.load(Ordering::Acquire) {
+            entry.uav_dirty.store(true, Ordering::Release);
+        }
+        restore_last_entry(key, entry);
         return;
     }
     if let Some(entry) = STATES.get(key) {
-        entry.uav_dirty.store(true, Ordering::Release);
+        if !entry.uav_dirty.load(Ordering::Acquire) {
+            entry.uav_dirty.store(true, Ordering::Release);
+        }
+        STATE_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
+        restore_last_entry(key, entry);
     }
 }
 
@@ -219,13 +290,15 @@ pub(in crate::hle::d3d12x) fn clear_uav_dirty(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    let key = list as usize;
     loop {
-        let entry = state_entry(list as usize);
+        let entry = state_entry(key);
         if !entry.live.load(Ordering::Acquire) {
             continue;
         }
         entry.uav_dirty.store(false, Ordering::Release);
         if entry.live.load(Ordering::Acquire) {
+            restore_last_entry(key, entry);
             return;
         }
     }
@@ -238,13 +311,19 @@ pub(in crate::hle::d3d12x) fn is_uav_dirty(list: *mut c_void) -> bool {
         return true;
     }
     let key = list as usize;
-    if let Some(entry) = STATE_CACHE.with(|cache| cache.borrow_mut().get(key)) {
-        return entry.uav_dirty.load(Ordering::Acquire);
+    if let Some(entry) = take_last_entry(key)
+        .or_else(|| STATE_CACHE.with(|cache| cache.borrow_mut().get(key)))
+    {
+        let dirty = entry.uav_dirty.load(Ordering::Acquire);
+        restore_last_entry(key, entry);
+        return dirty;
     }
     match STATES.get(key) {
         Some(entry) => {
             STATE_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
-            entry.uav_dirty.load(Ordering::Acquire)
+            let dirty = entry.uav_dirty.load(Ordering::Acquire);
+            restore_last_entry(key, entry);
+            dirty
         }
         None => true,
     }

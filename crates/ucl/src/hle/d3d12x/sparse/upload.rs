@@ -1337,13 +1337,45 @@ impl State {
 }
 
 impl State {
+    /// Whether any tile overlapping `runs` is currently a live or leaving page view.
+    #[inline]
+    fn any_run_hits_page_view(&self, runs: &[(usize, usize)]) -> bool {
+        let Some(pv) = self.page_views.as_ref() else {
+            return false;
+        };
+        if pv.live.is_empty() && pv.leaving.is_empty() {
+            return false;
+        }
+        let mut last_tile = usize::MAX;
+        for &(a, n) in runs {
+            if n == 0 {
+                continue;
+            }
+            let mut t = a & !(TILE - 1);
+            let end = a.saturating_add(n);
+            while t < end {
+                if t != last_tile {
+                    if pv.live.contains_key(&t) || pv.leaving.contains_key(&t) {
+                        return true;
+                    }
+                    last_tile = t;
+                }
+                match t.checked_add(TILE) {
+                    Some(next) => t = next,
+                    None => break,
+                }
+            }
+        }
+        false
+    }
+
     /// Asynchronously zero `runs` (address, bytes) in sparse VRAM using the pre-zeroed `zero_buf`
     /// (zero staging ring bytes consumed, zero CPU stall).
     pub(super) unsafe fn upload_zeros(&mut self, runs: &[(usize, usize)]) -> UploadStep {
         // Guard: never issue a zero copy into a live or leaving page view (that would zero the
-        // title's CPU page directly).
+        // title's CPU page directly). Skip allocating `view_kept` when no run overlaps a view.
         let view_kept: Vec<(usize, usize)>;
-        let runs = if self.page_views.is_some() {
+        let runs = if self.any_run_hits_page_view(runs) {
             let mut blocked = 0u64;
             let mut last_blocked = usize::MAX;
             view_kept = runs_where(runs, |t| {
@@ -1433,9 +1465,10 @@ impl State {
         if runs.is_empty() {
             return UploadStep::Done(PreparationOutcome::Ready);
         }
-        // Guard: never upload CPU bytes into a live or leaving page view.
+        // Guard: never upload CPU bytes into a live or leaving page view. Skip allocating
+        // `view_kept` when no run overlaps a live/leaving view.
         let view_kept: Vec<(usize, usize)>;
-        let mut runs = if self.page_views.is_some() {
+        let mut runs = if self.any_run_hits_page_view(runs) {
             let mut blocked = 0u64;
             let mut last_blocked = usize::MAX;
             view_kept = runs_where(runs, |t| {
@@ -2083,10 +2116,10 @@ pub(super) unsafe fn scan_pages_with_scratch(
     out: &mut Vec<(usize, usize)>,
     scratch: &mut Vec<Vec<(usize, usize)>>,
 ) -> Option<super::super::worker_pool::Shares> {
-    /// Minimum page count to engage the parallel worker pool (128 pages = 512 KiB).
-    /// Below 512 KiB, single-threaded AVX2 finishes faster than waking sleeping OS worker threads
-    /// through `worker_pool::run`'s condvar barrier (~25–45 us).
-    const SHARE_FROM: usize = 128;
+    /// Minimum page count to engage the parallel worker pool (384 pages = 1.5 MiB).
+    /// Below 1.5 MiB, single-threaded AVX2 finishes faster than waking sleeping OS worker threads
+    /// through `worker_pool::run`'s condvar barrier (~25–45 us) across ~17 looks/frame.
+    const SHARE_FROM: usize = 384;
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let scan_slice = |slice: &[PageSlot], dst: &mut Vec<(usize, usize)>| {
@@ -2106,7 +2139,7 @@ pub(super) unsafe fn scan_pages_with_scratch(
         scan_slice(pages, out);
         return None;
     }
-    let piece_len = 32usize;
+    let piece_len = 64usize;
     let pieces = pages.len().div_ceil(piece_len);
     if scratch.len() < pieces {
         scratch.resize_with(pieces, Vec::new);
@@ -2153,7 +2186,8 @@ pub(super) struct SmallRun {
 
 #[derive(Default)]
 pub(super) struct CopyHashScratch {
-    pieces: Vec<(usize, usize)>,
+    /// `(from_job, to_job, piece_bytes)` ranges for parallel copy+hash workers.
+    pieces: Vec<(usize, usize, usize)>,
     outs: Vec<Vec<HashUpdate>>,
 }
 
@@ -2469,10 +2503,11 @@ unsafe fn run_copies_and_hash_into_scratch(
     staging: *mut u8,
     scratch: &mut CopyHashScratch,
 ) -> usize {
-    /// Empirically calibrated serial-vs-parallel crossover (256 KiB of byte + per-job work):
-    /// below 256 KiB, single-threaded AVX2 finishes in 1–35 us, beating OS condvar wakeup+join
-    /// latency across 4–6 sleeping worker threads (~25–45 us).
-    const SHARE_FROM_WORK_BYTES: usize = 256 << 10;
+    /// Empirically calibrated serial-vs-parallel crossover (512 KiB of byte + per-job work):
+    /// below 512 KiB, single-threaded AVX2 streaming into write-combined staging beats waking
+    /// 4–6 sleeping OS worker threads through `worker_pool::run`'s condvar barrier (~25–45 us)
+    /// and avoids cross-core WC buffer contention on typical ~300–450 KiB looks.
+    const SHARE_FROM_WORK_BYTES: usize = 512 << 10;
     if jobs.is_empty() {
         return 0;
     }
@@ -2503,8 +2538,8 @@ unsafe fn run_copies_and_hash_into_scratch(
         jobs.clear();
         return 1;
     }
-    // Balance pieces by byte volume (min 32 KiB/piece so every woken worker does real work).
-    let target_bytes = (total / 8).max(32 << 10);
+    // Balance pieces by byte volume (min 64 KiB/piece so every woken worker does real WC streaming).
+    let target_bytes = (total / 8).max(64 << 10);
     let target_jobs = (jobs.len() / 8).max(64);
     scratch.pieces.clear();
     let (mut from, mut bytes, mut count) = (0usize, 0usize, 0usize);
@@ -2512,14 +2547,14 @@ unsafe fn run_copies_and_hash_into_scratch(
         bytes += j.n;
         count += 1;
         if bytes >= target_bytes || count >= target_jobs {
-            scratch.pieces.push((from, k + 1));
+            scratch.pieces.push((from, k + 1, bytes));
             from = k + 1;
             bytes = 0;
             count = 0;
         }
     }
     if from < jobs.len() {
-        scratch.pieces.push((from, jobs.len()));
+        scratch.pieces.push((from, jobs.len(), bytes));
     }
     let piece_count = scratch.pieces.len();
     if piece_count <= 1 {
@@ -2541,13 +2576,13 @@ unsafe fn run_copies_and_hash_into_scratch(
     unsafe impl Sync for Staging {}
     let st = Staging(staging);
     let list: &[UploadCopyJob] = jobs;
-    let pieces: &[(usize, usize)] = &scratch.pieces;
+    let pieces: &[(usize, usize, usize)] = &scratch.pieces;
     let slots = DisjointVecs::new(&mut scratch.outs[..piece_count]);
     super::super::worker_pool::run(piece_count, &|k| {
         let st = &st;
         let slots = &slots;
-        let piece_jobs = &list[pieces[k].0..pieces[k].1];
-        let piece_bytes: usize = piece_jobs.iter().map(|j| j.n).sum();
+        let (start, end, piece_bytes) = pieces[k];
+        let piece_jobs = &list[start..end];
         let mine = unsafe { slots.slot_mut(k) };
         mine.clear();
         mine.reserve(piece_bytes / CHUNK);
@@ -2720,14 +2755,14 @@ mod upload_hash_tests {
 
     #[test]
     fn scan_pages_parallel_matches_serial_with_cross_piece_boundary_coalescing() {
-        // 160 pages (> SHARE_FROM = 128) crossing multiple 32-page worker piece boundaries (31->32,
-        // 63->64, 95->96, 127->128) with contiguous dirty tail+head chunks across piece boundaries.
-        const NUM_PAGES: usize = 160;
+        // 448 pages (> SHARE_FROM = 384) crossing multiple 64-page worker piece boundaries (63->64,
+        // 127->128, 191->192, ...) with contiguous dirty tail+head chunks across piece boundaries.
+        const NUM_PAGES: usize = 448;
         let mut mem = vec![0u8; NUM_PAGES * PAGE];
         for p in 0..NUM_PAGES {
             let off = p * PAGE;
-            if p % 32 == 31 || p % 32 == 0 {
-                // Make last chunk of page 31 and first chunk of page 32 both dirty so parallel
+            if p % 64 == 63 || p % 64 == 0 {
+                // Make last chunk of page 63 and first chunk of page 64 both dirty so parallel
                 // piece merge MUST coalesce them into one contiguous 128-byte run!
                 mem[off + (CHUNKS - 1) * CHUNK] = (p + 1) as u8;
                 mem[off] = (p + 7) as u8;
@@ -2754,18 +2789,18 @@ mod upload_hash_tests {
 
         let mut par_runs = Vec::new();
         let shares = unsafe { scan_pages(&page_slots, &mut par_runs) };
-        assert!(shares.is_some(), "160 pages must engage parallel scan_pages");
+        assert!(shares.is_some(), "448 pages must engage parallel scan_pages");
 
         let mut ser_runs = Vec::new();
         for p in 0..NUM_PAGES {
             scan_page(&mem[p * PAGE..(p + 1) * PAGE], win_base + p * PAGE, &slots_ser[p], &mut ser_runs);
         }
         assert_eq!(par_runs, ser_runs, "parallel scan_pages must be bit-identical to serial");
-        // Verify cross-piece boundary (page 31 last chunk + page 32 first chunk) actually coalesced!
-        let boundary = win_base + 32 * PAGE - CHUNK;
+        // Verify cross-piece boundary (page 63 last chunk + page 64 first chunk) actually coalesced!
+        let boundary = win_base + 64 * PAGE - CHUNK;
         assert!(
             par_runs.iter().any(|&(a, n)| a == boundary && n == 2 * CHUNK),
-            "contiguous dirty chunks across piece boundary 31->32 must coalesce"
+            "contiguous dirty chunks across piece boundary 63->64 must coalesce"
         );
     }
 
@@ -3004,17 +3039,17 @@ mod upload_hash_tests {
 
     #[test]
     fn parallel_scan_pages_and_copy_hash_crossover_and_disjoint_scratch_reuse() {
-        // 1. Small page batches (< 128 pages = 512 KiB) stay on the fast serial AVX2 path without
-        //    waking sleeping worker threads, while >= 128 pages engage parallel `scan_pages_with_scratch`
-        //    with exact bit-for-bit parity and reused scratch buffers.
-        const N_SMALL: usize = 32;
-        const N_PAR: usize = 128;
+        // 1. Small/medium page batches (< 384 pages = 1.5 MiB) stay on the fast serial AVX2 path
+        //    without waking sleeping worker threads, while >= 384 pages engage parallel
+        //    `scan_pages_with_scratch` with exact bit-for-bit parity and reused scratch buffers.
+        const N_SMALL: usize = 256;
+        const N_PAR: usize = 384;
         let mut mem = vec![0u8; N_PAR * PAGE];
         for p in 0..N_PAR {
             let off = p * PAGE;
             mem[off] = (p + 1) as u8;
-            if p % 32 == 31 || p % 32 == 0 {
-                // Cross 32-page piece boundaries cleanly!
+            if p % 64 == 63 || p % 64 == 0 {
+                // Cross 64-page piece boundaries cleanly!
                 mem[off + (CHUNKS - 1) * CHUNK] = (p + 3) as u8;
             }
         }
@@ -3031,11 +3066,11 @@ mod upload_hash_tests {
         let mut scratch = Vec::new();
         let mut small_out = Vec::new();
         let small_shares = unsafe { scan_pages_with_scratch(&page_slots[..N_SMALL], &mut small_out, &mut scratch) };
-        assert!(small_shares.is_none(), "32 pages (< 128 threshold) must stay serial to avoid condvar stall");
+        assert!(small_shares.is_none(), "256 pages (< 384 threshold) must stay serial to avoid condvar stall");
 
         let mut par1 = Vec::new();
         let shares1 = unsafe { scan_pages_with_scratch(&page_slots, &mut par1, &mut scratch) };
-        assert!(shares1.is_some(), "128 pages must engage parallel scan_pages_with_scratch");
+        assert!(shares1.is_some(), "384 pages must engage parallel scan_pages_with_scratch");
         let scratch_ptr = scratch.as_ptr();
         let slot0_ptr = scratch[0].as_ptr();
 
@@ -3052,10 +3087,11 @@ mod upload_hash_tests {
         assert_eq!(par1, ser);
         assert_eq!(par2, ser);
 
-        // 2. Small copy+hash batches (e.g. 64 tiny 512 B jobs = 32 KiB) must stay serial (1 piece),
-        //    while >= 256 KiB engages parallel workers and reuses `CopyHashScratch` buffers.
+        // 2. Small/medium copy+hash batches (< 512 KiB work, e.g. 512 x 512 B = 256 KiB + 32 KiB
+        //    per-job work) must stay serial (1 piece), while >= 512 KiB engages parallel workers
+        //    and reuses `CopyHashScratch` buffers.
         let mut copy_scratch = CopyHashScratch::default();
-        let mut small_jobs: Vec<UploadCopyJob> = (0..64usize)
+        let mut small_jobs: Vec<UploadCopyJob> = (0..512usize)
             .map(|k| UploadCopyJob {
                 at: 0xA000_0000 + k * 512,
                 src: unsafe { mem.as_ptr().add(k * 512) } as usize,
@@ -3063,14 +3099,14 @@ mod upload_hash_tests {
                 n: 512,
             })
             .collect();
-        let mut st_small = vec![0u8; 64 * 512];
+        let mut st_small = vec![0u8; 512 * 512];
         let mut u_small = Vec::new();
         let small_pieces = unsafe { run_copies_and_hash_with_scratch(&mut small_jobs, st_small.as_mut_ptr(), &mut u_small, &mut copy_scratch) };
-        assert_eq!(small_pieces, 1, "32 KiB across 64 small jobs must stay serial without waking workers");
-        assert_eq!(u_small.len(), 64 * 8);
+        assert_eq!(small_pieces, 1, "256 KiB across 512 small jobs must stay serial without waking workers");
+        assert_eq!(u_small.len(), 512 * 8);
 
-        // 320 KiB across 640 jobs (512 B each) engages parallel fanout and reuses scratch.
-        const PAR_JOBS: usize = 640;
+        // 512 KiB across 1024 jobs (512 B each) engages parallel fanout and reuses scratch.
+        const PAR_JOBS: usize = 1024;
         const JOB_BYTES: usize = 512;
         let make_jobs = || -> Vec<UploadCopyJob> {
             (0..PAR_JOBS)
@@ -3091,7 +3127,7 @@ mod upload_hash_tests {
         }
         let mut j1 = make_jobs();
         let par_pieces1 = unsafe { run_copies_and_hash_with_scratch(&mut j1, st_par.as_mut_ptr(), &mut u_par1, &mut copy_scratch) };
-        assert!(par_pieces1 > 1, "320 KiB copy+hash must engage parallel pieces (got {par_pieces1})");
+        assert!(par_pieces1 > 1, "512 KiB copy+hash must engage parallel pieces (got {par_pieces1})");
         assert_eq!(st_par, st_ser);
         assert_eq!(u_par1, u_ser);
         let pieces_ptr = copy_scratch.pieces.as_ptr();

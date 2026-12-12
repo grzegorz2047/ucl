@@ -80,6 +80,262 @@ enum PcGfxOp {
     Uav(u32, u64),
 }
 
+impl PcGfxOp {
+    const KIND_TABLE: usize = 0;
+    const KIND_CBV: usize = 1;
+    const KIND_SRV: usize = 2;
+    const KIND_UAV: usize = 3;
+
+    #[inline]
+    fn keyed_slot(&self) -> Option<(usize, u32)> {
+        match *self {
+            Self::Table(i, _) => Some((Self::KIND_TABLE, i)),
+            Self::Cbv(i, _) => Some((Self::KIND_CBV, i)),
+            Self::Srv(i, _) => Some((Self::KIND_SRV, i)),
+            Self::Uav(i, _) => Some((Self::KIND_UAV, i)),
+            Self::Constant(..) | Self::Constants(..) => None,
+        }
+    }
+}
+
+/// Recorded PC graphics root bindings replayed only if an untranslated PC pipeline draws.
+///
+/// Keyed bindings (`Table`/`Cbv`/`Srv`/`Uav` for root parameter index `< 64`) update in amortized
+/// O(1) via a 4x64-bit presence bitmask and inline position table instead of `Vec::retain`, while
+/// preserving exact D3D12 replay order (re-setting a keyed parameter replaces its prior entry and
+/// moves it to the end; `Constant`/`Constants` append in call order).
+struct PcGfxOps {
+    entries: Vec<Option<PcGfxOp>>,
+    live: usize,
+    last_live: usize,
+    present: [u64; 4],
+    pos: [[u16; 64]; 4],
+    has_overflow: bool,
+}
+
+impl Default for PcGfxOps {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            live: 0,
+            last_live: usize::MAX,
+            present: [0; 4],
+            pos: [[0; 64]; 4],
+            has_overflow: false,
+        }
+    }
+}
+
+impl Clone for PcGfxOps {
+    fn clone(&self) -> Self {
+        if self.live == 0 {
+            return Self::default();
+        }
+        let mut out = Self::default();
+        out.entries.reserve_exact(self.live);
+        for op in self.iter() {
+            let idx = out.entries.len();
+            if let Some((kind, param)) = op.keyed_slot() {
+                if param < 64 && idx < u16::MAX as usize {
+                    out.present[kind] |= 1u64 << param;
+                    out.pos[kind][param as usize] = idx as u16;
+                } else {
+                    out.has_overflow = true;
+                }
+            }
+            out.entries.push(Some(op.clone()));
+        }
+        out.live = out.entries.len();
+        out.last_live = out.live.saturating_sub(1);
+        out
+    }
+}
+
+impl PcGfxOps {
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.live = 0;
+        self.last_live = usize::MAX;
+        self.present = [0; 4];
+        self.has_overflow = false;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.live
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &PcGfxOp> {
+        self.entries.iter().filter_map(Option::as_ref)
+    }
+
+    #[inline]
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut PcGfxOp> {
+        self.entries.iter_mut().filter_map(Option::as_mut)
+    }
+
+    #[inline]
+    fn maybe_compact(&mut self) {
+        if self.entries.len() >= 64
+            && (self.entries.len() >= self.live.saturating_mul(2).saturating_add(32)
+                || self.entries.len() >= u16::MAX as usize)
+        {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        let mut write = 0usize;
+        self.present = [0; 4];
+        self.has_overflow = false;
+        for read in 0..self.entries.len() {
+            if let Some(slot) = self.entries[read].as_ref().map(PcGfxOp::keyed_slot) {
+                if let Some((kind, param)) = slot {
+                    if param < 64 && write < u16::MAX as usize {
+                        self.present[kind] |= 1u64 << param;
+                        self.pos[kind][param as usize] = write as u16;
+                    } else {
+                        self.has_overflow = true;
+                    }
+                }
+                if write != read {
+                    self.entries[write] = self.entries[read].take();
+                }
+                write += 1;
+            }
+        }
+        self.entries.truncate(write);
+        debug_assert_eq!(write, self.live);
+        self.last_live = if write == 0 { usize::MAX } else { write - 1 };
+    }
+
+    #[inline]
+    fn set_keyed(&mut self, kind: usize, param: u32, op: PcGfxOp) {
+        if param < 64 {
+            let bit = 1u64 << param;
+            if (self.present[kind] & bit) != 0 {
+                let old_pos = self.pos[kind][param as usize] as usize;
+                if old_pos == self.last_live {
+                    self.entries[old_pos] = Some(op);
+                    return;
+                }
+                self.entries[old_pos] = None;
+                self.live -= 1;
+                self.present[kind] &= !bit;
+            } else if self.has_overflow {
+                if self.tombstone_or_replace_slow(kind, param, &op) {
+                    return;
+                }
+            }
+            self.maybe_compact();
+            let new_pos = self.entries.len();
+            self.entries.push(Some(op));
+            self.live += 1;
+            self.last_live = new_pos;
+            if new_pos < u16::MAX as usize {
+                self.present[kind] |= bit;
+                self.pos[kind][param as usize] = new_pos as u16;
+            } else {
+                self.has_overflow = true;
+            }
+            return;
+        }
+        if self.tombstone_or_replace_slow(kind, param, &op) {
+            return;
+        }
+        self.maybe_compact();
+        let new_pos = self.entries.len();
+        self.entries.push(Some(op));
+        self.live += 1;
+        self.last_live = new_pos;
+        self.has_overflow = true;
+    }
+
+    #[cold]
+    fn tombstone_or_replace_slow(&mut self, kind: usize, param: u32, op: &PcGfxOp) -> bool {
+        let mut found = None;
+        for (idx, slot) in self.entries.iter().enumerate() {
+            if slot.as_ref().and_then(PcGfxOp::keyed_slot) == Some((kind, param)) {
+                found = Some(idx);
+                break;
+            }
+        }
+        if let Some(old_pos) = found {
+            if old_pos == self.last_live {
+                self.entries[old_pos] = Some(op.clone());
+                return true;
+            }
+            self.entries[old_pos] = None;
+            self.live -= 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn set_table(&mut self, i: u32, handle: u64) {
+        self.set_keyed(PcGfxOp::KIND_TABLE, i, PcGfxOp::Table(i, handle));
+    }
+
+    #[inline]
+    fn set_cbv(&mut self, i: u32, va: u64) {
+        self.set_keyed(PcGfxOp::KIND_CBV, i, PcGfxOp::Cbv(i, va));
+    }
+
+    #[inline]
+    fn set_srv(&mut self, i: u32, va: u64) {
+        self.set_keyed(PcGfxOp::KIND_SRV, i, PcGfxOp::Srv(i, va));
+    }
+
+    #[inline]
+    fn set_uav(&mut self, i: u32, va: u64) {
+        self.set_keyed(PcGfxOp::KIND_UAV, i, PcGfxOp::Uav(i, va));
+    }
+
+    #[inline]
+    fn push_constant(&mut self, i: u32, value: u32, offset: u32) {
+        self.maybe_compact();
+        let new_pos = self.entries.len();
+        self.entries.push(Some(PcGfxOp::Constant(i, value, offset)));
+        self.live += 1;
+        self.last_live = new_pos;
+    }
+
+    #[inline]
+    fn push_constants(&mut self, i: u32, words: RootWords, offset: u32) {
+        self.maybe_compact();
+        let new_pos = self.entries.len();
+        self.entries.push(Some(PcGfxOp::Constants(i, words, offset)));
+        self.live += 1;
+        self.last_live = new_pos;
+    }
+}
+
+impl IntoIterator for PcGfxOps {
+    type Item = PcGfxOp;
+    type IntoIter = std::iter::Flatten<std::vec::IntoIter<Option<PcGfxOp>>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter().flatten()
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<usize> for PcGfxOps {
+    type Output = PcGfxOp;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        if self.entries.len() == self.live {
+            self.entries[index].as_ref().expect("live PcGfxOp")
+        } else {
+            self.iter().nth(index).expect("PcGfxOps index out of bounds")
+        }
+    }
+}
+
 /// Cached UMA argument-table slot for the current recording's spilled root arguments (`args[inline..]`).
 /// Reused across consecutive draws/stages/dispatches whenever `inline`, `args.len()`, and the spilled
 /// bytes are unchanged since the previous bind on the same command list.
@@ -160,7 +416,7 @@ struct State {
     /// untranslated pipeline – created with it – since SetGraphicsRootSignature binds nothing
     rs_gfx: usize,
     /// graphics root bindings replayed for untranslated PC pipelines
-    pc_gfx_ops: Vec<PcGfxOp>,
+    pc_gfx_ops: PcGfxOps,
     pso: usize,
     /// Retained nonblocking decision for `pso`.
     resolution: Option<super::pso_async::PipelineResolution>,
@@ -191,6 +447,18 @@ struct State {
     /// view heap is bound: `list_x::note_shared_view_heap_use`)
     heap_bound: bool,
     shared_view_bound: bool,
+    /// whether `list_x::note_shared_view_heap_use` has already been called in the current recording
+    /// segment (cleared on every recording/heap/kickoff/split invalidation)
+    shared_view_noted: bool,
+    /// allocation identity (`NativeGeneration::identity()`) of the last pinned `NativeGeneration`
+    /// already recorded in `list_x::record_native_generation` for the current recording segment
+    last_pinned_gen: usize,
+    /// cached translated graphics PSO metadata `(gen_identity, real_pso, rs_raw)` valid while
+    /// `gen_identity != 0` matches the current pinned `NativeGeneration`
+    cached_gfx_pso: (usize, usize, usize),
+    /// cached translated compute PSO metadata `(gen_identity, real_pso, rs_raw, user_sgprs)` valid
+    /// while `gen_identity != 0` matches the current pinned `NativeGeneration` and `root == 0`
+    cached_cs_pso: (usize, usize, usize, Option<u32>),
     shared: Option<Arc<Shared>>,
     shared_refused: bool,
     res_buf: Option<TwoPassBuf>,
@@ -349,6 +617,10 @@ impl State {
     fn invalidate_pc_root_both(&mut self) {
         self.pc_root_compute = CachedPcRootState::default();
         self.pc_root_gfx = CachedPcRootState::default();
+        self.shared_view_noted = false;
+        self.last_pinned_gen = 0;
+        self.cached_gfx_pso = (0, 0, 0);
+        self.cached_cs_pso = (0, 0, 0, None);
     }
 
     #[inline]
@@ -523,7 +795,7 @@ pub(super) struct PreparedSplit {
     layout_gfx: Option<Arc<Layout>>,
     args_gfx: Vec<u8>,
     rs_gfx: usize,
-    pc_gfx_ops: Vec<PcGfxOp>,
+    pc_gfx_ops: PcGfxOps,
     pso: usize,
     resolution: Option<super::pso_async::PipelineResolution>,
     heaps: [u32; 2],
@@ -624,7 +896,10 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
 
 /// The title changed what descriptor heaps the list has: they are looked at again.
 pub(super) fn heaps_changed(list: *mut c_void) {
-    with(list, |s| s.heap_bound = false);
+    with(list, |s| {
+        s.heap_bound = false;
+        s.shared_view_noted = false;
+    });
 }
 
 /// Invalidate per-recording caches and reset `uav_dirty` to `true` when `list` resets on PC
@@ -945,8 +1220,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void, 
     let bytes = (handle as u32).to_le_bytes();
     with(this, |s| {
         s.put_arg_bytes(true, i, 0, &bytes);
-        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Table(idx, _) if *idx == i));
-        s.pc_gfx_ops.push(PcGfxOp::Table(i, handle));
+        s.pc_gfx_ops.set_table(i, handle);
     });
 }
 
@@ -957,7 +1231,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_voi
     let bytes = value.to_le_bytes();
     with(this, |s| {
         s.put_arg_bytes(true, i, offset, &bytes);
-        s.pc_gfx_ops.push(PcGfxOp::Constant(i, value, offset));
+        s.pc_gfx_ops.push_constant(i, value, offset);
     });
 }
 
@@ -970,7 +1244,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
         let words = RootWords::from_slice(slice);
         with(this, |s| {
             s.put_arg_words(true, i, offset, slice);
-            s.pc_gfx_ops.push(PcGfxOp::Constants(i, words, offset));
+            s.pc_gfx_ops.push_constants(i, words, offset);
         });
     }
 }
@@ -983,8 +1257,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i:
     let bytes = va.to_le_bytes();
     with(this, |s| {
         s.put_arg_bytes(true, i, 0, &bytes);
-        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Cbv(idx, _) if *idx == i));
-        s.pc_gfx_ops.push(PcGfxOp::Cbv(i, va));
+        s.pc_gfx_ops.set_cbv(i, va);
     });
 }
 
@@ -996,8 +1269,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i:
     let bytes = va.to_le_bytes();
     with(this, |s| {
         s.put_arg_bytes(true, i, 0, &bytes);
-        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Srv(idx, _) if *idx == i));
-        s.pc_gfx_ops.push(PcGfxOp::Srv(i, va));
+        s.pc_gfx_ops.set_srv(i, va);
     });
 }
 
@@ -1010,8 +1282,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i:
     let bytes = va.to_le_bytes();
     with(this, |s| {
         s.put_arg_bytes(true, i, 0, &bytes);
-        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Uav(idx, _) if *idx == i));
-        s.pc_gfx_ops.push(PcGfxOp::Uav(i, va));
+        s.pc_gfx_ops.set_uav(i, va);
     });
 }
 
@@ -1024,7 +1295,7 @@ enum TitleRootSkip {
 /// explicit null root view (`va == 0`) stays `0` so replay clears any prior draw's binding; a
 /// non-zero root CBV/SRV/UAV whose backing is gone (`pc_va_of(va) == 0`) rejects the draw
 /// instead of passing VA 0 to a shader that expects a live buffer or retaining a prior draw's VA.
-fn resolve_pc_graphics_ops(ops: &mut [PcGfxOp], list: usize, rs: usize) -> Result<(), TitleRootSkip> {
+fn resolve_pc_graphics_ops(ops: &mut PcGfxOps, list: usize, rs: usize) -> Result<(), TitleRootSkip> {
     use super::va_checks::{self, Cover, Detail, Reason, Site};
     let check_va = va_checks::on();
     for op in ops.iter_mut() {
@@ -1069,7 +1340,7 @@ fn resolve_pc_graphics_ops(ops: &mut [PcGfxOp], list: usize, rs: usize) -> Resul
     Ok(())
 }
 
-unsafe fn replay_pc_graphics_ops(list: &ID3D12GraphicsCommandList, ops: Vec<PcGfxOp>) {
+unsafe fn replay_pc_graphics_ops(list: &ID3D12GraphicsCommandList, ops: PcGfxOps) {
     invalidate_pc_root_cache(list.as_raw(), true);
     for op in ops {
         match op {
@@ -1577,36 +1848,75 @@ unsafe fn graphics_bound_borrowed(this: *mut c_void, list: &ID3D12GraphicsComman
     }
 
     let mut wanted_views = SmallU64::<16>::new();
+    // Hold any redundant `NativeGeneration` here so it drops strictly outside `BindEntry::state`.
+    let mut redundant_gen: Option<super::pso_async::NativeGeneration> = None;
     let step = with(this, |s| {
         let pso = s.pso;
-        let (real, generation) = match &s.resolution {
-            None => (pso, None),
+        let (real, mut generation, gen_id) = match &s.resolution {
+            None => (pso, None, 0usize),
             Some(res) => match res.ready_for_reset() {
-                Some((real, generation)) => (real, Some(generation)),
+                Some((real, generation)) => {
+                    let id = generation.identity();
+                    (real, Some(generation), id)
+                }
                 None => return Step::ResolveSlow(pso, s.resolution.clone()),
             },
         };
-        if !super::real::is_translated_graphics(real) {
+        if gen_id != 0 && s.last_pinned_gen == gen_id {
+            redundant_gen = generation.take();
+        }
+        let cached_rs = (gen_id != 0 && s.cached_gfx_pso.0 == gen_id && s.cached_gfx_pso.1 == real)
+            .then_some(s.cached_gfx_pso.2);
+        if cached_rs.is_none() && !super::real::is_translated_graphics(real) {
+            if gen_id != 0 && generation.is_some() {
+                s.last_pinned_gen = gen_id;
+            }
             return Step::Untranslated { pso, real, generation };
         }
         #[cfg(test)]
         if STOP_ABI_LIST.load(Ordering::Acquire) == this as usize
             || STOP_ABI_AFTER_BIND_LIST.load(Ordering::Acquire) == this as usize
         {
+            if gen_id != 0 && generation.is_some() {
+                s.last_pinned_gen = gen_id;
+            }
             return Step::TranslatedSlow { pso, real, generation };
         }
         if !s.heap_bound {
+            if gen_id != 0 && generation.is_some() {
+                s.last_pinned_gen = gen_id;
+            }
             return Step::TranslatedSlow { pso, real, generation };
         }
         let Some((u, first, win_vas, missing_mask)) = fast_uma else {
+            if gen_id != 0 && generation.is_some() {
+                s.last_pinned_gen = gen_id;
+            }
             return Step::TranslatedSlow { pso, real, generation };
         };
-        let Some(rs_raw) = super::real::pso_root_signature_exact(real)
-            .or_else(|| super::real::abi_rs_cached().map(|p| p as usize))
-            .filter(|&r| r != 0)
-        else {
-            return Step::TranslatedSlow { pso, real, generation };
+        let rs_raw = match cached_rs {
+            Some(r) => r,
+            None => match super::real::pso_root_signature_exact(real)
+                .or_else(|| super::real::abi_rs_cached().map(|p| p as usize))
+                .filter(|&r| r != 0)
+            {
+                Some(r) => {
+                    if gen_id != 0 {
+                        s.cached_gfx_pso = (gen_id, real, r);
+                    }
+                    r
+                }
+                None => {
+                    if gen_id != 0 && generation.is_some() {
+                        s.last_pinned_gen = gen_id;
+                    }
+                    return Step::TranslatedSlow { pso, real, generation };
+                }
+            },
         };
+        if gen_id != 0 && generation.is_some() {
+            s.last_pinned_gen = gen_id;
+        }
         match prepare_abi_bind_locked(
             s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None,
             &mut wanted_views,
@@ -1625,6 +1935,7 @@ unsafe fn graphics_bound_borrowed(this: *mut c_void, list: &ID3D12GraphicsComman
             Err(asked) => Step::TranslatedArenaFull { generation, asked },
         }
     });
+    drop(redundant_gen);
 
     match step {
         Step::TranslatedFast { pso, real, generation, rs_raw, first, win_vas, missing_mask, prep } => {
@@ -1862,5 +2173,84 @@ mod hotpath_tests {
         assert_eq!(fake.release_calls.load(Ordering::SeqCst), 0, "draw hot path must not Release command list");
 
         remove_state_for_test(this);
+    }
+
+    #[test]
+    fn pc_gfx_ops_o1_table_preserves_replay_order_compaction_and_overflow_slots() {
+        let mut ops = PcGfxOps::default();
+        assert_eq!(ops.len(), 0);
+        // Updating the tail keyed entry overwrites in place without growing `entries`.
+        ops.set_table(0, 0x100);
+        ops.set_table(0, 0x200);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops.entries.len(), 1);
+
+        // Interleave constants with keyed ops; re-setting an earlier key moves it to the end.
+        ops.push_constant(5, 11, 0);
+        ops.set_cbv(2, 0xA00);
+        ops.set_srv(2, 0xB00);
+        ops.set_uav(2, 0xC00);
+        ops.set_table(0, 0x300);
+        ops.set_cbv(2, 0xD00);
+        // Overflow root index >= 64 must also replace in place / move to end cleanly.
+        ops.set_srv(70, 0xE00);
+        ops.push_constants(6, RootWords::from_slice(&[1, 2, 3]), 4);
+        ops.set_srv(70, 0xF00);
+
+        let snap = |o: &PcGfxOps| -> Vec<(u8, u32, u64)> {
+            o.iter()
+                .map(|op| match op {
+                    PcGfxOp::Table(i, v) => (0, *i, *v),
+                    PcGfxOp::Constant(i, v, o) => (1, *i, (*v as u64) | ((*o as u64) << 32)),
+                    PcGfxOp::Constants(i, w, o) => (2, *i, (w.len() as u64) | ((*o as u64) << 32)),
+                    PcGfxOp::Cbv(i, v) => (3, *i, *v),
+                    PcGfxOp::Srv(i, v) => (4, *i, *v),
+                    PcGfxOp::Uav(i, v) => (5, *i, *v),
+                })
+                .collect()
+        };
+        let expected = vec![
+            (1, 5, 11),
+            (4, 2, 0xB00),
+            (5, 2, 0xC00),
+            (0, 0, 0x300),
+            (3, 2, 0xD00),
+            (2, 6, 3 | (4u64 << 32)),
+            (4, 70, 0xF00),
+        ];
+        assert_eq!(ops.len(), expected.len());
+        assert_eq!(snap(&ops), expected);
+        // Indexing must resolve live ops transparently even with tombstones present.
+        assert!(matches!(ops[0], PcGfxOp::Constant(5, 11, 0)));
+        assert!(matches!(ops[6], PcGfxOp::Srv(70, 0xF00)));
+        // Clone compacts tombstones and stays functionally identical.
+        let cloned = ops.clone();
+        assert_eq!(cloned.entries.len(), cloned.len());
+        assert_eq!(snap(&cloned), expected);
+
+        // Stress 2,000 alternating keyed updates: compaction must bound backing vec length.
+        ops.clear();
+        for step in 0..2000u64 {
+            ops.set_table((step % 4) as u32, 0x1000 + step);
+            ops.set_cbv((step % 4) as u32, 0x2000 + step);
+        }
+        assert_eq!(ops.len(), 8);
+        assert!(ops.entries.len() < 64, "compaction must keep entries bounded (got {})", ops.entries.len());
+    }
+
+    #[test]
+    fn shared_view_and_pinned_generation_caches_reset_on_invalidation() {
+        let mut s = State {
+            shared_view_noted: true,
+            last_pinned_gen: 0x1234,
+            cached_gfx_pso: (0x1234, 0x5678, 0x9ABC),
+            cached_cs_pso: (0x1234, 0x5678, 0x9ABC, Some(12)),
+            ..Default::default()
+        };
+        s.invalidate_pc_root_both();
+        assert!(!s.shared_view_noted);
+        assert_eq!(s.last_pinned_gen, 0);
+        assert_eq!(s.cached_gfx_pso, (0, 0, 0));
+        assert_eq!(s.cached_cs_pso, (0, 0, 0, None));
     }
 }

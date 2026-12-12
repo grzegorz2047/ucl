@@ -2,12 +2,12 @@
 use super::*;
 
 /// `UCL_WATCH_HOT=0`: every look before a submit walks all the watched memory, as before.
-/// Otherwise a look takes the 2 MiB blocks written in the last few seconds only, and a thread of
-/// its own walks the rest in small steps and makes a block hot when it finds a written page there
-/// (within ~10 ms; its pages stay reported until a look takes them). A look over 8 GiB of
-/// committed memory took 4.3-4.9 ms however few pages were written, on one thread or split over
-/// sixteen (measured, Windows 11 26300); 64 looks of 2 MiB took 0.2 ms. A retail title's world
-/// made ~66 submits a frame on one thread, each behind a 7 ms look over ~11 GiB.
+/// Otherwise a look takes the `HOT_BLOCK` (256 KiB) blocks written in the last few seconds only,
+/// and a thread of its own walks the rest in small steps and makes a block hot when it finds a
+/// written page there (within ~10 ms; its pages stay reported until a look takes them). A look
+/// over 8 GiB of committed memory took 4.3-4.9 ms however few pages were written, on one thread or
+/// split over sixteen (measured, Windows 11 26300); 64 looks of 2 MiB took 0.2 ms. A retail
+/// title's world made ~66 submits a frame on one thread, each behind a 7 ms look over ~11 GiB.
 ///
 /// Under Wine, `GetWriteWatch` scans a flat user-space byte array (`view->prot`) without a slow
 /// kernel PTE walk, whereas the background walker thread both misses newly written cooled blocks
@@ -26,7 +26,37 @@ pub(super) fn hot_looks_for(env: Option<&str>, under_wine: bool) -> bool {
     }
 }
 
-pub(super) const HOT_BLOCK: usize = 2 << 20;
+/// Base unit of hot-block tracking (`256 KiB`): 8x finer than 2 MiB so isolated 4 KiB writes do
+/// not keep 2 MiB of clean neighboring pages hot across looks, while still small enough to keep
+/// `HotBlocks::hot` compact. Every key stored in `HotBlocks::hot` represents `[b, b + HOT_BLOCK)`.
+pub(super) const HOT_BLOCK: usize = 256 << 10;
+/// Maximum runtime hot-block promotion granularity (`2 MiB`) via `UCL_WATCH_HOT_BLOCK_KB`.
+pub(super) const MAX_HOT_BLOCK: usize = 2 << 20;
+
+/// Parse `UCL_WATCH_HOT_BLOCK_KB` into an active hot-block promotion granularity in bytes.
+/// Valid values are power-of-two KiB sizes clamped to `[HOT_BLOCK, MAX_HOT_BLOCK]`
+/// (`256`, `512`, `1024`, `2048` KiB; non-powers-of-two round up to the next power of two).
+/// Because `HotBlocks::hot` always stores `HOT_BLOCK`-sized (`256 KiB`) constituent entries,
+/// `cold_walk_ranges`, `mark_hot`, and `all_hot` remain 100% consistent at every override.
+pub(super) fn hot_block_bytes_for(env: Option<&str>) -> usize {
+    let Some(kb) = env.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0) else {
+        return HOT_BLOCK;
+    };
+    let bytes = kb.saturating_mul(1 << 10);
+    if bytes <= HOT_BLOCK {
+        return HOT_BLOCK;
+    }
+    if bytes >= MAX_HOT_BLOCK {
+        return MAX_HOT_BLOCK;
+    }
+    bytes.next_power_of_two().clamp(HOT_BLOCK, MAX_HOT_BLOCK)
+}
+
+/// Active hot-block promotion granularity in bytes (`UCL_WATCH_HOT_BLOCK_KB`, default `256 KiB`).
+pub(super) fn hot_block_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| hot_block_bytes_for(std::env::var("UCL_WATCH_HOT_BLOCK_KB").ok().as_deref()))
+}
 /// Default coalescing gap (MiB) for adjacent hot blocks inside one `MEM_WRITE_WATCH` allocation:
 /// keeps hot-block runs tight so `take_hot` does not walk hundreds of MiB of cold gaps between
 /// sparse hot islands, while still coalescing closely spaced blocks (<= 8 MiB apart) inside the
@@ -42,7 +72,7 @@ pub(super) fn hot_gap_for(env: Option<&str>) -> usize {
 /// the gap up to which hot blocks go into one write-watch call (`UCL_WATCH_GAP_MB`, 8 MiB unless
 /// given): bridges small cold gaps inside one OS allocation without scanning hundreds of MiB of
 /// cold memory between distant hot islands
-fn hot_gap() -> usize {
+pub(super) fn hot_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| hot_gap_for(std::env::var("UCL_WATCH_GAP_MB").ok().as_deref()))
 }
@@ -70,7 +100,7 @@ pub(super) struct HotBlocks {
     pub(super) hot: BTreeMap<usize, std::time::Instant>,
     /// the ranges `known` was made for
     ranges: Option<Arc<Vec<(usize, usize)>>>,
-    /// sorted, deduplicated 2 MiB block bases of `ranges` (a block new to `ranges` starts hot)
+    /// sorted, deduplicated `HOT_BLOCK` (256 KiB) block bases of `ranges` (a block new to `ranges` starts hot)
     known: Vec<usize>,
     /// reusable scratch buffer for allocation-free `known` updates when `ranges` changes
     known_scratch: Vec<usize>,
@@ -328,7 +358,7 @@ pub(super) fn hot_runs(ranges: &Arc<Vec<(usize, usize)>>, now: std::time::Instan
     (runs, hot_now)
 }
 
-/// Snapshot sorted 2 MiB block bases in `h` that are freshly hot (`age < keep - margin`) into
+/// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot (`age < keep - margin`) into
 /// `out` without reallocating in steady state. Returns `false` when `walk_hot_margin(keep)` is
 /// `None` (`keep < 500 ms`), signalling `ucl-watch-walk` to bypass hot-block skipping.
 pub(super) fn fresh_hot_blocks_into_in(
@@ -350,7 +380,7 @@ pub(super) fn fresh_hot_blocks_into_in(
     true
 }
 
-/// Snapshot sorted 2 MiB block bases in `h` that are freshly hot (`age < keep - margin`) and will
+/// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot (`age < keep - margin`) and will
 /// remain covered by per-submit `take_hot` throughout a walk pass. Returns `None` when
 /// `walk_hot_margin(keep)` is `None` (`keep < 500 ms`), signalling `ucl-watch-walk` to bypass
 /// hot-block skipping and scan every watched range.
@@ -364,7 +394,7 @@ pub(super) fn fresh_hot_blocks_in(
     fresh_hot_blocks_into_in(h, now, keep, &mut out).then_some(out)
 }
 
-/// Snapshot sorted 2 MiB block bases currently guaranteed hot across `walk_hot_margin` into `out`
+/// Snapshot sorted `HOT_BLOCK` bases currently guaranteed hot across `walk_hot_margin` into `out`
 /// so `ucl-watch-walk` skips redundant kernel `GetWriteWatch(0)` calls on hot blocks without
 /// per-pass heap allocations. Returns `false` when `keep < 500 ms`, bypassing hot-block skipping.
 pub(super) fn fresh_hot_blocks_into(now: std::time::Instant, out: &mut Vec<usize>) -> bool {
@@ -378,7 +408,7 @@ pub(super) fn fresh_hot_blocks_into(now: std::time::Instant, out: &mut Vec<usize
     fresh_hot_blocks_into_in(h, now, keep, out)
 }
 
-/// Subtract sorted 2 MiB `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
+/// Subtract sorted `HOT_BLOCK` `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
 /// `ranges` (`(base, size)`) into `out` (reusing its capacity). Every returned span stays strictly
 /// inside one input allocation and `out ∪ (hot ∩ ranges) == ranges`.
 pub(super) fn cold_walk_ranges_into(
@@ -392,14 +422,25 @@ pub(super) fn cold_walk_ranges_into(
         return;
     }
     out.reserve(ranges.len());
+    // Maintain a monotonic cursor across sorted `ranges` (falling back to a full binary search if
+    // any caller passes unsorted or overlapping spans). Loop invariant: every `hot_blocks[..j]`
+    // ends at `<= prev_end`.
+    let mut j = 0usize;
+    let mut prev_end = 0usize;
     for &(base, size) in ranges {
         if size == 0 {
             continue;
         }
         let end = base.saturating_add(size);
         let mut cur = base;
-        let mut j = hot_blocks.partition_point(|&b| b.saturating_add(HOT_BLOCK) <= cur);
-        while let Some(&b) = hot_blocks.get(j) {
+        if base < prev_end {
+            j = hot_blocks.partition_point(|&b| b.saturating_add(HOT_BLOCK) <= cur);
+        } else if j < hot_blocks.len() && hot_blocks[j].saturating_add(HOT_BLOCK) <= cur {
+            j += 1 + hot_blocks[j + 1..].partition_point(|&b| b.saturating_add(HOT_BLOCK) <= cur);
+        }
+        prev_end = end;
+        let mut k = j;
+        while let Some(&b) = hot_blocks.get(k) {
             if b >= end {
                 break;
             }
@@ -410,15 +451,16 @@ pub(super) fn cold_walk_ranges_into(
             if cur >= end {
                 break;
             }
-            j += 1;
+            k += 1;
         }
+        j = k;
         if cur < end {
             out.push((cur, end - cur));
         }
     }
 }
 
-/// Subtract sorted 2 MiB `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
+/// Subtract sorted `HOT_BLOCK` `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
 /// `ranges` (`(base, size)`). Every returned span stays strictly inside one input allocation and
 /// `cold_walk_ranges(ranges, hot) ∪ (hot ∩ ranges) == ranges`.
 #[cfg(test)]
@@ -428,7 +470,7 @@ pub(super) fn cold_walk_ranges(ranges: &[(usize, usize)], hot_blocks: &[usize]) 
     out
 }
 
-/// Promote cold 2 MiB blocks discovered by `ucl-watch-walk` into `h.hot` (returning how many
+/// Promote cold `HOT_BLOCK` blocks discovered by `ucl-watch-walk` into `h.hot` (returning how many
 /// newly became hot), and refresh existing near-expiry entries so a cooling block with a fresh
 /// write cannot expire before the next submit scans it.
 pub(super) fn promote_walk_blocks(h: &mut HotBlocks, blocks: &[usize], now: std::time::Instant) -> u64 {
@@ -450,20 +492,58 @@ pub(super) fn promote_walk_blocks(h: &mut HotBlocks, blocks: &[usize], now: std:
     promoted
 }
 
-/// The blocks of `pages`, which a look found written, are hot from `now` on.
+/// Mark every `HOT_BLOCK` inside each `block_size`-aligned group touched by `pages` as hot from
+/// `now` on. `block_size` must be a non-zero power-of-two multiple of `HOT_BLOCK`.
+#[cfg(test)]
+pub(super) fn mark_pages_hot_in(
+    h: &mut HotBlocks,
+    pages: &[usize],
+    now: std::time::Instant,
+    block_size: usize,
+) {
+    debug_assert!(block_size >= HOT_BLOCK && block_size.is_power_of_two());
+    let mask = !(block_size - 1);
+    let mut last_group = usize::MAX;
+    for &p in pages {
+        let group = p & mask;
+        if group == last_group {
+            continue;
+        }
+        last_group = group;
+        let mut b = group;
+        let end = group.saturating_add(block_size);
+        while b < end {
+            h.hot.insert(b, now);
+            match b.checked_add(HOT_BLOCK) {
+                Some(next) => b = next,
+                None => break,
+            }
+        }
+    }
+}
+
+/// Refresh only the exact `HOT_BLOCK` (256 KiB) blocks of `pages` that a look actually scanned
+/// and found written. Never expands to coarser `hot_block_bytes()` groups during a submit look:
+/// promoting an unscanned sibling `HOT_BLOCK` into `h.hot` before `upload_all` checks `all_hot`
+/// would make `upload_all` skip `written_pages` on a texture spanning that unscanned sibling.
+pub(super) fn keep_hot_in(h: &mut HotBlocks, pages: &[usize], now: std::time::Instant) {
+    let mut last = usize::MAX;
+    for &p in pages {
+        let b = p & !(HOT_BLOCK - 1);
+        if b != last {
+            h.hot.insert(b, now);
+            last = b;
+        }
+    }
+}
+
+/// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `now` on.
 pub(super) fn keep_hot(pages: &[usize], now: std::time::Instant) {
     if pages.is_empty() {
         return;
     }
     if let Some(h) = HOT.lock().unwrap().as_mut() {
-        let mut last = usize::MAX;
-        for &p in pages {
-            let b = p & !(HOT_BLOCK - 1);
-            if b != last {
-                h.hot.insert(b, now);
-                last = b;
-            }
-        }
+        keep_hot_in(h, pages, now);
     }
 }
 
@@ -505,7 +585,7 @@ mod hot_alloc_coalesce_tests {
         ]);
         let mut hb = HotBlocks::default();
         let (runs, hot_count) = hot_runs_in_allocs(&mut hb, &ranges, &allocs, t0, keep, gap);
-        assert_eq!(hot_count, 5);
+        assert_eq!(hot_count, 5 * (2 * m / HOT_BLOCK));
         // A-0..A-2 coalesce into ONE 30 MiB GetWriteWatch call (cutting 3 syscalls -> 1!),
         // A-3 stays separate (> 64 MiB from A-2), and B-0 stays separate (distinct VirtualAlloc!).
         assert_eq!(runs, vec![(1000 * m, 30 * m), (1252 * m, 2 * m), (1256 * m, 2 * m)]);
@@ -520,34 +600,40 @@ mod hot_alloc_coalesce_tests {
     #[test]
     fn known_block_diff_marks_only_new_blocks_hot_without_missing_unsorted_ranges() {
         let m = 1usize << 20;
+        let per_2m = (2 * m) / HOT_BLOCK;
         let t0 = std::time::Instant::now();
         let t_mid = t0 + std::time::Duration::from_millis(500); // t0 blocks still hot
         let t1 = t0 + std::time::Duration::from_secs(2); // expires t0 blocks (keep = 1.5 s)
         let keep = std::time::Duration::from_millis(1500);
         let mut hb = HotBlocks::default();
 
-        let r1 = Arc::new(vec![(100 * m, 4 * m)]); // blocks 100M, 102M
+        let r1 = Arc::new(vec![(100 * m, 4 * m)]); // blocks spanning [100M, 104M)
         let (_, n1) = hot_runs_in_allocs(&mut hb, &r1, &[(100 * m, 64 * m)], t0, keep, 64 * m);
-        assert_eq!(n1, 2);
+        assert_eq!(n1, 2 * per_2m);
 
-        // Unsorted ranges with BOTH old still-hot blocks (100M, 102M) and a new block (106M):
+        // Unsorted ranges with BOTH old still-hot blocks (100M..104M) and new blocks (106M..108M):
         // must keep 100M & 102M timestamps at t0 (NOT refresh 102M via stale old_idx!) and must
-        // cover ALL three blocks via sorted `range_cursor` without dropping (100M, 4M).
+        // cover ALL blocks via sorted `range_cursor` without dropping (100M, 4M).
         let r2 = Arc::new(vec![(106 * m, 2 * m), (100 * m, 4 * m)]);
         let (runs_mid, n_mid) = hot_runs_in_allocs(&mut hb, &r2, &[(100 * m, 64 * m)], t_mid, keep, 0);
-        assert_eq!(n_mid, 3);
+        assert_eq!(n_mid, 3 * per_2m);
         assert_eq!(runs_mid, vec![(100 * m, 4 * m), (106 * m, 2 * m)]);
         assert_eq!(hb.hot.get(&(100 * m)), Some(&t0));
         assert_eq!(hb.hot.get(&(102 * m)), Some(&t0));
         assert_eq!(hb.hot.get(&(106 * m)), Some(&t_mid));
 
         // Now advance past t0 + keep (at t1 = t0 + 2s, t_mid + 1.5s == t1 so t_mid expires too;
-        // check with an unsorted r3 at t1 that adds 110M while old blocks 100M, 102M, 106M expire).
+        // check with an unsorted r3 at t1 that adds 110M while old blocks expire).
         let r3 = Arc::new(vec![(110 * m, 2 * m), (100 * m, 4 * m), (106 * m, 2 * m)]);
         let (runs3, n3) = hot_runs_in_allocs(&mut hb, &r3, &[(100 * m, 64 * m)], t1, keep, 64 * m);
-        assert_eq!(n3, 1);
+        assert_eq!(n3, per_2m);
         assert_eq!(runs3, vec![(110 * m, 2 * m)]);
-        assert_eq!(hb.known, vec![100 * m, 102 * m, 106 * m, 110 * m]);
+        let expected_known: Vec<usize> = (100 * m..104 * m)
+            .step_by(HOT_BLOCK)
+            .chain((106 * m..108 * m).step_by(HOT_BLOCK))
+            .chain((110 * m..112 * m).step_by(HOT_BLOCK))
+            .collect();
+        assert_eq!(hb.known, expected_known);
     }
 
     #[test]

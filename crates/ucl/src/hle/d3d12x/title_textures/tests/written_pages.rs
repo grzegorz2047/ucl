@@ -540,6 +540,35 @@ fn cold_block_write_is_discovered_by_walk_and_taken_by_submit_without_miss() {
         assert!(take_written(base0, 3 * HOT_BLOCK, &mut buf, &mut dirty, &mut page, None));
         assert!(dirty.is_empty());
 
+        // Also verify coarser runtime block-size promotion (`512 KiB = 2 * HOT_BLOCK`):
+        // promoting a dirty page in a cold 512 KiB group activates every constituent 256 KiB
+        // `HOT_BLOCK` without clearing OS dirty bits, and submit captures the write losslessly.
+        let coarse_size = 2 * HOT_BLOCK;
+        let b_coarse = (base0 + coarse_size - 1) & !(coarse_size - 1);
+        assert!(b_coarse + coarse_size <= base0 + 3 * HOT_BLOCK);
+        hb.hot.clear();
+        let p_coarse = b_coarse + 0x1000;
+        (p_coarse as *mut u8).write_volatile(0xD4);
+        let mut found_coarse = Vec::new();
+        scan_walk_ranges_with_block(
+            &[(b_coarse, coarse_size)],
+            32 << 20,
+            coarse_size,
+            &mut buf,
+            &mut found_coarse,
+            false,
+            |blocks| {
+                let _ = promote_walk_blocks(&mut hb, blocks, t_submit);
+            },
+        );
+        assert!(hb.hot.contains_key(&b_coarse) && hb.hot.contains_key(&(b_coarse + HOT_BLOCK)));
+        dirty.clear();
+        let (coarse_runs, _) = hot_runs_in(&mut hb, &ranges, t_submit, keep, hot_gap_for(None));
+        for &(base, size) in &coarse_runs {
+            assert!(take_written(base, size, &mut buf, &mut dirty, &mut page, None));
+        }
+        assert_eq!(dirty, vec![p_coarse]);
+
         VirtualFree(alloc as *mut c_void, 0, MEM_RELEASE);
     }
 }

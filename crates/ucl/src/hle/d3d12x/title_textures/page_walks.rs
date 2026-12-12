@@ -648,8 +648,10 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("ucl-watch-walk".into()).spawn(|| unsafe { walk() });
         crate::xlog_info!(
-            "D3D12.X: a look for CPU writes takes the blocks written in the last {} ms; a thread walks the rest (UCL_WATCH_HOT=0: every look walks everything)",
-            hot_for().as_millis()
+            "D3D12.X: a look for CPU writes takes the {} KiB blocks written in the last {} ms (gap {} MiB); a thread walks the rest (UCL_WATCH_HOT=0: every look walks everything)",
+            hot_block_bytes() >> 10,
+            hot_for().as_millis(),
+            hot_gap() >> 20
         );
     });
 }
@@ -714,16 +716,24 @@ unsafe fn walk() {
             } else {
                 &ranges[..]
             };
-        scan_walk_ranges(scan_ranges, WALK_STEP, &mut buf, &mut found, true, |blocks| {
-            let now = std::time::Instant::now();
-            let mut g = HOT.lock().unwrap();
-            let h = g.get_or_insert_with(HotBlocks::default);
-            let promoted = promote_walk_blocks(h, blocks, now);
-            if promoted > 0 {
-                HOT_STATS[3].fetch_add(promoted, Ordering::Relaxed);
-                WALK_FOUND.fetch_max(now_us(), Ordering::Release);
-            }
-        });
+        scan_walk_ranges_with_block(
+            scan_ranges,
+            WALK_STEP,
+            hot_block_bytes(),
+            &mut buf,
+            &mut found,
+            true,
+            |blocks| {
+                let now = std::time::Instant::now();
+                let mut g = HOT.lock().unwrap();
+                let h = g.get_or_insert_with(HotBlocks::default);
+                let promoted = promote_walk_blocks(h, blocks, now);
+                if promoted > 0 {
+                    HOT_STATS[3].fetch_add(promoted, Ordering::Relaxed);
+                    WALK_FOUND.fetch_max(now_us(), Ordering::Release);
+                }
+            },
+        );
         last_pass = std::time::Instant::now();
         if let Some(pass) = pass {
             super::super::look_stats::walk_pass(pass.elapsed());
@@ -735,15 +745,19 @@ unsafe fn walk() {
 }
 
 /// Peek `cold_ranges` in `step`-byte chunks using `GetWriteWatch(0)` (without resetting OS dirty
-/// bits) and pass each step's written 2 MiB block bases to `on_found`.
-pub(super) unsafe fn scan_walk_ranges(
+/// bits) and pass each step's written `HOT_BLOCK` (`256 KiB`) bases (covering every `block_size`
+/// promotion group touched by a dirty page) to `on_found`.
+pub(super) unsafe fn scan_walk_ranges_with_block(
     cold_ranges: &[(usize, usize)],
     step: usize,
+    block_size: usize,
     buf: &mut [*mut c_void],
     found: &mut Vec<usize>,
     yield_while_looking: bool,
     mut on_found: impl FnMut(&[usize]),
 ) {
+    debug_assert!(block_size >= HOT_BLOCK && block_size.is_power_of_two());
+    let mask = !(block_size - 1);
     for &(base, size) in cold_ranges {
         let end = base.saturating_add(size);
         let mut at = base;
@@ -760,19 +774,27 @@ pub(super) unsafe fn scan_walk_ranges(
                 if GetWriteWatch(0, from as *const c_void, stop - from, buf.as_mut_ptr(), &mut n, &mut page) != 0 || n == 0 {
                     break;
                 }
-                let mut last = usize::MAX;
+                let mut last_group = usize::MAX;
                 for &p in &buf[..n] {
-                    let b = p as usize & !(HOT_BLOCK - 1);
-                    if b != last {
-                        found.push(b);
-                        last = b;
+                    let group = p as usize & mask;
+                    if group != last_group {
+                        let mut b = group;
+                        let g_end = group.saturating_add(block_size);
+                        while b < g_end {
+                            found.push(b);
+                            match b.checked_add(HOT_BLOCK) {
+                                Some(next) => b = next,
+                                None => break,
+                            }
+                        }
+                        last_group = group;
                     }
                 }
                 if n < buf.len() {
                     break;
                 }
-                // go on after the block of the last page reported
-                let Some(next) = (buf[n - 1] as usize & !(HOT_BLOCK - 1)).checked_add(HOT_BLOCK) else {
+                // go on after the promotion block of the last page reported
+                let Some(next) = (buf[n - 1] as usize & mask).checked_add(block_size) else {
                     break;
                 };
                 from = next;
@@ -784,4 +806,18 @@ pub(super) unsafe fn scan_walk_ranges(
             at = stop;
         }
     }
+}
+
+/// Peek `cold_ranges` in `step`-byte chunks using `GetWriteWatch(0)` (without resetting OS dirty
+/// bits) and pass each step's written `HOT_BLOCK` bases to `on_found`.
+#[cfg(test)]
+pub(super) unsafe fn scan_walk_ranges(
+    cold_ranges: &[(usize, usize)],
+    step: usize,
+    buf: &mut [*mut c_void],
+    found: &mut Vec<usize>,
+    yield_while_looking: bool,
+    on_found: impl FnMut(&[usize]),
+) {
+    scan_walk_ranges_with_block(cold_ranges, step, HOT_BLOCK, buf, found, yield_while_looking, on_found);
 }
