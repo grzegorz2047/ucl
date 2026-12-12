@@ -387,9 +387,14 @@ fn cpu_fence_signal_releases_held_consumer_queue_promptly() {
 
             let _hold = (round <= 2).then(|| test_hooks::HoldFlushUntilCpuSignalGuard::arm(q1_raw, f_cpu_raw));
 
+            // Snapshot BEFORE `f_cpu.Signal(target)`: in D3D12, `D3D12CreateDevice` returns a
+            // process-wide singleton per adapter, so on single-adapter WARP CI runners an
+            // unrelated parallel test adopting the WARP device makes `f_cpu` adopted as well;
+            // its `Signal` hook then calls `note_cpu_signal` (releasing `_hold` and bumping
+            // `CPU_SIGNAL_RELEASES`) before the explicit `note_cpu_signal` call below.
+            let before = CPU_SIGNAL_RELEASES.load(Ordering::Relaxed);
             // Release via CPU fence.Signal + note_cpu_signal (cycle-break / title CPU signal path).
             f_cpu.Signal(target).expect("CPU fence.Signal");
-            let before = CPU_SIGNAL_RELEASES.load(Ordering::Relaxed);
             note_cpu_signal(f_cpu_raw, target);
             if round <= 2 {
                 assert!(
