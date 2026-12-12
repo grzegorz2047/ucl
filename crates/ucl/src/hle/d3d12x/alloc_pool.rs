@@ -879,8 +879,51 @@ pub(super) fn submission_receipt_for_test(completed: u64, value: u64) -> (Submis
 #[allow(dead_code)] // consumed by the later opt-in generation-pin stage
 pub(super) enum ReceiptedSubmission {
     NotExecuted,
+    /// `prepare` reported `ResubmitWaitOutcome::Pending`: nothing was armed, executed, or
+    /// retired, and the gate remains usable so the caller can release locks and retry.
+    Pending,
     Executed(SubmissionReceipt),
     ExecutedUntracked,
+}
+
+/// Outcome of checking or waiting for prior GPU submissions of a command-list batch before
+/// arming and executing a new submission of those lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResubmitWaitOutcome {
+    /// Every prior submission of the batch has completed and each list's `(lifetime, recording)`
+    /// still matches the snapshot: safe to arm and execute.
+    Ready,
+    /// At least one list still has an in-flight previous submission after the bounded wait slice
+    /// (or a concurrent submission published a newer `last_submit` while unlocked): MUST NOT arm,
+    /// execute, or retire yet; release locks and wait/retry cleanly in order.
+    Pending,
+    /// The D3D12 device was removed (`fence_completed == u64::MAX` or device removed reason != 0)
+    /// or at least one list's `(lifetime, recording)` was invalidated (forgotten/reset/re-recorded):
+    /// abort cleanly without arming, executing, or retiring stale work.
+    Removed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListIdentity {
+    list: usize,
+    lifetime: Option<u64>,
+    recording: u64,
+}
+
+/// Tracks one chunk submission's captured `(list, lifetime, recording)` identities across
+/// `Pending` retries and ensures diagnostic resubmit logging runs at most once per chunk.
+#[derive(Default)]
+pub(super) struct ResubmitSession {
+    identities: Option<Vec<ListIdentity>>,
+    resubmit_noted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct ResubmitWaitReport {
+    outcome: ResubmitWaitOutcome,
+    waited: usize,
+    late: usize,
 }
 
 fn release_submit_pins(s: &mut State, entries: &[SubmitEntry]) {
@@ -1164,26 +1207,40 @@ impl PendingSubmit {
     }
 }
 
-/// Single production submission sequence shared by `SubmissionGate::submit`, `submit_receipted`,
-/// and the gate order unit tests: check `failed`, reserve (`begin`), run `prepare`, then run
-/// `around` wrapping the indivisible `arm -> execute -> finish` sequence.
+/// Single production submission sequence shared by `SubmissionGate::submit`, `submit_gated`,
+/// `submit_receipted`, `submit_receipted_gated`, and the gate order unit tests: check `failed`,
+/// reserve (`begin`), run `prepare`, and only when `prepare` returns `Ready` run `around`
+/// wrapping the indivisible `arm -> execute -> finish` sequence. On `Pending`, `begin` drops
+/// cleanly without setting `failed` so the caller may release locks and retry; on `Removed`,
+/// `begin` drops cleanly and `failed` is set so later chunks abort without executing.
 fn reserve_and_execute_with<B, P, R>(
     failed: &mut bool,
     begin: impl FnOnce() -> Option<B>,
-    prepare: impl FnOnce(),
+    prepare: impl FnOnce() -> ResubmitWaitOutcome,
     arm: impl FnOnce(B) -> P,
     execute: impl FnOnce(),
     finish: impl FnOnce(P) -> R,
     around: impl FnOnce(&mut dyn FnMut() -> Option<R>),
-) -> bool {
+) -> ResubmitWaitOutcome {
     if *failed {
-        return false;
+        return ResubmitWaitOutcome::Removed;
     }
     let Some(begin) = begin() else {
         *failed = true;
-        return false;
+        return ResubmitWaitOutcome::Removed;
     };
-    prepare();
+    match prepare() {
+        ResubmitWaitOutcome::Ready => {}
+        ResubmitWaitOutcome::Pending => {
+            drop(begin);
+            return ResubmitWaitOutcome::Pending;
+        }
+        ResubmitWaitOutcome::Removed => {
+            drop(begin);
+            *failed = true;
+            return ResubmitWaitOutcome::Removed;
+        }
+    }
     let mut step = Some((begin, arm, execute, finish));
     around(&mut || {
         let (begin, arm, execute, finish) = step.take().expect("gate hook ran twice");
@@ -1191,7 +1248,7 @@ fn reserve_and_execute_with<B, P, R>(
         execute();
         Some(finish(pending))
     });
-    true
+    ResubmitWaitOutcome::Ready
 }
 
 /// `lists` were just submitted to `queue` (outside `STATE`): any unknown shared two-pass mark on
@@ -1225,12 +1282,12 @@ impl SubmissionGate {
         queue: *mut c_void,
         lists: &[*mut c_void],
         shared_wait: Option<(std::time::Duration, &std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicU64)>,
-        prepare: impl FnOnce(),
+        prepare: impl FnOnce() -> ResubmitWaitOutcome,
         execute: impl FnOnce(),
         finish: impl FnOnce(PendingSubmit) -> Result<Option<SubmissionReceipt>, ()>,
-    ) -> Option<Result<Option<SubmissionReceipt>, ()>> {
+    ) -> (ResubmitWaitOutcome, Option<Result<Option<SubmissionReceipt>, ()>>) {
         let mut mark_out: Option<Result<Option<SubmissionReceipt>, ()>> = None;
-        let ran = reserve_and_execute_with(
+        let outcome = reserve_and_execute_with(
             &mut self.failed,
             || begin_submit(lists),
             prepare,
@@ -1253,13 +1310,32 @@ impl SubmissionGate {
                 });
             },
         );
-        if !ran {
-            return None;
+        if outcome != ResubmitWaitOutcome::Ready {
+            return (outcome, None);
         }
-        mark_out
+        (ResubmitWaitOutcome::Ready, mark_out)
+    }
+
+    /// `prepare` runs before the reservation is armed and gates execution via
+    /// [`ResubmitWaitOutcome`]; `execute` must contain only the native call.
+    pub(super) unsafe fn submit_gated(
+        &mut self,
+        queue: *mut c_void,
+        lists: &[*mut c_void],
+        prepare: impl FnOnce() -> ResubmitWaitOutcome,
+        execute: impl FnOnce(),
+    ) -> ResubmitWaitOutcome {
+        let (outcome, res) = self.submit_inner(queue, lists, None, prepare, execute, |p| p.finish_marked(queue));
+        if outcome != ResubmitWaitOutcome::Ready {
+            return outcome;
+        }
+        let mark = res.and_then(|r| r.ok()).flatten();
+        two_pass_after_submit(queue, lists, mark.as_ref());
+        ResubmitWaitOutcome::Ready
     }
 
     /// `prepare` runs before the reservation is armed; `execute` must contain only the native call.
+    #[cfg(test)]
     pub(super) unsafe fn submit(
         &mut self,
         queue: *mut c_void,
@@ -1267,12 +1343,15 @@ impl SubmissionGate {
         prepare: impl FnOnce(),
         execute: impl FnOnce(),
     ) -> bool {
-        let Some(res) = self.submit_inner(queue, lists, None, prepare, execute, |p| p.finish_marked(queue)) else {
-            return false;
-        };
-        let mark = res.ok().flatten();
-        two_pass_after_submit(queue, lists, mark.as_ref());
-        true
+        self.submit_gated(
+            queue,
+            lists,
+            || {
+                prepare();
+                ResubmitWaitOutcome::Ready
+            },
+            execute,
+        ) == ResubmitWaitOutcome::Ready
     }
 
     #[cfg(test)]
@@ -1287,47 +1366,52 @@ impl SubmissionGate {
         prepare: impl FnOnce(),
         execute: impl FnOnce(),
     ) -> bool {
-        let Some(res) = self.submit_inner(
+        let (outcome, res) = self.submit_inner(
             queue,
             lists,
             Some((wait_limit, total_budget_us, timeout_counter)),
-            prepare,
+            || {
+                prepare();
+                ResubmitWaitOutcome::Ready
+            },
             execute,
             |p| p.finish_marked(queue),
-        ) else {
+        );
+        if outcome != ResubmitWaitOutcome::Ready {
             return false;
-        };
-        let mark = res.ok().flatten();
+        }
+        let mark = res.and_then(|r| r.ok()).flatten();
         two_pass_after_submit(queue, lists, mark.as_ref());
         true
     }
 
-    /// Submit and request an exact retirement receipt. The existing `submit` path remains the
-    /// zero-extra-marker path; this variant is for future resources that need queue-fenced pins.
-    #[allow(dead_code)] // production consumer lands with the generation-pin stage
-    pub(super) unsafe fn submit_receipted(
+    /// Submit with resubmit gating and an exact retirement receipt.
+    pub(super) unsafe fn submit_receipted_gated(
         &mut self,
         queue: *mut c_void,
         lists: &[*mut c_void],
-        prepare: impl FnOnce(),
+        prepare: impl FnOnce() -> ResubmitWaitOutcome,
         execute: impl FnOnce(),
     ) -> ReceiptedSubmission {
-        let Some(res) = self.submit_inner(
+        let (outcome, res) = self.submit_inner(
             queue,
             lists,
             None,
             prepare,
             execute,
             |p| p.finish_receipted(queue).map(Some).ok_or(()),
-        ) else {
-            return ReceiptedSubmission::NotExecuted;
-        };
+        );
+        match outcome {
+            ResubmitWaitOutcome::Pending => return ReceiptedSubmission::Pending,
+            ResubmitWaitOutcome::Removed => return ReceiptedSubmission::NotExecuted,
+            ResubmitWaitOutcome::Ready => {}
+        }
         match res {
-            Ok(Some(receipt)) => {
+            Some(Ok(Some(receipt))) => {
                 two_pass_after_submit(queue, lists, Some(&receipt));
                 ReceiptedSubmission::Executed(receipt)
             }
-            Ok(None) | Err(()) => {
+            Some(Ok(None) | Err(())) | None => {
                 self.failed = true;
                 two_pass_after_submit(queue, lists, None);
                 ReceiptedSubmission::ExecutedUntracked
@@ -1335,8 +1419,69 @@ impl SubmissionGate {
         }
     }
 
+    /// Submit and request an exact retirement receipt. The existing `submit` path remains the
+    /// zero-extra-marker path; this variant is for future resources that need queue-fenced pins.
+    #[cfg(test)]
+    pub(super) unsafe fn submit_receipted(
+        &mut self,
+        queue: *mut c_void,
+        lists: &[*mut c_void],
+        prepare: impl FnOnce(),
+        execute: impl FnOnce(),
+    ) -> ReceiptedSubmission {
+        self.submit_receipted_gated(
+            queue,
+            lists,
+            || {
+                prepare();
+                ResubmitWaitOutcome::Ready
+            },
+            execute,
+        )
+    }
+
+    pub(super) fn mark_aborted(&mut self) {
+        self.failed = true;
+    }
+
     pub(super) fn failed(&self) -> bool {
         self.failed
+    }
+}
+
+/// Coordinate one chunk's in-lease submission check and unlocked bounded resubmit waits:
+/// - Never holds `STATE` or the command-queue lease across GPU fence waits.
+/// - Never dual-submits, arms, executes, or retires a list while its prior submit is still in flight.
+/// - Preserves strict submission order: retries after fence completion with the exact captured
+///   `(lifetime, recording)` identities, and aborts cleanly on device removal or invalidation.
+pub(super) fn run_resubmit_gated_chunk<R>(
+    gate: &mut SubmissionGate,
+    mut try_submit_in_lease: impl FnMut(&mut SubmissionGate, &mut ResubmitSession) -> (ResubmitWaitOutcome, Option<R>),
+    mut wait_slice_unlocked: impl FnMut(&mut ResubmitSession) -> ResubmitWaitOutcome,
+    mut on_pending_yield: impl FnMut(),
+) -> (bool, Option<R>) {
+    let mut session = ResubmitSession::default();
+    loop {
+        let (outcome, result) = try_submit_in_lease(gate, &mut session);
+        match outcome {
+            ResubmitWaitOutcome::Ready => return (true, result),
+            ResubmitWaitOutcome::Removed => {
+                gate.mark_aborted();
+                return (false, None);
+            }
+            ResubmitWaitOutcome::Pending => {
+                loop {
+                    match wait_slice_unlocked(&mut session) {
+                        ResubmitWaitOutcome::Ready => break,
+                        ResubmitWaitOutcome::Pending => on_pending_yield(),
+                        ResubmitWaitOutcome::Removed => {
+                            gate.mark_aborted();
+                            return (false, None);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1491,6 +1636,44 @@ pub fn created_on(list: usize, raw: usize, ty: i32) {
     *s.recordings.entry(list).or_default() += 1;
 }
 
+unsafe fn record_resubmit_warnings(queue: *mut c_void, incomplete: &[(usize, u64, LastSubmit)]) -> usize {
+    if incomplete.is_empty() {
+        return 0;
+    }
+    let mut warnings = Vec::with_capacity(incomplete.len());
+    let found = {
+        let mut g = lock_for_submit();
+        let Some(s) = g.as_mut() else { return 0 };
+        let mut found = 0;
+        for (list, lifetime, observed) in incomplete {
+            if s.list_lifetimes.get(list) != Some(lifetime)
+                || s.last_submit.get(list).is_none_or(|current| !same_submit(current, observed))
+            {
+                continue;
+            }
+            let same_recording = s.recordings.get(list).copied().unwrap_or(0) == observed.recording;
+            let same_queue = observed.queue == queue as usize;
+            found += 1;
+            s.resubmits += 1;
+            let n = s.resubmits;
+            if n <= 8 || n.is_power_of_two() {
+                warnings.push((*list, same_recording, same_queue, n));
+            }
+        }
+        found
+    };
+    let show_list = super::dred::dred_ei();
+    for (list, same_recording, same_queue, n) in warnings {
+        let list_note = if show_list { format!(" list {list:#x}") } else { String::new() };
+        crate::xlog_warn!(
+            "D3D12.X: a command list{list_note} is submitted while its previous submit is still on the GPU ({}, {}; #{n} so far) – the PC does not allow it (debug layer id 553)",
+            if same_recording { "the same recording" } else { "a new recording" },
+            if same_queue { "the same queue" } else { "another queue" },
+        );
+    }
+    found
+}
+
 /// Diagnostic (#1452): `lists` are about to be submitted to `queue`. A PC list whose previous
 /// submit the GPU has not finished must not be submitted again on the PC (debug layer id 553,
 /// "the command queue fence has not advanced past previous executions of the command list");
@@ -1515,60 +1698,56 @@ pub unsafe fn note_resubmits(queue: *mut c_void, lists: &[*mut c_void]) -> usize
     }
     let incomplete: Vec<_> = probes
         .into_iter()
-        .filter(|(_, _, last)| super::real::fence_completed(&last.fence) < last.value)
+        .filter(|(_, _, last)| {
+            let done = super::real::fence_completed(&last.fence);
+            done != u64::MAX && done < last.value
+        })
         .collect();
-    if incomplete.is_empty() {
-        return 0;
-    }
-    let mut warnings = Vec::with_capacity(incomplete.len());
-    let found = {
-        let mut g = lock_for_submit();
-        let Some(s) = g.as_mut() else { return 0 };
-        let mut found = 0;
-        for (list, lifetime, observed) in incomplete {
-            if s.list_lifetimes.get(&list) != Some(&lifetime)
-                || s.last_submit.get(&list).is_none_or(|current| !same_submit(current, &observed))
-            {
-                continue;
-            }
-            let same_recording = s.recordings.get(&list).copied().unwrap_or(0) == observed.recording;
-            let same_queue = observed.queue == queue as usize;
-            found += 1;
-            s.resubmits += 1;
-            let n = s.resubmits;
-            if n <= 8 || n.is_power_of_two() {
-                warnings.push((list, same_recording, same_queue, n));
-            }
-        }
-        found
-    };
-    let show_list = super::dred::dred_ei();
-    for (list, same_recording, same_queue, n) in warnings {
-        let list_note = if show_list { format!(" list {list:#x}") } else { String::new() };
-        crate::xlog_warn!(
-            "D3D12.X: a command list{list_note} is submitted while its previous submit is still on the GPU ({}, {}; #{n} so far) – the PC does not allow it (debug layer id 553)",
-            if same_recording { "the same recording" } else { "a new recording" },
-            if same_queue { "the same queue" } else { "another queue" },
-        );
-    }
-    found
+    record_resubmit_warnings(queue, &incomplete)
 }
 
-/// How long a submit waits for the previous submits of its lists (`UCL_RESUBMIT_WAIT_MS`, 2 000;
-/// 0: not at all, as before).
+/// How long one bounded wait slice polls for the previous submits of resubmitted lists
+/// (`UCL_RESUBMIT_WAIT_MS`, default 2 000 ms; clamped to >= 1 ms so bounded waits never skip
+/// gating and dual-submit an unfinished command list).
 fn resubmit_wait() -> std::time::Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    std::time::Duration::from_millis(*MS.get_or_init(|| std::env::var("UCL_RESUBMIT_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000)))
+    std::time::Duration::from_millis(
+        *MS.get_or_init(|| {
+            std::env::var("UCL_RESUBMIT_WAIT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(2000)
+                .max(1)
+        }),
+    )
 }
 
-/// `lists` are about to be submitted: the ones whose previous submit the GPU has not finished
-/// (`note_resubmits`) wait for it first, `limit` at most for all of them; then they go as they
-/// are. On the PC a list must not be executed again before its previous execution is done (debug
-/// layer id 553); a console lets a title do it, and a retail title did it about once a second in
-/// its world – 128 times before its device was removed with shader memory faults, and not once in
-/// a run that ended well. Returns (lists waited for, of them not done in time).
-pub unsafe fn wait_for_previous_submits(lists: &[*mut c_void]) -> (usize, usize) {
-    wait_for_previous_submits_within(lists, resubmit_wait())
+/// Cumulative counts of bounded resubmit waits vs bounded resubmit wait timeouts (kept distinct
+/// so timeout logs never conflate total waits with timeouts).
+static RESUBMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+static RESUBMIT_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Record one completed or timed-out bounded resubmit wait, returning `(total_waits, timeouts)`.
+fn record_resubmit_wait_counters(
+    waits: &AtomicU64,
+    timeouts: &AtomicU64,
+    timed_out: bool,
+) -> (u64, u64) {
+    let total_waits = waits.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_timeouts = if timed_out {
+        timeouts.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        timeouts.load(Ordering::Relaxed)
+    };
+    (total_waits, total_timeouts)
+}
+
+#[cfg(test)]
+fn resubmit_wait_counters_for_test() -> (u64, u64) {
+    (
+        RESUBMIT_WAITS.load(Ordering::Relaxed),
+        RESUBMIT_WAIT_TIMEOUTS.load(Ordering::Relaxed),
+    )
 }
 
 /// Poll every `(item, value)` in `pending` using `completed` until all reach `value` or
@@ -1620,68 +1799,408 @@ fn format_late_lists(pending_lists: &[usize], late_indices: &[usize]) -> String 
     format!(" (late lists: [{}])", late_ptrs.join(", "))
 }
 
-unsafe fn wait_for_previous_submits_within(lists: &[*mut c_void], limit: std::time::Duration) -> (usize, usize) {
-    if !enabled() || limit.is_zero() {
-        return (0, 0);
+#[derive(Clone)]
+struct ResubmitProbe {
+    list: usize,
+    lifetime: Option<u64>,
+    recording: u64,
+    last: Option<LastSubmit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResubmitPollResult {
+    Completed,
+    TimedOut(usize),
+    Removed,
+}
+
+/// Snapshot `(list, lifetime, recording, last_submit)` under `STATE` without ever querying
+/// `fence_completed` or dropping any COM fence while `STATE` is held. Validates every list
+/// identity against `expected` BEFORE cloning any `ID3D12Fence`.
+fn snapshot_resubmit_probes_in(
+    s: &State,
+    lists: &[*mut c_void],
+    expected: Option<&[ListIdentity]>,
+) -> Result<Vec<ResubmitProbe>, ()> {
+    if let Some(expected_ids) = expected {
+        for id in expected_ids {
+            if s.list_lifetimes.get(&id.list).copied() != id.lifetime
+                || s.recordings.get(&id.list).copied().unwrap_or(0) != id.recording
+            {
+                return Err(());
+            }
+        }
+        let mut probes = Vec::with_capacity(expected_ids.len());
+        for id in expected_ids {
+            probes.push(ResubmitProbe {
+                list: id.list,
+                lifetime: id.lifetime,
+                recording: id.recording,
+                last: s.last_submit.get(&id.list).cloned(),
+            });
+        }
+        return Ok(probes);
     }
-    let track_lists = super::dred::dred_ei();
-    // (the fences are taken out: nothing is waited for with STATE held; list pointers are
-    // collected only when `UCL_DRED_EI=1` so plain runs incur zero extra allocation)
-    let mut pending: Vec<(ID3D12Fence, u64)> = Vec::new();
-    let mut pending_lists: Vec<usize> = Vec::new();
-    {
-        let g = STATE.lock().unwrap();
-        let Some(s) = g.as_ref() else { return (0, 0) };
-        for &l in lists {
-            let key = l as usize;
-            if let Some(last) = s.last_submit.get(&key) {
-                if super::real::fence_completed(&last.fence) < last.value {
-                    pending.push((last.fence.clone(), last.value));
-                    if track_lists {
-                        pending_lists.push(key);
-                    }
+    let mut unique: Vec<usize> = Vec::with_capacity(lists.len());
+    for &l in lists {
+        let key = l as usize;
+        if !unique.contains(&key) {
+            unique.push(key);
+        }
+    }
+    let mut probes = Vec::with_capacity(unique.len());
+    for list in unique {
+        probes.push(ResubmitProbe {
+            list,
+            lifetime: s.list_lifetimes.get(&list).copied(),
+            recording: s.recordings.get(&list).copied().unwrap_or(0),
+            last: s.last_submit.get(&list).cloned(),
+        });
+    }
+    Ok(probes)
+}
+
+fn revalidate_probes_in(
+    s: &State,
+    probes: &[ResubmitProbe],
+    check_last_submit: bool,
+) -> ResubmitWaitOutcome {
+    for probe in probes {
+        if s.list_lifetimes.get(&probe.list).copied() != probe.lifetime
+            || s.recordings.get(&probe.list).copied().unwrap_or(0) != probe.recording
+        {
+            return ResubmitWaitOutcome::Removed;
+        }
+        if check_last_submit {
+            match (&probe.last, s.last_submit.get(&probe.list)) {
+                (None, None) => {}
+                (Some(observed), Some(current)) if same_submit(current, observed) => {}
+                (Some(_), None) => {
+                    // Prior retired queue was forgotten after its retirement fence completed while
+                    // this list's `(lifetime, recording)` stayed intact.
+                }
+                (_, Some(_)) => {
+                    // Another concurrent submission published a newer `LastSubmit` while unlocked;
+                    // do not declare Ready until that submission is checked/waited on as well.
+                    return ResubmitWaitOutcome::Pending;
                 }
             }
         }
     }
-    if pending.is_empty() {
-        return (0, 0);
+    ResubmitWaitOutcome::Ready
+}
+
+fn check_identities_valid(probes: &[ResubmitProbe]) -> bool {
+    let g = lock_for_submit();
+    match g.as_ref() {
+        Some(s) => revalidate_probes_in(s, probes, false) == ResubmitWaitOutcome::Ready,
+        None => probes.iter().all(|p| p.lifetime.is_none() && p.recording == 0),
     }
+}
+
+/// Query the process's D3D12 device removal status strictly outside `STATE`.
+unsafe fn device_is_removed() -> bool {
+    let raw = super::real::device_raw();
+    ID3D12Device::from_raw_borrowed(&raw).is_some_and(|dev| dev.GetDeviceRemovedReason().is_err())
+}
+
+/// Poll every `(item, value)` in `pending` strictly outside `STATE` until all complete,
+/// `deadline` expires, a fence returns `u64::MAX`, `device_removed` becomes true, or
+/// `still_valid` becomes false.
+fn poll_resubmits_until_with<T>(
+    pending: &[(T, u64)],
+    deadline: std::time::Instant,
+    mut completed: impl FnMut(&T) -> u64,
+    mut device_removed: impl FnMut() -> bool,
+    mut still_valid: impl FnMut() -> bool,
+    mut late_indices: Option<&mut Vec<usize>>,
+) -> ResubmitPollResult {
+    let mut late = 0usize;
+    for (idx, (fence, value)) in pending.iter().enumerate() {
+        let mut polls = 0u32;
+        loop {
+            let done = completed(fence);
+            if done == u64::MAX {
+                return ResubmitPollResult::Removed;
+            }
+            if done >= *value {
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                if device_removed() {
+                    return ResubmitPollResult::Removed;
+                }
+                late += 1;
+                if let Some(out) = late_indices.as_deref_mut() {
+                    out.push(idx);
+                }
+                break;
+            }
+            if polls == 0 || polls % 64 == 0 {
+                if device_removed() || !still_valid() {
+                    return ResubmitPollResult::Removed;
+                }
+            }
+            if polls < 64 {
+                std::thread::yield_now();
+            } else {
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(std::time::Duration::from_micros(200).min(rem));
+            }
+            polls += 1;
+        }
+    }
+    if late > 0 {
+        ResubmitPollResult::TimedOut(late)
+    } else {
+        ResubmitPollResult::Completed
+    }
+}
+
+unsafe fn wait_for_previous_submits_with(
+    queue_for_note: Option<*mut c_void>,
+    lists: &[*mut c_void],
+    mut session: Option<&mut ResubmitSession>,
+    limit: std::time::Duration,
+    mut fence_done: impl FnMut(&ID3D12Fence) -> u64,
+    mut is_device_removed: impl FnMut() -> bool,
+) -> ResubmitWaitReport {
+    if !enabled() {
+        return ResubmitWaitReport { outcome: ResubmitWaitOutcome::Ready, waited: 0, late: 0 };
+    }
+    if lists.is_empty() {
+        let outcome = if is_device_removed() {
+            ResubmitWaitOutcome::Removed
+        } else {
+            ResubmitWaitOutcome::Ready
+        };
+        return ResubmitWaitReport { outcome, waited: 0, late: 0 };
+    }
+    let had_prior_session = session.as_deref().is_some_and(|sess| sess.identities.is_some());
+    // Step 1: Snapshot `(list, lifetime, recording, last_submit)` under `STATE` (never calling
+    // `fence_completed` or COM waits while `STATE` is held).
+    let probes = {
+        let expected = session.as_deref().and_then(|sess| sess.identities.as_deref());
+        let g = lock_for_submit();
+        match g.as_ref() {
+            None => {
+                if expected.is_some_and(|ids| ids.iter().any(|id| id.lifetime.is_some() || id.recording != 0)) {
+                    return ResubmitWaitReport { outcome: ResubmitWaitOutcome::Removed, waited: 0, late: 0 };
+                }
+                Vec::new()
+            }
+            Some(s) => match snapshot_resubmit_probes_in(s, lists, expected) {
+                Ok(probes) => probes,
+                Err(()) => {
+                    return ResubmitWaitReport { outcome: ResubmitWaitOutcome::Removed, waited: 0, late: 0 };
+                }
+            },
+        }
+    };
+
+    // Step 2: Unlocked initial completion check strictly outside `STATE`.
+    let mut pending: Vec<(ID3D12Fence, u64)> = Vec::new();
+    let mut pending_slots: Vec<usize> = Vec::new();
+    let mut queried_any_fence = false;
+    for (idx, probe) in probes.iter().enumerate() {
+        let Some(last) = probe.last.as_ref() else { continue };
+        queried_any_fence = true;
+        let done = fence_done(&last.fence);
+        if done == u64::MAX {
+            return ResubmitWaitReport { outcome: ResubmitWaitOutcome::Removed, waited: 0, late: 0 };
+        }
+        if done < last.value {
+            pending.push((last.fence.clone(), last.value));
+            pending_slots.push(idx);
+        }
+    }
+
+    if is_device_removed() {
+        return ResubmitWaitReport { outcome: ResubmitWaitOutcome::Removed, waited: 0, late: 0 };
+    }
+
+    if pending.is_empty() {
+        if !queried_any_fence && !had_prior_session {
+            return ResubmitWaitReport { outcome: ResubmitWaitOutcome::Ready, waited: 0, late: 0 };
+        }
+        let outcome = {
+            let g = lock_for_submit();
+            match g.as_ref() {
+                Some(s) => revalidate_probes_in(s, &probes, true),
+                None => {
+                    if probes.iter().any(|p| p.lifetime.is_some() || p.recording != 0) {
+                        ResubmitWaitOutcome::Removed
+                    } else {
+                        ResubmitWaitOutcome::Ready
+                    }
+                }
+            }
+        };
+        return ResubmitWaitReport { outcome, waited: 0, late: 0 };
+    }
+
+    // At least one list still has an in-flight previous submission: record the chunk's initial
+    // `(lifetime, recording)` identities on the session (if not yet captured) and emit the
+    // diagnostic resubmit warning at most once per chunk attempt.
+    if let Some(sess) = session.as_deref_mut() {
+        if sess.identities.is_none() && !probes.is_empty() {
+            sess.identities = Some(
+                probes
+                    .iter()
+                    .map(|p| ListIdentity { list: p.list, lifetime: p.lifetime, recording: p.recording })
+                    .collect(),
+            );
+        }
+    }
+    if let Some(queue) = queue_for_note {
+        let should_note = session.as_deref().is_none_or(|sess| !sess.resubmit_noted);
+        if should_note {
+            let incomplete: Vec<(usize, u64, LastSubmit)> = pending_slots
+                .iter()
+                .filter_map(|&idx| {
+                    let p = &probes[idx];
+                    Some((p.list, p.lifetime?, p.last.clone()?))
+                })
+                .collect();
+            if !incomplete.is_empty() {
+                record_resubmit_warnings(queue, &incomplete);
+            }
+            if let Some(sess) = session.as_deref_mut() {
+                sess.resubmit_noted = true;
+            }
+        }
+    }
+
+    // Non-blocking check (`limit == 0`): revalidate `(lifetime, recording)` and return `Pending`
+    // immediately so the caller releases queue locks before waiting. Never log a timeout here.
+    if limit.is_zero() {
+        let outcome = if check_identities_valid(&probes) {
+            ResubmitWaitOutcome::Pending
+        } else {
+            ResubmitWaitOutcome::Removed
+        };
+        return ResubmitWaitReport { outcome, waited: pending.len(), late: pending.len() };
+    }
+
+    // Step 3: Bounded wait slice strictly outside `STATE`.
+    let track_lists = super::dred::dred_ei();
     let start = std::time::Instant::now();
     let mut late_indices: Vec<usize> = Vec::new();
-    let late = poll_until_with(
+    let poll_result = poll_resubmits_until_with(
         &pending,
         start + limit,
-        |f| super::real::fence_completed(f),
+        &mut fence_done,
+        &mut is_device_removed,
+        || check_identities_valid(&probes),
         track_lists.then_some(&mut late_indices),
     );
     super::watch::own_wait(start.elapsed());
-    static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if late > 0 {
-        let late_lists = if track_lists {
-            format_late_lists(&pending_lists, &late_indices)
-        } else {
-            String::new()
-        };
-        crate::xlog_warn!(
-            "D3D12.X: {late} of {} previous submits of lists submitted again were not done after {} ms – they go as they are{late_lists} (#{n} such submits)",
-            pending.len(),
-            limit.as_millis()
-        );
-    } else if n <= 8 || n.is_power_of_two() {
-        crate::xlog_info!(
-            "D3D12.X: a submit waited {:.1} ms for the previous submits of {} of its lists (#{n} such submits)",
-            start.elapsed().as_secs_f64() * 1e3,
-            pending.len()
-        );
+
+    match poll_result {
+        ResubmitPollResult::Removed => {
+            ResubmitWaitReport { outcome: ResubmitWaitOutcome::Removed, waited: pending.len(), late: 0 }
+        }
+        ResubmitPollResult::TimedOut(late) => {
+            if is_device_removed() || !check_identities_valid(&probes) {
+                return ResubmitWaitReport { outcome: ResubmitWaitOutcome::Removed, waited: pending.len(), late: 0 };
+            }
+            let (total_waits, timeouts) =
+                record_resubmit_wait_counters(&RESUBMIT_WAITS, &RESUBMIT_WAIT_TIMEOUTS, true);
+            if timeouts <= 16 || timeouts.is_power_of_two() || limit >= std::time::Duration::from_secs(1) {
+                let late_lists = if track_lists {
+                    let pending_lists: Vec<usize> = pending_slots.iter().map(|&idx| probes[idx].list).collect();
+                    format_late_lists(&pending_lists, &late_indices)
+                } else {
+                    String::new()
+                };
+                crate::xlog_warn!(
+                    "D3D12.X: {late} of {} previous submits of lists submitted again were not done after {} ms – deferring execution until done{late_lists} (timeout #{timeouts}, wait #{total_waits})",
+                    pending.len(),
+                    limit.as_millis(),
+                );
+            }
+            ResubmitWaitReport { outcome: ResubmitWaitOutcome::Pending, waited: pending.len(), late }
+        }
+        ResubmitPollResult::Completed => {
+            if is_device_removed() {
+                return ResubmitWaitReport { outcome: ResubmitWaitOutcome::Removed, waited: pending.len(), late: 0 };
+            }
+            let outcome = {
+                let g = lock_for_submit();
+                match g.as_ref() {
+                    Some(s) => revalidate_probes_in(s, &probes, true),
+                    None => ResubmitWaitOutcome::Removed,
+                }
+            };
+            if outcome == ResubmitWaitOutcome::Ready {
+                let (total_waits, _) =
+                    record_resubmit_wait_counters(&RESUBMIT_WAITS, &RESUBMIT_WAIT_TIMEOUTS, false);
+                if total_waits <= 8 || total_waits.is_power_of_two() {
+                    crate::xlog_info!(
+                        "D3D12.X: a submit waited {:.1} ms for the previous submits of {} of its lists (wait #{total_waits})",
+                        start.elapsed().as_secs_f64() * 1e3,
+                        pending.len(),
+                    );
+                }
+            }
+            ResubmitWaitReport { outcome, waited: pending.len(), late: 0 }
+        }
     }
-    (pending.len(), late)
+}
+
+/// Non-blocking resubmit readiness check run inside `queue_submit::with` and `SubmissionGate`'s
+/// `prepare` hook. Never sleeps or holds `STATE` across `fence_completed`.
+pub(super) unsafe fn check_resubmit_ready(
+    queue: *mut c_void,
+    lists: &[*mut c_void],
+    session: &mut ResubmitSession,
+) -> ResubmitWaitOutcome {
+    wait_for_previous_submits_with(
+        Some(queue),
+        lists,
+        Some(session),
+        std::time::Duration::ZERO,
+        |f| super::real::fence_completed(f),
+        || device_is_removed(),
+    )
+    .outcome
+}
+
+/// Wait one bounded slice (`UCL_RESUBMIT_WAIT_MS`, default 2 000 ms, min 1 ms) strictly outside
+/// `STATE` and outside any queue lease until all previous submits of `lists` finish, or return
+/// `Pending` (keep waiting without dual-submitting) or `Removed` (device lost or list lifetime /
+/// recording invalidated).
+pub(super) unsafe fn wait_for_previous_submits(
+    lists: &[*mut c_void],
+    session: &mut ResubmitSession,
+) -> ResubmitWaitOutcome {
+    wait_for_previous_submits_with(
+        None,
+        lists,
+        Some(session),
+        resubmit_wait(),
+        |f| super::real::fence_completed(f),
+        || device_is_removed(),
+    )
+    .outcome
+}
+
+#[cfg(test)]
+unsafe fn wait_for_previous_submits_within(lists: &[*mut c_void], limit: std::time::Duration) -> ResubmitWaitReport {
+    wait_for_previous_submits_with(
+        None,
+        lists,
+        None,
+        limit,
+        |f| super::real::fence_completed(f),
+        || device_is_removed(),
+    )
 }
 
 /// Whether the GPU has not finished the last submit of the PC list `list` (#1452: it must not be
 /// submitted again before that; `title_list` records the title's next recording elsewhere).
-/// (`fence_completed`: UCL's own fence, without the title's hook, STATE held)
+/// (`fence_completed`: UCL's own fence, without the title's hook, STATE unlocked)
 pub fn in_flight(list: usize) -> bool {
     let (lifetime, last) = {
         let g = STATE.lock().unwrap();
@@ -1828,14 +2347,13 @@ pub unsafe fn forget(alloc: usize) {
 /// callback, final Release, or newly recorded list invalidate the whole unlocked batch.
 unsafe fn reset_idle_aside_for(a: usize) {
     let claim = loop {
-        let (mine, probes, free) = {
+        let (mine, probes) = {
             let g = STATE.lock().unwrap();
             let Some(s) = g.as_ref() else { return };
             if s.resetting.contains_key(&a) { return }
-            let (mine, probes) = namespace_probes(s, a);
-            let free = probes.iter().filter(|probe| probe.free()).map(|probe| probe.raw).collect::<HashSet<_>>();
-            (mine, probes, free)
+            namespace_probes(s, a)
         };
+        let free = probes.iter().filter(|probe| probe.free()).map(|probe| probe.raw).collect::<HashSet<_>>();
         let mut g = STATE.lock().unwrap();
         let Some(s) = g.as_mut() else { return };
         if !namespace_matches(s, a, &mine, &probes) { continue }
