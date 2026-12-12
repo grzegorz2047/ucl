@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gpu::fence::{self, FenceError};
 use crate::stubs::StubInfo;
+use super::barrier_stats::{present_part, PresentPart};
 
 static RTVS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static LISTS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
@@ -400,6 +401,7 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
         }
     }
     present_now(Duration::ZERO, Some((queue as usize, extracted)));
+    let _phase = present_part(true, PresentPart::Srv);
     super::vram::flush_deferred_srv_rewrites_at_present();
 }
 
@@ -3023,6 +3025,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     if resolved.is_empty() {
         return;
     }
+    let gate_timer = present_part(is_frame, PresentPart::Gate);
     let _gate = if is_frame {
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         PRESENT_GATE.acquire()
@@ -3041,6 +3044,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         let Ok(guard) = PRESENTER.try_lock() else { return };
         guard
     };
+    drop(gate_timer);
     // PresentX on another queue than the presenter was made for (the fallback presented once from
     // a queue before the title's first PresentX, issue #103): the swap chain belongs to a queue –
     // a new presenter for the title's present queue, after the old one's copy is done
@@ -3092,6 +3096,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     };
     if super::deferred_queue::enabled() {
         drop(guard);
+        let _phase = present_part(is_frame, PresentPart::Deferred);
         if !super::deferred_queue::try_begin_present(queue) {
             // Atomically waited for any running deferred Present and observed a queued Present still
             // pending behind an unsatisfied GPU wait on this queue: skip overlapping present to avoid
@@ -3110,6 +3115,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     if let Some(wait) = pending_wait {
         drop(guard);
         let waited = {
+            let _phase = present_part(is_frame, PresentPart::CopyFence);
             let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentCopyWait));
             fence::wait(&wait.fence, wait.wait_val, &wait.dev, Some(wait.event), wait.timeout_ms)
         };
@@ -3139,6 +3145,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     let Some(sc) = p.sc.clone() else { return };
     let Ok(bb) = sc.GetBuffer::<ID3D12Resource>(sc.GetCurrentBackBufferIndex()) else { return };
     // (up to its Signal: what is left of a present besides the waits and the swap chain's call)
+    let record_timer = present_part(is_frame, PresentPart::Record);
     let recording = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentRecord));
     if p.alloc.Reset().is_err() || super::submit_markers::reset_ucl_list(&p.dev, &p.list, &p.alloc, "present").is_err() {
         return;
@@ -3413,6 +3420,8 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     }
     p.dumps = dumps;
     p.value += 1;
+    drop(record_timer);
+    let queue_timer = present_part(is_frame, PresentPart::Queue);
     let mut deferred_present = false;
     let signal_res = if super::deferred_queue::enabled() {
         // Keep Execute + Signal + conditional Present deferral atomic in the queue's turn so
@@ -3437,6 +3446,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         crate::xlog_error!("present: submit copy: {e}");
         return;
     }
+    drop(queue_timer);
     if captured_snap {
         if let Some(s) = p.last_frame_copy.as_mut() {
             s.valid = true;
@@ -3460,6 +3470,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     let presented = if deferred_present {
         Ok(())
     } else {
+        let _phase = present_part(is_frame, PresentPart::Swap);
         let _stall = crate::stall::span(crate::stall::StallKind::Present);
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentSwap));
         let _in_driver = super::watch::in_driver(super::watch::Call::Present);
@@ -3482,6 +3493,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     let presented_at = Instant::now();
     let ready_dumps = if let Some((fence, value, event)) = dump_wait {
         let copied = {
+            let _phase = present_part(is_frame, PresentPart::DumpFence);
             let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentDumpWait));
             fence::wait(&fence, value, &dev, Some(event), 2000)
         };
@@ -3517,6 +3529,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         None
     };
     if let Some(dumps) = ready_dumps {
+        let _phase = present_part(is_frame, PresentPart::DumpCpu);
         for dump in dumps {
             if dump.tag == "luma_probe" {
                 super::targets::evaluate_luma_probe(&dump.buffer, &dump.footprint, dump.format, texel_rgb);

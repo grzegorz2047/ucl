@@ -253,6 +253,62 @@ static CPU_SUBMIT_SRV_RW_US: AtomicU64 = AtomicU64::new(0);
 static CPU_SUBMIT_PREV_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static CPU_SUBMIT_EXEC_US: AtomicU64 = AtomicU64::new(0);
 static CPU_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+const PRESENT_PARTS: usize = 9;
+static PRESENT_US: [AtomicU64; PRESENT_PARTS] = [const { AtomicU64::new(0) }; PRESENT_PARTS];
+
+#[derive(Clone, Copy)]
+pub(super) enum PresentPart {
+    Gate, Deferred, CopyFence, Record, Queue, Swap, DumpFence, DumpCpu, Srv,
+}
+
+/// Disjoint scopes inside serialized PresentX after on_present sampled the previous frame.
+/// The fallback presenter and work on the deferred flusher are outside CPU_PRESENT_US.
+pub(super) struct PresentTimer {
+    part: PresentPart,
+    start: Instant,
+    child_us: u64,
+}
+
+fn present_children() -> Option<u64> {
+    ACTIVE_CPU_SPANS.with(|s| {
+        s.borrow().last().filter(|a| a.kind == CpuSpanKind::Present).map(|a| a.nested_child_us)
+    })
+}
+
+#[inline]
+pub(super) fn present_part(is_frame: bool, part: PresentPart) -> Option<PresentTimer> {
+    if !is_frame || !logging_enabled() {
+        return None;
+    }
+    Some(PresentTimer { part, child_us: present_children()?, start: Instant::now() })
+}
+
+impl PresentTimer {
+    fn exclusive(&self, elapsed_us: u64) -> u64 {
+        let nested = present_children().unwrap_or(self.child_us).saturating_sub(self.child_us);
+        elapsed_us.saturating_sub(nested)
+    }
+}
+
+impl Drop for PresentTimer {
+    fn drop(&mut self) {
+        let us = self.exclusive(to_us(self.start.elapsed()));
+        PRESENT_US[self.part as usize].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+fn present_suffix(total_us: u64, parts: [u64; PRESENT_PARTS], frames: u64) -> String {
+    let accounted = parts.iter().copied().fold(0u64, u64::saturating_add);
+    if accounted == 0 || frames == 0 {
+        return String::new();
+    }
+    let ms = |us: u64| us as f64 / (1000.0 * frames as f64);
+    let [gate, deferred, copy, record, queue, swap, dump_wait, dump_cpu, srv] = parts.map(ms);
+    let other = ms(total_us.saturating_sub(accounted));
+    format!(
+        " | pres_parts_ms(gate={gate:.2} deferred={deferred:.2} copy_fence={copy:.2} record={record:.2} queue={queue:.2} swap={swap:.2} dump_fence={dump_wait:.2} dump_cpu={dump_cpu:.2} srv={srv:.2} other={other:.2})"
+    )
+}
 static CPU_PRESENT_REENTRY_COUNT: AtomicU64 = AtomicU64::new(0);
 static CPU_PRESENT_REENTRY_US: AtomicU64 = AtomicU64::new(0);
 
@@ -550,6 +606,7 @@ struct Snap {
     sub_pw: u64,
     sub_ex: u64,
     pres: u64,
+    pres_parts: [u64; PRESENT_PARTS],
     pres_reentry_n: u64,
     pres_reentry_us: u64,
 }
@@ -595,6 +652,7 @@ impl Snap {
             sub_pw: CPU_SUBMIT_PREV_WAIT_US.load(Ordering::Relaxed),
             sub_ex: CPU_SUBMIT_EXEC_US.load(Ordering::Relaxed),
             pres: CPU_PRESENT_US.load(Ordering::Relaxed),
+            pres_parts: std::array::from_fn(|i| PRESENT_US[i].load(Ordering::Relaxed)),
             pres_reentry_n: CPU_PRESENT_REENTRY_COUNT.load(Ordering::Relaxed),
             pres_reentry_us: CPU_PRESENT_REENTRY_US.load(Ordering::Relaxed),
         }
@@ -637,6 +695,7 @@ impl Snap {
             sub_pw: self.sub_pw.saturating_sub(prev.sub_pw),
             sub_ex: self.sub_ex.saturating_sub(prev.sub_ex),
             pres: self.pres.saturating_sub(prev.pres),
+            pres_parts: std::array::from_fn(|i| self.pres_parts[i].saturating_sub(prev.pres_parts[i])),
             pres_reentry_n: self.pres_reentry_n.saturating_sub(prev.pres_reentry_n),
             pres_reentry_us: self.pres_reentry_us.saturating_sub(prev.pres_reentry_us),
         }
@@ -714,6 +773,7 @@ fn format_slow_frame_line(frames: u64, wall_ms: f64, fd: Snap) -> String {
     } else {
         String::new()
     };
+    let reentry = reentry + &present_suffix(fd.pres, fd.pres_parts, 1);
     format!(
         "D3D12.X: slow frame #{frames} (wall={wall_ms:.1} ms): dominant={dom} (submits={}: defer_pso={sub_pso:.1} refresh={sub_ref:.1} [ref_lock={ref_lock:.1} ref_tex={ref_tex:.1} ref_sparse={ref_sparse:.1} ref_look={ref_look:.1} ref_other={ref_oth:.1}] srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} sub_rest={sub_oth:.1} | present={pres_ms:.1} | title_other={title_oth:.1} ms{reentry})",
         fd.submits,
@@ -839,6 +899,7 @@ pub(super) fn on_present(frames: u64) {
                 if sparse_none > 0 {
                     suffix.push_str(&format!(" | sparse_tile_none={sparse_none}"));
                 }
+                suffix.push_str(&present_suffix(d.pres, d.pres_parts, df));
                 crate::xlog_info!(
                     "D3D12.X: frame CPU ({df} f, wall={wall_ms:.1} ms/f, {:.2} fps): submit={sub_tot:.1} ms ({:.1}/f: defer_pso={sub_pso:.1} refresh={sub_ref:.1} srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} rest={sub_oth:.1}) | present={pres_ms:.1} ms | title_other={title_oth:.1} ms{suffix}",
                     f / dt,
@@ -852,6 +913,45 @@ pub(super) fn on_present(frames: u64) {
 #[cfg(test)]
 mod slow_frame_tests {
     use super::*;
+
+    #[test]
+    fn present_parts_use_the_same_window_and_keep_legacy_fields() {
+        let mut start = Snap::default();
+        start.pres = 50_000;
+        start.pres_parts[PresentPart::Swap as usize] = 20_000;
+        let mut end = start;
+        end.pres += 202_000;
+        end.pres_parts[PresentPart::Swap as usize] += 160_000;
+        end.pres_parts[PresentPart::CopyFence as usize] += 32_000;
+        let d = end.sub(start);
+        let s = present_suffix(d.pres, d.pres_parts, 2);
+        assert!(s.contains("copy_fence=16.00") && s.contains("swap=80.00") && s.contains("other=5.00"));
+        let line = format_slow_frame_line(17, 1200.0, d);
+        assert!(line.contains("present=202.0 | title_other=998.0 ms"));
+        assert!(line.contains("swap=160.00") && line.contains("other=10.00"));
+        assert!(present_suffix(1, d.pres_parts, 1).contains("other=0.00"));
+        assert!(present_suffix(d.pres, d.pres_parts, 0).is_empty());
+        assert!(present_suffix(1, [0; PRESENT_PARTS], 1).is_empty());
+    }
+
+    #[test]
+    fn present_parts_exclude_only_submits_inside_the_measured_part() {
+        assert!(present_part(false, PresentPart::Swap).is_none());
+        assert!(present_children().is_none());
+        let present = begin_present_span();
+        begin_submit_span().finish_with_duration(Duration::from_micros(80));
+        let timer = PresentTimer {
+            part: PresentPart::Queue,
+            start: Instant::now(),
+            child_us: present_children().unwrap(),
+        };
+        begin_submit_span().finish_with_duration(Duration::from_micros(40));
+        assert_eq!(timer.exclusive(100), 60);
+        assert_eq!(timer.exclusive(20), 0);
+        drop(timer);
+        present.finish_with_duration(Duration::from_micros(200));
+        assert!(present_children().is_none());
+    }
 
     #[test]
     fn slow_frame_dominant_picks_largest_phase() {
