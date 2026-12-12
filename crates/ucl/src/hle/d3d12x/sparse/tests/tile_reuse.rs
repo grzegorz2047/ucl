@@ -366,6 +366,7 @@ fn take_tile_budget_refusal_wakes_reclaim_off_state_thread() {
     let Some(mut v) = (unsafe { Views::new(197) }) else {
         return crate::gpu::recomp::runner::skip_test("no reserved buffers");
     };
+    let _vram = crate::hle::d3d12x::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = crate::hle::d3d12x::vram::test_local_budget_global_lock();
     crate::hle::d3d12x::vram::reset_global_local_budget_for_test();
 
@@ -421,6 +422,8 @@ fn take_tile_budget_refusal_wakes_reclaim_off_state_thread() {
     };
     assert!(oom_got.is_none(), "genuine CreateHeap OOM must return None");
     assert_eq!(tile_none_count(), none_before + 1, "genuine OOM must increment sparse_tile_none");
+    drop(_budget);
+    crate::hle::d3d12x::vram::reset_global_local_budget_for_test();
 }
 
 /// Real call-site tests of `buffer_tiles`, `ensure_mapped`, and `remap_mirrors` under both
@@ -497,6 +500,7 @@ fn budget_gated_batch_mirror_and_ensure_mapped_preserve_legacy_when_unset() {
         assert_eq!(remap_used_off, 6, "with UCL_LOCAL_BUDGET unset, remap_mirrors must keep exact MirrorForce::Always behaviour");
 
         // --- Case 2: UCL_LOCAL_BUDGET ACTIVE (bounded retries + no_memory in ensure_mapped) ---
+        let _vram = crate::hle::d3d12x::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _global = crate::hle::d3d12x::vram::test_local_budget_global_lock();
         crate::hle::d3d12x::vram::reset_global_local_budget_for_test();
         let Some(mut v_on) = Views::new(223) else {
@@ -531,6 +535,7 @@ fn budget_gated_batch_mirror_and_ensure_mapped_preserve_legacy_when_unset() {
         };
         let remap_used_on = run_pinned_remap_case(&mut v_remap_on, Some(7400 * MB));
         assert_eq!(remap_used_on, 2, "with UCL_LOCAL_BUDGET active, 3-tile remap_mirrors must stop after 1 failure (2 CreateHeap calls), got {remap_used_on}");
+        crate::hle::d3d12x::vram::reset_global_local_budget_for_test();
     }
 }
 
@@ -549,6 +554,7 @@ fn placed_buffer_refused_tiles_are_owed_counted_and_mapped_on_retry() {
     use windows_sys::Win32::System::Memory::MEM_RELEASE;
     const MB: u64 = 1 << 20;
 
+    let _vram = crate::hle::d3d12x::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = crate::hle::d3d12x::vram::test_local_budget_global_lock();
     crate::hle::d3d12x::vram::reset_global_local_budget_for_test();
 
@@ -703,6 +709,8 @@ fn placed_buffer_refused_tiles_are_owed_counted_and_mapped_on_retry() {
         drop(ID3D12Resource::from_raw(buf2_raw));
         drop(state_lock.lock().unwrap().take());
         VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        drop(_off);
+        crate::hle::d3d12x::vram::reset_global_local_budget_for_test();
     }
 }
 

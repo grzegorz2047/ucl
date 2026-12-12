@@ -317,12 +317,15 @@ fn a_placed_texture_gets_the_pages_of_a_level_with_its_texels() {
         // A texture whose mip 0 the title has no memory for gets pages under it for a GPU write that
         // never comes: they hold the texels of the textures before it at this address, and the next
         // upload, of something else, clears them.
+        super::super::super::vram::forget(small_key);
+        super::super::super::vram::forget(full_key);
         drop((small, full));
         decommit(&(top..size));
         let third = place_tex(at);
+        let third_key = third.as_raw() as usize;
         REPORTED_FOR_TEST.store(at, Ordering::Relaxed);
         refresh(queue.as_raw());
-        assert!(read_sub(&third, 0).iter().all(|&b| b == 0) && super::super::super::vram::has_unmapped_levels(third.as_raw() as usize));
+        assert!(read_sub(&third, 0).iter().all(|&b| b == 0) && super::super::super::vram::has_unmapped_levels(third_key));
         assert_eq!(super::super::super::vram::map_levels(&third, None), vec![0]);
         assert!(read_sub(&third, 0) == want[0].data, "pages with what was there");
         write_to(&third, l2.start, 16, &|b| b.fill(0xEE));
@@ -332,12 +335,15 @@ fn a_placed_texture_gets_the_pages_of_a_level_with_its_texels() {
         // A fourth gets its pages the same way, and the GPU write comes. They are the GPU's: an
         // upload of a part once the texture is the memory's again leaves them alone, and the
         // title's next write sends all of it.
+        super::super::super::vram::forget(third_key);
         drop(third);
         commit(&(top..size));
         std::ptr::copy_nonoverlapping(whole.as_ptr().add(top), (at + top) as *mut u8, size - top);
         drop({
             let texels = place_tex(at);
+            let texels_key = texels.as_raw() as usize;
             refresh(queue.as_raw());
+            super::super::super::vram::forget(texels_key);
             texels
         });
         decommit(&(top..size));
@@ -353,7 +359,9 @@ fn a_placed_texture_gets_the_pages_of_a_level_with_its_texels() {
         from_memory_again(TEXTURES.lock().unwrap().get_mut(key).unwrap());
         write_to(&fourth, l2.start, 16, &|b| b.fill(0xEE));
         assert!(read_sub(&fourth, 0).iter().all(|&b| b == 0) && read_sub(&fourth, 2) == subresources(at, &tex)[2].data, "all of it went up");
+        super::super::super::vram::forget(key);
         drop(fourth);
+        let _ = super::super::super::vram::drain_empty_pools_for_test(dev.as_raw() as usize);
         drop(_cleanup);
     }
 }
@@ -434,8 +442,10 @@ fn a_gpu_written_texture_keeps_its_level_pages_over_zero_memory() {
             if let Some(write) = write {
                 publish_gpu_writes(WriterQueueId { raw: queue.as_raw() as usize, generation: 1 }, &[write]);
             }
+            super::super::super::vram::forget(key);
             drop(tex);
             super::super::super::vram::sweep_idle_pages_for_test(dev.as_raw() as usize);
+            let _ = super::super::super::vram::drain_empty_pools_for_test(dev.as_raw() as usize);
             VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
             assert!(all > 0, "{what}: tiles");
             assert_eq!(before, Some(all as u64), "{what}: pages before the GPU write");
@@ -749,6 +759,7 @@ fn map_levels_checked_distinguishes_budget_refusal_from_mip_clamp_and_retries_up
             assert!(!out.fresh.contains(&0), "mip 0 should be clamped under hard pressure");
             assert!(out.fresh.contains(&1), "mip 1 should map normally");
         }
+        super::super::super::vram::forget(key_clamped);
         drop(tex_clamped);
         let _empty_pool = super::super::super::vram::drain_empty_pools_for_test(dev_key);
 
@@ -777,7 +788,9 @@ fn map_levels_checked_distinguishes_budget_refusal_from_mip_clamp_and_retries_up
         for sub in 0..11u32 {
             assert!(read_sub(&tex_refused, sub) == want[sub as usize].data, "level {sub} must match after budget-open retry");
         }
+        super::super::super::vram::forget(key_refused);
         drop(tex_refused);
+        let _ = super::super::super::vram::drain_empty_pools_for_test(dev_key);
     }
 }
 

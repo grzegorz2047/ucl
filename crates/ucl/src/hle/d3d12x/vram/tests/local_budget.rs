@@ -4726,6 +4726,7 @@ fn observe_segments_runs_periodic_alloc_pool_trim_without_backoff_gating() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_global_lock();
     reset_global_tracker_for_test();
     let cfg = BudgetConfig {

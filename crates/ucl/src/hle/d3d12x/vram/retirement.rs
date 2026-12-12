@@ -1268,6 +1268,14 @@ fn soft_budget_reclaim_gates() -> &'static Mutex<HashMap<usize, SoftBudgetReclai
     GATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
+pub(super) fn reset_soft_budget_reclaim_gate_for_test(dev_key: usize) {
+    soft_budget_reclaim_gates()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&dev_key);
+}
+
 struct SoftReclaimInFlightGuard {
     dev_key: usize,
     armed: bool,

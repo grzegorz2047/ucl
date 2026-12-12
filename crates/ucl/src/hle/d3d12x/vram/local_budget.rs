@@ -1180,8 +1180,10 @@ pub(in crate::hle::d3d12x) struct TestBudgetGuard {
 #[cfg(test)]
 impl Drop for TestBudgetGuard {
     fn drop(&mut self) {
-        if self.counted {
-            TEST_BUDGET_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        if self.counted && TEST_BUDGET_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
+            LOCAL_OVER_BUDGET.store(false, Ordering::Release);
+            HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
+            NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
         }
         TEST_BUDGET_OVERRIDE.with(|c| c.set(self.prev_budget));
         TEST_USAGE_QUERY.with(|q| *q.borrow_mut() = self.prev_query.take());
@@ -4943,6 +4945,7 @@ mod over_budget_policy_tests {
         ) else {
             return crate::gpu::recomp::runner::skip_test("no GPU");
         };
+        let _vram = super::super::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _global = test_global_lock();
         reset_global_tracker_for_test();
 
@@ -5015,6 +5018,7 @@ mod over_budget_policy_tests {
         ) else {
             return crate::gpu::recomp::runner::skip_test("no GPU");
         };
+        let _vram = super::super::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _global = test_global_lock();
         reset_global_tracker_for_test();
 

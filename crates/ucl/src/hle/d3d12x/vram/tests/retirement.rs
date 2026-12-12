@@ -1964,6 +1964,8 @@ fn soft_budget_reclaim_telemetry_separates_soft_suppressed_from_oom_recovery() {
 
     // Verify external wrapper returns false on null device, true on first pass for the real
     // device raw pointer, and false when immediately suppressed on the same device.
+    let _ = drain_empty_pools_for_test(dev.as_raw() as usize);
+    reset_soft_budget_reclaim_gate_for_test(dev.as_raw() as usize);
     assert!(!unsafe { reclaim_for_soft_budget_refusal_for(std::ptr::null_mut(), 4 << 20) });
     assert!(unsafe { reclaim_for_soft_budget_refusal_for(dev.as_raw(), 4 << 20) });
     assert!(!unsafe { reclaim_for_soft_budget_refusal_for(dev.as_raw(), 4 << 20) });
