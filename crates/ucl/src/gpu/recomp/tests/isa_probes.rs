@@ -13,6 +13,9 @@ fn direct(code: &[u8], state: &KernelState, memory: &[u32]) -> runner::KernelRes
 
 #[test]
 fn scratch_selects_scalar_or_vector_address() {
+    if !gpu_ready() {
+        return;
+    }
     // RDNA 2 ISA 9.3 and 9.5. Store via the scalar form (ADDR=0, v0
     // deliberately nonzero), then read via the vector form and vice versa.
     let code = prog(&[
@@ -37,6 +40,9 @@ fn scratch_selects_scalar_or_vector_address() {
 
 #[test]
 fn dot2_f32_inline_accumulator_matches_register() {
+    if !gpu_ready() {
+        return;
+    }
     // Two pairs of ones and a single-precision 1.0 accumulator.
     let code = prog(&[
         ("V_DOT2_F32_F16", "ENC_VOP3P", &[("VDST", 10), ("SRC0", V+1), ("SRC1", V+2), ("SRC2", 242), ("OP_SEL_HI", 3), ("OP_SEL_HI_2", 1)], None),
@@ -53,6 +59,9 @@ fn dot2_f32_inline_accumulator_matches_register() {
 
 #[test]
 fn mix_half_inline_matches_register_low() {
+    if !gpu_ready() {
+        return;
+    }
     // Low half source 1.0 times single-precision 2.0 plus 0.5.
     let code = prog(&[
         ("V_FMA_MIX_F32", "ENC_VOP3P", &[("VDST", 10), ("SRC0", 242), ("SRC1", V+2), ("SRC2", V+3), ("OP_SEL", 0), ("OP_SEL_HI", 1), ("OP_SEL_HI_2", 0)], None),
@@ -69,6 +78,9 @@ fn mix_half_inline_matches_register_low() {
 
 #[test]
 fn cvt_half_applies_vop3_abs_neg() {
+    if !gpu_ready() {
+        return;
+    }
     let code = prog(&[
         ("V_CVT_F32_F16", "ENC_VOP3", &[("VDST", 10), ("SRC0", V+1), ("ABS", 1)], None),
         ("V_CVT_F32_F16", "ENC_VOP3", &[("VDST", 11), ("SRC0", V+2), ("NEG", 1)], None),
@@ -85,6 +97,9 @@ fn cvt_half_applies_vop3_abs_neg() {
 
 #[test]
 fn buffer_add_tid_with_idxen() {
+    if !gpu_ready() {
+        return;
+    }
     let code = prog(&[
         ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("SRSRC", 3), ("SOFFSET", 128), ("VADDR", 1), ("IDXEN", 1)], None),
         ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 11), ("SRSRC", 3), ("SOFFSET", 128)], None),
