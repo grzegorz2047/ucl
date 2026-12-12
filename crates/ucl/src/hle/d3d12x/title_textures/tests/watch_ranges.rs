@@ -845,3 +845,98 @@ fn hot_block_granularity_env_and_cold_walk_union_invariant() {
         }
     }
 }
+
+/// Regression test for torn-texture prevention under coarse `UCL_WATCH_HOT_BLOCK_KB` overrides
+/// (`512 KiB` / `2048 KiB`): if `b0` is hot (e.g., via `mark_hot`) while sibling `b1` in the
+/// same coarse group is cold and unscanned by `take_hot`, `keep_hot` MUST refresh only `b0`
+/// (`HOT_BLOCK = 256 KiB`) and NEVER mark unscanned `b1` hot, so `all_hot` across `[b0, b1 + 256 KiB)`
+/// stays `false` and `upload_all` falls back to `written_pages`.
+#[test]
+fn keep_hot_refreshes_only_scanned_hot_block_and_keeps_all_hot_false_for_cold_sibling() {
+    let all_hot_in = |h: &HotBlocks, src: usize, size: usize| -> bool {
+        (src & !(HOT_BLOCK - 1)..src + size)
+            .step_by(HOT_BLOCK)
+            .all(|b| h.hot.contains_key(&b))
+    };
+
+    let t0 = std::time::Instant::now();
+    let t1 = t0 + std::time::Duration::from_millis(100);
+    let t2 = t0 + std::time::Duration::from_millis(2000);
+    let keep = std::time::Duration::from_millis(1500);
+
+    for (k, block_size) in [512usize << 10, 2048usize << 10].into_iter().enumerate() {
+        // Pick a `block_size`-aligned base so `b0` and `b1 = b0 + HOT_BLOCK` share one coarse group.
+        let b0 = 0x6_0000_0000usize + (k + 1) * (4 << 20);
+        assert_eq!(b0 % block_size, 0);
+        let b1 = b0 + HOT_BLOCK;
+        let p0 = b0 + 0x1000;
+        let ranges = Arc::new(vec![(b0, block_size)]);
+        let allocs = [(b0, 4 << 20)];
+
+        let mut hb = HotBlocks::default();
+        // Seed `known` at `t0`, then expire everything at `t2` before marking only `b0` hot.
+        let _ = hot_runs_in_allocs(&mut hb, &ranges, &allocs, t0, keep, hot_gap_for(None));
+        let _ = hot_runs_in_allocs(&mut hb, &ranges, &allocs, t2, keep, hot_gap_for(None));
+        hb.hot.insert(b0, t2);
+        assert!(hb.hot.contains_key(&b0));
+        assert!(!hb.hot.contains_key(&b1));
+
+        // Submit `take_hot` scanned only `b0` and calls `keep_hot_in` on dirty page `p0`.
+        let t3 = t2 + std::time::Duration::from_millis(50);
+        keep_hot_in(&mut hb, &[p0], t3);
+        assert_eq!(hb.hot.get(&b0).copied(), Some(t3), "scanned block b0 must refresh");
+        for sub in 1..(block_size / HOT_BLOCK) {
+            let sibling = b0 + sub * HOT_BLOCK;
+            assert!(
+                !hb.hot.contains_key(&sibling),
+                "keep_hot must never promote unscanned sibling {sibling:#x} (block_size={block_size})"
+            );
+        }
+        assert!(
+            !all_hot_in(&hb, b0, 2 * HOT_BLOCK),
+            "all_hot across [b0, b1 + 256 KiB) must remain false when b1 was unscanned"
+        );
+        assert!(
+            !all_hot_in(&hb, b0, block_size),
+            "all_hot across full coarse group must remain false when siblings were unscanned"
+        );
+        assert!(all_hot_in(&hb, b0, HOT_BLOCK), "texture contained strictly in scanned b0 is all_hot");
+
+        // Also verify staggered expiry after a full coarse walk promotion is safe: once `b0`
+        // stays written while `b1` cools past `keep`, `b1` drops out and `all_hot` flips to false.
+        mark_pages_hot_in(&mut hb, &[p0], t3, block_size);
+        assert!(all_hot_in(&hb, b0, block_size));
+        let t4 = t3 + std::time::Duration::from_millis(1000);
+        keep_hot_in(&mut hb, &[p0], t4);
+        let t5 = t3 + std::time::Duration::from_millis(1600); // b1 expired (1600ms >= 1500ms), b0 fresh (600ms)
+        let _ = hot_runs_in_allocs(&mut hb, &ranges, &allocs, t5, keep, hot_gap_for(None));
+        assert!(hb.hot.contains_key(&b0));
+        assert!(!hb.hot.contains_key(&b1));
+        assert!(!all_hot_in(&hb, b0, 2 * HOT_BLOCK));
+    }
+
+    // Exercise the global `keep_hot` entry point directly under `TEST_LOCK` as well.
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let b0 = 0x7E57_4000_0000usize;
+    let b1 = b0 + HOT_BLOCK;
+    let had_hot = {
+        let mut g = HOT.lock().unwrap();
+        let existed = g.is_some();
+        let h = g.get_or_insert_with(HotBlocks::default);
+        h.hot.insert(b0, t0);
+        h.hot.remove(&b1);
+        existed
+    };
+    keep_hot(&[b0 + 0x2000], t1);
+    {
+        let mut g = HOT.lock().unwrap();
+        let h = g.as_mut().unwrap();
+        assert_eq!(h.hot.get(&b0).copied(), Some(t1));
+        assert!(!h.hot.contains_key(&b1), "global keep_hot must not mark unscanned sibling b1 hot");
+        assert!(!all_hot_in(h, b0, 2 * HOT_BLOCK));
+        h.hot.remove(&b0);
+        if !had_hot && h.hot.is_empty() {
+            *g = None;
+        }
+    }
+}

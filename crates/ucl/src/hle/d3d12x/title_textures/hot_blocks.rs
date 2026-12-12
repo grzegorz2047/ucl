@@ -494,6 +494,7 @@ pub(super) fn promote_walk_blocks(h: &mut HotBlocks, blocks: &[usize], now: std:
 
 /// Mark every `HOT_BLOCK` inside each `block_size`-aligned group touched by `pages` as hot from
 /// `now` on. `block_size` must be a non-zero power-of-two multiple of `HOT_BLOCK`.
+#[cfg(test)]
 pub(super) fn mark_pages_hot_in(
     h: &mut HotBlocks,
     pages: &[usize],
@@ -521,14 +522,28 @@ pub(super) fn mark_pages_hot_in(
     }
 }
 
-/// The blocks of `pages`, which a look found written, are hot from `now` on.
+/// Refresh only the exact `HOT_BLOCK` (256 KiB) blocks of `pages` that a look actually scanned
+/// and found written. Never expands to coarser `hot_block_bytes()` groups during a submit look:
+/// promoting an unscanned sibling `HOT_BLOCK` into `h.hot` before `upload_all` checks `all_hot`
+/// would make `upload_all` skip `written_pages` on a texture spanning that unscanned sibling.
+pub(super) fn keep_hot_in(h: &mut HotBlocks, pages: &[usize], now: std::time::Instant) {
+    let mut last = usize::MAX;
+    for &p in pages {
+        let b = p & !(HOT_BLOCK - 1);
+        if b != last {
+            h.hot.insert(b, now);
+            last = b;
+        }
+    }
+}
+
+/// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `now` on.
 pub(super) fn keep_hot(pages: &[usize], now: std::time::Instant) {
     if pages.is_empty() {
         return;
     }
-    let block_size = hot_block_bytes();
     if let Some(h) = HOT.lock().unwrap().as_mut() {
-        mark_pages_hot_in(h, pages, now, block_size);
+        keep_hot_in(h, pages, now);
     }
 }
 
