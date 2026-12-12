@@ -585,8 +585,14 @@ static DESC_CACHE: Sharded<DescSlot> = Sharded::new();
 /// `FORGET_GEN`, and in `mark_uncacheable`) so `forget` / `evict_desc_cache` stay a single atomic
 /// load when `#146` barriers and tear-off QIs are unused.
 static DESC_CACHE_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Monotonic eviction generation bumped while holding `res`'s `DESC_CACHE` shard lock.
-static FORGET_GEN: AtomicU64 = AtomicU64::new(0);
+/// Monotonic per-shard eviction generations bumped while holding `res`'s `DESC_CACHE` shard lock.
+/// Sharding avoids unrelated resource releases in other buckets aborting concurrent `DESC_CACHE` inserts.
+static FORGET_GEN: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+#[inline]
+fn forget_gen_for(res: usize) -> &'static AtomicU64 {
+    &FORGET_GEN[((res >> 4) ^ (res >> 12)) & 63]
+}
 /// Texture barriers read, and transitions made of them.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -604,7 +610,7 @@ fn cached_tex_desc(res: usize) -> Option<CachedTexDesc> {
 #[inline]
 fn store_tex_desc(res: usize, desc: CachedTexDesc, gen_before: u64) {
     let _ = DESC_CACHE.insert_if(res, DescSlot::Cached(desc), |existing| {
-        FORGET_GEN.load(Ordering::Relaxed) == gen_before
+        forget_gen_for(res).load(Ordering::Relaxed) == gen_before
             && !matches!(existing, Some(DescSlot::Uncacheable))
     });
 }
@@ -627,7 +633,7 @@ pub(super) fn resolve_tex_desc(
     if !DESC_CACHE_ACTIVE.load(Ordering::Acquire) {
         DESC_CACHE_ACTIVE.store(true, Ordering::SeqCst);
     }
-    let gen_before = FORGET_GEN.load(Ordering::Acquire);
+    let gen_before = forget_gen_for(res).load(Ordering::Acquire);
     let d = query()?;
     let cached = CachedTexDesc::from_desc(&d)?;
     if adopted() {
@@ -671,7 +677,7 @@ pub(super) fn evict_desc_cache(res: usize) {
         res,
         |slot| matches!(slot, DescSlot::Cached(_)),
         |_| {
-            FORGET_GEN.fetch_add(1, Ordering::AcqRel);
+            forget_gen_for(res).fetch_add(1, Ordering::AcqRel);
         },
     );
 }
@@ -685,7 +691,7 @@ pub(super) fn mark_uncacheable(res: usize) {
     }
     DESC_CACHE_ACTIVE.store(true, Ordering::SeqCst);
     DESC_CACHE.insert_and(res, DescSlot::Uncacheable, |_| {
-        FORGET_GEN.fetch_add(1, Ordering::AcqRel);
+        forget_gen_for(res).fetch_add(1, Ordering::AcqRel);
     });
 }
 
@@ -699,7 +705,7 @@ pub(super) fn forget(res: usize) {
     }
     if DESC_CACHE_ACTIVE.load(Ordering::SeqCst) {
         DESC_CACHE.remove_and(res, |_| {
-            FORGET_GEN.fetch_add(1, Ordering::AcqRel);
+            forget_gen_for(res).fetch_add(1, Ordering::AcqRel);
         });
     }
 }
@@ -1166,8 +1172,11 @@ mod tests_hotpath {
         assert!(!fast_readable(0x1000, 8));
     }
 
+    static DESC_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn plan_barriers_adopted_desc_cache_hit_skips_get_desc_and_evicts_on_forget() {
+        let _guard = DESC_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[repr(C)]
         struct CountingTex {
             vt: *const usize,
@@ -1248,6 +1257,7 @@ mod tests_hotpath {
 
     #[test]
     fn sharded_desc_cache_spreads_keys_and_forgets_independently() {
+        let _guard = DESC_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let make_desc = |mips: u16| D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             MipLevels: mips,

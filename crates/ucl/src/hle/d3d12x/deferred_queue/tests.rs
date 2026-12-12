@@ -823,9 +823,12 @@ fn title_list_release_while_deferred_tears_down_wrapper_on_flush() {
             0,
         )
         .expect("create_raw_pc_command_list");
-        // Close the adopted primary PC command list before deferring it.
+        // Close the adopted primary PC command list through its adopted vtable (cl_close) so
+        // Agility SDK 1.621+'s Close() vtable swap is re-adopted via preserve_vtable and keeps
+        // cl_release hooked, matching real title execution.
+        let vt_primary = *(primary_raw as *const *const usize);
         let close_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
-            std::mem::transmute(crate::hle::d3d12x::real::orig_fn(primary_raw, 9));
+            std::mem::transmute(*vt_primary.add(9));
         assert!(close_fn(primary_raw) >= 0, "primary Close failed");
         let wrapper = crate::hle::d3d12x::title_list::wrap(primary_raw);
         assert_eq!(
