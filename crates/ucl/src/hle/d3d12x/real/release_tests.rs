@@ -1,5 +1,26 @@
 use super::*;
 
+/// Removes a synthetic test vtable's entry from `CLASSES` and `EXTS` on drop so stack/mock
+/// vtable addresses never linger in process-wide class caches across tests.
+struct MockClassCleanup(usize);
+
+impl Drop for MockClassCleanup {
+    fn drop(&mut self) {
+        let mut exts = Vec::new();
+        CLASSES.write().unwrap_or_else(|e| e.into_inner()).retain(|c| {
+            if c.orig == self.0 {
+                exts.push(c.ext);
+                false
+            } else {
+                true
+            }
+        });
+        for e in exts {
+            EXTS.remove(e);
+        }
+    }
+}
+
 /// The last Release of a resource drops what UCL keeps by its address while the object is
 /// still alive: once it is gone, another thread can make a resource at that address, whose
 /// entries the removals would strip. (Run in a process of its own with `UCL_LATE_RELEASE=0`,
@@ -127,6 +148,7 @@ fn adopted_library_pso_runs_forget_pso_on_final_release() {
     orig[0] = qi as usize;
     orig[1] = add_ref as usize;
     orig[2] = release as usize;
+    let _class_cleanup = MockClassCleanup(orig.as_ptr() as usize);
     let fake = Box::new(FakePso { vt: orig.as_ptr(), refs: AtomicUsize::new(2) });
     let raw_ptr = &*fake as *const FakePso as *mut c_void;
     let pso = unsafe { ID3D12PipelineState::from_raw(raw_ptr) };
@@ -192,6 +214,7 @@ fn final_pso_release_clears_live_pso_before_address_reuse() {
     orig[0] = qi as usize;
     orig[1] = add_ref as usize;
     orig[2] = release as usize;
+    let _class_cleanup = MockClassCleanup(orig.as_ptr() as usize);
     let fake = Box::new(FakePso {
         vt: orig.as_ptr(),
         refs: AtomicUsize::new(1),
@@ -292,6 +315,7 @@ fn concurrent_last_two_pso_releases_clear_live_pso_before_address_reuse() {
     orig[0] = qi as usize;
     orig[1] = add_ref as usize;
     orig[2] = release as usize;
+    let _class_cleanup = MockClassCleanup(orig.as_ptr() as usize);
 
     let fake = Box::new(FakePso {
         vt: orig.as_ptr(),
