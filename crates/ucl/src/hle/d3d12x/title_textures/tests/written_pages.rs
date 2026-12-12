@@ -581,3 +581,480 @@ fn walk_hot_margin_bypasses_short_keep_and_clamps_normal_keep() {
         "only blocks strictly younger than keep - margin (1000 ms) may be skipped by walk"
     );
 }
+
+#[test]
+fn watch_parallel_env_eligibility_and_byte_partitioning() {
+    let m = 1usize << 20;
+    // Under Wine parallel GetWriteWatch is always disabled (1 thread).
+    assert_eq!(watch_parallel_threads_for(None, true, true), 1);
+    assert_eq!(watch_parallel_threads_for(Some("1"), true, true), 1);
+    assert_eq!(watch_parallel_threads_for(Some("3"), true, true), 1);
+
+    // Native Windows parsing.
+    assert_eq!(watch_parallel_threads_for(None, false, true), DEFAULT_WATCH_THREADS);
+    assert_eq!(watch_parallel_threads_for(None, false, false), 1);
+    assert_eq!(watch_parallel_threads_for(Some("0"), false, true), 1);
+    assert_eq!(watch_parallel_threads_for(Some("false"), false, true), 1);
+    assert_eq!(watch_parallel_threads_for(Some("off"), false, true), 1);
+    assert_eq!(watch_parallel_threads_for(Some("1"), false, false), DEFAULT_WATCH_THREADS);
+    assert_eq!(watch_parallel_threads_for(Some("true"), false, false), DEFAULT_WATCH_THREADS);
+    assert_eq!(watch_parallel_threads_for(Some("2"), false, false), 2);
+    assert_eq!(watch_parallel_threads_for(Some("3"), false, false), 3);
+    assert_eq!(watch_parallel_threads_for(Some("4"), false, false), 4);
+    assert_eq!(watch_parallel_threads_for(Some("16"), false, false), MAX_WATCH_THREADS);
+
+    // Eligibility guards: >= 4 runs, >= 2 distinct OS allocations, >= 64 MiB total, strictly
+    // disjoint sorted spans, >= 2 threads.
+    let allocs_multi = [(100 * m, 64 * m), (200 * m, 64 * m), (300 * m, 64 * m), (400 * m, 64 * m)];
+    let ok_runs = [(100 * m, 16 * m), (200 * m, 16 * m), (300 * m, 16 * m), (400 * m, 16 * m)];
+    let ok_groups = group_runs_by_alloc(&ok_runs, &allocs_multi);
+    assert_eq!(ok_groups, vec![0..1, 1..2, 2..3, 3..4]);
+    assert!(should_parallelize_runs(&ok_runs, &ok_groups, 64 * m, 3));
+    assert!(!should_parallelize_runs(&ok_runs, &ok_groups, 64 * m, 1));
+    assert!(!should_parallelize_runs(&ok_runs[..3], &ok_groups[..3], 64 * m, 3));
+    assert!(!should_parallelize_runs(&ok_runs, &ok_groups, 63 * m, 3));
+    // Single OS allocation (all 4 runs in 1 VirtualAlloc) MUST stay sequential (avoids per-VAD lock contention!).
+    let single_alloc = [(100 * m, 512 * m)];
+    let single_groups = group_runs_by_alloc(&ok_runs, &single_alloc);
+    assert_eq!(single_groups, vec![0..4]);
+    assert!(!should_parallelize_runs(&ok_runs, &single_groups, 64 * m, 3));
+    // Empty alloc_regions -> unknown boundaries -> stay sequential.
+    assert!(group_runs_by_alloc(&ok_runs, &[]).is_empty());
+    let overlapping = [(100 * m, 20 * m), (110 * m, 20 * m), (200 * m, 20 * m), (300 * m, 20 * m)];
+    assert!(!should_parallelize_runs(&overlapping, &ok_groups, 80 * m, 3));
+
+    // Per-allocation LPT packing: never splits an OS allocation, puts heaviest allocation on
+    // bucket 0 (caller thread), balances remaining allocations across workers.
+    let uneven_allocs = [
+        (100 * m, 400 * m), // A: 300M (runs 0..2)
+        (600 * m, 200 * m), // B: 150M (runs 2..4)
+        (900 * m, 200 * m), // C: 100M (run 4..5)
+        (1200 * m, 200 * m), // D: 50M (run 5..6)
+    ];
+    let uneven_runs = [
+        (100 * m, 150 * m),
+        (260 * m, 150 * m),
+        (600 * m, 75 * m),
+        (690 * m, 75 * m),
+        (900 * m, 100 * m),
+        (1200 * m, 50 * m),
+    ];
+    let uneven_groups = group_runs_by_alloc(&uneven_runs, &uneven_allocs);
+    assert_eq!(uneven_groups, vec![0..2, 2..4, 4..5, 5..6]);
+    let mut buckets: [Vec<std::ops::Range<usize>>; MAX_WATCH_THREADS] = std::array::from_fn(|_| Vec::new());
+    let used = assign_alloc_groups_lpt(&uneven_runs, &uneven_groups, 3, &mut buckets);
+    assert_eq!(used, 3);
+    assert_eq!(buckets[0], vec![0..2]); // 300M on caller
+    assert_eq!(buckets[1], vec![2..4]); // 150M on worker 0
+    assert_eq!(buckets[2], vec![4..5, 5..6]); // 100M + 50M = 150M on worker 1
+
+    // Tiny secondary allocation (< MIN_WORKER_OFFLOAD_BYTES = 8 MiB) declines parallel dispatch.
+    let tiny_secondary = [(100 * m, 100 * m), (600 * m, 4 * m)];
+    let tiny_groups = group_runs_by_alloc(&tiny_secondary, &uneven_allocs);
+    assert_eq!(assign_alloc_groups_lpt(&tiny_secondary, &tiny_groups, 3, &mut buckets), 0);
+}
+
+#[test]
+fn walk_step_and_idle_pacing_avoid_blind_windows() {
+    use std::time::Duration;
+    assert_eq!(WALK_STEP, 32 << 20);
+    assert_eq!(WALK_ACTIVE_PAUSE, Duration::from_millis(20));
+    assert_eq!(WATCH_BUF_LEN, 65536);
+
+    // Before first submit (`last_submit == 0`), walk always runs.
+    assert!(walk_should_run(0, 1_000_000, Duration::from_millis(0)));
+    // Active submissions (`<= 500 ms` since last submit) always run on every active tick.
+    assert!(walk_should_run(1_000_000, 1_500_000, Duration::from_millis(20)));
+    // Idle (`> 500 ms` since last submit) skips intermediate ticks to avoid VM-lock contention...
+    assert!(!walk_should_run(1_000_000, 1_600_000, Duration::from_millis(20)));
+    assert!(!walk_should_run(1_000_000, 1_600_000, Duration::from_millis(249)));
+    // ...yet still polls once `WALK_IDLE_POLL_INTERVAL` (250 ms) elapses so cold writes during
+    // long idle pauses never sit in an unbounded blind window.
+    assert!(walk_should_run(1_000_000, 1_600_000, Duration::from_millis(250)));
+
+    // Reusable scratch helpers produce identical results to allocating helpers without dropping blocks.
+    let base = 0x5_0000_0000usize;
+    let ranges = vec![(base, 5 * HOT_BLOCK)];
+    let t0 = std::time::Instant::now();
+    let now = t0 + Duration::from_millis(1200);
+    let mut hb = HotBlocks::default();
+    hb.hot.insert(base + HOT_BLOCK, t0 + Duration::from_millis(1100)); // fresh
+    hb.hot.insert(base + 3 * HOT_BLOCK, t0 + Duration::from_millis(100)); // cooling margin
+
+    let mut hot_scratch = vec![0xDEADusize; 4];
+    let mut cold_scratch = vec![(0xBEEFusize, 1)];
+    assert!(fresh_hot_blocks_into_in(&hb, now, Duration::from_millis(1500), &mut hot_scratch));
+    assert_eq!(hot_scratch, vec![base + HOT_BLOCK]);
+    cold_walk_ranges_into(&ranges, &hot_scratch, &mut cold_scratch);
+    assert_eq!(cold_scratch, cold_walk_ranges(&ranges, &hot_scratch));
+    assert_eq!(cold_scratch, vec![(base, HOT_BLOCK), (base + 2 * HOT_BLOCK, 3 * HOT_BLOCK)]);
+}
+
+/// Live Windows 11 test proving parallel `WatchPool` `GetWriteWatch` over real disjoint
+/// `VirtualAlloc(MEM_WRITE_WATCH)` allocations achieves 100% lossless exact-set parity with
+/// sequential `take_runs_sequential` AND recovers cleanly via `scan_coalesced_or_fallback` when
+/// any worker receives an invalid bridged span.
+#[test]
+fn live_windows_parallel_take_hot_exact_parity_and_fallback() {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    const MB: usize = 1 << 20;
+    const PAGE: usize = 0x1000;
+    const ALLOC_COUNT: usize = 6;
+    const ALLOC_SIZE: usize = 16 * MB; // 6 * 16 MiB = 96 MiB (>= 64 MiB parallel threshold)
+
+    unsafe {
+        let mut allocs: Vec<(usize, usize)> = Vec::with_capacity(ALLOC_COUNT);
+        for _ in 0..ALLOC_COUNT {
+            let p = VirtualAlloc(
+                std::ptr::null(),
+                ALLOC_SIZE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(p, 0, "VirtualAlloc(MEM_WRITE_WATCH) failed");
+            allocs.push((p, ALLOC_SIZE));
+        }
+        allocs.sort_unstable();
+
+        // Split each 16 MiB allocation into 2 disjoint 8 MiB runs -> 12 runs, 96 MiB total.
+        let mut runs: Vec<(usize, usize)> = Vec::with_capacity(ALLOC_COUNT * 2);
+        for &(base, size) in &allocs {
+            runs.push((base, size / 2));
+            runs.push((base + size / 2, size / 2));
+        }
+        let alloc_groups = group_runs_by_alloc(&runs, &allocs);
+        assert_eq!(alloc_groups.len(), ALLOC_COUNT);
+        assert!(should_parallelize_runs(&runs, &alloc_groups, ALLOC_COUNT * ALLOC_SIZE, 3));
+
+        let mut buf = vec![std::ptr::null_mut::<c_void>(); WATCH_BUF_LEN];
+        let mut page = PAGE as u32;
+        let mut dirty = Vec::new();
+        // Reset initial commit write-watch bits.
+        take_runs_sequential(&runs, &runs, &mut buf, &mut dirty, &mut page, None);
+        dirty.clear();
+
+        // Build deterministic dirty page pattern across every single run (edges, middle, and bursts).
+        let mut expected_pages = Vec::new();
+        for (idx, &(r_base, r_size)) in runs.iter().enumerate() {
+            let last_page = r_base + r_size - PAGE;
+            expected_pages.push(r_base);
+            expected_pages.push(r_base + ((idx + 1) * 7) * PAGE);
+            expected_pages.push(r_base + r_size / 2);
+            for k in 0..16 {
+                expected_pages.push(r_base + (256 + k) * PAGE);
+            }
+            expected_pages.push(last_page);
+        }
+        expected_pages.sort_unstable();
+        expected_pages.dedup();
+
+        let write_pattern = |val: u8| {
+            for &p in &expected_pages {
+                (p as *mut u8).write_volatile(val);
+            }
+        };
+
+        // 1. Sequential pass captures the exact ground-truth set and resets all bits.
+        write_pattern(0x11);
+        let mut seq_dirty = Vec::new();
+        let mut seq_m = WatchMeasurement::default();
+        take_runs_sequential(&runs, &runs, &mut buf, &mut seq_dirty, &mut page, Some(&mut seq_m));
+        seq_dirty.sort_unstable();
+        seq_dirty.dedup();
+        assert_eq!(seq_dirty, expected_pages);
+        assert_eq!(seq_m.calls, runs.len() as u64);
+
+        // 2. Parallel pass (3 threads: caller + 2 persistent workers) captures the EXACT same set!
+        let pool = WatchPool::new(2).expect("WatchPool::new(2)");
+        for iter in 0..3u8 {
+            write_pattern(0x20 + iter);
+            let mut par_dirty = Vec::new();
+            let mut par_m = WatchMeasurement::default();
+            let ran_par = pool.execute(
+                &runs,
+                &alloc_groups,
+                &runs,
+                &mut buf,
+                &mut par_dirty,
+                &mut page,
+                Some(&mut par_m),
+                3,
+            );
+            assert!(ran_par, "expected parallel execution on 12 runs / 96 MiB");
+            assert_eq!(par_m.calls, runs.len() as u64);
+            par_dirty.sort_unstable();
+            par_dirty.dedup();
+            assert_eq!(
+                par_dirty, seq_dirty,
+                "parallel take_hot must match sequential dirty page set 100% losslessly (iter {iter})"
+            );
+
+            // Confirm atomic WRITE_WATCH_FLAG_RESET left zero dirty pages behind.
+            dirty.clear();
+            take_runs_sequential(&runs, &runs, &mut buf, &mut dirty, &mut page, None);
+            assert!(dirty.is_empty(), "parallel pass must atomically reset all reported pages");
+        }
+
+        // 3. Fallback test inside parallel workers: pair `plain` (non-write-watch) with the
+        //    nearest `allocs[chosen]` in address order so `[bad_lo, bad_hi)` is guaranteed
+        //    strictly disjoint from all other 5 allocations (10 valid runs) under any ASLR layout,
+        //    fails `GetWriteWatch` on the worker, and recovers both `sub0` and `sub1` via fallback!
+        let plain = VirtualAlloc(std::ptr::null(), 64 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+        assert_ne!(plain, 0);
+        let pos = allocs.partition_point(|&(b, _)| b < plain);
+        let chosen = if pos == 0 { 0 } else { pos - 1 };
+        let (a_bad_base, a_bad_size) = allocs[chosen];
+        let sub0 = (a_bad_base, 4 * MB);
+        let sub1 = (a_bad_base + 8 * MB, 4 * MB);
+        let bad_lo = a_bad_base.min(plain);
+        let bad_hi = (a_bad_base + a_bad_size).max(plain + 64 * 1024);
+
+        let mut fb_runs: Vec<(usize, usize)> = runs
+            .iter()
+            .copied()
+            .filter(|&(b, s)| b + s <= bad_lo || b >= bad_hi)
+            .collect();
+        assert_eq!(fb_runs.len(), (ALLOC_COUNT - 1) * 2, "nearest-alloc pairing must keep all other runs disjoint");
+        let mut fb_ranges = fb_runs.clone();
+        fb_ranges.push(sub0);
+        fb_ranges.push(sub1);
+        fb_ranges.sort_unstable();
+        fb_runs.push((bad_lo, bad_hi - bad_lo));
+        fb_runs.sort_unstable();
+
+        // Dirty 1 page in every surviving valid run PLUS both sides (`sub0`, `sub1`) of the
+        // bridged invalid run.
+        let mut fb_expected = Vec::new();
+        for &(b, s) in &fb_ranges {
+            let p = b + 2 * PAGE;
+            assert!(p < b + s);
+            (p as *mut u8).write_volatile(0x7E);
+            fb_expected.push(p);
+        }
+        fb_expected.sort_unstable();
+
+        let fb_groups = group_runs_by_alloc(&fb_runs, &allocs);
+        let mut fb_dirty = Vec::new();
+        let mut fb_m = WatchMeasurement::default();
+        let ran_fb_par = pool.execute(
+            &fb_runs,
+            &fb_groups,
+            &fb_ranges,
+            &mut buf,
+            &mut fb_dirty,
+            &mut page,
+            Some(&mut fb_m),
+            3,
+        );
+        assert!(ran_fb_par);
+        assert!(
+            fb_m.calls >= fb_runs.len() as u64 + 2,
+            "expected failed bridged call + 2 fallback sub-range calls, got {}",
+            fb_m.calls
+        );
+        fb_dirty.sort_unstable();
+        fb_dirty.dedup();
+        assert_eq!(
+            fb_dirty, fb_expected,
+            "parallel worker fallback must capture every dirty page on both sides of invalid bridged span"
+        );
+
+        drop(pool);
+        VirtualFree(plain as *mut c_void, 0, MEM_RELEASE);
+        for (p, _) in allocs {
+            VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// Live Windows 11 microbenchmark comparing sequential (1T) vs parallel (2T, 3T, 4T) `take_hot`
+/// over real `VirtualAlloc(MEM_WRITE_WATCH)` allocations (both multi-allocation and single-alloc).
+#[test]
+#[ignore = "manual Windows 11 parallel vs sequential take_hot benchmark"]
+fn benchmark_parallel_vs_sequential_take_hot() {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    const MB: usize = 1 << 20;
+    const PAGE: usize = 0x1000;
+
+    fn median_us(mut v: Vec<u64>) -> f64 {
+        v.sort_unstable();
+        v[v.len() / 2] as f64 / 1000.0
+    }
+    fn mean_us(v: &[u64]) -> f64 {
+        (v.iter().sum::<u64>() as f64 / v.len().max(1) as f64) / 1000.0
+    }
+
+    unsafe fn bench_scenario(
+        label: &str,
+        alloc_specs: &[(usize, usize, usize)], // (alloc_size, runs_per_alloc, run_size)
+        dirty_pages_total: usize,
+    ) {
+        let mut alloc_with_spec = Vec::with_capacity(alloc_specs.len());
+        for &(sz, rpa, rsz) in alloc_specs {
+            let p = VirtualAlloc(
+                std::ptr::null(),
+                sz,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(p, 0, "VirtualAlloc failed for {label}");
+            // Touch 1 byte per 4 KiB page once so pages are physically faulted into working set
+            // (matches live committed title memory rather than demand-zero PTEs).
+            let mut off = 0;
+            while off < sz {
+                ((p + off) as *mut u8).write_volatile(1);
+                off += PAGE;
+            }
+            alloc_with_spec.push((p, sz, rpa, rsz));
+        }
+        alloc_with_spec.sort_unstable_by_key(|&(p, _, _, _)| p);
+        let allocs: Vec<(usize, usize)> = alloc_with_spec.iter().map(|&(p, sz, _, _)| (p, sz)).collect();
+
+        // Build disjoint hot runs separated by > 8 MiB gaps inside each allocation.
+        let mut runs = Vec::new();
+        for &(base, sz, runs_per_alloc, run_size) in &alloc_with_spec {
+            let stride = sz / runs_per_alloc;
+            assert!(run_size <= stride);
+            for k in 0..runs_per_alloc {
+                runs.push((base + k * stride, run_size));
+            }
+        }
+        runs.sort_unstable();
+        let alloc_groups = group_runs_by_alloc(&runs, &allocs);
+        let covered_mb: usize = runs.iter().map(|r| r.1).sum::<usize>() >> 20;
+
+        // Deterministic dirty page list spread evenly across runs.
+        let mut dirty_targets = Vec::with_capacity(dirty_pages_total);
+        if dirty_pages_total > 0 {
+            let per_run = (dirty_pages_total / runs.len()).max(1);
+            for &(base, sz) in &runs {
+                let max_pages = sz / PAGE;
+                let step = (max_pages / per_run).max(1);
+                for k in 0..per_run {
+                    if dirty_targets.len() >= dirty_pages_total {
+                        break;
+                    }
+                    dirty_targets.push(base + (k * step) * PAGE);
+                }
+            }
+        }
+
+        let mut buf = vec![std::ptr::null_mut::<c_void>(); WATCH_BUF_LEN];
+        let mut dirty = Vec::with_capacity(dirty_targets.len() + 64);
+        let mut page = PAGE as u32;
+        let pool2 = WatchPool::new(1).unwrap();
+        let pool3 = WatchPool::new(2).unwrap();
+        let pool4 = WatchPool::new(3).unwrap();
+
+        // Clear initial faulting dirty bits.
+        for &(base, sz) in &allocs {
+            take_written(base, sz, &mut buf, &mut dirty, &mut page, None);
+            dirty.clear();
+        }
+
+        const WARMUP: usize = 6;
+        const TRIALS: usize = 30;
+        let mut samples: [Vec<u64>; 4] = std::array::from_fn(|_| Vec::with_capacity(TRIALS));
+
+        for trial in 0..(WARMUP + TRIALS) {
+            // Rotate execution order every trial to eliminate order/thermal bias.
+            let modes = [0usize, 1, 2, 3];
+            for k in 0..4 {
+                let mode = modes[(trial + k) % 4];
+                for &p in &dirty_targets {
+                    (p as *mut u8).write_volatile((trial as u8).wrapping_add(k as u8));
+                }
+                dirty.clear();
+                let t0 = std::time::Instant::now();
+                let ran_par = match mode {
+                    0 => {
+                        take_runs_sequential(&runs, &runs, &mut buf, &mut dirty, &mut page, None);
+                        false
+                    }
+                    1 => pool2.execute(&runs, &alloc_groups, &runs, &mut buf, &mut dirty, &mut page, None, 2),
+                    2 => pool3.execute(&runs, &alloc_groups, &runs, &mut buf, &mut dirty, &mut page, None, 3),
+                    3 => pool4.execute(&runs, &alloc_groups, &runs, &mut buf, &mut dirty, &mut page, None, 4),
+                    _ => unreachable!(),
+                };
+                if mode > 0 && !ran_par {
+                    take_runs_sequential(&runs, &runs, &mut buf, &mut dirty, &mut page, None);
+                }
+                let elapsed_ns = t0.elapsed().as_nanos() as u64;
+                assert_eq!(
+                    dirty.len(),
+                    dirty_targets.len(),
+                    "{label} mode={mode} dirty count mismatch"
+                );
+                if trial >= WARMUP {
+                    samples[mode].push(elapsed_ns);
+                }
+            }
+        }
+
+        let seq_med = median_us(samples[0].clone());
+        let p2_med = median_us(samples[1].clone());
+        let p3_med = median_us(samples[2].clone());
+        let p4_med = median_us(samples[3].clone());
+        println!(
+            "[{label}] allocs={} groups={} runs={} covered={} MiB dirty_pages={}",
+            allocs.len(),
+            alloc_groups.len(),
+            runs.len(),
+            covered_mb,
+            dirty_targets.len()
+        );
+        println!(
+            "  1T(seq): med={:.3} ms (mean={:.3} ms) | 2T: med={:.3} ms ({:+.1}%) | 3T: med={:.3} ms ({:+.1}%) | 4T: med={:.3} ms ({:+.1}%)",
+            seq_med / 1000.0,
+            mean_us(&samples[0]) / 1000.0,
+            p2_med / 1000.0,
+            (1.0 - p2_med / seq_med) * 100.0,
+            p3_med / 1000.0,
+            (1.0 - p3_med / seq_med) * 100.0,
+            p4_med / 1000.0,
+            (1.0 - p4_med / seq_med) * 100.0,
+        );
+
+        drop(pool4);
+        drop(pool3);
+        drop(pool2);
+        for (p, _) in allocs {
+            VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    unsafe {
+        // Multi-allocation realistic hot-block distribution (~600 MiB covered in 60 runs across 6 OS allocations).
+        let six_allocs = [(160 * MB, 10, 10 * MB); 6];
+        bench_scenario("multi-6alloc-clean", &six_allocs, 0);
+        bench_scenario("multi-6alloc-256dirty", &six_allocs, 256);
+        bench_scenario("multi-6alloc-4096dirty", &six_allocs, 4096);
+
+        // 3 disjoint OS allocations (matching UMA + 2 graphics reservations, 576 MiB hot in 48 runs).
+        let three_allocs = [(320 * MB, 16, 12 * MB); 3];
+        bench_scenario("multi-3alloc-256dirty", &three_allocs, 256);
+        bench_scenario("multi-3alloc-4096dirty", &three_allocs, 4096);
+
+        // Uneven 4-allocation realistic layout (300 MiB + 150 MiB + 100 MiB + 50 MiB = 600 MiB hot).
+        let uneven_4allocs = [
+            (450 * MB, 30, 10 * MB), // 300 MiB hot
+            (240 * MB, 15, 10 * MB), // 150 MiB hot
+            (160 * MB, 10, 10 * MB), // 100 MiB hot
+            (80 * MB, 5, 10 * MB),   // 50 MiB hot
+        ];
+        bench_scenario("uneven-4alloc-256dirty", &uneven_4allocs, 256);
+        bench_scenario("uneven-4alloc-4096dirty", &uneven_4allocs, 4096);
+
+        // Single large OS allocation (600 MiB hot in 60 runs inside 1 VAD): LPT declines parallel
+        // dispatch and falls back cleanly to sequential with ~0% regression!
+        let one_alloc = [(960 * MB, 60, 10 * MB)];
+        bench_scenario("single-1alloc-256dirty", &one_alloc, 256);
+        bench_scenario("single-1alloc-4096dirty", &one_alloc, 4096);
+    }
+}

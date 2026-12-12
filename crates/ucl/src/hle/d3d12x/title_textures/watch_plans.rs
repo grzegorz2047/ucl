@@ -115,12 +115,11 @@ pub(super) fn watch_ranges(regions: &[(usize, usize)], wanted: Vec<(usize, usize
 }
 
 /// Default intra-allocation coalescing gap (MiB) when building the Windows `GetWriteWatch` call
-/// list from `WATCH_GAP`-split watched ranges. Bridging adjacent ranges inside the SAME OS
-/// `MEM_WRITE_WATCH` allocation (`Uma::watch_regions()` / `kernelx::graphics_reservations()`)
-/// collapses hundreds of separate kernel transitions and multi-core TLB shootdown IPIs into a
-/// handful of calls while still avoiding multi-GiB empty gaps between distant sparse regions.
+/// list from `WATCH_GAP`-split watched ranges. Keeps coalescing tight (8 MiB) inside the SAME OS
+/// `MEM_WRITE_WATCH` allocation (`Uma::watch_regions()` / `kernelx::graphics_reservations()`) so
+/// distant sparse ranges never bridge hundreds of MiB of cold pages.
 /// Overridable via `UCL_WATCH_COALESCE_GAP_MB` (`0` disables extra coalescing beyond `WATCH_GAP`).
-pub(super) const WINDOWS_WATCH_COALESCE_GAP_MB: usize = 256;
+pub(super) const WINDOWS_WATCH_COALESCE_GAP_MB: usize = 8;
 
 pub(super) fn watch_coalesce_gap_for(env: Option<&str>, under_wine: bool) -> usize {
     match env.map(str::trim).filter(|s| !s.is_empty()) {
@@ -236,7 +235,9 @@ mod watch_gap_tests {
     }
 
     #[test]
-    fn watch_coalesce_gap_defaults_to_256m_on_windows_and_zero_under_wine() {
+    fn watch_coalesce_gap_defaults_to_8m_on_windows_and_zero_under_wine() {
+        assert_eq!(WINDOWS_WATCH_COALESCE_GAP_MB, 8);
+        assert_eq!(watch_coalesce_gap_for(None, false), 8 << 20);
         assert_eq!(watch_coalesce_gap_for(None, false), WINDOWS_WATCH_COALESCE_GAP_MB << 20);
         assert_eq!(watch_coalesce_gap_for(None, true), 0);
         assert_eq!(watch_coalesce_gap_for(Some("0"), false), 0);

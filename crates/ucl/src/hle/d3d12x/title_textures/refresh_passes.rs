@@ -146,8 +146,8 @@ unsafe fn refresh_parts(
         note_look_began(began, frame);
         WATCH_BUF.with(|wcell| {
             let mut buf = wcell.borrow_mut();
-            if buf.len() < 16384 {
-                buf.resize(16384, std::ptr::null_mut());
+            if buf.len() < WATCH_BUF_LEN {
+                buf.resize(WATCH_BUF_LEN, std::ptr::null_mut());
             }
             if hot_looks() {
                 start_look_ahead();

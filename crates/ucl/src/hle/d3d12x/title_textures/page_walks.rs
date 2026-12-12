@@ -76,7 +76,7 @@ pub(super) fn start_look_ahead() {
         crate::xlog_info!("D3D12.X: UCL_LOOK_AHEAD: a thread takes the written pages every {} ms between the submits", pause.as_millis());
         let _ = std::thread::Builder::new().name("ucl-look-ahead".into()).spawn(move || {
             crate::hle::thread_priority::boost_xcl_frame_thread("ucl-look-ahead");
-            let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); 16384];
+            let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); WATCH_BUF_LEN];
             let (mut rounds, mut pages, mut us, mut longest) = (0u64, 0u64, 0u64, 0u64);
             loop {
                 std::thread::sleep(pause);
@@ -101,6 +101,487 @@ pub(super) fn start_look_ahead() {
     });
 }
 
+/// Minimum hot-run count before `take_hot` dispatches across the parallel `GetWriteWatch` pool.
+pub(super) const PARALLEL_MIN_RUNS: usize = 4;
+/// Minimum total covered hot bytes before `take_hot` dispatches across the parallel pool (64 MiB).
+pub(super) const PARALLEL_MIN_BYTES: usize = 64 << 20;
+/// Minimum bytes offloaded to background workers so waking workers pays for itself (8 MiB).
+pub(super) const MIN_WORKER_OFFLOAD_BYTES: usize = 8 << 20;
+/// Maximum concurrent threads participating in parallel `take_hot` (caller + up to 3 workers).
+pub(super) const MAX_WATCH_THREADS: usize = 4;
+const MAX_WATCH_WORKERS: usize = MAX_WATCH_THREADS - 1;
+/// Default total threads when parallel `take_hot` is enabled (caller + 2 persistent workers).
+pub(super) const DEFAULT_WATCH_THREADS: usize = 3;
+/// Whether parallel `take_hot` defaults on when `UCL_WATCH_PARALLEL` is unset on native Windows.
+pub(super) const DEFAULT_WATCH_PARALLEL: bool = true;
+
+/// Resolve total parallel `GetWriteWatch` threads for `take_hot` (`1` = sequential, `2..=4` =
+/// caller + persistent workers). Windows only (`under_wine == true` always stays sequential).
+pub(super) fn watch_parallel_threads_for(
+    env: Option<&str>,
+    under_wine: bool,
+    default_on: bool,
+) -> usize {
+    if under_wine {
+        return 1;
+    }
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => 1,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => {
+            DEFAULT_WATCH_THREADS
+        }
+        Some(v) => match v.parse::<usize>() {
+            Ok(0) => 1,
+            Ok(n) => n.clamp(2, MAX_WATCH_THREADS),
+            Err(_) => DEFAULT_WATCH_THREADS,
+        },
+        None => {
+            if default_on {
+                DEFAULT_WATCH_THREADS
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn watch_parallel_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        if cores < 2 {
+            return 1;
+        }
+        let configured = watch_parallel_threads_for(
+            std::env::var("UCL_WATCH_PARALLEL").ok().as_deref(),
+            crate::util::under_wine(),
+            DEFAULT_WATCH_PARALLEL,
+        );
+        configured.min(cores)
+    })
+}
+
+/// Whether `runs` satisfies all parallel dispatch preconditions: multi-thread requested, enough
+/// runs (`>= 4`) and covered bytes (`>= 64 MiB`), at least 2 distinct OS `VirtualAlloc`
+/// allocation groups (Windows `GetWriteWatch` locks per-VAD, so splitting one allocation across
+/// threads degrades latency), and strictly sorted/disjoint address spans so workers can never
+/// race on overlapping `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` regions.
+pub(super) fn should_parallelize_runs(
+    runs: &[(usize, usize)],
+    alloc_groups: &[std::ops::Range<usize>],
+    total_bytes: usize,
+    max_threads: usize,
+) -> bool {
+    max_threads >= 2
+        && runs.len() >= PARALLEL_MIN_RUNS
+        && alloc_groups.len() >= 2
+        && total_bytes >= PARALLEL_MIN_BYTES
+        && runs.windows(2).all(|w| w[0].0.saturating_add(w[0].1) <= w[1].0)
+}
+
+/// Assign whole per-allocation index groups (`alloc_groups` over `runs`) across up to
+/// `max_buckets` thread buckets using Longest-Processing-Time-First (LPT) byte-weighted bin
+/// packing. Guarantees:
+/// - Never splits a single OS `VirtualAlloc` allocation across two threads (zero per-VAD kernel
+///   lock contention on Windows 11).
+/// - Bucket 0 (calling thread) always takes the heaviest allocation with zero wakeup latency.
+/// - Returns `0` (fall back to sequential) if fewer than 2 buckets are used, if `alloc_groups`
+///   does not partition `0..runs.len()` losslessly, or if worker offload is `< MIN_WORKER_OFFLOAD_BYTES`.
+pub(super) fn assign_alloc_groups_lpt(
+    runs: &[(usize, usize)],
+    alloc_groups: &[std::ops::Range<usize>],
+    max_buckets: usize,
+    out_buckets: &mut [Vec<std::ops::Range<usize>>; MAX_WATCH_THREADS],
+) -> usize {
+    for b in out_buckets.iter_mut() {
+        b.clear();
+    }
+    let num_buckets = max_buckets.min(MAX_WATCH_THREADS).min(alloc_groups.len());
+    if num_buckets < 2 || runs.is_empty() {
+        return 0;
+    }
+    let mut covered_runs = 0usize;
+    let mut group_order: Vec<(usize, usize)> = Vec::with_capacity(alloc_groups.len());
+    for (idx, g) in alloc_groups.iter().enumerate() {
+        if g.start >= g.end || g.end > runs.len() {
+            return 0;
+        }
+        covered_runs += g.len();
+        let bytes = runs[g.clone()]
+            .iter()
+            .fold(0usize, |acc, &(_, s)| acc.saturating_add(s));
+        group_order.push((bytes, idx));
+    }
+    if covered_runs != runs.len() {
+        return 0;
+    }
+    // Descending by byte weight, ascending by group index on ties (deterministic).
+    group_order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut bucket_bytes = [0usize; MAX_WATCH_THREADS];
+    for &(bytes, g_idx) in &group_order {
+        let mut best_b = 0usize;
+        for b in 1..num_buckets {
+            if bucket_bytes[b] < bucket_bytes[best_b] {
+                best_b = b;
+            }
+        }
+        out_buckets[best_b].push(alloc_groups[g_idx].clone());
+        bucket_bytes[best_b] = bucket_bytes[best_b].saturating_add(bytes);
+    }
+
+    let worker_bytes: usize = bucket_bytes[1..num_buckets]
+        .iter()
+        .fold(0usize, |acc, &b| acc.saturating_add(b));
+    if worker_bytes < MIN_WORKER_OFFLOAD_BYTES {
+        for b in out_buckets.iter_mut() {
+            b.clear();
+        }
+        return 0;
+    }
+    // Keep each thread's assigned allocations sorted in ascending virtual-address order.
+    let mut used = 0usize;
+    for b in out_buckets.iter_mut().take(num_buckets) {
+        if !b.is_empty() {
+            b.sort_unstable_by_key(|r| r.start);
+            used += 1;
+        }
+    }
+    if used < 2 { 0 } else { used }
+}
+
+#[derive(Default)]
+struct WatchWorkerOutput {
+    dirty: Vec<usize>,
+    deep_calls: Vec<(std::time::Duration, usize, usize)>,
+    calls: u64,
+    page: u32,
+}
+
+#[derive(Clone, Copy)]
+struct WatchBatch {
+    runs_ptr: *const (usize, usize),
+    runs_len: usize,
+    ranges_ptr: *const (usize, usize),
+    ranges_len: usize,
+    measure: bool,
+    deep: bool,
+}
+
+// SAFETY: pointers in `WatchBatch` reference immutable slices borrowed by `WatchPool::execute`,
+// which blocks until `state.pending == 0` in all paths (including unwind) before returning.
+unsafe impl Send for WatchBatch {}
+
+struct WatchPoolState {
+    gen: u64,
+    pending: usize,
+    panicked: bool,
+    shutdown: bool,
+    batch: Option<WatchBatch>,
+    buckets: [Vec<std::ops::Range<usize>>; MAX_WATCH_THREADS],
+    worker_active: [bool; MAX_WATCH_WORKERS],
+    outputs: [WatchWorkerOutput; MAX_WATCH_WORKERS],
+}
+
+struct WatchPoolShared {
+    state: Mutex<WatchPoolState>,
+    start: std::sync::Condvar,
+    done: std::sync::Condvar,
+}
+
+/// Persistent lightweight worker pool (`ucl-watch-w0`, `ucl-watch-w1`, ...) for parallel
+/// multi-region `GetWriteWatch` calls in `take_hot`. Each worker retains its own reusable
+/// `WATCH_BUF_LEN` (`65536`-slot) scratch buffer and output vector so steady-state looks allocate
+/// zero heap memory.
+pub(super) struct WatchPool {
+    shared: Arc<WatchPoolShared>,
+    one: Mutex<()>,
+    worker_count: usize,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+const WATCH_WORKER_NAMES: [&str; MAX_WATCH_WORKERS] = [
+    "ucl-watch-w0",
+    "ucl-watch-w1",
+    "ucl-watch-w2",
+];
+
+impl WatchPool {
+    pub(super) fn new(workers: usize) -> Option<Self> {
+        let target = workers.min(MAX_WATCH_WORKERS);
+        if target == 0 {
+            return None;
+        }
+        let shared = Arc::new(WatchPoolShared {
+            state: Mutex::new(WatchPoolState {
+                gen: 0,
+                pending: 0,
+                panicked: false,
+                shutdown: false,
+                batch: None,
+                buckets: std::array::from_fn(|_| Vec::new()),
+                worker_active: [false; MAX_WATCH_WORKERS],
+                outputs: std::array::from_fn(|_| WatchWorkerOutput::default()),
+            }),
+            start: std::sync::Condvar::new(),
+            done: std::sync::Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(target);
+        for (worker_idx, &thread_name) in WATCH_WORKER_NAMES.iter().enumerate().take(target) {
+            let s = Arc::clone(&shared);
+            match std::thread::Builder::new().name(thread_name.into()).spawn(move || {
+                watch_worker_loop(worker_idx, thread_name, s);
+            }) {
+                Ok(h) => handles.push(h),
+                Err(_) => break,
+            }
+        }
+        if handles.is_empty() {
+            return None;
+        }
+        let worker_count = handles.len();
+        Some(Self {
+            shared,
+            one: Mutex::new(()),
+            worker_count,
+            handles,
+        })
+    }
+
+    /// Execute `take_written_with_fallback` over whole per-allocation groups of `runs` packed
+    /// across the calling thread and up to `max_threads - 1` persistent workers. Returns `true`
+    /// if dispatched in parallel, or `false` if caller should fall back to sequential execution.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn execute(
+        &self,
+        runs: &[(usize, usize)],
+        alloc_groups: &[std::ops::Range<usize>],
+        ranges: &[(usize, usize)],
+        buf: &mut [*mut c_void],
+        dirty: &mut Vec<usize>,
+        page: &mut u32,
+        measurement: Option<&mut WatchMeasurement>,
+        max_threads: usize,
+    ) -> bool {
+        let total_threads = max_threads.min(self.worker_count + 1);
+        if total_threads < 2 || alloc_groups.len() < 2 {
+            return false;
+        }
+        let _one = match self.one.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        let measure = measurement.is_some();
+        let deep = super::super::look_stats::deep();
+        let batch_t0 = measure.then(std::time::Instant::now);
+        let (active_workers, caller_slices) = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let num_buckets =
+                assign_alloc_groups_lpt(runs, alloc_groups, total_threads, &mut st.buckets);
+            if num_buckets < 2 {
+                return false;
+            }
+            let active_workers = num_buckets - 1;
+            let caller_slices = std::mem::take(&mut st.buckets[0]);
+            st.panicked = false;
+            st.batch = Some(WatchBatch {
+                runs_ptr: runs.as_ptr(),
+                runs_len: runs.len(),
+                ranges_ptr: ranges.as_ptr(),
+                ranges_len: ranges.len(),
+                measure,
+                deep,
+            });
+            st.pending = active_workers;
+            for w in 0..self.worker_count {
+                st.worker_active[w] = w < active_workers;
+            }
+            st.gen = st.gen.wrapping_add(1);
+            (active_workers, caller_slices)
+        };
+        self.shared.start.notify_all();
+
+        // Caller thread scans bucket 0 (the heaviest OS allocation) directly with zero wakeup cost.
+        let mut caller_m = measure.then(WatchMeasurement::default);
+        let caller_ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for slice in &caller_slices {
+                for &(base, size) in &runs[slice.clone()] {
+                    take_written_with_fallback(
+                        base,
+                        size,
+                        ranges,
+                        buf,
+                        dirty,
+                        page,
+                        caller_m.as_mut(),
+                    );
+                }
+            }
+        }));
+
+        // Always join every dispatched worker before releasing borrowed `runs` / `ranges`.
+        let mut total_calls = caller_m.map_or(0, |m| m.calls);
+        let worker_panicked;
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while st.pending > 0 {
+                st = self.shared.done.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.buckets[0] = caller_slices;
+            st.batch = None;
+            worker_panicked = st.panicked;
+            if caller_ran.is_ok() && !worker_panicked {
+                for w in 0..active_workers {
+                    let out = &mut st.outputs[w];
+                    dirty.extend_from_slice(&out.dirty);
+                    out.dirty.clear();
+                    if out.page != 0 {
+                        *page = out.page;
+                    }
+                    total_calls += out.calls;
+                    out.calls = 0;
+                    if deep {
+                        for (took, bytes, pages) in out.deep_calls.drain(..) {
+                            super::super::look_stats::watch_call(took, bytes, pages);
+                        }
+                    } else {
+                        out.deep_calls.clear();
+                    }
+                }
+            }
+        }
+        if let Err(panic) = caller_ran {
+            std::panic::resume_unwind(panic);
+        }
+        if worker_panicked {
+            panic!("watch_pool: GetWriteWatch worker panicked");
+        }
+        if let (Some(m), Some(t0)) = (measurement, batch_t0) {
+            m.calls += total_calls;
+            m.elapsed_ns = m
+                .elapsed_ns
+                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
+        true
+    }
+}
+
+impl Drop for WatchPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+        }
+        self.shared.start.notify_all();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn watch_worker_loop(worker_idx: usize, thread_name: &'static str, shared: Arc<WatchPoolShared>) {
+    crate::hle::thread_priority::boost_xcl_frame_thread(thread_name);
+    let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); WATCH_BUF_LEN];
+    let mut seen = 0u64;
+    loop {
+        let (my_slices, batch, mut local_dirty, mut local_deep) = {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                if st.gen != seen {
+                    seen = st.gen;
+                    if st.worker_active[worker_idx] {
+                        st.worker_active[worker_idx] = false;
+                        let batch = st.batch.expect("watch batch");
+                        let slices = std::mem::take(&mut st.buckets[worker_idx + 1]);
+                        let dirty = std::mem::take(&mut st.outputs[worker_idx].dirty);
+                        let deep = std::mem::take(&mut st.outputs[worker_idx].deep_calls);
+                        break (slices, batch, dirty, deep);
+                    }
+                }
+                st = shared.start.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        local_dirty.clear();
+        local_deep.clear();
+        let mut local_page = 0u32;
+        let mut local_m = batch.measure.then(WatchMeasurement::default);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let runs = std::slice::from_raw_parts(batch.runs_ptr, batch.runs_len);
+            let ranges = std::slice::from_raw_parts(batch.ranges_ptr, batch.ranges_len);
+            for slice in &my_slices {
+                for &(base, size) in &runs[slice.clone()] {
+                    take_written_with_fallback_recorded(
+                        base,
+                        size,
+                        ranges,
+                        &mut buf,
+                        &mut local_dirty,
+                        &mut local_page,
+                        local_m.as_mut(),
+                        batch.deep.then_some(&mut local_deep),
+                    );
+                }
+            }
+        }));
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if ran.is_err() {
+            st.panicked = true;
+        }
+        st.buckets[worker_idx + 1] = my_slices;
+        let out = &mut st.outputs[worker_idx];
+        out.dirty = local_dirty;
+        out.deep_calls = local_deep;
+        out.calls = local_m.map_or(0, |m| m.calls);
+        out.page = local_page;
+        st.pending -= 1;
+        if st.pending == 0 {
+            shared.done.notify_one();
+        }
+    }
+}
+
+fn global_watch_pool(total_threads: usize) -> Option<&'static WatchPool> {
+    if total_threads < 2 {
+        return None;
+    }
+    static POOL: std::sync::OnceLock<Option<WatchPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| WatchPool::new(total_threads - 1)).as_ref()
+}
+
+/// Sequential execution of `take_written_with_fallback` over `runs`.
+pub(super) unsafe fn take_runs_sequential(
+    runs: &[(usize, usize)],
+    ranges: &[(usize, usize)],
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    mut measurement: Option<&mut WatchMeasurement>,
+) {
+    for &(base, size) in runs {
+        take_written_with_fallback(base, size, ranges, buf, dirty, page, measurement.as_deref_mut());
+    }
+}
+
+/// RAII guard keeping `LOOKING` set for the exact span of `take_hot`'s `GetWriteWatch` calls.
+struct LookingGuard;
+
+impl LookingGuard {
+    fn enter() -> Self {
+        LOOKING.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for LookingGuard {
+    fn drop(&mut self) {
+        LOOKING.store(false, Ordering::Release);
+    }
+}
+
 /// The written pages of the hot blocks inside `ranges` (see `hot_looks`).
 /// Returns `(covered_bytes, run_count)` actually submitted to `GetWriteWatch`.
 pub(super) unsafe fn take_hot(
@@ -112,17 +593,35 @@ pub(super) unsafe fn take_hot(
 ) -> (usize, usize) {
     start_walk(ranges);
     let now = std::time::Instant::now();
-    let (runs, hot_now) = hot_runs(ranges, now);
+    let (runs, hot_now, alloc_groups) = hot_runs_with_groups(ranges, now);
+    let covered: usize = runs.iter().map(|r| r.1).sum();
     let first = dirty.len();
-    LOOKING.store(true, Ordering::Release);
-    for &(base, size) in &runs {
-        take_written_with_fallback(base, size, ranges.as_slice(), buf, dirty, page, measurement.as_deref_mut());
+    {
+        let _looking = LookingGuard::enter();
+        let threads = watch_parallel_threads();
+        let ran_parallel = if should_parallelize_runs(&runs, &alloc_groups, covered, threads) {
+            global_watch_pool(threads).is_some_and(|pool| {
+                pool.execute(
+                    &runs,
+                    &alloc_groups,
+                    ranges.as_slice(),
+                    buf,
+                    dirty,
+                    page,
+                    measurement.as_deref_mut(),
+                    threads,
+                )
+            })
+        } else {
+            false
+        };
+        if !ran_parallel {
+            take_runs_sequential(&runs, ranges.as_slice(), buf, dirty, page, measurement.as_deref_mut());
+        }
     }
-    LOOKING.store(false, Ordering::Release);
     keep_hot(&dirty[first..], now);
     let n = HOT_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
     let r = HOT_STATS[1].fetch_add(runs.len() as u64, Ordering::Relaxed) + runs.len() as u64;
-    let covered: usize = runs.iter().map(|r| r.1).sum();
     let bytes = HOT_STATS[2].fetch_add(covered as u64, Ordering::Relaxed) + covered as u64;
     if n.is_power_of_two() && n >= 256 {
         let watched: usize = ranges.iter().map(|r| r.1).sum();
@@ -155,35 +654,67 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
     });
 }
 
-/// The walk: all watched memory in steps of 64 MiB, without taking the written pages (they stay
+/// Chunk size (32 MiB) for `ucl-watch-walk`'s `GetWriteWatch(0)` peeks so it yields to `LOOKING`
+/// (`take_hot`) promptly and fits 100%-dirty 4 KiB pages into an 8192-slot buffer in one call.
+pub(super) const WALK_STEP: usize = 32 << 20;
+pub(super) const WALK_ACTIVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+pub(super) const WALK_IDLE_THRESHOLD_US: u64 = 500_000;
+pub(super) const WALK_IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether `ucl-watch-walk` should run a scan pass now. Runs every active tick while submits are
+/// recent (`<= 500 ms` since `LAST_SUBMIT`); while idle `> 500 ms`, skips most wakeups to avoid
+/// VM-lock contention yet still checks periodically (`250 ms`) so newly written cold blocks never
+/// sit in an unbounded blind window.
+pub(super) fn walk_should_run(
+    last_submit_us: u64,
+    now_us_val: u64,
+    since_last_pass: std::time::Duration,
+) -> bool {
+    last_submit_us == 0
+        || now_us_val.saturating_sub(last_submit_us) <= WALK_IDLE_THRESHOLD_US
+        || since_last_pass >= WALK_IDLE_POLL_INTERVAL
+}
+
+/// The walk: all watched memory in steps of 32 MiB, without taking the written pages (they stay
 /// reported until a look takes them); a block with a written page is hot from then on.
 unsafe fn walk() {
     crate::hle::thread_priority::boost_xcl_frame_thread("ucl-watch-walk");
-    const STEP: usize = 128 << 20;
     let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); 8192];
     let mut found: Vec<usize> = Vec::new();
+    let mut hot_scratch: Vec<usize> = Vec::new();
+    let mut cold_scratch: Vec<(usize, usize)> = Vec::new();
+    let mut last_pass = std::time::Instant::now()
+        .checked_sub(WALK_IDLE_POLL_INTERVAL)
+        .unwrap_or_else(std::time::Instant::now);
     loop {
         let ranges = WALK_RANGES.lock().unwrap().clone();
         let Some(ranges) = ranges else {
             std::thread::sleep(std::time::Duration::from_millis(5));
             continue;
         };
+        if !walk_should_run(
+            LAST_SUBMIT.load(Ordering::Relaxed),
+            now_us(),
+            last_pass.elapsed(),
+        ) {
+            std::thread::sleep(WALK_ACTIVE_PAUSE);
+            continue;
+        }
         // (`UCL_LOOK_STATS=2`: how long a pass takes – how long a write to a block no look takes
         // may wait to be found)
         let pass = super::super::look_stats::deep().then(std::time::Instant::now);
         // Skip blocks that are already freshly hot (per-submit `take_hot` scans them directly)
         // while keeping 100% coverage of all cold blocks and blocks within `walk_hot_margin` of
-        // cooling. When `keep < 500 ms`, `fresh_hot_blocks` returns `None` and we bypass skipping
-        // to scan every watched range.
-        let cold_owned;
-        let scan_ranges: &[(usize, usize)] = match fresh_hot_blocks(std::time::Instant::now()) {
-            Some(hot_fresh) if !hot_fresh.is_empty() => {
-                cold_owned = cold_walk_ranges(&ranges, &hot_fresh);
-                &cold_owned[..]
-            }
-            _ => &ranges[..],
-        };
-        scan_walk_ranges(scan_ranges, STEP, &mut buf, &mut found, true, |blocks| {
+        // cooling. When `keep < 500 ms`, `fresh_hot_blocks_into` returns `false` and we bypass
+        // skipping to scan every watched range.
+        let scan_ranges: &[(usize, usize)] =
+            if fresh_hot_blocks_into(std::time::Instant::now(), &mut hot_scratch) && !hot_scratch.is_empty() {
+                cold_walk_ranges_into(&ranges, &hot_scratch, &mut cold_scratch);
+                &cold_scratch[..]
+            } else {
+                &ranges[..]
+            };
+        scan_walk_ranges(scan_ranges, WALK_STEP, &mut buf, &mut found, true, |blocks| {
             let now = std::time::Instant::now();
             let mut g = HOT.lock().unwrap();
             let h = g.get_or_insert_with(HotBlocks::default);
@@ -193,12 +724,13 @@ unsafe fn walk() {
                 WALK_FOUND.fetch_max(now_us(), Ordering::Release);
             }
         });
+        last_pass = std::time::Instant::now();
         if let Some(pass) = pass {
             super::super::look_stats::walk_pass(pass.elapsed());
         }
-        // a pass takes the process's memory lock some hundred times (a call each); the pause keeps
-        // the thread from holding up the title's own calls
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // a pass takes the process's memory lock per 32 MiB chunk; the 20 ms pause keeps
+        // background walking from contending with the title's own submits and allocations
+        std::thread::sleep(WALK_ACTIVE_PAUSE);
     }
 }
 
@@ -218,12 +750,12 @@ pub(super) unsafe fn scan_walk_ranges(
         while at < end {
             let stop = at.saturating_add(step).min(end);
             let mut from = at;
-            if yield_while_looking {
-                while LOOKING.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-            }
             while from < stop {
+                if yield_while_looking {
+                    while LOOKING.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
                 let (mut n, mut page) = (buf.len(), 0u32);
                 if GetWriteWatch(0, from as *const c_void, stop - from, buf.as_mut_ptr(), &mut n, &mut page) != 0 || n == 0 {
                     break;
