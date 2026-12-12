@@ -1,5 +1,6 @@
 //! Putting off and replaying the commands of a list with deferred draws.
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 /// A UAV barrier on all resources (`all`) or scoped UAV barriers on `uavs`, plus transitions, in
 /// one ResourceBarrier call (`Cmd::Barriers`).
@@ -361,8 +362,62 @@ pub(super) fn batch_commands_with(
     v
 }
 
+/// Per-command-list `RunEnd::Full` continuation tracker (`list_raw -> recording serial`):
+/// set ONLY when a deferred batch that already satisfied pre-batch global sync (either by
+/// emitting Barrier 1 `all: true` or by inheriting an active uninterrupted `RunEnd::Full` chain)
+/// flushes mid-run strictly because the batch record buffer filled up (`RunEnd::Full`) inside
+/// `batch_region`. Keyed to the monotonic `State::serial` and cleared on any error or non-`Full`
+/// flush so a subsequent `RunEnd::Full` batch in the exact same barrier-free draw stream can use
+/// scoped `D3D12_BUFFER_BARRIER`s on `records` and `block` without emitting a redundant
+/// `D3D12_GLOBAL_BARRIER`.
+static CHAIN_SYNCED: super::super::sharded::Sharded<u64> = super::super::sharded::Sharded::new();
+static CHAIN_SYNCED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(super) fn set_chain_synced(this: *mut c_void, serial: u64) {
+    if CHAIN_SYNCED.insert(this as usize, serial).is_none() {
+        CHAIN_SYNCED_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn take_chain_synced(this: *mut c_void, serial: u64) -> bool {
+    if CHAIN_SYNCED_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    match CHAIN_SYNCED.remove(this as usize) {
+        Some(prev) => {
+            CHAIN_SYNCED_COUNT.fetch_sub(1, Ordering::Relaxed);
+            prev == serial
+        }
+        None => false,
+    }
+}
+
+#[inline]
+pub(super) fn clear_chain_synced(this: *mut c_void) {
+    if CHAIN_SYNCED_COUNT.load(Ordering::Relaxed) != 0 && CHAIN_SYNCED.remove(this as usize).is_some() {
+        CHAIN_SYNCED_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Pure decision helper for whether a deferred batch may reuse the preceding `RunEnd::Full`
+/// batch's pre-batch global sync and scope Barrier 1 strictly to `records` + `block`
+/// `D3D12_BUFFER_BARRIER`s.
+#[inline]
+pub(super) const fn can_use_full_chain_scoped_barrier(
+    inherited_chain_sync: bool,
+    open: bool,
+    enhanced: bool,
+    scoped_indirect: bool,
+    dred_ei: bool,
+) -> bool {
+    inherited_chain_sync && open && enhanced && scoped_indirect && !dred_ei
+}
+
 /// `cmds` (`batch_commands` of `draws`) on the list `this`.
 /// `binds`: the run's pipeline sets (`RunItem::Bind`), in the order of their `Cmd::Bind`s.
+#[cfg(test)]
 pub(super) unsafe fn emit_commands(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,
@@ -370,6 +425,18 @@ pub(super) unsafe fn emit_commands(
     draws: &[&DeferredDraw],
     binds: &[(usize, Option<&super::super::pso_async::PipelineResolution>)],
     ei_ctx: Option<(u64, usize, u64, u64, bool)>,
+) {
+    emit_commands_with_records(this, list, cmds, draws, binds, ei_ctx, 0);
+}
+
+unsafe fn emit_commands_with_records(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    cmds: &[Cmd],
+    draws: &[&DeferredDraw],
+    binds: &[(usize, Option<&super::super::pso_async::PipelineResolution>)],
+    ei_ctx: Option<(u64, usize, u64, u64, bool)>,
+    records_raw: usize,
 ) {
     let mut next_bind = binds.iter();
     type Ei = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
@@ -385,6 +452,7 @@ pub(super) unsafe fn emit_commands(
         let p = raw as *mut c_void;
         ID3D12RootSignature::from_raw_borrowed(&p).cloned()
     };
+    let mut seen_compute_end = false;
     for c in cmds {
         match c {
             Cmd::Barriers { all, uavs, transitions } => {
@@ -406,6 +474,87 @@ pub(super) unsafe fn emit_commands(
                 let held: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
                     transitions.iter().filter_map(|&(r, a, b)| Some((res(r)?, a, b))).collect();
                 let t: Vec<_> = held.iter().map(|(r, a, b)| (r, *a, *b)).collect();
+
+                // Prefer Enhanced `D3D12_BUFFER_BARRIER`s (combined with `D3D12_GLOBAL_BARRIER`
+                // when `force_all`) whenever every resource is a verified non-console `COMMON`
+                // buffer and every transition maps to an exact buffer sync/access pair. Fails
+                // closed cleanly to legacy `ResourceBarrier` for unknown/console/mock resources.
+                let mut enhanced_all_done = false;
+                if super::super::list_x::enhanced_barriers::enabled() && !super::super::dred::dred_ei() {
+                    let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
+                    let mut tr_specs: Vec<(
+                        &ID3D12Resource,
+                        super::super::list_x::enhanced_barriers::BufferBarrierParams,
+                    )> = Vec::with_capacity(held.len());
+                    let mut can_enhance_tr = held.len() == transitions.len();
+                    if can_enhance_tr {
+                        for (r, before, after) in &held {
+                            if !is_safe_enhanced_two_pass_buffer(r) {
+                                can_enhance_tr = false;
+                                break;
+                            }
+                            if let Some(params) =
+                                super::super::list_x::enhanced_barriers::two_pass_scratch_transition_params(
+                                    *before,
+                                    *after,
+                                )
+                            {
+                                tr_specs.push((r, params));
+                            } else {
+                                can_enhance_tr = false;
+                                break;
+                            }
+                        }
+                    }
+                    if force_all && can_enhance_tr && !tr_specs.is_empty() {
+                        let gb =
+                            super::super::list_x::enhanced_barriers::slot146_fallback_global_barrier(
+                                direct,
+                            );
+                        if super::super::list_x::enhanced_barriers::emit_buffers_and_global_barrier(
+                            list.as_raw(),
+                            &tr_specs,
+                            gb,
+                        ) {
+                            enhanced_all_done = true;
+                        }
+                    } else if !force_all && can_enhance_tr {
+                        let can_enhance_uavs =
+                            held_uavs.iter().all(|r| is_safe_enhanced_two_pass_buffer(r));
+                        if can_enhance_uavs && (!held_uavs.is_empty() || !tr_specs.is_empty()) {
+                            let mut specs = Vec::with_capacity(held_uavs.len() + tr_specs.len());
+                            for r in &held_uavs {
+                                let params = if records_raw != 0 && r.as_raw() as usize == records_raw {
+                                    if seen_compute_end {
+                                        super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct)
+                                    } else {
+                                        super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct)
+                                    }
+                                } else {
+                                    super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct)
+                                };
+                                specs.push((r, params));
+                            }
+                            specs.extend_from_slice(&tr_specs);
+                            if super::super::list_x::enhanced_barriers::emit_buffer_barriers(
+                                list.as_raw(),
+                                &specs,
+                            ) {
+                                if !held_uavs.is_empty() {
+                                    super::super::barrier_stats::note_uav_scoped_two_pass();
+                                    if !transitions.is_empty() {
+                                        super::super::barrier_stats::note_uav_null_elided_scoped(1);
+                                    }
+                                }
+                                enhanced_all_done = true;
+                            }
+                        }
+                    }
+                }
+                if enhanced_all_done {
+                    continue;
+                }
+
                 let enhanced_handled = force_all
                     && super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list);
                 let legacy_all = force_all && !enhanced_handled;
@@ -528,7 +677,10 @@ pub(super) unsafe fn emit_commands(
                 let indirect = matches!(d.snap.work, DeferredWork::Indirect { .. });
                 super::super::gpu_times::before(this, d.snap.mesh.pso, super::super::gpu_times::Kind::Mesh(d.kind), d.size, indirect);
             }
-            Cmd::TimesEnd => super::super::gpu_times::after(this),
+            Cmd::TimesEnd => {
+                seen_compute_end = true;
+                super::super::gpu_times::after(this);
+            }
         }
     }
 }
@@ -537,11 +689,14 @@ pub(super) unsafe fn emit_commands(
 /// when it has none.
 pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunEnd) {
     if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+        if why != RunEnd::Full {
+            clear_chain_synced(this);
+        }
         return;
     }
     unmark_deferring(this);
     let dred_ei = super::super::dred::dred_ei();
-    let (items, records, open, ei_ctx) = with(this, |s| {
+    let (items, records, open, serial, ei_ctx) = with(this, |s| {
         let (rec, is_shared) = match (&s.batch_buf, &s.shared) {
             (Some(b), _) => (Some(b.res.clone()), false),
             (None, Some(sh)) => (Some(sh.buf.res.clone()), true),
@@ -556,8 +711,9 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
             (s.serial, ptr, id, bytes, is_shared)
         });
         let open = s.batch_open || (is_shared && s.record_open.is_some());
-        (std::mem::take(&mut s.deferred), rec, open, ctx)
+        (std::mem::take(&mut s.deferred), rec, open, s.serial, ctx)
     });
+    let inherited_chain_sync = take_chain_synced(this, serial);
     let draws: Vec<&DeferredDraw> = items.iter().filter_map(|i| if let RunItem::Draw(d) = i { Some(d) } else { None }).collect();
     if draws.is_empty() {
         // (queued state sets only: as they would have gone)
@@ -579,12 +735,37 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
     let (Some(list), Some(records)) = (ID3D12GraphicsCommandList::from_raw_borrowed(&this), records) else { return };
     RUN_ENDS[run_end_index(why)].fetch_add(1, Ordering::Relaxed);
     let steps: Vec<Step> = items.iter().map(RunItem::step).collect();
-    let uav_dirty = is_uav_dirty(this);
-    let (retain_scoped, scoped_raws) = probe_batch_indirect_uavs(this, &draws, records.as_raw() as usize, open);
-    let cmds = batch_commands_with(&steps, records.as_raw() as usize, open, uav_dirty, scoped_raws.as_deref());
+    let records_raw = records.as_raw() as usize;
+    let enhanced_on = super::super::list_x::enhanced_barriers::enabled();
+    let scoped_indirect_on = super::super::barrier_stats::scoped_indirect_barriers_enabled();
+    let use_chain_scoped = can_use_full_chain_scoped_barrier(
+        inherited_chain_sync,
+        open,
+        enhanced_on,
+        scoped_indirect_on,
+        dred_ei,
+    );
+    let (uav_dirty, retain_scoped, scoped_raws) = if use_chain_scoped {
+        (false, Vec::new(), Some(vec![records_raw]))
+    } else {
+        let dirty = is_uav_dirty(this);
+        let (ret, raws) = probe_batch_indirect_uavs(this, &draws, records_raw, open);
+        (dirty, ret, raws)
+    };
+    let cmds = batch_commands_with(&steps, records_raw, open, uav_dirty, scoped_raws.as_deref());
     let binds: Vec<(usize, Option<&super::super::pso_async::PipelineResolution>)> =
         items.iter().filter_map(|i| if let RunItem::Bind { pso, resolution, .. } = i { Some((*pso, resolution.as_ref())) } else { None }).collect();
-    emit_commands(this, list, &cmds, &draws, &binds, ei_ctx);
+    emit_commands_with_records(this, list, &cmds, &draws, &binds, ei_ctx, records_raw);
+    let batch_had_global_sync =
+        inherited_chain_sync || cmds.iter().any(|c| matches!(c, Cmd::Barriers { all: true, .. }));
+    if why == RunEnd::Full
+        && batch_had_global_sync
+        && enhanced_on
+        && scoped_indirect_on
+        && !dred_ei
+    {
+        set_chain_synced(this, serial);
+    }
     if !retain_scoped.is_empty() {
         // Keep any non-UMA-window console buffers named by Barrier 1 alive on the command list
         // through GPU execution/reset so the GPU never observes a destroyed ID3D12Resource.
@@ -826,8 +1007,14 @@ pub(super) unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::supe
     if n == 0 {
         return false;
     }
-    let Ok(records) = batch_region(this, region) else { return false };
-    let Ok((compute, mesh)) = prepare_two_pass_pair(this, pso, tp, records) else { return false };
+    let Ok(records) = batch_region(this, region) else {
+        clear_chain_synced(this);
+        return false;
+    };
+    let Ok((compute, mesh)) = prepare_two_pass_pair(this, pso, tp, records) else {
+        clear_chain_synced(this);
+        return false;
+    };
     let work = DeferredWork::Mesh { groups: n, mesh_groups: n * tp.mesh_groups_per_record };
     push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: None, raw_pso, kind: tp.kind, size: dims, indirect_input: None });
     true
@@ -835,7 +1022,7 @@ pub(super) unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::supe
 
 // Optional headroom for abrupt changes in visibility. Keep the existing batch, record
 // and dispatch caps. A larger slice can reduce batching, so leave the default unchanged.
-fn indirect_slice_floor(need: u64, record: u64, split: u32, batch: u64, mb: u64) -> u64 {
+pub(super) fn indirect_slice_floor(need: u64, record: u64, split: u32, batch: u64, mb: u64) -> u64 {
     let limit = indirect_record_need(record, split).min(batch);
     need.max((mb.min(32) << 20).min(limit))
 }
@@ -855,6 +1042,441 @@ fn slice_floor_covers_modest_spikes_and_preserves_caps() {
     assert_eq!(indirect_slice_floor(22 * mib, 21008, 1, 32 * mib, 16), 22 * mib);
 }
 
+#[cfg(test)]
+#[test]
+fn full_chain_scoped_barrier_gate_and_serial_tracking_fail_closed() {
+    // Only true when ALL 5 preconditions hold.
+    assert!(can_use_full_chain_scoped_barrier(true, true, true, true, false));
+    assert!(!can_use_full_chain_scoped_barrier(false, true, true, true, false));
+    assert!(!can_use_full_chain_scoped_barrier(true, false, true, true, false));
+    assert!(!can_use_full_chain_scoped_barrier(true, true, false, true, false));
+    assert!(!can_use_full_chain_scoped_barrier(true, true, true, false, false));
+    assert!(!can_use_full_chain_scoped_barrier(true, true, true, true, true));
+
+    let fake_list = 0x5EED_C4A1usize as *mut c_void;
+    clear_chain_synced(fake_list);
+    assert!(!take_chain_synced(fake_list, 42));
+
+    set_chain_synced(fake_list, 42);
+    // Stale serial does not match and consumes the entry safely.
+    assert!(!take_chain_synced(fake_list, 43));
+    assert!(!take_chain_synced(fake_list, 42));
+
+    // Exact serial matches once and is consumed.
+    set_chain_synced(fake_list, 99);
+    assert!(take_chain_synced(fake_list, 99));
+    assert!(!take_chain_synced(fake_list, 99));
+
+    // Explicit clear removes pending entry.
+    set_chain_synced(fake_list, 100);
+    clear_chain_synced(fake_list);
+    assert!(!take_chain_synced(fake_list, 100));
+
+    // `bind::invalidate_caches_if_present` (called on PC `Reset`) and `bind::forget` MUST clear
+    // `CHAIN_SYNCED` so a reset/forgotten list can never inherit a stale chain entry.
+    set_chain_synced(fake_list, 101);
+    invalidate_caches_if_present(fake_list);
+    assert!(!take_chain_synced(fake_list, 101));
+
+    set_chain_synced(fake_list, 102);
+    forget(fake_list);
+    assert!(!take_chain_synced(fake_list, 102));
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_console_buffers() {
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no GPU for deferred_commands barrier test");
+        return;
+    };
+
+    #[repr(C)]
+    struct FakeList {
+        vt: *const usize,
+        legacy_calls: AtomicUsize,
+    }
+    unsafe extern "system" fn fake_addref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn fake_release(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn fake_get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+    unsafe extern "system" fn fake_rb(this: *mut c_void, n: u32, _: *const D3D12_RESOURCE_BARRIER) {
+        (*(this as *const FakeList)).legacy_calls.fetch_add(n as usize, Ordering::Relaxed);
+    }
+
+    let mut orig_vt = [0usize; 88];
+    orig_vt[1] = fake_addref as usize;
+    orig_vt[2] = fake_release as usize;
+    orig_vt[8] = fake_get_type as usize;
+    orig_vt[26] = fake_rb as usize;
+    let mut ext_vt = [0usize; 89];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+    let fake_list = FakeList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        legacy_calls: AtomicUsize::new(0),
+    };
+    let list_raw = (&fake_list as *const FakeList) as *mut c_void;
+
+    let recorded: Arc<Mutex<Vec<(D3D12_BARRIER_TYPE, u32, Option<(D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC)>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let rec_cb = recorded.clone();
+    let _spy = super::super::list_x::enhanced_barriers::set_barrier_spy_for_test(
+        move |_list, groups| {
+            let mut out = rec_cb.lock().unwrap();
+            for g in groups {
+                let first_buf = if g.Type == D3D12_BARRIER_TYPE_BUFFER && g.NumBarriers > 0 {
+                    let b = unsafe { &*g.Anonymous.pBufferBarriers };
+                    Some((b.SyncBefore, b.SyncAfter))
+                } else {
+                    None
+                };
+                out.push((g.Type, g.NumBarriers, first_buf));
+            }
+            true
+        },
+    );
+    let _on = super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+
+    unsafe {
+        let list = ID3D12GraphicsCommandList::from_raw_borrowed(&list_raw).unwrap();
+        let bdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut rec: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &bdesc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut rec,
+        )
+        .expect("rec");
+        let rec = rec.unwrap();
+        let mut blk: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &bdesc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut blk,
+        )
+        .expect("blk");
+        let blk = blk.unwrap();
+        let rec_raw = rec.as_raw() as usize;
+        let blk_raw = blk.as_raw() as usize;
+
+        // 1. Chained RunEnd::Full scoped Barrier 1 + Barrier 2 + TimesEnd + Barrier 3:
+        //    ZERO D3D12_GLOBAL_BARRIERs, ZERO legacy ResourceBarriers, exact mesh->compute & compute->mesh!
+        let cmds = [
+            Cmd::Barriers {
+                all: false,
+                uavs: vec![rec_raw],
+                transitions: vec![(
+                    blk_raw,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )],
+            },
+            Cmd::Barriers {
+                all: false,
+                uavs: Vec::new(),
+                transitions: vec![(
+                    blk_raw,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                )],
+            },
+            Cmd::TimesEnd,
+            Cmd::Barriers {
+                all: false,
+                uavs: vec![rec_raw],
+                transitions: Vec::new(),
+            },
+        ];
+        let buf_before = super::super::barrier_stats::enhanced_counts_total().1;
+        emit_commands_with_records(list_raw, list, &cmds, &[], &[], None, rec_raw);
+        assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 0);
+        assert!(super::super::barrier_stats::enhanced_counts_total().1 >= buf_before + 4);
+        let ev = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(
+            ev,
+            vec![
+                (
+                    D3D12_BARRIER_TYPE_BUFFER,
+                    2,
+                    Some((D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING)),
+                ),
+                (
+                    D3D12_BARRIER_TYPE_BUFFER,
+                    1,
+                    Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT)),
+                ),
+                (
+                    D3D12_BARRIER_TYPE_BUFFER,
+                    1,
+                    Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING)),
+                ),
+            ]
+        );
+
+        // 2. First-batch Barrier 1 (`all: true`) combines D3D12_BUFFER_BARRIER + D3D12_GLOBAL_BARRIER.
+        let b1_all = [Cmd::Barriers {
+            all: true,
+            uavs: Vec::new(),
+            transitions: vec![(
+                blk_raw,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )],
+        }];
+        emit_commands_with_records(list_raw, list, &b1_all, &[], &[], None, rec_raw);
+        let ev_all = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(ev_all.len(), 2);
+        assert_eq!(ev_all[0].0, D3D12_BARRIER_TYPE_BUFFER);
+        assert_eq!(ev_all[1].0, D3D12_BARRIER_TYPE_GLOBAL);
+
+        // 3. Aliased title console buffer in `uavs` fails closed to legacy ResourceBarrier (0 enhanced buffers).
+        super::super::real::set_test_console_buffer(rec_raw, Some((0x6E59_0000, 256)));
+        let b_console = [Cmd::Barriers {
+            all: false,
+            uavs: vec![rec_raw],
+            transitions: Vec::new(),
+        }];
+        emit_commands_with_records(list_raw, list, &b_console, &[], &[], None, rec_raw);
+        super::super::real::set_test_console_buffer(rec_raw, None);
+        assert!(recorded.lock().unwrap().is_empty());
+        assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// Emit a single-command two-pass `ExecuteIndirect` (`tp.kind == "MS"`, `max == 1`) across
+/// `slices > 1` sequential compute+mesh passes reusing the existing batch record buffer (zero
+/// extra VRAM). `SCALE_ARGS_HLSL` splits `raw_n` on the GPU into `slices` contiguous chunks of at
+/// most `slice_cap` groups; each compute slice passes `IO_MESH_GROUP_BASE = sl * slice_cap` while
+/// writing local records `0..sn-1`, and empty tail slices execute as GPU no-ops (`0, 1, 1`).
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_sliced_execute_indirect(
+    this: *mut c_void,
+    tp: &Arc<super::super::real::TwoPassPso>,
+    pso: usize,
+    raw_pso: usize,
+    sig: usize,
+    msig: DispatchMeshSig,
+    src: usize,
+    count_buf: Option<usize>,
+    fb_dev: &Option<ID3D12Device>,
+    fb_va: Option<u64>,
+    fb_slot: u32,
+    hint: Option<u32>,
+    record_bytes: u64,
+    region: u64,
+    slice_cap: u32,
+    slices: u32,
+) -> bool {
+    // Flush any queued deferred draws first so draw order stays exact and offset 0 of the batch
+    // record buffer is strictly dedicated to this multi-slice draw (even if `used + region` would
+    // otherwise still fit inside `batch_cap`).
+    flush_two_pass(this, RunEnd::Full);
+    let Ok(records_va) = batch_region(this, region) else {
+        clear_chain_synced(this);
+        return false;
+    };
+    let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else {
+        with(this, |s| s.batch_used = 0);
+        clear_chain_synced(this);
+        return false;
+    };
+    let (records_buf, open, serial) = with(this, |s| {
+        let (rec, is_shared) = match (&s.batch_buf, &s.shared) {
+            (Some(b), _) => (Some(b.res.clone()), false),
+            (None, Some(sh)) => (Some(sh.buf.res.clone()), true),
+            (None, None) => (None, false),
+        };
+        let open = s.batch_open || (is_shared && s.record_open.is_some());
+        (rec, open, s.serial)
+    });
+    let Some(records_buf) = records_buf else {
+        with(this, |s| s.batch_used = 0);
+        clear_chain_synced(this);
+        return false;
+    };
+    ensure_view_heap_cached(this);
+    let Ok(mesh) = prepare_two_pass_stage(this, pso, tp, records_va, false, 0) else {
+        with(this, |s| s.batch_used = 0);
+        clear_chain_synced(this);
+        return false;
+    };
+    let mut computes = Vec::with_capacity(slices as usize);
+    for sl in 0..slices {
+        match prepare_two_pass_stage(this, pso, tp, records_va, true, sl.saturating_mul(slice_cap)) {
+            Ok(st) => computes.push(st),
+            Err(_) => {
+                with(this, |s| s.batch_used = 0);
+                clear_chain_synced(this);
+                return false;
+            }
+        }
+    }
+    let split = tp.mesh_groups_per_record;
+    let Ok((rewrite, block, at, _scale)) = prepare_scaled_args_sliced(
+        this,
+        src,
+        count_buf,
+        1,
+        msig.byte_stride,
+        msig.mesh_offset,
+        split,
+        slice_cap,
+        0,
+        fb_va,
+        fb_slot,
+        slices,
+    ) else {
+        with(this, |s| s.batch_used = 0);
+        clear_chain_synced(this);
+        return false;
+    };
+    let total_cap = slice_cap.saturating_mul(slices);
+    if let Some(d) = fb_dev {
+        if fb_slot != 0 {
+            let dk = d.as_raw() as usize;
+            with(this, |s| s.fb_uses.push((dk, fb_slot, total_cap)));
+            track_two_pass_list(this as usize);
+        }
+    }
+    let dred_ei = super::super::dred::dred_ei();
+    let block_raw = block.as_raw() as usize;
+    let before = scratch_state(with(this, |s| {
+        if dred_ei {
+            push_ei_ref(&mut s.ei_refs, block_raw);
+            push_ei_ref(&mut s.ei_refs, records_buf.as_raw() as usize);
+        }
+        std::mem::replace(&mut s.scratch_in_args, true)
+    }));
+    let inherited_chain_sync = take_chain_synced(this, serial);
+    let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
+
+    super::super::gpu_times::before(
+        this,
+        pso,
+        super::super::gpu_times::Kind::Mesh(tp.kind),
+        [1, 0, 0],
+        true,
+    );
+
+    // Barrier 1 (pre-rewrite): reuse `RunEnd::Full` chain sync via scoped `D3D12_BUFFER_BARRIER`s
+    // when available, else emit the conservative pre-rewrite global + scratch barrier.
+    let mut b1_done = false;
+    if can_use_full_chain_scoped_barrier(
+        inherited_chain_sync,
+        open,
+        super::super::list_x::enhanced_barriers::enabled(),
+        super::super::barrier_stats::scoped_indirect_barriers_enabled(),
+        dred_ei,
+    ) && is_safe_enhanced_two_pass_buffer(&block)
+        && is_safe_enhanced_two_pass_buffer(&records_buf)
+    {
+        if let Some(blk_params) =
+            super::super::list_x::enhanced_barriers::two_pass_scratch_transition_params(
+                before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )
+        {
+            let rec_params =
+                super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct);
+            if super::super::list_x::enhanced_barriers::emit_buffer_barriers(
+                list.as_raw(),
+                &[(&records_buf, rec_params), (&block, blk_params)],
+            ) {
+                super::super::barrier_stats::note_uav_scoped_two_pass();
+                super::super::barrier_stats::note_uav_null_elided_scoped(1);
+                b1_done = true;
+            }
+        }
+    }
+    if !b1_done {
+        emit_uav_and_transition(
+            list,
+            None,
+            &block,
+            before,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+    }
+
+    // One GPU `SCALE_ARGS_HLSL` dispatch populates all `slices` pairs of `(compute, mesh)` args.
+    let (rs_raw, pso_raw) = (rewrite.rs as *mut c_void, rewrite.pso as *mut c_void);
+    invalidate_pc_root_cache(this, false);
+    list.SetComputeRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs_raw));
+    list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
+    for (slot, va) in rewrite.views {
+        list.SetComputeRootUnorderedAccessView(slot, va);
+    }
+    mark_uav_dirty(this);
+    list.Dispatch(rewrite.groups, 1, 1);
+
+    // Barrier 2: `block` UAV -> INDIRECT_ARGUMENT.
+    emit_transition(
+        list,
+        &block,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    );
+
+    type Ei = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
+    let pc_ei: Ei = std::mem::transmute(super::super::real::orig_fn(this, 59));
+    let slice_stride = 2u64 * msig.byte_stride as u64;
+    let c2m = super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct);
+    let m2c = super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct);
+    for sl in 0..slices {
+        if sl > 0 {
+            emit_uav_barrier_with_params(list, &records_buf, m2c);
+        }
+        let sl_base = at + (sl as u64) * slice_stride;
+        emit_two_pass_stage(list, &computes[sl as usize], true);
+        mark_uav_dirty(this);
+        pc_ei(this, msig.companion_dispatch, 1, block_raw, sl_base, 0, 0);
+        emit_uav_barrier_with_params(list, &records_buf, c2m);
+        emit_two_pass_stage(list, &mesh, false);
+        mark_uav_dirty(this);
+        pc_ei(this, sig, 1, block_raw, sl_base + msig.byte_stride as u64, 0, 0);
+    }
+
+    super::super::gpu_times::after(this);
+    with(this, |s| {
+        (s.batch_used, s.batch_open) = (0, true);
+        if s.batch_buf.is_none() && s.shared.is_some() {
+            s.record_open = Some(WHOLE);
+        }
+    });
+    mesh_work(this, super::super::targets::RAN);
+    super::super::watch::note(raw_pso, super::super::watch::INDIRECT_MESH, [1, 0, 0]);
+    count(DRAWS);
+    static SLICED_LOG: AtomicU64 = AtomicU64::new(0);
+    let n = SLICED_LOG.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        crate::xlog_info!(
+            "D3D12.X: two-pass ExecuteIndirect multi-slice #{n}: {slices} slices x {slice_cap} groups (total_cap={total_cap}, record_bytes={record_bytes}, split={split}, hint={hint:?})"
+        );
+    }
+    true
+}
+
 /// A two-pass ExecuteIndirect of one command deferred (`defer_dispatch_mesh`): `sig` with the
 /// DispatchMesh signature `msig`, its command at UMA address `src`, its count at `count`.
 #[allow(clippy::too_many_arguments)]
@@ -871,20 +1493,49 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
         std::env::var("UCL_BATCH_INDIRECT_MIN_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
     });
     let split = tp.mesh_groups_per_record;
-    let need = indirect_record_need_batch(record_bytes, split, hint, batch_cap);
-    let region = batch_region_bytes(indirect_slice_floor(need, record_bytes, split, batch_cap, mb));
+    let can_slice = tp.kind == "MS";
+    let (region, slices) = plan_batch_indirect_slices(record_bytes, split, hint, batch_cap, mb, can_slice);
     let ty = super::super::list_x::tracked_list_type(this);
     if defer_check(true, ty, super::super::capture::on(), max, region, batch_cap).is_err() {
         return false;
     }
-    // (the groups a command keeps: as the draw alone, `two_pass_record_buffers_fit_what_their_draws_need`)
+    // (the groups a command keeps per slice: as the draw alone, `two_pass_record_buffers_fit_what_their_draws_need`)
     let cap = record_groups(region, record_bytes, tp.mesh_groups_per_record);
     if cap == 0 {
         return false;
     }
-    let Ok(records) = batch_region(this, region) else { return false };
-    let Ok((compute, mesh)) = prepare_two_pass_pair(this, pso, tp, records) else { return false };
-    let Ok((rewrite, block, at, _scale)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, 0, fb_va, fb_slot) else { return false };
+    if slices > 1 {
+        return emit_sliced_execute_indirect(
+            this,
+            tp,
+            pso,
+            raw_pso,
+            sig,
+            msig,
+            src,
+            count,
+            &fb_dev,
+            fb_va,
+            fb_slot,
+            hint,
+            record_bytes,
+            region,
+            cap,
+            slices,
+        );
+    }
+    let Ok(records) = batch_region(this, region) else {
+        clear_chain_synced(this);
+        return false;
+    };
+    let Ok((compute, mesh)) = prepare_two_pass_pair(this, pso, tp, records) else {
+        clear_chain_synced(this);
+        return false;
+    };
+    let Ok((rewrite, block, at, _scale)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, 0, fb_va, fb_slot) else {
+        clear_chain_synced(this);
+        return false;
+    };
     if let Some(d) = &fb_dev {
         if fb_slot != 0 {
             let dk = d.as_raw() as usize;

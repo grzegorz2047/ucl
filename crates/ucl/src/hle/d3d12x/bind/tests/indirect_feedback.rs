@@ -617,3 +617,133 @@ fn indirect_feedback_expired_deferral_clears_hint_and_waits_for_foreign_writer()
         drop(cleanup);
     }
 }
+
+#[test]
+fn gpu_scale_args_multi_slice_partitions_groups_and_reports_total_cap_feedback() {
+    let _warp_guard = lock_warp_tests();
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no SM 6.6 GPU");
+        return;
+    };
+    unsafe {
+        let (rs, pso) = scale_indirect_pipeline(&dev).unwrap();
+        let queue: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut fb = IndirectFeedback::new(&dev).unwrap();
+        fb.slots.push(IndirectFeedbackSlot::new());
+
+        let make_buf = |heap, state, flags, bytes| test_feedback_buf(&dev, heap, state, flags, bytes);
+        let run_sliced = |raw_n: u32,
+                          cap: u32,
+                          split: u32,
+                          slices: u32,
+                          fb: &mut IndirectFeedback,
+                          flush_warm: bool|
+         -> (Vec<u32>, [u32; 3]) {
+            let dst_words_count = (slices as usize) * 8;
+            let dst_bytes = (dst_words_count * 4).max(256) as u64;
+            let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, 1024);
+            let io = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);
+            let src = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);
+            let dst = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, dst_bytes);
+            let cnt = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256);
+            let rb = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, dst_bytes);
+
+            let io_words: [u32; 12] = [1, 16, 4, split, cap, 0, 0, 1, 0, 1, 0, slices];
+            let src_words: [u32; 4] = [0xBEEF, raw_n, 1, 1];
+            let mut p = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut p)).unwrap();
+            let u = p as *mut u32;
+            std::ptr::copy_nonoverlapping(io_words.as_ptr(), u, io_words.len());
+            std::ptr::copy_nonoverlapping(src_words.as_ptr(), u.add(64), 4);
+            *u.add(128) = 1;
+            upload.Unmap(0, None);
+
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso)).unwrap();
+            list.CopyBufferRegion(&io, 0, &upload, 0, (io_words.len() * 4) as u64);
+            list.CopyBufferRegion(&src, 0, &upload, 256, 16);
+            list.CopyBufferRegion(&cnt, 0, &upload, 512, 4);
+            emit_transition(&list, &io, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            emit_transition(&list, &src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            emit_transition(&list, &cnt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list.SetComputeRootSignature(&rs);
+            for (slot, va) in scale_views(io.GetGPUVirtualAddress(), Some(fb.gpu_va), src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress(), Some(cnt.GetGPUVirtualAddress())) {
+                list.SetComputeRootUnorderedAccessView(slot, va);
+            }
+            list.Dispatch(1, 1, 1);
+            emit_transition(&list, &dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.CopyBufferRegion(&rb, 0, &dst, 0, (dst_words_count * 4) as u64);
+            list.Close().unwrap();
+
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            fb.slots[0].last_cap = cap * slices;
+            fb.slots[0].dirty = true;
+            fb.dirty = true;
+            if flush_warm {
+                fb.last_copy = std::time::Instant::now() - std::time::Duration::from_millis(FEEDBACK_WINDOW_MS as u64 + 50);
+            }
+            let (copy_cl, fence, val) = fb.schedule_copy(queue.as_raw() as usize).unwrap();
+            queue.ExecuteCommandLists(&[Some(copy_cl)]);
+            queue.Signal(&fence, val).unwrap();
+            while super::super::super::real::fence_completed(&fence) < val {
+                std::thread::yield_now();
+            }
+            assert!(fb.consume_completed());
+
+            let mut rp = std::ptr::null_mut();
+            let rrange = D3D12_RANGE { Begin: 0, End: dst_words_count * 4 };
+            rb.Map(0, Some(&rrange), Some(&mut rp)).unwrap();
+            let dst_words = std::slice::from_raw_parts(rp as *const u32, dst_words_count).to_vec();
+            rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+
+            let mut fp = std::ptr::null_mut();
+            fb.readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 12 }), Some(&mut fp)).unwrap();
+            let hdr_and_slot = std::slice::from_raw_parts(fp.cast::<u32>(), 3);
+            let out_fb = [hdr_and_slot[0], hdr_and_slot[1], hdr_and_slot[2]];
+            fb.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            (dst_words, out_fb)
+        };
+
+        // Case 1: 12,320 groups across 3 slices of cap=5236 (split=2) -> [5236, 5236, 1848], 0 dropped!
+        let (dst1, fb1) = run_sliced(12_320, 5_236, 2, 3, &mut fb, false);
+        assert_eq!(
+            dst1,
+            vec![
+                0xBEEF, 5_236, 1, 1, 0xBEEF, 10_472, 1, 1, // slice 0 (compute, mesh)
+                0xBEEF, 5_236, 1, 1, 0xBEEF, 10_472, 1, 1, // slice 1 (compute, mesh)
+                0xBEEF, 1_848, 1, 1, 0xBEEF, 3_696, 1, 1,  // slice 2 (compute, mesh)
+            ]
+        );
+        assert_eq!(fb1, [0, 0, 12_321]);
+
+        // Case 2: small draw (200 groups) in 3-slice layout -> slice 0 gets 200, slices 1..2 become GPU no-ops (0,1,1).
+        let (dst2, fb2) = run_sliced(200, 5_236, 1, 3, &mut fb, true);
+        assert_eq!(
+            dst2,
+            vec![
+                0xBEEF, 200, 1, 1, 0xBEEF, 200, 1, 1,
+                0xBEEF, 0, 1, 1, 0xBEEF, 0, 1, 1,
+                0xBEEF, 0, 1, 1, 0xBEEF, 0, 1, 1,
+            ]
+        );
+        assert_eq!(fb2, [0, 0, 201]);
+
+        // Case 3: overflow past total_cap (20,000 > 3 * 5,236 = 15,708) -> clamps all 3 slices and reports 4,292 excess.
+        let (dst3, fb3) = run_sliced(20_000, 5_236, 1, 3, &mut fb, true);
+        assert_eq!(
+            dst3,
+            vec![
+                0xBEEF, 5_236, 1, 1, 0xBEEF, 5_236, 1, 1,
+                0xBEEF, 5_236, 1, 1, 0xBEEF, 5_236, 1, 1,
+                0xBEEF, 5_236, 1, 1, 0xBEEF, 5_236, 1, 1,
+            ]
+        );
+        assert_eq!(fb3, [1, 4_292, 20_001]);
+    }
+}

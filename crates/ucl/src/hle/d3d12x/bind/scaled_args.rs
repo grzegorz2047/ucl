@@ -2,14 +2,16 @@
 use super::*;
 
 /// The pass that rewrites a two-pass ExecuteIndirect's arguments, on UCL's ABI: u0 = `count`,
-/// `stride`, `offset` (of the DispatchMesh argument), `split`, `cap` (groups with a record), and
-/// where the commands are (u2) and go (u3), in bytes. Each command goes out twice, for the compute
-/// pass and then (at `count · stride`) for the mesh pass, with at most `cap` groups, all in X:
-/// both passes find a group's record by `gid.x` alone. With a count buffer (u0 dword 7 set: the
-/// count at dword 8's byte offset in u4), the commands past its count get no groups: they are run
-/// one by one (`two_pass_steps`), so without one. With dword 10 set, the vertices of a record, a
-/// Draw of as many instances as the command has groups follows for each (`TwoPassDraw::Vertices`),
-/// at 16 bytes each behind the mesh pass's commands.
+/// `stride`, `offset` (of the DispatchMesh argument), `split`, `cap` (groups per slice with a
+/// record), and where the commands are (u2) and go (u3), in bytes. With dword 11 (`slices`,
+/// defaulting to 1 when 0), each command goes out `slices` times (each slice at `2 · count ·
+/// stride` bytes: compute commands then mesh commands), partitioning `raw_n` into contiguous
+/// chunks of at most `cap` groups (`sl * cap .. min(raw_n, (sl + 1) * cap)`), all in X so both
+/// passes find a slice's record by `gid.x` and pass 1 computes `console_gid = gid.x + group_base`
+/// via `IO_MESH_GROUP_BASE`. With a count buffer (u0 dword 7 set: the count at dword 8's byte
+/// offset in u4), the commands past its count get no groups. With dword 10 set, the vertices of a
+/// record, a Draw of as many instances as the command has groups follows for each
+/// (`TwoPassDraw::Vertices`), at 16 bytes each behind the mesh pass's commands.
 pub(in crate::hle::d3d12x) const SCALE_ARGS_HLSL: &str = r#"RWByteAddressBuffer io : register(u0);
 RWByteAddressBuffer fb : register(u1);
 RWByteAddressBuffer src : register(u2);
@@ -19,28 +21,25 @@ RWByteAddressBuffer cnt : register(u4);
 void main(uint tid : SV_DispatchThreadID) {
     uint count = io.Load(0), stride = io.Load(4), offset = io.Load(8), split = io.Load(12), cap = io.Load(16);
     if (tid >= count) return;
+    uint slices = max(io.Load(44), 1u);
     uint live = io.Load(28) != 0u ? min(count, cnt.Load(io.Load(32))) : count;
-    uint s = io.Load(20) + tid * stride, d = io.Load(24) + tid * stride, m = d + count * stride;
-    for (uint i = 0u; i < stride; i += 4u) {
-        uint w = src.Load(s + i);
-        dst.Store(d + i, w);
-        dst.Store(m + i, w);
-    }
+    uint s = io.Load(20) + tid * stride;
+    uint dst_base = io.Load(24);
     uint3 g = src.Load3(s + offset);
     uint raw_n = 0u;
-    uint n = 0u;
     if (tid < live && g.x != 0u && g.y != 0u && g.z != 0u) {
         uint lim = 0xFFFFFFFDu;
         raw_n = min(g.x, lim);
         raw_n = g.y > lim / raw_n ? lim : raw_n * g.y;
         raw_n = g.z > lim / raw_n ? lim : raw_n * g.z;
-        n = min(raw_n, cap);
     }
+    uint total_cap = cap != 0u && slices > 0xFFFFFFFDu / cap ? 0xFFFFFFFDu : cap * slices;
+    uint n0 = min(raw_n, cap);
     uint fb_slot = io.Load(36);
     if (fb_slot != 0u) {
-        bool over = raw_n > cap;
+        bool over = raw_n > total_cap;
         uint wave_over = WaveActiveCountBits(over);
-        uint wave_excess = WaveActiveSum(over ? raw_n - cap : 0u);
+        uint wave_excess = WaveActiveSum(over ? raw_n - total_cap : 0u);
         uint wave_max = WaveActiveMax(raw_n + 1u);
         if (WaveIsFirstLane()) {
             uint prev;
@@ -51,10 +50,23 @@ void main(uint tid : SV_DispatchThreadID) {
             fb.InterlockedMax((fb_slot + 1u) * 4u, wave_max, prev);
         }
     }
-    dst.Store3(d + offset, uint3(n, 1u, 1u));
-    dst.Store3(m + offset, uint3(n * split, 1u, 1u));
+    uint slice_bytes = 2u * count * stride;
+    for (uint sl = 0u; sl < slices; sl++) {
+        uint base = dst_base + sl * slice_bytes;
+        uint d = base + tid * stride;
+        uint m = d + count * stride;
+        for (uint i = 0u; i < stride; i += 4u) {
+            uint w = src.Load(s + i);
+            dst.Store(d + i, w);
+            dst.Store(m + i, w);
+        }
+        uint start = sl * cap;
+        uint sn = raw_n > start ? min(raw_n - start, cap) : 0u;
+        dst.Store3(d + offset, uint3(sn, 1u, 1u));
+        dst.Store3(m + offset, uint3(sn * split, 1u, 1u));
+    }
     uint vertices = io.Load(40);
-    if (vertices != 0u) dst.Store4(io.Load(24) + 2u * count * stride + tid * 16u, uint4(vertices, n, 0u, 0u));
+    if (vertices != 0u) dst.Store4(dst_base + slice_bytes * slices + tid * 16u, uint4(vertices, n0, 0u, 0u));
 }
 "#;
 
@@ -411,10 +423,7 @@ pub(super) unsafe fn make_scaled_args_buffer(
     };
     if let Some(scoped) = scoped_handles {
         super::super::barrier_stats::note_uav_null_elided_scoped(1);
-        for res in &scoped.barriers[..scoped.barriers.len() - 1] {
-            emit_uav_barrier(list, Some(res));
-        }
-        emit_uav_and_transition(list, Some(scoped.barriers.last().unwrap()), &dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        emit_scoped_uavs_and_transition(list, &scoped.barriers, &dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if !scoped.retain.is_empty() {
             super::super::list_x::retain_depth_uav_resources(this as usize, scoped.retain);
         }
@@ -451,7 +460,7 @@ pub(super) struct Rewrite {
 }
 
 /// `make_scaled_args_buffer` up to what it records: the rewrite's constants in unified memory,
-/// its place in a scratch block, the block and the offset.
+/// its place in a scratch block, the block and the offset (single slice).
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn prepare_scaled_args(
     this: *mut c_void,
@@ -466,6 +475,28 @@ pub(super) unsafe fn prepare_scaled_args(
     fb_va: Option<u64>,
     fb_slot: u32,
 ) -> Result<(Rewrite, ID3D12Resource, u64, ScaleInfo), String> {
+    prepare_scaled_args_sliced(this, src, count, max, stride, mesh_offset, split, cap, vertices, fb_va, fb_slot, 1)
+}
+
+/// Multi-slice variant of [`prepare_scaled_args`]: writes `slices` (`>= 1`) pairs of
+/// `(compute, mesh)` indirect commands back-to-back into the scratch block, partitioning `raw_n`
+/// across slices of at most `cap` groups each.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn prepare_scaled_args_sliced(
+    this: *mut c_void,
+    src: usize,
+    count: Option<usize>,
+    max: u32,
+    stride: u32,
+    mesh_offset: u32,
+    split: u32,
+    cap: u32,
+    vertices: u32,
+    fb_va: Option<u64>,
+    fb_slot: u32,
+    slices: u32,
+) -> Result<(Rewrite, ID3D12Resource, u64, ScaleInfo), String> {
+    let slices = slices.max(1);
     let dev = super::super::real::list_device(this).ok_or("no device")?;
     let (rs, pso) = scale_indirect_pipeline(&dev)?;
     let u = crate::gpu::uma::get().ok_or("no unified memory")?;
@@ -483,9 +514,10 @@ pub(super) unsafe fn prepare_scaled_args(
         None => (None, None),
     };
     let draws = if vertices != 0 { max as u64 * DRAW_COMMAND_BYTES } else { 0 };
-    let (dst, dst_off, scratch_id) = scratch_args_with_id(this, &dev, commands.saturating_mul(2).saturating_add(draws))?;
-    let const_words = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot, vertices];
-    let mut consts = [0u8; 11 * 4];
+    let dst_bytes = commands.saturating_mul(2).saturating_mul(slices as u64).saturating_add(draws);
+    let (dst, dst_off, scratch_id) = scratch_args_with_id(this, &dev, dst_bytes)?;
+    let const_words = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot, vertices, slices];
+    let mut consts = [0u8; 12 * 4];
     for (k, w) in const_words.into_iter().enumerate() {
         consts[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }

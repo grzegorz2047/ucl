@@ -45,19 +45,72 @@ pub(super) fn indirect_record_need_hint(record_bytes: u64, split: u32, hint_grou
     }
 }
 
+/// Maximum sequential compute+mesh slices a single multi-slice deferred `ExecuteIndirect` may
+/// split into while reusing the existing batch record buffer (zero extra VRAM). Covers 32,768+
+/// group spikes at both 32 MiB and 64 MiB batch buffer sizes while bounding corrupt indirect args.
+pub(super) const MAX_INDIRECT_SLICES: u32 = 16;
+
 /// Record bytes for a deferred `UCL_TWO_PASS_BATCH=2` ExecuteIndirect slice inside a `batch_cap`
 /// batch record buffer: unlike unbatched `records_for_draw` (which hands out the full 32 MiB
 /// shared buffer), a deferred slice caps `SCALE_ARGS_HLSL` strictly to its region size, so
 /// shrinking to `RECORD_MIN` (256 KiB) on `Some(0)` or `2×` on small hints clamps and drops live
 /// meshlet groups. Reserve at least `BATCH_INDIRECT_MIN` (8 MiB) and `4×` the historical peak,
-/// capped at `indirect_record_need(record_bytes, split).min(batch_cap)`.
+/// capped at `indirect_record_need(record_bytes, split).min(batch_cap)` (32 MiB) so typical draws
+/// still batch cleanly inside 64 MiB.
 pub(super) fn indirect_record_need_batch(record_bytes: u64, split: u32, hint_groups: Option<u32>, batch_cap: u64) -> u64 {
-    let max_need = indirect_record_need(record_bytes, split).min(batch_cap);
+    let max = indirect_record_need(record_bytes, split).min(batch_cap);
     match hint_groups {
-        None => max_need,
-        Some(0) => BATCH_INDIRECT_MIN.min(max_need),
-        Some(g) => max_need.min(record_bytes.saturating_mul((g as u64).saturating_mul(4)).max(BATCH_INDIRECT_MIN)),
+        None => max,
+        Some(0) => BATCH_INDIRECT_MIN.min(max),
+        Some(g) => record_bytes.saturating_mul(g as u64).saturating_mul(4).max(BATCH_INDIRECT_MIN).min(max),
     }
+}
+
+/// Plan `(slice_region_bytes, slices)` for a deferred two-pass `ExecuteIndirect` (`max == 1`):
+/// - When `can_slice` (`tp.kind == "MS"`) and warm feedback `hint = Some(g)` exceeds the single-pass
+///   capacity of `batch_cap`, splits across `2..=MAX_INDIRECT_SLICES` GPU-predicated slices reusing
+///   the existing batch record buffer (zero extra VRAM, empty tail slices are GPU no-ops when
+///   `raw_n` is smaller).
+/// - When warm feedback `hint = Some(g)` exceeds the 32 MiB soft cap (`INDIRECT_RECORDS`) but fits
+///   in 1 slice of `batch_cap` (e.g. 35.75 MiB inside a 64 MiB shared batch buffer), grows the
+///   single-slice region smoothly up to `batch_cap` at zero extra VRAM.
+/// - Otherwise returns `(single_slice_region, 1)` preserving full single-pass batching and the
+///   optional `UCL_BATCH_INDIRECT_MIN_MB` (`floor_mb`) slice floor.
+pub(super) fn plan_batch_indirect_slices(
+    record_bytes: u64,
+    split: u32,
+    hint_groups: Option<u32>,
+    batch_cap: u64,
+    floor_mb: u64,
+    can_slice: bool,
+) -> (u64, u32) {
+    let single_cap = record_groups(batch_cap, record_bytes, split);
+    let need = indirect_record_need_batch(record_bytes, split, hint_groups, batch_cap);
+    let floored = indirect_slice_floor(need, record_bytes, split, batch_cap, floor_mb);
+    if let Some(g) = hint_groups {
+        if g > 0 {
+            if can_slice && single_cap > 0 && g > single_cap {
+                let target = g.saturating_add(g / 10);
+                let slices = target.div_ceil(single_cap).clamp(2, MAX_INDIRECT_SLICES);
+                let full_region = batch_region_bytes(
+                    batch_cap.min(record_bytes.saturating_mul(single_cap as u64)),
+                )
+                .min(batch_cap);
+                return (full_region, slices);
+            }
+            if g > record_groups(floored, record_bytes, split) {
+                let max_groups_bytes = record_bytes.saturating_mul(65_535 / split.max(1) as u64);
+                let hard_max = max_groups_bytes.min(batch_cap);
+                let grown = record_bytes
+                    .saturating_mul(g as u64)
+                    .saturating_mul(2)
+                    .min(hard_max)
+                    .max(floored);
+                return (batch_region_bytes(grown).min(batch_cap), 1);
+            }
+        }
+    }
+    (batch_region_bytes(floored).min(batch_cap), 1)
 }
 
 const FEEDBACK_HEADER_U32S: usize = 2;
@@ -554,5 +607,62 @@ mod tests {
         assert_eq!(medium, 80 * 4 * rec);
         assert!(medium > 8 * mib && medium < 32 * mib);
         assert_eq!(indirect_record_need_batch(rec, 1, Some(500), cap), 32 * mib);
+    }
+
+    #[test]
+    fn batch_indirect_headroom_grows_to_batch_cap_and_plans_zero_dxil_slices() {
+        let mib = 1u64 << 20;
+        let cap64 = 64 * mib;
+        let cap32 = 32 * mib;
+
+        // 1. Single-slice spike above 32 MiB soft cap (`record_bytes=33296`, `raw_n=1126` -> ~35.75 MiB):
+        //    `indirect_record_need_batch` keeps its 32 MiB cap, while `plan_batch_indirect_slices`
+        //    grows smoothly into existing 64 MiB `batch_cap` with 1 slice (zero extra VRAM, zero slicing overhead).
+        assert_eq!(indirect_record_need_batch(33_296, 1, Some(1_126), cap64), 32 * mib);
+        let (reg_33k, sl_33k) = plan_batch_indirect_slices(33_296, 1, Some(1_126), cap64, 0, true);
+        assert_eq!(sl_33k, 1);
+        assert!(reg_33k > 32 * mib && reg_33k <= cap64);
+        assert!(record_groups(reg_33k, 33_296, 1) >= 1_126);
+
+        // 2. Multi-slice case A (`record_bytes=12816`, `raw_n=12320`, `batch_cap=64 MiB`):
+        //    single_cap = 5236 groups; 12320 + 10% = 13552 -> 3 slices x 5236 = 15708 total capacity (0 dropped).
+        let (reg_a, sl_a) = plan_batch_indirect_slices(12_816, 1, Some(12_320), cap64, 0, true);
+        assert!(reg_a <= cap64);
+        assert_eq!(sl_a, 3);
+        let single_a = record_groups(reg_a, 12_816, 1);
+        assert_eq!(single_a, 5_236);
+        assert!(single_a * sl_a >= 12_320);
+
+        // 3. Multi-slice case B (`record_bytes=12816`, `raw_n=32768`):
+        //    On 64 MiB batch_cap: 7 slices x 5236 = 36652 >= 32768 (0 dropped).
+        let (reg_b64, sl_b64) = plan_batch_indirect_slices(12_816, 1, Some(32_768), cap64, 0, true);
+        assert!(reg_b64 <= cap64);
+        assert_eq!(sl_b64, 7);
+        assert!(record_groups(reg_b64, 12_816, 1) * sl_b64 >= 32_768);
+        //    On 32 MiB batch_cap: 14 slices x 2618 = 36652 >= 32768 (0 dropped).
+        let (reg_b32, sl_b32) = plan_batch_indirect_slices(12_816, 1, Some(32_768), cap32, 0, true);
+        assert!(reg_b32 <= cap32);
+        assert_eq!(sl_b32, 14);
+        assert!(record_groups(reg_b32, 12_816, 1) * sl_b32 >= 32_768);
+
+        // 4. GS (`can_slice = false`) NEVER slices (GS shaders do not read IO_MESH_GROUP_BASE),
+        //    still growing to full `batch_cap` (64 MiB) for maximum single-pass headroom.
+        let (reg_gs, sl_gs) = plan_batch_indirect_slices(12_816, 1, Some(32_768), cap64, 0, false);
+        assert_eq!(sl_gs, 1);
+        assert_eq!(reg_gs, cap64);
+
+        // 5. Corrupt huge raw_n is strictly bounded by MAX_INDIRECT_SLICES (16).
+        let (_, sl_huge) = plan_batch_indirect_slices(12_816, 1, Some(10_000_000), cap64, 0, true);
+        assert_eq!(sl_huge, MAX_INDIRECT_SLICES);
+
+        // 6. `UCL_BATCH_INDIRECT_MIN_MB` (`floor_mb = 16`) raises small/culled single-slice PSOs
+        //    from 8 MiB to 16 MiB while preserving full 32 MiB on cold (`None`) PSOs.
+        let (reg_floor, sl_floor) = plan_batch_indirect_slices(21_008, 1, Some(16), cap64, 16, true);
+        assert_eq!(sl_floor, 1);
+        assert_eq!(reg_floor, 16 * mib);
+        assert!(record_groups(reg_floor, 21_008, 1) >= 798);
+        let (reg_cold, sl_cold) = plan_batch_indirect_slices(21_008, 1, None, cap64, 16, true);
+        assert_eq!(sl_cold, 1);
+        assert_eq!(reg_cold, 32 * mib);
     }
 }
