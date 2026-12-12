@@ -189,6 +189,10 @@ pub(crate) unsafe fn emit_barrier_groups(list: *mut c_void, groups: &[D3D12_BARR
             NativeBarrierCache::Unprobed => {}
         }
     }
+    let vt = *(list as *const *const usize);
+    if vt.is_null() || *vt == 0 {
+        return false;
+    }
     let Some(cl) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) else {
         return false;
     };
@@ -547,9 +551,20 @@ pub(crate) unsafe fn emit_split_chain_inter_piece(list: &ID3D12GraphicsCommandLi
 /// Emit split-chain trailing `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
 #[inline]
 pub(crate) unsafe fn emit_split_chain_trailing(list: &ID3D12GraphicsCommandList) -> bool {
+    if !enabled() {
+        return false;
+    }
     let raw = list.as_raw();
-    let direct = super::tracked_list_type(raw).unwrap_or_else(|| list.GetType())
-        == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    let direct = if let Some(ty) = super::tracked_list_type(raw) {
+        ty == D3D12_COMMAND_LIST_TYPE_DIRECT
+    } else {
+        let vt = *(raw as *const *const usize);
+        if vt.is_null() || *vt.add(8) == 0 {
+            true
+        } else {
+            list.GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT
+        }
+    };
     emit_global_barrier(raw, split_chain_trailing_barrier(direct))
 }
 

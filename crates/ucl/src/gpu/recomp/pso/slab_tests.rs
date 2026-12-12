@@ -11,8 +11,9 @@ use super::{
     CHAIN_TAIL_DISPATCH_BYTES, CHAIN_WHOLE_COUNT_OFFSET,
 };
 use windows::core::Interface;
+use windows::Win32::Foundation::E_NOINTERFACE;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
     D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
@@ -190,6 +191,21 @@ struct FakeCommandList {
     ops: Mutex<Vec<ChainOp>>,
 }
 
+unsafe extern "system" fn fake_qi_nointerface(
+    _this: *mut c_void,
+    _iid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        *out = std::ptr::null_mut();
+    }
+    E_NOINTERFACE.0
+}
+
+unsafe extern "system" fn fake_get_type_direct(_this: *mut c_void) -> i32 {
+    D3D12_COMMAND_LIST_TYPE_DIRECT.0
+}
+
 unsafe extern "system" fn fake_ref(_this: *mut c_void) -> u32 {
     1
 }
@@ -302,9 +318,11 @@ unsafe extern "system" fn fake_execute_indirect(
 
 fn fake_list_vtable() -> [usize; 64] {
     let mut vt = [0usize; 64];
+    vt[0] = fake_qi_nointerface as usize;
     vt[1] = fake_ref as usize;
     vt[2] = fake_ref as usize;
     vt[7] = fake_get_device_fail as usize;
+    vt[8] = fake_get_type_direct as usize;
     vt[14] = fake_dispatch as usize;
     vt[26] = fake_barrier as usize;
     vt[29] = fake_set_root_sig as usize;

@@ -3407,7 +3407,7 @@ mod tests {
                     SyncBefore: D3D12_BARRIER_SYNC(0x100),
                     SyncAfter: D3D12_BARRIER_SYNC(0x100),
                     AccessBefore: D3D12_BARRIER_ACCESS(0x8000_0000u32 as i32),
-                    AccessAfter: D3D12_BARRIER_ACCESS(0x8),
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                     LayoutBefore: D3D12_BARRIER_LAYOUT(0xFFFF_FFFFu32 as i32), // UNDEFINED
                     LayoutAfter: D3D12_BARRIER_LAYOUT(3),                      // UNORDERED_ACCESS
                     pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(ptr))),

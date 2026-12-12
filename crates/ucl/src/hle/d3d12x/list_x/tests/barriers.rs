@@ -594,14 +594,14 @@ fn full_and_elide_only_clean_list_global_plus_uav_transition_counts_elided_once(
     let global_barrier = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC(0x100),
         SyncAfter: D3D12_BARRIER_SYNC(0x100),
-        AccessBefore: D3D12_BARRIER_ACCESS(0x8),
-        AccessAfter: D3D12_BARRIER_ACCESS(0x8),
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
     };
     let tex_barrier = unsafe {
         D3D12_TEXTURE_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(0x100),
             SyncAfter: D3D12_BARRIER_SYNC(0x100),
-            AccessBefore: D3D12_BARRIER_ACCESS(0x8),
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             AccessAfter: D3D12_BARRIER_ACCESS(0x80),
             LayoutBefore: D3D12_BARRIER_LAYOUT(3), // UNORDERED_ACCESS
             LayoutAfter: D3D12_BARRIER_LAYOUT(6),  // SHADER_RESOURCE
@@ -979,7 +979,7 @@ fn scoped_full_slot146_multisub_castable_skip_and_non_uav_layout_uav_access_neve
         let tb_rt_uav = D3D12_TEXTURE_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(0x100),
             SyncAfter: D3D12_BARRIER_SYNC(0x100),
-            AccessBefore: D3D12_BARRIER_ACCESS(0x8), // UNORDERED_ACCESS
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             AccessAfter: D3D12_BARRIER_ACCESS(0x80), // SHADER_RESOURCE
             LayoutBefore: D3D12_BARRIER_LAYOUT(2),   // RENDER_TARGET
             LayoutAfter: D3D12_BARRIER_LAYOUT(6),    // SHADER_RESOURCE
@@ -1007,9 +1007,7 @@ fn scoped_full_slot146_multisub_castable_skip_and_non_uav_layout_uav_access_neve
         );
 
         // Release list-held strong COM clones of `multi_res` before dropping `multi_obj`.
-        if let Some(m) = LISTS.lock().unwrap().as_mut() {
-            m.remove(&(ptr as usize));
-        }
+        drop(LISTS.remove(ptr as usize));
     }
 
     super::super::super::vram::forget_castable_primary(multi_raw);
