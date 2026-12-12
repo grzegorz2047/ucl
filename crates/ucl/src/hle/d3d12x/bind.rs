@@ -278,6 +278,7 @@ fn install_reset(
     resolution: Option<super::pso_async::PipelineResolution>,
 ) {
     let backing = native_backing(list, allocator);
+    clear_chain_synced(list);
     let (old, old_serial, blocks, res_bufs, res_marks, res_untracked, had_fb, old_shared, old_resolution) = with(list, |s| {
         let old = std::mem::replace(&mut s.allocator, backing);
         let old_serial = std::mem::replace(&mut s.serial, next_recording_serial());
@@ -633,6 +634,7 @@ pub(super) fn invalidate_caches_if_present(list: *mut c_void) {
         s.heap_bound = false;
         s.invalidate_root_caches();
     });
+    clear_chain_synced(list);
     mark_uav_dirty(list);
 }
 
@@ -848,6 +850,7 @@ pub(super) fn kept_state(list: *mut c_void) -> (bool, usize, u64, u64, usize) {
 /// The list is gone.
 pub(super) fn forget(list: *mut c_void) {
     unmark_deferring(list);
+    clear_chain_synced(list);
     if let Some(mut s) = take_state(list as usize) {
         let batch = s.end_batch();
         let had_shared = s.shared.take().is_some();

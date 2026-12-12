@@ -275,6 +275,28 @@ fn global_barrier_presets_cover_required_sync_and_access_scopes() {
     assert_eq!(two_pass_records_mesh_to_compute(false).0.0 as u32 & SYNC_DIRECT_ONLY, 0);
     assert_eq!(two_pass_records_halves_barrier(false).0.0 as u32 & SYNC_DIRECT_ONLY, 0);
     assert_eq!(two_pass_uav_buffer_params(false).0.0 as u32 & SYNC_DIRECT_ONLY, 0);
+    // Scoped general/UMA buffer barrier uses SYNC_ALL / ACCESS_COMMON on both sides (full buffer
+    // coverage across UAV/SRV/CBV/VB/IB/COPY/EXECUTE_INDIRECT/PREDICATION/RT_AS for one resource).
+    for direct in [true, false] {
+        assert_eq!(
+            two_pass_uav_buffer_params(direct),
+            (
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_ACCESS_COMMON,
+            )
+        );
+    }
+    // Copy-queue global barrier contains ONLY SYNC_COPY + COPY_DEST|COPY_SOURCE.
+    let copy_gb = copy_queue_global_barrier();
+    assert_eq!(copy_gb.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+    assert_eq!(copy_gb.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+    assert_eq!(
+        copy_gb.AccessBefore,
+        D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0)
+    );
+    assert_eq!(copy_gb.AccessAfter, copy_gb.AccessBefore);
     // Scratch transitions map the 4 two-pass states and fail closed (None) on COPY_*.
     assert!(two_pass_scratch_transition_params(
         D3D12_RESOURCE_STATE_COMMON,
@@ -1362,7 +1384,19 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
         cl.CopyBufferRegion(&work_dst, 0, &work_src, 0, 16);
         cl.Close().expect("COMPUTE close");
 
-        // Execute both DIRECT and COMPUTE lists on live queues so the D3D12 Debug Layer validates
+        // 3. COPY list: copy_queue_global_barrier (SYNC_COPY + COPY_DEST|COPY_SOURCE) bracketed
+        //    by live CopyBufferRegion work (zero COMPUTE/ALL_SHADING/RT bits).
+        let cpa: ID3D12CommandAllocator =
+            dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).expect("cpa");
+        let cpl: ID3D12GraphicsCommandList =
+            dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &cpa, None).expect("cpl");
+        on_create(cpl.as_raw(), cpa.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_COPY);
+        cpl.CopyBufferRegion(&work_dst, 0, &work_src, 0, 16);
+        assert!(emit_global_barrier(cpl.as_raw(), copy_queue_global_barrier()));
+        cpl.CopyBufferRegion(&work_dst, 0, &work_src, 0, 16);
+        cpl.Close().expect("COPY close");
+
+        // Execute DIRECT, COMPUTE, and COPY lists on live queues so the D3D12 Debug Layer validates
         // every preset at both record time AND submit time with 0 errors and 0 warnings.
         let dq: ID3D12CommandQueue = dev
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -1376,6 +1410,12 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
                 ..Default::default()
             })
             .expect("cq");
+        let cpq: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })
+            .expect("cpq");
         let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
         let dcl: ID3D12CommandList = dl.cast().unwrap();
         dq.ExecuteCommandLists(&[Some(dcl)]);
@@ -1388,6 +1428,12 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
         cq.Signal(&fence, 2).expect("cq signal");
         crate::gpu::fence::wait(&fence, 2, &dev, None, 5000).expect("cq wait");
         on_release(cl.as_raw() as usize);
+
+        let cpcl: ID3D12CommandList = cpl.cast().unwrap();
+        cpq.ExecuteCommandLists(&[Some(cpcl)]);
+        cpq.Signal(&fence, 3).expect("cpq signal");
+        crate::gpu::fence::wait(&fence, 3, &dev, None, 5000).expect("cpq wait");
+        on_release(cpl.as_raw() as usize);
 
         if let Ok(iq) = dev.cast::<ID3D12InfoQueue>() {
             let mut errors = Vec::new();

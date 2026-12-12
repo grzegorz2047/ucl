@@ -509,35 +509,19 @@ pub(crate) const fn two_pass_records_halves_barrier(direct: bool) -> BufferBarri
     }
 }
 
-/// Conservative symmetric UAV/copy buffer barrier parameters for a verified unaliased `COMMON`
-/// buffer (e.g., `emit_uav_barrier(Some(buf))` on a private two-pass buffer).
+/// Full queue-legal scoped buffer barrier parameters for a verified `COMMON` buffer (including
+/// shared UMA window buffers passed through `probe_scaled_args_barriers` or general two-pass
+/// `emit_uav_barrier(Some(buf))`): `SYNC_ALL / ACCESS_COMMON` on BOTH sides covers 100% of legal
+/// buffer accesses for the active command list type (UAV, SRV, CBV, VB, IB, INDIRECT_ARGUMENT,
+/// COPY_SOURCE, COPY_DEST, PREDICATION, RT/BVH AS) without RAW/WAR gaps, while remaining strictly
+/// scoped to that single buffer (`pResource`) rather than flushing unrelated textures/RTs/DSVs.
 #[inline]
-pub(crate) const fn two_pass_uav_buffer_params(direct: bool) -> BufferBarrierParams {
-    let sync = if direct {
-        D3D12_BARRIER_SYNC(
-            D3D12_BARRIER_SYNC_ALL_SHADING.0
-                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-                | D3D12_BARRIER_SYNC_COPY.0,
-        )
-    } else {
-        D3D12_BARRIER_SYNC(
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-                | D3D12_BARRIER_SYNC_ALL_SHADING.0
-                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-                | D3D12_BARRIER_SYNC_COPY.0,
-        )
-    };
+pub(crate) const fn two_pass_uav_buffer_params(_direct: bool) -> BufferBarrierParams {
     (
-        sync,
-        sync,
-        D3D12_BARRIER_ACCESS(
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
-        ),
-        D3D12_BARRIER_ACCESS(
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
-                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
-        ),
+        D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_ACCESS_COMMON,
+        D3D12_BARRIER_ACCESS_COMMON,
     )
 }
 
@@ -692,6 +676,21 @@ pub(crate) const fn pre_compute_helper_global_barrier() -> D3D12_GLOBAL_BARRIER 
         AccessAfter: D3D12_BARRIER_ACCESS(
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
         ),
+    }
+}
+
+/// Global copy-only barrier legal on `D3D12_COMMAND_LIST_TYPE_COPY` lists (zero compute,
+/// shading, indirect, or raytracing bits).
+#[inline]
+pub(crate) const fn copy_queue_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+    );
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: ACCESS,
+        AccessAfter: ACCESS,
     }
 }
 

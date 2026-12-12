@@ -1071,6 +1071,16 @@ fn full_chain_scoped_barrier_gate_and_serial_tracking_fail_closed() {
     set_chain_synced(fake_list, 100);
     clear_chain_synced(fake_list);
     assert!(!take_chain_synced(fake_list, 100));
+
+    // `bind::invalidate_caches_if_present` (called on PC `Reset`) and `bind::forget` MUST clear
+    // `CHAIN_SYNCED` so a reset/forgotten list can never inherit a stale chain entry.
+    set_chain_synced(fake_list, 101);
+    invalidate_caches_if_present(fake_list);
+    assert!(!take_chain_synced(fake_list, 101));
+
+    set_chain_synced(fake_list, 102);
+    forget(fake_list);
+    assert!(!take_chain_synced(fake_list, 102));
 }
 
 #[cfg(test)]
