@@ -568,6 +568,21 @@ pub(crate) fn try_begin_present(queue_raw: usize) -> bool {
     }
 }
 
+/// Non-blocking form of [`try_begin_present`] for `ucl-window`'s `WM_TIMER` overlay refresh:
+/// returns `true` iff `queue_raw` is not held and has no actively executing deferred `Present`.
+/// Never blocks on `DONE_CV` (preventing a `ucl-window` <-> `ucl-defer-flush` deadlock when DXGI
+/// `Present` sends synchronous messages to `hwnd`), and does not increment `PRESENT_DROPS`.
+pub(crate) fn try_begin_present_nonblocking(queue_raw: usize) -> bool {
+    if !enabled() || queue_raw == 0 {
+        return true;
+    }
+    let Ok(s) = STATE.try_lock() else {
+        return false;
+    };
+    s.running_presents.get(&queue_raw).copied().unwrap_or(0) == 0
+        && !s.queues.contains_key(&queue_raw)
+}
+
 /// Cancel any still-queued `DeferredOp::Present` entries on `queue_raw` and wait for any running
 /// one to finish, releasing all `IDXGISwapChain3` clones before swap-chain replacement/destruction.
 pub(crate) fn cancel_queued_presents_and_wait(queue_raw: usize) {
@@ -1146,6 +1161,13 @@ fn drain_single_queue(q_raw: usize, queue: &ID3D12CommandQueue) {
     }
 }
 
+fn run_deferred_present<R>(f: impl FnOnce() -> R) -> R {
+    let _in_driver = super::watch::in_driver(super::watch::Call::Present);
+    // Run DXGI `Present` under `own_work` so internal `queue->ExecuteCommandLists` calls made by
+    // `dxgi.dll` take the native fast-path instead of re-entering title submit / write-watch.
+    super::title_textures::own_work(f)
+}
+
 fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp) {
     match op {
         DeferredOp::Wait { fence, value, first_armed_at, .. } => {
@@ -1237,10 +1259,7 @@ fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp)
                 }
             }
             let _present_guard = RunningPresentGuard { q_raw };
-            let res = unsafe {
-                let _in_driver = super::watch::in_driver(super::watch::Call::Present);
-                sc.0.Present(0, DXGI_PRESENT(0)).ok()
-            };
+            let res = unsafe { run_deferred_present(|| sc.0.Present(0, DXGI_PRESENT(0)).ok()) };
             if let Err(e) = res {
                 static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
                 let n = ERR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1846,3 +1865,45 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod present_fastpath_tests {
+    use super::*;
+    use crate::hle::d3d12x::title_textures;
+
+    #[test]
+    fn deferred_present_executes_under_title_textures_own_work() {
+        assert!(!title_textures::is_own_work());
+        let inside = run_deferred_present(title_textures::is_own_work);
+        assert!(inside, "DeferredOp::Present must execute under title_textures::own_work");
+        assert!(!title_textures::is_own_work());
+    }
+
+    #[test]
+    fn try_begin_present_nonblocking_skips_running_present_without_blocking_or_counting_drop() {
+        let _en = test_hooks::ThreadEnableGuard::enable();
+        let sentinel_q = 0xDEAD_BEEF_CAFE_0123usize;
+        assert!(try_begin_present_nonblocking(sentinel_q));
+
+        struct ClearRunning(usize);
+        impl Drop for ClearRunning {
+            fn drop(&mut self) {
+                let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                s.running_presents.remove(&self.0);
+                DONE_CV.notify_all();
+            }
+        }
+
+        let drops_before = PRESENT_DROPS.load(Ordering::Relaxed);
+        {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).running_presents.insert(sentinel_q, 1);
+            let _clear = ClearRunning(sentinel_q);
+            // Must return false immediately without blocking on DONE_CV and without bumping PRESENT_DROPS.
+            let t0 = Instant::now();
+            assert!(!try_begin_present_nonblocking(sentinel_q));
+            assert!(t0.elapsed() < Duration::from_millis(500));
+            assert_eq!(PRESENT_DROPS.load(Ordering::Relaxed), drops_before);
+        }
+        assert!(try_begin_present_nonblocking(sentinel_q));
+    }
+}

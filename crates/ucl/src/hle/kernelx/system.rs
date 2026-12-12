@@ -70,19 +70,28 @@ const SLEEP_HELD_POLL_MS: u32 = 5;
 pub(super) const SLEEP_HOLD_MIN_MS: u32 = 100;
 
 /// Sleep(ms): `ms` of the title's time. The time UCL holds one of the title's threads in a bind
-/// for a pipeline still being built (`pso_async::title_held`) is not the title's: a console
-/// title never waits there. A retail title's own stall check – a thread that ticks once a second
-/// with Sleep and ends the process after 30 ticks without a sign of its main thread – ended it
-/// while the driver built the pipelines of its world (#505, #232). Only a sleep of
+/// for a pipeline still being built (`pso_async::title_held`) or during a bounded UCL maintenance
+/// stall (`present::ucl_stall_held`: active VRAM/OS-trim reclaim or an in-flight `Present`
+/// stalled `>= 1 s`, capped at 120 s) is not the title's: a console title never waits there. A
+/// retail title's own stall check – a thread that ticks once a second with Sleep and ends the
+/// process after 30 ticks without a sign of its main thread – ended it while the driver built
+/// pipelines (#505, #232) or during severe OS-trim / paging stalls. Only a sleep of
 /// `SLEEP_HOLD_MIN_MS` or more is taken so: a thread that polls with short sleeps (streaming,
-/// sound) goes on while a bind waits. `UCL_SLEEP_HOLD=<ms>` sets that length, `0`: the PC's
-/// Sleep as it is.
+/// sound) goes on while a bind or stall waits. `UCL_SLEEP_HOLD=<ms>` sets that length, `0`: the
+/// PC's Sleep as it is.
 pub unsafe extern "system" fn Sleep(ms: u32) {
     static MIN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let Some(min) = *MIN.get_or_init(|| sleep_hold_min(std::env::var("UCL_SLEEP_HOLD").ok().as_deref())) else {
         return thr::Sleep(ms);
     };
-    title_sleep(ms, min, |ms| thr::Sleep(ms), crate::hle::d3d12x::pso_async::title_held)
+    title_sleep_with_stall_cap(
+        ms,
+        min,
+        |ms| thr::Sleep(ms),
+        crate::hle::d3d12x::pso_async::title_held,
+        crate::hle::d3d12x::present::ucl_stall_held,
+        std::time::Duration::from_millis(crate::hle::d3d12x::present::STALL_HOLD_MAX_MS),
+    )
 }
 
 /// `UCL_SLEEP_HOLD`: the shortest sleep whose held time is not counted (`None`: no sleep).
@@ -96,14 +105,38 @@ pub(super) fn sleep_hold_min(v: Option<&str>) -> Option<u32> {
 
 /// `ms` of time in which the title was not `held`, slept through `sleep` (a yield, an endless
 /// sleep and one shorter than `min` as they are).
+#[cfg(test)]
 pub(super) fn title_sleep(ms: u32, min: u32, sleep: impl Fn(u32), held: impl Fn() -> bool) {
+    title_sleep_with_stall_cap(ms, min, sleep, held, || false, std::time::Duration::ZERO)
+}
+
+/// `ms` of title time slept through `sleep`, pausing while `pso_held()` is true (unbounded,
+/// preserving long cold shader/pipeline builds) or while `stall_held()` is true (strictly bounded
+/// by `stall_cap` per sleep call so a livelocked stall producer can never hang `Sleep` forever).
+pub(super) fn title_sleep_with_stall_cap(
+    ms: u32,
+    min: u32,
+    sleep: impl Fn(u32),
+    pso_held: impl Fn() -> bool,
+    stall_held: impl Fn() -> bool,
+    stall_cap: std::time::Duration,
+) {
     if ms == 0 || ms == thr::INFINITE || ms < min {
         return sleep(ms);
     }
     let mut left = std::time::Duration::from_millis(ms as u64);
+    let mut stall_paused = std::time::Duration::ZERO;
     while !left.is_zero() {
-        if held() {
+        if pso_held() {
             sleep(SLEEP_HELD_POLL_MS);
+            continue;
+        }
+        if stall_paused < stall_cap && stall_held() {
+            let t = std::time::Instant::now();
+            sleep(SLEEP_HELD_POLL_MS);
+            // Count at least SLEEP_HELD_POLL_MS per poll so non-sleeping test fakes advance the cap.
+            let dt = t.elapsed().max(std::time::Duration::from_millis(SLEEP_HELD_POLL_MS as u64));
+            stall_paused = stall_paused.saturating_add(dt);
             continue;
         }
         let t = std::time::Instant::now();
@@ -685,4 +718,136 @@ pub unsafe extern "system" fn DisableThreadLibraryCalls(h: usize) -> BOOL {
         return 1;
     }
     ll::DisableThreadLibraryCalls(h as _)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    fn real_sleep(ms: u32) {
+        std::thread::sleep(Duration::from_millis(ms as u64));
+    }
+
+    #[test]
+    fn title_sleep_pauses_during_raii_stall_hold_and_resumes_immediately_on_drop() {
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            let guard = crate::hle::d3d12x::present::stall_hold();
+            assert!(crate::hle::d3d12x::present::ucl_stall_held());
+            s.spawn(move || {
+                real_sleep(200);
+                drop(guard);
+            });
+            title_sleep_with_stall_cap(
+                60,
+                60,
+                real_sleep,
+                || false,
+                crate::hle::d3d12x::present::ucl_stall_held,
+                Duration::from_secs(10),
+            );
+        });
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(245),
+            "returned after {took:?}: active stall_hold time was counted toward title sleep"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "returned after {took:?}: sleep did not resume promptly after StallHoldGuard dropped"
+        );
+        assert!(!crate::hle::d3d12x::present::ucl_stall_held());
+    }
+
+    #[test]
+    fn title_sleep_respects_stall_cap_so_infinite_stall_cannot_hang_forever() {
+        let start = Instant::now();
+        title_sleep_with_stall_cap(
+            40,
+            40,
+            real_sleep,
+            || false,
+            || true,
+            Duration::from_millis(100),
+        );
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(130),
+            "returned after {took:?}: expected ~100 ms capped stall hold + 40 ms sleep"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "returned after {took:?}: stall cap failed to release sleep"
+        );
+
+        // Deterministic cap-bound check: once `stall_paused >= stall_cap`, `stall_held()` is
+        // short-circuited and never polled again; at 5 ms minimum per poll, a 25 ms cap allows
+        // at most 5 stall polls before normal sleep countdown runs to completion.
+        let stall_checks = std::cell::Cell::new(0usize);
+        let in_stall_poll = std::cell::Cell::new(false);
+        title_sleep_with_stall_cap(
+            20,
+            20,
+            |ms| {
+                if in_stall_poll.replace(false) {
+                    assert_eq!(ms, SLEEP_HELD_POLL_MS);
+                } else {
+                    real_sleep(ms);
+                }
+            },
+            || false,
+            || {
+                stall_checks.set(stall_checks.get() + 1);
+                in_stall_poll.set(true);
+                true
+            },
+            Duration::from_millis(25),
+        );
+        assert!(
+            (1..=5).contains(&stall_checks.get()),
+            "expected 1..=5 capped stall polls for 25 ms cap, got {}",
+            stall_checks.get()
+        );
+    }
+
+    #[test]
+    fn pso_hold_does_not_consume_non_pso_stall_cap() {
+        let pso = AtomicBool::new(true);
+        let stall = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                real_sleep(100);
+                stall.store(true, Ordering::Release);
+                pso.store(false, Ordering::Release);
+                real_sleep(100);
+                stall.store(false, Ordering::Release);
+            });
+            title_sleep_with_stall_cap(
+                50,
+                50,
+                real_sleep,
+                || pso.load(Ordering::Acquire),
+                || stall.load(Ordering::Acquire),
+                Duration::from_millis(150),
+            );
+        });
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(235),
+            "returned after {took:?}: expected 100 ms PSO hold + 100 ms stall hold + 50 ms sleep"
+        );
+    }
+
+    #[test]
+    fn short_zero_and_infinite_sleeps_bypass_stall_hold() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let record = |ms: u32| calls.borrow_mut().push(ms);
+        title_sleep_with_stall_cap(0, SLEEP_HOLD_MIN_MS, record, || true, || true, Duration::from_secs(120));
+        title_sleep_with_stall_cap(thr::INFINITE, SLEEP_HOLD_MIN_MS, record, || true, || true, Duration::from_secs(120));
+        title_sleep_with_stall_cap(SLEEP_HOLD_MIN_MS - 1, SLEEP_HOLD_MIN_MS, record, || false, || true, Duration::from_secs(120));
+        assert_eq!(*calls.borrow(), [0, thr::INFINITE, SLEEP_HOLD_MIN_MS - 1]);
+    }
 }
