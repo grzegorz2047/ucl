@@ -1713,3 +1713,55 @@ fn release_pipeline_now_clears_live_pso_for_unadopted_but_not_adopted_non_final(
         "adopted final Release must clear LIVE_NATIVE_PSOS through pso_release"
     );
 }
+
+/// `release_wait_cap` and `Late::flush_bounded` honor `hard_deadline` and `until` even when
+/// another thread is standing inside an active `listed` release (`STANDS = 100 ms`), so
+/// latency-capped `local-only` VRAM pressure reclaim cannot bypass its 45 ms cap.
+#[test]
+fn flush_bounded_never_waits_for_stands_past_hard_deadline() {
+    let t0 = Instant::now();
+    let stands = t0 + STANDS;
+    let dl = t0 + Duration::from_millis(20);
+    let zero_until = t0;
+    let short_until = t0 + Duration::from_millis(5);
+    let long_until = t0 + Duration::from_millis(50);
+
+    // With a hard deadline: never extend to `stands` (100 ms) or past `dl` / `until`.
+    assert_eq!(release_wait_cap(stands, Some(zero_until), Some(dl)), zero_until);
+    assert_eq!(release_wait_cap(stands, Some(short_until), Some(dl)), short_until);
+    assert_eq!(release_wait_cap(stands, Some(long_until), Some(dl)), dl);
+    assert_eq!(release_wait_cap(stands, None, Some(dl)), dl);
+
+    // Without a hard deadline (normal OOM/drain): preserve existing `STANDS` semantics.
+    assert_eq!(release_wait_cap(stands, Some(short_until), None), stands);
+    assert_eq!(release_wait_cap(stands, Some(t0 + 2 * STANDS), None), t0 + 2 * STANDS);
+    assert_eq!(release_wait_cap(stands, None, None), stands);
+
+    // End-to-end: while another thread stands inside a listed release, a zero-wait bounded flush
+    // under a 15 ms hard deadline returns immediately (< STANDS/2) without bypassing `second`.
+    let late = Late::default();
+    let (go, block_first) = std::sync::mpsc::channel();
+    let (first, second) = (Slow::new(Some(block_first)), Slow::new(None));
+    late.push(Dead::resource(first.at()));
+    late.push(Dead::resource(second.at()));
+    std::thread::scope(|s| {
+        s.spawn(|| unsafe { late.drain(Vec::new, true) });
+        while !first.entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let start = Instant::now();
+        let hard_dl = start + Duration::from_millis(15);
+        unsafe { late.flush_bounded(Vec::new, start, hard_dl) };
+        let elapsed = start.elapsed();
+        let bypassed = second.released().is_some();
+        go.send(()).unwrap();
+        assert!(
+            elapsed < STANDS / 2,
+            "flush_bounded(0ms, +15ms) must not stall for STANDS (100 ms); took {elapsed:?}"
+        );
+        assert!(!bypassed, "second must stay ordered behind the standing first release");
+    });
+    assert!(first.released().is_some());
+    assert!(second.released().is_some());
+    assert!(late.held.lock().unwrap().is_empty());
+}

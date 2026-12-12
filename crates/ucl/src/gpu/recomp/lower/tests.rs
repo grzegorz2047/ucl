@@ -2712,6 +2712,23 @@ fn guard_coalescing_breaks_at_scalar_compare_and_cross_lane_ops() {
     let sum = lane_masks::analyze(&cs, false).unwrap();
     let guarded: HashSet<u64> = sum.guarded.iter().copied().collect();
     assert_eq!(coalesced_runs(&cs, &sum.blocks[0].insts, &guarded), vec![2..4, 5..7, 8..10]);
+
+    // `S_WAITCNT_VSCNT null, 0` stays a no-op when `coherent_vscnt_sync` is false, but breaks a
+    // guarded run when `coherent_vscnt_sync` is true so it bridges to `barrier(UAV_FENCE_GLOBAL)`.
+    let vscnt = decode(&[
+        ("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)]),
+        ("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 106)]),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 129), ("VSRC1", 0)]),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 1)]),
+        ("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 129), ("VSRC1", 2)]),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 130), ("VSRC1", 3)]),
+        ENDPGM,
+    ]);
+    let vsum = lane_masks::analyze(&vscnt, false).unwrap();
+    let vguarded: HashSet<u64> = vsum.guarded.iter().copied().collect();
+    assert_eq!(coalesced_runs_with(&vscnt, &vsum.blocks[0].insts, &vguarded, false), vec![2..7]);
+    assert_eq!(coalesced_runs_with(&vscnt, &vsum.blocks[0].insts, &vguarded, true), vec![2..4, 5..7]);
 }
 
 #[test]

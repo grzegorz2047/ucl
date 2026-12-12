@@ -1055,6 +1055,25 @@ pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) 
     let _ = reclaim_under_pressure_scoped_with_need(dev, dev_key, ReclaimScope::ALL, u64::MAX);
 }
 
+/// Drain late releases while strictly honoring `total_deadline` when present (avoiding
+/// `late_release::STANDS` 100 ms waits on latency-capped `local-only` reclaim paths).
+#[inline]
+unsafe fn flush_late_release_with_cap(
+    step_budget: std::time::Duration,
+    total_deadline: Option<std::time::Instant>,
+) {
+    match total_deadline {
+        Some(dl) => {
+            let now = std::time::Instant::now();
+            if now < dl {
+                let wait = bounded_step_wait(step_budget, Some(dl), now);
+                super::super::late_release::flush_wait_bounded(wait, dl);
+            }
+        }
+        None => super::super::late_release::flush_wait(step_budget),
+    }
+}
+
 /// Segment-scoped synchronous VRAM reclaim path.
 ///
 /// On local-only pressure (`!scope.non_local && !scope.host_ram`), reclaims local-VRAM pools,
@@ -1150,12 +1169,8 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_need(
     };
     let mip_trim_bytes = mip_trim_tiles.saturating_mul(PAGE as u64);
 
-    // 1. Drain completed late releases (non-blocking reap on local-only; brief wait on full OOM).
-    super::super::late_release::flush_wait(bounded_step_wait(
-        budgets.pre_late_release,
-        total_deadline,
-        std::time::Instant::now(),
-    ));
+    // 1. Drain completed late releases (hard-deadline bounded reap on local-only; brief wait on full OOM).
+    flush_late_release_with_cap(budgets.pre_late_release, total_deadline);
 
     let mut detached_bytes = 0u64;
     let (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached) = if scope.local {
@@ -1256,11 +1271,7 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_need(
                 .retire_wait
                 .map(|w| bounded_step_wait(w, total_deadline, std::time::Instant::now())),
         );
-        super::super::late_release::flush_wait(bounded_step_wait(
-            budgets.post_late_release,
-            total_deadline,
-            std::time::Instant::now(),
-        ));
+        flush_late_release_with_cap(budgets.post_late_release, total_deadline);
         (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached)
     } else {
         (std::time::Instant::now(), false, false, true, 0, 0)
@@ -1291,8 +1302,8 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_need(
         );
         view_at_swept = view_at_swept.saturating_add(swept);
         view_at_bytes = view_at_bytes.saturating_add(bytes);
-        if swept > 0 {
-            super::super::late_release::flush_wait(std::time::Duration::ZERO);
+        if swept > 0 && total_deadline.is_none_or(|dl| std::time::Instant::now() < dl) {
+            flush_late_release_with_cap(std::time::Duration::ZERO, total_deadline);
         }
     }
 

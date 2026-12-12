@@ -243,6 +243,9 @@ impl<I: Ir> Lower<'_, I> {
                 let v = self.ir.icmp(p, a, c);
                 self.write_scc(b, v);
             }
+            "S_WAITCNT_VSCNT" if is_coherent_vscnt0(d, self.coherent_vscnt_sync) => {
+                return Err("unsupported S_WAITCNT_VSCNT".into());
+            }
             "S_NOP" | "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT" | "S_WAITCNT_LGKMCNT" | "S_WAITCNT_EXPCNT" | "S_INST_PREFETCH" | "S_CLAUSE" => {}
             "S_SETREG_IMM32_B32" | "S_SETREG_B32" => {
                 let s = fv("SIMM16").unwrap_or(0);

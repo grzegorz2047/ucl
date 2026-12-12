@@ -52,12 +52,21 @@ fn writes_scalar_or_scc(d: &Decoded) -> bool {
             .any(|o| o.output && matches!(o.ty, "OPR_VCC" | "OPR_EXEC" | "OPR_SDST_EXEC" | "OPR_SDST_M0" | "OPR_SSRC_SPECIAL_SCC"))
 }
 
+/// True when `S_WAITCNT_VSCNT null, 0` must emit a global UAV barrier under
+/// `UCL_COHERENT_IMAGES=1`/`all`/`sync` rather than being treated as a pure no-op.
+pub(super) fn is_coherent_vscnt0(d: &Decoded, coherent_vscnt_sync: bool) -> bool {
+    coherent_vscnt_sync
+        && d.inst.name == "S_WAITCNT_VSCNT"
+        && (rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(1) & 0x3F) == 0
+}
+
 /// Pure no-ops in this lowering: allowed inside a coalesced run without breaking it.
-fn is_run_noop(d: &Decoded) -> bool {
-    matches!(
-        d.inst.name,
-        "V_NOP" | "S_NOP" | "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT" | "S_WAITCNT_LGKMCNT" | "S_WAITCNT_EXPCNT" | "S_INST_PREFETCH" | "S_CLAUSE"
-    )
+fn is_run_noop(d: &Decoded, coherent_vscnt_sync: bool) -> bool {
+    !is_coherent_vscnt0(d, coherent_vscnt_sync)
+        && matches!(
+            d.inst.name,
+            "V_NOP" | "S_NOP" | "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT" | "S_WAITCNT_LGKMCNT" | "S_WAITCNT_EXPCNT" | "S_INST_PREFETCH" | "S_CLAUSE"
+        )
 }
 
 /// Guarded instructions with side effects that inactive lanes must not execute even alone.
@@ -71,8 +80,12 @@ pub(super) fn must_branch(d: &Decoded) -> bool {
         || n == "EXP"
 }
 
-fn can_coalesce(d: &Decoded, guarded: &HashSet<u64>) -> bool {
-    guarded.contains(&d.pc) && !is_cross_lane(d) && !whole_quad(d.inst.name) && !writes_scalar_or_scc(d)
+fn can_coalesce(d: &Decoded, guarded: &HashSet<u64>, coherent_vscnt_sync: bool) -> bool {
+    guarded.contains(&d.pc)
+        && !is_coherent_vscnt0(d, coherent_vscnt_sync)
+        && !is_cross_lane(d)
+        && !whole_quad(d.inst.name)
+        && !writes_scalar_or_scc(d)
 }
 
 /// Exclusive end of a block's non-terminator instructions.
@@ -91,7 +104,17 @@ pub(super) fn block_body_end(insts: &[Decoded], range: &std::ops::Range<usize>) 
 /// Straight-line runs of guarded instructions in one console block that benefit from a single
 /// per-lane EXEC branch instead of per-write `select`s (or per-store branches): any run with
 /// a `must_branch` instruction or at least two guarded instructions.
+#[cfg(test)]
 pub(super) fn coalesced_runs(insts: &[Decoded], range: &std::ops::Range<usize>, guarded: &HashSet<u64>) -> Vec<std::ops::Range<usize>> {
+    coalesced_runs_with(insts, range, guarded, false)
+}
+
+pub(super) fn coalesced_runs_with(
+    insts: &[Decoded],
+    range: &std::ops::Range<usize>,
+    guarded: &HashSet<u64>,
+    coherent_vscnt_sync: bool,
+) -> Vec<std::ops::Range<usize>> {
     let end = block_body_end(insts, range);
     let mut runs = Vec::new();
     let mut start: Option<usize> = None;
@@ -109,10 +132,10 @@ pub(super) fn coalesced_runs(insts: &[Decoded], range: &std::ops::Range<usize>, 
     };
     for i in range.start..end {
         let d = &insts[i];
-        if is_run_noop(d) {
+        if is_run_noop(d, coherent_vscnt_sync) {
             continue;
         }
-        if can_coalesce(d, guarded) {
+        if can_coalesce(d, guarded, coherent_vscnt_sync) {
             if start.is_none() {
                 start = Some(i);
             }
@@ -131,7 +154,12 @@ pub(super) fn coalesced_runs(insts: &[Decoded], range: &std::ops::Range<usize>, 
 /// EXEC-guarded vector run. Thread the wave test directly to the lane test:
 /// an inactive lane can go straight to the join. No scalar state, cross-lane
 /// operation, or other path into the arm can observe that shortcut.
-pub(super) fn exec_triangles(insts: &[Decoded], sum: &Summary, guarded: &HashSet<u64>) -> (Vec<bool>, Vec<bool>) {
+pub(super) fn exec_triangles(
+    insts: &[Decoded],
+    sum: &Summary,
+    guarded: &HashSet<u64>,
+    coherent_vscnt_sync: bool,
+) -> (Vec<bool>, Vec<bool>) {
     let mut branches = vec![false; sum.blocks.len()];
     let mut arms = branches.clone();
     for &b in &sum.order {
@@ -148,7 +176,9 @@ pub(super) fn exec_triangles(insts: &[Decoded], sum: &Summary, guarded: &HashSet
         }
         let end = block_body_end(insts, &arm.insts);
         let contents = &insts[arm.insts.start..end];
-        if !contents.is_empty() && contents.iter().all(|d| is_run_noop(d) || can_coalesce(d, guarded)) {
+        if !contents.is_empty()
+            && contents.iter().all(|d| is_run_noop(d, coherent_vscnt_sync) || can_coalesce(d, guarded, coherent_vscnt_sync))
+        {
             branches[b] = true;
             arms[body] = true;
         }
