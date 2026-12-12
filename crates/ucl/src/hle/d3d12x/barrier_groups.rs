@@ -905,6 +905,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                         // COMMON -> SHADER_RESOURCE) does not carry the UNORDERED_ACCESS state bit
                         // and cannot guarantee a UAV cache flush; fail closed to global UAV(NULL).
                         need_global_uav = true;
+                        global_accum.mark_fail_closed();
                     }
                     let touches_uav_or_common = layout_is_uav(raw_lb)
                         || layout_is_uav(la)
@@ -952,7 +953,6 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             }
         }
     }
-    let enhanced_global = global_accum.finish(direct);
     if textures.is_empty() {
         return BarrierPlan {
             transitions: SmallBuf::new(),
@@ -962,7 +962,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             has_undefined_or_uav_texture: false,
             tex_only_no_uav: false,
             has_texture_uav_transition: false,
-            enhanced_global,
+            enhanced_global: global_accum.finish(direct),
         };
     }
     let mut asked: SmallBuf<(usize, Asked), INLINE_PLAN_ITEMS> = SmallBuf::new();
@@ -1065,7 +1065,9 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     });
     if had_unemitted_undefined_or_uav {
         need_global_uav = true;
+        global_accum.mark_fail_closed();
     }
+    let enhanced_global = global_accum.finish(direct);
     let read = COUNTS[0].fetch_add(textures.len() as u64, Ordering::Relaxed) + textures.len() as u64;
     let made = COUNTS[1].fetch_add(out.len() as u64, Ordering::Relaxed) + out.len() as u64;
     if (read - textures.len() as u64).leading_zeros() != read.leading_zeros() && read >= 1024 {
