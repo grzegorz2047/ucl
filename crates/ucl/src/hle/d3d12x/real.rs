@@ -555,8 +555,8 @@ struct Class {
     orig_in_module: bool,
     /// Loaded module base (`HMODULE`) of `*orig` (slot 0), or `0` if slot 0 is outside loaded modules.
     slot0_module: usize,
-    /// Contiguous `[base, end)` PE image span for `slot0_module`, or `(0, 0)` to fall back to `module_of`.
-    slot0_span: (usize, usize),
+    /// Contiguous `[base, end)` PE image span for `slot0_module`, or `None` to fall back to `module_of`.
+    slot0_span: Option<(usize, usize)>,
     /// True when the original scan walked all `0..scanned` slots inside `slot0_module` and stopped at
     /// a non-`slot0_module` boundary word at `orig[scanned]` (below `public + MAX_SCAN`).
     scan_at_boundary: bool,
@@ -577,7 +577,7 @@ impl Class {
             orig,
             orig_in_module: false,
             slot0_module: 0,
-            slot0_span: (0, 0),
+            slot0_span: None,
             scan_at_boundary: false,
             orig_slots: &[],
             kind,
@@ -1112,64 +1112,85 @@ pub(super) fn module_of(addr: usize) -> usize {
     h as usize
 }
 
-/// Contiguous `[base, base + SizeOfImage)` range of a loaded PE64 module (`HMODULE`), or `(0, 0)`
-/// when `base` is null or its PE64 headers cannot be validated.
-unsafe fn module_span(base: usize) -> (usize, usize) {
+/// Contiguous `[base, base + SizeOfImage)` range of a loaded PE64 module (`HMODULE`), or `None`
+/// when `base` is null, overflows, or its PE64 headers cannot be validated.
+unsafe fn module_span(base: usize) -> Option<(usize, usize)> {
     if base == 0 || !crate::gpu::shader::readable(base, 0x40) {
-        return (0, 0);
+        return None;
     }
-    if *(base as *const u16) != 0x5A4D {
-        return (0, 0);
+    if std::ptr::read_unaligned(base as *const u16) != 0x5A4D {
+        return None;
     }
-    let lfanew = *((base + 0x3C) as *const u32) as usize;
-    let Some(nt) = base.checked_add(lfanew) else {
-        return (0, 0);
-    };
-    if lfanew > 0x1000 || !crate::gpu::shader::readable(nt, 0x54) {
-        return (0, 0);
+    let lfanew = std::ptr::read_unaligned((base + 0x3C) as *const u32) as usize;
+    if !(0x40..0x10000).contains(&lfanew) {
+        return None;
     }
-    if *(nt as *const u32) != 0x0000_4550 || *((nt + 0x18) as *const u16) != 0x020B {
-        return (0, 0);
+    let nt = base.checked_add(lfanew)?;
+    if !crate::gpu::shader::readable(nt, 0x54) {
+        return None;
     }
-    let size = *((nt + 0x50) as *const u32) as usize;
-    if size == 0 {
-        return (0, 0);
+    if std::ptr::read_unaligned(nt as *const u32) != 0x0000_4550
+        || std::ptr::read_unaligned((nt + 0x18) as *const u16) != 0x020B
+    {
+        return None;
     }
-    (base, base.saturating_add(size))
+    let size = std::ptr::read_unaligned((nt + 0x50) as *const u32) as usize;
+    if !(0x1000..=0x8000_0000).contains(&size) {
+        return None;
+    }
+    let end = base.checked_add(size)?;
+    Some((base, end))
 }
 
 #[inline]
-fn in_slot0_module(addr: usize, slot0_module: usize, slot0_span: (usize, usize)) -> bool {
+fn in_slot0_module(addr: usize, slot0_module: usize, slot0_span: Option<(usize, usize)>) -> bool {
     if slot0_module == 0 {
         return false;
     }
     let raw = super::gpu_history::runtimes_own(addr);
-    if slot0_span.0 != 0 {
-        raw >= slot0_span.0 && raw < slot0_span.1
+    if let Some((base, end)) = slot0_span {
+        raw >= base && raw < end
     } else {
         module_of(raw) == slot0_module
     }
 }
 
-/// Return true if canonical class `c` matches incoming native vtable `orig` for `kind`.
-unsafe fn class_matches_orig(c: &Class, orig: usize, kind: Kind) -> bool {
+/// Return true if canonical class `c` matches incoming native vtable `orig` for `(kind, iface)`.
+unsafe fn class_matches_orig(c: &Class, orig: usize, kind: Kind, iface: &'static Iface) -> bool {
     if c.kind != kind {
         return false;
     }
     if c.orig_in_module && c.orig == orig {
         return true;
     }
-    if c.orig_slots.is_empty() {
+    if !std::ptr::eq(c.iface, iface) || c.orig_slots.is_empty() {
+        return false;
+    }
+    let word = std::mem::size_of::<usize>();
+    let Some(bytes) = c.orig_slots.len().checked_mul(word) else {
+        return false;
+    };
+    if !crate::gpu::shader::readable(orig, bytes) {
         return false;
     }
     let ot = orig as *const usize;
     for (i, &expected) in c.orig_slots.iter().enumerate() {
-        if *ot.add(i) != expected {
+        if std::ptr::read_unaligned(ot.add(i)) != expected {
             return false;
         }
     }
-    if c.scan_at_boundary && in_slot0_module(*ot.add(c.scanned), c.slot0_module, c.slot0_span) {
-        return false;
+    if c.scan_at_boundary {
+        if let Some(boundary_addr) = orig.checked_add(bytes) {
+            if crate::gpu::shader::readable(boundary_addr, word)
+                && in_slot0_module(
+                    std::ptr::read_unaligned(boundary_addr as *const usize),
+                    c.slot0_module,
+                    c.slot0_span,
+                )
+            {
+                return false;
+            }
+        }
     }
     true
 }
@@ -1372,30 +1393,46 @@ pub(super) unsafe fn interface_of(obj: *mut c_void, kind: Kind) -> &'static Ifac
 }
 
 unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
+    // Fast path for static PE-backed vtables: exact `(orig, kind)` match without COM calls.
     {
         let classes = CLASSES.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = classes.iter().find(|c| class_matches_orig(c, orig, kind)) {
+        if let Some(c) = classes.iter().find(|c| c.kind == kind && c.orig_in_module && c.orig == orig) {
+            return c.ext;
+        }
+    }
+    // Content-dedup path: resolve `iface` once so `this`-inspecting `QueryInterface` objects
+    // sharing identical slot addresses can never alias different derived interfaces.
+    let iface = interface_of(obj, kind);
+    {
+        let classes = CLASSES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = classes.iter().find(|c| class_matches_orig(c, orig, kind, iface)) {
             return c.ext;
         }
     }
     let ot = orig as *const usize;
-    let iface = interface_of(obj, kind);
     let public = iface.methods.len();
-    let raw0 = super::gpu_history::runtimes_own(*ot);
+    let word = std::mem::size_of::<usize>();
+    let raw0 = super::gpu_history::runtimes_own(std::ptr::read_unaligned(ot));
     let m0 = module_of(raw0);
-    let mut slot0_span = module_span(m0);
-    if slot0_span.0 != 0 && !(raw0 >= slot0_span.0 && raw0 < slot0_span.1) {
-        slot0_span = (0, 0);
-    }
+    let slot0_span = module_span(m0).filter(|&(base, end)| raw0 >= base && raw0 < end);
     let mut raw_scanned = 0;
     if m0 != 0 {
-        while raw_scanned < public + MAX_SCAN && in_slot0_module(*ot.add(raw_scanned), m0, slot0_span) {
+        while raw_scanned < public + MAX_SCAN {
+            let Some(slot_addr) = orig.checked_add(raw_scanned * word) else {
+                break;
+            };
+            if !crate::gpu::shader::readable(slot_addr, word) {
+                break;
+            }
+            if !in_slot0_module(std::ptr::read_unaligned(slot_addr as *const usize), m0, slot0_span) {
+                break;
+            }
             raw_scanned += 1;
         }
     }
     let scanned = raw_scanned.max(public);
     let scan_at_boundary = m0 != 0 && raw_scanned == scanned && scanned < public + MAX_SCAN;
-    let orig_slots_vec: Vec<usize> = (0..scanned).map(|i| *ot.add(i)).collect();
+    let orig_slots_vec: Vec<usize> = (0..scanned).map(|i| std::ptr::read_unaligned(ot.add(i))).collect();
 
     let _build = CLASS_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     {
@@ -5271,6 +5308,241 @@ mod tests {
                 "expected canonical CommandList classes <= 12, got {cl_classes}"
             );
         }
+    }
+
+    #[test]
+    fn class_matches_orig_guards_page_boundary_and_distinguishes_iface() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_NOACCESS, PAGE_READWRITE,
+        };
+
+        struct GuardedPages(*mut c_void);
+        impl Drop for GuardedPages {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+                }
+            }
+        }
+
+        unsafe extern "system" fn qi_page(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            let want = pc_iid(Kind::CommandList);
+            if !riid.is_null() && guid_eq(&*riid, &want) {
+                *ppv = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        unsafe extern "system" fn ref_page(_this: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn noop_page(_this: *mut c_void) {}
+        unsafe extern "system" fn internal_page(_this: *mut c_void) -> u64 { 0x55AA }
+
+        let iface0 = layout::find("ID3D12GraphicsCommandList").expect("CL0 layout");
+        let iface1 = layout::find("ID3D12GraphicsCommandList1").expect("CL1 layout");
+        let public0 = iface0.methods.len();
+        let word = std::mem::size_of::<usize>();
+
+        // Reserve 2 pages and mark page 2 PAGE_NOACCESS so reading past page 1 would AV if unguarded.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!base.is_null(), "VirtualAlloc for page-bounded vtable test failed");
+        let _pages = GuardedPages(base);
+        let mut old_prot = 0u32;
+        let ok = unsafe {
+            VirtualProtect(
+                (base as *const u8).add(0x1000) as *const c_void,
+                0x1000,
+                PAGE_NOACCESS,
+                &mut old_prot,
+            )
+        };
+        assert_ne!(ok, 0, "VirtualProtect(PAGE_NOACCESS) failed");
+
+        // Place a 60-slot vtable right at the end of page 1 so slot 60 sits on PAGE_NOACCESS.
+        let vtbl_bytes = public0 * word;
+        assert!(vtbl_bytes < 0x1000);
+        let page_end_vtbl = (base as usize) + 0x1000 - vtbl_bytes;
+        let mut base_slots = vec![noop_page as usize; public0];
+        base_slots[0] = qi_page as usize;
+        base_slots[1] = ref_page as usize;
+        base_slots[2] = ref_page as usize;
+        unsafe {
+            std::ptr::copy_nonoverlapping(base_slots.as_ptr(), page_end_vtbl as *mut usize, public0);
+        }
+
+        // First register a LONGER (public0 + 4) class whose prefix matches `base_slots`.
+        let mut longer_vtbl = base_slots.clone();
+        longer_vtbl.extend_from_slice(&[internal_page as usize; 4]);
+        longer_vtbl.push(0);
+        let mut obj_longer = longer_vtbl.as_ptr() as usize;
+        let p_longer = &mut obj_longer as *mut usize as *mut c_void;
+        unsafe { adopt(p_longer, Kind::CommandList) };
+        let ext_longer = obj_longer;
+
+        // Adopt the page-bounded 60-slot vtable: `class_matches_orig` against `ext_longer` must
+        // fail closed via `shader::readable` without touching PAGE_NOACCESS, and `class_for`'s
+        // scan loop must also stop cleanly at PAGE_NOACCESS.
+        let mut obj_page1 = page_end_vtbl;
+        let p_page1 = &mut obj_page1 as *mut usize as *mut c_void;
+        unsafe { adopt(p_page1, Kind::CommandList) };
+        let ext_page = obj_page1;
+        assert_ne!(ext_page, ext_longer, "shorter page-bounded vtable must not match longer class");
+
+        // Adopting a second object pointing at the page-bounded vtable must match `ext_page`
+        // (boundary slot at PAGE_NOACCESS is unreadable -> treated as end-of-vtable).
+        let mut obj_page2 = page_end_vtbl;
+        let p_page2 = &mut obj_page2 as *mut usize as *mut c_void;
+        unsafe { adopt(p_page2, Kind::CommandList) };
+        assert_eq!(obj_page2, ext_page, "second page-bounded vtable must deduplicate to ext_page");
+
+        // A readable 61-slot vtable (with slot 60 inside the test module) must NOT match `ext_page`
+        // because `scan_at_boundary` sees the extra module slot.
+        let mut vtbl_61 = base_slots.clone();
+        vtbl_61.push(internal_page as usize);
+        vtbl_61.push(0);
+        let mut obj_61 = vtbl_61.as_ptr() as usize;
+        let p_61 = &mut obj_61 as *mut usize as *mut c_void;
+        unsafe { adopt(p_61, Kind::CommandList) };
+        let ext_61 = obj_61;
+        assert_ne!(ext_61, ext_page, "longer 61-slot vtable must not match 60-slot boundary class");
+        assert_ne!(ext_61, ext_longer);
+
+        // `this`-inspecting QueryInterface: two objects with identical heap vtable contents
+        // exposing different derived interfaces (`CL` vs `CL1`) must NOT alias.
+        #[repr(C)]
+        struct VersionedObj {
+            vtbl: usize,
+            allow_v1: bool,
+        }
+        unsafe extern "system" fn qi_versioned(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = &*(this as *const VersionedObj);
+            let iid0 = layout::parse_guid(layout::find("ID3D12GraphicsCommandList").unwrap().iid);
+            let iid1 = layout::parse_guid(layout::find("ID3D12GraphicsCommandList1").unwrap().iid);
+            if !riid.is_null() && (guid_eq(&*riid, &iid0) || (obj.allow_v1 && guid_eq(&*riid, &iid1))) {
+                *ppv = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        let mut shared_v1_slots = vec![noop_page as usize; iface1.methods.len() + 1];
+        shared_v1_slots[0] = qi_versioned as usize;
+        shared_v1_slots[1] = ref_page as usize;
+        shared_v1_slots[2] = ref_page as usize;
+        shared_v1_slots[iface1.methods.len()] = 0;
+        let vtbl_copy_a = shared_v1_slots.clone();
+        let vtbl_copy_b = shared_v1_slots.clone();
+        let vtbl_copy_c = shared_v1_slots;
+
+        let mut obj_v0 = VersionedObj { vtbl: vtbl_copy_a.as_ptr() as usize, allow_v1: false };
+        let mut obj_v1 = VersionedObj { vtbl: vtbl_copy_b.as_ptr() as usize, allow_v1: true };
+        let mut obj_v1_dup = VersionedObj { vtbl: vtbl_copy_c.as_ptr() as usize, allow_v1: true };
+        let p_v0 = &mut obj_v0 as *mut VersionedObj as *mut c_void;
+        let p_v1 = &mut obj_v1 as *mut VersionedObj as *mut c_void;
+        let p_v1_dup = &mut obj_v1_dup as *mut VersionedObj as *mut c_void;
+
+        unsafe {
+            adopt(p_v0, Kind::CommandList);
+            adopt(p_v1, Kind::CommandList);
+            adopt(p_v1_dup, Kind::CommandList);
+        }
+        let _cleanup = SyntheticClassCleanup(vec![
+            ext_longer,
+            ext_page,
+            ext_61,
+            obj_v0.vtbl,
+            obj_v1.vtbl,
+        ]);
+
+        assert_ne!(
+            obj_v0.vtbl, obj_v1.vtbl,
+            "identical slot contents with different derived interfaces must not alias"
+        );
+        assert_eq!(
+            obj_v1_dup.vtbl, obj_v1.vtbl,
+            "identical slot contents with matching derived interface must deduplicate"
+        );
+        unsafe {
+            assert!(!has_slot(p_v0, "AtomicCopyBufferUINT"));
+            assert!(has_slot(p_v1, "AtomicCopyBufferUINT"));
+        }
+    }
+
+    #[test]
+    fn module_span_validates_live_module_and_rejects_unaligned_invalid_or_overflowing_headers() {
+        unsafe {
+            // Live test executable module must resolve to a valid span covering our code address.
+            let fn_addr = module_span as *const () as usize;
+            let m = module_of(fn_addr);
+            assert_ne!(m, 0);
+            let (base, end) = module_span(m).expect("live PE64 module span");
+            assert_eq!(base, m);
+            assert!(end > base && fn_addr >= base && fn_addr < end);
+            assert_eq!(module_span(0), None);
+
+            // Synthetic PE64 header at a strictly unaligned (odd) base address.
+            let mut buf = vec![0u8; 0x200];
+            let write_pe = |buf: &mut [u8], lfanew: u32, sig: u32, magic: u16, size: u32| -> usize {
+                buf.fill(0);
+                let off = 1usize; // odd address -> unaligned u16/u32 reads
+                buf[off..off + 2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+                buf[off + 0x3C..off + 0x40].copy_from_slice(&lfanew.to_le_bytes());
+                if (lfanew as usize) + 0x54 + off <= buf.len() {
+                    let nt = off + lfanew as usize;
+                    buf[nt..nt + 4].copy_from_slice(&sig.to_le_bytes());
+                    buf[nt + 0x18..nt + 0x1A].copy_from_slice(&magic.to_le_bytes());
+                    buf[nt + 0x50..nt + 0x54].copy_from_slice(&size.to_le_bytes());
+                }
+                buf.as_ptr() as usize + off
+            };
+
+            let b = write_pe(&mut buf, 0x40, 0x0000_4550, 0x020B, 0x4000);
+            assert_eq!(module_span(b), Some((b, b + 0x4000)));
+
+            // Reject lfanew < 0x40 and lfanew >= 0x10000.
+            let b = write_pe(&mut buf, 0x38, 0x0000_4550, 0x020B, 0x4000);
+            assert_eq!(module_span(b), None);
+            let b = write_pe(&mut buf, 0x10000, 0x0000_4550, 0x020B, 0x4000);
+            assert_eq!(module_span(b), None);
+
+            // Reject SizeOfImage < 0x1000 and SizeOfImage > 0x8000_0000.
+            let b = write_pe(&mut buf, 0x40, 0x0000_4550, 0x020B, 0x0800);
+            assert_eq!(module_span(b), None);
+            let b = write_pe(&mut buf, 0x40, 0x0000_4550, 0x020B, 0x8000_1000);
+            assert_eq!(module_span(b), None);
+
+            // Reject bad PE signature and non-PE32+ optional magic.
+            let b = write_pe(&mut buf, 0x40, 0x0000_4551, 0x020B, 0x4000);
+            assert_eq!(module_span(b), None);
+            let b = write_pe(&mut buf, 0x40, 0x0000_4550, 0x010B, 0x4000);
+            assert_eq!(module_span(b), None);
+        }
+    }
+
+    #[test]
+    fn guard_info_keys_by_dll_name_and_ret_without_delimiter_collision() {
+        let a = stubs::guard_info("review_guard_key.dll", "Slot#7", 0);
+        let b = stubs::guard_info("review_guard_key.dll", "Slot#7", 1);
+        let b_upper = stubs::guard_info("REVIEW_GUARD_KEY.DLL", "Slot#7", 1);
+        assert!(!std::ptr::eq(a, b), "distinct ret values must return distinct StubInfo");
+        assert_eq!(a.ret, 0);
+        assert_eq!(b.ret, 1);
+        assert!(std::ptr::eq(b, b_upper), "DLL comparison must remain ASCII case-insensitive");
+
+        let c1 = stubs::guard_info("delim!left", "right", 0);
+        let c2 = stubs::guard_info("delim", "left!right", 0);
+        assert!(!std::ptr::eq(c1, c2), "'!' inside dll or name must not collide");
     }
 }
 

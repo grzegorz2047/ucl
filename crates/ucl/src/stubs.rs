@@ -37,7 +37,7 @@ static ALL: Mutex<Vec<&'static StubInfo>> = Mutex::new(Vec::new());
 static ARENA: Mutex<(usize, usize)> = Mutex::new((0, 0)); // (next, end)
 static ALLOCATED_CODE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static BY_KEY: OnceLock<Mutex<HashMap<String, (usize, &'static StubInfo)>>> = OnceLock::new();
-static GUARD_INFO_BY_KEY: OnceLock<Mutex<HashMap<String, &'static StubInfo>>> = OnceLock::new();
+static GUARD_INFOS: OnceLock<Mutex<HashMap<(String, String, u64), &'static StubInfo>>> = OnceLock::new();
 
 const ARENA_CHUNK: usize = 64 * 1024;
 
@@ -81,12 +81,12 @@ pub fn new_info(dll: &str, name: &str, ret: u64) -> &'static StubInfo {
     info
 }
 
-/// Create (or reuse) a guard `StubInfo` (not backed by a stub thunk) for `dll!name`.
+/// Create (or reuse) a guard `StubInfo` (not backed by a stub thunk) for `(dll, name, ret)`.
 /// Used by D3D12.X slot guards so distinct classes sharing an interface/slot do not
 /// leak duplicate `StubInfo` entries or guard thunks.
 pub fn guard_info(dll: &str, name: &str, ret: u64) -> &'static StubInfo {
-    let key = format!("{}!{}", dll.to_ascii_lowercase(), name);
-    let map = GUARD_INFO_BY_KEY.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (dll.to_ascii_lowercase(), name.to_owned(), ret);
+    let map = GUARD_INFOS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = map.lock().unwrap();
     if let Some(&info) = g.get(&key) {
         return info;
