@@ -196,13 +196,12 @@ pub(super) fn batch_hash_plan_would_overflow(current: usize, bytes: usize) -> bo
     bytes / CHUNK > MAX_BATCH_HASH_UPDATES.saturating_sub(current)
 }
 
-/// Plan exact changed 64-byte chunk runs in a 4 KiB page without publishing their hashes.
-/// Clean 64-byte chunks are NEVER bridged because they may hold GPU-written bytes (counters,
-/// indirect arguments, UAV outputs) that must not be overwritten with stale CPU bytes.
-/// Adjacent dirty chunks are coalesced in registers before pushing to `out`, and the `slot == None`
-/// zero-page fast path skips all zero chunks with a cheap bitwise OR reduction before hashing.
+/// Scalar fallback for `scan_page`: plan exact changed 64-byte chunk runs in a 4 KiB page without
+/// publishing hashes. Clean 64-byte chunks are NEVER bridged because they may hold GPU-written
+/// bytes (counters, indirect arguments, UAV outputs) that must not be overwritten with stale CPU
+/// bytes.
 #[inline]
-pub(super) fn scan_page(
+pub(super) fn scan_page_scalar(
     page: &[u8],
     pg: usize,
     slot: &Option<Box<[u64; CHUNKS]>>,
@@ -248,6 +247,106 @@ pub(super) fn scan_page(
     }
 }
 
+/// AVX2 fast path for `scan_page`: checks 64-byte chunks against all-zero in 3 instructions
+/// (`vmovdqu` + `vpor` + `vptest`) for both `slot == None` and `ZERO_HASH` entries of `Some(sent)`,
+/// falling through to the exact same `hash_words` algorithm for non-zero chunks (100% bit-identical
+/// with `scan_page_scalar`, never bridging clean gaps).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn scan_page_avx2(
+    page: &[u8],
+    pg: usize,
+    slot: &Option<Box<[u64; CHUNKS]>>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    use std::arch::x86_64::*;
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    let chunks = (page.len() / CHUNK).min(CHUNKS);
+    let base = page.as_ptr();
+    if let Some(sent) = slot.as_deref() {
+        for k in 0..chunks {
+            let p = base.add(k * CHUNK);
+            let v0 = _mm256_loadu_si256(p.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(p.add(32).cast::<__m256i>());
+            let dirty = if sent[k] == ZERO_HASH {
+                let combined = _mm256_or_si256(v0, v1);
+                if _mm256_testz_si256(combined, combined) != 0 {
+                    false
+                } else {
+                    let mut w = [0u64; 8];
+                    _mm256_storeu_si256(w.as_mut_ptr().cast::<__m256i>(), v0);
+                    _mm256_storeu_si256(w.as_mut_ptr().add(4).cast::<__m256i>(), v1);
+                    hash_words(w) != ZERO_HASH
+                }
+            } else {
+                let mut w = [0u64; 8];
+                _mm256_storeu_si256(w.as_mut_ptr().cast::<__m256i>(), v0);
+                _mm256_storeu_si256(w.as_mut_ptr().add(4).cast::<__m256i>(), v1);
+                hash_words(w) != sent[k]
+            };
+            if dirty {
+                if run_len == 0 {
+                    run_start = pg + k * CHUNK;
+                }
+                run_len += CHUNK;
+            } else if run_len != 0 {
+                push_run(out, run_start, run_len);
+                run_len = 0;
+            }
+        }
+        if run_len != 0 {
+            push_run(out, run_start, run_len);
+        }
+        return;
+    }
+    for k in 0..chunks {
+        let p = base.add(k * CHUNK);
+        let v0 = _mm256_loadu_si256(p.cast::<__m256i>());
+        let v1 = _mm256_loadu_si256(p.add(32).cast::<__m256i>());
+        let combined = _mm256_or_si256(v0, v1);
+        let dirty = if _mm256_testz_si256(combined, combined) != 0 {
+            false
+        } else {
+            let mut w = [0u64; 8];
+            _mm256_storeu_si256(w.as_mut_ptr().cast::<__m256i>(), v0);
+            _mm256_storeu_si256(w.as_mut_ptr().add(4).cast::<__m256i>(), v1);
+            hash_words(w) != ZERO_HASH
+        };
+        if dirty {
+            if run_len == 0 {
+                run_start = pg + k * CHUNK;
+            }
+            run_len += CHUNK;
+        } else if run_len != 0 {
+            push_run(out, run_start, run_len);
+            run_len = 0;
+        }
+    }
+    if run_len != 0 {
+        push_run(out, run_start, run_len);
+    }
+}
+
+/// Plan exact changed 64-byte chunk runs in a 4 KiB page without publishing their hashes.
+/// Runtime-dispatches to AVX2 when available on x86_64 with exact scalar fallback.
+#[inline]
+pub(super) fn scan_page(
+    page: &[u8],
+    pg: usize,
+    slot: &Option<Box<[u64; CHUNKS]>>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified by `is_x86_feature_detected!`.
+        unsafe { scan_page_avx2(page, pg, slot, out) };
+        return;
+    }
+    scan_page_scalar(page, pg, slot, out);
+}
+
 #[cfg(test)]
 pub(super) fn append_hash_updates(at: usize, bytes: &[u8], updates: &mut Vec<HashUpdate>) {
     debug_assert_eq!(at % CHUNK, 0);
@@ -263,44 +362,42 @@ pub(super) fn publish_hash_updates(mapped: &mut FxHashMap<usize, TileEntry>, upd
     let mut i = 0;
     while i < updates.len() {
         let tile = updates[i].at & !(TILE - 1);
-        let mut end = i + 1;
-        while end < updates.len() && (updates[end].at & !(TILE - 1)) == tile {
-            end += 1;
-        }
-        if let Some(entry) = mapped.get_mut(&tile) {
-            let mut changed = false;
-            let mut j = i;
-            while j < end {
-                let page = updates[j].at & !(PAGE - 1);
-                let index = (page - tile) / PAGE;
-                let mut page_end = j + 1;
-                while page_end < end && (updates[page_end].at & !(PAGE - 1)) == page {
-                    page_end += 1;
-                }
-                if entry.holes & (1u16 << index) == 0 {
-                    let slice = &updates[j..page_end];
-                    let slot = &mut entry.sent[index];
-                    if let Some(arr) = slot.as_deref_mut() {
-                        for update in slice {
-                            arr[(update.at - page) / CHUNK] = update.hash;
-                        }
-                    } else if let Some(first_nz) = slice.iter().position(|u| u.hash != ZERO_HASH) {
-                        let arr = slot.get_or_insert_with(|| Box::new(ZERO_HASHES));
-                        for update in &slice[first_nz..] {
-                            arr[(update.at - page) / CHUNK] = update.hash;
-                        }
-                    }
-                    if !slice.is_empty() {
-                        changed = true;
-                    }
-                }
-                j = page_end;
+        let Some(entry) = mapped.get_mut(&tile) else {
+            i += 1;
+            while i < updates.len() && (updates[i].at & !(TILE - 1)) == tile {
+                i += 1;
             }
-            if changed {
-                entry.bump_sent_rev();
+            continue;
+        };
+        let mut changed = false;
+        while i < updates.len() && (updates[i].at & !(TILE - 1)) == tile {
+            let page = updates[i].at & !(PAGE - 1);
+            let index = (page - tile) / PAGE;
+            let start = i;
+            i += 1;
+            while i < updates.len() && (updates[i].at & !(PAGE - 1)) == page {
+                i += 1;
+            }
+            if entry.holes & (1u16 << index) != 0 {
+                continue;
+            }
+            let slice = &updates[start..i];
+            changed = true;
+            let slot = &mut entry.sent[index];
+            if let Some(arr) = slot.as_deref_mut() {
+                for update in slice {
+                    arr[(update.at & (PAGE - 1)) / CHUNK] = update.hash;
+                }
+            } else if let Some(first_nz) = slice.iter().position(|u| u.hash != ZERO_HASH) {
+                let arr = slot.insert(Box::new(ZERO_HASHES));
+                for update in &slice[first_nz..] {
+                    arr[(update.at & (PAGE - 1)) / CHUNK] = update.hash;
+                }
             }
         }
-        i = end;
+        if changed {
+            entry.bump_sent_rev();
+        }
     }
 }
 
@@ -1132,7 +1229,7 @@ impl State {
             Ok(scattered) => scattered,
             Err(step) => return step,
         };
-        let UploadScratch { single, jobs, uavs, .. } = scratch;
+        let UploadScratch { single, jobs, uavs, copy_hash, .. } = scratch;
         let rem: &[(usize, usize)] = if scattered { &single[..] } else { runs };
         for &(a, n) in rem {
             let mut done = 0usize;
@@ -1163,7 +1260,7 @@ impl State {
                 let to_win_end = (b + win_len) - cur;
                 let (src, len) = self.cpu_span(cur, (n - done).min(to_win_end));
                 let copy = prepare_dirty_copy(cur, len, b, win_len, self.ring_write, STAGING);
-                if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, &mut recycled_batch, jobs) {
+                if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, &mut recycled_batch, jobs, copy_hash) {
                     return step;
                 }
                 let slot_idx = match batch.as_ref() {
@@ -1203,7 +1300,7 @@ impl State {
             }
         }
         if let Some(batch) = batch {
-            if let Err(outcome) = self.submit_upload(batch, jobs, p, false) {
+            if let Err(outcome) = self.submit_upload(batch, jobs, copy_hash, p, false) {
                 return UploadStep::Done(outcome);
             }
         }
@@ -1221,6 +1318,7 @@ impl State {
         batch: &mut Option<PreparedDirtyBatch>,
         recycled: &mut Option<PreparedDirtyBatch>,
         jobs: &mut Vec<UploadCopyJob>,
+        copy_hash: &mut CopyHashScratch,
     ) -> Result<(), UploadStep> {
         if end.saturating_sub(self.ring_free) <= STAGING as u64 {
             return Ok(());
@@ -1230,7 +1328,7 @@ impl State {
             return Ok(());
         }
         if let Some(ready) = batch.take() {
-            match self.submit_upload(ready, jobs, p, true) {
+            match self.submit_upload(ready, jobs, copy_hash, p, true) {
                 Ok(done) => *recycled = Some(done),
                 Err(outcome) => return Err(UploadStep::Done(outcome)),
             }
@@ -1257,10 +1355,11 @@ impl State {
         &mut self,
         mut batch: PreparedDirtyBatch,
         jobs: &mut Vec<UploadCopyJob>,
+        copy_hash: &mut CopyHashScratch,
         p: *mut u8,
         reclaim: bool,
     ) -> Result<PreparedDirtyBatch, PreparationOutcome> {
-        run_copies_and_hash(jobs, p, &mut batch.updates);
+        run_copies_and_hash_with_scratch(jobs, p, &mut batch.updates, copy_hash);
         self.submit_dirty_batch(batch, reclaim)
     }
 
@@ -1322,7 +1421,7 @@ impl State {
         super::super::scatter::pieces_into(&scratch.small, SCATTER_CHUNKS, &mut scratch.pieces, |r| {
             Some((r.window, r.win_base, r.at, r.len))
         });
-        let UploadScratch { small, pieces, jobs, uavs, places, .. } = scratch;
+        let UploadScratch { small, pieces, jobs, uavs, places, copy_hash, .. } = scratch;
         jobs.reserve(small.len());
         let mut bound = None;
         let ring = super::super::sparse_submit_ring::on();
@@ -1334,7 +1433,7 @@ impl State {
             if bytes > to_end {
                 at += to_end as u64;
             }
-            self.ring_room(at + bytes as u64, p, batch, recycled, jobs)?;
+            self.ring_room(at + bytes as u64, p, batch, recycled, jobs, copy_hash)?;
             let slot_idx = match batch.as_ref() {
                 Some(open) => open.slot,
                 None => {
@@ -1509,47 +1608,115 @@ struct SharedPages<'a>(&'a [PageSlot]);
 // SAFETY: the slots are disjoint, and the scan finishes before the state's lock is given up
 unsafe impl Sync for SharedPages<'_> {}
 
-/// Scan `pages` (`scan_page` on each, the bytes at their CPU address); the changed runs go to
-/// `out` as window addresses, in their order. How the work was shared with the workers, if it was.
-pub(super) unsafe fn scan_pages(pages: &[PageSlot], out: &mut Vec<(usize, usize)>) -> Option<super::super::worker_pool::Shares> {
-    /// pages a worker takes at a time, and the number from which the work is shared
-    const PIECE: usize = 32;
-    const SHARE_FROM: usize = 128;
-    let scan = |p: &PageSlot, out: &mut Vec<(usize, usize)>| {
+/// Disjoint per-piece mutable access into an already-sized `&mut [Vec<T>]` shared across
+/// `worker_pool::run(pieces, ...)`, eliminating per-submit `Vec<Mutex<Vec<...>>>` allocations and
+/// lock overhead.
+struct DisjointVecs<T> {
+    ptr: *mut Vec<T>,
+    #[cfg(debug_assertions)]
+    len: usize,
+}
+// SAFETY: `worker_pool::run(pieces, ...)` hands out each `k in 0..pieces` at most once and joins
+// every worker before returning, so each `slot_mut(k)` accesses a unique, disjoint `Vec<T>`.
+unsafe impl<T: Send> Sync for DisjointVecs<T> {}
+
+impl<T> DisjointVecs<T> {
+    #[inline]
+    fn new(slice: &mut [Vec<T>]) -> Self {
+        Self {
+            ptr: slice.as_mut_ptr(),
+            #[cfg(debug_assertions)]
+            len: slice.len(),
+        }
+    }
+
+    #[inline]
+    unsafe fn slot_mut(&self, k: usize) -> &mut Vec<T> {
+        #[cfg(debug_assertions)]
+        debug_assert!(k < self.len);
+        &mut *self.ptr.add(k)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_page_slice_avx2(slice: &[PageSlot], out: &mut Vec<(usize, usize)>) {
+    for p in slice {
         let bytes = std::slice::from_raw_parts(p.cpu as *const u8, PAGE);
-        scan_page(bytes, p.win, &mut *p.slot, out);
+        scan_page_avx2(bytes, p.win, &*p.slot, out);
+    }
+}
+
+/// Scan `pages` (`scan_page` on each, the bytes at their CPU address) reusing `scratch` per-piece
+/// buffers with zero per-submit mutexes or heap allocations; the changed runs go to `out` as window
+/// addresses, in their order.
+pub(super) unsafe fn scan_pages_with_scratch(
+    pages: &[PageSlot],
+    out: &mut Vec<(usize, usize)>,
+    scratch: &mut Vec<Vec<(usize, usize)>>,
+) -> Option<super::super::worker_pool::Shares> {
+    /// Minimum page count to engage the parallel worker pool (32 pages = 128 KiB).
+    const SHARE_FROM: usize = 32;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let scan_slice = |slice: &[PageSlot], dst: &mut Vec<(usize, usize)>| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: AVX2 support verified above and caller guarantees valid page pointers and disjoint slots.
+            unsafe { scan_page_slice_avx2(slice, dst) };
+            return;
+        }
+        for p in slice {
+            // SAFETY: caller guarantees `p.cpu` is readable for `PAGE` bytes and `p.slot` is valid.
+            let (bytes, slot) = unsafe { (std::slice::from_raw_parts(p.cpu as *const u8, PAGE), &*p.slot) };
+            scan_page_scalar(bytes, p.win, slot, dst);
+        }
     };
     if pages.len() < SHARE_FROM {
-        pages.iter().for_each(|p| scan(p, out));
+        scan_slice(pages, out);
         return None;
     }
-    let pieces = pages.len().div_ceil(PIECE);
-    let outs: Vec<Mutex<Vec<(usize, usize)>>> = (0..pieces).map(|_| Mutex::new(Vec::new())).collect();
+    // Keep 32-page boundaries aligned while fanning out 32..255 pages cleanly across workers.
+    let piece_len = if pages.len() < 128 {
+        8
+    } else if pages.len() < 256 {
+        16
+    } else {
+        32
+    };
+    let pieces = pages.len().div_ceil(piece_len);
+    if scratch.len() < pieces {
+        scratch.resize_with(pieces, Vec::new);
+    }
+    let slots = DisjointVecs::new(&mut scratch[..pieces]);
     let shared = SharedPages(pages);
     let work = |k: usize| {
         // (the whole struct, not its field: that is what is Sync)
         let shared = &shared;
-        let slice = &shared.0[k * PIECE..((k + 1) * PIECE).min(shared.0.len())];
-        let mut mine = Vec::with_capacity(slice.len());
-        for p in slice {
-            scan(p, &mut mine);
-        }
-        *outs[k].lock().unwrap_or_else(|e| e.into_inner()) = mine;
+        let slots = &slots;
+        let slice = &shared.0[k * piece_len..((k + 1) * piece_len).min(shared.0.len())];
+        let mine = unsafe { slots.slot_mut(k) };
+        mine.clear();
+        scan_slice(slice, mine);
     };
     let shares = super::super::worker_pool::run(pieces, &work);
-    let pieces_out: Vec<Vec<(usize, usize)>> = outs
-        .into_iter()
-        .map(|o| o.into_inner().unwrap_or_else(|e| e.into_inner()))
-        .collect();
-    let total_runs: usize = pieces_out.iter().map(Vec::len).sum();
+    let total_runs: usize = scratch[..pieces].iter().map(Vec::len).sum();
     out.reserve(total_runs);
-    for mine in pieces_out {
+    for mine in &mut scratch[..pieces] {
         if let Some((&first, rest)) = mine.split_first() {
             push_run(out, first.0, first.1);
             out.extend_from_slice(rest);
         }
+        mine.clear();
     }
     Some(shares)
+}
+
+/// Standalone `scan_pages` wrapper for tests.
+#[cfg(test)]
+pub(super) unsafe fn scan_pages(pages: &[PageSlot], out: &mut Vec<(usize, usize)>) -> Option<super::super::worker_pool::Shares> {
+    let mut scratch = Vec::new();
+    scan_pages_with_scratch(pages, out, &mut scratch)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1562,6 +1729,12 @@ pub(super) struct SmallRun {
 }
 
 #[derive(Default)]
+pub(super) struct CopyHashScratch {
+    pieces: Vec<(usize, usize)>,
+    outs: Vec<Vec<HashUpdate>>,
+}
+
+#[derive(Default)]
 pub(super) struct UploadScratch {
     small: Vec<SmallRun>,
     single: Vec<(usize, usize)>,
@@ -1569,6 +1742,8 @@ pub(super) struct UploadScratch {
     jobs: Vec<UploadCopyJob>,
     uavs: Vec<usize>,
     places: Vec<u32>,
+    pub(super) scan_outs: Vec<Vec<(usize, usize)>>,
+    copy_hash: CopyHashScratch,
 }
 
 impl UploadScratch {
@@ -1579,6 +1754,7 @@ impl UploadScratch {
         self.jobs.clear();
         self.uavs.clear();
         self.places.clear();
+        self.copy_hash.pieces.clear();
     }
 }
 
@@ -1672,16 +1848,15 @@ struct UploadCopyJob {
 
 const _: () = assert!(CHUNK == 8 * std::mem::size_of::<u64>());
 
-/// Read one `CHUNK` (64 bytes) from `src` with volatile loads, hash those exact bytes, and write
-/// the exact same bytes to `dst`. Using `read_volatile` prevents LLVM from optimizing away the
-/// local snapshot and reloading `src` twice under concurrent CPU writes, guaranteeing
+/// Scalar single-read copy + hash of one `CHUNK` (64 bytes) from `src` to `dst` using volatile
+/// loads so LLVM cannot reload `src` twice under concurrent CPU writes, guaranteeing
 /// `hashed bytes === copied bytes` without reading back from write-combined memory.
 ///
 /// # Safety
 /// `src` must be valid for reading `CHUNK` bytes, `dst` must be valid for writing `CHUNK` bytes,
 /// and `[src, src + CHUNK)` must not overlap `[dst, dst + CHUNK)`.
 #[inline(always)]
-unsafe fn copy_and_hash_chunk(src: *const u8, dst: *mut u8) -> u64 {
+unsafe fn copy_and_hash_chunk_scalar(src: *const u8, dst: *mut u8) -> u64 {
     if (src as usize) & (std::mem::align_of::<u64>() - 1) == 0 {
         // SAFETY: `src` is 8-byte aligned and valid for `CHUNK == 8 * size_of::<u64>()` bytes.
         let p = src.cast::<u64>();
@@ -1723,12 +1898,45 @@ unsafe fn copy_and_hash_chunk(src: *const u8, dst: *mut u8) -> u64 {
     }
 }
 
-/// Read each aligned `CHUNK` once via volatile loads, hash those exact bytes, and write the same
-/// bytes into write-combined `staging` (guaranteeing `hashed bytes === copied bytes` even under a
-/// concurrent title CPU store, without reading back from write-combined memory). Partial chunks at
-/// either end are copied directly without publishing hashes.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+struct UnalignedM256(std::arch::x86_64::__m256i);
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(std::mem::align_of::<UnalignedM256>() == 1);
+    assert!(std::mem::size_of::<UnalignedM256>() == 32);
+};
+
+/// AVX2 single-read 256-bit copy + hash of one `CHUNK` (64 bytes):
+/// performs two volatile unaligned 256-bit loads (`vmovdqu`), emits two back-to-back 256-bit stores
+/// into write-combined staging `dst` (filling a full 64-byte WC line), and hashes the exact same
+/// snapshot via `[u64; 8]` (100% bit-identical with `copy_and_hash_chunk_scalar`, never re-reading
+/// `src` or reading back from `dst`).
+///
+/// # Safety
+/// Caller must guarantee AVX2 support, `src` valid for reading `CHUNK` bytes, `dst` valid for
+/// writing `CHUNK` bytes, and `[src, src + CHUNK)` non-overlapping with `[dst, dst + CHUNK)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+unsafe fn copy_and_hash_chunk_avx2(src: *const u8, dst: *mut u8) -> u64 {
+    use std::arch::x86_64::*;
+    // SAFETY: `UnalignedM256` has alignment 1 and size 32; volatile loads prevent LLVM from
+    // rematerializing or duplicating the read under concurrent CPU stores.
+    let v0 = std::ptr::read_volatile(src.cast::<UnalignedM256>()).0;
+    let v1 = std::ptr::read_volatile(src.add(32).cast::<UnalignedM256>()).0;
+    _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
+    _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), v1);
+    let mut words = [0u64; 8];
+    _mm256_storeu_si256(words.as_mut_ptr().cast::<__m256i>(), v0);
+    _mm256_storeu_si256(words.as_mut_ptr().add(4).cast::<__m256i>(), v1);
+    hash_words(words)
+}
+
+/// Scalar single-read copy + hash of one `UploadCopyJob`.
+#[inline]
+unsafe fn copy_and_hash_job_scalar(job: UploadCopyJob, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
     if job.n == 0 {
         return;
     }
@@ -1745,7 +1953,7 @@ unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut 
     let mut c = first;
     let mut off = head;
     while c < hi {
-        let hash = copy_and_hash_chunk((job.src + off) as *const u8, staging.add(job.off + off));
+        let hash = copy_and_hash_chunk_scalar((job.src + off) as *const u8, staging.add(job.off + off));
         updates.push(HashUpdate { at: c, hash });
         c += CHUNK;
         off += CHUNK;
@@ -1756,58 +1964,145 @@ unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut 
     }
 }
 
+/// AVX2 single-read copy + hash of one `UploadCopyJob`, keeping the entire chunk loop inside one
+/// `#[target_feature(enable = "avx2")]` body so `vzeroupper` occurs once per batch instead of per
+/// 64-byte chunk.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn copy_and_hash_job_avx2(job: UploadCopyJob, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+    if job.n == 0 {
+        return;
+    }
+    let first = job.at.next_multiple_of(CHUNK);
+    let hi = (job.at + job.n) & !(CHUNK - 1);
+    if first >= hi {
+        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.off), job.n);
+        return;
+    }
+    let head = first - job.at;
+    if head > 0 {
+        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.off), head);
+    }
+    let mut c = first;
+    let mut off = head;
+    while c < hi {
+        let hash = copy_and_hash_chunk_avx2((job.src + off) as *const u8, staging.add(job.off + off));
+        updates.push(HashUpdate { at: c, hash });
+        c += CHUNK;
+        off += CHUNK;
+    }
+    let tail = job.n - off;
+    if tail > 0 {
+        std::ptr::copy_nonoverlapping((job.src + off) as *const u8, staging.add(job.off + off), tail);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_and_hash_jobs_avx2(jobs: &[UploadCopyJob], staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+    for &job in jobs {
+        copy_and_hash_job_avx2(job, staging, updates);
+    }
+}
+
+/// Read each aligned `CHUNK` once via volatile loads, hash those exact bytes, and write the same
+/// bytes into write-combined `staging` (guaranteeing `hashed bytes === copied bytes` even under a
+/// concurrent title CPU store, without reading back from write-combined memory). Partial chunks at
+/// either end are copied directly without publishing hashes.
+#[cfg(test)]
+#[inline]
+unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        copy_and_hash_job_avx2(job, staging, updates);
+        return;
+    }
+    copy_and_hash_job_scalar(job, staging, updates);
+}
+
 /// Hash aligned chunks and copy them from the title's memory into the staging ring in one single-read
-/// pass, shared with the worker threads when there are enough bytes or runs.
-unsafe fn run_copies_and_hash(jobs: &mut Vec<UploadCopyJob>, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
-    const SHARE_FROM_BYTES: usize = 64 << 10;
-    const SHARE_FROM_JOBS: usize = 64;
+/// pass, shared with the worker threads via disjoint reusable scratch slots (zero per-submit Mutex
+/// or heap allocations).
+unsafe fn run_copies_and_hash_with_scratch(
+    jobs: &mut Vec<UploadCopyJob>,
+    staging: *mut u8,
+    updates: &mut Vec<HashUpdate>,
+    scratch: &mut CopyHashScratch,
+) {
+    const SHARE_FROM_BYTES: usize = 32 << 10;
+    const SHARE_FROM_JOBS: usize = 32;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let run_slice = |piece_jobs: &[UploadCopyJob], st: *mut u8, dst: &mut Vec<HashUpdate>| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: AVX2 support verified above and caller guarantees valid non-overlapping spans.
+            unsafe { copy_and_hash_jobs_avx2(piece_jobs, st, dst) };
+            return;
+        }
+        for &job in piece_jobs {
+            // SAFETY: caller guarantees valid non-overlapping job spans into `st`.
+            unsafe { copy_and_hash_job_scalar(job, st, dst) };
+        }
+    };
     let total: usize = jobs.iter().map(|j| j.n).sum();
     if (total < SHARE_FROM_BYTES && jobs.len() < SHARE_FROM_JOBS) || jobs.len() < 2 {
         updates.reserve(total / CHUNK);
-        for &job in jobs.iter() {
-            copy_and_hash_job(job, staging, updates);
-        }
+        run_slice(jobs, staging, updates);
     } else {
         // pieces balanced by bytes and job count, in the order of the jobs
-        let target_bytes = (total / 8).max(16 << 10);
-        let target_jobs = (jobs.len() / 8).max(16);
-        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        let target_bytes = (total / 8).max(8 << 10);
+        let target_jobs = (jobs.len() / 8).max(8);
+        scratch.pieces.clear();
         let (mut from, mut bytes, mut count) = (0usize, 0usize, 0usize);
         for (k, j) in jobs.iter().enumerate() {
             bytes += j.n;
             count += 1;
             if bytes >= target_bytes || count >= target_jobs {
-                pieces.push((from, k + 1));
+                scratch.pieces.push((from, k + 1));
                 from = k + 1;
                 bytes = 0;
                 count = 0;
             }
         }
         if from < jobs.len() {
-            pieces.push((from, jobs.len()));
+            scratch.pieces.push((from, jobs.len()));
+        }
+        let piece_count = scratch.pieces.len();
+        if scratch.outs.len() < piece_count {
+            scratch.outs.resize_with(piece_count, Vec::new);
         }
         struct Staging(*mut u8);
         // SAFETY: the copies go to disjoint pieces of the ring, all from the caller's job list
         unsafe impl Sync for Staging {}
         let st = Staging(staging);
         let list: &[UploadCopyJob] = jobs;
-        let outs: Vec<Mutex<Vec<HashUpdate>>> = (0..pieces.len()).map(|_| Mutex::new(Vec::new())).collect();
-        super::super::worker_pool::run(pieces.len(), &|k| {
+        let pieces: &[(usize, usize)] = &scratch.pieces;
+        let slots = DisjointVecs::new(&mut scratch.outs[..piece_count]);
+        super::super::worker_pool::run(piece_count, &|k| {
             let st = &st;
+            let slots = &slots;
             let piece_jobs = &list[pieces[k].0..pieces[k].1];
             let piece_bytes: usize = piece_jobs.iter().map(|j| j.n).sum();
-            let mut mine = Vec::with_capacity(piece_bytes / CHUNK);
-            for &job in piece_jobs {
-                unsafe { copy_and_hash_job(job, st.0, &mut mine) };
-            }
-            *outs[k].lock().unwrap_or_else(|e| e.into_inner()) = mine;
+            let mine = unsafe { slots.slot_mut(k) };
+            mine.clear();
+            mine.reserve(piece_bytes / CHUNK);
+            run_slice(piece_jobs, st.0, mine);
         });
         updates.reserve(total / CHUNK);
-        for o in outs {
-            updates.extend(o.into_inner().unwrap_or_else(|e| e.into_inner()));
+        for mine in &mut scratch.outs[..piece_count] {
+            updates.extend_from_slice(mine);
+            mine.clear();
         }
     }
     jobs.clear();
+}
+
+#[cfg(test)]
+unsafe fn run_copies_and_hash(jobs: &mut Vec<UploadCopyJob>, staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+    let mut scratch = CopyHashScratch::default();
+    run_copies_and_hash_with_scratch(jobs, staging, updates, &mut scratch);
 }
 
 #[cfg(test)]
@@ -2042,5 +2337,290 @@ mod upload_hash_tests {
         let s2 = entry.sent[2].as_deref().expect("page 2 stays allocated");
         assert_eq!(s2[5], ZERO_HASH);
         assert_eq!(s2[6], 0xCAFE_BABE);
+    }
+
+    #[test]
+    fn publish_hash_updates_bumps_sent_rev_for_zero_only_none_slices_and_skips_holes() {
+        let (tile_zero, tile_hole, tile_mixed) = (0x200_0000usize, 0x201_0000usize, 0x202_0000usize);
+        let mut mapped: FxHashMap<usize, TileEntry> = FxHashMap::default();
+        mapped.insert(tile_zero, TileEntry::with_holes((0, 0), 0));
+        // Page 0 of tile_hole is a hole.
+        mapped.insert(tile_hole, TileEntry::with_holes((0, 1), 1u16 << 0));
+        mapped.insert(tile_mixed, TileEntry::with_holes((0, 2), 0));
+
+        let rev_zero_0 = mapped[&tile_zero].sent_rev;
+        let rev_hole_0 = mapped[&tile_hole].sent_rev;
+        let rev_mixed_0 = mapped[&tile_mixed].sent_rev;
+
+        let updates = [
+            // Zero-only updates on a `None` slot: must NOT allocate Box, MUST still bump `sent_rev`.
+            HashUpdate { at: tile_zero, hash: ZERO_HASH },
+            HashUpdate { at: tile_zero + CHUNK, hash: ZERO_HASH },
+            // Updates landing only on a hole page: must NOT bump `sent_rev`.
+            HashUpdate { at: tile_hole, hash: 0x1111_2222 },
+            HashUpdate { at: tile_hole + CHUNK, hash: 0x3333_4444 },
+            // Non-zero update on tile_mixed: allocates and bumps `sent_rev`.
+            HashUpdate { at: tile_mixed + 2 * PAGE + 63 * CHUNK, hash: 0xFACE_B00C },
+        ];
+        publish_hash_updates(&mut mapped, &updates);
+
+        assert!(mapped[&tile_zero].sent[0].is_none(), "zero-only None slice must stay unallocated");
+        assert!(
+            mapped[&tile_zero].sent_rev > rev_zero_0,
+            "zero-only None slice MUST still bump sent_rev so released-lock readback_now sees the upload"
+        );
+        assert_eq!(mapped[&tile_hole].sent_rev, rev_hole_0, "hole-only updates must not bump sent_rev");
+        assert!(mapped[&tile_hole].sent[0].is_none());
+        assert!(mapped[&tile_mixed].sent_rev > rev_mixed_0);
+        assert_eq!(mapped[&tile_mixed].sent[2].as_deref().unwrap()[63], 0xFACE_B00C);
+    }
+
+    #[test]
+    fn scatter_run_32k_partition_and_scatter_invariants() {
+        assert_eq!(SCATTER_RUN, 32 << 10);
+        assert!(SCATTER_CHUNKS <= super::super::super::scatter::MAX_CHUNKS);
+        assert!(SCATTER_RUN / CHUNK <= SCATTER_CHUNKS);
+        assert!(super::super::super::scatter::Scatter::bytes(SCATTER_CHUNKS) <= STAGING);
+
+        let w0 = 0x3_0000_0000usize;
+        let windows = [(w0, crate::gpu::uma::WINDOW)];
+        let runs = vec![
+            (w0 + 0x00000, CHUNK),            // 64 B -> small
+            (w0 + 0x01000, 4 << 10),          // 4 KiB (full dirty page!) -> small
+            (w0 + 0x04000, 8 << 10),          // 8 KiB -> small
+            (w0 + 0x08000, 16 << 10),         // 16 KiB -> small
+            (w0 + 0x10000, 28 << 10),         // 28 KiB -> small
+            (w0 + 0x20000, (32 << 10) - 64),  // 32 KiB - 64 B -> small
+            (w0 + 0x30000, 32 << 10),         // 32 KiB (== SCATTER_RUN) -> single
+            (w0 + 0x40000, 64 << 10),         // 64 KiB -> single
+        ];
+        let mut small = Vec::new();
+        let mut single = Vec::new();
+        partition_small_runs_with(&runs, windows.len(), |i| windows[i], true, |t| t, &mut small, &mut single);
+
+        let small_lens: Vec<usize> = small.iter().map(|r| r.len).collect();
+        assert_eq!(small_lens, vec![CHUNK, 4 << 10, 8 << 10, 16 << 10, 28 << 10, (32 << 10) - 64]);
+        assert_eq!(single, vec![(w0 + 0x30000, 32 << 10), (w0 + 0x40000, 64 << 10)]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_vs_scalar_scan_page_bit_for_bit_parity() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let base = 0x5000_0000usize;
+        let check = |page: &[u8], slot: &Option<Box<[u64; CHUNKS]>>, label: &str| {
+            let mut s_out = Vec::new();
+            let mut a_out = Vec::new();
+            scan_page_scalar(page, base, slot, &mut s_out);
+            unsafe { scan_page_avx2(page, base, slot, &mut a_out) };
+            assert_eq!(a_out, s_out, "AVX2 vs scalar scan_page mismatch on {label}");
+        };
+
+        // 1. All-zero page under both `None` and `Some(ZERO_HASHES)`.
+        let zero_page = vec![0u8; PAGE];
+        check(&zero_page, &None, "all-zero None");
+        check(&zero_page, &Some(Box::new(ZERO_HASHES)), "all-zero Some(ZERO_HASHES)");
+
+        // 2. Single non-zero byte at EVERY byte offset 0..64 across chunks, for `None`,
+        //    `Some(ZERO_HASHES)`, and `Some(non_zero_sent)`.
+        let mut nonzero_sent = Box::new(ZERO_HASHES);
+        for k in 0..CHUNKS {
+            if k % 3 == 0 {
+                nonzero_sent[k] = 0x1234_5678_9ABC_DEF0u64.wrapping_add(k as u64);
+            }
+        }
+        let some_zero = Some(Box::new(ZERO_HASHES));
+        let some_nz = Some(nonzero_sent);
+        for byte_pos in 0..CHUNK {
+            let mut page = vec![0u8; PAGE];
+            // Put single-byte non-zero at `byte_pos` in chunks 0, 1, 7, 31, 32, and 63.
+            for &k in &[0usize, 1, 7, 31, 32, 63] {
+                page[k * CHUNK + byte_pos] = 0x01u8.wrapping_add((byte_pos ^ k) as u8).max(1);
+            }
+            check(&page, &None, &format!("single-byte pos={byte_pos} None"));
+            check(&page, &some_zero, &format!("single-byte pos={byte_pos} Some(ZERO)"));
+            check(&page, &some_nz, &format!("single-byte pos={byte_pos} Some(NZ)"));
+        }
+
+        // 3. Mixed pseudorandom page with matching + mutated chunks and clean 64 B gaps.
+        let mut mixed = vec![0u8; PAGE];
+        for (i, b) in mixed.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(97)) ^ (i >> 4)) as u8;
+        }
+        // Leave chunks 2, 10, 40 all zero.
+        for &k in &[2usize, 10, 40] {
+            mixed[k * CHUNK..(k + 1) * CHUNK].fill(0);
+        }
+        let mut matched_sent = Box::new(ZERO_HASHES);
+        for (k, c) in mixed.chunks_exact(CHUNK).enumerate() {
+            matched_sent[k] = chunk_hash(c);
+        }
+        let slot_matched = Some(matched_sent);
+        check(&mixed, &None, "mixed None");
+        check(&mixed, &slot_matched, "mixed matched Some");
+        // Mutate chunks 0, 2 (was zero), 11, 12, 63 while keeping clean gaps between them.
+        mixed[0] ^= 0xFF;
+        mixed[2 * CHUNK + 63] = 0x80;
+        mixed[11 * CHUNK + 31] ^= 0x01;
+        mixed[12 * CHUNK + 32] ^= 0x01;
+        mixed[63 * CHUNK + 17] ^= 0x42;
+        check(&mixed, &slot_matched, "mixed mutated Some");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_vs_scalar_copy_and_hash_bit_for_bit_parity() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // 1. Direct `copy_and_hash_chunk_avx2` vs `copy_and_hash_chunk_scalar` across EVERY
+        //    alignment residue 0..64 and single-byte positions 0..64.
+        let mut src_buf = vec![0u8; 4 * CHUNK + 64];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(173) ^ (i >> 2) ^ 0xA5) as u8;
+        }
+        for align in 0..CHUNK {
+            let mut dst_s = [0xCCu8; CHUNK];
+            let mut dst_a = [0xDDu8; CHUNK];
+            let h_s = unsafe { copy_and_hash_chunk_scalar(src_buf.as_ptr().add(align), dst_s.as_mut_ptr()) };
+            let h_a = unsafe { copy_and_hash_chunk_avx2(src_buf.as_ptr().add(align), dst_a.as_mut_ptr()) };
+            assert_eq!(h_a, h_s, "hash mismatch at src alignment {align}");
+            assert_eq!(dst_a, dst_s, "copied bytes mismatch at src alignment {align}");
+            assert_eq!(h_a, chunk_hash(&dst_a), "hash must match copied staging bytes");
+        }
+        for byte_pos in 0..CHUNK {
+            let mut single_src = [0u8; CHUNK];
+            single_src[byte_pos] = 0x55;
+            let mut dst_s = [0xEEu8; CHUNK];
+            let mut dst_a = [0xFFu8; CHUNK];
+            let h_s = unsafe { copy_and_hash_chunk_scalar(single_src.as_ptr(), dst_s.as_mut_ptr()) };
+            let h_a = unsafe { copy_and_hash_chunk_avx2(single_src.as_ptr(), dst_a.as_mut_ptr()) };
+            assert_eq!(h_a, h_s, "single-byte hash mismatch at pos {byte_pos}");
+            assert_eq!(dst_a, dst_s, "single-byte copy mismatch at pos {byte_pos}");
+        }
+        // All-zero chunk must match ZERO_HASH identically.
+        let zero_src = [0u8; CHUNK];
+        let mut dst_z = [0x77u8; CHUNK];
+        let h_z = unsafe { copy_and_hash_chunk_avx2(zero_src.as_ptr(), dst_z.as_mut_ptr()) };
+        assert_eq!(h_z, ZERO_HASH);
+        assert_eq!(dst_z, zero_src);
+
+        // 2. Full `copy_and_hash_job_avx2` vs `copy_and_hash_job_scalar` with unaligned head/tail
+        //    and multi-chunk body.
+        let mut st_s = vec![0x11u8; 4096];
+        let mut st_a = vec![0x11u8; 4096];
+        let mut upd_s = Vec::new();
+        let mut upd_a = Vec::new();
+        let job = UploadCopyJob {
+            at: 0x40_0000 + 19,
+            src: unsafe { src_buf.as_ptr().add(7) } as usize,
+            off: 33,
+            n: 3 * CHUNK + 29,
+        };
+        unsafe {
+            copy_and_hash_job_scalar(job, st_s.as_mut_ptr(), &mut upd_s);
+            copy_and_hash_job_avx2(job, st_a.as_mut_ptr(), &mut upd_a);
+        }
+        assert_eq!(st_a, st_s);
+        assert_eq!(upd_a, upd_s);
+    }
+
+    #[test]
+    fn parallel_scan_pages_at_32_threshold_and_copy_hash_reuse_disjoint_scratch() {
+        // 1. Engage parallel `scan_pages_with_scratch` right at `SHARE_FROM = 32` pages, verify
+        //    bit-identical parity with serial scalar scan, and confirm scratch buffers are reused.
+        const N32: usize = 32;
+        let mut mem = vec![0u8; N32 * PAGE];
+        for p in 0..N32 {
+            let off = p * PAGE;
+            mem[off] = (p + 1) as u8;
+            if p % 8 == 7 || p % 8 == 0 {
+                // Cross 8-page piece boundaries cleanly!
+                mem[off + (CHUNKS - 1) * CHUNK] = (p + 3) as u8;
+            }
+        }
+        let win_base = 0x9000_0000usize;
+        let mut slots: Vec<Option<Box<[u64; CHUNKS]>>> = (0..N32).map(|_| None).collect();
+        let page_slots: Vec<PageSlot> = (0..N32)
+            .map(|p| PageSlot {
+                cpu: unsafe { mem.as_ptr().add(p * PAGE) } as usize,
+                win: win_base + p * PAGE,
+                slot: &mut slots[p] as *mut _,
+            })
+            .collect();
+
+        let mut scratch = Vec::new();
+        let mut par1 = Vec::new();
+        let shares1 = unsafe { scan_pages_with_scratch(&page_slots, &mut par1, &mut scratch) };
+        assert!(shares1.is_some(), "32 pages must engage parallel scan_pages_with_scratch");
+        let scratch_ptr = scratch.as_ptr();
+        let slot0_ptr = scratch[0].as_ptr();
+
+        let mut par2 = Vec::new();
+        let shares2 = unsafe { scan_pages_with_scratch(&page_slots, &mut par2, &mut scratch) };
+        assert!(shares2.is_some());
+        assert_eq!(scratch.as_ptr(), scratch_ptr, "outer scan scratch Vec must be reused");
+        assert_eq!(scratch[0].as_ptr(), slot0_ptr, "per-piece scan scratch Vec must be reused without realloc");
+
+        let mut ser = Vec::new();
+        for p in 0..N32 {
+            scan_page_scalar(&mem[p * PAGE..(p + 1) * PAGE], win_base + p * PAGE, &None, &mut ser);
+        }
+        assert_eq!(par1, ser);
+        assert_eq!(par2, ser);
+
+        // 2. Engage parallel `run_copies_and_hash_with_scratch` right above `SHARE_FROM_JOBS = 32`
+        //    (36 jobs) and confirm parity + scratch reuse across calls.
+        let mut copy_scratch = CopyHashScratch::default();
+        let make_jobs = || -> Vec<UploadCopyJob> {
+            (0..36usize)
+                .map(|k| UploadCopyJob {
+                    at: 0xA000_0000 + k * 256,
+                    src: unsafe { mem.as_ptr().add(k * 256) } as usize,
+                    off: k * 256,
+                    n: 256,
+                })
+                .collect()
+        };
+        let mut st_par = vec![0u8; 36 * 256];
+        let mut st_ser = vec![0u8; 36 * 256];
+        let mut u_par1 = Vec::new();
+        let mut u_ser = Vec::new();
+        for &j in &make_jobs() {
+            unsafe { copy_and_hash_job_scalar(j, st_ser.as_mut_ptr(), &mut u_ser) };
+        }
+        let mut j1 = make_jobs();
+        unsafe { run_copies_and_hash_with_scratch(&mut j1, st_par.as_mut_ptr(), &mut u_par1, &mut copy_scratch) };
+        assert_eq!(st_par, st_ser);
+        assert_eq!(u_par1, u_ser);
+        let pieces_ptr = copy_scratch.pieces.as_ptr();
+        let outs_ptr = copy_scratch.outs.as_ptr();
+
+        let mut j2 = make_jobs();
+        let mut u_par2 = Vec::new();
+        unsafe { run_copies_and_hash_with_scratch(&mut j2, st_par.as_mut_ptr(), &mut u_par2, &mut copy_scratch) };
+        assert_eq!(u_par2, u_ser);
+        assert_eq!(copy_scratch.pieces.as_ptr(), pieces_ptr, "copy_pieces scratch must be reused");
+        assert_eq!(copy_scratch.outs.as_ptr(), outs_ptr, "hash_outs scratch must be reused");
+    }
+
+    #[test]
+    fn lazy_sparse_marks_guard_tracks_mark_and_unmark_transitions() {
+        use crate::hle::kernelx::lazy;
+        // Use a high, unique 64 KiB-aligned synthetic address far from live reservations.
+        let addr = 0x7FFF_1234_0000usize;
+        assert!(!lazy::sparse_is_marked(addr));
+        lazy::mark_sparse(addr, lazy::PAGE);
+        assert!(lazy::any_sparse_marked());
+        {
+            let marks = lazy::sparse_marks_if_any().expect("marked page must yield SparseMarks");
+            assert!(marks.is_marked(addr));
+            assert!(marks.is_marked(addr + 0x1000));
+            assert!(!marks.is_marked(addr + lazy::PAGE));
+        }
+        lazy::unmark_sparse(addr, lazy::PAGE);
+        assert!(!lazy::sparse_is_marked(addr));
     }
 }

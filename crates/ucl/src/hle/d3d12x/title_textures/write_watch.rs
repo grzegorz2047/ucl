@@ -328,4 +328,151 @@ mod coalesce_page_run_tests {
         assert!(!ok_exact);
         assert_eq!(exact_calls, 1);
     }
+
+    #[test]
+    fn split_reset_write_watch_defaults_to_atomic_reset_on_windows() {
+        // Native Windows (`under_wine == false`) must default to atomic `WRITE_WATCH_FLAG_RESET`
+        // (false = no separate `ResetWriteWatch` syscalls); Wine defaults to split reset (true).
+        assert!(!split_reset_write_watch_for(None, false));
+        assert!(split_reset_write_watch_for(None, true));
+        assert!(!split_reset_write_watch_for(Some("0"), true));
+        assert!(!split_reset_write_watch_for(Some("false"), true));
+        assert!(split_reset_write_watch_for(Some("1"), false));
+    }
+
+    /// Live Windows `VirtualAlloc(MEM_RESERVE | MEM_WRITE_WATCH)` test proving:
+    /// 1. Intra-allocation coalescing across an uncommitted hole between two committed regions
+    ///    succeeds in **1 `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` syscall**, returns dirty pages
+    ///    from BOTH committed regions, and atomically resets them.
+    /// 2. Coalescing NEVER bridges across two distinct `MEM_WRITE_WATCH` allocations.
+    /// 3. `take_written_with_fallback` (`scan_coalesced_or_fallback`) recovers all dirty pages
+    ///    from both committed regions if given an invalid bridged span (e.g. crossing into an
+    ///    unwatched or distinct allocation).
+    #[test]
+    fn live_windows_coalesced_write_watch_bridges_uncommitted_gap_in_one_syscall_and_falls_back_safely() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const MB: usize = 1 << 20;
+        const PAGE: usize = 0x1000;
+
+        unsafe {
+            // Reserve 64 MiB with MEM_WRITE_WATCH; commit ONLY [0, 2M) and [32M, 34M), leaving a
+            // 30 MiB UNCOMMITTED hole inside the single OS reservation.
+            let alloc_a = VirtualAlloc(
+                std::ptr::null(),
+                64 * MB,
+                MEM_RESERVE | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(alloc_a, 0, "VirtualAlloc(MEM_RESERVE | MEM_WRITE_WATCH) failed");
+            let c0 = alloc_a;
+            let c1 = alloc_a + 32 * MB;
+            assert_eq!(
+                VirtualAlloc(c0 as *const c_void, 2 * MB, MEM_COMMIT, PAGE_READWRITE) as usize,
+                c0
+            );
+            assert_eq!(
+                VirtualAlloc(c1 as *const c_void, 2 * MB, MEM_COMMIT, PAGE_READWRITE) as usize,
+                c1
+            );
+
+            // Second distinct MEM_WRITE_WATCH reservation to verify allocation-boundary safety.
+            let alloc_b = VirtualAlloc(
+                std::ptr::null(),
+                4 * MB,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(alloc_b, 0);
+
+            let allocs = [(alloc_a, 64 * MB), (alloc_b, 4 * MB)];
+            let sub_ranges = [(c0, 2 * MB), (c1, 2 * MB), (alloc_b, 2 * MB)];
+
+            // Coalesce with 256 MiB gap: c0 and c1 inside alloc_a collapse into ONE 34 MiB span
+            // bridging the 30 MiB uncommitted hole, while alloc_b stays strictly separate.
+            let coalesced = coalesce_ranges_in_allocs(&sub_ranges, &allocs, 256 * MB);
+            assert_eq!(coalesced.len(), 2, "expected 1 span for alloc_a + 1 for alloc_b: {coalesced:x?}");
+            let span_a = coalesced
+                .iter()
+                .copied()
+                .find(|&(b, _)| b == c0)
+                .expect("coalesced span for alloc_a");
+            assert_eq!(span_a, (c0, 34 * MB));
+            assert!(coalesced.contains(&(alloc_b, 2 * MB)));
+
+            // Even with `usize::MAX` gap, two distinct OS allocations MUST NEVER be bridged.
+            let coalesced_max = coalesce_ranges_in_allocs(&sub_ranges, &allocs, usize::MAX);
+            assert_eq!(coalesced_max.len(), 2);
+
+            let mut buf = vec![std::ptr::null_mut::<c_void>(); 1024];
+            let (mut dirty, mut page) = (Vec::new(), PAGE as u32);
+            // Clear any initial dirty state on both allocations.
+            assert!(take_written_with_reset_mode(span_a.0, span_a.1, &mut buf, &mut dirty, &mut page, None, false));
+            assert!(take_written_with_reset_mode(alloc_b, 2 * MB, &mut buf, &mut dirty, &mut page, None, false));
+            dirty.clear();
+
+            // Write 2 pages in c0 and 2 pages in c1 (across the 30 MiB uncommitted gap).
+            let expected = vec![c0 + PAGE, c0 + 3 * PAGE, c1 + 2 * PAGE, c1 + 5 * PAGE];
+            for &p in &expected {
+                (p as *mut u8).write_volatile(0x5A);
+            }
+
+            // ONE coalesced `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` syscall captures all 4 pages
+            // across the uncommitted gap and resets them atomically!
+            let mut m = WatchMeasurement::default();
+            let ok = take_written_with_fallback(
+                span_a.0,
+                span_a.1,
+                &sub_ranges,
+                &mut buf,
+                &mut dirty,
+                &mut page,
+                Some(&mut m),
+            );
+            assert!(ok, "coalesced GetWriteWatch across uncommitted hole must succeed");
+            assert_eq!(m.calls, 1, "expected exactly 1 GetWriteWatch syscall for bridged intra-alloc span");
+            dirty.sort_unstable();
+            assert_eq!(dirty, expected, "dirty pages from BOTH sides of uncommitted hole must be captured");
+
+            // Confirm atomic reset cleared all dirty bits with zero extra ResetWriteWatch calls.
+            dirty.clear();
+            assert!(take_written_with_reset_mode(span_a.0, span_a.1, &mut buf, &mut dirty, &mut page, None, false));
+            assert!(dirty.is_empty(), "atomic WRITE_WATCH_FLAG_RESET must leave zero dirty pages");
+
+            // Now prove `take_written_with_fallback` recovers cleanly if given an invalid bridged
+            // span that spans past `alloc_a` into a separate plain (non-write-watch) reservation.
+            let plain = VirtualAlloc(std::ptr::null(), 64 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(plain, 0);
+            let bad_lo = c0.min(plain);
+            let bad_hi = (c1 + 2 * MB).max(plain + 64 * 1024);
+            // Write fresh dirty pages on both sides of `alloc_a` AND `alloc_b`.
+            let p_a0 = c0 + 4 * PAGE;
+            let p_a1 = c1 + 6 * PAGE;
+            (p_a0 as *mut u8).write_volatile(0xA5);
+            (p_a1 as *mut u8).write_volatile(0xB6);
+            dirty.clear();
+            let mut m_fb = WatchMeasurement::default();
+            // The bridged call across `alloc_a` + `plain` fails in `GetWriteWatch`, triggering
+            // `scan_coalesced_or_fallback` over `sub_ranges` -> captures BOTH `p_a0` and `p_a1`!
+            let ok_fb = take_written_with_fallback(
+                bad_lo,
+                bad_hi - bad_lo,
+                &[(c0, 2 * MB), (c1, 2 * MB)],
+                &mut buf,
+                &mut dirty,
+                &mut page,
+                Some(&mut m_fb),
+            );
+            assert!(ok_fb, "fallback over valid sub-ranges must succeed after invalid bridged span fails");
+            assert!(m_fb.calls >= 3, "expected failed bridged call + 2 sub-range fallback calls, got {}", m_fb.calls);
+            dirty.sort_unstable();
+            assert_eq!(dirty, vec![p_a0, p_a1], "fallback must capture dirty pages from both valid sub-ranges");
+
+            VirtualFree(plain as *mut c_void, 0, MEM_RELEASE);
+            VirtualFree(alloc_b as *mut c_void, 0, MEM_RELEASE);
+            VirtualFree(alloc_a as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
 }

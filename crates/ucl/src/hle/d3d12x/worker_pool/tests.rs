@@ -79,3 +79,15 @@ fn the_caller_and_the_workers_did_every_item() {
     let s = run(64, &|_| std::thread::sleep(std::time::Duration::from_micros(200)));
     assert_eq!(s.by_caller + s.by_workers, 64, "{s:?}");
 }
+
+#[test]
+fn default_copy_threads_scales_safely_with_core_count() {
+    assert_eq!(default_copy_threads_for(true, 16), 2);
+    assert_eq!(default_copy_threads_for(false, 2), 1);
+    assert_eq!(default_copy_threads_for(false, 4), 3);
+    assert_eq!(default_copy_threads_for(false, 6), 4);
+    assert_eq!(default_copy_threads_for(false, 8), 4);
+    assert_eq!(default_copy_threads_for(false, 12), 6);
+    assert_eq!(default_copy_threads_for(false, 16), 6);
+    assert_eq!(default_copy_threads_for(false, 32), 6);
+}

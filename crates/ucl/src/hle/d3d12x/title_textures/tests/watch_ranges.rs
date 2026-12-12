@@ -670,35 +670,49 @@ fn watch_cache_exact_plan_runs_only_on_diagnostic_tick() {
 
 #[test]
 fn hot_gap_default_and_override_cover_all_hot_blocks() {
-    assert_eq!(DEFAULT_HOT_GAP_MB, 64);
-    assert_eq!(hot_gap_for(None), 64 << 20);
-    assert_eq!(hot_gap_for(Some("")), 64 << 20);
+    assert_eq!(DEFAULT_HOT_GAP_MB, 256);
+    assert_eq!(hot_gap_for(None), 256 << 20);
+    assert_eq!(hot_gap_for(Some("")), 256 << 20);
+    assert_eq!(hot_gap_for(Some("64")), 64 << 20);
     assert_eq!(hot_gap_for(Some("8")), 8 << 20);
     assert_eq!(hot_gap_for(Some("0")), 0);
 
     let base = 0x1_0000_0000usize;
-    let ranges = Arc::new(vec![(base, 128 << 20), (base + (128 << 20), 16 << 20)]);
+    let ranges = Arc::new(vec![(base, 512 << 20), (base + (512 << 20), 16 << 20)]);
     let keep = std::time::Duration::from_millis(1500);
     let t0 = std::time::Instant::now();
     let mut hb = HotBlocks::default();
     // Seed `known` at `t0`, then advance past `keep` so only explicitly hot blocks remain.
     let _ = hot_runs_in(&mut hb, &ranges, t0, keep, hot_gap_for(None));
     let t1 = t0 + std::time::Duration::from_millis(2000);
-    let hot_offsets_mb = [0usize, 4, 44, 54, 126, 128];
+    let hot_offsets_mb = [0usize, 4, 44, 54, 240, 510, 512];
     for mb in hot_offsets_mb {
         hb.hot.insert(base + (mb << 20), t1);
     }
 
-    // Default 64 MiB gap bridges the 38 MiB gap [6 MiB, 44 MiB), splits the 70 MiB gap
-    // [56 MiB, 126 MiB), and never bridges across the allocation boundary at 128 MiB.
+    // Default 256 MiB gap bridges gaps up to 256 MiB ([6, 44) = 38M, [56, 240) = 184M),
+    // splits the 268 MiB gap [242, 510), and never bridges across the allocation boundary at 512 MiB.
     let (default_runs, count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(None));
     assert_eq!(count, hot_offsets_mb.len());
     assert_eq!(
         default_runs,
         vec![
+            (base, 242 << 20),
+            (base + (510 << 20), 2 << 20),
+            (base + (512 << 20), 2 << 20),
+        ]
+    );
+
+    // Opt-in `UCL_WATCH_GAP_MB=64` bridges [6, 44) = 38M while splitting [56, 240) = 184M.
+    let (mid_runs, mid_count) = hot_runs_in(&mut hb, &ranges, t1, keep, hot_gap_for(Some("64")));
+    assert_eq!(mid_count, hot_offsets_mb.len());
+    assert_eq!(
+        mid_runs,
+        vec![
             (base, 56 << 20),
-            (base + (126 << 20), 2 << 20),
-            (base + (128 << 20), 2 << 20),
+            (base + (240 << 20), 2 << 20),
+            (base + (510 << 20), 2 << 20),
+            (base + (512 << 20), 2 << 20),
         ]
     );
 
@@ -711,11 +725,12 @@ fn hot_gap_default_and_override_cover_all_hot_blocks() {
         vec![
             (base, 6 << 20),
             (base + (44 << 20), 12 << 20),
-            (base + (126 << 20), 2 << 20),
-            (base + (128 << 20), 2 << 20),
+            (base + (240 << 20), 2 << 20),
+            (base + (510 << 20), 2 << 20),
+            (base + (512 << 20), 2 << 20),
         ]
     );
-    for runs in [&default_runs, &tight_runs] {
+    for runs in [&default_runs, &mid_runs, &tight_runs] {
         for mb in hot_offsets_mb {
             let lo = base + (mb << 20);
             let hi = lo + HOT_BLOCK;

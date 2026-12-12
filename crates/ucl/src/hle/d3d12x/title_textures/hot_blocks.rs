@@ -27,10 +27,11 @@ pub(super) fn hot_looks_for(env: Option<&str>, under_wine: bool) -> bool {
 }
 
 pub(super) const HOT_BLOCK: usize = 2 << 20;
-/// Default coalescing gap (MiB) for adjacent hot blocks inside one allocation: keeps `take_hot`
-/// call counts low under memory-lock contention and bridges nearby cold gaps by default.
-/// Overridable via `UCL_WATCH_GAP_MB` (e.g. `8` for tighter opt-in A/B testing).
-pub(super) const DEFAULT_HOT_GAP_MB: usize = 64;
+/// Default coalescing gap (MiB) for adjacent hot blocks inside one `MEM_WRITE_WATCH` allocation:
+/// keeps `take_hot` kernel transitions and multi-core TLB shootdowns low under contention by
+/// coalescing nearby hot islands inside the same allocation while avoiding multi-GiB empty gaps.
+/// Overridable via `UCL_WATCH_GAP_MB` (e.g. `8` or `64` for tighter opt-in A/B testing).
+pub(super) const DEFAULT_HOT_GAP_MB: usize = 256;
 
 pub(super) fn hot_gap_for(env: Option<&str>) -> usize {
     env.and_then(|v| v.trim().parse::<usize>().ok())
@@ -38,9 +39,9 @@ pub(super) fn hot_gap_for(env: Option<&str>) -> usize {
         .saturating_mul(1 << 20)
 }
 
-/// the gap up to which hot blocks go into one write-watch call (`UCL_WATCH_GAP_MB`, 64 MiB unless
+/// the gap up to which hot blocks go into one write-watch call (`UCL_WATCH_GAP_MB`, 256 MiB unless
 /// given): a call waits for the process's memory lock, which is busy while the title loads, and
-/// costs more than walking some megabytes of pages
+/// triggers a cross-core TLB shootdown IPI when dirty pages are reset
 fn hot_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| hot_gap_for(std::env::var("UCL_WATCH_GAP_MB").ok().as_deref()))

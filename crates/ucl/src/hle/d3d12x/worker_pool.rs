@@ -95,12 +95,21 @@ fn worker(s: Arc<Shared>) {
     }
 }
 
-fn default_copy_threads(wine: bool) -> usize {
-    if wine { 2 } else { 4 }
+fn default_copy_threads_for(wine: bool, cores: usize) -> usize {
+    if wine {
+        2
+    } else {
+        (cores / 2).clamp(4, 6).min(cores.saturating_sub(1).max(1))
+    }
 }
 
-/// `UCL_COPY_THREADS` workers (4 on native Windows / 2 under Wine unless given, 0: none), started
-/// with the first use.
+fn default_copy_threads(wine: bool) -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    default_copy_threads_for(wine, cores)
+}
+
+/// `UCL_COPY_THREADS` workers (4–6 on multi-core native Windows / 2 under Wine unless given, 0:
+/// none), started with the first use.
 fn pool() -> Option<&'static Pool> {
     static POOL: OnceLock<Option<Pool>> = OnceLock::new();
     POOL.get_or_init(|| {

@@ -343,52 +343,78 @@ impl State {
                 }
             }
         }
-        let mut i = 0;
-        while i < dirty.len() {
-            let a = dirty[i];
-            let mut n = page;
-            i += 1;
-            while i < dirty.len() && dirty[i] == a + n {
-                n += page;
+        // Hoist the `LAZY` read guard outside the dirty-page loop: zero locking when no lazy
+        // sparse pages are marked, and at most one `LAZY.read()` (strictly respecting
+        // `STATE -> LAZY` lock order) with per-64 KiB tile caching when active. Dropped right
+        // after gathering `pages` before any title memory is read by `scan_pages`.
+        {
+            let lazy_marks = crate::hle::kernelx::lazy::sparse_marks_if_any();
+            let mut last_lazy_tile: Option<(usize, bool)> = None;
+            let has_mirrors = !s.mirrors.is_empty();
+            let mut i = 0;
+            while i < dirty.len() {
+                let a = dirty[i];
+                let mut n = page;
                 i += 1;
-            }
-            // only what has video memory (committed tiles of a sparse window, and the tiles that
-            // show CPU memory written)
-            let mut x = a;
-            while x < a + n {
-                let t = x & !(TILE - 1);
-                let end = (t + TILE).min(a + n);
-                // (a page committed on first use and still not, with zeros sent, that write-watch
-                // names – a write before the address was decommitted and handed out again – holds
-                // zeros, what went up: not read, which would commit it)
-                let lazy_zeros = |e: &TileEntry| {
-                    crate::hle::kernelx::lazy::sparse_is_marked(t)
-                        && e.sent.iter().all(|p| p.as_deref().is_none_or(|h| h.iter().all(|c| *c == ZERO_HASH)))
-                };
-                if let Some(entry) = s.mapped.get_mut(&t).filter(|e| e.src == 0 && !lazy_zeros(e)) {
-                    let mut pg = x & !(PAGE - 1);
-                    while pg < end {
-                        let idx = (pg - t) / PAGE;
-                        if entry.holes & (1u16 << idx) == 0 {
-                            pages.push(PageSlot { cpu: pg, win: pg, slot: &mut entry.sent[idx] });
-                        }
-                        pg += PAGE;
-                    }
+                while i < dirty.len() && dirty[i] == a + n {
+                    n += page;
+                    i += 1;
                 }
-                if let Some(over) = s.mirrors.get(&t) {
-                    for &w in over {
-                        let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src == t) else { continue };
-                        let mut pg = x & !(PAGE - 1);
-                        while pg < end {
-                            let idx = (pg - t) / PAGE;
-                            if entry.holes & (1u16 << idx) == 0 {
-                                pages.push(PageSlot { cpu: pg, win: w + (pg - t), slot: &mut entry.sent[idx] });
+                // only what has video memory (committed tiles of a sparse window, and the tiles that
+                // show CPU memory written)
+                let mut x = a;
+                while x < a + n {
+                    let t = x & !(TILE - 1);
+                    let end = (t + TILE).min(a + n);
+                    // (a page committed on first use and still not, with zeros sent, that write-watch
+                    // names – a write before the address was decommitted and handed out again – holds
+                    // zeros, what went up: not read, which would commit it)
+                    if let Some(entry) = s.mapped.get_mut(&t).filter(|e| e.src == 0) {
+                        let skip_lazy_zeros = if let Some(ref marks) = lazy_marks {
+                            let marked = match last_lazy_tile {
+                                Some((prev, m)) if prev == t => m,
+                                _ => {
+                                    let m = marks.is_marked(t);
+                                    last_lazy_tile = Some((t, m));
+                                    m
+                                }
+                            };
+                            marked
+                                && entry
+                                    .sent
+                                    .iter()
+                                    .all(|p| p.as_deref().is_none_or(|h| h.iter().all(|&c| c == ZERO_HASH)))
+                        } else {
+                            false
+                        };
+                        if !skip_lazy_zeros {
+                            let mut pg = x & !(PAGE - 1);
+                            while pg < end {
+                                let idx = (pg - t) / PAGE;
+                                if entry.holes & (1u16 << idx) == 0 {
+                                    pages.push(PageSlot { cpu: pg, win: pg, slot: &mut entry.sent[idx] });
+                                }
+                                pg += PAGE;
                             }
-                            pg += PAGE;
                         }
                     }
+                    if has_mirrors {
+                        if let Some(over) = s.mirrors.get(&t) {
+                            for &w in over {
+                                let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src == t) else { continue };
+                                let mut pg = x & !(PAGE - 1);
+                                while pg < end {
+                                    let idx = (pg - t) / PAGE;
+                                    if entry.holes & (1u16 << idx) == 0 {
+                                        pages.push(PageSlot { cpu: pg, win: w + (pg - t), slot: &mut entry.sent[idx] });
+                                    }
+                                    pg += PAGE;
+                                }
+                            }
+                        }
+                    }
+                    x = end;
                 }
-                x = end;
             }
         }
         for &pg in &retry_pages {
@@ -416,7 +442,7 @@ impl State {
         s.fill = fill;
         // (`UCL_LOOK_STATS=2`: the gather of the pages apart from their scan)
         let t_gathered = super::super::look_stats::deep().then(std::time::Instant::now);
-        let shares = scan_pages(&pages, &mut dirty_runs);
+        let shares = scan_pages_with_scratch(&pages, &mut dirty_runs, &mut s.upload_scratch.scan_outs);
         let t_scan_end = std::time::Instant::now();
         super::super::look_stats::scan(pages.len(), &dirty_runs);
         if let Some(t_gathered) = t_gathered {
