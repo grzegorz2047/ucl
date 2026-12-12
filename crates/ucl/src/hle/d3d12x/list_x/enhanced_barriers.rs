@@ -248,18 +248,21 @@ pub(crate) fn is_full_global_sync(gb: &D3D12_GLOBAL_BARRIER) -> bool {
         && gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
 }
 
-/// True iff `gb` globally synchronizes all shader, clear-UAV, RT/BVH, indirect, and copy UAV/UMA
-/// writes for all subsequent shader/indirect/copy/RT readers, so clearing `uav_dirty` after
-/// emitting `gb` cannot cause a later broader global barrier to be unsafely elided.
+/// True iff `gb` globally synchronizes all queue-appropriate shader, clear-UAV, RT/BVH, indirect,
+/// predication, index/vertex input (when `direct`), and copy UAV/UMA hazards (RAW, WAW, and WAR),
+/// so clearing `uav_dirty` after emitting `gb` cannot cause a later broader global barrier to be
+/// unsafely elided.
 ///
-/// Accepts `is_full_global_sync(gb)` as well as UCL's explicit full-scope global barriers
-/// (`slot146_fallback_global_barrier(true/false)`, `compute_flush_barrier()`,
+/// Accepts `is_full_global_sync(gb)` as well as UCL's queue-appropriate full-scope global barriers
+/// (`slot146_fallback_global_barrier(direct)`, `compute_flush_barrier()` on compute lists,
 /// `emit_scaled_args_global_barrier()`). Deliberately rejects narrower global barriers such as
 /// `pre_compute_helper_global_barrier()` (`SyncAfter = COMPUTE_SHADING` only),
 /// `split_chain_inter_piece_barrier()`, `split_chain_trailing_barrier()`,
-/// `copy_queue_global_barrier()`, and narrow `#146` compute-only or shader-only barriers.
+/// `copy_queue_global_barrier()`, and partial `#146` global barriers missing `INDEX_INPUT` /
+/// `VERTEX_BUFFER` / `INDEX_BUFFER` (on `DIRECT`), `PREDICATION`, `COPY_DEST` (after),
+/// `EXECUTE_INDIRECT`, `COPY`, or `RAYTRACING_ACCELERATION_STRUCTURE_READ/WRITE`.
 #[inline]
-pub(in crate::hle::d3d12x) fn clears_uav_dirty(gb: &D3D12_GLOBAL_BARRIER) -> bool {
+pub(in crate::hle::d3d12x) fn clears_uav_dirty(gb: &D3D12_GLOBAL_BARRIER, direct: bool) -> bool {
     if is_full_global_sync(gb) {
         return true;
     }
@@ -269,32 +272,37 @@ pub(in crate::hle::d3d12x) fn clears_uav_dirty(gb: &D3D12_GLOBAL_BARRIER) -> boo
     let ab = gb.AccessBefore.0 as u32;
     let aa = gb.AccessAfter.0 as u32;
 
-    const REQ_SYNC_BEFORE: u32 = (D3D12_BARRIER_SYNC_ALL_SHADING.0
-        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-        | D3D12_BARRIER_SYNC_COPY.0
+    const BASE_SYNC: u32 = (D3D12_BARRIER_SYNC_ALL_SHADING.0
         | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
         | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
-        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0)
-        as u32;
-    const REQ_SYNC_AFTER: u32 = (D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
         | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
         | D3D12_BARRIER_SYNC_COPY.0
-        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0) as u32;
-    const REQ_ACCESS_BEFORE: u32 = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-        | D3D12_BARRIER_ACCESS_COPY_DEST.0) as u32;
-    const REQ_ACCESS_AFTER: u32 = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_SYNC_PREDICATION.0) as u32;
+    const DIRECT_SYNC: u32 = BASE_SYNC | (D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
+
+    const BASE_ACCESS: u32 = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
         | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
         | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
         | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
-        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32;
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+        | D3D12_BARRIER_ACCESS_PREDICATION.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0) as u32;
+    const DIRECT_ACCESS: u32 = BASE_ACCESS
+        | (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0) as u32;
 
-    let sb_ok = (sb & sync_all) != 0 || (sb & REQ_SYNC_BEFORE) == REQ_SYNC_BEFORE;
-    let sa_ok = (sa & sync_all) != 0 || (sa & REQ_SYNC_AFTER) == REQ_SYNC_AFTER;
+    let req_sync = if direct { DIRECT_SYNC } else { BASE_SYNC };
+    let req_access = if direct { DIRECT_ACCESS } else { BASE_ACCESS };
+
+    let sb_ok = (sb & sync_all) != 0 || (sb & req_sync) == req_sync;
+    let sa_ok = (sa & sync_all) != 0 || (sa & req_sync) == req_sync;
     let ab_ok = gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
-        || (ab & REQ_ACCESS_BEFORE) == REQ_ACCESS_BEFORE;
+        || (ab & req_access) == req_access;
     let aa_ok = gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
-        || (aa & REQ_ACCESS_AFTER) == REQ_ACCESS_AFTER;
+        || (aa & req_access) == req_access;
     sb_ok && sa_ok && ab_ok && aa_ok
 }
 

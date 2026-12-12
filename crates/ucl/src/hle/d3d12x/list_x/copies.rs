@@ -424,7 +424,7 @@ unsafe fn emit_slot146_global_or_legacy(
         let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
         let gb = gb_opt.unwrap_or_else(|| enhanced_barriers::slot146_fallback_global_barrier(direct));
         if enhanced_barriers::emit_global_barrier(this, gb) {
-            if enhanced_barriers::clears_uav_dirty(&gb) {
+            if enhanced_barriers::clears_uav_dirty(&gb, direct) {
                 super::super::bind::clear_uav_dirty(this);
             }
             if global_barrier_flushes_direct_buf_writes(&gb) {
@@ -720,7 +720,7 @@ unsafe fn flush_barrier(list: *mut c_void, origin: super::super::barrier_stats::
     if ty == D3D12_COMMAND_LIST_TYPE_COMPUTE {
         if enhanced_barriers::emit_compute_flush_barrier(list) {
             let gb = enhanced_barriers::compute_flush_barrier();
-            if enhanced_barriers::clears_uav_dirty(&gb) {
+            if enhanced_barriers::clears_uav_dirty(&gb, false) {
                 super::super::bind::clear_uav_dirty(list);
             }
             if global_barrier_flushes_direct_buf_writes(&gb) {
@@ -1614,7 +1614,12 @@ unsafe fn resource_barrier_x_inner(
     }
     if let Some((gb, origin)) = emit_enhanced_global {
         if enhanced_barriers::emit_global_barrier(this, gb) {
-            if enhanced_barriers::clears_uav_dirty(&gb) {
+            let ty = *list_ty_cached.get_or_insert_with(|| {
+                tracked_list_type(this).unwrap_or_else(|| list_type(this))
+            });
+            if ty != D3D12_COMMAND_LIST_TYPE_COPY
+                && enhanced_barriers::clears_uav_dirty(&gb, ty == D3D12_COMMAND_LIST_TYPE_DIRECT)
+            {
                 super::super::bind::clear_uav_dirty(this);
             }
             if global_barrier_flushes_direct_buf_writes(&gb) {

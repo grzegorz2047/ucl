@@ -790,7 +790,10 @@ fn emit_commands_and_resource_barriers_route_global_uav_through_enhanced_barrier
                 "slot146_fallback_global_barrier / emit_scaled_args_global_barrier must clear uav_dirty"
             );
             assert!(
-                !enhanced_barriers::clears_uav_dirty(&enhanced_barriers::pre_compute_helper_global_barrier()),
+                !enhanced_barriers::clears_uav_dirty(
+                    &enhanced_barriers::pre_compute_helper_global_barrier(),
+                    true,
+                ),
                 "narrow pre_compute_helper_global_barrier must never clear uav_dirty"
             );
 

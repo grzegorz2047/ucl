@@ -319,11 +319,6 @@ pub(in crate::hle::d3d12x) fn try_any_console_buffer_overlaps_va(va: usize, byte
     if bytes == 0 {
         return Some(false);
     }
-    if UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0
-        && LATE_RELEASE_UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0
-    {
-        return Some(false);
-    }
     let end = va.saturating_add(bytes);
     let mut g = UMA_BUFFERS.try_lock().ok()?;
     let overlaps = g.as_mut().is_some_and(|st| st.any_overlap(va, end, 0));
@@ -339,11 +334,6 @@ pub(in crate::hle::d3d12x) fn try_any_other_console_buffer_overlaps_va(
     exclude: usize,
 ) -> Option<bool> {
     if bytes == 0 {
-        return Some(false);
-    }
-    if UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0
-        && LATE_RELEASE_UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0
-    {
         return Some(false);
     }
     let end = va.saturating_add(bytes);
@@ -365,11 +355,6 @@ pub(in crate::hle::d3d12x) unsafe fn try_unique_console_buffer_at_va(
     bytes: usize,
 ) -> Option<UniqueConsoleBuffer> {
     if bytes == 0 {
-        return Some(UniqueConsoleBuffer::None);
-    }
-    if UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0
-        && LATE_RELEASE_UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0
-    {
         return Some(UniqueConsoleBuffer::None);
     }
     let end = va.saturating_add(bytes);
@@ -888,5 +873,102 @@ mod tests {
         // Non-console pointers fast-reject cleanly without locking.
         assert_eq!(console_buffer(0), None);
         assert_eq!(console_buffer(0xDEAD_B0FF), None);
+    }
+
+    #[test]
+    fn try_overlap_probes_fail_closed_during_last_live_to_late_release_handoff() {
+        // Regression test for Codex #1760: while `take_uma_buffer_locked` holds `UMA_BUFFERS`
+        // between removing the last live buffer (`UMA_BUFFERS_COUNT = 0`) and recording it in
+        // `late_release` (`LATE_RELEASE_UMA_BUFFERS_COUNT = 1`), concurrent `try_*` probes with
+        // `bytes > 0` MUST see lock contention (`None`), never a lock-free false negative.
+        let test_res = 0x7FFE_A110usize;
+        let test_va = 0x7100_0000_1000usize;
+        let test_len = 0x1000usize;
+
+        struct Cleanup(usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                remove_test_uma_buffer(self.0);
+            }
+        }
+        let _cleanup = Cleanup(test_res);
+
+        // Wait briefly for any concurrent test in this binary to leave `UMA_BUFFERS` empty so we
+        // observe the exact `(live=0, late=0)` mid-handoff atomic counts without perturbing any
+        // other test's entries.
+        let mut g = loop {
+            let guard = UMA_BUFFERS.lock().unwrap();
+            let empty = guard
+                .as_ref()
+                .is_none_or(|st| st.live.is_empty() && st.late_release.is_empty());
+            if empty {
+                break guard;
+            }
+            drop(guard);
+            std::thread::yield_now();
+        };
+
+        // Insert `test_res` as the sole live buffer, then perform Step 1 of
+        // `take_uma_buffer_locked` (remove from `live` -> `UMA_BUFFERS_COUNT = 0` while
+        // `LATE_RELEASE_UMA_BUFFERS_COUNT` is still `0`) while holding `UMA_BUFFERS`.
+        let st = g.get_or_insert_with(UmaBuffersState::default);
+        st.live.insert(test_res, (test_va, test_len, false));
+        st.live_index.mark_dirty();
+        UMA_BUFFERS_INDEX.insert(test_res, ());
+        UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
+
+        let gone = st.live.remove(&test_res);
+        assert!(gone.is_some());
+        st.live_index.mark_dirty();
+        UMA_BUFFERS_INDEX.remove(test_res);
+        UMA_BUFFERS_COUNT.store(st.live.len(), Ordering::Release);
+        assert_eq!(UMA_BUFFERS_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(LATE_RELEASE_UMA_BUFFERS_COUNT.load(Ordering::Acquire), 0);
+
+        // While `UMA_BUFFERS` is held across the `(0, 0)` handoff window, another thread MUST get
+        // `None` (contended -> fail closed) from all three `try_*` overlap probes.
+        let (any_res, other_res, unique_is_none) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let a = try_any_console_buffer_overlaps_va(test_va + 64, 16);
+                let b = try_any_other_console_buffer_overlaps_va(test_va + 64, 16, test_res);
+                let c = unsafe { try_unique_console_buffer_at_va(test_va + 64, 16) }.is_none();
+                (a, b, c)
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(any_res, None, "try_any_console_buffer_overlaps_va must return None while locked");
+        assert_eq!(other_res, None, "try_any_other_console_buffer_overlaps_va must return None while locked");
+        assert!(unique_is_none, "try_unique_console_buffer_at_va must return None while locked");
+
+        // Complete Step 2 of `take_uma_buffer_locked`: record in `late_release` before unlocking.
+        let (p, bytes, _) = gone.unwrap();
+        st.late_release.insert(test_res, (p, bytes));
+        st.late_index.mark_dirty();
+        LATE_RELEASE_UMA_BUFFERS_COUNT.store(st.late_release.len(), Ordering::Release);
+        drop(g);
+
+        // Once unlocked, all three probes observe the `late_release` overlap conservatively.
+        let retry_bool = |f: &dyn Fn() -> Option<bool>| -> bool {
+            for _ in 0..256 {
+                if let Some(v) = f() {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+            panic!("UMA_BUFFERS remained contended");
+        };
+        assert!(retry_bool(&|| try_any_console_buffer_overlaps_va(test_va + 64, 16)));
+        assert!(retry_bool(&|| try_any_other_console_buffer_overlaps_va(test_va + 64, 16, test_res)));
+        let unique = (0..256)
+            .find_map(|_| {
+                let r = unsafe { try_unique_console_buffer_at_va(test_va + 64, 16) };
+                if r.is_none() {
+                    std::thread::yield_now();
+                }
+                r
+            })
+            .expect("UMA_BUFFERS remained contended");
+        assert!(matches!(unique, UniqueConsoleBuffer::Ambiguous));
     }
 }

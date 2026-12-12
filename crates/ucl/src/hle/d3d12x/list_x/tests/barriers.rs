@@ -1071,7 +1071,10 @@ fn legacy_resource_barrier_uav_null_and_uav_trans_route_through_enhanced_barrier
                 "slot146_fallback_global_barrier must clear uav_dirty so subsequent clean barriers can elide"
             );
             assert!(
-                !enhanced_barriers::clears_uav_dirty(&enhanced_barriers::pre_compute_helper_global_barrier()),
+                !enhanced_barriers::clears_uav_dirty(
+                    &enhanced_barriers::pre_compute_helper_global_barrier(),
+                    true,
+                ),
                 "narrow pre_compute_helper_global_barrier must not clear uav_dirty"
             );
 

@@ -3233,7 +3233,7 @@ fn max_trim_per_pass_64_drains_large_backlog_safely() {
 }
 
 #[test]
-fn aside_count_excludes_title_owners_and_hard_trim_repatriates_and_trims_to_one_per_type() {
+fn aside_count_excludes_title_owners_and_free_reset_repatriates_to_hard_trim_one_per_type() {
     use std::time::{Duration, Instant};
 
     let mut s = State::default();
@@ -3261,42 +3261,48 @@ fn aside_count_excludes_title_owners_and_hard_trim_repatriates_and_trims_to_one_
         let b = backing_mut(&mut s, raw);
         b.idle_since = Some(now - Duration::from_secs(30));
     }
-    // Owners A and B are already reset; owner C is NOT yet reset (must not be repatriated by trim).
-    s.backings.get_mut(&owner_a).unwrap().already_reset = true;
-    s.backings.get_mut(&owner_b).unwrap().already_reset = true;
 
     // 1. `aside_spare_count_in` counts ONLY UCL-owned spares (`raw != owner`: just `spare_b2`),
     //    never inflating by the 3 title-owned allocators (`owner_a`, `owner_b`, `owner_c`).
     assert_eq!(aside_spare_count_in(&s), 1);
 
     // 2. `should_repatriate_owner_on_free_reset` triggers for swapped free owners (even if not
-    //    `already_reset`, because `title_reset` resets the owner before committing).
+    //    `already_reset`, because `title_reset` resets the owner synchronously before committing).
     let free_all: HashSet<usize> = [owner_a, owner_b, owner_c, spare_a, spare_b, spare_b2, spare_c]
         .into_iter()
         .collect();
+    assert!(should_repatriate_owner_on_free_reset(&s, owner_a, spare_a, &free_all));
+    assert!(should_repatriate_owner_on_free_reset(&s, owner_b, spare_b, &free_all));
     assert!(should_repatriate_owner_on_free_reset(&s, owner_c, spare_c, &free_all));
     assert!(!should_repatriate_owner_on_free_reset(&s, owner_c, owner_c, &free_all));
     let free_without_c: HashSet<usize> = [spare_c].into_iter().collect();
     assert!(!should_repatriate_owner_on_free_reset(&s, owner_c, spare_c, &free_without_c));
 
-    // 3. Idle repatriation moves `owner_a` & `owner_b` back to `cur` (removing them from `s.cur`
-    //    and `s.aside`) while moving `spare_a` & `spare_b` into `s.aside` where hard trim
-    //    (`HARD_KEEP_IDLE_PER_TYPE = 1`) trims 2 of the 3 spares, leaving strictly 1 spare!
-    let repat = collect_repatriate_probes_in(&s);
-    let repat_owners: Vec<usize> = repat.iter().map(|(o, _, _, _)| *o).collect();
-    assert!(repat_owners.contains(&owner_a) && repat_owners.contains(&owner_b));
-    assert!(!repat_owners.contains(&owner_c), "un-reset owner_c must wait for reset before repatriation");
-    assert_eq!(commit_repatriate_idle_owners_in(&mut s, &repat, now), 2);
+    // 3. Synchronous `title_reset` repatriation (`commit_reset` with `candidate == owner` and
+    //    `swap = true`) moves `owner_a` & `owner_b` back to active (`s.cur` entry removed) while
+    //    moving `spare_a` & `spare_b` into `s.aside` where hard trim (`HARD_KEEP_IDLE_PER_TYPE=1`)
+    //    can reclaim them safely without racing any title thread's active `s.cur`.
+    for (owner, cur) in [(owner_a, spare_a), (owner_b, spare_b)] {
+        let (mine, probes) = namespace_probes(&s, owner);
+        let token = reserve_reset(&mut s, owner).expect("reserve reset");
+        let mut retired = Vec::new();
+        assert!(commit_reset(&mut s, owner, cur, owner, token, &mine, &probes, true, false, &mut retired));
+        s.backings.get_mut(&cur).unwrap().idle_since = Some(now - Duration::from_secs(30));
+    }
     assert!(!s.cur.contains_key(&owner_a) && !s.cur.contains_key(&owner_b));
-    assert_eq!(s.cur.get(&owner_c), Some(&spare_c));
+    assert_eq!(s.cur.get(&owner_c), Some(&spare_c), "un-reset owner_c stays on spare_c untouched");
     assert_eq!(aside_spare_count_in(&s), 3, "spare_a, spare_b, spare_b2 are now all reclaimable spares");
 
+    // 4. Hard trim (`HARD_KEEP_IDLE_PER_TYPE = 1`) trims 3 idle spares down to strictly 1 spare
+    //    while never touching active `s.cur[owner_c]` (`spare_c`) or title-owned `owner_c`.
     let (hard_keep, hard_idle, max_rel) = aside_trim_policy(true, DEFAULT_KEEP_IDLE_PER_TYPE, DEFAULT_IDLE_SECS);
     assert_eq!(hard_keep, 1);
     let trim_probes = collect_trim_probes_in(&s);
     assert_eq!(trim_probes.len(), 3);
+    assert!(trim_probes.iter().all(|(_, raw, _, _)| *raw != spare_c && *raw != owner_c));
     let detached = detach_trimmed_aside_in(&mut s, &trim_probes, now, hard_keep, hard_idle, max_rel);
     assert_eq!(detached.len(), 2, "HARD_KEEP_IDLE_PER_TYPE=1 must trim 3 idle spares down to 1");
     assert_eq!(aside_spare_count_in(&s), 1);
+    assert_eq!(s.cur.get(&owner_c), Some(&spare_c));
     assert!(s.aside[&owner_c].contains(&owner_c), "title's own owner_c is never trimmed");
 }

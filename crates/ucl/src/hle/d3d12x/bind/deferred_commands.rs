@@ -543,7 +543,10 @@ unsafe fn emit_commands_with_records(
                             enhanced_all_done = true;
                             enhanced_full_global = should_clear_uav_dirty_after_enhanced_barrier(
                                 true,
-                                super::super::list_x::enhanced_barriers::clears_uav_dirty(&gb),
+                                super::super::list_x::enhanced_barriers::clears_uav_dirty(
+                                    &gb,
+                                    direct,
+                                ),
                             );
                         }
                     } else if !force_all && can_enhance_tr {
@@ -1166,7 +1169,7 @@ fn full_chain_scoped_barrier_gate_and_serial_tracking_fail_closed() {
     assert!(!can_use_full_chain_scoped_barrier(true, true, true, true, true));
 
     // `clear_uav_dirty` after Enhanced Barriers runs ONLY for global barriers with full UAV/UMA sync
-    // (`force_all && clears_uav_dirty(&gb)`), never for scoped buffer barriers or narrow globals.
+    // (`force_all && clears_uav_dirty(&gb, direct)`), never for scoped buffer barriers or narrow globals.
     assert!(should_clear_uav_dirty_after_enhanced_barrier(true, true));
     assert!(!should_clear_uav_dirty_after_enhanced_barrier(true, false));
     assert!(!should_clear_uav_dirty_after_enhanced_barrier(false, true));
@@ -1175,12 +1178,14 @@ fn full_chain_scoped_barrier_gate_and_serial_tracking_fail_closed() {
         true,
         super::super::list_x::enhanced_barriers::clears_uav_dirty(
             &super::super::list_x::enhanced_barriers::slot146_fallback_global_barrier(true),
+            true,
         ),
     ));
     assert!(!should_clear_uav_dirty_after_enhanced_barrier(
         true,
         super::super::list_x::enhanced_barriers::clears_uav_dirty(
             &super::super::list_x::enhanced_barriers::pre_compute_helper_global_barrier(),
+            true,
         ),
     ));
 
@@ -1743,15 +1748,6 @@ unsafe fn emit_sliced_execute_indirect(
     }
 
     super::super::gpu_times::after(this);
-    let slice_had_global_sync = inherited_chain_sync || !pre_slice_uav_dirty || !b1_done;
-    if slice_had_global_sync
-        && enhanced_on
-        && scoped_indirect_on
-        && !dred_ei
-        && records_enhanced_safe
-    {
-        set_chain_synced(this, serial);
-    }
     with(this, |s| {
         (s.batch_used, s.batch_open) = (0, true);
         if s.batch_buf.is_none() && s.shared.is_some() {
