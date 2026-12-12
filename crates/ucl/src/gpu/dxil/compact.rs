@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, HashMap};
 const ALL_SGPRS_MASK: u128 = (1u128 << 106) - 1;
 const SCC_LIVE_BIT: u128 = 1u128 << VAR_SCC;
 
-fn is_pure_nop(name: &str) -> bool {
-    if name == "S_WAITCNT_VSCNT" && crate::gpu::recomp::emit::coherent_images_wanted() {
+fn is_pure_nop(name: &str, coherent_images: bool) -> bool {
+    if name == "S_WAITCNT_VSCNT" && coherent_images {
         return false;
     }
     if matches!(name, "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT")
@@ -411,7 +411,7 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
             let my_id = mblocks.len();
             let pc = raw_insts.first().map_or(blk.pc, |&i| cfg.insts[i].pc);
             let insts = if allow_split {
-                raw_insts.into_iter().filter(|&i| !is_pure_nop(cfg.insts[i].inst.name)).collect()
+                raw_insts.into_iter().filter(|&i| !is_pure_nop(cfg.insts[i].inst.name, lw.coherent_images)).collect()
             } else {
                 raw_insts
             };

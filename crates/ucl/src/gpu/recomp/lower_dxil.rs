@@ -1552,4 +1552,105 @@ mod tests {
         let err_sz = super::check_dxil_size(super::MAX_DXIL_BYTES + 1).unwrap_err();
         assert!(err_sz.contains("per-lane DXIL too large"), "unexpected error: {err_sz}");
     }
+
+    /// Under `UCL_PER_LANE=1` (`lower_dxil::compute_code`), `S_WAITCNT_VSCNT null, 0` must NOT be
+    /// silently swallowed as a SALU no-op when `coherent_images && global_uav_sync` is active:
+    /// - under `CoherentImagesMode::Off`: emits 0 `barrier(UAV_FENCE_GLOBAL)` (`i32 2`);
+    /// - under `CoherentImagesMode::Sync` and `All` on a cross-group synchronizing CS
+    ///   (`IMAGE_STORE` + `S_WAITCNT_VSCNT null, 0` + `BUFFER_GL0_INV` + `IMAGE_LOAD(GLC=1)`):
+    ///   bridges `S_WAITCNT_VSCNT null, 0` (and `BUFFER_GL0_INV`) to `dx.op.barrier(i32 80, i32 2)`
+    ///   so both barriers are present in validated DXIL;
+    /// - under `CoherentImagesMode::Sync` on a read-only CS (`IMAGE_LOAD(GLC=1)` +
+    ///   `S_WAITCNT_VSCNT null, 0`): stays unselected and emits 0 global UAV barriers.
+    #[test]
+    fn per_lane_s_waitcnt_vscnt0_bridges_to_global_uav_barrier_when_coherent_sync() {
+        use crate::gpu::recomp::emit::{set_coherent_images_mode_for_test, CoherentImagesMode};
+
+        if dxc::location().is_err() {
+            return runner::skip_test("no DXC");
+        }
+        let enc = |name: &str, e: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(name, e, f, None).unwrap();
+
+        let cs = crate::gpu::recomp::CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 12,
+            tgid: [false, false, false],
+            tg_size: false,
+            tid_components: 1,
+        };
+
+        // 1. VSCNT-only synchronizing CS (no BUFFER_GL0_INV): proves S_WAITCNT_VSCNT null, 0
+        //    itself bridges to barrier(UAV_FENCE_GLOBAL) while S_WAITCNT_VSCNT null, 1 stays no-op.
+        let mut vscnt_only_cs = Vec::new();
+        vscnt_only_cs.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]));
+        vscnt_only_cs.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]));
+        vscnt_only_cs.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 129)]));
+        vscnt_only_cs.extend(enc("IMAGE_STORE", "ENC_MIMG", &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 4 / 4), ("DMASK", 0x1), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        vscnt_only_cs.extend(enc("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        vscnt_only_cs.extend(enc("GLOBAL_ATOMIC_ADD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 4), ("VDST", 6), ("SADDR", 125), ("OFFSET", 0), ("GLC", 1)]));
+        vscnt_only_cs.extend(enc("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 1)]));
+        vscnt_only_cs.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        // 2. Full SPD-style synchronizing CS: IMAGE_STORE -> S_WAITCNT_VSCNT null, 0 ->
+        //    GLOBAL_ATOMIC_ADD -> BUFFER_GL0_INV -> GLC IMAGE_LOAD (intervening atomic keeps
+        //    both UAV_FENCE_GLOBAL barriers distinct across `elim_redundant_barriers`).
+        let mut sync_cs = Vec::new();
+        sync_cs.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]));
+        sync_cs.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]));
+        sync_cs.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 129)]));
+        sync_cs.extend(enc("IMAGE_STORE", "ENC_MIMG", &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 4 / 4), ("DMASK", 0x1), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        sync_cs.extend(enc("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        sync_cs.extend(enc("GLOBAL_ATOMIC_ADD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 4), ("VDST", 6), ("SADDR", 125), ("OFFSET", 0), ("GLC", 1)]));
+        sync_cs.extend(enc("BUFFER_GL0_INV", "ENC_MUBUF", &[]));
+        sync_cs.extend(enc("IMAGE_LOAD", "ENC_MIMG", &[("VDATA", 5), ("VADDR", 2), ("SRSRC", 4 / 4), ("DMASK", 0x1), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        sync_cs.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        // 3. Read-only CS: GLC IMAGE_LOAD + S_WAITCNT_VSCNT null, 0 (unselected under Sync).
+        let mut readonly_cs = Vec::new();
+        readonly_cs.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]));
+        readonly_cs.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]));
+        readonly_cs.extend(enc("IMAGE_LOAD", "ENC_MIMG", &[("VDATA", 5), ("VADDR", 2), ("SRSRC", 4 / 4), ("DMASK", 0x1), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        readonly_cs.extend(enc("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        readonly_cs.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let count_uav_barriers = |dxil: &[u8]| -> usize {
+            crate::gpu::dxil::validate::validate(dxil).expect("per-lane DXIL must validate");
+            let text = crate::gpu::dxil::validate::disassemble(dxil).expect("disassemble");
+            text.lines().filter(|l| l.contains("call void @dx.op.barrier(i32 80, i32 2)")).count()
+        };
+
+        // Off: 0 global UAV barriers.
+        {
+            let _g = set_coherent_images_mode_for_test(CoherentImagesMode::Off);
+            let dxil_v = super::compute_code(&vscnt_only_cs, &cs, false).expect("off vscnt-only per-lane");
+            assert_eq!(count_uav_barriers(&dxil_v), 0, "Off mode must not emit UAV barriers");
+            let dxil = super::compute_code(&sync_cs, &cs, false).expect("off per-lane");
+            assert_eq!(count_uav_barriers(&dxil), 0, "Off mode must not emit UAV barriers");
+        }
+
+        // Sync & All: vscnt_only_cs emits exactly 1 UAV_FENCE_GLOBAL (proving S_WAITCNT_VSCNT null, 0
+        // itself bridges and S_WAITCNT_VSCNT null, 1 does not); sync_cs emits 2.
+        for (label, mode) in [("sync", CoherentImagesMode::Sync), ("all", CoherentImagesMode::All)] {
+            let _g = set_coherent_images_mode_for_test(mode);
+            let dxil_v = super::compute_code(&vscnt_only_cs, &cs, false).unwrap_or_else(|e| panic!("{label} vscnt-only: {e}"));
+            assert_eq!(
+                count_uav_barriers(&dxil_v),
+                1,
+                "{label}: per-lane vscnt_only_cs must emit exactly 1 UAV_FENCE_GLOBAL barrier from S_WAITCNT_VSCNT null,0"
+            );
+            let dxil = super::compute_code(&sync_cs, &cs, false).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(
+                count_uav_barriers(&dxil),
+                2,
+                "{label}: per-lane sync_cs must emit 2 UAV_FENCE_GLOBAL barriers (S_WAITCNT_VSCNT null,0 + BUFFER_GL0_INV)"
+            );
+        }
+
+        // Sync on readonly_cs: unselected -> 0 global UAV barriers.
+        {
+            let _g = set_coherent_images_mode_for_test(CoherentImagesMode::Sync);
+            let dxil = super::compute_code(&readonly_cs, &cs, false).expect("sync readonly per-lane");
+            assert_eq!(count_uav_barriers(&dxil), 0, "Sync mode must keep read-only CS untouched");
+        }
+    }
 }

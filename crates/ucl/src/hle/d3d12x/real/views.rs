@@ -145,7 +145,10 @@ static COHERENT_IMAGE_NO_UAV_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 fn note_coherent_image_no_uav_fallback() {
     let n = COHERENT_IMAGE_NO_UAV_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
-    if crate::gpu::recomp::emit::coherent_images_wanted() && (n == 1 || n.is_power_of_two()) {
+    if crate::gpu::recomp::emit::coherent_images_mode()
+        != crate::gpu::recomp::emit::CoherentImagesMode::Off
+        && (n == 1 || n.is_power_of_two())
+    {
         crate::xlog_info!("coherent image fallbacks {n} (UAV without ALLOW_UNORDERED_ACCESS left SRV-only)");
     }
 }

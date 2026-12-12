@@ -660,7 +660,7 @@ pub(crate) fn safe_barrier_wanted() -> bool {
 #[cfg(test)]
 std::thread_local! {
     static TEST_PER_ACCESS_COHERENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static TEST_COHERENT_IMAGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_COHERENT_IMAGES: std::cell::Cell<Option<CoherentImagesMode>> = const { std::cell::Cell::new(None) };
     static TEST_NATIVE_16BIT_STORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_UNIFORM_MEM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_LDS_MASK_DEMAND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -852,9 +852,30 @@ pub(crate) fn per_access_coherent_wanted() -> bool {
     std::env::var("UCL_PER_ACCESS_COHERENT").map_or(true, |v| v.trim() != "0")
 }
 
+/// Policy for `UCL_COHERENT_IMAGES`:
+/// - `Off` (`0` / unset): default; non-coherent SRVs for image loads and no global image fences.
+/// - `All` (`1` / `all`): global invalidation + all GLC/DLC image ops & image atomics coherent.
+/// - `Sync` (`sync`): selective per-shader coherence for non-graphics shaders that perform
+///   global UAV sync, image atomics, or image store + GLC/DLC image load, leaving all VS/PS and
+///   read-only CS untouched so L1 texture caching and ~90-95% of warm caches stay intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CoherentImagesMode {
+    Off,
+    All,
+    Sync,
+}
+
+pub(crate) fn parse_coherent_images_mode(raw: Option<&str>) -> CoherentImagesMode {
+    match raw.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("all") => CoherentImagesMode::All,
+        Some(v) if v.eq_ignore_ascii_case("sync") => CoherentImagesMode::Sync,
+        _ => CoherentImagesMode::Off,
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct TestCoherentImagesGuard {
-    prev: Option<bool>,
+    prev: Option<CoherentImagesMode>,
 }
 
 #[cfg(test)]
@@ -865,32 +886,38 @@ impl Drop for TestCoherentImagesGuard {
 }
 
 #[cfg(test)]
-pub(crate) fn set_coherent_images_for_test(on: bool) -> TestCoherentImagesGuard {
-    let prev = TEST_COHERENT_IMAGES.with(|c| c.replace(Some(on)));
+pub(crate) fn set_coherent_images_mode_for_test(mode: CoherentImagesMode) -> TestCoherentImagesGuard {
+    let prev = TEST_COHERENT_IMAGES.with(|c| c.replace(Some(mode)));
     TestCoherentImagesGuard { prev }
 }
 
 #[cfg(test)]
-pub(crate) fn coherent_images_test_override() -> Option<bool> {
+pub(crate) fn set_coherent_images_for_test(on: bool) -> TestCoherentImagesGuard {
+    set_coherent_images_mode_for_test(if on {
+        CoherentImagesMode::All
+    } else {
+        CoherentImagesMode::Off
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn coherent_images_test_override() -> Option<CoherentImagesMode> {
     TEST_COHERENT_IMAGES.with(|c| c.get())
 }
 
-/// Whether coherent (`GLC`/`DLC`) image accesses and console global memory fences
-/// (`BUFFER_GL0_INV`, `BUFFER_GL1_INV`, `S_GL1_INV`, `S_WAITCNT_VSCNT 0`) emit
-/// `globallycoherent RWTexture*` views and `DeviceMemoryBarrier()` (`barrier(2)`).
-/// Default off (`UCL_COHERENT_IMAGES=1` enables it in both translators).
-pub(crate) fn coherent_images_wanted() -> bool {
+/// Active `UCL_COHERENT_IMAGES` mode (`0`/unset -> `Off`, `1`/`all` -> `All`, `sync` -> `Sync`).
+pub(crate) fn coherent_images_mode() -> CoherentImagesMode {
     #[cfg(test)]
     if let Some(v) = TEST_COHERENT_IMAGES.with(|c| c.get()) {
         return v;
     }
-    std::env::var("UCL_COHERENT_IMAGES").is_ok_and(|v| v.trim() == "1")
+    parse_coherent_images_mode(std::env::var("UCL_COHERENT_IMAGES").ok().as_deref())
 }
 
 /// True when a program combines vector/image stores with cross-workgroup synchronization
-/// (atomics or cache invalidations). Used under `UCL_COHERENT_IMAGES=1` so `s_waitcnt_vscnt 0`
-/// flushes stores to device memory and image stores in cross-group passes are marked
-/// `globallycoherent` (matching RDNA2 write-through GL0/GL1 to GL2).
+/// (atomics or cache invalidations). Used under `UCL_COHERENT_IMAGES=1`/`all`/`sync` so
+/// `s_waitcnt_vscnt 0` flushes stores to device memory and image stores in cross-group passes are
+/// marked `globallycoherent` (matching RDNA2 write-through GL0/GL1 to GL2).
 pub(crate) fn has_global_uav_sync(insts: &[Decoded]) -> bool {
     let mut has_store = false;
     let mut has_sync = false;
@@ -916,6 +943,106 @@ pub(crate) fn has_global_uav_sync(insts: &[Decoded]) -> bool {
         }
     }
     false
+}
+
+/// True when a program executes any `IMAGE_ATOMIC_*` instruction.
+pub(crate) fn has_image_atomic(insts: &[Decoded]) -> bool {
+    insts.iter().any(|d| d.inst.name.starts_with("IMAGE_ATOMIC_"))
+}
+
+/// True when a program executes any `IMAGE_STORE*` instruction.
+pub(crate) fn has_image_store(insts: &[Decoded]) -> bool {
+    insts.iter().any(|d| d.inst.name.starts_with("IMAGE_STORE"))
+}
+
+/// True when a program executes an `IMAGE_LOAD*` instruction with `GLC=1` or `DLC=1`.
+pub(crate) fn has_glc_or_dlc_image_load(insts: &[Decoded]) -> bool {
+    insts.iter().any(|d| {
+        d.inst.name.starts_with("IMAGE_LOAD")
+            && (rdna2::field_value(d.enc, &d.words, "GLC") == Some(1)
+                || rdna2::field_value(d.enc, &d.words, "DLC") == Some(1))
+    })
+}
+
+/// Selective `UCL_COHERENT_IMAGES=sync` predicate for non-graphics shaders:
+/// enables coherent UAV routing and global memory fences only when the shader has
+/// `has_global_uav_sync`, `has_image_atomic`, or `has_image_store && has_glc_or_dlc_image_load`.
+pub(crate) fn needs_selective_coherent_images(insts: &[Decoded]) -> bool {
+    has_global_uav_sync(insts)
+        || has_image_atomic(insts)
+        || (has_image_store(insts) && has_glc_or_dlc_image_load(insts))
+}
+
+/// Effective per-shader `coherent_images` flag for the active `UCL_COHERENT_IMAGES` mode.
+pub(crate) fn coherent_images_for_insts(insts: &[Decoded], gfx: bool) -> bool {
+    match coherent_images_mode() {
+        CoherentImagesMode::Off => false,
+        CoherentImagesMode::All => true,
+        CoherentImagesMode::Sync => !gfx && needs_selective_coherent_images(insts),
+    }
+}
+
+/// Scan raw RDNA2 microcode slices (skipping counted rodata via `xbox::split_segments`) using
+/// the exact same predicate as [`needs_selective_coherent_images`].
+pub(crate) fn code_slices_need_selective_coherent_images(codes: &[&[u8]]) -> bool {
+    let mut has_store = false;
+    let mut has_sync = false;
+    let mut has_img_store = false;
+    let mut has_glc_img_load = false;
+    for &code in codes {
+        for seg in crate::gpu::xbox::split_segments(code) {
+            if seg.counted_data {
+                continue;
+            }
+            let bytes = &code[seg.offset..seg.offset + seg.len];
+            let mut off = 0usize;
+            while off + 4 <= bytes.len() {
+                match rdna2::decode(&bytes[off..], off as u64) {
+                    Ok(d) => {
+                        let name = d.inst.name;
+                        if name.starts_with("IMAGE_ATOMIC_") {
+                            return true;
+                        }
+                        if name.starts_with("IMAGE_STORE") {
+                            has_img_store = true;
+                            has_store = true;
+                        } else if name.starts_with("BUFFER_STORE")
+                            || name.starts_with("GLOBAL_STORE")
+                            || name.starts_with("FLAT_STORE")
+                        {
+                            has_store = true;
+                        }
+                        if name.starts_with("BUFFER_ATOMIC_")
+                            || name.starts_with("GLOBAL_ATOMIC_")
+                            || name.starts_with("FLAT_ATOMIC_")
+                            || matches!(
+                                name,
+                                "BUFFER_GL0_INV" | "BUFFER_GL1_INV" | "S_GL1_INV" | "S_DCACHE_INV"
+                            )
+                        {
+                            has_sync = true;
+                        }
+                        if name.starts_with("IMAGE_LOAD")
+                            && (rdna2::field_value(d.enc, &d.words, "GLC") == Some(1)
+                                || rdna2::field_value(d.enc, &d.words, "DLC") == Some(1))
+                        {
+                            has_glc_img_load = true;
+                        }
+                        if (has_store && has_sync) || (has_img_store && has_glc_img_load) {
+                            return true;
+                        }
+                        off += d.len.max(4);
+                    }
+                    Err(_) => off += 4,
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn code_needs_selective_coherent_images(code: &[u8]) -> bool {
+    code_slices_need_selective_coherent_images(&[code])
 }
 
 /// Early-exit-safe, bounded workgroup barrier for multi-warp Compute / Mesh `s_barrier`.

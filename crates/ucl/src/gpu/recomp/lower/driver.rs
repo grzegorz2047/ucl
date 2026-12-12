@@ -52,6 +52,9 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
     }
     let kernel = matches!(stage, Stage::Kernel);
     let graphics = matches!(stage, Stage::Vertex | Stage::Pixel);
+    let coherent_vscnt_sync = !graphics
+        && super::super::emit::coherent_images_for_insts(insts, graphics)
+        && super::super::emit::has_global_uav_sync(insts);
     // a PS: lanes may run outside the launch EXEC (its helper lanes); a VS has none, each D3D
     // vertex invocation being one lane
     let pixel = matches!(stage, Stage::Pixel);
@@ -77,7 +80,7 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
     let (exit, sstore, vstore, skip) = (n + 1, n + 2, n + 3, n + 4);
     let guarded: HashSet<u64> = sum.guarded.iter().copied().collect();
     let (lane_tests, lane_arms) = if wave_branches && !wave64 {
-        exec_triangles(insts, &sum, &guarded)
+        exec_triangles(insts, &sum, &guarded, coherent_vscnt_sync)
     } else {
         (vec![false; n], vec![false; n])
     };
@@ -85,7 +88,7 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
     let mut count = n + 5;
     for (b, block) in sum.blocks.iter().enumerate() {
         if lane_arms[b] { continue; }
-        for run in coalesced_runs(insts, &block.insts, &guarded) {
+        for run in coalesced_runs_with(insts, &block.insts, &guarded, coherent_vscnt_sync) {
             // Pure runs can select at the writes. Branching there pays for a
             // join phi for every live output and can create thousands of blocks.
             if wave_branches && !wave64 && !insts[run.clone()].iter().any(must_branch) {
@@ -171,6 +174,7 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
         dpp_en: None,
         noted: survey.then(Vec::new),
         graphics,
+        coherent_vscnt_sync,
     };
     // the registers the program names, and the ones the runner reads back
     let mut sregs: Vec<u8> = vec![VCC, VCC + 1, 124, EXEC, EXEC + 1];

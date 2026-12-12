@@ -727,6 +727,19 @@ struct Late {
 
 static LATE: LazyLock<Late> = LazyLock::new(Late::default);
 
+/// Cap a wait on another thread's in-flight release (`stands = r.since + STANDS`).
+/// When `hard_deadline` is `Some(dl)` (e.g. local-only VRAM reclaim's 45 ms cap), the wait never
+/// extends past `dl` or `until` even if `stands` is further out. Without a hard deadline (normal
+/// drain/OOM paths), wait at least until `stands` so an in-flight release can finish first.
+fn release_wait_cap(stands: Instant, until: Option<Instant>, hard_deadline: Option<Instant>) -> Instant {
+    match (until, hard_deadline) {
+        (Some(u), Some(dl)) => u.min(dl),
+        (None, Some(dl)) => stands.min(dl),
+        (Some(u), None) => u.max(stands),
+        (None, None) => stands,
+    }
+}
+
 impl Late {
     #[cfg(test)]
     fn with_null_views(f: impl Fn(usize) -> usize + Send + Sync + 'static) -> Self {
@@ -927,9 +940,19 @@ impl Late {
     /// still releasing or that entered Stage 2 after view nulling. Returns `true` if at least one
     /// Stage 1 resource transitioned to Stage 2 during this call.
     unsafe fn release_finished(&self, until: Option<Instant>) -> bool {
+        self.release_finished_bounded(until, None)
+    }
+
+    /// Like [`Self::release_finished`], but when `hard_deadline` is `Some(dl)` never blocks past
+    /// `dl` (or `until`) waiting on another thread's `STANDS` release and stops popping once `dl`
+    /// is reached.
+    unsafe fn release_finished_bounded(&self, until: Option<Instant>, hard_deadline: Option<Instant>) -> bool {
         let me = std::thread::current().id();
         let mut deferred_stage2 = false;
         loop {
+            if hard_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return deferred_stage2;
+            }
             let mut held = self.held.lock().unwrap();
             while let Some(r) = held.releasing.iter().find(|r| r.listed) {
                 // (called from inside a release: the loop around that one goes on after it)
@@ -937,11 +960,14 @@ impl Late {
                     return deferred_stage2;
                 }
                 let stands = r.since + STANDS;
-                let left = until.map_or(stands, |t| t.max(stands)).saturating_duration_since(Instant::now());
+                let now = Instant::now();
+                let left = release_wait_cap(stands, until, hard_deadline).saturating_duration_since(now);
                 if left.is_zero() {
-                    let note = r.note("what was held after it waits");
-                    drop(held);
-                    say(note);
+                    if now >= stands {
+                        let note = r.note("what was held after it waits");
+                        drop(held);
+                        say(note);
+                    }
                     return deferred_stage2;
                 }
                 held = self.ended.wait_timeout(held, left).unwrap().0;
@@ -949,17 +975,20 @@ impl Late {
             held.finish();
             let Some(entry) = held.pop_next_finished() else {
                 // If a finished Heap is waiting only on an in-flight `release_own` on another
-                // thread, wait for that release (bounded by STANDS/until) before returning.
+                // thread, wait for that release (bounded by STANDS/until/hard_deadline) before returning.
                 if let Some(r) = held.releasing_blocker_for_finished_heap(me) {
                     let stands = r.since + STANDS;
-                    let left = until.map_or(stands, |t| t.max(stands)).saturating_duration_since(Instant::now());
+                    let now = Instant::now();
+                    let left = release_wait_cap(stands, until, hard_deadline).saturating_duration_since(now);
                     if !left.is_zero() {
                         drop(self.ended.wait_timeout(held, left).unwrap());
                         continue;
                     }
-                    let note = r.note("a heap held after it waits");
-                    drop(held);
-                    say(note);
+                    if now >= stands {
+                        let note = r.note("a heap held after it waits");
+                        drop(held);
+                        say(note);
+                    }
                 }
                 return deferred_stage2;
             };
@@ -1148,26 +1177,55 @@ impl Late {
     /// Uses non-blocking lease acquisition bounded by `until` so callers holding locks (such as
     /// upload-slot OOM recovery) never stall past their deadline waiting on another thread's submit.
     unsafe fn flush<S: Into<QueueSnapshot>>(&self, queues: impl Fn() -> S, until: Instant) {
-        self.flush_with_hook(queues, until, |_| {});
+        self.flush_with_hook_and_deadline(queues, until, None, |_| {});
     }
 
+    /// Bounded variant of [`Self::flush`] whose waits (including `release_finished` waiting on
+    /// another thread's `STANDS` release) never extend past `hard_deadline`.
+    unsafe fn flush_bounded<S: Into<QueueSnapshot>>(
+        &self,
+        queues: impl Fn() -> S,
+        until: Instant,
+        hard_deadline: Instant,
+    ) {
+        self.flush_with_hook_and_deadline(queues, until, Some(hard_deadline), |_| {});
+    }
+
+    #[cfg(test)]
     unsafe fn flush_with_hook<S: Into<QueueSnapshot>>(
         &self,
         queues: impl Fn() -> S,
         until: Instant,
+        after_try_seal: impl FnMut(SealOutcome),
+    ) {
+        self.flush_with_hook_and_deadline(queues, until, None, after_try_seal);
+    }
+
+    unsafe fn flush_with_hook_and_deadline<S: Into<QueueSnapshot>>(
+        &self,
+        queues: impl Fn() -> S,
+        until: Instant,
+        hard_deadline: Option<Instant>,
         mut after_try_seal: impl FnMut(SealOutcome),
     ) {
-        self.release_finished(Some(until));
+        let effective_until = hard_deadline.map_or(until, |dl| until.min(dl));
+        self.release_finished_bounded(Some(effective_until), hard_deadline);
         loop {
+            if hard_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
             let mut tries = 0u32;
             let mut failed = false;
             let marks: Vec<(ID3D12Fence, u64)> = loop {
+                if hard_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    break Vec::new();
+                }
                 let outcome = self.try_seal(&queues, true);
                 after_try_seal(outcome);
                 if outcome == SealOutcome::Failed {
                     failed = true;
                 }
-                let left = until.saturating_duration_since(Instant::now());
+                let left = effective_until.saturating_duration_since(Instant::now());
                 if matches!(outcome, SealOutcome::Busy | SealOutcome::Pending) && !left.is_zero() {
                     tries = tries.saturating_add(1);
                     if tries <= 16 {
@@ -1178,12 +1236,12 @@ impl Late {
                     continue;
                 }
                 let held = self.held.lock().unwrap();
-                let left = until.saturating_duration_since(Instant::now());
+                let left = effective_until.saturating_duration_since(Instant::now());
                 if left.is_zero() || failed {
                     break held.sealed.iter().flat_map(|b| b.marks.iter().cloned()).collect();
                 }
                 if held.sealing {
-                    // (another thread is closing a batch: wait up to `until`, then retry)
+                    // (another thread is closing a batch: wait up to `effective_until`, then retry)
                     drop(self.ended.wait_timeout(held, left).unwrap());
                     continue;
                 }
@@ -1194,11 +1252,11 @@ impl Late {
                 }
                 break held.sealed.iter().flat_map(|b| b.marks.iter().cloned()).collect();
             };
-            while !marks.iter().all(|(f, v)| super::real::fence_completed(f) >= *v) && Instant::now() < until {
+            while !marks.iter().all(|(f, v)| super::real::fence_completed(f) >= *v) && Instant::now() < effective_until {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            self.release_finished(Some(until));
-            if failed || Instant::now() >= until {
+            self.release_finished_bounded(Some(effective_until), hard_deadline);
+            if failed || Instant::now() >= effective_until {
                 break;
             }
             let held = self.held.lock().unwrap();
@@ -1656,6 +1714,27 @@ pub unsafe fn flush_wait(timeout: Duration) {
     LATE.flush(known_queues, Instant::now() + timeout);
     super::vram::drain_recycled();
     super::depth_uav::sweep_retained();
+}
+
+/// Hard-deadline variant of [`flush_wait`] for latency-capped paths such as `local-only` VRAM
+/// pressure reclaim: never waits past `hard_deadline` (including on another thread's in-flight
+/// `STANDS` release) and returns immediately if `hard_deadline` has already elapsed.
+pub unsafe fn flush_wait_bounded(timeout: Duration, hard_deadline: Instant) {
+    if Instant::now() >= hard_deadline {
+        return;
+    }
+    super::vram::drain_recycled();
+    super::depth_uav::sweep_retained();
+    let now = Instant::now();
+    if now >= hard_deadline || LATE.held.lock().unwrap().is_empty() {
+        return;
+    }
+    let until = now.checked_add(timeout).map_or(hard_deadline, |t| t.min(hard_deadline));
+    LATE.flush_bounded(known_queues, until, hard_deadline);
+    if Instant::now() < hard_deadline {
+        super::vram::drain_recycled();
+        super::depth_uav::sweep_retained();
+    }
 }
 
 #[cfg(test)]

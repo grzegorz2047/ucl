@@ -1787,7 +1787,8 @@ impl Lw {
                     }
                 }
                 let ui = self.addc(tw0, 1);
-                let coh_store = self.coherent_images && (coherent_op || self.global_uav_sync);
+                let coh_store = self.coherent_images
+                    && (coherent_op || self.global_uav_sync || self.coherent_image_load);
                 for (cv, ct) in [(1u32, CompType::U32), (2, CompType::I32), (0, CompType::F32)] {
                     let is = self.cmpc(Pred::Eq, cls, cv);
                     let c = self.land(run, is);
@@ -2370,6 +2371,100 @@ mod heap_bounds_tests {
         }
     }
 
+    #[test]
+    fn coherent_images_sync_selectively_emits_coherent_uav_and_barriers() {
+        use recomp::emit::{set_coherent_images_mode_for_test, CoherentImagesMode};
+
+        let enc = |n: &str, e: &str, f: &[(&str, u64)]| rdna2::encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
+        let opts = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let _sync = set_coherent_images_mode_for_test(CoherentImagesMode::Sync);
+
+        // 1. Read-only CS with GLC IMAGE_LOAD + S_WAITCNT_VSCNT 0 + BUFFER_GL0_INV:
+        //    must stay completely untouched (no globallycoherent, no barrier(2)/DeviceMemoryBarrier).
+        let mut ro_cs = Vec::new();
+        ro_cs.extend(enc("IMAGE_LOAD", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 2), ("SRSRC", 16), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        ro_cs.extend(enc("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        ro_cs.extend(enc("BUFFER_GL0_INV", "ENC_MUBUF", &[]));
+        ro_cs.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let dxil_ro = kernel::translate(&ro_cs, opts).expect("direct sync ro cs");
+        validate::validate(&dxil_ro).expect("validate sync ro cs");
+        let compact_ro = kernel::translate_full_as(&ro_cs, opts, true).expect("compact sync ro cs");
+        validate::validate(&compact_ro.dxil).expect("validate compact sync ro cs");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&dxil_ro).expect("disassemble sync ro cs");
+            assert!(!dis.contains("dx.op.barrier(i32 80, i32 2)"), "sync ro CS must not emit UAV_FENCE_GLOBAL:\n{dis}");
+            assert!(!dis.contains("i32 20482"), "sync ro CS must not emit globallycoherent RWTexture2D:\n{dis}");
+        }
+        let hlsl_ro = recomp::translate(&ro_cs, &recomp::Options { wave64: false, ..Default::default() }).expect("hlsl sync ro cs");
+        assert!(hlsl_ro.complete(), "hlsl sync ro cs unsupported: {:?}", hlsl_ro.unsupported);
+        assert!(!hlsl_ro.hlsl.contains("DeviceMemoryBarrier()"), "sync ro CS must not emit DeviceMemoryBarrier");
+        assert!(!hlsl_ro.hlsl.contains("globallycoherent RWTexture2D"), "sync ro CS must not emit globallycoherent RWTexture2D");
+
+        // 2. Pixel shader with IMAGE_STORE + GLC IMAGE_LOAD + BUFFER_GL0_INV:
+        //    graphics stages stay completely untouched under sync (no globallycoherent, no barrier).
+        let mut ps_code = Vec::new();
+        ps_code.extend(enc("IMAGE_STORE", "ENC_MIMG", &[("VDATA", 6), ("VADDR", 2), ("SRSRC", 8), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        ps_code.extend(enc("BUFFER_GL0_INV", "ENC_MUBUF", &[]));
+        ps_code.extend(enc("IMAGE_LOAD", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 2), ("SRSRC", 16), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        ps_code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let ps = recomp::PsInterface::default();
+        let ps_k = kernel::translate_pixel(&ps_code, opts, &ps).expect("direct sync ps");
+        validate::validate(&ps_k.dxil).expect("validate sync ps");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&ps_k.dxil).expect("disassemble sync ps");
+            assert!(!dis.contains("dx.op.barrier(i32 80, i32 2)"), "sync PS must not emit barrier(2):\n{dis}");
+            assert!(!dis.contains("i32 20482"), "sync PS must not emit globallycoherent RWTexture2D:\n{dis}");
+        }
+        let ps_h = recomp::translate(&ps_code, &recomp::Options { mode: recomp::Mode::Pixel(ps), wave64: false, ..Default::default() }).expect("hlsl sync ps");
+        assert!(ps_h.complete(), "hlsl sync ps unsupported: {:?}", ps_h.unsupported);
+        assert!(!ps_h.hlsl.contains("DeviceMemoryBarrier"), "sync PS must not emit DeviceMemoryBarrier");
+        assert!(!ps_h.hlsl.contains("globallycoherent RWTexture2D"), "sync PS must not emit globallycoherent RWTexture2D");
+
+        // 3. Selected CS (IMAGE_STORE + GLC IMAGE_LOAD, no explicit atomics):
+        //    emits globallycoherent RWTexture2D + TSHARP_HAS_UAV_BIT in both direct DXIL and HLSL.
+        let mut rw_cs = Vec::new();
+        rw_cs.extend(enc("IMAGE_STORE", "ENC_MIMG", &[("VDATA", 6), ("VADDR", 2), ("SRSRC", 8), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1)]));
+        rw_cs.extend(enc("IMAGE_LOAD", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 2), ("SRSRC", 16), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        rw_cs.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let dxil_rw = kernel::translate(&rw_cs, opts).expect("direct sync rw cs");
+        validate::validate(&dxil_rw).expect("validate sync rw cs");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&dxil_rw).expect("disassemble sync rw cs");
+            assert!(dis.contains("i32 20482"), "sync store+GLC-load CS must emit globallycoherent RWTexture2D:\n{dis}");
+            assert!(dis.contains(&crate::gpu::desc::TSHARP_HAS_UAV_BIT.to_string()), "sync store+GLC-load CS must check TSHARP_HAS_UAV_BIT:\n{dis}");
+        }
+        let hlsl_rw = recomp::translate(&rw_cs, &recomp::Options { wave64: false, ..Default::default() }).expect("hlsl sync rw cs");
+        assert!(hlsl_rw.complete(), "hlsl sync rw cs unsupported: {:?}", hlsl_rw.unsupported);
+        assert!(hlsl_rw.hlsl.contains("globallycoherent RWTexture2D"), "sync store+GLC-load CS HLSL must emit globallycoherent RWTexture2D");
+        assert!(hlsl_rw.hlsl.contains("0x20000000u"), "sync store+GLC-load CS HLSL must check TSHARP_HAS_UAV_BIT");
+
+        // 4. Selected CS with has_global_uav_sync + IMAGE_ATOMIC_ADD + S_WAITCNT_VSCNT 0 + BUFFER_GL0_INV:
+        //    emits globallycoherent RWTexture2D AND preserves >= 2 global UAV barriers (including compact mode!).
+        let mut sync_cs = Vec::new();
+        sync_cs.extend(enc("IMAGE_STORE", "ENC_MIMG", &[("VDATA", 6), ("VADDR", 2), ("SRSRC", 8), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        sync_cs.extend(enc("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]));
+        sync_cs.extend(enc("IMAGE_ATOMIC_ADD", "ENC_MIMG", &[("VDATA", 7), ("VADDR", 2), ("SRSRC", 12), ("DMASK", 0x1), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        sync_cs.extend(enc("BUFFER_GL0_INV", "ENC_MUBUF", &[]));
+        sync_cs.extend(enc("IMAGE_LOAD", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 2), ("SRSRC", 16), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("GLC", 1)]));
+        sync_cs.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        let dxil_sync = kernel::translate(&sync_cs, opts).expect("direct sync cs");
+        validate::validate(&dxil_sync).expect("validate sync cs");
+        let compact_sync = kernel::translate_full_as(&sync_cs, opts, true).expect("compact sync cs");
+        validate::validate(&compact_sync.dxil).expect("validate compact sync cs");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&dxil_sync).expect("disassemble sync cs");
+            assert!(dis.matches("dx.op.barrier(i32 80, i32 2)").count() >= 2, "sync CS must emit >= 2 UAV_FENCE_GLOBAL barriers:\n{dis}");
+            assert!(dis.contains("i32 20482"), "sync CS must emit globallycoherent RWTexture2D:\n{dis}");
+            let cdis = validate::disassemble(&compact_sync.dxil).expect("disassemble compact sync cs");
+            assert!(cdis.matches("dx.op.barrier(i32 80, i32 2)").count() >= 2, "compact sync CS must preserve S_WAITCNT_VSCNT + BUFFER_GL0_INV barriers:\n{cdis}");
+        }
+        let hlsl_sync = recomp::translate(&sync_cs, &recomp::Options { wave64: false, ..Default::default() }).expect("hlsl sync cs");
+        assert!(hlsl_sync.complete(), "hlsl sync cs unsupported: {:?}", hlsl_sync.unsupported);
+        assert!(hlsl_sync.hlsl.matches("DeviceMemoryBarrier();").count() >= 2, "sync CS HLSL must emit >= 2 DeviceMemoryBarrier()");
+        assert!(hlsl_sync.hlsl.contains("globallycoherent RWTexture2D"), "sync CS HLSL must emit globallycoherent RWTexture2D");
+    }
+
     /// Real-GPU 2-group SPD-like cross-workgroup coherence + SRV-only fallback test.
     ///
     /// Two concurrent workgroups (`[2, 1, 1]`, 32 lanes each, lane 0 active) execute a handshake:
@@ -2497,10 +2592,14 @@ mod heap_bounds_tests {
             );
         }
 
-        // 2. With UCL_COHERENT_IMAGES=1: BOTH direct DXIL and HLSL see `written_val` via globallycoherent UAV
+        // 2. With UCL_COHERENT_IMAGES=1 (All) AND UCL_COHERENT_IMAGES=sync (Sync):
+        //    BOTH direct DXIL and HLSL see `written_val` via globallycoherent UAV
         //    AND fall back safely to SRV (`srv_sentinel`) on SRV-only tex2.
-        {
-            let _on = recomp::emit::set_coherent_images_for_test(true);
+        for (mode_label, mode) in [
+            ("all", recomp::emit::CoherentImagesMode::All),
+            ("sync", recomp::emit::CoherentImagesMode::Sync),
+        ] {
+            let _on = recomp::emit::set_coherent_images_mode_for_test(mode);
             let k_on = kernel::translate_compute(&code, kopts, &cs).expect("direct on");
             validate::validate(&k_on.dxil).expect("direct on validate");
             let t_on = recomp::translate(&code, &Options { mode: Mode::Compute(cs.clone()), wave64: false, ..Default::default() }).expect("hlsl on");
@@ -2509,9 +2608,9 @@ mod heap_bounds_tests {
 
             for (tag, dxil) in [("direct", &k_on.dxil), ("hlsl", &h_on)] {
                 let out = runner::dispatch_with_textures(dxil, [2, 1, 1], &sgprs, &mem, &textures).expect(tag);
-                assert_eq!(out[2], initial_val, "{tag}: warm-up load must observe initial sentinel before writer runs");
-                assert_eq!(out[0], written_val, "{tag}: reader group must observe writer group's GLC image_store");
-                assert_eq!(out[1], srv_sentinel, "{tag}: GLC load on SRV-only T# (bit 29 clear) must fall back to SRV");
+                assert_eq!(out[2], initial_val, "{mode_label}/{tag}: warm-up load must observe initial sentinel before writer runs");
+                assert_eq!(out[0], written_val, "{mode_label}/{tag}: reader group must observe writer group's GLC image_store");
+                assert_eq!(out[1], srv_sentinel, "{mode_label}/{tag}: GLC load on SRV-only T# (bit 29 clear) must fall back to SRV");
             }
         }
     }

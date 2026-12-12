@@ -209,6 +209,10 @@ struct Lower<'a, I: Ir> {
     noted: Option<Vec<String>>,
     /// a VS / PS (`lower_graphics`): `s_wqm` only of the launch EXEC (its quads' helper lanes)
     graphics: bool,
+    /// `UCL_COHERENT_IMAGES=1`/`all`/`sync` on a non-graphics cross-workgroup synchronizing shader:
+    /// `S_WAITCNT_VSCNT null, 0` must bridge to `Lw::inst_guarded` (`barrier(UAV_FENCE_GLOBAL)`)
+    /// instead of being swallowed as a no-op
+    coherent_vscnt_sync: bool,
 }
 
 impl<'a, I: Ir> Lower<'a, I> {

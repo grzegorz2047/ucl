@@ -1141,3 +1141,245 @@ fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
     assert!(!cache_allowed(Stage::Pixel, |name| name == "UCL_POINT_SAMPLE_BIAS"));
     assert!(!cache_allowed(Stage::Compute, |name| name == "UCL_EXACT_RCP"));
 }
+
+fn synthetic_fspx_blob(code: &[u8]) -> Vec<u8> {
+    let head_off = 0x30u32;
+    let head_len = 0x1Cu32;
+    let code_entry_off = head_off + head_len;
+    let code_entry_len = (0x24 + code.len()) as u32;
+    let part_len = code_entry_off + code_entry_len;
+    let mut part = vec![0u8; part_len as usize];
+    part[0..4].copy_from_slice(b"FSPX");
+    part[4..8].copy_from_slice(&1u32.to_le_bytes());
+    part[8..12].copy_from_slice(&2u32.to_le_bytes());
+    part[12..16].copy_from_slice(&part_len.to_le_bytes());
+    // Entry 0: type 0 (header)
+    part[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+    part[0x14..0x18].copy_from_slice(&head_off.to_le_bytes());
+    part[0x18..0x1C].copy_from_slice(&head_len.to_le_bytes());
+    // Entry 1: type 6 (code)
+    part[0x20..0x24].copy_from_slice(&6u32.to_le_bytes());
+    part[0x24..0x28].copy_from_slice(&code_entry_off.to_le_bytes());
+    part[0x28..0x2C].copy_from_slice(&code_entry_len.to_le_bytes());
+    // Header: numthreads = [64, 1, 1]
+    part[head_off as usize + 0x0C..head_off as usize + 0x0E].copy_from_slice(&64u16.to_le_bytes());
+    part[head_off as usize + 0x0E..head_off as usize + 0x10].copy_from_slice(&1u16.to_le_bytes());
+    part[head_off as usize + 0x10..head_off as usize + 0x12].copy_from_slice(&1u16.to_le_bytes());
+    // Code payload after 0x24-byte prologue
+    part[code_entry_off as usize + 0x24..].copy_from_slice(code);
+
+    let total_len = 44 + part.len();
+    let mut blob = vec![0u8; total_len];
+    blob[..4].copy_from_slice(b"DXBC");
+    blob[20..24].copy_from_slice(&1u32.to_le_bytes());
+    blob[24..28].copy_from_slice(&(total_len as u32).to_le_bytes());
+    blob[28..32].copy_from_slice(&1u32.to_le_bytes());
+    blob[32..36].copy_from_slice(&36u32.to_le_bytes());
+    blob[36..40].copy_from_slice(b"ACCC");
+    blob[40..44].copy_from_slice(&(part.len() as u32).to_le_bytes());
+    blob[44..].copy_from_slice(&part);
+    blob
+}
+
+#[test]
+fn coherent_images_sync_salts_only_selected_non_graphics_shaders() {
+    use crate::gpu::rdna2;
+    use crate::gpu::recomp::emit::{
+        code_needs_selective_coherent_images, parse_coherent_images_mode,
+        set_coherent_images_mode_for_test, CoherentImagesMode,
+    };
+
+    assert_eq!(parse_coherent_images_mode(None), CoherentImagesMode::Off);
+    assert_eq!(parse_coherent_images_mode(Some("")), CoherentImagesMode::Off);
+    assert_eq!(parse_coherent_images_mode(Some("0")), CoherentImagesMode::Off);
+    assert_eq!(parse_coherent_images_mode(Some("sync")), CoherentImagesMode::Sync);
+    assert_eq!(parse_coherent_images_mode(Some(" SYNC ")), CoherentImagesMode::Sync);
+    assert_eq!(parse_coherent_images_mode(Some("1")), CoherentImagesMode::All);
+    assert_eq!(parse_coherent_images_mode(Some("all")), CoherentImagesMode::All);
+    assert_eq!(parse_coherent_images_mode(Some(" ALL ")), CoherentImagesMode::All);
+
+    // Global translator identity MUST stay identical between Off and Sync (so ~90-95% of
+    // translated/v2 caches stay warm), while All still partitions globally.
+    let id_off = {
+        let _g = set_coherent_images_mode_for_test(CoherentImagesMode::Off);
+        translated::identity_from_source("test-coherent-sync-source")
+    };
+    let id_sync = {
+        let _g = set_coherent_images_mode_for_test(CoherentImagesMode::Sync);
+        translated::identity_from_source("test-coherent-sync-source")
+    };
+    let id_all = {
+        let _g = set_coherent_images_mode_for_test(CoherentImagesMode::All);
+        translated::identity_from_source("test-coherent-sync-source")
+    };
+    assert_eq!(id_off, id_sync, "UCL_COHERENT_IMAGES=sync must not alter global translated identity");
+    assert_ne!(id_off, id_all, "UCL_COHERENT_IMAGES=1/all must still alter global identity");
+
+    // Per-shader identity helper: salts ONLY non-graphics stages with "ucl-coherent-images-sync".
+    let expected_sync_id = translated::identity_for(&id_off.to_string(), "ucl-coherent-images-sync");
+    for stage in [Stage::Compute, Stage::Mesh, Stage::Geometry] {
+        for direct in [false, true] {
+            assert_eq!(
+                translated::effective_identity_with_coherent_sync(
+                    id_off, stage, direct, false, false, false, false, false, false
+                ),
+                id_off,
+                "unselected {stage:?} (direct={direct}) must keep base identity"
+            );
+            assert_eq!(
+                translated::effective_identity_with_coherent_sync(
+                    id_off, stage, direct, false, false, false, false, false, true
+                ),
+                expected_sync_id,
+                "selected {stage:?} (direct={direct}) must get ucl-coherent-images-sync salt"
+            );
+        }
+    }
+    for gfx_stage in [Stage::Vertex, Stage::Pixel] {
+        assert_eq!(
+            translated::effective_identity_with_coherent_sync(
+                id_off, gfx_stage, true, false, false, false, false, false, true
+            ),
+            id_off,
+            "graphics stage {gfx_stage:?} must never be salted by coherent-images-sync"
+        );
+    }
+    assert_eq!(
+        translated::effective_identity_with_coherent_sync(
+            0, Stage::Compute, true, false, false, false, false, false, true
+        ),
+        0
+    );
+
+    // Encoded RDNA2 instruction predicates.
+    let enc = |n: &str, e: &str, f: &[(&str, u64)]| {
+        rdna2::encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"))
+    };
+    let endpgm = enc("S_ENDPGM", "ENC_SOPP", &[]);
+
+    // 1. Read-only CS with GLC IMAGE_LOAD (and even BUFFER_GL0_INV, no stores/atomics): NOT selected.
+    let mut ro_glc_code = Vec::new();
+    ro_glc_code.extend(enc(
+        "IMAGE_LOAD",
+        "ENC_MIMG",
+        &[("VDATA", 10), ("VADDR", 2), ("SRSRC", 8), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("GLC", 1)],
+    ));
+    ro_glc_code.extend(enc("BUFFER_GL0_INV", "ENC_MUBUF", &[]));
+    ro_glc_code.extend(&endpgm);
+    assert!(!code_needs_selective_coherent_images(&ro_glc_code));
+
+    // 2. Write-only IMAGE_STORE + non-GLC IMAGE_LOAD: NOT selected.
+    let mut store_non_glc_code = Vec::new();
+    store_non_glc_code.extend(enc(
+        "IMAGE_STORE",
+        "ENC_MIMG",
+        &[("VDATA", 6), ("VADDR", 2), ("SRSRC", 8), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1)],
+    ));
+    store_non_glc_code.extend(enc(
+        "IMAGE_LOAD",
+        "ENC_MIMG",
+        &[("VDATA", 10), ("VADDR", 2), ("SRSRC", 12), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1)],
+    ));
+    store_non_glc_code.extend(&endpgm);
+    assert!(!code_needs_selective_coherent_images(&store_non_glc_code));
+
+    // 3. IMAGE_STORE + GLC IMAGE_LOAD: SELECTED.
+    let mut store_glc_load_code = Vec::new();
+    store_glc_load_code.extend(enc(
+        "IMAGE_STORE",
+        "ENC_MIMG",
+        &[("VDATA", 6), ("VADDR", 2), ("SRSRC", 8), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1)],
+    ));
+    store_glc_load_code.extend(enc(
+        "IMAGE_LOAD",
+        "ENC_MIMG",
+        &[("VDATA", 10), ("VADDR", 2), ("SRSRC", 12), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("GLC", 1)],
+    ));
+    store_glc_load_code.extend(&endpgm);
+    assert!(code_needs_selective_coherent_images(&store_glc_load_code));
+
+    // 4. IMAGE_STORE + DLC IMAGE_LOAD: SELECTED.
+    let mut store_dlc_load_code = Vec::new();
+    store_dlc_load_code.extend(enc(
+        "IMAGE_STORE",
+        "ENC_MIMG",
+        &[("VDATA", 6), ("VADDR", 2), ("SRSRC", 8), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1)],
+    ));
+    store_dlc_load_code.extend(enc(
+        "IMAGE_LOAD",
+        "ENC_MIMG",
+        &[("VDATA", 10), ("VADDR", 2), ("SRSRC", 12), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1), ("DLC", 1)],
+    ));
+    store_dlc_load_code.extend(&endpgm);
+    assert!(code_needs_selective_coherent_images(&store_dlc_load_code));
+
+    // 5. IMAGE_ATOMIC_ADD alone: SELECTED.
+    let mut atomic_code = Vec::new();
+    atomic_code.extend(enc(
+        "IMAGE_ATOMIC_ADD",
+        "ENC_MIMG",
+        &[("VDATA", 7), ("VADDR", 2), ("SRSRC", 8), ("DMASK", 0x1), ("DIM", 1), ("UNORM", 1), ("GLC", 1)],
+    ));
+    atomic_code.extend(&endpgm);
+    assert!(code_needs_selective_coherent_images(&atomic_code));
+
+    // 6. has_global_uav_sync (GLOBAL_STORE_DWORD + BUFFER_GL0_INV): SELECTED.
+    let mut uav_sync_code = Vec::new();
+    uav_sync_code.extend(enc(
+        "GLOBAL_STORE_DWORD",
+        "ENC_FLAT_GLBL",
+        &[("ADDR", 2), ("DATA", 4), ("SADDR", 0x7D), ("OFFSET", 0)],
+    ));
+    uav_sync_code.extend(enc("BUFFER_GL0_INV", "ENC_MUBUF", &[]));
+    uav_sync_code.extend(&endpgm);
+    assert!(code_needs_selective_coherent_images(&uav_sync_code));
+
+    // End-to-end blob inspection + ComputePolicyKey + translated::effective_identity using FSPX blobs.
+    let ro_blob = synthetic_fspx_blob(&ro_glc_code);
+    let sync_blob = synthetic_fspx_blob(&store_glc_load_code);
+    let atomic_blob = synthetic_fspx_blob(&atomic_code);
+    assert!(fspx(&ro_blob).is_some() && fspx(&sync_blob).is_some() && fspx(&atomic_blob).is_some());
+
+    {
+        let _g = set_coherent_images_mode_for_test(CoherentImagesMode::Sync);
+        let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
+        let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
+        let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
+
+        assert!(!compute_policy_key_for_shader(&ro_blob).coherent_images);
+        assert!(compute_policy_key_for_shader(&sync_blob).coherent_images);
+        assert!(compute_policy_key_for_shader(&atomic_blob).coherent_images);
+
+        assert_eq!(
+            translated::effective_identity(id_sync, &ro_blob, Stage::Compute),
+            id_sync,
+            "read-only GLC CS must keep base translated identity under sync"
+        );
+        assert_eq!(
+            translated::effective_identity(id_sync, &sync_blob, Stage::Compute),
+            expected_sync_id,
+            "store+GLC-load CS must receive ucl-coherent-images-sync identity"
+        );
+        assert_eq!(
+            translated::effective_identity(id_sync, &atomic_blob, Stage::Compute),
+            expected_sync_id,
+            "image_atomic CS must receive ucl-coherent-images-sync identity"
+        );
+        assert_eq!(
+            translated::effective_identity(id_sync, &sync_blob, Stage::Pixel),
+            id_sync,
+            "Pixel stage must keep base identity under sync"
+        );
+    }
+    {
+        let _g = set_coherent_images_mode_for_test(CoherentImagesMode::Off);
+        assert!(!compute_policy_key_for_shader(&ro_blob).coherent_images);
+        assert!(!compute_policy_key_for_shader(&sync_blob).coherent_images);
+    }
+    {
+        let _g = set_coherent_images_mode_for_test(CoherentImagesMode::All);
+        assert!(compute_policy_key_for_shader(&ro_blob).coherent_images);
+        assert!(compute_policy_key_for_shader(&sync_blob).coherent_images);
+    }
+}
