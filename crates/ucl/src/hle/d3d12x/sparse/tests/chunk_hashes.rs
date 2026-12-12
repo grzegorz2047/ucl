@@ -399,3 +399,49 @@ fn partition_small_runs_resolves_once_and_reuses_scratch_across_windows_and_mirr
     assert_eq!(small.len(), 3);
     assert!(single.is_empty());
 }
+
+#[test]
+fn publish_hash_slices_matches_publish_hash_updates_across_disjoint_pieces() {
+    let (tile_a, tile_b) = (0x30_0000usize, 0x31_0000usize);
+    let make_map = || {
+        let mut m = FxHashMap::default();
+        m.insert(tile_a, TileEntry::with_holes((0, 0), 1u16 << 2));
+        m.insert(tile_b, TileEntry::with_holes((0, 1), 0));
+        m
+    };
+    let pieces = vec![
+        vec![
+            HashUpdate { at: tile_a + 0 * CHUNK, hash: 0xAAAA },
+            HashUpdate { at: tile_a + 1 * CHUNK, hash: 0xBBBB },
+            HashUpdate { at: tile_a + PAGE + 3 * CHUNK, hash: ZERO_HASH },
+        ],
+        Vec::new(),
+        vec![
+            HashUpdate { at: tile_a + 2 * PAGE + 0 * CHUNK, hash: 0xDEAD }, // hole page -> skipped
+            HashUpdate { at: tile_a + 3 * PAGE + 4 * CHUNK, hash: 0xCCCC },
+            HashUpdate { at: tile_b + 0 * CHUNK, hash: 0xDDDD },
+        ],
+    ];
+    let flat: Vec<HashUpdate> = pieces.iter().flatten().copied().collect();
+
+    let mut via_slices = make_map();
+    let mut via_flat = make_map();
+    let rev_a0 = via_slices[&tile_a].sent_rev;
+    let rev_b0 = via_slices[&tile_b].sent_rev;
+    publish_hash_slices(&mut via_slices, &pieces);
+    publish_hash_updates(&mut via_flat, &flat);
+
+    for tile in [tile_a, tile_b] {
+        for p in 0..PAGES_PER_TILE {
+            assert_eq!(
+                via_slices[&tile].sent[p].as_deref(),
+                via_flat[&tile].sent[p].as_deref(),
+                "mismatch at tile {tile:#x} page {p}"
+            );
+        }
+    }
+    assert!(via_slices[&tile_a].sent[1].is_none(), "zero-only None page must stay unallocated");
+    assert!(via_slices[&tile_a].sent[2].is_none(), "hole page must stay unallocated");
+    assert!(via_slices[&tile_a].sent_rev > rev_a0);
+    assert!(via_slices[&tile_b].sent_rev > rev_b0);
+}

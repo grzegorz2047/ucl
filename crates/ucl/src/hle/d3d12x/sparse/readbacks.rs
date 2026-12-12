@@ -463,62 +463,127 @@ impl State {
     /// `gpu_written`: the bytes are what the GPU's commands wrote (`land_page`): they land in a
     /// chunk the CPU changed too.
     pub(super) unsafe fn copy_back(&mut self, p: *mut u8, dst: usize, off: usize, len: usize, gen: u32, gpu_written: bool) {
+        if len == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let any_lazy = crate::hle::kernelx::lazy::any_sparse_marked();
+        let deep_stats = super::super::look_stats::deep();
         let mut at = dst;
         let mut src_off = off;
         let end = dst + len;
-        let mut ensured_tile: usize = usize::MAX;
         while at < end {
-            let pg = at & !(PAGE - 1);
-            let t = pg & !(TILE - 1);
-            let idx = (pg - t) / PAGE;
-            let step = (pg + PAGE).min(end) - at;
-            // (a tile with no video memory holds nothing the GPU wrote)
-            let (here, do_write, note_dropped) = match self.mapped.get(&t).filter(|e| e.pool != LAZY) {
-                Some(entry) => {
-                    let here = entry.cpu(t);
-                    let source = std::slice::from_raw_parts(p.add(src_off), step);
-                    // (zeros onto a page committed on first use and still not, whose bytes went up
-                    // as zeros or not at all: what it holds already – left uncommitted)
-                    let zeros_onto_lazy = || {
-                        crate::hle::kernelx::lazy::sparse_is_marked(here)
-                            && entry.sent[idx].as_deref().map_or(true, |sent| sent.iter().all(|h| *h == ZERO_HASH))
-                            && source.iter().all(|&b| b == 0)
-                    };
-                    if entry.holes & (1u16 << idx) == 0 && entry.gen == gen && !zeros_onto_lazy() {
-                        (here, true, false)
-                    } else {
-                        let dropped = (entry.holes & (1u16 << idx) != 0 || entry.gen != gen) && source.iter().any(|&b| b != 0);
-                        (here, false, dropped)
-                    }
-                }
-                None => (0, false, false),
-            };
-            if do_write {
-                if t != ensured_tile {
-                    self.ensure_lazy_for_write(here, "GPU copy back into a lazy page");
-                    ensured_tile = t;
-                }
-                if let Some(entry) = self
-                    .mapped
-                    .get_mut(&t)
-                    .filter(|e| e.pool != LAZY && e.holes & (1u16 << idx) == 0 && e.gen == gen)
-                {
-                    let source = std::slice::from_raw_parts(p.add(src_off), step);
-                    let page = std::slice::from_raw_parts_mut((here + (pg - t)) as *mut u8, PAGE);
-                    let wrote = land_page(&mut entry.sent[idx], page, at - pg, source, gpu_written);
-                    if wrote {
-                        entry.bump_sent_rev();
-                        if self.own_pages.len() < OWN_PAGES_MAX && super::super::look_stats::deep() {
-                            self.own_pages.push(here + (pg - t));
+            let t = at & !(TILE - 1);
+            let tile_end = (t + TILE).min(end);
+            let tile_len = tile_end - at;
+            // Fast path when no lazy sparse pages exist (or this tile's CPU address is not lazy):
+            // one single `self.mapped.get_mut(&t)` lookup and one `bump_sent_rev()` per 64 KiB tile
+            // instead of two lookups per 4 KiB page.
+            let lazy_commit_addr = if any_lazy {
+                match self.mapped.get(&t).filter(|e| e.pool != LAZY) {
+                    Some(entry) if entry.gen == gen => {
+                        let here = entry.cpu(t);
+                        if crate::hle::kernelx::lazy::sparse_is_marked(here) {
+                            let mut need_commit = false;
+                            let mut pg_at = at;
+                            let mut pg_src = src_off;
+                            while pg_at < tile_end {
+                                let pg = pg_at & !(PAGE - 1);
+                                let idx = (pg - t) / PAGE;
+                                let step = (pg + PAGE).min(tile_end) - pg_at;
+                                let source = std::slice::from_raw_parts(p.add(pg_src), step);
+                                if entry.holes & (1u16 << idx) == 0 {
+                                    let zeros_onto_lazy = entry.sent[idx]
+                                        .as_deref()
+                                        .map_or(true, |sent| sent.iter().all(|h| *h == ZERO_HASH))
+                                        && source.iter().all(|&b| b == 0);
+                                    if !zeros_onto_lazy {
+                                        need_commit = true;
+                                        break;
+                                    }
+                                } else if source.iter().any(|&b| b != 0) {
+                                    crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
+                                }
+                                pg_at += step;
+                                pg_src += step;
+                            }
+                            if !need_commit {
+                                at = tile_end;
+                                src_off += tile_len;
+                                continue;
+                            }
+                            Some(here)
+                        } else {
+                            None
                         }
                     }
+                    _ => None,
                 }
-            } else if note_dropped {
-                // (at a crash: bytes the GPU wrote that the title's memory there never got)
-                crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", at, 0, 0);
+            } else {
+                None
+            };
+            if let Some(here) = lazy_commit_addr {
+                self.ensure_lazy_for_write(here, "GPU copy back into a lazy page");
             }
-            at += step;
-            src_off += step;
+            if let Some(entry) = self.mapped.get_mut(&t).filter(|e| e.pool != LAZY) {
+                if entry.gen != gen {
+                    if std::slice::from_raw_parts(p.add(src_off), tile_len).iter().any(|&b| b != 0) {
+                        let mut pg_at = at;
+                        let mut pg_src = src_off;
+                        while pg_at < tile_end {
+                            let pg = pg_at & !(PAGE - 1);
+                            let step = (pg + PAGE).min(tile_end) - pg_at;
+                            if std::slice::from_raw_parts(p.add(pg_src), step).iter().any(|&b| b != 0) {
+                                crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
+                            }
+                            pg_at += step;
+                            pg_src += step;
+                        }
+                    }
+                } else {
+                    let here = entry.cpu(t);
+                    let holes = entry.holes;
+                    let mut tile_sent_changed = false;
+                    let mut pg_at = at;
+                    let mut pg_src = src_off;
+                    while pg_at < tile_end {
+                        let pg = pg_at & !(PAGE - 1);
+                        let idx = (pg - t) / PAGE;
+                        let step = (pg + PAGE).min(tile_end) - pg_at;
+                        let source = std::slice::from_raw_parts(p.add(pg_src), step);
+                        if holes & (1u16 << idx) == 0 {
+                            let page = std::slice::from_raw_parts_mut((here + (pg - t)) as *mut u8, PAGE);
+                            let landed = land_page_fast(
+                                &mut entry.sent[idx],
+                                page,
+                                pg_at - pg,
+                                source,
+                                gpu_written,
+                                #[cfg(target_arch = "x86_64")]
+                                use_avx2,
+                            );
+                            if landed.wrote_page {
+                                tile_sent_changed = true;
+                                if deep_stats && self.own_pages.len() < OWN_PAGES_MAX {
+                                    self.own_pages.push(here + (pg - t));
+                                }
+                            } else if landed.updated_sent {
+                                tile_sent_changed = true;
+                            }
+                        } else if source.iter().any(|&b| b != 0) {
+                            crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
+                        }
+                        pg_at += step;
+                        pg_src += step;
+                    }
+                    if tile_sent_changed {
+                        entry.bump_sent_rev();
+                    }
+                }
+            }
+            at = tile_end;
+            src_off += tile_len;
         }
     }
 
@@ -1794,6 +1859,146 @@ pub(super) fn push_non_zero_pending_subranges(
 #[cfg(test)]
 pub(super) type BeforeReadbackWaitHook<'a> = &'a dyn Fn(usize);
 
+enum DirectRbAcquire {
+    Job(RbJob),
+    RetiredOverCap,
+    AllocFailed,
+}
+
+/// Reap retired direct readback jobs, enforce `RETIRED_RB_CAP_BYTES`, and pop a pooled `RbJob` in
+/// ONE single `readbacks` lock acquisition (falling back to unlocked D3D12 allocation only on pool
+/// miss). Excess jobs are appended to `excess` and retired fences drop strictly outside all locks.
+unsafe fn acquire_direct_rb_job(
+    dev: &ID3D12Device,
+    readbacks: &SharedReadbacks,
+    need: usize,
+    ty: D3D12_COMMAND_LIST_TYPE,
+    excess: &mut Vec<RbJob>,
+) -> DirectRbAcquire {
+    enum PoolProbe {
+        RetiredOverCap,
+        Found(RbJob),
+        Miss,
+    }
+    let (probe, reaped_excess, fences) = {
+        let mut rq = readbacks.lock().unwrap();
+        let (reaped_excess, fences) = rq.reap_retired_rb_jobs();
+        if rq.retired_rb_bytes >= RETIRED_RB_CAP_BYTES {
+            (PoolProbe::RetiredOverCap, reaped_excess, fences)
+        } else {
+            let found_idx = rq
+                .rb_pool
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| j.cap >= need && j.ty == ty)
+                .min_by_key(|(_, j)| j.cap)
+                .map(|(i, _)| i);
+            let probe = match found_idx {
+                Some(i) => PoolProbe::Found(rq.rb_pool.swap_remove(i)),
+                None => PoolProbe::Miss,
+            };
+            (probe, reaped_excess, fences)
+        }
+    };
+    drop(fences);
+    excess.extend(reaped_excess);
+    match probe {
+        PoolProbe::RetiredOverCap => return DirectRbAcquire::RetiredOverCap,
+        PoolProbe::Found(job) => return DirectRbAcquire::Job(job),
+        PoolProbe::Miss => {}
+    }
+    let cap = need.max(64 << 10).next_power_of_two().min(READBACK_STAGING);
+    let Ok(alloc) = dev.CreateCommandAllocator::<ID3D12CommandAllocator>(ty) else {
+        return DirectRbAcquire::AllocFailed;
+    };
+    let Ok(list) = dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, ty, &alloc, None) else {
+        return DirectRbAcquire::AllocFailed;
+    };
+    if list.Close().is_err() {
+        return DirectRbAcquire::AllocFailed;
+    }
+    let _ = list.SetName(windows::core::w!("ucl sparse readback list"));
+    let Some(buf) = create_internal_committed_buffer(
+        dev,
+        D3D12_HEAP_TYPE_READBACK,
+        cap as u64,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )
+    .ok()
+    else {
+        return DirectRbAcquire::AllocFailed;
+    };
+    let mut p: *mut c_void = std::ptr::null_mut();
+    if buf.Map(0, None, Some(&mut p)).is_err() {
+        return DirectRbAcquire::AllocFailed;
+    }
+    DirectRbAcquire::Job(RbJob {
+        alloc,
+        list,
+        buf,
+        ptr: p as *mut u8,
+        cap,
+        rb_v: 0,
+        done_v: 0,
+        copies: Vec::new(),
+        ty,
+        fences: None,
+        seq: 0,
+        ran_link_epoch: 0,
+    })
+}
+
+/// Remove and coalesce only pending `to_zero` entries overlapping `[lo, hi)`, leaving unrelated
+/// tile clears queued for the next title submit so `readback_now` does not stall behind them.
+pub(super) fn take_overlapping_zeros(to_zero: &mut BTreeSet<(usize, usize)>, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    if to_zero.is_empty() || lo >= hi {
+        return Vec::new();
+    }
+    debug_assert!(
+        to_zero
+            .iter()
+            .all(|&(za, zn)| zn > 0 && (za & !(TILE - 1)) == ((za.saturating_add(zn - 1)) & !(TILE - 1))),
+        "to_zero entries must stay within one TILE"
+    );
+    let lo_tile = lo & !(TILE - 1);
+    let mut hit: Vec<(usize, usize)> = Vec::new();
+    if let Some(&(za, zn)) = to_zero.range(..(lo_tile, 0)).next_back() {
+        if za < hi && za.saturating_add(zn) > lo {
+            hit.push((za, zn));
+        }
+    }
+    if let Some(hi_bound) = hi.checked_add(TILE - 1).map(|v| v & !(TILE - 1)).filter(|&b| b >= lo_tile) {
+        for &(za, zn) in to_zero.range((lo_tile, 0)..(hi_bound, 0)) {
+            if za < hi && za.saturating_add(zn) > lo {
+                hit.push((za, zn));
+            }
+        }
+    } else {
+        for &(za, zn) in to_zero.range((lo_tile, 0)..) {
+            if za < hi && za.saturating_add(zn) > lo {
+                hit.push((za, zn));
+            }
+        }
+    }
+    if hit.is_empty() {
+        return Vec::new();
+    }
+    for item in &hit {
+        to_zero.remove(item);
+    }
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(hit.len());
+    for (a, n) in hit {
+        match merged.last_mut() {
+            Some(last) if a <= last.0.saturating_add(last.1) => {
+                let end = last.0.saturating_add(last.1).max(a.saturating_add(n));
+                last.1 = end - last.0;
+            }
+            _ => merged.push((a, n)),
+        }
+    }
+    merged
+}
+
 /// `readback_now` with the upload gate held. Returns any excess recycled `RbJob`s and newly
 /// allocated sparse pool heaps awaiting unlocked `SetResidencyPriority` for the caller to process
 /// outside `STATE`, `UPLOAD_GATE`, and `UPLOAD_STATE_LIFETIME`.
@@ -1826,10 +2031,14 @@ pub(super) unsafe fn readback_now_locked_on(
 ) -> (Vec<RbJob>, Option<(ID3D12Device, Vec<ID3D12Heap>)>) {
     let is_global = std::ptr::eq(state_lock, &STATE);
     let batch_cap = batch_cap.clamp(1, READBACK_STAGING);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let mut cursor = va;
     let end = va.saturating_add(len);
     let mut excess: Vec<RbJob> = Vec::new();
     let mut reuse_guard = None;
+    let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+    let mut chunks: Vec<DirectRbChunk> = Vec::new();
     #[cfg(test)]
     let mut batch_idx = 0usize;
     'prepare: loop {
@@ -1844,13 +2053,17 @@ pub(super) unsafe fn readback_now_locked_on(
         let Some(s) = g.as_mut() else {
             return (excess, None);
         };
-        if s.window_index(cursor).is_none() {
+        let mut last_wi: Option<usize> = None;
+        if s.window_index_cached(cursor, &mut last_wi).is_none() {
             let pending_prio = s.take_pending_priority_heaps();
             return (excess, pending_prio);
         }
-        // Drain pending tile clears on every batch (including batches that follow a released-lock
-        // GPU wait) so newly recommitted or reused pool tiles never read back stale VRAM bytes.
-        let zeroed = zero_runs(std::mem::take(&mut s.to_zero));
+        let sync_hold = sync_readback_hold();
+        let batch_end = if sync_hold { end } else { cursor.saturating_add(batch_cap).min(end) };
+        // Drain pending tile clears overlapping `[cursor, batch_end)` on every batch (including
+        // batches after a released-lock GPU wait) so newly recommitted or reused pool tiles never
+        // read back stale VRAM bytes, without stalling behind unrelated clears on other tiles.
+        let zeroed = take_overlapping_zeros(&mut s.to_zero, cursor, batch_end);
         if !zeroed.is_empty() {
             for &(a, n) in &zeroed {
                 s.clear_sent_range(a, n);
@@ -1875,29 +2088,119 @@ pub(super) unsafe fn readback_now_locked_on(
                 }
             }
         }
-        let sync_hold = sync_readback_hold();
-        let batch_end = if sync_hold { end } else { cursor.saturating_add(batch_cap).min(end) };
-        // Preserve any unsubmitted CPU writes on pages overlapping `[cursor, batch_end)` (read at
-        // the tile's CPU address: a mirrored tile shows another CPU view).
-        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
-        let mut pg = cursor & !(PAGE - 1);
-        while pg < batch_end {
-            let t = pg & !(TILE - 1);
-            let tile_end = (t + TILE).min(batch_end);
-            if let Some(entry) = s.mapped.get_mut(&t).filter(|e| !crate::hle::kernelx::lazy::sparse_is_marked(e.cpu(t))) {
-                // (a tile whose page is committed on first use and still not holds no CPU writes)
-                let cpu = entry.cpu(t);
-                let mut p = pg;
-                while p < tile_end {
+        // Preserve any unsubmitted CPU writes on chunks overlapping `[cursor, batch_end)` (read at
+        // the tile's CPU address: a mirrored tile shows another CPU view). Hoist `LAZY` read guard
+        // and AVX2 dispatch outside the page loop, scan only overlapping 64-byte chunks on partial
+        // pages, and engage parallel `scan_pages_with_scratch` for large (>= 512 KiB) ranges.
+        dirty_runs.clear();
+        if batch_end - cursor >= 128 * PAGE {
+            let first_full = cursor.next_multiple_of(PAGE).min(batch_end);
+            let last_full = (batch_end & !(PAGE - 1)).max(first_full);
+            let mut pages = std::mem::take(&mut s.upload_scratch.pages);
+            pages.clear();
+            {
+                let lazy_marks = crate::hle::kernelx::lazy::sparse_marks_if_any();
+                if cursor < first_full {
+                    let p = cursor & !(PAGE - 1);
+                    let t = p & !(TILE - 1);
                     let idx = (p - t) / PAGE;
-                    if entry.holes & (1u16 << idx) == 0 {
-                        let bytes = std::slice::from_raw_parts((cpu + (p - t)) as *const u8, PAGE);
-                        scan_page(bytes, p, &entry.sent[idx], &mut dirty_runs);
+                    if let Some(entry) = s.mapped.get(&t).filter(|e| {
+                        e.holes & (1u16 << idx) == 0 && !lazy_marks.as_ref().is_some_and(|m| m.is_marked(e.cpu(t)))
+                    }) {
+                        let bytes = std::slice::from_raw_parts((entry.cpu(t) + (p - t)) as *const u8, PAGE);
+                        let chunk_lo = (cursor - p) / CHUNK;
+                        let chunk_hi = (first_full - p).div_ceil(CHUNK).min(CHUNKS);
+                        scan_page_chunks_fast(
+                            bytes,
+                            p,
+                            &entry.sent[idx],
+                            chunk_lo,
+                            chunk_hi,
+                            &mut dirty_runs,
+                            #[cfg(target_arch = "x86_64")]
+                            use_avx2,
+                        );
                     }
-                    p += PAGE;
+                }
+                let mut pg = first_full;
+                while pg < last_full {
+                    let t = pg & !(TILE - 1);
+                    let tile_end = (t + TILE).min(last_full);
+                    if let Some(entry) = s.mapped.get_mut(&t).filter(|e| !lazy_marks.as_ref().is_some_and(|m| m.is_marked(e.cpu(t)))) {
+                        let cpu = entry.cpu(t);
+                        let holes = entry.holes;
+                        let sent_ptr = entry.sent.as_mut_ptr();
+                        let mut p = pg;
+                        while p < tile_end {
+                            let idx = (p - t) / PAGE;
+                            if holes & (1u16 << idx) == 0 {
+                                pages.push(PageSlot { cpu: cpu + (p - t), win: p, slot: sent_ptr.add(idx) });
+                            }
+                            p += PAGE;
+                        }
+                    }
+                    pg = tile_end;
                 }
             }
-            pg = tile_end;
+            if !pages.is_empty() {
+                let _ = scan_pages_with_scratch(&pages, &mut dirty_runs, &mut s.upload_scratch.scan_outs);
+            }
+            pages.clear();
+            s.upload_scratch.pages = pages;
+            if last_full < batch_end {
+                let lazy_marks = crate::hle::kernelx::lazy::sparse_marks_if_any();
+                let p = last_full;
+                let t = p & !(TILE - 1);
+                let idx = (p - t) / PAGE;
+                if let Some(entry) = s.mapped.get(&t).filter(|e| {
+                    e.holes & (1u16 << idx) == 0 && !lazy_marks.as_ref().is_some_and(|m| m.is_marked(e.cpu(t)))
+                }) {
+                    let bytes = std::slice::from_raw_parts((entry.cpu(t) + (p - t)) as *const u8, PAGE);
+                    let chunk_hi = (batch_end - p).div_ceil(CHUNK).min(CHUNKS);
+                    scan_page_chunks_fast(
+                        bytes,
+                        p,
+                        &entry.sent[idx],
+                        0,
+                        chunk_hi,
+                        &mut dirty_runs,
+                        #[cfg(target_arch = "x86_64")]
+                        use_avx2,
+                    );
+                }
+            }
+        } else {
+            let lazy_marks = crate::hle::kernelx::lazy::sparse_marks_if_any();
+            let mut pg = cursor & !(PAGE - 1);
+            while pg < batch_end {
+                let t = pg & !(TILE - 1);
+                let tile_end = (t + TILE).min(batch_end);
+                if let Some(entry) = s.mapped.get(&t).filter(|e| !lazy_marks.as_ref().is_some_and(|m| m.is_marked(e.cpu(t)))) {
+                    let cpu = entry.cpu(t);
+                    let holes = entry.holes;
+                    let mut p = pg;
+                    while p < tile_end {
+                        let idx = (p - t) / PAGE;
+                        if holes & (1u16 << idx) == 0 {
+                            let bytes = std::slice::from_raw_parts((cpu + (p - t)) as *const u8, PAGE);
+                            let chunk_lo = cursor.saturating_sub(p) / CHUNK;
+                            let chunk_hi = (batch_end.min(p + PAGE) - p).div_ceil(CHUNK).min(CHUNKS);
+                            scan_page_chunks_fast(
+                                bytes,
+                                p,
+                                &entry.sent[idx],
+                                chunk_lo,
+                                chunk_hi,
+                                &mut dirty_runs,
+                                #[cfg(target_arch = "x86_64")]
+                                use_avx2,
+                            );
+                        }
+                        p += PAGE;
+                    }
+                }
+                pg = tile_end;
+            }
         }
         if !dirty_runs.is_empty() {
             match s.upload_dirty(&dirty_runs) {
@@ -1932,12 +2235,13 @@ pub(super) unsafe fn readback_now_locked_on(
         // notify any page views in this batch's range so `title_textures::KNOWN` observes direct GPU writes)
         s.notify_views_in_range(cursor, batch_end - cursor);
         s.flush_pending();
-        excess.extend(s.land_finished_readbacks());
+        if RB_PENDING.load(Ordering::Acquire) != 0 {
+            excess.extend(s.land_finished_readbacks());
+        }
 
-        let mut chunks: Vec<DirectRbChunk> = Vec::new();
+        chunks.clear();
         let mut used = 0usize;
         let mut cur = cursor;
-        let mut last_wi: Option<usize> = None;
         while cur < batch_end && used < batch_cap {
             let tile = cur & !(TILE - 1);
             let Some(wi) = s.window_index_cached(cur, &mut last_wi) else {
@@ -1977,34 +2281,20 @@ pub(super) unsafe fn readback_now_locked_on(
             return (excess, pending_prio);
         }
         let fallback_len = next_cursor.min(batch_end) - cursor;
-        // Bound total staging bytes parked in timed-out retired direct readback jobs: reap any
-        // newly completed ones first, and fall back synchronously if still at or above the cap.
-        let (retired_over_cap, reaped_excess, reaped_fences) = {
-            let mut rq = s.readbacks.lock().unwrap();
-            let (reaped_excess, reaped_fences) = rq.reap_retired_rb_jobs();
-            (rq.retired_rb_bytes >= RETIRED_RB_CAP_BYTES, reaped_excess, reaped_fences)
-        };
-        drop(reaped_fences);
-        excess.extend(reaped_excess);
-        if retired_over_cap {
-            excess.extend(s.readback_ranges(&[(cursor, fallback_len)], false));
-            cursor = next_cursor;
-            if cursor < end {
-                reuse_guard = Some((g, held));
-                continue 'prepare;
+        // Reap any completed timed-out retired jobs, enforce `RETIRED_RB_CAP_BYTES`, and pop a
+        // pooled `RbJob` in a single `readbacks` lock acquisition.
+        let job = match acquire_direct_rb_job(&s.dev, &s.readbacks, used, D3D12_COMMAND_LIST_TYPE_DIRECT, &mut excess) {
+            DirectRbAcquire::Job(job) => job,
+            DirectRbAcquire::RetiredOverCap | DirectRbAcquire::AllocFailed => {
+                excess.extend(s.readback_ranges(&[(cursor, fallback_len)], false));
+                cursor = next_cursor;
+                if cursor < end {
+                    reuse_guard = Some((g, held));
+                    continue 'prepare;
+                }
+                let pending_prio = s.take_pending_priority_heaps();
+                return (excess, pending_prio);
             }
-            let pending_prio = s.take_pending_priority_heaps();
-            return (excess, pending_prio);
-        }
-        let Some(job) = take_or_alloc_rb_job(&s.dev, &s.readbacks, used, D3D12_COMMAND_LIST_TYPE_DIRECT) else {
-            excess.extend(s.readback_ranges(&[(cursor, fallback_len)], false));
-            cursor = next_cursor;
-            if cursor < end {
-                reuse_guard = Some((g, held));
-                continue 'prepare;
-            }
-            let pending_prio = s.take_pending_priority_heaps();
-            return (excess, pending_prio);
         };
         if job.alloc.Reset().is_err()
             || super::super::submit_markers::reset_ucl_list(&s.dev, &job.list, &job.alloc, "sparse-readback").is_err()
@@ -2102,7 +2392,7 @@ pub(super) unsafe fn readback_now_locked_on(
             if let Some(hook) = before_wait {
                 hook(cur_batch);
             }
-            crate::gpu::fence::wait(&fence, v_copy, &dev, None, wait_timeout_ms)
+            wait_fence_tls(&fence, v_copy, &dev, wait_timeout_ms)
         });
         enum DirectWaitOutcome {
             Completed,

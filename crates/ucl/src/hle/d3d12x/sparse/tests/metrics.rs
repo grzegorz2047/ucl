@@ -575,3 +575,25 @@ fn working_set_check_rejects_resident_read_only_pages_without_touching_cold_page
         assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
     }
 }
+
+#[test]
+fn metric_run_tracker_single_attempt_and_retry_match_btreemap() {
+    // Single-attempt fast path (zero BTreeMap allocations):
+    let mut tracker = MetricRunTracker::Fresh;
+    tracker.record(false, &[(0x1000, 0x1000)], &[(0x4000, 0x40), (0x4100, 0x80)]);
+    assert!(matches!(tracker, MetricRunTracker::Single { runs: 3, bytes: 0x10C0 }));
+    let mut single_sample = LookSample::default();
+    note_transfer_metrics_tracker(Some(&mut single_sample), Some(&tracker));
+    assert_eq!(single_sample.0[RUNS], 3);
+    assert_eq!(single_sample.0[TRANSFER_BYTES], 0x10C0);
+
+    // Retry path spills to BTreeMap and deduplicates overlapping retried ranges identically.
+    let mut retry_tracker = MetricRunTracker::Fresh;
+    retry_tracker.record(true, &[(0x1000, 0x1000)], &[(0x4000, 0x1000)]);
+    retry_tracker.record(false, &[(0x1000, 0x1000)], &[(0x4000, 0x2000)]);
+    assert!(matches!(retry_tracker, MetricRunTracker::Merged(_, _)));
+    let mut retry_sample = LookSample::default();
+    note_transfer_metrics_tracker(Some(&mut retry_sample), Some(&retry_tracker));
+    assert_eq!(retry_sample.0[RUNS], 2);
+    assert_eq!(retry_sample.0[TRANSFER_BYTES], 0x3000);
+}
