@@ -366,45 +366,29 @@ pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
     if resource == 0 {
         return false;
     }
-    if castable_alias::try_is_castable_alias(resource).unwrap_or(true) {
+    // Fail closed on any deferred texture, castable alias/aliased primary, or arena-placed texture:
+    // only exclusive `PAGES`-backed textures with zero overlapping placements/buffers/mirrors are
+    // safe to barrier with scoped `UAV(Some(res))`.
+    if !matches!(deferred::try_resolve_deferred_for_unaliased(resource), Some(None)) {
         return false;
     }
-    let backing_res = match deferred::try_resolve_deferred_for_unaliased(resource) {
-        Some(Some(real_raw)) => real_raw,
-        Some(None) => resource,
-        None => return false,
-    };
-    let arena_id: Option<u64> = match arenas::ARENA_OF.try_lock() {
-        Ok(g) => g.as_ref().and_then(|m| m.get(&backing_res).copied()),
+    if castable_alias::try_is_castable_alias_or_aliased_primary(resource).unwrap_or(true) {
+        return false;
+    }
+    let in_arena = match arenas::ARENA_OF.try_lock() {
+        Ok(g) => g.as_ref().is_some_and(|m| m.contains_key(&resource)),
         Err(_) => return false,
     };
-    let backing_span: Option<(usize, usize)> = if let Some(id) = arena_id {
-        let Ok(arenas_g) = arenas::ARENAS.try_lock() else { return false };
-        let Some(a) = arenas_g.list.iter().find(|a| a.id == id) else {
-            return false;
-        };
-        if a.users != 1 || a.size == 0 {
-            return false;
-        }
-        let Some(a_end) = a.base.checked_add(a.size) else {
-            return false;
-        };
-        if arenas_g.list.iter().any(|other| {
-            other.id != id
-                && other.users > 0
-                && other.base < a_end
-                && a.base < other.base.saturating_add(other.size)
-        }) {
-            return false;
-        }
-        Some((a.base, a.size))
-    } else {
-        // Check tiled-page ownership under `PAGES` (non-blocking), releasing before further checks.
+    if in_arena {
+        return false;
+    }
+    // Check tiled-page ownership under `PAGES` (non-blocking), releasing before further checks.
+    let backing_span: Option<(usize, usize)> = {
         let Ok(devs) = pages::PAGES.try_lock() else { return false };
         let mut found = None;
         for slot in devs.values() {
             let Some(p) = slot.as_ref() else { continue };
-            let Some(t) = p.targets.get(&backing_res) else { continue };
+            let Some(t) = p.targets.get(&resource) else { continue };
             if !t.mapped {
                 return false;
             }
@@ -440,31 +424,21 @@ pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
         }
         found
     };
-    // Fail closed whenever the texture is absent from both `ARENA_OF` and `PAGES` (unknown
-    // pointers, title-heap `CreatePlacedResource` placements, small-texture heaps, or committed
-    // fallbacks that may alias a title VA or overlapping console buffer).
+    // Fail closed whenever the texture is absent from `PAGES` (unknown pointers, title-heap
+    // `CreatePlacedResource` placements, small-texture heaps, or committed fallbacks that may
+    // alias a title VA or overlapping console buffer).
     let Some((va, span)) = backing_span else {
         return false;
     };
-    // Also fetch the canonical `(va, len)` recorded in `placements::REGISTRY` (non-blocking) so
-    // physically-remapped `ARENA_OF` (`a.base` = physical home) or `PAGES` targets check overlaps
-    // against BOTH physical-home and canonical-VA ranges.
-    let canon_span = match super::placements::try_placement_va(backing_res) {
-        Some(Some(s)) => Some(s),
-        Some(None) if resource != backing_res => match super::placements::try_placement_va(resource) {
-            Some(s) => s,
-            None => return false,
-        },
-        Some(None) => None,
+    let canon_span = match super::placements::try_placement_va(resource) {
+        Some(s) => s,
         None => return false,
     };
     let check_span = |s_va: usize, s_len: usize| -> bool {
-        if crate::hle::kernelx::mirrors::any_mapped()
-            && crate::hle::kernelx::mirrors::touched(s_va, s_len)
-        {
+        if crate::hle::kernelx::mirrors::blocks_scoped_barrier(s_va, s_len) {
             return false;
         }
-        if super::placements::try_any_other_placement_overlaps_va(s_va, s_len, resource, backing_res)
+        if super::placements::try_any_other_placement_overlaps_va(s_va, s_len, resource, resource)
             .unwrap_or(true)
         {
             return false;

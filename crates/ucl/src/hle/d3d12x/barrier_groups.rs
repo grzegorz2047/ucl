@@ -756,11 +756,6 @@ struct TexBarrierMeta {
     res: usize,
     layout_before_undefined: bool,
     uav_involved: bool,
-    /// True when `raw_lb == UNDEFINED` on the canonical (non-alias, non-multisub-castable)
-    /// texture transitioning to a UAV layout whose tracked `LAST` state is already
-    /// `UNORDERED_ACCESS` and whose sync/access requires a UAV barrier (pushed into `scoped_uav`,
-    /// where `copies.rs` enforces `texture_is_known_unaliased` before scoping).
-    undefined_to_uav_same_state: bool,
 }
 
 /// Result of inspecting a title's `#146 Barrier(n, groups)` call.
@@ -949,15 +944,8 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                     if touches_uav_or_common {
                         any_tex_uav_or_common = true;
                     }
-                    let undefined_to_uav_same_state = raw_lb == UNDEFINED
-                        && raw_res == res
-                        && layout_is_uav(la)
-                        && group_sync_access_needs_uav(sb, sa, ab, aa)
-                        && LAST.get(res).is_some_and(|t| t.states[0] == Some(UNORDERED_ACCESS))
-                        && !super::vram::is_multisub_castable_alias(res);
                     if group_sync_access_needs_uav(sb, sa, ab, aa) {
                         let same_uav = (layout_is_uav(raw_lb) && layout_is_uav(la))
-                            || undefined_to_uav_same_state
                             || (raw_lb == la && touches_uav_or_common);
                         if same_uav {
                             push_scoped(res);
@@ -979,7 +967,6 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                         res,
                         layout_before_undefined,
                         uav_involved,
-                        undefined_to_uav_same_state,
                     });
                 }
             }
@@ -1046,19 +1033,10 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     let mut had_unemitted_undefined_or_uav = false;
     for &idx in unemitted_indices.as_slice() {
         let m = tex_meta[idx];
-        // A single-subresource non-depth UAV color texture already tracked in `UNORDERED_ACCESS`
-        // doing `UNDEFINED -> UAV` has no compression/depth discard semantics or distinct
-        // un-transitioned mip/array slices to lose, and is routed through `scoped_uav`, where
-        // `copies.rs::resolve_scoped_uav_targets` verifies `texture_is_known_unaliased`.
-        let scoped_undef_uav_ok = m.undefined_to_uav_same_state
-            && m.res != 0
-            && scoped_uav.contains(&m.res)
-            && asked.iter().find(|a| a.0 == m.res).is_some_and(|&(_, a)| {
-                a.subresources == 1
-                    && (a.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32) == 0
-                    && (a.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32) != 0
-            });
-        if (m.layout_before_undefined && !scoped_undef_uav_ok)
+        // Never suppress `LayoutBefore == UNDEFINED` via recording-time `LAST`: cross-queue/order
+        // differences can leave the real GPU resource in SRV/RTV/COPY_DEST/COMMON, so `UNDEFINED`
+        // must always fail closed to `D3D12_GLOBAL_BARRIER`.
+        if m.layout_before_undefined
             || (m.uav_involved && (m.res == 0 || !scoped_uav.contains(&m.res)))
         {
             had_unemitted_undefined_or_uav = true;

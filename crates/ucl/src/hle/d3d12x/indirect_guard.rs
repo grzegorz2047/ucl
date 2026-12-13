@@ -635,7 +635,7 @@ unsafe fn emit_guard_pre_barrier(
         if super::list_x::enhanced_barriers::enabled() && !super::dred::dred_ei() {
             let no_pending_direct_write =
                 !super::list_x::has_pending_direct_console_buf_write_to(list, args_raw);
-            if extra_args.is_none()
+            if same_unaliased_res
                 && no_pending_direct_write
                 && real::console_buffer(win_raw).is_none()
                 && super::list_x::enhanced_barriers::is_verified_uav_buffer_resource(&win_res)
@@ -773,8 +773,7 @@ pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, 
             Some(t) => (
                 real::uma_window_buffer_gpu(t, COUNT_BYTES).map(|(w, _)| w),
                 super::placements::try_any_placement_overlaps_va(t, COUNT_BYTES).unwrap_or(true)
-                    || (crate::hle::kernelx::mirrors::any_mapped()
-                        && crate::hle::kernelx::mirrors::touched(t, COUNT_BYTES)),
+                    || crate::hle::kernelx::mirrors::blocks_scoped_barrier(t, COUNT_BYTES),
                 real::try_any_other_console_buffer_overlaps_va(t, COUNT_BYTES, args).unwrap_or(true),
             ),
             None => (None, true, true),
@@ -1215,9 +1214,10 @@ mod tests_hotpath {
             real::set_test_console_buffer(args_raw, Some((0x5900_0000, 256)));
             real::set_test_console_buffer(other_raw, Some((0x5901_0000, 256)));
 
-            // 1. Enhanced Barriers ON + distinct console buffer (`args_raw != win_raw`,
-            //    `extra_args == None`, no pending direct write to `args_raw`):
-            //    emits scoped `D3D12_BUFFER_BARRIER(win_raw, pre_indirect_buffer_params(true))`.
+            // 1. Enhanced Barriers ON + distinct console buffer (`args_raw != win_raw`):
+            //    MUST fail closed to `pre_compute_helper_global_barrier()` because barring only
+            //    `win_raw` leaves prior-list or direct writes to `args_raw` unsynchronized.
+            //    Same-resource (`args_raw == win_raw`, `extra_args == None`) scopes to `win_raw`.
             {
                 let _on = super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
                 let exp_pre =
@@ -1225,21 +1225,29 @@ mod tests_hotpath {
                 emit_guard_pre_barrier(list_raw, l, args_raw, Some((win_buf.clone(), None)));
                 assert_eq!(
                     std::mem::take(&mut *recorded.lock().unwrap()),
-                    vec![Ev::Buf(win_raw, exp_pre.0, exp_pre.1, exp_pre.2, exp_pre.3)],
-                    "distinct console args with no pending direct write must scope to win_raw"
+                    vec![Ev::Global(helper_gb)],
+                    "distinct console args (win_raw != args_raw) must fail closed to global pre_compute_helper"
                 );
                 assert!(fake_list.legacy_barriers.lock().unwrap().is_empty());
 
-                // 1b. Pending direct write to an UNRELATED console buffer (`other_raw`) must NOT
-                //     block scoping for `args_raw`.
+                // 1b. Same-resource (`win_raw == args_raw`, `extra_args == None`) with no pending
+                //     direct write scopes to `win_raw`; any pending direct write on the list fails
+                //     closed when `win_raw` is not a console buffer.
                 super::super::bind::mark_uav_dirty(list_raw);
-                super::super::list_x::note_pending_direct_console_buf_write(list_raw, other_raw);
-                emit_guard_pre_barrier(list_raw, l, args_raw, Some((win_buf.clone(), None)));
+                emit_guard_pre_barrier(list_raw, l, win_raw, Some((win_buf.clone(), None)));
                 assert_eq!(
                     std::mem::take(&mut *recorded.lock().unwrap()),
                     vec![Ev::Buf(win_raw, exp_pre.0, exp_pre.1, exp_pre.2, exp_pre.3)],
-                    "pending direct write to unrelated buffer must not block scoping args_raw"
+                    "same-resource win_raw == args_raw with no pending direct write must scope to win_raw"
                 );
+                super::super::list_x::note_pending_direct_console_buf_write(list_raw, other_raw);
+                emit_guard_pre_barrier(list_raw, l, win_raw, Some((win_buf.clone(), None)));
+                assert_eq!(
+                    std::mem::take(&mut *recorded.lock().unwrap()),
+                    vec![Ev::Global(helper_gb)],
+                    "non-console win_raw must fail closed when a direct console-buffer write is pending"
+                );
+                super::super::list_x::clear_pending_direct_console_buf_write(list_raw);
 
                 // 1c. Pending direct write targeting `args_raw` itself MUST fail closed to global
                 //     `pre_compute_helper_global_barrier()`.

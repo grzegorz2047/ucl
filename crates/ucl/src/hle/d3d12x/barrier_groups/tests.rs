@@ -291,7 +291,10 @@ fn plan_barriers_classifies_global_buffer_and_fallback() {
         let eg = p_copy_vb.enhanced_global.expect("COPY_DEST -> VERTEX_BUFFER enhanced_global");
         assert_eq!(eg.SyncBefore, D3D12_BARRIER_SYNC_COPY);
         assert_eq!(eg.AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST);
-        assert_eq!(eg.SyncAfter, D3D12_BARRIER_SYNC_VERTEX_SHADING);
+        assert_eq!(
+            eg.SyncAfter,
+            D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0),
+        );
         assert_ne!(eg.AccessAfter.0 & D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0, 0);
 
         // BUFFER barrier with DEPTH_STENCIL_WRITE / STREAM_OUTPUT / COPY_DEST -> captured into enhanced_global.
@@ -813,9 +816,9 @@ fn plan_barriers_sets_need_global_uav_on_unemitted_undefined_or_uav_texture_barr
 
         let p4 = plan_barriers(1, &grp_uav as *const _ as *const c_void, true);
         assert!(p4.transitions.is_empty());
-        assert_eq!(p4.scoped_uav.as_slice(), &[raw], "UNDEFINED -> UAV with LAST == UAV must route into scoped_uav");
-        assert!(!p4.had_unemitted_undefined_or_uav);
-        assert!(!p4.need_global_uav, "non-depth UNDEFINED -> UAV with LAST == UAV delegates aliasing check to copies.rs");
+        assert!(p4.scoped_uav.is_empty(), "UNDEFINED -> UAV must never rely on recording-time LAST to skip global sync");
+        assert!(p4.had_unemitted_undefined_or_uav);
+        assert!(p4.need_global_uav, "UNDEFINED -> UAV with LAST == UAV must fail closed to need_global_uav");
 
         unsafe extern "system" fn get_depth_uav_desc(
             _: *mut c_void,

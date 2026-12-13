@@ -2171,29 +2171,31 @@ fn slot146_buffer_scopes_allow_scoped_matrix() {
     assert!(slot146_buffer_scopes_allow_scoped(all_sh, ps | vs, uav, srv | cbv, true));
     assert!(slot146_buffer_scopes_allow_scoped(cs, idx, uav, vb | ib, true));
     assert!(slot146_buffer_scopes_allow_scoped(cs, cs, no_acc, uav, false));
+    // Non-UMA console-buffer consumers (EXECUTE_INDIRECT, COPY, PREDICATION) MUST fail closed to
+    // D3D12_GLOBAL_BARRIER because `win_raw` and `console_buf` are distinct ID3D12Resources.
     for direct in [true, false] {
-        assert!(slot146_buffer_scopes_allow_scoped(
+        assert!(!slot146_buffer_scopes_allow_scoped(
             cs,
             D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
             uav,
             D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
             direct
         ));
-        assert!(slot146_buffer_scopes_allow_scoped(
+        assert!(!slot146_buffer_scopes_allow_scoped(
             cs,
             D3D12_BARRIER_SYNC_COPY.0 as u32,
             uav,
             D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
             direct
         ));
-        assert!(slot146_buffer_scopes_allow_scoped(
+        assert!(!slot146_buffer_scopes_allow_scoped(
             cs,
             D3D12_BARRIER_SYNC_COPY.0 as u32,
             uav,
             D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
             direct
         ));
-        assert!(slot146_buffer_scopes_allow_scoped(
+        assert!(!slot146_buffer_scopes_allow_scoped(
             cs,
             D3D12_BARRIER_SYNC_PREDICATION.0 as u32,
             uav,

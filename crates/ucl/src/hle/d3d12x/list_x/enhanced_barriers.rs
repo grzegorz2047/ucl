@@ -1193,19 +1193,14 @@ const SCOPED_SLOT146_BUF_SYNC_BEFORE_DIRECT: u32 = (D3D12_BARRIER_SYNC_VERTEX_SH
 const SCOPED_SLOT146_BUF_SYNC_BEFORE_COMPUTE: u32 =
     SCOPED_SLOT146_BUF_SYNC_BEFORE_DIRECT & SYNC_COMPUTE_LEGAL;
 
-/// Sync bits allowed on the consumer (`After`) side of a scoped `#146` buffer barrier once the
-/// producer (`Before`) is verified pure-UMA shader/VB/IB and no direct console-buffer write is
-/// pending: extends pure shader + VB/IB with `COPY`, `EXECUTE_INDIRECT`, and `PREDICATION` (all
-/// explicitly covered by `two_pass_uav_buffer_params(direct)`). Still excludes `SYNC_ALL`,
-/// `SYNC_DRAW`, `SYNC_CLEAR_UNORDERED_ACCESS_VIEW`, `SYNC_SPLIT`, RT/BVH builds, RT/DSV/Resolve,
-/// and unknown bits.
-const SCOPED_SLOT146_BUF_SYNC_AFTER_DIRECT: u32 = SCOPED_SLOT146_BUF_SYNC_BEFORE_DIRECT
-    | (D3D12_BARRIER_SYNC_COPY.0
-        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
-        | D3D12_BARRIER_SYNC_PREDICATION.0) as u32;
+/// Sync bits allowed on the consumer (`After`) side of a scoped `#146` buffer barrier: must stay
+/// strictly within pure-UMA shader / VB / IB accesses (matching `BEFORE`). Non-UMA console-buffer
+/// consumers (`COPY`, `EXECUTE_INDIRECT`, `PREDICATION`) access `console_buf` rather than
+/// `win_raw`, so emitting only `D3D12_BUFFER_BARRIER(win_raw)` would leave `console_buf`
+/// unsynchronized; fail closed to `D3D12_GLOBAL_BARRIER` for those consumers.
+const SCOPED_SLOT146_BUF_SYNC_AFTER_DIRECT: u32 = SCOPED_SLOT146_BUF_SYNC_BEFORE_DIRECT;
 
-const SCOPED_SLOT146_BUF_SYNC_AFTER_COMPUTE: u32 =
-    SCOPED_SLOT146_BUF_SYNC_AFTER_DIRECT & SYNC_COMPUTE_LEGAL;
+const SCOPED_SLOT146_BUF_SYNC_AFTER_COMPUTE: u32 = SCOPED_SLOT146_BUF_SYNC_BEFORE_COMPUTE;
 
 /// Access bits allowed on the producer (`Before`) side of a scoped `#146` buffer barrier (pure
 /// shader + VB/IB UMA accesses; strictly excludes `ACCESS_COMMON`, `COPY_*`, `INDIRECT_ARGUMENT`,
@@ -1220,18 +1215,13 @@ const SCOPED_SLOT146_BUF_ACCESS_BEFORE_DIRECT: u32 = (D3D12_BARRIER_ACCESS_VERTE
 const SCOPED_SLOT146_BUF_ACCESS_BEFORE_COMPUTE: u32 =
     SCOPED_SLOT146_BUF_ACCESS_BEFORE_DIRECT & ACCESS_COMPUTE_LEGAL;
 
-/// Access bits allowed on the consumer (`After`) side of a scoped `#146` buffer barrier (pure
-/// shader + VB/IB UMA accesses plus `COPY_SOURCE`, `COPY_DEST`, `INDIRECT_ARGUMENT`, and
-/// `PREDICATION`, all covered by `two_pass_uav_buffer_params(direct)`). Still strictly excludes
-/// `ACCESS_COMMON`, `RT_AS_*`, `STREAM_OUTPUT`, RT/DSV/Resolve, and unknown bits.
-const SCOPED_SLOT146_BUF_ACCESS_AFTER_DIRECT: u32 = SCOPED_SLOT146_BUF_ACCESS_BEFORE_DIRECT
-    | (D3D12_BARRIER_ACCESS_COPY_SOURCE.0
-        | D3D12_BARRIER_ACCESS_COPY_DEST.0
-        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
-        | D3D12_BARRIER_ACCESS_PREDICATION.0) as u32;
+/// Access bits allowed on the consumer (`After`) side of a scoped `#146` buffer barrier: must
+/// match `BEFORE` (pure shader / VB / IB UMA accesses only; excludes `COPY_*`,
+/// `INDIRECT_ARGUMENT`, `PREDICATION`, `ACCESS_COMMON`, `RT_AS_*`, `STREAM_OUTPUT`, RT/DSV/Resolve,
+/// and unknown bits).
+const SCOPED_SLOT146_BUF_ACCESS_AFTER_DIRECT: u32 = SCOPED_SLOT146_BUF_ACCESS_BEFORE_DIRECT;
 
-const SCOPED_SLOT146_BUF_ACCESS_AFTER_COMPUTE: u32 =
-    SCOPED_SLOT146_BUF_ACCESS_AFTER_DIRECT & ACCESS_COMPUTE_LEGAL;
+const SCOPED_SLOT146_BUF_ACCESS_AFTER_COMPUTE: u32 = SCOPED_SLOT146_BUF_ACCESS_BEFORE_COMPUTE;
 
 /// True iff a console `#146` `D3D12_BARRIER_TYPE_BUFFER` entry's sync/access scopes are eligible
 /// for scoped UMA-window `D3D12_BUFFER_BARRIER(two_pass_uav_buffer_params(direct))` emission:
@@ -1447,6 +1437,15 @@ fn finalize_side(
 
     if sync == 0 {
         return (sync_all, ACCESS_COMMON_BITS);
+    }
+
+    // Console Mesh/Amplification shaders execute under `DRAW` / `VERTEX_SHADING`, whereas UCL
+    // runs Pass 1 of two-pass mesh shaders as `Dispatch` (`COMPUTE_SHADING`) on DIRECT lists.
+    // Include `COMPUTE_SHADING` whenever `DRAW` or `VERTEX_SHADING` is synchronized on DIRECT.
+    if direct
+        && (sync & (D3D12_BARRIER_SYNC_DRAW.0 | D3D12_BARRIER_SYNC_VERTEX_SHADING.0) as u32) != 0
+    {
+        sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
     }
 
     // Translated console shaders access title buffers through UCL's UMA memory window UAVs.

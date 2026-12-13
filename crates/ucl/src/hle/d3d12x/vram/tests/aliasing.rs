@@ -514,9 +514,14 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
             "un-canonicalized castable alias handle must fail closed"
         );
         assert_eq!(castable_primary_raw_or_self(alias_raw), primary_raw);
+        assert!(
+            !texture_is_known_unaliased(primary_raw),
+            "CastablePrimary with has_alias==true must fail closed"
+        );
+        drop(_alias_guard);
         assert_unaliased(
             primary_raw,
-            "canonical CastablePrimary with has_alias==true and exclusive PAGES must be unaliased",
+            "plain exclusive PAGES texture with no aliases must be unaliased",
         );
 
         // Registering an external placement overlapping `primary_va` MUST fail closed!
@@ -532,7 +537,7 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         );
         assert!(
             !texture_is_known_unaliased(primary_raw),
-            "external overlapping placement must fail closed even for exclusive CastablePrimary"
+            "external overlapping placement must fail closed"
         );
         placements::gone(ext_raw);
         assert_unaliased(
@@ -582,9 +587,9 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         .unwrap()
         .get_or_insert_with(HashMap::new)
         .insert(arena_res, id1);
-    assert_unaliased(
-        arena_res,
-        "exclusive ARENA_OF arena (users == 1, no overlaps) must return true",
+    assert!(
+        !texture_is_known_unaliased(arena_res),
+        "ARENA_OF arena must fail closed even at users == 1"
     );
     // Raising users -> 2 MUST fail closed.
     {
@@ -674,18 +679,17 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         }
         assert!(!texture_is_known_unaliased(def_placeholder));
 
-        // Materialized reserved in exclusive PAGES returns `true`.
+        // Materialized reserved DEFERRED entry MUST still fail closed (only direct PAGES entries qualify).
         {
             let mut g = DEFERRED.lock().unwrap();
             g.as_mut().unwrap().get_mut(&def_placeholder).unwrap().materialized_reserved = true;
         }
-        assert_unaliased(
-            def_placeholder,
-            "materialized reserved DEFERRED entry backed by exclusive PAGES must return true",
+        assert!(
+            !texture_is_known_unaliased(def_placeholder),
+            "DEFERRED entry must fail closed even when materialized reserved"
         );
 
-        // External overlapping deferred texture (which registers in `placements::REGISTRY` at
-        // creation when `!prefer_committed`) flips `def_placeholder` back to `false` in O(1).
+        // External overlapping placement keeps `def_placeholder` failed closed as well.
         let _ = placements::placed_with_raw(
             def_ext,
             def_va,
@@ -700,10 +704,7 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
             "overlapping external deferred placement must fail closed"
         );
         placements::gone(def_ext);
-        assert_unaliased(
-            def_placeholder,
-            "removing overlapping external deferred placement restores unaliased status",
-        );
+        assert!(!texture_is_known_unaliased(def_placeholder));
 
         // Clean up DEFERRED entry.
         let removed: Option<DeferredEntry> = {

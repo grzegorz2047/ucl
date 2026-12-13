@@ -282,10 +282,14 @@ pub(super) fn plan_scaled_args_barriers(
     let b1 = src_buf?.ok()?;
     let mut out = Vec::with_capacity(4);
     out.push(w1);
-    if let Some((b, true)) = b1 {
-        if b != 0 && !out.contains(&b) {
-            out.push(b);
+    match b1 {
+        Some((b, true)) => {
+            if b != 0 && !out.contains(&b) {
+                out.push(b);
+            }
         }
+        Some((_, false)) => return None,
+        None => {}
     }
     if has_count {
         if count_placement_overlap {
@@ -296,10 +300,14 @@ pub(super) fn plan_scaled_args_barriers(
         if !out.contains(&w2) {
             out.push(w2);
         }
-        if let Some((b, true)) = b2 {
-            if b != 0 && !out.contains(&b) {
-                out.push(b);
+        match b2 {
+            Some((b, true)) => {
+                if b != 0 && !out.contains(&b) {
+                    out.push(b);
+                }
             }
+            Some((_, false)) => return None,
+            None => {}
         }
     }
     Some(out)
@@ -342,12 +350,14 @@ pub(super) unsafe fn probe_scaled_args_barriers(
         }
     };
     let src_win = super::super::real::uma_window_buffer_gpu(src, src_len).map(|(r, _)| r);
-    let src_pl = super::super::placements::try_any_placement_overlaps_va(src, src_len).unwrap_or(true);
+    let src_pl = super::super::placements::try_any_placement_overlaps_va(src, src_len).unwrap_or(true)
+        || crate::hle::kernelx::mirrors::blocks_scoped_barrier(src, src_len);
     let src_buf = probe_buf(src, src_len);
     let (cnt_win, cnt_pl, cnt_buf) = match count {
         Some(c) => (
             super::super::real::uma_window_buffer_gpu(c, 4).map(|(r, _)| r),
-            super::super::placements::try_any_placement_overlaps_va(c, 4).unwrap_or(true),
+            super::super::placements::try_any_placement_overlaps_va(c, 4).unwrap_or(true)
+                || crate::hle::kernelx::mirrors::blocks_scoped_barrier(c, 4),
             probe_buf(c, 4),
         ),
         None => (None, false, None),
@@ -698,6 +708,15 @@ mod tests {
         );
         assert_eq!(
             plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(None)), true, None, false, Some(Ok(None))),
+            None
+        );
+        // Non-UAV console buffer on src or count -> global fallback (could hold direct Copy/Resolve writes).
+        assert_eq!(
+            plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(Some((0xB0, false)))), false, None, false, None),
+            None
+        );
+        assert_eq!(
+            plan_scaled_args_barriers(true, Some(0x10), false, Some(Ok(None)), true, Some(0x20), false, Some(Ok(Some((0xB0, false))))),
             None
         );
     }

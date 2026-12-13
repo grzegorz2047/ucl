@@ -15,22 +15,10 @@ unsafe fn emit_uav_barrier_pc(this: *mut c_void, origin: super::super::barrier_s
 }
 
 /// Legacy `#26` buffer transition states whose producer and consumer both access UCL's UMA window
-/// resource directly on PC (shader UAV/SRV/CBV + VB/IB via `gpu_va`).
+/// resource directly on PC (shader UAV/SRV/CBV + VB/IB via `gpu_va`). Strictly excludes `COMMON`,
+/// `COPY_SOURCE`, `COPY_DEST`, `INDIRECT_ARGUMENT`, `PREDICATION`, `STREAM_OUTPUT`, and RT/BVH
+/// states because those access `console_buf` directly rather than `win_raw`.
 const PURE_UMA_BUFFER_STATES: u32 = 0x1 | 0x2 | UNORDERED_ACCESS | 0x40 | 0x80;
-
-/// Legacy `#26` `StateBefore` bits eligible for scoped UMA-window `D3D12_BUFFER_BARRIER` (while
-/// still preserving `Transition(console_buf, before -> after)` in `out`): pure UMA shader/VB/IB
-/// states plus read-only console-buffer states `INDIRECT_ARGUMENT/PREDICATION (0x200)` and
-/// `COPY_SOURCE (0x800)` (matches `UNORDERED_ACCESS | GENERIC_READ`). Strictly excludes
-/// `COMMON (0)` and `COPY_DEST (0x400)` because either can hide a direct write to `console_buf`,
-/// as well as `STREAM_OUTPUT` and RT/BVH states.
-const SCOPED_UMA_BUFFER_BEFORE_STATES: u32 = PURE_UMA_BUFFER_STATES | 0x200 | 0x800;
-
-/// Legacy `#26` `StateAfter` bits eligible for scoped UMA-window `D3D12_BUFFER_BARRIER` (in
-/// addition to `COMMON (0)` when `StateBefore` is a valid non-zero `SCOPED_UMA_BUFFER_BEFORE_STATES`
-/// state): extends `SCOPED_UMA_BUFFER_BEFORE_STATES` with `COPY_DEST (0x400)` (all explicitly
-/// covered by `two_pass_uav_buffer_params(direct)` while `Transition(console_buf)` stays in `out`).
-const SCOPED_UMA_BUFFER_AFTER_STATES: u32 = SCOPED_UMA_BUFFER_BEFORE_STATES | 0x400;
 
 /// Inline capacity of [`PendingDirectBufSet`] per command list before overflowing to list-wide
 /// fail-closed mode.
@@ -530,9 +518,7 @@ unsafe fn resolve_scoped_uma_buffer_target(res: usize) -> Option<(usize, bool)> 
     if !win_ok {
         return None;
     }
-    if crate::hle::kernelx::mirrors::any_mapped()
-        && crate::hle::kernelx::mirrors::touched(va, len)
-    {
+    if crate::hle::kernelx::mirrors::blocks_scoped_barrier(va, len) {
         return None;
     }
     if super::super::placements::try_any_placement_overlaps_va(va, len).unwrap_or(true) {
@@ -1377,13 +1363,11 @@ unsafe fn resource_barrier_x_inner(
                     });
                     if list_ty != D3D12_COMMAND_LIST_TYPE_COPY {
                         if let Some((win_raw, has_uav)) = resolve_scoped_uma_buffer_target(r) {
-                            if scoped_bufs.try_push(win_raw) {
+                            if has_uav && scoped_bufs.try_push(win_raw) {
                                 scoped_uav_trans_elided = true;
-                                if has_uav {
-                                    // Preserve `UAV(console_buf)` in-place in `out` so relative
-                                    // ordering with any sibling `Transition(console_buf)` is exact.
-                                    out.push(b);
-                                }
+                                // Preserve `UAV(console_buf)` in-place in `out` so relative
+                                // ordering with any sibling `Transition(console_buf)` is exact.
+                                out.push(b);
                                 continue;
                             }
                         }
@@ -1655,8 +1639,9 @@ unsafe fn resource_barrier_x_inner(
                         && !can_elide_clean
                         && !has_pending_direct_console_buf_write_to(this, orig_res)
                         && b[5] != 0
-                        && (b[5] & !SCOPED_UMA_BUFFER_BEFORE_STATES) == 0
-                        && (b[6] == 0 || (b[6] & !SCOPED_UMA_BUFFER_AFTER_STATES) == 0)
+                        && b[6] != 0
+                        && (b[5] & !PURE_UMA_BUFFER_STATES) == 0
+                        && (b[6] & !PURE_UMA_BUFFER_STATES) == 0
                     {
                         let list_ty = *list_ty_cached.get_or_insert_with(|| {
                             tracked_list_type(this).unwrap_or_else(|| list_type(this))
@@ -3939,10 +3924,9 @@ mod tests {
             assert!(recorded.lock().unwrap().is_empty());
             assert!(list_obj.legacy_barriers.lock().unwrap().is_empty());
 
-            // 3. #146 BUFFER with pure-shader producer + EXECUTE_INDIRECT / COPY_SOURCE / COPY_DEST
-            //    consumer now scopes cleanly (when no pending direct write to `raw_a`); while
-            //    COPY_DEST / COPY_SOURCE / CLEAR_UAV producers, ACCESS_COMMON, and NULL MUST fail
-            //    closed to D3D12_GLOBAL_BARRIER.
+            // 3. #146 BUFFER with EXECUTE_INDIRECT / COPY_SOURCE / COPY_DEST consumers MUST fail
+            //    closed to D3D12_GLOBAL_BARRIER (console_buf != win_raw), alongside COPY/CLEAR_UAV
+            //    producers, ACCESS_COMMON, and NULL.
             for (label, sa, aa) in [
                 (
                     "EXECUTE_INDIRECT consumer",
@@ -3976,10 +3960,10 @@ mod tests {
                 };
                 bind::mark_uav_dirty(list_ptr);
                 uav_barrier_x(list_ptr, 1, (&g as *const ConsoleBarrierGroup).cast::<c_void>());
-                assert_eq!(
-                    std::mem::take(&mut *recorded.lock().unwrap()),
-                    vec![Ev::Buf(win_raw, exp_uav.0, exp_uav.1, exp_uav.2, exp_uav.3)],
-                    "#146 {label} with pure-shader producer must emit scoped D3D12_BUFFER_BARRIER"
+                let evs = std::mem::take(&mut *recorded.lock().unwrap());
+                assert!(
+                    evs.len() == 1 && matches!(evs[0], Ev::Global(_)),
+                    "#146 {label} must fail closed to D3D12_GLOBAL_BARRIER, got {evs:?}"
                 );
             }
             for (label, sb, sa, ab, aa, res) in [
@@ -4184,10 +4168,9 @@ mod tests {
             assert_eq!(leg_out[1][5], UNORDERED_ACCESS);
             assert_eq!(leg_out[1][6], 0x40);
 
-            // 6b. Legacy #26 extended safe states: UAV -> GENERIC_READ (0xAC3), GENERIC_READ -> UAV,
-            //     UAV -> COPY_SOURCE (0x800), UAV -> INDIRECT_ARGUMENT (0x200), UAV -> COPY_DEST
-            //     (0x400), and UAV -> COMMON (0) all scope onto win_raw while preserving the legacy
-            //     Transition(console_buf_a) in `out`.
+            // 6b. Legacy #26 non-pure states (GENERIC_READ, COPY_SOURCE, INDIRECT_ARGUMENT,
+            //     COPY_DEST, COMMON) touch console_buf directly and MUST fail closed to
+            //     D3D12_GLOBAL_BARRIER while preserving the legacy Transition(console_buf_a).
             for (label, before, after) in [
                 ("UAV -> GENERIC_READ", UNORDERED_ACCESS, 0xAC3),
                 ("GENERIC_READ -> UAV", 0xAC3, UNORDERED_ACCESS),
@@ -4201,10 +4184,10 @@ mod tests {
                 let tr = [[0u32, 0, lo_a, hi_a, 0, before, after, 0]];
                 bind::mark_uav_dirty(list_ptr);
                 resource_barrier_x(list_ptr, 1, tr.as_ptr());
-                assert_eq!(
-                    std::mem::take(&mut *recorded.lock().unwrap()),
-                    vec![Ev::Buf(win_raw, exp_uav.0, exp_uav.1, exp_uav.2, exp_uav.3)],
-                    "#26 {label} must scope onto win_raw"
+                let evs = std::mem::take(&mut *recorded.lock().unwrap());
+                assert!(
+                    evs.len() == 1 && matches!(evs[0], Ev::Global(_)),
+                    "#26 {label} must fail closed to D3D12_GLOBAL_BARRIER, got {evs:?}"
                 );
                 let out_tr = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
                 assert_eq!(out_tr.len(), 1, "#26 {label} must preserve legacy Transition in out");
@@ -4763,6 +4746,7 @@ mod tests {
             ..Default::default()
         };
         let mut primary: Option<ID3D12Resource> = None;
+        let mut alias: Option<ID3D12Resource> = None;
         unsafe {
             dev.CreateCommittedResource(
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -4773,10 +4757,20 @@ mod tests {
                 &mut primary,
             )
             .unwrap();
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut alias,
+            )
+            .unwrap();
         }
         let primary = primary.unwrap();
+        let alias = alias.unwrap();
         let primary_raw = primary.as_raw() as usize;
-        let alias_raw = 0x7E57_CA57_5001usize;
+        let alias_raw = alias.as_raw() as usize;
         let va = 0x7E57_F200_0000usize;
 
         let globals: Arc<Mutex<Vec<D3D12_GLOBAL_BARRIER>>> = Arc::new(Mutex::new(Vec::new()));
@@ -4807,22 +4801,22 @@ mod tests {
             );
             on_create(list_ptr, 0xCA57_5001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
 
-            // 1. Transition alias COMMON -> UAV: emits Transition(primary, 0 -> UAV) with ZERO global barrier!
+            // 1. Transition aliased castable primary COMMON -> UAV MUST fail closed to global sync.
             let lo_a = alias_raw as u32;
             let hi_a = (alias_raw as u64 >> 32) as u32;
             let tr_to_uav = [[0u32, 0, lo_a, hi_a, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, UNORDERED_ACCESS, 0]];
             bind::mark_uav_dirty(list_ptr);
             resource_barrier_x(list_ptr, 1, tr_to_uav.as_ptr());
             assert!(
-                globals.lock().unwrap().is_empty(),
-                "unaliased CastablePrimary Emit(COMMON -> UAV) must NOT escalate to global barrier"
+                !std::mem::take(&mut *globals.lock().unwrap()).is_empty(),
+                "aliased CastablePrimary Emit(COMMON -> UAV) must fail closed to global barrier"
             );
             let out1 = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
             assert_eq!(out1.len(), 1);
             assert_eq!((out1[0][0], out1[0][5], out1[0][6]), (0, 0, UNORDERED_ACCESS));
 
-            // 2. Same-state alias UAV -> UAV (hits CastableBarrierExpandedAction::Skip { need_uav_flush: true }):
-            //    emits scoped UAV(Some(primary_raw)) with ZERO global barrier!
+            // 2. Same-state alias UAV -> UAV (CastableBarrierExpandedAction::Skip { need_uav_flush: true })
+            //    MUST also fail closed to global barrier rather than emitting scoped UAV(primary).
             let tr_uav_noop = [[
                 0u32,
                 0,
@@ -4836,13 +4830,10 @@ mod tests {
             bind::mark_uav_dirty(list_ptr);
             resource_barrier_x(list_ptr, 1, tr_uav_noop.as_ptr());
             assert!(
-                globals.lock().unwrap().is_empty(),
-                "unaliased CastablePrimary Skip(UAV -> UAV) must emit scoped UAV(primary), not global"
+                !std::mem::take(&mut *globals.lock().unwrap()).is_empty(),
+                "aliased CastablePrimary Skip(UAV -> UAV) must fail closed to global barrier"
             );
-            let out2 = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
-            assert_eq!(out2.len(), 1);
-            let target_raw = (out2[0][2] as u64 | (out2[0][3] as u64) << 32) as usize;
-            assert_eq!((out2[0][0], target_raw), (2, primary_raw));
+            assert!(list_obj.legacy_barriers.lock().unwrap().is_empty());
 
             on_release(list_ptr as usize);
             bind::forget(list_ptr);

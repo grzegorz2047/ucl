@@ -127,6 +127,40 @@ pub fn any_pairs() -> bool {
     PAIRS.load(Ordering::Acquire) != 0
 }
 
+fn range_in_pair(va: usize, len: usize) -> bool {
+    if PAIRS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let end = va.saturating_add(len.max(1));
+    let Ok(s) = STATE.try_lock() else { return true };
+    s.gpu.iter().any(|(&gpu, &(size, cpu))| {
+        let gpu_end = gpu.saturating_add(size);
+        let cpu_end = cpu.saturating_add(size);
+        (va < gpu_end && gpu < end) || (va < cpu_end && cpu < end)
+    })
+}
+
+/// Non-blocking alias predicate for scoped barriers: returns `true` (must fall back to global
+/// sync) whenever `[va, va + len)` overlaps either side of a paired mirror reservation OR any
+/// mapped mirror page — in either direction (`PAGES.shown` GPU views OR `PAGES.by_at` physical
+/// backing pages) — or on lock contention.
+pub fn blocks_scoped_barrier(va: usize, len: usize) -> bool {
+    if range_in_pair(va, len) {
+        return true;
+    }
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let p = match PAGES.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    let (first, last) = span(va, len);
+    p.shown.range(first..=last).next().is_some()
+        || p.by_at.range((first, 0)..=(last, usize::MAX)).next().is_some()
+}
+
 /// The CPU-view address behind `va` when `va` lies in a GPU view.
 pub fn source(va: usize) -> Option<usize> {
     if PAIRS.load(Ordering::Acquire) == 0 {
@@ -851,6 +885,20 @@ mod shown_pages_tests {
         let gen1 = shown_gen();
         assert!(gen1 > gen0, "set must bump SHOWN_GEN after publishing MAPPED");
         assert!(any_mapped());
+        assert!(blocks_scoped_barrier(gpu + 4, 4), "mapped GPU view must block scoped barrier");
+        assert!(blocks_scoped_barrier(place1 + 4, 4), "physical backing page in by_at must block scoped barrier");
+        assert!(
+            blocks_scoped_barrier(place1 - 16, 32),
+            "range crossing into physical backing page must block scoped barrier"
+        );
+        assert!(!blocks_scoped_barrier(place2 + 4, 4), "unmapped unrelated address must not block");
+        {
+            let _w = write_pages();
+            assert!(
+                blocks_scoped_barrier(place2 + 4, 4),
+                "PAGES writer contention must fail closed without blocking"
+            );
+        }
         let (blocks1, all1) = shown_blocks_for_gpu_blocks(&[gpu_blk]);
         assert!(blocks1.contains(&(place1, place1 + WATCH_BLOCK)));
         assert!(all1 >= WATCH_BLOCK);
@@ -861,6 +909,8 @@ mod shown_pages_tests {
         }
         let gen2 = shown_gen();
         assert!(gen2 > gen1, "place across 2 MiB blocks must bump SHOWN_GEN");
+        assert!(!blocks_scoped_barrier(place1 + 4, 4), "moved-away backing page must clear");
+        assert!(blocks_scoped_barrier(place2 + 4, 4), "new backing page must block scoped barrier");
         let (blocks2, _) = shown_blocks_for_gpu_blocks(&[gpu_blk]);
         assert!(!blocks2.contains(&(place1, place1 + WATCH_BLOCK)));
         assert!(blocks2.contains(&(place2, place2 + WATCH_BLOCK)));
@@ -871,6 +921,8 @@ mod shown_pages_tests {
         }
         let gen3 = shown_gen();
         assert!(gen3 > gen2, "unset of last page in block must bump SHOWN_GEN");
+        assert!(!blocks_scoped_barrier(gpu + 4, 4), "unset GPU view must clear");
+        assert!(!blocks_scoped_barrier(place2 + 4, 4), "unset backing page must clear");
         let (blocks3, _) = shown_blocks_for_gpu_blocks(&[gpu_blk]);
         assert!(!blocks3.contains(&(place2, place2 + WATCH_BLOCK)));
     }
