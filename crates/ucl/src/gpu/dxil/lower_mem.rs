@@ -1573,20 +1573,16 @@ impl Lw {
         let soff = self.code32(f("SOFFSET"), None, false).ok_or_else(|| format!("{}: op", rdna2::format(d)))?;
         let (offen, idxen) = (f("OFFEN") != 0, f("IDXEN") != 0);
         let (d0, d1, d2, d3) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 2), self.sreg(srsrc + 3));
-        // ADD_TID_ENABLE (V# word 3 bit 23): index = (idxen ? vindex : 0) + (add_tid ? tid : 0).
-        let tid = {
+        // ADD_TID_ENABLE (V# word 3 bit 23) without IDXEN: the lane is the index (matching HLSL backend).
+        let index = if idxen {
+            self.vreg(vaddr)
+        } else {
             let t = self.lshrc(d3, 23);
             let t = self.andc(t, 1);
             let on = self.cmpc(Pred::Ne, t, 0);
             let z = self.c(0);
             let lane = self.lane;
             self.sel(on, lane, z)
-        };
-        let index = if idxen {
-            let vidx = self.vreg(vaddr);
-            self.add(vidx, tid)
-        } else {
-            tid
         };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { self.c(0) };
         let stride = self.lshrc(d1, 16);
@@ -2260,20 +2256,16 @@ impl Lw {
         let (offen, idxen) = (f("OFFEN") != 0, f("IDXEN") != 0);
         let (d0, d1, d2) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 2));
         let d3 = self.sreg(srsrc + 3);
-        // ADD_TID_ENABLE (V# word 3 bit 23): index = (idxen ? vindex : 0) + (add_tid ? tid : 0).
-        let tid = {
+        // ADD_TID_ENABLE (V# word 3 bit 23) without IDXEN: the lane is the index (matching HLSL backend).
+        let index = if idxen {
+            self.vreg(vaddr)
+        } else {
             let t = self.lshrc(d3, 23);
             let t = self.andc(t, 1);
             let on = self.cmpc(Pred::Ne, t, 0);
             let z = self.c(0);
             let lane = self.lane;
             self.sel(on, lane, z)
-        };
-        let index = if idxen {
-            let vidx = self.vreg(vaddr);
-            self.add(vidx, tid)
-        } else {
-            tid
         };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { self.c(0) };
         let x2 = op.ends_with("_x2");

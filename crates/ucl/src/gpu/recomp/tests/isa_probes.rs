@@ -115,9 +115,9 @@ fn buffer_add_tid_with_idxen() {
     for i in 0..64 { mem[64+i] = 0xa000 + i as u32; }
     let got = direct(&code, &st, &mem);
     for (i, r) in got.vgpr[..32].iter().enumerate() {
-        assert_eq!(r[11], 0xa000 + i as u32, "lane only");
-        assert_eq!(r[12], 0xa003, "index only");
-        assert_eq!(r[10], 0xa003 + i as u32, "index + lane {i}");
+        assert_eq!(r[11], 0xa000 + i as u32, "IDXEN=0 with ADD_TID_ENABLE uses lane {i}");
+        assert_eq!(r[12], 0xa003, "IDXEN=1 without ADD_TID_ENABLE uses vindex");
+        assert_eq!(r[10], 0xa003, "IDXEN=1 uses vindex (matching HLSL backend) lane {i}");
     }
 }
 
@@ -199,15 +199,19 @@ fn buffer_atomic_add_tid_with_idxen() {
         return;
     }
     let code = prog(&[
-        ("BUFFER_ATOMIC_ADD", "ENC_MUBUF", &[("VDATA", 10), ("SRSRC", 3), ("SOFFSET", 128), ("VADDR", 1), ("IDXEN", 1)], None),
+        // IDXEN=0 with ADD_TID_ENABLE=1 uses lane as index (matching HLSL backend).
+        ("BUFFER_ATOMIC_ADD", "ENC_MUBUF", &[("VDATA", 10), ("SRSRC", 3), ("SOFFSET", 128)], None),
+        // IDXEN=1 with ADD_TID_ENABLE=1 uses vindex directly (matching HLSL backend).
+        ("BUFFER_ATOMIC_ADD", "ENC_MUBUF", &[("VDATA", 11), ("SRSRC", 3), ("SOFFSET", 128), ("VADDR", 1), ("IDXEN", 1)], None),
         ("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)], None),
     ]);
     let mut st = KernelState::default();
     let format = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 20 << 12;
     st.sgpr[12..16].copy_from_slice(&[0x100, 4 << 16, 64, format | 1 << 23]);
     for (i, v) in st.vgpr.iter_mut().enumerate() {
-        v[1] = 3;
+        v[1] = 32 + i as u32;
         v[10] = 0x100 + i as u32;
+        v[11] = 0x200 + i as u32;
     }
     let mut mem = vec![0u32; 256];
     for i in 0..64 {
@@ -215,9 +219,18 @@ fn buffer_atomic_add_tid_with_idxen() {
     }
     let got = direct(&code, &st, &mem);
     for i in 0..32 {
-        assert_eq!(got.mem[64 + 3 + i], (0x2000 + 3 + i as u32) + (0x100 + i as u32), "atomic index + lane {i}");
+        assert_eq!(
+            got.mem[64 + i],
+            (0x2000 + i as u32) + (0x100 + i as u32),
+            "IDXEN=0 with ADD_TID_ENABLE uses lane {i}"
+        );
+        assert_eq!(
+            got.mem[64 + 32 + i],
+            (0x2000 + 32 + i as u32) + (0x200 + i as u32),
+            "IDXEN=1 uses vindex (matching HLSL backend) lane {i}"
+        );
     }
-    assert_eq!(got.mem[64 + 2], 0x2002, "preceding slot untouched");
+    assert_eq!(got.mem[64 + 64], 0, "slot past num_records untouched");
 }
 
 #[test]

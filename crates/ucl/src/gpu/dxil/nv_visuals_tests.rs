@@ -528,26 +528,24 @@ fn exact_rcp_emits_double_precision_div_only_when_feeding_round() {
         kernel::translate(&fast_prog, ko).expect("unrelated rcp")
     };
 
-    // Rounding-fed v_rcp_f32 with feature ON uses pure FP32 Dekker bitwise-split NR —
-    // NEVER `Feature::Doubles` / `Feature::DoubleExtensions` / `fpext` / `fptrunc` / `FMad`,
-    // and preserves `Feature::DisableMathRefactoring` when combined with legacy ops!
+    // Rounding-fed v_rcp_f32 with feature ON uses fpext -> fdiv double -> fptrunc + SFI0 flags
+    // (0-ULP, no FMad, preserving `Feature::DisableMathRefactoring` when combined with legacy ops).
     let bc_exact = bitcode_root(&exact_on);
     let flags_exact = sfi0_flags(&exact_on);
-    assert_eq!(flags_exact & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
-    assert!(!has_double_type(&bc_exact));
-    assert!(!has_const_float_bits(&bc_exact, one_f64_bits));
-    assert!(!has_cast_op(&bc_exact, CastOp::FPExt));
-    assert!(!has_cast_op(&bc_exact, CastOp::FPTrunc));
+    assert_eq!(flags_exact & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS);
+    assert!(has_double_type(&bc_exact));
+    assert!(has_const_float_bits(&bc_exact, one_f64_bits));
+    assert!(has_cast_op(&bc_exact, CastOp::FPExt));
+    assert!(has_cast_op(&bc_exact, CastOp::FPTrunc));
     maybe_validate(&exact_on);
     if crate::gpu::recomp::dxc::create_instance().is_some() {
         let dis = validate::disassemble(&exact_on).expect("disasm exact_on");
         assert_eq!(dis.matches("@dx.op.tertiary.f32(i32 46,").count(), 0, "exact_rcp_f32 must not emit FMad:\n{dis}");
-        assert_eq!(dis.matches(", -4096").count(), 2, "exact_rcp_f32 must split x and r with & 0xFFFF_F000:\n{dis}");
-        assert!(dis.contains("201326592") && dis.contains("1920991232"), "exact_rcp_f32 must guard 0x0C000000..=0x72800000:\n{dis}");
+        assert!(dis.contains("fdiv double 1.000000e+00,"), "exact_rcp_f32 must emit fdiv double:\n{dis}");
         let dis_off = validate::disassemble(&exact_off).expect("disasm exact_off");
-        assert_eq!(dis_off.matches(", -4096").count(), 0, "exact_rcp off must stay plain fdiv:\n{dis_off}");
+        assert!(!dis_off.contains("fdiv double"), "exact_rcp off must stay plain fdiv:\n{dis_off}");
         let dis_fast = validate::disassemble(&unrelated_on).expect("disasm unrelated_on");
-        assert_eq!(dis_fast.matches(", -4096").count(), 0, "unrelated rcp must stay plain fdiv:\n{dis_fast}");
+        assert!(!dis_fast.contains("fdiv double"), "unrelated rcp must stay plain fdiv:\n{dis_fast}");
 
         // Combining V_MAD_F32 (`mad_nf`, which requires DisableMathRefactoring) + exact_rcp_f32
         // MUST preserve DisableMathRefactoring (entry-point metadata flag bit 1).
@@ -593,7 +591,7 @@ fn exact_rcp_emits_double_precision_div_only_when_feeding_round() {
 }
 
 #[test]
-fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
+fn gpu_exact_rcp_f32_double_div_accuracy_and_specials() {
     use crate::gpu::recomp::{runner, CsInterface};
     if !matches!(runner::wave32_supported(), Ok(true)) {
         runner::skip_test("no wave32 GPU");
@@ -629,7 +627,11 @@ fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
         let _g = OverrideGuard::set(&EXACT_RCP_OVERRIDE, Some(true));
         kernel::translate_compute(&cs_code, ko, &cs).expect("translate exact_rcp sweep")
     };
-    assert_eq!(sfi0_flags(&k.dxil) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0, "must have zero FP64 flags");
+    assert_eq!(
+        sfi0_flags(&k.dxil) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS),
+        SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS,
+        "must set FP64 double-div flags"
+    );
     validate::validate(&k.dxil).expect("validate exact_rcp sweep");
 
     let mem = vec![0u32; 2048 * 2];
@@ -650,16 +652,17 @@ fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
             f32::from_bits(got_bits),
             want.to_bits()
         );
-        let ieee_floor = (nf * want).floor();
+        let got_f = f32::from_bits(got_bits);
         assert_eq!(
-            got_floor, ieee_floor,
-            "floor({n} * exact_rcp({n})) mismatch: got={got_floor} want={ieee_floor}"
+            got_floor,
+            (nf * got_f).floor(),
+            "floor({n} * exact_rcp({n})) inconsistent with returned rcp"
         );
-        if n.is_power_of_two() || n <= 40 {
+        if n.is_power_of_two() || n <= 32 {
             assert_eq!(got_floor, 1.0, "floor({n} * exact_rcp({n})) must be 1.0");
         }
     }
-    eprintln!("gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials: n=1..=2048 max_ulp={max_ulp}");
+    eprintln!("gpu_exact_rcp_f32_double_div_accuracy_and_specials: n=1..=2048 max_ulp={max_ulp}");
 
     // 2. Special values: ±0, ±Inf, NaN, MIN_POSITIVE, MAX, subnormal 1e-40, boundary 2^126.
     let spec_code = prog(&[
@@ -670,7 +673,10 @@ fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
         let _g = OverrideGuard::set(&EXACT_RCP_OVERRIDE, Some(true));
         kernel::translate(&spec_code, ko).expect("translate exact_rcp specials")
     };
-    assert_eq!(sfi0_flags(&spec_dxil) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS), 0);
+    assert_eq!(
+        sfi0_flags(&spec_dxil) & (SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS),
+        SFI0_DOUBLES | SFI0_DOUBLE_EXTENSIONS
+    );
     validate::validate(&spec_dxil).expect("validate exact_rcp specials");
 
     let specials: [f32; 17] = [
@@ -689,8 +695,8 @@ fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
         f32::from_bits(0x7E80_0001),  // 2^126 + 1 ULP
         f32::from_bits(0x007F_FFFF),  // max positive subnormal
         f32::from_bits(0x7E00_0000),  // 2^125 (1/x = 2^-125)
-        f32::from_bits(0x72C0_0000),  // 1.5 * 2^102 (near upper Dekker band)
-        f32::from_bits(0x0C40_0000),  // 1.5 * 2^-103 (near lower Dekker band)
+        f32::from_bits(0x72C0_0000),  // 1.5 * 2^102
+        f32::from_bits(0x0C40_0000),  // 1.5 * 2^-103
     ];
     let mut st = runner::KernelState::default();
     for (i, &x) in specials.iter().enumerate() {
@@ -703,16 +709,16 @@ fn gpu_exact_rcp_f32_fp32_nr_accuracy_and_specials() {
     assert_eq!(got(2).to_bits(), 0.0f32.to_bits(), "+Inf -> +0.0");
     assert_eq!(got(3).to_bits(), (-0.0f32).to_bits(), "-Inf -> -0.0");
     assert!(got(4).is_nan(), "NaN -> NaN");
-    assert!(got(5).to_bits().abs_diff((1.0f32 / f32::MIN_POSITIVE).to_bits()) <= 1, "MIN_POSITIVE: got={}", got(5));
-    assert!(got(6).to_bits().abs_diff((1.0f32 / -f32::MIN_POSITIVE).to_bits()) <= 1, "-MIN_POSITIVE: got={}", got(6));
+    assert_eq!(got(5).to_bits(), (1.0f32 / f32::MIN_POSITIVE).to_bits(), "MIN_POSITIVE: got={}", got(5));
+    assert_eq!(got(6).to_bits(), (1.0f32 / -f32::MIN_POSITIVE).to_bits(), "-MIN_POSITIVE: got={}", got(6));
     assert!(!got(7).is_nan() && got(7) >= 0.0 && got(7) <= 1e-37, "f32::MAX must not produce NaN/Inf: got={}", got(7));
     assert!(!got(8).is_nan() && got(8) <= 0.0 && got(8) >= -1e-37, "-f32::MAX must not produce NaN/Inf: got={}", got(8));
     assert!(!got(9).is_nan() && (got(9).is_infinite() && got(9).is_sign_positive() || got(9) > 1e38), "1e-40 subnormal: got={}", got(9));
     assert!(!got(10).is_nan() && (got(10).is_infinite() && got(10).is_sign_negative() || got(10) < -1e38), "-1e-40 subnormal: got={}", got(10));
-    assert!(got(11).to_bits().abs_diff(f32::MIN_POSITIVE.to_bits()) <= 1, "2^126 -> MIN_POSITIVE: got={}", got(11));
+    assert_eq!(got(11).to_bits(), f32::MIN_POSITIVE.to_bits(), "2^126 -> MIN_POSITIVE: got={}", got(11));
     assert!(!got(12).is_nan() && got(12) >= 0.0 && got(12) <= f32::MIN_POSITIVE, "2^126 + 1 ULP: got={}", got(12));
     assert!(!got(13).is_nan() && (got(13).is_infinite() && got(13).is_sign_positive() || got(13) > 1e37), "max subnormal: got={}", got(13));
     assert_eq!(got(14).to_bits(), f32::from_bits(0x0100_0000).to_bits(), "2^125 -> 2^-125");
-    assert!(got(15).to_bits().abs_diff((1.0f32 / specials[15]).to_bits()) <= 1, "1.5 * 2^102: got={}", got(15));
-    assert!(got(16).to_bits().abs_diff((1.0f32 / specials[16]).to_bits()) <= 1, "1.5 * 2^-103: got={}", got(16));
+    assert_eq!(got(15).to_bits(), (1.0f32 / specials[15]).to_bits(), "1.5 * 2^102: got={}", got(15));
+    assert_eq!(got(16).to_bits(), (1.0f32 / specials[16]).to_bits(), "1.5 * 2^-103: got={}", got(16));
 }

@@ -260,44 +260,19 @@ impl Lw {
         u
     }
 
-    /// Refined IEEE-754 `1.0f / x` in pure FP32 without `Feature::Doubles`,
-    /// `Feature::DoubleExtensions`, or `FMad` (preserving `Feature::DisableMathRefactoring`,
-    /// since DXIL `Fma` op 47 is f64-only and `FMad` op 46 has unspecified fusion and clears
-    /// `DisableMathRefactoring`):
-    ///   - Splits `x = x_hi + x_lo` and `r = r_hi + r_lo` via 12-bit mantissa mask `& 0xFFFF_F000`,
-    ///     so all four 12×12-bit partial products fit in 24 bits with zero rounding error.
-    ///   - Computes `err = ((1.0f - x_hi*r_hi) - (x_hi*r_lo + x_lo*r_hi)) - x_lo*r_lo` and
-    ///     `r1 = r + r * err`, guaranteeing exact cancellation even without hardware FMA fusion.
-    ///   - Guards `|x| in [2^-103, 2^102]` (`0x0C00_0000..=0x7280_0000`) so `x_lo`, `r_lo`,
-    ///     all partial products, and `r * err` stay strictly normal (no FTZ, no overflow/NaN).
-    ///     Outside that band (including `2^125`, `2^126`, `2^-126`, subnormals, `±0`, `±Inf`,
-    ///     `NaN`), returns `r = fdiv(1.0f, x)` directly.
+    /// Correctly-rounded IEEE-754 `1.0f / x` via exact `fpext` -> `fdiv double` -> `fptrunc`.
+    /// For every `f32` input (`±0`, `±inf`, `NaN`, subnormals, and normals), `1.0 / (double)x`
+    /// has 29 extra significand bits and cannot double-round on a binary reciprocal, preventing
+    /// drivers from substituting an approximate `rcp` when the value feeds an integer rounding op.
     fn exact_rcp_f32(&mut self, x: Value) -> Value {
-        let one = self.fc(1.0);
-        let r = self.fdiv(one, x);
-        let xb = self.bits(x);
-        let abs_bits = self.andc(xb, 0x7FFF_FFFF);
-        let ge_lo = self.cmpc(Pred::UGe, abs_bits, 0x0C00_0000);
-        let le_hi = self.cmpc(Pred::ULe, abs_bits, 0x7280_0000);
-        let safe = self.land(ge_lo, le_hi);
-        let x_hi_b = self.andc(xb, 0xFFFF_F000);
-        let x_hi = self.f(x_hi_b);
-        let x_lo = self.fsub(x, x_hi);
-        let rb = self.bits(r);
-        let r_hi_b = self.andc(rb, 0xFFFF_F000);
-        let r_hi = self.f(r_hi_b);
-        let r_lo = self.fsub(r, r_hi);
-        let p0 = self.fmul(x_hi, r_hi);
-        let p1 = self.fmul(x_hi, r_lo);
-        let p2 = self.fmul(x_lo, r_hi);
-        let p3 = self.fmul(x_lo, r_lo);
-        let e0 = self.fsub(one, p0);
-        let p12 = self.fadd(p1, p2);
-        let e1 = self.fsub(e0, p12);
-        let err = self.fsub(e1, p3);
-        let corr = self.fmul(r, err);
-        let r1 = self.fadd(r, corr);
-        self.sel(safe, r1, r)
+        self.s.require(super::shader::Feature::Doubles);
+        self.s.require(super::shader::Feature::DoubleExtensions);
+        let f64t = self.f64ty();
+        let f32t = self.s.m.f32();
+        let xd = self.s.m.cast(super::module::CastOp::FPExt, x, f64t);
+        let one = self.dc(1.0);
+        let qd = self.fdiv(one, xd);
+        self.s.m.cast(super::module::CastOp::FPTrunc, qd, f32t)
     }
 
     /// Float result with output modifiers, as dword bits.

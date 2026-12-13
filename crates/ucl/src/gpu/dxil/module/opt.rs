@@ -3596,6 +3596,516 @@ impl Module {
             });
         }
     }
+
+    /// Post-`optimize()` per-handle SSA uniformity refinement pass: downgrades
+    /// `dx.op.createHandleFromHeap(..., nonUniformIndex = true)` to `false` when the
+    /// handle index is provably wave-uniform in post-optimization SSA form.
+    ///
+    /// Strictly fail-closed:
+    /// - Cycles (loop-carried phis), `alloca`, non-`@ucl_rodata` memory loads, writes to `u0`,
+    ///   `threadId*`, `waveGetLaneIndex`, `waveReadLaneAt`, `waveReadLaneFirst`,
+    ///   `quadReadLaneAt`, `loadInput`, divergent `CondBr`/`Switch` phi predecessors, and all
+    ///   unrecognized calls are treated as non-uniform.
+    pub(in crate::gpu::dxil) fn refine_uniform_heap_handles(&mut self) {
+        let order: Vec<u32> = self.block_layout().0.into_iter().map(|b| b as u32).collect();
+        if order.is_empty() || !self.uses_well_formed(&order) {
+            return;
+        }
+
+        let mut candidates: Vec<(u32, Value)> = Vec::new();
+        for &b in &order {
+            for &i in &self.blocks[b as usize] {
+                if let Op::Call(f, args) = &self.insts[i as usize].op {
+                    if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                        && args.len() == 4
+                        && self.const_u64(args[0]) == Some(218)
+                        && self.const_u64(args[3]) == Some(1)
+                    {
+                        candidates.push((i, args[1]));
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        fn peel_annotate(m: &Module, mut v: Value) -> Value {
+            for _ in 0..4 {
+                let Value::Inst(idx) = v else { break };
+                if let Op::Call(f, args) = &m.insts[idx as usize].op {
+                    if m.funcs[*f as usize].name == "dx.op.annotateHandle"
+                        && args.len() >= 2
+                        && m.const_u64(args[0]) == Some(216)
+                    {
+                        v = args[1];
+                        continue;
+                    }
+                }
+                break;
+            }
+            v
+        }
+
+        fn binding_info(m: &Module, inst: u32) -> Option<(u64, u64, u64, u64, Option<u64>)> {
+            let Op::Call(f, args) = &m.insts[inst as usize].op else { return None };
+            if m.funcs[*f as usize].name != "dx.op.createHandleFromBinding"
+                || args.len() < 4
+                || m.const_u64(args[0]) != Some(217)
+            {
+                return None;
+            }
+            let Value::Const(bind) = args[1] else { return None };
+            let super::ConstDef::Aggregate(_, fields) = &m.consts[bind as usize] else { return None };
+            let [lower, upper, space, class] = fields.as_slice() else { return None };
+            Some((
+                m.const_u64(*class)?,
+                m.const_u64(*space)?,
+                m.const_u64(*lower)?,
+                m.const_u64(*upper)?,
+                m.const_u64(args[2]),
+            ))
+        }
+
+        // Collect static `u0, space0` raw UAV handles (`io` buffer) and verify zero writes to `u0`.
+        let mut u0_handles: Vec<Value> = Vec::new();
+        for &b in &order {
+            for &i in &self.blocks[b as usize] {
+                if binding_info(self, i) == Some((1, 0, 0, 0, Some(0))) {
+                    u0_handles.push(Value::Inst(i));
+                }
+            }
+        }
+        if !u0_handles.is_empty() {
+            'check_u0_writes: for &b in &order {
+                for &i in &self.blocks[b as usize] {
+                    let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                    let name = self.funcs[*f as usize].name.as_str();
+                    let is_write = name.starts_with("dx.op.rawBufferStore.")
+                        || name.starts_with("dx.op.bufferStore.")
+                        || name.starts_with("dx.op.textureStore.")
+                        || name.starts_with("dx.op.atomicBinOp.")
+                        || name.starts_with("dx.op.atomicCompareExchange.");
+                    if !is_write {
+                        continue;
+                    }
+                    let Some(&h_arg) = args.get(1) else {
+                        u0_handles.clear();
+                        break 'check_u0_writes;
+                    };
+                    let base = peel_annotate(self, h_arg);
+                    let may_alias_u0 = if u0_handles.contains(&base) {
+                        true
+                    } else if let Value::Inst(hi) = base {
+                        match &self.insts[hi as usize].op {
+                            Op::Call(hf, _) => match self.funcs[*hf as usize].name.as_str() {
+                                "dx.op.createHandleFromHeap" => false,
+                                "dx.op.createHandleFromBinding" => match binding_info(self, hi) {
+                                    Some((class, space, lower, _, _)) => class == 1 && space == 0 && lower == 0,
+                                    None => true,
+                                },
+                                _ => true,
+                            },
+                            _ => true,
+                        }
+                    } else {
+                        true
+                    };
+                    if may_alias_u0 {
+                        u0_handles.clear();
+                        break 'check_u0_writes;
+                    }
+                }
+            }
+        }
+
+        let nblocks = self.blocks.len();
+        let idom = self.idoms(&order);
+        let mut reach = vec![false; nblocks];
+        for &b in &order {
+            reach[b as usize] = true;
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
+        for &b in &order {
+            for s in self.successors(b as usize) {
+                let su = s.0 as usize;
+                if su < nblocks && reach[su] && !preds[su].contains(&(b as usize)) {
+                    preds[su].push(b as usize);
+                }
+            }
+        }
+        let mut inst_block: Vec<usize> = vec![usize::MAX; self.insts.len()];
+        let mut inst_pos: Vec<usize> = vec![usize::MAX; self.insts.len()];
+        let mut first_heap_write_pos: Vec<usize> = vec![usize::MAX; nblocks];
+        let mut heap_write_blocks: Vec<usize> = Vec::new();
+        for &b in &order {
+            let bu = b as usize;
+            for (pos, &i) in self.blocks[bu].iter().enumerate() {
+                inst_block[i as usize] = bu;
+                inst_pos[i as usize] = pos;
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                let name = self.funcs[*f as usize].name.as_str();
+                let is_write = name.starts_with("dx.op.rawBufferStore.")
+                    || name.starts_with("dx.op.bufferStore.")
+                    || name.starts_with("dx.op.textureStore.")
+                    || name.starts_with("dx.op.atomicBinOp.")
+                    || name.starts_with("dx.op.atomicCompareExchange.");
+                if !is_write {
+                    continue;
+                }
+                let may_alias_heap = match args.get(1) {
+                    None => true,
+                    Some(&h_arg) => match peel_annotate(self, h_arg) {
+                        Value::Inst(hi) => match &self.insts[hi as usize].op {
+                            Op::Call(hf, _) => self.funcs[*hf as usize].name != "dx.op.createHandleFromBinding",
+                            _ => true,
+                        },
+                        _ => true,
+                    },
+                };
+                if may_alias_heap && first_heap_write_pos[bu] == usize::MAX {
+                    first_heap_write_pos[bu] = pos;
+                    heap_write_blocks.push(bu);
+                }
+            }
+        }
+        // Forward CFG reachability from any block with a heap store/atomic: if a heap write can
+        // reach a `rawBufferLoad` on a heap handle (earlier in the same block or in any reachable
+        // predecessor/loop iteration), fail closed against Volta+ ITS divergent-store races.
+        let mut block_in_has_heap_write = vec![false; nblocks];
+        let mut wf_work: Vec<usize> = Vec::new();
+        for &wb in &heap_write_blocks {
+            for s in self.successors(wb) {
+                let su = s.0 as usize;
+                if su < nblocks && reach[su] && !block_in_has_heap_write[su] {
+                    block_in_has_heap_write[su] = true;
+                    wf_work.push(su);
+                }
+            }
+        }
+        while let Some(u) = wf_work.pop() {
+            for s in self.successors(u) {
+                let su = s.0 as usize;
+                if su < nblocks && reach[su] && !block_in_has_heap_write[su] {
+                    block_in_has_heap_write[su] = true;
+                    wf_work.push(su);
+                }
+            }
+        }
+
+        fn handle_is_coherent_or_rov(m: &Module, mut h: Value) -> bool {
+            for _ in 0..8 {
+                let Value::Inst(hi) = h else { break };
+                let Op::Call(f, args) = &m.insts[hi as usize].op else { break };
+                if m.funcs[*f as usize].name != "dx.op.annotateHandle" || args.len() < 3 {
+                    break;
+                }
+                if let Value::Const(pc) = args[2] {
+                    if let super::ConstDef::Aggregate(_, fields) = &m.consts[pc as usize] {
+                        if let Some(word0) = fields.first().and_then(|&w| m.const_u64(w)) {
+                            // ResourceProperties bit 13 = IsROV (0x2000), bit 14 = IsGloballyCoherent (0x4000).
+                            if (word0 & 0x6000) != 0 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                h = args[1];
+            }
+            false
+        }
+
+        struct UniformityCtx<'a> {
+            m: &'a Module,
+            idom: &'a [Option<usize>],
+            reach: &'a [bool],
+            preds: &'a [Vec<usize>],
+            inst_block: &'a [usize],
+            inst_pos: &'a [usize],
+            first_heap_write_pos: &'a [usize],
+            block_in_has_heap_write: &'a [bool],
+            u0_handles: &'a [Value],
+            /// 0 = Unvisited, 1 = Visiting, 2 = Uniform, 3 = NonUniform
+            state: Vec<u8>,
+            block_stamp: Vec<u32>,
+            cur_stamp: u32,
+        }
+
+        impl<'a> UniformityCtx<'a> {
+            fn is_undef(&self, v: Value) -> bool {
+                matches!(v, Value::Const(c) if matches!(self.m.consts[c as usize], super::ConstDef::Undef(_)))
+            }
+
+            fn is_uniform(&mut self, v: Value, depth: u16) -> bool {
+                if depth >= 1024 {
+                    return false;
+                }
+                let m = self.m;
+                match v {
+                    Value::Const(c) => match &m.consts[c as usize] {
+                        super::ConstDef::Undef(_) => false,
+                        super::ConstDef::Aggregate(_, elems) => {
+                            elems.iter().all(|&e| self.is_uniform(e, depth + 1))
+                        }
+                        super::ConstDef::Int(..)
+                        | super::ConstDef::Float(..)
+                        | super::ConstDef::Null(..)
+                        | super::ConstDef::DataI32(..) => true,
+                    },
+                    Value::Global(_) | Value::Func(_) => false,
+                    Value::Inst(i) => {
+                        let idx = i as usize;
+                        match self.state[idx] {
+                            2 => return true,
+                            3 | 1 => return false,
+                            _ => {}
+                        }
+                        self.state[idx] = 1;
+                        let res = self.eval_inst(i, depth + 1);
+                        self.state[idx] = if res { 2 } else { 3 };
+                        res
+                    }
+                }
+            }
+
+            fn eval_inst(&mut self, i: u32, depth: u16) -> bool {
+                let m = self.m;
+                match &m.insts[i as usize].op {
+                    Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) => {
+                        self.is_uniform(*a, depth) && self.is_uniform(*b, depth)
+                    }
+                    Op::Cast(_, v, _) | Op::Extract(v, _) => self.is_uniform(*v, depth),
+                    Op::Select(c, t, f) => {
+                        self.is_uniform(*c, depth)
+                            && self.is_uniform(*t, depth)
+                            && self.is_uniform(*f, depth)
+                    }
+                    Op::Gep(base, idx) => {
+                        (matches!(*base, Value::Global(_)) || self.is_uniform(*base, depth))
+                            && idx.iter().all(|&x| self.is_uniform(x, depth))
+                    }
+                    Op::Load(ptr, _) => {
+                        let Value::Inst(gi) = *ptr else { return false };
+                        let Op::Gep(Value::Global(g), idx) = &m.insts[gi as usize].op else {
+                            return false;
+                        };
+                        let gd = &m.globals[*g as usize];
+                        gd.constant
+                            && gd.name == "ucl_rodata"
+                            && idx.iter().all(|&x| self.is_uniform(x, depth))
+                    }
+                    Op::Phi(inc) => self.eval_phi(i, inc, depth),
+                    Op::Call(f, args) => self.eval_call(i, *f, args, depth),
+                    Op::Alloca(..)
+                    | Op::Store(..)
+                    | Op::AtomicRmw(..)
+                    | Op::CmpXchg(..)
+                    | Op::Br(..)
+                    | Op::CondBr(..)
+                    | Op::Switch(..)
+                    | Op::Ret
+                    | Op::Unreachable => false,
+                }
+            }
+
+            fn eval_phi(&mut self, i: u32, inc: &[(Value, Block)], depth: u16) -> bool {
+                let m = self.m;
+                let b = self.inst_block[i as usize];
+                if b == usize::MAX || b == 0 || inc.is_empty() {
+                    return false;
+                }
+                let Some(dom) = self.idom[b] else { return false };
+                if dom == b {
+                    return false;
+                }
+                for &(val, pred) in inc {
+                    let pu = pred.0 as usize;
+                    if pu >= self.reach.len() || !self.reach[pu] {
+                        return false;
+                    }
+                    if !self.is_uniform(val, depth) {
+                        return false;
+                    }
+                }
+                // Walk backward from every incoming predecessor to `dom = idom[b]`, collecting
+                // branch/switch conditions before recursing so `block_stamp` is never re-entered.
+                if self.cur_stamp == u32::MAX {
+                    self.block_stamp.fill(0);
+                    self.cur_stamp = 1;
+                } else {
+                    self.cur_stamp += 1;
+                }
+                let stamp = self.cur_stamp;
+                let mut work: Vec<usize> = Vec::with_capacity(inc.len());
+                for &(_, pred) in inc {
+                    let pu = pred.0 as usize;
+                    if self.block_stamp[pu] != stamp {
+                        self.block_stamp[pu] = stamp;
+                        work.push(pu);
+                    }
+                }
+                let mut conds: Vec<Value> = Vec::new();
+                let mut steps = 0usize;
+                const MAX_PHI_CFG_STEPS: usize = 512;
+                let preds = self.preds;
+                let reach = self.reach;
+                while let Some(u) = work.pop() {
+                    steps += 1;
+                    if steps > MAX_PHI_CFG_STEPS {
+                        return false;
+                    }
+                    let Some(&term_i) = m.blocks[u].last() else {
+                        return false;
+                    };
+                    match &m.insts[term_i as usize].op {
+                        Op::Br(_) => {}
+                        Op::CondBr(c, _, _) | Op::Switch(c, _, _) => conds.push(*c),
+                        _ => return false,
+                    }
+                    if u == dom {
+                        continue;
+                    }
+                    let ps = &preds[u];
+                    if ps.is_empty() {
+                        return false;
+                    }
+                    for &p in ps {
+                        if !reach[p] {
+                            return false;
+                        }
+                        if self.block_stamp[p] != stamp {
+                            self.block_stamp[p] = stamp;
+                            work.push(p);
+                        }
+                    }
+                }
+                for c in conds {
+                    if !self.is_uniform(c, depth) {
+                        return false;
+                    }
+                }
+                true
+            }
+
+            fn heap_written_before(&self, inst_idx: u32) -> bool {
+                let b = self.inst_block[inst_idx as usize];
+                if b == usize::MAX {
+                    return true;
+                }
+                self.block_in_has_heap_write[b] || self.first_heap_write_pos[b] < self.inst_pos[inst_idx as usize]
+            }
+
+            fn eval_call(&mut self, inst_idx: u32, f: u32, args: &[Value], depth: u16) -> bool {
+                let m = self.m;
+                let func = &m.funcs[f as usize];
+                let name = func.name.as_str();
+                let Some(op) = args.first().and_then(|&a| m.const_u64(a)) else {
+                    return false;
+                };
+                if (name.starts_with("dx.op.groupId.") && op == 94)
+                    || (name == "dx.op.waveGetLaneCount" && op == 112)
+                {
+                    return args[1..].iter().all(|&a| self.is_uniform(a, depth));
+                }
+                if name == "dx.op.annotateHandle" && op == 216 {
+                    return args.get(1).is_some_and(|&h| self.is_uniform(h, depth));
+                }
+                if name == "dx.op.createHandleFromBinding" && op == 217 {
+                    return args.get(2).is_some_and(|&idx| self.is_uniform(idx, depth));
+                }
+                if name == "dx.op.createHandleFromHeap" && op == 218 {
+                    return args.get(1).is_some_and(|&idx| self.is_uniform(idx, depth));
+                }
+                if name.starts_with("dx.op.rawBufferLoad.") && op == 139 && args.len() >= 4 {
+                    let handle = args[1];
+                    let byte_off = args[2];
+                    let elem_off = args[3];
+                    if !(self.is_undef(elem_off) || self.is_uniform(elem_off, depth)) {
+                        return false;
+                    }
+                    if !self.is_uniform(byte_off, depth) {
+                        return false;
+                    }
+                    let base_h = peel_annotate(m, handle);
+                    if self.u0_handles.contains(&base_h) {
+                        return true;
+                    }
+                    if let Value::Inst(hi) = base_h {
+                        if let Op::Call(hf, hargs) = &m.insts[hi as usize].op {
+                            if m.funcs[*hf as usize].name == "dx.op.createHandleFromHeap"
+                                && hargs.len() == 4
+                                && m.const_u64(hargs[0]) == Some(218)
+                                && m.const_u64(hargs[2]) == Some(0)
+                            {
+                                // Fail closed on ROV / globallycoherent heap loads (which may poll
+                                // cross-wave writes) and whenever any heap store/atomic can reach
+                                // this load along the CFG (preventing Volta+ ITS divergent races).
+                                if handle_is_coherent_or_rov(m, handle) || self.heap_written_before(inst_idx) {
+                                    return false;
+                                }
+                                return self.is_uniform(hargs[1], depth);
+                            }
+                        }
+                    }
+                    return false;
+                }
+                if func.attrs == FnAttrs::ReadNone {
+                    let pure_math = name.starts_with("dx.op.binary.")
+                        || name.starts_with("dx.op.binaryWithTwoOuts.")
+                        || name.starts_with("dx.op.binaryWithCarryOrBorrow.")
+                        || (name.starts_with("dx.op.unary.") && !matches!(op, 83..=86))
+                        || name.starts_with("dx.op.tertiary.")
+                        || name.starts_with("dx.op.quaternary.")
+                        || name.starts_with("dx.op.dot2.")
+                        || name.starts_with("dx.op.dot3.")
+                        || name.starts_with("dx.op.dot4.")
+                        || name.starts_with("dx.op.dot4AddPacked.")
+                        || name.starts_with("dx.op.isSpecialFloat.")
+                        || name.starts_with("dx.op.unaryBits.")
+                        || name == "dx.op.legacyF16ToF32"
+                        || name == "dx.op.legacyF32ToF16"
+                        || name.starts_with("dx.op.makeDouble.")
+                        || name.starts_with("dx.op.splitDouble.");
+                    if pure_math {
+                        return args[1..].iter().all(|&a| self.is_uniform(a, depth));
+                    }
+                }
+                false
+            }
+        }
+
+        let to_flip: Vec<u32> = {
+            let mut ctx = UniformityCtx {
+                m: self,
+                idom: &idom,
+                reach: &reach,
+                preds: &preds,
+                inst_block: &inst_block,
+                inst_pos: &inst_pos,
+                first_heap_write_pos: &first_heap_write_pos,
+                block_in_has_heap_write: &block_in_has_heap_write,
+                u0_handles: &u0_handles,
+                state: vec![0u8; self.insts.len()],
+                block_stamp: vec![0u32; nblocks],
+                cur_stamp: 0,
+            };
+            candidates
+                .into_iter()
+                .filter_map(|(inst_idx, idx_val)| ctx.is_uniform(idx_val, 0).then_some(inst_idx))
+                .collect()
+        };
+
+        if !to_flip.is_empty() {
+            let i1_false = self.i1c(false);
+            for inst_idx in to_flip {
+                if let Op::Call(_, args) = &mut self.insts[inst_idx as usize].op {
+                    if args.len() == 4 {
+                        args[3] = i1_false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The value `v` stands for after replacements (path-compressing the chain).
@@ -6634,6 +7144,274 @@ mod int_minmax_tests {
         assert!(!s.m.float_range_f32(unk_add, FLOAT_RANGE_DEPTH).no_nan);
         assert!(!s.m.can_elide_mul_legacy_guard(unk_add, sat0));
         assert!(!s.m.can_elide_fma_legacy_guard(unk_add, sat0, one));
+    }
+
+    #[test]
+    fn refine_uniform_heap_handles_fails_closed_on_divergent_alloca_wave_and_loop_sources() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::shader::Shader;
+        use crate::gpu::dxil::validate;
+
+        let count_heap_handles = |m: &Module| -> (usize, usize) {
+            let (mut unif, mut nonunif) = (0usize, 0usize);
+            for &i in m.blocks.iter().flatten() {
+                if let Op::Call(f, args) = &m.insts[i as usize].op {
+                    if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" && args.len() == 4 {
+                        match m.const_u64(args[3]) {
+                            Some(0) => unif += 1,
+                            Some(1) => nonunif += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (unif, nonunif)
+        };
+
+        // 1. Cross-block alloca, divergent CondBr+Phi, threadId, waveReadLaneAt,
+        //    waveReadLaneFirst, and loop-carried Phi MUST all remain nonUniform=true.
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let u0 = s.raw_uav(0, 0);
+        let out = s.raw_uav(1, 0);
+        let i32_ty = s.m.i32();
+        let z0 = s.m.i32c(0);
+        let c1 = s.m.i32c(1);
+        let c2 = s.m.i32c(2);
+        let c4 = s.m.i32c(4);
+        let c8 = s.m.i32c(8);
+        let c12 = s.m.i32c(12);
+        let c16 = s.m.i32c(16);
+        let c20 = s.m.i32c(20);
+
+        let slot = s.m.alloca(i32_ty, 4);
+        let u0_init = s.raw_load(u0, z0, 1)[0];
+        let u0_lim = s.raw_load(u0, c4, 1)[0];
+        let tid = s.thread_id(0);
+        let div_cond = s.m.cmp(Pred::Eq, tid, z0);
+
+        let then_b = s.m.new_block();
+        let else_b = s.m.new_block();
+        let join_b = s.m.new_block();
+        let loop_hdr = s.m.new_block();
+        let loop_body = s.m.new_block();
+        let loop_exit = s.m.new_block();
+        s.m.cond_br(div_cond, then_b, else_b);
+
+        s.m.set_block(then_b);
+        s.m.store(slot, c1, 4);
+        s.m.br(join_b);
+
+        s.m.set_block(else_b);
+        s.m.store(slot, c2, 4);
+        s.m.br(join_b);
+
+        s.m.set_block(join_b);
+        // (a) Divergent CondBr + Op::Phi([1, then_b], [2, else_b])
+        let phi_div = s.m.phi(i32_ty);
+        s.m.add_incoming(phi_div, c1, then_b);
+        s.m.add_incoming(phi_div, c2, else_b);
+        // (b) Cross-block alloca load
+        let alloca_idx = s.m.load(slot, 4);
+        // (c) waveReadLaneAt & waveReadLaneFirst
+        let w_at = s.wave_read_lane_at(tid, z0);
+        let w_first = s.wave_read_lane_first(tid);
+
+        for (idx_val, dst_off) in [
+            (alloca_idx, z0),
+            (phi_div, c4),
+            (tid, c8),
+            (w_at, c12),
+            (w_first, c16),
+        ] {
+            let h = s.heap_raw_buffer(idx_val, false, true);
+            let v = s.raw_load(h, z0, 1)[0];
+            s.raw_store(out, dst_off, &[v]);
+        }
+        s.m.br(loop_hdr);
+
+        // (d) Loop-carried Phi (cycle -> must fail closed even with uniform init & bound)
+        s.m.set_block(loop_hdr);
+        let loop_phi = s.m.phi(i32_ty);
+        s.m.add_incoming(loop_phi, u0_init, join_b);
+        let cont = s.m.cmp(Pred::ULt, loop_phi, u0_lim);
+        s.m.cond_br(cont, loop_body, loop_exit);
+
+        s.m.set_block(loop_body);
+        let h_loop = s.heap_raw_buffer(loop_phi, false, true);
+        let v_loop = s.raw_load(h_loop, z0, 1)[0];
+        s.raw_store(out, c20, &[v_loop]);
+        let next_idx = s.m.bin(BinOp::Add, loop_phi, c1);
+        s.m.add_incoming(loop_phi, next_idx, loop_body);
+        s.m.br(loop_hdr);
+
+        s.m.set_block(loop_exit);
+        s.m.ret();
+
+        s.m.optimize();
+        s.m.refine_uniform_heap_handles();
+
+        let (unif, nonunif) = count_heap_handles(&s.m);
+        assert_eq!(unif, 0, "divergent/alloca/wave/loop handles must NOT become uniform (unif={unif}, nonunif={nonunif})");
+        assert_eq!(nonunif, 6, "all 6 non-uniform handles must survive with nonUniform=true");
+        let dxil = s.finish_optimized([32, 1, 1], None).expect("finish fail-closed shader");
+        validate::validate(&dxil).expect("validate fail-closed shader");
+
+        // 2. Any write to `u0` clears `u0_handles`, so a `rawBufferLoad(u0, const)` handle stays nonUniform=true.
+        let mut s2 = Shader::new(Stage::Compute, (6, 6));
+        let u0_rw = s2.raw_uav(0, 0);
+        let out2 = s2.raw_uav(1, 0);
+        let z0_2 = s2.m.i32c(0);
+        let c4_2 = s2.m.i32c(4);
+        let c24_2 = s2.m.i32c(24);
+        s2.raw_store(u0_rw, z0_2, &[c24_2]);
+        let idx2 = s2.raw_load(u0_rw, c4_2, 1)[0];
+        let h2 = s2.heap_raw_buffer(idx2, false, true);
+        let v2 = s2.raw_load(h2, z0_2, 1)[0];
+        s2.raw_store(out2, z0_2, &[v2]);
+        s2.m.ret();
+
+        s2.m.optimize();
+        s2.m.refine_uniform_heap_handles();
+        let (unif2, nonunif2) = count_heap_handles(&s2.m);
+        assert_eq!((unif2, nonunif2), (0, 1), "writing to u0 must disable u0 uniformity");
+        let dxil2 = s2.finish_optimized([32, 1, 1], None).expect("finish u0-write shader");
+        validate::validate(&dxil2).expect("validate u0-write shader");
+
+        // 3. `globallycoherent` heap load (cross-wave poll) and heap load reachable after a heap
+        //    store (Volta+ ITS divergent-store race) MUST fail closed on the dependent handle.
+        let mut s3 = Shader::new(Stage::Compute, (6, 6));
+        let u0_3 = s3.raw_uav(0, 0);
+        let out3 = s3.raw_uav(1, 0);
+        let z0_3 = s3.m.i32c(0);
+        let c4_3 = s3.m.i32c(4);
+        let base_slot = s3.raw_load(u0_3, z0_3, 1)[0];
+        let base_slot2 = s3.raw_load(u0_3, c4_3, 1)[0];
+        let coh_buf = s3.heap_raw_buffer_uav_with_uniform(base_slot, true, true);
+        let coh_idx = s3.raw_load(coh_buf, z0_3, 1)[0];
+        let dep_coh = s3.heap_raw_buffer(coh_idx, false, true);
+        let coh_val = s3.raw_load(dep_coh, z0_3, 1)[0];
+        // Write to heap UAV, then read back at uniform address and use as handle index:
+        let rw_buf = s3.heap_raw_buffer_uav_with_uniform(base_slot2, false, true);
+        s3.raw_store(rw_buf, c4_3, &[coh_val]);
+        let post_wr_idx = s3.raw_load(rw_buf, c4_3, 1)[0];
+        let dep_wr = s3.heap_raw_buffer(post_wr_idx, false, true);
+        let wr_val = s3.raw_load(dep_wr, z0_3, 1)[0];
+        s3.raw_store(out3, z0_3, &[wr_val]);
+        s3.m.ret();
+
+        s3.m.optimize();
+        s3.m.refine_uniform_heap_handles();
+        // `coh_buf` and `rw_buf` use `base_slot` (from read-only u0 -> uniform), while `dep_coh`
+        // (from globallycoherent load) and `dep_wr` (from post-heap-store load) MUST stay nonUniform=true!
+        let (unif3, nonunif3) = count_heap_handles(&s3.m);
+        assert_eq!(
+            (unif3, nonunif3),
+            (2, 2),
+            "globallycoherent and post-heap-store dependent handles must stay nonUniform=true"
+        );
+        let dxil3 = s3.finish_optimized([32, 1, 1], None).expect("finish coherent/post-write shader");
+        validate::validate(&dxil3).expect("validate coherent/post-write shader");
+    }
+
+    #[test]
+    fn refine_uniform_heap_handles_promotes_uniform_chains_alongside_divergent_vmem() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::ops::{CompType, TexKind};
+        use crate::gpu::dxil::shader::Shader;
+        use crate::gpu::dxil::validate;
+
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let u0 = s.raw_uav(0, 0);
+        let out = s.raw_uav(1, 0);
+        let i32_ty = s.m.i32();
+        let z0 = s.m.i32c(0);
+        let c1 = s.m.i32c(1);
+        let c4 = s.m.i32c(4);
+        let c8 = s.m.i32c(8);
+        let c12 = s.m.i32c(12);
+        let c16 = s.m.i32c(16);
+
+        let u0_a = s.raw_load(u0, z0, 1)[0];
+        let u0_b = s.raw_load(u0, c4, 1)[0];
+        let gid = s.group_id(0);
+        let u0_cond = s.m.cmp(Pred::Ne, u0_a, z0);
+
+        // 1. SMEM heap handle from `rawBufferLoad(u0, const)` + `select`: flips to nonUniform=false.
+        let sel_idx = s.m.select(u0_cond, u0_a, u0_b);
+        let smem_buf = s.heap_raw_buffer(sel_idx, false, true);
+
+        // 2. Uniform-`CondBr` diamond producing `Op::Phi`: stays a Phi after `optimize()`.
+        let u_then = s.m.new_block();
+        let u_else = s.m.new_block();
+        let u_join = s.m.new_block();
+        s.m.cond_br(u0_cond, u_then, u_else);
+
+        s.m.set_block(u_then);
+        s.raw_store(out, z0, &[u0_a]);
+        let t_off = s.m.bin(BinOp::Add, u0_a, gid);
+        s.m.br(u_join);
+
+        s.m.set_block(u_else);
+        s.raw_store(out, c4, &[u0_b]);
+        let e_off = s.m.bin(BinOp::Add, u0_b, c4);
+        s.m.br(u_join);
+
+        s.m.set_block(u_join);
+        let phi_unif = s.m.phi(i32_ty);
+        s.m.add_incoming(phi_unif, t_off, u_then);
+        s.m.add_incoming(phi_unif, e_off, u_else);
+
+        // 3. Chained `rawBufferLoad(heap(uniform), uniform_phi)` -> Texture handle: flips to nonUniform=false.
+        let desc_words = s.raw_load(smem_buf, phi_unif, 0x3);
+        let tex = s.heap_texture(desc_words[0], TexKind::D2, false, CompType::F32, 4, true);
+        let tex_val = s.texture_load(tex, Some(z0), &[z0, z0], &[])[0];
+        let tex_bits = s.m.bitcast(tex_val, i32_ty);
+        s.raw_store(out, c8, &[tex_bits]);
+
+        // 4. Uniform `@ucl_rodata` load -> heap handle: flips to nonUniform=false.
+        let ro_arr = s.m.array(2, i32_ty);
+        let ro_init = s.m.aggregate(ro_arr, &[c4, c8]);
+        let ro_g = s.m.global("ucl_rodata", ro_arr, 0, Some(ro_init), true, 4);
+        let ro_elem = s.m.bin(BinOp::And, u0_a, c1);
+        let ro_ptr = s.m.gep(ro_g, &[z0, ro_elem]);
+        let ro_idx = s.m.load(ro_ptr, 4);
+        let ro_buf = s.heap_raw_buffer(ro_idx, false, true);
+        let ro_val = s.raw_load(ro_buf, z0, 1)[0];
+        s.raw_store(out, c12, &[ro_val]);
+
+        // 5. Divergent `threadId`-indexed VMEM handle in the same shader: MUST stay nonUniform=true!
+        let tid = s.thread_id(0);
+        let vmem_buf = s.heap_raw_buffer(tid, false, true);
+        let vmem_val = s.raw_load(vmem_buf, z0, 1)[0];
+        s.raw_store(out, c16, &[vmem_val]);
+        s.m.ret();
+
+        s.m.optimize();
+        s.m.refine_uniform_heap_handles();
+
+        let has_phi = s.m.blocks.iter().flatten().any(|&i| matches!(s.m.insts[i as usize].op, Op::Phi(_)));
+        assert!(has_phi, "expected uniform CondBr Phi to survive optimize()");
+
+        let (mut unif, mut nonunif) = (0usize, 0usize);
+        for &i in s.m.blocks.iter().flatten() {
+            if let Op::Call(f, args) = &s.m.insts[i as usize].op {
+                if s.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" && args.len() == 4 {
+                    match s.m.const_u64(args[3]) {
+                        Some(0) => unif += 1,
+                        Some(1) => nonunif += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            (unif, nonunif),
+            (3, 1),
+            "expected SMEM + Texture + rodata handles uniform (3) and threadId VMEM handle non-uniform (1)"
+        );
+
+        let dxil = s.finish_optimized([32, 1, 1], None).expect("finish mixed uniformity shader");
+        validate::validate(&dxil).expect("validate mixed uniformity shader");
     }
 
 }

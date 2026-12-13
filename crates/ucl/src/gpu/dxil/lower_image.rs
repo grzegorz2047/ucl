@@ -3172,12 +3172,26 @@ mod heap_bounds_tests {
         let vs = VsInterface { inputs: vec![], outputs: vec![sig("SV_Position", 1, 0)], attr_base: 4, params: None };
         let ps = PsInterface { inputs: vec![sig("SV_Position", 1, 0)], outputs: vec![sig("SV_Target", 64, 0)], input_ena: 0x2, attrs: None };
 
-        let count_handles = |dxil: &[u8]| -> (usize, usize) {
+        let count_handles = |dxil: &[u8]| -> (usize, usize, usize, usize) {
             validate::validate(dxil).expect("valid DXIL");
             let dis = validate::disassemble(dxil).expect("disasm");
-            let unif = dis.lines().filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 false)")).count();
-            let nonunif = dis.lines().filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 true)")).count();
-            (unif, nonunif)
+            let unif_res = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 false)"))
+                .count();
+            let nonunif_res = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 true)"))
+                .count();
+            let unif_smp = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 true, i1 false)"))
+                .count();
+            let nonunif_smp = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 true, i1 true)"))
+                .count();
+            (unif_res, nonunif_res, unif_smp, nonunif_smp)
         };
 
         // 1. With UCL_UNIFORM_MEM_HANDLES=1 and no waterfall/lane-read/gfx_half/Form::Local taint:
@@ -3190,8 +3204,11 @@ mod heap_bounds_tests {
                 ("Vertex-w64", kernel::translate_vertex(&sample_prog(&[], &exp_pos), opts_w64, &vs).unwrap().dxil),
                 ("Pixel-w64", kernel::translate_pixel(&sample_prog(&[], &exp_mrt), opts_w64, &ps).unwrap().dxil),
             ] {
-                let (unif, nonunif) = count_handles(&dxil);
-                assert!(unif >= 2 && nonunif == 0, "{label}: expected uniform texture+sampler handles (unif={unif}, nonunif={nonunif})");
+                let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&dxil);
+                assert!(
+                    unif_res >= 1 && nonunif_res == 0 && unif_smp >= 1 && nonunif_smp == 0,
+                    "{label}: expected uniform texture+sampler handles (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+                );
             }
 
             // 1b. Wave32 Vertex / Wave32 Pixel (emulated via `gfx_half` on wave64 hardware) MUST fail closed.
@@ -3199,13 +3216,17 @@ mod heap_bounds_tests {
                 ("Vertex-w32-gfx_half", kernel::translate_vertex(&sample_prog(&[], &exp_pos), opts_w32, &vs).unwrap().dxil),
                 ("Pixel-w32-gfx_half", kernel::translate_pixel(&sample_prog(&[], &exp_mrt), opts_w32, &ps).unwrap().dxil),
             ] {
-                let (unif, nonunif) = count_handles(&dxil);
-                assert!(nonunif >= 2 && unif == 0, "{label}: must fail closed under gfx_half (unif={unif}, nonunif={nonunif})");
+                let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&dxil);
+                assert!(
+                    nonunif_res >= 1 && unif_res == 0 && nonunif_smp >= 1 && unif_smp == 0,
+                    "{label}: must fail closed under gfx_half (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+                );
             }
 
             // 2. ANY stage (Compute, Mesh, Vertex, Pixel) with V_READFIRSTLANE_B32 or V_READLANE_B32
-            //    MUST keep NonUniformResourceIndex (uncollapsed lane-to-SGPR reads can produce
-            //    SIMT-divergent handles across branches/loops).
+            //    writing `s8`: per-handle SSA uniformity keeps the tainted texture handle
+            //    (`s8` -> `ResourceDescriptorHeap`) `nonUniform=true` while promoting the
+            //    independent uniform sampler handle (`s19` from read-only `u0`) to `nonUniform=false`.
             for (label, rfl) in [
                 ("V_READFIRSTLANE_B32", ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)][..])),
                 ("V_READLANE_B32", ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 256), ("SRC1", 128)][..])),
@@ -3216,8 +3237,11 @@ mod heap_bounds_tests {
                     ("Vertex-w64", kernel::translate_vertex(&sample_prog(&[rfl], &exp_pos), opts_w64, &vs).expect(label).dxil),
                     ("Pixel-w64", kernel::translate_pixel(&sample_prog(&[rfl], &exp_mrt), opts_w64, &ps).expect(label).dxil),
                 ] {
-                    let (unif, nonunif) = count_handles(&dxil);
-                    assert!(nonunif >= 2 && unif == 0, "{stage}+{label}: must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+                    let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&dxil);
+                    assert!(
+                        nonunif_res >= 1 && unif_res == 0 && unif_smp >= 1 && nonunif_smp == 0,
+                        "{stage}+{label}: tainted texture handle must stay nonUniform=true while uniform sampler promotes to false (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+                    );
                 }
             }
 
@@ -3238,10 +3262,15 @@ mod heap_bounds_tests {
             ps_local.extend(enc("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)]));
             ps_local.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
             let ps_local_dxil = kernel::translate_pixel(&ps_local, opts_w64, &ps).expect("translate ps Form::Local").dxil;
-            let (unif, nonunif) = count_handles(&ps_local_dxil);
-            assert!(nonunif >= 2 && unif == 0, "Pixel with ps_masks Form::Local must fail closed (unif={unif}, nonunif={nonunif})");
+            let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&ps_local_dxil);
+            assert!(
+                nonunif_res >= 1 && unif_res == 0 && nonunif_smp >= 1 && unif_smp == 0,
+                "Pixel with ps_masks Form::Local must fail closed (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+            );
 
-            // 3. Collapsed bindless waterfall loop (`waterfall_seeds` non-empty) MUST keep NonUniformResourceIndex.
+            // 3. Collapsed bindless waterfall loop (`waterfall_seeds` non-empty) seeding `s8`:
+            //    per-handle SSA uniformity keeps the per-lane texture handle (`s8 = tid`)
+            //    `nonUniform=true` while promoting the independent uniform sampler (`s19`) to `false`.
             let mut wf = Vec::new();
             wf.extend(enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)]));
             let lp = wf.len();
@@ -3267,16 +3296,22 @@ mod heap_bounds_tests {
             let wf_dxil = kernel::translate_compute(&wf, opts_w32, &cs).expect("translate waterfall image").dxil;
             let wf_dis = validate::disassemble(&wf_dxil).expect("disasm wf");
             assert!(!wf_dis.contains("dx.op.waveReadLaneAt"), "waterfall must collapse:\n{wf_dis}");
-            let (unif, nonunif) = count_handles(&wf_dxil);
-            assert!(nonunif >= 2 && unif == 0, "collapsed waterfall must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+            let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&wf_dxil);
+            assert!(
+                nonunif_res >= 1 && unif_res == 0 && unif_smp >= 1 && nonunif_smp == 0,
+                "collapsed waterfall texture must keep NonUniformResourceIndex while independent uniform sampler promotes (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+            );
         }
 
         // 4. With UCL_UNIFORM_MEM_HANDLES=0: NonUniformResourceIndex stays true.
         {
             let _off = recomp::emit::set_uniform_mem_handles_for_test(false);
             let dxil = kernel::translate_compute(&sample_prog(&[], &cs_store), opts_w32, &cs).unwrap().dxil;
-            let (unif, nonunif) = count_handles(&dxil);
-            assert!(nonunif >= 2 && unif == 0, "off mode must keep NonUniformResourceIndex (unif={unif}, nonunif={nonunif})");
+            let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&dxil);
+            assert!(
+                nonunif_res >= 1 && unif_res == 0 && nonunif_smp >= 1 && unif_smp == 0,
+                "off mode must keep NonUniformResourceIndex (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+            );
         }
     }
 }

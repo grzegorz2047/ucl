@@ -972,7 +972,16 @@ impl Shader {
     }
 
     /// [`Shader::finish_graphics`], or the first builder error.
-    pub fn try_finish_graphics(mut self, io: GraphicsIo, info: StageInfo) -> Result<Vec<u8>, String> {
+    pub fn try_finish_graphics(self, io: GraphicsIo, info: StageInfo) -> Result<Vec<u8>, String> {
+        self.try_finish_graphics_with_refine(io, info, false)
+    }
+
+    pub(super) fn try_finish_graphics_with_refine(
+        mut self,
+        io: GraphicsIo,
+        info: StageInfo,
+        refine_uniform_handles: bool,
+    ) -> Result<Vec<u8>, String> {
         if self.stage != io.stage {
             return Err(format!("{:?} shader with {:?} I/O", self.stage, io.stage));
         }
@@ -984,6 +993,9 @@ impl Shader {
             self.m.ret();
         }
         self.m.optimize();
+        if refine_uniform_handles {
+            self.m.refine_uniform_heap_handles();
+        }
         self.infer_type_features();
         let ins = io.place(Dir::In);
         let outs = io.place(Dir::Out);

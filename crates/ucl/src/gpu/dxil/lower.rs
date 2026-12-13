@@ -344,6 +344,12 @@ pub struct Lw {
     /// Graphics shader may hold wave-divergent SGPR values (Pixel shader with
     /// `V_READFIRSTLANE_B32`/`V_READLANE_B32` or `ps_masks` `Form::Local`).
     pub gfx_sgpr_divergent: bool,
+    /// Pixel shader uses `ps_masks` `Form::Local` (quad-local EXEC masks); disables
+    /// post-`optimize()` heap-handle uniformity refinement.
+    pub has_ps_local_masks: bool,
+    /// `Entry::Kernel` test-harness entry (`u0` holds per-lane VGPRs alongside SGPRs);
+    /// disables post-`optimize()` heap-handle uniformity refinement.
+    pub is_kernel_entry: bool,
     /// True while lowering an instruction whose active memory window (`VAR_WIN`) is provably
     /// wave-uniform (e.g. RDNA2 SMEM `s_load_*` / `s_buffer_load_*`).
     pub cur_win_uniform: bool,

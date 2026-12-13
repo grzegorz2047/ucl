@@ -578,7 +578,16 @@ impl Shader {
     }
 
     /// [`Shader::finish`], or the first builder error.
-    pub fn try_finish(mut self, numthreads: [u32; 3], wave_size: Option<u32>) -> Result<Vec<u8>, String> {
+    pub fn try_finish(self, numthreads: [u32; 3], wave_size: Option<u32>) -> Result<Vec<u8>, String> {
+        self.try_finish_with_refine(numthreads, wave_size, false)
+    }
+
+    pub(super) fn try_finish_with_refine(
+        mut self,
+        numthreads: [u32; 3],
+        wave_size: Option<u32>,
+        refine_uniform_handles: bool,
+    ) -> Result<Vec<u8>, String> {
         if self.stage != Stage::Compute {
             return Err(format!("finish of a {:?} entry (only compute; graphics use finish_graphics)", self.stage));
         }
@@ -586,6 +595,9 @@ impl Shader {
             self.m.ret();
         }
         self.m.optimize();
+        if refine_uniform_handles {
+            self.m.refine_uniform_heap_handles();
+        }
         self.finish_optimized(numthreads, wave_size)
     }
 
