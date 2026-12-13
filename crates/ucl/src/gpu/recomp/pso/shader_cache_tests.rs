@@ -1128,6 +1128,74 @@ fn x64_global_waitcnt_order_salts_only_direct_compute_and_mesh_shaders() {
 }
 
 #[test]
+fn x64_global_waitcnt_order_defaults_to_x64_lds_mask_demand_in_policy_and_identity() {
+    use crate::gpu::recomp::emit;
+    // Parser truth table: unset follows lds_mask_demand, explicit "1"/"0" overrides.
+    assert!(!emit::parse_x64_global_waitcnt_order(None, false));
+    assert!(emit::parse_x64_global_waitcnt_order(None, true));
+    assert!(!emit::parse_x64_global_waitcnt_order(Some("0"), true));
+    assert!(emit::parse_x64_global_waitcnt_order(Some("1"), false));
+    assert!(emit::parse_x64_global_waitcnt_order(Some(" 1 "), false));
+
+    if std::env::var_os("UCL_X64_GLOBAL_WAITCNT_ORDER").is_some() {
+        return;
+    }
+    let blob = synthetic_fspx_blob(
+        &crate::gpu::rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+    );
+    let base_id = translated::identity_from_source("test-coupled-waitcnt-default");
+    let _n16 = emit::set_native_16bit_store_for_test(false);
+    let _uni = emit::set_uniform_mem_handles_for_test(false);
+    let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+    let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
+
+    // LDS=false, GW=unset -> effective (false, false)
+    let (pol_off, id_off) = {
+        let _lds = emit::set_x64_lds_mask_demand_for_test(false);
+        assert!(!emit::x64_global_waitcnt_order_wanted());
+        (
+            compute_policy_key(),
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+        )
+    };
+    assert!(!pol_off.x64_lds_mask_demand && !pol_off.x64_global_waitcnt_order);
+    assert_eq!(id_off, base_id);
+
+    // LDS=true, GW=unset -> effective (true, true) — matches explicit (true, true)!
+    let (pol_coupled, id_coupled) = {
+        let _lds = emit::set_x64_lds_mask_demand_for_test(true);
+        assert!(emit::x64_global_waitcnt_order_wanted());
+        (
+            compute_policy_key(),
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+        )
+    };
+    let (pol_both, id_both) = {
+        let _lds = emit::set_x64_lds_mask_demand_for_test(true);
+        let _gw = emit::set_x64_global_waitcnt_order_for_test(true);
+        (
+            compute_policy_key(),
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+        )
+    };
+    let (pol_opt_out, id_opt_out) = {
+        let _lds = emit::set_x64_lds_mask_demand_for_test(true);
+        let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
+        (
+            compute_policy_key(),
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+        )
+    };
+    assert!(pol_coupled.x64_lds_mask_demand && pol_coupled.x64_global_waitcnt_order);
+    assert_eq!(pol_coupled, pol_both);
+    assert_eq!(id_coupled, id_both);
+    assert!(pol_opt_out.x64_lds_mask_demand && !pol_opt_out.x64_global_waitcnt_order);
+    assert_ne!(pol_coupled, pol_opt_out);
+    assert_ne!(id_coupled, id_opt_out);
+    assert_ne!(id_opt_out, base_id);
+}
+
+#[test]
 fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
     let base = 0x1234_5678_9abc_def0u64;
     // Disk translated identity: partitioned for Vertex / Pixel when nv_user_zero is active,

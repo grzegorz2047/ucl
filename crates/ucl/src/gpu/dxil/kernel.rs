@@ -714,8 +714,8 @@ fn translate_on_this_thread(
     // With LDS, a removed rendezvous can also order guest memory and larger slots
     // would cut into the guest LDS. By default keep its existing exchange schedule;
     // `UCL_X64_LDS_MASK_DEMAND=1` opts into demand-only mask elimination (1-word slot,
-    // 0 extra LDS bytes) paired with LDS WAW ordering. Cross-half global `s_waitcnt*`
-    // synchronization is gated separately behind `UCL_X64_GLOBAL_WAITCNT_ORDER=1`.
+    // 0 extra LDS bytes) paired with LDS WAW ordering and defaults cross-half global
+    // `s_waitcnt*` synchronization on (`UCL_X64_GLOBAL_WAITCNT_ORDER=0/1` overrides).
     let pure_lane_split = match &entry {
         Entry::Compute(cs) if split && crate::gpu::recomp::emit::x64_pure_lane_w32_wanted() => {
             super::pure_lane::is_eligible(&cfg, cs)
@@ -1222,10 +1222,9 @@ impl Lw {
                 && !pure_lane_split
                 && matches!(entry, Entry::Compute(_) | Entry::Mesh(_))
                 && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted(),
-            // Decoupled from `UCL_X64_LDS_MASK_DEMAND=1`: non-LDS split-wave64 shaders already
-            // ran `mask_exchange::plan_with` in baseline without global waitcnt barriers, and
-            // inserting `UAV_FENCE_GLOBAL + spin_exchange` at every `s_waitcnt*` stalls global-
-            // memory shaders. Opt in explicitly via `UCL_X64_GLOBAL_WAITCNT_ORDER=1`.
+            // Defaults to `x64_lds_mask_demand_wanted()` when `UCL_X64_GLOBAL_WAITCNT_ORDER` is
+            // unset so demand-only mask elimination cannot silently drop cross-half `store ->
+            // s_waitcnt -> load` ordering; explicit `UCL_X64_GLOBAL_WAITCNT_ORDER=0/1` overrides.
             track_global_order: split
                 && !pure_lane_split
                 && matches!(entry, Entry::Compute(_) | Entry::Mesh(_))
@@ -1831,14 +1830,11 @@ pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::R
 /// Pre-clear a two-pass mesh record before the translated program runs: recycled `FREE_RES`
 /// buffers retain previous draws' headers and primitive indices, so an early-exiting group or
 /// any primitive slot never exported by a lane would otherwise emit stale stretched triangles.
-/// Thread `slot == 0` zeroes `(nv, np)`:
-/// - Single-wave groups (`ms.threads <= hw_lanes`): each lane pre-clears its own strided
-///   primitive slots (`slot + pass * threads`) with 1-dword stores (`0x8000_0000`, `null_prim`)
-///   so program order within each lane orders preclear before `GS_ALLOC_REQ` / `exp prim` with
-///   zero `ALL_SYNC` barrier.
-/// - Multi-wave groups (`ms.threads > hw_lanes`, which already require `ALL_SYNC`): threads
-///   coalesce 4-primitive quads into 128-bit `rawBufferStore`s plus any `1..=3` tail slots on
-///   lane 0, followed by `ALL_SYNC`.
+/// Thread `slot == 0` zeroes `(nv, np)` and every thread marks its stride of primitive slots
+/// with bit 31 (`null_prim`, `0x8000_0000`) using 1-dword stores (`MESH_HEADER = 2` leaves
+/// vertex/primitive offsets 8-byte aligned, so multi-dword `rawBufferStore(..., align=4)` is
+/// avoided); multi-wave groups sync with `ALL_SYNC` before the body can execute
+/// `s_sendmsg(GS_ALLOC_REQ)` or `exp prim`.
 fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value, prm: Value, pok: Value) {
     const NULL_PRIM: u32 = 0x8000_0000;
     let res = lw.res.expect("mesh res");
@@ -1852,38 +1848,18 @@ fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value, 
 
     let tri_base = (MESH_HEADER + ms.max_vertices as usize * ms.vert_dwords()) as u32;
     let threads = ms.threads.max(1);
-    let hw_lanes: u32 = if lw.wave64 && !lw.split { 64 } else { 32 };
-
-    if ms.threads <= hw_lanes {
-        let passes = ms.max_primitives.div_ceil(threads);
-        if passes <= 4 {
-            for pass in 0..passes {
-                if pass == 0 {
-                    lw.guarded(pok, &mut |lw| {
-                        let off = lw.shlc(prm, 2);
-                        let null = lw.c(NULL_PRIM);
-                        lw.s.raw_store(res, off, &[null]);
-                        Ok(())
-                    }).expect("mesh prim preclear pass 0");
-                } else {
-                    let idx = lw.addc(slot, pass * threads);
-                    let ok = lw.cmpc(Pred::ULt, idx, ms.max_primitives);
-                    lw.guarded(ok, &mut |lw| {
-                        let base = lw.addc(rec, tri_base);
-                        let at = lw.add(base, idx);
-                        let off = lw.shlc(at, 2);
-                        let null = lw.c(NULL_PRIM);
-                        lw.s.raw_store(res, off, &[null]);
-                        Ok(())
-                    }).expect("mesh prim preclear stride");
-                }
-            }
-        } else {
-            let n = lw.c(passes);
-            lw.counted_loop(n, &mut |lw, k| {
-                let step = lw.c(threads);
-                let off_t = lw.mul(k, step);
-                let idx = lw.add(slot, off_t);
+    let passes = ms.max_primitives.div_ceil(threads);
+    if passes <= 4 {
+        for pass in 0..passes {
+            if pass == 0 {
+                lw.guarded(pok, &mut |lw| {
+                    let off = lw.shlc(prm, 2);
+                    let null = lw.c(NULL_PRIM);
+                    lw.s.raw_store(res, off, &[null]);
+                    Ok(())
+                }).expect("mesh prim preclear pass 0");
+            } else {
+                let idx = lw.addc(slot, pass * threads);
                 let ok = lw.cmpc(Pred::ULt, idx, ms.max_primitives);
                 lw.guarded(ok, &mut |lw| {
                     let base = lw.addc(rec, tri_base);
@@ -1892,55 +1868,33 @@ fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value, 
                     let null = lw.c(NULL_PRIM);
                     lw.s.raw_store(res, off, &[null]);
                     Ok(())
-                }).expect("mesh prim preclear loop");
-            });
-        }
-    } else {
-        let vec_quads = ms.max_primitives / 4;
-        let vec_end = vec_quads * 4;
-        let tail = ms.max_primitives - vec_end;
-
-        if vec_quads > 0 {
-            let vec_passes = vec_quads.div_ceil(threads);
-            let emit_quad = |lw: &mut Lw, q_idx: Value| {
-                let ok = lw.cmpc(Pred::ULt, q_idx, vec_quads);
-                lw.guarded(ok, &mut |lw| {
-                    let prim = lw.shlc(q_idx, 2);
-                    let base = lw.addc(rec, tri_base);
-                    let at = lw.add(base, prim);
-                    let off = lw.shlc(at, 2);
-                    let null = lw.c(NULL_PRIM);
-                    lw.s.raw_store(res, off, &[null, null, null, null]);
-                    Ok(())
-                }).expect("mesh prim preclear quad");
-            };
-            if vec_passes <= 4 {
-                for pass in 0..vec_passes {
-                    let q_idx = if pass == 0 { slot } else { lw.addc(slot, pass * threads) };
-                    emit_quad(lw, q_idx);
-                }
-            } else {
-                let n = lw.c(vec_passes);
-                lw.counted_loop(n, &mut |lw, k| {
-                    let step = lw.c(threads);
-                    let off_t = lw.mul(k, step);
-                    let q_idx = lw.add(slot, off_t);
-                    emit_quad(lw, q_idx);
-                });
+                }).expect("mesh prim preclear stride");
             }
         }
-
-        if tail > 0 {
-            lw.guarded(is_first, &mut |lw| {
-                let at = lw.addc(rec, tri_base + vec_end);
+    } else {
+        let n = lw.c(passes);
+        lw.counted_loop(n, &mut |lw, k| {
+            let step = lw.c(threads);
+            let off_t = lw.mul(k, step);
+            let idx = lw.add(slot, off_t);
+            let ok = lw.cmpc(Pred::ULt, idx, ms.max_primitives);
+            lw.guarded(ok, &mut |lw| {
+                let base = lw.addc(rec, tri_base);
+                let at = lw.add(base, idx);
                 let off = lw.shlc(at, 2);
                 let null = lw.c(NULL_PRIM);
-                let vals = [null; 3];
-                lw.s.raw_store(res, off, &vals[..tail as usize]);
+                lw.s.raw_store(res, off, &[null]);
                 Ok(())
-            }).expect("mesh prim preclear tail");
-        }
+            }).expect("mesh prim preclear loop");
+        });
+    }
 
+    // Single-wave groups (`threads <= hw_lanes`) omit the barrier because program order within
+    // the same lane orders both writes: lane 0 zeroes `(nv, np)` and later writes `GS_ALLOC_REQ`,
+    // and lane `j` marks primitive slot `j` null before exporting slot `j`. If `GS_ALLOC_REQ`
+    // ever switches to a different lane (e.g. `first_lane_live`), add a UAV memory barrier here.
+    let hw_lanes: u32 = if lw.wave64 && !lw.split { 64 } else { 32 };
+    if ms.threads > hw_lanes {
         lw.s.barrier(super::ops::barrier::ALL_SYNC);
     }
 }

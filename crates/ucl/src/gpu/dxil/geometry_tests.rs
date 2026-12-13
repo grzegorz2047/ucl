@@ -470,21 +470,22 @@ fn gpu_geometry_msg_gs_done_records() {
 
 /// Two-pass mesh shaders recycle `FREE_RES` buffers across draws without clearing: both Direct
 /// DXIL and HLSL mesh prologues must pre-zero the record header `(nv, np)` and mark every
-/// primitive slot `0x8000_0000` (`null_prim`) — including slots past `threads` — with a
-/// group UAV barrier whenever the threadgroup spans more than one hardware wave.
+/// primitive slot `0x8000_0000` (`null_prim`) — including slots past `threads` — using 1-dword
+/// stores (avoiding multi-dword `rawBufferStore(..., align=4)` at 8-byte-aligned `MESH_HEADER=2`
+/// offsets), with a group UAV barrier whenever the threadgroup spans more than one hardware wave.
 #[test]
 fn mesh_preclear_resets_header_and_marks_unwritten_prim_slots_null() {
     use crate::gpu::recomp::{translate_mesh as hlsl_mesh, MsInterface};
     let code = encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap();
     let cases = [
-        (64u32, 64u32, true, false),   // single native wave64 -> lane-local 1-dword, zero barrier
-        (64u32, 64u32, true, true),    // split wave64 (2x32 hw waves) -> 4-dword quads + ALL_SYNC
-        (64u32, 192u32, true, true),   // multi-wave max_primitives > threads -> 4-dword quads + ALL_SYNC
-        (32u32, 256u32, false, false), // single wave32, passes = 8 -> counted loop, zero barrier
-        (128u32, 128u32, true, false), // 2 native wave64 waves -> 4-dword quads + ALL_SYNC
-        (32u32, 67u32, false, false),  // single wave32 non-multiple-of-4 -> lane-local 1-dword, zero barrier
-        (64u32, 67u32, true, true),    // multi-wave non-multiple-of-4 -> 16 quads + 3-dword tail + ALL_SYNC
-        (64u32, 65u32, true, true),    // multi-wave non-multiple-of-4 -> 16 quads + 1-dword tail + ALL_SYNC
+        (64u32, 64u32, true, false),   // single native wave64, 1 prim pass -> zero barrier
+        (64u32, 64u32, true, true),    // split wave64 (2x32 hw waves), 1 prim pass -> needs ALL_SYNC
+        (64u32, 192u32, true, true),   // multi-wave max_primitives > threads -> needs ALL_SYNC
+        (32u32, 256u32, false, false), // single wave32, passes = 8 -> counted_loop path, zero barrier
+        (128u32, 128u32, true, false), // 2 native wave64 waves -> needs ALL_SYNC
+        (32u32, 67u32, false, false),  // single wave32 non-multiple-of-4 -> 1-dword stride, zero barrier
+        (64u32, 67u32, true, true),    // multi-wave non-multiple-of-4 -> 1-dword stride + ALL_SYNC
+        (64u32, 65u32, true, true),    // multi-wave non-multiple-of-4 -> 1-dword stride + ALL_SYNC
     ];
     for (threads, max_primitives, wave64, split) in cases {
         let ms = MsInterface {
@@ -495,7 +496,7 @@ fn mesh_preclear_resets_header_and_marks_unwritten_prim_slots_null() {
             params: None,
         };
         let hw_lanes = if wave64 && !split { 64 } else { 32 };
-        let multi_wave = threads > hw_lanes;
+        let expect_sync = threads > hw_lanes;
 
         let k = super::kernel::translate_mesh(
             &code,
@@ -504,43 +505,22 @@ fn mesh_preclear_resets_header_and_marks_unwritten_prim_slots_null() {
         ).unwrap_or_else(|e| panic!("direct mesh ({threads},{max_primitives},{wave64},{split}): {e}"));
         super::validate::validate(&k.dxil).expect("direct mesh DXIL validation");
         let dis = super::validate::disassemble(&k.dxil).expect("direct mesh disassemble");
-        // Coalesced 2-dword header zero store (mask 3).
+        // Coalesced 2-dword header zero store (mask 3) and 1-dword null_prim (0x8000_0000) stores.
         assert!(
             dis.contains("i32 0, i32 0, i32 undef, i32 undef, i8 3, i32 4"),
             "missing header zero store for ({threads},{max_primitives},{wave64},{split}):\n{dis}"
         );
-        if multi_wave {
-            // Multi-wave: 4-dword vectorized quad preclear + optional 1..=3 tail + ALL_SYNC.
-            assert!(
-                dis.contains("i32 -2147483648, i32 -2147483648, i32 -2147483648, i32 -2147483648, i8 15, i32 4"),
-                "missing 4-dword vectorized null_prim preclear store for multi-wave ({threads},{max_primitives},{wave64},{split}):\n{dis}"
-            );
-            let tail = max_primitives % 4;
-            if tail == 3 {
-                assert!(
-                    dis.contains("i32 -2147483648, i32 -2147483648, i32 -2147483648, i32 undef, i8 7, i32 4"),
-                    "missing 3-dword tail preclear store for multi-wave ({threads},{max_primitives}):\n{dis}"
-                );
-            } else if tail == 1 {
-                assert!(
-                    dis.contains("i32 -2147483648, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
-                    "missing 1-dword tail preclear store for multi-wave ({threads},{max_primitives}):\n{dis}"
-                );
-            }
-        } else {
-            // Single-wave: lane-local 1-dword preclear with ZERO ALL_SYNC barrier.
-            assert!(
-                dis.contains("i32 -2147483648, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
-                "missing lane-local 1-dword null_prim preclear store for single-wave ({threads},{max_primitives},{wave64},{split}):\n{dis}"
-            );
-            assert!(
-                !dis.contains("i32 -2147483648, i32 -2147483648, i32 -2147483648, i32 -2147483648, i8 15, i32 4"),
-                "single-wave must not emit cross-lane 4-dword quad preclear for ({threads},{max_primitives},{wave64},{split}):\n{dis}"
-            );
-        }
+        assert!(
+            dis.contains("i32 -2147483648, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
+            "missing 1-dword null_prim preclear store for ({threads},{max_primitives},{wave64},{split}):\n{dis}"
+        );
+        assert!(
+            !dis.contains("i32 -2147483648, i32 -2147483648, i32 -2147483648, i32 -2147483648, i8 15, i32 4"),
+            "mesh preclear must preserve 1-dword per-slot stores (no 4-dword align=4 quad stores) for ({threads},{max_primitives},{wave64},{split}):\n{dis}"
+        );
         assert_eq!(
             dis.contains("@dx.op.barrier(i32 80, i32 11)"),
-            multi_wave,
+            expect_sync,
             "unexpected ALL_SYNC barrier state for ({threads},{max_primitives},{wave64},{split}):\n{dis}"
         );
 
@@ -549,7 +529,7 @@ fn mesh_preclear_resets_header_and_marks_unwritten_prim_slots_null() {
         assert!(tr.complete(), "hlsl mesh incomplete: {:?}", tr.unsupported_why);
         assert!(tr.hlsl.contains("if (gi == 0u) { res.Store2(ucl_rec * 4u, uint2(0u, 0u)); }"), "{}", tr.hlsl);
         assert!(tr.hlsl.contains("0x80000000u"), "{}", tr.hlsl);
-        assert_eq!(tr.hlsl.contains("AllMemoryBarrierWithGroupSync();"), multi_wave, "{}", tr.hlsl);
+        assert_eq!(tr.hlsl.contains("AllMemoryBarrierWithGroupSync();"), expect_sync, "{}", tr.hlsl);
         if dxc::location().is_ok() {
             dxc::compile(&tr.hlsl, "main", "cs_6_6", &[])
                 .unwrap_or_else(|e| panic!("DXC failed for ({threads},{max_primitives},{wave64},{split}): {e}\n{}", tr.hlsl));
@@ -557,8 +537,12 @@ fn mesh_preclear_resets_header_and_marks_unwritten_prim_slots_null() {
     }
 }
 
+/// Regression test: mesh exports and primitive preclear must emit 1-dword per-component/per-slot
+/// `rawBufferStore` ops (`MESH_HEADER = 2` leaves vertex/primitive slots 8-byte aligned, where
+/// multi-dword `rawBufferStore(..., align=4)` coalescing corrupted geometry on some GPU drivers)
+/// while preserving exact two-pass record layout on GPU.
 #[test]
-fn gpu_mesh_vectorized_export_and_preclear_preserve_layout() {
+fn gpu_mesh_export_and_preclear_preserve_layout() {
     use crate::gpu::recomp::{runner, MsInterface, MESH_HEADER};
     let mut code = Vec::new();
     for (name, enc, fields) in [
@@ -582,7 +566,7 @@ fn gpu_mesh_vectorized_export_and_preclear_preserve_layout() {
     });
 
     // Test both single-wave (threads=32, zero-barrier 1-dword preclear) and multi-wave
-    // (threads=64 on wave32 -> 2 hw waves, 4-dword quad + 3-dword tail preclear + ALL_SYNC).
+    // (threads=64 on wave32 -> 2 hw waves, strided 1-dword preclear + ALL_SYNC).
     for (threads, multi_wave) in [(32u32, false), (64u32, true)] {
         let ms = MsInterface {
             outputs: vec![
@@ -591,39 +575,35 @@ fn gpu_mesh_vectorized_export_and_preclear_preserve_layout() {
             ],
             threads,
             max_vertices: threads,
-            max_primitives: 67, // 16x4 quads + 3-dword tail in multi-wave; strided 1-dword in single-wave
+            max_primitives: 67, // non-multiple-of-4 to cover strided preclear tail
             params: None,
         };
         let k = super::kernel::translate_mesh(
             &code,
             KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 },
             &ms,
-        ).expect("translate vectorized mesh");
-        super::validate::validate(&k.dxil).expect("validate vectorized mesh");
-        let dis = super::validate::disassemble(&k.dxil).expect("disasm vectorized mesh");
-        let min_vec_stores = if multi_wave { 3 } else { 2 };
-        assert!(
-            dis.matches(", i8 15, i32 4)").count() >= min_vec_stores,
-            "threads={threads}: expected >= {min_vec_stores} vectorized 128-bit rawBufferStores:\n{dis}"
+        ).expect("translate mesh");
+        super::validate::validate(&k.dxil).expect("validate mesh");
+        let dis = super::validate::disassemble(&k.dxil).expect("disasm mesh");
+        assert_eq!(
+            dis.matches(", i8 15, i32 4)").count(),
+            0,
+            "threads={threads}: mesh export/preclear must not emit 4-dword align=4 rawBufferStore:\n{dis}"
         );
-        if multi_wave {
-            assert!(
-                dis.contains("i32 -2147483648, i32 -2147483648, i32 -2147483648, i32 undef, i8 7, i32 4"),
-                "multi-wave expected 3-dword tail preclear for max_primitives=67:\n{dis}"
-            );
-            assert!(dis.contains("@dx.op.barrier(i32 80, i32 11)"), "multi-wave expected ALL_SYNC:\n{dis}");
-        } else {
-            assert!(
-                dis.contains("i32 -2147483648, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
-                "single-wave expected lane-local 1-dword preclear:\n{dis}"
-            );
-            assert!(!dis.contains("@dx.op.barrier(i32 80, i32 11)"), "single-wave expected zero ALL_SYNC:\n{dis}");
-        }
+        assert!(
+            dis.contains("i32 -2147483648, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
+            "threads={threads}: expected 1-dword null_prim preclear store:\n{dis}"
+        );
+        assert_eq!(
+            dis.contains("@dx.op.barrier(i32 80, i32 11)"),
+            multi_wave,
+            "threads={threads}: unexpected ALL_SYNC barrier state:\n{dis}"
+        );
 
         if let Some(ref ps) = ps {
             let msb = dxc::compile(&mesh_passthrough(&ms), "main", "ms_6_6", &[]).expect("compile passthrough ms");
             let (_, res) = runner::mesh_draw(&k.dxil, &msb, ps, 1, ms.record_dwords(), &[0u32; 16], &[0u32; 4], 8, [0.0; 4])
-                .expect("GPU run vectorized mesh");
+                .expect("GPU run mesh");
             assert_eq!(&res[0..2], &[0, 0], "threads={threads}: header (nv, np) must be pre-zeroed");
             let vd = ms.vert_dwords();
             for lane in 0..threads as usize {

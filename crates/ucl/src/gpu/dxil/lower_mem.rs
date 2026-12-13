@@ -2996,7 +2996,9 @@ impl Lw {
     }
 
     /// Mesh mode exports: position / params into this thread's vertex slot, `prim` into its
-    /// primitive slot.
+    /// primitive slot. Keeps 1-dword per-component `rawBufferStore`s (`MESH_HEADER = 2` leaves
+    /// vertex/primitive offsets 8-byte aligned, where multi-dword `rawBufferStore(..., align=4)`
+    /// coalescing caused corrupted geometry on some GPU drivers).
     fn mesh_export(&mut self, d: &Decoded, en: u64, tgt: u64, compr: bool, srcs: &[Value]) -> LResult<()> {
         let comp = |lw: &mut Lw, c: usize| -> Value {
             if compr {
@@ -3015,15 +3017,15 @@ impl Lw {
             let m = self.mesh.as_ref().expect("mesh");
             (m.vtx, m.prm, m.vok, m.pok)
         };
-        // (dword offset from `base`, value) where `base` is `prm` for `tgt == 20`, else `vtx`.
-        let base = if tgt == 20 { prm } else { vtx };
-        let mut st: Vec<(u32, Value)> = Vec::new();
+        // (dword index in res, value)
+        let mut st: Vec<(Value, Value)> = Vec::new();
         match tgt {
             12 => {
                 for c in 0..4 {
                     if enabled(c) {
+                        let at = self.addc(vtx, c as u32);
                         let v = comp(self, c);
-                        st.push((c as u32, v));
+                        st.push((at, v));
                     }
                 }
             }
@@ -3034,8 +3036,9 @@ impl Lw {
                 };
                 for (j, comp_idx, chan) in crate::gpu::recomp::pos_clip_exports(&outputs, clip_base, tgt) {
                     if enabled(chan) {
+                        let a = self.addc(vtx, (4 * (j + 1) + comp_idx) as u32);
                         let v = comp(self, chan);
-                        st.push(((4 * (j + 1) + comp_idx) as u32, v));
+                        st.push((a, v));
                     }
                 }
             }
@@ -3074,7 +3077,8 @@ impl Lw {
                                         };
                                         let f = self.s.f16_to_f32(raw16);
                                         let v = self.bits(f);
-                                        st.push(((4 * (j + 1) + comp_idx) as u32, v));
+                                        let a = self.addc(vtx, (4 * (j + 1) + comp_idx) as u32);
+                                        st.push((a, v));
                                     }
                                 }
                             }
@@ -3091,7 +3095,8 @@ impl Lw {
                                         let raw16 = self.andc(raw, 0xFFFF);
                                         let f = self.s.f16_to_f32(raw16);
                                         let v = self.bits(f);
-                                        st.push(((4 * (j + 1) + comp_idx) as u32, v));
+                                        let a = self.addc(vtx, (4 * (j + 1) + comp_idx) as u32);
+                                        st.push((a, v));
                                     }
                                 }
                             }
@@ -3113,7 +3118,8 @@ impl Lw {
                                             (2 | 5, true) => self.sx16(raw),
                                             _ => raw,
                                         };
-                                        st.push(((4 * (j + 1) + comp_idx) as u32, v));
+                                        let a = self.addc(vtx, (4 * (j + 1) + comp_idx) as u32);
+                                        st.push((a, v));
                                     }
                                 }
                             }
@@ -3121,37 +3127,20 @@ impl Lw {
                     }
                 }
             }
-            20 => st.push((0, srcs[0])),
+            20 => st.push((prm, srcs[0])),
             _ => return err(d, "export target"),
         }
         if st.is_empty() {
             return Ok(());
         }
-        // Keep the last write on any duplicate offset and sort by dword offset so contiguous
-        // components coalesce into 2/3/4-dword (up to 128-bit) `rawBufferStore` ops.
-        let mut by_off = std::collections::BTreeMap::new();
-        for (off, v) in st {
-            by_off.insert(off, v);
-        }
-        let sorted: Vec<(u32, Value)> = by_off.into_iter().collect();
         let res = self.res.expect("res");
         let act = self.act();
         // (only into this thread's own slot of the record: `MeshCtx::vok` / `pok`)
         let act = self.land(act, if tgt == 20 { pok } else { vok });
         self.guarded(act, &mut |lw| {
-            let mut i = 0usize;
-            while i < sorted.len() {
-                let start_off = sorted[i].0;
-                let mut vals = [sorted[i].1; 4];
-                let mut len = 1usize;
-                while i + len < sorted.len() && len < 4 && sorted[i + len].0 == start_off + len as u32 {
-                    vals[len] = sorted[i + len].1;
-                    len += 1;
-                }
-                let at = if start_off == 0 { base } else { lw.addc(base, start_off) };
+            for &(at, v) in &st {
                 let off = lw.shlc(at, 2);
-                lw.s.raw_store(res, off, &vals[..len]);
-                i += len;
+                lw.s.raw_store(res, off, &[v]);
             }
             Ok(())
         })

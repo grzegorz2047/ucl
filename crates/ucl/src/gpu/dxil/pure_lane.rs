@@ -108,9 +108,10 @@ pub(super) fn is_eligible(cfg: &Cfg, cs: &CsInterface) -> bool {
 
     // 4. Scalar state non-divergence and `EXEC == 0` monotonicity on every exec branch.
     let live_in = compute_non_exec_liveness(cfg);
+    let can_reach_exit = compute_can_reach_exit(cfg);
     let ipdom = compute_postdominators(cfg);
     for br in exec_branches {
-        if !exec_branch_is_safe(cfg, br, &live_in, &ipdom) {
+        if !exec_branch_is_safe(cfg, br, &live_in, &ipdom, &can_reach_exit) {
             return false;
         }
     }
@@ -813,15 +814,52 @@ fn compute_non_exec_liveness(cfg: &Cfg) -> Vec<u128> {
     live_in
 }
 
-/// Iterative immediate post-dominator (`None` means virtual EXIT node or unreachable).
+/// Backward reachability from all `Term::End` blocks in `cfg.rpo`: true iff block `b`
+/// has a directed path to program exit (false for blocks trapped in non-exiting cycles
+/// or unreachable blocks).
+fn compute_can_reach_exit(cfg: &Cfg) -> Vec<bool> {
+    let nb = cfg.blocks.len();
+    let mut rev = vec![Vec::new(); nb];
+    let mut can_reach = vec![false; nb];
+    let mut q = VecDeque::new();
+    for &b in &cfg.rpo {
+        let mut has_succ = false;
+        for succ in block_succs(&cfg.blocks[b].term) {
+            has_succ = true;
+            rev[succ].push(b);
+        }
+        if !has_succ {
+            can_reach[b] = true;
+            q.push_back(b);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &p in &rev[u] {
+            if !can_reach[p] {
+                can_reach[p] = true;
+                q.push_back(p);
+            }
+        }
+    }
+    can_reach
+}
+
+/// Iterative immediate post-dominator (`None` means virtual EXIT node, unreachable, or a
+/// block with no path to `Term::End` / a successor trapped in a non-exiting cycle).
 fn compute_postdominators(cfg: &Cfg) -> Vec<Option<usize>> {
     let nb = cfg.blocks.len();
     let exit_node = nb;
+    let can_reach_exit = compute_can_reach_exit(cfg);
     // Full post-dominator bitsets over `0..=nb` represented as `Vec<Vec<bool>>` (CFGs are small).
-    // Start with all-true for non-exit nodes, singleton {exit_node} for virtual EXIT.
-    let mut pdom = vec![vec![true; nb + 1]; nb + 1];
-    for v in pdom[exit_node].iter_mut() {
-        *v = false;
+    // Only blocks with `can_reach_exit[b]` are initialized to all-true and participate in the
+    // fixpoint; blocks in non-exiting cycles remain all-false and keep `ipdom[b] = None` so they
+    // never receive a bogus `ipdom` from all-true initialization (and any branch with a
+    // non-exiting successor intersects with all-false and also receives `ipdom = None`).
+    let mut pdom = vec![vec![false; nb + 1]; nb + 1];
+    for &b in &cfg.rpo {
+        if can_reach_exit[b] {
+            pdom[b].fill(true);
+        }
     }
     pdom[exit_node][exit_node] = true;
 
@@ -829,6 +867,9 @@ fn compute_postdominators(cfg: &Cfg) -> Vec<Option<usize>> {
     while changed {
         changed = false;
         for &b in cfg.rpo.iter().rev() {
+            if !can_reach_exit[b] {
+                continue;
+            }
             let mut new_set = vec![true; nb + 1];
             let mut has_succ = false;
             for succ in block_succs(&cfg.blocks[b].term) {
@@ -855,6 +896,9 @@ fn compute_postdominators(cfg: &Cfg) -> Vec<Option<usize>> {
     // (equivalently, every other strict post-dominator of `b` also post-dominates `d`).
     let mut ipdom = vec![None; nb];
     for &b in &cfg.rpo {
+        if !can_reach_exit[b] {
+            continue;
+        }
         let mut best: Option<(usize, usize)> = None;
         for d in 0..nb {
             if d == b || !pdom[b][d] {
@@ -1067,11 +1111,28 @@ fn exec_branch_is_safe(
     br: ExecBranch,
     live_in: &[u128],
     ipdom: &[Option<usize>],
+    can_reach_exit: &[bool],
 ) -> bool {
+    // Fail closed if the branch or either target cannot reach `Term::End` (non-exiting cycle),
+    // or if the `exec == 0` edge loops directly back to `br.block` (would spin forever when one
+    // wave32 half hits `EXEC == 0` while the full wave64 could still exit).
+    if !can_reach_exit[br.block]
+        || !can_reach_exit[br.zero_target]
+        || !can_reach_exit[br.nonzero_target]
+        || br.zero_target == br.block
+    {
+        return false;
+    }
     let nb = cfg.blocks.len();
     if let Some(j) = ipdom[br.block] {
         let s_nz = reach_stopping_at(cfg, br.nonzero_target, Some(j), None);
         let s_z = reach_stopping_at(cfg, br.zero_target, Some(j), None);
+        // Any `exec == 0` path that cycles back to `br.block` before reconverging at `j` would
+        // hang an `EXEC == 0` wave32 half forever; any reachable side-branch into a non-exiting
+        // cycle can also hang one half while wave64 avoids it.
+        if s_z[br.block] || (0..nb).any(|b| (s_nz[b] || s_z[b]) && !can_reach_exit[b]) {
+            return false;
+        }
         // The `exec == 0` side must not restore `EXEC` or perform vector/memory work before `j`.
         if !exec_stays_zero_in_region(cfg, br.zero_target, &s_z) {
             return false;
@@ -1092,8 +1153,22 @@ fn exec_branch_is_safe(
         true
     } else {
         // No common post-dominator (e.g. one side reaches `s_endpgm`).
+        // Self-looping branch targets must fail closed: `reach_stopping_at(..., Some(br.block), None)`
+        // returns an empty set when `start == br.block` and would otherwise skip checking `br.block`.
+        if br.nonzero_target == br.block || br.zero_target == br.block {
+            return false;
+        }
         let r_nz = reach_stopping_at(cfg, br.nonzero_target, Some(br.block), None);
         let r_z = reach_stopping_at(cfg, br.zero_target, Some(br.block), None);
+        // If either side can loop back to `br.block` (omitting `br.block` from `common`) or
+        // reach a side-branched non-exiting cycle (`!can_reach_exit[b]`), fail closed.
+        for b in 0..nb {
+            if (r_nz[b] || r_z[b])
+                && (!can_reach_exit[b] || block_succs(&cfg.blocks[b].term).any(|s| s == br.block))
+            {
+                return false;
+            }
+        }
         let mut common = vec![false; nb];
         let mut only_nz = vec![false; nb];
         let mut only_z = vec![false; nb];
@@ -1104,10 +1179,13 @@ fn exec_branch_is_safe(
             only_z[i] = r_z[i] && !common[i];
             has_common |= common[i];
         }
-        if !exec_stays_zero_in_region(cfg, br.zero_target, &only_z) {
+        // When `ipdom[br.block] == None`, no block in `common` post-dominates `br.block`: one arm
+        // can exit early while the other enters `common` and restores `EXEC`. Check full `r_z`
+        // and `r_nz` rather than only `only_z` / `only_nz`.
+        if !exec_stays_zero_in_region(cfg, br.zero_target, &r_z) {
             return false;
         }
-        if !exec_stays_zero_in_region(cfg, br.nonzero_target, &only_nz) {
+        if !exec_stays_zero_in_region(cfg, br.nonzero_target, &r_nz) {
             return false;
         }
         if has_common {
@@ -1525,5 +1603,157 @@ mod tests {
             kernel::translate_compute(&code, o, &iface).unwrap()
         };
         super::super::validate::validate(&k_on.dxil).expect("valid pure-lane DXIL");
+    }
+
+    #[test]
+    fn non_exiting_cycles_and_self_looping_exec_branches_fail_closed() {
+        let base_cs = cs([64, 1, 1], 1);
+
+        // (a1) Non-exiting cycle without any path to `Term::End`:
+        //   B0: s8 = 1; vcc = (v0 < 32); s_and_saveexec; s_cbranch_execz -> B2 (fallthrough B1)
+        //   B1: s8 = 10; s_branch -> B2
+        //   B2: v1 = s8 + v0; s_branch -> B2 (infinite loop, no S_ENDPGM!)
+        // `compute_postdominators` must leave `ipdom[b] = None` for every non-exiting block
+        // (never picking a bogus `ipdom` from all-true initialization), and eligibility must fail closed.
+        let non_exiting_cycle = assemble(&[
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 129)]),
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 2)]),
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 138)]),
+            ins("S_BRANCH", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 8), ("VSRC1", 0)]),
+            ins("S_BRANCH", "ENC_SOPP", &[("SIMM16", (-2i16) as u16 as u64)]),
+        ]);
+        let cfg_cycle = Cfg::build(&non_exiting_cycle).expect("cfg non_exiting_cycle");
+        let ipdom_cycle = compute_postdominators(&cfg_cycle);
+        assert!(
+            ipdom_cycle.iter().all(|p| p.is_none()),
+            "non-exiting cycle blocks must all have ipdom = None, got {ipdom_cycle:?}"
+        );
+        assert!(
+            !code_is_pure_lane_split_eligible(&non_exiting_cycle, &base_cs),
+            "non-exiting cycle must fail closed on pure-lane eligibility"
+        );
+
+        // (a2) Branch with one exiting arm (`S_ENDPGM`) and one non-exiting infinite loop arm:
+        //   B0: vcc = (v0 < 32); s_and_saveexec; s_cbranch_execz -> B2 (fallthrough B1)
+        //   B1: s_endpgm
+        //   B2: s_nop; s_branch -> B2
+        let one_arm_infinite = assemble(&[
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ins("S_NOP", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("S_BRANCH", "ENC_SOPP", &[("SIMM16", (-2i16) as u16 as u64)]),
+        ]);
+        let cfg_one_arm = Cfg::build(&one_arm_infinite).expect("cfg one_arm_infinite");
+        let ipdom_one_arm = compute_postdominators(&cfg_one_arm);
+        assert_eq!(ipdom_one_arm[0], None, "branch with non-exiting arm must have ipdom = None");
+        assert!(
+            !code_is_pure_lane_split_eligible(&one_arm_infinite, &base_cs),
+            "branch whose exec==0 arm cannot reach exit must fail closed"
+        );
+
+        // (b1) Self-looping `S_CBRANCH_EXECZ` targeting its own block (even when fallthrough exits):
+        //   B0: vcc = (v0 < 32); s_and_saveexec
+        //   B1: v1 = v0 + v0; s_cbranch_execz -> B1 (self-loop on EXEC == 0!)
+        //   B2: s_endpgm
+        let self_loop_execz = assemble(&[
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 256), ("VSRC1", 0)]),
+            ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", (-2i16) as u16 as u64)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        assert!(
+            !code_is_pure_lane_split_eligible(&self_loop_execz, &base_cs),
+            "self-looping S_CBRANCH_EXECZ targeting its own block must fail closed"
+        );
+
+        // (b2) Self-looping `S_CBRANCH_EXECNZ` targeting its own block with non-exiting fallthrough
+        // (`ipdom == None`) — verifies both end-to-end rejection and that `exec_branch_is_safe`
+        // directly rejects self-looping targets in the `ipdom == None` path rather than letting
+        // `reach_stopping_at(..., Some(br.block), None)` return an empty set.
+        let self_loop_execnz_no_exit = assemble(&[
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)]),
+            ins("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (-2i16) as u16 as u64)]),
+            ins("S_NOP", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("S_BRANCH", "ENC_SOPP", &[("SIMM16", (-2i16) as u16 as u64)]),
+        ]);
+        let cfg_self_nz = Cfg::build(&self_loop_execnz_no_exit).expect("cfg self_loop_execnz_no_exit");
+        assert!(
+            !code_is_pure_lane_split_eligible(&self_loop_execnz_no_exit, &base_cs),
+            "self-looping S_CBRANCH_EXECNZ with non-exiting fallthrough must fail closed"
+        );
+        let br_nz = analyze_mask_taint_and_branches(&cfg_self_nz).expect("branches");
+        assert_eq!(br_nz.len(), 1);
+        assert_eq!(br_nz[0].nonzero_target, br_nz[0].block);
+        let live_in = compute_non_exec_liveness(&cfg_self_nz);
+        let none_ipdom = vec![None; cfg_self_nz.blocks.len()];
+        let all_exit = vec![true; cfg_self_nz.blocks.len()];
+        assert!(
+            !exec_branch_is_safe(&cfg_self_nz, br_nz[0], &live_in, &none_ipdom, &all_exit),
+            "exec_branch_is_safe must directly fail closed on self-looping nonzero_target when ipdom is None"
+        );
+
+        // (c) `ipdom == None` where `nonzero_target` can exit early OR fall into `zero_target`
+        // (`common`), and `zero_target` restores `EXEC` via `s_mov_b64 exec, s[4:5]`:
+        //   B0: vcc = (v0 < 32); s_and_saveexec s[4:5]; s_cbranch_execz -> B3 (zero_target)
+        //   B1 (nonzero_target): s_cmp_eq_u32 s0, 0; s_cbranch_scc0 -> B3 (common)
+        //   B2: s_endpgm
+        //   B3 (zero_target & common): s_mov_b64 exec, s[4:5]; s_endpgm
+        let common_restores_exec = assemble(&[
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 3)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        let cfg_common_exec = Cfg::build(&common_restores_exec).expect("cfg common_restores_exec");
+        assert_eq!(
+            compute_postdominators(&cfg_common_exec)[0],
+            None,
+            "branch with early exit on one arm must have ipdom = None"
+        );
+        assert!(
+            !code_is_pure_lane_split_eligible(&common_restores_exec, &base_cs),
+            "ipdom == None branch where common restores EXEC must fail closed"
+        );
+
+        // (d) `ipdom == None` where `zero_target` can reach both `Term::End` (`can_reach_exit = true`)
+        // AND a side-branched non-exiting infinite loop:
+        //   B0: vcc = (v0 < 32); s_and_saveexec s[4:5]; s_cbranch_execz -> B2 (zero_target)
+        //   B1 (nonzero_target): s_endpgm
+        //   B2 (zero_target): s_cmp_eq_u32 s0, 0; s_cbranch_scc1 -> B4 (infinite loop)
+        //   B3: s_endpgm
+        //   B4: s_nop; s_branch -> B4
+        let side_infinite_cycle = assemble(&[
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ins("S_NOP", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("S_BRANCH", "ENC_SOPP", &[("SIMM16", (-2i16) as u16 as u64)]),
+        ]);
+        let cfg_side_cycle = Cfg::build(&side_infinite_cycle).expect("cfg side_infinite_cycle");
+        let reach_exit_side = compute_can_reach_exit(&cfg_side_cycle);
+        assert!(
+            reach_exit_side[0] && reach_exit_side[2] && !reach_exit_side[4],
+            "zero_target reaches exit via B3 while side loop B4 cannot reach exit: {reach_exit_side:?}"
+        );
+        assert!(
+            !code_is_pure_lane_split_eligible(&side_infinite_cycle, &base_cs),
+            "side-branched non-exiting cycle reachable from zero_target must fail closed"
+        );
     }
 }

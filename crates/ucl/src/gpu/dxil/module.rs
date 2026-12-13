@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use super::bitstream::{signed, AbbrevOp, BitWriter};
 
 mod opt;
-pub(in crate::gpu::dxil) use opt::{FxHashMap, FLOAT_RANGE_DEPTH};
+pub(in crate::gpu::dxil) use opt::FxHashMap;
 #[cfg(test)]
 pub(crate) use opt::NO_SELECT_FOLD;
 pub(super) mod split;

@@ -28,6 +28,8 @@ fn semantic_pipeline_setting(name: &str) -> bool {
 
 pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
     let mut settings = Vec::new();
+    let mut raw_lds_mask_demand: Option<String> = None;
+    let mut raw_global_waitcnt_order: Option<String> = None;
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !semantic_pipeline_setting(&name) {
@@ -47,7 +49,32 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             settings.push((name, "1".to_string()));
             continue;
         }
+        // `UCL_X64_GLOBAL_WAITCNT_ORDER` defaults to `UCL_X64_LDS_MASK_DEMAND` when unset;
+        // normalize both onto their effective boolean pair so equivalent env combinations
+        // share the same warm-settings key and every distinct effective state partitions cleanly.
+        if name == "UCL_X64_LDS_MASK_DEMAND" {
+            raw_lds_mask_demand = Some(value);
+            continue;
+        }
+        if name == "UCL_X64_GLOBAL_WAITCNT_ORDER" {
+            raw_global_waitcnt_order = Some(value);
+            continue;
+        }
         settings.push((name, value));
+    }
+    let lds_on = raw_lds_mask_demand.as_deref().is_some_and(|v| v.trim() == "1");
+    let gw_on = crate::gpu::recomp::emit::parse_x64_global_waitcnt_order(
+        raw_global_waitcnt_order.as_deref(),
+        lds_on,
+    );
+    if lds_on {
+        settings.push(("UCL_X64_LDS_MASK_DEMAND".to_string(), "1".to_string()));
+    }
+    if gw_on != lds_on {
+        settings.push((
+            "UCL_X64_GLOBAL_WAITCNT_ORDER".to_string(),
+            if gw_on { "1" } else { "0" }.to_string(),
+        ));
     }
     settings.sort();
     let mut bytes = Vec::new();
@@ -185,5 +212,40 @@ mod tests {
         assert_ne!(all_1, off, "UCL_COHERENT_IMAGES=1 must still partition warm settings key");
         assert_ne!(all_1, sync_lo, "UCL_COHERENT_IMAGES=1 must differ from sync");
         assert_eq!(all_1, all_word, "UCL_COHERENT_IMAGES=all must normalize identically to =1");
+    }
+
+    #[test]
+    fn x64_global_waitcnt_order_warm_key_matches_coupled_effective_state() {
+        let v2 = |entries: &[(&str, &str)]| {
+            warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())))
+        };
+        let base = v2(&[("UCL_DIRECT_DXIL", "1")]);
+        let lds0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_LDS_MASK_DEMAND", "0")]);
+        let gw0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_GLOBAL_WAITCNT_ORDER", "0")]);
+        let gw1_only = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_GLOBAL_WAITCNT_ORDER", "1")]);
+        let lds1_default = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_LDS_MASK_DEMAND", "1")]);
+        let lds1_gw1 = v2(&[
+            ("UCL_DIRECT_DXIL", "1"),
+            ("UCL_X64_LDS_MASK_DEMAND", "1"),
+            ("UCL_X64_GLOBAL_WAITCNT_ORDER", "1"),
+        ]);
+        let lds1_gw0 = v2(&[
+            ("UCL_DIRECT_DXIL", "1"),
+            ("UCL_X64_LDS_MASK_DEMAND", "1"),
+            ("UCL_X64_GLOBAL_WAITCNT_ORDER", "0"),
+        ]);
+
+        // Equivalent effective pairs share identical keys.
+        assert_eq!(base, lds0);
+        assert_eq!(base, gw0);
+        assert_eq!(lds1_default, lds1_gw1);
+
+        // All four distinct effective (lds_mask_demand, global_waitcnt_order) states partition.
+        let distinct = [base, gw1_only, lds1_default, lds1_gw0];
+        for i in 0..distinct.len() {
+            for j in (i + 1)..distinct.len() {
+                assert_ne!(distinct[i], distinct[j], "effective states {i} and {j} must partition warm key");
+            }
+        }
     }
 }

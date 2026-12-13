@@ -1204,8 +1204,8 @@ pub(crate) use prelude::{
     code_needs_selective_coherent_images, code_slices_need_selective_coherent_images,
     coherent_images_for_insts, coherent_images_mode, has_glc_or_dlc_image_load,
     has_global_uav_sync, lds_order_wanted, native_16bit_store_wanted,
-    parse_coherent_images_mode, per_access_coherent_wanted, safe_barrier_wanted,
-    set_native_16bit_ops_supported, uniform_mem_handles_wanted, writes_lds,
+    parse_coherent_images_mode, parse_x64_global_waitcnt_order, per_access_coherent_wanted,
+    safe_barrier_wanted, set_native_16bit_ops_supported, uniform_mem_handles_wanted, writes_lds,
     x64_global_waitcnt_order_wanted, x64_lds_mask_demand_wanted, x64_lds_order,
     x64_pure_lane_w32_wanted, CoherentImagesMode,
 };

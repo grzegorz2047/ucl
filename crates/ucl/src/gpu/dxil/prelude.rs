@@ -229,8 +229,8 @@ impl Lw {
             if self.s.m.can_elide_mul_legacy_guard(a, b) {
                 return self.fmul(a, b);
             }
-            let ra = self.s.m.float_range_f32(a, super::module::FLOAT_RANGE_DEPTH);
-            let rb = self.s.m.float_range_f32(b, super::module::FLOAT_RANGE_DEPTH);
+            let ra = self.s.m.float_range_f32(a, 4);
+            let rb = self.s.m.float_range_f32(b, 4);
             if ra.is_nonzero() || rb.is_nonzero() {
                 let z = self.fc(0.0);
                 let c = self.fcmp(Pred::FOEq, if ra.is_nonzero() { b } else { a }, z);
@@ -263,8 +263,8 @@ impl Lw {
                 return self.fmad(a, b, c);
             }
             let same = self.s.m.same_f32_value(a, b);
-            let ra = self.s.m.float_range_f32(a, super::module::FLOAT_RANGE_DEPTH);
-            let rb = self.s.m.float_range_f32(b, super::module::FLOAT_RANGE_DEPTH);
+            let ra = self.s.m.float_range_f32(a, 4);
+            let rb = self.s.m.float_range_f32(b, 4);
             if same || ra.is_nonzero() || rb.is_nonzero() {
                 let z = self.fc(0.0);
                 let check = if same || rb.is_nonzero() { a } else { b };

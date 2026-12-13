@@ -1001,16 +1001,6 @@ impl Shader {
         let outs = io.place(Dir::Out);
         let prims = io.place(Dir::Prim);
 
-        if self.features.contains(&Feature::NativeLowPrecision) {
-            let (i16, f16) = self.m.existing_i16_f16();
-            let has_16 = i16.is_some_and(|t| self.m.insts_use_type(t))
-                || f16.is_some_and(|t| self.m.insts_use_type(t));
-            let has_sig_16 = ins.iter().chain(&outs).chain(&prims).any(|e| e.e.ty.is_16bit());
-            if !has_16 && !has_sig_16 {
-                self.features.remove(&Feature::NativeLowPrecision);
-            }
-        }
-
         let (mut flags, mut sfi0) = self.feature_flags();
         let rt_vp = outs.iter().chain(&prims).any(|e| matches!(e.e.kind, SemKind::RenderTargetArrayIndex | SemKind::ViewportArrayIndex));
         // DXC sets this for vertex shaders only (not for mesh shaders).

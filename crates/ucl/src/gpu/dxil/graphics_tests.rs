@@ -1422,8 +1422,10 @@ fn graphics_64_uavs_flag_tracks_static_uav_count() {
     ] { assert_flags(&run(st, slots), sfi, meta, lbl); }
 }
 
+/// Regression test: graphics finish preserves explicitly requested `Feature::NativeLowPrecision`
+/// (reverts the `4d76b9e` graphics pruning block) while `raw_store_i16` sets valid SM 6.2 flags.
 #[test]
-fn graphics_prunes_unused_native_low_precision_and_retains_when_used() {
+fn graphics_preserves_requested_native_low_precision() {
     use crate::gpu::dxil::shader::Feature;
     const SFI0_NATIVE16: u64 = 0x40000;
     const FLAG_NATIVE16: u64 = (1 << 23) | (1 << 5);
@@ -1431,9 +1433,11 @@ fn graphics_prunes_unused_native_low_precision_and_retains_when_used() {
     const SFI0_VS_UAV: u64 = 0x4;
     const FLAG_VS_UAV: u64 = 1 << 16;
 
-    let build = |stage: Stage, emit_i16_store: bool| -> Vec<u8> {
+    let build = |stage: Stage, req_native16: bool, emit_i16_store: bool| -> Vec<u8> {
         let (mut s, mut io) = (Shader::new(stage, (6, 6)), GraphicsIo::new(stage));
-        s.require(Feature::NativeLowPrecision);
+        if req_native16 {
+            s.require(Feature::NativeLowPrecision);
+        }
         let u0 = s.raw_uav(0, 0);
         let z = s.m.i32c(0);
         if emit_i16_store {
@@ -1461,10 +1465,18 @@ fn graphics_prunes_unused_native_low_precision_and_retains_when_used() {
 
     for stage in [Stage::Vertex, Stage::Pixel, Stage::Mesh] {
         let (vs_sfi, vs_flag) = if stage == Stage::Vertex { (SFI0_VS_UAV, FLAG_VS_UAV) } else { (0, 0) };
-        let unused = build(stage, false);
-        assert_flags(&unused, vs_sfi, FLAG_RAW_UAV | vs_flag, &format!("{stage:?}_unused_native16"));
+        let plain = build(stage, false, false);
+        assert_flags(&plain, vs_sfi, FLAG_RAW_UAV | vs_flag, &format!("{stage:?}_plain_no_native16"));
 
-        let used = build(stage, true);
+        let used = build(stage, false, true);
         assert_flags(&used, vs_sfi | SFI0_NATIVE16, FLAG_RAW_UAV | vs_flag | FLAG_NATIVE16, &format!("{stage:?}_used_native16"));
+
+        // Explicitly requested `Feature::NativeLowPrecision` is not silently pruned in graphics.rs.
+        let req_only = build(stage, true, false);
+        assert_eq!(
+            u64::from_le_bytes(part(&req_only, b"SFI0").unwrap().try_into().unwrap()),
+            vs_sfi | SFI0_NATIVE16,
+            "{stage:?}_requested_native16: SFI0"
+        );
     }
 }

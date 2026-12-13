@@ -468,10 +468,10 @@ mod tests {
         assert_eq!(&on1[..2], &ref1[..2], "cross-half LDS WAW must match non-split");
 
         // 2. Cross-half global store -> S_WAITCNT_VSCNT null, 0 -> global load (NO s_barrier!):
-        //    - Under UCL_X64_LDS_MASK_DEMAND=1 alone (`UCL_X64_GLOBAL_WAITCNT_ORDER=0`), must NOT
-        //      inject `barrier(UAV_FENCE_GLOBAL)` on `S_WAITCNT_VSCNT`.
-        //    - Under UCL_X64_GLOBAL_WAITCNT_ORDER=1, emits `barrier(UAV_FENCE_GLOBAL)` + meet and
-        //      deterministically orders half 1's store before half 0's load.
+        //    - Under UCL_X64_LDS_MASK_DEMAND=1 alone (coupled default), emits `barrier(UAV_FENCE_GLOBAL)`
+        //      + meet and deterministically orders half 1's store before half 0's load.
+        //    - Under explicit `UCL_X64_GLOBAL_WAITCNT_ORDER=0`, omits `UAV_FENCE_GLOBAL`.
+        //    - Under explicit `UCL_X64_GLOBAL_WAITCNT_ORDER=1`, emits `UAV_FENCE_GLOBAL` + meet.
         let global_order_code = [
             // Half 1 (lane 32) stores 55 to mem[0]
             cmp(2, 160),
@@ -496,6 +496,21 @@ mod tests {
         {
             let cs = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
             let o_split = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+            if std::env::var_os("UCL_X64_GLOBAL_WAITCNT_ORDER").is_none() {
+                let k_lds_default = {
+                    let _g = emit::set_x64_lds_mask_demand_for_test(true);
+                    kernel::translate_compute(&global_order_code, o_split, &cs).unwrap()
+                };
+                super::super::validate::validate(&k_lds_default.dxil).expect("lds-default DXIL valid");
+                if let Ok(dis) = super::super::validate::disassemble(&k_lds_default.dxil) {
+                    assert!(
+                        dis.contains("call void @dx.op.barrier(i32 80, i32 2)"),
+                        "UCL_X64_LDS_MASK_DEMAND=1 default must emit UAV_FENCE_GLOBAL:\n{dis}"
+                    );
+                }
+                let out_def = runner::dispatch(&k_lds_default.dxil, [1; 3], &[0; KERNEL_SGPRS], &[0; 4]).unwrap();
+                assert_eq!(&out_def[..2], &[55, 55], "cross-half global store->waitcnt->load must pass under coupled default");
+            }
             let k_lds_only = {
                 let _g = emit::set_x64_lds_mask_demand_for_test(true);
                 let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
@@ -505,7 +520,7 @@ mod tests {
             if let Ok(dis) = super::super::validate::disassemble(&k_lds_only.dxil) {
                 assert!(
                     !dis.contains("call void @dx.op.barrier(i32 80, i32 2)"),
-                    "UCL_X64_LDS_MASK_DEMAND=1 alone must not emit UAV_FENCE_GLOBAL:\n{dis}"
+                    "explicit UCL_X64_GLOBAL_WAITCNT_ORDER=0 must not emit UAV_FENCE_GLOBAL:\n{dis}"
                 );
             }
         }

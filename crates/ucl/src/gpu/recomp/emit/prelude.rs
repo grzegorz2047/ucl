@@ -777,8 +777,9 @@ pub(crate) fn x64_lds_mask_demand_test_override() -> Option<bool> {
 /// shaders (keeping 1-word exchange slots) with precise `ENC_SOPK`/`DS_*` liveness and LDS WAW
 /// ordering. Opt-in (`UCL_X64_LDS_MASK_DEMAND=1`).
 ///
-/// Decoupled from `UCL_X64_GLOBAL_WAITCNT_ORDER=1` so enabling demand-only mask elimination does
-/// not inject `UAV_FENCE_GLOBAL + spin_exchange` at every `s_waitcnt*` across global-memory shaders.
+/// Unless `UCL_X64_GLOBAL_WAITCNT_ORDER` is explicitly overridden (`=0` or `=1`), enabling
+/// `UCL_X64_LDS_MASK_DEMAND=1` also enables cross-half global `s_waitcnt*` ordering so removing
+/// incidental mask-exchange meets on LDS shaders cannot break `store -> s_waitcnt -> load`.
 pub(crate) fn x64_lds_mask_demand_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_X64_LDS_MASK_DEMAND.with(|c| c.get()) {
@@ -810,16 +811,27 @@ pub(crate) fn x64_global_waitcnt_order_test_override() -> Option<bool> {
     TEST_X64_GLOBAL_WAITCNT_ORDER.with(|c| c.get())
 }
 
+/// Resolve `UCL_X64_GLOBAL_WAITCNT_ORDER` given the effective `UCL_X64_LDS_MASK_DEMAND` state:
+/// explicit `"1"` enables, any other explicit value (e.g. `"0"`) disables, and unset defaults
+/// to `lds_mask_demand`.
+pub(crate) fn parse_x64_global_waitcnt_order(raw: Option<&str>, lds_mask_demand: bool) -> bool {
+    match raw {
+        Some(v) => v.trim() == "1",
+        None => lds_mask_demand,
+    }
+}
+
 /// Whether split-wave64 direct compute/mesh DXIL tracks global stores/atomics in `VAR_XLW` and
 /// emits `barrier(UAV_FENCE_GLOBAL) + meet_only()` on zero-count `s_waitcnt*` instructions for
-/// cross-half `store -> s_waitcnt -> load` ordering. Opt-in (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`,
-/// default off).
+/// cross-half `store -> s_waitcnt -> load` ordering. Defaults to `x64_lds_mask_demand_wanted()`
+/// when `UCL_X64_GLOBAL_WAITCNT_ORDER` is unset; explicit `=0` or `=1` overrides.
 pub(crate) fn x64_global_waitcnt_order_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_X64_GLOBAL_WAITCNT_ORDER.with(|c| c.get()) {
         return v;
     }
-    std::env::var("UCL_X64_GLOBAL_WAITCNT_ORDER").is_ok_and(|v| v.trim() == "1")
+    let raw = std::env::var("UCL_X64_GLOBAL_WAITCNT_ORDER").ok();
+    parse_x64_global_waitcnt_order(raw.as_deref(), x64_lds_mask_demand_wanted())
 }
 
 #[cfg(test)]
