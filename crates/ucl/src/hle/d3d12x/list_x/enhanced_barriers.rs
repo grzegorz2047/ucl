@@ -10,9 +10,10 @@
 //! - `D3D12_BUFFER_BARRIER` is used ONLY for UCL-private buffers created in
 //!   `D3D12_RESOURCE_STATE_COMMON` that NEVER pass through legacy `ResourceBarrier`.
 //!
-//! Controlled by `UCL_ENHANCED_BARRIERS`: enabled by default whenever the primary device reports
-//! `agility_features::enhanced_barriers_supported() == true`; set `UCL_ENHANCED_BARRIERS=0` (or
-//! `false`/`off`) to opt out cleanly for A/B testing.
+//! Controlled by `UCL_ENHANCED_BARRIERS`: disabled by default (opt-in via `1`/`true`/`on`)
+//! because live RTX 3060 + Agility SDK `1.621.0` testing showed `D3D12_BUFFER_BARRIER` silently
+//! missing compute-UAV writebacks / two-pass mesh `records` sync with zero Debug Layer errors;
+//! legacy `ResourceBarrier` is both faster and 100% artifact-free by default.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -48,9 +49,12 @@ pub(super) enum NativeBarrierCache {
     Tearoff,
 }
 
-/// Parse `UCL_ENHANCED_BARRIERS` (default ON; `"0"`, `"false"`, or `"off"` disables).
+/// Parse `UCL_ENHANCED_BARRIERS` (default OFF; `"1"`, `"true"`, or `"on"` enables).
 pub(crate) fn parse_env_enhanced_barriers(raw: Option<&str>) -> bool {
-    super::super::agility_features::parse_env_default_on(raw)
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on")
+    )
 }
 
 /// Whether `UCL_ENHANCED_BARRIERS` allows Enhanced Barriers (independent of device capability).
@@ -58,9 +62,9 @@ pub(crate) fn env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_env_enhanced_barriers(std::env::var("UCL_ENHANCED_BARRIERS").ok().as_deref());
-        if !on {
+        if on {
             crate::xlog_info!(
-                "D3D12.X: UCL_ENHANCED_BARRIERS=0 – keeping legacy ResourceBarrier for global/buffer barriers"
+                "D3D12.X: UCL_ENHANCED_BARRIERS=1 – enabling opt-in Enhanced Barriers for global/buffer barriers"
             );
         }
         on
@@ -566,69 +570,75 @@ pub(crate) unsafe fn is_readable_verified_uav_buffer_raw(raw: usize) -> bool {
         .is_some_and(|flags| (flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0)
 }
 
-/// Exact `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` after Pass 1
-/// (compute shader UAV write) and before Pass 2 (mesh/vertex passthrough UAV read).
+/// Conservative `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` after Pass 1
+/// (compute shader UAV write) and before Pass 2 (`ms_6_6` / passthrough shading read).
+/// Uses `ALL_SHADING` and `UNORDERED_ACCESS | SHADER_RESOURCE` on `DIRECT` so Mesh/Vertex/
+/// Geometry/Pixel stages and UAV/SRV caches are all covered when opt-in `UCL_ENHANCED_BARRIERS=1`.
 #[inline]
 pub(crate) const fn two_pass_records_compute_to_mesh(direct: bool) -> BufferBarrierParams {
+    const ACCESS_AFTER: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+    );
     if direct {
         (
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            D3D12_BARRIER_SYNC_ALL_SHADING,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            ACCESS_AFTER,
         )
     } else {
         (
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            ACCESS_AFTER,
         )
     }
 }
 
-/// Exact `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` after Pass 2
-/// (mesh/vertex passthrough UAV read) and before the next Pass 1 (compute shader UAV overwrite).
+/// Conservative `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` after Pass 2
+/// (`ms_6_6` / passthrough shading read) and before the next Pass 1 (compute shader UAV overwrite).
 #[inline]
 pub(crate) const fn two_pass_records_mesh_to_compute(direct: bool) -> BufferBarrierParams {
+    const ACCESS_BEFORE: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+    );
     if direct {
         (
-            D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            D3D12_BARRIER_SYNC_ALL_SHADING,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            ACCESS_BEFORE,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         )
     } else {
         (
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            ACCESS_BEFORE,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         )
     }
 }
 
-/// Exact `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` in `Records::Halves`
-/// when a single barrier simultaneously retires the just-finished Pass 1 compute pass (on one half)
+/// Conservative `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` in
+/// `Records::Halves` when a single barrier simultaneously retires Pass 1 compute (on one half)
 /// AND an earlier still-open Pass 2 mesh pass (on the other half).
 #[inline]
 pub(crate) const fn two_pass_records_halves_barrier(direct: bool) -> BufferBarrierParams {
+    const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+    );
     if direct {
         const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_VERTEX_SHADING.0,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0,
         );
-        (
-            SYNC,
-            SYNC,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        )
+        (SYNC, SYNC, ACCESS, ACCESS)
     } else {
         (
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            ACCESS,
+            ACCESS,
         )
     }
 }

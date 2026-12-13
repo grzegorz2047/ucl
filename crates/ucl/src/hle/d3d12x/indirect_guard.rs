@@ -632,9 +632,9 @@ unsafe fn emit_guard_pre_barrier(
     if let Some((win_res, extra_args)) = scoped {
         let win_raw = win_res.as_raw() as usize;
         let same_unaliased_res = extra_args.is_none() && win_raw == args_raw;
+        let no_pending_direct_write =
+            !super::list_x::has_pending_direct_console_buf_write_to(list, args_raw);
         if super::list_x::enhanced_barriers::enabled() && !super::dred::dred_ei() {
-            let no_pending_direct_write =
-                !super::list_x::has_pending_direct_console_buf_write_to(list, args_raw);
             if same_unaliased_res
                 && no_pending_direct_write
                 && real::console_buffer(win_raw).is_none()
@@ -656,12 +656,12 @@ unsafe fn emit_guard_pre_barrier(
             }
         }
         // Legacy fallback when Enhanced Barriers are disabled, `UCL_DRED_EI=1`, or unsupported:
-        // ONLY emit scoped legacy `UAV(Some(win_res))` when `win_raw == args_raw && extra_args.is_none()`.
-        // Whenever `win_raw != args_raw` (distinct console buffer aliasing `win_res`) or
-        // `extra_args.is_some()`, fail closed to legacy global `UAV(None)` so prior `COPY_DEST`
-        // (`CopyBufferRegion`/`CopyResource`/`ResolveQueryData`) or non-UAV writes to `args`
-        // are ordered before the guard compute shader reads `win_res`.
-        if same_unaliased_res {
+        // ONLY emit scoped legacy `UAV(Some(win_res))` when `win_raw == args_raw`,
+        // `extra_args.is_none()`, AND there is no pending direct console-buffer write (such as
+        // `CopyBufferRegion`/`CopyResource`/`ResolveQueryData` or bundle/overflow marker) on `list`.
+        // Otherwise fail closed to legacy global `UAV(None)` so prior non-UAV writes are ordered
+        // before the guard compute shader reads `win_res`.
+        if same_unaliased_res && no_pending_direct_write {
             super::barrier_stats::note_uav_scoped_two_pass();
             super::barrier_stats::note_uav_null_elided_scoped(1);
             super::barrier_stats::note_pc_barrier_batch(0, 0);
@@ -1335,6 +1335,23 @@ mod tests_hotpath {
                     vec![win_raw],
                     "legacy fallback with args_raw == win_raw && extra_args.is_none() keeps scoped UAV(win_buf)"
                 );
+
+                // Legacy fallback MUST fail closed to global UAV(NULL) whenever a pending direct
+                // console-buffer write (or bundle/overflow marker) exists on `list_raw`.
+                super::super::list_x::note_pending_direct_console_buf_write(list_raw, other_raw);
+                emit_guard_pre_barrier(
+                    list_raw,
+                    l,
+                    win_raw,
+                    Some((win_buf.clone(), None)),
+                );
+                assert!(recorded.lock().unwrap().is_empty());
+                assert_eq!(
+                    std::mem::take(&mut *fake_list.legacy_barriers.lock().unwrap()),
+                    vec![0usize],
+                    "legacy fallback with pending direct console-buffer write must fail closed to global UAV(NULL)"
+                );
+                super::super::list_x::clear_pending_direct_console_buf_write(list_raw);
             }
 
             real::set_test_console_buffer(args_raw, None);

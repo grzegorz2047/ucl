@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[test]
-fn env_gate_defaults_on_and_opt_out_disables_emission() {
-    assert!(parse_env_enhanced_barriers(None));
-    assert!(parse_env_enhanced_barriers(Some("")));
+fn env_gate_defaults_off_and_opt_in_enables_emission() {
+    assert!(!parse_env_enhanced_barriers(None));
+    assert!(!parse_env_enhanced_barriers(Some("")));
     assert!(parse_env_enhanced_barriers(Some("1")));
     assert!(parse_env_enhanced_barriers(Some("true")));
     assert!(parse_env_enhanced_barriers(Some("ON")));
@@ -269,15 +269,20 @@ fn global_barrier_presets_cover_required_sync_and_access_scopes() {
     assert_eq!(pre.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
     assert_eq!(pre.SyncAfter.0 as u32 & SYNC_DIRECT_ONLY, 0);
 
-    // 5. Scoped two-pass buffer barrier presets: exact stage scopes and fail-closed on COPY_*.
+    // 5. Scoped two-pass buffer barrier presets: conservative ALL_SHADING + UAV|SRV scopes on
+    //    DIRECT and fail-closed on COPY_*.
     let c2m = two_pass_records_compute_to_mesh(true);
     assert_eq!(c2m.0, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-    assert_eq!(c2m.1, D3D12_BARRIER_SYNC_VERTEX_SHADING);
+    assert_eq!(c2m.1, D3D12_BARRIER_SYNC_ALL_SHADING);
+    assert_eq!(
+        c2m.3.0 & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0),
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+    );
     let m2c = two_pass_records_mesh_to_compute(true);
-    assert_eq!(m2c.0, D3D12_BARRIER_SYNC_VERTEX_SHADING);
+    assert_eq!(m2c.0, D3D12_BARRIER_SYNC_ALL_SHADING);
     assert_eq!(m2c.1, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let halves = two_pass_records_halves_barrier(true);
-    let both = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_VERTEX_SHADING.0;
+    let both = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0;
     assert_eq!(halves.0.0 & both, both);
     assert_eq!(halves.1.0 & both, both);
     // Compute queue strips direct-only VERTEX_SHADING cleanly.
