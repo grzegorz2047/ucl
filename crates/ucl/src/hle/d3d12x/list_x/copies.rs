@@ -160,6 +160,7 @@ pub(in crate::hle::d3d12x) fn clear_pending_direct_console_buf_write(list: *mut 
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub(in crate::hle::d3d12x) fn has_pending_direct_console_buf_write(list: *mut c_void) -> bool {
     if PENDING_DIRECT_BUF_WRITE_COUNT.load(Ordering::Relaxed) == 0 {
