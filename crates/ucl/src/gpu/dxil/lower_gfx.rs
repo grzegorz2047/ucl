@@ -39,9 +39,7 @@ pub struct GfxCtx {
     pub viewport: Option<GfxOut>,
     /// VS: starting `exp posN` target (`13`/`14`) for clip/cull vectors (`pos_clip_base`)
     pub pos_clip_base: Option<u64>,
-    /// PS: SV_Position input signature (for quad lane queries in `sample_cmp_grad`),
-    /// the inputs `a<k>` (`ranked(inputs, false)`), SV_Target<i> by index, depth, coverage
-    pub ps_pos: Option<Sig>,
+    /// PS: the inputs `a<k>` (`ranked(inputs, false)`), SV_Target<i> by index, depth, coverage
     pub ps_in: Vec<(Sig, u32)>,
     pub targets: BTreeMap<u32, (GfxOut, u32)>,
     /// PS: mapping from RDNA2 `exp mrt<k>` target index to declared OSG1 `SV_Target<j>` index
@@ -184,7 +182,6 @@ impl Lw {
             layer,
             viewport,
             pos_clip_base,
-            ps_pos: None,
             ps_in: Vec::new(),
             targets: BTreeMap::new(),
             ps_mrt_map: [None; 8],
@@ -350,7 +347,6 @@ impl Lw {
             layer: None,
             viewport: None,
             pos_clip_base: None,
-            ps_pos: Some(pos),
             ps_in,
             targets,
             ps_mrt_map,

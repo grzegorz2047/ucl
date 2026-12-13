@@ -44,6 +44,7 @@ pub(crate) struct ComputePolicyKey {
     pub native_16bit_store: bool,
     pub uniform_mem_handles: bool,
     pub x64_lds_mask_demand: bool,
+    pub x64_global_waitcnt_order: bool,
     pub x64_pure_lane_w32: bool,
     pub direct_compact: Option<bool>,
     pub direct_compact_nest: Option<String>,
@@ -177,6 +178,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         native_16bit_store: crate::gpu::recomp::emit::native_16bit_store_wanted(),
         uniform_mem_handles: crate::gpu::recomp::emit::uniform_mem_handles_wanted(),
         x64_lds_mask_demand: crate::gpu::recomp::emit::x64_lds_mask_demand_wanted(),
+        x64_global_waitcnt_order: crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted(),
         x64_pure_lane_w32: crate::gpu::recomp::emit::x64_pure_lane_w32_wanted(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
@@ -996,7 +998,7 @@ mod translated {
             shader_uses_native_16bit,
         );
         if out != 0
-            && matches!(stage, Stage::Compute | Stage::Mesh | Stage::Vertex | Stage::Pixel)
+            && matches!(stage, Stage::Compute | Stage::Mesh)
             && direct_backend
             && uniform_mem_handles
         {
@@ -1061,6 +1063,23 @@ mod translated {
         out
     }
 
+    pub(super) fn salt_x64_global_waitcnt_order(
+        ident: u64,
+        stage: Stage,
+        direct_backend: bool,
+        x64_global_waitcnt_order: bool,
+    ) -> u64 {
+        if ident != 0
+            && matches!(stage, Stage::Compute | Stage::Mesh)
+            && direct_backend
+            && x64_global_waitcnt_order
+        {
+            identity_for(&ident.to_string(), "ucl-x64-global-waitcnt-order-1")
+        } else {
+            ident
+        }
+    }
+
     /// Per-shader cache identity: keeps the base `ident` (preserving warm translated DXIL and
     /// driver PSO caches) unless a selective opt-in translator switch affects this shader.
     pub(super) fn effective_identity(ident: u64, blob: &[u8], stage: Stage) -> u64 {
@@ -1094,6 +1113,7 @@ mod translated {
             });
         let uniform = crate::gpu::recomp::emit::uniform_mem_handles_wanted();
         let lds_mask = crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
+        let global_waitcnt = crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted();
         let pure_lane = ident != 0
             && stage == Stage::Compute
             && direct
@@ -1104,7 +1124,7 @@ mod translated {
             && crate::gpu::recomp::emit::coherent_images_mode()
                 == crate::gpu::recomp::emit::CoherentImagesMode::Sync
             && super::blob_needs_selective_coherent_images(blob, stage);
-        effective_identity_with_coherent_sync(
+        let out = effective_identity_with_coherent_sync(
             ident,
             stage,
             direct,
@@ -1114,7 +1134,8 @@ mod translated {
             lds_mask,
             pure_lane,
             coherent_sync,
-        )
+        );
+        salt_x64_global_waitcnt_order(out, stage, direct, global_waitcnt)
     }
 
     pub(super) fn cached_rerouted_for(

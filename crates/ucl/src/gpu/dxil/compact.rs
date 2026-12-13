@@ -14,7 +14,7 @@ fn is_pure_nop(name: &str, coherent_images: bool) -> bool {
         return false;
     }
     if matches!(name, "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_VMCNT")
-        && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted()
+        && crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted()
     {
         return false;
     }

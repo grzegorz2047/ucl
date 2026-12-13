@@ -106,17 +106,16 @@ fn mimg_quad(d: &Decoded) -> bool {
     let Some(rest) = name.strip_prefix("IMAGE_SAMPLE") else {
         return false;
     };
-    let (mut has_c, mut has_grad, mut has_l, mut has_lz) = (false, false, false, false);
+    let (mut has_c, mut has_grad, mut has_lod) = (false, false, false);
     for tok in rest.split('_') {
         match tok {
             "C" => has_c = true,
             "D" | "CD" => has_grad = true,
-            "L" => has_l = true,
-            "LZ" => has_lz = true,
+            "L" | "LZ" => has_lod = true,
             _ => {}
         }
     }
-    (!has_l && !has_lz && !has_grad) || (has_c && (has_grad || has_l))
+    (!has_lod && !has_grad) || (has_c && has_grad)
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]

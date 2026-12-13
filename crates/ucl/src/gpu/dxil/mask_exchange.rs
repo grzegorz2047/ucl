@@ -390,15 +390,17 @@ mod tests {
             Err(e) => return runner::skip_test(&e),
         }
 
-        let run_both = |code: &[u8], threads: u32, init: &[u32]| -> (Vec<u32>, Vec<u32>, Vec<u8>, Vec<u8>) {
+        let run_both = |code: &[u8], threads: u32, init: &[u32], global_order_on: bool| -> (Vec<u32>, Vec<u32>, Vec<u8>, Vec<u8>) {
             let cs = CsInterface { threads: [threads, 1, 1], tid_components: 1, ..Default::default() };
             let o_split = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
             let k_off = {
                 let _g = emit::set_x64_lds_mask_demand_for_test(false);
+                let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
                 kernel::translate_compute(code, o_split, &cs).unwrap()
             };
             let k_on = {
                 let _g = emit::set_x64_lds_mask_demand_for_test(true);
+                let _gw = emit::set_x64_global_waitcnt_order_for_test(global_order_on);
                 kernel::translate_compute(code, o_split, &cs).unwrap()
             };
             super::super::validate::validate(&k_off.dxil).expect("off DXIL valid");
@@ -461,11 +463,15 @@ mod tests {
             ins("S_ENDPGM", "ENC_SOPP", &[]),
         ].concat();
         // Run with 128 threads (2 console waves -> Partner::Spin) so halves run asynchronously.
-        let (ref1, on1, _, _) = run_both(&lds_waw_code, 128, &[0; 4]);
+        let (ref1, on1, _, _) = run_both(&lds_waw_code, 128, &[0; 4], false);
         assert_eq!(&ref1[..2], &[22, 44]);
         assert_eq!(&on1[..2], &ref1[..2], "cross-half LDS WAW must match non-split");
 
-        // 2. Cross-half global store -> S_WAITCNT_VSCNT null, 0 -> global load (NO s_barrier!).
+        // 2. Cross-half global store -> S_WAITCNT_VSCNT null, 0 -> global load (NO s_barrier!):
+        //    - Under UCL_X64_LDS_MASK_DEMAND=1 alone (`UCL_X64_GLOBAL_WAITCNT_ORDER=0`), must NOT
+        //      inject `barrier(UAV_FENCE_GLOBAL)` on `S_WAITCNT_VSCNT`.
+        //    - Under UCL_X64_GLOBAL_WAITCNT_ORDER=1, emits `barrier(UAV_FENCE_GLOBAL)` + meet and
+        //      deterministically orders half 1's store before half 0's load.
         let global_order_code = [
             // Half 1 (lane 32) stores 55 to mem[0]
             cmp(2, 160),
@@ -487,9 +493,30 @@ mod tests {
             mov64(126, 4),
             ins("S_ENDPGM", "ENC_SOPP", &[]),
         ].concat();
-        let (ref2, on2, _, _) = run_both(&global_order_code, 128, &[0; 4]);
-        assert_eq!(&ref2[..2], &[55, 55]);
-        assert_eq!(&on2[..2], &ref2[..2], "cross-half global store->waitcnt->load must match non-split");
+        {
+            let cs = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
+            let o_split = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+            let k_lds_only = {
+                let _g = emit::set_x64_lds_mask_demand_for_test(true);
+                let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
+                kernel::translate_compute(&global_order_code, o_split, &cs).unwrap()
+            };
+            super::super::validate::validate(&k_lds_only.dxil).expect("lds-only DXIL valid");
+            if let Ok(dis) = super::super::validate::disassemble(&k_lds_only.dxil) {
+                assert!(
+                    !dis.contains("call void @dx.op.barrier(i32 80, i32 2)"),
+                    "UCL_X64_LDS_MASK_DEMAND=1 alone must not emit UAV_FENCE_GLOBAL:\n{dis}"
+                );
+            }
+        }
+        let (_, on2, _, dxil_gw_on) = run_both(&global_order_code, 128, &[0; 4], true);
+        assert_eq!(&on2[..2], &[55, 55], "cross-half global store->waitcnt->load must pass under UCL_X64_GLOBAL_WAITCNT_ORDER=1");
+        if let Ok(dis_gw) = super::super::validate::disassemble(&dxil_gw_on) {
+            assert!(
+                dis_gw.contains("call void @dx.op.barrier(i32 80, i32 2)"),
+                "UCL_X64_GLOBAL_WAITCNT_ORDER=1 must emit UAV_FENCE_GLOBAL on S_WAITCNT_VSCNT:\n{dis_gw}"
+            );
+        }
 
         // 3. Masked EXEC chain with LDS + S_WAITCNT_VSCNT: bit-exact AND fewer spin exchanges!
         // (`x64_masks::by_pc` keeps EXEC whole-live across `S_AND_SAVEEXEC_B64`; only
@@ -521,7 +548,7 @@ mod tests {
             ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 5), ("SADDR", 125)]),
             ins("S_ENDPGM", "ENC_SOPP", &[]),
         ].concat();
-        let (ref3, on3, dxil_off, dxil_on) = run_both(&vcmp_chain_code, 128, &vec![0; 128]);
+        let (ref3, on3, dxil_off, dxil_on) = run_both(&vcmp_chain_code, 128, &vec![0; 128], false);
         assert_eq!(on3, ref3, "LDS + S_WAITCNT_VSCNT + masked EXEC chain must match non-split");
         assert_eq!(on3[0], 3);
         assert_eq!(on3[2], 4);

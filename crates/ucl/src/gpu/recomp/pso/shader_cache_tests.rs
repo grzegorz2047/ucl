@@ -1081,11 +1081,12 @@ fn uniform_mem_handles_salts_only_direct_compute_shaders() {
     assert_ne!(both, n_only);
     assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Compute, true, false, false, false), base_id);
     assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Compute, false, false, false, true), base_id);
-    for stage in [Stage::Mesh, Stage::Vertex, Stage::Pixel] {
-        assert_eq!(translated::effective_identity_with_flags(base_id, stage, true, false, false, true), u_only);
+    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Mesh, true, false, false, true), u_only);
+    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Mesh, false, false, false, true), base_id);
+    for stage in [Stage::Vertex, Stage::Pixel, Stage::Geometry] {
+        assert_eq!(translated::effective_identity_with_flags(base_id, stage, true, false, false, true), base_id);
         assert_eq!(translated::effective_identity_with_flags(base_id, stage, false, false, false, true), base_id);
     }
-    assert_eq!(translated::effective_identity_with_flags(base_id, Stage::Geometry, true, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_flags(0, Stage::Compute, true, false, false, true), 0);
 }
 
@@ -1104,6 +1105,26 @@ fn x64_lds_mask_demand_salts_only_direct_compute_and_mesh_shaders() {
     assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Pixel, true, false, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_all_flags(base_id, Stage::Geometry, true, false, false, false, true), base_id);
     assert_eq!(translated::effective_identity_with_all_flags(0, Stage::Compute, true, false, false, false, true), 0);
+}
+
+#[test]
+fn x64_global_waitcnt_order_salts_only_direct_compute_and_mesh_shaders() {
+    let base_id = translated::identity_from_source("test-global-waitcnt-order-id");
+    for stage in [Stage::Compute, Stage::Mesh] {
+        let gw_only = translated::salt_x64_global_waitcnt_order(base_id, stage, true, true);
+        let lds_only = translated::effective_identity_with_all_flags(base_id, stage, true, false, false, false, true);
+        let both = translated::salt_x64_global_waitcnt_order(lds_only, stage, true, true);
+        assert_ne!(gw_only, base_id, "{stage:?} must salt UCL_X64_GLOBAL_WAITCNT_ORDER");
+        assert_ne!(gw_only, lds_only, "UCL_X64_GLOBAL_WAITCNT_ORDER must be distinct from UCL_X64_LDS_MASK_DEMAND");
+        assert_ne!(both, lds_only, "{stage:?} must combine UCL_X64_LDS_MASK_DEMAND + UCL_X64_GLOBAL_WAITCNT_ORDER");
+        assert_eq!(translated::salt_x64_global_waitcnt_order(base_id, stage, true, false), base_id);
+        assert_eq!(translated::salt_x64_global_waitcnt_order(base_id, stage, false, true), base_id);
+    }
+    for stage in [Stage::Vertex, Stage::Pixel, Stage::Geometry] {
+        assert_eq!(translated::salt_x64_global_waitcnt_order(base_id, stage, true, true), base_id);
+        assert_eq!(translated::salt_x64_global_waitcnt_order(base_id, stage, false, true), base_id);
+    }
+    assert_eq!(translated::salt_x64_global_waitcnt_order(0, Stage::Compute, true, true), 0);
 }
 
 #[test]
@@ -1360,6 +1381,7 @@ fn coherent_images_sync_salts_only_selected_non_graphics_shaders() {
         let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
         let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
         let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _gw = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(false);
         let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
 
         assert!(!compute_policy_key_for_shader(&ro_blob).coherent_images);
@@ -1416,6 +1438,7 @@ fn rerouted_compute_under_hlsl_backend_salts_direct_switches() {
         let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
         let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
         let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _gw = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(false);
         let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
         let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
         let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);
@@ -1425,6 +1448,7 @@ fn rerouted_compute_under_hlsl_backend_salts_direct_switches() {
         let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(false);
         let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(true);
         let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _gw = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(false);
         let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
         let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
         let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);
@@ -1434,6 +1458,7 @@ fn rerouted_compute_under_hlsl_backend_salts_direct_switches() {
         let _n16 = crate::gpu::recomp::emit::set_native_16bit_store_for_test(true);
         let _uni = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
         let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
+        let _gw = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(false);
         let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
         let h = translated::effective_identity_for(base_hlsl, &blob, Stage::Compute, false);
         let d = translated::effective_identity_for(base_direct, &blob, Stage::Compute, true);

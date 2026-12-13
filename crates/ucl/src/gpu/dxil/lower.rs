@@ -337,14 +337,14 @@ pub struct Lw {
     /// `UCL_NATIVE_16BIT_STORE=1` (and host `Native16BitShaderOpsSupported`): emit SM 6.2
     /// `rawBufferStore.i16` for 2-byte-aligned 16-bit stores instead of atomic RMW pairs.
     pub native_16bit_store: bool,
-    /// `UCL_UNIFORM_MEM_HANDLES=1` (compute/mesh/vertex/pixel entries): mark provably
+    /// `UCL_UNIFORM_MEM_HANDLES=1` (compute/mesh/kernel entries): mark provably
     /// wave-uniform heap memory-window and image/sampler handles as uniform (`nonuniform = false`),
     /// and share one block-local handle across `st_part`'s AND+OR pair.
     pub uniform_mem_handles: bool,
-    /// Graphics shader may hold wave-divergent SGPR values (Pixel shader with
-    /// `V_READFIRSTLANE_B32`/`V_READLANE_B32` or `ps_masks` `Form::Local`).
+    /// Shader may hold wave-divergent SGPR values (`V_READFIRSTLANE_B32`/`V_READLANE_B32`
+    /// on any stage, or Pixel shader with non-empty `ps_masks`).
     pub gfx_sgpr_divergent: bool,
-    /// Pixel shader uses `ps_masks` `Form::Local` (quad-local EXEC masks); disables
+    /// Pixel shader has non-empty `ps_masks` (per-lane `ballot_ps_local` masks); disables
     /// post-`optimize()` heap-handle uniformity refinement.
     pub has_ps_local_masks: bool,
     /// `Entry::Kernel` test-harness entry (`u0` holds per-lane VGPRs alongside SGPRs);
@@ -487,7 +487,7 @@ pub struct Lw {
     /// split form opt-in (`UCL_X64_LDS_MASK_DEMAND=1`): include LDS WAW ordering in `lds_in_order`
     /// so demand-only mask elimination cannot reorder cross-half `ds_write -> ds_write`.
     pub x64_lds_mask_demand: bool,
-    /// split form opt-in (`UCL_X64_LDS_MASK_DEMAND=1`): track global/buffer/image stores in
+    /// split form opt-in (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`): track global/buffer/image stores in
     /// `VAR_XLW` and synchronize halves on zero-count `s_waitcnt` when the shader also loads
     /// global memory.
     pub track_global_order: bool,
@@ -503,7 +503,7 @@ impl Lw {
     /// - no Wave32-in-Wave64 graphics half emulation (`gfx_half.is_none()`, where two
     ///   independent console waves share one hardware wave64),
     /// - no lane-to-SGPR reads (`V_READFIRSTLANE_B32`/`V_READLANE_B32`) on any stage or
-    ///   Pixel `ps_masks` `Form::Local` divergence (`!gfx_sgpr_divergent`).
+    ///   Pixel `ps_masks` divergence (`!gfx_sgpr_divergent`).
     pub(super) fn sgprs_uniform(&self) -> bool {
         self.waterfall_seeds.is_empty() && !self.gfx_sgpr_divergent && self.gfx_half.is_none()
     }
@@ -1189,7 +1189,9 @@ impl Lw {
             let w = self.s.wave_ballot(c)[0];
             let z = self.c(0);
             let u = self.upper;
-            (self.sel(u, z, w), self.sel(u, w, z))
+            let (lo, hi) = (self.sel(u, z, w), self.sel(u, w, z));
+            self.note_own_bit(lo, hi, c);
+            (lo, hi)
         } else {
             self.ballot(c)
         };

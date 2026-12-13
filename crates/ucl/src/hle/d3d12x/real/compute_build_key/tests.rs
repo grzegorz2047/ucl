@@ -13,6 +13,7 @@ fn policy() -> ComputePolicyKey {
         structured: true,
         precise_x64_masks: true,
         x64_lds_mask_demand: false,
+        x64_global_waitcnt_order: false,
         x64_pure_lane_w32: false,
         wave64_spin: true,
         safe_barrier: true,
@@ -62,6 +63,8 @@ fn every_compute_build_input_splits_the_key() {
     mutate_policy(|p| p.structured = false);
     mutate_policy(|p| p.precise_x64_masks = false);
     mutate_policy(|p| p.x64_lds_mask_demand = true);
+    mutate_policy(|p| p.x64_global_waitcnt_order = true);
+    mutate_policy(|p| p.x64_pure_lane_w32 = true);
     mutate_policy(|p| p.wave64_spin = false);
     mutate_policy(|p| p.safe_barrier = false);
     mutate_policy(|p| p.per_access_coherent = true);

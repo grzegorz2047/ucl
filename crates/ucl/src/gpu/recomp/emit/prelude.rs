@@ -664,6 +664,7 @@ std::thread_local! {
     static TEST_NATIVE_16BIT_STORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_UNIFORM_MEM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_LDS_MASK_DEMAND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_X64_GLOBAL_WAITCNT_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_PURE_LANE_W32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -772,15 +773,53 @@ pub(crate) fn x64_lds_mask_demand_test_override() -> Option<bool> {
     TEST_X64_LDS_MASK_DEMAND.with(|c| c.get())
 }
 
-/// Whether split-wave64 direct compute DXIL enables demand-only `mask_exchange` on LDS shaders
-/// (keeping 1-word exchange slots) with precise `ENC_SOPK`/`DS_*` liveness, LDS WAW ordering,
-/// and cross-half global `store -> s_waitcnt -> load` ordering. Opt-in (`UCL_X64_LDS_MASK_DEMAND=1`).
+/// Whether split-wave64 direct compute/mesh DXIL enables demand-only `mask_exchange` on LDS
+/// shaders (keeping 1-word exchange slots) with precise `ENC_SOPK`/`DS_*` liveness and LDS WAW
+/// ordering. Opt-in (`UCL_X64_LDS_MASK_DEMAND=1`).
+///
+/// Decoupled from `UCL_X64_GLOBAL_WAITCNT_ORDER=1` so enabling demand-only mask elimination does
+/// not inject `UAV_FENCE_GLOBAL + spin_exchange` at every `s_waitcnt*` across global-memory shaders.
 pub(crate) fn x64_lds_mask_demand_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_X64_LDS_MASK_DEMAND.with(|c| c.get()) {
         return v;
     }
     std::env::var("UCL_X64_LDS_MASK_DEMAND").is_ok_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+pub(crate) struct TestX64GlobalWaitcntOrderGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestX64GlobalWaitcntOrderGuard {
+    fn drop(&mut self) {
+        TEST_X64_GLOBAL_WAITCNT_ORDER.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_x64_global_waitcnt_order_for_test(on: bool) -> TestX64GlobalWaitcntOrderGuard {
+    let prev = TEST_X64_GLOBAL_WAITCNT_ORDER.with(|c| c.replace(Some(on)));
+    TestX64GlobalWaitcntOrderGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn x64_global_waitcnt_order_test_override() -> Option<bool> {
+    TEST_X64_GLOBAL_WAITCNT_ORDER.with(|c| c.get())
+}
+
+/// Whether split-wave64 direct compute/mesh DXIL tracks global stores/atomics in `VAR_XLW` and
+/// emits `barrier(UAV_FENCE_GLOBAL) + meet_only()` on zero-count `s_waitcnt*` instructions for
+/// cross-half `store -> s_waitcnt -> load` ordering. Opt-in (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`,
+/// default off).
+pub(crate) fn x64_global_waitcnt_order_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_X64_GLOBAL_WAITCNT_ORDER.with(|c| c.get()) {
+        return v;
+    }
+    std::env::var("UCL_X64_GLOBAL_WAITCNT_ORDER").is_ok_and(|v| v.trim() == "1")
 }
 
 #[cfg(test)]

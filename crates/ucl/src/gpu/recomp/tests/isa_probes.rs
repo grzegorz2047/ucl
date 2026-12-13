@@ -173,6 +173,39 @@ fn dot2_f32_inline_accumulators_neg_and_half() {
 }
 
 #[test]
+fn mix_and_dot2_inline_f16_opsel_edge_cases() {
+    if !gpu_ready() {
+        return;
+    }
+    // Verify RDNA2 inline f16 constant bit layout ([15:0] = f16, [31:16] = 0):
+    // 1. V_FMA_MIX_F32 with OP_SEL_HI[0]=1, OP_SEL[0]=1 on VGPR v1 (hi=2.0_h, lo=0.5_h): 2.0 * 1.0 + 0.5 = 2.5.
+    // 2. V_FMA_MIX_F32 with OP_SEL_HI[0]=1, OP_SEL[0]=1 on inline f16 242 (0x0000_3c00 -> hi=0.0): 0.0 * 2.0 + 0.5 = 0.5.
+    // 3. V_DOT2_F32_F16 with inline f16 SRC0=242 (1.0_h):
+    //    - OP_SEL=0, OP_SEL_HI=0b10 (SRC0 broadcasts [15:0]=1.0_h to both lanes; SRC1 reads lo/hi from v2=(2.0_h, 4.0_h)):
+    //      1.0*2.0 + 1.0*4.0 + 0.5 = 6.5.
+    //    - OP_SEL=0, OP_SEL_HI=0b11 (SRC0 reads [31:16]=0.0_h for hi lane):
+    //      1.0*2.0 + 0.0*4.0 + 0.5 = 2.5.
+    let code = prog(&[
+        ("V_FMA_MIX_F32", "ENC_VOP3P", &[("VDST", 10), ("SRC0", V + 1), ("SRC1", 242), ("SRC2", 240), ("OP_SEL", 0b001), ("OP_SEL_HI", 0b11), ("OP_SEL_HI_2", 0)], None),
+        ("V_FMA_MIX_F32", "ENC_VOP3P", &[("VDST", 11), ("SRC0", 242), ("SRC1", 244), ("SRC2", 240), ("OP_SEL", 0b001), ("OP_SEL_HI", 0b11), ("OP_SEL_HI_2", 0)], None),
+        ("V_DOT2_F32_F16", "ENC_VOP3P", &[("VDST", 12), ("SRC0", 242), ("SRC1", V + 2), ("SRC2", 240), ("OP_SEL", 0), ("OP_SEL_HI", 0b10), ("OP_SEL_HI_2", 0)], None),
+        ("V_DOT2_F32_F16", "ENC_VOP3P", &[("VDST", 13), ("SRC0", 242), ("SRC1", V + 2), ("SRC2", 240), ("OP_SEL", 0), ("OP_SEL_HI", 0b11), ("OP_SEL_HI_2", 0)], None),
+    ]);
+    let mut st = KernelState::default();
+    for v in &mut st.vgpr {
+        v[1] = 0x4000_3800; // hi = 2.0_h, lo = 0.5_h
+        v[2] = 0x4400_4000; // hi = 4.0_h, lo = 2.0_h
+    }
+    let got = direct(&code, &st, &[0; 128]);
+    for r in &got.vgpr[..32] {
+        assert_eq!(f32::from_bits(r[10]), 2.5, "v_fma_mix VGPR hi-half");
+        assert_eq!(f32::from_bits(r[11]), 0.5, "v_fma_mix inline f16 hi-half is 0");
+        assert_eq!(f32::from_bits(r[12]), 6.5, "v_dot2 inline f16 broadcast via OP_SEL_HI=0");
+        assert_eq!(f32::from_bits(r[13]), 2.5, "v_dot2 inline f16 hi-half via OP_SEL_HI=1 is 0");
+    }
+}
+
+#[test]
 fn cvt_half_abs_and_neg_combined() {
     if !gpu_ready() {
         return;

@@ -343,7 +343,7 @@ impl Lw {
 }
 
 /// Bit 2 of `VAR_XLW` (disjoint from `LDS_READ=1` / `LDS_WROTE=2`): a global/buffer/image store
-/// or atomic ran since the split wave64 halves last met (`UCL_X64_LDS_MASK_DEMAND=1`).
+/// or atomic ran since the split wave64 halves last met (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`).
 const GLOBAL_WROTE_BIT: u32 = 4;
 
 pub(super) fn is_global_store_or_atomic(d: &crate::gpu::rdna2::Decoded) -> bool {
@@ -372,7 +372,7 @@ pub(super) fn has_global_store_and_load(insts: &[crate::gpu::rdna2::Decoded]) ->
 
 /// True when `d` is a zero-count global/vector memory wait (`s_waitcnt vmcnt(0)`,
 /// `s_waitcnt_vmcnt 0`, or `s_waitcnt_vscnt 0`) that orders prior global writes
-/// across split-wave64 halves under `UCL_X64_LDS_MASK_DEMAND=1`.
+/// across split-wave64 halves under `UCL_X64_GLOBAL_WAITCNT_ORDER=1`.
 pub(super) fn is_zero_global_waitcnt(d: &crate::gpu::rdna2::Decoded) -> bool {
     let simm16 = crate::gpu::rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(0);
     match d.inst.name {
@@ -391,8 +391,8 @@ impl Lw {
         }
     }
 
-    /// Split form (`UCL_X64_LDS_MASK_DEMAND=1`): record that a global/buffer/image store or atomic
-    /// ran since the halves last met.
+    /// Split form (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`): record that a global/buffer/image store or
+    /// atomic ran since the halves last met.
     pub fn note_global_write(&mut self) {
         if !self.track_global_order || self.local_masks || matches!(self.partner, Partner::Missing) {
             return;
@@ -408,9 +408,9 @@ impl Lw {
         self.wr(VAR_XLW, v);
     }
 
-    /// Split form (`UCL_X64_LDS_MASK_DEMAND=1`): synchronize both halves with a global UAV fence
-    /// on zero-count `s_waitcnt*` whenever a global store/atomic occurred since the last meet,
-    /// preserving intra-wave64 `store -> s_waitcnt -> load` visibility across split halves.
+    /// Split form (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`): synchronize both halves with a global UAV
+    /// fence on zero-count `s_waitcnt*` whenever a global store/atomic occurred since the last
+    /// meet, preserving intra-wave64 `store -> s_waitcnt -> load` visibility across split halves.
     pub fn global_waitcnt_order(&mut self, d: &crate::gpu::rdna2::Decoded, _name: &str) -> super::lower::LResult<()> {
         if !self.track_global_order || self.local_masks || matches!(self.partner, Partner::Missing) {
             return Ok(());
@@ -1699,5 +1699,47 @@ mod ps_ballot_tests {
         let loop_budget_off = format!("i32 {}", crate::gpu::recomp::IO_LOOP_BUDGET * 4);
         assert!(dis.contains("ucl_bar"), "expected safe_barrier groupshared storage in split mesh:\n{dis}");
         assert!(dis.contains(&loop_budget_off), "expected IO_LOOP_BUDGET load ({loop_budget_off}) in split mesh:\n{dis}");
+    }
+
+    /// Split-wave64 local masks (`Lw::write_mask` `local` path) record `note_own_bit(lo, hi, c)`:
+    /// a `V_CMP_* -> V_CNDMASK_B32` consumer uses the lane predicate directly with no mask bit-shift
+    /// and lets DXIL DCE eliminate the `WaveActiveBallot` for that compare.
+    #[test]
+    fn split_wave64_local_mask_uses_own_bit_without_ballot_or_shift() {
+        use crate::gpu::recomp::CsInterface;
+        let ins = |n, e, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let code = [
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 150), ("VSRC1", 0)]), // v2 = v0 + 22
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)]), // vcc = (16 < v0)
+            ins("V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 139), ("VSRC1", 2)]), // v1 = vcc ? v2 : 11
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 4), ("DATA", 1), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat();
+        let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let k = kernel::translate_compute(
+            &code,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &cs,
+        ).expect("translate split wave64 local-mask compute");
+        validate::validate(&k.dxil).expect("validate split wave64 local-mask compute");
+        let dis = validate::disassemble(&k.dxil).expect("disassemble split wave64 local-mask compute");
+        // The local V_CMP's WaveActiveBallot must be completely DCE'd (zero ballots in compute entry).
+        assert!(
+            !dis.contains("@dx.op.waveActiveBallot"),
+            "split wave64 local-mask v_cmp -> v_cndmask must DCE WaveActiveBallot via own_bit:\n{dis}"
+        );
+        // The v_cndmask select must take the icmp ult directly, not an extracted mask bit (lshr/and).
+        let sel = dis
+            .lines()
+            .find(|l| l.contains("select i1 ") && l.contains(", i32 11"))
+            .unwrap_or_else(|| panic!("expected v_cndmask select with fallback 11:\n{dis}"));
+        let cond = sel.split("select i1 ").nth(1).unwrap().split(',').next().unwrap().trim();
+        let def = dis.lines().find(|l| l.trim_start().starts_with(&format!("{cond} ="))).unwrap_or("");
+        assert!(
+            def.contains("icmp ult"),
+            "v_cndmask select condition must fold directly to icmp ult (got `{def}`):\n{dis}"
+        );
     }
 }

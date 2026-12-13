@@ -247,14 +247,11 @@ fn uses_native_16bit_store(entry: &Entry, wanted: bool) -> bool {
 }
 
 /// Whether `entry` uses uniform memory-window / image heap handles & `st_part` handle sharing
-/// (`UCL_UNIFORM_MEM_HANDLES=1`). Enabled for Compute, Mesh, Vertex, and Pixel stages (matching
-/// `pso::translated::effective_identity`).
+/// (`UCL_UNIFORM_MEM_HANDLES=1`). Restricted to Compute and Mesh stages (matching
+/// `pso::translated::effective_identity`); Vertex, Pixel, and Geometry retain non-uniform handles
+/// to guarantee zero bindless graphics texture/sampler scalarization.
 fn uses_uniform_mem_handles(entry: &Entry, wanted: bool) -> bool {
-    wanted
-        && matches!(
-            entry,
-            Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_) | Entry::Vertex(_) | Entry::Pixel(_)
-        )
+    wanted && matches!(entry, Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_))
 }
 
 #[cfg(test)]
@@ -341,9 +338,9 @@ fn uniform_mem_handles_marks_smem_uniform_and_dedups_st_part_handles() {
 
     assert!(uses_uniform_mem_handles(&Entry::Kernel, true));
     assert!(uses_uniform_mem_handles(&Entry::Compute(CsInterface::default()), true));
-    assert!(uses_uniform_mem_handles(&Entry::Vertex(VsInterface::default()), true));
-    assert!(uses_uniform_mem_handles(&Entry::Pixel(PsInterface::default()), true));
     assert!(uses_uniform_mem_handles(&Entry::Mesh(MsInterface::default()), true));
+    assert!(!uses_uniform_mem_handles(&Entry::Vertex(VsInterface::default()), true));
+    assert!(!uses_uniform_mem_handles(&Entry::Pixel(PsInterface::default()), true));
     assert!(!uses_uniform_mem_handles(&Entry::Geometry(GsInterface::default()), true));
     assert!(!uses_uniform_mem_handles(&Entry::Compute(CsInterface::default()), false));
 
@@ -384,14 +381,14 @@ fn uniform_mem_handles_marks_smem_uniform_and_dedups_st_part_handles() {
     let opt_dis = super::validate::disassemble(&opt_k.dxil).expect("disassemble opt");
 
     let count = |dis: &str, pat: &str| dis.matches(pat).count();
-    let base_total = count(&base_dis, "@dx.op.createHandleFromHeap(");
-    let opt_total = count(&opt_dis, "@dx.op.createHandleFromHeap(");
+    let base_total = count(&base_dis, "call %dx.types.Handle @dx.op.createHandleFromHeap(");
+    let opt_total = count(&opt_dis, "call %dx.types.Handle @dx.op.createHandleFromHeap(");
     let base_nonunif = count(&base_dis, "i1 false, i1 true)  ; CreateHandleFromHeap");
     let opt_nonunif = count(&opt_dis, "i1 false, i1 true)  ; CreateHandleFromHeap");
     let opt_unif = count(&opt_dis, "i1 false, i1 false)  ; CreateHandleFromHeap");
     assert!(
-        opt_total < base_total,
-        "expected st_part handle dedup to reduce createHandleFromHeap count ({opt_total} vs {base_total})\n---OPT---\n{opt_dis}"
+        opt_total <= base_total && opt_total == 2,
+        "expected hoisted st_bytes_rmw + SMEM to use 2 createHandleFromHeap calls ({opt_total} vs {base_total})\n---OPT---\n{opt_dis}"
     );
     assert!(
         opt_unif >= 1 && opt_nonunif < base_nonunif,
@@ -430,6 +427,89 @@ fn uniform_mem_handles_marks_smem_uniform_and_dedups_st_part_handles() {
     } else {
         crate::gpu::recomp::runner::skip_test("no wave32 GPU");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pixel_keeps_nonuniform_handles_and_marks_sgprs_divergent_on_any_ps_mask() {
+    use crate::gpu::dxbc::SigElement;
+    use crate::gpu::rdna2;
+    use crate::gpu::recomp::{self, ps_masks::Form};
+
+    let enc = |n: &str, e: &str, f: &[(&str, u64)]| rdna2::encode(n, e, f, None).unwrap();
+    let ps = PsInterface {
+        inputs: vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            system_value: 1,
+            component_type: 3,
+            register: 0,
+            mask: 0xF,
+            rw_mask: 0xF,
+            stream: 0,
+        }],
+        outputs: vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            system_value: 64,
+            component_type: 3,
+            register: 0,
+            mask: 0xF,
+            rw_mask: 0xF,
+            stream: 0,
+        }],
+        input_ena: 0x302,
+        attrs: None,
+    };
+
+    // 1. Pixel shader with ONLY `Form::Own` in `ps_masks` (no `Form::Local`):
+    //    `lower_valu.rs` emits per-lane `ballot_ps_local` on `Form::Own` and quad-form compares
+    //    whenever `!ps_masks.is_empty()`, so `Lw::new` MUST mark `gfx_sgpr_divergent` and
+    //    `has_ps_local_masks` true.
+    let mut own_code = Vec::new();
+    own_code.extend(enc("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]));
+    own_code.extend(enc("V_CMP_LT_F32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 2)]));
+    own_code.extend(enc("V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 128), ("VSRC1", 2)]));
+    own_code.extend(enc("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 3), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1), ("VM", 1)]));
+    own_code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+    let cfg = Cfg::build(&own_code).expect("cfg");
+    let leaders: BTreeSet<u64> = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
+    let opts_w64 = KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+    let lw = Lw::new(&cfg.insts, &leaders, opts_w64, &Entry::Pixel(ps.clone()));
+    assert!(!lw.ps_masks.is_empty(), "expected non-empty ps_masks");
+    assert!(
+        lw.ps_masks.values().all(|&f| f == Form::Own),
+        "test shader should contain only Form::Own (no Form::Local), got {:?}",
+        lw.ps_masks
+    );
+    assert!(lw.gfx_sgpr_divergent, "Form::Own in ps_masks must set gfx_sgpr_divergent");
+    assert!(lw.has_ps_local_masks, "non-empty ps_masks must set has_ps_local_masks");
+    assert!(!lw.sgprs_uniform(), "sgprs_uniform() must fail closed when !ps_masks.is_empty()");
+
+    // 2. Pixel shader with zero compares/waterfalls/readlanes MUST still keep
+    //    `nonUniformIndex = true` on heap handles even when `UCL_UNIFORM_MEM_HANDLES=1`.
+    let mut img_code = Vec::new();
+    img_code.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 240)]));
+    img_code.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 240)]));
+    img_code.extend(enc("IMAGE_SAMPLE_LZ", "ENC_MIMG", &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 8 / 4), ("SSAMP", 16 / 4), ("DMASK", 0xF), ("DIM", 1)]));
+    img_code.extend(enc("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)]));
+    img_code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+    let _on = recomp::emit::set_uniform_mem_handles_for_test(true);
+    let k = translate_pixel(&img_code, opts_w64, &ps).expect("translate pixel");
+    super::validate::validate(&k.dxil).expect("validate pixel");
+    let dis = super::validate::disassemble(&k.dxil).expect("disassemble pixel");
+    let nonunif = dis
+        .lines()
+        .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 true)"))
+        .count();
+    let unif = dis
+        .lines()
+        .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 false)"))
+        .count();
+    assert!(
+        nonunif >= 2 && unif == 0,
+        "Pixel shader must keep nonUniformIndex=true on all heap handles under UCL_UNIFORM_MEM_HANDLES=1 (nonunif={nonunif}, unif={unif}):\n{dis}"
+    );
 }
 
 /// The entry ABI.
@@ -512,6 +592,8 @@ fn translate_entry_with(
     #[cfg(test)]
     let x64_lds_mask_demand_test = crate::gpu::recomp::emit::x64_lds_mask_demand_test_override();
     #[cfg(test)]
+    let x64_global_waitcnt_order_test = crate::gpu::recomp::emit::x64_global_waitcnt_order_test_override();
+    #[cfg(test)]
     let x64_pure_lane_w32_test = crate::gpu::recomp::emit::x64_pure_lane_w32_test_override();
     #[cfg(test)]
     let nv_user_zero_override = NV_USER_ZERO_OVERRIDE.with(|c| c.get());
@@ -537,6 +619,8 @@ fn translate_entry_with(
             let _uniform_handles_guard = uniform_mem_handles_test.map(crate::gpu::recomp::emit::set_uniform_mem_handles_for_test);
             #[cfg(test)]
             let _lds_mask_guard = x64_lds_mask_demand_test.map(crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test);
+            #[cfg(test)]
+            let _global_waitcnt_guard = x64_global_waitcnt_order_test.map(crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test);
             #[cfg(test)]
             let _pure_lane_guard = x64_pure_lane_w32_test.map(crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test);
             #[cfg(test)]
@@ -630,7 +714,8 @@ fn translate_on_this_thread(
     // With LDS, a removed rendezvous can also order guest memory and larger slots
     // would cut into the guest LDS. By default keep its existing exchange schedule;
     // `UCL_X64_LDS_MASK_DEMAND=1` opts into demand-only mask elimination (1-word slot,
-    // 0 extra LDS bytes) paired with LDS WAW ordering and global waitcnt synchronization.
+    // 0 extra LDS bytes) paired with LDS WAW ordering. Cross-half global `s_waitcnt*`
+    // synchronization is gated separately behind `UCL_X64_GLOBAL_WAITCNT_ORDER=1`.
     let pure_lane_split = match &entry {
         Entry::Compute(cs) if split && crate::gpu::recomp::emit::x64_pure_lane_w32_wanted() => {
             super::pure_lane::is_eligible(&cfg, cs)
@@ -1137,10 +1222,14 @@ impl Lw {
                 && !pure_lane_split
                 && matches!(entry, Entry::Compute(_) | Entry::Mesh(_))
                 && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted(),
+            // Decoupled from `UCL_X64_LDS_MASK_DEMAND=1`: non-LDS split-wave64 shaders already
+            // ran `mask_exchange::plan_with` in baseline without global waitcnt barriers, and
+            // inserting `UAV_FENCE_GLOBAL + spin_exchange` at every `s_waitcnt*` stalls global-
+            // memory shaders. Opt in explicitly via `UCL_X64_GLOBAL_WAITCNT_ORDER=1`.
             track_global_order: split
                 && !pure_lane_split
                 && matches!(entry, Entry::Compute(_) | Entry::Mesh(_))
-                && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted()
+                && crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted()
                 && super::lanes::has_global_store_and_load(insts),
             pure_lane_split,
             exchange_error: None,
@@ -1194,7 +1283,10 @@ impl Lw {
         }
         if matches!(entry, Entry::Pixel(_)) && !split {
             lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
-            if lw.ps_masks.values().any(|&f| f == crate::gpu::recomp::ps_masks::Form::Local) {
+            // `lower_valu.rs` emits per-lane `ballot_ps_local` for `Form::Own`, `Form::Local`,
+            // and quad-form compares whenever `!ps_masks.is_empty()`, making Pixel SGPRs
+            // wave-divergent across live/helper lanes.
+            if !lw.ps_masks.is_empty() {
                 lw.gfx_sgpr_divergent = true;
                 lw.has_ps_local_masks = true;
             }

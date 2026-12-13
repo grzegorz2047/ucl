@@ -1311,7 +1311,7 @@ fn collapse_self_loops_once(cfg: &mut Cfg, seeds: &mut WaterfallSeeds, wave64: b
 
         // Preserve one zero-count global wait (`s_waitcnt vmcnt(0)` / `s_waitcnt_vscnt 0` /
         // `s_waitcnt_vmcnt 0`) if the original loop contained one, so `global_waitcnt_order`
-        // under `UCL_X64_LDS_MASK_DEMAND=1` still fences any preceding global store/atomic
+        // under `UCL_X64_GLOBAL_WAITCNT_ORDER=1` still fences any preceding global store/atomic
         // before the collapsed waterfall reads execute (zero cost when `track_global_order`
         // is off, since `s_waitcnt*` is a no-op during lowering).
         let wait_idx = cfg.blocks[b]
@@ -2904,8 +2904,10 @@ mod tests {
 
         // End-to-end split-wave64 compute shader: GLOBAL_STORE_DWORD -> bindless read-only
         // waterfall loop containing S_WAITCNT vmcnt(0) -> BUFFER_LOAD_DWORD.
-        // Under UCL_X64_LDS_MASK_DEMAND=1 (`track_global_order = true`), the loop MUST both
-        // collapse AND preserve `barrier(UAV_FENCE_GLOBAL)` before the collapsed read!
+        // 1) Under UCL_X64_LDS_MASK_DEMAND=1 alone (`UCL_X64_GLOBAL_WAITCNT_ORDER=0`), the loop
+        //    collapses and MUST NOT inject gratuitous `UAV_FENCE_GLOBAL` / `spin_exchange` barriers.
+        // 2) Under UCL_X64_GLOBAL_WAITCNT_ORDER=1 (`track_global_order = true`), the loop MUST
+        //    both collapse AND preserve `barrier(UAV_FENCE_GLOBAL)` + `meet_only` before the read!
         let mut gcode = Vec::new();
         gcode.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]));
         gcode.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]));
@@ -2933,13 +2935,35 @@ mod tests {
 
         let cs = crate::gpu::recomp::CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
         let ko = super::super::kernel::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
-        let k = super::super::kernel::translate_compute(&gcode, ko, &cs).expect("translate split-w64 global+waterfall");
-        super::super::validate::validate(&k.dxil).expect("validate split-w64 global+waterfall");
-        let dis = super::super::validate::disassemble(&k.dxil).expect("disasm split-w64 global+waterfall");
-        assert!(!dis.contains("@dx.op.waveReadLaneAt"), "waterfall loop must still collapse:\n{dis}");
-        assert!(
-            dis.contains("call void @dx.op.barrier(i32 80, i32 8)"),
-            "collapsed waterfall S_WAITCNT vmcnt(0) must still emit UAV_FENCE_GLOBAL under track_global_order:\n{dis}"
-        );
+        {
+            let _gw_off = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(false);
+            let k_off = super::super::kernel::translate_compute(&gcode, ko, &cs).expect("translate split-w64 lds-demand only");
+            super::super::validate::validate(&k_off.dxil).expect("validate split-w64 lds-demand only");
+            let dis_off = super::super::validate::disassemble(&k_off.dxil).expect("disasm split-w64 lds-demand only");
+            assert!(!dis_off.contains("@dx.op.waveReadLaneAt"), "waterfall loop must still collapse:\n{dis_off}");
+            assert!(
+                !dis_off.contains("call void @dx.op.barrier(i32 80, i32 2)"),
+                "UCL_X64_LDS_MASK_DEMAND=1 alone must not emit UAV_FENCE_GLOBAL on S_WAITCNT:\n{dis_off}"
+            );
+            assert!(
+                !dis_off.contains("call void @dx.op.barrier(i32 80, i32 8)"),
+                "UCL_X64_LDS_MASK_DEMAND=1 alone must not emit spin_exchange TGSM_FENCE on S_WAITCNT:\n{dis_off}"
+            );
+        }
+        {
+            let _gw_on = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(true);
+            let k = super::super::kernel::translate_compute(&gcode, ko, &cs).expect("translate split-w64 global+waterfall");
+            super::super::validate::validate(&k.dxil).expect("validate split-w64 global+waterfall");
+            let dis = super::super::validate::disassemble(&k.dxil).expect("disasm split-w64 global+waterfall");
+            assert!(!dis.contains("@dx.op.waveReadLaneAt"), "waterfall loop must still collapse:\n{dis}");
+            assert!(
+                dis.contains("call void @dx.op.barrier(i32 80, i32 2)"),
+                "collapsed waterfall S_WAITCNT vmcnt(0) must emit UAV_FENCE_GLOBAL under UCL_X64_GLOBAL_WAITCNT_ORDER=1:\n{dis}"
+            );
+            assert!(
+                dis.contains("call void @dx.op.barrier(i32 80, i32 8)"),
+                "collapsed waterfall S_WAITCNT vmcnt(0) must emit spin_exchange TGSM_FENCE under UCL_X64_GLOBAL_WAITCNT_ORDER=1:\n{dis}"
+            );
+        }
     }
 }
