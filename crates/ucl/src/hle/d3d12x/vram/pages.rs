@@ -218,7 +218,8 @@ impl TilePool {
     /// heaps untouched lets natural texture lifetimes drain and seal heaps with zero GPU hazards.
     ///
     /// Selection tiers (all restricted to live heaps matching `evictable` with `len > 0`):
-    /// 0. `preferred` if `rem <= len < pool_pages` (keeps partial-overlap placements together);
+    /// 0. `preferred` if `rem <= len < pool_pages`, except when a single fuller heap can
+    ///    protect a draining preferred heap at the start of a pressure allocation;
     /// 1. Best-fit among non-draining fuller heaps (`rem <= len < drain_threshold`, smallest `len`,
     ///    lowest `h`);
     /// 2. Bounded multi-heap pack into non-draining fuller heaps (`0 < len < drain_threshold`):
@@ -246,6 +247,7 @@ impl TilePool {
         }
         let full_heap = pool_pages as usize;
         let drain_threshold = if full_heap >= 4 { (full_heap * 3) / 4 } else { full_heap };
+        let mut draining_preferred = None;
 
         if let Some(p) = preferred
             .map(|h| h as usize)
@@ -257,7 +259,10 @@ impl TilePool {
         {
             let len = self.free_by_heap[p].len();
             if len >= rem && (full_heap == 0 || len < full_heap) {
-                return Some(p);
+                if max_pack_heaps < Self::PRESSURE_PACK_HEAPS || len < drain_threshold {
+                    return Some(p);
+                }
+                draining_preferred = Some(p);
             }
         }
 
@@ -329,6 +334,10 @@ impl TilePool {
         // Tier 1: best-fit non-draining fuller heap (`rem <= len < drain_threshold`).
         if let Some((h, _)) = best_fuller {
             return Some(h);
+        }
+        // Keep placement locality if avoiding the preferred heap would split the batch.
+        if draining_preferred.is_some() {
+            return draining_preferred;
         }
         // Tier 2: pack across <= `max_pack_heaps` non-draining fuller heaps if they cover `rem`.
         if top_fuller_len > 0 {

@@ -3424,7 +3424,7 @@ pub(super) use compile_slots::{
     active_driver_compiles_summary, active_driver_cpu_progress_snapshot,
     active_fresh_driver_compile_count, big_compile_commit_free,
     huge_compile_turn, huge_pso_bytes, longest_active_driver_compile_ms,
-    sample_active_driver_cpu_progress,
+    sample_active_driver_cpu_progress, thread_cpu_time_100ns,
 };
 #[cfg(test)]
 pub(super) use compile_slots::GIANT_DRIVER_COMPILE;

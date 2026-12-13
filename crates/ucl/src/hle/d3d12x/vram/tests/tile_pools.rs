@@ -650,6 +650,27 @@ fn hard_total_pressure_active_ignores_local_only_pressure() {
 }
 
 #[test]
+fn pressure_preserves_draining_preferred_pool_when_another_single_heap_fits() {
+    let now = Instant::now();
+    let mut pool = TilePool::new();
+    for (slot, class, used) in [(0, true, 1), (1, true, 56), (2, false, 60)] {
+        pool.add_heap_at(slot, 64, class);
+        pool.free_by_heap[slot as usize].truncate(64 - used);
+        pool.free_total -= used;
+    }
+    let steady = TilePool::STEADY_PACK_HEAPS;
+    assert_eq!(pool.pick_heap_for_pool(4, Some(0), true, 64, steady), Some(0));
+    let _pressure = crate::hle::d3d12x::vram::local_budget::set_test_local_over_budget(true);
+    let taken = pool.take_batch(4, Some(0), true, now, 64, || panic!("existing heap fits")).unwrap();
+    assert!(taken.iter().all(|&(h, _)| h == 1));
+    pool.push_cooling((0, 0), now);
+    assert!(pool.reclaim_empty_heaps(0, 64).is_empty());
+    pool.drain_cooling(now + COOL);
+    assert_eq!(pool.reclaim_empty_heaps(0, 64), [0]);
+    assert_eq!(pool.free_total, 8);
+}
+
+#[test]
 fn tile_pool_packing_preserves_draining_and_empty_sealable_heaps_and_expands_under_pressure() {
     let t0 = Instant::now();
     const P: u32 = 64;

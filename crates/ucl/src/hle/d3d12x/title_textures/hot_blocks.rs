@@ -239,8 +239,6 @@ pub(super) struct HotBlocks {
     ranges: Option<Arc<Vec<(usize, usize)>>>,
     /// sorted, deduplicated `HOT_BLOCK` (256 KiB) block bases of `ranges` (a block new to `ranges` starts hot)
     known: Vec<usize>,
-    /// reusable scratch buffer for allocation-free `known` updates when `ranges` changes
-    known_scratch: Vec<usize>,
     /// sorted, disjoint underlying `VirtualAlloc` allocations (`uma.watch_regions() + graphics_reservations()`)
     /// so `hot_runs` can coalesce hot blocks up to `hot_gap()` across `WATCH_GAP`-split `ranges`
     /// entries inside the same OS allocation without ever crossing an allocation boundary
@@ -374,6 +372,16 @@ pub(super) fn same_alloc(alloc_regions: &[(usize, usize)], prev_start: usize, ne
         .is_some_and(|&(a_base, a_size)| a_base <= prev_start && next_end <= a_base.saturating_add(a_size))
 }
 
+fn sorted_watch_ranges(ranges: &[(usize, usize)]) -> std::borrow::Cow<'_, [(usize, usize)]> {
+    if ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+        std::borrow::Cow::Borrowed(ranges)
+    } else {
+        let mut v = ranges.to_vec();
+        v.sort_unstable();
+        std::borrow::Cow::Owned(v)
+    }
+}
+
 /// Pure core of `hot_runs` with optional underlying `VirtualAlloc` bounds (`alloc_regions`) and
 /// frame-aware TTL (`keep`, `keep_frames`, `max_keep`): updates known blocks without
 /// reallocating/hashing in steady state, expires cold blocks past BOTH `keep` and `keep_frames`
@@ -392,63 +400,52 @@ pub(super) fn hot_runs_in_allocs_framed(
     max_keep: std::time::Duration,
     gap: usize,
 ) -> (Vec<(usize, usize)>, usize) {
-    // a block new to the ranges starts hot: memory just mapped is often written and used at once
+    let sorted_ranges = sorted_watch_ranges(ranges);
     if !h.ranges.as_ref().is_some_and(|r| Arc::ptr_eq(r, ranges)) {
-        h.known_scratch.clear();
-        let mut old_idx = 0usize;
-        let mut last_pushed: Option<usize> = None;
-        let mut unsorted = false;
-        for &(base, size) in ranges.iter() {
-            if size == 0 {
+        // Compare byte coverage, not just block membership. A newly mapped page may
+        // share a previously cooled 256 KiB block with an unrelated watched range.
+        let previous = h.ranges.replace(Arc::clone(ranges));
+        let old = sorted_watch_ranges(previous.as_deref().map_or(&[], Vec::as_slice));
+        let mut i = 0;
+        let mut covered = 0;
+        h.known.clear();
+        for &(base, size) in sorted_ranges.iter() {
+            let end = base.saturating_add(size);
+            let mut at = base.max(covered);
+            if at >= end {
                 continue;
             }
-            let end = base.saturating_add(size);
-            let mut b = base & !(HOT_BLOCK - 1);
-            while b < end {
-                if !unsorted {
-                    match last_pushed {
-                        Some(prev) if b == prev => {}
-                        Some(prev) if b < prev => {
-                            unsorted = true;
-                            if h.known.binary_search(&b).is_err() {
-                                seed_hot(h, b, now, frame);
-                            }
-                            h.known_scratch.push(b);
-                        }
-                        _ => {
-                            while old_idx < h.known.len() && h.known[old_idx] < b {
-                                old_idx += 1;
-                            }
-                            if h.known.get(old_idx).copied() != Some(b) {
-                                seed_hot(h, b, now, frame);
-                            }
-                            h.known_scratch.push(b);
-                            last_pushed = Some(b);
-                        }
-                    }
+            covered = end;
+            let block = at & !(HOT_BLOCK - 1);
+            let first = if h.known.last() == Some(&block) { block.saturating_add(HOT_BLOCK) } else { block };
+            h.known.extend((first..end).step_by(HOT_BLOCK));
+            while at < end {
+                let Some(&(lo, len)) = old.get(i) else {
+                    seed_hot_range_in_at(h, at, end - at, now, frame);
+                    break;
+                };
+                let hi = lo.saturating_add(len);
+                if hi <= at {
+                    i += 1;
+                } else if lo > at {
+                    let stop = lo.min(end);
+                    seed_hot_range_in_at(h, at, stop - at, now, frame);
+                    at = stop;
                 } else {
-                    if h.known.binary_search(&b).is_err() {
-                        seed_hot(h, b, now, frame);
-                    }
-                    h.known_scratch.push(b);
-                }
-                match b.checked_add(HOT_BLOCK) {
-                    Some(next) => b = next,
-                    None => break,
+                    at = hi;
                 }
             }
         }
-        if unsorted {
-            h.known_scratch.sort_unstable();
-            h.known_scratch.dedup();
-        }
-        std::mem::swap(&mut h.known, &mut h.known_scratch);
-        h.ranges = Some(Arc::clone(ranges));
     }
     let ceiling = max_keep.max(keep);
     let mut evicted_one_shot = false;
     h.hot.retain(|&b, &mut t| {
         let elapsed = now.saturating_duration_since(t);
+        // Inside the wall-clock floor neither tier can expire. Avoid a second
+        // tree lookup per hot block on every submit.
+        if elapsed < keep {
+            return true;
+        }
         let meta = h.hot_frames.get(&b).copied().filter(|m| m.instant == t);
         let alive = match meta {
             Some(meta) => {
@@ -479,16 +476,6 @@ pub(super) fn hot_runs_in_allocs_framed(
     if h.hot_frames.len() > h.hot.len() {
         h.hot_frames.retain(|b, _| h.hot.contains_key(b));
     }
-    // `watch_ranges` always yields sorted ranges in production (zero-allocation fast path), but
-    // defend against unsorted callers so `range_cursor` can never skip ranges or underflow `hi - last.0`.
-    let sorted_ranges: std::borrow::Cow<'_, [(usize, usize)]> =
-        if ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
-            std::borrow::Cow::Borrowed(ranges.as_slice())
-        } else {
-            let mut v = ranges.as_ref().clone();
-            v.sort_unstable();
-            std::borrow::Cow::Owned(v)
-        };
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut range_cursor = 0usize;
     for (&b, _) in h.hot.iter() {
@@ -798,6 +785,13 @@ pub(super) fn fresh_hot_blocks_into_in_framed(
     let ceiling = max_keep.max(keep);
     for (&b, &t) in h.hot.iter() {
         let elapsed = now.saturating_duration_since(t);
+        if elapsed < keep.saturating_sub(margin) {
+            out.push(b);
+            continue;
+        }
+        if keep_frames == 0 {
+            continue;
+        }
         let is_fresh = match h.hot_frames.get(&b).copied() {
             Some(meta) if meta.instant == t => {
                 let eff_frames = effective_keep_frames(keep_frames, meta.write_frames);
@@ -1153,6 +1147,25 @@ mod hot_alloc_coalesce_tests {
             let covered = runs.iter().any(|&(rb, rs)| rb <= base && base + size <= rb + rs);
             assert!(covered, "watched range [{base:#x}, {:#x}) must be covered", base + size);
         }
+    }
+
+    #[test]
+    fn expanded_cold_block_is_scanned_on_the_first_submit() {
+        let b = HOT_BLOCK * 16;
+        let p = 65536;
+        let t = std::time::Instant::now();
+        let keep = std::time::Duration::from_secs(1);
+        let mut h = HotBlocks::default();
+        let old = Arc::new(vec![(b, p), (b + 2 * p, p), (b + HOT_BLOCK, p)]);
+        hot_runs_in(&mut h, &old, t, keep, 0);
+        assert!(hot_runs_in(&mut h, &old, t + keep, keep, 0).0.is_empty());
+        // Fill a hole inside a previously seen block. The adjacent block must stay cold.
+        let new = Arc::new(vec![(b + HOT_BLOCK, p), (b, 3 * p)]);
+        assert_eq!(hot_runs_in(&mut h, &new, t + keep, keep, 0).0, [(b, 3 * p)]);
+        // Shrinking and splitting existing coverage must not extend its lifetime.
+        assert!(hot_runs_in(&mut h, &old, t + keep * 2, keep, 0).0.is_empty());
+        let moved = Arc::new(vec![(b + 3 * p, p)]);
+        assert_eq!(hot_runs_in(&mut h, &moved, t + keep * 2, keep, 0).0, [(b + 3 * p, p)]);
     }
 
     #[test]

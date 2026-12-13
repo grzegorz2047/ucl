@@ -295,6 +295,10 @@ pub(crate) enum TitleOtherPart {
 }
 
 static PRESENT_TID: AtomicU32 = AtomicU32::new(0);
+static PRESENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static GAP_WALL_US: AtomicU64 = AtomicU64::new(0);
+static GAP_CPU_100NS: AtomicU64 = AtomicU64::new(0);
+static GAP_SAMPLES: AtomicU64 = AtomicU64::new(0);
 static TITLE_OTHER_NS: [AtomicU64; TITLE_OTHER_PARTS] = [const { AtomicU64::new(0) }; TITLE_OTHER_PARTS];
 static REC_OTHER_NS: [AtomicU64; TITLE_OTHER_PARTS] = [const { AtomicU64::new(0) }; TITLE_OTHER_PARTS];
 
@@ -309,6 +313,7 @@ fn current_tid() -> u32 {
 pub(crate) fn note_present_thread() {
     let tid = current_tid();
     if PRESENT_TID.load(Ordering::Relaxed) != tid {
+        PRESENT_EPOCH.fetch_add(1, Ordering::Relaxed);
         PRESENT_TID.store(tid, Ordering::Relaxed);
     }
 }
@@ -590,7 +595,57 @@ struct ActiveCpuSpan {
     nested_child_us: u64,
 }
 
+// Gaps between outermost Submit/Present calls on the Present thread alone.
+// Worker submits can overlap those gaps, so this is not additive to title_other.
+#[derive(Clone, Copy)]
+struct GapEdge {
+    epoch: u64,
+    wall: Instant,
+    cpu_100ns: u64,
+}
+
+impl GapEdge {
+    fn sample() -> Option<Self> {
+        let epoch = PRESENT_EPOCH.load(Ordering::Relaxed);
+        if !is_present_thread() {
+            return None;
+        }
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+        let cpu_100ns = super::real::thread_cpu_time_100ns(thread)?;
+        Some(Self { epoch, wall: Instant::now(), cpu_100ns })
+    }
+
+    fn since(self, start: Self) -> Option<(u64, u64)> {
+        if self.epoch != start.epoch {
+            return None;
+        }
+        let wall = self.wall.checked_duration_since(start.wall)?;
+        Some((to_us(wall), self.cpu_100ns.checked_sub(start.cpu_100ns)?))
+    }
+}
+
+fn end_present_thread_gap() {
+    let Some(start) = GAP_START.with(Cell::take) else { return };
+    if let Some((wall, cpu)) = GapEdge::sample().and_then(|end| end.since(start)) {
+        GAP_WALL_US.fetch_add(wall, Ordering::Relaxed);
+        GAP_CPU_100NS.fetch_add(cpu, Ordering::Relaxed);
+        GAP_SAMPLES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn gap_suffix(d: &Snap, frames: u64) -> String {
+    if d.gap_samples == 0 || frames == 0 {
+        return String::new();
+    }
+    // GetThreadTimes can advance a whole clock tick during one short gap.
+    // Clamp only after summing the window. Off-CPU includes preemption.
+    let wall = d.gap_wall_us as f64 / (1000.0 * frames as f64);
+    let cpu = (d.gap_cpu_100ns as f64 / (10000.0 * frames as f64)).min(wall);
+    format!(" | present_thread_gap_ms(wall={wall:.2} cpu={cpu:.2} off_cpu={:.2} samples={})", wall - cpu, d.gap_samples)
+}
+
 thread_local! {
+    static GAP_START: Cell<Option<GapEdge>> = const { Cell::new(None) };
     /// Per-thread stack of active coarse CPU spans (`Present`, `Submit`). When `Present`
     /// re-enters `q_execute_command_lists` on the same thread, the nested `Submit` span's
     /// inclusive duration is subtracted from the enclosing `Present` span so `present + submit +
@@ -612,6 +667,9 @@ pub(super) struct CpuPhaseSpan {
 impl CpuPhaseSpan {
     #[inline]
     fn enter(kind: CpuSpanKind) -> Self {
+        if logging_enabled() && IN_CPU_SPAN_DEPTH.with(|d| d.get() == 0) {
+            end_present_thread_gap();
+        }
         IN_CPU_SPAN_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
         ACTIVE_CPU_SPANS.with(|stack| {
             stack.borrow_mut().push(ActiveCpuSpan { kind, nested_child_us: 0 });
@@ -662,6 +720,9 @@ impl CpuPhaseSpan {
             CpuSpanKind::Present => {
                 CPU_PRESENT_US.fetch_add(exclusive_us, Ordering::Relaxed);
             }
+        }
+        if logging_enabled() && IN_CPU_SPAN_DEPTH.with(|d| d.get() == 0) {
+            GAP_START.with(|s| s.set(GapEdge::sample()));
         }
         (exclusive_us, in_present)
     }
@@ -760,6 +821,9 @@ struct Snap {
     pres_parts: [u64; PRESENT_PARTS],
     title_other_ns: [u64; TITLE_OTHER_PARTS],
     rec_other_ns: [u64; TITLE_OTHER_PARTS],
+    gap_wall_us: u64,
+    gap_cpu_100ns: u64,
+    gap_samples: u64,
     pres_reentry_n: u64,
     pres_reentry_us: u64,
 }
@@ -808,6 +872,9 @@ impl Snap {
             pres_parts: std::array::from_fn(|i| PRESENT_US[i].load(Ordering::Relaxed)),
             title_other_ns: std::array::from_fn(|i| TITLE_OTHER_NS[i].load(Ordering::Relaxed)),
             rec_other_ns: std::array::from_fn(|i| REC_OTHER_NS[i].load(Ordering::Relaxed)),
+            gap_wall_us: GAP_WALL_US.load(Ordering::Relaxed),
+            gap_cpu_100ns: GAP_CPU_100NS.load(Ordering::Relaxed),
+            gap_samples: GAP_SAMPLES.load(Ordering::Relaxed),
             pres_reentry_n: CPU_PRESENT_REENTRY_COUNT.load(Ordering::Relaxed),
             pres_reentry_us: CPU_PRESENT_REENTRY_US.load(Ordering::Relaxed),
         }
@@ -853,6 +920,9 @@ impl Snap {
             pres_parts: std::array::from_fn(|i| self.pres_parts[i].saturating_sub(prev.pres_parts[i])),
             title_other_ns: std::array::from_fn(|i| self.title_other_ns[i].saturating_sub(prev.title_other_ns[i])),
             rec_other_ns: std::array::from_fn(|i| self.rec_other_ns[i].saturating_sub(prev.rec_other_ns[i])),
+            gap_wall_us: self.gap_wall_us.saturating_sub(prev.gap_wall_us),
+            gap_cpu_100ns: self.gap_cpu_100ns.saturating_sub(prev.gap_cpu_100ns),
+            gap_samples: self.gap_samples.saturating_sub(prev.gap_samples),
             pres_reentry_n: self.pres_reentry_n.saturating_sub(prev.pres_reentry_n),
             pres_reentry_us: self.pres_reentry_us.saturating_sub(prev.pres_reentry_us),
         }
@@ -933,7 +1003,8 @@ fn format_slow_frame_line(frames: u64, wall_ms: f64, fd: Snap) -> String {
     let reentry = reentry
         + &present_suffix(fd.pres, fd.pres_parts, 1)
         + &title_other_suffix(title_oth, fd.title_other_ns, 1, false)
-        + &rec_parts_suffix(fd.rec_other_ns, 1, false);
+        + &rec_parts_suffix(fd.rec_other_ns, 1, false)
+        + &gap_suffix(&fd, 1);
     format!(
         "D3D12.X: slow frame #{frames} (wall={wall_ms:.1} ms): dominant={dom} (submits={}: defer_pso={sub_pso:.1} refresh={sub_ref:.1} [ref_lock={ref_lock:.1} ref_tex={ref_tex:.1} ref_sparse={ref_sparse:.1} ref_look={ref_look:.1} ref_other={ref_oth:.1}] srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} sub_rest={sub_oth:.1} | present={pres_ms:.1} | title_other={title_oth:.1} ms{reentry})",
         fd.submits,
@@ -1062,6 +1133,7 @@ pub(super) fn on_present(frames: u64) {
                 suffix.push_str(&present_suffix(d.pres, d.pres_parts, df));
                 suffix.push_str(&title_other_suffix(title_oth, d.title_other_ns, df, true));
                 suffix.push_str(&rec_parts_suffix(d.rec_other_ns, df, true));
+                suffix.push_str(&gap_suffix(&d, df));
                 crate::xlog_info!(
                     "D3D12.X: frame CPU ({df} f, wall={wall_ms:.1} ms/f, {:.2} fps): submit={sub_tot:.1} ms ({:.1}/f: defer_pso={sub_pso:.1} refresh={sub_ref:.1} srv_rw={sub_rw:.1} prev_wait={sub_pw:.1} exec={sub_ex:.1} rest={sub_oth:.1}) | present={pres_ms:.1} ms | title_other={title_oth:.1} ms{suffix}",
                     f / dt,
@@ -1075,6 +1147,21 @@ pub(super) fn on_present(frames: u64) {
 #[cfg(test)]
 mod slow_frame_tests {
     use super::*;
+
+    #[test]
+    fn present_thread_gap_uses_same_owner_and_window_only() {
+        let start = GapEdge { epoch: 5, wall: Instant::now(), cpu_100ns: 100 };
+        let end = GapEdge { wall: start.wall + Duration::from_millis(50), cpu_100ns: 200100, ..start };
+        assert_eq!(end.since(start), Some((50_000, 200_000)));
+        assert_eq!(end.since(GapEdge { epoch: 4, ..start }), None);
+        assert_eq!(end.since(GapEdge { cpu_100ns: 300000, ..start }), None);
+        let a = Snap { gap_wall_us: 4000, gap_cpu_100ns: 3000, gap_samples: 1, ..Snap::default() };
+        let b = Snap { gap_wall_us: 54000, gap_cpu_100ns: 203000, gap_samples: 4, ..a };
+        assert_eq!(gap_suffix(&b.sub(a), 2), " | present_thread_gap_ms(wall=25.00 cpu=10.00 off_cpu=15.00 samples=3)");
+        assert!(gap_suffix(&a.sub(b), 1).is_empty());
+        assert!(gap_suffix(&b, 0).is_empty());
+        assert!(gap_suffix(&Snap { gap_wall_us: 1, ..b }, 1).contains("off_cpu=0.00"));
+    }
 
     #[test]
     fn present_parts_use_the_same_window_and_keep_legacy_fields() {

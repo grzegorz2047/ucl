@@ -441,6 +441,28 @@ fn the_titles_unordered_access_of_a_depth_buffer_is_parked_and_its_twin_copied_a
 }
 
 #[test]
+fn stencil_only_compute_transition_preserves_pending_direct_depth_writeback() {
+    let res = 0x7E10_0000_5100usize;
+    assert!(register(res, &desc(3, 64, 64, 20, 1, 6), None, DEPTH_READ));
+    plant_depth_twin(res, &stand_in());
+    let record = |sub, before, after, direct| {
+        let mut v = vec![tr(res, sub, before, after)];
+        plan_with(&mut v, direct, &mut Vec::new(), &mut |_, o| twin_if_made(o))
+    };
+    // Independent subresources, recorded on different command lists.
+    let srv = 0x40;
+    assert_eq!(record(0, DEPTH_READ, UA, true).to_twin.len(), 1);
+    assert!(record(1, srv, UA, false).to_twin.is_empty());
+    let back = record(0, UA, DEPTH_WRITE, true);
+    assert_eq!(back.to_plane.len(), 1);
+    assert_eq!(back.to_plane[0].subs, [0]);
+    // A compute transition of the depth plane itself still cancels writeback.
+    assert!(record(0, srv, UA, false).to_twin.is_empty());
+    assert!(record(0, UA, DEPTH_READ, true).to_plane.is_empty());
+    forget(res);
+}
+
+#[test]
 fn only_depth_plane_subresources_are_copied_and_other_buffers_go_as_they_came() {
     let (res, d24, in_ua, unknown) = (0x7E10_0000_1000usize, 0x7E10_0000_2000usize, 0x7E10_0000_3000usize, 0x7E10_0000_4000usize);
     // a console D32S8 of 2 mips: depth plane subresources 0 and 1, stencil 2 and 3

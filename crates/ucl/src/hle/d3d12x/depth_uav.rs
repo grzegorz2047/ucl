@@ -1650,7 +1650,9 @@ fn plan_with(
         }
         if entering {
             after = PARK;
-            if !direct {
+            // Stencil-only compute barriers must not cancel a pending writeback
+            // of the independent depth plane recorded on a DIRECT list.
+            if !direct && !subs.is_empty() {
                 entered.store(false, Ordering::Relaxed);
             } else if !subs.is_empty() {
                 // (a plane written since the copy that put the two in step: again)
