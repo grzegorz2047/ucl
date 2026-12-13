@@ -2800,8 +2800,8 @@ void main() {
 }
 
 #[test]
-fn clears_uav_dirty_accepts_full_and_fallback_globals_and_rejects_narrow_barriers() {
-    // Full SYNC_ALL / ACCESS_COMMON clears uav_dirty on both DIRECT and COMPUTE lists.
+fn clears_uav_dirty_requires_full_global_sync_and_buffer_flush_checks_exact_masks() {
+    // Full SYNC_ALL / ACCESS_COMMON clears uav_dirty AND flushes UMA buffer scopes on both queues.
     let full = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_ALL,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -2810,35 +2810,59 @@ fn clears_uav_dirty_accepts_full_and_fallback_globals_and_rejects_narrow_barrier
     };
     assert!(clears_uav_dirty(&full, true));
     assert!(clears_uav_dirty(&full, false));
+    assert!(flushes_uma_buffer_scopes(&full, true));
+    assert!(flushes_uma_buffer_scopes(&full, false));
 
-    // Full-scope explicit presets (used by #146 fallback, #26, compute flush, and
-    // emit_scaled_args_global_barrier) MUST clear uav_dirty on their matching queue type.
+    // Partial fallback presets omit RENDER_TARGET / DEPTH_STENCIL / RESOLVE / STREAM_OUTPUT:
+    // they MUST NOT clear list-wide `uav_dirty` (because cl_clear_rtv / cl_draw_* /
+    // clear_depth_stencil_x / resolve_subresource* also set uav_dirty), while they DO satisfy
+    // `flushes_uma_buffer_scopes` on their matching queue type.
     let direct_fb = slot146_fallback_global_barrier(true);
     let compute_fb = slot146_fallback_global_barrier(false);
-    assert!(clears_uav_dirty(&direct_fb, true));
-    assert!(clears_uav_dirty(&direct_fb, false));
-    assert!(clears_uav_dirty(&compute_fb, false));
-    assert!(clears_uav_dirty(&compute_flush_barrier(), false));
     assert!(
-        !clears_uav_dirty(&compute_fb, true),
-        "compute fallback missing INDEX_INPUT / VERTEX_BUFFER / INDEX_BUFFER must not clear uav_dirty on DIRECT"
+        !clears_uav_dirty(&direct_fb, true),
+        "slot146_fallback_global_barrier(true) omits RT/DSV/Resolve/StreamOutput and must NOT clear uav_dirty"
+    );
+    assert!(!clears_uav_dirty(&direct_fb, false));
+    assert!(!clears_uav_dirty(&compute_fb, false));
+    assert!(!clears_uav_dirty(&compute_fb, true));
+    assert!(!clears_uav_dirty(&compute_flush_barrier(), false));
+
+    assert!(flushes_uma_buffer_scopes(&direct_fb, true));
+    assert!(flushes_uma_buffer_scopes(&direct_fb, false));
+    assert!(flushes_uma_buffer_scopes(&compute_fb, false));
+    assert!(flushes_uma_buffer_scopes(&compute_flush_barrier(), false));
+    assert!(
+        !flushes_uma_buffer_scopes(&compute_fb, true),
+        "compute fallback missing INDEX_INPUT / VERTEX_BUFFER / INDEX_BUFFER must not flush DIRECT buffer scopes"
     );
 
-    // Narrow presets MUST NOT clear uav_dirty on either queue type.
+    // Narrow presets MUST NOT clear uav_dirty or flush full UMA buffer scopes on either queue.
     assert!(
         !clears_uav_dirty(&pre_compute_helper_global_barrier(), true)
             && !clears_uav_dirty(&pre_compute_helper_global_barrier(), false),
         "pre_compute_helper_global_barrier (SyncAfter = COMPUTE_SHADING only) must not clear uav_dirty"
     );
+    assert!(
+        !flushes_uma_buffer_scopes(&pre_compute_helper_global_barrier(), true)
+            && !flushes_uma_buffer_scopes(&pre_compute_helper_global_barrier(), false),
+    );
     assert!(!clears_uav_dirty(&split_chain_inter_piece_barrier(), true));
     assert!(!clears_uav_dirty(&split_chain_inter_piece_barrier(), false));
+    assert!(!flushes_uma_buffer_scopes(&split_chain_inter_piece_barrier(), true));
+    assert!(!flushes_uma_buffer_scopes(&split_chain_inter_piece_barrier(), false));
     assert!(!clears_uav_dirty(&split_chain_trailing_barrier(true), true));
     assert!(!clears_uav_dirty(&split_chain_trailing_barrier(false), false));
+    assert!(!flushes_uma_buffer_scopes(&split_chain_trailing_barrier(true), true));
+    assert!(!flushes_uma_buffer_scopes(&split_chain_trailing_barrier(false), false));
     assert!(!clears_uav_dirty(&copy_queue_global_barrier(), true));
     assert!(!clears_uav_dirty(&copy_queue_global_barrier(), false));
+    assert!(!flushes_uma_buffer_scopes(&copy_queue_global_barrier(), true));
+    assert!(!flushes_uma_buffer_scopes(&copy_queue_global_barrier(), false));
 
     // Partial #146 global barriers missing INDEX_INPUT, VERTEX_BUFFER/INDEX_BUFFER, PREDICATION,
-    // COPY_DEST (after), COPY_SOURCE (before), EXECUTE_INDIRECT, COPY, or RT_AS MUST return false.
+    // COPY_DEST (after), COPY_SOURCE (before), EXECUTE_INDIRECT, COPY, or RT_AS MUST fail both
+    // `clears_uav_dirty` and `flushes_uma_buffer_scopes`.
     let strip_sync_before = |mut gb: D3D12_GLOBAL_BARRIER, bit: D3D12_BARRIER_SYNC| {
         gb.SyncBefore = D3D12_BARRIER_SYNC(gb.SyncBefore.0 & !bit.0);
         gb
@@ -2857,46 +2881,46 @@ fn clears_uav_dirty_accepts_full_and_fallback_globals_and_rejects_narrow_barrier
     };
 
     // DIRECT-only graphics input bits:
-    assert!(!clears_uav_dirty(&strip_sync_before(direct_fb, D3D12_BARRIER_SYNC_INDEX_INPUT), true));
-    assert!(!clears_uav_dirty(&strip_sync_after(direct_fb, D3D12_BARRIER_SYNC_INDEX_INPUT), true));
-    assert!(!clears_uav_dirty(&strip_acc_before(direct_fb, D3D12_BARRIER_ACCESS_VERTEX_BUFFER), true));
-    assert!(!clears_uav_dirty(&strip_acc_after(direct_fb, D3D12_BARRIER_ACCESS_VERTEX_BUFFER), true));
-    assert!(!clears_uav_dirty(&strip_acc_before(direct_fb, D3D12_BARRIER_ACCESS_INDEX_BUFFER), true));
-    assert!(!clears_uav_dirty(&strip_acc_after(direct_fb, D3D12_BARRIER_ACCESS_INDEX_BUFFER), true));
+    assert!(!flushes_uma_buffer_scopes(&strip_sync_before(direct_fb, D3D12_BARRIER_SYNC_INDEX_INPUT), true));
+    assert!(!flushes_uma_buffer_scopes(&strip_sync_after(direct_fb, D3D12_BARRIER_SYNC_INDEX_INPUT), true));
+    assert!(!flushes_uma_buffer_scopes(&strip_acc_before(direct_fb, D3D12_BARRIER_ACCESS_VERTEX_BUFFER), true));
+    assert!(!flushes_uma_buffer_scopes(&strip_acc_after(direct_fb, D3D12_BARRIER_ACCESS_VERTEX_BUFFER), true));
+    assert!(!flushes_uma_buffer_scopes(&strip_acc_before(direct_fb, D3D12_BARRIER_ACCESS_INDEX_BUFFER), true));
+    assert!(!flushes_uma_buffer_scopes(&strip_acc_after(direct_fb, D3D12_BARRIER_ACCESS_INDEX_BUFFER), true));
 
     // Shared required sync/access bits on both DIRECT and COMPUTE:
     for (gb, direct) in [(direct_fb, true), (compute_fb, false)] {
-        assert!(!clears_uav_dirty(&strip_sync_before(gb, D3D12_BARRIER_SYNC_PREDICATION), direct));
-        assert!(!clears_uav_dirty(&strip_sync_after(gb, D3D12_BARRIER_SYNC_PREDICATION), direct));
-        assert!(!clears_uav_dirty(&strip_sync_before(gb, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT), direct));
-        assert!(!clears_uav_dirty(&strip_sync_after(gb, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT), direct));
-        assert!(!clears_uav_dirty(&strip_sync_before(gb, D3D12_BARRIER_SYNC_COPY), direct));
-        assert!(!clears_uav_dirty(&strip_sync_after(gb, D3D12_BARRIER_SYNC_COPY), direct));
-        assert!(!clears_uav_dirty(&strip_acc_after(gb, D3D12_BARRIER_ACCESS_COPY_DEST), direct));
-        assert!(!clears_uav_dirty(&strip_acc_before(gb, D3D12_BARRIER_ACCESS_COPY_DEST), direct));
-        assert!(!clears_uav_dirty(&strip_acc_before(gb, D3D12_BARRIER_ACCESS_COPY_SOURCE), direct));
-        assert!(!clears_uav_dirty(&strip_acc_after(gb, D3D12_BARRIER_ACCESS_COPY_SOURCE), direct));
-        assert!(!clears_uav_dirty(&strip_acc_before(gb, D3D12_BARRIER_ACCESS_PREDICATION), direct));
-        assert!(!clears_uav_dirty(&strip_acc_after(gb, D3D12_BARRIER_ACCESS_PREDICATION), direct));
-        assert!(!clears_uav_dirty(
+        assert!(!flushes_uma_buffer_scopes(&strip_sync_before(gb, D3D12_BARRIER_SYNC_PREDICATION), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_sync_after(gb, D3D12_BARRIER_SYNC_PREDICATION), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_sync_before(gb, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_sync_after(gb, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_sync_before(gb, D3D12_BARRIER_SYNC_COPY), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_sync_after(gb, D3D12_BARRIER_SYNC_COPY), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_acc_after(gb, D3D12_BARRIER_ACCESS_COPY_DEST), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_acc_before(gb, D3D12_BARRIER_ACCESS_COPY_DEST), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_acc_before(gb, D3D12_BARRIER_ACCESS_COPY_SOURCE), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_acc_after(gb, D3D12_BARRIER_ACCESS_COPY_SOURCE), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_acc_before(gb, D3D12_BARRIER_ACCESS_PREDICATION), direct));
+        assert!(!flushes_uma_buffer_scopes(&strip_acc_after(gb, D3D12_BARRIER_ACCESS_PREDICATION), direct));
+        assert!(!flushes_uma_buffer_scopes(
             &strip_acc_before(gb, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ),
             direct,
         ));
-        assert!(!clears_uav_dirty(
+        assert!(!flushes_uma_buffer_scopes(
             &strip_acc_after(gb, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ),
             direct,
         ));
-        assert!(!clears_uav_dirty(
+        assert!(!flushes_uma_buffer_scopes(
             &strip_acc_before(gb, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE),
             direct,
         ));
-        assert!(!clears_uav_dirty(
+        assert!(!flushes_uma_buffer_scopes(
             &strip_acc_after(gb, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE),
             direct,
         ));
     }
 
-    // Narrow #146 barriers (compute-only or shading-only without COPY/CLEAR_UAV/RT_AS) must NOT clear uav_dirty.
+    // Narrow #146 barriers (compute-only or shading-only without COPY/CLEAR_UAV/RT_AS) must fail both.
     let mut acc_cs = GlobalBarrierAccum::new();
     acc_cs.push(
         D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
@@ -2905,7 +2929,9 @@ fn clears_uav_dirty_accepts_full_and_fallback_globals_and_rejects_narrow_barrier
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
         true,
     );
-    assert!(!clears_uav_dirty(&acc_cs.finish(true).unwrap(), true));
+    let cs_gb = acc_cs.finish(true).unwrap();
+    assert!(!clears_uav_dirty(&cs_gb, true));
+    assert!(!flushes_uma_buffer_scopes(&cs_gb, true));
 
     let mut acc_shading = GlobalBarrierAccum::new();
     acc_shading.push(
@@ -2915,8 +2941,9 @@ fn clears_uav_dirty_accepts_full_and_fallback_globals_and_rejects_narrow_barrier
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
         false,
     );
+    let shading_gb = acc_shading.finish(true).unwrap();
     assert!(
-        !clears_uav_dirty(&acc_shading.finish(true).unwrap(), true),
-        "ALL_SHADING-only barrier missing COPY/CLEAR_UAV/RT_AS/PREDICATION/INDEX_INPUT must not clear uav_dirty"
+        !clears_uav_dirty(&shading_gb, true) && !flushes_uma_buffer_scopes(&shading_gb, true),
+        "ALL_SHADING-only barrier missing COPY/CLEAR_UAV/RT_AS/PREDICATION/INDEX_INPUT must not clear uav_dirty or flush buffer scopes"
     );
 }

@@ -191,8 +191,8 @@ mod aliasing;
 use aliasing::*;
 pub(crate) use aliasing::{note_physical_remap_pages, note_physical_remap_ranges};
 pub(super) use aliasing::{
-    alias_invalidate_enabled, coalesce_page_ranges, forget_page_target_after_release,
-    lock_page_target_lifetime,
+    alias_invalidate_enabled, coalesce_page_ranges, current_remap_seq,
+    forget_page_target_after_release, lock_page_target_lifetime, remap_overlaps_any_since,
 };
 
 mod placement;

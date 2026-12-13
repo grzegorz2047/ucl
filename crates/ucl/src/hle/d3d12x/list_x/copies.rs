@@ -41,20 +41,23 @@ const PENDING_DIRECT_BUF_CAP: usize = 8;
 /// `ResolveQueryData`, `ClearUnorderedAccessView*`, `CopyTiles`, or `AtomicCopyBufferUINT*`).
 ///
 /// Tracks up to `PENDING_DIRECT_BUF_CAP` (8) distinct console buffer writes inline with zero
-/// heap allocation (storing `(res, va, len)` so an aliased handle `B2` released while the list is
-/// still open still blocks `B1` via VA-range overlap); if a 9th entry arrives, a bundle executes,
-/// or a `CopyPageMappingsBatchX`-remapped buffer is written, sets `overflow = true` (failing
-/// closed for ALL console buffers on that list until a full global flush/reset).
-#[derive(Default)]
+/// heap allocation (storing `(res, va, len)` plus the `vram::current_remap_seq()` at first write
+/// so an aliased handle `B2` released while the list is still open, a paired GPU-view alias, or a
+/// subsequent `MapTitlePhysicalPages` / `CopyPageMappingsBatchX` VA remap still fails closed for
+/// `B1`); if a 9th entry arrives, a bundle executes, `UCL_VRAM_ALIAS_INVALIDATE=0` disables remap
+/// tracking, or a `CopyPageMappingsBatchX`-remapped buffer is written, sets `overflow = true`
+/// (failing closed for ALL console buffers on that list until a full global flush/reset).
+#[derive(Clone, Copy, Default)]
 struct PendingDirectBufSet {
     bufs: [(usize, usize, usize); PENDING_DIRECT_BUF_CAP],
     len: u8,
     overflow: bool,
+    remap_seq: u64,
 }
 
 impl PendingDirectBufSet {
     #[inline]
-    fn insert(&mut self, res: usize, va: usize, bytes: usize) {
+    fn insert(&mut self, res: usize, va: usize, bytes: usize, cur_remap_seq: u64) {
         if self.overflow {
             return;
         }
@@ -63,6 +66,9 @@ impl PendingDirectBufSet {
             return;
         }
         let n = self.len as usize;
+        if n == 0 {
+            self.remap_seq = cur_remap_seq;
+        }
         if self.bufs[..n].iter().any(|&(r, v, l)| r == res && v == va && l == bytes) {
             return;
         }
@@ -80,7 +86,24 @@ impl PendingDirectBufSet {
     }
 
     #[inline]
-    fn matches(&self, res: usize, query_range: Option<(usize, usize)>) -> bool {
+    fn matches_va_range(&self, res: usize, q_va: usize, q_len: usize) -> bool {
+        if q_len == 0 {
+            return true;
+        }
+        let q_end = q_va.saturating_add(q_len);
+        let n = self.len as usize;
+        self.bufs[..n].iter().any(|&(r, v, l)| {
+            r == res || (v < q_end && q_va < v.saturating_add(l))
+        })
+    }
+
+    #[inline]
+    fn matches(
+        &self,
+        res: usize,
+        query_range: Option<(usize, usize)>,
+        query_source: Option<(usize, usize)>,
+    ) -> bool {
         if self.overflow || res == 0 {
             return true;
         }
@@ -91,21 +114,23 @@ impl PendingDirectBufSet {
         let Some((q_va, q_len)) = query_range else {
             return true;
         };
-        if q_len == 0 {
+        if self.matches_va_range(res, q_va, q_len) {
             return true;
         }
-        let q_end = q_va.saturating_add(q_len);
-        self.bufs[..n].iter().any(|&(r, v, l)| {
-            r == res || (v < q_end && q_va < v.saturating_add(l))
-        })
+        if let Some((src_va, src_len)) = query_source {
+            if self.matches_va_range(res, src_va, src_len) {
+                return true;
+            }
+        }
+        false
     }
 }
 
 /// Fast-path count + per-list map of console buffers with unflushed direct PC writes targeting a
-/// UMA console buffer handle. When a targeted console buffer (or overlapping VA range) is present,
-/// or `overflow == true`, `#146`, `#26`, and `indirect_guard` fail closed to `D3D12_GLOBAL_BARRIER`
-/// while non-overlapping console buffers on the same list continue to scope cleanly; zero lock
-/// overhead whenever no direct console-buffer write is pending anywhere.
+/// UMA console buffer handle. When a targeted console buffer (or overlapping/remapped/mirrored VA
+/// range) is present, or `overflow == true`, `#146`, `#26`, and `indirect_guard` fail closed to
+/// `D3D12_GLOBAL_BARRIER` while non-overlapping console buffers on the same list continue to scope
+/// cleanly; zero lock overhead whenever no direct console-buffer write is pending anywhere.
 static PENDING_DIRECT_BUF_WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_DIRECT_BUF_WRITE_LISTS: std::sync::OnceLock<Mutex<HashMap<usize, PendingDirectBufSet>>> =
     std::sync::OnceLock::new();
@@ -118,16 +143,31 @@ pub(in crate::hle::d3d12x) fn note_pending_direct_console_buf_write(list: *mut c
     let Some((va, len)) = real::console_buffer(res) else {
         return;
     };
+    // Sample `current_remap_seq()` (Acquire) before reading mirror/pair state so any concurrent
+    // `mirrors::apply_batches` or `mirrors::released` (which updates mirror state before bumping
+    // `REMAP_SEQ`) is observed either in `mirrored`/`source_va` or via `remap_overlaps_any_since`.
+    let cur_remap_seq = super::super::vram::current_remap_seq();
+    let remap_untracked = !super::super::vram::alias_invalidate_enabled();
     let mirrored = crate::hle::kernelx::mirrors::any_mapped()
         && crate::hle::kernelx::mirrors::touched(va, len);
+    let source_va = if !mirrored && !remap_untracked && crate::hle::kernelx::mirrors::any_pairs() {
+        crate::hle::kernelx::mirrors::source(va)
+    } else {
+        None
+    };
     let map = PENDING_DIRECT_BUF_WRITE_LISTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = map.lock().unwrap();
     let existed = g.contains_key(&(list as usize));
     let entry = g.entry(list as usize).or_default();
-    if mirrored {
+    if mirrored || remap_untracked {
         entry.mark_overflow();
     } else {
-        entry.insert(res, va, len);
+        entry.insert(res, va, len, cur_remap_seq);
+        if let Some(src_va) = source_va {
+            if src_va != va {
+                entry.insert(res, src_va, len, cur_remap_seq);
+            }
+        }
     }
     if !existed {
         PENDING_DIRECT_BUF_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -175,8 +215,10 @@ pub(in crate::hle::d3d12x) fn has_pending_direct_console_buf_write(list: *mut c_
         .is_some_and(|map| map.lock().unwrap().contains_key(&(list as usize)))
 }
 
-/// True iff `list` has an unflushed direct PC write targeting console buffer `res` or any
-/// overlapping VA range (or overflowed `PENDING_DIRECT_BUF_CAP` / executed a bundle / `res == 0`).
+/// True iff `list` has an unflushed direct PC write targeting console buffer `res`, any
+/// overlapping/mirrored/remapped VA range (including paired GPU-view aliases or physical-page
+/// remaps recorded since the write), or overflowed `PENDING_DIRECT_BUF_CAP` / executed a bundle /
+/// `res == 0`.
 #[inline]
 pub(in crate::hle::d3d12x) fn has_pending_direct_console_buf_write_to(
     list: *mut c_void,
@@ -189,14 +231,62 @@ pub(in crate::hle::d3d12x) fn has_pending_direct_console_buf_write_to(
         clear_pending_direct_console_buf_write(list);
         return false;
     }
-    // Resolve `res`'s VA range BEFORE taking `PENDING_DIRECT_BUF_WRITE_LISTS` (sequential locks).
+    // Resolve `res`'s VA range and mirror aliases BEFORE taking `PENDING_DIRECT_BUF_WRITE_LISTS`
+    // so locks remain strictly leaf-only and non-nested.
     let query_range = if res == 0 { None } else { real::console_buffer(res) };
-    PENDING_DIRECT_BUF_WRITE_LISTS.get().is_some_and(|map| {
-        map.lock()
-            .unwrap()
-            .get(&(list as usize))
-            .is_some_and(|set| set.matches(res, query_range))
-    })
+    let query_mirrored = query_range.is_some_and(|(q_va, q_len)| {
+        crate::hle::kernelx::mirrors::any_mapped()
+            && crate::hle::kernelx::mirrors::touched(q_va, q_len)
+    });
+    let query_source = if !query_mirrored && crate::hle::kernelx::mirrors::any_pairs() {
+        query_range.and_then(|(q_va, q_len)| {
+            crate::hle::kernelx::mirrors::source(q_va).map(|src_va| (src_va, q_len))
+        })
+    } else {
+        None
+    };
+    let snap = PENDING_DIRECT_BUF_WRITE_LISTS
+        .get()
+        .and_then(|map| map.lock().unwrap().get(&(list as usize)).copied());
+    let Some(set) = snap else {
+        return false;
+    };
+    if set.overflow || res == 0 {
+        return true;
+    }
+    let n = set.len as usize;
+    if n == 0 {
+        return false;
+    }
+    if query_mirrored || !super::super::vram::alias_invalidate_enabled() {
+        return true;
+    }
+    if set.matches(res, query_range, query_source) {
+        return true;
+    }
+    if super::super::vram::current_remap_seq() != set.remap_seq {
+        let mut check_ranges = [(0usize, 0usize); PENDING_DIRECT_BUF_CAP + 2];
+        let mut check_len = 0usize;
+        for &(_, v, l) in &set.bufs[..n] {
+            check_ranges[check_len] = (v, v.saturating_add(l));
+            check_len += 1;
+        }
+        if let Some((q_va, q_len)) = query_range {
+            check_ranges[check_len] = (q_va, q_va.saturating_add(q_len));
+            check_len += 1;
+        }
+        if let Some((src_va, src_len)) = query_source {
+            check_ranges[check_len] = (src_va, src_va.saturating_add(src_len));
+            check_len += 1;
+        }
+        if super::super::vram::remap_overlaps_any_since(
+            set.remap_seq,
+            &check_ranges[..check_len],
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -204,10 +294,10 @@ fn global_barrier_flushes_direct_buf_writes(gb: &D3D12_GLOBAL_BARRIER, direct: b
     if enhanced_barriers::is_full_global_sync(gb) {
         return true;
     }
-    // Require full consumer coverage (matching `clears_uav_dirty`, including CBV/PREDICATION/
-    // CLEAR_UAV/RT_AS) AND explicit `COPY | CLEAR_UAV` + `COPY_DEST | UAV` producer coverage so
-    // narrow/partial global barriers never drop pending direct console-buffer writes.
-    if !enhanced_barriers::clears_uav_dirty(gb, direct) {
+    // Require full buffer/UMA consumer coverage (including CBV/PREDICATION/CLEAR_UAV/RT_AS) AND
+    // explicit `COPY | CLEAR_UAV` + `COPY_DEST | UAV` producer coverage so narrow/partial global
+    // barriers never drop pending direct console-buffer writes.
+    if !enhanced_barriers::flushes_uma_buffer_scopes(gb, direct) {
         return false;
     }
     let sb = gb.SyncBefore.0 as u32;
@@ -4286,7 +4376,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_global_barrier_clears_uav_dirty_enabling_clean_elision_and_fast_readable_guards() {
+    fn fallback_global_barrier_preserves_uav_dirty_while_full_global_enables_clean_elision() {
         #[repr(C)]
         struct FakeDirectList {
             vt: *const usize,
@@ -4339,7 +4429,9 @@ mod tests {
         unsafe {
             on_create(list_ptr, 0xE11D_0001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
 
-            // First legacy #26 UAV(NULL) emits `slot146_fallback_global_barrier(true)` and clears `uav_dirty`.
+            // 1. Legacy #26 UAV(NULL) emits `slot146_fallback_global_barrier(true)` (omits RT/DSV/
+            //    Resolve/StreamOutput) and MUST preserve `uav_dirty` so a follow-up barrier after
+            //    RTV/DSV/Resolve writes is never unsafely elided.
             bind::mark_uav_dirty(list_ptr);
             let uav_null = [[2u32, 0, 0, 0, 0, 0, 0, 0]];
             resource_barrier_x(list_ptr, 1, uav_null.as_ptr());
@@ -4348,15 +4440,39 @@ mod tests {
                 vec![enhanced_barriers::slot146_fallback_global_barrier(true)]
             );
             assert!(
-                !bind::is_uav_dirty(list_ptr),
-                "slot146_fallback_global_barrier must clear uav_dirty"
+                bind::is_uav_dirty(list_ptr),
+                "partial slot146_fallback_global_barrier must preserve uav_dirty"
+            );
+            resource_barrier_x(list_ptr, 1, uav_null.as_ptr());
+            assert_eq!(
+                std::mem::take(&mut *recorded.lock().unwrap()),
+                vec![enhanced_barriers::slot146_fallback_global_barrier(true)],
+                "follow-up global barrier must not elide after non-SYNC_ALL fallback global"
             );
 
-            // Second back-to-back legacy #26 UAV(NULL) on the now-clean list MUST elide (0 barriers emitted).
+            // 2. True full SYNC_ALL / ACCESS_COMMON #146 global barrier DOES clear `uav_dirty`,
+            //    enabling clean-list elision of a subsequent redundant #26 UAV(NULL).
+            let full_gb = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+            let full_grp = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &full_gb },
+            };
+            uav_barrier_x(list_ptr, 1, (&full_grp as *const D3D12_BARRIER_GROUP).cast::<c_void>());
+            assert_eq!(std::mem::take(&mut *recorded.lock().unwrap()), vec![full_gb]);
+            assert!(
+                !bind::is_uav_dirty(list_ptr),
+                "full SYNC_ALL/ACCESS_COMMON global barrier must clear uav_dirty"
+            );
             resource_barrier_x(list_ptr, 1, uav_null.as_ptr());
             assert!(
                 recorded.lock().unwrap().is_empty(),
-                "second global barrier on clean list must be elided"
+                "redundant global barrier on genuinely clean list must be elided"
             );
             assert!(list_obj.legacy_barriers.lock().unwrap().is_empty());
 
@@ -4416,6 +4532,181 @@ mod tests {
         real::set_test_console_buffer(b1, None);
         real::set_test_console_buffer(b3_other, None);
         bind::forget(list_ptr);
+    }
+
+    #[test]
+    fn pending_direct_buf_va_remap_and_mirror_alias_fail_closed_until_full_barrier() {
+        #[repr(C)]
+        struct FakeDirectList {
+            vt: *const usize,
+            ty: D3D12_COMMAND_LIST_TYPE,
+            legacy_barriers: Mutex<Vec<[u32; 8]>>,
+        }
+        unsafe extern "system" fn fake_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            (*(this as *const FakeDirectList)).ty
+        }
+        unsafe extern "system" fn fake_resource_barrier(
+            this: *mut c_void,
+            n: u32,
+            p: *const [u32; 8],
+        ) {
+            let mut out = (*(this as *const FakeDirectList)).legacy_barriers.lock().unwrap();
+            for i in 0..n as usize {
+                out.push(p.add(i).read_unaligned());
+            }
+        }
+        let mut orig_vt = [0usize; 64];
+        orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+        orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
+        let mut ext_vt = [0usize; 65];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        ext_vt[1..].copy_from_slice(&orig_vt);
+        let mut list_obj = FakeDirectList {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            legacy_barriers: Mutex::new(Vec::new()),
+        };
+        let list_ptr = (&mut list_obj as *mut FakeDirectList).cast::<c_void>();
+
+        let recorded: Arc<Mutex<Vec<D3D12_GLOBAL_BARRIER>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_cb = recorded.clone();
+        let _spy = enhanced_barriers::set_barrier_spy_for_test(move |_list, groups| {
+            let mut out = rec_cb.lock().unwrap();
+            for g in groups {
+                if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 0 {
+                    out.push(unsafe { *g.Anonymous.pGlobalBarriers });
+                }
+            }
+            true
+        });
+        let _enh = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+        let _mode = barrier_stats::set_scoped_barriers_mode_for_test(
+            barrier_stats::ScopedBarriersMode::Off,
+        );
+
+        let buf_a = 0x7E57_1820_0010usize;
+        let buf_b = 0x7E57_1820_0020usize;
+        let buf_c = 0x7E57_1820_0030usize;
+        let buf_d = 0x7E57_1820_0040usize;
+        const VA_A: usize = 0x7182_0000_0000;
+        const VA_B: usize = 0x7182_0010_0000;
+        const VA_C: usize = 0x7182_0020_0000;
+        // Unique 64 KiB-aligned size so parallel tests never pair against this synthetic view.
+        const PAIR_SIZE: usize = 0x0182_0000;
+        const CPU_VIEW: usize = 0x7184_0000_0000;
+        const GPU_VIEW: usize = 0x7186_0000_0000;
+
+        unsafe {
+            on_create(list_ptr, 0x1820_0001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+            // 1. Direct PC write to console buffer A -> VA remap of B's range -> indirect draw /
+            //    barrier reading console buffer B pointing to the remapped VA before a full barrier.
+            real::set_test_console_buffer(buf_a, Some((VA_A, 4096)));
+            real::set_test_console_buffer(buf_b, Some((VA_B, 4096)));
+            real::set_test_console_buffer(buf_c, Some((VA_C, 4096)));
+
+            bind::mark_uav_dirty(list_ptr);
+            note_pending_direct_console_buf_write(list_ptr, buf_a);
+            assert!(has_pending_direct_console_buf_write_to(list_ptr, buf_a));
+            assert!(!has_pending_direct_console_buf_write_to(list_ptr, buf_b));
+            assert!(!has_pending_direct_console_buf_write_to(list_ptr, buf_c));
+
+            // Simulate VA mapping change remapping B's page to alias A's backing physical page.
+            vram::note_physical_remap_ranges(&[(VA_B, VA_B + 0x1_0000)]);
+            assert!(
+                has_pending_direct_console_buf_write_to(list_ptr, buf_b),
+                "VA remap of B after direct write to A must fail closed before a full barrier"
+            );
+            assert!(
+                !has_pending_direct_console_buf_write_to(list_ptr, buf_c),
+                "unrelated buffer C outside remapped range must remain isolated"
+            );
+
+            // 2. Partial #146 global barrier (compute-only UAV->SRV) MUST clear NEITHER `uav_dirty`
+            //    NOR the pending direct-write set.
+            let partial_gb = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            };
+            let partial_grp = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &partial_gb },
+            };
+            uav_barrier_x(list_ptr, 1, (&partial_grp as *const D3D12_BARRIER_GROUP).cast::<c_void>());
+            let _ = std::mem::take(&mut *recorded.lock().unwrap());
+            assert!(
+                bind::is_uav_dirty(list_ptr),
+                "partial global barrier must NOT clear uav_dirty"
+            );
+            assert!(
+                has_pending_direct_console_buf_write_to(list_ptr, buf_b),
+                "partial global barrier must NOT clear pending direct-write set for remapped B"
+            );
+
+            // 3. Full SYNC_ALL / ACCESS_COMMON #146 global barrier clears BOTH `uav_dirty` and the
+            //    pending direct-write set.
+            let full_gb = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+            let full_grp = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &full_gb },
+            };
+            uav_barrier_x(list_ptr, 1, (&full_grp as *const D3D12_BARRIER_GROUP).cast::<c_void>());
+            assert_eq!(std::mem::take(&mut *recorded.lock().unwrap()), vec![full_gb]);
+            assert!(!bind::is_uav_dirty(list_ptr), "full global barrier must clear uav_dirty");
+            assert!(
+                !has_pending_direct_console_buf_write_to(list_ptr, buf_b),
+                "full global barrier must clear pending direct-write set"
+            );
+
+            // 4. VA remap touching source buffer A itself fails closed for any consumer handle B.
+            bind::mark_uav_dirty(list_ptr);
+            note_pending_direct_console_buf_write(list_ptr, buf_a);
+            vram::note_physical_remap_ranges(&[(VA_A, VA_A + 0x1_0000)]);
+            assert!(
+                has_pending_direct_console_buf_write_to(list_ptr, buf_c),
+                "VA remap touching written source A must fail closed for any queried buffer"
+            );
+            clear_pending_direct_console_buf_write(list_ptr);
+
+            // 5. Paired GPU-view alias (`mirrors::reserved`): direct PC write to CPU-view buffer A
+            //    must be detected when an indirect draw queries GPU-view alias handle B at the
+            //    paired offset, while non-overlapping GPU-view handle D stays isolated.
+            assert!(!crate::hle::kernelx::mirrors::reserved(CPU_VIEW, PAIR_SIZE, 0x2040_2000, 0x04));
+            assert!(crate::hle::kernelx::mirrors::reserved(GPU_VIEW, PAIR_SIZE, 0x2040_2000, 0x801));
+            real::set_test_console_buffer(buf_a, Some((CPU_VIEW + 0x1_0000, 4096)));
+            real::set_test_console_buffer(buf_b, Some((GPU_VIEW + 0x1_0000, 4096)));
+            real::set_test_console_buffer(buf_d, Some((GPU_VIEW + 0x3_0000, 4096)));
+
+            bind::mark_uav_dirty(list_ptr);
+            note_pending_direct_console_buf_write(list_ptr, buf_a);
+            assert!(
+                has_pending_direct_console_buf_write_to(list_ptr, buf_b),
+                "paired GPU-view alias B must detect pending direct write to CPU-view A"
+            );
+            assert!(
+                !has_pending_direct_console_buf_write_to(list_ptr, buf_d),
+                "non-overlapping offset D in paired GPU view must stay isolated"
+            );
+
+            crate::hle::kernelx::mirrors::released(GPU_VIEW);
+            crate::hle::kernelx::mirrors::released(CPU_VIEW);
+            clear_pending_direct_console_buf_write(list_ptr);
+            real::set_test_console_buffer(buf_a, None);
+            real::set_test_console_buffer(buf_b, None);
+            real::set_test_console_buffer(buf_c, None);
+            real::set_test_console_buffer(buf_d, None);
+            on_release(list_ptr as usize);
+            bind::forget(list_ptr);
+        }
     }
 
     #[test]

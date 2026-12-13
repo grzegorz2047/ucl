@@ -121,8 +121,17 @@ pub fn cpu_view_part(a: usize, n: usize) -> Option<(usize, usize)> {
     })
 }
 
+/// Whether any paired GPU-view reservation currently exists.
+#[inline]
+pub fn any_pairs() -> bool {
+    PAIRS.load(Ordering::Acquire) != 0
+}
+
 /// The CPU-view address behind `va` when `va` lies in a GPU view.
 pub fn source(va: usize) -> Option<usize> {
+    if PAIRS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let s = STATE.lock().unwrap();
     let (&gpu, &(size, cpu)) = s.gpu.range(..=va).next_back()?;
     (va < gpu + size).then(|| cpu + (va - gpu))

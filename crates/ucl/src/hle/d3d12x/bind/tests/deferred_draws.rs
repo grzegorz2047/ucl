@@ -786,8 +786,15 @@ fn emit_commands_and_resource_barriers_route_global_uav_through_enhanced_barrier
             assert_eq!(calls, 1, "legacy transition batch must still emit once");
             assert_eq!(leg, vec![tr_common_uav], "must emit ONLY the buffer transition, zero UAV(NULL)");
             assert!(
-                !is_uav_dirty(direct_ptr),
-                "slot146_fallback_global_barrier / emit_scaled_args_global_barrier must clear uav_dirty"
+                is_uav_dirty(direct_ptr),
+                "non-SYNC_ALL slot146_fallback_global_barrier / emit_scaled_args_global_barrier must preserve uav_dirty"
+            );
+            assert!(
+                !enhanced_barriers::clears_uav_dirty(
+                    &enhanced_barriers::slot146_fallback_global_barrier(true),
+                    true,
+                ),
+                "slot146_fallback_global_barrier omitting RT/DSV/Resolve must not clear uav_dirty"
             );
             assert!(
                 !enhanced_barriers::clears_uav_dirty(

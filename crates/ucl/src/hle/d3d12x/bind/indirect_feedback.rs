@@ -55,10 +55,13 @@ pub(super) const MAX_INDIRECT_SLICES: u32 = 16;
 /// shared buffer), a deferred slice caps `SCALE_ARGS_HLSL` strictly to its region size, so
 /// shrinking to `RECORD_MIN` (256 KiB) on `Some(0)` or `2×` on small hints clamps and drops live
 /// meshlet groups. Reserve at least `BATCH_INDIRECT_MIN` (8 MiB) and `4×` the historical peak,
-/// capped at `indirect_record_need(record_bytes, split).min(batch_cap)` (32 MiB) so typical draws
-/// still batch cleanly inside 64 MiB.
+/// capped at the batch soft ceiling `(batch_cap / 2).max(INDIRECT_RECORDS).min(batch_cap)`
+/// (32 MiB on 32/64 MiB buffers, 64 MiB on 128 MiB buffers — keeping 2 cold/large draws per batch
+/// and 7–8 floored small draws per 128 MiB batch) and bounded by the 65,535-group X limit.
 pub(super) fn indirect_record_need_batch(record_bytes: u64, split: u32, hint_groups: Option<u32>, batch_cap: u64) -> u64 {
-    let max = indirect_record_need(record_bytes, split).min(batch_cap);
+    let soft_cap = (batch_cap / 2).max(INDIRECT_RECORDS).min(batch_cap);
+    let max_groups_bytes = record_bytes.saturating_mul(65_535 / split.max(1) as u64);
+    let max = soft_cap.min(max_groups_bytes);
     match hint_groups {
         None => max,
         Some(0) => BATCH_INDIRECT_MIN.min(max),
@@ -71,9 +74,10 @@ pub(super) fn indirect_record_need_batch(record_bytes: u64, split: u32, hint_gro
 ///   capacity of `batch_cap`, splits across `2..=MAX_INDIRECT_SLICES` GPU-predicated slices reusing
 ///   the existing batch record buffer (zero extra VRAM, empty tail slices are GPU no-ops when
 ///   `raw_n` is smaller).
-/// - When warm feedback `hint = Some(g)` exceeds the 32 MiB soft cap (`INDIRECT_RECORDS`) but fits
-///   in 1 slice of `batch_cap` (e.g. 35.75 MiB inside a 64 MiB shared batch buffer), grows the
-///   single-slice region smoothly up to `batch_cap` at zero extra VRAM.
+/// - When warm feedback `hint = Some(g)` exceeds half the floored single-slice capacity (closing
+///   the `1.00×` headroom cliff right below the `32 MiB` / `batch_cap / 2` soft ceiling) while
+///   fitting in 1 slice of `batch_cap`, grows the single-slice region smoothly to `2×` peak up to
+///   `batch_cap` at zero extra VRAM.
 /// - Otherwise returns `(single_slice_region, 1)` preserving full single-pass batching and the
 ///   optional `UCL_BATCH_INDIRECT_MIN_MB` (`floor_mb`) slice floor.
 pub(super) fn plan_batch_indirect_slices(
@@ -98,7 +102,7 @@ pub(super) fn plan_batch_indirect_slices(
                 .min(batch_cap);
                 return (full_region, slices);
             }
-            if g > record_groups(floored, record_bytes, split) {
+            if g.saturating_mul(2) > record_groups(floored, record_bytes, split) {
                 let max_groups_bytes = record_bytes.saturating_mul(65_535 / split.max(1) as u64);
                 let hard_max = max_groups_bytes.min(batch_cap);
                 let grown = record_bytes
@@ -866,5 +870,61 @@ mod tests {
         let (reg_cold, sl_cold) = plan_batch_indirect_slices(21_008, 1, None, cap64, 16, true);
         assert_eq!(sl_cold, 1);
         assert_eq!(reg_cold, 32 * mib);
+    }
+
+    #[test]
+    fn batch_128mib_scales_cold_and_warm_headroom_and_slices_32768_groups() {
+        let mib = 1u64 << 20;
+        let cap128 = 128 * mib;
+        let floor18 = 18;
+
+        // 1. Small/culled draws still pack 7 draws per 128 MiB batch (18 MiB * 7 = 126 <= 128 MiB).
+        let (reg_small, sl_small) = plan_batch_indirect_slices(16_912, 1, Some(16), cap128, floor18, true);
+        assert_eq!(sl_small, 1);
+        assert_eq!(reg_small, 18 * mib);
+        assert_eq!(cap128 / reg_small, 7);
+
+        // 2. Cold draws on a 128 MiB batch buffer scale their soft cap to 64 MiB (batch_cap / 2),
+        //    doubling cold headroom (3968 vs 1984 groups for 16912 B; 3194 vs 1597 for 21008 B)
+        //    while still fitting 2 cold draws per 128 MiB batch.
+        let (reg_cold_16k, sl_cold_16k) = plan_batch_indirect_slices(16_912, 1, None, cap128, floor18, true);
+        assert_eq!(sl_cold_16k, 1);
+        assert_eq!(reg_cold_16k, 64 * mib);
+        assert_eq!(record_groups(reg_cold_16k, 16_912, 1), 3_968);
+
+        let (reg_cold_21k, sl_cold_21k) = plan_batch_indirect_slices(21_008, 1, None, cap128, floor18, true);
+        assert_eq!(sl_cold_21k, 1);
+        assert_eq!(reg_cold_21k, 64 * mib);
+        assert_eq!(record_groups(reg_cold_21k, 21_008, 1), 3_194);
+
+        // 3. No 1.00x headroom cliff right below the 32 MiB / 64 MiB soft ceiling:
+        //    warm hints at 1984 (16912 B) and 2500 (16912 B) keep >= 2x headroom smoothly up to 128 MiB.
+        let (reg_1984, sl_1984) = plan_batch_indirect_slices(16_912, 1, Some(1_984), cap128, floor18, true);
+        assert_eq!(sl_1984, 1);
+        assert!(record_groups(reg_1984, 16_912, 1) >= 1_984 * 2);
+
+        let (reg_2500, sl_2500) = plan_batch_indirect_slices(16_912, 1, Some(2_500), cap128, floor18, true);
+        assert_eq!(sl_2500, 1);
+        assert!(reg_2500 > 64 * mib && reg_2500 <= cap128);
+        assert!(record_groups(reg_2500, 16_912, 1) >= 2_500 * 2);
+
+        // 4. Exact observed spiky draws at UCL_TWO_PASS_BATCH_MB=128 slice cleanly with 0 dropped groups:
+        //    - raw=32768, record_bytes=16912, split=1 -> 5 slices x 7936 = 39680 >= 32768
+        //    - raw=17792, record_bytes=21008, split=1 -> 4 slices x 6388 = 25552 >= 17792
+        //    - raw=12320, record_bytes=12816, split=1 -> 2 slices x 10472 = 20944 >= 12320
+        for (record_bytes, raw_n, expected_slices) in [
+            (16_912u64, 32_768u32, 5u32),
+            (21_008, 17_792, 4),
+            (12_816, 12_320, 2),
+        ] {
+            let (reg, sl) = plan_batch_indirect_slices(record_bytes, 1, Some(raw_n), cap128, floor18, true);
+            assert!(reg <= cap128);
+            assert_eq!(sl, expected_slices);
+            let total_cap = record_groups(reg, record_bytes, 1).saturating_mul(sl);
+            assert!(
+                total_cap >= raw_n,
+                "128 MiB multi-slice plan for record_bytes={record_bytes}, raw_n={raw_n} must cover all groups (total_cap={total_cap}, sl={sl})"
+            );
+        }
     }
 }

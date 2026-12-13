@@ -248,21 +248,37 @@ pub(crate) fn is_full_global_sync(gb: &D3D12_GLOBAL_BARRIER) -> bool {
         && gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
 }
 
-/// True iff `gb` globally synchronizes all queue-appropriate shader, clear-UAV, RT/BVH, indirect,
-/// predication, index/vertex input (when `direct`), and copy UAV/UMA hazards (RAW, WAW, and WAR),
-/// so clearing `uav_dirty` after emitting `gb` cannot cause a later broader global barrier to be
-/// unsafely elided.
-///
-/// Accepts `is_full_global_sync(gb)` as well as UCL's queue-appropriate full-scope global barriers
-/// (`slot146_fallback_global_barrier(direct)`, `compute_flush_barrier()` on compute lists,
-/// `emit_scaled_args_global_barrier()`). Deliberately rejects narrower global barriers such as
-/// `pre_compute_helper_global_barrier()` (`SyncAfter = COMPUTE_SHADING` only),
-/// `split_chain_inter_piece_barrier()`, `split_chain_trailing_barrier()`,
-/// `copy_queue_global_barrier()`, and partial `#146` global barriers missing `INDEX_INPUT` /
-/// `VERTEX_BUFFER` / `INDEX_BUFFER` (on `DIRECT`), `PREDICATION`, `COPY_DEST` (after),
-/// `EXECUTE_INDIRECT`, `COPY`, or `RAYTRACING_ACCELERATION_STRUCTURE_READ/WRITE`.
+/// True iff `gb` covers a full global sync (`SYNC_ALL -> SYNC_ALL` with `ACCESS_COMMON`), so
+/// clearing `uav_dirty` after emitting `gb` cannot cause a later broader `#146` / `#26` barrier
+/// (including `RENDER_TARGET`, `DEPTH_STENCIL`, `RESOLVE`, or `STREAM_OUTPUT` syncs after
+/// `cl_clear_rtv`, `cl_draw_*`, `clear_depth_stencil_x`, or `resolve_subresource*`) to be
+/// unsafely elided by clean-list barrier elision.
 #[inline]
-pub(in crate::hle::d3d12x) fn clears_uav_dirty(gb: &D3D12_GLOBAL_BARRIER, direct: bool) -> bool {
+pub(in crate::hle::d3d12x) fn clears_uav_dirty(gb: &D3D12_GLOBAL_BARRIER, _direct: bool) -> bool {
+    is_full_global_sync(gb)
+}
+
+/// True iff `gb` globally synchronizes all queue-appropriate shader, clear-UAV, RT/BVH, indirect,
+/// predication, index/vertex input (when `direct`), and copy buffer/UMA hazards (RAW, WAW, and
+/// WAR).
+///
+/// Accepts `is_full_global_sync(gb)` as well as UCL's queue-appropriate buffer/UMA fallback global
+/// barriers (`slot146_fallback_global_barrier(direct)`, `compute_flush_barrier()` on compute
+/// lists, `emit_scaled_args_global_barrier()`), while deliberately rejecting narrower global
+/// barriers such as `pre_compute_helper_global_barrier()`, `split_chain_*`,
+/// `copy_queue_global_barrier()`, and partial `#146` globals missing `INDEX_INPUT` /
+/// `VERTEX_BUFFER` / `INDEX_BUFFER` (on `DIRECT`), `PREDICATION`, `COPY_DEST`, `COPY_SOURCE`,
+/// `EXECUTE_INDIRECT`, `COPY`, or `RAYTRACING_ACCELERATION_STRUCTURE_READ/WRITE`.
+///
+/// Note: because these explicit buffer/UMA barriers omit `RENDER_TARGET`, `DEPTH_STENCIL`,
+/// `RESOLVE`, and `STREAM_OUTPUT`, they flush pending direct console-buffer writes
+/// (`global_barrier_flushes_direct_buf_writes`) but MUST NOT clear list-wide `uav_dirty`
+/// (`clears_uav_dirty` requires `is_full_global_sync`).
+#[inline]
+pub(in crate::hle::d3d12x) fn flushes_uma_buffer_scopes(
+    gb: &D3D12_GLOBAL_BARRIER,
+    direct: bool,
+) -> bool {
     if is_full_global_sync(gb) {
         return true;
     }

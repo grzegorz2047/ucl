@@ -235,13 +235,32 @@ pub(super) fn parse_batch_records_bytes(raw: Option<&str>) -> Option<u64> {
         .map(|mb| mb.clamp(16, 256) << 20)
 }
 
-/// Bytes of a list's batch record buffer (`UCL_TWO_PASS_BATCH_MB` clamped to `16..=256 MiB`,
-/// else scaled from `two_pass_cap`: `32 MiB` on low-cap budgets up to `64 MiB` default). An
-/// ExecuteIndirect's region is what its draw would have had alone, up to `INDIRECT_RECORDS`.
+/// Resolve the batch record buffer size from an optional `UCL_TWO_PASS_BATCH_MB` override and
+/// `cap` (`two_pass_cap()`): explicit overrides are bounded by `record_cap(cap)` (aligned down to
+/// MiB when at least 16 MiB) so an oversized override on a tight budget never fails every batch
+/// allocation and silently falls back to unsliced 32 MiB buffers.
+pub(super) fn effective_batch_records_bytes(env_bytes: Option<u64>, cap: u64) -> u64 {
+    match env_bytes {
+        Some(bytes) => {
+            let max_fit = record_cap(cap) & !((1u64 << 20) - 1);
+            if max_fit >= (16 << 20) {
+                bytes.min(max_fit)
+            } else {
+                bytes
+            }
+        }
+        None => default_batch_records_bytes(cap),
+    }
+}
+
+/// Bytes of a list's batch record buffer (`UCL_TWO_PASS_BATCH_MB` clamped to `16..=256 MiB` and
+/// bounded by `record_cap(two_pass_cap())`, else scaled from `two_pass_cap`: `32 MiB` on low-cap
+/// budgets up to `64 MiB` default).
 pub(super) fn batch_records_bytes() -> u64 {
     static ENV_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     if let Some(bytes) = *ENV_BYTES.get_or_init(|| {
-        let parsed = parse_batch_records_bytes(std::env::var("UCL_TWO_PASS_BATCH_MB").ok().as_deref());
+        let parsed = parse_batch_records_bytes(std::env::var("UCL_TWO_PASS_BATCH_MB").ok().as_deref())
+            .map(|b| effective_batch_records_bytes(Some(b), two_pass_cap()));
         if let Some(b) = parsed {
             crate::xlog_info!(
                 "D3D12.X: UCL_TWO_PASS_BATCH_MB={} MiB for two-pass batch record buffer",
@@ -394,5 +413,12 @@ mod tests {
         let per_draw = 18 * MIB;
         assert_eq!(cap_128 / per_draw, 7);
         assert!(default_batch_records_bytes(1024 * MIB) / per_draw <= 3);
+
+        // `effective_batch_records_bytes` keeps 128 MiB intact at a 256 MiB budget (record_cap=240 MiB)
+        // while clamping 256 MiB down to 240 MiB so batch allocation never fails to unsliced 32 MiB.
+        assert_eq!(effective_batch_records_bytes(Some(128 * MIB), 256 * MIB), 128 * MIB);
+        assert_eq!(effective_batch_records_bytes(Some(256 * MIB), 256 * MIB), 240 * MIB);
+        assert_eq!(effective_batch_records_bytes(Some(256 * MIB), 512 * MIB), 256 * MIB);
+        assert_eq!(effective_batch_records_bytes(None, 512 * MIB), 64 * MIB);
     }
 }

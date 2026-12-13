@@ -140,7 +140,7 @@ static PHYSICAL_REMAPS: Mutex<RemapLog> = Mutex::new(RemapLog::new(MAX_REMAP_LOG
 static REMAP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
-pub(super) fn current_remap_seq() -> u64 {
+pub(in crate::hle::d3d12x) fn current_remap_seq() -> u64 {
     REMAP_SEQ.load(Ordering::Acquire)
 }
 
@@ -216,6 +216,26 @@ pub(super) fn physical_remaps_since(seen: u64) -> RemapDelta {
         return RemapDelta::None;
     }
     PHYSICAL_REMAPS.lock().unwrap_or_else(|e| e.into_inner()).since(seen)
+}
+
+/// True iff any physical-page / VA remap recorded since `seen` (`current_remap_seq()`) overlaps
+/// any half-open `[start, end)` range in `ranges` (or overflowed `PHYSICAL_REMAPS`).
+/// Fast-path is a single atomic load when no remaps occurred since `seen`; lock order is strictly
+/// leaf (`PHYSICAL_REMAPS` only).
+#[inline]
+pub(in crate::hle::d3d12x) fn remap_overlaps_any_since(
+    seen: u64,
+    ranges: &[(usize, usize)],
+) -> bool {
+    if REMAP_SEQ.load(Ordering::Acquire) == seen {
+        return false;
+    }
+    let delta = PHYSICAL_REMAPS.lock().unwrap_or_else(|e| e.into_inner()).since(seen);
+    match &delta {
+        RemapDelta::None => false,
+        RemapDelta::Overflow(_) => true,
+        RemapDelta::Ranges(..) => ranges.iter().any(|&span| delta.overlaps(Some(span))),
+    }
 }
 
 /// Coalesce a slice of 64 KiB page keys (physical homes or VAs) into sorted, disjoint half-open

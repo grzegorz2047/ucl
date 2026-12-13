@@ -1067,8 +1067,12 @@ fn legacy_resource_barrier_uav_null_and_uav_trans_route_through_enhanced_barrier
             assert!(list.take_sent().is_empty(), "standalone legacy UAV(NULL) must not emit legacy ResourceBarrier");
             assert_eq!(std::mem::take(&mut *recorded.lock().unwrap()), vec![expected_gb]);
             assert!(
-                !is_uav_dirty(ptr),
-                "slot146_fallback_global_barrier must clear uav_dirty so subsequent clean barriers can elide"
+                is_uav_dirty(ptr),
+                "non-SYNC_ALL slot146_fallback_global_barrier must preserve uav_dirty so RT/DSV/Resolve syncs are never elided"
+            );
+            assert!(
+                !enhanced_barriers::clears_uav_dirty(&expected_gb, true),
+                "slot146_fallback_global_barrier omitting RT/DSV/Resolve must not clear uav_dirty"
             );
             assert!(
                 !enhanced_barriers::clears_uav_dirty(
