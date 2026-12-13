@@ -608,19 +608,21 @@ fn plan_indirect_guard_barrier(
 /// Emit the pre-guard synchronization barrier before `indirect_guard`'s compute shader reads
 /// `[title, title + COUNT_BYTES)` via `counts_va` (`win_res`) or `args`.
 ///
-/// Under `UCL_ENHANCED_BARRIERS=1`:
-/// - When `scoped` names the exact same verified non-console `COMMON` buffer as `args`
-///   (`win_raw == args_raw && extra_args.is_none()`), emits a scoped `D3D12_BUFFER_BARRIER`
-///   (`SYNC_ALL / ACCESS_COMMON`, covering `ALL_SHADING`, `CLEAR_UAV`, and `COPY_DEST`).
-/// - Whenever `args` is a distinct title console buffer aliasing the UMA window `win_res` (so
-///   prior `CopyBufferRegion`, `CopyResource`, or `ClearUnorderedAccessView` writes may have
-///   targeted `args` while the guard reads `win_res`, and legacy `UAV(win_res)` alone neither
-///   flushes `COPY_DEST` nor orders non-UAV `args` writes), emits
-///   `emit_pre_indirect_helper_barrier` (`D3D12_GLOBAL_BARRIER` covering `ALL_SHADING |
-///   CLEAR_UAV | COPY | EMIT_RT_POSTBUILD` -> `COMPUTE_SHADING`, `UAV | COPY_DEST` -> `UAV | SRV`)
+/// Under `UCL_ENHANCED_BARRIERS=1` (`!dred_ei()`):
+/// - When `scoped` returns `Some((win_res, extra_args))`, `extra_args.is_none()`, `win_res` is a
+///   verified non-console `COMMON` UAV buffer, and `list` has NO pending direct write targeting
+///   `args_raw` (`!list_x::has_pending_direct_console_buf_write_to(list, args_raw)`), emits a
+///   scoped `D3D12_BUFFER_BARRIER(&win_res, pre_indirect_buffer_params(direct))` covering all
+///   shader, `EMIT_RT_POSTBUILD`, `CLEAR_UAV`, and `COPY_DEST` producers targeting `win_res`
+///   without requiring `win_raw == args_raw`.
+/// - Whenever `args_raw` has a pending direct console-buffer write (`CopyBufferRegion`,
+///   `CopyResource`, `ResolveQueryData`, `ClearUnorderedAccessView*`, etc.) or
+///   `extra_args.is_some()` (an `ALLOW_UNORDERED_ACCESS` distinct console buffer), fails closed
+///   to `emit_pre_indirect_helper_barrier` (`D3D12_GLOBAL_BARRIER` covering `ALL_SHADING |
+///   CLEAR_UAV | COPY | EMIT_RT_POSTBUILD -> COMPUTE_SHADING`, `UAV | COPY_DEST -> UAV | SRV`)
 ///   without touching `RENDER_TARGET`/`DEPTH_STENCIL` or mixing enhanced barriers on `args`.
-/// - Falls back cleanly to legacy `ResourceBarrier` when Enhanced Barriers are disabled or
-///   unsupported on `list`.
+/// - Falls back cleanly to legacy `ResourceBarrier` (requiring `win_raw == args_raw &&
+///   extra_args.is_none()`) when Enhanced Barriers are disabled, `UCL_DRED_EI=1`, or unsupported.
 unsafe fn emit_guard_pre_barrier(
     list: *mut c_void,
     l: &ID3D12GraphicsCommandList,
@@ -631,13 +633,16 @@ unsafe fn emit_guard_pre_barrier(
         let win_raw = win_res.as_raw() as usize;
         let same_unaliased_res = extra_args.is_none() && win_raw == args_raw;
         if super::list_x::enhanced_barriers::enabled() && !super::dred::dred_ei() {
-            if same_unaliased_res
+            let no_pending_direct_write =
+                !super::list_x::has_pending_direct_console_buf_write_to(list, args_raw);
+            if extra_args.is_none()
+                && no_pending_direct_write
                 && real::console_buffer(win_raw).is_none()
                 && super::list_x::enhanced_barriers::is_verified_uav_buffer_resource(&win_res)
             {
                 let direct = super::list_x::enhanced_barriers::is_direct_list(l);
                 let params =
-                    super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct);
+                    super::list_x::enhanced_barriers::pre_indirect_buffer_params(direct);
                 if super::list_x::enhanced_barriers::emit_buffer_barriers(
                     list,
                     &[(&win_res, params)],
@@ -767,7 +772,9 @@ pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, 
         match title {
             Some(t) => (
                 real::uma_window_buffer_gpu(t, COUNT_BYTES).map(|(w, _)| w),
-                super::placements::try_any_placement_overlaps_va(t, COUNT_BYTES).unwrap_or(true),
+                super::placements::try_any_placement_overlaps_va(t, COUNT_BYTES).unwrap_or(true)
+                    || (crate::hle::kernelx::mirrors::any_mapped()
+                        && crate::hle::kernelx::mirrors::touched(t, COUNT_BYTES)),
                 real::try_any_other_console_buffer_overlaps_va(t, COUNT_BYTES, args).unwrap_or(true),
             ),
             None => (None, true, true),
@@ -1146,8 +1153,22 @@ mod tests_hotpath {
 
         let win_buf = make_buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let args_buf = make_buf(D3D12_RESOURCE_FLAG_NONE);
+        let other_buf = make_buf(D3D12_RESOURCE_FLAG_NONE);
         let win_raw = win_buf.as_raw() as usize;
         let args_raw = args_buf.as_raw() as usize;
+        let other_raw = other_buf.as_raw() as usize;
+
+        // Verify `pre_indirect_buffer_params` covers every sync/access bit of
+        // `pre_compute_helper_global_barrier`.
+        let helper_gb =
+            super::super::list_x::enhanced_barriers::pre_compute_helper_global_barrier();
+        for direct in [true, false] {
+            let p = super::super::list_x::enhanced_barriers::pre_indirect_buffer_params(direct);
+            assert_eq!(p.0.0 & helper_gb.SyncBefore.0, helper_gb.SyncBefore.0);
+            assert_eq!(p.1.0 & helper_gb.SyncAfter.0, helper_gb.SyncAfter.0);
+            assert_eq!(p.2.0 & helper_gb.AccessBefore.0, helper_gb.AccessBefore.0);
+            assert_eq!(p.3.0 & helper_gb.AccessAfter.0, helper_gb.AccessAfter.0);
+        }
 
         #[derive(Debug, PartialEq)]
         enum Ev {
@@ -1191,28 +1212,65 @@ mod tests_hotpath {
 
         unsafe {
             let l = ID3D12GraphicsCommandList::from_raw_borrowed(&list_raw).unwrap();
+            real::set_test_console_buffer(args_raw, Some((0x5900_0000, 256)));
+            real::set_test_console_buffer(other_raw, Some((0x5901_0000, 256)));
 
-            // 1. Enhanced Barriers ON + aliased title console buffer (`args_raw != win_raw`):
-            //    MUST emit `pre_compute_helper_global_barrier()` covering UAV + COPY_DEST +
-            //    CLEAR_UAV + EMIT_RT_POSTBUILD across both `args` and `win_res`.
+            // 1. Enhanced Barriers ON + distinct console buffer (`args_raw != win_raw`,
+            //    `extra_args == None`, no pending direct write to `args_raw`):
+            //    emits scoped `D3D12_BUFFER_BARRIER(win_raw, pre_indirect_buffer_params(true))`.
             {
                 let _on = super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+                let exp_pre =
+                    super::super::list_x::enhanced_barriers::pre_indirect_buffer_params(true);
                 emit_guard_pre_barrier(list_raw, l, args_raw, Some((win_buf.clone(), None)));
                 assert_eq!(
                     std::mem::take(&mut *recorded.lock().unwrap()),
-                    vec![Ev::Global(
-                        super::super::list_x::enhanced_barriers::pre_compute_helper_global_barrier()
-                    )]
+                    vec![Ev::Buf(win_raw, exp_pre.0, exp_pre.1, exp_pre.2, exp_pre.3)],
+                    "distinct console args with no pending direct write must scope to win_raw"
                 );
                 assert!(fake_list.legacy_barriers.lock().unwrap().is_empty());
 
+                // 1b. Pending direct write to an UNRELATED console buffer (`other_raw`) must NOT
+                //     block scoping for `args_raw`.
+                super::super::bind::mark_uav_dirty(list_raw);
+                super::super::list_x::note_pending_direct_console_buf_write(list_raw, other_raw);
+                emit_guard_pre_barrier(list_raw, l, args_raw, Some((win_buf.clone(), None)));
+                assert_eq!(
+                    std::mem::take(&mut *recorded.lock().unwrap()),
+                    vec![Ev::Buf(win_raw, exp_pre.0, exp_pre.1, exp_pre.2, exp_pre.3)],
+                    "pending direct write to unrelated buffer must not block scoping args_raw"
+                );
+
+                // 1c. Pending direct write targeting `args_raw` itself MUST fail closed to global
+                //     `pre_compute_helper_global_barrier()`.
+                super::super::list_x::note_pending_direct_console_buf_write(list_raw, args_raw);
+                emit_guard_pre_barrier(list_raw, l, args_raw, Some((win_buf.clone(), None)));
+                assert_eq!(
+                    std::mem::take(&mut *recorded.lock().unwrap()),
+                    vec![Ev::Global(helper_gb)],
+                    "pending direct write to args_raw must fail closed to global pre_compute_helper"
+                );
+                super::super::list_x::clear_pending_direct_console_buf_write(list_raw);
+
+                // 1d. `extra_args = Some(args_buf)` MUST fail closed to global helper barrier.
+                emit_guard_pre_barrier(
+                    list_raw,
+                    l,
+                    args_raw,
+                    Some((win_buf.clone(), Some(args_buf.clone()))),
+                );
+                assert_eq!(
+                    std::mem::take(&mut *recorded.lock().unwrap()),
+                    vec![Ev::Global(helper_gb)],
+                    "extra_args=Some must fail closed to global pre_compute_helper"
+                );
+
                 // 2. Enhanced Barriers ON + direct UMA window (`args_raw == win_raw`, no extra):
-                //    emits scoped D3D12_BUFFER_BARRIER(win_raw, two_pass_uav_buffer_params(true)).
-                let exp_buf = super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(true);
+                //    emits scoped D3D12_BUFFER_BARRIER(win_raw, pre_indirect_buffer_params(true)).
                 emit_guard_pre_barrier(list_raw, l, win_raw, Some((win_buf.clone(), None)));
                 assert_eq!(
                     std::mem::take(&mut *recorded.lock().unwrap()),
-                    vec![Ev::Buf(win_raw, exp_buf.0, exp_buf.1, exp_buf.2, exp_buf.3)]
+                    vec![Ev::Buf(win_raw, exp_pre.0, exp_pre.1, exp_pre.2, exp_pre.3)]
                 );
                 assert!(fake_list.legacy_barriers.lock().unwrap().is_empty());
             }
@@ -1263,6 +1321,10 @@ mod tests_hotpath {
                     "legacy fallback with args_raw == win_raw && extra_args.is_none() keeps scoped UAV(win_buf)"
                 );
             }
+
+            real::set_test_console_buffer(args_raw, None);
+            real::set_test_console_buffer(other_raw, None);
+            super::super::bind::forget(list_raw);
         }
     }
 }

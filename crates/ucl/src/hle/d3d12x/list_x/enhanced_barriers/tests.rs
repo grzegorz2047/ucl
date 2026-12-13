@@ -2164,19 +2164,51 @@ fn slot146_buffer_scopes_allow_scoped_matrix() {
     let ib = D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32;
     let no_acc = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
 
-    // Allowed pure shader / VB / IB scopes.
+    // Allowed pure shader / VB / IB producer -> consumer (including COPY/INDIRECT/PREDICATION
+    // consumers covered by `two_pass_uav_buffer_params(direct)`).
     assert!(slot146_buffer_scopes_allow_scoped(cs, cs, uav, srv, true));
     assert!(slot146_buffer_scopes_allow_scoped(cs, cs, uav, uav, false));
     assert!(slot146_buffer_scopes_allow_scoped(all_sh, ps | vs, uav, srv | cbv, true));
     assert!(slot146_buffer_scopes_allow_scoped(cs, idx, uav, vb | ib, true));
     assert!(slot146_buffer_scopes_allow_scoped(cs, cs, no_acc, uav, false));
+    for direct in [true, false] {
+        assert!(slot146_buffer_scopes_allow_scoped(
+            cs,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
+            uav,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
+            direct
+        ));
+        assert!(slot146_buffer_scopes_allow_scoped(
+            cs,
+            D3D12_BARRIER_SYNC_COPY.0 as u32,
+            uav,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
+            direct
+        ));
+        assert!(slot146_buffer_scopes_allow_scoped(
+            cs,
+            D3D12_BARRIER_SYNC_COPY.0 as u32,
+            uav,
+            D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
+            direct
+        ));
+        assert!(slot146_buffer_scopes_allow_scoped(
+            cs,
+            D3D12_BARRIER_SYNC_PREDICATION.0 as u32,
+            uav,
+            D3D12_BARRIER_ACCESS_PREDICATION.0 as u32,
+            direct
+        ));
+    }
 
     // Direct-only bits rejected on COMPUTE list.
     assert!(!slot146_buffer_scopes_allow_scoped(cs, ps, uav, srv, false));
     assert!(!slot146_buffer_scopes_allow_scoped(cs, idx, uav, ib, false));
     assert!(!slot146_buffer_scopes_allow_scoped(cs, cs, uav, vb, false));
 
-    // Direct-handle or global scopes MUST fail closed on BOTH DIRECT and COMPUTE.
+    // Direct-handle producers, CLEAR_UAV, COMMON, SYNC_ALL, RT_AS, and SYNC_SPLIT MUST fail
+    // closed on BOTH DIRECT and COMPUTE.
     for direct in [true, false] {
         assert!(!slot146_buffer_scopes_allow_scoped(
             D3D12_BARRIER_SYNC_COPY.0 as u32,
@@ -2186,24 +2218,24 @@ fn slot146_buffer_scopes_allow_scoped_matrix() {
             direct
         ));
         assert!(!slot146_buffer_scopes_allow_scoped(
+            D3D12_BARRIER_SYNC_COPY.0 as u32,
+            cs,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
+            uav,
+            direct
+        ));
+        assert!(!slot146_buffer_scopes_allow_scoped(
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
+            cs,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
+            uav,
+            direct
+        ));
+        assert!(!slot146_buffer_scopes_allow_scoped(
             D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32,
             cs,
             uav,
             srv,
-            direct
-        ));
-        assert!(!slot146_buffer_scopes_allow_scoped(
-            cs,
-            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
-            uav,
-            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
-            direct
-        ));
-        assert!(!slot146_buffer_scopes_allow_scoped(
-            cs,
-            D3D12_BARRIER_SYNC_PREDICATION.0 as u32,
-            uav,
-            D3D12_BARRIER_ACCESS_PREDICATION.0 as u32,
             direct
         ));
         assert!(!slot146_buffer_scopes_allow_scoped(
@@ -2218,6 +2250,13 @@ fn slot146_buffer_scopes_allow_scoped_matrix() {
             cs,
             D3D12_BARRIER_ACCESS_COMMON.0 as u32,
             srv,
+            direct
+        ));
+        assert!(!slot146_buffer_scopes_allow_scoped(
+            cs,
+            cs,
+            uav,
+            D3D12_BARRIER_ACCESS_COMMON.0 as u32,
             direct
         ));
         assert!(!slot146_buffer_scopes_allow_scoped(

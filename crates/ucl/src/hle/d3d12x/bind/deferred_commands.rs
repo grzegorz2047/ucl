@@ -473,9 +473,20 @@ unsafe fn emit_commands_with_records(
         ID3D12RootSignature::from_raw_borrowed(&p).cloned()
     };
     let mut seen_compute_end = false;
+    let mut in_rewrite_phase = false;
     for c in cmds {
         match c {
             Cmd::Barriers { all, uavs, transitions } => {
+                if !seen_compute_end {
+                    if transitions.iter().any(|&(_, _, after)| after == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                        in_rewrite_phase = true;
+                    } else if transitions
+                        .iter()
+                        .any(|&(_, _, after)| after == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+                    {
+                        in_rewrite_phase = false;
+                    }
+                }
                 let mut held_uavs: Vec<ID3D12Resource> = Vec::with_capacity(uavs.len());
                 let mut force_all = *all;
                 if !force_all {
@@ -596,6 +607,7 @@ unsafe fn emit_commands_with_records(
                 if enhanced_all_done {
                     if enhanced_full_global {
                         clear_uav_dirty(this);
+                        super::super::list_x::clear_pending_direct_console_buf_write(this);
                     }
                     continue;
                 }
@@ -618,6 +630,7 @@ unsafe fn emit_commands_with_records(
                 }
                 if legacy_all || enhanced_handled {
                     clear_uav_dirty(this);
+                    super::super::list_x::clear_pending_direct_console_buf_write(this);
                 }
             }
             Cmd::ComputeRs(r) => {
@@ -635,7 +648,13 @@ unsafe fn emit_commands_with_records(
             Cmd::ComputeView(slot, va) => list.SetComputeRootUnorderedAccessView(*slot, *va),
             Cmd::GraphicsView(slot, va) => list.SetGraphicsRootUnorderedAccessView(*slot, *va),
             Cmd::Dispatch(n) => {
-                mark_uav_dirty(this);
+                // UCL's internal `SCALE_ARGS_HLSL` argument-rewrite dispatches write ONLY to
+                // UCL-private `block` (immediately transitioned `UAV -> INDIRECT_ARGUMENT` by
+                // Barrier 2); every title Pass-1 / Pass-2 dispatch (which may write arbitrary UMA
+                // UAVs) still marks `uav_dirty`.
+                if !in_rewrite_phase {
+                    mark_uav_dirty(this);
+                }
                 list.Dispatch(*n, 1, 1);
             }
             Cmd::DispatchMesh(n) => {
@@ -1717,7 +1736,8 @@ unsafe fn emit_sliced_execute_indirect(
     for (slot, va) in rewrite.views {
         list.SetComputeRootUnorderedAccessView(slot, va);
     }
-    mark_uav_dirty(this);
+    // Internal `SCALE_ARGS_HLSL` dispatch writes only UCL-private `block` (synced by Barrier 2);
+    // title Pass-1 / Pass-2 indirect commands immediately below mark `uav_dirty`.
     list.Dispatch(rewrite.groups, 1, 1);
 
     // Barrier 2: `block` UAV -> INDIRECT_ARGUMENT.

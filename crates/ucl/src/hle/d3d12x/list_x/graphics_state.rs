@@ -1383,6 +1383,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_close(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    clear_pending_direct_console_buf_write(list);
     close_castable_direct_primaries(list);
     if !PREDICATION_USED.load(Ordering::Acquire) {
         return;
@@ -1409,6 +1410,7 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    clear_pending_direct_console_buf_write(list);
     super::super::bind::invalidate_caches_if_present(list);
     let clear_predication = PREDICATION_USED.load(Ordering::Acquire);
     let Some(old_generations) = LISTS.with_if_present(list as usize, |s| {

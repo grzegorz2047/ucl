@@ -457,7 +457,8 @@ pub(super) unsafe fn make_scaled_args_buffer(
     for (slot, va) in rewrite.views {
         list.SetComputeRootUnorderedAccessView(slot, va);
     }
-    mark_uav_dirty(this);
+    // Internal `SCALE_ARGS_HLSL` dispatch writes only UCL-private `dst` (synced by the transition
+    // right below); caller's title `ExecuteIndirect` marks `uav_dirty`.
     list.Dispatch(rewrite.groups, 1, 1);
     emit_transition(list, &dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     if batch {

@@ -369,13 +369,31 @@ pub(in crate::hle::d3d12x) fn is_deferred(resource: usize) -> bool {
     lock_deferred().as_ref().is_some_and(|m| m.contains_key(&resource))
 }
 
-/// Non-blocking `is_deferred` check; returns `None` on lock contention.
-pub(super) fn try_is_deferred(resource: usize) -> Option<bool> {
+/// Non-blocking deferred lookup for `texture_is_known_unaliased`:
+/// - `None`: lock contention, unmaterialized placeholder, castable-alias placeholder, or
+///   non-reserved (committed / L0) materialized entry -> caller MUST fail closed (`false`).
+/// - `Some(None)`: `resource` is not in `DEFERRED` (use `resource` directly for `ARENA_OF`/`PAGES`).
+/// - `Some(Some(real_raw))`: `resource` is a materialized reserved deferred entry whose backing
+///   `ID3D12Resource*` in `PAGES::targets` is `real_raw`.
+pub(super) fn try_resolve_deferred_for_unaliased(resource: usize) -> Option<Option<usize>> {
     if resource == 0 || !any_deferred() {
-        return Some(false);
+        return Some(None);
     }
     let g = DEFERRED.try_lock().ok()?;
-    Some(g.as_ref().is_some_and(|m| m.contains_key(&resource)))
+    let Some(m) = g.as_ref() else {
+        return Some(None);
+    };
+    let Some(e) = m.get(&resource) else {
+        return Some(None);
+    };
+    if e.is_castable_alias || !e.materialized_reserved {
+        return None;
+    }
+    let real_raw = e.materialized.as_ref()?.as_raw() as usize;
+    if real_raw == 0 {
+        return None;
+    }
+    Some(Some(real_raw))
 }
 
 pub(super) fn is_unmaterialized_deferred(resource: usize) -> bool {

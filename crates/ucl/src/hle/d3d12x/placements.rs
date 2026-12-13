@@ -1054,9 +1054,38 @@ pub(super) fn note_use(res: usize) {
     drop(held);
 }
 
+/// Non-blocking O(1) lookup of a live placement's canonical `(va, bytes)` range in `REGISTRY`.
+/// Returns `None` on lock contention (so callers fail closed) and `Some(None)` if absent.
+pub(super) fn try_placement_va(res: usize) -> Option<Option<(usize, usize)>> {
+    if res == 0 {
+        return Some(None);
+    }
+    let g = REGISTRY.try_lock().ok()?;
+    let Some(r) = g.as_ref() else {
+        return Some(None);
+    };
+    let found = r.live.get(&res).map(|p| {
+        let len = p.end.saturating_sub(p.va).max(1);
+        (p.va, len)
+    });
+    Some(found)
+}
+
 /// Non-blocking O(blocks) check whether any live placed VRAM texture/target in `REGISTRY`
 /// overlaps `[va, va + len)`. Returns `None` on lock contention so callers conservatively fall back.
 pub(super) fn try_any_placement_overlaps_va(va: usize, len: usize) -> Option<bool> {
+    try_any_other_placement_overlaps_va(va, len, 0, 0)
+}
+
+/// Non-blocking O(blocks) check whether any live placed VRAM texture/target in `REGISTRY` other
+/// than `exclude1` / `exclude2` overlaps `[va, va + len)`. Returns `None` on lock contention so
+/// callers fail closed.
+pub(super) fn try_any_other_placement_overlaps_va(
+    va: usize,
+    len: usize,
+    exclude1: usize,
+    exclude2: usize,
+) -> Option<bool> {
     if len == 0 {
         return Some(false);
     }
@@ -1068,6 +1097,9 @@ pub(super) fn try_any_placement_overlaps_va(va: usize, len: usize) -> Option<boo
     let last = end.saturating_sub(1);
     for b in (va >> BLOCK_SHIFT)..=(last >> BLOCK_SHIFT) {
         for &o in r.blocks.get(&b).into_iter().flatten() {
+            if (exclude1 != 0 && o == exclude1) || (exclude2 != 0 && o == exclude2) {
+                continue;
+            }
             if let Some(p) = r.live.get(&o) {
                 if p.ranges.iter().any(|&(s, e)| s < end && va < e)
                     || (p.va < end && p.end.max(p.va) > va)

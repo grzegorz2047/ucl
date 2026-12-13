@@ -618,12 +618,12 @@ pub(crate) const fn two_pass_records_halves_barrier(direct: bool) -> BufferBarri
 }
 
 /// Full queue-legal scoped buffer barrier parameters for a verified `COMMON` UAV buffer
-/// (including shared UMA window buffers passed through `#146`, `#26`, `probe_scaled_args_barriers`,
-/// `indirect_guard`, or general two-pass `emit_uav_barrier(Some(buf))`): uses **explicit**
-/// non-zero queue-legal buffer sync and access bitmasks (covering UAV, SRV, CBV, VB/IB on
-/// `DIRECT`, `INDIRECT_ARGUMENT`, `COPY_DEST`, `COPY_SOURCE`, `PREDICATION`, and
-/// `EMIT_RT_POSTBUILD` without `RAYTRACING_ACCELERATION_STRUCTURE_READ/WRITE`, which D3D12
-/// forbids on non-AS `D3D12_BUFFER_BARRIER` resources).
+/// (including shared UMA window buffers passed through `#146`, `#26`, `flush_cache_range_x`,
+/// `probe_scaled_args_barriers`, or general two-pass `emit_uav_barrier(Some(buf))`): uses
+/// **explicit** non-zero queue-legal buffer sync and access bitmasks (covering UAV, SRV, CBV,
+/// VB/IB on `DIRECT`, `INDIRECT_ARGUMENT`, `COPY_DEST`, `COPY_SOURCE`, `PREDICATION`,
+/// `BUILD_RT_AS`, and `EMIT_RT_POSTBUILD` without `RAYTRACING_ACCELERATION_STRUCTURE_READ/WRITE`,
+/// which D3D12 forbids on non-AS `D3D12_BUFFER_BARRIER` resources).
 ///
 /// Deliberately avoids `D3D12_BARRIER_ACCESS_COMMON` (`0`) in `D3D12_BUFFER_BARRIER`: live
 /// NVIDIA RTX 3060 + Agility SDK 1.621.0 testing proved `D3D12_BUFFER_BARRIER(SYNC_ALL, SYNC_ALL,
@@ -634,6 +634,7 @@ pub(crate) const fn two_pass_uav_buffer_params(direct: bool) -> BufferBarrierPar
     if direct {
         const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
                 | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
                 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
@@ -657,6 +658,7 @@ pub(crate) const fn two_pass_uav_buffer_params(direct: bool) -> BufferBarrierPar
         const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
                 | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
                 | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
                 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
@@ -674,6 +676,40 @@ pub(crate) const fn two_pass_uav_buffer_params(direct: bool) -> BufferBarrierPar
         );
         (SYNC, SYNC, ACCESS, ACCESS)
     }
+}
+
+/// Scoped `D3D12_BUFFER_BARRIER` parameters for `indirect_guard`'s pre-helper barrier on an
+/// unaliased verified UMA window buffer: covers EVERY sync/access bit of
+/// [`pre_compute_helper_global_barrier`] (`ALL_SHADING | EMIT_RT_POSTBUILD | CLEAR_UAV | COPY ->
+/// COMPUTE_SHADING`, `UNORDERED_ACCESS | COPY_DEST -> UNORDERED_ACCESS | SHADER_RESOURCE`).
+#[inline]
+pub(crate) const fn pre_indirect_buffer_params(direct: bool) -> BufferBarrierParams {
+    let sb = if direct {
+        D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+                | D3D12_BARRIER_SYNC_COPY.0,
+        )
+    } else {
+        D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+                | D3D12_BARRIER_SYNC_COPY.0,
+        )
+    };
+    (
+        sb,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+        ),
+        D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        ),
+    )
 }
 
 /// Map a UCL-private two-pass argument-scratch buffer state transition (`before -> after`) to
@@ -1123,15 +1159,14 @@ const ACCESS_COMPUTE_LEGAL: u32 = (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
 
 const ACCESS_KNOWN_PC: u32 = ACCESS_DIRECT_ONLY | ACCESS_COMPUTE_LEGAL;
 
-/// Sync bits a `#146` `D3D12_BARRIER_TYPE_BUFFER` entry may carry while remaining strictly
-/// eligible for scoped UMA-window `D3D12_BUFFER_BARRIER(SYNC_ALL / ACCESS_COMMON)` emission (and
-/// strictly covered by `slot146_fallback_global_barrier` if a sibling barrier escalates to
-/// global). Restricts scoped `#146` buffer emission to pure shader + VB/IB scopes (which all
-/// access the UMA window resource directly on PC); excludes `SYNC_ALL`, `SYNC_DRAW`, `SYNC_COPY`,
-/// `SYNC_CLEAR_UNORDERED_ACCESS_VIEW`, `SYNC_EXECUTE_INDIRECT`, `SYNC_PREDICATION`, `SYNC_SPLIT`,
-/// RT/BVH builds, RT/DSV/Resolve, and unknown bits so any operation touching the console buffer
-/// handle directly fails closed cleanly to `D3D12_GLOBAL_BARRIER`.
-const SCOPED_SLOT146_BUF_SYNC_DIRECT: u32 = (D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+/// Sync bits a `#146` `D3D12_BARRIER_TYPE_BUFFER` entry may carry on the producer (`Before`)
+/// side while remaining strictly eligible for scoped UMA-window `D3D12_BUFFER_BARRIER` emission:
+/// pure shader + VB/IB scopes (which all access the UMA window resource directly on PC); excludes
+/// `SYNC_ALL`, `SYNC_DRAW`, `SYNC_COPY`, `SYNC_CLEAR_UNORDERED_ACCESS_VIEW`,
+/// `SYNC_EXECUTE_INDIRECT`, `SYNC_PREDICATION`, `SYNC_SPLIT`, RT/BVH builds, RT/DSV/Resolve, and
+/// unknown bits so any producer touching the console buffer handle directly fails closed cleanly
+/// to `D3D12_GLOBAL_BARRIER`.
+const SCOPED_SLOT146_BUF_SYNC_BEFORE_DIRECT: u32 = (D3D12_BARRIER_SYNC_VERTEX_SHADING.0
     | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
     | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
     | D3D12_BARRIER_SYNC_RAYTRACING.0
@@ -1139,25 +1174,59 @@ const SCOPED_SLOT146_BUF_SYNC_DIRECT: u32 = (D3D12_BARRIER_SYNC_VERTEX_SHADING.0
     | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
     | D3D12_BARRIER_SYNC_INDEX_INPUT.0) as u32;
 
-const SCOPED_SLOT146_BUF_SYNC_COMPUTE: u32 = SCOPED_SLOT146_BUF_SYNC_DIRECT & SYNC_COMPUTE_LEGAL;
+const SCOPED_SLOT146_BUF_SYNC_BEFORE_COMPUTE: u32 =
+    SCOPED_SLOT146_BUF_SYNC_BEFORE_DIRECT & SYNC_COMPUTE_LEGAL;
 
-/// Access bits allowed on a scoped `#146` `D3D12_BARRIER_TYPE_BUFFER` entry (pure shader + VB/IB
-/// UMA accesses; excludes `ACCESS_COMMON`, `COPY_*`, `INDIRECT_ARGUMENT`, `PREDICATION`,
-/// `RT_AS_*`, `STREAM_OUTPUT`, RT/DSV/Resolve, and unknown bits).
-const SCOPED_SLOT146_BUF_ACCESS_DIRECT: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+/// Sync bits allowed on the consumer (`After`) side of a scoped `#146` buffer barrier once the
+/// producer (`Before`) is verified pure-UMA shader/VB/IB and no direct console-buffer write is
+/// pending: extends pure shader + VB/IB with `COPY`, `EXECUTE_INDIRECT`, and `PREDICATION` (all
+/// explicitly covered by `two_pass_uav_buffer_params(direct)`). Still excludes `SYNC_ALL`,
+/// `SYNC_DRAW`, `SYNC_CLEAR_UNORDERED_ACCESS_VIEW`, `SYNC_SPLIT`, RT/BVH builds, RT/DSV/Resolve,
+/// and unknown bits.
+const SCOPED_SLOT146_BUF_SYNC_AFTER_DIRECT: u32 = SCOPED_SLOT146_BUF_SYNC_BEFORE_DIRECT
+    | (D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_PREDICATION.0) as u32;
+
+const SCOPED_SLOT146_BUF_SYNC_AFTER_COMPUTE: u32 =
+    SCOPED_SLOT146_BUF_SYNC_AFTER_DIRECT & SYNC_COMPUTE_LEGAL;
+
+/// Access bits allowed on the producer (`Before`) side of a scoped `#146` buffer barrier (pure
+/// shader + VB/IB UMA accesses; strictly excludes `ACCESS_COMMON`, `COPY_*`, `INDIRECT_ARGUMENT`,
+/// `PREDICATION`, `RT_AS_*`, `STREAM_OUTPUT`, RT/DSV/Resolve, and unknown bits so a direct write
+/// or console-handle read can never bypass global sync).
+const SCOPED_SLOT146_BUF_ACCESS_BEFORE_DIRECT: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
     | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
     | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
     | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
     | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0) as u32;
 
-const SCOPED_SLOT146_BUF_ACCESS_COMPUTE: u32 =
-    SCOPED_SLOT146_BUF_ACCESS_DIRECT & ACCESS_COMPUTE_LEGAL;
+const SCOPED_SLOT146_BUF_ACCESS_BEFORE_COMPUTE: u32 =
+    SCOPED_SLOT146_BUF_ACCESS_BEFORE_DIRECT & ACCESS_COMPUTE_LEGAL;
+
+/// Access bits allowed on the consumer (`After`) side of a scoped `#146` buffer barrier (pure
+/// shader + VB/IB UMA accesses plus `COPY_SOURCE`, `COPY_DEST`, `INDIRECT_ARGUMENT`, and
+/// `PREDICATION`, all covered by `two_pass_uav_buffer_params(direct)`). Still strictly excludes
+/// `ACCESS_COMMON`, `RT_AS_*`, `STREAM_OUTPUT`, RT/DSV/Resolve, and unknown bits.
+const SCOPED_SLOT146_BUF_ACCESS_AFTER_DIRECT: u32 = SCOPED_SLOT146_BUF_ACCESS_BEFORE_DIRECT
+    | (D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_PREDICATION.0) as u32;
+
+const SCOPED_SLOT146_BUF_ACCESS_AFTER_COMPUTE: u32 =
+    SCOPED_SLOT146_BUF_ACCESS_AFTER_DIRECT & ACCESS_COMPUTE_LEGAL;
 
 /// True iff a console `#146` `D3D12_BARRIER_TYPE_BUFFER` entry's sync/access scopes are eligible
-/// for scoped UMA-window `D3D12_BUFFER_BARRIER(SYNC_ALL / ACCESS_COMMON)` emission (pure shader
-/// and VB/IB scopes; zero `COPY`, `CLEAR_UAV`, `EXECUTE_INDIRECT`, `PREDICATION`, `COMMON`,
-/// `SYNC_ALL`, `SYNC_SPLIT`, `RT_AS`, `STREAM_OUTPUT`, direct-only bits on compute, or unknown
-/// bits).
+/// for scoped UMA-window `D3D12_BUFFER_BARRIER(two_pass_uav_buffer_params(direct))` emission:
+/// - `Before` MUST be strictly pure shader / VB / IB (zero `COPY`, `CLEAR_UAV`,
+///   `EXECUTE_INDIRECT`, `PREDICATION`, `COMMON`, `SYNC_ALL`, `SYNC_SPLIT`, `RT_AS`, or unknown
+///   bits so the producer provably wrote the UMA window directly),
+/// - `After` may include shader / VB / IB plus `COPY` (`COPY_SOURCE`/`COPY_DEST`),
+///   `EXECUTE_INDIRECT` (`INDIRECT_ARGUMENT`), and `PREDICATION` (all covered by
+///   `two_pass_uav_buffer_params(direct)`), while still rejecting `ACCESS_COMMON`, `SYNC_ALL`,
+///   `SYNC_CLEAR_UAV`, `SYNC_SPLIT`, `RT_AS`, `STREAM_OUTPUT`, direct-only bits on compute, and
+///   unknown bits.
 #[inline]
 pub(in crate::hle::d3d12x) const fn slot146_buffer_scopes_allow_scoped(
     sync_before: u32,
@@ -1166,22 +1235,32 @@ pub(in crate::hle::d3d12x) const fn slot146_buffer_scopes_allow_scoped(
     access_after: u32,
     direct: bool,
 ) -> bool {
-    let sync_ok = if direct {
-        SCOPED_SLOT146_BUF_SYNC_DIRECT
+    let sb_allowed = if direct {
+        SCOPED_SLOT146_BUF_SYNC_BEFORE_DIRECT
     } else {
-        SCOPED_SLOT146_BUF_SYNC_COMPUTE
+        SCOPED_SLOT146_BUF_SYNC_BEFORE_COMPUTE
     };
-    let access_ok = if direct {
-        SCOPED_SLOT146_BUF_ACCESS_DIRECT
+    let sa_allowed = if direct {
+        SCOPED_SLOT146_BUF_SYNC_AFTER_DIRECT
     } else {
-        SCOPED_SLOT146_BUF_ACCESS_COMPUTE
+        SCOPED_SLOT146_BUF_SYNC_AFTER_COMPUTE
     };
-    let sb_ok = sync_before != 0 && (sync_before & !sync_ok) == 0;
-    let sa_ok = sync_after != 0 && (sync_after & !sync_ok) == 0;
+    let ab_allowed = if direct {
+        SCOPED_SLOT146_BUF_ACCESS_BEFORE_DIRECT
+    } else {
+        SCOPED_SLOT146_BUF_ACCESS_BEFORE_COMPUTE
+    };
+    let aa_allowed = if direct {
+        SCOPED_SLOT146_BUF_ACCESS_AFTER_DIRECT
+    } else {
+        SCOPED_SLOT146_BUF_ACCESS_AFTER_COMPUTE
+    };
+    let sb_ok = sync_before != 0 && (sync_before & !sb_allowed) == 0;
+    let sa_ok = sync_after != 0 && (sync_after & !sa_allowed) == 0;
     let ab_ok = access_before == ACCESS_NO_ACCESS_BITS
-        || (access_before != ACCESS_COMMON_BITS && (access_before & !access_ok) == 0);
+        || (access_before != ACCESS_COMMON_BITS && (access_before & !ab_allowed) == 0);
     let aa_ok = access_after == ACCESS_NO_ACCESS_BITS
-        || (access_after != ACCESS_COMMON_BITS && (access_after & !access_ok) == 0);
+        || (access_after != ACCESS_COMMON_BITS && (access_after & !aa_allowed) == 0);
     sb_ok && sa_ok && ab_ok && aa_ok
 }
 

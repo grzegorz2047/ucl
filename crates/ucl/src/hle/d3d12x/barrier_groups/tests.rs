@@ -793,7 +793,12 @@ fn plan_barriers_sets_need_global_uav_on_unemitted_undefined_or_uav_texture_barr
         assert!(p2.had_unemitted_undefined_or_uav);
         assert!(p2.need_global_uav, "UNDEFINED with matching LAST (SRV) must fail closed to need_global_uav");
 
-        // 3. LayoutBefore == UNDEFINED -> UNORDERED_ACCESS with missing LAST, then matching LAST -> MUST set need_global_uav in both.
+        // 3. LayoutBefore == UNDEFINED -> UNORDERED_ACCESS:
+        //    - missing LAST (`p3`): MUST fail closed to need_global_uav.
+        //    - matching LAST == Some(UAV) on non-depth UAV color texture (`p4`): routes into
+        //      `scoped_uav` (`copies.rs` enforces `texture_is_known_unaliased` before scoping).
+        //    - matching LAST == Some(UAV) on depth texture (`p4_depth`): MUST still fail closed so
+        //      no depth/HiZ/twin discard semantics are lost.
         forget(raw);
         let tb_uav = make_tb(UNDEFINED, 3, NO_ACCESS, ACCESS_UNORDERED_ACCESS);
         let grp_uav = D3D12_BARRIER_GROUP {
@@ -808,8 +813,109 @@ fn plan_barriers_sets_need_global_uav_on_unemitted_undefined_or_uav_texture_barr
 
         let p4 = plan_barriers(1, &grp_uav as *const _ as *const c_void, true);
         assert!(p4.transitions.is_empty());
-        assert!(p4.had_unemitted_undefined_or_uav);
-        assert!(p4.need_global_uav, "UNDEFINED -> UAV with matching LAST must fail closed to need_global_uav");
+        assert_eq!(p4.scoped_uav.as_slice(), &[raw], "UNDEFINED -> UAV with LAST == UAV must route into scoped_uav");
+        assert!(!p4.had_unemitted_undefined_or_uav);
+        assert!(!p4.need_global_uav, "non-depth UNDEFINED -> UAV with LAST == UAV delegates aliasing check to copies.rs");
+
+        unsafe extern "system" fn get_depth_uav_desc(
+            _: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_DESC {
+            out.write(D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(39), // R32_TYPELESS
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            });
+            out
+        }
+        let mut depth_vt = Box::new([0usize; 16]);
+        depth_vt[10] = get_depth_uav_desc as usize;
+        let depth_obj = Box::new(depth_vt.as_ptr());
+        let depth_raw = &*depth_obj as *const *const usize as usize;
+        let depth_ptr = depth_raw as *mut c_void;
+        forget(depth_raw);
+        let tb_depth_uav = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(NO_ACCESS as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(ACCESS_UNORDERED_ACCESS as i32),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(UNDEFINED as i32),
+            LayoutAfter: D3D12_BARRIER_LAYOUT(3),
+            pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(depth_ptr))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        };
+        let grp_depth_uav = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_depth_uav },
+        };
+        let _seed_depth = plan_barriers(1, &grp_depth_uav as *const _ as *const c_void, true);
+        let p4_depth = plan_barriers(1, &grp_depth_uav as *const _ as *const c_void, true);
+        assert!(p4_depth.transitions.is_empty());
+        assert!(p4_depth.had_unemitted_undefined_or_uav, "depth texture UNDEFINED -> UAV must fail closed");
+
+        // Multi-subresource color UAV texture (`MipLevels = 2`): plane-level `LAST` cannot guarantee
+        // every subresource is already in `UNORDERED_ACCESS`, so `UNDEFINED -> UAV` MUST fail closed.
+        unsafe extern "system" fn get_multimip_uav_desc(
+            _: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_DESC {
+            out.write(D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 2,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            });
+            out
+        }
+        let mut mm_vt = Box::new([0usize; 16]);
+        mm_vt[10] = get_multimip_uav_desc as usize;
+        let mm_obj = Box::new(mm_vt.as_ptr());
+        let mm_raw = &*mm_obj as *const *const usize as usize;
+        let mm_ptr = mm_raw as *mut c_void;
+        forget(mm_raw);
+        let tb_mm_uav = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(0x100),
+            SyncAfter: D3D12_BARRIER_SYNC(0x100),
+            AccessBefore: D3D12_BARRIER_ACCESS(NO_ACCESS as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(ACCESS_UNORDERED_ACCESS as i32),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(UNDEFINED as i32),
+            LayoutAfter: D3D12_BARRIER_LAYOUT(3),
+            pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(mm_ptr))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        };
+        let grp_mm_uav = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_mm_uav },
+        };
+        let _seed_mm = plan_barriers(1, &grp_mm_uav as *const _ as *const c_void, true);
+        let p4_mm = plan_barriers(1, &grp_mm_uav as *const _ as *const c_void, true);
+        assert!(p4_mm.transitions.is_empty());
+        assert!(p4_mm.had_unemitted_undefined_or_uav, "multi-subresource color UAV UNDEFINED -> UAV must fail closed");
+        assert!(p4_mm.need_global_uav, "multi-subresource color UAV UNDEFINED -> UAV must fail closed to global");
+        forget(mm_raw);
+        assert!(p4_depth.need_global_uav, "depth texture UNDEFINED -> UAV must fail closed to need_global_uav");
+        forget(depth_raw);
 
         // 4. Control: LayoutBefore == UNDEFINED -> SHADER_RESOURCE when LAST is RENDER_TARGET DOES emit
         //    a real RT -> SRV transition, so need_global_uav stays false.

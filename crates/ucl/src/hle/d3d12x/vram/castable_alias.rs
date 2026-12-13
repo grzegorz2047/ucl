@@ -1050,21 +1050,20 @@ pub(in crate::hle::d3d12x) fn any_castable_alias() -> bool {
     CASTABLE_ANY_ALIAS.load(Ordering::Acquire)
 }
 
-/// Non-blocking check whether `resource` is a castable alias or a castable primary with a live alias.
-/// Returns `None` on lock contention so callers can conservatively treat the resource as aliased.
-pub(super) fn try_is_castable_alias_or_aliased_primary(resource: usize) -> Option<bool> {
+/// Non-blocking check whether `resource` is an un-canonicalized castable alias handle
+/// (`by_alias_raw`). A canonical `CastablePrimary` shares one single PC `ID3D12Resource` with its
+/// own castable aliases, so `has_alias == true` on the primary does NOT imply an external PC
+/// resource alias; callers canonicalize first and verify backing exclusivity separately.
+/// Returns `None` on lock contention so callers conservatively fail closed.
+pub(super) fn try_is_castable_alias(resource: usize) -> Option<bool> {
     if resource == 0 || !any_castable_alias() {
         return Some(false);
     }
     let g = CASTABLE_REG.try_lock().ok()?;
-    let aliased = g.as_ref().is_some_and(|reg| {
-        reg.by_alias_raw.contains_key(&resource)
-            || reg
-                .by_primary_raw
-                .get(&resource)
-                .is_some_and(|p| p.has_alias.load(Ordering::Acquire))
-    });
-    Some(aliased)
+    let is_alias = g
+        .as_ref()
+        .is_some_and(|reg| reg.by_alias_raw.contains_key(&resource));
+    Some(is_alias)
 }
 
 #[cfg(test)]

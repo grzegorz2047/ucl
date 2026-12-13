@@ -227,16 +227,28 @@ pub(super) fn default_batch_records_bytes(cap: u64) -> u64 {
     ((cap / 8) & !((1u64 << 20) - 1)).clamp(32 << 20, 64 << 20)
 }
 
-/// Bytes of a list's batch record buffer (`UCL_TWO_PASS_BATCH_MB`, else scaled from `two_pass_cap`:
-/// 32 MiB on 6 GiB GPUs up to 128 MiB on high-VRAM GPUs). An ExecuteIndirect's region is what its
-/// draw would have had alone, up to 32 MiB.
+/// Parse an explicit `UCL_TWO_PASS_BATCH_MB` override into bytes, clamped to `16..=256 MiB`.
+/// Returns `None` when unset, empty, or non-numeric so callers keep the default `32..=64 MiB`
+/// cap from [`default_batch_records_bytes`].
+pub(super) fn parse_batch_records_bytes(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.clamp(16, 256) << 20)
+}
+
+/// Bytes of a list's batch record buffer (`UCL_TWO_PASS_BATCH_MB` clamped to `16..=256 MiB`,
+/// else scaled from `two_pass_cap`: `32 MiB` on low-cap budgets up to `64 MiB` default). An
+/// ExecuteIndirect's region is what its draw would have had alone, up to `INDIRECT_RECORDS`.
 pub(super) fn batch_records_bytes() -> u64 {
     static ENV_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     if let Some(bytes) = *ENV_BYTES.get_or_init(|| {
-        std::env::var("UCL_TWO_PASS_BATCH_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|mb| mb.clamp(1, 1024) << 20)
+        let parsed = parse_batch_records_bytes(std::env::var("UCL_TWO_PASS_BATCH_MB").ok().as_deref());
+        if let Some(b) = parsed {
+            crate::xlog_info!(
+                "D3D12.X: UCL_TWO_PASS_BATCH_MB={} MiB for two-pass batch record buffer",
+                b >> 20
+            );
+        }
+        parsed
     }) {
         return bytes;
     }
@@ -357,5 +369,30 @@ mod tests {
             );
             forget(list_raw);
         }
+    }
+
+    #[test]
+    fn parse_batch_records_bytes_clamps_and_fits_large_batches() {
+        const MIB: u64 = 1 << 20;
+        // Unset / empty / non-numeric keep default (32..=64 MiB).
+        assert_eq!(parse_batch_records_bytes(None), None);
+        assert_eq!(parse_batch_records_bytes(Some("")), None);
+        assert_eq!(parse_batch_records_bytes(Some("not-a-number")), None);
+        assert_eq!(default_batch_records_bytes(512 * MIB), 64 * MIB);
+        assert_eq!(default_batch_records_bytes(1024 * MIB), 64 * MIB);
+
+        // Explicit env values clamp strictly to 16..=256 MiB.
+        assert_eq!(parse_batch_records_bytes(Some("0")), Some(16 * MIB));
+        assert_eq!(parse_batch_records_bytes(Some("8")), Some(16 * MIB));
+        assert_eq!(parse_batch_records_bytes(Some("16")), Some(16 * MIB));
+        assert_eq!(parse_batch_records_bytes(Some(" 128 ")), Some(128 * MIB));
+        assert_eq!(parse_batch_records_bytes(Some("256")), Some(256 * MIB));
+        assert_eq!(parse_batch_records_bytes(Some("512")), Some(256 * MIB));
+
+        // At 128 MiB, 18 MiB per draw fits 7 draws/run (126 <= 128) instead of 3 at 64 MiB.
+        let cap_128 = parse_batch_records_bytes(Some("128")).unwrap();
+        let per_draw = 18 * MIB;
+        assert_eq!(cap_128 / per_draw, 7);
+        assert!(default_batch_records_bytes(1024 * MIB) / per_draw <= 3);
     }
 }

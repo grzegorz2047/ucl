@@ -438,3 +438,282 @@ fn texture_is_known_unaliased_fails_closed_outside_pages_and_on_sharing_or_overl
         );
     }
 }
+
+#[test]
+fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_materialized_deferred() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use crate::hle::d3d12x::placements::{self, Backing, Kind};
+
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no GPU for castable/arena/deferred unaliased test");
+        return;
+    };
+
+    let tex_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let make_tex = || -> ID3D12Resource {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut r,
+            )
+            .unwrap();
+        }
+        r.unwrap()
+    };
+
+    let assert_unaliased = |res: usize, msg: &str| {
+        // Under parallel `cargo test`, another test thread may transiently hold `PAGES`,
+        // `CASTABLE_REG`, `DEFERRED`, or `ARENAS`, causing `texture_is_known_unaliased`'s
+        // non-blocking `try_lock()` to fail closed for a few microseconds. Retry briefly on
+        // positive assertions so parallel runs stay deterministic.
+        let ok = (0..100).any(|_| {
+            if texture_is_known_unaliased(res) {
+                true
+            } else {
+                std::thread::yield_now();
+                false
+            }
+        });
+        assert!(ok, "{msg}");
+    };
+
+    // 1. Canonical CastablePrimary with `has_alias == true` backed by exclusive PAGES (`users == 1`):
+    //    - Primary handle returns `true` (same single PC ID3D12Resource backs its castable aliases).
+    //    - Raw un-canonicalized alias handle fails closed (`false`); canonicalizing returns `true`.
+    //    - External overlapping placement in `placements::REGISTRY` flips primary back to `false`.
+    let primary_tex = make_tex();
+    let primary_raw = primary_tex.as_raw() as usize;
+    let alias_raw = 0x7E57_CA57_0001usize;
+    let primary_va = 0x7E57_C000_0000usize;
+    unsafe {
+        let _pages_guard = register_test_page_target_for_unaliased(primary_raw, primary_va, 1);
+        let _alias_guard = register_test_castable_alias(
+            alias_raw,
+            primary_raw,
+            &tex_desc,
+            DXGI_FORMAT(29), // R8G8B8A8_UNORM_SRGB
+            primary_va,
+        );
+        assert!(
+            !texture_is_known_unaliased(alias_raw),
+            "un-canonicalized castable alias handle must fail closed"
+        );
+        assert_eq!(castable_primary_raw_or_self(alias_raw), primary_raw);
+        assert_unaliased(
+            primary_raw,
+            "canonical CastablePrimary with has_alias==true and exclusive PAGES must be unaliased",
+        );
+
+        // Registering an external placement overlapping `primary_va` MUST fail closed!
+        let ext_raw = 0x7E57_CA57_00E0usize;
+        let _ = placements::placed_with_raw(
+            ext_raw,
+            primary_va,
+            primary_va,
+            (primary_va, primary_va + PAGE),
+            Backing::Pages(0x7E57_CA57),
+            Kind::Sampled,
+            &tex_desc,
+        );
+        assert!(
+            !texture_is_known_unaliased(primary_raw),
+            "external overlapping placement must fail closed even for exclusive CastablePrimary"
+        );
+        placements::gone(ext_raw);
+        assert_unaliased(
+            primary_raw,
+            "removing external overlapping placement must restore unaliased status",
+        );
+    }
+
+    // 2. Exclusive `ARENA_OF` arena (`users == 1`) returns `true`; `users == 2` or overlapping live
+    //    second arena fails closed (`false`).
+    let arena_res = 0x7E57_A2E0_0001usize;
+    let arena_va = 0x7E57_D000_0000usize;
+    let arena_size = 2 * PAGE;
+    let mut dummy_heap: Option<ID3D12Heap> = None;
+    unsafe {
+        dev.CreateHeap(
+            &D3D12_HEAP_DESC {
+                SizeInBytes: PAGE as u64,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_NONE,
+            },
+            &mut dummy_heap,
+        )
+        .unwrap();
+    }
+    let dummy_heap = dummy_heap.unwrap();
+    let (id1, id2) = {
+        let mut ag = ARENAS.lock().unwrap();
+        let id1 = ag.next_id + 1001;
+        let id2 = ag.next_id + 1002;
+        ag.next_id = id2 + 1;
+        ag.list.push(Arena {
+            dev: 0x7E57_A2E0,
+            base: arena_va,
+            size: arena_size,
+            align: PAGE,
+            heap: dummy_heap.clone(),
+            users: 1,
+            idle_since: None,
+            id: id1,
+        });
+        (id1, id2)
+    };
+    ARENA_OF
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(arena_res, id1);
+    assert_unaliased(
+        arena_res,
+        "exclusive ARENA_OF arena (users == 1, no overlaps) must return true",
+    );
+    // Raising users -> 2 MUST fail closed.
+    {
+        let mut ag = ARENAS.lock().unwrap();
+        ag.list.iter_mut().find(|a| a.id == id1).unwrap().users = 2;
+    }
+    assert!(
+        !texture_is_known_unaliased(arena_res),
+        "shared ARENA_OF arena (users == 2) must fail closed"
+    );
+    // Restoring users -> 1 and adding an overlapping live second arena MUST fail closed.
+    {
+        let mut ag = ARENAS.lock().unwrap();
+        ag.list.iter_mut().find(|a| a.id == id1).unwrap().users = 1;
+        ag.list.push(Arena {
+            dev: 0x7E57_A2E0,
+            base: arena_va + PAGE,
+            size: PAGE,
+            align: PAGE,
+            heap: dummy_heap.clone(),
+            users: 1,
+            idle_since: None,
+            id: id2,
+        });
+    }
+    assert!(
+        !texture_is_known_unaliased(arena_res),
+        "overlapping live second arena must fail closed"
+    );
+    // Clean up arenas.
+    if let Some(m) = ARENA_OF.lock().unwrap().as_mut() {
+        m.remove(&arena_res);
+    }
+    ARENAS
+        .lock()
+        .unwrap()
+        .list
+        .retain(|a| a.id != id1 && a.id != id2);
+
+    // 3. Deferred entries:
+    //    - Unmaterialized placeholder -> `false`
+    //    - Materialized non-reserved (committed) -> `false`
+    //    - Materialized reserved backed by exclusive PAGES (`users == 1`) -> `true`
+    //    - External overlapping deferred entry -> `false`
+    let def_placeholder = 0x7E57_DEF0_0001usize;
+    let def_ext = 0x7E57_DEF0_0002usize;
+    let def_va = 0x7E57_E000_0000usize;
+    let real_tex = make_tex();
+    let real_raw = real_tex.as_raw() as usize;
+    let make_def_entry = |va: usize, mat: Option<ID3D12Resource>, reserved: bool| DeferredEntry {
+        dev_key: 0x7E57_DEF0,
+        va,
+        desc: tex_desc,
+        initial_state: 0,
+        console_bytes: Some(PAGE as u64),
+        placeholder_array: 1,
+        prefer_committed: false,
+        is_castable_alias: false,
+        deferred_bytes: PAGE as u64,
+        committed_bytes: 0,
+        materialized: mat,
+        materialized_reserved: reserved,
+        materialized_l0: false,
+        texels: None,
+        touch_mask: 0,
+        min_srv_mip: None,
+        whole_upload_due: false,
+    };
+    unsafe {
+        let _pages_guard = register_test_page_target_for_unaliased(real_raw, def_va, 1);
+
+        // Unmaterialized deferred entry fails closed.
+        {
+            let mut g = DEFERRED.lock().unwrap();
+            g.get_or_insert_with(HashMap::new)
+                .insert(def_placeholder, make_def_entry(def_va, None, false));
+            DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        assert!(!texture_is_known_unaliased(def_placeholder));
+
+        // Materialized committed (non-reserved) fails closed.
+        {
+            let mut g = DEFERRED.lock().unwrap();
+            let e = g.as_mut().unwrap().get_mut(&def_placeholder).unwrap();
+            e.materialized = Some(real_tex.clone());
+            e.materialized_reserved = false;
+        }
+        assert!(!texture_is_known_unaliased(def_placeholder));
+
+        // Materialized reserved in exclusive PAGES returns `true`.
+        {
+            let mut g = DEFERRED.lock().unwrap();
+            g.as_mut().unwrap().get_mut(&def_placeholder).unwrap().materialized_reserved = true;
+        }
+        assert_unaliased(
+            def_placeholder,
+            "materialized reserved DEFERRED entry backed by exclusive PAGES must return true",
+        );
+
+        // External overlapping deferred texture (which registers in `placements::REGISTRY` at
+        // creation when `!prefer_committed`) flips `def_placeholder` back to `false` in O(1).
+        let _ = placements::placed_with_raw(
+            def_ext,
+            def_va,
+            def_va,
+            (def_va, def_va + PAGE),
+            Backing::Pages(0x7E57_DEF0),
+            Kind::Sampled,
+            &tex_desc,
+        );
+        assert!(
+            !texture_is_known_unaliased(def_placeholder),
+            "overlapping external deferred placement must fail closed"
+        );
+        placements::gone(def_ext);
+        assert_unaliased(
+            def_placeholder,
+            "removing overlapping external deferred placement restores unaliased status",
+        );
+
+        // Clean up DEFERRED entry.
+        let removed: Option<DeferredEntry> = {
+            let mut g = DEFERRED.lock().unwrap();
+            let e = g.as_mut().and_then(|m| m.remove(&def_placeholder));
+            if e.is_some() {
+                DEFERRED_LIVE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            e
+        };
+        drop(removed);
+    }
+}

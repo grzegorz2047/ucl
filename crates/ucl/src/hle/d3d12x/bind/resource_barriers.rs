@@ -47,6 +47,8 @@ pub(super) unsafe fn emit_uav_barrier(list: &ID3D12GraphicsCommandList, res: Opt
             }
         }
     } else if super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list) {
+        clear_uav_dirty(list.as_raw());
+        super::super::list_x::clear_pending_direct_console_buf_write(list.as_raw());
         return;
     }
     emit_uav_barrier_legacy(list, res);
@@ -72,6 +74,7 @@ unsafe fn emit_uav_barrier_legacy(list: &ID3D12GraphicsCommandList, res: Option<
     std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
     if res.is_none() {
         clear_uav_dirty(list.as_raw());
+        super::super::list_x::clear_pending_direct_console_buf_write(list.as_raw());
     }
 }
 
@@ -171,14 +174,17 @@ pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, u
                     &[(res, params)],
                     gb,
                 ) {
-                    if super::super::list_x::enhanced_barriers::is_full_global_sync(&gb) {
+                    if super::super::list_x::enhanced_barriers::clears_uav_dirty(&gb, direct) {
                         clear_uav_dirty(list.as_raw());
+                        super::super::list_x::clear_pending_direct_console_buf_write(list.as_raw());
                     }
                     return;
                 }
             }
         }
         if super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list) {
+            clear_uav_dirty(list.as_raw());
+            super::super::list_x::clear_pending_direct_console_buf_write(list.as_raw());
             emit_transition_legacy(list, res, before, after);
             return;
         }
@@ -235,6 +241,7 @@ pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, u
     std::mem::ManuallyDrop::drop(&mut (*b[1].Anonymous.Transition).pResource);
     if uav.is_none() {
         clear_uav_dirty(list.as_raw());
+        super::super::list_x::clear_pending_direct_console_buf_write(list.as_raw());
     }
 }
 
