@@ -316,3 +316,17 @@ fn graphics_blob_key_changes_with_generation() {
         assert_ne!(cur, graphics_blob_key_for_gen(&d, b"vs", Some(b"ps"), None, &[], generation + 1));
     }
 }
+
+#[test]
+fn graphics_blob_key_salts_effective_vs_sampler_split() {
+    let d = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+    let samplers = [([1, 2, 3, 4], false), ([5, 6, 7, 8], true)];
+    unsafe {
+        let k_all_ps = graphics_blob_key_for_stages(&d, b"vs", Some(b"ps"), None, &samplers, 0);
+        let k_split_1 = graphics_blob_key_for_stages(&d, b"vs", Some(b"ps"), None, &samplers, 1);
+        let k_all_vs = graphics_blob_key_for_stages(&d, b"vs", Some(b"ps"), None, &samplers, 2);
+        assert_ne!(k_all_ps, k_split_1, "split VS/PS static samplers must not collide with visibility=ALL");
+        assert_eq!(k_all_ps, k_all_vs, "vs_samplers == samplers.len() normalizes to 0 like abi_rs_for_stages");
+        assert_eq!(k_all_ps, graphics_blob_key(&d, b"vs", Some(b"ps"), None, &samplers));
+    }
+}

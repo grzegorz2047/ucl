@@ -1346,7 +1346,7 @@ fn two_pass_binds_set_the_shared_view_heap() {
         let this = &*fake as *const FakeList as *mut c_void;
         let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
         // no root signatures: the bind stops before it records anything else
-        let tp = super::super::super::real::TwoPassPso { feedback_generation: Default::default(), compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" };
+        let tp = super::super::super::real::TwoPassPso { feedback_generation: Default::default(), compute: 0, compute_hash: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" };
         for compute_pass in [true, false] {
             super::super::super::list_x::set_descriptor_heaps_x(this, 0, std::ptr::null());
             assert!(super::super::super::list_x::bound_heaps(this, false).is_empty());

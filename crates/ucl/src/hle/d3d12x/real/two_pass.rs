@@ -10,6 +10,8 @@ pub struct TwoPassPso {
     pub feedback_generation: std::sync::Arc<()>,
     /// compute pipeline state, owned here, and its root signature (static samplers)
     pub compute: usize,
+    /// FNV-1a 64 hash of the translated compute-pass DXIL (`tp.cs`), for collision diagnostics.
+    pub compute_hash: u64,
     pub compute_rs: usize,
     /// root signature of the mesh pipeline (the title's PSO; its PS's static samplers)
     pub mesh_rs: usize,
@@ -31,6 +33,88 @@ impl Drop for TwoPassPso {
 }
 
 pub(super) static TWO_PASS: Mutex<Option<HashMap<usize, std::sync::Arc<TwoPassPso>>>> = Mutex::new(None);
+
+static TWO_PASS_COLLISIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of times a newly registered two-pass mesh pipeline displaced an already-live entry
+/// with a different compute shader or record layout at the same native mesh PSO address.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn two_pass_collision_count() -> u64 {
+    TWO_PASS_COLLISIONS.load(Ordering::Relaxed)
+}
+
+fn two_pass_differs(old: &TwoPassPso, new: &TwoPassPso) -> bool {
+    old.compute_hash != new.compute_hash
+        || old.compute_rs != new.compute_rs
+        || old.mesh_rs != new.mesh_rs
+        || old.kind != new.kind
+        || old.draw != new.draw
+        || old.mesh_groups_per_record != new.mesh_groups_per_record
+        || old.record.threads != new.record.threads
+        || old.record.max_vertices != new.record.max_vertices
+        || old.record.max_primitives != new.record.max_primitives
+        || old.record.outputs != new.record.outputs
+        || old.record.params != new.record.params
+}
+
+/// Insert `entry` for `mesh_pso` without clobbering a live conflicting entry.
+///
+/// On an occupied address:
+/// - if the existing entry has conflicting metadata, it is preserved untouched, the collision is
+///   counted and logged, and `Err(entry)` is returned so the caller can release its duplicate refs
+///   outside the `TWO_PASS` lock;
+/// - if the existing entry has identical metadata, it is preserved and the duplicate `entry` is
+///   dropped outside the lock (`Ok(())`), keeping `Drop` / `late_release` out of `TWO_PASS`.
+pub(super) fn register_two_pass_entry(
+    mesh_pso: usize,
+    entry: std::sync::Arc<TwoPassPso>,
+) -> Result<(), std::sync::Arc<TwoPassPso>> {
+    use std::collections::hash_map::Entry;
+    let outcome = {
+        let mut guard = TWO_PASS.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        match map.entry(mesh_pso) {
+            Entry::Vacant(v) => {
+                v.insert(entry);
+                Ok(None)
+            }
+            Entry::Occupied(o) => {
+                if two_pass_differs(o.get(), &entry) {
+                    Err((std::sync::Arc::clone(o.get()), entry))
+                } else {
+                    Ok(Some(entry))
+                }
+            }
+        }
+    };
+    match outcome {
+        Ok(duplicate) => {
+            drop(duplicate);
+            Ok(())
+        }
+        Err((existing, rejected)) => {
+            let n = TWO_PASS_COLLISIONS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                crate::xlog_warn!(
+                    "D3D12.X: two-pass mesh PSO address collision #{n} at {mesh_pso:#x} ({}): preserving cs {:016x} (rs {:#x}/{:#x}, {:?}, {} grp), rejecting cs {:016x} (rs {:#x}/{:#x}, {:?}, {} grp)",
+                    rejected.kind,
+                    existing.compute_hash,
+                    existing.compute_rs,
+                    existing.mesh_rs,
+                    existing.draw,
+                    existing.mesh_groups_per_record,
+                    rejected.compute_hash,
+                    rejected.compute_rs,
+                    rejected.mesh_rs,
+                    rejected.draw,
+                    rejected.mesh_groups_per_record,
+                );
+            }
+            drop(existing);
+            Err(rejected)
+        }
+    }
+}
 
 /// The compute pass of a pipeline state UCL built from console MS / GS code.
 pub fn two_pass_of(pso: usize) -> Option<std::sync::Arc<TwoPassPso>> {
@@ -67,6 +151,7 @@ pub(in crate::hle::d3d12x) fn register_two_pass_for_test(pso: usize, kind: &'sta
             std::sync::Arc::new(TwoPassPso {
                 feedback_generation: Default::default(),
                 compute: 0,
+                compute_hash: 0,
                 compute_rs: 0,
                 mesh_rs: 0,
                 record: crate::gpu::recomp::MsInterface { outputs: Vec::new(), threads: 64, max_vertices: 64, max_primitives: 64, params: None },
@@ -309,13 +394,14 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
     });
     let gkey = disk_key.map(|(hash, bytes)| (hash, bytes, mesh_rs as usize));
     let gdisk = disk_key.and_then(|(hash, bytes)| driver_cache::graphics_path_with_scope_digest(hash, bytes, scope));
-    let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as *mut c_void };
-    let library_mesh = disk_key.and_then(|(hash, bytes)| {
-        crate::shaders::pipeline_library::load_stream(&driver_cache::graphics_name(hash, bytes), &stream_desc)
-    });
-    let mesh_from_library = library_mesh.is_some();
-    let mut gcached = if mesh_from_library { None } else { gkey.and_then(graphics_blob) };
-    let gfrom_disk = !mesh_from_library && gcached.is_none();
+    // Two-pass mesh pipelines MUST NOT be loaded from `ID3D12PipelineLibrary1::LoadPipeline`:
+    // the passthrough `(MS, PS, state)` key intentionally omits `tp.cs`, and D3D12/NVIDIA
+    // deduplicates live library loads to the exact same COM pointer, which would make distinct
+    // console mesh shaders overwrite each other in `TWO_PASS[mesh_pso]` and `TWO_PASS_VIEWS`.
+    // Creating via `CreatePipelineState` + cached loose driver blob yields a distinct COM handle
+    // per logical two-pass pipeline in ~1 ms without aliasing.
+    let mut gcached = gkey.and_then(graphics_blob);
+    let gfrom_disk = gcached.is_none();
     let mut gloaded = None;
     if gfrom_disk {
         gloaded = gdisk.as_deref().and_then(|p| driver_cache::load_scoped(p, scope));
@@ -380,22 +466,16 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
         let pso = (!raw.is_null()).then(|| ID3D12PipelineState::from_raw(raw));
         (hr, pso, took)
     };
-    if gcached.is_none() && !mesh_from_library {
+    if gcached.is_none() {
         if gfrom_disk {
             driver_cache::note_cold_miss(origin);
         }
         take_cold_slot();
     }
-    let (mut hr, mut mesh_pso, mut gin_driver) = match library_mesh {
-        Some(pso) => {
-            let raw = adopt_library_pso(pso);
-            (S_OK, Some(ID3D12PipelineState::from_raw(raw)), std::time::Duration::ZERO)
-        }
-        None => create_mesh(kind, gcached.as_deref().map(Vec::as_slice)),
-    };
+    let (mut hr, mut mesh_pso, mut gin_driver) = create_mesh(kind, gcached.as_deref().map(Vec::as_slice));
     let ghash = gkey.map_or(0, |(h, _, _)| h);
-    let mut greused = mesh_from_library || gcached.is_some();
-    if !mesh_from_library && (hr < 0 || mesh_pso.is_none()) && gcached.is_some() {
+    let mut greused = gcached.is_some();
+    if (hr < 0 || mesh_pso.is_none()) && gcached.is_some() {
         drop(mesh_pso.take());
         if let (Some(key), Some(expected)) = (gkey, rejected_generation.as_ref()) {
             forget_graphics_blob_if(key, expected);
@@ -467,7 +547,10 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
         take_cold_slot();
     }
     let iid = pc_iid(Kind::PipelineState);
-    let mut compute: *mut c_void = library_compute.map_or(std::ptr::null_mut(), |pso| pso.into_raw());
+    // Adopt library-loaded compute PSOs just like `compute_pso.rs` so a shared COM object returned
+    // by `ID3D12PipelineLibrary1::LoadComputePipeline` cannot race between unadopted two-pass use
+    // and in-place vtable adoption on another thread.
+    let mut compute: *mut c_void = library_compute.map_or(std::ptr::null_mut(), |pso| adopt_library_pso(pso));
     let c_mem_start = ccached.is_some().then(memory_avail_mb).flatten();
     let (mut hc, mut cin_driver) = if compute_from_library {
         (S_OK, std::time::Duration::ZERO)
@@ -525,27 +608,32 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
         note_translation_error(format!("the driver rejected the compute pass of the console {kind} ({hc:#x})"));
         return E_INVALIDARG;
     }
-    let library = crate::shaders::pipeline_library::store(
-        match gkey {
-            Some((hash, bytes, _)) => driver_cache::graphics_name(hash, bytes),
-            None if crate::shaders::pipeline_library::building() => {
-                super::super::pso_async::release(compute as usize);
-                return E_INVALIDARG;
-            }
-            None => String::new(),
-        },
-        &mesh_pso,
-    ).and_then(|_| {
-        let compute_pso = ID3D12PipelineState::from_raw_borrowed(&compute)
-            .ok_or_else(|| "The two-pass compute pipeline has no native object".to_string())?;
-        crate::shaders::pipeline_library::store(
-            driver_cache::name_for_root_node(&tp.cs, 0, false, &tp.samplers, node_mask),
-            compute_pso,
-        )
+    // Two-pass mesh PSOs are never stored in `local-graphics.plib` (to prevent COM pointer
+    // deduplication from aliasing `TWO_PASS[mesh_pso]` across distinct `tp.cs` shaders); their
+    // compute passes are already consolidated into `local-compute.plib` via `MeshCompute`.
+    let compute_hash = crate::gpu::shader::fnv64(&tp.cs);
+    let mesh_raw = mesh_pso.as_raw();
+    let entry = std::sync::Arc::new(TwoPassPso {
+        feedback_generation: Default::default(),
+        compute: compute as usize,
+        compute_hash,
+        compute_rs: rs as usize,
+        mesh_rs: mesh_rs as usize,
+        record: tp.record,
+        mesh_groups_per_record: tp.mesh_groups_per_record,
+        draw: tp.draw,
+        kind,
     });
-    if let Err(e) = library {
-        note_translation_error(e);
-        super::super::pso_async::release(compute as usize);
+    if let Err(rejected) = register_two_pass_entry(mesh_raw as usize, entry) {
+        // Preserve the existing live entry and balance both COM references: dropping `rejected`
+        // releases `compute` via `late_release::hold_pipeline`, and dropping `mesh_pso` releases
+        // our duplicate reference on the mesh handle without touching `*ppv` or `PSO_RS`.
+        drop(rejected);
+        drop(mesh_pso);
+        note_translation_error(format!(
+            "conflicting live two-pass {kind} PSO address collision at {:#x}",
+            mesh_raw as usize
+        ));
         return E_INVALIDARG;
     }
     let mesh_pso = mesh_pso.into_raw();
@@ -553,7 +641,6 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
     note_live_pso(mesh_pso as usize, NativePsoKind::TwoPassMesh, mesh_bytes);
     note_live_pso(compute as usize, NativePsoKind::TwoPassCompute, tp.cs.len());
     note_pso_rs(mesh_pso, mesh_rs);
-    TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { feedback_generation: Default::default(), compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, draw: tp.draw, kind }));
     let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     if n < 5 || n % 1000 == 0 || pso_trace() {
         crate::xlog_info!("D3D12.X: pipeline from the console {kind} in two passes (compute {} B + {:?} {} B DXIL; blobs reused: compute {creused}, mesh {greused})", tp.cs.len(), tp.draw, tp.ms.len());
@@ -642,4 +729,56 @@ pub(super) unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIP
         }
     }
     hr
+}
+
+#[cfg(test)]
+#[test]
+fn two_pass_registration_keeps_distinct_handles_and_detects_address_collisions() {
+    let make_with_mesh_rs = |cs_hash: u64, compute_rs: usize, mesh_rs: usize| {
+        std::sync::Arc::new(TwoPassPso {
+            feedback_generation: Default::default(),
+            compute: 0, // 0 is a no-op in `late_release::hold_pipeline`
+            compute_hash: cs_hash,
+            compute_rs,
+            mesh_rs,
+            record: crate::gpu::recomp::MsInterface {
+                outputs: Vec::new(),
+                threads: 64,
+                max_vertices: 64,
+                max_primitives: 64,
+                params: None,
+            },
+            mesh_groups_per_record: 1,
+            draw: Default::default(),
+            kind: "MS",
+        })
+    };
+    let make = |cs_hash: u64, compute_rs: usize| make_with_mesh_rs(cs_hash, compute_rs, 0x3000);
+    let (handle_a, handle_b, handle_collide) = (0x7E57_9101usize, 0x7E57_9102usize, 0x7E57_9103usize);
+    let before = two_pass_collision_count();
+
+    // Two simultaneously live logical two-pass PSOs with distinct handles resolve A / B / A cleanly.
+    assert!(register_two_pass_entry(handle_a, make(0xAAAA, 0x1001)).is_ok());
+    assert!(register_two_pass_entry(handle_b, make(0xBBBB, 0x1002)).is_ok());
+    assert_eq!(two_pass_of_exact(handle_a).unwrap().compute_hash, 0xAAAA);
+    assert_eq!(two_pass_of_exact(handle_b).unwrap().compute_hash, 0xBBBB);
+    assert_eq!(two_pass_of_exact(handle_a).unwrap().compute_hash, 0xAAAA);
+    assert_eq!(two_pass_collision_count(), before);
+
+    // Registering a distinct compute shader at an already-live mesh address must reject B and
+    // preserve A untouched.
+    assert!(register_two_pass_entry(handle_collide, make(0x1111, 0x2001)).is_ok());
+    assert!(register_two_pass_entry(handle_collide, make(0x1111, 0x2001)).is_ok(), "identical metadata is not a conflict");
+    assert!(register_two_pass_entry(handle_collide, make(0x2222, 0x2001)).is_err(), "distinct compute_hash must be rejected");
+    assert_eq!(two_pass_of_exact(handle_collide).unwrap().compute_hash, 0x1111, "existing entry A must stay intact");
+    assert_eq!(two_pass_collision_count(), before + 1);
+
+    // Distinct `mesh_rs` must also be treated as a conflict and preserve A.
+    assert!(register_two_pass_entry(handle_collide, make_with_mesh_rs(0x1111, 0x2001, 0x4000)).is_err());
+    assert_eq!(two_pass_of_exact(handle_collide).unwrap().mesh_rs, 0x3000);
+    assert_eq!(two_pass_collision_count(), before + 2);
+
+    forget_pso(handle_a);
+    forget_pso(handle_b);
+    forget_pso(handle_collide);
 }

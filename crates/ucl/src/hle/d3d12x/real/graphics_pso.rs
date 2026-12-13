@@ -6,6 +6,7 @@ pub(super) struct GraphicsPsoBuild {
     pub(super) built_in_driver: std::time::Duration,
     pub(super) reused: bool,
     pub(super) cache_eligible: bool,
+    pub(super) used_rect_gs: bool,
 }
 
 pub(super) fn create_graphics_pso_cached(
@@ -22,7 +23,7 @@ pub(super) fn create_graphics_pso_cached(
         // discarded first so the uncached retry compiles with `copy.GS` intact.
         let (hr, in_driver) = run("graphics", true, &mut || create(copy));
         if hr >= 0 {
-            return GraphicsPsoBuild { hr, built_in_driver: in_driver, reused: true, cache_eligible: false };
+            return GraphicsPsoBuild { hr, built_in_driver: in_driver, reused: true, cache_eligible: false, used_rect_gs: rect_gs };
         }
         on_stale_cache(hr);
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
@@ -33,6 +34,7 @@ pub(super) fn create_graphics_pso_cached(
             built_in_driver: took,
             reused: false,
             cache_eligible: retried >= 0 && !dropped_rect_gs,
+            used_rect_gs: rect_gs && !dropped_rect_gs,
         };
     }
     let (hr, in_driver) = run("graphics", false, &mut || retry_without_rect_gs(copy, rect_gs, &mut create));
@@ -42,6 +44,7 @@ pub(super) fn create_graphics_pso_cached(
         built_in_driver: in_driver,
         reused: false,
         cache_eligible: hr >= 0 && !dropped_rect_gs,
+        used_rect_gs: rect_gs && !dropped_rect_gs,
     }
 }
 
@@ -134,7 +137,10 @@ pub(super) unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, d
     }
     let final_gs = shader_bytes(&copy.GS);
     let bytes = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len) + final_gs.map_or(0, <[u8]>::len);
-    let disk_key = depth_bounds_key(graphics_blob_key(&copy, &vs_dxil, ps_dxil.as_deref(), final_gs, &samplers), depth_bounds);
+    let disk_key = depth_bounds_key(
+        graphics_blob_key_for_stages(&copy, &vs_dxil, ps_dxil.as_deref(), final_gs, &samplers, vs_samplers),
+        depth_bounds,
+    );
     let gkey = (disk_key.0, disk_key.1, rs as usize);
     let cacheable = graphics_blob_cacheable(cacheable, &copy, final_gs.is_some());
     let library_name = driver_cache::graphics_name(disk_key.0, disk_key.1);
@@ -171,7 +177,7 @@ pub(super) unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, d
     let blob_kind = if depth_bounds { "graphics-stream-db" } else { "graphics" };
     let build = if let Some(pso) = library_pso {
         *ppv = adopt_library_pso(pso);
-        GraphicsPsoBuild { hr: S_OK, built_in_driver: std::time::Duration::ZERO, reused: false, cache_eligible: false }
+        GraphicsPsoBuild { hr: S_OK, built_in_driver: std::time::Duration::ZERO, reused: false, cache_eligible: false, used_rect_gs: rect_gs.is_some() }
     } else { create_graphics_pso_cached(
         &mut copy,
         cached.as_deref().map(Vec::as_slice),
@@ -219,7 +225,9 @@ pub(super) unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, d
         GRAPHICS_BLOBS.admit(gkey, cached.as_ref().unwrap().clone(), GRAPHICS_BLOBS_MAX);
         driver_cache::note_result(hr, loaded.take(), origin, blob_kind, disk_key.0, scope);
     }
-    if cacheable && hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+    // Never store a GS-less fallback from `retry_without_rect_gs` under the with-GS `gkey`:
+    // otherwise subsequent `load_graphics` would return the GS-less PSO and tag it as `RECT_LIST_GS`.
+    if cacheable && hr >= 0 && (rect_gs.is_none() || build.used_rect_gs) && !ppv.is_null() && !(*ppv).is_null() {
         if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
             if let Err(e) = crate::shaders::pipeline_library::store(driver_cache::graphics_name(gkey.0, gkey.1), pso) {
                 note_translation_error(e);
@@ -243,7 +251,7 @@ pub(super) unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, d
     note_pso_rs(*ppv, rs);
     super::super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("ps", shader_bytes(&d.PS))]);
     TRANSLATED_GRAPHICS.insert(*ppv as usize, ());
-    note_rect_list_gs(*ppv as usize, &copy, rect_gs.is_some());
+    note_rect_list_gs(*ppv as usize, &copy, build.used_rect_gs);
     if (super::super::gpu_profile::on() || super::super::gpu_times::enabled() || super::super::tiny_uav_probe::follow_enabled()) && !super::super::present::trace_frame() {
         let ps = shader_bytes(&d.PS).map_or(0, crate::gpu::shader::fnv64);
         PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(vs), ps));

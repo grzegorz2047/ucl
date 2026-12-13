@@ -533,6 +533,14 @@ struct LoadedGraphicsHistory {
     recipe_keys: Vec<u64>,
 }
 
+fn retain_local_graphics_records(records: &mut Vec<(Vec<u8>, GraphicsHistoryRecord)>) {
+    // Two-pass mesh pipelines intentionally stay out of `local-graphics.plib` so each
+    // console mesh PSO receives a distinct COM handle (`TWO_PASS[mesh_pso]`). Filter them
+    // before budgeting and loading shaders so a mesh-only history does not cut compute
+    // budget or fail graphics consolidation with `PassResult::Empty`.
+    records.retain(|(_, record)| !matches!(record, GraphicsHistoryRecord::Mesh(_)));
+}
+
 fn load_local_graphics_history(
     inputs: &[Input],
     progress: &LaunchPreparation,
@@ -581,6 +589,7 @@ fn load_local_graphics_history(
                 .map(|(record, payload)| (payload, record)),
         );
     }
+    retain_local_graphics_records(&mut records);
     if records.is_empty() {
         return Ok(LoadedGraphicsHistory::default());
     }
@@ -1152,9 +1161,11 @@ fn consolidate_graphics_pass(
                 let desc = record.desc(record.shaders.map(code));
                 unsafe { real::prepare_graphics(device_raw, &desc, record.depth_bounds) }
             }
-            GraphicsHistoryRecord::Mesh(record) => unsafe {
-                real::replay_mesh_record(device_raw, record, record.shaders.map(code)).is_ok()
-            },
+            // Two-pass mesh pipelines are never stored in `local-graphics.plib` (to avoid COM
+            // pointer deduplication aliasing `TWO_PASS[mesh_pso]` across distinct `tp.cs` shaders);
+            // their compute passes are consolidated into `local-compute.plib` via `MeshCompute`,
+            // and their pass-through mesh passes load from loose `driver/*.pso` blobs.
+            GraphicsHistoryRecord::Mesh(_) => true,
             GraphicsHistoryRecord::GraphicsStream(record) => unsafe {
                 real::replay_graphics_stream_record(device_raw, record, record.shaders.map(code))
                     .is_ok()

@@ -1113,14 +1113,21 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
     Some(rs)
 }
 
-pub(super) fn forget(pso: usize) {
+pub(super) struct DeferredForget(#[allow(dead_code)] Option<Arc<Chain>>);
+
+pub(super) fn take_for_forget(pso: usize) -> DeferredForget {
     remove_whole_only(pso);
     let gone = if CHAINS_LEN.load(Ordering::Acquire) != 0 {
         CHAINS.lock().unwrap().remove(&pso)
     } else {
         None
     };
-    drop(gone); // releasing a tail PSO also goes through forget_pso
+    DeferredForget(gone)
+}
+
+#[cfg(test)]
+pub(super) fn forget(pso: usize) {
+    drop(take_for_forget(pso));
 }
 
 pub(in crate::hle::d3d12x) unsafe fn whole(pso: usize) -> Result<Option<ID3D12PipelineState>, String> {

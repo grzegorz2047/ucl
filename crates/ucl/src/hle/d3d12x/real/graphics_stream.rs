@@ -169,7 +169,7 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     let origin = driver_cache::current_blob_origin();
     let scope = driver_cache_scope(this);
     let mem_windows = crate::gpu::recomp::pso::mem_windows();
-    let disk_key = two_pass_identity::graphics_stream_key(&stream.0, &samplers, mem_windows);
+    let disk_key = two_pass_identity::graphics_stream_key_for_stages(&stream.0, &samplers, vs_samplers, mem_windows);
     if disk_key.is_none() {
         note_graphics_stream_uncacheable(&subs);
     }
@@ -282,7 +282,11 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
         note_pso_rs(*ppv, rs);
         super::super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("ps", console_ps)]);
         TRANSLATED_GRAPHICS.insert(*ppv as usize, ());
-        if build.used_rect_gs { RECT_LIST_GS.lock().unwrap().get_or_insert_with(HashSet::new).insert(*ppv as usize); }
+        if build.used_rect_gs {
+            RECT_LIST_GS.lock().unwrap().get_or_insert_with(HashSet::new).insert(*ppv as usize);
+        } else if let Some(s) = RECT_LIST_GS.lock().unwrap().as_mut() {
+            s.remove(&(*ppv as usize));
+        }
     }
     if n < 5 || n % 1000 == 0 { crate::xlog_info!("D3D12.X: graphics stream PSO from translated console shaders (#{})", n + 1); }
     Some(hr)

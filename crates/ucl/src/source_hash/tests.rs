@@ -187,10 +187,25 @@ fn the_hashed_sources_lex_cleanly() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files: Vec<std::path::PathBuf> =
         [TRANSLATOR_SOURCES, PER_LANE_SOURCES, PREPARATION_LAYOUT_SOURCES].concat().iter().map(|f| root.join(f)).collect();
-    assert!(
-        PREPARATION_LAYOUT_SOURCES.contains(&"src/hle/d3d12x/real/driver_cache.rs"),
-        "driver_cache.rs must be hashed in PREPARATION_LAYOUT_SOURCES so generation bumps invalidate .plib receipts"
-    );
+    for required in [
+        "src/hle/d3d12x/real/compute_pso.rs",
+        "src/hle/d3d12x/real/driver_cache.rs",
+        "src/hle/d3d12x/real/driver_blobs.rs",
+        "src/hle/d3d12x/real/graphics_pso.rs",
+        "src/hle/d3d12x/real/graphics_stream.rs",
+        "src/hle/d3d12x/real/owned_desc.rs",
+        "src/hle/d3d12x/real/preparation.rs",
+        "src/hle/d3d12x/real/streams.rs",
+        "src/hle/d3d12x/real/two_pass.rs",
+        "src/shaders/local_pipeline_library.rs",
+        "src/shaders/pipeline_builds.rs",
+        "src/shaders/pipeline_library.rs",
+    ] {
+        assert!(
+            PREPARATION_LAYOUT_SOURCES.contains(&required),
+            "{required} must be hashed in PREPARATION_LAYOUT_SOURCES so changes invalidate .plib receipts"
+        );
+    }
     let listed = files.len();
     direct_sources(&root.join("src/gpu/dxil"), &mut files);
     assert!(files.len() > listed + 10, "the direct DXIL sources were not found");

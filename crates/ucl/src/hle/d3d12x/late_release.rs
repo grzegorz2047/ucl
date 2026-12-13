@@ -1507,10 +1507,12 @@ fn start_thread() {
 }
 
 fn release_pipeline_now(p: usize) {
-    super::dred::forget_pso(p);
-    // Un-adopted UCL-owned pipelines (such as `TwoPassPso.compute`) do not go through
-    // `pso_release`; clear their live-PSO record right before their sole Release.
+    // Un-adopted UCL-owned pipelines do not go through `pso_release`; clear their DRED label
+    // and live-PSO record right before their sole Release. Adopted pipelines (including shared
+    // `local-compute.plib` compute passes) clear both only on their final `pso_release`
+    // (`forget_pso`), never on a non-final drop while another owner still holds the pointer.
     if !unsafe { super::real::is_adopted(p as *mut c_void) } {
+        super::dred::forget_pso(p);
         super::real::forget_live_pso(p);
     }
     super::pso_async::release(p);

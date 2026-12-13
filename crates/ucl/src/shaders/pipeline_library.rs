@@ -149,7 +149,21 @@ pub(crate) fn log_telemetry_summary() {
     }
 }
 
+static LOAD_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static HAS_LIBRARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Block concurrent `ID3D12PipelineLibrary1::Load*` calls while a native pipeline's final
+/// `Release` clears UCL side tables and destroys the COM object, preventing a concurrent
+/// library load from resurrecting the object across `forget_pso`.
+pub(crate) fn block_loads() -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
+    if !HAS_LIBRARY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    Some(LOAD_GATE.write().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub(super) fn install_active(graphics: Option<NativeLibrary>, compute: Option<NativeLibrary>) -> bool {
+    HAS_LIBRARY.store(true, std::sync::atomic::Ordering::Release);
     ACTIVE
         .set(Active {
             graphics,
@@ -191,7 +205,10 @@ fn with_name<T>(
     let active = ACTIVE.get()?;
     let slot = crate::gpu::shader::fnv64(name.as_bytes()) as usize % active.names.len();
     let same_name = active.names[slot].lock().unwrap();
-    let hit = f(active);
+    let hit = {
+        let _load = LOAD_GATE.read().unwrap_or_else(|e| e.into_inner());
+        f(active)
+    };
     drop(same_name);
     TELEMETRY.record(kind, hit.is_some());
     hit
@@ -201,7 +218,10 @@ fn from_previous<T>(name: &str, f: impl FnOnce(&NativeLibrary) -> windows::core:
     let previous = BUILD.lock().unwrap().as_ref()?.previous.clone()?;
     let slot = crate::gpu::shader::fnv64(name.as_bytes()) as usize % previous.names.len();
     let _same_name = previous.names[slot].lock().unwrap();
-    let result = f(&previous.library).ok()?;
+    let result = {
+        let _load = LOAD_GATE.read().unwrap_or_else(|e| e.into_inner());
+        f(&previous.library).ok()?
+    };
     if let Some(builder) = BUILD.lock().unwrap().as_mut() {
         builder.imported.insert(name.into());
     }
@@ -215,12 +235,6 @@ pub(crate) fn load_compute(name: &str, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC)
                 .compute
                 .as_ref()
                 .and_then(|library| library.load_compute(name, desc).ok())
-                .or_else(|| {
-                    active
-                        .graphics
-                        .as_ref()
-                        .and_then(|library| library.load_compute(name, desc).ok())
-                })
         })
     })
 }
@@ -255,6 +269,7 @@ pub(crate) fn begin(device: &ID3D12Device, previous: Option<&std::path::Path>) -
         }));
     let mut active = BUILD.lock().unwrap();
     if active.is_some() { return Err("A pipeline library build is already active".into()); }
+    HAS_LIBRARY.store(true, std::sync::atomic::Ordering::Release);
     *active = Some(Builder { library, previous, names: Default::default(), imported: Default::default() });
     Ok(true)
 }

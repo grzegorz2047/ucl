@@ -47,10 +47,16 @@ pub fn has_rect_list_gs(pso: usize) -> bool {
 }
 
 /// Note `pso`, made from `copy`, if it kept the generated rect list GS (`rect_gs`; a pipeline
-/// made again without it, `retry_without_rect_gs`, did not).
+/// made again without it, `retry_without_rect_gs`, did not — and clears any stale tag at `pso`).
 pub(super) fn note_rect_list_gs(pso: usize, copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, rect_gs: bool) {
-    if pso != 0 && rect_gs && !copy.GS.pShaderBytecode.is_null() {
-        RECT_LIST_GS.lock().unwrap().get_or_insert_with(HashSet::new).insert(pso);
+    if pso == 0 {
+        return;
+    }
+    let mut g = RECT_LIST_GS.lock().unwrap();
+    if rect_gs && !copy.GS.pShaderBytecode.is_null() {
+        g.get_or_insert_with(HashSet::new).insert(pso);
+    } else if let Some(s) = g.as_mut() {
+        s.remove(&pso);
     }
 }
 
@@ -215,10 +221,31 @@ pub(in crate::hle::d3d12x) fn live_pso_entry_for_test(pso: usize) -> Option<(Nat
     LIVE_NATIVE_PSOS.get(pso)
 }
 
-pub(super) fn forget_pso(pso: usize) {
+/// Owned sub-pipelines extracted from UCL side tables during `forget_pso_deferred` so they can
+/// be dropped after the native PSO's final COM `Release` and outside `pipeline_library::block_loads`,
+/// avoiding re-entrancy deadlocks when dropping tail, derived depth-bias, or two-pass compute pipelines.
+pub(super) struct DeferredPsoDrops {
+    #[allow(dead_code)]
+    chain: dispatch_chain::DeferredForget,
+    #[allow(dead_code)]
+    fallback: remap_fallback::DeferredForget,
+    derived_bases: Vec<usize>,
+    #[allow(dead_code)]
+    two_pass: Option<std::sync::Arc<TwoPassPso>>,
+}
+
+impl Drop for DeferredPsoDrops {
+    fn drop(&mut self) {
+        if !self.derived_bases.is_empty() {
+            super::super::device_x::release_derived_bases(std::mem::take(&mut self.derived_bases));
+        }
+    }
+}
+
+pub(super) fn forget_pso_deferred(pso: usize) -> DeferredPsoDrops {
     forget_live_pso(pso);
     super::super::dred::forget_pso(pso);
-    dispatch_chain::forget(pso);
+    let chain = dispatch_chain::take_for_forget(pso);
     TRANSLATED_COMPUTE.remove(pso);
     if let Some(s) = CONSOLE_COMPUTE.lock().unwrap().as_mut() {
         s.remove(&pso);
@@ -236,11 +263,15 @@ pub(super) fn forget_pso(pso: usize) {
         m.remove(&pso);
     }
     PSO_DISPATCH_REMAP.remove(pso);
-    remap_fallback::forget(pso);
-    super::super::device_x::forget_base(pso);
+    let fallback = remap_fallback::take_for_forget(pso);
+    let derived_bases = super::super::device_x::take_base_for_forget(pso);
     // the compute pass goes with the last user of its entry (`Drop for TwoPassPso`)
-    let gone = TWO_PASS.lock().unwrap().as_mut().and_then(|m| m.remove(&pso));
-    drop(gone);
+    let two_pass = TWO_PASS.lock().unwrap().as_mut().and_then(|m| m.remove(&pso));
+    DeferredPsoDrops { chain, fallback, derived_bases, two_pass }
+}
+
+pub(super) fn forget_pso(pso: usize) {
+    drop(forget_pso_deferred(pso));
 }
 
 /// Root signature of every pipeline built from translated console shaders (static samplers

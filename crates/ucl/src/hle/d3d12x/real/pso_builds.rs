@@ -20,8 +20,14 @@ pub(super) unsafe fn finish_pso(this: *mut c_void, f: PsoFn, desc: *const c_void
 
 /// Adopt a native pipeline loaded from `ID3D12PipelineLibrary` so its final `Release` runs
 /// `pso_release` / `forget_pso` just like `finish_pso`.
+///
+/// Serialized because `ID3D12PipelineLibrary1::Load*` can return the exact same COM object
+/// pointer concurrently on multiple threads; serializing `adopt` ensures only the first caller
+/// patches the vtable while concurrent callers observe `is_ext` cleanly.
 pub(super) unsafe fn adopt_library_pso(pso: ID3D12PipelineState) -> *mut c_void {
+    static ADOPT_LIBRARY_LOCK: Mutex<()> = Mutex::new(());
     let raw = pso.into_raw();
+    let _guard = ADOPT_LIBRARY_LOCK.lock().unwrap();
     adopt(raw, Kind::PipelineState);
     raw
 }

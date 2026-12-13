@@ -37,13 +37,18 @@ impl Fnv64 {
     }
 }
 
-fn samplers_hash_into(h: &mut Fnv64, samplers: &[crate::gpu::recomp::pso::StaticSampler]) {
+fn samplers_hash_into(h: &mut Fnv64, samplers: &[crate::gpu::recomp::pso::StaticSampler], vs_samplers: usize) {
     h.u64(samplers.len() as u64);
     for (w, cmp) in samplers {
         for word in w {
             h.u32(*word);
         }
         h.bool(*cmp);
+    }
+    let eff_vs = if vs_samplers < samplers.len() { vs_samplers } else { 0 };
+    if eff_vs > 0 {
+        h.u32(0x5653_5350); // "VSSP": split VS/PS static-sampler root visibility
+        h.u64(eff_vs as u64);
     }
 }
 
@@ -222,7 +227,7 @@ unsafe fn hash_view_instancing(h: &mut Fnv64, p: &[u8]) -> Option<()> {
 /// in the stream must be readable. Returns `None` if an unsupported, unreadable, duplicate, or
 /// unknown subobject is active.
 unsafe fn stream_key(
-    stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], schema: u32,
+    stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], vs_samplers: usize, schema: u32,
     kind: u32, driver_id: u64, mem_windows: u32, generation: u32,
 ) -> Option<(u64, usize)> {
     let mut subs = stream_subobjects(stream)?;
@@ -244,7 +249,7 @@ unsafe fn stream_key(
     h.u32(TWO_PASS_ABI_RS_TAG);
     h.u32(mem_windows);
     h.u64(driver_id);
-    samplers_hash_into(&mut h, samplers);
+    samplers_hash_into(&mut h, samplers, vs_samplers);
     let mut shader_bytes = 0usize;
     for (ty, payload) in subs {
         match ty {
@@ -313,19 +318,28 @@ pub(super) unsafe fn two_pass_stream_key(stream: &[u8], ps_samplers: &[crate::gp
 unsafe fn two_pass_stream_key_for_gen(
     stream: &[u8], ps_samplers: &[crate::gpu::recomp::pso::StaticSampler], driver_id: u64, mem_windows: u32, generation: u32,
 ) -> Option<(u64, usize)> {
-    stream_key(stream, ps_samplers, TWO_PASS_CACHE_SCHEMA, 1, driver_id, mem_windows, generation)
+    stream_key(stream, ps_samplers, 0, TWO_PASS_CACHE_SCHEMA, 1, driver_id, mem_windows, generation)
 }
 
 /// Canonical identity for a translated native graphics stream. The distinct schema/kind prevents
 /// its driver blobs from aliasing either legacy graphics descriptors or two-pass mesh streams.
+#[cfg(test)]
 pub(super) unsafe fn graphics_stream_key(stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], mem_windows: u32) -> Option<(u64, usize)> {
-    graphics_stream_key_for_gen(stream, samplers, mem_windows, super::driver_cache::GENERATION)
+    graphics_stream_key_for_gen(stream, samplers, 0, mem_windows, super::driver_cache::GENERATION)
+}
+
+/// Like [`graphics_stream_key`], also keying the effective VS/PS static-sampler split count
+/// matching `abi_rs_for_stages`.
+pub(super) unsafe fn graphics_stream_key_for_stages(
+    stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], vs_samplers: usize, mem_windows: u32,
+) -> Option<(u64, usize)> {
+    graphics_stream_key_for_gen(stream, samplers, vs_samplers, mem_windows, super::driver_cache::GENERATION)
 }
 
 unsafe fn graphics_stream_key_for_gen(
-    stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], mem_windows: u32, generation: u32,
+    stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], vs_samplers: usize, mem_windows: u32, generation: u32,
 ) -> Option<(u64, usize)> {
-    stream_key(stream, samplers, GRAPHICS_STREAM_CACHE_SCHEMA, 3, 0, mem_windows, generation)
+    stream_key(stream, samplers, vs_samplers, GRAPHICS_STREAM_CACHE_SCHEMA, 3, 0, mem_windows, generation)
 }
 
 #[cfg(test)]
@@ -346,7 +360,7 @@ fn two_pass_cs_key_for_gen(
     h.u64(driver_id);
     h.u64(cs.len() as u64);
     h.bytes(cs);
-    samplers_hash_into(&mut h, samplers);
+    samplers_hash_into(&mut h, samplers, 0);
     h.finish()
 }
 
@@ -570,11 +584,11 @@ mod tests {
             );
             assert_eq!(
                 graphics_stream_key(&g.0, &[], 4),
-                graphics_stream_key_for_gen(&g.0, &[], 4, generation),
+                graphics_stream_key_for_gen(&g.0, &[], 0, 4, generation),
             );
             assert_ne!(
-                graphics_stream_key_for_gen(&g.0, &[], 4, generation),
-                graphics_stream_key_for_gen(&g.0, &[], 4, generation + 1),
+                graphics_stream_key_for_gen(&g.0, &[], 0, 4, generation),
+                graphics_stream_key_for_gen(&g.0, &[], 0, 4, generation + 1),
             );
         }
         let cs = [10u8; 64];
@@ -725,5 +739,23 @@ mod tests {
             },
         );
         assert_eq!(unsafe { graphics_stream_key(&bad_vi.0, &[], 4) }, None);
+    }
+
+    #[test]
+    fn graphics_stream_key_salts_effective_vs_sampler_split() {
+        let vs = [0xAAu8; 32];
+        let ps = [0xBBu8; 24];
+        let mut s = StreamOut::default();
+        s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        let samplers = [([1, 2, 3, 4], false), ([5, 6, 7, 8], true)];
+        unsafe {
+            let k_all_ps = graphics_stream_key_for_stages(&s.0, &samplers, 0, 4).unwrap();
+            let k_split_1 = graphics_stream_key_for_stages(&s.0, &samplers, 1, 4).unwrap();
+            let k_all_vs = graphics_stream_key_for_stages(&s.0, &samplers, 2, 4).unwrap();
+            assert_ne!(k_all_ps, k_split_1, "split VS/PS static samplers must not collide with visibility=ALL");
+            assert_eq!(k_all_ps, k_all_vs, "vs_samplers == samplers.len() normalizes to 0 like abi_rs_for_stages");
+            assert_eq!(k_all_ps, graphics_stream_key(&s.0, &samplers, 4).unwrap());
+        }
     }
 }

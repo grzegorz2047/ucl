@@ -101,6 +101,54 @@ fn env_parsing_and_budget_helpers_behave_safely() {
 }
 
 #[test]
+fn mesh_records_are_excluded_from_local_graphics_budget_and_fingerprint() {
+    let mesh_entry = |tag: u64| {
+        let d = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+        let payload = gfx_records::encode_mesh(
+            tag,
+            [tag, 0],
+            &[D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32],
+            &d,
+            false,
+        )
+        .expect("encode_mesh");
+        let rec = GraphicsHistoryRecord::from_entry(gfx_records::decode(&payload).expect("decode mesh"))
+            .expect("mesh record");
+        (payload, rec)
+    };
+    let gfx_entry = |tag: u64| {
+        let payload = gfx_records::encode_graphics_stream(tag, [tag, 0, 0, 0, 0], &[], &[], None)
+            .expect("encode_graphics_stream");
+        let rec = GraphicsHistoryRecord::from_entry(gfx_records::decode(&payload).expect("decode gfx"))
+            .expect("gfx stream record");
+        (payload, rec)
+    };
+
+    let cap = 96 << 20;
+    // Mesh-only history: filtered to empty -> full 96 MiB compute budget, zero graphics entries.
+    let mut mesh_only = vec![mesh_entry(1), mesh_entry(2)];
+    retain_local_graphics_records(&mut mesh_only);
+    assert!(mesh_only.is_empty());
+    assert_eq!(compute_budget_bytes(cap, !mesh_only.is_empty()), 96 << 20);
+
+    // Mesh + one ordinary graphics record: 64 MiB compute budget, 1 graphics entry, and adding
+    // another skipped mesh record leaves both the filtered list and graphics fingerprint identical.
+    let mut mixed_a = vec![mesh_entry(1), gfx_entry(10)];
+    retain_local_graphics_records(&mut mixed_a);
+    assert_eq!(mixed_a.len(), 1);
+    assert_eq!(compute_budget_bytes(cap, !mixed_a.is_empty()), 64 << 20);
+    let keys_a: Vec<u64> = mixed_a.iter().map(|(p, _)| gfx_records::payload_key(p)).collect();
+    let fp_a = source_fingerprint(&[], &keys_a, true, cap);
+
+    let mut mixed_b = vec![mesh_entry(1), gfx_entry(10), mesh_entry(3)];
+    retain_local_graphics_records(&mut mixed_b);
+    assert_eq!(mixed_b.len(), 1);
+    let keys_b: Vec<u64> = mixed_b.iter().map(|(p, _)| gfx_records::payload_key(p)).collect();
+    let fp_b = source_fingerprint(&[], &keys_b, true, cap);
+    assert_eq!(fp_a, fp_b, "adding skipped Mesh records must not churn local-graphics fingerprint");
+}
+
+#[test]
 fn default_1024_mib_cap_preserves_two_to_one_compute_graphics_split() {
     let default_bytes = parse_max_bytes(None);
     assert_eq!(default_bytes, 1024 << 20);

@@ -1886,13 +1886,33 @@ unsafe extern "system" fn pso_release(this: *mut c_void) -> u32 {
         }
     };
     if last {
+        // Block concurrent `ID3D12PipelineLibrary1::Load*` calls across side-table teardown and
+        // the final COM `Release`: while our temporary AddRef keeps refcount == 1, a concurrent
+        // library load could otherwise resurrect `this` (`1 -> 2`) and have our `forget_pso`
+        // wipe the live caller's metadata.
+        let lib_gate = crate::shaders::pipeline_library::block_loads();
+        if lib_gate.is_some() {
+            add(this);
+            if f(this) != 1 {
+                // A concurrent library load resurrected `this` (`1 -> 2`) before `lib_gate` was
+                // acquired. Release our temporary AddRef through `pso_release` (re-acquiring
+                // `PSO_RELEASE_LOCKS`) so if the other holder already dropped its ref in between,
+                // teardown still runs cleanly.
+                drop(lib_gate);
+                return pso_release(this);
+            }
+        }
         if let Some(generation) = generation {
             super::pso_manifest::forget_ready_compute(pso, generation);
         }
-        forget_pso(pso);
+        let deferred = forget_pso_deferred(pso);
+        let async_real = super::pso_async::released(pso);
+        let rc = f(this);
+        drop(lib_gate);
+        drop(deferred);
         // (lists in flight may bind the real one: `late_release` lets it go)
-        super::late_release::hold_pipeline(super::pso_async::released(pso));
-        return f(this);
+        super::late_release::hold_pipeline(async_real);
+        return rc;
     }
     if n == 0 {
         static FALLBACK_RELEASES: AtomicU64 = AtomicU64::new(0);
@@ -3444,6 +3464,7 @@ pub(crate) mod driver_cache;
 
 mod driver_blobs;
 use driver_blobs::*;
+#[cfg(test)]
 pub(super) use driver_blobs::graphics_blob_key;
 
 mod graphics_pso;

@@ -68,6 +68,29 @@ fn pipelines_with_the_rect_list_gs_are_known_until_forgotten() {
     assert!(has_rect_list_gs(kept) && !has_rect_list_gs(dropped) && !has_rect_list_gs(none) && !has_rect_list_gs(0));
     forget_pso(kept);
     assert!(!has_rect_list_gs(kept));
+
+    // A reused address without rect_list_gs clears any stale tag immediately.
+    note_rect_list_gs(kept, &with_gs(&gs), true);
+    assert!(has_rect_list_gs(kept));
+    note_rect_list_gs(kept, &with_gs(&gs), false);
+    assert!(!has_rect_list_gs(kept));
+}
+
+#[test]
+fn create_graphics_pso_cached_clears_used_rect_gs_when_gs_fallback_runs() {
+    let gs = [0u8; 4];
+    let mut copy = with_gs(&gs);
+    let build = create_graphics_pso_cached(
+        &mut copy,
+        None,
+        true,
+        |_| panic!("unexpected stale cache callback"),
+        |_, _, f| (f(), std::time::Duration::ZERO),
+        |c| if c.GS.pShaderBytecode.is_null() { 0 } else { REFUSED },
+    );
+    assert_eq!(build.hr, 0);
+    assert!(!build.used_rect_gs, "GS-less fallback must clear used_rect_gs so .plib store is skipped");
+    assert!(!build.cache_eligible);
 }
 
 /// An untranslated rect list pipeline from a stream gets the PC's topology type (TRIANGLE),

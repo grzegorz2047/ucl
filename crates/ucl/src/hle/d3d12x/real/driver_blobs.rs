@@ -288,6 +288,7 @@ pub(super) fn forget_graphics_blob_if(key: (u64, usize, usize), expected: &std::
 /// Deterministic FNV-1a digest of every field in a translated PC graphics PSO (shaders, static
 /// samplers, blend/rasterizer/depth-stencil state, input layout, render target / depth formats,
 /// sample desc, topology, flags) for in-memory and on-disk driver blob caching.
+#[cfg(test)]
 pub(in crate::hle::d3d12x) unsafe fn graphics_blob_key(
     copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     vs_dxil: &[u8],
@@ -295,15 +296,41 @@ pub(in crate::hle::d3d12x) unsafe fn graphics_blob_key(
     gs_dxil: Option<&[u8]>,
     samplers: &[crate::gpu::recomp::pso::StaticSampler],
 ) -> (u64, usize) {
-    graphics_blob_key_for_gen(copy, vs_dxil, ps_dxil, gs_dxil, samplers, driver_cache::GENERATION)
+    graphics_blob_key_for_gen_stages(copy, vs_dxil, ps_dxil, gs_dxil, samplers, 0, driver_cache::GENERATION)
 }
 
+/// Like [`graphics_blob_key`], also keying the effective VS/PS static-sampler split count
+/// matching `abi_rs_for_stages` (`0` when `vs_samplers == 0 || vs_samplers >= samplers.len()`).
+pub(in crate::hle::d3d12x) unsafe fn graphics_blob_key_for_stages(
+    copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    vs_dxil: &[u8],
+    ps_dxil: Option<&[u8]>,
+    gs_dxil: Option<&[u8]>,
+    samplers: &[crate::gpu::recomp::pso::StaticSampler],
+    vs_samplers: usize,
+) -> (u64, usize) {
+    graphics_blob_key_for_gen_stages(copy, vs_dxil, ps_dxil, gs_dxil, samplers, vs_samplers, driver_cache::GENERATION)
+}
+
+#[cfg(test)]
 pub(super) unsafe fn graphics_blob_key_for_gen(
     copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     vs_dxil: &[u8],
     ps_dxil: Option<&[u8]>,
     gs_dxil: Option<&[u8]>,
     samplers: &[crate::gpu::recomp::pso::StaticSampler],
+    generation: u32,
+) -> (u64, usize) {
+    graphics_blob_key_for_gen_stages(copy, vs_dxil, ps_dxil, gs_dxil, samplers, 0, generation)
+}
+
+pub(super) unsafe fn graphics_blob_key_for_gen_stages(
+    copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    vs_dxil: &[u8],
+    ps_dxil: Option<&[u8]>,
+    gs_dxil: Option<&[u8]>,
+    samplers: &[crate::gpu::recomp::pso::StaticSampler],
+    vs_samplers: usize,
     generation: u32,
 ) -> (u64, usize) {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -338,6 +365,11 @@ pub(super) unsafe fn graphics_blob_key_for_gen(
             feed_u32(&mut h, x);
         }
         feed_u8(&mut h, *cmp as u8);
+    }
+    let eff_vs = if vs_samplers < samplers.len() { vs_samplers } else { 0 };
+    if eff_vs > 0 {
+        feed_u32(&mut h, 0x5653_5350); // "VSSP": split VS/PS static-sampler root visibility
+        feed_u64(&mut h, eff_vs as u64);
     }
     // Hash BlendState, RasterizerState, and DepthStencilState field-by-field so struct
     // padding bytes (e.g. D3D12_RENDER_TARGET_BLEND_DESC tail padding and the 2 bytes after

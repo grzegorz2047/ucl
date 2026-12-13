@@ -492,33 +492,41 @@ pub(super) fn register_test_base(pso: usize, dynamic_depth_bias: bool, static_bi
     BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, base);
 }
 
-/// A pipeline released for good is no longer a base; its cached depth-bias variants go with it.
-pub(super) fn forget_base(pso: usize) {
+/// Remove `pso` from `BASES` and extract its cached depth-bias variants so the caller can release
+/// them outside `pipeline_library::block_loads()` without re-entering `pso_release` under the gate.
+pub(super) fn take_base_for_forget(pso: usize) -> Vec<usize> {
     if let Some(m) = BASES.lock().unwrap().as_mut() {
         m.remove(&pso);
     }
-    let gone: Vec<usize> = {
-        let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
-        match g.as_mut() {
-            Some(m) => {
-                let mut out = Vec::new();
-                m.retain(|&(base, _), &mut derived| {
-                    if base == pso {
-                        out.push(derived);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                out
-            }
-            None => Vec::new(),
+    let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
+    match g.as_mut() {
+        Some(m) => {
+            let mut out = Vec::new();
+            m.retain(|&(base, _), &mut derived| {
+                if base == pso {
+                    out.push(derived);
+                    false
+                } else {
+                    true
+                }
+            });
+            out
         }
-    };
-    // release outside the lock: pso_release calls forget_pso -> forget_base on each derived PSO
-    for derived in gone {
+        None => Vec::new(),
+    }
+}
+
+/// Release depth-bias variants previously extracted by `take_base_for_forget`.
+pub(super) fn release_derived_bases(derived_psos: Vec<usize>) {
+    // release outside the lock: pso_release calls forget_pso -> take_base_for_forget on each derived PSO
+    for derived in derived_psos {
         super::pso_async::release(derived);
     }
+}
+
+#[cfg(test)]
+pub(super) fn forget_base(pso: usize) {
+    release_derived_bases(take_base_for_forget(pso));
 }
 
 /// Derive (or reuse from cache) a graphics PSO from `base` with patched rasterizer depth-bias

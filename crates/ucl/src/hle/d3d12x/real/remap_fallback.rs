@@ -74,7 +74,8 @@ pub(in crate::hle::d3d12x) unsafe fn whole_exact(pso: usize) -> Result<ID3D12Pip
     }).map_err(|hr| format!("un-remapped compute pipeline ({hr:#x})"))
 }
 
-pub(super) fn forget(pso: usize) {
-    let gone = FALLBACKS.lock().unwrap().remove(&pso);
-    drop(gone);
+pub(super) struct DeferredForget(#[allow(dead_code)] Option<Arc<Fallback>>);
+
+pub(super) fn take_for_forget(pso: usize) -> DeferredForget {
+    DeferredForget(FALLBACKS.lock().unwrap().remove(&pso))
 }

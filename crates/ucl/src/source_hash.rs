@@ -46,9 +46,23 @@ pub const PER_LANE_SOURCES: &[&str] = &[
 
 /// The native pipeline layout's sources (`UCL_PIPELINE_LAYOUT_ID`).
 pub const PREPARATION_LAYOUT_SOURCES: &[&str] = &[
-    "src/hle/d3d12x/real/two_pass_identity.rs", // driver-blob identities for both mesh passes
-    "src/hle/d3d12x/gfx_records.rs",  // normalized recipe fields and reconstruction
+    "src/hle/d3d12x/real/abi_roots.rs", // ABI root signatures and static-sampler visibility
+    "src/hle/d3d12x/real/compute_pso.rs", // compute PSO build and pipeline-library store/load
+    "src/hle/d3d12x/real/driver_blobs.rs", // graphics/compute driver-blob keys
     "src/hle/d3d12x/real/driver_cache.rs", // driver-blob generation and cache scope
+    "src/hle/d3d12x/real/graphics_pso.rs", // legacy graphics PSO build and pipeline-library store/load
+    "src/hle/d3d12x/real/graphics_stream.rs", // extended graphics stream build and pipeline-library store/load
+    "src/hle/d3d12x/real/mesh_stream.rs", // console mesh stream translation and replay
+    "src/hle/d3d12x/real/owned_desc.rs", // owned graphics/compute descriptors and shader keys
+    "src/hle/d3d12x/real/preparation.rs", // offline pipeline preparation replay hooks
+    "src/hle/d3d12x/real/pso_fixups.rs", // console-to-PC blend/format/topology sanitization
+    "src/hle/d3d12x/real/streams.rs", // D3D12 pipeline-state subobject stream rewriting
+    "src/hle/d3d12x/real/two_pass.rs", // two-pass mesh/GS pipeline build and registration
+    "src/hle/d3d12x/real/two_pass_identity.rs", // driver-blob identities for stream pipelines
+    "src/hle/d3d12x/gfx_records.rs", // normalized recipe fields and reconstruction
+    "src/shaders/local_pipeline_library.rs", // local .plib consolidation and activation
+    "src/shaders/pipeline_builds.rs", // compute/graphics preparation worker builds
+    "src/shaders/pipeline_library.rs", // native ID3D12PipelineLibrary wrapper
 ];
 
 /// The direct DXIL translator's sources (`UCL_DIRECT_DXIL`, `src/gpu/dxil`), part of only its own
