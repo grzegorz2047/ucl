@@ -700,6 +700,10 @@ pub(crate) const fn two_pass_uav_buffer_params(direct: bool) -> BufferBarrierPar
 /// COMPUTE_SHADING`, `UNORDERED_ACCESS | COPY_DEST -> UNORDERED_ACCESS | SHADER_RESOURCE`).
 #[inline]
 pub(crate) const fn pre_indirect_buffer_params(direct: bool) -> BufferBarrierParams {
+    // `D3D12_BUFFER_BARRIER` on non-AS UMA window buffers cannot carry
+    // `RAYTRACING_ACCELERATION_STRUCTURE_WRITE` (D3D12 Debug Layer rejects it on resources without
+    // `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE`); keep RT-AS sync on the global
+    // `pre_compute_helper_global_barrier()` path only.
     let sb = if direct {
         D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_ALL_SHADING.0
@@ -718,12 +722,19 @@ pub(crate) const fn pre_indirect_buffer_params(direct: bool) -> BufferBarrierPar
     };
     (
         sb,
-        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+        ),
         D3D12_BARRIER_ACCESS(
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
         ),
         D3D12_BARRIER_ACCESS(
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0,
         ),
     )
 }
@@ -863,22 +874,35 @@ pub(crate) const fn split_chain_trailing_barrier(direct: bool) -> D3D12_GLOBAL_B
 }
 
 /// Leading barrier before the indirect slicer / indirect guard / clamp compute dispatch reads
-/// prior UAV, ClearUAV, postbuild-info, or copy writes from UMA windows or title buffers.
+/// prior UAV, ClearUAV, RT-AS build/copy/postbuild-info, or copy writes from UMA windows or title
+/// buffers. Covers `ALL_SHADING | EXECUTE_INDIRECT` on `After` (100% legal on both DIRECT and
+/// COMPUTE lists) so subsequent guarded `ExecuteIndirect` draws/dispatches stay synchronized too.
 #[inline]
 pub(crate) const fn pre_compute_helper_global_barrier() -> D3D12_GLOBAL_BARRIER {
     D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
                 | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
                 | D3D12_BARRIER_SYNC_COPY.0,
         ),
-        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+        ),
         AccessBefore: D3D12_BARRIER_ACCESS(
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
         ),
         AccessAfter: D3D12_BARRIER_ACCESS(
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0,
         ),
     }
 }
@@ -1027,6 +1051,14 @@ pub(crate) fn slot146_global_for_plan(
         } else {
             D3D12_BARRIER_ACCESS(gb.AccessAfter.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0)
         };
+        if ab == D3D12_BARRIER_ACCESS_COMMON || aa == D3D12_BARRIER_ACCESS_COMMON {
+            return D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+        }
         return D3D12_GLOBAL_BARRIER {
             SyncBefore: sb,
             SyncAfter: sa,
@@ -1395,6 +1427,29 @@ impl GlobalBarrierAccum {
             self.any_buffer,
             direct,
         );
+        // D3D12 Debug Layer forbids asymmetric `ACCESS_COMMON` on `D3D12_GLOBAL_BARRIER` (setting
+        // `COMMON` on only one side causes validation errors and driver mis-flushes); promote
+        // symmetrically to full global sync whenever either side resolved to `COMMON`.
+        if ab == ACCESS_COMMON_BITS || aa == ACCESS_COMMON_BITS {
+            return Some(D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            });
+        }
+        // Never emit an execution-only `ACCESS_NO_ACCESS` global barrier for `#146` shader/buffer
+        // syncs (which skips cache writeback or read-cache invalidation on UMA windows); promote
+        // symmetrically to full `SYNC_ALL / ACCESS_COMMON` so no original sync stage (such as
+        // `SYNC_RENDER_TARGET`, `SYNC_DEPTH_STENCIL`, or `SYNC_RESOLVE`) is ever dropped.
+        if ab == ACCESS_NO_ACCESS_BITS || aa == ACCESS_NO_ACCESS_BITS {
+            return Some(D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            });
+        }
         Some(D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
             SyncAfter: D3D12_BARRIER_SYNC(sa as i32),

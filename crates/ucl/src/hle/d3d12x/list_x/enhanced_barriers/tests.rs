@@ -82,11 +82,12 @@ fn global_barrier_accum_translates_slot146_conservatively_and_fails_closed() {
 
     // 3. ACCESS_COMMON combined with a narrower barrier MUST NOT narrow COMMON to the narrow bit.
     let mut acc = GlobalBarrierAccum::new();
+    // 3. Asymmetric COMMON on either side promotes symmetrically to full global sync (D3D12
+    //    Debug Layer rejects `AccessBefore == COMMON && AccessAfter != COMMON`).
     acc.push(cs, cs, common, uav, false);
     acc.push(cs, cs, uav, srv, false);
     let gb = acc.finish(true).expect("common preservation");
-    assert_eq!(gb.SyncBefore, D3D12_BARRIER_SYNC_ALL);
-    assert_eq!(gb.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+    assert!(is_full_global_sync(&gb), "asymmetric COMMON must promote symmetrically, got {gb:?}");
 
     // 4. NO_ACCESS combined with a real access bit MUST NOT produce `NO_ACCESS | uav`.
     let mut acc = GlobalBarrierAccum::new();
@@ -97,14 +98,23 @@ fn global_barrier_accum_translates_slot146_conservatively_and_fails_closed() {
     assert_eq!(gb.AccessAfter.0 as u32 & no_access, 0);
     assert_ne!(gb.AccessBefore.0 as u32 & uav, 0);
 
-    // 5. Pure execution-only barrier keeps NO_ACCESS -> NO_ACCESS.
+    // 5. Execution-only NO_ACCESS -> NO_ACCESS promotes to full `SYNC_ALL / ACCESS_COMMON` so
+    //    `#146` shader/UMA writebacks & cache invalidations are never skipped AND no original
+    //    sync stage (such as `RENDER_TARGET -> RESOLVE`) is dropped.
     let mut acc = GlobalBarrierAccum::new();
     acc.push(copy, cs, no_access, no_access, false);
     let gb = acc.finish(true).expect("execution-only barrier");
-    assert_eq!(gb.SyncBefore, D3D12_BARRIER_SYNC_COPY);
-    assert_eq!(gb.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-    assert_eq!(gb.AccessBefore, D3D12_BARRIER_ACCESS_NO_ACCESS);
-    assert_eq!(gb.AccessAfter, D3D12_BARRIER_ACCESS_NO_ACCESS);
+    assert!(is_full_global_sync(&gb), "COPY -> CS NO_ACCESS must promote to full global sync, got {gb:?}");
+
+    let rt_sync = D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32;
+    let resolve_sync = D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
+    let mut acc = GlobalBarrierAccum::new();
+    acc.push(rt_sync, resolve_sync, no_access, no_access, false);
+    let gb = acc.finish(true).expect("rt->resolve execution-only barrier");
+    assert!(
+        is_full_global_sync(&gb),
+        "DIRECT RENDER_TARGET -> RESOLVE NO_ACCESS must promote to full global sync, got {gb:?}"
+    );
 
     // 6. Graphics-only bits on a COMPUTE list (`direct = false`) strip illegal graphics bits and
     //    widen safely to compute-legal scopes instead of dropping synchronization.
@@ -2504,8 +2514,10 @@ void main() {
         dl.CopyBufferRegion(&uma_win_a, 0, &upload, 0, bytes);
         dl.CopyBufferRegion(&copied_args, 0, &upload, bytes, 12);
 
-        // indirect_guard pre-barrier: flushes COPY_DEST -> COMPUTE_SHADING (with EMIT_RT_POSTBUILD).
+        // indirect_guard pre-barrier: flushes COPY_DEST -> COMPUTE_SHADING (with EMIT_RT_POSTBUILD),
+        // and verify `pre_indirect_buffer_params(true)` is 100% D3D12 Debug Layer clean on non-AS buffers.
         assert!(emit_pre_indirect_helper_barrier(dl.as_raw()));
+        assert!(emit_buffer_barriers(dl.as_raw(), &[(&uma_win_a, pre_indirect_buffer_params(true))]));
 
         // Guard pass reads copied_args and writes safe (4, 1, 1) into scratch (scratch COMMON->UAV first).
         let s_c2u = two_pass_scratch_transition_params(

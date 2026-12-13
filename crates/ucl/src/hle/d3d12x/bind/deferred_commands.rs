@@ -174,7 +174,7 @@ pub(super) unsafe fn probe_batch_indirect_uavs(
         let Some((src, src_len, count)) = d.indirect_input else {
             return (Vec::new(), None);
         };
-        let Some(scoped) = probe_scaled_args_barriers(src, src_len, count) else {
+        let Some(scoped) = probe_scaled_args_barriers(this, src, src_len, count) else {
             return (Vec::new(), None);
         };
         let raws: Vec<usize> = scoped.barriers.iter().map(|r| r.as_raw() as usize).collect();
@@ -1720,7 +1720,7 @@ unsafe fn emit_sliced_execute_indirect(
         && !dred_ei
     {
         if let Some(scoped) =
-            probe_scaled_args_barriers(src, (msig.byte_stride as usize).max(4), count_buf)
+            probe_scaled_args_barriers(this, src, (msig.byte_stride as usize).max(4), count_buf)
         {
             let mut uavs: Vec<ID3D12Resource> =
                 Vec::with_capacity(scoped.barriers.len() + usize::from(open));

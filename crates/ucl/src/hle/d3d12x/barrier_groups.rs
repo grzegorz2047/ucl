@@ -875,7 +875,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                     let sa = gb.SyncAfter.0 as u32;
                     let ab = gb.AccessBefore.0 as u32;
                     let aa = gb.AccessAfter.0 as u32;
-                    if group_sync_access_needs_uav(sb, sa, ab, aa) {
+                    if buffer_or_global_entry_needs_sync(sb, sa, ab, aa) {
                         need_global_uav = true;
                         global_accum.push(sb, sa, ab, aa, false);
                     }
@@ -894,7 +894,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                     let sa = bb.SyncAfter.0 as u32;
                     let ab = bb.AccessBefore.0 as u32;
                     let aa = bb.AccessAfter.0 as u32;
-                    if group_sync_access_needs_uav(sb, sa, ab, aa) {
+                    if buffer_or_global_entry_needs_sync(sb, sa, ab, aa) {
                         need_global_uav = true;
                         global_accum.push(sb, sa, ab, aa, true);
                     }
@@ -1154,6 +1154,16 @@ fn refused(w: &[u32; 8], a: Asked, why: &str) -> bool {
 fn log_each() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("UCL_BARRIER_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether a `#146` `GLOBAL` or `BUFFER` barrier entry requires synchronization.
+/// Includes execution-only `ACCESS_NO_ACCESS` entries when `sync_needs_barrier(sb, sa)` is true,
+/// shared between `plan_barriers` and `list_x::copies::try_plan_slot146_scoped_buffers` so the
+/// scoped buffer planner can never drop an entry that `plan_barriers` expects to synchronize.
+#[inline]
+pub(crate) fn buffer_or_global_entry_needs_sync(sb: u32, sa: u32, ab: u32, aa: u32) -> bool {
+    group_sync_access_needs_uav(sb, sa, ab, aa)
+        || (sync_needs_barrier(sb, sa) && (ab == ACCESS_NO_ACCESS || aa == ACCESS_NO_ACCESS))
 }
 
 #[cfg(test)]

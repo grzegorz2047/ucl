@@ -605,7 +605,7 @@ unsafe fn try_plan_slot146_scoped_buffers(
                     let sa = bb.SyncAfter.0 as u32;
                     let ab = bb.AccessBefore.0 as u32;
                     let aa = bb.AccessAfter.0 as u32;
-                    if !super::super::barrier_groups::group_sync_access_needs_uav(sb, sa, ab, aa) {
+                    if !super::super::barrier_groups::buffer_or_global_entry_needs_sync(sb, sa, ab, aa) {
                         continue;
                     }
                     active_bufs += 1;
@@ -1909,10 +1909,9 @@ unsafe fn resource_barrier_x_inner(
             *copies = plane_copies.as_ref().map_or(0, |p| p.to_plane.len() + p.to_twin.len());
         }
     });
-    if let Some(p) = &plane_copies {
-        stencil_copies_on(this, &p.stencil_to_plane, false);
-        plane_copies_on(this, &p.to_plane, false);
-    }
+    // Drain `#146` / `#26` enhanced global barriers BEFORE `stencil_copies_on` / `plane_copies_on`
+    // (matching legacy `ENH=0` ordering at `uav_barrier_x`) so depth-twin plane copies never read
+    // in-flight compute depth-UAV writes.
     if let Some((gb, origin)) = emit_enhanced_global {
         if enhanced_barriers::emit_global_barrier(this, gb) {
             let ty = *list_ty_cached.get_or_insert_with(|| {
@@ -1934,11 +1933,20 @@ unsafe fn resource_barrier_x_inner(
                 tracked_list_type(this).unwrap_or_else(|| list_type(this))
             });
             if ty != D3D12_COMMAND_LIST_TYPE_COPY {
-                out.push([2, 0, 0, 0, 0, 0, 0, 0]);
-                super::super::barrier_stats::note_uav_null(origin);
+                if plane_copies.is_some() {
+                    emit_uav_barrier_pc(this, origin);
+                } else {
+                    out.push([2, 0, 0, 0, 0, 0, 0, 0]);
+                    super::super::barrier_stats::note_uav_null(origin);
+                }
             }
         }
-    } else if !scoped_bufs.is_empty() {
+    }
+    if let Some(p) = &plane_copies {
+        stencil_copies_on(this, &p.stencil_to_plane, false);
+        plane_copies_on(this, &p.to_plane, false);
+    }
+    if emit_enhanced_global.is_none() && !scoped_bufs.is_empty() {
         let ty = *list_ty_cached.get_or_insert_with(|| {
             tracked_list_type(this).unwrap_or_else(|| list_type(this))
         });
@@ -4312,6 +4320,62 @@ mod tests {
             }
             std::mem::ManuallyDrop::drop(&mut tex_rt_to_srv_uav.pResource);
             std::mem::ManuallyDrop::drop(&mut tex_unknown_layout.pResource);
+
+            // 8b. Mixed #146 BUFFER group combining an eligible COMPUTE UAV -> SRV entry (A) and an
+            //     execution-only COPY NO_ACCESS -> COMPUTE NO_ACCESS entry (B) in BOTH orders
+            //     `[A, B]` and `[B, A]` MUST NOT drop B via scoped conversion: `uav_barrier_x`
+            //     must fail closed to a `D3D12_GLOBAL_BARRIER` covering both COPY and COMPUTE.
+            let mk_eligible = || ConsoleBufferBarrier {
+                sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+                resource: raw_a,
+                offset: 0,
+                size: u64::MAX,
+            };
+            let mk_copy_no_access = || ConsoleBufferBarrier {
+                sync_before: D3D12_BARRIER_SYNC_COPY.0 as u32,
+                sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                access_before: D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
+                access_after: D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
+                resource: raw_b,
+                offset: 0,
+                size: u64::MAX,
+            };
+            for (label, pair) in [
+                ("[A, B]", [mk_eligible(), mk_copy_no_access()]),
+                ("[B, A]", [mk_copy_no_access(), mk_eligible()]),
+            ] {
+                let mixed_grp = ConsoleBarrierGroup {
+                    ty: D3D12_BARRIER_TYPE_BUFFER.0 as u32,
+                    num: 2,
+                    ptr: pair.as_ptr().cast::<c_void>(),
+                };
+                bind::mark_uav_dirty(list_ptr);
+                uav_barrier_x(list_ptr, 1, (&mixed_grp as *const ConsoleBarrierGroup).cast::<c_void>());
+                let evs = std::mem::take(&mut *recorded.lock().unwrap());
+                assert_eq!(
+                    evs.len(),
+                    1,
+                    "mixed NO_ACCESS buffer group ({label}) must emit 1 global barrier, got {evs:?}"
+                );
+                match &evs[0] {
+                    Ev::Global(gb) => {
+                        let covers_copy = gb.SyncBefore == D3D12_BARRIER_SYNC_ALL
+                            || (gb.SyncBefore.0 & D3D12_BARRIER_SYNC_COPY.0) != 0;
+                        let covers_cs_after = gb.SyncAfter == D3D12_BARRIER_SYNC_ALL
+                            || (gb.SyncAfter.0 & D3D12_BARRIER_SYNC_COMPUTE_SHADING.0) != 0;
+                        assert!(
+                            covers_copy && covers_cs_after,
+                            "mixed NO_ACCESS buffer group ({label}) global barrier must cover COPY -> COMPUTE, got {gb:?}"
+                        );
+                    }
+                    other => panic!(
+                        "mixed NO_ACCESS buffer group ({label}) must fail closed to Global barrier, got {other:?}"
+                    ),
+                }
+            }
 
             // 9. Lifecycle cleanup: `note_pending_direct_console_buf_write` forces fail-closed
             //    while active, and `clear_segment_state`, `reset_pc_inner` (`PC_RESET` S_OK),

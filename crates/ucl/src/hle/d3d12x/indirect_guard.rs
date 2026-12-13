@@ -1157,16 +1157,23 @@ mod tests_hotpath {
         let args_raw = args_buf.as_raw() as usize;
         let other_raw = other_buf.as_raw() as usize;
 
-        // Verify `pre_indirect_buffer_params` covers every sync/access bit of
-        // `pre_compute_helper_global_barrier`.
+        // Verify `pre_indirect_buffer_params` covers every non-RT-AS sync/access bit of
+        // `pre_compute_helper_global_barrier` (`RT_AS_WRITE` / `BUILD_RT_AS` / `COPY_RT_AS` are
+        // legal only on `D3D12_GLOBAL_BARRIER`, never on non-AS `D3D12_BUFFER_BARRIER`s).
         let helper_gb =
             super::super::list_x::enhanced_barriers::pre_compute_helper_global_barrier();
+        let rt_as_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+        let rt_as_access = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+        let req_sb = helper_gb.SyncBefore.0 & !rt_as_sync;
+        let req_ab = helper_gb.AccessBefore.0 & !rt_as_access;
         for direct in [true, false] {
             let p = super::super::list_x::enhanced_barriers::pre_indirect_buffer_params(direct);
-            assert_eq!(p.0.0 & helper_gb.SyncBefore.0, helper_gb.SyncBefore.0);
+            assert_eq!(p.0.0 & req_sb, req_sb);
             assert_eq!(p.1.0 & helper_gb.SyncAfter.0, helper_gb.SyncAfter.0);
-            assert_eq!(p.2.0 & helper_gb.AccessBefore.0, helper_gb.AccessBefore.0);
+            assert_eq!(p.2.0 & req_ab, req_ab);
             assert_eq!(p.3.0 & helper_gb.AccessAfter.0, helper_gb.AccessAfter.0);
+            assert_eq!(p.2.0 & rt_as_access, 0, "non-AS buffer barrier must not set RT_AS_WRITE");
         }
 
         #[derive(Debug, PartialEq)]

@@ -331,6 +331,7 @@ pub(super) struct ScopedArgsBarriers {
 /// overlaps multiple aliased console buffers or a released buffer pending in `late_release`,
 /// hits lock contention, or fails a COM borrow.
 pub(super) unsafe fn probe_scaled_args_barriers(
+    list: *mut c_void,
     src: usize,
     src_len: usize,
     count: Option<usize>,
@@ -342,6 +343,15 @@ pub(super) unsafe fn probe_scaled_args_barriers(
             UniqueConsoleBuffer::None => Some(Ok(None)),
             UniqueConsoleBuffer::Ambiguous => Some(Err(())),
             UniqueConsoleBuffer::Unique(strong) => {
+                // Fail closed whenever a direct console-buffer write (`CopyBufferRegion`,
+                // `CopyResource`, `ResolveQueryData`, `CopyTiles`, etc.) is pending on `list` for
+                // this handle: legacy `UAV(console_buf)` does not flush prior `COPY_DEST` writes.
+                if super::super::list_x::has_pending_direct_console_buf_write_to(
+                    list,
+                    strong.as_raw() as usize,
+                ) {
+                    return Some(Err(()));
+                }
                 // `strong` owns a live COM ref cloned while holding `UMA_BUFFERS`, so `GetDesc()`
                 // runs lock-free after releasing `UMA_BUFFERS` with zero UAF risk.
                 let uav = (strong.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0;
@@ -350,16 +360,25 @@ pub(super) unsafe fn probe_scaled_args_barriers(
         }
     };
     let src_win = super::super::real::uma_window_buffer_gpu(src, src_len).map(|(r, _)| r);
+    if src_win.is_some_and(|w| super::super::list_x::has_pending_direct_console_buf_write_to(list, w)) {
+        return None;
+    }
     let src_pl = super::super::placements::try_any_placement_overlaps_va(src, src_len).unwrap_or(true)
         || crate::hle::kernelx::mirrors::blocks_scoped_barrier(src, src_len);
     let src_buf = probe_buf(src, src_len);
     let (cnt_win, cnt_pl, cnt_buf) = match count {
-        Some(c) => (
-            super::super::real::uma_window_buffer_gpu(c, 4).map(|(r, _)| r),
-            super::super::placements::try_any_placement_overlaps_va(c, 4).unwrap_or(true)
-                || crate::hle::kernelx::mirrors::blocks_scoped_barrier(c, 4),
-            probe_buf(c, 4),
-        ),
+        Some(c) => {
+            let cw = super::super::real::uma_window_buffer_gpu(c, 4).map(|(r, _)| r);
+            if cw.is_some_and(|w| super::super::list_x::has_pending_direct_console_buf_write_to(list, w)) {
+                return None;
+            }
+            (
+                cw,
+                super::super::placements::try_any_placement_overlaps_va(c, 4).unwrap_or(true)
+                    || crate::hle::kernelx::mirrors::blocks_scoped_barrier(c, 4),
+                probe_buf(c, 4),
+            )
+        }
         None => (None, false, None),
     };
     let to_plan = |entry: &Option<Result<Option<(ID3D12Resource, bool)>, ()>>| -> Option<Result<Option<(usize, bool)>, ()>> {
@@ -441,6 +460,7 @@ pub(super) unsafe fn make_scaled_args_buffer(
     };
     let scoped_handles = if super::super::barrier_stats::scoped_indirect_barriers_enabled() {
         probe_scaled_args_barriers(
+            this,
             src,
             (max as usize).saturating_mul(stride as usize),
             count,
