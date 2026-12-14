@@ -385,20 +385,55 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
     if addr.is_null() && t & 0x1000 != 0 && p & PAGE_GRAPHICS_GPU_ACCESS != 0 && size <= crate::gpu::uma::MAX_SIZE && std::env::var("UCL_COHERENT_HEAPS").map_or(true, |v| v != "0") {
         let align = if t & 0x2000_0000 != 0 && t & 0x0040_0000 == 0 { 2 << 20 } else { crate::gpu::uma::GRAIN };
         static ASKED: AtomicUsize = AtomicUsize::new(0);
-        // `UCL_COHERENT_HEAPS=sparse[:N]`: heaps of at least N MB (all with no N) go to the
-        // sparse windows instead – video memory, the CPU's writes uploaded before each
-        // submission (`d3d12x::sparse`). In the coherent window the GPU reads them over the bus,
-        // uncached, and on NVIDIA its writes that do not fill whole lines run at ~0.1 GB/s
-        // (#505). Costs a second copy in video memory and the write-watch scan of it.
-        if sparse_heaps_min().is_some_and(|min| size >= min) {
-            let rounded = size.max(1).div_ceil(align) * align;
-            if let Some((q, _)) = crate::hle::d3d12x::sparse::alloc_lazy(rounded, align) {
-                crate::xlog_info!("kernelx: a GPU heap of {} MB in the sparse windows (UCL_COHERENT_HEAPS)", size >> 20);
-                trace_mem("VirtualAlloc (graphics heap, sparse VRAM)", 0, rounded, t as u64, p, q);
-                // nothing of it in the coherent window, noted all the same: a run whose heaps all
-                // come here stores what it put there too (`uma::note_coherent_need`)
-                crate::gpu::uma::note_coherent_need(ASKED.load(Ordering::Relaxed));
-                return q as *mut c_void;
+        // `UCL_COHERENT_HEAPS=sparse[:min_mb[:max_total_mb]]`: heaps of at least `min_mb` MB
+        // (all with no min) go to sparse windows 1+ (`alloc_lazy_above`) while under local VRAM /
+        // host RAM pressure thresholds and within the optional `max_total_mb` live byte budget.
+        // Keeping allocations above window 0 preserves low-4 GiB space for 32-bit descriptor heaps;
+        // skipping `PAGE_GUARD` protects guard semantics; freeing via `VirtualFree` returns budget.
+        if p & 0x100 == 0 {
+            if let Some(policy) = sparse_heaps_policy().filter(|pol| size >= pol.min_bytes) {
+                let rounded = size.max(1).div_ceil(align) * align;
+                let pressure = crate::hle::d3d12x::vram::sparse_coherent_pressure_active();
+                match SPARSE_COHERENT.lock().unwrap().try_reserve(rounded, policy, pressure) {
+                    Ok(_) => {
+                        if let Some((q, actual)) = crate::hle::d3d12x::sparse::alloc_lazy_above(rounded, align) {
+                            let live_bytes = SPARSE_COHERENT.lock().unwrap().confirm(q, rounded, actual);
+                            let cap_suffix = policy
+                                .max_total_bytes
+                                .map_or_else(String::new, |cap| format!(" / {} MB cap", cap >> 20));
+                            crate::xlog_info!(
+                                "kernelx: GPU heap {} MB in sparse VRAM via UCL_COHERENT_HEAPS (live {} MB{cap_suffix})",
+                                size >> 20,
+                                live_bytes >> 20,
+                            );
+                            trace_mem("VirtualAlloc (graphics heap, sparse VRAM)", 0, actual, t as u64, p, q);
+                            crate::gpu::uma::note_coherent_need(ASKED.load(Ordering::Relaxed));
+                            return q as *mut c_void;
+                        }
+                        SPARSE_COHERENT.lock().unwrap().cancel(rounded);
+                    }
+                    Err(reason) => {
+                        let stats = SPARSE_COHERENT.lock().unwrap().stats();
+                        let count = match reason {
+                            SparseRouteSkip::BudgetCap => stats.capped_heaps,
+                            SparseRouteSkip::Pressure => stats.pressure_skipped_heaps,
+                        };
+                        if count <= 4 || count.is_power_of_two() {
+                            let label = match reason {
+                                SparseRouteSkip::BudgetCap => "sparse budget cap",
+                                SparseRouteSkip::Pressure => "VRAM/RAM pressure",
+                            };
+                            crate::xlog_info!(
+                                "kernelx: coherent GPU heap {} MB kept in coherent UMA ({label}; live sparse {} MB, routed {}, capped {}, pressure-skipped {})",
+                                size >> 20,
+                                stats.live_bytes >> 20,
+                                stats.routed_heaps,
+                                stats.capped_heaps,
+                                stats.pressure_skipped_heaps,
+                            );
+                        }
+                    }
+                }
             }
         }
         let asked = ASKED.fetch_add(size, Ordering::Relaxed) + size;
@@ -458,11 +493,103 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
     q
 }
 
-/// `UCL_COHERENT_HEAPS=sparse` (every GPU heap) or `sparse:N` (heaps of at least N MB): the
-/// smallest heap the sparse windows take instead of the coherent window. Read once.
-fn sparse_heaps_min() -> Option<usize> {
-    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| std::env::var("UCL_COHERENT_HEAPS").ok().and_then(|v| parse_sparse_heaps(&v)))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SparseCoherentPolicy {
+    pub(super) min_bytes: usize,
+    pub(super) max_total_bytes: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SparseRouteSkip {
+    BudgetCap,
+    Pressure,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SparseCoherentStats {
+    pub(super) live_bytes: usize,
+    pub(super) routed_heaps: u64,
+    pub(super) total_routed_bytes: u64,
+    pub(super) capped_heaps: u64,
+    pub(super) pressure_skipped_heaps: u64,
+}
+
+pub(super) struct SparseCoherentTracker {
+    live_bytes: usize,
+    allocs: std::collections::HashMap<usize, usize>,
+    stats: SparseCoherentStats,
+}
+
+impl SparseCoherentTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            live_bytes: 0,
+            allocs: std::collections::HashMap::new(),
+            stats: SparseCoherentStats::default(),
+        }
+    }
+
+    pub(super) fn try_reserve(
+        &mut self,
+        rounded: usize,
+        policy: SparseCoherentPolicy,
+        pressure_active: bool,
+    ) -> Result<usize, SparseRouteSkip> {
+        if pressure_active {
+            self.stats.pressure_skipped_heaps += 1;
+            return Err(SparseRouteSkip::Pressure);
+        }
+        let next = self.live_bytes.checked_add(rounded);
+        if let Some(cap) = policy.max_total_bytes {
+            if next.is_none_or(|n| n > cap) {
+                self.stats.capped_heaps += 1;
+                return Err(SparseRouteSkip::BudgetCap);
+            }
+        }
+        let next = next.ok_or(SparseRouteSkip::BudgetCap)?;
+        self.live_bytes = next;
+        self.stats.live_bytes = next;
+        Ok(next)
+    }
+
+    pub(super) fn confirm(&mut self, addr: usize, reserved: usize, actual: usize) -> usize {
+        if actual != reserved {
+            self.live_bytes = self.live_bytes.saturating_sub(reserved).saturating_add(actual);
+        }
+        if let Some(prev) = self.allocs.insert(addr, actual) {
+            self.live_bytes = self.live_bytes.saturating_sub(prev);
+        }
+        self.stats.live_bytes = self.live_bytes;
+        self.stats.routed_heaps += 1;
+        self.stats.total_routed_bytes = self.stats.total_routed_bytes.saturating_add(actual as u64);
+        self.live_bytes
+    }
+
+    pub(super) fn cancel(&mut self, reserved: usize) {
+        self.live_bytes = self.live_bytes.saturating_sub(reserved);
+        self.stats.live_bytes = self.live_bytes;
+    }
+
+    pub(super) fn forget(&mut self, addr: usize) -> Option<usize> {
+        let len = self.allocs.remove(&addr)?;
+        self.live_bytes = self.live_bytes.saturating_sub(len);
+        self.stats.live_bytes = self.live_bytes;
+        Some(len)
+    }
+
+    pub(super) fn stats(&self) -> SparseCoherentStats {
+        self.stats
+    }
+}
+
+static SPARSE_COHERENT: std::sync::LazyLock<std::sync::Mutex<SparseCoherentTracker>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(SparseCoherentTracker::new()));
+
+/// `UCL_COHERENT_HEAPS=sparse` (every GPU heap), `sparse:min_mb` (heaps >= `min_mb`), or
+/// `sparse:min_mb:max_total_mb` (also cap cumulative live routed sparse VRAM bytes). Read once.
+fn sparse_heaps_policy() -> Option<SparseCoherentPolicy> {
+    static POLICY: std::sync::OnceLock<Option<SparseCoherentPolicy>> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| std::env::var("UCL_COHERENT_HEAPS").ok().and_then(|v| parse_sparse_heaps_policy(&v)))
 }
 
 /// Which of the title's GPU heaps go to the coherent window, as the window's size is kept for
@@ -472,26 +599,54 @@ pub(crate) fn coherent_heaps_route() -> String {
 }
 
 /// `coherent_heaps_route` of a value of `UCL_COHERENT_HEAPS`, read as `VirtualAlloc` reads it:
-/// `off` (`0`: none), `sparse` (only those the sparse windows have no room for), `sparse:N`
-/// (those under N MB too), else every heap (`uma::ALL_HEAPS`).
+/// `off` (`0`: none), `sparse`, `sparse:N`, or `sparse:min:max`, else every heap (`uma::ALL_HEAPS`).
 pub(super) fn heaps_route(v: Option<&str>) -> String {
     match v {
         Some("0") => "off".into(),
-        Some(v) => match parse_sparse_heaps(v) {
-            Some(0) => "sparse".into(),
-            Some(min) => format!("sparse:{}", min >> 20),
+        Some(v) => match parse_sparse_heaps_policy(v) {
+            Some(SparseCoherentPolicy { min_bytes: 0, max_total_bytes: None }) => "sparse".into(),
+            Some(SparseCoherentPolicy { min_bytes, max_total_bytes: None }) => format!("sparse:{}", min_bytes >> 20),
+            Some(SparseCoherentPolicy { min_bytes, max_total_bytes: Some(max_bytes) }) => {
+                format!("sparse:{}:{}", min_bytes >> 20, max_bytes >> 20)
+            }
             None => crate::gpu::uma::ALL_HEAPS.into(),
         },
         None => crate::gpu::uma::ALL_HEAPS.into(),
     }
 }
 
-/// `sparse` -> 0, `sparse:N` -> N MB in bytes; anything else -> None
-pub(super) fn parse_sparse_heaps(v: &str) -> Option<usize> {
-    match v.trim().strip_prefix("sparse")? {
-        "" => Some(0),
-        rest => rest.strip_prefix(':')?.trim().parse::<usize>().ok().and_then(|mb| mb.checked_mul(1 << 20)),
+fn parse_mb_component(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    trimmed.parse::<usize>().ok()?.checked_mul(1 << 20)
+}
+
+/// `sparse` -> `(0, None)`, `sparse:min` -> `(min MB, None)`,
+/// `sparse:min:max` -> `(min MB, Some(max MB))`; anything else -> `None`.
+pub(super) fn parse_sparse_heaps_policy(v: &str) -> Option<SparseCoherentPolicy> {
+    let rest = v.trim().strip_prefix("sparse")?;
+    if rest.is_empty() {
+        return Some(SparseCoherentPolicy { min_bytes: 0, max_total_bytes: None });
+    }
+    let after_colon = rest.strip_prefix(':')?;
+    let mut parts = after_colon.split(':');
+    let min_bytes = parse_mb_component(parts.next()?)?;
+    let max_total_bytes = match parts.next() {
+        None => None,
+        Some(max_raw) => Some(parse_mb_component(max_raw)?),
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SparseCoherentPolicy { min_bytes, max_total_bytes })
+}
+
+/// `sparse` -> 0, `sparse:N[:cap]` -> N MB in bytes; anything else -> None
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn parse_sparse_heaps(v: &str) -> Option<usize> {
+    parse_sparse_heaps_policy(v).map(|p| p.min_bytes)
 }
 
 /// Whether a VirtualAlloc that reached the plain-memory fallback is GPU-visible title memory
@@ -662,6 +817,7 @@ unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
             mirrors::released(a);
             let gone = mirrors::place_gone(a, n);
             u.sparse_release(a);
+            let _ = SPARSE_COHERENT.lock().unwrap().forget(a);
             // (tiles may show pages kept here)
             if mirrors::any_mapped() {
                 crate::hle::d3d12x::sparse::forget_mirrors(a, n);

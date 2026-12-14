@@ -1453,19 +1453,17 @@ pub unsafe fn alloc(size: usize, align: usize) -> Option<(usize, usize)> {
     Some((addr, rounded))
 }
 
-/// `alloc`, with the CPU pages committed on first use (`kernelx::lazy`, `UCL_SPARSE_LAZY_CPU=1`):
-/// for memory the CPU may never write (the title's graphics memory, heaps of placed resources).
-/// The block is told committed all the same – its tiles get video memory and its pages are no
-/// holes (a lazy page holds zeros, as a committed one would) – so a page committed on first use
-/// later needs telling nobody: its first write is write-watched like any other.
-pub unsafe fn alloc_lazy(size: usize, align: usize) -> Option<(usize, usize)> {
-    if !crate::hle::kernelx::lazy::sparse_cpu_enabled() {
-        return alloc(size, align);
-    }
+unsafe fn alloc_lazy_with(
+    size: usize,
+    align: usize,
+    reserve: impl FnOnce(&crate::gpu::uma::Uma, usize, usize) -> Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
     let u = crate::gpu::uma::get()?;
-    let (addr, rounded) = u.sparse_alloc(size, align)?;
-    if addr % crate::hle::kernelx::lazy::PAGE != 0 || rounded % crate::hle::kernelx::lazy::PAGE != 0 {
-        // (not whole 64 KiB pages: committed now, as `alloc` does)
+    let (addr, rounded) = reserve(u, size, align)?;
+    if !crate::hle::kernelx::lazy::sparse_cpu_enabled()
+        || addr % crate::hle::kernelx::lazy::PAGE != 0
+        || rounded % crate::hle::kernelx::lazy::PAGE != 0
+    {
         if !crate::hle::kernelx::commit_cpu_copy(addr, rounded) {
             u.sparse_release(addr);
             return None;
@@ -1475,6 +1473,21 @@ pub unsafe fn alloc_lazy(size: usize, align: usize) -> Option<(usize, usize)> {
     }
     committed(addr, rounded);
     Some((addr, rounded))
+}
+
+/// `alloc`, with the CPU pages committed on first use (`kernelx::lazy`, `UCL_SPARSE_LAZY_CPU=1`):
+/// for memory the CPU may never write (the title's graphics memory, heaps of placed resources).
+/// The block is told committed all the same – its tiles get video memory and its pages are no
+/// holes (a lazy page holds zeros, as a committed one would) – so a page committed on first use
+/// later needs telling nobody: its first write is write-watched like any other.
+pub unsafe fn alloc_lazy(size: usize, align: usize) -> Option<(usize, usize)> {
+    alloc_lazy_with(size, align, crate::gpu::uma::Uma::sparse_alloc)
+}
+
+/// `alloc_lazy` preferring sparse windows 1+ before window 0 so large coherent-routed GPU heaps
+/// keep low-4 GiB window 0 available for 32-bit descriptor heaps and physical page homes.
+pub unsafe fn alloc_lazy_above(size: usize, align: usize) -> Option<(usize, usize)> {
+    alloc_lazy_with(size, align, crate::gpu::uma::Uma::sparse_alloc_above)
 }
 
 /// Allocate a zeroed, write-watched block strictly inside sparse window `window` (e.g.

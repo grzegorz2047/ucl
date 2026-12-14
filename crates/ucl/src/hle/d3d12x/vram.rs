@@ -43,6 +43,13 @@ pub use local_budget::{
     os_trim_stats,
     status_line as local_budget_status_line,
 };
+
+/// Whether local VRAM pressure (`local > os_budget - 256 MiB`, `local_over_budget`, or
+/// `hard_reclaim`) or low host physical RAM (`< 512 MiB`) advises keeping coherent GPU heaps out of
+/// duplicate sparse GDDR6 backing (`UCL_COHERENT_HEAPS=sparse:...`).
+pub(crate) fn sparse_coherent_pressure_active() -> bool {
+    local_budget::local_pressure_active() || local_budget::host_phys_low()
+}
 pub(in crate::hle::d3d12x) use local_budget::{
     all_default_enabled as local_budget_all_default_enabled,
     any_active as local_budget_any_active,

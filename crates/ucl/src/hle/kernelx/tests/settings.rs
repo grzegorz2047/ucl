@@ -51,18 +51,30 @@ fn a_crash_report_names_the_page_last_placed_at_the_address_and_its_bytes() {
     }
 }
 
-/// `UCL_COHERENT_HEAPS=sparse[:N]`: which heaps go to the sparse windows
+/// `UCL_COHERENT_HEAPS=sparse[:min_mb[:max_total_mb]]`: which heaps go to the sparse windows
 #[test]
 fn sparse_heaps_setting() {
     assert_eq!(parse_sparse_heaps("sparse"), Some(0), "every heap");
     assert_eq!(parse_sparse_heaps("sparse:1024"), Some(1024 << 20));
     assert_eq!(parse_sparse_heaps(" sparse: 512 "), Some(512 << 20));
+    assert_eq!(
+        parse_sparse_heaps_policy("sparse:16:1024"),
+        Some(SparseCoherentPolicy { min_bytes: 16 << 20, max_total_bytes: Some(1024 << 20) })
+    );
+    assert_eq!(
+        parse_sparse_heaps_policy(" sparse: 0 : 768 "),
+        Some(SparseCoherentPolicy { min_bytes: 0, max_total_bytes: Some(768 << 20) })
+    );
     assert_eq!(parse_sparse_heaps("0"), None, "heaps off the coherent window altogether: not this");
     assert_eq!(parse_sparse_heaps("1"), None);
     assert_eq!(parse_sparse_heaps("sparse:"), None);
+    assert_eq!(parse_sparse_heaps("sparse:16:"), None);
+    assert_eq!(parse_sparse_heaps("sparse::1024"), None);
+    assert_eq!(parse_sparse_heaps("sparse:16:1024:2"), None);
     assert_eq!(parse_sparse_heaps("sparse:big"), None);
     assert_eq!(parse_sparse_heaps("sparsex"), None);
     assert_eq!(parse_sparse_heaps(&format!("sparse:{}", usize::MAX)), None, "no overflow");
+    assert_eq!(parse_sparse_heaps_policy(&format!("sparse:16:{}", usize::MAX)), None, "no overflow on cap");
 }
 
 /// The setting the coherent window's size is kept for: what goes there
@@ -75,6 +87,44 @@ fn coherent_heaps_routes() {
     assert_eq!(heaps_route(Some("sparse")), "sparse");
     assert_eq!(heaps_route(Some("sparse:0")), "sparse", "the same heaps as `sparse`");
     assert_eq!(heaps_route(Some(" sparse: 16 ")), "sparse:16");
+    assert_eq!(heaps_route(Some(" sparse: 16 : 1024 ")), "sparse:16:1024");
+    assert_eq!(heaps_route(Some("sparse:0:512")), "sparse:0:512");
+}
+
+/// Guard tracker for `UCL_COHERENT_HEAPS=sparse:min_mb:max_total_mb`: enforces cumulative live
+/// byte caps, rejects new sparse routing while VRAM/RAM pressure is active, rolls back failed
+/// allocations cleanly, and refunds budget on `VirtualFree`.
+#[test]
+fn sparse_coherent_tracker_enforces_cap_pressure_and_release() {
+    let policy = parse_sparse_heaps_policy("sparse:16:64").unwrap();
+    let mut tracker = SparseCoherentTracker::new();
+
+    // First 32 MiB allocation succeeds.
+    assert_eq!(tracker.try_reserve(32 << 20, policy, false), Ok(32 << 20));
+    assert_eq!(tracker.confirm(0x1_0000_0000, 32 << 20, 32 << 20), 32 << 20);
+
+    // Failed downstream allocation cancels reservation without leaking live_bytes.
+    assert_eq!(tracker.try_reserve(32 << 20, policy, false), Ok(64 << 20));
+    tracker.cancel(32 << 20);
+    assert_eq!(tracker.stats().live_bytes, 32 << 20);
+
+    // Pressure blocks sparse routing even when cap has room.
+    assert_eq!(tracker.try_reserve(16 << 20, policy, true), Err(SparseRouteSkip::Pressure));
+    assert_eq!(tracker.stats().pressure_skipped_heaps, 1);
+
+    // A 48 MiB heap would exceed the 64 MiB cap (32 + 48 > 64) and falls back cleanly.
+    assert_eq!(tracker.try_reserve(48 << 20, policy, false), Err(SparseRouteSkip::BudgetCap));
+    assert_eq!(tracker.stats().capped_heaps, 1);
+
+    // A 32 MiB heap fits right up to the 64 MiB cap.
+    assert_eq!(tracker.try_reserve(32 << 20, policy, false), Ok(64 << 20));
+    assert_eq!(tracker.confirm(0x2_0000_0000, 32 << 20, 32 << 20), 64 << 20);
+
+    // Releasing the first heap refunds 32 MiB so another 32 MiB heap can be routed.
+    assert_eq!(tracker.forget(0x1_0000_0000), Some(32 << 20));
+    assert_eq!(tracker.try_reserve(32 << 20, policy, false), Ok(64 << 20));
+    assert_eq!(tracker.confirm(0x3_0000_0000, 32 << 20, 32 << 20), 64 << 20);
+    assert_eq!(tracker.stats().routed_heaps, 3);
 }
 
 /// Neighbouring sparse pages a mapping call maps are committed as one run; a gap starts
