@@ -3,7 +3,7 @@
 //! `ucl_m*` accessors with `Options::heap_windows` (`recomp::emit::mem_accessors`).
 
 use super::lower::{Lw, VAR_WIN};
-use super::module::{CastOp, Pred, Value};
+use super::module::{CastOp, InstInfo, Pred, Value};
 use crate::gpu::rdna2::Decoded;
 
 /// A term of a 64-bit effective address (`window_at`).
@@ -137,11 +137,58 @@ impl Lw {
         self.window_hi(hi, write);
     }
 
+    /// True when `v` is provably wave-uniform from its defining SSA DAG (dispatch/workgroup
+    /// constants, dispatch-uniform `io` buffer loads, SMEM scalar results recorded when SGPRs
+    /// are uniform, and pure ALU/cast/compare/select/extract combinations of them). Fails closed
+    /// on phis, per-lane intrinsics (`threadId*`, `waveGetLaneIndex`), and heap/memory loads.
+    pub(super) fn is_uniform_val(&self, v: Value, depth: u8) -> bool {
+        if self.s.m.const_u64(v).is_some() || self.uniform_smem_vals.contains(&v) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Value::Inst(idx) = v else {
+            return false;
+        };
+        let next = depth - 1;
+        match self.s.m.inst_info(idx) {
+            InstInfo::Other(ops) if !ops.is_empty() => {
+                ops.into_iter().all(|op| self.is_uniform_val(op, next))
+            }
+            InstInfo::Call(name, args) => {
+                if name.starts_with("dx.op.groupId.") || name == "dx.op.waveGetLaneCount" {
+                    true
+                } else if name.starts_with("dx.op.rawBufferLoad.") && args.len() >= 3 {
+                    // Dispatch/SGPR init loads from `u0` (`self.init.io`) at uniform offsets are
+                    // dispatch-uniform (unlike `Entry::Kernel` per-lane `vgpr_base` loads).
+                    self.init.io.is_some_and(|io| args[1] == io.handle)
+                        && self.is_uniform_val(args[2], next)
+                } else if name.starts_with("dx.op.binary.")
+                    || name.starts_with("dx.op.unaryBits.")
+                    || name.starts_with("dx.op.tertiary.")
+                {
+                    args.iter().skip(1).all(|&a| self.is_uniform_val(a, next))
+                } else if name.starts_with("dx.op.unary.") {
+                    let is_deriv = args
+                        .first()
+                        .and_then(|&a| self.s.m.const_u64(a))
+                        .is_some_and(|id| matches!(id, 83..=86));
+                    !is_deriv && args.iter().skip(1).all(|&a| self.is_uniform_val(a, next))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// `window_at` of a high dword already computed (`window_read` / `window_write`).
     pub fn window_hi(&mut self, hi: Value, write: bool) {
         if !self.windowed() {
             return;
         }
+        self.cur_win_uniform = self.sgprs_uniform() && self.is_uniform_val(hi, 32);
         let base = self.uma_base();
         let mut w = self.sub(hi, base);
         if !write {

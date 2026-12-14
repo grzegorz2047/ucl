@@ -590,11 +590,15 @@ fn translate_entry_with(
     #[cfg(test)]
     let uniform_mem_handles_test = crate::gpu::recomp::emit::uniform_mem_handles_test_override();
     #[cfg(test)]
+    let wave_uniform_handles_test = crate::gpu::recomp::emit::wave_uniform_handles_test_override();
+    #[cfg(test)]
     let x64_lds_mask_demand_test = crate::gpu::recomp::emit::x64_lds_mask_demand_test_override();
     #[cfg(test)]
     let x64_global_waitcnt_order_test = crate::gpu::recomp::emit::x64_global_waitcnt_order_test_override();
     #[cfg(test)]
     let x64_pure_lane_w32_test = crate::gpu::recomp::emit::x64_pure_lane_w32_test_override();
+    #[cfg(test)]
+    let x64_uniform_barrier_sync_test = crate::gpu::recomp::emit::x64_uniform_barrier_sync_test_override();
     #[cfg(test)]
     let nv_user_zero_override = NV_USER_ZERO_OVERRIDE.with(|c| c.get());
     #[cfg(test)]
@@ -618,11 +622,15 @@ fn translate_entry_with(
             #[cfg(test)]
             let _uniform_handles_guard = uniform_mem_handles_test.map(crate::gpu::recomp::emit::set_uniform_mem_handles_for_test);
             #[cfg(test)]
+            let _wave_uniform_handles_guard = wave_uniform_handles_test.map(crate::gpu::recomp::emit::set_wave_uniform_handles_for_test);
+            #[cfg(test)]
             let _lds_mask_guard = x64_lds_mask_demand_test.map(crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test);
             #[cfg(test)]
             let _global_waitcnt_guard = x64_global_waitcnt_order_test.map(crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test);
             #[cfg(test)]
             let _pure_lane_guard = x64_pure_lane_w32_test.map(crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test);
+            #[cfg(test)]
+            let _uniform_barrier_guard = x64_uniform_barrier_sync_test.map(crate::gpu::recomp::emit::set_x64_uniform_barrier_sync_for_test);
             #[cfg(test)]
             NV_USER_ZERO_OVERRIDE.with(|c| c.set(nv_user_zero_override));
             #[cfg(test)]
@@ -723,6 +731,7 @@ fn translate_on_this_thread(
         _ => false,
     };
     let has_lds = cfg.insts.iter().any(real_lds_access);
+    let all_masks = std::env::var_os("UCL_X64_ALL_MASKS").is_some();
     let precise_lds_sopk = (compute || matches!(entry, Entry::Mesh(_)))
         && split
         && !pure_lane_split
@@ -731,18 +740,54 @@ fn translate_on_this_thread(
     let masks = if (compute || is_mesh)
         && split
         && !pure_lane_split
-        && std::env::var_os("UCL_X64_ALL_MASKS").is_none()
+        && !all_masks
         && (!has_lds || precise_lds_sopk)
     {
         super::mask_exchange::plan_with(&cfg, precise_lds_sopk, !has_lds)
     } else {
         Default::default()
     };
-    let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words, pure_lane_split);
+    let whole_live = if split && !pure_lane_split && !all_masks {
+        let mut wl = crate::gpu::recomp::x64_masks::by_pc(&cfg.insts, kernel);
+        wl.extend(masks.demand);
+        Some(wl)
+    } else {
+        None
+    };
+    let track_global_order = split
+        && !pure_lane_split
+        && (compute || is_mesh)
+        && crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted()
+        && super::lanes::has_global_store_and_load(&cfg.insts);
+    let uniform_barriers = match &entry {
+        Entry::Compute(cs)
+            if split && crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() =>
+        {
+            let total_threads: u32 = cs.threads.iter().product();
+            let empty_wl = Default::default();
+            let spin = super::lanes::SpinExchangeCtx {
+                uses_spin: !pure_lane_split && total_threads >= 33,
+                track_global_order,
+                whole_live: whole_live.as_ref().unwrap_or(&empty_wl),
+                batch_end: &masks.batch_end,
+            };
+            super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
+        }
+        _ => false,
+    };
+    let mut lw = Lw::new_with_slot(
+        &cfg.insts,
+        &leaders,
+        o,
+        &entry,
+        masks.words,
+        pure_lane_split,
+        uniform_barriers,
+        whole_live,
+    );
     if compute && crate::gpu::recomp::needs_coherent_mem(&cfg.insts) {
         crate::gpu::recomp::log_coherent_mem_trigger("direct", code, &cfg.insts, lw.per_access_coherent);
     }
-    lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
     lw.waterfall_seeds = waterfall_seeds;
     if super::lower_valu::exact_rcp_enabled() {
@@ -1085,10 +1130,20 @@ impl Lw {
     /// [`Lw::finish`]. #1426's block walk (`translate_on_this_thread`) and the recompiler's
     /// per-lane lowering (`recomp::lower_dxil`) both build their `Lw` here.
     pub fn new(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry) -> Lw {
-        Self::new_with_slot(insts, leaders, o, entry, 1, false)
+        Self::new_with_slot(insts, leaders, o, entry, 1, false, false, None)
     }
 
-    fn new_with_slot(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, batch_words: u32, pure_lane_split: bool) -> Lw {
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_slot(
+        insts: &[Decoded],
+        leaders: &BTreeSet<u64>,
+        o: KernelOptions,
+        entry: &Entry,
+        batch_words: u32,
+        pure_lane_split: bool,
+        uniform_barriers: bool,
+        precomputed_whole_live: Option<BTreeMap<u64, u128>>,
+    ) -> Lw {
         let split = o.wave64 && o.split;
         let kernel = matches!(entry, Entry::Kernel);
         let cs = match entry {
@@ -1147,6 +1202,9 @@ impl Lw {
             cur_mem_coherent: true,
             native_16bit_store: uses_native_16bit_store(entry, crate::gpu::recomp::emit::native_16bit_store_wanted()),
             uniform_mem_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted()),
+            wave_uniform_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted())
+                && crate::gpu::recomp::emit::wave_uniform_handles_wanted(),
+            uniform_smem_vals: Default::default(),
             gfx_sgpr_divergent: insts.iter().any(|d| matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32")),
             has_ps_local_masks: false,
             is_kernel_entry: kernel,
@@ -1277,7 +1335,9 @@ impl Lw {
             let hw_lanes = if split || !o.wave64 { 32 } else { 64 };
             lw.barrier_waves = Some(t.div_ceil(hw_lanes).max(1));
         }
-        if split && !pure_lane_split && std::env::var_os("UCL_X64_ALL_MASKS").is_none() {
+        if let Some(wl) = precomputed_whole_live {
+            lw.whole_live = wl;
+        } else if split && !pure_lane_split && std::env::var_os("UCL_X64_ALL_MASKS").is_none() {
             lw.whole_live = crate::gpu::recomp::x64_masks::by_pc(insts, kernel);
         }
         if matches!(entry, Entry::Pixel(_)) && !split {
@@ -1309,6 +1369,7 @@ impl Lw {
         let mesh_spin = matches!(entry, Entry::Mesh(_)) && lw.partner == Partner::Spin;
         let safe_bar = lw.barrier_waves.is_some_and(|w| w > 1)
             && has_s_barrier
+            && !uniform_barriers
             && (crate::gpu::recomp::emit::safe_barrier_wanted() || mesh_spin);
         lw.setup_storage(uses_lds, if split { slot } else { 1 }, safe_bar);
         lw

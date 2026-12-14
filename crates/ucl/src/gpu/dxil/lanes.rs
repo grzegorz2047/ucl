@@ -12,9 +12,17 @@
 //! Lane reads the ISA keeps inside a 32-lane half (DPP, `ds_swizzle`,
 //! permlane) need no exchange.
 
+use super::cfg::{Cfg, Term};
 use super::lower::{Lw, Partner, VAR_BAR_ALIVE, VAR_XLW};
 use super::module::{BinOp, Pred, RmwOp, Value};
 use super::ops::barrier;
+use super::pure_lane::{
+    block_succs, compute_can_reach_exit, compute_postdominators, field, inst_sgpr_scc_rw,
+    is_coherent_mem, is_valu_mask_producer, reach_stopping_at, scc_reads_writes, valu_mask_dst,
+};
+use crate::gpu::rdna2::{self, Decoded};
+use crate::gpu::recomp::CsInterface;
+use std::collections::{BTreeMap, VecDeque};
 
 impl Lw {
     /// Groupshared storage, created in the entry block before anything else:
@@ -1193,6 +1201,493 @@ impl Lw {
     }
 }
 
+/// Fast microcode scan for `S_BARRIER` (used to gate per-shader cache key salting).
+pub(crate) fn code_has_s_barrier(code: &[u8]) -> bool {
+    for seg in crate::gpu::xbox::split_segments(code) {
+        if seg.counted_data {
+            continue;
+        }
+        let bytes = &code[seg.offset..seg.offset + seg.len];
+        let mut off = 0usize;
+        while off + 4 <= bytes.len() {
+            match rdna2::decode(&bytes[off..], off as u64) {
+                Ok(d) => {
+                    if d.inst.name == "S_BARRIER" {
+                        return true;
+                    }
+                    off += d.len.max(4);
+                }
+                Err(_) => off += 4,
+            }
+        }
+    }
+    false
+}
+
+fn reads_per_wave_special_src(d: &Decoded) -> bool {
+    d.ienc.operands.iter().any(|o| {
+        if !o.input || o.implicit {
+            return false;
+        }
+        let Some(f) = o.field else {
+            return false;
+        };
+        if !["SREG", "SSRC", "OPR_SRC", "SMEM_OFFSET"]
+            .iter()
+            .any(|k| o.ty.contains(k))
+        {
+            return false;
+        }
+        field(d, f).is_some_and(|raw| {
+            let v = raw * rdna2::register_scale(f);
+            matches!(v, 235..=239 | 249 | 250 | 254)
+        })
+    })
+}
+
+fn all_scalar_writes(d: &Decoded, uncond_writes: u128) -> u128 {
+    const SCC_BIT: u128 = 1 << 125;
+    if d.inst.name.starts_with("S_MOVRELD") || d.inst.name.starts_with("S_MOVRELSD") {
+        return !0u128;
+    }
+    let mut all = uncond_writes;
+    for o in d.ienc.operands {
+        if !o.output {
+            continue;
+        }
+        match o.ty {
+            "OPR_VCC" => all |= 3u128 << 106,
+            "OPR_EXEC" | "OPR_SDST_EXEC" => all |= 3u128 << 126,
+            "OPR_SDST_M0" => all |= 1u128 << 124,
+            "OPR_SSRC_SPECIAL_SCC" => all |= SCC_BIT,
+            _ => {
+                if let Some(f) = o.field {
+                    if ["SREG", "SDST", "SSRC"].iter().any(|k| o.ty.contains(k)) {
+                        if let Some(raw) = field(d, f) {
+                            let reg = raw * rdna2::register_scale(f);
+                            if reg <= 127 && reg != 125 {
+                                let n = (o.size as u64).div_ceil(32).max(1).min(128 - reg);
+                                let m = if n >= 128 {
+                                    !0u128
+                                } else {
+                                    ((1u128 << n) - 1) << reg
+                                };
+                                all |= m;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if scc_reads_writes(d).1 {
+        all |= SCC_BIT;
+    }
+    all
+}
+
+fn inst_always_taints_scalar(d: &Decoded, has_dcache_inv: bool) -> bool {
+    let n = d.inst.name;
+    let is_scalar = d.enc.name.starts_with("ENC_SOP") || d.enc.name.starts_with("SOP");
+    let is_smem = d.enc.name == "ENC_SMEM";
+    // Any non-scalar, non-SMEM encoding (`ENC_VOP*`, `VOP3_SDST_ENC`, `ENC_DS`, `ENC_FLAT*`,
+    // `ENC_MUBUF`, `ENC_MTBUF`, `ENC_MIMG`, `ENC_VINTRP`, etc.) writes lane/wave-derived results.
+    if !is_scalar && !is_smem {
+        return true;
+    }
+    if is_smem {
+        return n.contains("_STORE")
+            || n.contains("_ATOMIC")
+            || is_coherent_mem(d)
+            || has_dcache_inv;
+    }
+    n.starts_with("S_GETREG")
+        || n.starts_with("S_MEMTIME")
+        || n.starts_with("S_MEMREALTIME")
+        || n.starts_with("S_SENDMSG")
+        || n.starts_with("S_MOVREL")
+        || n.starts_with("S_WQM_")
+        || n.starts_with("S_QUADMASK_")
+        || n.starts_with("S_BITREPLICATE_")
+        || n.starts_with("S_WREXEC")
+        || n.contains("SAVEEXEC")
+        || reads_per_wave_special_src(d)
+}
+
+/// Context describing whether `Partner::Spin` cross-half exchanges can occur on a split-wave64
+/// compute shader (`uses_spin`, `track_global_order`, `whole_live`, `batch_end`).
+pub(super) struct SpinExchangeCtx<'a> {
+    pub uses_spin: bool,
+    pub track_global_order: bool,
+    pub whole_live: &'a BTreeMap<u64, u128>,
+    pub batch_end: &'a BTreeMap<u64, bool>,
+}
+
+/// Conservative superset predicate: `true` if `d` may invoke `spin_exchange` / `xdead_exit` when
+/// `Partner::Spin` is active (`ENC_DS`, zero-count `s_waitcnt*` / global stores/atomics with
+/// `track_global_order`, coherent `SMEM`, `V_READFIRSTLANE`/`V_READLANE`, `batch_ballot`, or
+/// non-local `write_mask`/`ballot`).
+fn inst_may_spin_exchange(d: &Decoded, spin: &SpinExchangeCtx<'_>) -> bool {
+    if d.enc.name == "ENC_DS" && d.inst.name != "DS_NOP" {
+        return true;
+    }
+    if spin.track_global_order && (is_zero_global_waitcnt(d) || is_global_store_or_atomic(d)) {
+        return true;
+    }
+    if d.enc.name == "ENC_SMEM" && is_coherent_mem(d) {
+        return true;
+    }
+    if matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32") {
+        return true;
+    }
+    if spin.batch_end.contains_key(&d.pc) {
+        return true;
+    }
+    let is_scalar = d.enc.name.starts_with("ENC_SOP") || d.enc.name.starts_with("SOP");
+    let is_mask_writer = is_valu_mask_producer(d)
+        || d.inst.name.starts_with("V_CMPX")
+        || (!is_scalar
+            && d.enc.name != "ENC_SMEM"
+            && d.ienc.operands.iter().any(|o| {
+                o.output
+                    && matches!(o.ty, "OPR_VCC" | "OPR_EXEC" | "OPR_SDST_EXEC")
+            }));
+    if is_mask_writer {
+        if d.inst.name.starts_with("V_CMPX") {
+            return true;
+        }
+        let Some(mask_bits) = valu_mask_dst(d) else {
+            return true;
+        };
+        if mask_bits != 0
+            && ((mask_bits & (3u128 << 126)) != 0
+                || spin.whole_live.get(&d.pc).is_none_or(|&live| (live & mask_bits) != 0))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly conservative, hang-proof CFG barrier-uniformity verifier for `wave64 split` compute
+/// shaders (`UCL_X64_UNIFORM_BARRIER_SYNC`): returns `true` only when every hardware wave in a
+/// threadgroup is provably guaranteed to execute the exact same sequence of `S_BARRIER`
+/// instructions cleanly down to the unique exit (`barrier(GROUP_SYNC)` safe without
+/// `safe_barrier_sync`), failing closed on any early `s_endpgm`, indirect branch, `s_cbranch_execz`,
+/// divergent/VGPR/`VCC`/`TG_SIZE`/lane-read branch skipping barriers, divergent `Partner::Spin`
+/// exchange before a barrier (`xdead_exit`), or divergent loop capable of reaching a barrier
+/// (preventing `#1727` hangs and `VAR_LOOP_PASSES` early-exit hangs).
+pub(super) fn cfg_barriers_are_workgroup_uniform(
+    cfg: &Cfg,
+    cs: &CsInterface,
+    waterfall_seeds: &super::waterfall::WaterfallSeeds,
+    spin: &SpinExchangeCtx<'_>,
+) -> bool {
+    const VCC_MASK: u128 = 3 << 106;
+    const TTMP_MASK: u128 = ((1u128 << 16) - 1) << 108;
+    const SCC_BIT: u128 = 1 << 125;
+    const EXEC_MASK: u128 = 3 << 126;
+
+    if cfg.rpo.is_empty() || cfg.blocks.is_empty() || cfg.insts.is_empty() {
+        return false;
+    }
+    let nb = cfg.blocks.len();
+    let mut rpo_pos = vec![usize::MAX; nb];
+    for (i, &b) in cfg.rpo.iter().enumerate() {
+        rpo_pos[b] = i;
+    }
+
+    let mut has_barrier = vec![false; nb];
+    let mut any_barrier = false;
+    let mut has_dcache_inv = false;
+    let mut exits = Vec::new();
+    for &b in &cfg.rpo {
+        let term_idx = match cfg.blocks[b].term {
+            Term::Cond(bi, _, _) => Some(bi),
+            Term::End => {
+                exits.push(b);
+                None
+            }
+            Term::Jump(_) => None,
+        };
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            if d.inst.name == "S_BARRIER" {
+                has_barrier[b] = true;
+                any_barrier = true;
+            }
+            if matches!(d.inst.name, "S_DCACHE_INV" | "S_GL1_INV" | "BUFFER_GL1_INV") {
+                has_dcache_inv = true;
+            }
+            if d.inst.name.starts_with("S_ENDPGM") {
+                return false;
+            }
+        }
+        for idx in cfg.blocks[b].insts.iter().copied().chain(term_idx) {
+            let d = &cfg.insts[idx];
+            let n = d.inst.name;
+            if (d.inst.flags & rdna2::F_INDIRECT) != 0
+                || n == "S_TRAP"
+                || n.starts_with("S_RFE")
+                || n.starts_with("S_SETPC")
+                || n.starts_with("S_SWAPPC")
+                || n.starts_with("S_CALL")
+            {
+                return false;
+            }
+        }
+    }
+    if !any_barrier || exits.len() != 1 {
+        return false;
+    }
+    let unique_exit = exits[0];
+
+    // Require every reachable block to be able to reach the unique exit, and compute strict ipdoms.
+    let can_reach_exit = compute_can_reach_exit(cfg);
+    if cfg.rpo.iter().any(|&b| !can_reach_exit[b]) {
+        return false;
+    }
+    let ipdom = compute_postdominators(cfg);
+    if cfg
+        .rpo
+        .iter()
+        .any(|&b| b != unique_exit && ipdom[b].is_none())
+    {
+        return false;
+    }
+
+    // Backward BFS from `S_BARRIER` blocks along CFG predecessors: `can_reach_barrier[b]` is true
+    // iff `b` itself contains an `S_BARRIER` or can reach one along a forward path.
+    let mut can_reach_barrier = vec![false; nb];
+    let mut q = VecDeque::new();
+    for &b in &cfg.rpo {
+        if has_barrier[b] {
+            can_reach_barrier[b] = true;
+            q.push_back(b);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &p in &cfg.blocks[u].preds {
+            if rpo_pos[p] != usize::MAX && !can_reach_barrier[p] {
+                can_reach_barrier[p] = true;
+                q.push_back(p);
+            }
+        }
+    }
+
+    // Build natural loop bodies for all reachable headers that can reach a barrier.
+    let barrier_loops: Vec<(usize, Vec<bool>)> = cfg
+        .headers
+        .iter()
+        .copied()
+        .filter(|&h| rpo_pos[h] != usize::MAX && can_reach_barrier[h])
+        .map(|h| {
+            let mut inside = vec![false; nb];
+            inside[h] = true;
+            let mut stack: Vec<usize> = cfg.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h])
+                .collect();
+            while let Some(x) = stack.pop() {
+                if !inside[x] && rpo_pos[x] != usize::MAX {
+                    inside[x] = true;
+                    stack.extend(cfg.blocks[x].preds.iter().copied());
+                }
+            }
+            (h, inside)
+        })
+        .collect();
+    let mut is_barrier_header = vec![false; nb];
+    for &(h, _) in &barrier_loops {
+        is_barrier_header[h] = true;
+    }
+
+    // Compute per-Cond reconvergence region lazily: all blocks reachable from either arm strictly
+    // before `ipdom[b]`.
+    let cond_region = |b: usize, t: usize, f: usize| -> Vec<bool> {
+        let stop = ipdom[b];
+        let rt = reach_stopping_at(cfg, t, stop, None);
+        let rf = reach_stopping_at(cfg, f, stop, None);
+        (0..nb).map(|x| rt[x] || rf[x]).collect()
+    };
+
+    // Initial taint at entry: VCC, TTMP, EXEC (thread-limit masked across waves), and `cs.tg_size`
+    // (`(tid / 64) << 6` differs across console waves in the same threadgroup).
+    let mut init_taint: u128 = VCC_MASK | TTMP_MASK | EXEC_MASK;
+    if cs.tg_size {
+        let tg_size_sgpr = cs.user_sgprs + cs.tgid.iter().filter(|&&b| b).count() as u32;
+        if tg_size_sgpr < 106 {
+            init_taint |= 1u128 << tg_size_sgpr;
+        }
+    }
+
+    let entry = cfg.rpo[0];
+    let mut in_taint = vec![0u128; nb];
+    let mut in_wf_taint = vec![0u128; nb];
+    let mut visited = vec![false; nb];
+    let mut div_block = vec![false; nb];
+    let mut cond_regions: Vec<Option<Vec<bool>>> = vec![None; nb];
+    visited[entry] = true;
+    in_taint[entry] = init_taint;
+
+    let step_block = |b: usize,
+                      mut taint: u128,
+                      mut wf_taint: u128,
+                      in_div: bool|
+     -> (u128, u128) {
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            let (reads, uncond_writes) = inst_sgpr_scc_rw(d);
+            let all_writes = all_scalar_writes(d, uncond_writes);
+            let seed_w = waterfall_seeds.get(&d.pc).map_or(0u128, |seeds| {
+                seeds.iter().fold(0u128, |m, &(sb, _)| {
+                    if sb < 128 {
+                        m | (1u128 << sb)
+                    } else {
+                        m
+                    }
+                })
+            });
+            if seed_w != 0 {
+                wf_taint |= seed_w;
+                taint |= seed_w;
+            }
+            if in_div || (reads & wf_taint) != 0 {
+                wf_taint |= all_writes;
+            } else {
+                wf_taint &= !uncond_writes;
+            }
+            if in_div || (reads & taint) != 0 || inst_always_taints_scalar(d, has_dcache_inv) {
+                taint |= all_writes;
+            } else {
+                taint &= !uncond_writes;
+            }
+            // Keep EXEC and VCC permanently tainted: active-lane masks and compare/carry words
+            // can differ across waves or partial halves, so any instruction reading them taints
+            // its scalar/SCC outputs.
+            taint |= EXEC_MASK | VCC_MASK;
+        }
+        (taint, wf_taint)
+    };
+
+    let term_is_divergent = |bn: &str, taint: u128| -> bool {
+        match bn {
+            "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (taint & SCC_BIT) != 0,
+            // Treat EXECZ/EXECNZ/VCCZ/VCCNZ as always potentially divergent.
+            _ => true,
+        }
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &cfg.rpo {
+            if !visited[b] {
+                continue;
+            }
+            let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+            if let Term::Cond(bi, t, f) = cfg.blocks[b].term {
+                let bn = cfg.insts[bi].inst.name;
+                if term_is_divergent(bn, taint) {
+                    let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
+                    for (x, &in_reg) in region.iter().enumerate() {
+                        if in_reg && !div_block[x] {
+                            div_block[x] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for succ in block_succs(&cfg.blocks[b].term) {
+                if !visited[succ] {
+                    visited[succ] = true;
+                    in_taint[succ] = taint;
+                    in_wf_taint[succ] = wf_taint;
+                    changed = true;
+                } else {
+                    let nt = in_taint[succ] | taint;
+                    let nwf = in_wf_taint[succ] | wf_taint;
+                    if nt != in_taint[succ] || nwf != in_wf_taint[succ] {
+                        in_taint[succ] = nt;
+                        in_wf_taint[succ] = nwf;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Final validation of every reachable conditional branch at converged fixpoint.
+    for &b in &cfg.rpo {
+        if !visited[b] {
+            continue;
+        }
+        let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+        let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
+            continue;
+        };
+        let bn = cfg.insts[bi].inst.name;
+        if !matches!(
+            bn,
+            "S_CBRANCH_SCC0"
+                | "S_CBRANCH_SCC1"
+                | "S_CBRANCH_VCCZ"
+                | "S_CBRANCH_VCCNZ"
+                | "S_CBRANCH_EXECZ"
+                | "S_CBRANCH_EXECNZ"
+        ) {
+            return false;
+        }
+        // Waterfall seeds can differ between the two wave32 halves of a console wave (`0a` vs `0b`):
+        // reject if they reach any conditional branch upstream of a barrier so spin exchanges
+        // cannot desynchronize and trigger `xdead_exit` before `GROUP_SYNC`.
+        // Treat `S_CBRANCH_EXECZ`/`EXECNZ`/`VCCZ`/`VCCNZ` as always potentially divergent here too.
+        let wf_at_term = !waterfall_seeds.is_empty()
+            && match bn {
+                "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (wf_taint & SCC_BIT) != 0,
+                _ => true,
+            };
+        if wf_at_term && can_reach_barrier[b] {
+            return false;
+        }
+        if !term_is_divergent(bn, taint) {
+            continue;
+        }
+        // Fail closed if this divergent branch directly exits or re-enters a barrier-reaching loop.
+        for &(h, ref body) in &barrier_loops {
+            if body[b] && (!body[t] || !body[f] || t == h || f == h) {
+                return false;
+            }
+        }
+        let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
+        if region
+            .iter()
+            .enumerate()
+            .any(|(x, &in_reg)| in_reg && (has_barrier[x] || is_barrier_header[x]))
+        {
+            return false;
+        }
+        // With `Partner::Spin` (`xdead_exit`), a cross-half `spin_exchange` inside a divergent
+        // `cond_region` before a downstream `S_BARRIER` can time out and jump to `xdead_exit`,
+        // skipping `GROUP_SYNC` while partner waves are already waiting on it (#1727).
+        if spin.uses_spin
+            && can_reach_barrier[b]
+            && region.iter().enumerate().any(|(x, &in_reg)| {
+                in_reg
+                    && cfg.blocks[x]
+                        .insts
+                        .iter()
+                        .any(|&idx| inst_may_spin_exchange(&cfg.insts[idx], spin))
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod ps_ballot_tests {
     use super::super::kernel::{self, KernelOptions};
@@ -1741,5 +2236,324 @@ mod ps_ballot_tests {
             def.contains("icmp ult"),
             "v_cndmask select condition must fold directly to icmp ult (got `{def}`):\n{dis}"
         );
+    }
+}
+
+#[cfg(test)]
+mod uniform_barrier_sync_tests {
+    use super::super::kernel::{self, KernelOptions};
+    use super::super::validate;
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::{self, CsInterface};
+
+    fn split_opts() -> KernelOptions {
+        KernelOptions {
+            wave64: true,
+            split: true,
+            mem_windows: 1,
+            sampler_base: 0,
+        }
+    }
+
+    fn cs(tg_size: bool) -> CsInterface {
+        CsInterface {
+            threads: [128, 1, 1],
+            user_sgprs: 4,
+            tgid: [true, false, false],
+            tg_size,
+            tid_components: 1,
+        }
+    }
+
+    #[test]
+    fn straight_line_barrier_uses_group_sync_and_respects_opt_out() {
+        let code = [
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        let k_on = {
+            let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+            kernel::translate_compute(&code, split_opts(), &cs(false)).expect("uniform barrier")
+        };
+        validate::validate(&k_on.dxil).expect("validate uniform straight-line barrier");
+
+        let k_off = {
+            let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(false);
+            kernel::translate_compute(&code, split_opts(), &cs(false)).expect("opt-out safe barrier")
+        };
+        validate::validate(&k_off.dxil).expect("validate opt-out straight-line barrier");
+
+        if recomp::dxc::location().is_ok() {
+            let dis_on = validate::disassemble(&k_on.dxil).expect("disassemble on");
+            assert!(
+                dis_on.contains("dx.op.barrier(i32 80, i32 9)"),
+                "expected GROUP_SYNC dx.op.barrier(80, 9) in uniform barrier DXIL:\n{dis_on}"
+            );
+            assert!(
+                !dis_on.contains("@ucl_bar") && !dis_on.contains("cmpxchg"),
+                "uniform straight-line barrier must omit @ucl_bar spin loop:\n{dis_on}"
+            );
+
+            let dis_off = validate::disassemble(&k_off.dxil).expect("disassemble off");
+            assert!(
+                dis_off.contains("@ucl_bar") && dis_off.contains("cmpxchg"),
+                "UCL_X64_UNIFORM_BARRIER_SYNC=0 must revert to safe_barrier_sync:\n{dis_off}"
+            );
+        }
+    }
+
+    #[test]
+    fn uniform_sgpr_counted_loop_with_barrier_uses_group_sync() {
+        let body = [
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)], None).unwrap(),
+            encode("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 132)], None).unwrap(),
+        ]
+        .concat();
+        let back = (-((body.len() as i64 + 4) / 4)) as u16 as u64;
+        let code = [
+            encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)], None).unwrap(),
+            body,
+            encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+        let k = kernel::translate_compute(&code, split_opts(), &cs(false)).expect("uniform loop barrier");
+        validate::validate(&k.dxil).expect("validate uniform loop barrier");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k.dxil).expect("disassemble uniform loop");
+            assert!(
+                dis.contains("dx.op.barrier(i32 80, i32 9)"),
+                "uniform SGPR loop with S_BARRIER must emit GROUP_SYNC:\n{dis}"
+            );
+            assert!(
+                !dis.contains("@ucl_bar") && !dis.contains("cmpxchg"),
+                "uniform SGPR loop with S_BARRIER must not emit safe_barrier spin loop:\n{dis}"
+            );
+        }
+    }
+
+    #[test]
+    fn execz_skipping_barrier_fails_closed_to_safe_barrier() {
+        let code = [
+            encode("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)], None).unwrap(),
+            encode("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 106)], None).unwrap(),
+            encode("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+        let k = kernel::translate_compute(&code, split_opts(), &cs(false)).expect("execz fail-closed");
+        validate::validate(&k.dxil).expect("validate execz safe barrier");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k.dxil).expect("disassemble execz");
+            assert!(
+                dis.contains("@ucl_bar") && dis.contains("cmpxchg"),
+                "s_cbranch_execz skipping S_BARRIER must fail closed to safe_barrier_sync:\n{dis}"
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_early_endpgm_fails_closed_to_safe_barrier() {
+        // Branch skips to early `S_ENDPGM` before reaching `S_BARRIER` + main `S_ENDPGM`.
+        let code = [
+            encode("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None).unwrap(),
+            encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 2)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+        let k = kernel::translate_compute(&code, split_opts(), &cs(false)).expect("early endpgm fail-closed");
+        validate::validate(&k.dxil).expect("validate early endpgm safe barrier");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k.dxil).expect("disassemble early endpgm");
+            assert!(
+                dis.contains("@ucl_bar") && dis.contains("cmpxchg"),
+                "conditional early s_endpgm must fail closed to safe_barrier_sync:\n{dis}"
+            );
+        }
+    }
+
+    #[test]
+    fn vgpr_vcc_or_tg_size_dependent_loop_exit_fails_closed_to_safe_barrier() {
+        // (a) `V_CMP_LT_U32` -> `S_CBRANCH_VCCNZ` loop exit around `S_BARRIER`.
+        let vcc_body = [
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 129), ("VSRC1", 1)], None).unwrap(),
+            encode("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256 + 1), ("VSRC1", 0)], None).unwrap(),
+        ]
+        .concat();
+        let vcc_back = (-((vcc_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let vcc_code = [
+            encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)], None).unwrap(),
+            vcc_body,
+            encode("S_CBRANCH_VCCNZ", "ENC_SOPP", &[("SIMM16", vcc_back)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        // (b) `V_READFIRSTLANE_B32` -> `S_CMP` -> `S_CBRANCH_SCC1` loop around `S_BARRIER`.
+        let rfl_body = [
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 129), ("VSRC1", 1)], None).unwrap(),
+            encode("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 1)], None).unwrap(),
+            encode("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 132)], None).unwrap(),
+        ]
+        .concat();
+        let rfl_back = (-((rfl_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let rfl_code = [
+            encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)], None).unwrap(),
+            rfl_body,
+            encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", rfl_back)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        // (c) `cs.tg_size` SGPR (user_sgprs=4 + tgid=1 -> s5, holds `(tid / 64) << 6`) loop around `S_BARRIER`.
+        let tg_body = [
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)], None).unwrap(),
+            encode("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 5)], None).unwrap(),
+        ]
+        .concat();
+        let tg_back = (-((tg_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let tg_code = [
+            encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)], None).unwrap(),
+            tg_body,
+            encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", tg_back)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+        for (label, code, use_tg_size) in [
+            ("vcc_loop", &vcc_code, false),
+            ("readfirstlane_loop", &rfl_code, false),
+            ("tg_size_loop", &tg_code, true),
+        ] {
+            let k = kernel::translate_compute(code, split_opts(), &cs(use_tg_size)).expect(label);
+            validate::validate(&k.dxil).expect(label);
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect(label);
+                assert!(
+                    dis.contains("@ucl_bar") && dis.contains("cmpxchg"),
+                    "{label}: divergent loop around S_BARRIER must fail closed to safe_barrier_sync:\n{dis}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn execz_divergent_branch_with_spin_exchange_before_barrier_fails_closed() {
+        // (a) Divergent `S_CBRANCH_EXECZ` guarding `DS_WRITE_B32` + `DS_READ_B32` (`lds_in_order` ->
+        //     `spin_exchange` / `xdead_exit`) before a trailing `S_BARRIER`.
+        let ds_write = encode("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None).unwrap();
+        let ds_read = encode("DS_READ_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1)], None).unwrap();
+        let skip_ds_words = ((ds_write.len() + ds_read.len()) / 4) as u64;
+        let ds_code = [
+            encode("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None).unwrap(),
+            encode("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)], None).unwrap(),
+            encode("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)], None).unwrap(),
+            encode("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", skip_ds_words)], None).unwrap(),
+            ds_write,
+            ds_read,
+            encode("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        // (b) Divergent `S_CBRANCH_EXECZ` guarding `V_READFIRSTLANE_B32` (`read_lane_uniform` ->
+        //     `spin_exchange` / `xdead_exit`) before `S_BARRIER`.
+        let rfl = encode("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)], None).unwrap();
+        let skip_rfl_words = (rfl.len() / 4) as u64;
+        let rfl_code = [
+            encode("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)], None).unwrap(),
+            encode("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)], None).unwrap(),
+            encode("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", skip_rfl_words)], None).unwrap(),
+            rfl,
+            encode("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        for (label, code, uses_lds) in [
+            ("ds_in_execz", &ds_code, true),
+            ("readfirstlane_in_execz", &rfl_code, false),
+        ] {
+            let k_on = {
+                let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+                kernel::translate_compute(code, split_opts(), &cs(false)).expect(label)
+            };
+            validate::validate(&k_on.dxil).expect(label);
+            let k_off = {
+                let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(false);
+                kernel::translate_compute(code, split_opts(), &cs(false)).expect(label)
+            };
+            assert_eq!(
+                k_on.dxil, k_off.dxil,
+                "{label}: Partner::Spin exchange inside divergent region before S_BARRIER must fail closed to identical safe_barrier_sync DXIL"
+            );
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k_on.dxil).expect(label);
+                assert!(
+                    dis.contains("cmpxchg"),
+                    "{label}: expected safe_barrier_sync cmpxchg in DXIL:\n{dis}"
+                );
+                if uses_lds {
+                    assert!(
+                        dis.contains("i32 8189"),
+                        "{label}: expected @ucl_lds safe_barrier slot 8189 in DXIL:\n{dis}"
+                    );
+                } else {
+                    assert!(
+                        dis.contains("@ucl_bar"),
+                        "{label}: expected @ucl_bar safe_barrier storage in DXIL:\n{dis}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vop3_sdst_carry_taints_scalar_branch_and_fails_closed() {
+        // `V_ADD_CO_U32` decodes under `VOP3_SDST_ENC`: its carry pair `s[4:5]` must be tainted
+        // so `S_AND_B32 s4` -> `S_CBRANCH_SCC0 skip` around `S_BARRIER` fails closed.
+        let code = [
+            encode(
+                "V_ADD_CO_U32",
+                "VOP3_SDST_ENC",
+                &[("VDST", 2), ("SDST", 4), ("SRC0", 256), ("SRC1", 257)],
+                None,
+            )
+            .unwrap(),
+            encode("S_AND_B32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 4), ("SSRC1", 129)], None).unwrap(),
+            encode("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+        let k = kernel::translate_compute(&code, split_opts(), &cs(false)).expect("vop3_sdst translate");
+        validate::validate(&k.dxil).expect("vop3_sdst validate");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k.dxil).expect("vop3_sdst disasm");
+            assert!(
+                dis.contains("@ucl_bar") && dis.contains("cmpxchg"),
+                "VOP3_SDST_ENC carry taints SCC branch around S_BARRIER -> must fail closed:\n{dis}"
+            );
+        }
     }
 }

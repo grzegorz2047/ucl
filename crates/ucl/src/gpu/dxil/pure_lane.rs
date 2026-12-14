@@ -118,11 +118,11 @@ pub(super) fn is_eligible(cfg: &Cfg, cs: &CsInterface) -> bool {
     true
 }
 
-fn field(d: &Decoded, name: &str) -> Option<u64> {
+pub(super) fn field(d: &Decoded, name: &str) -> Option<u64> {
     rdna2::field_value(d.enc, &d.words, name)
 }
 
-fn is_coherent_mem(d: &Decoded) -> bool {
+pub(super) fn is_coherent_mem(d: &Decoded) -> bool {
     field(d, "GLC") == Some(1) || field(d, "DLC") == Some(1)
 }
 
@@ -263,7 +263,7 @@ fn has_store_waitcnt_load_path(cfg: &Cfg) -> bool {
     false
 }
 
-fn block_succs(term: &Term) -> impl Iterator<Item = usize> {
+pub(super) fn block_succs(term: &Term) -> impl Iterator<Item = usize> {
     let pair = match *term {
         Term::Jump(t) => [Some(t), None],
         Term::Cond(_, t, f) => [Some(t), Some(f)],
@@ -336,7 +336,7 @@ fn dst64_mask(sdst: u64) -> Option<u128> {
     }
 }
 
-fn is_valu_mask_producer(d: &Decoded) -> bool {
+pub(super) fn is_valu_mask_producer(d: &Decoded) -> bool {
     let n = d.inst.name;
     n.starts_with("V_CMP")
         || n.starts_with("V_CLASS")
@@ -372,7 +372,7 @@ fn per_lane_mask_read_bits(d: &Decoded) -> u128 {
     }
 }
 
-fn scc_reads_writes(d: &Decoded) -> (bool, bool) {
+pub(super) fn scc_reads_writes(d: &Decoded) -> (bool, bool) {
     let mut r = false;
     let mut w = false;
     let n = d.inst.name;
@@ -402,7 +402,7 @@ fn scc_reads_writes(d: &Decoded) -> (bool, bool) {
 }
 
 /// Conservative `(reads, uncond_writes)` over `0..=127` including `SCC` (bit 125).
-fn inst_sgpr_scc_rw(d: &Decoded) -> (u128, u128) {
+pub(super) fn inst_sgpr_scc_rw(d: &Decoded) -> (u128, u128) {
     let (mut r, mut w) = x64_masks::uses(d);
     // `x64_masks::uses` uses bit 125 for NULL (never written); remap bit 125 exclusively to SCC.
     r &= !SCC;
@@ -747,10 +747,20 @@ fn step_mask_taint(d: &Decoded, mut taint: u128, mut scc_exec: bool) -> Option<(
     Some((taint | EXEC, scc_exec))
 }
 
-fn valu_mask_dst(d: &Decoded) -> Option<u128> {
+pub(super) fn valu_mask_dst(d: &Decoded) -> Option<u128> {
     let mut dst = 0u128;
     if d.inst.name.starts_with("V_CMPX") {
         dst |= EXEC;
+    }
+    if d.variant == Variant::Sdwa && d.enc.name == "ENC_VOPC" && !d.inst.name.starts_with("V_CMPX") {
+        let e = crate::gpu::recomp::emit::ext_encoding(d)?;
+        if rdna2::field_value(e, &d.words, "SD") == Some(1) {
+            let sd = rdna2::field_value(e, &d.words, "SDST").unwrap_or(106);
+            if sd != 125 {
+                dst |= dst64_mask(sd)?;
+            }
+            return Some(dst);
+        }
     }
     if let Some(sdst) = field(d, "SDST") {
         dst |= dst64_mask(sdst)?;
@@ -817,7 +827,7 @@ fn compute_non_exec_liveness(cfg: &Cfg) -> Vec<u128> {
 /// Backward reachability from all `Term::End` blocks in `cfg.rpo`: true iff block `b`
 /// has a directed path to program exit (false for blocks trapped in non-exiting cycles
 /// or unreachable blocks).
-fn compute_can_reach_exit(cfg: &Cfg) -> Vec<bool> {
+pub(super) fn compute_can_reach_exit(cfg: &Cfg) -> Vec<bool> {
     let nb = cfg.blocks.len();
     let mut rev = vec![Vec::new(); nb];
     let mut can_reach = vec![false; nb];
@@ -846,7 +856,7 @@ fn compute_can_reach_exit(cfg: &Cfg) -> Vec<bool> {
 
 /// Iterative immediate post-dominator (`None` means virtual EXIT node, unreachable, or a
 /// block with no path to `Term::End` / a successor trapped in a non-exiting cycle).
-fn compute_postdominators(cfg: &Cfg) -> Vec<Option<usize>> {
+pub(super) fn compute_postdominators(cfg: &Cfg) -> Vec<Option<usize>> {
     let nb = cfg.blocks.len();
     let exit_node = nb;
     let can_reach_exit = compute_can_reach_exit(cfg);
@@ -914,7 +924,7 @@ fn compute_postdominators(cfg: &Cfg) -> Vec<Option<usize>> {
     ipdom
 }
 
-fn reach_stopping_at(cfg: &Cfg, start: usize, stop1: Option<usize>, stop2: Option<usize>) -> Vec<bool> {
+pub(super) fn reach_stopping_at(cfg: &Cfg, start: usize, stop1: Option<usize>, stop2: Option<usize>) -> Vec<bool> {
     let nb = cfg.blocks.len();
     let mut seen = vec![false; nb];
     if Some(start) == stop1 || Some(start) == stop2 {

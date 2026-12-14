@@ -722,7 +722,7 @@ fn gpu_per_access_coherent_keeps_plain_loads_cached_and_matches_whole_program() 
             let dis = crate::gpu::dxil::validate::disassemble(&k.dxil).unwrap();
             let (plain, coh) = heap_raw_counts(&dis);
             assert!(plain >= 2, "per-access direct DXIL must keep plain loads on non-coherent heap UAVs (got plain={plain}, coh={coh}):\n{dis}");
-            assert_eq!(coh, 1, "per-access direct DXIL must keep only the GLC store on a coherent heap UAV (got plain={plain}, coh={coh}):\n{dis}");
+            assert!((1..=2).contains(&coh), "per-access direct DXIL must keep only the GLC store on coherent heap UAV handle(s) (1 direct or 2 wave-hoisted; got plain={plain}, coh={coh}):\n{dis}");
         }
 
         // Cache-invalidation shader must stay whole-program coherent even with UCL_PER_ACCESS_COHERENT=1.
@@ -885,7 +885,7 @@ fn gpu_per_access_coherent_same_address_raw_across_plain_and_glc_views() {
             let dis = crate::gpu::dxil::validate::disassemble(&k32.dxil).unwrap();
             let (plain, coh) = heap_raw_counts(&dis);
             assert!(plain >= 5, "raw direct DXIL must keep plain loads/stores non-coherent (plain={plain}, coh={coh})");
-            assert_eq!(coh, 3, "raw direct DXIL must keep exactly the 3 GLC stores coherent (plain={plain}, coh={coh})");
+            assert!((3..=6).contains(&coh), "raw direct DXIL must keep only the 3 GLC stores on coherent heap UAV handle(s) (1-2 per store with wave-hoist; plain={plain}, coh={coh})");
         }
 
         let t32 = translate(&raw_prog, &opt32).unwrap();
@@ -1058,7 +1058,7 @@ fn gpu_native_16bit_raw_store_handles_even_odd_and_8bit() {
             let dis_off = crate::gpu::dxil::validate::disassemble(&k_off.dxil).unwrap();
             assert!(
                 !dis_off.contains("dx.op.rawBufferStore.i16"),
-                "default (off) must not emit rawBufferStore.i16"
+                "opt-out (off) must not emit rawBufferStore.i16"
             );
             let (_, coh_off) = heap_raw_counts(&dis_off);
             assert_eq!(coh_off, 1, "non-GLC st_part RMWs must use plain handle even when native 16-bit is off (coh={coh_off})");

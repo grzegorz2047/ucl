@@ -109,13 +109,31 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
     let o = |wave64, split| KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
     let cs = |threads| CsInterface { threads, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
     // 16 x 16 threads: 8 hardware waves in the split form, 4 native 64-lane ones, 8 of a
-    // 32-lane program; and the two 32-lane halves of one console wave
-    for (wave64, split, threads) in [(true, true, [16, 16, 1]), (true, false, [16, 16, 1]), (false, false, [16, 16, 1]), (true, true, [64, 1, 1])] {
+    // 32-lane program; and the two 32-lane halves of one console wave.
+    // Non-split multi-wave compute always uses `safe_barrier_sync`; split compute skips it
+    // only when `UCL_X64_UNIFORM_BARRIER_SYNC=1` proves all barriers workgroup-uniform.
+    for (wave64, split, threads) in [(true, false, [16, 16, 1]), (false, false, [16, 16, 1])] {
         let k = kernel::translate_compute(&code, o(wave64, split), &cs(threads))
             .unwrap_or_else(|e| panic!("failed to translate wave64 {wave64}, split {split}, {threads:?}: {e}"));
         let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
         assert!(dis.contains("@ucl_bar = external addrspace(3) global [2 x i32]"), "expected safe barrier storage: {dis}");
         assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg: {dis}");
+    }
+    for threads in [[16, 16, 1], [64, 1, 1]] {
+        let _off = crate::gpu::recomp::emit::set_x64_uniform_barrier_sync_for_test(false);
+        let k = kernel::translate_compute(&code, o(true, true), &cs(threads))
+            .unwrap_or_else(|e| panic!("failed to translate split safe_barrier {threads:?}: {e}"));
+        let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+        assert!(dis.contains("@ucl_bar = external addrspace(3) global [2 x i32]"), "expected safe barrier storage: {dis}");
+        assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg: {dis}");
+    }
+    for threads in [[16, 16, 1], [64, 1, 1]] {
+        let _on = crate::gpu::recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+        let k = kernel::translate_compute(&code, o(true, true), &cs(threads))
+            .unwrap_or_else(|e| panic!("failed to translate split uniform barrier {threads:?}: {e}"));
+        let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+        assert!(dis.contains("dx.op.barrier(i32 80, i32 9)"), "expected uniform GROUP_SYNC barrier: {dis}");
+        assert!(!dis.contains("@ucl_bar"), "uniform barrier split compute must omit @ucl_bar: {dis}");
     }
     // one hardware wave has nobody to wait for: no safe-barrier counters needed
     let one64 = kernel::translate_compute(&code, o(true, false), &cs([64, 1, 1])).expect("one 64-lane wave");

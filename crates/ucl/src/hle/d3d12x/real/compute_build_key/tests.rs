@@ -15,12 +15,14 @@ fn policy() -> ComputePolicyKey {
         x64_lds_mask_demand: false,
         x64_global_waitcnt_order: false,
         x64_pure_lane_w32: false,
+        x64_uniform_barrier_sync: false,
         wave64_spin: true,
         safe_barrier: true,
         per_access_coherent: false,
         coherent_images: false,
         native_16bit_store: false,
         uniform_mem_handles: false,
+        wave_uniform_handles: false,
         direct_compact: None,
         direct_compact_nest: None,
         direct_piece_limit: 0,
@@ -65,12 +67,14 @@ fn every_compute_build_input_splits_the_key() {
     mutate_policy(|p| p.x64_lds_mask_demand = true);
     mutate_policy(|p| p.x64_global_waitcnt_order = true);
     mutate_policy(|p| p.x64_pure_lane_w32 = true);
+    mutate_policy(|p| p.x64_uniform_barrier_sync = true);
     mutate_policy(|p| p.wave64_spin = false);
     mutate_policy(|p| p.safe_barrier = false);
     mutate_policy(|p| p.per_access_coherent = true);
     mutate_policy(|p| p.coherent_images = true);
     mutate_policy(|p| p.native_16bit_store = true);
     mutate_policy(|p| p.uniform_mem_handles = true);
+    mutate_policy(|p| p.wave_uniform_handles = true);
     mutate_policy(|p| p.direct_compact = Some(true));
     mutate_policy(|p| p.direct_compact_nest = Some("outer".into()));
     mutate_policy(|p| p.direct_piece_limit = 1);

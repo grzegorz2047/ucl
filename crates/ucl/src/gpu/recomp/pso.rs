@@ -43,9 +43,11 @@ pub(crate) struct ComputePolicyKey {
     pub coherent_images: bool,
     pub native_16bit_store: bool,
     pub uniform_mem_handles: bool,
+    pub wave_uniform_handles: bool,
     pub x64_lds_mask_demand: bool,
     pub x64_global_waitcnt_order: bool,
     pub x64_pure_lane_w32: bool,
+    pub x64_uniform_barrier_sync: bool,
     pub direct_compact: Option<bool>,
     pub direct_compact_nest: Option<String>,
     pub direct_piece_limit: usize,
@@ -63,6 +65,12 @@ pub(crate) fn compute_policy_key_for_shader(shader: &[u8]) -> ComputePolicyKey {
     }
     if k.x64_pure_lane_w32 && !compute_blob_uses_pure_lane_split(shader) {
         k.x64_pure_lane_w32 = false;
+    }
+    if k.wave_uniform_handles && !k.uniform_mem_handles {
+        k.wave_uniform_handles = false;
+    }
+    if k.x64_uniform_barrier_sync && !compute_blob_has_s_barrier(shader) {
+        k.x64_uniform_barrier_sync = false;
     }
     if k.coherent_images
         && crate::gpu::recomp::emit::coherent_images_mode()
@@ -159,6 +167,29 @@ pub(crate) fn compute_blob_uses_pure_lane_split(blob: &[u8]) -> bool {
     crate::gpu::dxil::code_is_pure_lane_split_eligible(code, &cs)
 }
 
+pub(crate) fn compute_blob_has_s_barrier(blob: &[u8]) -> bool {
+    if let Some(f) = fspx(blob) {
+        return crate::gpu::dxil::code_has_s_barrier(f.code);
+    }
+    let Some(sh) = xbox::parse(blob) else {
+        return false;
+    };
+    let Some(f) = sh
+        .fssm
+        .iter()
+        .find(|f| f.stages.first().is_some_and(|s| s.hw == 6))
+    else {
+        return false;
+    };
+    let Some(p) = f.programs.first() else {
+        return false;
+    };
+    let Some(code) = f.data.get(p.offset..p.offset + p.len) else {
+        return false;
+    };
+    crate::gpu::dxil::code_has_s_barrier(code)
+}
+
 pub(crate) fn compute_policy_key() -> ComputePolicyKey {
     let direct = crate::gpu::dxil::kernel::enabled();
     let disabled = std::env::var("UCL_DXIL_NO_OPT").unwrap_or_default();
@@ -177,9 +208,12 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
             != crate::gpu::recomp::emit::CoherentImagesMode::Off,
         native_16bit_store: crate::gpu::recomp::emit::native_16bit_store_wanted(),
         uniform_mem_handles: crate::gpu::recomp::emit::uniform_mem_handles_wanted(),
+        wave_uniform_handles: crate::gpu::recomp::emit::uniform_mem_handles_wanted()
+            && crate::gpu::recomp::emit::wave_uniform_handles_wanted(),
         x64_lds_mask_demand: crate::gpu::recomp::emit::x64_lds_mask_demand_wanted(),
         x64_global_waitcnt_order: crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted(),
         x64_pure_lane_w32: crate::gpu::recomp::emit::x64_pure_lane_w32_wanted(),
+        x64_uniform_barrier_sync: crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
         direct_compact_nest: crate::gpu::dxil::kernel::compact_nest_tag(),
@@ -1080,6 +1114,44 @@ mod translated {
         }
     }
 
+    pub(super) fn salt_wave_uniform_handles(
+        ident: u64,
+        stage: Stage,
+        direct_backend: bool,
+        uniform_mem_handles: bool,
+        wave_uniform_handles: bool,
+    ) -> u64 {
+        if ident != 0
+            && matches!(stage, Stage::Compute | Stage::Mesh)
+            && direct_backend
+            && uniform_mem_handles
+            && wave_uniform_handles
+        {
+            identity_for(&ident.to_string(), "ucl-wave-uniform-handles-1")
+        } else {
+            ident
+        }
+    }
+
+    pub(super) fn salt_x64_uniform_barrier_sync(
+        ident: u64,
+        stage: Stage,
+        direct_backend: bool,
+        x64_uniform_barrier_sync: bool,
+        shader_has_s_barrier: bool,
+    ) -> u64 {
+        if ident != 0
+            && stage == Stage::Compute
+            && direct_backend
+            && x64_uniform_barrier_sync
+            && shader_has_s_barrier
+        {
+            identity_for(&ident.to_string(), "ucl-x64-uniform-barrier-sync-1")
+        } else {
+            ident
+        }
+    }
+
     /// Per-shader cache identity: keeps the base `ident` (preserving warm translated DXIL and
     /// driver PSO caches) unless a selective opt-in translator switch affects this shader.
     pub(super) fn effective_identity(ident: u64, blob: &[u8], stage: Stage) -> u64 {
@@ -1112,8 +1184,15 @@ mod translated {
                 crate::gpu::dxil::stage_blob_uses_native_16bit_store(blob, hw)
             });
         let uniform = crate::gpu::recomp::emit::uniform_mem_handles_wanted();
+        let wave_uniform = crate::gpu::recomp::emit::wave_uniform_handles_wanted();
         let lds_mask = crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
         let global_waitcnt = crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted();
+        let uniform_barrier_sync = crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted();
+        let has_s_barrier = ident != 0
+            && stage == Stage::Compute
+            && direct
+            && uniform_barrier_sync
+            && super::compute_blob_has_s_barrier(blob);
         let pure_lane = ident != 0
             && stage == Stage::Compute
             && direct
@@ -1135,7 +1214,9 @@ mod translated {
             pure_lane,
             coherent_sync,
         );
-        salt_x64_global_waitcnt_order(out, stage, direct, global_waitcnt)
+        let out = salt_x64_global_waitcnt_order(out, stage, direct, global_waitcnt);
+        let out = salt_wave_uniform_handles(out, stage, direct, uniform, wave_uniform);
+        salt_x64_uniform_barrier_sync(out, stage, direct, uniform_barrier_sync, has_s_barrier)
     }
 
     pub(super) fn cached_rerouted_for(

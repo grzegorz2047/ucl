@@ -1538,3 +1538,104 @@ fn rerouted_compute_under_hlsl_backend_salts_direct_switches() {
     assert_ne!(rerouted_off, rerouted_n16, "rerouted direct compute must salt UCL_NATIVE_16BIT_STORE");
     assert_ne!(rerouted_uni, rerouted_n16, "distinct direct switches must yield distinct rerouted identities");
 }
+
+#[test]
+fn wave_uniform_handles_and_uniform_barrier_sync_salt_relevant_identities() {
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::emit;
+    let base_id = translated::identity_from_source("test-wave-hoist-and-uniform-bar");
+    let no_bar_blob = synthetic_fspx_blob(&encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let bar_code = [
+        encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+        encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+    ]
+    .concat();
+    let bar_blob = synthetic_fspx_blob(&bar_code);
+
+    assert!(!compute_blob_has_s_barrier(&no_bar_blob));
+    assert!(compute_blob_has_s_barrier(&bar_blob));
+
+    let _n16 = emit::set_native_16bit_store_for_test(false);
+    let _lds = emit::set_x64_lds_mask_demand_for_test(false);
+    let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
+    let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+    let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
+
+    // Wave handle hoisting salts direct Compute/Mesh only when BOTH uniform_mem_handles and
+    // wave_uniform_handles are active, and populates ComputePolicyKey accordingly.
+    let (id_wh_on, id_wh_off, pk_wh_on, pk_wh_off) = {
+        let _uni = emit::set_uniform_mem_handles_for_test(true);
+        let (on, pk_on) = {
+            let _wh = emit::set_wave_uniform_handles_for_test(true);
+            (
+                translated::effective_identity_for(base_id, &no_bar_blob, Stage::Compute, true),
+                compute_policy_key_for_shader(&no_bar_blob),
+            )
+        };
+        let (off, pk_off) = {
+            let _wh = emit::set_wave_uniform_handles_for_test(false);
+            (
+                translated::effective_identity_for(base_id, &no_bar_blob, Stage::Compute, true),
+                compute_policy_key_for_shader(&no_bar_blob),
+            )
+        };
+        (on, off, pk_on, pk_off)
+    };
+    assert_ne!(id_wh_on, id_wh_off);
+    assert!(pk_wh_on.wave_uniform_handles);
+    assert!(!pk_wh_off.wave_uniform_handles);
+    assert_ne!(pk_wh_on, pk_wh_off);
+    {
+        let _uni = emit::set_uniform_mem_handles_for_test(false);
+        let _wh = emit::set_wave_uniform_handles_for_test(true);
+        assert!(!compute_policy_key_for_shader(&no_bar_blob).wave_uniform_handles);
+    }
+    assert_eq!(
+        translated::salt_wave_uniform_handles(base_id, Stage::Compute, true, false, true),
+        base_id
+    );
+    assert_eq!(
+        translated::salt_wave_uniform_handles(base_id, Stage::Pixel, true, true, true),
+        base_id
+    );
+    assert_eq!(
+        translated::salt_wave_uniform_handles(0, Stage::Compute, true, true, true),
+        0
+    );
+
+    // Uniform barrier sync salts direct Compute and sets ComputePolicyKey only when S_BARRIER is
+    // present and enabled.
+    let _uni = emit::set_uniform_mem_handles_for_test(false);
+    let (id_bar_on, pk_bar_on) = {
+        let _ubs = emit::set_x64_uniform_barrier_sync_for_test(true);
+        (
+            translated::effective_identity_for(base_id, &bar_blob, Stage::Compute, true),
+            compute_policy_key_for_shader(&bar_blob),
+        )
+    };
+    let (id_bar_off, pk_bar_off) = {
+        let _ubs = emit::set_x64_uniform_barrier_sync_for_test(false);
+        (
+            translated::effective_identity_for(base_id, &bar_blob, Stage::Compute, true),
+            compute_policy_key_for_shader(&bar_blob),
+        )
+    };
+    let (id_nobar_on, pk_nobar_on) = {
+        let _ubs = emit::set_x64_uniform_barrier_sync_for_test(true);
+        (
+            translated::effective_identity_for(base_id, &no_bar_blob, Stage::Compute, true),
+            compute_policy_key_for_shader(&no_bar_blob),
+        )
+    };
+    assert_ne!(id_bar_on, id_bar_off);
+    assert_eq!(id_bar_off, base_id);
+    assert_eq!(id_nobar_on, base_id);
+    assert!(pk_bar_on.x64_uniform_barrier_sync);
+    assert!(!pk_bar_off.x64_uniform_barrier_sync);
+    assert!(!pk_nobar_on.x64_uniform_barrier_sync);
+    assert_ne!(pk_bar_on, pk_bar_off);
+    assert_eq!(
+        translated::salt_x64_uniform_barrier_sync(base_id, Stage::Mesh, true, true, true),
+        base_id
+    );
+}

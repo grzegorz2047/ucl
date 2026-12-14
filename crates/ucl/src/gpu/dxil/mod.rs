@@ -19,6 +19,7 @@ pub mod coverage;
 pub mod graphics;
 pub mod kernel;
 mod lanes;
+pub(crate) use lanes::code_has_s_barrier;
 mod mask_exchange;
 pub mod lower;
 mod lower_geom;

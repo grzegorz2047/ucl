@@ -10,7 +10,7 @@
 //! Variables: SGPR code `c` (0..=127; slot 125 = SCC, as in the kernel ABI),
 //! VGPR `v` = 128 + v, the loop budget = [`VAR_BUDGET`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::module::{BinOp, Block, CastOp, Pred, Value};
 use super::ops::{BitCount, Binary, FClass, FUnary, Tertiary};
@@ -341,6 +341,13 @@ pub struct Lw {
     /// wave-uniform heap memory-window and image/sampler handles as uniform (`nonuniform = false`),
     /// and share one block-local handle across `st_part`'s AND+OR pair.
     pub uniform_mem_handles: bool,
+    /// `UCL_WAVE_UNIFORM_HANDLES=1`: when `uniform_mem_handles` is active and a heap
+    /// memory handle's window index is not statically uniform, emit `WaveActiveAllEqual` and
+    /// hoist `WaveReadLaneFirst` onto a uniform-handle fast path alongside the non-uniform fallback.
+    pub wave_uniform_handles: bool,
+    /// Wave-uniform SMEM values recorded while `sgprs_uniform()` held, used by
+    /// `lower_window::is_uniform_val` to detect purely SGPR-derived MUBUF/FLAT window addresses.
+    pub uniform_smem_vals: HashSet<Value>,
     /// Shader may hold wave-divergent SGPR values (`V_READFIRSTLANE_B32`/`V_READLANE_B32`
     /// on any stage, or Pixel shader with non-empty `ps_masks`).
     pub gfx_sgpr_divergent: bool,
@@ -513,6 +520,16 @@ impl Lw {
     /// `UCL_UNIFORM_MEM_HANDLES=1` is active and `sgprs_uniform()` holds, handles are uniform.
     pub(super) fn image_handle_nonuniform(&self) -> bool {
         !self.uniform_mem_handles || !self.sgprs_uniform()
+    }
+
+    /// True when dynamic `WaveActiveAllEqual` + `WaveReadLaneFirst` memory-handle hoisting is
+    /// enabled and safe for the current shader stage and execution mode (`uniform_mem_handles`,
+    /// `wave_uniform_handles`, `sgprs_uniform()`, and non-graphics SM 6.6 stage).
+    pub(super) fn can_wave_hoist_mem_handle(&self) -> bool {
+        self.uniform_mem_handles
+            && self.wave_uniform_handles
+            && self.sgprs_uniform()
+            && self.gfx.is_none()
     }
 
     // ------------------------------------------------------------ SSA access
@@ -1224,6 +1241,7 @@ impl Lw {
         let name = d.inst.name.to_ascii_lowercase();
         self.pc = d.pc;
         self.dpp_enable = None;
+        self.cur_win_uniform = false;
         self.cur_mem_coherent = !self.per_access_coherent
             || crate::gpu::recomp::inst_is_coherent_mem(d).is_some();
         if let Some(seeds) = self.waterfall_seeds.get(&d.pc).cloned() {

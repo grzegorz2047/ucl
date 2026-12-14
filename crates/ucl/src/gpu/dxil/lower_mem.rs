@@ -252,6 +252,70 @@ pub struct FmtComp1 {
 }
 
 impl Lw {
+    /// Hoists a descriptor-heap buffer handle across active wave lanes when `nonuniform` is true,
+    /// `allow_hoist` is true, and `can_wave_hoist_mem_handle()` holds: branches on
+    /// `WaveActiveAllEqual(i)` into a uniform fast path (`WaveReadLaneFirst(i)`, `nonuniform=false`)
+    /// and a non-uniform fallback (`nonuniform=true`), invoking `f` inside each branch so
+    /// `%dx.types.Handle` never crosses a `phi` node.
+    fn with_heap_uav_maybe_hoist(
+        &mut self,
+        i: Value,
+        coherent: bool,
+        nonuniform: bool,
+        allow_hoist: bool,
+        out_tys: &[super::module::Ty],
+        f: &mut dyn FnMut(&mut Lw, RawUav) -> Vec<Value>,
+    ) -> Vec<Value> {
+        if !nonuniform || !allow_hoist || !self.can_wave_hoist_mem_handle() {
+            let m = self.s.heap_raw_buffer_uav_with_uniform(i, coherent, nonuniform);
+            let vals = f(self, m);
+            debug_assert_eq!(vals.len(), out_tys.len());
+            return vals;
+        }
+        let eq = self.s.wave_all_equal(i);
+        let from = self.cur();
+        let fast = self.block(None);
+        let slow = self.block(None);
+        let join = self.block(None);
+        self.cond_br(eq, fast, slow);
+        self.seal(fast);
+        self.seal(slow);
+
+        self.s.m.set_block(fast);
+        #[cfg(debug_assertions)]
+        self.ssa.begin_log();
+        let ui = self.s.wave_read_lane_first(i);
+        let m_fast = self.s.heap_raw_buffer_uav_with_uniform(ui, coherent, false);
+        let fast_vals = f(self, m_fast);
+        #[cfg(debug_assertions)]
+        debug_assert!(self.ssa.end_log().is_empty(), "with_mem closure wrote SSA var");
+        debug_assert_eq!(fast_vals.len(), out_tys.len());
+        let fast_end = self.cur();
+        self.s.m.br(join);
+
+        self.s.m.set_block(slow);
+        #[cfg(debug_assertions)]
+        self.ssa.begin_log();
+        let m_slow = self.s.heap_raw_buffer_uav_with_uniform(i, coherent, true);
+        let slow_vals = f(self, m_slow);
+        #[cfg(debug_assertions)]
+        debug_assert!(self.ssa.end_log().is_empty(), "with_mem closure wrote SSA var");
+        debug_assert_eq!(slow_vals.len(), out_tys.len());
+        let slow_end = self.cur();
+        self.s.m.br(join);
+
+        self.ssa.seal_region_join(join, from, from, Vec::new());
+        self.s.m.set_block(join);
+        let mut out = Vec::with_capacity(out_tys.len());
+        for (j, &ty) in out_tys.iter().enumerate() {
+            let phi = self.s.m.phi(ty);
+            self.s.m.add_incoming(phi, fast_vals[j], fast_end);
+            self.s.m.add_incoming(phi, slow_vals[j], slow_end);
+            out.push(phi);
+        }
+        out
+    }
+
     /// Runs `f` on the active memory window (`mem`, `mem1`.. at u2.., or descriptor heap
     /// when `self.heap_mem` is set via `UCL_HEAP_WINDOWS`), returning `out_tys.len()` values
     /// merged across the window arms via a single `switch` (or single guarded heap lookup)
@@ -259,7 +323,17 @@ impl Lw {
     /// jump to `join` (reads 0, stores and atomics dropped), matching `#1693` semantics.
     pub(crate) fn with_mem_many_tys(
         &mut self,
+        guard: Option<Value>,
+        out_tys: &[super::module::Ty],
+        f: &mut dyn FnMut(&mut Lw, RawUav) -> Vec<Value>,
+    ) -> Vec<Value> {
+        self.with_mem_many_tys_opt(guard, true, out_tys, f)
+    }
+
+    fn with_mem_many_tys_opt(
+        &mut self,
         mut guard: Option<Value>,
+        allow_wave_hoist: bool,
         out_tys: &[super::module::Ty],
         f: &mut dyn FnMut(&mut Lw, RawUav) -> Vec<Value>,
     ) -> Vec<Value> {
@@ -286,10 +360,7 @@ impl Lw {
             let nonuniform = !(self.uniform_mem_handles && (self.cur_win_uniform || self.s.m.const_u64(w).is_some()));
             if self.s.m.const_u64(cond) == Some(1) {
                 let i = self.addc(w, crate::gpu::recomp::MEM_HEAP_BASE);
-                let m = self.s.heap_raw_buffer_uav_with_uniform(i, coherent, nonuniform);
-                let vals = f(self, m);
-                debug_assert_eq!(vals.len(), out_tys.len());
-                return vals;
+                return self.with_heap_uav_maybe_hoist(i, coherent, nonuniform, allow_wave_hoist, out_tys, f);
             }
             let from = self.cur();
             let then = self.block(None);
@@ -300,8 +371,7 @@ impl Lw {
             #[cfg(debug_assertions)]
             self.ssa.begin_log();
             let i = self.addc(w, crate::gpu::recomp::MEM_HEAP_BASE);
-            let m = self.s.heap_raw_buffer_uav_with_uniform(i, coherent, nonuniform);
-            let vals = f(self, m);
+            let vals = self.with_heap_uav_maybe_hoist(i, coherent, nonuniform, allow_wave_hoist, out_tys, f);
             #[cfg(debug_assertions)]
             debug_assert!(self.ssa.end_log().is_empty(), "with_mem closure wrote SSA var");
             debug_assert_eq!(vals.len(), out_tys.len());
@@ -530,11 +600,14 @@ impl Lw {
                 self.s.m.flat_reads.push(super::module::FlatRead { hi, test, slot, valid1, slot1 });
             }
             let nonuniform = !(self.uniform_mem_handles && (self.cur_win_uniform || self.s.m.const_u64(safe).is_some()));
-            let m = self.s.heap_raw_buffer_uav_with_uniform(i, coherent, nonuniform);
             // Pass `Some(ok)` so speculative flat loads clamp their byte offset to 0 on `!ok`
             // lanes instead of issuing unclamped/OOB reads into `mem[0]`.
             let flat_ok = (self.s.m.const_u64(ok) != Some(1)).then_some(ok);
-            let vals = f(self, m, flat_ok);
+            let i32 = self.s.m.i32();
+            let tys = vec![i32; n];
+            let vals = self.with_heap_uav_maybe_hoist(i, coherent, nonuniform, true, &tys, &mut |lw, m| {
+                f(lw, m, flat_ok)
+            });
             debug_assert_eq!(vals.len(), n);
             return vals.into_iter().map(|v| self.sel(ok, v, z)).collect();
         }
@@ -546,6 +619,15 @@ impl Lw {
     pub(crate) fn with_mem_void(
         &mut self,
         guard: Option<Value>,
+        f: &mut dyn FnMut(&mut Lw, RawUav),
+    ) {
+        self.with_mem_void_opt(guard, true, f);
+    }
+
+    fn with_mem_void_opt(
+        &mut self,
+        guard: Option<Value>,
+        allow_wave_hoist: bool,
         f: &mut dyn FnMut(&mut Lw, RawUav),
     ) {
         if let (Some(coherent), true) = (self.heap_mem_coherent(), self.heap_flat) {
@@ -560,13 +642,22 @@ impl Lw {
                 let i = lw.addc(w, crate::gpu::recomp::MEM_HEAP_BASE);
                 let nonuniform = !(lw.uniform_mem_handles
                     && (lw.cur_win_uniform || lw.s.m.const_u64(w).is_some()));
-                let m = lw.s.heap_raw_buffer_uav_with_uniform(i, coherent, nonuniform);
-                f(lw, m);
+                let _ = lw.with_heap_uav_maybe_hoist(
+                    i,
+                    coherent,
+                    nonuniform,
+                    allow_wave_hoist,
+                    &[],
+                    &mut |lw, m| {
+                        f(lw, m);
+                        Vec::new()
+                    },
+                );
                 Ok(())
             });
             return;
         }
-        let _ = self.with_mem_many_tys(guard, &[], &mut |lw, m| {
+        let _ = self.with_mem_many_tys_opt(guard, allow_wave_hoist, &[], &mut |lw, m| {
             f(lw, m);
             Vec::new()
         });
@@ -883,7 +974,7 @@ impl Lw {
             };
         if hoist {
             let mut res = Ok(());
-            self.with_mem_void(None, &mut |lw, m| {
+            self.with_mem_void_opt(None, false, &mut |lw, m| {
                 res = lw.st_bytes_rmw_body(Some(m), a, r, n);
             });
             res
@@ -1630,6 +1721,9 @@ impl Lw {
             for (v, o) in vals.iter_mut().zip(other) {
                 *v = self.sel(up, o, *v);
             }
+        }
+        if self.sgprs_uniform() {
+            self.uniform_smem_vals.extend(vals.iter().copied());
         }
         // (only an `s_load_dword*` without GLC / DLC has a slot)
         if let Some(r) = self.reload {
@@ -4006,5 +4100,159 @@ mod norm_decode_tests {
         let guarded_edge = runner::dispatch_on(&dev, &pso_guarded, &rs, [1, 1, 1], &[32, 0], &init_mem).expect("GPU guarded batch 2");
         assert_eq!(flat_edge[..256], init_mem[..256], "heap_flat must drop n=0 / OOB window / 0xFFFF_FFF0 without corrupting mem");
         assert_eq!(guarded_edge[..256], init_mem[..256], "heap_guarded must drop n=0 / OOB window / 0xFFFF_FFF0 without corrupting mem");
+    }
+
+    #[test]
+    fn sgpr_only_and_vgpr_indexed_heap_handles_use_uniform_or_wave_hoist() {
+        use super::super::kernel::{self, KernelOptions};
+        use super::super::validate;
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::recomp::{self, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let cs = CsInterface {
+            threads: [64, 1, 1],
+            user_sgprs: 8,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+        };
+        let opts_flat = KernelOptions {
+            wave64: false,
+            split: false,
+            mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT,
+            sampler_base: 0,
+        };
+        let opts_guarded = KernelOptions {
+            wave64: false,
+            split: false,
+            mem_windows: 4 | HEAP_WINDOWS,
+            sampler_base: 0,
+        };
+        let count_handles = |dis: &str| -> (usize, usize) {
+            let unif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 false)"))
+                .count();
+            let nonunif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 true)"))
+                .count();
+            (unif, nonunif)
+        };
+
+        // (a) Purely SGPR-derived MUBUF (zero/uniform VGPR + const stride=0) and FLAT
+        //     (`SADDR=s[4:5]` + `V_MOV_B32 v2, s6` where v2 is SGPR-derived at EXEC=1)
+        //     must emit `nonuniform=false` directly without `waveActiveAllEqual`.
+        let mut sgpr_only_code = Vec::new();
+        for (name, enc, fields, lit) in [
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)][..], None),
+            ("S_AND_B32", "ENC_SOP2", &[("SDST", 1), ("SSRC0", 1), ("SSRC1", 255)], Some(0xFFFF)),
+            (
+                "BUFFER_LOAD_DWORD",
+                "ENC_MUBUF",
+                &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 0), ("SOFFSET", 128), ("IDXEN", 1)],
+                None,
+            ),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 6)], None),
+            (
+                "GLOBAL_STORE_DWORD",
+                "ENC_FLAT_GLBL",
+                &[("ADDR", 3), ("DATA", 2), ("SADDR", 4)],
+                None,
+            ),
+            ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ] {
+            sgpr_only_code.extend(encode(name, enc, fields, lit).unwrap());
+        }
+        {
+            let _uh = recomp::emit::set_uniform_mem_handles_for_test(true);
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(true);
+            let k = kernel::translate_compute(&sgpr_only_code, opts_flat, &cs).expect("sgpr-only translate");
+            validate::validate(&k.dxil).expect("sgpr-only validate");
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect("sgpr-only disasm");
+                let (unif, nonunif) = count_handles(&dis);
+                assert!(
+                    unif >= 2 && nonunif == 0,
+                    "SGPR-only MUBUF/FLAT must emit nonuniform=false directly (unif={unif}, nonunif={nonunif}):\n{dis}"
+                );
+                assert!(
+                    !dis.contains("@dx.op.waveActiveAllEqual"),
+                    "SGPR-only MUBUF/FLAT must not emit waveActiveAllEqual:\n{dis}"
+                );
+                assert!(!dis.contains("phi %dx.types.Handle"), "no Handle phi:\n{dis}");
+            }
+        }
+
+        // (b) VGPR-indexed MUBUF + FLAT (window depends on v0 = tid.x):
+        //     `wave_uniform_handles` ON emits `waveActiveAllEqual` + `waveReadLaneFirst` +
+        //     both uniform and non-uniform handle branches with zero `phi %dx.types.Handle`;
+        //     `UCL_WAVE_UNIFORM_HANDLES=0` reverts cleanly to `nonuniform=true` only.
+        let mut vgpr_code = Vec::new();
+        for (name, enc, fields, lit) in [
+            ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)][..], None),
+            (
+                "BUFFER_LOAD_DWORD",
+                "ENC_MUBUF",
+                &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1)],
+                None,
+            ),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 257)], None),
+            ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 0), ("VSRC1", 0)], None),
+            (
+                "GLOBAL_STORE_DWORD",
+                "ENC_FLAT_GLBL",
+                &[("ADDR", 4), ("DATA", 2), ("SADDR", 0x7D), ("OFFSET", 0)],
+                None,
+            ),
+            ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ] {
+            vgpr_code.extend(encode(name, enc, fields, lit).unwrap());
+        }
+
+        for (label, opts) in [("flat", opts_flat), ("guarded", opts_guarded)] {
+            let _uh = recomp::emit::set_uniform_mem_handles_for_test(true);
+            let k_on = {
+                let _wh = recomp::emit::set_wave_uniform_handles_for_test(true);
+                kernel::translate_compute(&vgpr_code, opts, &cs).expect(label)
+            };
+            validate::validate(&k_on.dxil).expect("vgpr wave-hoist validate");
+
+            let k_off = {
+                let _wh = recomp::emit::set_wave_uniform_handles_for_test(false);
+                kernel::translate_compute(&vgpr_code, opts, &cs).expect(label)
+            };
+            validate::validate(&k_off.dxil).expect("vgpr wave-hoist opt-out validate");
+
+            if recomp::dxc::location().is_ok() {
+                let dis_on = validate::disassemble(&k_on.dxil).expect("dis_on");
+                let (unif_on, nonunif_on) = count_handles(&dis_on);
+                assert!(
+                    dis_on.contains("@dx.op.waveActiveAllEqual."),
+                    "{label}: expected waveActiveAllEqual in ON DXIL:\n{dis_on}"
+                );
+                assert!(
+                    dis_on.contains("@dx.op.waveReadLaneFirst."),
+                    "{label}: expected waveReadLaneFirst in ON DXIL:\n{dis_on}"
+                );
+                assert!(
+                    unif_on >= 2 && nonunif_on >= 2,
+                    "{label}: expected both fast (uniform) and slow (nonuniform) handle branches (unif={unif_on}, nonunif={nonunif_on}):\n{dis_on}"
+                );
+                assert!(
+                    !dis_on.contains("phi %dx.types.Handle"),
+                    "{label}: must NEVER emit phi on %dx.types.Handle:\n{dis_on}"
+                );
+
+                let dis_off = validate::disassemble(&k_off.dxil).expect("dis_off");
+                let (unif_off, nonunif_off) = count_handles(&dis_off);
+                assert!(
+                    !dis_off.contains("@dx.op.waveActiveAllEqual."),
+                    "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must not emit waveActiveAllEqual:\n{dis_off}"
+                );
+                assert_eq!(unif_off, 0, "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must emit 0 uniform handles:\n{dis_off}");
+                assert!(nonunif_off >= 2, "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must keep nonuniform handles:\n{dis_off}");
+            }
+        }
     }
 }

@@ -19,8 +19,10 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_RECOMP_DXIL" | "UCL_RECOMP_NO_STRUCTURED" | "UCL_SAFE_BARRIER" |
         "UCL_SPLIT_WAVE64" | "UCL_TWO_PASS_DRAW" | "UCL_TWO_PASS_EMPTY_MESH" |
         "UCL_TWO_PASS_FINITE_POS" | "UCL_TWO_PASS_NO_VIEW_INSTANCING" |
-        "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_UNIFORM_MEM_HANDLES" | "UCL_WAVE64_SPIN" | "UCL_WT" |
-        "UCL_X64_ALL_MASKS" | "UCL_X64_GLOBAL_WAITCNT_ORDER" | "UCL_X64_LDS_MASK_DEMAND" | "UCL_X64_PURE_LANE_W32" |
+        "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_UNIFORM_MEM_HANDLES" | "UCL_WAVE64_SPIN" |
+        "UCL_WAVE_UNIFORM_HANDLES" | "UCL_WT" |
+        "UCL_X64_ALL_MASKS" | "UCL_X64_GLOBAL_WAITCNT_ORDER" | "UCL_X64_LDS_MASK_DEMAND" |
+        "UCL_X64_PURE_LANE_W32" | "UCL_X64_UNIFORM_BARRIER_SYNC" |
         "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
         "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
         || matches!(name, "UCL_DXIL_OPT_V2" | "UCL_WATERFALL_COLLAPSE")
@@ -30,6 +32,9 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     let mut settings = Vec::new();
     let mut raw_lds_mask_demand: Option<String> = None;
     let mut raw_global_waitcnt_order: Option<String> = None;
+    let mut raw_uniform_mem_handles: Option<String> = None;
+    let mut raw_wave_uniform_handles: Option<String> = None;
+    let mut raw_x64_uniform_barrier_sync: Option<String> = None;
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !semantic_pipeline_setting(&name) {
@@ -60,6 +65,22 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             raw_global_waitcnt_order = Some(value);
             continue;
         }
+        if name == "UCL_UNIFORM_MEM_HANDLES" {
+            raw_uniform_mem_handles = Some(value.clone());
+            settings.push((name, value));
+            continue;
+        }
+        // `UCL_WAVE_UNIFORM_HANDLES` and `UCL_X64_UNIFORM_BARRIER_SYNC` default ON (and wave
+        // handle hoisting is inactive whenever `UCL_UNIFORM_MEM_HANDLES` is disabled): normalize
+        // default-on values onto the base key and opt-outs (`0`/`false`/`off`) to `"0"`.
+        if name == "UCL_WAVE_UNIFORM_HANDLES" {
+            raw_wave_uniform_handles = Some(value);
+            continue;
+        }
+        if name == "UCL_X64_UNIFORM_BARRIER_SYNC" {
+            raw_x64_uniform_barrier_sync = Some(value);
+            continue;
+        }
         settings.push((name, value));
     }
     let lds_on = raw_lds_mask_demand.as_deref().is_some_and(|v| v.trim() == "1");
@@ -75,6 +96,16 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             "UCL_X64_GLOBAL_WAITCNT_ORDER".to_string(),
             if gw_on { "1" } else { "0" }.to_string(),
         ));
+    }
+    let uniform_mem_on =
+        crate::gpu::recomp::emit::parse_opt_out_flag(raw_uniform_mem_handles.as_deref());
+    let wave_uniform_on = uniform_mem_on
+        && crate::gpu::recomp::emit::parse_opt_out_flag(raw_wave_uniform_handles.as_deref());
+    if uniform_mem_on && !wave_uniform_on {
+        settings.push(("UCL_WAVE_UNIFORM_HANDLES".to_string(), "0".to_string()));
+    }
+    if !crate::gpu::recomp::emit::parse_opt_out_flag(raw_x64_uniform_barrier_sync.as_deref()) {
+        settings.push(("UCL_X64_UNIFORM_BARRIER_SYNC".to_string(), "0".to_string()));
     }
     settings.sort();
     let mut bytes = Vec::new();
@@ -247,5 +278,42 @@ mod tests {
                 assert_ne!(distinct[i], distinct[j], "effective states {i} and {j} must partition warm key");
             }
         }
+    }
+
+    #[test]
+    fn wave_uniform_handles_and_x64_uniform_barrier_sync_partition_warm_settings_on_opt_out() {
+        let v2 = |entries: &[(&str, &str)]| {
+            warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())))
+        };
+        let base = v2(&[("UCL_DIRECT_DXIL", "1")]);
+
+        for var in ["UCL_WAVE_UNIFORM_HANDLES", "UCL_X64_UNIFORM_BARRIER_SYNC"] {
+            assert!(semantic_pipeline_setting(var), "{var} must be a semantic pipeline setting");
+            let on_1 = v2(&[("UCL_DIRECT_DXIL", "1"), (var, "1")]);
+            let on_true = v2(&[("UCL_DIRECT_DXIL", "1"), (var, "true")]);
+            let off_0 = v2(&[("UCL_DIRECT_DXIL", "1"), (var, "0")]);
+            let off_false = v2(&[("UCL_DIRECT_DXIL", "1"), (var, "false")]);
+            let off_word = v2(&[("UCL_DIRECT_DXIL", "1"), (var, " OFF ")]);
+            assert_eq!(on_1, base, "{var}=1 must share default-on warm key");
+            assert_eq!(on_true, base, "{var}=true must share default-on warm key");
+            assert_ne!(off_0, base, "{var}=0 must partition warm-settings key");
+            assert_ne!(off_0, on_1, "{var}=0 must partition from {var}=1");
+            assert_eq!(off_false, off_0, "{var}=false must normalize to {var}=0");
+            assert_eq!(off_word, off_0, "{var}=OFF must normalize to {var}=0");
+        }
+
+        assert_ne!(
+            v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WAVE_UNIFORM_HANDLES", "0")]),
+            v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_UNIFORM_BARRIER_SYNC", "0")]),
+        );
+
+        // When UCL_UNIFORM_MEM_HANDLES is disabled, wave handle hoisting has no effect.
+        let um_off = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_UNIFORM_MEM_HANDLES", "0")]);
+        let um_off_wh_off = v2(&[
+            ("UCL_DIRECT_DXIL", "1"),
+            ("UCL_UNIFORM_MEM_HANDLES", "0"),
+            ("UCL_WAVE_UNIFORM_HANDLES", "0"),
+        ]);
+        assert_eq!(um_off, um_off_wh_off);
     }
 }

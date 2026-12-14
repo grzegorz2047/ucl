@@ -663,9 +663,20 @@ std::thread_local! {
     static TEST_COHERENT_IMAGES: std::cell::Cell<Option<CoherentImagesMode>> = const { std::cell::Cell::new(None) };
     static TEST_NATIVE_16BIT_STORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_UNIFORM_MEM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_WAVE_UNIFORM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_X64_UNIFORM_BARRIER_SYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_LDS_MASK_DEMAND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_GLOBAL_WAITCNT_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_PURE_LANE_W32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Parses an opt-out environment switch: defaults ON (`true`) when unset, disabled only
+/// when explicitly set to `"0"`, `"false"`, or `"off"` (trimmed, ASCII case-insensitive).
+pub(crate) fn parse_opt_out_flag(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) => v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"),
+        None => true,
+    }
 }
 
 /// Cached host result of `D3D12_FEATURE_D3D12_OPTIONS4::Native16BitShaderOpsSupported`:
@@ -706,14 +717,15 @@ pub(crate) fn native_16bit_store_test_override() -> Option<bool> {
 }
 
 /// Whether 2-byte-aligned 16-bit buffer/global stores emit SM 6.2 `rawBufferStore.i16`
-/// instead of `InterlockedAnd`+`InterlockedOr` RMW pairs. Default off (`UCL_NATIVE_16BIT_STORE=1`)
-/// and gated on the host device reporting `Native16BitShaderOpsSupported`.
+/// instead of `InterlockedAnd`+`InterlockedOr` RMW pairs. Default on (`UCL_NATIVE_16BIT_STORE=0`/`false`/`off`
+/// disables) and gated on the host device reporting `Native16BitShaderOpsSupported`.
 pub(crate) fn native_16bit_store_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_NATIVE_16BIT_STORE.with(|c| c.get()) {
         return v;
     }
-    std::env::var("UCL_NATIVE_16BIT_STORE").is_ok_and(|v| v.trim() == "1") && native_16bit_ops_supported()
+    parse_opt_out_flag(std::env::var("UCL_NATIVE_16BIT_STORE").ok().as_deref())
+        && native_16bit_ops_supported()
 }
 
 #[cfg(test)]
@@ -741,13 +753,83 @@ pub(crate) fn uniform_mem_handles_test_override() -> Option<bool> {
 
 /// Whether compute DXIL marks provably wave-uniform memory-window heap handles (SMEM scalar loads
 /// and compile-time-constant window slots) as uniform (`nonuniform = false`) and shares one
-/// block-local handle across the `AND`+`OR` pair of `st_part`. Opt-in (`UCL_UNIFORM_MEM_HANDLES=1`).
+/// block-local handle across the `AND`+`OR` pair of `st_part`. Default on
+/// (`UCL_UNIFORM_MEM_HANDLES=0`/`false`/`off` disables).
 pub(crate) fn uniform_mem_handles_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_UNIFORM_MEM_HANDLES.with(|c| c.get()) {
         return v;
     }
-    std::env::var("UCL_UNIFORM_MEM_HANDLES").is_ok_and(|v| v.trim() == "1")
+    parse_opt_out_flag(std::env::var("UCL_UNIFORM_MEM_HANDLES").ok().as_deref())
+}
+
+#[cfg(test)]
+pub(crate) struct TestWaveUniformHandlesGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestWaveUniformHandlesGuard {
+    fn drop(&mut self) {
+        TEST_WAVE_UNIFORM_HANDLES.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_wave_uniform_handles_for_test(on: bool) -> TestWaveUniformHandlesGuard {
+    let prev = TEST_WAVE_UNIFORM_HANDLES.with(|c| c.replace(Some(on)));
+    TestWaveUniformHandlesGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn wave_uniform_handles_test_override() -> Option<bool> {
+    TEST_WAVE_UNIFORM_HANDLES.with(|c| c.get())
+}
+
+/// Whether VGPR-indexed MUBUF/FLAT heap memory handles emit dynamic
+/// `WaveActiveAllEqual` + `WaveReadLaneFirst` uniform handle hoisting when
+/// `UCL_UNIFORM_MEM_HANDLES` is enabled. Default on (`UCL_WAVE_UNIFORM_HANDLES=0`/`false`/`off`
+/// disables).
+pub(crate) fn wave_uniform_handles_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_WAVE_UNIFORM_HANDLES.with(|c| c.get()) {
+        return v;
+    }
+    parse_opt_out_flag(std::env::var("UCL_WAVE_UNIFORM_HANDLES").ok().as_deref())
+}
+
+#[cfg(test)]
+pub(crate) struct TestX64UniformBarrierSyncGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestX64UniformBarrierSyncGuard {
+    fn drop(&mut self) {
+        TEST_X64_UNIFORM_BARRIER_SYNC.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_x64_uniform_barrier_sync_for_test(on: bool) -> TestX64UniformBarrierSyncGuard {
+    let prev = TEST_X64_UNIFORM_BARRIER_SYNC.with(|c| c.replace(Some(on)));
+    TestX64UniformBarrierSyncGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn x64_uniform_barrier_sync_test_override() -> Option<bool> {
+    TEST_X64_UNIFORM_BARRIER_SYNC.with(|c| c.get())
+}
+
+/// Whether wave64-split compute shaders whose RDNA2 CFG proves all `S_BARRIER`s
+/// workgroup-uniform emit `GROUP_SYNC` instead of `safe_barrier_sync` arrival counters.
+/// Default on (`UCL_X64_UNIFORM_BARRIER_SYNC=0`/`false`/`off` disables).
+pub(crate) fn x64_uniform_barrier_sync_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_X64_UNIFORM_BARRIER_SYNC.with(|c| c.get()) {
+        return v;
+    }
+    parse_opt_out_flag(std::env::var("UCL_X64_UNIFORM_BARRIER_SYNC").ok().as_deref())
 }
 
 #[cfg(test)]
@@ -1634,3 +1716,45 @@ uint fclass64(double f) {
     return n ? 3u : 8u;
 }
 "#;
+
+#[cfg(test)]
+mod opt_out_flag_tests {
+    use super::{
+        parse_opt_out_flag, set_native_16bit_store_for_test, set_uniform_mem_handles_for_test,
+        set_wave_uniform_handles_for_test, set_x64_uniform_barrier_sync_for_test,
+        native_16bit_store_wanted, uniform_mem_handles_wanted, wave_uniform_handles_wanted,
+        x64_uniform_barrier_sync_wanted,
+    };
+
+    #[test]
+    fn opt_out_parser_defaults_on_and_disables_on_zero_false_off() {
+        assert!(parse_opt_out_flag(None));
+        assert!(parse_opt_out_flag(Some("1")));
+        assert!(parse_opt_out_flag(Some("true")));
+        assert!(parse_opt_out_flag(Some(" on ")));
+        for off in ["0", " 0 ", "false", "FALSE", "False", "off", " OFF "] {
+            assert!(!parse_opt_out_flag(Some(off)), "{off:?} must disable opt-out flag");
+        }
+    }
+
+    #[test]
+    fn uniform_mem_handles_wave_handles_and_barrier_sync_default_on() {
+        if std::env::var_os("UCL_UNIFORM_MEM_HANDLES").is_none() {
+            assert!(uniform_mem_handles_wanted());
+        }
+        if std::env::var_os("UCL_WAVE_UNIFORM_HANDLES").is_none() {
+            assert!(wave_uniform_handles_wanted());
+        }
+        if std::env::var_os("UCL_X64_UNIFORM_BARRIER_SYNC").is_none() {
+            assert!(x64_uniform_barrier_sync_wanted());
+        }
+        let _u = set_uniform_mem_handles_for_test(false);
+        assert!(!uniform_mem_handles_wanted());
+        let _w = set_wave_uniform_handles_for_test(false);
+        assert!(!wave_uniform_handles_wanted());
+        let _b = set_x64_uniform_barrier_sync_for_test(false);
+        assert!(!x64_uniform_barrier_sync_wanted());
+        let _n = set_native_16bit_store_for_test(true);
+        assert!(native_16bit_store_wanted());
+    }
+}
