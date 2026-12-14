@@ -281,6 +281,9 @@ unsafe fn note_protection(addr: *const c_void, size: usize, protection: u32) {
 
 pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: u32, p: u32) -> *mut c_void {
     let _cost = super::super::api_cost::time(super::super::api_cost::Call::Memory);
+    if !addr.is_null() {
+        wait_pending_vm_range(addr as usize, size.max(0x1000));
+    }
     if let Some(q) = placeholders::alloc(addr, size, t, sanitize_protect(p)) {
         trace_mem("VirtualAlloc (placeholder)", addr as usize, size, t as u64, p, q as usize);
         return q;
@@ -591,6 +594,9 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
     let a = addr as usize & !0xFFF;
     // (asked before it goes)
     let n = if size > 0 { size.saturating_add(addr as usize - a) } else { reserved_from(a) };
+    if a != 0 {
+        wait_pending_vm_range(a, n.max(PHYS_PAGE));
+    }
     let ok = virtual_free(addr, size, t);
     if ok != 0 {
         memory_changes::note([(a, a.saturating_add(n).saturating_add(0xFFF) & !0xFFF)]);
@@ -909,6 +915,9 @@ unsafe fn protect_lazy_sparse(addr: *const c_void, size: usize, protection: u32,
 }
 
 pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p: u32, old: *mut u32) -> BOOL {
+    if !addr.is_null() && size > 0 {
+        wait_pending_vm_range(addr as usize, size);
+    }
     let protection = sanitize_protect(p);
     if let Some(ok) = protect_lazy_sparse(addr, size, protection, old) {
         return ok;
@@ -927,6 +936,9 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
 pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_void, size: usize, p: u32, old: *mut u32) -> BOOL {
     let protection = sanitize_protect(p);
     let own = own_process(proc_);
+    if own && !addr.is_null() && size > 0 {
+        wait_pending_vm_range(addr as usize, size);
+    }
     if own {
         if let Some(ok) = protect_lazy_sparse(addr, size, protection, old) {
             return ok;
@@ -1003,6 +1015,9 @@ unsafe fn show_lazy_sparse(mbi: *mut mem::MEMORY_BASIC_INFORMATION, n: usize) {
 }
 
 pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
+    if !address.is_null() {
+        wait_pending_vm_range(address as usize, 0x1000);
+    }
     if let Some(n) = query_committed_window(address, mbi, len) {
         return n;
     }
@@ -1013,6 +1028,9 @@ pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem
 
 pub unsafe extern "system" fn VirtualQueryEx(process: HANDLE, address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
     if is_current_process(process) {
+        if !address.is_null() {
+            wait_pending_vm_range(address as usize, 0x1000);
+        }
         if let Some(n) = query_committed_window(address, mbi, len) {
             return n;
         }
@@ -1049,8 +1067,12 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let current = is_current_process(process);
+    if current && !address.is_null() {
+        wait_pending_vm_range(address as usize, 0x1000);
+    }
     let mbi = info as *mut mem::MEMORY_BASIC_INFORMATION;
-    if is_current_process(process) && query_committed_window(address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()).is_some() {
+    if current && query_committed_window(address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()).is_some() {
         write_xmem_flags(info, 1 | 2);
         return 1;
     }

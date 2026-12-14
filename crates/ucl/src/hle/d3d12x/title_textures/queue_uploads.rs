@@ -7,11 +7,31 @@ use super::*;
 pub(super) const BATCH_BYTES: usize = 32 << 20;
 pub(super) const BATCH_ITEMS: usize = 256;
 
+/// Resolve effective pressure for texture upload batch sizing: keep full `BATCH_BYTES` (32 MiB)
+/// on native Windows unless available host physical RAM is genuinely low (`< 512 MiB`,
+/// `vram::host_phys_low()`), while honoring DXGI memory-governor pressure on Wine/PS5.
+pub(super) fn effective_batch_pressure(
+    under_wine: bool,
+    host_phys_low: bool,
+    governor_level: super::super::governor::Level,
+) -> super::super::governor::Level {
+    if !under_wine && !host_phys_low {
+        super::super::governor::Level::Green
+    } else {
+        governor_level
+    }
+}
+
 /// Whether another upload `(next_dev, next_bytes)` still fits in the current batch of
 /// `picked_count` textures totalling `picked_bytes` on `batch_dev`. An empty batch always takes
 /// its first upload (even if larger than `BATCH_BYTES`) so progress is guaranteed.
 pub(super) fn batch_fits(picked_count: usize, picked_bytes: usize, batch_dev: usize, next_dev: usize, next_bytes: usize) -> bool {
-    batch_fits_at(picked_count, picked_bytes, batch_dev, next_dev, next_bytes, super::super::governor::level())
+    let pressure = effective_batch_pressure(
+        crate::util::under_wine(),
+        super::super::vram::host_phys_low(),
+        super::super::governor::level(),
+    );
+    batch_fits_at(picked_count, picked_bytes, batch_dev, next_dev, next_bytes, pressure)
 }
 
 fn batch_fits_at(
@@ -40,6 +60,9 @@ fn dmem_batches_shrink_before_allocating_and_allow_single_oversize_upload() {
         assert!(!batch_fits_at(1, 1 << 20, 1, 1, mb << 20, level));
         assert!(!batch_fits_at(1, 1, 1, 2, 1, level));
     }
+    assert_eq!(effective_batch_pressure(false, false, Critical), Green);
+    assert_eq!(effective_batch_pressure(false, true, Hard), Hard);
+    assert_eq!(effective_batch_pressure(true, false, Critical), Critical);
 }
 
 pub(super) struct QueueUploads {

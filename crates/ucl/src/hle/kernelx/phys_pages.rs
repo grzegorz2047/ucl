@@ -264,6 +264,159 @@ impl Away {
 }
 pub(super) static AWAY: std::sync::Mutex<Option<Away>> = std::sync::Mutex::new(None);
 
+/// Active `(ticket, start, end)` VA runs whose OS decommit/release and sparse cleanup are
+/// currently executing outside `AWAY`. Any concurrent `AWAY` caller (or VM call) whose target VA
+/// or page home overlaps an active run waits until that ticket finishes before mutating or reusing
+/// the range, preventing TOCTOU/double-decommit races while keeping disjoint operations lock-free
+/// with respect to OS `VirtualFree` latency.
+struct PendingDecommitState {
+    next_ticket: u64,
+    ranges: Vec<(u64, usize, usize)>,
+}
+
+static PENDING_DECOMMIT_STATE: std::sync::Mutex<PendingDecommitState> =
+    std::sync::Mutex::new(PendingDecommitState { next_ticket: 1, ranges: Vec::new() });
+static PENDING_DECOMMIT_DONE: std::sync::Condvar = std::sync::Condvar::new();
+static PENDING_DECOMMIT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only hook invoked once right after `AWAY` is dropped for a deferred decommit/release
+    /// while its `PendingDecommitGuard` is still active.
+    pub(super) static AFTER_AWAY_DECOMMIT_DROP: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) struct PendingDecommitGuard(u64);
+
+impl PendingDecommitGuard {
+    #[cfg(test)]
+    pub(super) fn is_active(&self) -> bool {
+        self.0 != 0
+    }
+}
+
+impl Drop for PendingDecommitGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let mut st = PENDING_DECOMMIT_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.ranges.retain(|&(ticket, _, _)| ticket != self.0);
+            PENDING_DECOMMIT_COUNT.store(st.ranges.len(), Ordering::Release);
+            PENDING_DECOMMIT_DONE.notify_all();
+        }
+    }
+}
+
+/// Register contiguous `[start, end)` ranges as actively decommitting/releasing outside `AWAY`.
+/// Must be called while holding `AWAY` (before dropping `AWAY`) so no thread acquiring `AWAY`
+/// after observing empty/non-overlapping `PENDING_DECOMMIT_STATE` can miss an in-flight decommit.
+pub(super) fn register_pending_decommits(runs: &[(usize, usize)]) -> PendingDecommitGuard {
+    if runs.is_empty() {
+        return PendingDecommitGuard(0);
+    }
+    let mut st = PENDING_DECOMMIT_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ticket = st.next_ticket;
+    st.next_ticket = st.next_ticket.wrapping_add(1).max(1);
+    for &(start, end) in runs {
+        if start < end {
+            st.ranges.push((ticket, start, end));
+        }
+    }
+    PENDING_DECOMMIT_COUNT.store(st.ranges.len(), Ordering::Release);
+    if st.ranges.iter().any(|&(t, _, _)| t == ticket) {
+        PendingDecommitGuard(ticket)
+    } else {
+        PendingDecommitGuard(0)
+    }
+}
+
+#[inline]
+pub(super) fn any_pending_decommits() -> bool {
+    PENDING_DECOMMIT_COUNT.load(Ordering::Acquire) != 0
+}
+
+pub(super) fn pending_decommit_snapshot() -> Vec<(usize, usize)> {
+    if !any_pending_decommits() {
+        return Vec::new();
+    }
+    PENDING_DECOMMIT_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ranges
+        .iter()
+        .map(|&(_, s, e)| (s, e))
+        .collect()
+}
+
+#[inline]
+pub(super) fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+pub(super) fn pending_decommit_conflict(probes: &[(usize, usize)]) -> Option<(usize, usize)> {
+    if probes.is_empty() || !any_pending_decommits() {
+        return None;
+    }
+    let active = pending_decommit_snapshot();
+    for &p in probes {
+        if p.0 < p.1 && active.iter().any(|&r| ranges_overlap(p, r)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Block until no active deferred decommit/release overlaps `[start, end)`. Caller must hold NO
+/// kernelx/sparse locks (`AWAY`, `REGIONS`, `PHYS_BLOCKS`, `STATE`, `LAZY`).
+pub(super) fn wait_for_pending_range(start: usize, end: usize) {
+    if start >= end || !any_pending_decommits() {
+        return;
+    }
+    let mut st = PENDING_DECOMMIT_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while st.ranges.iter().any(|&(_, ps, pe)| ps < end && start < pe) {
+        st = PENDING_DECOMMIT_DONE
+            .wait(st)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// Wait on `PendingDecommits` if an external VM call touches `[addr, addr + len)`. Zero-cost
+/// single atomic load when no deferred decommit/release is running.
+#[inline]
+pub(super) fn wait_pending_vm_range(addr: usize, len: usize) {
+    if !any_pending_decommits() || addr == 0 || len == 0 {
+        return;
+    }
+    let lo = addr & !0xFFF;
+    let sum = addr.saturating_add(len);
+    let hi = if sum > usize::MAX - 0xFFF { usize::MAX } else { (sum + 0xFFF) & !0xFFF };
+    wait_for_pending_range(lo, hi);
+}
+
+/// Acquire `AWAY`, check `find_conflict(away.as_ref())` while holding `AWAY`, and if a conflicting
+/// deferred decommit/release is active, drop `AWAY`, sleep until that range completes, and retry.
+pub(super) unsafe fn lock_away_waiting_pending<'a>(
+    mut find_conflict: impl FnMut(Option<&Away>) -> Option<(usize, usize)>,
+) -> std::sync::MutexGuard<'a, Option<Away>> {
+    loop {
+        let g = AWAY.lock().unwrap();
+        if any_pending_decommits() {
+            if let Some((ps, pe)) = find_conflict(g.as_ref()) {
+                drop(g);
+                wait_for_pending_range(ps, pe);
+                continue;
+            }
+        }
+        return g;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn with_away_held<R>(f: impl FnOnce() -> R) -> R {
     let _g = AWAY.lock().unwrap();
@@ -372,7 +525,18 @@ pub(super) fn forget_title_mappings_locked(held: &mut Option<Away>, base: usize,
 /// that range without copying bytes back to physical homes (titles commonly release a range right
 /// before freeing its pages; copying gigabytes home in between would hurt console memory).
 pub(super) fn forget_title_mappings(base: usize, len: usize) {
-    let mut held = AWAY.lock().unwrap();
+    let mut held = if len == 0 {
+        AWAY.lock().unwrap()
+    } else {
+        let lo = base & !(PHYS_PAGE - 1);
+        let sum = base.saturating_add(len);
+        let hi = if sum > usize::MAX - (PHYS_PAGE - 1) {
+            usize::MAX
+        } else {
+            sum.next_multiple_of(PHYS_PAGE)
+        };
+        unsafe { lock_away_waiting_pending(|_| pending_decommit_conflict(&[(lo, hi)])) }
+    };
     forget_title_mappings_locked(&mut held, base, len);
 }
 
@@ -584,7 +748,18 @@ pub(super) unsafe fn prepare_away_decommit_locked(
 /// - Lazily marked pages stay untouched.
 pub(super) unsafe fn prepare_away_decommit(base: usize, len: usize) -> DecommitPlan {
     let (plan, view_gone) = {
-        let mut held = AWAY.lock().unwrap();
+        let mut held = if len == 0 {
+            AWAY.lock().unwrap()
+        } else {
+            let lo = base & !(PHYS_PAGE - 1);
+            let sum = base.saturating_add(len);
+            let hi = if sum > usize::MAX - (PHYS_PAGE - 1) {
+                usize::MAX
+            } else {
+                sum.next_multiple_of(PHYS_PAGE)
+            };
+            lock_away_waiting_pending(|_| pending_decommit_conflict(&[(lo, hi)]))
+        };
         prepare_away_decommit_locked(&mut held, base, len)
     };
     if !view_gone.is_empty() {
@@ -893,6 +1068,34 @@ unsafe fn resolve_physical_pages(away: Option<&Away>, pages: &[usize], offset: u
     Some(resolved.into_iter().map(|(home, away_at)| away_at.unwrap_or(home)).collect())
 }
 
+unsafe fn find_phys_pages_pending_conflict(away: Option<&Away>, pages: &[usize]) -> Option<(usize, usize)> {
+    let active = pending_decommit_snapshot();
+    if active.is_empty() || pages.is_empty() {
+        return None;
+    }
+    let blocks = PHYS_BLOCKS.lock().ok();
+    let mut last_block = None;
+    for &p in pages {
+        if let Some(a) = away {
+            if let Some(&at) = a.page.get(&p) {
+                let probe = (at, at.saturating_add(PHYS_PAGE));
+                if active.iter().any(|&r| ranges_overlap(probe, r)) {
+                    return Some(probe);
+                }
+            }
+        }
+        if let Some(ref b) = blocks {
+            if let Some(h) = page_home_cached(b, &mut last_block, p) {
+                let probe = (h, h.saturating_add(PHYS_PAGE));
+                if active.iter().any(|&r| ranges_overlap(probe, r)) {
+                    return Some(probe);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Copy `dst.len()` bytes starting at `offset` within `pages` (each a 64 KiB physical page
 /// number from `AllocateTitlePhysicalPages`). Returns `false` if `offset >= PHYS_PAGE_SIZE`,
 /// `pages` is too short, or any page is not a live allocation.
@@ -900,7 +1103,12 @@ pub unsafe fn read_physical_pages(pages: &[usize], offset: usize, dst: &mut [u8]
     if dst.is_empty() {
         return offset < PHYS_PAGE;
     }
-    let g = AWAY.lock().unwrap();
+    let Some(span) = offset.checked_add(dst.len()) else { return false };
+    let need = span.div_ceil(PHYS_PAGE);
+    if offset >= PHYS_PAGE || pages.len() < need {
+        return false;
+    }
+    let g = lock_away_waiting_pending(|away| find_phys_pages_pending_conflict(away, &pages[..need]));
     let Some(addrs) = resolve_physical_pages(g.as_ref(), pages, offset, dst.len()) else { return false };
     let mut done = 0;
     let mut page_off = offset;
@@ -919,7 +1127,12 @@ pub unsafe fn write_physical_pages(pages: &[usize], offset: usize, src: &[u8]) -
     if src.is_empty() {
         return offset < PHYS_PAGE;
     }
-    let g = AWAY.lock().unwrap();
+    let Some(span) = offset.checked_add(src.len()) else { return false };
+    let need = span.div_ceil(PHYS_PAGE);
+    if offset >= PHYS_PAGE || pages.len() < need {
+        return false;
+    }
+    let g = lock_away_waiting_pending(|away| find_phys_pages_pending_conflict(away, &pages[..need]));
     let Some(addrs) = resolve_physical_pages(g.as_ref(), pages, offset, src.len()) else { return false };
     let mut done = 0;
     let mut page_off = offset;
@@ -1040,19 +1253,24 @@ unsafe fn committed_home_bytes(mut at: usize, end: usize) -> Option<usize> {
     Some(bytes)
 }
 
-// AWAY is held throughout. Drop PHYS_BLOCKS before taking sparse locks. Adjacent
-// addresses in different VirtualAlloc reservations must never share a decommit.
-unsafe fn release_partial_homes(
+/// Prepare contiguous partial-home `(start, end)` decommit runs under `AWAY` (updating
+/// `away.remove_own_home_tiles`), before dropping `AWAY` for the actual OS `VirtualFree` /
+/// `VirtualQuery` calls. Adjacent addresses in different `VirtualAlloc` reservations must never
+/// share a decommit.
+fn collect_partial_home_runs(
     away: &mut Option<Away>,
     mut homes: Vec<(usize, usize)>,
     detached: &std::collections::HashSet<usize>,
-) {
+) -> Vec<(usize, usize)> {
     PARTIAL_PAGES.fetch_add(homes.len() as u64, Ordering::Relaxed);
     homes.sort_unstable();
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     for (first, home) in homes {
-        if !lazy_home(home) || detached.contains(&home)
-            || away.as_ref().is_some_and(|a| a.at.contains_key(&home) || a.title.contains(home) || a.ready.contains(&home))
+        if !lazy_home(home)
+            || detached.contains(&home)
+            || away
+                .as_ref()
+                .is_some_and(|a| a.at.contains_key(&home) || a.title.contains(home) || a.ready.contains(&home))
         {
             PROTECTED_PAGES.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -1065,26 +1283,36 @@ unsafe fn release_partial_homes(
         }
         runs.push((first, home, home + PHYS_PAGE));
     }
+    let out: Vec<(usize, usize)> = runs.into_iter().map(|(_, s, e)| (s, e)).collect();
+    if let Some(a) = away.as_mut() {
+        for &(start, end) in &out {
+            a.remove_own_home_tiles(start, end);
+        }
+    }
+    out
+}
+
+/// Perform `VirtualQuery` (`committed_home_bytes`), sparse decommit notification, and OS
+/// `VirtualFree(MEM_DECOMMIT)` for prepared partial-home runs outside `AWAY` under
+/// `PendingDecommitGuard`.
+unsafe fn finish_partial_home_runs(runs: &[(usize, usize)]) {
     if runs.is_empty() {
         return;
     }
-    let ranges = || runs.iter().map(|&(_, start, end)| (start, end));
-    let _changing = away.as_ref().map(|a| a.title.changing(ranges()));
-    for (start, end) in ranges() {
+    for &(start, end) in runs {
         let len = end - start;
         let Some(bytes) = committed_home_bytes(start, end) else {
             FAILED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
             continue;
         };
-        if let Some(a) = away.as_mut() {
-            a.remove_own_home_tiles(start, end);
-        }
         crate::hle::d3d12x::sparse::forget_physical_homes(start, len);
         if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(start)) {
             crate::hle::d3d12x::sparse::decommitted(start, len);
         }
         if !lazy::unmark_sparse_if_all(start, len) {
-            let ok = source_going(start, len, false, || mem::VirtualFree(start as *mut c_void, len, mem::MEM_DECOMMIT));
+            let ok = source_going(start, len, false, || {
+                mem::VirtualFree(start as *mut c_void, len, mem::MEM_DECOMMIT)
+            });
             lazy::unmark_sparse(start, len);
             if ok != 0 {
                 RETURNED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -1093,7 +1321,71 @@ unsafe fn release_partial_homes(
             }
         }
     }
-    memory_changes::note(ranges());
+    memory_changes::note(runs.iter().copied());
+}
+
+unsafe fn find_free_pending_conflict(away: Option<&Away>, n: usize, arr: *mut usize) -> Option<(usize, usize)> {
+    let active = pending_decommit_snapshot();
+    if active.is_empty() || n == 0 {
+        return None;
+    }
+    let blocks = PHYS_BLOCKS.lock().ok()?;
+    let mut last_block = None;
+    let mut dying_candidates: std::collections::HashMap<usize, (usize, usize, std::collections::HashSet<usize>)> =
+        std::collections::HashMap::new();
+    for i in 0..n {
+        let p = *arr.add(i);
+        if let Some(a) = away {
+            if let Some(&at) = a.page.get(&p) {
+                let probe = (at, at.saturating_add(PHYS_PAGE));
+                if active.iter().any(|&r| ranges_overlap(probe, r)) {
+                    return Some(probe);
+                }
+            }
+        }
+        if let Some(idx) = page_index(p) {
+            if let Some(h) = page_home_cached(&blocks, &mut last_block, p) {
+                let probe = (h, h.saturating_add(PHYS_PAGE));
+                if active.iter().any(|&r| ranges_overlap(probe, r)) {
+                    return Some(probe);
+                }
+            }
+            if let Some((&first, block)) = blocks.range(..=idx).next_back() {
+                if block.home_at(idx - first).is_some() {
+                    let entry = dying_candidates
+                        .entry(first)
+                        .or_insert_with(|| (block.live, block.home, std::collections::HashSet::new()));
+                    entry.2.insert(idx);
+                }
+            }
+        }
+    }
+    for (first, (live, home, seen)) in dying_candidates {
+        if seen.len() >= live {
+            if let Some(block) = blocks.get(&first) {
+                let block_end = home.saturating_add(block.count * PHYS_PAGE);
+                let probe = (home, block_end);
+                if active.iter().any(|&r| ranges_overlap(probe, r)) {
+                    return Some(probe);
+                }
+                if let Some(a) = away {
+                    for (&at, &foreign_p) in a.at.range(home..block_end) {
+                        let f_probe = (at, at.saturating_add(PHYS_PAGE));
+                        if active.iter().any(|&r| ranges_overlap(f_probe, r)) {
+                            return Some(f_probe);
+                        }
+                        if let Some(fh) = page_home_cached(&blocks, &mut last_block, foreign_p) {
+                            let h_probe = (fh, fh.saturating_add(PHYS_PAGE));
+                            if active.iter().any(|&r| ranges_overlap(h_probe, r)) {
+                                return Some(h_probe);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: *mut usize) -> BOOL {
@@ -1102,9 +1394,9 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // (held until the blocks are gone: DirectStorage reads and writes a page by its number with it
-    // held, and would go on in memory that is released)
-    let mut held = AWAY.lock().unwrap();
+    // (held until mappings & block bookkeeping are updated; actual OS VirtualFree/sparse release
+    // runs outside `AWAY` protected by `PendingDecommitGuard`)
+    let mut held = lock_away_waiting_pending(|away| find_free_pending_conflict(away, n, arr));
     let mut detached = std::collections::HashSet::new();
     // freed pages mapped elsewhere: that address keeps whatever it holds, the mapping goes
     if let Some(away) = held.as_mut() {
@@ -1152,36 +1444,72 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
         }
     }
     let is_partial = !partial.is_empty();
-    if is_partial {
-        release_partial_homes(&mut held, partial, &detached);
-    }
+    let partial_runs = if is_partial {
+        collect_partial_home_runs(&mut held, partial, &detached)
+    } else {
+        Vec::new()
+    };
     let call = FREE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     let sample_partial = is_partial && (PARTIAL_CALLS.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two();
+
+    let mut dying_ranges: Vec<(usize, usize)> = Vec::with_capacity(dying_blocks.len());
+    {
+        let mut scope = held.as_mut().map(AwayReclaimScope::begin);
+        // Hold `title.changing` covering partial runs and dying-block eviction only while `AWAY`
+        // is held so concurrent lock-free readers fall back cleanly until mapping updates finish.
+        let partial_changing = scope
+            .as_ref()
+            .filter(|_| !partial_runs.is_empty())
+            .map(|away| away.title.changing(partial_runs.iter().copied()));
+        for &(home, count) in &dying_blocks {
+            let block_len = count * PHYS_PAGE;
+            let block_end = home + block_len;
+            dying_ranges.push((home, block_end));
+            // (until the block's foreign `away.at` mappings are evicted)
+            let _changing = scope.as_ref().map(|away| away.title.changing([(home, block_end)]));
+            if let Some(away) = scope.as_deref_mut() {
+                let foreign_ats: Vec<usize> = away.at.range(home..block_end).map(|(&at, _)| at).collect();
+                if !foreign_ats.is_empty() {
+                    if foreign_ats.len() > 1 {
+                        commit_homes_ahead(away, foreign_ats.iter().copied());
+                    }
+                    for at in foreign_ats {
+                        away.title.remove(at);
+                        unmap_away(away, at, &(0..0));
+                    }
+                    // `unmap_away` consumes every home `commit_homes_ahead` committed into `ready`,
+                    // and `FreeTitlePhysicalPages` never populates `away.gone`.
+                    debug_assert!(away.ready.is_empty() && away.gone.is_empty());
+                }
+                away.remove_own_home_tiles(home, block_end);
+            }
+        }
+        drop(partial_changing);
+    }
+
+    let pending_guard = if partial_runs.is_empty() && dying_ranges.is_empty() {
+        PendingDecommitGuard(0)
+    } else {
+        let mut all_pending = Vec::with_capacity(partial_runs.len() + dying_ranges.len());
+        all_pending.extend_from_slice(&partial_runs);
+        all_pending.extend_from_slice(&dying_ranges);
+        register_pending_decommits(&all_pending)
+    };
+    drop(held);
+
+    #[cfg(test)]
+    if pending_guard.0 != 0 {
+        if let Some(hook) = AFTER_AWAY_DECOMMIT_DROP.take() {
+            hook();
+        }
+    }
+
+    finish_partial_home_runs(&partial_runs);
     if call.is_power_of_two() || sample_partial {
         log_physical_frees();
     }
-    let mut scope = held.as_mut().map(AwayReclaimScope::begin);
-    for (home, count) in dying_blocks {
-        let block_len = count * PHYS_PAGE;
-        let block_end = home + block_len;
-        // (until the block is released)
-        let _changing = scope.as_ref().map(|away| away.title.changing([(home, block_end)]));
-        if let Some(away) = scope.as_deref_mut() {
-            let foreign_ats: Vec<usize> = away.at.range(home..block_end).map(|(&at, _)| at).collect();
-            if !foreign_ats.is_empty() {
-                if foreign_ats.len() > 1 {
-                    commit_homes_ahead(away, foreign_ats.iter().copied());
-                }
-                for at in foreign_ats {
-                    away.title.remove(at);
-                    unmap_away(away, at, &(0..0));
-                }
-                // `unmap_away` consumes every home `commit_homes_ahead` committed into `ready`,
-                // and `FreeTitlePhysicalPages` never populates `away.gone`.
-                debug_assert!(away.ready.is_empty() && away.gone.is_empty());
-            }
-            away.remove_own_home_tiles(home, block_end);
-        }
+    for (home, block_end) in dying_ranges {
+        let block_len = block_end - home;
         crate::hle::d3d12x::sparse::forget_physical_homes(home, block_len);
         // (a tile may show a page kept in the block: `source_part`)
         source_going(home, block_len, true, || {
@@ -1195,6 +1523,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
         });
         memory_changes::note([(home, block_end)]);
     }
+    drop(pending_guard);
     1
 }
 

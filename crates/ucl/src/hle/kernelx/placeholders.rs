@@ -169,10 +169,20 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
         }
         // Lock order: AWAY -> REGIONS -> STATE. Drop REGIONS before taking AWAY so a long
         // physical-page call never blocks unrelated VirtualAlloc/VirtualFree callers on REGIONS.
+        let est_len = if size == 0 { r.end - base } else { size };
         drop(regions);
         #[cfg(test)]
         AWAY_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut away = super::AWAY.lock().unwrap();
+        if super::any_pending_decommits() {
+            let lo = base & !(super::PHYS_PAGE - 1);
+            let hi = base.saturating_add(est_len).next_multiple_of(super::PHYS_PAGE);
+            if let Some((ps, pe)) = super::pending_decommit_conflict(&[(lo, hi)]) {
+                drop(away);
+                super::wait_for_pending_range(ps, pe);
+                return free(addr, size, flags);
+            }
+        }
         let regions = REGIONS.lock().unwrap();
         let (&start, r) = regions.range(..=base).next_back().filter(|(_, r)| base < r.end)?;
         if r.placeholder || (size == 0 && start != base) || base.checked_add(size).is_none_or(|end| end > r.end) {
@@ -217,10 +227,20 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
         return Some(1);
     }
     // Replaced region release/preserve: drop REGIONS, acquire AWAY, then re-check under REGIONS.
+    let est_len = r.end - base;
     drop(regions);
     #[cfg(test)]
     AWAY_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut away = super::AWAY.lock().unwrap();
+    if super::any_pending_decommits() {
+        let lo = base & !(super::PHYS_PAGE - 1);
+        let hi = base.saturating_add(est_len).next_multiple_of(super::PHYS_PAGE);
+        if let Some((ps, pe)) = super::pending_decommit_conflict(&[(lo, hi)]) {
+            drop(away);
+            super::wait_for_pending_range(ps, pe);
+            return free(addr, size, flags);
+        }
+    }
     let mut regions = REGIONS.lock().unwrap();
     let (&start, r) = regions.range(..=base).next_back().filter(|(_, r)| base < r.end)?;
     let r = r.clone();

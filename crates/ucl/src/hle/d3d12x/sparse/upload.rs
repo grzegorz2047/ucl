@@ -2172,10 +2172,10 @@ pub(super) unsafe fn scan_pages_with_scratch(
     out: &mut Vec<(usize, usize)>,
     scratch: &mut Vec<Vec<(usize, usize)>>,
 ) -> Option<super::super::worker_pool::Shares> {
-    /// Minimum page count to engage the parallel worker pool (384 pages = 1.5 MiB).
-    /// Below 1.5 MiB, single-threaded AVX2 finishes faster than waking sleeping OS worker threads
-    /// through `worker_pool::run`'s condvar barrier (~25–45 us) across ~17 looks/frame.
-    const SHARE_FROM: usize = 384;
+    /// Minimum page count to engage the parallel worker pool (128 pages = 512 KiB).
+    /// Medium looks (128..383 pages) fan out in 32-page slices; larger looks (>= 384 pages) use
+    /// 64-page slices to amortize per-slice vector merging.
+    const SHARE_FROM: usize = 128;
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let scan_slice = |slice: &[PageSlot], dst: &mut Vec<(usize, usize)>| {
@@ -2195,7 +2195,7 @@ pub(super) unsafe fn scan_pages_with_scratch(
         scan_slice(pages, out);
         return None;
     }
-    let piece_len = 64usize;
+    let piece_len = if pages.len() < 384 { 32usize } else { 64usize };
     let pieces = pages.len().div_ceil(piece_len);
     if scratch.len() < pieces {
         scratch.resize_with(pieces, Vec::new);
@@ -2559,11 +2559,9 @@ unsafe fn run_copies_and_hash_into_scratch(
     staging: *mut u8,
     scratch: &mut CopyHashScratch,
 ) -> usize {
-    /// Empirically calibrated serial-vs-parallel crossover (512 KiB of byte + per-job work):
-    /// below 512 KiB, single-threaded AVX2 streaming into write-combined staging beats waking
-    /// 4–6 sleeping OS worker threads through `worker_pool::run`'s condvar barrier (~25–45 us)
-    /// and avoids cross-core WC buffer contention on typical ~300–450 KiB looks.
-    const SHARE_FROM_WORK_BYTES: usize = 512 << 10;
+    /// Serial-vs-parallel copy+hash crossover (128 KiB of byte + per-job work) so medium fragmented
+    /// sparse uploads fan out across worker cores instead of running single-threaded.
+    const SHARE_FROM_WORK_BYTES: usize = 128 << 10;
     if jobs.is_empty() {
         return 0;
     }
@@ -3095,10 +3093,11 @@ mod upload_hash_tests {
 
     #[test]
     fn parallel_scan_pages_and_copy_hash_crossover_and_disjoint_scratch_reuse() {
-        // 1. Small/medium page batches (< 384 pages = 1.5 MiB) stay on the fast serial AVX2 path
-        //    without waking sleeping worker threads, while >= 384 pages engage parallel
+        // 1. Small page batches (< 128 pages = 512 KiB) stay on the fast serial AVX2 path
+        //    without waking worker threads, while >= 128 pages engage parallel
         //    `scan_pages_with_scratch` with exact bit-for-bit parity and reused scratch buffers.
-        const N_SMALL: usize = 256;
+        const N_SMALL: usize = 96;
+        const N_MED: usize = 128;
         const N_PAR: usize = 384;
         let mut mem = vec![0u8; N_PAR * PAGE];
         for p in 0..N_PAR {
@@ -3122,7 +3121,11 @@ mod upload_hash_tests {
         let mut scratch = Vec::new();
         let mut small_out = Vec::new();
         let small_shares = unsafe { scan_pages_with_scratch(&page_slots[..N_SMALL], &mut small_out, &mut scratch) };
-        assert!(small_shares.is_none(), "256 pages (< 384 threshold) must stay serial to avoid condvar stall");
+        assert!(small_shares.is_none(), "96 pages (< 128 threshold) must stay serial to avoid condvar stall");
+
+        let mut med_out = Vec::new();
+        let med_shares = unsafe { scan_pages_with_scratch(&page_slots[..N_MED], &mut med_out, &mut scratch) };
+        assert!(med_shares.is_some(), "128 pages must engage parallel scan_pages_with_scratch");
 
         let mut par1 = Vec::new();
         let shares1 = unsafe { scan_pages_with_scratch(&page_slots, &mut par1, &mut scratch) };
@@ -3143,11 +3146,11 @@ mod upload_hash_tests {
         assert_eq!(par1, ser);
         assert_eq!(par2, ser);
 
-        // 2. Small/medium copy+hash batches (< 512 KiB work, e.g. 512 x 512 B = 256 KiB + 32 KiB
-        //    per-job work) must stay serial (1 piece), while >= 512 KiB engages parallel workers
+        // 2. Small copy+hash batches (< 128 KiB work, e.g. 128 x 512 B = 64 KiB + 8 KiB
+        //    per-job work) must stay serial (1 piece), while >= 128 KiB engages parallel workers
         //    and reuses `CopyHashScratch` buffers.
         let mut copy_scratch = CopyHashScratch::default();
-        let mut small_jobs: Vec<UploadCopyJob> = (0..512usize)
+        let mut small_jobs: Vec<UploadCopyJob> = (0..128usize)
             .map(|k| UploadCopyJob {
                 at: 0xA000_0000 + k * 512,
                 src: unsafe { mem.as_ptr().add(k * 512) } as usize,
@@ -3155,11 +3158,24 @@ mod upload_hash_tests {
                 n: 512,
             })
             .collect();
-        let mut st_small = vec![0u8; 512 * 512];
+        let mut st_small = vec![0u8; 128 * 512];
         let mut u_small = Vec::new();
         let small_pieces = unsafe { run_copies_and_hash_with_scratch(&mut small_jobs, st_small.as_mut_ptr(), &mut u_small, &mut copy_scratch) };
-        assert_eq!(small_pieces, 1, "256 KiB across 512 small jobs must stay serial without waking workers");
-        assert_eq!(u_small.len(), 512 * 8);
+        assert_eq!(small_pieces, 1, "64 KiB across 128 small jobs (< 128 KiB) must stay serial without waking workers");
+        assert_eq!(u_small.len(), 128 * 8);
+
+        let mut med_jobs: Vec<UploadCopyJob> = (0..256usize)
+            .map(|k| UploadCopyJob {
+                at: 0xA000_0000 + k * 512,
+                src: unsafe { mem.as_ptr().add(k * 512) } as usize,
+                off: k * 512,
+                n: 512,
+            })
+            .collect();
+        let mut st_med = vec![0u8; 256 * 512];
+        let mut u_med = Vec::new();
+        let med_pieces = unsafe { run_copies_and_hash_with_scratch(&mut med_jobs, st_med.as_mut_ptr(), &mut u_med, &mut copy_scratch) };
+        assert!(med_pieces > 1, "128 KiB across 256 jobs must engage parallel pieces (got {med_pieces})");
 
         // 512 KiB across 1024 jobs (512 B each) engages parallel fanout and reuses scratch.
         const PAR_JOBS: usize = 1024;

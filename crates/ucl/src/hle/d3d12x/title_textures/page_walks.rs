@@ -104,6 +104,9 @@ pub(super) fn start_look_ahead() {
 
 /// Minimum hot-run count before `take_hot` dispatches across the parallel `GetWriteWatch` pool.
 pub(super) const PARALLEL_MIN_RUNS: usize = 4;
+/// Range-count threshold where even smaller multi-allocation batches (`>= 16 MiB`) fan out across
+/// the parallel `GetWriteWatch` pool (used by both `take_hot` and full `take_call_ranges`).
+pub(super) const PARALLEL_CALL_MIN_RUNS: usize = 16;
 /// Minimum total covered hot bytes before `take_hot` dispatches across the parallel pool (64 MiB).
 pub(super) const PARALLEL_MIN_BYTES: usize = 64 << 20;
 /// Minimum bytes offloaded to background workers so waking workers pays for itself (8 MiB).
@@ -163,20 +166,21 @@ fn watch_parallel_threads() -> usize {
 }
 
 /// Whether `runs` satisfies all parallel dispatch preconditions: multi-thread requested, enough
-/// runs (`>= 4`) and covered bytes (`>= 64 MiB`), at least 2 distinct OS `VirtualAlloc`
-/// allocation groups (Windows `GetWriteWatch` locks per-VAD, so splitting one allocation across
-/// threads degrades latency), and strictly sorted/disjoint address spans so workers can never
-/// race on overlapping `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` regions.
+/// runs/bytes (`>= 4` runs & `>= 64 MiB`, OR `>= 16` runs & `>= 16 MiB`), at least 2 distinct OS
+/// `VirtualAlloc` allocation groups (Windows `GetWriteWatch` locks per-VAD, so splitting one
+/// allocation across threads degrades latency), and strictly sorted/disjoint address spans so
+/// workers can never race on overlapping `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` regions.
 pub(super) fn should_parallelize_runs(
     runs: &[(usize, usize)],
     alloc_groups: &[std::ops::Range<usize>],
     total_bytes: usize,
     max_threads: usize,
 ) -> bool {
+    let enough_work = (runs.len() >= PARALLEL_MIN_RUNS && total_bytes >= PARALLEL_MIN_BYTES)
+        || (runs.len() >= PARALLEL_CALL_MIN_RUNS && total_bytes >= MIN_WORKER_OFFLOAD_BYTES * 2);
     max_threads >= 2
-        && runs.len() >= PARALLEL_MIN_RUNS
+        && enough_work
         && alloc_groups.len() >= 2
-        && total_bytes >= PARALLEL_MIN_BYTES
         && runs.windows(2).all(|w| w[0].0.saturating_add(w[0].1) <= w[1].0)
 }
 
@@ -583,20 +587,64 @@ impl Drop for LookingGuard {
     }
 }
 
-/// The written pages of the hot blocks inside `ranges` (see `hot_looks`).
-/// Returns `(covered_bytes, run_count)` actually submitted to `GetWriteWatch`.
+/// Execute `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` across full `call_ranges` (when
+/// `hot_looks()` is disabled), fanning out over the parallel worker pool when `call_ranges.len()
+/// >= PARALLEL_CALL_MIN_RUNS` across `>= 2` OS allocations with zero missed dirty pages.
+pub(super) unsafe fn take_call_ranges(
+    ranges: &Arc<Vec<(usize, usize)>>,
+    call_ranges: &[(usize, usize)],
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    mut measurement: Option<&mut WatchMeasurement>,
+) -> (usize, usize) {
+    let covered: usize = call_ranges.iter().map(|r| r.1).sum();
+    let threads = watch_parallel_threads();
+    let ran_parallel = if threads >= 2 && call_ranges.len() >= PARALLEL_CALL_MIN_RUNS {
+        let alloc_regions = alloc_regions_snapshot();
+        let alloc_groups = group_runs_by_alloc(call_ranges, &alloc_regions);
+        if should_parallelize_runs(call_ranges, &alloc_groups, covered, threads) {
+            global_watch_pool(threads).is_some_and(|pool| {
+                pool.execute(
+                    call_ranges,
+                    &alloc_groups,
+                    ranges.as_slice(),
+                    buf,
+                    dirty,
+                    page,
+                    measurement.as_deref_mut(),
+                    threads,
+                )
+            })
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !ran_parallel {
+        take_runs_sequential(call_ranges, ranges.as_slice(), buf, dirty, page, measurement);
+    }
+    (covered, call_ranges.len())
+}
+
+/// The written pages of the hot blocks inside `ranges` (see `hot_looks`), storing the sorted
+/// disjoint scanned runs into `scanned_runs`. Returns `(covered_bytes, run_count)` submitted to
+/// `GetWriteWatch`.
 pub(super) unsafe fn take_hot(
     ranges: &Arc<Vec<(usize, usize)>>,
     buf: &mut [*mut c_void],
     dirty: &mut Vec<usize>,
     page: &mut u32,
     mut measurement: Option<&mut WatchMeasurement>,
+    scanned_runs: &mut Vec<(usize, usize)>,
 ) -> (usize, usize) {
     start_walk(ranges);
     let now = std::time::Instant::now();
     let frame = super::super::present::frames();
     let (runs, hot_now, alloc_groups) = hot_runs_with_groups_at(ranges, now, frame);
     let covered: usize = runs.iter().map(|r| r.1).sum();
+    let run_count = runs.len();
     let first = dirty.len();
     {
         let _looking = LookingGuard::enter();
@@ -621,9 +669,10 @@ pub(super) unsafe fn take_hot(
             take_runs_sequential(&runs, ranges.as_slice(), buf, dirty, page, measurement.as_deref_mut());
         }
     }
+    *scanned_runs = runs;
     keep_hot_at(&dirty[first..], now, frame);
     let n = HOT_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
-    let r = HOT_STATS[1].fetch_add(runs.len() as u64, Ordering::Relaxed) + runs.len() as u64;
+    let r = HOT_STATS[1].fetch_add(run_count as u64, Ordering::Relaxed) + run_count as u64;
     let bytes = HOT_STATS[2].fetch_add(covered as u64, Ordering::Relaxed) + covered as u64;
     if n.is_power_of_two() && n >= 256 {
         let watched: usize = ranges.iter().map(|r| r.1).sum();
@@ -636,7 +685,7 @@ pub(super) unsafe fn take_hot(
             HOT_STATS[3].load(Ordering::Relaxed)
         );
     }
-    (covered, runs.len())
+    (covered, run_count)
 }
 
 pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {

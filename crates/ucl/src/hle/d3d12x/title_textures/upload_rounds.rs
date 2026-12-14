@@ -45,6 +45,42 @@ pub(super) unsafe fn written_pages(src: usize, size: usize) -> Vec<usize> {
     out
 }
 
+/// Collect any sub-spans of `[start, end)` not covered by sorted, disjoint `scanned` `(base, size)`
+/// runs so `upload_all_with_scanned` never queries `written_pages` for spans just scanned & reset
+/// atomically in this look pass. Returns empty with zero heap allocation when fully covered.
+pub(super) fn uncovered_cold_spans(start: usize, end: usize, scanned: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if start >= end {
+        return Vec::new();
+    }
+    if scanned.is_empty() {
+        return vec![(start, end)];
+    }
+    let idx = scanned.partition_point(|&(b, s)| b.saturating_add(s) <= start);
+    if let Some(&(b, s)) = scanned.get(idx) {
+        if b <= start && end <= b.saturating_add(s) {
+            return Vec::new();
+        }
+    }
+    let mut gaps = Vec::new();
+    let mut cur = start;
+    for &(b, s) in &scanned[idx..] {
+        if b >= end {
+            break;
+        }
+        if b > cur {
+            gaps.push((cur, b));
+        }
+        cur = cur.max(b.saturating_add(s)).min(end);
+        if cur >= end {
+            break;
+        }
+    }
+    if cur < end {
+        gaps.push((cur, end));
+    }
+    gaps
+}
+
 /// Whether the looks take every block `[src, src + size)` lies in.
 fn all_hot(src: usize, size: usize) -> bool {
     if !hot_looks() {
@@ -76,7 +112,21 @@ pub(super) fn requeue_generations(table: &mut Table, keys: &[(usize, u64)]) -> V
 
 /// What changed of the textures `todo` (written pages: `dirty`, sorted) goes up, in batches of up to
 /// `BATCH_BYTES` and `BATCH_ITEMS` (one list each).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option<&ID3D12CommandQueue>) {
+    upload_all_with_scanned(todo, dirty, page, title, false, &[]);
+}
+
+/// Same as `upload_all`, given whether the current submit executed a write-watch `look` and the
+/// exact sorted disjoint spans (`scanned_runs`) it atomically scanned and reset.
+pub(super) unsafe fn upload_all_with_scanned(
+    todo: Vec<Due>,
+    dirty: &[usize],
+    page: usize,
+    title: Option<&ID3D12CommandQueue>,
+    looked: bool,
+    scanned_runs: &[(usize, usize)],
+) {
     static N: AtomicU64 = AtomicU64::new(0);
     let warn = |e: &str| {
         if N.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -96,6 +146,7 @@ pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, ti
     };
     let mut changes: std::collections::VecDeque<texture_upload::Change> = {
         let _compare = super::super::texture_cost::part(super::super::texture_cost::Part::Compare);
+        let mut cold_to_warm: Vec<usize> = Vec::new();
         let pages: Vec<std::borrow::Cow<[usize]>> = todo
             .iter()
             .filter(|d| !d.whole)
@@ -103,12 +154,41 @@ pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, ti
                 let size = d.tex.size() as usize;
                 let (from, to) = (dirty.partition_point(|&p| p + page <= d.src), dirty.partition_point(|&p| p < d.src + size));
                 let mine = &dirty[from..to.max(from)];
-                // (a look takes the blocks written lately: the others' pages of this texture too, or
-                // it would go up in part as it was and in part as it is; not for one read through
-                // its pages, whose own address is not watched)
-                let also = if mine.is_empty() || d.pages.is_some() || all_hot(d.src, size) { Vec::new() } else { super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || written_pages(d.src, size)) };
+                // (a look takes the blocks written lately: only the uncovered cold sub-spans of this
+                // texture need a non-reset `written_pages` peek so a texture spanning cold blocks does
+                // not miss dirty neighbors or re-scan already-reset hot spans; any cold dirty pages
+                // discovered are warmed into `HOT` below so the next submit resets them cleanly)
+                let also = if mine.is_empty() || d.pages.is_some() {
+                    Vec::new()
+                } else if looked {
+                    let lo = d.src & !(page - 1);
+                    let hi = d.src.saturating_add(size).next_multiple_of(page);
+                    let gaps = uncovered_cold_spans(lo, hi, scanned_runs);
+                    if gaps.is_empty() {
+                        Vec::new()
+                    } else {
+                        super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || {
+                            let mut found = Vec::new();
+                            for (gs, ge) in gaps {
+                                found.extend(written_pages(gs, ge - gs));
+                            }
+                            found
+                        })
+                    }
+                } else if all_hot(d.src, size) {
+                    Vec::new()
+                } else {
+                    super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || {
+                        written_pages(d.src, size)
+                    })
+                };
                 if also.iter().all(|p| mine.binary_search(p).is_ok()) {
                     return mine.into();
+                }
+                for &p in &also {
+                    if mine.binary_search(&p).is_err() {
+                        cold_to_warm.push(p);
+                    }
                 }
                 let mut all = [mine, &also].concat();
                 all.sort_unstable();
@@ -123,6 +203,10 @@ pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, ti
             .map(|(d, pages)| texture_upload::Written { src: d.src, size: d.tex.size() as usize, dirty: pages, known: &d.known, pages: d.pages.as_deref() })
             .collect();
         let (changes, compared) = texture_upload::changed(&written, unchanged_skip());
+        if !cold_to_warm.is_empty() && hot_looks() {
+            cold_to_warm.sort_unstable();
+            seed_hot_blocks_at(&cold_to_warm, std::time::Instant::now(), super::super::present::frames());
+        }
         let same = changes.iter().filter(|c| **c == texture_upload::Change::None).count() as u64;
         let before = UNCHANGED.fetch_add(same, Ordering::Relaxed);
         if same > 0 && (before == 0 || (before >= 512 && before.ilog2() != (before + same).ilog2())) {

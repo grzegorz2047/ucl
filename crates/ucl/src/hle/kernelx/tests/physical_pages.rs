@@ -683,3 +683,142 @@ fn verify_partial_free_spans_blocks_and_sparse_home() {
         assert!(!physical_pages_live(&live));
     }
 }
+
+#[test]
+fn pending_decommits_unlocks_away_for_disjoint_map_and_blocks_overlapping_reuse() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let Some(mut pages_a) = sparse_pages(1) else {
+            return crate::gpu::recomp::runner::skip_test("no lazy sparse homes");
+        };
+        let Some(mut pages_b) = sparse_pages(1) else {
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_a.as_mut_ptr());
+            return crate::gpu::recomp::runner::skip_test("no lazy sparse homes");
+        };
+        let home_a = page_home(pages_a[0]).unwrap();
+        assert_eq!(MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, pages_a.as_mut_ptr()) as usize, home_a);
+        *(home_a as *mut u32) = 0xDEAD_BEEF;
+
+        let va_a = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+        let va_b = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+        assert!(!va_a.is_null() && !va_b.is_null());
+
+        let entered = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered_hook = std::sync::Arc::clone(&entered);
+        let release_hook = std::sync::Arc::clone(&release);
+
+        let va_a_raw = va_a as usize;
+        let va_b_raw = va_b as usize;
+        let page_a = pages_a[0];
+        let mut page_b = pages_b[0];
+
+        let t1 = std::thread::spawn(move || {
+            AFTER_AWAY_DECOMMIT_DROP.set(Some(Box::new(move || {
+                {
+                    let (m, cv) = &*entered_hook;
+                    *m.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (m, cv) = &*release_hook;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            })));
+            let mut pa = page_a;
+            assert_eq!(MapTitlePhysicalPages(va_a_raw as *mut c_void, 1, 0, 4, &mut pa) as usize, va_a_raw);
+        });
+
+        // Wait until t1 has dropped AWAY and registered `home_a` in `PendingDecommits`.
+        {
+            let (m, cv) = &*entered;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // Disjoint MapTitlePhysicalPages must complete immediately while t1 is stalled outside AWAY!
+        assert_eq!(MapTitlePhysicalPages(va_b, 1, 0, 4, &mut page_b) as usize, va_b_raw);
+        *(va_b as *mut u32) = 0x1357_2468;
+
+        // Overlapping `MapTitlePhysicalPages(NULL, ..., [page_a])` / `write_physical_pages` MUST
+        // block until t1 completes OS VirtualFree(home_a, MEM_DECOMMIT), then succeed cleanly.
+        let overlap_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let overlap_done_w = std::sync::Arc::clone(&overlap_done);
+        let t_overlap = std::thread::spawn(move || {
+            let mut pa = page_a;
+            let mapped = MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, &mut pa) as usize;
+            assert_eq!(mapped, home_a);
+            assert_eq!(*(home_a as *const u32), 0xDEAD_BEEF);
+            overlap_done_w.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !overlap_done.load(Ordering::Acquire),
+            "overlapping remap onto pending-decommit home must wait until decommit finishes"
+        );
+
+        // Unblock t1 and verify both threads finish cleanly with intact bytes.
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        t1.join().unwrap();
+        t_overlap.join().unwrap();
+        assert!(overlap_done.load(Ordering::Acquire));
+
+        let mut buf = [0u8; 4];
+        assert!(read_physical_pages(&[page_b], 0, &mut buf));
+        assert_eq!(u32::from_le_bytes(buf), 0x1357_2468);
+
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_a.as_mut_ptr()), 1);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_b.as_mut_ptr()), 1);
+        mem::VirtualFree(va_a, 0, mem::MEM_RELEASE);
+        mem::VirtualFree(va_b, 0, mem::MEM_RELEASE);
+    }
+}
+
+#[test]
+fn concurrent_map_partial_free_and_read_preserve_data() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let threads: Vec<_> = (0..4usize)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    let Some(mut pages) = sparse_pages(4) else {
+                        return;
+                    };
+                    let va = mem::VirtualAlloc(std::ptr::null(), 4 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+                    assert!(!va.is_null());
+                    for round in 0..8u32 {
+                        let pat = ((tid as u32) << 16) | round;
+                        assert!(write_physical_pages(&pages, 0, &pat.to_le_bytes()));
+                        assert_eq!(MapTitlePhysicalPages(va, 4, 0, 4, pages.as_mut_ptr()), va);
+                        assert_eq!(*(va as *const u32), pat);
+                        let moved_pat = pat ^ 0xA5A5_5A5A;
+                        *(va as *mut u32) = moved_pat;
+                        assert_eq!(MapTitlePhysicalPages(std::ptr::null_mut(), 4, 0, 4, pages.as_mut_ptr()) as usize, page_home(pages[0]).unwrap());
+                        let mut got = [0u8; 4];
+                        assert!(read_physical_pages(&pages, 0, &mut got));
+                        assert_eq!(u32::from_le_bytes(got), moved_pat);
+                    }
+                    assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
+                    let mut live_got = [0u8; 4];
+                    assert!(read_physical_pages(&pages[2..], 0, &mut live_got));
+                    assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr().add(2)), 1);
+                    mem::VirtualFree(va, 0, mem::MEM_RELEASE);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+}

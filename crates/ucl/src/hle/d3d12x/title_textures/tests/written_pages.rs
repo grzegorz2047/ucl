@@ -632,8 +632,8 @@ fn watch_parallel_env_eligibility_and_byte_partitioning() {
     assert_eq!(watch_parallel_threads_for(Some("4"), false, false), 4);
     assert_eq!(watch_parallel_threads_for(Some("16"), false, false), MAX_WATCH_THREADS);
 
-    // Eligibility guards: >= 4 runs, >= 2 distinct OS allocations, >= 64 MiB total, strictly
-    // disjoint sorted spans, >= 2 threads.
+    // Eligibility guards: (>= 4 runs & >= 64 MiB) OR (>= 16 runs & >= 16 MiB), >= 2 distinct OS
+    // allocations, strictly disjoint sorted spans, >= 2 threads.
     let allocs_multi = [(100 * m, 64 * m), (200 * m, 64 * m), (300 * m, 64 * m), (400 * m, 64 * m)];
     let ok_runs = [(100 * m, 16 * m), (200 * m, 16 * m), (300 * m, 16 * m), (400 * m, 16 * m)];
     let ok_groups = group_runs_by_alloc(&ok_runs, &allocs_multi);
@@ -642,6 +642,13 @@ fn watch_parallel_env_eligibility_and_byte_partitioning() {
     assert!(!should_parallelize_runs(&ok_runs, &ok_groups, 64 * m, 1));
     assert!(!should_parallelize_runs(&ok_runs[..3], &ok_groups[..3], 64 * m, 3));
     assert!(!should_parallelize_runs(&ok_runs, &ok_groups, 63 * m, 3));
+    let sixteen_runs: Vec<(usize, usize)> = (0..4)
+        .flat_map(|a| (0..4).map(move |k| ((100 + a * 100) * m + k * 2 * m, m)))
+        .collect();
+    let sixteen_groups = group_runs_by_alloc(&sixteen_runs, &allocs_multi);
+    assert_eq!(sixteen_groups, vec![0..4, 4..8, 8..12, 12..16]);
+    assert!(should_parallelize_runs(&sixteen_runs, &sixteen_groups, 16 * m, 3));
+    assert!(!should_parallelize_runs(&sixteen_runs, &sixteen_groups, 15 * m, 3));
     // Single OS allocation (all 4 runs in 1 VirtualAlloc) MUST stay sequential (avoids per-VAD lock contention!).
     let single_alloc = [(100 * m, 512 * m)];
     let single_groups = group_runs_by_alloc(&ok_runs, &single_alloc);
@@ -900,6 +907,83 @@ fn live_windows_parallel_take_hot_exact_parity_and_fallback() {
         VirtualFree(plain as *mut c_void, 0, MEM_RELEASE);
         for (p, _) in allocs {
             VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[test]
+fn uncovered_cold_spans_and_warm_seed_helpers() {
+    const M: usize = 1 << 20;
+    assert!(uncovered_cold_spans(100 * M, 102 * M, &[(100 * M, 4 * M)]).is_empty());
+    assert_eq!(uncovered_cold_spans(100 * M, 102 * M, &[]), vec![(100 * M, 102 * M)]);
+    assert_eq!(
+        uncovered_cold_spans(100 * M, 110 * M, &[(102 * M, 2 * M), (106 * M, 2 * M)]),
+        vec![(100 * M, 102 * M), (104 * M, 106 * M), (108 * M, 110 * M)]
+    );
+    let mut warm_hb = HotBlocks::default();
+    let warm_now = std::time::Instant::now();
+    seed_hot_range_in_at(&mut warm_hb, 0x2000_0000, HOT_BLOCK, warm_now, 42);
+    assert!(warm_hb.hot.contains_key(&0x2000_0000));
+    let keep = std::time::Duration::from_millis(1500);
+    let mut out = Vec::new();
+    // Seeded cold block starts in Tier 1 (`write_frames = 0`): expires strictly at `keep` even if frame == 42.
+    assert!(fresh_hot_blocks_into_in_framed(
+        &warm_hb,
+        warm_now + std::time::Duration::from_millis(1600),
+        42,
+        keep,
+        16,
+        std::time::Duration::from_millis(10_000),
+        &mut out,
+    ));
+    assert!(out.is_empty());
+
+    // Live 16-range parallel `take_call_ranges` exact parity check across 4 VirtualAlloc regions.
+    unsafe {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const PAGE: usize = 0x1000;
+        let mut allocs = Vec::new();
+        for _ in 0..4 {
+            let p = VirtualAlloc(
+                std::ptr::null(),
+                8 * M,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(p, 0);
+            allocs.push((p, 8 * M));
+        }
+        allocs.sort_unstable();
+        let mut ranges_16 = Vec::with_capacity(16);
+        let mut expected = Vec::new();
+        let mut buf = vec![std::ptr::null_mut::<c_void>(); WATCH_BUF_LEN];
+        let mut page = PAGE as u32;
+        let mut dirty = Vec::new();
+        for &(base, sz) in &allocs {
+            take_runs_sequential(&[(base, sz)], &allocs, &mut buf, &mut dirty, &mut page, None);
+            dirty.clear();
+            for sub in 0..4 {
+                let s = base + sub * (2 * M);
+                ranges_16.push((s, 2 * M));
+                let target = s + 3 * PAGE;
+                (target as *mut u8).write_volatile(0x3C);
+                expected.push(target);
+            }
+        }
+        expected.sort_unstable();
+        let groups_16 = group_runs_by_alloc(&ranges_16, &allocs);
+        assert!(should_parallelize_runs(&ranges_16, &groups_16, 32 * M, 3));
+        let pool = WatchPool::new(2).unwrap();
+        let mut got = Vec::new();
+        assert!(pool.execute(&ranges_16, &groups_16, &ranges_16, &mut buf, &mut got, &mut page, None, 3));
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got, expected);
+        for (base, _) in allocs {
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
         }
     }
 }

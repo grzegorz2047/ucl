@@ -688,6 +688,27 @@ fn adaptive_watch_gap() -> bool {
         && std::env::var_os("UCL_WATCH_GAP_MB").is_none())
 }
 
+/// Snapshot sorted, disjoint underlying OS `VirtualAlloc` allocations (`Uma::watch_regions` +
+/// `graphics_reservations`) while keeping `HOT` a leaf lock.
+pub(super) fn alloc_regions_snapshot() -> Vec<(usize, usize)> {
+    let res_gen = crate::hle::kernelx::graphics_reservations_gen();
+    {
+        let g = HOT.lock().unwrap();
+        if let Some(h) = g.as_ref() {
+            if h.alloc_regions_gen == Some(res_gen) && !h.alloc_regions.is_empty() {
+                return h.alloc_regions.clone();
+            }
+        }
+    }
+    let mut allocs = crate::gpu::uma::get().map_or_else(Vec::new, |u| u.watch_regions());
+    allocs.extend(crate::hle::kernelx::graphics_reservations());
+    allocs.sort_unstable();
+    let mut g = HOT.lock().unwrap();
+    let h = g.get_or_insert_with(HotBlocks::default);
+    update_alloc_regions_monotonic(h, res_gen, allocs);
+    h.alloc_regions.clone()
+}
+
 /// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
 /// write-watch call covers one allocation), how many blocks are hot, and contiguous per-allocation
 /// index groups over `runs` for contention-free parallel `GetWriteWatch` dispatch.
@@ -1044,6 +1065,24 @@ pub(super) fn keep_hot_at(pages: &[usize], now: std::time::Instant, frame: u64) 
     }
     if let Some(h) = HOT.lock().unwrap().as_mut() {
         keep_hot_in_at(h, pages, now, frame);
+    }
+}
+
+/// The `HOT_BLOCK` blocks of `pages` are seeded into `HOT` as newly warm (`write_frames = 0`)
+/// so the next `take_hot` look scans and resets any un-reset OS dirty bits there.
+pub(super) fn seed_hot_blocks_at(pages: &[usize], now: std::time::Instant, frame: u64) {
+    if pages.is_empty() {
+        return;
+    }
+    let mut g = HOT.lock().unwrap();
+    let h = g.get_or_insert_with(HotBlocks::default);
+    let mut last = usize::MAX;
+    for &p in pages {
+        let b = p & !(HOT_BLOCK - 1);
+        if b != last {
+            seed_hot(h, b, now, frame);
+            last = b;
+        }
     }
 }
 

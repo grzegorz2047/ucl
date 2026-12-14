@@ -292,17 +292,16 @@ pub(crate) unsafe fn commit_cpu_copy(start: usize, len: usize) -> bool {
     !commit_cpu_alloc(start as *const c_void, len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null()
 }
 
-/// Decommit collected old homes in `away.gone` in runs of neighbouring pages, keeping out any
-/// address in `away.at`, `away.ready`, `keep_out`, or `keep_range`. Excluded addresses that are
-/// not in `away.at` or `away.ready` remain in `away.gone` for the end-of-call give-back. Never
-/// drains `away.ready`. Returns the number of committed 64 KiB homes decommitted.
-unsafe fn give_back_homes_except(
+/// Collect contiguous old homes from `away.gone` into `(start, end)` runs, keeping out any
+/// address in `away.at`, `away.ready`, `keep_out`, or `keep_range` (preserving them in
+/// `away.gone`), and clear `away.own_home_tiles` for the collected runs while `AWAY` is held.
+unsafe fn take_give_back_runs_except(
     away: &mut Away,
     keep_out: &[usize],
     keep_range: Option<&std::ops::Range<usize>>,
-) -> usize {
+) -> Vec<(usize, usize)> {
     if away.gone.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let mut homes: Vec<usize> = Vec::new();
     let mut kept: Vec<usize> = Vec::new();
@@ -323,10 +322,10 @@ unsafe fn give_back_homes_except(
     }
     away.gone.extend(kept);
     if homes.is_empty() {
-        return 0;
+        return Vec::new();
     }
     homes.sort_unstable();
-    let mut decommitted = 0usize;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < homes.len() {
         let start = homes[i];
@@ -337,13 +336,26 @@ unsafe fn give_back_homes_except(
             i += 1;
         }
         away.remove_own_home_tiles(start, end);
+        runs.push((start, end));
+    }
+    runs
+}
+
+/// Decommit prepared old-home `(start, end)` runs in sparse/OS memory. Returns committed 64 KiB
+/// home count decommitted. Safe to run either under `AWAY` (mid-call `give_back_homes_except`)
+/// or outside `AWAY` guarded by `PendingDecommitGuard`.
+unsafe fn finish_give_back_runs(runs: &[(usize, usize)]) -> usize {
+    let mut decommitted = 0usize;
+    for &(start, end) in runs {
         if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(start)) {
             crate::hle::d3d12x::sparse::decommitted(start, end - start);
         }
         // (a tile may show a page kept at its home: `source_part`)
         let all_lazy = lazy::unmark_sparse_if_all(start, end - start);
         if !all_lazy {
-            source_going(start, end - start, false, || mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT));
+            source_going(start, end - start, false, || {
+                mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT)
+            });
             lazy::unmark_sparse(start, end - start);
             let pages = (end - start) / PHYS_PAGE;
             decommitted += pages;
@@ -352,6 +364,19 @@ unsafe fn give_back_homes_except(
         }
     }
     decommitted
+}
+
+/// Decommit collected old homes in `away.gone` in runs of neighbouring pages, keeping out any
+/// address in `away.at`, `away.ready`, `keep_out`, or `keep_range`. Excluded addresses that are
+/// not in `away.at` or `away.ready` remain in `away.gone` for the end-of-call give-back. Never
+/// drains `away.ready`. Returns the number of committed 64 KiB homes decommitted.
+unsafe fn give_back_homes_except(
+    away: &mut Away,
+    keep_out: &[usize],
+    keep_range: Option<&std::ops::Range<usize>>,
+) -> usize {
+    let runs = take_give_back_runs_except(away, keep_out, keep_range);
+    finish_give_back_runs(&runs)
 }
 
 /// The homes `move_home_away` collected, decommitted in runs of neighbouring pages.
@@ -819,24 +844,169 @@ fn record_page_map_phase_split(map_ns: u64, give_back_ns: u64) {
     }
 }
 
+unsafe fn check_probe_against(active: &[(usize, usize)], probe: (usize, usize)) -> Option<(usize, usize)> {
+    (probe.0 < probe.1 && active.iter().any(|&r| ranges_overlap(probe, r))).then_some(probe)
+}
+
+unsafe fn find_map_pending_conflict(
+    away: Option<&Away>,
+    va: *mut c_void,
+    n: usize,
+    arr: *mut usize,
+) -> Option<(usize, usize)> {
+    let active = pending_decommit_snapshot();
+    if active.is_empty() || n == 0 {
+        return None;
+    }
+    let blocks = PHYS_BLOCKS.lock().ok();
+    let mut last_block = None;
+    if !va.is_null() {
+        let base = va as usize & !(PHYS_PAGE - 1);
+        let end = (va as usize).saturating_add(n.saturating_mul(PHYS_PAGE));
+        if let Some(hit) = check_probe_against(&active, (base, end)) {
+            return Some(hit);
+        }
+        if let Some(a) = away {
+            for (&at, &old_p) in a.at.range(base..end) {
+                if let Some(ref b) = blocks {
+                    if let Some(old_h) = page_home_cached(b, &mut last_block, old_p) {
+                        if let Some(hit) = check_probe_against(&active, (old_h, old_h.saturating_add(PHYS_PAGE))) {
+                            return Some(hit);
+                        }
+                    }
+                }
+                let _ = at;
+            }
+        }
+    }
+    if !arr.is_null() {
+        for i in 0..n {
+            let p = *arr.add(i);
+            if p == 0 {
+                continue;
+            }
+            if let Some(a) = away {
+                if let Some(&old_at) = a.page.get(&p) {
+                    if let Some(hit) = check_probe_against(&active, (old_at, old_at.saturating_add(PHYS_PAGE))) {
+                        return Some(hit);
+                    }
+                }
+            }
+            if let Some(ref b) = blocks {
+                if let Some(h) = page_home_cached(b, &mut last_block, p) {
+                    if let Some(hit) = check_probe_against(&active, (h, h.saturating_add(PHYS_PAGE))) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        if va.is_null() {
+            if let (Some(a), Some(b)) = (away, blocks.as_ref()) {
+                if let Some(home0) = page_home_cached(b, &mut last_block, *arr) {
+                    let home_end = home0.saturating_add(n.saturating_mul(PHYS_PAGE));
+                    for (&at, &old_p) in a.at.range(home0..home_end) {
+                        if let Some(hit) = check_probe_against(&active, (at, at.saturating_add(PHYS_PAGE))) {
+                            return Some(hit);
+                        }
+                        if let Some(old_h) = page_home_cached(b, &mut last_block, old_p) {
+                            if let Some(hit) = check_probe_against(&active, (old_h, old_h.saturating_add(PHYS_PAGE))) {
+                                return Some(hit);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn find_scatter_pending_conflict(
+    away: Option<&Away>,
+    addresses: *const *mut c_void,
+    n: usize,
+    pages: *const u64,
+) -> Option<(usize, usize)> {
+    let active = pending_decommit_snapshot();
+    if active.is_empty() || n == 0 || addresses.is_null() {
+        return None;
+    }
+    let blocks = PHYS_BLOCKS.lock().ok();
+    let mut last_block = None;
+    for i in 0..n {
+        let va_i = *addresses.add(i) as usize;
+        if va_i != 0 {
+            let aligned = va_i & !(PHYS_PAGE - 1);
+            if let Some(hit) = check_probe_against(&active, (aligned, aligned.saturating_add(PHYS_PAGE))) {
+                return Some(hit);
+            }
+            if let (Some(a), Some(b)) = (away, blocks.as_ref()) {
+                if let Some(&old_p) = a.at.get(&va_i) {
+                    if let Some(old_h) = page_home_cached(b, &mut last_block, old_p) {
+                        if let Some(hit) = check_probe_against(&active, (old_h, old_h.saturating_add(PHYS_PAGE))) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+        if !pages.is_null() {
+            let p = *pages.add(i) as usize;
+            if p != 0 {
+                if let Some(a) = away {
+                    if let Some(&old_at) = a.page.get(&p) {
+                        if let Some(hit) = check_probe_against(&active, (old_at, old_at.saturating_add(PHYS_PAGE))) {
+                            return Some(hit);
+                        }
+                    }
+                }
+                if let Some(ref b) = blocks {
+                    if let Some(h) = page_home_cached(b, &mut last_block, p) {
+                        if let Some(hit) = check_probe_against(&active, (h, h.saturating_add(PHYS_PAGE))) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
     let _cost = super::super::api_cost::time(super::super::api_cost::Call::PhysicalPages);
     let _phys_span = crate::hle::d3d12x::barrier_stats::title_other_span(
         crate::hle::d3d12x::barrier_stats::TitleOtherPart::Phys,
     );
-    let mut g = AWAY.lock().unwrap();
-    let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
-    let changing = changing_pages(&away, [(va as usize, n, if arr.is_null() || n == 0 { 0 } else { *arr })]);
-    let t0 = std::time::Instant::now();
-    let r = map_pages(&mut away, va, n, arr);
-    let t1 = std::time::Instant::now();
-    // All `away.title` mutations are final; `give_back_homes` only decommits old homes in
-    // `away.gone` excluded from `away.at`/`away.ready`, so lock-free `resolve_title_page_homes`
-    // readers cannot see a half-done call or resolve to a decommitting home. Dropping `changing`
-    // here still runs `note_physical_remap_ranges` + `memory_changes::note` synchronously before
-    // decommit under unchanged `AWAY` lock order.
-    drop(changing);
-    give_back_homes(&mut away);
+    let mut g = lock_away_waiting_pending(|away| find_map_pending_conflict(away, va, n, arr));
+    let t0;
+    let t1;
+    let r;
+    let give_back_runs;
+    let pending_guard;
+    {
+        let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
+        let changing = changing_pages(&away, [(va as usize, n, if arr.is_null() || n == 0 { 0 } else { *arr })]);
+        t0 = std::time::Instant::now();
+        r = map_pages(&mut away, va, n, arr);
+        t1 = std::time::Instant::now();
+        // All `away.title` mutations are final; `finish_give_back_runs` only decommits old homes
+        // excluded from `away.at`/`away.ready` and protected against concurrent reuse by
+        // `PendingDecommitGuard`, so dropping `AWAY` before OS `VirtualFree(MEM_DECOMMIT)` never
+        // introduces TOCTOU races.
+        drop(changing);
+        give_back_runs = take_give_back_runs_except(&mut away, &[], None);
+        pending_guard = register_pending_decommits(&give_back_runs);
+    }
+    drop(g);
+    #[cfg(test)]
+    if pending_guard.is_active() {
+        if let Some(hook) = AFTER_AWAY_DECOMMIT_DROP.take() {
+            hook();
+        }
+    }
+    finish_give_back_runs(&give_back_runs);
+    drop(pending_guard);
     let t2 = std::time::Instant::now();
     record_page_map_phase_split(
         t1.duration_since(t0).as_nanos().min(u64::MAX as u128) as u64,
@@ -1272,32 +1442,49 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let mut g = AWAY.lock().unwrap();
-    let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
-    let first_page = |i: usize| if pages.is_null() { 0 } else { *pages.add(i) as usize };
-    let changing = changing_pages(&away, (0..n).map(|i| (*addresses.add(i) as usize, 1, first_page(i))));
-    let t0 = std::time::Instant::now();
-    // no page array: page 0 (unmap) for every address
-    let ok = (0..n).all(|i| {
-        // a part of the call that only unmaps
-        if i % HOMES_AHEAD == 0 {
-            let part = i..n.min(i + HOMES_AHEAD);
-            if part.len() > 1 && part.clone().all(|k| pages.is_null() || *pages.add(k) == 0) {
-                commit_homes_ahead(&mut away, part.map(|k| *addresses.add(k) as usize));
+    let mut g = lock_away_waiting_pending(|away| find_scatter_pending_conflict(away, addresses, n, pages));
+    let t0;
+    let t1;
+    let ok;
+    let give_back_runs;
+    let pending_guard;
+    {
+        let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
+        let first_page = |i: usize| if pages.is_null() { 0 } else { *pages.add(i) as usize };
+        let changing = changing_pages(&away, (0..n).map(|i| (*addresses.add(i) as usize, 1, first_page(i))));
+        t0 = std::time::Instant::now();
+        // no page array: page 0 (unmap) for every address
+        ok = (0..n).all(|i| {
+            // a part of the call that only unmaps
+            if i % HOMES_AHEAD == 0 {
+                let part = i..n.min(i + HOMES_AHEAD);
+                if part.len() > 1 && part.clone().all(|k| pages.is_null() || *pages.add(k) == 0) {
+                    commit_homes_ahead(&mut away, part.map(|k| *addresses.add(k) as usize));
+                }
             }
+            let mut none = 0usize;
+            let page = if pages.is_null() { &mut none as *mut usize } else { pages.add(i) as *mut usize };
+            !map_pages(&mut away, *addresses.add(i), 1, page).is_null()
+        });
+        t1 = std::time::Instant::now();
+        // Safe to publish before deferred `finish_give_back_runs`: all `away.title` updates are
+        // final and decommitting old homes are guarded by `PendingDecommitGuard` once `AWAY` drops.
+        drop(changing);
+        // (a call that failed part way: homes no page went back to)
+        let ready: Vec<usize> = away.ready.drain().collect();
+        away.gone.extend(ready);
+        give_back_runs = take_give_back_runs_except(&mut away, &[], None);
+        pending_guard = register_pending_decommits(&give_back_runs);
+    }
+    drop(g);
+    #[cfg(test)]
+    if pending_guard.is_active() {
+        if let Some(hook) = AFTER_AWAY_DECOMMIT_DROP.take() {
+            hook();
         }
-        let mut none = 0usize;
-        let page = if pages.is_null() { &mut none as *mut usize } else { pages.add(i) as *mut usize };
-        !map_pages(&mut away, *addresses.add(i), 1, page).is_null()
-    });
-    let t1 = std::time::Instant::now();
-    // Safe to publish before `give_back_homes`: all `away.title` updates are final and
-    // `give_back_homes` only decommits old `away.gone` homes not in `away.at`/`away.ready`.
-    drop(changing);
-    // (a call that failed part way: homes no page went back to)
-    let ready: Vec<usize> = away.ready.drain().collect();
-    away.gone.extend(ready);
-    give_back_homes(&mut away);
+    }
+    finish_give_back_runs(&give_back_runs);
+    drop(pending_guard);
     let t2 = std::time::Instant::now();
     record_page_map_phase_split(
         t1.duration_since(t0).as_nanos().min(u64::MAX as u128) as u64,
@@ -1312,18 +1499,29 @@ pub(crate) unsafe fn test_scatter_with_hook(
     pages: &mut [u64],
     mut after_each: impl FnMut(usize),
 ) -> bool {
-    let mut g = AWAY.lock().unwrap();
-    let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
-    let changing = changing_pages(&away, (0..addrs.len()).map(|i| (addrs[i] as usize, 1, pages[i] as usize)));
-    let ok = (0..addrs.len()).all(|i| {
-        let mut p = pages[i] as usize;
-        let ok = !map_pages(&mut away, addrs[i], 1, &mut p).is_null();
-        after_each(i);
-        ok
+    let mut g = lock_away_waiting_pending(|away| {
+        find_scatter_pending_conflict(away, addrs.as_ptr(), addrs.len(), pages.as_ptr())
     });
-    drop(changing);
-    let ready: Vec<usize> = away.ready.drain().collect();
-    away.gone.extend(ready);
-    give_back_homes(&mut away);
+    let ok;
+    let give_back_runs;
+    let pending_guard;
+    {
+        let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
+        let changing = changing_pages(&away, (0..addrs.len()).map(|i| (addrs[i] as usize, 1, pages[i] as usize)));
+        ok = (0..addrs.len()).all(|i| {
+            let mut p = pages[i] as usize;
+            let ok = !map_pages(&mut away, addrs[i], 1, &mut p).is_null();
+            after_each(i);
+            ok
+        });
+        drop(changing);
+        let ready: Vec<usize> = away.ready.drain().collect();
+        away.gone.extend(ready);
+        give_back_runs = take_give_back_runs_except(&mut away, &[], None);
+        pending_guard = register_pending_decommits(&give_back_runs);
+    }
+    drop(g);
+    finish_give_back_runs(&give_back_runs);
+    drop(pending_guard);
     ok
 }

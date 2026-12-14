@@ -150,21 +150,36 @@ unsafe fn refresh_parts(
             super::super::sparse::note_look();
         }
         note_look_began(began, frame);
+        SCANNED_RUNS_BUF.with(|scell| scell.borrow_mut().clear());
         WATCH_BUF.with(|wcell| {
             let mut buf = wcell.borrow_mut();
             if buf.len() < WATCH_BUF_LEN {
                 buf.resize(WATCH_BUF_LEN, std::ptr::null_mut());
             }
-            if hot_looks() {
-                start_look_ahead();
-                (scanned_bytes, scanned_ranges) = take_hot(&ranges, &mut buf, &mut dirty, &mut page, measurement.as_mut());
-            } else {
-                for &(base, size) in call_ranges.iter() {
-                    scanned_bytes = scanned_bytes.saturating_add(size);
-                    take_written_with_fallback(base, size, ranges.as_slice(), &mut buf, &mut dirty, &mut page, measurement.as_mut());
+            SCANNED_RUNS_BUF.with(|scell| {
+                let mut scanned = scell.borrow_mut();
+                if hot_looks() {
+                    start_look_ahead();
+                    (scanned_bytes, scanned_ranges) = take_hot(
+                        &ranges,
+                        &mut buf,
+                        &mut dirty,
+                        &mut page,
+                        measurement.as_mut(),
+                        &mut scanned,
+                    );
+                } else {
+                    (scanned_bytes, scanned_ranges) = take_call_ranges(
+                        &ranges,
+                        &call_ranges,
+                        &mut buf,
+                        &mut dirty,
+                        &mut page,
+                        measurement.as_mut(),
+                    );
+                    scanned.extend_from_slice(&call_ranges);
                 }
-                scanned_ranges = call_ranges.len();
-            }
+            });
         });
         dirty.sort_unstable();
         dirty.dedup();
@@ -427,7 +442,18 @@ unsafe fn refresh_parts(
     let t_tex = std::time::Instant::now();
     super::super::texture_cost::within(super::super::texture_cost::Part::Samples, || seed_stream_recheck(&todo, &ranges, recheck_frame));
     let t_upload = std::time::Instant::now();
-    DIRTY_BUF.with(|dcell| upload_all(todo, &dcell.borrow(), page as usize, ID3D12CommandQueue::from_raw_borrowed(&queue)));
+    DIRTY_BUF.with(|dcell| {
+        SCANNED_RUNS_BUF.with(|scell| {
+            upload_all_with_scanned(
+                todo,
+                &dcell.borrow(),
+                page as usize,
+                ID3D12CommandQueue::from_raw_borrowed(&queue),
+                look,
+                &scell.borrow(),
+            );
+        });
+    });
     super::super::submit_cost::textures(t_upload.elapsed());
     if let Some(sample) = sample.as_deref_mut() {
         super::super::sparse::note_look_texture_upload(sample, t_tex.elapsed());
