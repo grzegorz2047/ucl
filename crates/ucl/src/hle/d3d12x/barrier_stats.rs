@@ -520,9 +520,21 @@ pub(super) fn note_slot146_tex_only_no_uav() {
     SLOT146_TEX_ONLY_NO_UAV.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static THREAD_SLOT146_DOUBLE_UAV_NULL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 pub(super) fn note_slot146_double_uav_null() {
     SLOT146_DOUBLE_UAV_NULL.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_SLOT146_DOUBLE_UAV_NULL.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[cfg(test)]
+pub(super) fn slot146_double_uav_null_thread_total() -> u64 {
+    THREAD_SLOT146_DOUBLE_UAV_NULL.with(|c| c.get())
 }
 
 #[inline]

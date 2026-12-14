@@ -47,6 +47,7 @@ pub(super) unsafe fn emit_uav_barrier(list: &ID3D12GraphicsCommandList, res: Opt
             }
         }
     } else if super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list) {
+        clear_uma_uav_dirty(list.as_raw());
         super::super::list_x::clear_pending_direct_console_buf_write(list.as_raw());
         return;
     }
@@ -173,8 +174,11 @@ pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, u
                     &[(res, params)],
                     gb,
                 ) {
-                    if super::super::list_x::enhanced_barriers::clears_uav_dirty(&gb, direct) {
-                        clear_uav_dirty(list.as_raw());
+                    if super::super::list_x::enhanced_barriers::clears_rt_ds_dirty(&gb, direct) {
+                        clear_rt_ds_dirty(list.as_raw());
+                    }
+                    if super::super::list_x::enhanced_barriers::clears_uma_uav_dirty(&gb, direct) {
+                        clear_uma_uav_dirty(list.as_raw());
                     }
                     if super::super::list_x::enhanced_barriers::flushes_uma_buffer_scopes(
                         &gb,
@@ -187,6 +191,7 @@ pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, u
             }
         }
         if super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list) {
+            clear_uma_uav_dirty(list.as_raw());
             super::super::list_x::clear_pending_direct_console_buf_write(list.as_raw());
             emit_transition_legacy(list, res, before, after);
             return;

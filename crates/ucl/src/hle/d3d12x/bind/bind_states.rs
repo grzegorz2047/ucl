@@ -5,10 +5,17 @@ pub(super) const STATE_SHARDS: usize = 64;
 
 pub(super) struct BindEntry {
     pub(super) live: AtomicBool,
-    /// Whether GPU work may have executed on this command list since the last global `UAV(NULL)`
-    /// barrier. Defaults to `true` (fail-closed) so the first `UAV(NULL)` on a fresh/reset/split
-    /// list (which may synchronize against a previous command list on the queue) is never elided.
-    pub(super) uav_dirty: AtomicBool,
+    /// Whether shader UAV, UMA buffer, copy, clear-UAV, or indirect work may have executed on
+    /// this command list since the last global UMA/UAV barrier (or reset/split). Defaults to
+    /// `true` (fail-closed) so the first barrier on a fresh/reset/split list (which may
+    /// synchronize against an earlier command list on the queue) is never elided.
+    pub(super) uma_uav_dirty: AtomicBool,
+    /// Whether `RENDER_TARGET`, `DEPTH_STENCIL`, `RESOLVE`, `DiscardResource`, or graphics draw
+    /// work may have executed on this command list since the last full RT/DS/Resolve global sync
+    /// (or legacy `UAV(NULL)`). Defaults to `true` (fail-closed) when lazily created for an
+    /// untracked list, and resets to `false` on explicit command-list creation, reset, or split
+    /// because per-resource texture barriers manage initial RT/DS state until RT/DS/draw work runs.
+    pub(super) rt_ds_dirty: AtomicBool,
     pub(super) state: Mutex<State>,
 }
 
@@ -16,7 +23,8 @@ impl Default for BindEntry {
     fn default() -> Self {
         Self {
             live: AtomicBool::new(true),
-            uav_dirty: AtomicBool::new(true),
+            uma_uav_dirty: AtomicBool::new(true),
+            rt_ds_dirty: AtomicBool::new(true),
             state: Mutex::new(State::default()),
         }
     }
@@ -262,10 +270,8 @@ pub(super) fn with_if_present<R>(list: *mut c_void, f: impl FnOnce(&mut State) -
     }
 }
 
-/// Mark `list` as having recorded GPU work (or reset/split) since its last global `UAV(NULL)`
-/// barrier. Lock-free on the TLS-cached recording thread; does not insert a new entry if `list`
-/// is not tracked (an unseen list is already fail-closed dirty).
-pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
+#[inline]
+fn update_entry_if_present(list: *mut c_void, f: impl FnOnce(&BindEntry)) {
     if list.is_null() {
         return;
     }
@@ -273,24 +279,19 @@ pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
     if let Some(entry) = take_last_entry(key)
         .or_else(|| STATE_CACHE.with(|cache| cache.borrow_mut().get(key)))
     {
-        if !entry.uav_dirty.load(Ordering::Acquire) {
-            entry.uav_dirty.store(true, Ordering::Release);
-        }
+        f(&entry);
         restore_last_entry(key, entry);
         return;
     }
     if let Some(entry) = STATES.get(key) {
-        if !entry.uav_dirty.load(Ordering::Acquire) {
-            entry.uav_dirty.store(true, Ordering::Release);
-        }
+        f(&entry);
         STATE_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
         restore_last_entry(key, entry);
     }
 }
 
-/// Mark `list` clean after an actual global `UAV(NULL)` barrier was emitted on it. Never call
-/// after a scoped `UAV(Some(res))` barrier (which leaves other resources dirty).
-pub(in crate::hle::d3d12x) fn clear_uav_dirty(list: *mut c_void) {
+#[inline]
+fn update_live_entry(list: *mut c_void, mut f: impl FnMut(&BindEntry)) {
     if list.is_null() {
         return;
     }
@@ -300,7 +301,7 @@ pub(in crate::hle::d3d12x) fn clear_uav_dirty(list: *mut c_void) {
         if !entry.live.load(Ordering::Acquire) {
             continue;
         }
-        entry.uav_dirty.store(false, Ordering::Release);
+        f(&entry);
         if entry.live.load(Ordering::Acquire) {
             restore_last_entry(key, entry);
             return;
@@ -308,29 +309,111 @@ pub(in crate::hle::d3d12x) fn clear_uav_dirty(list: *mut c_void) {
     }
 }
 
-/// True unless a global `UAV(NULL)` barrier was already emitted on this command list with no
-/// intervening GPU work, reset, or split. Fail-closed (`true`) for null or unseen lists.
-pub(in crate::hle::d3d12x) fn is_uav_dirty(list: *mut c_void) -> bool {
+#[inline]
+fn query_entry(list: *mut c_void, default: bool, f: impl FnOnce(&BindEntry) -> bool) -> bool {
     if list.is_null() {
-        return true;
+        return default;
     }
     let key = list as usize;
     if let Some(entry) = take_last_entry(key)
         .or_else(|| STATE_CACHE.with(|cache| cache.borrow_mut().get(key)))
     {
-        let dirty = entry.uav_dirty.load(Ordering::Acquire);
+        let out = f(&entry);
         restore_last_entry(key, entry);
-        return dirty;
+        return out;
     }
     match STATES.get(key) {
         Some(entry) => {
             STATE_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
-            let dirty = entry.uav_dirty.load(Ordering::Acquire);
+            let out = f(&entry);
             restore_last_entry(key, entry);
-            dirty
+            out
         }
-        None => true,
+        None => default,
     }
+}
+
+/// Mark `list` as having recorded compute/UAV/UMA/copy GPU work since its last global UMA/UAV
+/// barrier. Lock-free on the TLS-cached recording thread; does not insert a new entry if `list`
+/// is not tracked (an unseen list is already fail-closed dirty).
+pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
+    update_entry_if_present(list, |entry| {
+        if !entry.uma_uav_dirty.load(Ordering::Acquire) {
+            entry.uma_uav_dirty.store(true, Ordering::Release);
+        }
+    });
+}
+
+/// Mark `list` as having recorded RT, depth/stencil, resolve, or draw work that may write both
+/// RT/DS surfaces and shaders' UMA/UAV memory since the last full global sync.
+pub(in crate::hle::d3d12x) fn mark_rt_ds_dirty(list: *mut c_void) {
+    update_entry_if_present(list, |entry| {
+        if !entry.rt_ds_dirty.load(Ordering::Acquire) {
+            entry.rt_ds_dirty.store(true, Ordering::Release);
+        }
+        if !entry.uma_uav_dirty.load(Ordering::Acquire) {
+            entry.uma_uav_dirty.store(true, Ordering::Release);
+        }
+    });
+}
+
+/// Reset per-recording dirty flags on command-list creation, reset, or split: prior queue work may
+/// leave UMA/UAV caches dirty (`uma_uav_dirty = true`), while per-resource barriers track initial
+/// RT/DS state (`rt_ds_dirty = false`).
+pub(in crate::hle::d3d12x) fn reset_uav_dirty(list: *mut c_void) {
+    update_entry_if_present(list, |entry| {
+        if !entry.uma_uav_dirty.load(Ordering::Acquire) {
+            entry.uma_uav_dirty.store(true, Ordering::Release);
+        }
+        if entry.rt_ds_dirty.load(Ordering::Acquire) {
+            entry.rt_ds_dirty.store(false, Ordering::Release);
+        }
+    });
+}
+
+/// Mark `list`'s UMA/UAV dirty flag clean after a full queue-legal shader/UMA global barrier.
+/// Leaves `rt_ds_dirty` intact so follow-up RT/DS/Resolve global barriers are never elided.
+pub(in crate::hle::d3d12x) fn clear_uma_uav_dirty(list: *mut c_void) {
+    update_live_entry(list, |entry| {
+        entry.uma_uav_dirty.store(false, Ordering::Release);
+    });
+}
+
+/// Mark `list`'s RT/DS/Resolve dirty flag clean after a full RT/DS-covering global sync.
+pub(in crate::hle::d3d12x) fn clear_rt_ds_dirty(list: *mut c_void) {
+    update_live_entry(list, |entry| {
+        entry.rt_ds_dirty.store(false, Ordering::Release);
+    });
+}
+
+/// Mark `list` clean for both UMA/UAV and RT/DS work (e.g. after legacy global `UAV(NULL)` or
+/// full `SYNC_ALL / ACCESS_COMMON` global sync). Never call after a scoped `UAV(Some(res))`.
+pub(in crate::hle::d3d12x) fn clear_uav_dirty(list: *mut c_void) {
+    update_live_entry(list, |entry| {
+        entry.uma_uav_dirty.store(false, Ordering::Release);
+        entry.rt_ds_dirty.store(false, Ordering::Release);
+    });
+}
+
+/// True unless a full UMA/UAV-covering global barrier ran with no intervening GPU work, reset, or
+/// split. Fail-closed (`true`) for null or unseen lists.
+pub(in crate::hle::d3d12x) fn is_uma_uav_dirty(list: *mut c_void) -> bool {
+    query_entry(list, true, |entry| entry.uma_uav_dirty.load(Ordering::Acquire))
+}
+
+/// True if RT/DS/Resolve or draw work ran on `list` since the last full RT/DS-covering global
+/// sync (or legacy `UAV(NULL)`). Fail-closed (`true`) for null or unseen lists.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::hle::d3d12x) fn is_rt_ds_dirty(list: *mut c_void) -> bool {
+    query_entry(list, true, |entry| entry.rt_ds_dirty.load(Ordering::Acquire))
+}
+
+/// True if either UMA/UAV or RT/DS work may still need a full global barrier on `list`.
+/// Fail-closed (`true`) for null or unseen lists.
+pub(in crate::hle::d3d12x) fn is_uav_dirty(list: *mut c_void) -> bool {
+    query_entry(list, true, |entry| {
+        entry.uma_uav_dirty.load(Ordering::Acquire) || entry.rt_ds_dirty.load(Ordering::Acquire)
+    })
 }
 
 /// Opaque fixture for measuring the actual retained-pipeline state snapshot without a device.
@@ -364,7 +447,8 @@ impl BindStateBench {
         for (worker, &list) in lists.iter().enumerate() {
             let entry = Arc::new(BindEntry {
                 live: AtomicBool::new(true),
-                uav_dirty: AtomicBool::new(true),
+                uma_uav_dirty: AtomicBool::new(true),
+                rt_ds_dirty: AtomicBool::new(false),
                 state: Mutex::new(State {
                     pso: worker + 1,
                     resolution: Some(resolutions[worker].retained_resolution()),

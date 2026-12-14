@@ -546,7 +546,7 @@ pub(in crate::hle::d3d12x) fn resolve_and_record_pipeline_wait(list: usize, pso:
 /// update dynamic IA / OM / rasterizer state (topology, blend factor, stencil ref) that persists
 /// after `ExecuteBundle`.
 pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
-    super::super::bind::mark_uav_dirty(parent as *mut c_void);
+    super::super::bind::mark_rt_ds_dirty(parent as *mut c_void);
     super::copies::mark_pending_direct_console_buf_write_overflow(parent as *mut c_void);
     super::super::bind::invalidate_pc_root_cache_both(parent as *mut c_void);
     let track_descriptors = super::super::vram::srv_tracking_enabled();
@@ -974,7 +974,7 @@ pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, a
     // (of a list that was here before and whose release was not seen: the GPU may still use it)
     release_copy_scratch(key);
     super::super::real::dispatch_chain::list_reset(key);
-    super::super::bind::mark_uav_dirty(list);
+    super::super::bind::reset_uav_dirty(list);
     super::super::alloc_pool::created_on(key, backing, ty.0);
     let old = LISTS.replace(
         key,

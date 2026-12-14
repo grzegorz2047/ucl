@@ -2833,19 +2833,73 @@ fn clears_uav_dirty_requires_full_global_sync_and_buffer_flush_checks_exact_mask
     assert!(flushes_uma_buffer_scopes(&full, false));
 
     // Partial fallback presets omit RENDER_TARGET / DEPTH_STENCIL / RESOLVE / STREAM_OUTPUT:
-    // they MUST NOT clear list-wide `uav_dirty` (because cl_clear_rtv / cl_draw_* /
-    // clear_depth_stencil_x / resolve_subresource* also set uav_dirty), while they DO satisfy
-    // `flushes_uma_buffer_scopes` on their matching queue type.
+    // they clear `uma_uav_dirty` (`clears_uma_uav_dirty`) on their matching queue type while
+    // preserving `rt_ds_dirty` (`!clears_rt_ds_dirty`, `!clears_uav_dirty`) and requiring NO RT/DS
+    // sync (`!global_barrier_requires_rt_ds_sync`).
     let direct_fb = slot146_fallback_global_barrier(true);
     let compute_fb = slot146_fallback_global_barrier(false);
-    assert!(
-        !clears_uav_dirty(&direct_fb, true),
-        "slot146_fallback_global_barrier(true) omits RT/DSV/Resolve/StreamOutput and must NOT clear uav_dirty"
-    );
+    assert!(clears_uma_uav_dirty(&direct_fb, true));
+    assert!(clears_uma_uav_dirty(&direct_fb, false));
+    assert!(clears_uma_uav_dirty(&compute_fb, false));
+    assert!(clears_uma_uav_dirty(&compute_flush_barrier(), false));
+    assert!(!clears_uma_uav_dirty(&compute_fb, true));
+    assert!(!clears_rt_ds_dirty(&direct_fb, true));
+    assert!(!clears_rt_ds_dirty(&compute_fb, false));
+    assert!(!clears_uav_dirty(&direct_fb, true));
     assert!(!clears_uav_dirty(&direct_fb, false));
     assert!(!clears_uav_dirty(&compute_fb, false));
     assert!(!clears_uav_dirty(&compute_fb, true));
     assert!(!clears_uav_dirty(&compute_flush_barrier(), false));
+    assert!(!global_barrier_requires_rt_ds_sync(&direct_fb));
+    assert!(!global_barrier_requires_rt_ds_sync(&compute_fb));
+    assert!(!global_barrier_requires_rt_ds_sync(&compute_flush_barrier()));
+    assert!(global_barrier_requires_rt_ds_sync(&full));
+    let rt_gb = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
+        SyncAfter: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_RENDER_TARGET.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0),
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    assert!(global_barrier_requires_rt_ds_sync(&rt_gb));
+    assert!(!clears_uma_uav_dirty(&rt_gb, true));
+    assert!(!clears_rt_ds_dirty(&rt_gb, true));
+    let full_explicit_rt = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            direct_fb.SyncBefore.0
+                | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+                | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+                | D3D12_BARRIER_SYNC_RESOLVE.0
+                | D3D12_BARRIER_SYNC_DRAW.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC(
+            direct_fb.SyncAfter.0
+                | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+                | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+                | D3D12_BARRIER_SYNC_RESOLVE.0
+                | D3D12_BARRIER_SYNC_DRAW.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            direct_fb.AccessBefore.0
+                | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+                | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+                | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            direct_fb.AccessAfter.0
+                | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+                | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+                | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0,
+        ),
+    };
+    assert!(clears_uma_uav_dirty(&full_explicit_rt, true));
+    assert!(clears_rt_ds_dirty(&full_explicit_rt, true));
+    assert!(clears_uav_dirty(&full_explicit_rt, true));
 
     assert!(flushes_uma_buffer_scopes(&direct_fb, true));
     assert!(flushes_uma_buffer_scopes(&direct_fb, false));
@@ -2856,9 +2910,11 @@ fn clears_uav_dirty_requires_full_global_sync_and_buffer_flush_checks_exact_mask
         "compute fallback missing INDEX_INPUT / VERTEX_BUFFER / INDEX_BUFFER must not flush DIRECT buffer scopes"
     );
 
-    // Narrow presets MUST NOT clear uav_dirty or flush full UMA buffer scopes on either queue.
+    // Narrow presets MUST NOT clear either dirty flag or flush full UMA buffer scopes.
     assert!(
-        !clears_uav_dirty(&pre_compute_helper_global_barrier(), true)
+        !clears_uma_uav_dirty(&pre_compute_helper_global_barrier(), true)
+            && !clears_uma_uav_dirty(&pre_compute_helper_global_barrier(), false)
+            && !clears_uav_dirty(&pre_compute_helper_global_barrier(), true)
             && !clears_uav_dirty(&pre_compute_helper_global_barrier(), false),
         "pre_compute_helper_global_barrier (SyncAfter = COMPUTE_SHADING only) must not clear uav_dirty"
     );

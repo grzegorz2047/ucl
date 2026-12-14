@@ -3896,7 +3896,7 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
 
 /// ClearRenderTargetView: as on the PC (`UCL_TRACE_FRAME`: the colours logged)
 unsafe extern "system" fn cl_clear_rtv(this: *mut c_void, rtv: usize, color: *const [f32; 4], n: u32, rects: *const c_void) {
-    super::bind::mark_uav_dirty(this);
+    super::bind::mark_rt_ds_dirty(this);
     super::submit_markers::note_op(this, super::submit_markers::OpKind::Clear);
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailCopy);
     let _t = crate::hle::api_cost::time_if(
@@ -4104,7 +4104,7 @@ unsafe extern "system" fn cl_clear_state(this: *mut c_void, pso: *mut c_void) {
 }
 
 unsafe extern "system" fn cl_draw_instanced(this: *mut c_void, vcount: u32, icount: u32, sv: u32, si: u32) {
-    super::bind::mark_uav_dirty(this);
+    super::bind::mark_rt_ds_dirty(this);
     super::submit_markers::note_op(this, super::submit_markers::OpKind::Draw);
     super::list_x::prepare_draw(this);
     type F = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32);
@@ -4113,7 +4113,7 @@ unsafe extern "system" fn cl_draw_instanced(this: *mut c_void, vcount: u32, icou
 }
 
 unsafe extern "system" fn cl_draw_indexed_instanced(this: *mut c_void, icount: u32, inst: u32, si: u32, bv: i32, sinst: u32) {
-    super::bind::mark_uav_dirty(this);
+    super::bind::mark_rt_ds_dirty(this);
     super::submit_markers::note_op(this, super::submit_markers::OpKind::Draw);
     super::list_x::prepare_draw(this);
     type F = unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32);
@@ -4151,7 +4151,7 @@ unsafe extern "system" fn cl_discard_resource(
     resource: *mut c_void,
     region: *const D3D12_DISCARD_REGION,
 ) {
-    super::bind::mark_uav_dirty(this);
+    super::bind::mark_rt_ds_dirty(this);
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DISCARD_REGION);
     let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "DiscardResource")));
     f(this, resource, region);
@@ -4262,9 +4262,13 @@ unsafe extern "system" fn cl_execute_indirect(
     cnt_buf: *mut c_void,
     cnt_off: u64,
 ) {
-    super::bind::mark_uav_dirty(this);
-    super::list_x::prepare_draw(this);
     let kind = EI_NOTE_KIND.with(|k| k.get());
+    if suppresses_pc_ei_note(kind) {
+        super::bind::mark_uav_dirty(this);
+    } else {
+        super::bind::mark_rt_ds_dirty(this);
+    }
+    super::list_x::prepare_draw(this);
     if super::submit_markers::on() && kind == "title PC call" {
         super::submit_markers::note_op(this, super::submit_markers::OpKind::ExecuteIndirect);
     }

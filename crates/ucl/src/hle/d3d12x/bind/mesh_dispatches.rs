@@ -164,7 +164,11 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
                 } else {
                     let _ = bind_two_pass_stage(this, list, pso, &tp, va, compute)?;
                 }
-                mark_uav_dirty(this);
+                if compute {
+                    mark_uav_dirty(this);
+                } else {
+                    mark_rt_ds_dirty(this);
+                }
                 if compute {
                     list.Dispatch(count, 1, 1);
                 } else if tp.draw == TwoPassDraw::Vertices {
@@ -217,7 +221,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
     mesh_work(this, super::super::targets::PC);
     count(DRAWS_PC);
     super::super::watch::note(raw_pso, super::super::watch::PC_MESH, [x, y, z]);
-    mark_uav_dirty(this);
+    mark_rt_ds_dirty(this);
     pc_dm(this, x, y, z);
 }
 

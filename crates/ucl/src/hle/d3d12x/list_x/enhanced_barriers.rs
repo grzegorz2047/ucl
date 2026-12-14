@@ -252,14 +252,90 @@ pub(crate) fn is_full_global_sync(gb: &D3D12_GLOBAL_BARRIER) -> bool {
         && gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
 }
 
-/// True iff `gb` covers a full global sync (`SYNC_ALL -> SYNC_ALL` with `ACCESS_COMMON`), so
-/// clearing `uav_dirty` after emitting `gb` cannot cause a later broader `#146` / `#26` barrier
-/// (including `RENDER_TARGET`, `DEPTH_STENCIL`, `RESOLVE`, or `STREAM_OUTPUT` syncs after
-/// `cl_clear_rtv`, `cl_draw_*`, `clear_depth_stencil_x`, or `resolve_subresource*`) to be
-/// unsafely elided by clean-list barrier elision.
+/// True iff `gb` covers all queue-appropriate compute+graphics shader, clear-UAV, RT/BVH,
+/// indirect, predication, index/vertex input (when `direct`), and copy UMA/UAV scopes so clearing
+/// `uma_uav_dirty` after emitting `gb` is sound.
 #[inline]
-pub(in crate::hle::d3d12x) fn clears_uav_dirty(gb: &D3D12_GLOBAL_BARRIER, _direct: bool) -> bool {
-    is_full_global_sync(gb)
+pub(in crate::hle::d3d12x) fn clears_uma_uav_dirty(
+    gb: &D3D12_GLOBAL_BARRIER,
+    direct: bool,
+) -> bool {
+    flushes_uma_buffer_scopes(gb, direct)
+}
+
+/// True iff `gb` covers full RT/DS/Resolve/StreamOutput synchronization (`SYNC_ALL` + `ACCESS_COMMON`,
+/// or `flushes_uma_buffer_scopes` plus all RT/DS/Resolve/Draw syncs and RT/DS/Resolve/SO accesses on
+/// `DIRECT`) so clearing `rt_ds_dirty` cannot cause a follow-up RT/DS/Resolve barrier to be elided.
+#[inline]
+pub(in crate::hle::d3d12x) fn clears_rt_ds_dirty(
+    gb: &D3D12_GLOBAL_BARRIER,
+    direct: bool,
+) -> bool {
+    if is_full_global_sync(gb) {
+        return true;
+    }
+    if !direct || !flushes_uma_buffer_scopes(gb, true) {
+        return false;
+    }
+    const RT_DS_SYNC: u32 = (D3D12_BARRIER_SYNC_RENDER_TARGET.0
+        | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+        | D3D12_BARRIER_SYNC_RESOLVE.0
+        | D3D12_BARRIER_SYNC_DRAW.0) as u32;
+    const RT_DS_ACCESS: u32 = (D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0) as u32;
+    let sb = gb.SyncBefore.0 as u32;
+    let sa = gb.SyncAfter.0 as u32;
+    let ab = gb.AccessBefore.0 as u32;
+    let aa = gb.AccessAfter.0 as u32;
+    let sb_ok = (sb & D3D12_BARRIER_SYNC_ALL.0 as u32) != 0 || (sb & RT_DS_SYNC) == RT_DS_SYNC;
+    let sa_ok = (sa & D3D12_BARRIER_SYNC_ALL.0 as u32) != 0 || (sa & RT_DS_SYNC) == RT_DS_SYNC;
+    let ab_ok = gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
+        || (ab & RT_DS_ACCESS) == RT_DS_ACCESS;
+    let aa_ok = gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
+        || (aa & RT_DS_ACCESS) == RT_DS_ACCESS;
+    sb_ok && sa_ok && ab_ok && aa_ok
+}
+
+/// True iff `gb` covers BOTH UMA/UAV and RT/DS/Resolve global synchronization, so clearing both
+/// `uma_uav_dirty` and `rt_ds_dirty` after emitting `gb` cannot cause any follow-up `#146` / `#26`
+/// barrier to be unsafely elided.
+#[cfg(test)]
+#[inline]
+pub(in crate::hle::d3d12x) fn clears_uav_dirty(gb: &D3D12_GLOBAL_BARRIER, direct: bool) -> bool {
+    clears_uma_uav_dirty(gb, direct) && clears_rt_ds_dirty(gb, direct)
+}
+
+/// True iff emitting `gb` requires flushing prior RT, depth/stencil, resolve, draw, or full
+/// `SYNC_ALL / ACCESS_COMMON` state (so `rt_ds_dirty == true` must block clean-list elision).
+#[inline]
+pub(in crate::hle::d3d12x) fn global_barrier_requires_rt_ds_sync(
+    gb: &D3D12_GLOBAL_BARRIER,
+) -> bool {
+    if is_full_global_sync(gb)
+        || gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
+        || gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
+    {
+        return true;
+    }
+    const RT_DS_SYNC: u32 = (D3D12_BARRIER_SYNC_ALL.0
+        | D3D12_BARRIER_SYNC_DRAW.0
+        | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+        | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+        | D3D12_BARRIER_SYNC_RESOLVE.0) as u32;
+    const RT_DS_ACCESS: u32 = (D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+        | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
+    let sync = (gb.SyncBefore.0 | gb.SyncAfter.0) as u32;
+    let access = (gb.AccessBefore.0 | gb.AccessAfter.0) as u32;
+    (sync & RT_DS_SYNC) != 0 || (access & RT_DS_ACCESS) != 0
 }
 
 /// True iff `gb` globally synchronizes all queue-appropriate shader, clear-UAV, RT/BVH, indirect,

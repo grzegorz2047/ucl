@@ -401,7 +401,7 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
             continue;
         }
         reset_copy_scratch(seg);
-        super::super::bind::mark_uav_dirty(seg);
+        super::super::bind::reset_uav_dirty(seg);
         if !heaps.is_empty() {
             pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(seg, 28)(seg, heaps.len() as u32, heaps.as_ptr());
         }
@@ -778,7 +778,7 @@ pub(super) unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty:
     real::preserve_vtable(list, ext);
     if hr >= 0 {
         reset_copy_scratch(list);
-        super::super::bind::mark_uav_dirty(list);
+        super::super::bind::reset_uav_dirty(list);
         true
     } else {
         false
@@ -1307,7 +1307,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if reset_hr < 0 {
         return warn(&ERR, "KickoffX", format_args!("Reset after kickoff failed ({reset_hr:#x})"));
     }
-    super::super::bind::mark_uav_dirty(target);
+    super::super::bind::reset_uav_dirty(target);
     super::super::bind::invalidate_pc_root_cache_both(target);
     record_native_generation(target as usize, init_generation);
     trace_list(target as usize, ListEvent::Reset);

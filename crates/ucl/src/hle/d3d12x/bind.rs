@@ -527,7 +527,12 @@ pub(super) use free_buffers::{drain_free_res, release_allocator_res};
 mod bind_states;
 use bind_states::*;
 pub use bind_states::activity;
-pub(super) use bind_states::{clear_uav_dirty, is_uav_dirty, mark_uav_dirty};
+pub(super) use bind_states::{
+    clear_rt_ds_dirty, clear_uav_dirty, clear_uma_uav_dirty, is_uav_dirty, is_uma_uav_dirty,
+    mark_rt_ds_dirty, mark_uav_dirty, reset_uav_dirty,
+};
+#[cfg(test)]
+pub(super) use bind_states::is_rt_ds_dirty;
 #[cfg(feature = "pipeline-resolution-bench")]
 pub use bind_states::BindStateBench;
 
@@ -599,7 +604,7 @@ fn install_reset(
     console_list::hold_until_reset(old, blocks);
     retire_recording_res_for(list as usize, old_serial, old, res_bufs, res_marks, res_untracked);
     drop(old_resolution);
-    mark_uav_dirty(list);
+    reset_uav_dirty(list);
 }
 
 impl State {
@@ -886,7 +891,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
     unmark_deferring(to);
     console_list::hold_until_reset(old, blocks);
     retire_recording_res_for(to as usize, old_serial, old, res_bufs, res_marks, res_untracked);
-    mark_uav_dirty(to);
+    reset_uav_dirty(to);
     PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs }
 }
 
@@ -911,7 +916,8 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.invalidate_root_caches();
         std::mem::replace(&mut s.resolution, resolution)
     };
-    entry.uav_dirty.store(true, Ordering::Release);
+    entry.uma_uav_dirty.store(true, Ordering::Release);
+    entry.rt_ds_dirty.store(false, Ordering::Release);
     drop(old_resolution);
 }
 
@@ -931,7 +937,7 @@ pub(super) fn invalidate_caches_if_present(list: *mut c_void) {
         s.invalidate_root_caches();
     });
     clear_chain_synced(list);
-    mark_uav_dirty(list);
+    reset_uav_dirty(list);
 }
 
 /// Invalidate cached root argument tables / view wants on `Close` without inserting a `BindEntry`.
@@ -1641,7 +1647,7 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
             note_small_or_rect_draw(this, pso, false, vertices, instances);
             super::list_x::note_quad_mask_draw(this, pso, false, vertices, instances);
             let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
-            mark_uav_dirty(this);
+            mark_rt_ds_dirty(this);
             super::submit_markers::note_op(this, super::submit_markers::OpKind::Draw);
             super::list_x::prepare_draw(this);
             if !draw_rects(this, list, pso, vertices, instances, first_vertex, first_instance) {
@@ -1714,7 +1720,7 @@ unsafe fn emit_prepared_indexed_draw_resolved(
     note_small_or_rect_draw(this, resolved_pso, true, indices, instances);
     super::list_x::note_quad_mask_draw(this, resolved_pso, true, indices, instances);
     let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [indices, instances, 0]);
-    mark_uav_dirty(this);
+    mark_rt_ds_dirty(this);
     super::submit_markers::note_op(this, super::submit_markers::OpKind::Draw);
     super::list_x::prepare_draw(this);
     super::real::native_draw_indexed_instanced(this, indices, instances, first_index, base_vertex, first_instance);

@@ -149,7 +149,11 @@ unsafe fn execute_indirect_snapshot(
         }
     }
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::ExecuteIndirect);
-    mark_uav_dirty(this);
+    if dispatches {
+        mark_uav_dirty(this);
+    } else {
+        mark_rt_ds_dirty(this);
+    }
     let Some((pso, bound_unbuilt)) = resolve_indirect_pipeline(this as usize, raw_pso, resolution) else {
         ei_work(this, dispatches, super::super::targets::SKIPPED);
         count_indirect_skip(dispatches);
@@ -360,7 +364,11 @@ unsafe fn execute_indirect_snapshot(
                 let plan = two_pass_plan(max, records, with(this, |s| s.record_open));
                 let passes = run_two_pass_plan(this, list, &plan, &res_buf, res_va, region, |k, compute, va| {
                     let stage = bind_two_pass_stage(this, list, pso, &tp, va, compute)?;
-                    mark_uav_dirty(this);
+                    if compute {
+                        mark_uav_dirty(this);
+                    } else {
+                        mark_rt_ds_dirty(this);
+                    }
                     if let (false, Some(draw)) = (compute, &draw) {
                         let first = at + 2 * commands as u64 + k as u64 * DRAW_COMMAND_BYTES;
                         let draw_sig = draw.as_raw() as usize;

@@ -160,7 +160,9 @@ pub(super) unsafe fn probe_batch_indirect_uavs(
     records: usize,
     open: bool,
 ) -> (Vec<ID3D12Resource>, Option<Vec<usize>>) {
-    if !super::super::barrier_stats::scoped_batch_indirect_barriers_enabled() || is_uav_dirty(this) {
+    if !super::super::barrier_stats::scoped_batch_indirect_barriers_enabled()
+        || is_uma_uav_dirty(this)
+    {
         return (Vec::new(), None);
     }
     let mut has_indirect = false;
@@ -513,7 +515,8 @@ unsafe fn emit_commands_with_records(
                 // `D3D12_BUFFER_BARRIER` and emit only the console buffer UAVs via legacy
                 // `ResourceBarrier` so `block`/`records` never mix enhanced and legacy states.
                 let mut enhanced_all_done = false;
-                let mut enhanced_full_global = false;
+                let mut enhanced_clear_uma = false;
+                let mut enhanced_clear_rt = false;
                 let mut enhanced_flushes_direct_bufs = false;
                 if super::super::list_x::enhanced_barriers::enabled() && !super::super::dred::dred_ei() {
                     let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
@@ -552,9 +555,16 @@ unsafe fn emit_commands_with_records(
                             gb,
                         ) {
                             enhanced_all_done = true;
-                            enhanced_full_global = should_clear_uav_dirty_after_enhanced_barrier(
+                            enhanced_clear_uma = should_clear_uav_dirty_after_enhanced_barrier(
                                 true,
-                                super::super::list_x::enhanced_barriers::clears_uav_dirty(
+                                super::super::list_x::enhanced_barriers::clears_uma_uav_dirty(
+                                    &gb,
+                                    direct,
+                                ),
+                            );
+                            enhanced_clear_rt = should_clear_uav_dirty_after_enhanced_barrier(
+                                true,
+                                super::super::list_x::enhanced_barriers::clears_rt_ds_dirty(
                                     &gb,
                                     direct,
                                 ),
@@ -610,8 +620,11 @@ unsafe fn emit_commands_with_records(
                     }
                 }
                 if enhanced_all_done {
-                    if enhanced_full_global {
-                        clear_uav_dirty(this);
+                    if enhanced_clear_rt {
+                        clear_rt_ds_dirty(this);
+                    }
+                    if enhanced_clear_uma {
+                        clear_uma_uav_dirty(this);
                     }
                     if enhanced_flushes_direct_bufs {
                         super::super::list_x::clear_pending_direct_console_buf_write(this);
@@ -639,6 +652,7 @@ unsafe fn emit_commands_with_records(
                     clear_uav_dirty(this);
                     super::super::list_x::clear_pending_direct_console_buf_write(this);
                 } else if enhanced_handled {
+                    clear_uma_uav_dirty(this);
                     super::super::list_x::clear_pending_direct_console_buf_write(this);
                 }
             }
@@ -671,11 +685,15 @@ unsafe fn emit_commands_with_records(
                 super::super::real::native_dispatch(this, *n, 1, 1);
             }
             Cmd::DispatchMesh(n) => {
-                mark_uav_dirty(this);
+                mark_rt_ds_dirty(this);
                 super::super::real::native_dispatch_mesh(this, *n, 1, 1);
             }
             Cmd::Indirect(sig, buf, at) => {
-                mark_uav_dirty(this);
+                if seen_compute_end {
+                    mark_rt_ds_dirty(this);
+                } else {
+                    mark_uav_dirty(this);
+                }
                 if let Some((serial, rec_ptr, rec_id, rec_bytes, rec_shared)) = ei_ctx {
                     let matched = draws.iter().find_map(|d| match d.snap.work {
                         DeferredWork::Indirect { rewrite, block, sig: mesh_sig, compute_at, mesh_at, .. }
@@ -816,7 +834,7 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
     let enhanced_on = super::super::list_x::enhanced_barriers::enabled();
     let scoped_indirect_on = super::super::barrier_stats::scoped_indirect_barriers_enabled();
     let has_indirect = draws.iter().any(|d| matches!(d.snap.work, DeferredWork::Indirect { .. }));
-    let pre_batch_uav_dirty = is_uav_dirty(this);
+    let pre_batch_uav_dirty = is_uma_uav_dirty(this);
     let records_enhanced_safe = is_safe_enhanced_two_pass_buffer(&records);
     let blocks_enhanced_safe = draws.iter().all(|d| match d.snap.work {
         DeferredWork::Indirect { block, .. } => {
@@ -853,7 +871,7 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
         && enhanced_on
         && scoped_indirect_on
         && !dred_ei
-        && !is_uav_dirty(this)
+        && !is_uma_uav_dirty(this)
         && records_enhanced_safe
     {
         set_chain_synced(this, serial);
@@ -1212,8 +1230,10 @@ fn full_chain_scoped_barrier_gate_and_serial_tracking_fail_closed() {
         "CHAIN_SYNCED must fail closed whenever prior draws/passes left uav_dirty == true"
     );
 
-    // `clear_uav_dirty` after Enhanced Barriers runs ONLY for true `all == true` + `SYNC_ALL`
-    // full global sync, never for scoped buffer barriers or partial non-SYNC_ALL globals.
+    // `clear_uma_uav_dirty` after Enhanced Barriers runs for `all == true` + queue-legal
+    // shader/UMA global syncs (`clears_uma_uav_dirty`); `clear_rt_ds_dirty` requires full
+    // `SYNC_ALL` / full RT+DS+Resolve sync (`clears_rt_ds_dirty`). Scoped buffer barriers and
+    // narrow helpers clear neither.
     assert!(should_clear_uav_dirty_after_enhanced_barrier(true, true));
     assert!(!should_clear_uav_dirty_after_enhanced_barrier(true, false));
     assert!(!should_clear_uav_dirty_after_enhanced_barrier(false, true));
@@ -1224,23 +1244,32 @@ fn full_chain_scoped_barrier_gate_and_serial_tracking_fail_closed() {
         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
+    let fb_gb = super::super::list_x::enhanced_barriers::slot146_fallback_global_barrier(true);
+    let helper_gb =
+        super::super::list_x::enhanced_barriers::pre_compute_helper_global_barrier();
     assert!(should_clear_uav_dirty_after_enhanced_barrier(
         true,
-        super::super::list_x::enhanced_barriers::clears_uav_dirty(&full_gb, true),
+        super::super::list_x::enhanced_barriers::clears_rt_ds_dirty(&full_gb, true),
+    ));
+    assert!(should_clear_uav_dirty_after_enhanced_barrier(
+        true,
+        super::super::list_x::enhanced_barriers::clears_uma_uav_dirty(&full_gb, true),
+    ));
+    assert!(should_clear_uav_dirty_after_enhanced_barrier(
+        true,
+        super::super::list_x::enhanced_barriers::clears_uma_uav_dirty(&fb_gb, true),
     ));
     assert!(!should_clear_uav_dirty_after_enhanced_barrier(
         true,
-        super::super::list_x::enhanced_barriers::clears_uav_dirty(
-            &super::super::list_x::enhanced_barriers::slot146_fallback_global_barrier(true),
-            true,
-        ),
+        super::super::list_x::enhanced_barriers::clears_rt_ds_dirty(&fb_gb, true),
     ));
     assert!(!should_clear_uav_dirty_after_enhanced_barrier(
         true,
-        super::super::list_x::enhanced_barriers::clears_uav_dirty(
-            &super::super::list_x::enhanced_barriers::pre_compute_helper_global_barrier(),
-            true,
-        ),
+        super::super::list_x::enhanced_barriers::clears_uma_uav_dirty(&helper_gb, true),
+    ));
+    assert!(!should_clear_uav_dirty_after_enhanced_barrier(
+        true,
+        super::super::list_x::enhanced_barriers::clears_rt_ds_dirty(&helper_gb, true),
     ));
 
     let fake_list = 0x5EED_C4A1usize as *mut c_void;
@@ -1510,9 +1539,9 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
         );
 
         // 2. First-batch Barrier 1 (`all: true`) combines D3D12_BUFFER_BARRIER + D3D12_GLOBAL_BARRIER
-        //    and does NOT falsely clear `uav_dirty` because `slot146_fallback_global_barrier` is
-        //    non-`SYNC_ALL` (scoped buffer barriers also preserve `uav_dirty`).
-        mark_uav_dirty(list_raw);
+        //    (`slot146_fallback_global_barrier(true)`): clears `uma_uav_dirty` (unlocking scoped
+        //    indirect Buffer Barriers on subsequent clean batches) while preserving `rt_ds_dirty`.
+        mark_rt_ds_dirty(list_raw);
         let b1_all = [Cmd::Barriers {
             all: true,
             uavs: Vec::new(),
@@ -1528,9 +1557,35 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
         assert_eq!(ev_all[0].0, D3D12_BARRIER_TYPE_BUFFER);
         assert_eq!(ev_all[1].0, D3D12_BARRIER_TYPE_GLOBAL);
         assert!(
-            is_uav_dirty(list_raw),
-            "non-SYNC_ALL enhanced global barrier must preserve uav_dirty"
+            !is_uma_uav_dirty(list_raw),
+            "slot146_fallback_global_barrier must clear uma_uav_dirty"
         );
+        assert!(
+            is_rt_ds_dirty(list_raw) && is_uav_dirty(list_raw),
+            "non-RT/DS slot146_fallback_global_barrier must preserve rt_ds_dirty"
+        );
+        let blk_uavs = [blk_raw];
+        let dummy_stage = StageBind { rs: 1, pso: 2, views: [0; 6] };
+        let after_steps = [Step::Draw(DrawSnap {
+            compute: dummy_stage,
+            mesh: dummy_stage,
+            work: DeferredWork::Indirect {
+                rewrite: Rewrite { rs: 3, pso: 4, views: [(0, 1); 5], groups: 1 },
+                block: blk_raw,
+                before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                companion: 5,
+                sig: 6,
+                compute_at: 0,
+                mesh_at: 16,
+            },
+        })];
+        let after_cmds =
+            batch_commands_with(&after_steps, rec_raw, false, is_uma_uav_dirty(list_raw), Some(&blk_uavs));
+        assert!(
+            matches!(after_cmds[0], Cmd::Barriers { all: false, .. }),
+            "clearing uma_uav_dirty must unlock scoped Barrier 1 even while rt_ds_dirty remains set"
+        );
+        clear_rt_ds_dirty(list_raw);
 
         // 3. Aliased title console buffer in `uavs` alone fails closed to legacy ResourceBarrier (0 enhanced buffers)
         //    and preserves `uav_dirty`.
@@ -1544,7 +1599,10 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
         emit_commands_with_records(list_raw, list, &b_console, &[], &[], None, rec_raw);
         assert!(recorded.lock().unwrap().is_empty());
         assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 1);
-        assert!(is_uav_dirty(list_raw), "scoped buffer barrier must preserve uav_dirty");
+        assert!(
+            is_uma_uav_dirty(list_raw) && is_uav_dirty(list_raw),
+            "scoped buffer barrier must preserve uma_uav_dirty"
+        );
 
         // 4. Mixed [console_buf in uavs] + [blk transition]: `blk` MUST stay on D3D12_BUFFER_BARRIER
         //    while ONLY `console_buf` goes to legacy ResourceBarrier(UAV) — zero legacy transitions
@@ -2070,7 +2128,7 @@ unsafe fn emit_sliced_execute_indirect(
         std::mem::replace(&mut s.scratch_in_args, true)
     }));
     let _inherited_chain_sync = take_chain_synced(this, serial);
-    let pre_slice_uav_dirty = is_uav_dirty(this);
+    let pre_slice_uav_dirty = is_uma_uav_dirty(this);
     let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
 
     super::super::gpu_times::before(
@@ -2166,7 +2224,7 @@ unsafe fn emit_sliced_execute_indirect(
         );
         emit_uav_barrier_with_params(list, &records_buf, c2m);
         emit_two_pass_stage(list, &mesh, false);
-        mark_uav_dirty(this);
+        mark_rt_ds_dirty(this);
         super::super::real::native_execute_indirect(
             this,
             sig,

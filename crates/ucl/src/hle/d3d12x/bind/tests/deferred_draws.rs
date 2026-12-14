@@ -772,7 +772,7 @@ fn emit_commands_and_resource_barriers_route_global_uav_through_enhanced_barrier
             let enh_before = barrier_stats::enhanced_counts_total().0;
 
             // (a) Cmd::Barriers { all: true } with transitions: enhanced global + legacy transition only.
-            mark_uav_dirty(direct_ptr);
+            mark_rt_ds_dirty(direct_ptr);
             let cmd_with_tr = [Cmd::Barriers {
                 all: true,
                 uavs: vec![],
@@ -786,23 +786,38 @@ fn emit_commands_and_resource_barriers_route_global_uav_through_enhanced_barrier
             assert_eq!(calls, 1, "legacy transition batch must still emit once");
             assert_eq!(leg, vec![tr_common_uav], "must emit ONLY the buffer transition, zero UAV(NULL)");
             assert!(
-                is_uav_dirty(direct_ptr),
-                "non-SYNC_ALL slot146_fallback_global_barrier / emit_scaled_args_global_barrier must preserve uav_dirty"
+                !is_uma_uav_dirty(direct_ptr),
+                "slot146_fallback_global_barrier / emit_scaled_args_global_barrier must clear uma_uav_dirty"
             );
             assert!(
-                !enhanced_barriers::clears_uav_dirty(
+                is_rt_ds_dirty(direct_ptr) && is_uav_dirty(direct_ptr),
+                "non-RT/DS slot146_fallback_global_barrier must preserve rt_ds_dirty"
+            );
+            assert!(
+                enhanced_barriers::clears_uma_uav_dirty(
                     &enhanced_barriers::slot146_fallback_global_barrier(true),
                     true,
                 ),
-                "slot146_fallback_global_barrier omitting RT/DSV/Resolve must not clear uav_dirty"
+                "slot146_fallback_global_barrier covers compute+graphics UMA/UAV scopes"
             );
             assert!(
-                !enhanced_barriers::clears_uav_dirty(
+                !enhanced_barriers::clears_rt_ds_dirty(
+                    &enhanced_barriers::slot146_fallback_global_barrier(true),
+                    true,
+                ),
+                "slot146_fallback_global_barrier omitting RT/DSV/Resolve must not clear rt_ds_dirty"
+            );
+            assert!(
+                !enhanced_barriers::clears_uma_uav_dirty(
+                    &enhanced_barriers::pre_compute_helper_global_barrier(),
+                    true,
+                ) && !enhanced_barriers::clears_uav_dirty(
                     &enhanced_barriers::pre_compute_helper_global_barrier(),
                     true,
                 ),
-                "narrow pre_compute_helper_global_barrier must never clear uav_dirty"
+                "narrow pre_compute_helper_global_barrier must never clear either dirty flag"
             );
+            clear_rt_ds_dirty(direct_ptr);
 
             // (b) Cmd::Barriers { all: true } without transitions: enhanced global only, 0 legacy calls.
             let cmd_no_tr = [Cmd::Barriers { all: true, uavs: vec![], transitions: vec![] }];

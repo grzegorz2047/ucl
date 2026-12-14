@@ -1054,7 +1054,10 @@ fn legacy_resource_barrier_uav_null_and_uav_trans_route_through_enhanced_barrier
     use super::super::super::barrier_stats::{
         ScopedBarriersMode, set_elide_clean_uav_barriers_for_test, set_scoped_barriers_mode_for_test,
     };
-    use super::super::super::bind::{is_uav_dirty, mark_uav_dirty};
+    use super::super::super::bind::{
+        clear_rt_ds_dirty, is_rt_ds_dirty, is_uav_dirty, is_uma_uav_dirty, mark_rt_ds_dirty,
+        mark_uav_dirty,
+    };
     use super::super::enhanced_barriers;
 
     let _elide = set_elide_clean_uav_barriers_for_test(true);
@@ -1092,25 +1095,34 @@ fn legacy_resource_barrier_uav_null_and_uav_trans_route_through_enhanced_barrier
         // 1. Enabled: standalone legacy #26 UAV(NULL) emits enhanced global barrier and 0 legacy barriers.
         {
             let _on = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
-            mark_uav_dirty(ptr);
+            mark_rt_ds_dirty(ptr);
             resource_barrier_x(ptr, 1, &uav_null);
             assert!(list.take_sent().is_empty(), "standalone legacy UAV(NULL) must not emit legacy ResourceBarrier");
             assert_eq!(std::mem::take(&mut *recorded.lock().unwrap()), vec![expected_gb]);
             assert!(
-                is_uav_dirty(ptr),
-                "non-SYNC_ALL slot146_fallback_global_barrier must preserve uav_dirty so RT/DSV/Resolve syncs are never elided"
+                !is_uma_uav_dirty(ptr),
+                "slot146_fallback_global_barrier must clear uma_uav_dirty"
             );
             assert!(
-                !enhanced_barriers::clears_uav_dirty(&expected_gb, true),
-                "slot146_fallback_global_barrier omitting RT/DSV/Resolve must not clear uav_dirty"
+                is_rt_ds_dirty(ptr) && is_uav_dirty(ptr),
+                "non-RT/DS slot146_fallback_global_barrier must preserve rt_ds_dirty so RT/DSV/Resolve syncs are never elided"
             );
             assert!(
-                !enhanced_barriers::clears_uav_dirty(
+                enhanced_barriers::clears_uma_uav_dirty(&expected_gb, true)
+                    && !enhanced_barriers::clears_rt_ds_dirty(&expected_gb, true),
+                "slot146_fallback_global_barrier clears uma_uav_dirty only"
+            );
+            assert!(
+                !enhanced_barriers::clears_uma_uav_dirty(
+                    &enhanced_barriers::pre_compute_helper_global_barrier(),
+                    true,
+                ) && !enhanced_barriers::clears_uav_dirty(
                     &enhanced_barriers::pre_compute_helper_global_barrier(),
                     true,
                 ),
-                "narrow pre_compute_helper_global_barrier must not clear uav_dirty"
+                "narrow pre_compute_helper_global_barrier must not clear either dirty flag"
             );
+            clear_rt_ds_dirty(ptr);
 
             // Mixed legacy #26 [UAV(NULL), transition] splits cleanly into enhanced global + legacy transition.
             let mixed = [uav_null, copy_tr];
