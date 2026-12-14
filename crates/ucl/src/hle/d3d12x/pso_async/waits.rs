@@ -194,6 +194,7 @@ pub(super) struct Wait<'a> {
     start: std::time::Instant,
     active_id: u64,
     at_submit: bool,
+    start_phase: CompilePhase,
     /// this wait logged that it passed 1 s
     logged: bool,
     _held: Held,
@@ -216,6 +217,7 @@ impl<'a> Wait<'a> {
             start,
             active_id,
             at_submit,
+            start_phase: current_compile_phase(),
             logged: false,
             _held: Held::new(),
             _cost: crate::hle::api_cost::time(crate::hle::api_cost::Call::PipelineWait),
@@ -235,10 +237,10 @@ impl<'a> Wait<'a> {
             if waited >= LONG_WAIT && !build.warned.swap(true, Ordering::Relaxed) {
                 self.logged = true;
                 crate::xlog_warn!(
-                    "D3D12.X: thread {} has waited {} ms for a {} pipeline still being built (its draw or dispatch stands still)",
+                    "D3D12.X: thread {} has waited {} ms for a {} pipeline still being built (its draw or dispatch stands still) record={:016x} phase={} at_submit={} budget_ms={:?}",
                     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
                     waited.as_millis(),
-                    self.kind()
+                    self.kind(), build.record, self.start_phase.as_str(), self.at_submit, budget.map(|b| b.as_millis())
                 );
             }
             let mut step = budget.map(|b| b.saturating_sub(waited));
@@ -274,10 +276,10 @@ impl Drop for Wait<'_> {
         }
         if self.logged || (waited >= LONG_WAIT && !self.p.build.warned.swap(true, Ordering::Relaxed)) {
             crate::xlog_warn!(
-                "D3D12.X: thread {} waited {} ms for a {} pipeline being built",
+                "D3D12.X: thread {} waited {} ms for a {} pipeline being built record={:016x} phase={} at_submit={}",
                 unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
                 waited.as_millis(),
-                self.kind()
+                self.kind(), self.p.build.record, self.start_phase.as_str(), self.at_submit
             );
         }
     }
@@ -409,17 +411,19 @@ pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Du
         return built_or(p, pso);
     }
     let priority = if budget.is_zero() { Priority::Foreground } else { Priority::BoundSoon };
-    schedule(&p.build, priority, false, None);
     if p.late.load(Ordering::Acquire) {
+        schedule(&p.build, priority, false, None);
         // (a submit that counted itself ahead, `want`, before another wait made it late: it
         // waits no more either)
         p.build.unwant_ahead();
-        if !p.compute {
+        let bound = built_or(p, pso);
+        if !p.compute && bound == p.stand(pso) {
             let _ = note_gfx_standin_draw();
         }
-        return p.stand(pso);
+        return bound;
     }
     if budget.is_zero() {
+        schedule(&p.build, priority, false, None);
         // Leaky-bucket budget already exhausted: mark late and promote into `Priority::Foreground`
         // without blocking or churning `Wait::new` / `want()` / `leave()`.
         p.build.promote(Priority::Foreground);
@@ -432,6 +436,9 @@ pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Du
     let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
     let mut wait = Wait::new(p);
     p.build.want();
+    // Like the unlimited path, publish demand before the worker can reach
+    // driver admission. A bounded bind already has a title thread waiting.
+    schedule(&p.build, priority, false, None);
     if wait.until_done(Some(budget)) {
         return built_or(p, pso);
     }
@@ -443,7 +450,29 @@ pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Du
     finish_late_standin(p, pso, budget)
 }
 
+#[test]
+fn pipeline_published_during_timeout_cleanup_is_used_immediately() {
+    for compute in [true, false] {
+        let p = Arc::new(Pending {
+            build: Arc::new(Build::new(Box::new(|| 0), true)),
+            driver: AtomicUsize::new(0), compute, key: 0,
+            manifest_recipe: AtomicU64::new(0), track_used: false,
+            used: AtomicBool::new(true), late: AtomicBool::new(true),
+            spared: AtomicBool::new(false), on_use: Mutex::new(None),
+        });
+        p.build.real.store(0x9200, Ordering::Release);
+        let bound = finish_late_standin(&p, 0x9100, std::time::Duration::ZERO);
+        p.build.real.store(0, Ordering::Release);
+        assert_eq!(bound, 0x9200);
+    }
+}
+
 fn finish_late_standin(p: &Arc<Pending>, pso: usize, budget: std::time::Duration) -> usize {
+    // The worker can publish while we unwind a timeout. Use the real
+    // pipeline in this bind too, before accounting a skipped draw.
+    if let real @ 1.. = p.build.real.load(Ordering::Acquire) {
+        return real;
+    }
     if !p.compute {
         let total = note_gfx_standin_draw();
         let hash = gfx_standin_hash(p);
@@ -725,7 +754,8 @@ fn resolve_spared(p: &Arc<Pending>, pso: usize) -> usize {
                     }
                 }
             }
-            p.stand(pso)
+            // A worker can finish between the initial load and send_spared.
+            built_or(p, pso)
         }
         r => r,
     }
