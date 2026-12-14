@@ -498,6 +498,8 @@ pub struct Lw {
     /// `VAR_XLW` and synchronize halves on zero-count `s_waitcnt` when the shader also loads
     /// global memory.
     pub track_global_order: bool,
+    /// Group-scoped UAV visibility at guest S_BARRIER, never at internal LDS exchanges.
+    pub group_uav_fence: u32,
     /// split form opt-in (`UCL_X64_PURE_LANE_W32=1`): provably pure-per-lane compute shader
     /// executing each hardware wave32 independently (`Partner::Missing`, 0 TGSM/barriers/atomics,
     /// `lane = tid & 63`, `lane31 = wave_lane_index()`, `upper = false`, `half = 0`).
@@ -1347,10 +1349,13 @@ impl Lw {
                 if self.safe_bar.is_some() {
                     self.safe_barrier_sync();
                 } else {
-                    self.s.barrier(super::ops::barrier::GROUP_SYNC);
+                    self.s.barrier(super::ops::barrier::GROUP_SYNC | self.group_uav_fence);
                 }
-                // (split form: both halves made their LDS writes before it)
-                self.lds_met();
+                if self.group_uav_fence != 0 && self.track_global_order {
+                    self.global_and_lds_met();
+                } else {
+                    self.lds_met();
+                }
                 Ok(())
             }
             "s_round_mode" => {

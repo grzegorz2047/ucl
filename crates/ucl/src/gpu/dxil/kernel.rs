@@ -1253,6 +1253,7 @@ impl Lw {
             xc: None,
             barrier_waves: None,
             safe_bar: None,
+            group_uav_fence: 0,
             xdead_exit: None,
             waves: 1,
             cw: z,
@@ -1366,6 +1367,11 @@ impl Lw {
             };
         }
         let has_s_barrier = insts.iter().any(|d| d.inst.name == "S_BARRIER");
+        if has_s_barrier && o.wave64 && matches!(entry, Entry::Compute(_))
+            && (lw.track_global_order || super::lanes::has_global_store_and_load(insts))
+        {
+            lw.group_uav_fence = super::ops::barrier::UAV_FENCE_THREAD_GROUP;
+        }
         let mesh_spin = matches!(entry, Entry::Mesh(_)) && lw.partner == Partner::Spin;
         let safe_bar = lw.barrier_waves.is_some_and(|w| w > 1)
             && has_s_barrier

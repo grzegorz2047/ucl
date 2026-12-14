@@ -71,8 +71,8 @@ impl Lw {
         };
         let fr = |s: &mut Self, e: Value| {
             let e = if clamp { s.un(op::SATURATE, e) } else { e };
-            // The product of two binary16 operands fits exactly in binary32.
-            if name == "v_pk_mul_f16" {
+            // Round each packed add independently, including intermediate reductions.
+            if matches!(name, "v_pk_mul_f16" | "v_pk_add_f16") {
                 s.to_f16_rounded(e)
             } else {
                 s.to_f16(e)
@@ -445,7 +445,7 @@ impl Lw {
             if m.clamp {
                 v = s.un(op::SATURATE, v);
             }
-            if name == "v_mul_f16" {
+            if matches!(name, "v_mul_f16" | "v_add_f16" | "v_sub_f16" | "v_subrev_f16") {
                 s.to_f16_rounded(v)
             } else {
                 s.to_f16(v)

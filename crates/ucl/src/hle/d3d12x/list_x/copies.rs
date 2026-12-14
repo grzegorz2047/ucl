@@ -1545,7 +1545,7 @@ unsafe fn resource_barrier_x_inner(
                             }
                         }
                         super::super::vram::note_castable_primary_subresource_state(orig_res, b[4], b[1], b[6]);
-                        super::super::barrier_groups::note_legacy_state(orig_res, b[4], b[6]);
+                        super::super::barrier_groups::note_legacy_transition(orig_res, b[4], b[1], b[6]);
                     }
                     super::super::vram::CastableBarrierExpandedAction::Skip { need_uav_flush } => {
                         // On `#146` batches with `LayoutBefore == UNDEFINED` or UAV involvement,
@@ -1638,7 +1638,7 @@ unsafe fn resource_barrier_x_inner(
                         {
                             super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
                         }
-                        super::super::barrier_groups::note_legacy_state(primary_raw, b[4], new_after);
+                        super::super::barrier_groups::note_legacy_transition(primary_raw, b[4], b[1], new_after);
                     }
                     super::super::vram::CastableBarrierExpandedAction::EmitMany {
                         primary_raw,
@@ -1657,7 +1657,7 @@ unsafe fn resource_barrier_x_inner(
                                 super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
                             }
                             out.push([0, b[1], lo, hi, sub, new_before, new_after, 0]);
-                            super::super::barrier_groups::note_legacy_state(primary_raw, sub, new_after);
+                            super::super::barrier_groups::note_legacy_transition(primary_raw, sub, b[1], new_after);
                         }
                         if need_uav_flush {
                             let scoped_targets = if scoped
@@ -1741,7 +1741,7 @@ unsafe fn resource_barrier_x_inner(
                     }
                 }
                 super::super::vram::note_castable_primary_subresource_state(orig_res, b[4], b[1], b[6]);
-                super::super::barrier_groups::note_legacy_state(orig_res, b[4], b[6]);
+                super::super::barrier_groups::note_legacy_transition(orig_res, b[4], b[1], b[6]);
             }
         }
         out.push(b);

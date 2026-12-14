@@ -381,6 +381,86 @@ mod tests {
     }
 
     #[test]
+    fn wave64_exchange_cannot_consume_a_pending_global_fence() {
+        use super::super::{kernel, validate};
+        use crate::gpu::recomp::{emit, CsInterface, dxc};
+        if dxc::location().is_err() {
+            return crate::gpu::recomp::runner::skip_test("no DXC");
+        }
+        let _gw = emit::set_x64_global_waitcnt_order_for_test(true);
+        let wait = ins("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]);
+        let code = [
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 3), ("SADDR", 125)]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 4), ("SRC0", 256), ("SRC1", 160)]),
+            wait.clone(), wait,
+            ins("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 5), ("ADDR", 8), ("SADDR", 125)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 4), ("DATA", 5), ("SADDR", 4)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat();
+        let cs = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
+        let o = kernel::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let k = kernel::translate_compute(&code, o, &cs).unwrap();
+        validate::validate(&k.dxil).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        assert_eq!(dis.matches("call void @dx.op.barrier(i32 80, i32 2)").count(), 1);
+    }
+
+    #[test]
+    fn wave64_group_barrier_publishes_workspace_across_waves() {
+        use super::super::{kernel, validate};
+        use crate::gpu::recomp::{self, CsInterface, emit, runner, KERNEL_SGPRS};
+        if recomp::dxc::location().is_err() {
+            return runner::skip_test("no DXC");
+        }
+        // Two guest waves write disjoint elements, then consume the other wave's data.
+        let code = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 0), ("SADDR", 125)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_XOR_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 192), ("VSRC1", 0)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 130), ("VSRC1", 4)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 128)]),
+            ins("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 6), ("ADDR", 4), ("SADDR", 125)]),
+            rdna2::encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 255), ("VSRC1", 2)], Some(512)).unwrap(),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 6), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat();
+        let cs = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
+        let mut shaders = Vec::new();
+        for (split, uniform) in [(true, true), (true, false), (false, false)] {
+            let _g = emit::set_x64_uniform_barrier_sync_for_test(uniform);
+            let o = kernel::KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 };
+            let k = kernel::translate_compute(&code, o, &cs).unwrap();
+            validate::validate(&k.dxil).unwrap();
+            let dis = validate::disassemble(&k.dxil).unwrap();
+            if uniform {
+                assert!(dis.contains("dx.op.barrier(i32 80, i32 13)"));
+            } else {
+                assert!(dis.contains("dx.op.barrier(i32 80, i32 12)"));
+            }
+            if split || runner::wave64_supported() == Ok(true) {
+                shaders.push(k.dxil);
+            }
+        }
+        let h = recomp::translate(&code, &recomp::Options {
+            mode: recomp::Mode::Compute(cs), wave64: true, split_wave64: true, hw_wave: 32, ..Default::default()
+        }).unwrap();
+        assert!(h.complete(), "{:?}", h.unsupported_why);
+        assert!(h.hlsl.contains("DeviceMemoryBarrier();") || h.hlsl.contains("AllMemoryBarrierWithGroupSync();"));
+        shaders.push(recomp::dxc::compile(&h.hlsl, "main", "cs_6_6", &[]).unwrap());
+        if runner::wave32_supported() != Ok(true) {
+            return runner::skip_test("no wave32");
+        }
+        for (idx, dxil) in shaders.iter().enumerate() {
+            let mem = runner::dispatch(dxil, [1; 3], &[0; KERNEL_SGPRS], &[u32::MAX; 256]).unwrap();
+            for i in 0..128 {
+                assert_eq!(mem[128 + i], (i ^ 64) as u32, "shader {idx} lane {i}");
+            }
+        }
+    }
+
+    #[test]
     fn gpu_x64_lds_mask_demand_passes_lds_waw_global_waitcnt_and_vcmp_chain() {
         use super::super::kernel::{self, KernelOptions};
         use crate::gpu::recomp::{emit, runner, CsInterface, KERNEL_SGPRS};

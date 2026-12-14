@@ -6,6 +6,7 @@ carry a note in their header about its origin and the date of changes (GPL-3.0 Â
 
 | Source | License | What in UCL | How |
 |---|---|---|---|
+| [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) | GPL-3.0 | [SRV layouts](https://github.com/VGLALALA/vodka-rdna/commit/098203d4b50878f8dec71b2fb1100ec7a7cc742b) and [masked wave64 reductions](https://github.com/VGLALALA/vodka-rdna/commit/50865a85bd772c9046e20c4105806d5fe39280f7) | reference only, independent subresource tracking and shader fixes |
 | [LARP](https://github.com/larpcity/larp) | GPL-3.0 | console sampler fields [#6531](https://github.com/larpcity/larp/commit/300595df6bcffd15d2ecbd0a2d0aef128e5e4eca) and query range checks [#6533](https://github.com/larpcity/larp/commit/f9b22d54ec40a8879b9ce410767c81f087229102) in `hle/d3d12x` | reference only |
 | [VODKA](https://github.com/skuza-oss/vodka) | GPL-3.0 | [inverted branch condition](https://github.com/skuza-oss/vodka/commit/7e2810013f49d22cdbe8abef67317de739a4b3f3) in `gpu/dxil/module/opt.rs` | reference only |
 | [LARP](https://github.com/larpcity/larp) | GPL-3.0 | [discard handling](https://github.com/larpcity/larp/commit/3f516a155efd80db338c8d2a14e96e65edde61df), [early texture work](https://github.com/larpcity/larp/commit/3bb6c42728a1a07f23fb542ed3f57106caa5734a), [local counters](https://github.com/larpcity/larp/commit/0761c8d9c0076ee05ce20af12db88f1316fe5503) and [cache granularity](https://github.com/larpcity/larp/commit/f6dc726e2af71fcc4e7255c4b58773590d9fcb22) | design references only, independent implementations |

@@ -183,7 +183,7 @@ pub(super) fn subresources(range: [u32; 6], mips: u32, array: u32, planes: u32) 
     let [first_mip, n_mips, first_slice, n_slices, first_plane, n_planes] = range;
     let (mips, array, planes) = (mips.max(1), array.max(1), planes.max(1));
     if n_mips == 0 {
-        return (first_mip != u32::MAX && (mips * array * planes > 1)).then(|| {
+        return (first_mip != u32::MAX && (first_mip != 0 || mips * array * planes > 1)).then(|| {
             let mut items = [0u32; INLINE_SUBRESOURCES];
             items[0] = first_mip;
             Subresources::Inline { items, len: 1 }
@@ -345,51 +345,14 @@ pub(super) type Shape = (bool, u32, u32, u32);
 /// Per-plane tracked states: `[plane 0 (colour or depth), plane 1 (stencil)]`.
 pub(super) type PlaneStates = [Option<u32>; 2];
 
-/// Which planes (up to 2) a barrier's subresource range covers.
-fn touched_planes(range: [u32; 6], mips: u32, array: u32, planes: u32) -> [bool; 2] {
-    let [first_mip, n_mips, _, _, first_plane, n_planes] = range;
-    let (mips, array, planes) = (mips.max(1), array.max(1), planes.clamp(1, 2));
-    if n_mips == 0 {
-        if first_mip == u32::MAX {
-            return [true, planes > 1];
-        }
-        let plane = first_mip / (mips * array);
-        return [plane == 0, plane == 1 && planes > 1];
-    }
-    let p_end = first_plane.saturating_add(n_planes.max(1)).min(planes);
-    [first_plane == 0 && p_end > 0, first_plane <= 1 && p_end > 1 && planes > 1]
-}
-
-/// Restrict `range` to a single plane `plane` (0 or 1) of a multi-plane texture.
-fn range_for_plane(range: [u32; 6], mips: u32, array: u32, plane: u32) -> [u32; 6] {
-    let [first_mip, n_mips, first_slice, n_slices, _, _] = range;
-    if n_mips == 0 {
-        if first_mip == u32::MAX {
-            return [0, mips.max(1), 0, array.max(1), plane, 1];
-        }
-        return range;
-    }
-    [first_mip, n_mips, first_slice, n_slices, plane, 1]
-}
-
-/// The transitions (PC D3D12_RESOURCE_BARRIERs as words) of the title's texture barriers `b`:
-/// `shape` gives a texture's shape (None: not a texture UCL can ask), `last` the per-plane states
-/// a texture was last moved to here, and `moved` notes the per-plane state after a barrier.
-#[cfg(test)]
-pub(super) fn transitions_of(
-    b: &[Texture],
-    shape: &mut dyn FnMut(usize) -> Option<Shape>,
-    last: &mut dyn FnMut(usize) -> PlaneStates,
-    moved: &mut dyn FnMut(usize, usize, u32, u32),
-) -> SmallBuf<[u32; 8], INLINE_PLAN_ITEMS> {
-    transitions_of_with_noop(b, shape, last, moved, &mut |_| false, &mut |_| {})
-}
+/// A read-only layout stays narrow. A temporary copy changes only the named
+/// mips, slices and planes, even when the next barrier starts at UNDEFINED.
+type WithState<'a> = dyn FnMut(usize, bool, &mut dyn FnMut(&mut Tracked)) + 'a;
 
 fn transitions_of_with_noop(
     b: &[Texture],
     shape: &mut dyn FnMut(usize) -> Option<Shape>,
-    last: &mut dyn FnMut(usize) -> PlaneStates,
-    moved: &mut dyn FnMut(usize, usize, u32, u32),
+    with_state: &mut WithState<'_>,
     keep_noop: &mut dyn FnMut(usize) -> bool,
     on_unemitted: &mut dyn FnMut(usize),
 ) -> SmallBuf<[u32; 8], INLINE_PLAN_ITEMS> {
@@ -411,75 +374,49 @@ fn transitions_of_with_noop(
                 unknown_layout(t.layout);
                 break 'barrier;
             }
-            let touched = touched_planes(t.range, mips, array, planes);
-            // a barrier split over two lists: its first half ends in SYNC_SPLIT, its second starts there
             let flags = if t.sync.1 == SYNC_SPLIT { BEGIN_ONLY } else if t.sync.0 == SYNC_SPLIT { END_ONLY } else { 0 };
             let force_keep_noop = keep_noop(t.res);
-            let push_range = |out: &mut SmallBuf<[u32; 8], INLINE_PLAN_ITEMS>, range: [u32; 6], before: u32, after: u32| {
-                if before == after && !force_keep_noop {
-                    return;
-                }
-                let word = |sub: u32| [0, flags, t.res as u32, (t.res as u64 >> 32) as u32, sub, before, after, 0];
-                match subresources(range, mips, array, planes) {
-                    None => out.push(word(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)),
-                    Some(subs) => out.extend(subs.as_slice().iter().copied().map(word)),
-                }
-            };
-            if t.layout.0 != UNDEFINED {
-                let before = explicit_before.unwrap();
-                match after {
-                    Some(a) => {
-                        for p in 0..2 {
-                            if touched[p] {
-                                moved(t.res, p, a, stride);
-                            }
-                        }
-                        push_range(&mut out, t.range, before, a);
-                    }
-                    // to the undefined layout: the texture stays where it is
-                    None => {
-                        for p in 0..2 {
-                            if touched[p] {
-                                moved(t.res, p, before, stride);
-                            }
-                        }
-                    }
-                }
+            let range = subresources(t.range, mips, array, planes);
+            let count = stride * planes.clamp(1, 2);
+            let Some(final_state) = after.or(explicit_before) else { break 'barrier };
+            if range.as_ref().is_some_and(|s| s.is_empty() || s[0] >= count) {
                 break 'barrier;
             }
-            // from the undefined layout: start from the last tracked state of each touched plane
-            let Some(a) = after else { break 'barrier };
-            let prev = last(t.res);
-            for p in 0..2 {
-                if touched[p] {
-                    moved(t.res, p, a, stride);
-                }
-            }
-            match (touched[0], touched[1]) {
-                (true, true) if prev[0] == prev[1] => {
-                    if let Some(before) = prev[0] {
-                        push_range(&mut out, t.range, before, a);
-                    }
-                }
-                (true, true) => {
-                    for p in 0..2 {
-                        if let Some(before) = prev[p] {
-                            push_range(&mut out, range_for_plane(t.range, mips, array, p as u32), before, a);
+            // No descriptor lookups or other shard locks inside this callback.
+            with_state(t.res, explicit_before.is_none(), &mut |cur| {
+                cur.plane_stride = stride;
+                cur.planes = planes.clamp(1, 2);
+                let mut emit = |sub: u32, before: Option<u32>| {
+                    // A multi-subresource castable resolves its real before-state per list
+                    // in copies.rs. Keep a no-op candidate even for a yet unseen mip.
+                    let before = if force_keep_noop { before.or(after) } else { before };
+                    if let (Some(b), Some(a)) = (before, after) {
+                        if b != a || force_keep_noop {
+                            out.push([0, flags, t.res as u32, (t.res as u64 >> 32) as u32, sub, b, a, 0]);
                         }
                     }
-                }
-                (true, false) => {
-                    if let Some(before) = prev[0] {
-                        push_range(&mut out, t.range, before, a);
+                };
+                if let Some(subs) = &range {
+                    for &sub in subs.as_slice() {
+                        emit(sub, explicit_before.or_else(|| cur.at(sub)));
+                        if flags != BEGIN_ONLY {
+                            cur.set_one(sub, final_state);
+                        }
+                    }
+                } else {
+                    if explicit_before.is_some() || cur.uniform() {
+                        emit(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, explicit_before.or(cur.states[0]));
+                    } else {
+                        // Never invent a before-state for an untouched mip or plane.
+                        for sub in 0..count {
+                            emit(sub, cur.at(sub));
+                        }
+                    }
+                    if flags != BEGIN_ONLY {
+                        cur.set_all(final_state);
                     }
                 }
-                (false, true) => {
-                    if let Some(before) = prev[1] {
-                        push_range(&mut out, t.range, before, a);
-                    }
-                }
-                (false, false) => {}
-            }
+            });
         }
         if out.len() == len_before {
             on_unemitted(idx);
@@ -497,10 +434,48 @@ fn unknown_layout(layout: (u32, u32)) {
 }
 
 /// Per-resource tracked states (plane 0 = colour/depth, plane 1 = stencil) and plane subresource stride.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Tracked {
     states: PlaneStates,
     plane_stride: u32,
+    planes: u32,
+    // Allocate only after a partial transition disagrees with a plane's base.
+    overrides: Option<Box<std::collections::BTreeMap<u32, u32>>>,
+}
+
+impl Tracked {
+    fn uniform(&self) -> bool {
+        self.overrides.is_none() && (self.planes == 1 || self.states[0] == self.states[1])
+    }
+
+    fn at(&self, sub: u32) -> Option<u32> {
+        self.overrides.as_ref().and_then(|m| m.get(&sub).copied())
+            .or(self.states[(sub / self.plane_stride) as usize])
+    }
+
+    fn set_all(&mut self, state: u32) {
+        self.states = [Some(state), (self.planes == 2).then_some(state)];
+        self.overrides = None;
+    }
+
+    fn set_one(&mut self, sub: u32, state: u32) {
+        if self.plane_stride == 0 || sub >= self.plane_stride * self.planes {
+            return;
+        }
+        let base = &mut self.states[(sub / self.plane_stride) as usize];
+        if self.plane_stride == 1 {
+            *base = Some(state);
+        } else if *base == Some(state) {
+            if let Some(map) = self.overrides.as_mut() {
+                map.remove(&sub);
+                if map.is_empty() {
+                    self.overrides = None;
+                }
+            }
+        } else {
+            self.overrides.get_or_insert_with(Default::default).insert(sub, state);
+        }
+    }
 }
 
 /// Immutable `D3D12_RESOURCE_DESC` fields needed by `plan_barriers`, cached per adopted texture
@@ -645,21 +620,19 @@ pub(super) fn resolve_tex_desc(
 /// Keep `LAST` in sync when a legacy `ResourceBarrier` transitions a tracked texture (e.g. to
 /// `COMMON` before returning to enhanced barriers). No-op if the resource is not tracked.
 pub(super) fn note_legacy_state(res: usize, sub: u32, after: u32) {
-    if COUNTS[0].load(Ordering::Relaxed) == 0 {
+    note_legacy_transition(res, sub, 0, after);
+}
+
+pub(super) fn note_legacy_transition(res: usize, sub: u32, flags: u32, after: u32) {
+    if flags & BEGIN_ONLY != 0 || COUNTS[0].load(Ordering::Relaxed) == 0 {
         return;
     }
     let res = super::vram::castable_primary_raw_or_self(res);
     let _ = LAST.modify_if_present(res, |cur| {
         if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
-            cur.states[0] = Some(after);
-            if cur.states[1].is_some() {
-                cur.states[1] = Some(after);
-            }
-        } else if cur.plane_stride > 0 {
-            let p = (sub / cur.plane_stride) as usize;
-            if p < 2 {
-                cur.states[p] = Some(after);
-            }
+            cur.set_all(after);
+        } else {
+            cur.set_one(sub, after);
         }
         false
     });
@@ -1036,19 +1009,17 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             }
             Some(desc.shape())
         },
-        &mut |res| {
-            LAST.get(res).map_or_else(
-                || {
-                    let init = super::vram::castable_primary_initial_state(res);
-                    [init, None]
-                },
-                |t| t.states,
-            )
-        },
-        &mut |res, plane, state, stride| {
+        &mut |res, needs_initial, apply| {
+            let initial = if needs_initial && LAST.read(res, |_| ()).is_none() {
+                super::vram::castable_primary_initial_state(res)
+            } else {
+                None
+            };
             LAST.with(res, |cur| {
-                cur.states[plane] = Some(state);
-                cur.plane_stride = stride;
+                if cur.plane_stride == 0 && cur.states[0].is_none() {
+                    cur.states[0] = initial;
+                }
+                apply(cur);
             });
         },
         &mut |res| super::vram::is_multisub_castable_alias(res),
@@ -1086,7 +1057,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             return refused(w, a, "a subresource the texture does not have");
         }
         // Multi-subresource castable aliases track exact per-subresource states in
-        // `vram::castable_alias`; single-plane `LAST` must neither falsely drop them on
+        // `vram::castable_alias`; recording-order `LAST` must neither falsely drop them on
         // `before == after` nor reject a compute transition when another subresource sits in a
         // direct-only state (`reconcile_castable_transition_expanded_with_target` resolves the
         // true per-subresource `before` state downstream in `copies.rs`).

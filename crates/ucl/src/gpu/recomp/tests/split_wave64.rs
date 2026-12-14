@@ -323,6 +323,50 @@ fn gpu_split_wave64_lane_local_masks() {
     }
 }
 
+#[test]
+fn masked_wave64_half_add_rounds_each_pair_and_preserves_lane_zero_high_bits() {
+    use crate::gpu::dxil::{kernel, validate};
+    let code = prog(&[
+        ("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 128), ("SRC1", V), ("SRC2", 6)], None),
+        ("V_ADD_F16", "VOP2_VOP_DPP16", &[("VDST", 2), ("SRC0", 0xFA), ("VSRC0", 2), ("VSRC1", 2),
+            ("DPP_CTRL", 0xB1), ("ROW_MASK", 15), ("BANK_MASK", 15)], None),
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 10), ("SRC0", V + 2), ("SRC1", 160)], None),
+        ("V_ADD_F16", "ENC_VOP2", &[("VDST", 2), ("SRC0", 10), ("VSRC1", 2)], None),
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", V + 2), ("SRC1", 128)], None),
+        ("V_PK_ADD_F16", "ENC_VOP3P", &[("VDST", 3), ("SRC0", V + 4), ("SRC1", V + 5), ("OP_SEL_HI", 3)], None),
+    ]);
+    let opt = kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+    let native = kernel::translate(&code, opt).unwrap();
+    validate::validate(&native).unwrap();
+    let split = kernel::translate(&code, kernel::KernelOptions { split: true, ..opt }).unwrap();
+    validate::validate(&split).unwrap();
+    if runner::wave32_supported() != Ok(true) || super::super::dxc::location().is_err() {
+        return runner::skip_test("wave32 and DXC required");
+    }
+    let h = translate(&code, &Options { mode: Mode::Kernel, wave64: true, split_wave64: true, hw_wave: 32, ..Default::default() }).unwrap();
+    assert!(h.complete(), "{:?}", h.unsupported_why);
+    let hlsl = super::super::dxc::compile(&h.hlsl, "main", "cs_6_6", &[]).unwrap();
+    let mut st = KernelState::default();
+    for r in st.vgpr.iter_mut() {
+        r[0] = 0x7e00; // excluded lanes contain NaNs
+        r[4] = 0xBC01_3C01;
+        r[5] = 0x9000_1000;
+    }
+    st.vgpr[0][0] = 0xCAFE_3C01;
+    st.vgpr[1][0] = 0x1000;
+    st.vgpr[32][0] = 0xBEEF_1000;
+    st.vgpr[33][0] = 0x3C01;
+    for (lo, hi, expected) in [(1, 1, 0xCAFE_3C02), (3, 0, 0xCAFE_3C02), (0, 3, 0x3C02), (0, 0, 0)] {
+        st.sgpr[6] = lo;
+        st.sgpr[7] = hi;
+        for (path, blob) in [("DXIL", &split), ("HLSL", &hlsl)] {
+            let r = runner::run(blob, &st, &[]).unwrap();
+            assert_eq!(r.sgpr[11], expected, "{path} mask {lo}:{hi}");
+            assert_eq!(r.vgpr[0][3], 0xBC02_3C02, "{path} packed ties");
+        }
+    }
+}
+
 /// Split-wave64 reduction-tail folding rules: 32-bit reduction tails, 64-bit `v_add_f64` tails,
 /// and direct `(L, L^32)` pairs fold into one `ucl_x_meet()`, while modifiers, mismatched lanes,
 /// `EXEC` writes, jump targets, and native wave64 stay untouched.

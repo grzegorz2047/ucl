@@ -91,18 +91,88 @@ fn t(res: usize, layout: (u32, u32), access: (u32, u32)) -> Texture {
     Texture { sync: (0, 0), access, layout, res, range: [u32::MAX, 0, 0, 0, 0, 0] }
 }
 
-fn run(b: &[Texture], last: &mut std::collections::HashMap<usize, PlaneStates>) -> Vec<(usize, u32, u32, u32, u32)> {
-    let state = std::cell::RefCell::new(std::mem::take(last));
-    let out = transitions_of(
+fn run(b: &[Texture], last: &mut std::collections::HashMap<usize, Tracked>) -> Vec<(usize, u32, u32, u32, u32)> {
+    let out = transitions_of_with_noop(
         b,
-        &mut |res| (res != 0xBAD).then_some((res == 0xD, 1, 1, if res == 0xD { 2 } else { 1 })),
-        &mut |res| state.borrow().get(&res).copied().unwrap_or([None, None]),
-        &mut |res, plane, s, _| {
-            state.borrow_mut().entry(res).or_insert([None, None])[plane] = Some(s);
+        &mut |res| match res {
+            0xBAD => None,
+            0xA2 => Some((false, 2, 2, 1)),
+            0xD2 => Some((true, 2, 1, 2)),
+            _ => Some((res == 0xD, 1, 1, if res == 0xD { 2 } else { 1 })),
         },
+        &mut |res, _, apply| apply(last.entry(res).or_default()),
+        &mut |_| false,
+        &mut |_| {},
     );
-    *last = state.into_inner();
     out.iter().map(|w| ((w[2] as u64 | (w[3] as u64) << 32) as usize, w[4], w[5], w[6], w[1])).collect()
+}
+
+#[test]
+fn copy_source_does_not_spread_to_other_sampled_mips_and_slices() {
+    let mut last = Default::default();
+    let mut copy = t(0xA2, (6, 7), (0x80, 0x800));
+    copy.range = [1, 1, 1, 1, 0, 1];
+    let srv = t(0xA2, (UNDEFINED, 6), (NO_ACCESS, 0x80));
+    assert_eq!(run(&[srv, copy, srv], &mut last), [
+        (0xA2, 3, SHADER_RESOURCE, COPY_SOURCE, 0),
+        (0xA2, 3, COPY_SOURCE, SHADER_RESOURCE, 0),
+    ]);
+    assert_eq!(run(&[t(0xA2, (UNDEFINED, 2), (NO_ACCESS, 8))], &mut last),
+        [(0xA2, ALL, SHADER_RESOURCE, RENDER_TARGET, 0)]);
+}
+
+#[test]
+fn depth_copy_restores_only_known_subresources_and_respects_split() {
+    let mut last = Default::default();
+    let mut copy = t(0xD2, (5, 7), (0x40, 0x800));
+    copy.range = [2, 0, 0, 0, 0, 0];
+    let read = t(0xD2, (UNDEFINED, 5), (NO_ACCESS, 0x40));
+    let state = DEPTH_READ | SHADER_RESOURCE;
+    assert_eq!(run(&[copy, read], &mut last), [
+        (0xD2, 2, state, COPY_SOURCE, 0),
+        (0xD2, 2, COPY_SOURCE, state, 0),
+    ]);
+    let mut first = t(0xD2, (UNDEFINED, 7), (NO_ACCESS, 0x800));
+    first.range = [1, 0, 0, 0, 0, 0];
+    first.sync = (0x4, SYNC_SPLIT);
+    let mut second = first;
+    second.sync = (SYNC_SPLIT, 0x8);
+    assert_eq!(run(&[first, second, read], &mut last), [
+        (0xD2, 1, state, COPY_SOURCE, BEGIN_ONLY),
+        (0xD2, 1, state, COPY_SOURCE, END_ONLY),
+        (0xD2, 1, COPY_SOURCE, state, 0),
+    ]);
+}
+
+#[test]
+fn subresource_copy_expands_only_exact_states_and_collapses_after_restore() {
+    let mut last = Default::default();
+    let srv = t(0xA2, (UNDEFINED, 6), (NO_ACCESS, 0x80));
+    assert!(run(&[srv], &mut last).is_empty());
+    // Interleaved legacy copies and layout barriers on different slices.
+    for sub in [1, 3] {
+        last.get_mut(&0xA2).unwrap().set_one(sub, COPY_SOURCE);
+    }
+    let mut dst = t(0xA2, (UNDEFINED, 8), (NO_ACCESS, 0x400));
+    dst.range = [0, 1, 0, 2, 0, 1];
+    assert_eq!(run(&[dst], &mut last), [
+        (0xA2, 0, SHADER_RESOURCE, COPY_DEST, 0),
+        (0xA2, 2, SHADER_RESOURCE, COPY_DEST, 0),
+    ]);
+    assert_eq!(run(&[srv], &mut last), [
+        (0xA2, 0, COPY_DEST, SHADER_RESOURCE, 0),
+        (0xA2, 1, COPY_SOURCE, SHADER_RESOURCE, 0),
+        (0xA2, 2, COPY_DEST, SHADER_RESOURCE, 0),
+        (0xA2, 3, COPY_SOURCE, SHADER_RESOURCE, 0),
+    ]);
+    assert!(last[&0xA2].uniform());
+    assert!(last[&0xA2].overrides.is_none());
+    let mut invalid = t(0xA2, (6, 8), (0x80, 0x400));
+    invalid.range = [4, 0, 0, 0, 0, 0];
+    assert!(run(&[invalid, srv], &mut last).is_empty());
+    invalid.res = 0xA;
+    assert!(run(&[invalid], &mut last).is_empty());
+    assert!(!last.contains_key(&0xA));
 }
 
 #[test]
@@ -124,17 +194,17 @@ fn the_undefined_layout_moves_nothing_and_is_left_from_where_the_texture_was() {
     let mut last = Default::default();
     // never moved here: where it goes is noted, nothing is sent
     assert_eq!(run(&[t(0xB, (UNDEFINED, 2), (NO_ACCESS, 0x8))], &mut last), []);
-    assert_eq!(last.get(&0xB), Some(&[Some(RENDER_TARGET), None]));
+    assert_eq!(last[&0xB].states, [Some(RENDER_TARGET), None]);
     // to the undefined layout: it stays a render target
     assert_eq!(run(&[t(0xB, (2, UNDEFINED), (0x8, NO_ACCESS))], &mut last), []);
-    assert_eq!(last.get(&0xB), Some(&[Some(RENDER_TARGET), None]));
+    assert_eq!(last[&0xB].states, [Some(RENDER_TARGET), None]);
     // from it into unordered access: from the render target it still is
     assert_eq!(run(&[t(0xB, (UNDEFINED, 3), (NO_ACCESS, 0x10))], &mut last), [(0xB, ALL, RENDER_TARGET, UNORDERED_ACCESS, 0)]);
     // and where it already is: nothing
     assert_eq!(run(&[t(0xB, (UNDEFINED, 3), (NO_ACCESS, 0x10))], &mut last), []);
     // a texture first seen leaving for the undefined layout is where it says it was
     assert_eq!(run(&[t(0xC, (6, UNDEFINED), (0x80, NO_ACCESS))], &mut last), []);
-    assert_eq!(last.get(&0xC), Some(&[Some(SHADER_RESOURCE), None]));
+    assert_eq!(last[&0xC].states, [Some(SHADER_RESOURCE), None]);
 }
 
 #[test]
@@ -164,7 +234,7 @@ fn depth_and_stencil_planes_track_independent_states() {
     let mut stencil_srv = t(0xD, (4, 6), (0x20, 0x80));
     stencil_srv.range = [0, 1, 0, 1, 1, 1];
     assert_eq!(run(&[stencil_srv], &mut last), [(0xD, 1, DEPTH_WRITE, SHADER_RESOURCE, 0)]);
-    assert_eq!(last.get(&0xD), Some(&[Some(DEPTH_WRITE), Some(SHADER_RESOURCE)]));
+    assert_eq!(last[&0xD].states, [Some(DEPTH_WRITE), Some(SHADER_RESOURCE)]);
 
     // Moving plane 0 from UNDEFINED -> SHADER_RESOURCE must still emit DEPTH_WRITE -> SHADER_RESOURCE
     // rather than thinking plane 0 is already SHADER_RESOURCE.

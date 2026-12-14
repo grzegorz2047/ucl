@@ -351,7 +351,7 @@ impl Lw {
 }
 
 /// Bit 2 of `VAR_XLW` (disjoint from `LDS_READ=1` / `LDS_WROTE=2`): a global/buffer/image store
-/// or atomic ran since the split wave64 halves last met (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`).
+/// or atomic still needs a UAV fence (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`).
 const GLOBAL_WROTE_BIT: u32 = 4;
 
 pub(super) fn is_global_store_or_atomic(d: &crate::gpu::rdna2::Decoded) -> bool {
@@ -374,7 +374,7 @@ fn is_global_load_or_atomic(d: &crate::gpu::rdna2::Decoded) -> bool {
         || d.inst.name.contains("_ATOMIC_"))
 }
 
-pub(super) fn has_global_store_and_load(insts: &[crate::gpu::rdna2::Decoded]) -> bool {
+pub(crate) fn has_global_store_and_load(insts: &[crate::gpu::rdna2::Decoded]) -> bool {
     insts.iter().any(is_global_store_or_atomic) && insts.iter().any(is_global_load_or_atomic)
 }
 
@@ -391,16 +391,29 @@ pub(super) fn is_zero_global_waitcnt(d: &crate::gpu::rdna2::Decoded) -> bool {
 }
 
 impl Lw {
-    /// The halves met (an exchange, a group barrier): each has made its LDS/global writes so far.
+    /// An exchange orders LDS, but its TGSM fence cannot publish a UAV store.
     pub fn lds_met(&mut self) {
-        if self.writes_lds || self.track_global_order {
-            let z = self.c(0);
-            self.wr(VAR_XLW, z);
+        if self.writes_lds {
+            let remaining = if self.track_global_order {
+                let w = self.rd(VAR_XLW);
+                match self.s.m.const_u64(w) {
+                    Some(n) => self.c(n as u32 & GLOBAL_WROTE_BIT),
+                    None => self.andc(w, GLOBAL_WROTE_BIT),
+                }
+            } else {
+                self.c(0)
+            };
+            self.wr(VAR_XLW, remaining);
         }
     }
 
+    pub fn global_and_lds_met(&mut self) {
+        let z = self.c(0);
+        self.wr(VAR_XLW, z);
+    }
+
     /// Split form (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`): record that a global/buffer/image store or
-    /// atomic ran since the halves last met.
+    /// atomic ran since the last UAV fence.
     pub fn note_global_write(&mut self) {
         if !self.track_global_order || self.local_masks || matches!(self.partner, Partner::Missing) {
             return;
@@ -417,8 +430,8 @@ impl Lw {
     }
 
     /// Split form (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`): synchronize both halves with a global UAV
-    /// fence on zero-count `s_waitcnt*` whenever a global store/atomic occurred since the last
-    /// meet, preserving intra-wave64 `store -> s_waitcnt -> load` visibility across split halves.
+    /// fence on zero-count `s_waitcnt*` whenever a global store/atomic is pending, preserving
+    /// intra-wave64 `store -> s_waitcnt -> load` visibility across split halves.
     pub fn global_waitcnt_order(&mut self, d: &crate::gpu::rdna2::Decoded, _name: &str) -> super::lower::LResult<()> {
         if !self.track_global_order || self.local_masks || matches!(self.partner, Partner::Missing) {
             return Ok(());
@@ -432,6 +445,7 @@ impl Lw {
             Some(_) => {
                 self.s.barrier(barrier::UAV_FENCE_GLOBAL);
                 self.meet_only();
+                self.global_and_lds_met();
             }
             None => {
                 let b = self.andc(w, GLOBAL_WROTE_BIT);
@@ -439,6 +453,7 @@ impl Lw {
                 self.guarded(c, &mut |lw| {
                     lw.s.barrier(barrier::UAV_FENCE_GLOBAL);
                     lw.meet_only();
+                    lw.global_and_lds_met();
                     Ok(())
                 })?;
             }
@@ -764,8 +779,9 @@ impl Lw {
     /// `recomp::emit::PRELUDE_SAFE_BARRIER`.
     pub fn safe_barrier_sync(&mut self) {
         let Some((bar, base)) = self.safe_bar else { return };
-        // groupshared memory only, as the HLSL path's `ucl_s_barrier` (`GroupMemoryBarrier`)
-        let mem_fence = barrier::TGSM_FENCE;
+        // Publish before signalling and acquire after waiting. A hardware group
+        // rendezvous would deadlock when a guest wave left the shader early.
+        let mem_fence = barrier::TGSM_FENCE | self.group_uav_fence;
         self.s.barrier(mem_fence);
         let alive_v = self.rd(VAR_BAR_ALIVE);
         let is_alive = self.nz(alive_v);

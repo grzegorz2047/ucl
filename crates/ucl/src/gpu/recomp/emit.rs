@@ -79,6 +79,7 @@ pub(super) struct Em {
     safe_barrier: bool,
     /// any console group barrier; with LDS, this excludes cross-wave-local remapping
     has_s_barrier: bool,
+    group_uav_fence: bool,
     /// the T# SGPRs of the program's image stores and atomics (`image_write_srsrcs`)
     img_writes: Vec<u64>,
     /// compute program needs `globallycoherent` on flat memory windows (`needs_coherent_mem`)
@@ -350,6 +351,7 @@ impl Em {
             track_frexp_denorm: false,
             safe_barrier: false,
             has_s_barrier: false,
+            group_uav_fence: false,
             img_writes: Vec::new(),
             coherent_mem: false,
             per_access_coherent: false,
@@ -425,6 +427,8 @@ impl Em {
         }
         self.dynamic_f16_rm = writes_nonzero_dp && self.has_f16_round_op && !self.has_f64_round_op;
         self.has_s_barrier = has_s_barrier;
+        self.group_uav_fence = has_s_barrier && self.opt.wave64 && matches!(self.opt.mode, Mode::Compute(_))
+            && crate::gpu::dxil::has_global_store_and_load(insts);
         self.safe_barrier = has_s_barrier
             && self.compute_or_mesh_hw_waves().is_some_and(|w| w > 1)
             && safe_barrier_wanted();
@@ -866,7 +870,7 @@ impl Em {
             "V_OR_B32" => format!("({lhs} | {rhs})"),
             "V_XOR_B32" => format!("({lhs} ^ {rhs})"),
             "V_ADD_F16" => {
-                let sum = to_f16_expr(self.dynamic_f16_rm, &format!("(f16tof32({lhs} & 0xFFFFu) + f16tof32({rhs} & 0xFFFFu))"));
+                let sum = to_f16_rounded_expr(self.dynamic_f16_rm, &format!("(f16tof32({lhs} & 0xFFFFu) + f16tof32({rhs} & 0xFFFFu))"));
                 format!("(({old} & 0xFFFF0000u) | {sum})")
             }
             _ => return None,
@@ -1079,11 +1083,17 @@ impl Em {
                     self.line("if (ucl_es_phase) GroupMemoryBarrierWithGroupSync();");
                 } else if matches!(self.opt.mode, Mode::Compute(_) | Mode::Mesh(_)) {
                     if self.safe_barrier {
+                        if self.group_uav_fence {
+                            self.line("DeviceMemoryBarrier();");
+                        }
                         self.line("ucl_s_barrier();");
+                        if self.group_uav_fence {
+                            self.line("DeviceMemoryBarrier();");
+                        }
                     } else if self.compute_or_mesh_hw_waves() == Some(1) {
-                        self.line("GroupMemoryBarrier();");
+                        self.line(if self.group_uav_fence { "AllMemoryBarrier();" } else { "GroupMemoryBarrier();" });
                     } else {
-                        self.line("GroupMemoryBarrierWithGroupSync();");
+                        self.line(if self.group_uav_fence { "AllMemoryBarrierWithGroupSync();" } else { "GroupMemoryBarrierWithGroupSync();" });
                     }
                 } else if matches!(self.opt.mode, Mode::Kernel | Mode::Geometry(_)) {
                     self.line("GroupMemoryBarrierWithGroupSync();");
