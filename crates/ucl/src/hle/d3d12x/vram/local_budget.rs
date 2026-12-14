@@ -4661,10 +4661,13 @@ pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>)
     if !config.is_active() {
         return None;
     }
-    TRACKER
+    let mut line = TRACKER
         .lock()
         .unwrap()
-        .status_line_with_l0_withheld(config, live_local, live_non_local, l0_withheld_counts())
+        .status_line_with_l0_withheld(config, live_local, live_non_local, l0_withheld_counts())?;
+    let (pending, unmapped) = super::super::title_textures::level_retry_depth();
+    line.push_str(&format!("; level retries pending={pending} no_mip={unmapped}"));
+    Some(line)
 }
 
 #[cfg(test)]

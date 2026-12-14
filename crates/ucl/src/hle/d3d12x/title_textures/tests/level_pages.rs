@@ -856,6 +856,25 @@ fn small_retry_drains_oldest_entries_bounded_by_free_tile_budget() {
 }
 
 #[test]
+fn level_retry_depth_counts_resources_not_refusal_events() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _retry = TestLevelPagesRetryGuard::enable();
+    clear_pending_level_retries_for_test();
+    let epoch = super::super::super::vram::local_budget_reclaim_open_epoch();
+    for _ in 0..3 {
+        note_level_map_refused_with_priority(0x2200, 1, 4 << 20, epoch, true, 1);
+    }
+    note_level_map_refused_with_priority(0x3300, 2, 4 << 20, epoch, true, 6);
+    assert_eq!(level_retry_depth(), (2, 2));
+    note_level_map_refused_with_priority(0x2200, 1, 4 << 20, epoch, false, 0);
+    assert_eq!(level_retry_depth(), (2, 1));
+    assert!(!has_small_pending_level_retries_fitting(1));
+    assert!(has_small_pending_level_retries_fitting(6));
+    clear_pending_level_retries_for_test();
+    assert_eq!(level_retry_depth(), (0, 0));
+}
+
+#[test]
 fn unmapped_coarse_texture_drains_on_single_free_tile_ahead_of_large_partial() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _retry = TestLevelPagesRetryGuard::enable();

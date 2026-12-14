@@ -134,6 +134,13 @@ impl TilePool {
             .sum()
     }
 
+    /// A retry poll may be the only activity left on this pool. Make the same
+    /// tiles visible here that take_batch would see at this instant.
+    fn ready_for_retry(&mut self, evictable: bool, now: std::time::Instant) -> usize {
+        self.drain_cooling(now);
+        self.free_tiles_for_class(evictable)
+    }
+
     /// Free tiles currently available in live evictable (sampled-texture) pool heaps.
     #[cfg(test)]
     pub(super) fn evictable_free_tiles(&self) -> usize {
@@ -1835,10 +1842,11 @@ pub(in crate::hle::d3d12x) fn mapped_tiles_for(device: usize, resource: usize) -
 /// level-paged textures directly out of existing free tiles without allocating a new pool heap.
 pub(super) fn pages_evictable_free_tiles() -> usize {
     let want_evictable = super::super::residency_priority::enabled();
-    let g = PAGES.lock().unwrap();
-    g.values()
+    let mut g = PAGES.lock().unwrap();
+    let now = std::time::Instant::now();
+    g.values_mut()
         .flatten()
-        .map(|p| p.pool.free_tiles_for_class(want_evictable))
+        .map(|p| p.pool.ready_for_retry(want_evictable, now))
         .sum()
 }
 
@@ -2104,6 +2112,26 @@ pub fn page_bytes() -> (usize, usize) {
 #[cfg(test)]
 mod tile_pool_class_tests {
     use super::*;
+
+    #[test]
+    fn retry_poll_recovers_cooled_tiles_without_another_allocation() {
+        let mut pool = TilePool::new();
+        let now = std::time::Instant::now();
+        pool.add_heap_at(0, 2, true);
+        pool.add_heap_at(1, 2, false);
+        let tiles = pool.take_batch_with_pack_limit(2, None, true, now, 2, 4, || None).unwrap();
+        pool.push_cooling(tiles[0], now);
+        pool.push_cooling(tiles[1], now + COOL);
+        assert_eq!(pool.ready_for_retry(true, now + COOL / 2), 0);
+        assert_eq!(pool.ready_for_retry(true, now + COOL), 1);
+        assert_eq!(pool.ready_for_retry(true, now + COOL), 1);
+        assert_eq!(pool.ready_for_retry(false, now + COOL), 2);
+        assert_eq!(pool.free_total, 3);
+        let got = pool.take_batch_with_pack_limit(1, None, true, now + COOL, 2, 4, || None).unwrap();
+        assert_eq!(got, vec![tiles[0]]);
+        assert_eq!(pool.ready_for_retry(true, now + COOL * 2), 1);
+        assert_eq!(pool.free_total, 3);
+    }
 
     #[test]
     fn free_tiles_for_class_tracks_default_and_evictable_pools_and_ignores_reclaimed_heaps() {

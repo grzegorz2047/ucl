@@ -223,7 +223,7 @@ mod gpu_write_capture;
 use gpu_write_capture::*;
 pub(super) use gpu_write_capture::{
     Transition, apply_transition, capture_gpu_write, capture_transitions,
-    forget_pending_remap_locked, has_pending_remaps, has_small_pending_level_retries,
+    forget_pending_remap_locked, has_pending_remaps, has_small_pending_level_retries, level_retry_depth,
     lock_pending_remap_lifetime, prune_stale_pending_remaps, publish_submission_effects,
     retire_overlapping, retry_pending_remaps, retry_small_pending_level_retries,
 };

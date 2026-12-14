@@ -220,16 +220,27 @@ static LEVEL_RETRY_SEQ: AtomicU64 = AtomicU64::new(0);
 static LEVEL_RETRY_QUEUED: AtomicU64 = AtomicU64::new(0);
 static LEVEL_RETRY_REQUEUED: AtomicU64 = AtomicU64::new(0);
 static SMALL_LEVEL_RETRY_REQUEUED: AtomicU64 = AtomicU64::new(0);
+static PENDING_UNMAPPED_LEVELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Queue depth, including entries without a single resident mip. These are
+/// gauges, unlike the cumulative numbers of refusal and retry events.
+pub(in crate::hle::d3d12x) fn level_retry_depth() -> (usize, usize) {
+    let pending = PENDING_LEVEL_RETRIES_LEN.load(Ordering::Acquire);
+    (pending, PENDING_UNMAPPED_LEVELS.load(Ordering::Acquire).min(pending))
+}
 
 fn sync_pending_level_retry_lens(pl: &BTreeMap<usize, PendingLevelRetry>) {
     let mut priority_count = 0usize;
+    let mut unmapped = 0usize;
     let mut min_cost = usize::MAX;
     for e in pl.values() {
+        unmapped += e.unmapped_coarse as usize;
         if let Some(cost) = e.free_tile_cost() {
             priority_count += 1;
             min_cost = min_cost.min(cost);
         }
     }
+    PENDING_UNMAPPED_LEVELS.store(unmapped, Ordering::Release);
     PENDING_FREE_TILE_MIN_COST.store(min_cost, Ordering::SeqCst);
     PENDING_SMALL_LEVEL_RETRIES_LEN.store(priority_count, Ordering::SeqCst);
     PENDING_LEVEL_RETRIES_LEN.store(pl.len(), Ordering::SeqCst);
@@ -339,13 +350,42 @@ pub(super) fn note_level_map_refused_with_priority(
     let seq = LEVEL_RETRY_SEQ.fetch_add(1, Ordering::Relaxed);
     {
         let mut pl = PENDING_LEVEL_RETRIES.lock().unwrap();
-        pl.insert(res, PendingLevelRetry { generation, small, unmapped_coarse, tiles, coarsest_tiles, seq });
-        sync_pending_level_retry_lens(&pl);
+        let next = PendingLevelRetry { generation, small, unmapped_coarse, tiles, coarsest_tiles, seq };
+        let old = insert_level_retry(&mut pl, res, next);
+        if let Some(prev) = old {
+            if prev.unmapped_coarse != unmapped_coarse || prev.free_tile_cost() != next.free_tile_cost() {
+                sync_pending_level_retry_lens(&pl);
+            }
+        } else {
+            // No old minimum was removed. Avoid a full scan for each refusal
+            // during a streaming burst. Writers are serialized by the map lock.
+            if unmapped_coarse {
+                PENDING_UNMAPPED_LEVELS.fetch_add(1, Ordering::Release);
+            }
+            if let Some(cost) = next.free_tile_cost() {
+                PENDING_FREE_TILE_MIN_COST.fetch_min(cost, Ordering::SeqCst);
+                PENDING_SMALL_LEVEL_RETRIES_LEN.fetch_add(1, Ordering::SeqCst);
+            }
+            PENDING_LEVEL_RETRIES_LEN.store(pl.len(), Ordering::SeqCst);
+        }
     }
     LEVEL_RETRY_QUEUED.fetch_add(1, Ordering::Relaxed);
     if super::super::vram::local_budget_reclaim_open_epoch() != epoch_before {
         retry_pending_level_retries();
     }
+}
+
+/// A texture touched repeatedly under pressure must not move to the back
+/// of its priority tier on every refusal. Keep the latest mapping cost.
+fn insert_level_retry(
+    pl: &mut BTreeMap<usize, PendingLevelRetry>,
+    res: usize,
+    mut next: PendingLevelRetry,
+) -> Option<PendingLevelRetry> {
+    if let Some(prev) = pl.get(&res).filter(|e| e.generation == next.generation) {
+        next.seq = next.seq.min(prev.seq);
+    }
+    pl.insert(res, next)
 }
 
 #[cfg(test)]
@@ -1082,6 +1122,18 @@ mod level_retry_wave_tests {
         seq: u64,
     ) -> PendingLevelRetry {
         PendingLevelRetry { generation, small, unmapped_coarse, tiles, coarsest_tiles, seq }
+    }
+
+    #[test]
+    fn repeated_refusal_keeps_fifo_age_but_updates_cost_and_resets_on_reuse() {
+        let mut pl = BTreeMap::new();
+        insert_level_retry(&mut pl, 2, mk(1, false, true, 64, 6, 1));
+        insert_level_retry(&mut pl, 1, mk(2, false, true, 32, 1, 2));
+        insert_level_retry(&mut pl, 2, mk(1, false, true, 64, 1, 3));
+        assert_eq!(drain_level_retry_wave(&mut pl, 1, 1, true), vec![(2, 1)]);
+        insert_level_retry(&mut pl, 2, mk(3, false, true, 64, 1, 4));
+        insert_level_retry(&mut pl, 1, mk(4, false, true, 32, 1, 5));
+        assert_eq!(drain_level_retry_wave(&mut pl, 1, 1, true), vec![(2, 3)]);
     }
 
     #[test]
