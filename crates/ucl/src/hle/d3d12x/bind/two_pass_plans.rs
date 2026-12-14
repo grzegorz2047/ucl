@@ -135,20 +135,31 @@ pub(super) unsafe fn run_two_pass_plan(
     for &step in plan {
         match step {
             TwoPassStep::Barrier => {
-                let open_now = with(this, |s| s.record_open);
-                let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
-                let params = match (prev_was_compute, open_now.is_some()) {
-                    (true, true) => {
-                        super::super::list_x::enhanced_barriers::two_pass_records_halves_barrier(direct)
-                    }
-                    (true, false) => {
-                        super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct)
-                    }
-                    (false, _) => {
-                        super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct)
-                    }
-                };
-                emit_uav_barrier_with_params(list, res, params);
+                if super::super::list_x::enhanced_barriers::enabled()
+                    && !super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled()
+                    && is_safe_enhanced_two_pass_buffer(res)
+                    && super::super::list_x::enhanced_barriers::emit_global_barrier(
+                        list.as_raw(),
+                        super::super::list_x::enhanced_barriers::two_pass_records_global_barrier(),
+                    )
+                {
+                    super::super::barrier_stats::note_uav_scoped_two_pass();
+                } else {
+                    let open_now = with(this, |s| s.record_open);
+                    let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
+                    let params = match (prev_was_compute, open_now.is_some()) {
+                        (true, true) => {
+                            super::super::list_x::enhanced_barriers::two_pass_records_halves_barrier(direct)
+                        }
+                        (true, false) => {
+                            super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct)
+                        }
+                        (false, _) => {
+                            super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct)
+                        }
+                    };
+                    emit_uav_barrier_with_params(list, res, params);
+                }
                 prev_was_compute = false;
             }
             TwoPassStep::Pass { k, compute, region } => {
@@ -306,16 +317,23 @@ mod tests {
         let fake_list = FakeList { vt: vt.as_ptr() };
         let list_raw = (&fake_list as *const FakeList) as *mut c_void;
 
-        let recorded: Arc<Mutex<Vec<(D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum Ev {
+            Global(D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS),
+            Buffer(D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC),
+        }
+        let recorded: Arc<Mutex<Vec<Ev>>> = Arc::new(Mutex::new(Vec::new()));
         let rec_cb = recorded.clone();
         let _spy = super::super::super::list_x::enhanced_barriers::set_barrier_spy_for_test(
             move |_list, groups| {
                 let mut out = rec_cb.lock().unwrap();
                 for g in groups {
-                    if g.Type == D3D12_BARRIER_TYPE_BUFFER && g.NumBarriers > 0 {
+                    if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 0 {
+                        let gb = unsafe { &*g.Anonymous.pGlobalBarriers };
+                        out.push(Ev::Global(gb.SyncBefore, gb.SyncAfter, gb.AccessBefore, gb.AccessAfter));
+                    } else if g.Type == D3D12_BARRIER_TYPE_BUFFER && g.NumBarriers > 0 {
                         let b = unsafe { &*g.Anonymous.pBufferBarriers };
-                        out.push((b.SyncBefore, b.SyncAfter));
+                        out.push(Ev::Buffer(b.SyncBefore, b.SyncAfter));
                     }
                 }
                 true
@@ -350,42 +368,63 @@ mod tests {
             .expect("records buffer");
             let rec = rec.unwrap();
 
-            // 1. Records::Whole with initial open = Some(WHOLE) and 1 command:
-            //    Barrier 0 (mesh->compute), Compute, Barrier 1 (compute->mesh), Mesh, Barrier 2 (mesh->compute).
+            // 1a. Default enhanced mode (`UCL_ENHANCED_TP_BUF_BARRIER` unset): `run_two_pass_plan`
+            //     upgrades `records` barriers to `D3D12_GLOBAL_BARRIER` (`SYNC_ALL / ACCESS_COMMON`).
             reset(list_raw, 0x2001, 0);
             with(list_raw, |s| s.record_open = Some(WHOLE));
             let plan_whole = two_pass_plan(1, Records::Whole, Some(WHOLE));
             run_two_pass_plan(list_raw, list, &plan_whole, &rec, 0x10000, 2048, |_, _, _| Ok(()))
                 .unwrap();
-            let ev_whole = std::mem::take(&mut *recorded.lock().unwrap());
+            let ev_global = std::mem::take(&mut *recorded.lock().unwrap());
             assert_eq!(
-                ev_whole,
+                ev_global,
                 vec![
-                    (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
-                    (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING),
-                    (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                    Ev::Global(
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                    );
+                    3
                 ]
             );
 
-            // 2. Records::Halves with open = None and 2 commands:
-            //    cmd 0 compute -> Barrier 0 (compute->mesh only, since open is None) -> cmd 0 mesh (open = HALF_0) ->
-            //    cmd 1 compute -> Barrier 1 (COMPUTE|ALL_SHADING -> COMPUTE|ALL_SHADING, retiring BOTH cmd 1 compute AND cmd 0 mesh!) ->
-            //    cmd 1 mesh.
-            with(list_raw, |s| s.record_open = None);
-            let plan_halves = two_pass_plan(2, Records::Halves, None);
-            run_two_pass_plan(list_raw, list, &plan_halves, &rec, 0x10000, 2048, |_, _, _| Ok(()))
-                .unwrap();
-            let ev_halves = std::mem::take(&mut *recorded.lock().unwrap());
-            let both = D3D12_BARRIER_SYNC(
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0,
-            );
-            assert_eq!(
-                ev_halves,
-                vec![
-                    (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING),
-                    (both, both),
-                ]
-            );
+            // 1b. With `UCL_ENHANCED_TP_BUF_BARRIER=1` (`Whole`): keeps exact `D3D12_BUFFER_BARRIER` syncs.
+            {
+                let _tp_buf =
+                    super::super::super::list_x::enhanced_barriers::set_enhanced_tp_buf_barrier_for_test(
+                        Some(true),
+                    );
+                with(list_raw, |s| s.record_open = Some(WHOLE));
+                run_two_pass_plan(list_raw, list, &plan_whole, &rec, 0x10000, 2048, |_, _, _| Ok(()))
+                    .unwrap();
+                let ev_whole = std::mem::take(&mut *recorded.lock().unwrap());
+                assert_eq!(
+                    ev_whole,
+                    vec![
+                        Ev::Buffer(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                        Ev::Buffer(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING),
+                        Ev::Buffer(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                    ]
+                );
+
+                // 2. Records::Halves with `UCL_ENHANCED_TP_BUF_BARRIER=1`: keeps exact Halves buffer barrier.
+                with(list_raw, |s| s.record_open = None);
+                let plan_halves = two_pass_plan(2, Records::Halves, None);
+                run_two_pass_plan(list_raw, list, &plan_halves, &rec, 0x10000, 2048, |_, _, _| Ok(()))
+                    .unwrap();
+                let ev_halves = std::mem::take(&mut *recorded.lock().unwrap());
+                let both = D3D12_BARRIER_SYNC(
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0,
+                );
+                assert_eq!(
+                    ev_halves,
+                    vec![
+                        Ev::Buffer(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING),
+                        Ev::Buffer(both, both),
+                    ]
+                );
+            }
             forget(list_raw);
         }
     }

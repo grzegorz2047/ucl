@@ -586,24 +586,43 @@ unsafe fn emit_commands_with_records(
                             }
                         }
                         if !enh_uavs.is_empty() || !tr_specs.is_empty() {
+                            let records_as_global =
+                                !super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled();
+                            let mut need_records_global = false;
                             let mut specs = Vec::with_capacity(enh_uavs.len() + tr_specs.len());
                             for &r in &enh_uavs {
-                                let params = if records_raw != 0 && r.as_raw() as usize == records_raw {
-                                    if seen_compute_end {
-                                        super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct)
+                                if records_raw != 0 && r.as_raw() as usize == records_raw {
+                                    if records_as_global {
+                                        need_records_global = true;
                                     } else {
-                                        super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct)
+                                        let params = if seen_compute_end {
+                                            super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct)
+                                        } else {
+                                            super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct)
+                                        };
+                                        specs.push((r, params));
                                     }
                                 } else {
-                                    super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct)
-                                };
-                                specs.push((r, params));
+                                    specs.push((
+                                        r,
+                                        super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct),
+                                    ));
+                                }
                             }
                             specs.extend_from_slice(&tr_specs);
-                            if super::super::list_x::enhanced_barriers::emit_buffer_barriers(
-                                list.as_raw(),
-                                &specs,
-                            ) {
+                            let ok = if need_records_global {
+                                super::super::list_x::enhanced_barriers::emit_buffers_and_global_barrier(
+                                    list.as_raw(),
+                                    &specs,
+                                    super::super::list_x::enhanced_barriers::two_pass_records_global_barrier(),
+                                )
+                            } else {
+                                super::super::list_x::enhanced_barriers::emit_buffer_barriers(
+                                    list.as_raw(),
+                                    &specs,
+                                )
+                            };
+                            if ok {
                                 if !leg_uavs.is_empty() {
                                     super::super::barrier_stats::note_pc_barrier_batch(0, 0);
                                     emit_barrier_set(list, false, &leg_uavs, &[]);
@@ -1139,16 +1158,17 @@ pub(super) fn indirect_slice_floor(need: u64, record: u64, split: u32, batch: u6
     need.max((mb.min(32) << 20).min(limit))
 }
 
-/// Default `UCL_BATCH_INDIRECT_MIN_MB` slice floor when unset: `16` MiB whenever `batch_cap >= 32 MiB`
-/// (eliminates early `4x`-hint bursts up to ~800+ groups at zero extra VRAM inside the single
-/// shared batch record buffer while still batching 4 draws per 64 MiB / 2 per 32 MiB), or `0`
-/// for smaller `batch_cap` so `BATCH_INDIRECT_MIN` (8 MiB) applies. Any explicit numeric
-/// `UCL_BATCH_INDIRECT_MIN_MB` env value (including `0`) overrides the default.
+/// Default `UCL_BATCH_INDIRECT_MIN_MB` slice floor when unset: `4` MiB whenever `batch_cap >= 32 MiB`
+/// (packs 16 small `< 8 KiB` indirect draws per 64 MiB / 32 per 128 MiB batch buffer instead of
+/// forcing early flushes at 16 MiB, while large `>= 8 KiB` active indirect draws get full
+/// `single_cap` / proactive multi-slice spike headroom), or `0` for smaller `batch_cap` so
+/// `BATCH_INDIRECT_MIN` applies. Any explicit numeric `UCL_BATCH_INDIRECT_MIN_MB` env value
+/// (including `0`) overrides the default.
 #[inline]
 pub(super) const fn default_batch_indirect_min_mb(override_mb: Option<u64>, batch_cap: u64) -> u64 {
     match override_mb {
         Some(v) => v,
-        None if batch_cap >= (32 << 20) => 16,
+        None if batch_cap >= (32 << 20) => 4,
         None => 0,
     }
 }
@@ -1178,17 +1198,22 @@ fn slice_floor_covers_modest_spikes_and_preserves_caps() {
     assert_eq!(indirect_slice_floor(256, 256, 65535, 32 * mib, 16), 256);
     assert_eq!(indirect_slice_floor(22 * mib, 21008, 1, 32 * mib, 16), 22 * mib);
 
-    // Default floor resolves to 16 MiB for >=32 MiB shared batch buffers (0 extra VRAM),
-    // 0 for tiny batch buffers, and honors explicit numeric overrides (including "0").
-    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib), 16);
-    assert_eq!(parse_batch_indirect_min_mb(None, 32 * mib), 16);
+    // Default floor resolves to 4 MiB for >=32 MiB shared batch buffers (fitting 16 small draws
+    // per 64 MiB / 32 per 128 MiB batch), 0 for tiny batch buffers, and honors explicit overrides.
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib), 4);
+    assert_eq!(parse_batch_indirect_min_mb(None, 32 * mib), 4);
     assert_eq!(parse_batch_indirect_min_mb(None, 16 * mib), 0);
     assert_eq!(parse_batch_indirect_min_mb(Some("0"), 64 * mib), 0);
     assert_eq!(parse_batch_indirect_min_mb(Some("8"), 64 * mib), 8);
-    assert_eq!(parse_batch_indirect_min_mb(Some("bad"), 64 * mib), 16);
+    assert_eq!(parse_batch_indirect_min_mb(Some("bad"), 64 * mib), 4);
 
-    // Verify all 5 observed early 4x-hint clamp bursts fit with 0 clamps inside 64 MiB & 32 MiB
-    // shared batch buffers at default 16 MiB floor (1 slice, region <= batch_cap -> 0 extra VRAM).
+    // Small-record (`< 8192 B`) indirect draws pack tightly at 4 MiB (16 draws per 64 MiB batch).
+    let (small_reg, small_sl) =
+        plan_batch_indirect_slices_proactive(2_048, 1, Some(16), 64 * mib, 4, true);
+    assert_eq!((small_reg, small_sl), (4 * mib, 1));
+
+    // Verify all 5 observed early burst cases fit with 0 clamps inside 64 MiB & 32 MiB shared batch
+    // buffers even at the lowered 4 MiB small-draw floor, via `single_cap` / proactive multi-slice.
     for batch_cap in [64 * mib, 32 * mib] {
         let mb = parse_batch_indirect_min_mb(None, batch_cap);
         for (record_bytes, hint, raw_n) in [
@@ -1199,13 +1224,13 @@ fn slice_floor_covers_modest_spikes_and_preserves_caps() {
             (21_008, Some(99), 438),
         ] {
             let (region, slices) =
-                plan_batch_indirect_slices(record_bytes, 1, hint, batch_cap, mb, true);
-            assert_eq!(slices, 1);
+                plan_batch_indirect_slices_proactive(record_bytes, 1, hint, batch_cap, mb, true);
+            assert!(slices >= 1);
             assert!(region <= batch_cap, "slice must fit inside existing shared batch buffer");
-            let cap = record_groups(region, record_bytes, 1);
+            let cap = record_groups(region, record_bytes, 1).saturating_mul(slices);
             assert!(
                 cap >= raw_n,
-                "16 MiB default floor must cover raw_n={raw_n} for record_bytes={record_bytes} (got cap={cap}, region={region})"
+                "4 MiB small-draw floor + proactive headroom must cover raw_n={raw_n} for record_bytes={record_bytes} (got cap={cap}, region={region}, slices={slices})"
             );
         }
     }
@@ -1485,7 +1510,8 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
         let blk_raw = blk.as_raw() as usize;
 
         // 1. Chained RunEnd::Full scoped Barrier 1 + Barrier 2 + TimesEnd + Barrier 3:
-        //    ZERO D3D12_GLOBAL_BARRIERs, ZERO legacy ResourceBarriers, exact mesh->compute & compute->mesh!
+        //    ZERO legacy ResourceBarriers; `records` barriers emit `D3D12_GLOBAL_BARRIER` by
+        //    default (fixing RTX 3060 L2 flush drops), while `block` stays `D3D12_BUFFER_BARRIER`.
         let cmds = [
             Cmd::Barriers {
                 all: false,
@@ -1512,31 +1538,63 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
                 transitions: Vec::new(),
             },
         ];
-        let buf_before = super::super::barrier_stats::enhanced_counts_total().1;
-        emit_commands_with_records(list_raw, list, &cmds, &[], &[], None, rec_raw);
-        assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 0);
-        assert!(super::super::barrier_stats::enhanced_counts_total().1 >= buf_before + 4);
-        let ev = std::mem::take(&mut *recorded.lock().unwrap());
-        assert_eq!(
-            ev,
-            vec![
-                (
-                    D3D12_BARRIER_TYPE_BUFFER,
-                    2,
-                    Some((D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING)),
-                ),
-                (
-                    D3D12_BARRIER_TYPE_BUFFER,
-                    1,
-                    Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT)),
-                ),
-                (
-                    D3D12_BARRIER_TYPE_BUFFER,
-                    1,
-                    Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING)),
-                ),
-            ]
-        );
+        {
+            let _tp_buf =
+                super::super::list_x::enhanced_barriers::set_enhanced_tp_buf_barrier_for_test(
+                    Some(true),
+                );
+            let buf_before = super::super::barrier_stats::enhanced_counts_total().1;
+            emit_commands_with_records(list_raw, list, &cmds, &[], &[], None, rec_raw);
+            assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 0);
+            assert!(super::super::barrier_stats::enhanced_counts_total().1 >= buf_before + 4);
+            let ev = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(
+                ev,
+                vec![
+                    (
+                        D3D12_BARRIER_TYPE_BUFFER,
+                        2,
+                        Some((D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING)),
+                    ),
+                    (
+                        D3D12_BARRIER_TYPE_BUFFER,
+                        1,
+                        Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT)),
+                    ),
+                    (
+                        D3D12_BARRIER_TYPE_BUFFER,
+                        1,
+                        Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING)),
+                    ),
+                ]
+            );
+        }
+        {
+            let _tp_global =
+                super::super::list_x::enhanced_barriers::set_enhanced_tp_buf_barrier_for_test(
+                    Some(false),
+                );
+            emit_commands_with_records(list_raw, list, &cmds, &[], &[], None, rec_raw);
+            assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 0);
+            let ev = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(
+                ev,
+                vec![
+                    (
+                        D3D12_BARRIER_TYPE_BUFFER,
+                        1,
+                        Some((D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_COMPUTE_SHADING)),
+                    ),
+                    (D3D12_BARRIER_TYPE_GLOBAL, 1, None),
+                    (
+                        D3D12_BARRIER_TYPE_BUFFER,
+                        1,
+                        Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT)),
+                    ),
+                    (D3D12_BARRIER_TYPE_GLOBAL, 1, None),
+                ]
+            );
+        }
 
         // 2. First-batch Barrier 1 (`all: true`) combines D3D12_BUFFER_BARRIER + D3D12_GLOBAL_BARRIER
         //    (`slot146_fallback_global_barrier(true)`): clears `uma_uav_dirty` (unlocking scoped
@@ -2204,11 +2262,21 @@ unsafe fn emit_sliced_execute_indirect(
     );
 
     let slice_stride = 2u64 * msig.byte_stride as u64;
+    let use_records_global = super::super::list_x::enhanced_barriers::enabled()
+        && !super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled()
+        && is_safe_enhanced_two_pass_buffer(&records_buf);
+    let records_global = super::super::list_x::enhanced_barriers::two_pass_records_global_barrier();
     let c2m = super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct);
     let m2c = super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct);
     for sl in 0..slices {
         if sl > 0 {
-            emit_uav_barrier_with_params(list, &records_buf, m2c);
+            if use_records_global
+                && super::super::list_x::enhanced_barriers::emit_global_barrier(list.as_raw(), records_global)
+            {
+                super::super::barrier_stats::note_uav_scoped_two_pass();
+            } else {
+                emit_uav_barrier_with_params(list, &records_buf, m2c);
+            }
         }
         let sl_base = at + (sl as u64) * slice_stride;
         emit_two_pass_stage(list, &computes[sl as usize], true);
@@ -2222,7 +2290,13 @@ unsafe fn emit_sliced_execute_indirect(
             0,
             0,
         );
-        emit_uav_barrier_with_params(list, &records_buf, c2m);
+        if use_records_global
+            && super::super::list_x::enhanced_barriers::emit_global_barrier(list.as_raw(), records_global)
+        {
+            super::super::barrier_stats::note_uav_scoped_two_pass();
+        } else {
+            emit_uav_barrier_with_params(list, &records_buf, c2m);
+        }
         emit_two_pass_stage(list, &mesh, false);
         mark_rt_ds_dirty(this);
         super::super::real::native_execute_indirect(

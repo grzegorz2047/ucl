@@ -16,6 +16,14 @@ pub(super) struct BindEntry {
     /// untracked list, and resets to `false` on explicit command-list creation, reset, or split
     /// because per-resource texture barriers manage initial RT/DS state until RT/DS/draw work runs.
     pub(super) rt_ds_dirty: AtomicBool,
+    /// Most recent enhanced/legacy global barrier emitted on this command list with ZERO
+    /// intervening GPU work (cleared by `mark_uav_dirty`, `mark_rt_ds_dirty`, and
+    /// `reset_uav_dirty`) so an immediately subsequent subsumed global barrier is elided.
+    pub(super) last_global_valid: AtomicBool,
+    pub(super) last_global_sb: std::sync::atomic::AtomicU32,
+    pub(super) last_global_sa: std::sync::atomic::AtomicU32,
+    pub(super) last_global_ab: std::sync::atomic::AtomicU32,
+    pub(super) last_global_aa: std::sync::atomic::AtomicU32,
     pub(super) state: Mutex<State>,
 }
 
@@ -25,6 +33,11 @@ impl Default for BindEntry {
             live: AtomicBool::new(true),
             uma_uav_dirty: AtomicBool::new(true),
             rt_ds_dirty: AtomicBool::new(true),
+            last_global_valid: AtomicBool::new(false),
+            last_global_sb: std::sync::atomic::AtomicU32::new(0),
+            last_global_sa: std::sync::atomic::AtomicU32::new(0),
+            last_global_ab: std::sync::atomic::AtomicU32::new(0),
+            last_global_aa: std::sync::atomic::AtomicU32::new(0),
             state: Mutex::new(State::default()),
         }
     }
@@ -338,6 +351,9 @@ fn query_entry(list: *mut c_void, default: bool, f: impl FnOnce(&BindEntry) -> b
 /// is not tracked (an unseen list is already fail-closed dirty).
 pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
     update_entry_if_present(list, |entry| {
+        if entry.last_global_valid.load(Ordering::Acquire) {
+            entry.last_global_valid.store(false, Ordering::Release);
+        }
         if !entry.uma_uav_dirty.load(Ordering::Acquire) {
             entry.uma_uav_dirty.store(true, Ordering::Release);
         }
@@ -348,6 +364,9 @@ pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
 /// RT/DS surfaces and shaders' UMA/UAV memory since the last full global sync.
 pub(in crate::hle::d3d12x) fn mark_rt_ds_dirty(list: *mut c_void) {
     update_entry_if_present(list, |entry| {
+        if entry.last_global_valid.load(Ordering::Acquire) {
+            entry.last_global_valid.store(false, Ordering::Release);
+        }
         if !entry.rt_ds_dirty.load(Ordering::Acquire) {
             entry.rt_ds_dirty.store(true, Ordering::Release);
         }
@@ -362,6 +381,9 @@ pub(in crate::hle::d3d12x) fn mark_rt_ds_dirty(list: *mut c_void) {
 /// RT/DS state (`rt_ds_dirty = false`).
 pub(in crate::hle::d3d12x) fn reset_uav_dirty(list: *mut c_void) {
     update_entry_if_present(list, |entry| {
+        if entry.last_global_valid.load(Ordering::Acquire) {
+            entry.last_global_valid.store(false, Ordering::Release);
+        }
         if !entry.uma_uav_dirty.load(Ordering::Acquire) {
             entry.uma_uav_dirty.store(true, Ordering::Release);
         }
@@ -369,6 +391,56 @@ pub(in crate::hle::d3d12x) fn reset_uav_dirty(list: *mut c_void) {
             entry.rt_ds_dirty.store(false, Ordering::Release);
         }
     });
+}
+
+/// Record the most recently emitted global barrier on `list` when no intervening GPU work ran.
+pub(in crate::hle::d3d12x) fn note_last_global_barrier(
+    list: *mut c_void,
+    gb: &windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER,
+) {
+    update_live_entry(list, |entry| {
+        entry.last_global_valid.store(false, Ordering::Release);
+        entry.last_global_sb.store(gb.SyncBefore.0 as u32, Ordering::Release);
+        entry.last_global_sa.store(gb.SyncAfter.0 as u32, Ordering::Release);
+        entry.last_global_ab.store(gb.AccessBefore.0 as u32, Ordering::Release);
+        entry.last_global_aa.store(gb.AccessAfter.0 as u32, Ordering::Release);
+        entry.last_global_valid.store(true, Ordering::Release);
+    });
+}
+
+/// Read the most recently emitted global barrier on `list` if no GPU work executed since.
+pub(in crate::hle::d3d12x) fn last_global_barrier(
+    list: *mut c_void,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if list.is_null() {
+        return None;
+    }
+    let key = list as usize;
+    let load = |entry: &BindEntry| -> Option<D3D12_GLOBAL_BARRIER> {
+        if !entry.last_global_valid.load(Ordering::Acquire) {
+            return None;
+        }
+        let gb = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(entry.last_global_sb.load(Ordering::Acquire) as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(entry.last_global_sa.load(Ordering::Acquire) as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(entry.last_global_ab.load(Ordering::Acquire) as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(entry.last_global_aa.load(Ordering::Acquire) as i32),
+        };
+        entry.last_global_valid.load(Ordering::Acquire).then_some(gb)
+    };
+    if let Some(entry) = take_last_entry(key)
+        .or_else(|| STATE_CACHE.with(|cache| cache.borrow_mut().get(key)))
+    {
+        let out = load(&entry);
+        restore_last_entry(key, entry);
+        return out;
+    }
+    let entry = STATES.get(key)?;
+    STATE_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
+    let out = load(&entry);
+    restore_last_entry(key, entry);
+    out
 }
 
 /// Mark `list`'s UMA/UAV dirty flag clean after a full queue-legal shader/UMA global barrier.
@@ -448,6 +520,11 @@ impl BindStateBench {
                 live: AtomicBool::new(true),
                 uma_uav_dirty: AtomicBool::new(true),
                 rt_ds_dirty: AtomicBool::new(false),
+                last_global_valid: AtomicBool::new(false),
+                last_global_sb: std::sync::atomic::AtomicU32::new(0),
+                last_global_sa: std::sync::atomic::AtomicU32::new(0),
+                last_global_ab: std::sync::atomic::AtomicU32::new(0),
+                last_global_aa: std::sync::atomic::AtomicU32::new(0),
                 state: Mutex::new(State {
                     pso: worker + 1,
                     resolution: Some(resolutions[worker].retained_resolution()),

@@ -2299,6 +2299,19 @@ pub(super) fn made_in(res: usize) -> Option<(Option<u32>, Option<usize>)> {
     Some((made_in, o.cell.key.placed.then_some(o.cell.key.at)))
 }
 
+/// Non-blocking check whether `res` currently has any live depth/stencil UAV twin resource(s).
+/// Returns `None` on cell lock contention so callers conservatively fail closed.
+pub(super) fn try_has_twin_nonblocking(res: usize) -> Option<bool> {
+    if !any() || res == 0 {
+        return Some(false);
+    }
+    let Some(o) = OBJECTS.get(res) else {
+        return Some(false);
+    };
+    let g = o.cell.inner.try_lock().ok()?;
+    Some(g.twins.iter().any(|t| t.is_some()))
+}
+
 /// Non-blocking lookup of any live UAV twin resource(s) (depth/stencil) backing `res`.
 /// Returns `None` if `res` has no twins or if the cell lock is contended.
 pub(super) fn try_twins_of(res: usize) -> Option<Vec<usize>> {

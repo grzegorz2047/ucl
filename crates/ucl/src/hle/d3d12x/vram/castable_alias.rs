@@ -1194,19 +1194,16 @@ pub(in crate::hle::d3d12x) fn any_castable_alias() -> bool {
     CASTABLE_TRACKED_COUNT.load(Ordering::Acquire) > 0
 }
 
-/// Non-blocking check whether `resource` is a castable alias OR a castable primary that currently
-/// has at least one castable alias registered. Returns `None` on lock contention so callers
-/// conservatively fail closed to global sync.
-pub(super) fn try_is_castable_alias_or_aliased_primary(resource: usize) -> Option<bool> {
+/// Non-blocking check whether `resource` is an un-canonicalized castable alias handle (`e.alias`).
+/// A canonical `CastablePrimary` shares ONE single PC `ID3D12Resource` with all of its castable
+/// aliases, so `has_alias == true` on the primary does not create a second PC resource; callers
+/// must still verify backing exclusivity on `resource` separately. Returns `None` on lock
+/// contention so callers conservatively fail closed to global sync.
+pub(super) fn try_is_castable_alias(resource: usize) -> Option<bool> {
     if resource == 0 || !any_castable_alias() {
         return Some(false);
     }
-    let hit = CASTABLE_RES.try_read(resource, |e| {
-        e.alias.is_some()
-            || e.primary
-                .as_ref()
-                .is_some_and(|p| p.has_alias.load(Ordering::Acquire))
-    })?;
+    let hit = CASTABLE_RES.try_read(resource, |e| e.alias.is_some())?;
     Some(hit.unwrap_or(false))
 }
 

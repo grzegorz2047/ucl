@@ -15,10 +15,30 @@ unsafe fn apply_enhanced_global_clean_state(
         if enhanced_barriers::clears_uma_uav_dirty(gb, direct) {
             super::super::bind::clear_uma_uav_dirty(this);
         }
+        super::super::bind::note_last_global_barrier(this, gb);
     }
     if global_barrier_flushes_direct_buf_writes(gb, direct) {
         clear_pending_direct_console_buf_write(this);
     }
+}
+
+#[inline]
+unsafe fn can_elide_subsumed_global_barrier(
+    this: *mut c_void,
+    gb: &D3D12_GLOBAL_BARRIER,
+    direct: bool,
+) -> bool {
+    if !super::super::barrier_stats::elide_clean_uav_barriers_enabled() {
+        return false;
+    }
+    let Some(prev) = super::super::bind::last_global_barrier(this) else {
+        return false;
+    };
+    if !enhanced_barriers::global_barrier_subsumes(&prev, gb) {
+        return false;
+    }
+    PENDING_DIRECT_BUF_WRITE_COUNT.load(Ordering::Relaxed) == 0
+        || global_barrier_flushes_direct_buf_writes(&prev, direct)
 }
 
 unsafe fn emit_uav_barrier_pc(this: *mut c_void, origin: super::super::barrier_stats::UavNullOrigin) {
@@ -31,6 +51,7 @@ unsafe fn emit_uav_barrier_pc(this: *mut c_void, origin: super::super::barrier_s
     b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
     pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)>(this, PC_RESOURCE_BARRIER)(this, 1, &b);
     super::super::bind::clear_uav_dirty(this);
+    super::super::bind::note_last_global_barrier(this, &enhanced_barriers::full_global_barrier());
     clear_pending_direct_console_buf_write(this);
 }
 
@@ -618,24 +639,35 @@ unsafe fn emit_slot146_global_or_legacy(
     this: *mut c_void,
     ty: D3D12_COMMAND_LIST_TYPE,
     gb_opt: Option<D3D12_GLOBAL_BARRIER>,
-) {
+) -> bool {
     if ty == D3D12_COMMAND_LIST_TYPE_COPY {
-        let _ = enhanced_barriers::emit_global_barrier(
-            this,
-            enhanced_barriers::copy_queue_global_barrier(),
-        );
+        let gb = enhanced_barriers::copy_queue_global_barrier();
+        if can_elide_subsumed_global_barrier(this, &gb, false) {
+            super::super::barrier_stats::note_uav_null_elided_clean(1);
+            return false;
+        }
+        if enhanced_barriers::emit_global_barrier(this, gb) {
+            super::super::bind::note_last_global_barrier(this, &gb);
+            return true;
+        }
         // Copy lists never take legacy `D3D12_RESOURCE_BARRIER_TYPE_UAV` (matches `flush_barrier`).
-        return;
+        return false;
     }
     if ty == D3D12_COMMAND_LIST_TYPE_DIRECT || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE {
         let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
         let gb = gb_opt.unwrap_or_else(|| enhanced_barriers::slot146_fallback_global_barrier(direct));
+        if enhanced_barriers::enabled() && can_elide_subsumed_global_barrier(this, &gb, direct) {
+            super::super::barrier_stats::note_uav_null_elided_clean(1);
+            return false;
+        }
         if enhanced_barriers::emit_global_barrier(this, gb) {
             apply_enhanced_global_clean_state(this, &gb, direct, true);
-            return;
+            return true;
         }
         emit_uav_barrier_pc(this, super::super::barrier_stats::UavNullOrigin::Slot146);
+        return true;
     }
+    false
 }
 
 enum ScopedUavTargets {
@@ -805,9 +837,6 @@ unsafe fn emit_slot146_plan(
     let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
     let is_copy = ty == D3D12_COMMAND_LIST_TYPE_COPY;
     let supports_enhanced_ty = direct || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE || is_copy;
-    if plan.tex_only_no_uav {
-        super::super::barrier_stats::note_slot146_tex_only_no_uav();
-    }
     let use_enhanced = enhanced_barriers::enabled() && supports_enhanced_ty;
     let need_tex_uav_sync = plan.has_texture_uav_transition || !plan.scoped_uav.is_empty();
     let plan_global = || {
@@ -817,19 +846,23 @@ unsafe fn emit_slot146_plan(
             enhanced_barriers::slot146_global_for_plan(plan.enhanced_global, need_tex_uav_sync, direct)
         }
     };
+    let mut emitted_global = false;
     match super::super::barrier_stats::scoped_barriers_mode() {
         super::super::barrier_stats::ScopedBarriersMode::Off => {
             if plan.transitions.is_empty() {
                 if elide_clean {
                     super::super::barrier_stats::note_uav_null_elided_clean(1);
                 } else {
-                    emit_slot146_global_or_legacy(this, ty, Some(plan_global()));
+                    emitted_global = emit_slot146_global_or_legacy(this, ty, Some(plan_global()));
+                }
+                if plan.tex_only_no_uav && emitted_global {
+                    super::super::barrier_stats::note_slot146_tex_only_no_uav();
                 }
                 return;
             }
             if use_enhanced {
                 let gb = plan_global();
-                let _ = resource_barrier_x_inner(
+                let res = resource_barrier_x_inner(
                     this,
                     plan.transitions.len() as u32,
                     plan.transitions.as_ptr(),
@@ -839,6 +872,9 @@ unsafe fn emit_slot146_plan(
                     ScopedBufferPlan::new(),
                     None,
                 );
+                if plan.tex_only_no_uav && res.emitted_global {
+                    super::super::barrier_stats::note_slot146_tex_only_no_uav();
+                }
                 return;
             }
             let upfront_legacy_uav = !elide_clean && !is_copy;
@@ -846,9 +882,10 @@ unsafe fn emit_slot146_plan(
                 super::super::barrier_stats::note_uav_null_elided_clean(1);
             } else if !is_copy {
                 emit_uav_barrier_pc(this, super::super::barrier_stats::UavNullOrigin::Slot146);
+                emitted_global = true;
             }
             if !plan.transitions.is_empty() {
-                let second_global = resource_barrier_x_inner(
+                let res = resource_barrier_x_inner(
                     this,
                     plan.transitions.len() as u32,
                     plan.transitions.as_ptr(),
@@ -858,12 +895,16 @@ unsafe fn emit_slot146_plan(
                     ScopedBufferPlan::new(),
                     None,
                 );
+                emitted_global |= res.emitted_global;
                 if upfront_legacy_uav
-                    && second_global
+                    && res.fell_back_to_global
                     && !super::super::barrier_stats::elide_clean_uav_barriers_enabled()
                 {
                     super::super::barrier_stats::note_slot146_double_uav_null();
                 }
+            }
+            if plan.tex_only_no_uav && emitted_global {
+                super::super::barrier_stats::note_slot146_tex_only_no_uav();
             }
             return;
         }
@@ -872,7 +913,10 @@ unsafe fn emit_slot146_plan(
                 if elide_clean {
                     super::super::barrier_stats::note_uav_null_elided_clean(1);
                 } else {
-                    emit_slot146_global_or_legacy(this, ty, Some(plan_global()));
+                    emitted_global = emit_slot146_global_or_legacy(this, ty, Some(plan_global()));
+                }
+                if plan.tex_only_no_uav && emitted_global {
+                    super::super::barrier_stats::note_slot146_tex_only_no_uav();
                 }
                 return;
             }
@@ -881,7 +925,7 @@ unsafe fn emit_slot146_plan(
             }
             if use_enhanced {
                 let gb = plan_global();
-                let _ = resource_barrier_x_inner(
+                let res = resource_barrier_x_inner(
                     this,
                     plan.transitions.len() as u32,
                     plan.transitions.as_ptr(),
@@ -891,6 +935,9 @@ unsafe fn emit_slot146_plan(
                     ScopedBufferPlan::new(),
                     None,
                 );
+                if plan.tex_only_no_uav && res.emitted_global {
+                    super::super::barrier_stats::note_slot146_tex_only_no_uav();
+                }
                 return;
             }
             // Keep one global UAV(NULL) upfront and coalesce transitions in the same PC
@@ -904,7 +951,7 @@ unsafe fn emit_slot146_plan(
             for &b in plan.transitions.as_slice() {
                 combined.push(b);
             }
-            let _ = resource_barrier_x_inner(
+            let res = resource_barrier_x_inner(
                 this,
                 combined.len() as u32,
                 combined.as_ptr(),
@@ -914,6 +961,9 @@ unsafe fn emit_slot146_plan(
                 ScopedBufferPlan::new(),
                 None,
             );
+            if plan.tex_only_no_uav && res.emitted_global {
+                super::super::barrier_stats::note_slot146_tex_only_no_uav();
+            }
             return;
         }
         super::super::barrier_stats::ScopedBarriersMode::Full => {}
@@ -965,10 +1015,14 @@ unsafe fn emit_slot146_plan(
         scoped_bufs.clear();
         let gb = plan_global();
         if combined.is_empty() {
-            if elide_clean {
+            let emitted_g = if elide_clean {
                 super::super::barrier_stats::note_uav_null_elided_clean(1);
+                false
             } else {
-                emit_slot146_global_or_legacy(this, ty, Some(gb));
+                emit_slot146_global_or_legacy(this, ty, Some(gb))
+            };
+            if plan.tex_only_no_uav && emitted_g {
+                super::super::barrier_stats::note_slot146_tex_only_no_uav();
             }
             return;
         }
@@ -986,7 +1040,7 @@ unsafe fn emit_slot146_plan(
         }
     }
     let emitted_any = !combined.is_empty() || enhanced_slot146.is_some() || !scoped_bufs.is_empty();
-    let fell_back_to_global = if emitted_any {
+    let res = if emitted_any {
         resource_barrier_x_inner(
             this,
             combined.len() as u32,
@@ -998,9 +1052,12 @@ unsafe fn emit_slot146_plan(
             slot146_fallback_gb,
         )
     } else {
-        false
+        BarrierExecResult::default()
     };
-    if !need_global && emitted_any && !fell_back_to_global {
+    if plan.tex_only_no_uav && res.emitted_global {
+        super::super::barrier_stats::note_slot146_tex_only_no_uav();
+    }
+    if !need_global && emitted_any && !res.fell_back_to_global {
         super::super::barrier_stats::note_uav_null_elided_scoped(1);
     }
 }
@@ -1253,6 +1310,12 @@ pub(super) fn widen_enhanced_slot146_after_reconcile(
     enhanced_barriers::slot146_global_for_plan(Some(gb), true, direct)
 }
 
+#[derive(Clone, Copy, Default)]
+struct BarrierExecResult {
+    fell_back_to_global: bool,
+    emitted_global: bool,
+}
+
 /// #26 ResourceBarrier(count, barriers): console barriers (D3D12_RESOURCE_BARRIER, 32 bytes) as
 /// PC ones – state bits the PC does not know are dropped (logged: the console's own), a
 /// transition left with nothing to do goes, aliasing barriers name placed textures
@@ -1270,13 +1333,13 @@ unsafe fn resource_barrier_x_inner(
     mut enhanced_slot146_global: Option<D3D12_GLOBAL_BARRIER>,
     mut scoped_bufs: ScopedBufferPlan,
     slot146_fallback_global: Option<D3D12_GLOBAL_BARRIER>,
-) -> bool {
+) -> BarrierExecResult {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Barrier);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBarrier);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     static N: AtomicU64 = AtomicU64::new(0);
     if (barriers.is_null() || n == 0) && enhanced_slot146_global.is_none() && scoped_bufs.is_empty() {
-        return false;
+        return BarrierExecResult::default();
     }
     let scoped = super::super::barrier_stats::scoped_barriers_enabled();
     let capture = super::super::capture::op(this, || Some(super::super::capture::barrier(&(0..n as usize).map(|k| barriers.add(k).read_unaligned()).collect::<Vec<_>>())));
@@ -2039,15 +2102,22 @@ unsafe fn resource_barrier_x_inner(
     // (matching legacy `ENH=0` ordering at `uav_barrier_x`) so depth-twin plane copies never read
     // in-flight compute depth-UAV writes.
     let mut emitted_enhanced_slot146_global = false;
+    let mut emitted_any_global = false;
     if let Some((gb, origin)) = emit_enhanced_global {
-        if enhanced_barriers::emit_global_barrier(this, gb) {
+        let ty = *list_ty_cached.get_or_insert_with(|| {
+            tracked_list_type(this).unwrap_or_else(|| list_type(this))
+        });
+        let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if !force_no_elide
+            && !need_depth_plan
+            && can_elide_subsumed_global_barrier(this, &gb, direct)
+        {
+            super::super::barrier_stats::note_uav_null_elided_clean(1);
+        } else if enhanced_barriers::emit_global_barrier(this, gb) {
             if from_enhanced {
                 emitted_enhanced_slot146_global = true;
             }
-            let ty = *list_ty_cached.get_or_insert_with(|| {
-                tracked_list_type(this).unwrap_or_else(|| list_type(this))
-            });
-            let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
+            emitted_any_global = true;
             let has_pre_copies = plane_copies
                 .as_ref()
                 .is_some_and(|p| !p.to_plane.is_empty() || !p.stencil_to_plane.is_empty());
@@ -2055,12 +2125,10 @@ unsafe fn resource_barrier_x_inner(
                 apply_enhanced_global_clean_state(this, &gb, direct, !has_pre_copies);
             }
         } else {
-            let ty = *list_ty_cached.get_or_insert_with(|| {
-                tracked_list_type(this).unwrap_or_else(|| list_type(this))
-            });
             if ty != D3D12_COMMAND_LIST_TYPE_COPY {
                 if plane_copies.is_some() {
                     emit_uav_barrier_pc(this, origin);
+                    emitted_any_global = true;
                 } else {
                     out.push([2, 0, 0, 0, 0, 0, 0, 0]);
                     super::super::barrier_stats::note_uav_null(origin);
@@ -2190,11 +2258,16 @@ unsafe fn resource_barrier_x_inner(
             super::super::barrier_stats::note_slot146_double_uav_null();
         }
         if emitted_global_uav {
+            emitted_any_global = true;
             let has_post_copies = plane_copies
                 .as_ref()
                 .is_some_and(|p| !p.to_twin.is_empty() || !p.stencil_to_twin.is_empty());
             if !has_post_copies {
                 super::super::bind::clear_uav_dirty(this);
+                super::super::bind::note_last_global_barrier(
+                    this,
+                    &enhanced_barriers::full_global_barrier(),
+                );
             }
             clear_pending_direct_console_buf_write(this);
         }
@@ -2206,7 +2279,7 @@ unsafe fn resource_barrier_x_inner(
     if let Some(p) = plane_copies {
         retain_depth_uav_resources(this as usize, p.into_retained_resources());
     }
-    fell_back_to_global
+    BarrierExecResult { fell_back_to_global, emitted_global: emitted_any_global }
 }
 
 /// The copies between stencil planes and their twins around a title's barriers
@@ -4048,6 +4121,7 @@ mod tests {
         );
 
         unsafe {
+            let _vram_lock = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             on_create(list_ptr, 0x5C09_0001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
             real::set_test_console_buffer(raw_a, Some((VA_A, 4096)));
             real::set_test_console_buffer(raw_b, Some((VA_B, 4096)));
@@ -4766,8 +4840,9 @@ mod tests {
 
     #[test]
     fn pending_direct_buf_va_overlap_bundle_overflow_and_partial_global_fail_closed() {
-        use crate::hle::d3d12x::bind;
+        use crate::hle::d3d12x::{bind, vram};
 
+        let _vram_lock = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let list_ptr = 0x7E57_B0D1_0001usize as *mut c_void;
         let b1 = 0x7E57_B0D1_0010usize;
         let b2_alias = 0x7E57_B0D1_0020usize;
@@ -5086,6 +5161,7 @@ mod tests {
         let _elide = barrier_stats::set_elide_clean_uav_barriers_for_test(false);
 
         unsafe {
+            let _vram_lock = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let _pages_guard = vram::register_test_page_target_for_unaliased(primary_raw, va, 1);
             let _alias_guard = vram::register_test_castable_alias(
                 alias_raw,
@@ -5096,22 +5172,25 @@ mod tests {
             );
             on_create(list_ptr, 0xCA57_5001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
 
-            // 1. Transition aliased castable primary COMMON -> UAV MUST fail closed to global sync.
+            // 1. Canonicalized single-PC CastablePrimary with exclusive PAGES backing scopes
+            //    `Emit(COMMON -> UAV)` without emitting a global barrier (`0` globals).
             let lo_a = alias_raw as u32;
             let hi_a = (alias_raw as u64 >> 32) as u32;
+            let lo_p = primary_raw as u32;
+            let hi_p = (primary_raw as u64 >> 32) as u32;
             let tr_to_uav = [[0u32, 0, lo_a, hi_a, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, UNORDERED_ACCESS, 0]];
             bind::mark_uav_dirty(list_ptr);
             resource_barrier_x(list_ptr, 1, tr_to_uav.as_ptr());
             assert!(
-                !std::mem::take(&mut *globals.lock().unwrap()).is_empty(),
-                "aliased CastablePrimary Emit(COMMON -> UAV) must fail closed to global barrier"
+                std::mem::take(&mut *globals.lock().unwrap()).is_empty(),
+                "single-PC CastablePrimary Emit(COMMON -> UAV) must scope without global barrier"
             );
             let out1 = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
             assert_eq!(out1.len(), 1);
-            assert_eq!((out1[0][0], out1[0][5], out1[0][6]), (0, 0, UNORDERED_ACCESS));
+            assert_eq!(out1[0], [0, 0, lo_p, hi_p, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, UNORDERED_ACCESS, 0]);
 
-            // 2. Same-state alias UAV -> UAV (CastableBarrierExpandedAction::Skip { need_uav_flush: true })
-            //    MUST also fail closed to global barrier rather than emitting scoped UAV(primary).
+            // 2. Same-state alias UAV -> UAV (`CastableBarrierExpandedAction::Skip { need_uav_flush: true }`)
+            //    emits scoped `UAV(Some(primary_raw))` instead of global sync.
             let tr_uav_noop = [[
                 0u32,
                 0,
@@ -5125,10 +5204,33 @@ mod tests {
             bind::mark_uav_dirty(list_ptr);
             resource_barrier_x(list_ptr, 1, tr_uav_noop.as_ptr());
             assert!(
+                std::mem::take(&mut *globals.lock().unwrap()).is_empty(),
+                "single-PC CastablePrimary Skip(UAV -> UAV) must scope to UAV(Some(primary)) without global barrier"
+            );
+            assert_eq!(
+                std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap()),
+                vec![[2, 0, lo_p, hi_p, 0, 0, 0, 0]]
+            );
+
+            // 3. Adding an overlapping external placement at `va` MUST fail closed to global sync.
+            let ext_raw = 0xCA57_50E0usize;
+            let _ = super::super::super::placements::placed_with_raw(
+                ext_raw,
+                va,
+                va,
+                (va, va + 0x1_0000),
+                super::super::super::placements::Backing::Pages(0xCA57_5000),
+                super::super::super::placements::Kind::Sampled,
+                &tex_desc,
+            );
+            bind::mark_uav_dirty(list_ptr);
+            resource_barrier_x(list_ptr, 1, tr_uav_noop.as_ptr());
+            assert!(
                 !std::mem::take(&mut *globals.lock().unwrap()).is_empty(),
-                "aliased CastablePrimary Skip(UAV -> UAV) must fail closed to global barrier"
+                "externally aliased CastablePrimary must fail closed to global barrier"
             );
             assert!(list_obj.legacy_barriers.lock().unwrap().is_empty());
+            super::super::super::placements::gone(ext_raw);
 
             on_release(list_ptr as usize);
             bind::forget(list_ptr);
@@ -5815,12 +5917,29 @@ mod tests {
                 // 3. Dirty list in Off mode where BOTH enhanced global AND UAV transition co-emit -> +1 `146_dbl`.
                 bind::mark_uav_dirty(list_ptr);
                 uav_barrier_x(list_ptr, grps.len() as u32, grps.as_ptr().cast::<c_void>());
-                std::mem::ManuallyDrop::drop(&mut tb.pResource);
                 assert_eq!(
                     barrier_stats::slot146_double_uav_null_thread_total() - before,
                     1,
                     "co-emitted enhanced global + legacy texture UAV transition must count 146_dbl once"
                 );
+
+                // 4. Immediately repeating a subsumed `#146` global+UAV barrier with ZERO intervening GPU
+                //    work elides the duplicate enhanced global barrier (no second `146_dbl`).
+                let dbl_before_repeat = barrier_stats::slot146_double_uav_null_thread_total();
+                let elided_before_repeat = barrier_stats::uav_null_elided_clean_thread_total();
+                super::super::super::barrier_groups::forget(tex_raw);
+                uav_barrier_x(list_ptr, grps.len() as u32, grps.as_ptr().cast::<c_void>());
+                assert_eq!(
+                    barrier_stats::slot146_double_uav_null_thread_total(),
+                    dbl_before_repeat,
+                    "subsumed back-to-back #146 global barrier must be elided without counting 146_dbl"
+                );
+                assert_eq!(
+                    barrier_stats::uav_null_elided_clean_thread_total() - elided_before_repeat,
+                    1,
+                    "subsumed back-to-back #146 global barrier must increment elided_clean once"
+                );
+                std::mem::ManuallyDrop::drop(&mut tb.pResource);
             }
 
             super::super::super::barrier_groups::forget(tex_raw);

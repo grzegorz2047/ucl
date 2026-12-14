@@ -1490,6 +1490,7 @@ unsafe fn adopt_inner(obj: *mut c_void, kind: Kind, from_preserve: bool) {
         // before the newly adopted pointer becomes visible to the title.
         super::barrier_groups::forget(obj as usize);
         super::depth_uav::forget(obj as usize);
+        super::vram::forget_committed_texture(obj as usize);
         super::vram::untrack_live_l0_resource(obj as usize);
         forget_late_release_uma_buffer(obj as usize);
         if !PLACING_UMA_BUFFER.with(|c| c.get()) {
@@ -2253,6 +2254,9 @@ unsafe fn create_display_target(this: *mut c_void, props: usize, desc: usize, st
     let at = if size > 0 { crate::hle::kernelx::runtime_alloc(size, crate::hle::kernelx::D3D_DISPLAY_TARGET) } else { None };
     if let Some(p) = at {
         note_title_address(*ppv as usize, p);
+        if size > 0 {
+            super::vram::note_committed_texture(*ppv as usize, p, size);
+        }
     }
     super::device_x::note_promoted_srgb_from_descs(*ppv as usize, &x, &d);
     crate::xlog_info!(
@@ -2941,8 +2945,23 @@ pub(super) unsafe extern "system" fn dev_create_placed_resource_x(this: *mut c_v
     hr
 }
 
+thread_local! {
+    static IN_PLACED_IN_HEAP_X: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn in_placed_in_heap_x() -> bool {
+    IN_PLACED_IN_HEAP_X.with(|c| c.get())
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    struct PlacedHeapGuard(bool);
+    impl Drop for PlacedHeapGuard {
+        fn drop(&mut self) {
+            IN_PLACED_IN_HEAP_X.with(|c| c.set(self.0));
+        }
+    }
+    let _placed_heap_guard = PlacedHeapGuard(IN_PLACED_IN_HEAP_X.with(|c| c.replace(true)));
     // the clear value in the PC's format of the resource (D3D12 wants the two to match)
     let mut clear_buf = [0u8; 24];
     let clear = super::device_x::pc_clear(clear as *const c_void, &mut clear_buf) as usize;

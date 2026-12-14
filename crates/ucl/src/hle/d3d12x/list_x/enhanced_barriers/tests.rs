@@ -3022,3 +3022,24 @@ fn clears_uav_dirty_requires_full_global_sync_and_buffer_flush_checks_exact_mask
         "ALL_SHADING-only barrier missing COPY/CLEAR_UAV/RT_AS/PREDICATION/INDEX_INPUT must not clear uav_dirty or flush buffer scopes"
     );
 }
+
+#[test]
+fn enhanced_tp_buf_barrier_switch_and_global_subsumption_work() {
+    assert!(!parse_env_enhanced_tp_buf_barrier(None));
+    assert!(!parse_env_enhanced_tp_buf_barrier(Some("")));
+    assert!(!parse_env_enhanced_tp_buf_barrier(Some("0")));
+    assert!(parse_env_enhanced_tp_buf_barrier(Some("1")));
+    assert!(parse_env_enhanced_tp_buf_barrier(Some(" ON ")));
+
+    let full = two_pass_records_global_barrier();
+    assert!(is_full_global_sync(&full));
+    let narrow = split_chain_inter_piece_barrier();
+    assert!(global_barrier_subsumes(&full, &full));
+    assert!(global_barrier_subsumes(&full, &narrow));
+    assert!(!global_barrier_subsumes(&narrow, &full));
+
+    let wider = slot146_fallback_global_barrier(true);
+    assert!(global_barrier_subsumes(&wider, &narrow));
+    assert!(!global_barrier_subsumes(&narrow, &wider));
+    assert!(!global_barrier_subsumes(&wider, &full));
+}

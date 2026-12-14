@@ -508,9 +508,9 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
             "un-canonicalized castable alias handle must fail closed"
         );
         assert_eq!(castable_primary_raw_or_self(alias_raw), primary_raw);
-        assert!(
-            !texture_is_known_unaliased(primary_raw),
-            "CastablePrimary with has_alias==true must fail closed"
+        assert_unaliased(
+            primary_raw,
+            "canonical single-PC CastablePrimary with exclusive PAGES must be unaliased",
         );
         drop(_alias_guard);
         assert_unaliased(
@@ -581,9 +581,9 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         .unwrap()
         .get_or_insert_with(HashMap::new)
         .insert(arena_res, id1);
-    assert!(
-        !texture_is_known_unaliased(arena_res),
-        "ARENA_OF arena must fail closed even at users == 1"
+    assert_unaliased(
+        arena_res,
+        "exclusive non-overlapping ARENA_OF arena (users == 1) must be unaliased",
     );
     // Raising users -> 2 MUST fail closed.
     {
@@ -673,17 +673,17 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         }
         assert!(!texture_is_known_unaliased(def_placeholder));
 
-        // Materialized reserved DEFERRED entry MUST still fail closed (only direct PAGES entries qualify).
+        // Materialized reserved DEFERRED entry backed by exclusive PAGES returns true.
         {
             let mut g = DEFERRED.lock().unwrap();
             g.as_mut().unwrap().get_mut(&def_placeholder).unwrap().materialized_reserved = true;
         }
-        assert!(
-            !texture_is_known_unaliased(def_placeholder),
-            "DEFERRED entry must fail closed even when materialized reserved"
+        assert_unaliased(
+            def_placeholder,
+            "materialized reserved DEFERRED entry backed by exclusive PAGES must be unaliased",
         );
 
-        // External overlapping placement keeps `def_placeholder` failed closed as well.
+        // External overlapping placement flips `def_placeholder` back to fail-closed.
         let _ = placements::placed_with_raw(
             def_ext,
             def_va,
@@ -698,7 +698,10 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
             "overlapping external deferred placement must fail closed"
         );
         placements::gone(def_ext);
-        assert!(!texture_is_known_unaliased(def_placeholder));
+        assert_unaliased(
+            def_placeholder,
+            "removing overlapping placement restores unaliased status for reserved DEFERRED entry",
+        );
 
         // Clean up DEFERRED entry.
         let removed: Option<DeferredEntry> = {
@@ -711,4 +714,35 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         };
         drop(removed);
     }
+
+    // 4. Verified COMMITTED_TEXTURES:
+    //    - `va == 0` (private PC DEFAULT committed texture) -> `true`
+    //    - `va != 0` with zero overlapping resources -> `true`
+    //    - Overlapping `UMA_BUFFERS`, overlapping second committed texture, or `PLACED_TEXTURES` -> `false`
+    let pc_committed = 0x7E57_C0FF_0001usize;
+    let va_committed_a = 0x7E57_C0FF_0002usize;
+    let va_committed_b = 0x7E57_C0FF_0003usize;
+    let c_va_a = 0x7E57_F800_0000usize;
+    note_committed_texture(pc_committed, 0, 0);
+    assert_unaliased(pc_committed, "private PC DEFAULT committed texture must be unaliased");
+    forget_committed_texture(pc_committed);
+    assert!(!texture_is_known_unaliased(pc_committed));
+
+    note_committed_texture(va_committed_a, c_va_a, 2 * PAGE);
+    assert_unaliased(va_committed_a, "non-overlapping VA committed texture must be unaliased");
+    note_committed_texture(va_committed_b, c_va_a + PAGE, PAGE);
+    assert!(
+        !texture_is_known_unaliased(va_committed_a),
+        "committed texture overlapping another committed texture VA must fail closed"
+    );
+    forget_committed_texture(va_committed_b);
+    assert_unaliased(va_committed_a, "forgetting overlapping committed texture must restore unaliased");
+    unsafe {
+        let _pages_guard = register_test_page_target_for_unaliased(0x7E57_C0FF_0099, c_va_a, 1);
+        assert!(
+            !texture_is_known_unaliased(va_committed_a),
+            "committed texture overlapping a mapped PAGES target must fail closed"
+        );
+    }
+    forget_committed_texture(va_committed_a);
 }

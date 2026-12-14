@@ -26,12 +26,14 @@ pub(super) fn indirect_record_need(record_bytes: u64, split: u32) -> u64 {
     INDIRECT_RECORDS.min(record_bytes.saturating_mul(65_535 / split.max(1) as u64))
 }
 
-/// Minimum record-buffer slice reserved for a deferred `UCL_TWO_PASS_BATCH=2` indirect draw:
-/// 8 MiB fits 8 draws inside a 64 MiB shared batch buffer (~87.5% barrier reduction, ~1.5× the
-/// steady-state average batch length) at zero extra VRAM while doubling group headroom (e.g.
-/// 176+ groups for 46.5 KiB records) when a previously frustum-culled (`hint = Some(0)`) or
-/// small-hint PSO suddenly spikes in visibility.
-pub(super) const BATCH_INDIRECT_MIN: u64 = 8 << 20;
+/// Minimum record-buffer slice reserved for a deferred `UCL_TWO_PASS_BATCH=2` indirect draw
+/// with small records (`< 8 KiB`): 4 MiB fits 16 small indirect draws inside a 64 MiB batch
+/// buffer (32 inside 128 MiB) while still giving 512–16,384+ group spike headroom.
+pub(super) const BATCH_INDIRECT_MIN: u64 = 4 << 20;
+/// Floor for previously frustum-culled (`hint = Some(0)`) indirect mesh draws whose record size
+/// is `>= LARGE_RECORD_THRESHOLD` (8 KiB): 8 MiB covers 176+ groups at 47 KiB/record.
+pub(super) const LARGE_RECORD_THRESHOLD: u64 = 8192;
+pub(super) const LARGE_BATCH_INDIRECT_MIN: u64 = 8 << 20;
 
 /// Record bytes sized from async GPU `SCALE_ARGS_HLSL` feedback (`hint_groups`): `None` (cold)
 /// keeps the full `indirect_record_need` (no cold-start clamping); `Some(0)` takes
@@ -54,27 +56,51 @@ pub(super) const MAX_INDIRECT_SLICES: u32 = 16;
 /// batch record buffer: unlike unbatched `records_for_draw` (which hands out the full 32 MiB
 /// shared buffer), a deferred slice caps `SCALE_ARGS_HLSL` strictly to its region size, so
 /// shrinking to `RECORD_MIN` (256 KiB) on `Some(0)` or `2×` on small hints clamps and drops live
-/// meshlet groups. Reserve at least `BATCH_INDIRECT_MIN` (8 MiB) and `4×` the historical peak,
-/// capped at the batch soft ceiling `(batch_cap / 2).max(INDIRECT_RECORDS).min(batch_cap)`
-/// (32 MiB on 32/64 MiB buffers, 64 MiB on 128 MiB buffers — keeping 2 cold/large draws per batch
-/// and 7–8 floored small draws per 128 MiB batch) and bounded by the 65,535-group X limit.
+/// meshlet groups.
+/// - `None` (cold): full `soft_cap = (batch_cap / 2).max(INDIRECT_RECORDS).min(batch_cap)` up to
+///   the 65,535-group X limit.
+/// - `Some(0)`: `BATCH_INDIRECT_MIN` (4 MiB) for small records (`< 8192 B`) so many small indirect
+///   draws pack cleanly per batch, or `LARGE_BATCH_INDIRECT_MIN` (8 MiB) for `>= 8192 B` records.
+/// - `Some(g)` (`g > 0`): for large-record draws (`record_bytes >= 8192`), reserve at least a full
+///   `batch_cap` single slice (`single_cap` groups) so sudden 15×–72× camera-cut spikes above a
+///   small prior hint never clamp below single-slice capacity; for small records (`< 8192 B`), keep
+///   `4×` peak headroom bounded by `soft_cap` and floored at `BATCH_INDIRECT_MIN` (4 MiB).
 pub(super) fn indirect_record_need_batch(record_bytes: u64, split: u32, hint_groups: Option<u32>, batch_cap: u64) -> u64 {
     let soft_cap = (batch_cap / 2).max(INDIRECT_RECORDS).min(batch_cap);
     let max_groups_bytes = record_bytes.saturating_mul(65_535 / split.max(1) as u64);
     let max = soft_cap.min(max_groups_bytes);
+    let large_record = record_bytes >= LARGE_RECORD_THRESHOLD;
+    let min_floor = if large_record {
+        LARGE_BATCH_INDIRECT_MIN.min(max)
+    } else {
+        BATCH_INDIRECT_MIN.min(max)
+    };
     match hint_groups {
         None => max,
-        Some(0) => BATCH_INDIRECT_MIN.min(max),
-        Some(g) => record_bytes.saturating_mul(g as u64).saturating_mul(4).max(BATCH_INDIRECT_MIN).min(max),
+        Some(0) => min_floor,
+        Some(_) if large_record => {
+            let single_cap_groups = record_groups(batch_cap, record_bytes, split);
+            let single_cap_bytes = record_bytes
+                .saturating_mul(single_cap_groups as u64)
+                .min(batch_cap)
+                .min(max_groups_bytes);
+            single_cap_bytes.max(min_floor)
+        }
+        Some(g) => record_bytes
+            .saturating_mul(g as u64)
+            .saturating_mul(4)
+            .max(min_floor)
+            .min(max),
     }
 }
 
 /// Plan `(slice_region_bytes, slices)` for a deferred two-pass `ExecuteIndirect` (`max == 1`):
 /// - When `can_slice` (`tp.kind == "MS"`) and warm feedback `hint = Some(g)` exceeds the single-pass
-///   capacity of `batch_cap` (or exceeds `single_cap / 2` when `proactive_presplit` is enabled to
-///   preserve `>= 2×` camera-cut spike headroom), splits across `2..=MAX_INDIRECT_SLICES`
-///   GPU-predicated slices reusing the existing batch record buffer (zero extra VRAM, empty tail
-///   slices are GPU no-ops when `raw_n` is smaller).
+///   capacity of `batch_cap`, exceeds `single_cap / 2` with `proactive_presplit`, or is a large-record
+///   active indirect draw (`proactive_presplit && record_bytes >= 8192 && single_cap < 32_768`),
+///   splits across `2..=MAX_INDIRECT_SLICES` GPU-predicated slices reusing the existing batch
+///   record buffer (covering `max(g, 32_768)` groups at zero extra VRAM; empty tail slices are GPU
+///   no-ops when `raw_n` is smaller).
 /// - When warm feedback `hint = Some(g)` exceeds a quarter of the floored single-slice capacity
 ///   while fitting in 1 slice of `batch_cap`, grows the single-slice region smoothly to `4×` peak
 ///   up to `batch_cap` at zero extra VRAM.
@@ -96,12 +122,24 @@ fn plan_batch_indirect_slices_with(
         if g > 0 {
             let over_single = g > single_cap;
             let pre_split = proactive_presplit && g.saturating_mul(2) > single_cap;
-            if can_slice && single_cap > 0 && (over_single || pre_split) {
-                let target = if over_single {
-                    g.saturating_add(g / 9)
+            let large_spike_presplit = proactive_presplit
+                && record_bytes >= LARGE_RECORD_THRESHOLD
+                && single_cap < 32_768;
+            if can_slice && single_cap > 0 && (over_single || pre_split || large_spike_presplit) {
+                let max_x_groups = (65_535 / split.max(1)).max(1);
+                let spike_floor = if large_spike_presplit {
+                    32_768u32.min(max_x_groups)
                 } else {
-                    g.saturating_mul(2)
+                    0
                 };
+                let base_target = if over_single {
+                    g.saturating_add(g / 9)
+                } else if pre_split {
+                    g.saturating_mul(2)
+                } else {
+                    g
+                };
+                let target = base_target.max(spike_floor);
                 let slices = target.div_ceil(single_cap).clamp(2, MAX_INDIRECT_SLICES);
                 let full_region = batch_region_bytes(
                     batch_cap.min(record_bytes.saturating_mul(single_cap as u64)),
@@ -303,13 +341,13 @@ impl IndirectFeedbackSlot {
         })
     }
 
-    // Keep ordinary peaks (including culled/idle windows) and never reduce a second time
-    // after a rebound. Only a long run of *observed* small, nonzero windows qualifies.
+    // Never decay `batch_hint` below `peak_ever` once `peak_ever > single` (tail slices are
+    // GPU-predicated no-ops on the existing batch buffer with zero extra VRAM).
     fn batch_hint(&mut self, batch: u64, adaptive: bool) -> Option<u32> {
         let peak = self.hint()?;
         if adaptive && !self.recurrent && self.quiet >= QUIET_WINDOWS {
             let single = record_groups(batch, self.record_bytes, self.split);
-            if single != 0 && peak > single {
+            if single != 0 && peak > single && self.peak_ever <= single {
                 self.reduced = true;
                 return Some(single);
             }
@@ -377,10 +415,14 @@ impl IndirectFeedbackSlot {
 
 const QUIET_WINDOWS: u8 = 64;
 
-// Experimental. A previously unseen return to a high count can still clip the first draw.
+fn parse_adaptive_slices(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("force"))
+}
+
+// Disabled by default (even `UCL_INDIRECT_SLICE_DECAY=1` stays off); only `=force` enables.
 fn adaptive_slices() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UCL_INDIRECT_SLICE_DECAY").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| parse_adaptive_slices(std::env::var("UCL_INDIRECT_SLICE_DECAY").ok().as_deref()))
 }
 
 pub(super) struct IndirectFeedback {
@@ -768,9 +810,16 @@ mod tests {
     }
 
     #[test]
-    fn batch_hints_require_new_nonzero_windows_and_restore_full_peak_on_rebound() {
-        let batch = 64 << 20;
-        let record = 12816;
+    fn batch_hints_never_decay_below_peak_ever_above_single_and_require_force_flag() {
+        assert!(!parse_adaptive_slices(None));
+        assert!(!parse_adaptive_slices(Some("")));
+        assert!(!parse_adaptive_slices(Some("0")));
+        assert!(!parse_adaptive_slices(Some("1")));
+        assert!(parse_adaptive_slices(Some("force")));
+        assert!(parse_adaptive_slices(Some(" FORCE ")));
+
+        let batch = 128 << 20;
+        let record = 21_008;
         let single = record_groups(batch, record, 1);
         let mut s = IndirectFeedbackSlot::for_pso(1, record, 1);
         let sample = |s: &mut IndirectFeedbackSlot, n, cap| {
@@ -778,25 +827,21 @@ mod tests {
             s.snapshot_for_copy();
             s.apply_window(n + 1u32)
         };
-        assert_eq!(sample(&mut s, 32768, 1688), ClampAttribution::Confirmed);
+        assert_eq!(sample(&mut s, 17_792, 1688), ClampAttribution::Confirmed);
         for _ in 0..128 {
-            sample(&mut s, 0, 36652);
+            sample(&mut s, 0, single * 3);
         }
-        assert_eq!(s.batch_hint(batch, true), Some(32768));
-        for _ in 1..QUIET_WINDOWS {
-            sample(&mut s, 10, 36652);
+        assert_eq!(s.batch_hint(batch, true), Some(17_792));
+        for _ in 0..QUIET_WINDOWS * 2 {
+            sample(&mut s, 10, single * 3);
         }
-        assert_eq!(s.batch_hint(batch, true), Some(32768));
-        sample(&mut s, 10, 36652);
-        assert_eq!(s.batch_hint(batch, false), Some(32768));
-        assert_eq!(s.batch_hint(batch, true), Some(single));
-        assert_eq!(plan_batch_indirect_slices(record, 1, s.batch_hint(batch, true), batch, 12, true).1, 1);
-        assert_eq!(sample(&mut s, 32768, single), ClampAttribution::Confirmed);
-        for _ in 0..128 {
-            sample(&mut s, 10, 36652);
-        }
-        assert_eq!(s.batch_hint(batch, true), Some(32768));
-        assert_eq!(plan_batch_indirect_slices(record, 1, s.hint(), batch, 12, true).1, 7);
+        assert_eq!(s.batch_hint(batch, false), Some(17_792));
+        // Even with adaptive enabled, `peak_ever > single` MUST NOT decay back to `single` (Window 2 fix).
+        assert_eq!(s.batch_hint(batch, true), Some(17_792));
+        assert_eq!(
+            plan_batch_indirect_slices_proactive(record, 1, s.batch_hint(batch, true), batch, 4, true).1,
+            6,
+        );
     }
 
     #[test]
@@ -827,24 +872,29 @@ mod tests {
     }
 
     #[test]
-    fn batch_indirect_min_8mib_and_fast_feedback_window() {
+    fn batch_indirect_min_floors_and_large_record_single_cap_headroom() {
         let mib = 1u64 << 20;
-        assert_eq!(BATCH_INDIRECT_MIN, 8 * mib);
+        assert_eq!(BATCH_INDIRECT_MIN, 4 * mib);
+        assert_eq!(LARGE_BATCH_INDIRECT_MIN, 8 * mib);
         assert_eq!(FEEDBACK_WINDOW_MS, 64);
-        // For a 47,632 B meshlet record, the 8 MiB floor guarantees >= 176 groups even when a
-        // previously culled (`Some(0)`) or small-hint (`Some(16)`) PSO suddenly becomes visible.
+
+        // Large-record (`>= 8192 B`) culled (`Some(0)`) keeps 8 MiB (>= 176 groups at 47,632 B),
+        // while any positive hint (`Some(g)`) jumps immediately to full `single_cap` in `batch_cap`.
         let rec = 47_632u64;
         let cap = 64 * mib;
         let culled = indirect_record_need_batch(rec, 1, Some(0), cap);
         assert_eq!(culled, 8 * mib);
         assert!(record_groups(culled, rec, 1) >= 176);
-        let small = indirect_record_need_batch(rec, 1, Some(16), cap);
-        assert_eq!(small, 8 * mib);
-        // Above the 8 MiB floor, 4x headroom still scales smoothly up to INDIRECT_RECORDS (32 MiB).
-        let medium = indirect_record_need_batch(rec, 1, Some(80), cap);
-        assert_eq!(medium, 80 * 4 * rec);
-        assert!(medium > 8 * mib && medium < 32 * mib);
-        assert_eq!(indirect_record_need_batch(rec, 1, Some(500), cap), 32 * mib);
+        let expected_single_bytes = record_groups(cap, rec, 1) as u64 * rec;
+        assert_eq!(indirect_record_need_batch(rec, 1, Some(16), cap), expected_single_bytes);
+        assert_eq!(indirect_record_need_batch(rec, 1, Some(80), cap), expected_single_bytes);
+        assert_eq!(indirect_record_need_batch(rec, 1, Some(500), cap), expected_single_bytes);
+
+        // Small-record (`< 8192 B`) indirect draws use the 4 MiB floor (fitting 16 draws/64 MiB batch).
+        let small_rec = 2_048u64;
+        assert_eq!(indirect_record_need_batch(small_rec, 1, Some(0), cap), 4 * mib);
+        assert_eq!(indirect_record_need_batch(small_rec, 1, Some(16), cap), 4 * mib);
+        assert_eq!(indirect_record_need_batch(small_rec, 1, Some(1_024), cap), 8 * mib);
     }
 
     #[test]
@@ -854,9 +904,10 @@ mod tests {
         let cap32 = 32 * mib;
 
         // 1. Single-slice spike above 32 MiB soft cap (`record_bytes=33296`, `raw_n=1126` -> ~35.75 MiB):
-        //    `indirect_record_need_batch` keeps its 32 MiB cap, while `plan_batch_indirect_slices`
-        //    grows smoothly into existing 64 MiB `batch_cap` with 1 slice (zero extra VRAM, zero slicing overhead).
-        assert_eq!(indirect_record_need_batch(33_296, 1, Some(1_126), cap64), 32 * mib);
+        //    `indirect_record_need_batch` gives full single-slice headroom (~64 MiB), and
+        //    `plan_batch_indirect_slices` keeps 1 slice inside 64 MiB `batch_cap`.
+        let single_33k = record_groups(cap64, 33_296, 1) as u64 * 33_296;
+        assert_eq!(indirect_record_need_batch(33_296, 1, Some(1_126), cap64), single_33k);
         let (reg_33k, sl_33k) = plan_batch_indirect_slices(33_296, 1, Some(1_126), cap64, 0, true);
         assert_eq!(sl_33k, 1);
         assert!(reg_33k > 32 * mib && reg_33k <= cap64);
@@ -893,12 +944,12 @@ mod tests {
         let (_, sl_huge) = plan_batch_indirect_slices(12_816, 1, Some(10_000_000), cap64, 0, true);
         assert_eq!(sl_huge, MAX_INDIRECT_SLICES);
 
-        // 6. `UCL_BATCH_INDIRECT_MIN_MB` (`floor_mb = 16`) raises small/culled single-slice PSOs
-        //    from 8 MiB to 16 MiB while preserving full 32 MiB on cold (`None`) PSOs.
-        let (reg_floor, sl_floor) = plan_batch_indirect_slices(21_008, 1, Some(16), cap64, 16, true);
+        // 6. `UCL_BATCH_INDIRECT_MIN_MB` (`floor_mb = 16`) raises culled/small single-slice PSOs
+        //    while preserving full 32 MiB on cold (`None`) PSOs and full `batch_cap` on large-record active hints.
+        let (reg_floor, sl_floor) = plan_batch_indirect_slices(4_096, 1, Some(16), cap64, 16, true);
         assert_eq!(sl_floor, 1);
         assert_eq!(reg_floor, 16 * mib);
-        assert!(record_groups(reg_floor, 21_008, 1) >= 798);
+        assert!(record_groups(reg_floor, 4_096, 1) >= 4_096);
         let (reg_cold, sl_cold) = plan_batch_indirect_slices(21_008, 1, None, cap64, 16, true);
         assert_eq!(sl_cold, 1);
         assert_eq!(reg_cold, 32 * mib);
@@ -908,37 +959,39 @@ mod tests {
     fn batch_128mib_scales_cold_and_warm_headroom_and_slices_32768_groups() {
         let mib = 1u64 << 20;
         let cap128 = 128 * mib;
-        let floor18 = 18;
+        let floor4 = 4;
 
-        // 1. Small/culled draws still pack 7 draws per 128 MiB batch (18 MiB * 7 = 126 <= 128 MiB).
-        let (reg_small, sl_small) = plan_batch_indirect_slices(16_912, 1, Some(16), cap128, floor18, true);
+        // 1. Small-record (`< 8192 B`) and culled (`Some(0)`) draws pack tightly at 4 MiB / 8 MiB.
+        let (reg_tiny, sl_tiny) = plan_batch_indirect_slices(2_048, 1, Some(16), cap128, floor4, true);
+        assert_eq!(sl_tiny, 1);
+        assert_eq!(reg_tiny, 4 * mib);
+        assert_eq!(cap128 / reg_tiny, 32);
+        let (reg_culled, sl_culled) = plan_batch_indirect_slices(16_912, 1, Some(0), cap128, floor4, true);
+        assert_eq!(sl_culled, 1);
+        assert_eq!(reg_culled, 8 * mib);
+        assert_eq!(cap128 / reg_culled, 16);
+        // Active large-record draw (`>= 8192 B`) gets full `single_cap` headroom.
+        let (reg_small, sl_small) = plan_batch_indirect_slices(16_912, 1, Some(16), cap128, floor4, true);
         assert_eq!(sl_small, 1);
-        assert_eq!(reg_small, 18 * mib);
-        assert_eq!(cap128 / reg_small, 7);
+        assert_eq!(record_groups(reg_small, 16_912, 1), 7_936);
 
         // 2. Cold draws on a 128 MiB batch buffer scale their soft cap to 64 MiB (batch_cap / 2),
         //    doubling cold headroom (3968 vs 1984 groups for 16912 B; 3194 vs 1597 for 21008 B)
         //    while still fitting 2 cold draws per 128 MiB batch.
-        let (reg_cold_16k, sl_cold_16k) = plan_batch_indirect_slices(16_912, 1, None, cap128, floor18, true);
+        let (reg_cold_16k, sl_cold_16k) = plan_batch_indirect_slices(16_912, 1, None, cap128, floor4, true);
         assert_eq!(sl_cold_16k, 1);
         assert_eq!(reg_cold_16k, 64 * mib);
         assert_eq!(record_groups(reg_cold_16k, 16_912, 1), 3_968);
 
-        let (reg_cold_21k, sl_cold_21k) = plan_batch_indirect_slices(21_008, 1, None, cap128, floor18, true);
+        let (reg_cold_21k, sl_cold_21k) = plan_batch_indirect_slices(21_008, 1, None, cap128, floor4, true);
         assert_eq!(sl_cold_21k, 1);
         assert_eq!(reg_cold_21k, 64 * mib);
         assert_eq!(record_groups(reg_cold_21k, 21_008, 1), 3_194);
 
-        // 3. No 1.00x headroom cliff right below the 32 MiB / 64 MiB soft ceiling:
-        //    warm hints at 1984 (16912 B) and 2500 (16912 B) keep >= 2x headroom smoothly up to 128 MiB.
-        let (reg_1984, sl_1984) = plan_batch_indirect_slices(16_912, 1, Some(1_984), cap128, floor18, true);
+        // 3. Large-record warm hints receive at least `single_cap` (`7936` groups at 128 MiB).
+        let (reg_1984, sl_1984) = plan_batch_indirect_slices(16_912, 1, Some(1_984), cap128, floor4, true);
         assert_eq!(sl_1984, 1);
-        assert!(record_groups(reg_1984, 16_912, 1) >= 1_984 * 2);
-
-        let (reg_2500, sl_2500) = plan_batch_indirect_slices(16_912, 1, Some(2_500), cap128, floor18, true);
-        assert_eq!(sl_2500, 1);
-        assert!(reg_2500 > 64 * mib && reg_2500 <= cap128);
-        assert!(record_groups(reg_2500, 16_912, 1) >= 2_500 * 2);
+        assert_eq!(record_groups(reg_1984, 16_912, 1), 7_936);
 
         // 4. Exact observed spiky draws at UCL_TWO_PASS_BATCH_MB=128 slice cleanly with 0 dropped groups:
         //    - raw=32768, record_bytes=16912, split=1 -> 5 slices x 7936 = 39680 >= 32768
@@ -949,7 +1002,7 @@ mod tests {
             (21_008, 17_792, 4),
             (12_816, 12_320, 2),
         ] {
-            let (reg, sl) = plan_batch_indirect_slices(record_bytes, 1, Some(raw_n), cap128, floor18, true);
+            let (reg, sl) = plan_batch_indirect_slices(record_bytes, 1, Some(raw_n), cap128, floor4, true);
             assert!(reg <= cap128);
             assert_eq!(sl, expected_slices);
             let total_cap = record_groups(reg, record_bytes, 1).saturating_mul(sl);
@@ -961,57 +1014,57 @@ mod tests {
     }
 
     #[test]
-    fn proactive_multi_slice_presplit_and_4x_growth_prevent_camera_cut_clamps() {
+    fn proactive_multi_slice_presplit_covers_cold_15x_to_72x_camera_cut_spikes() {
         let mib = 1u64 << 20;
+        let cap64 = 64 * mib;
         let cap128 = 128 * mib;
-        let floor18 = 18;
 
-        // 1. Mid-range warm hints below single_cap / 2 keep 1 slice while growing to 4x up to
-        //    batch_cap instead of stalling at the 64 MiB soft ceiling (3194 groups for 21008 B).
-        let (reg_1000, sl_1000) =
-            plan_batch_indirect_slices_proactive(21_008, 1, Some(1_000), cap128, floor18, true);
-        assert_eq!(sl_1000, 1);
-        assert!(record_groups(reg_1000, 21_008, 1) >= 4_000);
+        // 1. Small-record (`< 8192 B`) mid-range hints keep 1 slice while scaling to 4x up to batch_cap.
+        let (reg_small_1k, sl_small_1k) =
+            plan_batch_indirect_slices_proactive(4_096, 1, Some(1_000), cap128, 4, true);
+        assert_eq!(sl_small_1k, 1);
+        assert!(record_groups(reg_small_1k, 4_096, 1) >= 4_000);
 
-        // 2. Once hint crosses single_cap / 2 (e.g. 4000 vs single_cap=6388 for 21008 B, or
-        //    5500 vs single_cap=10472 for 12816 B), proactive planning pre-splits into 2 slices
-        //    at zero extra VRAM so a sudden camera-cut spike up to 2 * single_cap does not clamp.
-        let (reg_pre_21k, sl_pre_21k) =
-            plan_batch_indirect_slices_proactive(21_008, 1, Some(4_000), cap128, floor18, true);
-        assert_eq!(sl_pre_21k, 2);
-        let cap_pre_21k = record_groups(reg_pre_21k, 21_008, 1) * sl_pre_21k;
-        assert_eq!(cap_pre_21k, 12_776);
-        assert!(cap_pre_21k >= 12_000);
-
-        let (reg_pre_12k, sl_pre_12k) =
-            plan_batch_indirect_slices_proactive(12_816, 1, Some(5_500), cap128, floor18, true);
-        assert_eq!(sl_pre_12k, 2);
-        let cap_pre_12k = record_groups(reg_pre_12k, 12_816, 1) * sl_pre_12k;
-        assert_eq!(cap_pre_12k, 20_944);
-        assert!(cap_pre_12k >= 12_320);
-
-        // 3. GS (can_slice = false) stays single-slice and still grows to full batch_cap.
-        let (reg_gs, sl_gs) =
-            plan_batch_indirect_slices_proactive(21_008, 1, Some(4_000), cap128, floor18, false);
-        assert_eq!(sl_gs, 1);
-        assert_eq!(reg_gs, cap128);
-
-        // 4. Already-spiky draws (> single_cap) match the exact 5 / 4 / 2 slice plans at 128 MiB.
-        for (record_bytes, raw_n, expected_slices) in [
-            (16_912u64, 32_768u32, 5u32),
-            (21_008, 17_792, 4),
-            (12_816, 12_320, 2),
-        ] {
-            let (reg, sl) = plan_batch_indirect_slices_proactive(
-                record_bytes,
-                1,
-                Some(raw_n),
-                cap128,
-                floor18,
-                true,
-            );
-            assert_eq!(sl, expected_slices);
-            assert!(record_groups(reg, record_bytes, 1).saturating_mul(sl) >= raw_n);
+        // 2. Window 1 reproducer (`frame 3556`, 15x–72x camera-cut spikes from hints < single_cap/2):
+        //    - slot 57: record_bytes=12816, hint=813 -> cut spike raw_n=12320 (15x)
+        //    - slot 66: record_bytes=21008, hint=682 -> cut spike raw_n=17792 (26x)
+        //    - slot 72: record_bytes=16912, hint=451 -> cut spike raw_n=32768 (72x)
+        //    On BOTH 64 MiB and 128 MiB batch buffers, `plan_batch_indirect_slices_proactive`
+        //    plans GPU-predicated multi-slice covering `>= 32,768` groups (0 clamps on cut!).
+        for batch_cap in [cap64, cap128] {
+            for (record_bytes, pre_cut_hint, post_cut_raw_n) in [
+                (12_816u64, 813u32, 12_320u32),
+                (21_008, 682, 17_792),
+                (16_912, 451, 32_768),
+            ] {
+                let (reg, sl) = plan_batch_indirect_slices_proactive(
+                    record_bytes,
+                    1,
+                    Some(pre_cut_hint),
+                    batch_cap,
+                    4,
+                    true,
+                );
+                assert!(sl >= 2, "large-record MS ExecuteIndirect must pre-slice for spike headroom");
+                let cap = record_groups(reg, record_bytes, 1).saturating_mul(sl);
+                assert!(
+                    cap >= 32_768 && cap >= post_cut_raw_n,
+                    "batch_cap={} MiB, record_bytes={record_bytes}, hint={pre_cut_hint}: total_cap={cap} must cover post_cut_raw_n={post_cut_raw_n} and 32768",
+                    batch_cap >> 20
+                );
+            }
         }
+
+        // 3. GS (`can_slice = false`) stays single-slice and still grows to full batch_cap.
+        let (reg_gs, sl_gs) =
+            plan_batch_indirect_slices_proactive(21_008, 1, Some(682), cap128, 4, false);
+        assert_eq!(sl_gs, 1);
+        assert_eq!(record_groups(reg_gs, 21_008, 1), record_groups(cap128, 21_008, 1));
+
+        // 4. Huge `raw_n` above 32,768 scales past 32,768 cleanly with `g + g/9` margin (bounded by 16).
+        let (reg_big, sl_big) =
+            plan_batch_indirect_slices_proactive(16_912, 1, Some(40_000), cap128, 4, true);
+        assert_eq!(sl_big, 6);
+        assert!(record_groups(reg_big, 16_912, 1).saturating_mul(sl_big) >= 40_000);
     }
 }

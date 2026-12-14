@@ -222,6 +222,107 @@ pub(super) use retirement::{
 
 static PLACED_TEXTURES: super::sharded::Sharded<()> = super::sharded::Sharded::new();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommittedTexEntry {
+    va: usize,
+    span: usize,
+}
+
+/// Verified non-buffer committed textures (`CreateCommittedResource*` on `D3D12_HEAP_TYPE_DEFAULT`
+/// or `CreatePlacedResourceX` committed fallbacks outside title heaps / `small_tex` / `PAGES` /
+/// `ARENA_OF`), cleared synchronously on final `Release` and re-adoption.
+static COMMITTED_TEXTURES: super::sharded::Sharded<CommittedTexEntry> = super::sharded::Sharded::new();
+static COMMITTED_VA_RANGES: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+static COMMITTED_WITH_VA_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Track a verified committed non-buffer texture (`va == 0` for pure PC `DEFAULT` committed
+/// resources without a console VA; `(canonical_va(va), span)` for `CreatePlacedResourceX` /
+/// display-target committed allocations).
+pub(super) fn note_committed_texture(resource: usize, va: usize, span: usize) {
+    if resource == 0 {
+        return;
+    }
+    let canon_va = if va != 0 { canonical_va(va) } else { 0 };
+    let clean_span = if canon_va != 0 { span.max(PAGE) } else { 0 };
+    let entry = CommittedTexEntry { va: canon_va, span: clean_span };
+    let prev = COMMITTED_TEXTURES.insert(resource, entry);
+    if canon_va != 0 {
+        let mut g = COMMITTED_VA_RANGES.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        if map.insert(resource, (canon_va, clean_span)).is_none() {
+            COMMITTED_WITH_VA_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    } else if prev.is_some_and(|p| p.va != 0) {
+        let mut g = COMMITTED_VA_RANGES.lock().unwrap();
+        if g.as_mut().and_then(|m| m.remove(&resource)).is_some() {
+            COMMITTED_WITH_VA_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Forget a tracked committed texture before `late_release` / native release or COM reuse.
+pub(super) fn forget_committed_texture(resource: usize) {
+    if resource == 0 {
+        return;
+    }
+    let removed = COMMITTED_TEXTURES.remove(resource);
+    if removed.is_some_and(|e| e.va != 0) {
+        let mut g = COMMITTED_VA_RANGES.lock().unwrap();
+        if g.as_mut().and_then(|m| m.remove(&resource)).is_some() {
+            COMMITTED_WITH_VA_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn try_any_other_committed_texture_overlaps_va(
+    va: usize,
+    len: usize,
+    exclude1: usize,
+    exclude2: usize,
+) -> Option<bool> {
+    if len == 0 || COMMITTED_WITH_VA_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Some(false);
+    }
+    let end = va.checked_add(len)?;
+    let g = COMMITTED_VA_RANGES.try_lock().ok()?;
+    let Some(m) = g.as_ref() else {
+        return Some(false);
+    };
+    let overlaps = m.iter().any(|(&res, &(r_va, r_len))| {
+        (exclude1 == 0 || res != exclude1)
+            && (exclude2 == 0 || res != exclude2)
+            && r_len > 0
+            && r_va < end
+            && va < r_va.saturating_add(r_len)
+    });
+    Some(overlaps)
+}
+
+fn try_any_pages_target_overlaps_va(va: usize, len: usize, exclude1: usize, exclude2: usize) -> Option<bool> {
+    if len == 0 {
+        return Some(false);
+    }
+    let end = va.checked_add(len)?;
+    let devs = pages::PAGES.try_lock().ok()?;
+    for slot in devs.values() {
+        let Some(p) = slot.as_ref() else { continue };
+        for (&res, t) in &p.targets {
+            if (exclude1 != 0 && res == exclude1) || (exclude2 != 0 && res == exclude2) || !t.mapped {
+                continue;
+            }
+            let t_span = t
+                .console_bytes
+                .map_or((t.total as usize).saturating_mul(65536), |b| b as usize)
+                .max(65536);
+            if t.va < end && va < t.va.saturating_add(t_span) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
 /// `UCL_TEXTURE_BUDGET_EVICT=1`: retain CPU-side identities for live texture SRVs. This is
 /// preparation only: recorded command lists can still name older descriptor contents, so these
 /// records do not make descriptor replacement or texture eviction GPU-safe.
@@ -357,101 +458,170 @@ pub(super) fn is_placed_texture(resource: usize) -> bool {
 
 /// Conservative, non-blocking check whether canonical texture `resource` is provably unaliased
 /// across all distinct PC `ID3D12Resource` backings:
-/// - Rejects un-canonicalized castable alias handles (`by_alias_raw`), while allowing a canonical
+/// - Rejects un-canonicalized castable alias handles (`e.alias`), while allowing a canonical
 ///   `CastablePrimary` with `has_alias == true` (its castable aliases share ONE single PC
 ///   `ID3D12Resource`) so long as its underlying backing has no distinct overlapping PC resource.
-/// - Accepts three positively tracked exclusive backings:
+/// - Accepts four positively tracked exclusive backings:
 ///   1. Exclusive `ARENA_OF` arena (`users == 1` and zero overlapping live arenas),
 ///   2. Exclusive `PAGES` reserved target (`mapped`, non-empty tiles, all pages `users == 1`),
-///   3. Materialized reserved `DEFERRED` entry whose real reserved target satisfies (2).
-/// - Verifies zero distinct overlapping entries in `placements::REGISTRY` (covering all `PAGES`,
-///   `ARENA_OF`, and non-small `DEFERRED` textures in O(1)) and live / pending-`late_release`
-///   `UMA_BUFFERS`.
+///   3. Materialized reserved `DEFERRED` entry whose real reserved target satisfies (2),
+///   4. Verified `COMMITTED_TEXTURES` entry (`va == 0` private PC `DEFAULT` committed texture, or
+///      `va != 0` with zero distinct overlapping placements, buffers, arenas, `PAGES` targets,
+///      mirrors, or other committed textures).
+/// - Verifies zero distinct overlapping entries in `placements::REGISTRY`, live/pending-`late_release`
+///   `UMA_BUFFERS`, live `ARENAS`, `PAGES` targets, `COMMITTED_TEXTURES`, and `mirrors`.
 ///
 /// Fails closed (`false`) on any lock contention (`try_lock`), unmaterialized/committed deferred
-/// entry, unknown pointer, title-heap placement, or committed fallback outside `ARENA_OF`/`PAGES`.
+/// entry, active `depth_uav` twin, unknown pointer, title-heap placement, or `small_tex`.
 pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
     if resource == 0 {
         return false;
     }
-    // Fail closed on any deferred texture, castable alias/aliased primary, or arena-placed texture:
-    // only exclusive `PAGES`-backed textures with zero overlapping placements/buffers/mirrors are
-    // safe to barrier with scoped `UAV(Some(res))`.
-    if !matches!(deferred::try_resolve_deferred_for_unaliased(resource), Some(None)) {
+    if castable_alias::try_is_castable_alias(resource).unwrap_or(true) {
         return false;
     }
-    if castable_alias::try_is_castable_alias_or_aliased_primary(resource).unwrap_or(true) {
-        return false;
-    }
-    let in_arena = match arenas::ARENA_OF.try_lock() {
-        Ok(g) => g.as_ref().is_some_and(|m| m.contains_key(&resource)),
-        Err(_) => return false,
+    let backing_res = match deferred::try_resolve_deferred_for_unaliased(resource) {
+        Some(None) => resource,
+        Some(Some(real_raw)) => {
+            if castable_alias::try_is_castable_alias(real_raw).unwrap_or(true) {
+                return false;
+            }
+            real_raw
+        }
+        None => return false,
     };
-    if in_arena {
+    if super::depth_uav::any()
+        && (super::depth_uav::try_has_twin_nonblocking(resource).unwrap_or(true)
+            || (backing_res != resource
+                && super::depth_uav::try_has_twin_nonblocking(backing_res).unwrap_or(true)))
+    {
         return false;
     }
-    // Check tiled-page ownership under `PAGES` (non-blocking), releasing before further checks.
-    let backing_span: Option<(usize, usize)> = {
-        let Ok(devs) = pages::PAGES.try_lock() else { return false };
-        let mut found = None;
-        for slot in devs.values() {
-            let Some(p) = slot.as_ref() else { continue };
-            let Some(t) = p.targets.get(&resource) else { continue };
-            if !t.mapped {
+
+    enum BackingKind {
+        Arena(u64, usize, usize),
+        Pages(usize, usize),
+        Committed(usize, usize),
+    }
+
+    let backing = {
+        let arena_id = match arenas::ARENA_OF.try_lock() {
+            Ok(g) => g.as_ref().and_then(|m| m.get(&backing_res).copied()),
+            Err(_) => return false,
+        };
+        if let Some(id) = arena_id {
+            let Ok(arenas_g) = arenas::ARENAS.try_lock() else { return false };
+            let Some(a) = arenas_g.list.iter().find(|a| a.id == id) else {
+                return false;
+            };
+            if a.users != 1 || a.size == 0 {
                 return false;
             }
-            let mut any_tile = !t.used.is_empty() || !t.used_extra.is_empty();
-            if t.used.iter().any(|pk| p.pages.get(pk).is_none_or(|pg| pg.users != 1)) {
+            let Some(a_end) = a.base.checked_add(a.size) else {
+                return false;
+            };
+            if arenas_g.list.iter().any(|other| {
+                other.id != id
+                    && other.users > 0
+                    && other.base < a_end
+                    && a.base < other.base.saturating_add(other.size)
+            }) {
                 return false;
             }
-            if t.used_extra.iter().any(|ek| p.extra_pages.get(ek).is_none_or(|pg| pg.users != 1)) {
-                return false;
-            }
-            if let Some(lv) = &t.levels {
-                for (u, ue) in &lv.group_tiles {
-                    if !u.is_empty() || !ue.is_empty() {
-                        any_tile = true;
-                    }
-                    if u.iter().any(|pk| p.pages.get(pk).is_none_or(|pg| pg.users != 1)) {
-                        return false;
-                    }
-                    if ue.iter().any(|ek| p.extra_pages.get(ek).is_none_or(|pg| pg.users != 1)) {
-                        return false;
+            Some(BackingKind::Arena(id, a.base, a.size))
+        } else {
+            let Ok(devs) = pages::PAGES.try_lock() else { return false };
+            let mut found = None;
+            for slot in devs.values() {
+                let Some(p) = slot.as_ref() else { continue };
+                let Some(t) = p.targets.get(&backing_res) else { continue };
+                if !t.mapped {
+                    return false;
+                }
+                let mut any_tile = !t.used.is_empty() || !t.used_extra.is_empty();
+                if t.used.iter().any(|pk| p.pages.get(pk).is_none_or(|pg| pg.users != 1)) {
+                    return false;
+                }
+                if t.used_extra.iter().any(|ek| p.extra_pages.get(ek).is_none_or(|pg| pg.users != 1)) {
+                    return false;
+                }
+                if let Some(lv) = &t.levels {
+                    for (u, ue) in &lv.group_tiles {
+                        if !u.is_empty() || !ue.is_empty() {
+                            any_tile = true;
+                        }
+                        if u.iter().any(|pk| p.pages.get(pk).is_none_or(|pg| pg.users != 1)) {
+                            return false;
+                        }
+                        if ue.iter().any(|ek| p.extra_pages.get(ek).is_none_or(|pg| pg.users != 1)) {
+                            return false;
+                        }
                     }
                 }
+                if !any_tile {
+                    return false;
+                }
+                let span = t
+                    .console_bytes
+                    .map_or((t.total as usize).saturating_mul(65536), |b| b as usize)
+                    .max(65536);
+                found = Some(BackingKind::Pages(t.va, span));
+                break;
             }
-            if !any_tile {
-                return false;
+            drop(devs);
+            if found.is_some() {
+                found
+            } else if backing_res == resource && !PLACED_TEXTURES.contains(resource) {
+                match COMMITTED_TEXTURES.try_read(resource, |e| *e) {
+                    Some(Some(e)) => Some(BackingKind::Committed(e.va, e.span)),
+                    _ => return false,
+                }
+            } else {
+                None
             }
-            let span = t
-                .console_bytes
-                .map_or((t.total as usize).saturating_mul(65536), |b| b as usize)
-                .max(65536);
-            found = Some((t.va, span));
-            break;
         }
-        found
     };
-    // Fail closed whenever the texture is absent from `PAGES` (unknown pointers, title-heap
-    // `CreatePlacedResource` placements, small-texture heaps, or committed fallbacks that may
-    // alias a title VA or overlapping console buffer).
-    let Some((va, span)) = backing_span else {
+
+    let Some(backing) = backing else {
         return false;
     };
-    let canon_span = match super::placements::try_placement_va(resource) {
-        Some(s) => s,
+    let (own_arena_id, va, span, check_pages) = match backing {
+        BackingKind::Arena(id, va, span) => (Some(id), va, span, true),
+        BackingKind::Pages(va, span) => (None, va, span, false),
+        BackingKind::Committed(0, _) => return true,
+        BackingKind::Committed(va, span) => (None, va, span, true),
+    };
+    let canon_span = match super::placements::try_placement_va(backing_res) {
+        Some(Some(s)) => Some(s),
+        Some(None) if resource != backing_res => match super::placements::try_placement_va(resource) {
+            Some(s) => s,
+            None => return false,
+        },
+        Some(None) => None,
         None => return false,
     };
     let check_span = |s_va: usize, s_len: usize| -> bool {
         if crate::hle::kernelx::mirrors::blocks_scoped_barrier(s_va, s_len) {
             return false;
         }
-        if super::placements::try_any_other_placement_overlaps_va(s_va, s_len, resource, resource)
+        if super::placements::try_any_other_placement_overlaps_va(s_va, s_len, resource, backing_res)
             .unwrap_or(true)
         {
             return false;
         }
-        !super::real::try_any_console_buffer_overlaps_va(s_va, s_len).unwrap_or(true)
+        if super::real::try_any_console_buffer_overlaps_va(s_va, s_len).unwrap_or(true) {
+            return false;
+        }
+        if arenas::try_any_live_arena_overlaps_va(s_va, s_len, own_arena_id).unwrap_or(true) {
+            return false;
+        }
+        if check_pages
+            && try_any_pages_target_overlaps_va(s_va, s_len, resource, backing_res).unwrap_or(true)
+        {
+            return false;
+        }
+        !try_any_other_committed_texture_overlaps_va(s_va, s_len, resource, backing_res)
+            .unwrap_or(true)
     };
     if !check_span(va, span) {
         return false;
@@ -488,6 +658,7 @@ pub(super) fn forget_tracked_after_resource_release(
 }
 
 fn forget_resource_backing(resource: usize) {
+    forget_committed_texture(resource);
     if let Some(real_res) = forget_deferred(resource) {
         drop(real_res);
         return;

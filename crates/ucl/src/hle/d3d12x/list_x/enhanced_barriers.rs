@@ -74,8 +74,51 @@ pub(crate) fn env_enabled() -> bool {
 #[cfg(test)]
 std::thread_local! {
     static TEST_ENHANCED_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ENHANCED_TP_BUF_BARRIER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_BARRIER_SPY: std::cell::RefCell<Option<Box<dyn FnMut(usize, &[D3D12_BARRIER_GROUP]) -> bool>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Parse `UCL_ENHANCED_TP_BUF_BARRIER` (default OFF; `"1"`, `"true"`, or `"on"` re-enables scoped
+/// `D3D12_BUFFER_BARRIER` for two-pass `records` barriers for A/B comparison).
+pub(crate) fn parse_env_enhanced_tp_buf_barrier(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+#[cfg(test)]
+pub(crate) struct EnhancedTpBufBarrierGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for EnhancedTpBufBarrierGuard {
+    fn drop(&mut self) {
+        TEST_ENHANCED_TP_BUF_BARRIER.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_enhanced_tp_buf_barrier_for_test(val: Option<bool>) -> EnhancedTpBufBarrierGuard {
+    let prev = TEST_ENHANCED_TP_BUF_BARRIER.with(|c| c.replace(val));
+    EnhancedTpBufBarrierGuard(prev)
+}
+
+/// Whether two-pass `records` barriers under `UCL_ENHANCED_BARRIERS=1` should use scoped
+/// `D3D12_BUFFER_BARRIER` instead of `D3D12_GLOBAL_BARRIER` (`UCL_ENHANCED_TP_BUF_BARRIER=1`,
+/// default OFF because live RTX 3060 + Agility SDK 1.621.0 testing showed `D3D12_BUFFER_BARRIER`
+/// can drop L2 flush/invalidation between Pass-1 compute UAV writes and Pass-2 mesh shader reads).
+pub(crate) fn enhanced_tp_buf_barrier_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ENHANCED_TP_BUF_BARRIER.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_env_enhanced_tp_buf_barrier(
+            std::env::var("UCL_ENHANCED_TP_BUF_BARRIER").ok().as_deref(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -262,6 +305,74 @@ pub(crate) fn is_full_global_sync(gb: &D3D12_GLOBAL_BARRIER) -> bool {
         && (gb.SyncAfter.0 & all) != 0
         && gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
         && gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
+}
+
+/// True iff `prev` completely covers `next` (`SyncBefore`, `SyncAfter`, `AccessBefore`,
+/// `AccessAfter`) with neither carrying `SYNC_SPLIT`, so emitting `next` immediately after
+/// `prev` with zero intervening GPU work is provably redundant.
+#[inline]
+pub(crate) fn global_barrier_subsumes(
+    prev: &D3D12_GLOBAL_BARRIER,
+    next: &D3D12_GLOBAL_BARRIER,
+) -> bool {
+    let split = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+    let any_sync =
+        (prev.SyncBefore.0 | prev.SyncAfter.0 | next.SyncBefore.0 | next.SyncAfter.0) as u32;
+    if (any_sync & split) != 0 {
+        return false;
+    }
+    if is_full_global_sync(prev) {
+        return true;
+    }
+    let sync_all = D3D12_BARRIER_SYNC_ALL.0 as u32;
+    let expand_sync = |mut s: u32| -> u32 {
+        if (s & (D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32)) != 0 {
+            s |= (D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_RAYTRACING.0
+                | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32;
+        }
+        if (s & (D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32)) != 0 {
+            s |= (D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_RAYTRACING.0) as u32;
+        }
+        if (s & (D3D12_BARRIER_SYNC_DRAW.0 as u32)) != 0 {
+            s |= (D3D12_BARRIER_SYNC_INDEX_INPUT.0
+                | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+                | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+                | D3D12_BARRIER_SYNC_RENDER_TARGET.0) as u32;
+        }
+        s
+    };
+    let sync_covers = |p: i32, n: i32| -> bool {
+        let pu = p as u32;
+        let nu = n as u32;
+        if (pu & sync_all) != 0 {
+            return true;
+        }
+        (nu & sync_all) == 0
+            && nu != 0
+            && (expand_sync(nu) & !expand_sync(pu)) == 0
+    };
+    let access_covers = |p: i32, n: i32| -> bool {
+        if n == D3D12_BARRIER_ACCESS_NO_ACCESS.0 {
+            return true;
+        }
+        if p == D3D12_BARRIER_ACCESS_COMMON.0 {
+            return n == D3D12_BARRIER_ACCESS_COMMON.0;
+        }
+        if p == D3D12_BARRIER_ACCESS_NO_ACCESS.0 || n == D3D12_BARRIER_ACCESS_COMMON.0 {
+            return false;
+        }
+        ((n as u32) & !(p as u32)) == 0
+    };
+    sync_covers(prev.SyncBefore.0, next.SyncBefore.0)
+        && sync_covers(prev.SyncAfter.0, next.SyncAfter.0)
+        && access_covers(prev.AccessBefore.0, next.AccessBefore.0)
+        && access_covers(prev.AccessAfter.0, next.AccessAfter.0)
 }
 
 /// True iff `gb` covers all queue-appropriate compute+graphics shader, clear-UAV, RT/BVH,
@@ -656,6 +767,16 @@ pub(crate) unsafe fn read_adopted_buffer_flags(raw: usize) -> Option<D3D12_RESOU
 pub(crate) unsafe fn is_readable_verified_uav_buffer_raw(raw: usize) -> bool {
     read_verified_buffer_flags(raw)
         .is_some_and(|flags| (flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0)
+}
+
+/// Global barrier replacing `D3D12_BUFFER_BARRIER` on two-pass `records` buffers when
+/// `UCL_ENHANCED_BARRIERS=1` and `UCL_ENHANCED_TP_BUF_BARRIER` is unset: `SYNC_ALL -> SYNC_ALL`,
+/// `ACCESS_COMMON -> ACCESS_COMMON` (`full_global_barrier()`), ensuring solid L2 flush and
+/// invalidation between Pass-1 compute UAV writes and Pass-2 MS/shading reads while staying 100%
+/// in the enhanced barrier model.
+#[inline]
+pub(crate) const fn two_pass_records_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    full_global_barrier()
 }
 
 /// Conservative `D3D12_BUFFER_BARRIER` sync/access parameters for two-pass `records` after Pass 1
