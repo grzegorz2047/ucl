@@ -403,7 +403,6 @@ pub(in crate::hle::d3d12x) fn is_uma_uav_dirty(list: *mut c_void) -> bool {
 
 /// True if RT/DS/Resolve or draw work ran on `list` since the last full RT/DS-covering global
 /// sync (or legacy `UAV(NULL)`). Fail-closed (`true`) for null or unseen lists.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn is_rt_ds_dirty(list: *mut c_void) -> bool {
     query_entry(list, true, |entry| entry.rt_ds_dirty.load(Ordering::Acquire))
 }

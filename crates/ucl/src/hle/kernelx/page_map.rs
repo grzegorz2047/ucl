@@ -866,17 +866,16 @@ unsafe fn find_map_pending_conflict(
         if let Some(hit) = check_probe_against(&active, (base, end)) {
             return Some(hit);
         }
-        if let Some(a) = away {
-            for (&at, &old_p) in a.at.range(base..end) {
-                if let Some(ref b) = blocks {
-                    if let Some(old_h) = page_home_cached(b, &mut last_block, old_p) {
-                        if let Some(hit) = check_probe_against(&active, (old_h, old_h.saturating_add(PHYS_PAGE))) {
-                            return Some(hit);
-                        }
-                    }
-                }
-                let _ = at;
-            }
+        if let Some(hit) = super::probe_away_range_and_occupant_homes(
+            &active,
+            away,
+            blocks.as_deref(),
+            &mut last_block,
+            base,
+            end,
+            false,
+        ) {
+            return Some(hit);
         }
     }
     if !arr.is_null() {
@@ -901,18 +900,19 @@ unsafe fn find_map_pending_conflict(
             }
         }
         if va.is_null() {
-            if let (Some(a), Some(b)) = (away, blocks.as_ref()) {
+            if let Some(b) = blocks.as_deref() {
                 if let Some(home0) = page_home_cached(b, &mut last_block, *arr) {
                     let home_end = home0.saturating_add(n.saturating_mul(PHYS_PAGE));
-                    for (&at, &old_p) in a.at.range(home0..home_end) {
-                        if let Some(hit) = check_probe_against(&active, (at, at.saturating_add(PHYS_PAGE))) {
-                            return Some(hit);
-                        }
-                        if let Some(old_h) = page_home_cached(b, &mut last_block, old_p) {
-                            if let Some(hit) = check_probe_against(&active, (old_h, old_h.saturating_add(PHYS_PAGE))) {
-                                return Some(hit);
-                            }
-                        }
+                    if let Some(hit) = super::probe_away_range_and_occupant_homes(
+                        &active,
+                        away,
+                        Some(b),
+                        &mut last_block,
+                        home0,
+                        home_end,
+                        true,
+                    ) {
+                        return Some(hit);
                     }
                 }
             }
@@ -935,36 +935,54 @@ unsafe fn find_scatter_pending_conflict(
     let mut last_block = None;
     for i in 0..n {
         let va_i = *addresses.add(i) as usize;
+        let p = if !pages.is_null() { *pages.add(i) as usize } else { 0 };
         if va_i != 0 {
             let aligned = va_i & !(PHYS_PAGE - 1);
-            if let Some(hit) = check_probe_against(&active, (aligned, aligned.saturating_add(PHYS_PAGE))) {
+            let aligned_end = aligned.saturating_add(PHYS_PAGE);
+            if let Some(hit) = check_probe_against(&active, (aligned, aligned_end)) {
                 return Some(hit);
             }
-            if let (Some(a), Some(b)) = (away, blocks.as_ref()) {
-                if let Some(&old_p) = a.at.get(&va_i) {
-                    if let Some(old_h) = page_home_cached(b, &mut last_block, old_p) {
-                        if let Some(hit) = check_probe_against(&active, (old_h, old_h.saturating_add(PHYS_PAGE))) {
-                            return Some(hit);
-                        }
+            if let Some(hit) = super::probe_away_range_and_occupant_homes(
+                &active,
+                away,
+                blocks.as_deref(),
+                &mut last_block,
+                aligned,
+                aligned_end,
+                false,
+            ) {
+                return Some(hit);
+            }
+        } else if p != 0 {
+            if let Some(b) = blocks.as_deref() {
+                if let Some(h) = page_home_cached(b, &mut last_block, p) {
+                    let h_end = h.saturating_add(PHYS_PAGE);
+                    if let Some(hit) = super::probe_away_range_and_occupant_homes(
+                        &active,
+                        away,
+                        Some(b),
+                        &mut last_block,
+                        h,
+                        h_end,
+                        true,
+                    ) {
+                        return Some(hit);
                     }
                 }
             }
         }
-        if !pages.is_null() {
-            let p = *pages.add(i) as usize;
-            if p != 0 {
-                if let Some(a) = away {
-                    if let Some(&old_at) = a.page.get(&p) {
-                        if let Some(hit) = check_probe_against(&active, (old_at, old_at.saturating_add(PHYS_PAGE))) {
-                            return Some(hit);
-                        }
+        if p != 0 {
+            if let Some(a) = away {
+                if let Some(&old_at) = a.page.get(&p) {
+                    if let Some(hit) = check_probe_against(&active, (old_at, old_at.saturating_add(PHYS_PAGE))) {
+                        return Some(hit);
                     }
                 }
-                if let Some(ref b) = blocks {
-                    if let Some(h) = page_home_cached(b, &mut last_block, p) {
-                        if let Some(hit) = check_probe_against(&active, (h, h.saturating_add(PHYS_PAGE))) {
-                            return Some(hit);
-                        }
+            }
+            if let Some(ref b) = blocks {
+                if let Some(h) = page_home_cached(b, &mut last_block, p) {
+                    if let Some(hit) = check_probe_against(&active, (h, h.saturating_add(PHYS_PAGE))) {
+                        return Some(hit);
                     }
                 }
             }

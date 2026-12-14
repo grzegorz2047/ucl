@@ -174,14 +174,10 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
         #[cfg(test)]
         AWAY_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut away = super::AWAY.lock().unwrap();
-        if super::any_pending_decommits() {
-            let lo = base & !(super::PHYS_PAGE - 1);
-            let hi = base.saturating_add(est_len).next_multiple_of(super::PHYS_PAGE);
-            if let Some((ps, pe)) = super::pending_decommit_conflict(&[(lo, hi)]) {
-                drop(away);
-                super::wait_for_pending_range(ps, pe);
-                return free(addr, size, flags);
-            }
+        if let Some((ps, pe)) = super::find_range_and_away_homes_pending_conflict(away.as_ref(), base, est_len) {
+            drop(away);
+            super::wait_for_pending_range(ps, pe);
+            return free(addr, size, flags);
         }
         let regions = REGIONS.lock().unwrap();
         let (&start, r) = regions.range(..=base).next_back().filter(|(_, r)| base < r.end)?;
@@ -189,6 +185,14 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
             return fail();
         }
         let len = if size == 0 { r.end - base } else { size };
+        if len > est_len {
+            if let Some((ps, pe)) = super::find_range_and_away_homes_pending_conflict(away.as_ref(), base, len) {
+                drop(regions);
+                drop(away);
+                super::wait_for_pending_range(ps, pe);
+                return free(addr, size, flags);
+            }
+        }
         let (plan, view_gone) = super::prepare_away_decommit_locked(&mut away, base, len);
         drop(away);
         let Some((da, dn)) = plan.os_range else {
@@ -232,14 +236,10 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
     #[cfg(test)]
     AWAY_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut away = super::AWAY.lock().unwrap();
-    if super::any_pending_decommits() {
-        let lo = base & !(super::PHYS_PAGE - 1);
-        let hi = base.saturating_add(est_len).next_multiple_of(super::PHYS_PAGE);
-        if let Some((ps, pe)) = super::pending_decommit_conflict(&[(lo, hi)]) {
-            drop(away);
-            super::wait_for_pending_range(ps, pe);
-            return free(addr, size, flags);
-        }
+    if let Some((ps, pe)) = super::find_range_and_away_homes_pending_conflict(away.as_ref(), base, est_len) {
+        drop(away);
+        super::wait_for_pending_range(ps, pe);
+        return free(addr, size, flags);
     }
     let mut regions = REGIONS.lock().unwrap();
     let (&start, r) = regions.range(..=base).next_back().filter(|(_, r)| base < r.end)?;
@@ -256,6 +256,14 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
         return fail();
     }
     let len = r.end - base;
+    if len > est_len {
+        if let Some((ps, pe)) = super::find_range_and_away_homes_pending_conflict(away.as_ref(), base, len) {
+            drop(regions);
+            drop(away);
+            super::wait_for_pending_range(ps, pe);
+            return free(addr, size, flags);
+        }
+    }
     // sparse first: once the lazy marks are gone nothing may land in these tiles under STATE
     super::super::d3d12x::sparse::decommitted(base, len);
     super::forget_title_mappings_locked(&mut away, base, len);

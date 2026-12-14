@@ -822,3 +822,186 @@ fn concurrent_map_partial_free_and_read_preserve_data() {
         }
     }
 }
+
+#[test]
+fn scatter_null_va_waits_for_pending_decommit_of_foreign_occupant_home() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let Some(mut pages_p) = sparse_pages(1) else {
+            return crate::gpu::recomp::runner::skip_test("no lazy sparse homes");
+        };
+        let Some(mut pages_q) = sparse_pages(1) else {
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_p.as_mut_ptr());
+            return crate::gpu::recomp::runner::skip_test("no lazy sparse homes");
+        };
+        let home_p = page_home(pages_p[0]).unwrap();
+        let home_q = page_home(pages_q[0]).unwrap();
+        assert_eq!(MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, pages_q.as_mut_ptr()) as usize, home_q);
+        *(home_q as *mut u32) = 0x5151_A1A1;
+
+        let entered = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered_hook = std::sync::Arc::clone(&entered);
+        let release_hook = std::sync::Arc::clone(&release);
+        let q = pages_q[0];
+        let p = pages_p[0];
+
+        // t1 moves q onto p's home (H_p), queuing q's own home (H_q) for OS decommit outside AWAY.
+        let t1 = std::thread::spawn(move || {
+            AFTER_AWAY_DECOMMIT_DROP.set(Some(Box::new(move || {
+                {
+                    let (m, cv) = &*entered_hook;
+                    *m.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (m, cv) = &*release_hook;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            })));
+            let addrs = [home_p as *mut c_void];
+            let mut ids = [q as u64];
+            assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 1, ids.as_mut_ptr()), 1);
+        });
+
+        {
+            let (m, cv) = &*entered;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // t2 maps p to NULL (at home H_p), evicting foreign q back to H_q: must wait until
+        // t1 finishes decommitting H_q before home_again commits/copies q back to H_q.
+        let t2_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t2_done_w = std::sync::Arc::clone(&t2_done);
+        let t2 = std::thread::spawn(move || {
+            let addrs = [std::ptr::null_mut()];
+            let mut ids = [p as u64];
+            assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 1, ids.as_mut_ptr()), 1);
+            t2_done_w.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !t2_done.load(Ordering::Acquire),
+            "NULL-VA scatter mapping onto home H_p holding foreign q MUST block until H_q's pending decommit completes"
+        );
+
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(t2_done.load(Ordering::Acquire));
+
+        let mut buf = [0u8; 4];
+        assert!(read_physical_pages(&[q], 0, &mut buf));
+        assert_eq!(
+            u32::from_le_bytes(buf),
+            0x5151_A1A1,
+            "q's sentinel bytes must survive eviction back to H_q after delayed decommit"
+        );
+
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_p.as_mut_ptr()), 1);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_q.as_mut_ptr()), 1);
+    }
+}
+
+#[test]
+fn decommit_over_away_occupant_waits_for_pending_decommit_of_occupant_home() {
+    const RESERVE_PLACEHOLDER: u32 = 0x40000;
+    const REPLACE_PLACEHOLDER: u32 = 0x4000;
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let Some(mut pages_q) = sparse_pages(1) else {
+            return crate::gpu::recomp::runner::skip_test("no lazy sparse homes");
+        };
+        let home_q = page_home(pages_q[0]).unwrap();
+        assert_eq!(MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, pages_q.as_mut_ptr()) as usize, home_q);
+        *(home_q as *mut u32) = 0x2468_1357;
+
+        let ph = super::super::VirtualAlloc(
+            std::ptr::null(),
+            PHYS_PAGE,
+            mem::MEM_RESERVE | RESERVE_PLACEHOLDER,
+            mem::PAGE_NOACCESS,
+        );
+        if ph.is_null() {
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_q.as_mut_ptr()), 1);
+            return crate::gpu::recomp::runner::skip_test("placeholder reservation unavailable");
+        }
+        assert_eq!(
+            super::super::VirtualAlloc(ph, PHYS_PAGE, mem::MEM_RESERVE | REPLACE_PLACEHOLDER, mem::PAGE_READWRITE),
+            ph
+        );
+
+        let entered = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered_hook = std::sync::Arc::clone(&entered);
+        let release_hook = std::sync::Arc::clone(&release);
+        let ph_raw = ph as usize;
+        let q = pages_q[0];
+
+        let t1 = std::thread::spawn(move || {
+            AFTER_AWAY_DECOMMIT_DROP.set(Some(Box::new(move || {
+                {
+                    let (m, cv) = &*entered_hook;
+                    *m.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (m, cv) = &*release_hook;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            })));
+            let mut pq = q;
+            assert_eq!(MapTitlePhysicalPages(ph_raw as *mut c_void, 1, 0, 4, &mut pq) as usize, ph_raw);
+        });
+
+        {
+            let (m, cv) = &*entered;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // VirtualFree(MEM_DECOMMIT) on `ph` runs `placeholders::free` -> `prepare_away_decommit_locked`,
+        // calling `page_placed(q, home_q, true, false)` and `forget_dropped_physical_homes`: must wait
+        // until `home_q`'s pending decommit finishes.
+        let decommit_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let decommit_done_w = std::sync::Arc::clone(&decommit_done);
+        let t2 = std::thread::spawn(move || {
+            assert_ne!(super::super::VirtualFree(ph_raw as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT), 0);
+            decommit_done_w.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !decommit_done.load(Ordering::Acquire),
+            "MEM_DECOMMIT over replaced placeholder holding q must wait until q's home decommit completes"
+        );
+
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(decommit_done.load(Ordering::Acquire));
+
+        assert_ne!(super::super::VirtualFree(ph, 0, mem::MEM_RELEASE), 0);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_q.as_mut_ptr()), 1);
+    }
+}

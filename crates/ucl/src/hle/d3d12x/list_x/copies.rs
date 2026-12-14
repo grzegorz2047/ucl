@@ -349,12 +349,7 @@ fn fallback_global_for_reconcile(
     if force_full_sync
         && (ty == D3D12_COMMAND_LIST_TYPE_DIRECT || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE)
     {
-        return Some(D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_ALL,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-        });
+        return Some(enhanced_barriers::full_global_barrier());
     }
     fallback_global_for_list_type(ty)
 }
@@ -710,12 +705,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
             let gb = if is_copy {
                 enhanced_barriers::copy_queue_global_barrier()
             } else {
-                D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                }
+                enhanced_barriers::full_global_barrier()
             };
             emit_slot146_global_or_legacy(this, ty, Some(gb));
         }
@@ -1258,12 +1248,7 @@ pub(super) fn widen_enhanced_slot146_after_reconcile(
     direct: bool,
 ) -> D3D12_GLOBAL_BARRIER {
     if force_full_sync {
-        return D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_ALL,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-        };
+        return enhanced_barriers::full_global_barrier();
     }
     enhanced_barriers::slot146_global_for_plan(Some(gb), true, direct)
 }
@@ -1308,7 +1293,7 @@ unsafe fn resource_barrier_x_inner(
     let can_elide_clean = super::super::barrier_stats::elide_clean_uav_barriers_enabled()
         && if enhanced_slot146_global
             .as_ref()
-            .is_some_and(enhanced_barriers::global_barrier_requires_rt_ds_sync)
+            .is_none_or(enhanced_barriers::global_barrier_requires_rt_ds_sync)
         {
             !super::super::bind::is_uav_dirty(this)
         } else {
@@ -1477,7 +1462,9 @@ unsafe fn resource_barrier_x_inner(
                 let ty = *list_ty_cached.get_or_insert_with(|| {
                     tracked_list_type(this).unwrap_or_else(|| list_type(this))
                 });
-                if let Some(gb) = fallback_global_for_list_type(ty) {
+                let rt_ds_dirty = ty == D3D12_COMMAND_LIST_TYPE_DIRECT
+                    && super::super::bind::is_rt_ds_dirty(this);
+                if let Some(gb) = fallback_global_for_reconcile(ty, rt_ds_dirty) {
                     emit_enhanced_global = Some((gb, origin));
                     continue;
                 }
@@ -1846,7 +1833,12 @@ unsafe fn resource_barrier_x_inner(
                         ))
                     }
                 } else {
-                    fallback_global_for_reconcile(ty, force_full)
+                    fallback_global_for_reconcile(
+                        ty,
+                        force_full
+                            || (ty == D3D12_COMMAND_LIST_TYPE_DIRECT
+                                && super::super::bind::is_rt_ds_dirty(this)),
+                    )
                 }
             } else {
                 None
@@ -1888,7 +1880,12 @@ unsafe fn resource_barrier_x_inner(
                             ))
                         }
                     } else {
-                        fallback_global_for_reconcile(ty, force_full)
+                        fallback_global_for_reconcile(
+                            ty,
+                            force_full
+                                || (ty == D3D12_COMMAND_LIST_TYPE_DIRECT
+                                    && super::super::bind::is_rt_ds_dirty(this)),
+                        )
                     }
                 })
                 .flatten()
@@ -4644,11 +4641,11 @@ mod tests {
         unsafe {
             on_create(list_ptr, 0xE11D_0001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
 
-            // 1. Legacy #26 UAV(NULL) emits `slot146_fallback_global_barrier(true)` (omits RT/DSV/
-            //    Resolve/StreamOutput): clears `uma_uav_dirty` so follow-up non-RT/DS global
-            //    barriers CAN elide cleanly, while preserving `rt_ds_dirty` so a follow-up RT/DS
-            //    #146 barrier is NEVER elided until full SYNC_ALL / explicit RT+DS global sync.
-            bind::mark_rt_ds_dirty(list_ptr);
+            // 1a. Legacy #26 UAV(NULL) with `uma_uav_dirty == true && rt_ds_dirty == false` emits
+            //     `slot146_fallback_global_barrier(true)`, clears `uma_uav_dirty`, and lets the
+            //     immediately following #26 UAV(NULL) elide cleanly.
+            bind::clear_uav_dirty(list_ptr);
+            bind::mark_uav_dirty(list_ptr);
             let uav_null = [[2u32, 0, 0, 0, 0, 0, 0, 0]];
             let elide_before = barrier_stats::uav_null_elided_clean_thread_total();
             resource_barrier_x(list_ptr, 1, uav_null.as_ptr());
@@ -4656,25 +4653,52 @@ mod tests {
                 std::mem::take(&mut *recorded.lock().unwrap()),
                 vec![enhanced_barriers::slot146_fallback_global_barrier(true)]
             );
-            assert!(
-                !bind::is_uma_uav_dirty(list_ptr),
-                "slot146_fallback_global_barrier must clear uma_uav_dirty"
-            );
-            assert!(
-                bind::is_rt_ds_dirty(list_ptr) && bind::is_uav_dirty(list_ptr),
-                "partial slot146_fallback_global_barrier must preserve rt_ds_dirty"
-            );
-            // Follow-up #26 UAV(NULL) only requires UMA/UAV sync and IS cleanly elided!
+            assert!(!bind::is_uav_dirty(list_ptr));
             resource_barrier_x(list_ptr, 1, uav_null.as_ptr());
             assert!(
                 recorded.lock().unwrap().is_empty(),
-                "follow-up non-RT/DS global barrier must elide once uma_uav_dirty is clear"
+                "follow-up #26 UAV(NULL) on genuinely clean list must elide"
             );
             assert_eq!(
                 barrier_stats::uav_null_elided_clean_thread_total() - elide_before,
                 1
             );
-            // Follow-up RT #146 global barrier MUST NOT elide while `rt_ds_dirty == true`.
+
+            // 1b. Blocking regression guard: when `uma_uav_dirty == false && rt_ds_dirty == true`
+            //     (e.g. RT/DS work followed by a narrow UMA-only #146 sync), legacy #26 UAV(NULL)
+            //     MUST NOT be elided (`can_elide_clean` checks `is_uav_dirty`) AND MUST emit a full
+            //     SYNC_ALL / ACCESS_COMMON global barrier (not partial `slot146_fallback_global_barrier(true)`),
+            //     clearing both `uma_uav_dirty` and `rt_ds_dirty`.
+            bind::mark_rt_ds_dirty(list_ptr);
+            bind::clear_uma_uav_dirty(list_ptr);
+            assert!(
+                !bind::is_uma_uav_dirty(list_ptr)
+                    && bind::is_rt_ds_dirty(list_ptr)
+                    && bind::is_uav_dirty(list_ptr)
+            );
+            let elide_rt_before = barrier_stats::uav_null_elided_clean_thread_total();
+            resource_barrier_x(list_ptr, 1, uav_null.as_ptr());
+            assert_eq!(
+                barrier_stats::uav_null_elided_clean_thread_total(),
+                elide_rt_before,
+                "#26 UAV(NULL) MUST NOT elide when uma_uav_dirty == false && rt_ds_dirty == true"
+            );
+            let emitted_rt = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(emitted_rt.len(), 1);
+            assert!(
+                enhanced_barriers::is_full_global_sync(&emitted_rt[0]),
+                "#26 UAV(NULL) with rt_ds_dirty on DIRECT must emit full SYNC_ALL/ACCESS_COMMON, got {emitted_rt:?}"
+            );
+            assert!(
+                !bind::is_uav_dirty(list_ptr),
+                "full SYNC_ALL/ACCESS_COMMON #26 fallback must clear both uma_uav_dirty and rt_ds_dirty"
+            );
+
+            // 1c. Narrow #146 UMA/shader global barrier (`slot146_fallback_global_barrier(true)`)
+            //     clears `uma_uav_dirty` while preserving `rt_ds_dirty`, so a follow-up RT/DS #146
+            //     barrier is NEVER elided until full SYNC_ALL / explicit RT+DS global sync.
+            bind::mark_rt_ds_dirty(list_ptr);
+            bind::clear_uma_uav_dirty(list_ptr);
             let rt_gb = D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
                 SyncAfter: D3D12_BARRIER_SYNC_PIXEL_SHADING,

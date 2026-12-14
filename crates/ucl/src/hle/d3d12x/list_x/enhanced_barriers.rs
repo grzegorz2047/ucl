@@ -241,6 +241,18 @@ pub(crate) unsafe fn emit_barrier_groups(list: *mut c_void, groups: &[D3D12_BARR
     true
 }
 
+/// Full global barrier (`SYNC_ALL -> SYNC_ALL`, `ACCESS_COMMON -> ACCESS_COMMON`),
+/// covering all shader, compute, RT, depth/stencil, resolve, stream-output, indirect, and copy work.
+#[inline]
+pub(crate) const fn full_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    }
+}
+
 /// True iff `gb` covers a full global sync (`SYNC_ALL -> SYNC_ALL`), so marking a command list
 /// UAV-clean after emitting `gb` cannot cause a later broader barrier to be elided.
 #[inline]
@@ -1490,12 +1502,7 @@ impl GlobalBarrierAccum {
             return None;
         }
         if self.fail_closed_all {
-            return Some(D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-            });
+            return Some(full_global_barrier());
         }
         let (sb, ab) = finalize_side(
             self.sync_before,
@@ -1517,24 +1524,14 @@ impl GlobalBarrierAccum {
         // `COMMON` on only one side causes validation errors and driver mis-flushes); promote
         // symmetrically to full global sync whenever either side resolved to `COMMON`.
         if ab == ACCESS_COMMON_BITS || aa == ACCESS_COMMON_BITS {
-            return Some(D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-            });
+            return Some(full_global_barrier());
         }
         // Never emit an execution-only `ACCESS_NO_ACCESS` global barrier for `#146` shader/buffer
         // syncs (which skips cache writeback or read-cache invalidation on UMA windows); promote
         // symmetrically to full `SYNC_ALL / ACCESS_COMMON` so no original sync stage (such as
         // `SYNC_RENDER_TARGET`, `SYNC_DEPTH_STENCIL`, or `SYNC_RESOLVE`) is ever dropped.
         if ab == ACCESS_NO_ACCESS_BITS || aa == ACCESS_NO_ACCESS_BITS {
-            return Some(D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-            });
+            return Some(full_global_barrier());
         }
         Some(D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(sb as i32),

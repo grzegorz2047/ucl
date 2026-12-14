@@ -55,7 +55,7 @@ impl PhysBlock {
     }
 }
 
-type PhysBlocks = std::collections::BTreeMap<usize, PhysBlock>;
+pub(super) type PhysBlocks = std::collections::BTreeMap<usize, PhysBlock>;
 pub(super) static PHYS_BLOCKS: std::sync::Mutex<PhysBlocks> = std::sync::Mutex::new(PhysBlocks::new());
 
 /// the next page index handed out (page numbers are not addresses: a block's home is in a
@@ -357,17 +357,81 @@ pub(super) fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-pub(super) fn pending_decommit_conflict(probes: &[(usize, usize)]) -> Option<(usize, usize)> {
-    if probes.is_empty() || !any_pending_decommits() {
+#[inline]
+pub(super) fn align_page_span(base: usize, len: usize) -> (usize, usize) {
+    let lo = base & !(PHYS_PAGE - 1);
+    let sum = base.saturating_add(len);
+    let hi = if sum > usize::MAX - (PHYS_PAGE - 1) {
+        usize::MAX
+    } else {
+        sum.next_multiple_of(PHYS_PAGE)
+    };
+    (lo, hi)
+}
+
+pub(super) unsafe fn probe_away_range_and_occupant_homes<'a>(
+    active: &[(usize, usize)],
+    away: Option<&Away>,
+    blocks: Option<&'a PhysBlocks>,
+    last_block: &mut Option<(usize, &'a PhysBlock)>,
+    start: usize,
+    end: usize,
+    probe_at: bool,
+) -> Option<(usize, usize)> {
+    let a = away?;
+    if start >= end {
         return None;
     }
-    let active = pending_decommit_snapshot();
-    for &p in probes {
-        if p.0 < p.1 && active.iter().any(|&r| ranges_overlap(p, r)) {
-            return Some(p);
+    for (&at, &old_p) in a.at.range(start..end) {
+        if probe_at {
+            let at_probe = (at, at.saturating_add(PHYS_PAGE));
+            if at_probe.0 < at_probe.1 && active.iter().any(|&r| ranges_overlap(at_probe, r)) {
+                return Some(at_probe);
+            }
+        }
+        if let Some(b) = blocks {
+            if let Some(old_h) = page_home_cached(b, last_block, old_p) {
+                let h_probe = (old_h, old_h.saturating_add(PHYS_PAGE));
+                if h_probe.0 < h_probe.1 && active.iter().any(|&r| ranges_overlap(h_probe, r)) {
+                    return Some(h_probe);
+                }
+            }
         }
     }
     None
+}
+
+/// Probe `[base, base + len)` aligned to 64 KiB pages AND the physical homes of any `away.at`
+/// occupants inside that span against `PENDING_DECOMMIT_STATE`, so `prepare_away_decommit_locked`
+/// and `forget_title_mappings_locked` wait before touching any home currently decommitting or
+/// releasing outside `AWAY`.
+pub(super) unsafe fn find_range_and_away_homes_pending_conflict(
+    away: Option<&Away>,
+    base: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    if len == 0 || !any_pending_decommits() {
+        return None;
+    }
+    let active = pending_decommit_snapshot();
+    if active.is_empty() {
+        return None;
+    }
+    let (lo, hi) = align_page_span(base, len);
+    if lo < hi && active.iter().any(|&r| ranges_overlap((lo, hi), r)) {
+        return Some((lo, hi));
+    }
+    let blocks = PHYS_BLOCKS.lock().ok();
+    let mut last_block = None;
+    probe_away_range_and_occupant_homes(
+        &active,
+        away,
+        blocks.as_deref(),
+        &mut last_block,
+        lo,
+        hi,
+        false,
+    )
 }
 
 /// Block until no active deferred decommit/release overlaps `[start, end)`. Caller must hold NO
@@ -525,17 +589,8 @@ pub(super) fn forget_title_mappings_locked(held: &mut Option<Away>, base: usize,
 /// that range without copying bytes back to physical homes (titles commonly release a range right
 /// before freeing its pages; copying gigabytes home in between would hurt console memory).
 pub(super) fn forget_title_mappings(base: usize, len: usize) {
-    let mut held = if len == 0 {
-        AWAY.lock().unwrap()
-    } else {
-        let lo = base & !(PHYS_PAGE - 1);
-        let sum = base.saturating_add(len);
-        let hi = if sum > usize::MAX - (PHYS_PAGE - 1) {
-            usize::MAX
-        } else {
-            sum.next_multiple_of(PHYS_PAGE)
-        };
-        unsafe { lock_away_waiting_pending(|_| pending_decommit_conflict(&[(lo, hi)])) }
+    let mut held = unsafe {
+        lock_away_waiting_pending(|away| find_range_and_away_homes_pending_conflict(away, base, len))
     };
     forget_title_mappings_locked(&mut held, base, len);
 }
@@ -748,18 +803,9 @@ pub(super) unsafe fn prepare_away_decommit_locked(
 /// - Lazily marked pages stay untouched.
 pub(super) unsafe fn prepare_away_decommit(base: usize, len: usize) -> DecommitPlan {
     let (plan, view_gone) = {
-        let mut held = if len == 0 {
-            AWAY.lock().unwrap()
-        } else {
-            let lo = base & !(PHYS_PAGE - 1);
-            let sum = base.saturating_add(len);
-            let hi = if sum > usize::MAX - (PHYS_PAGE - 1) {
-                usize::MAX
-            } else {
-                sum.next_multiple_of(PHYS_PAGE)
-            };
-            lock_away_waiting_pending(|_| pending_decommit_conflict(&[(lo, hi)]))
-        };
+        let mut held = lock_away_waiting_pending(|away| {
+            find_range_and_away_homes_pending_conflict(away, base, len)
+        });
         prepare_away_decommit_locked(&mut held, base, len)
     };
     if !view_gone.is_empty() {
