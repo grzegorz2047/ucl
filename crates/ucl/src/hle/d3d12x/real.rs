@@ -870,6 +870,137 @@ pub(super) struct TestCommandListClass {
 impl Drop for TestCommandListClass {
     fn drop(&mut self) {
         CLASSES.write().unwrap_or_else(|e| e.into_inner()).retain(|c| c.ext != self.ext);
+        CL_VTABLE_CACHE.retain(|_, entry| {
+            for slot in &mut entry.slots {
+                if slot.is_some_and(|s| s.ext == self.ext) {
+                    *slot = None;
+                }
+            }
+            entry.slots.iter().any(Option::is_some)
+        });
+    }
+}
+
+struct ResolvedClass {
+    ext: usize,
+    orig_slots: &'static [usize],
+    static_addr: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ClVtableSlot {
+    orig: usize,
+    ext: usize,
+    orig_slots: &'static [usize],
+    static_addr: bool,
+}
+
+struct ClVtableEntry {
+    kind: Kind,
+    slots: [Option<ClVtableSlot>; 2],
+}
+
+impl Default for ClVtableEntry {
+    fn default() -> Self {
+        Self { kind: Kind::CommandList, slots: [None, None] }
+    }
+}
+
+enum CachedClVtable {
+    Hit(usize),
+    Miss(Option<Kind>),
+}
+
+/// Per-list open/closed vtable cache so Agility 1.621 heap-allocated command-list vtable swaps
+/// on `Close`/`Reset` resolve in a shard lock + slice check without `QueryInterface` or
+/// `VirtualQuery`. Evicted on `cl_release` (before native `Release`) and `readopt`.
+static CL_VTABLE_CACHE: Sharded<ClVtableEntry> = Sharded::new();
+
+/// Sharded probe locks serializing `cl_release` AddRef/Release refcount checks so concurrent
+/// releases of the last 2 refs still run `forget_command_list` (including `CL_VTABLE_CACHE`
+/// eviction) strictly before native `Release` frees the object or its heap vtable.
+static CL_RELEASE_PROBE_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+#[inline]
+fn is_list_vtable_kind(kind: Kind) -> bool {
+    matches!(kind, Kind::CommandList | Kind::DmaList)
+}
+
+#[inline]
+unsafe fn vtable_slots_match_cached(orig: usize, orig_slots: &[usize]) -> bool {
+    let word = std::mem::size_of::<usize>();
+    let ptr = orig as *const usize;
+    if orig & (word - 1) == 0 {
+        std::slice::from_raw_parts(ptr, orig_slots.len()) == orig_slots
+    } else {
+        orig_slots
+            .iter()
+            .enumerate()
+            .all(|(i, &expected)| std::ptr::read_unaligned(ptr.add(i)) == expected)
+    }
+}
+
+unsafe fn try_cached_cl_vtable(list: usize, cur: usize, prev_ext: usize) -> CachedClVtable {
+    if cur == 0 {
+        return CachedClVtable::Miss(None);
+    }
+    let mut out = CachedClVtable::Miss(None);
+    CL_VTABLE_CACHE.modify_if_present(list, |entry| {
+        let mut kind_hint = None;
+        for idx in 0..entry.slots.len() {
+            if let Some(slot) = entry.slots[idx] {
+                if prev_ext != 0 && slot.ext == prev_ext {
+                    kind_hint = Some(entry.kind);
+                }
+                if slot.orig == cur {
+                    if slot.static_addr || vtable_slots_match_cached(cur, slot.orig_slots) {
+                        if idx == 1 {
+                            entry.slots.swap(0, 1);
+                        }
+                        out = CachedClVtable::Hit(slot.ext);
+                        return false;
+                    }
+                    // Heap vtable mutated in-place at the same address: drop stale slot so
+                    // `adopt_inner` re-resolves by content.
+                    entry.slots[idx] = None;
+                    out = CachedClVtable::Miss(Some(entry.kind));
+                    return false;
+                }
+            }
+        }
+        out = CachedClVtable::Miss(kind_hint);
+        false
+    });
+    out
+}
+
+fn record_cl_vtable(list: usize, kind: Kind, orig: usize, resolved: ResolvedClass) {
+    if !is_list_vtable_kind(kind) || orig == 0 || (!resolved.static_addr && resolved.orig_slots.is_empty()) {
+        return;
+    }
+    let new_slot = ClVtableSlot {
+        orig,
+        ext: resolved.ext,
+        orig_slots: resolved.orig_slots,
+        static_addr: resolved.static_addr,
+    };
+    CL_VTABLE_CACHE.with(list, |entry| {
+        entry.kind = kind;
+        if let Some(idx) = entry.slots.iter().position(|s| s.is_some_and(|s| s.orig == orig)) {
+            entry.slots[idx] = Some(new_slot);
+            if idx == 1 {
+                entry.slots.swap(0, 1);
+            }
+        } else {
+            entry.slots[1] = entry.slots[0];
+            entry.slots[0] = Some(new_slot);
+        }
+    });
+}
+
+pub(super) fn evict_cl_vtable_cache(list: usize) {
+    if list != 0 {
+        CL_VTABLE_CACHE.remove(list);
     }
 }
 
@@ -1280,8 +1411,15 @@ pub(super) unsafe fn preserve_vtable(this: *mut c_void, prev_ext: usize) {
     if cur == prev_ext || is_ext(cur) {
         return;
     }
-    if let Some(kind) = kind_of(prev_ext) {
-        adopt(this, kind);
+    let kind = match try_cached_cl_vtable(this as usize, cur, prev_ext) {
+        CachedClVtable::Hit(ext) => {
+            *(this as *mut usize) = ext;
+            return;
+        }
+        CachedClVtable::Miss(hint) => hint.or_else(|| kind_of(prev_ext)),
+    };
+    if let Some(kind) = kind {
+        adopt_inner(this, kind, true);
     } else {
         *(this as *mut usize) = prev_ext;
     }
@@ -1290,15 +1428,27 @@ pub(super) unsafe fn preserve_vtable(this: *mut c_void, prev_ext: usize) {
 /// An adopted object gets the extended vtable of another kind (a DMA list: created as a PC
 /// list, it needs the console's DMA layout).
 pub(super) unsafe fn readopt(obj: *mut c_void, kind: Kind) {
-    if obj.is_null() || !is_ext(vt(obj) as usize) {
+    if obj.is_null() {
+        return;
+    }
+    evict_cl_vtable_cache(obj as usize);
+    if !is_ext(vt(obj) as usize) {
         return adopt(obj, kind);
     }
     let orig = *vt(obj).sub(1);
-    *(obj as *mut usize) = class_for(obj, orig, kind);
+    let resolved = class_for_info(obj, orig, kind);
+    *(obj as *mut usize) = resolved.ext;
+    if resolved.static_addr {
+        record_cl_vtable(obj as usize, kind, orig, resolved);
+    }
 }
 
 /// Give a genuine D3D12 object the extended vtable for `kind`.
 pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
+    adopt_inner(obj, kind, false);
+}
+
+unsafe fn adopt_inner(obj: *mut c_void, kind: Kind, from_preserve: bool) {
     if obj.is_null() {
         return;
     }
@@ -1309,8 +1459,13 @@ pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
     if dred_on() {
         name_for_report(obj, kind);
     }
-    if kind == Kind::CommandList {
-        super::indirect_guard::forget_list(obj as usize);
+    if !from_preserve {
+        if is_list_vtable_kind(kind) {
+            evict_cl_vtable_cache(obj as usize);
+        }
+        if kind == Kind::CommandList {
+            super::indirect_guard::forget_list(obj as usize);
+        }
     }
     if kind == Kind::Resource {
         // Evict any residual barrier-group layout/desc metadata (and any stale `late_release` UMA
@@ -1324,8 +1479,9 @@ pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
             note_adopted_pc_buffer(obj);
         }
     }
-    let ext = class_for(obj, v, kind);
-    *(obj as *mut usize) = ext;
+    let resolved = class_for_info(obj, v, kind);
+    *(obj as *mut usize) = resolved.ext;
+    record_cl_vtable(obj as usize, kind, v, resolved);
 }
 
 /// `UCL_DRED` is set (`init` turns the report on with it).
@@ -1397,12 +1553,12 @@ pub(super) unsafe fn interface_of(obj: *mut c_void, kind: Kind) -> &'static Ifac
     chain.last().expect("layout chain")
 }
 
-unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
+unsafe fn class_for_info(obj: *mut c_void, orig: usize, kind: Kind) -> ResolvedClass {
     // Fast path for static PE-backed vtables: exact `(orig, kind)` match without COM calls.
     {
         let classes = CLASSES.read().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = classes.iter().find(|c| c.kind == kind && c.orig_in_module && c.orig == orig) {
-            return c.ext;
+            return ResolvedClass { ext: c.ext, orig_slots: c.orig_slots, static_addr: true };
         }
     }
     // Content-dedup path: resolve `iface` once so `this`-inspecting `QueryInterface` objects
@@ -1411,7 +1567,11 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
     {
         let classes = CLASSES.read().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = classes.iter().find(|c| class_matches_orig(c, orig, kind, iface)) {
-            return c.ext;
+            return ResolvedClass {
+                ext: c.ext,
+                orig_slots: c.orig_slots,
+                static_addr: c.orig_in_module && c.orig == orig,
+            };
         }
     }
     let ot = orig as *const usize;
@@ -1448,7 +1608,11 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
                 && c.scanned == scanned
                 && c.orig_slots == orig_slots_vec.as_slice()
         }) {
-            return c.ext;
+            return ResolvedClass {
+                ext: c.ext,
+                orig_slots: c.orig_slots,
+                static_addr: c.orig_in_module && c.orig == orig,
+            };
         }
     }
 
@@ -1573,7 +1737,7 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
         scanned - public,
         crate::modules::describe_address(orig)
     );
-    ext
+    ResolvedClass { ext, orig_slots, static_addr: orig_in_module }
 }
 
 /// (console slot, PC slot) of PC methods that sit elsewhere in the console's vtable.
@@ -4016,8 +4180,9 @@ unsafe extern "system" fn cl_execute_indirect(
 }
 
 /// The last reference: what UCL keeps by the list's address goes before the runtime frees it,
-/// as a list created on another thread can get the address at once. (Two last-but-one releases
-/// at once miss each other here; the list's state then goes after it, as before.)
+/// as a list created on another thread can get the address at once. A sharded probe lock serializes
+/// concurrent Release probes on the same list so two last-but-one releases still evict and clean up
+/// before native `Release` frees the heap vtable.
 unsafe extern "system" fn cl_release(this: *mut c_void) -> u32 {
     // Off-path (`UCL_DEFER_UNSATISFIED_WAITS=0`): skip `title_list` tracking completely so every
     // PC list Release (including UCL's own lists) pays zero extra mutex locks.
@@ -4031,22 +4196,32 @@ unsafe extern "system" fn cl_release(this: *mut c_void) -> u32 {
     };
     let add: RefFn = std::mem::transmute(orig_fn(this, 1));
     let f: RefFn = std::mem::transmute(orig_fn(this, 2));
-    let last = add(this) == 2;
-    f(this);
-    if last {
-        if let Some((w, wrapper_gen)) = expected_wrapper {
-            super::title_list::teardown_wrapper_if_live(this as usize, w, wrapper_gen);
+    {
+        let probe = CL_RELEASE_PROBE_LOCKS[super::sharded::part(this as usize, 64)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let last = add(this) == 2;
+        f(this);
+        if !last {
+            let n = f(this);
+            drop(probe);
+            if n == 0 {
+                if let Some((w, wrapper_gen)) = expected_wrapper {
+                    super::title_list::teardown_wrapper_if_live(this as usize, w, wrapper_gen);
+                }
+                forget_command_list(this);
+            }
+            return n;
         }
-        forget_command_list(this);
+        drop(probe);
     }
-    let n = f(this);
-    if n == 0 && !last {
-        if let Some((w, wrapper_gen)) = expected_wrapper {
-            super::title_list::teardown_wrapper_if_live(this as usize, w, wrapper_gen);
-        }
-        forget_command_list(this);
+    // `last == true`: caller holds the sole remaining COM reference (`probe` was released before
+    // `teardown_wrapper_if_live` so spare-segment Release calls cannot re-enter the same shard).
+    if let Some((w, wrapper_gen)) = expected_wrapper {
+        super::title_list::teardown_wrapper_if_live(this as usize, w, wrapper_gen);
     }
-    n
+    forget_command_list(this);
+    f(this)
 }
 
 #[cfg(test)]
@@ -4054,7 +4229,8 @@ pub(super) fn cl_release_ptr_for_test() -> usize {
     cl_release as usize
 }
 
-fn forget_command_list(list: *mut c_void) {
+pub(super) fn forget_command_list(list: *mut c_void) {
+    evict_cl_vtable_cache(list as usize);
     super::indirect_guard::forget_list(list as usize);
     super::list_x::on_release(list as usize);
     super::bind::forget(list);
@@ -4938,6 +5114,14 @@ mod tests {
             for &ext in &self.0 {
                 EXTS.remove(ext);
             }
+            CL_VTABLE_CACHE.retain(|_, entry| {
+                for slot in &mut entry.slots {
+                    if slot.is_some_and(|s| self.0.contains(&s.ext)) {
+                        *slot = None;
+                    }
+                }
+                entry.slots.iter().any(Option::is_some)
+            });
         }
     }
 
@@ -5573,6 +5757,173 @@ mod tests {
         let c1 = stubs::guard_info("delim!left", "right", 0);
         let c2 = stubs::guard_info("delim", "left!right", 0);
         assert!(!std::ptr::eq(c1, c2), "'!' inside dll or name must not collide");
+    }
+
+    #[test]
+    fn preserve_vtable_caches_heap_vtables_per_list_with_zero_repeat_qi() {
+        static QI_CALLS: AtomicUsize = AtomicUsize::new(0);
+        #[repr(C)]
+        struct FakeCl {
+            vtbl: usize,
+            refs: AtomicU32,
+        }
+        unsafe extern "system" fn qi_fn(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+            QI_CALLS.fetch_add(1, Ordering::Relaxed);
+            let want = pc_iid(Kind::CommandList);
+            if !riid.is_null() && guid_eq(&*riid, &want) {
+                *ppv = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*this.cast::<FakeCl>()).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "system" fn rel_fn(this: *mut c_void) -> u32 {
+            (*this.cast::<FakeCl>()).refs.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+        unsafe extern "system" fn close_open(_this: *mut c_void) -> HRESULT { 0x301 }
+        unsafe extern "system" fn close_closed(_this: *mut c_void) -> HRESULT { 0x302 }
+        unsafe extern "system" fn noop_slot(_this: *mut c_void) {}
+        unsafe extern "system" fn internal_open(_this: *mut c_void) -> u64 { 0x1111 }
+        unsafe extern "system" fn internal_closed(_this: *mut c_void) -> u64 { 0x2222 }
+
+        let iface = layout::find("ID3D12GraphicsCommandList").expect("CL layout");
+        let public = iface.methods.len();
+        let close_slot = layout::slot(iface, "Close").expect("Close slot");
+        let len = public + 2;
+
+        let make_vtbl = |close_fn: usize, internal_fn: usize| -> Vec<usize> {
+            let mut v = vec![noop_slot as usize; len];
+            v[0] = qi_fn as usize;
+            v[1] = add_ref as usize;
+            v[2] = rel_fn as usize;
+            v[close_slot] = close_fn;
+            v[public] = internal_fn;
+            v[public + 1] = 0;
+            v
+        };
+
+        let vtbl_open = make_vtbl(close_open as usize, internal_open as usize);
+        let vtbl_closed = make_vtbl(close_closed as usize, internal_closed as usize);
+        let mut cl = FakeCl { vtbl: vtbl_open.as_ptr() as usize, refs: AtomicU32::new(1) };
+        let p = &mut cl as *mut FakeCl as *mut c_void;
+
+        unsafe { adopt(p, Kind::CommandList) };
+        let ext_open = cl.vtbl;
+        assert!(CL_VTABLE_CACHE.contains(p as usize));
+
+        // First swap to closed vtable: cold miss adopts `ext_closed` and caches slot 1.
+        cl.vtbl = vtbl_closed.as_ptr() as usize;
+        unsafe { preserve_vtable(p, ext_open) };
+        let ext_closed = cl.vtbl;
+        assert_ne!(ext_open, ext_closed);
+        let _cleanup = SyntheticClassCleanup(vec![ext_open, ext_closed]);
+
+        let qi_after_cold_close = QI_CALLS.load(Ordering::Relaxed);
+        for _ in 0..8 {
+            cl.vtbl = vtbl_open.as_ptr() as usize;
+            unsafe { preserve_vtable(p, ext_closed) };
+            assert_eq!(cl.vtbl, ext_open);
+
+            cl.vtbl = vtbl_closed.as_ptr() as usize;
+            unsafe { preserve_vtable(p, ext_open) };
+            assert_eq!(cl.vtbl, ext_closed);
+        }
+        assert_eq!(
+            QI_CALLS.load(Ordering::Relaxed),
+            qi_after_cold_close,
+            "warm open/closed Agility heap vtable swaps must hit cache with 0 QueryInterface calls"
+        );
+        evict_cl_vtable_cache(p as usize);
+    }
+
+    #[test]
+    fn cl_release_and_readopt_evict_heap_vtable_cache_before_free_and_dma_switch() {
+        static CACHE_LIVE_AT_FINAL_RELEASE: AtomicBool = AtomicBool::new(true);
+        #[repr(C)]
+        struct ReleaseFakeCl {
+            vtbl: usize,
+            refs: AtomicU32,
+        }
+        unsafe extern "system" fn qi_fn(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+            let want = pc_iid(Kind::CommandList);
+            if !riid.is_null() && guid_eq(&*riid, &want) {
+                *ppv = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*this.cast::<ReleaseFakeCl>()).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "system" fn rel_check_evicted(this: *mut c_void) -> u32 {
+            let prev = (*this.cast::<ReleaseFakeCl>()).refs.fetch_sub(1, Ordering::AcqRel);
+            let rem = prev - 1;
+            if rem == 0 {
+                CACHE_LIVE_AT_FINAL_RELEASE.store(CL_VTABLE_CACHE.contains(this as usize), Ordering::Release);
+            }
+            rem
+        }
+        unsafe extern "system" fn rel_simple(this: *mut c_void) -> u32 {
+            (*this.cast::<ReleaseFakeCl>()).refs.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+        unsafe extern "system" fn noop_slot(_this: *mut c_void) {}
+        unsafe extern "system" fn unique_open(_this: *mut c_void) -> u64 { 0x3333 }
+        unsafe extern "system" fn unique_closed(_this: *mut c_void) -> u64 { 0x4444 }
+
+        let iface = layout::find("ID3D12GraphicsCommandList").expect("CL layout");
+        let public = iface.methods.len();
+        let make_vtbl = |rel_ptr: usize, uniq: usize| -> Vec<usize> {
+            let mut v = vec![noop_slot as usize; public + 2];
+            v[0] = qi_fn as usize;
+            v[1] = add_ref as usize;
+            v[2] = rel_ptr;
+            v[public] = uniq;
+            v[public + 1] = 0;
+            v
+        };
+
+        // 1. Two-ref release keeps cache on 2->1, then evicts strictly BEFORE native final Release (1->0).
+        let vtbl_rel = make_vtbl(rel_check_evicted as usize, unique_open as usize);
+        let mut obj_rel = ReleaseFakeCl { vtbl: vtbl_rel.as_ptr() as usize, refs: AtomicU32::new(2) };
+        let p_rel = &mut obj_rel as *mut ReleaseFakeCl as *mut c_void;
+        unsafe { adopt(p_rel, Kind::CommandList) };
+        let ext_cl = obj_rel.vtbl;
+        assert!(CL_VTABLE_CACHE.contains(p_rel as usize));
+
+        CACHE_LIVE_AT_FINAL_RELEASE.store(true, Ordering::Release);
+        assert_eq!(unsafe { cl_release(p_rel) }, 1);
+        assert!(CL_VTABLE_CACHE.contains(p_rel as usize), "cache must stay populated while refs > 0");
+        assert_eq!(unsafe { cl_release(p_rel) }, 0);
+        assert!(
+            !CACHE_LIVE_AT_FINAL_RELEASE.load(Ordering::Acquire),
+            "CL_VTABLE_CACHE must be evicted strictly BEFORE native final Release runs"
+        );
+        assert!(!CL_VTABLE_CACHE.contains(p_rel as usize));
+
+        // 2. readopt(DmaList) evicts stale CommandList cache entry and re-caches DmaList vtables cleanly.
+        let vtbl_dma_open = make_vtbl(rel_simple as usize, unique_open as usize);
+        let vtbl_dma_closed = make_vtbl(rel_simple as usize, unique_closed as usize);
+        let mut obj_dma = ReleaseFakeCl { vtbl: vtbl_dma_open.as_ptr() as usize, refs: AtomicU32::new(1) };
+        let p_dma = &mut obj_dma as *mut ReleaseFakeCl as *mut c_void;
+        unsafe { adopt(p_dma, Kind::CommandList) };
+        let ext_cl_open = obj_dma.vtbl;
+        assert!(CL_VTABLE_CACHE.contains(p_dma as usize));
+
+        unsafe { readopt(p_dma, Kind::DmaList) };
+        let ext_dma_open = obj_dma.vtbl;
+        assert_ne!(ext_dma_open, ext_cl_open);
+        assert!(!CL_VTABLE_CACHE.contains(p_dma as usize), "readopt must evict prior Kind::CommandList vtable cache");
+
+        obj_dma.vtbl = vtbl_dma_closed.as_ptr() as usize;
+        unsafe { preserve_vtable(p_dma, ext_dma_open) };
+        let ext_dma_closed = obj_dma.vtbl;
+        assert_ne!(ext_dma_closed, ext_dma_open);
+        assert_eq!(unsafe { cl_release(p_dma) }, 0);
+        let _cleanup = SyntheticClassCleanup(vec![ext_cl, ext_cl_open, ext_dma_open, ext_dma_closed]);
     }
 }
 

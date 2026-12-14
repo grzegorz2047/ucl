@@ -151,6 +151,16 @@ impl<V> Sharded<V> {
             }
         }
     }
+
+    /// Retain only entries matching `keep` across every shard (tests only).
+    #[cfg(test)]
+    pub fn retain(&self, mut keep: impl FnMut(usize, &mut V) -> bool) {
+        for s in &self.0 {
+            if let Some(m) = s.0.lock().unwrap().as_mut() {
+                m.retain(|&k, v| keep(k, v));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

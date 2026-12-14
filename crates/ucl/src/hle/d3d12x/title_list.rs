@@ -14,7 +14,7 @@
 //! hands out the console object again, Release frees it with the PC list, and
 //! ExecuteCommandLists runs the PC lists (`backing`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
@@ -81,10 +81,10 @@ fn next_wrapper_gen() -> u64 {
 
 /// Primary PC command list address -> owning `(wrapper, generation)` pair (peeked while `primary`
 /// still has refcount >= 1 so teardown identifies the exact wrapper even across address reuse).
-static PRIMARY_TO_WRAPPER: Mutex<Option<HashMap<usize, (usize, u64)>>> = Mutex::new(None);
-/// Set of currently allocated `(wrapper, generation)` pairs, guaranteeing idempotent at-most-once
-/// teardown that is ABA-safe against both `primary` address reuse and `wrapper` address reuse.
-static LIVE_WRAPPERS: Mutex<Option<HashSet<(usize, u64)>>> = Mutex::new(None);
+static PRIMARY_TO_WRAPPER: super::sharded::Sharded<(usize, u64)> = super::sharded::Sharded::new();
+/// Set of currently allocated wrappers keyed by `wrapper -> generation`, guaranteeing idempotent
+/// at-most-once teardown that is ABA-safe against both `primary` and `wrapper` address reuse.
+static LIVE_WRAPPERS: super::sharded::Sharded<u64> = super::sharded::Sharded::new();
 
 struct Vtable(usize);
 
@@ -377,8 +377,8 @@ pub unsafe fn wrap(pc: *mut c_void) -> *mut c_void {
     *(o.add(F_BACKING) as *mut usize) = pc as usize;
     WRAPPER_OF.lock().unwrap().get_or_insert_with(HashMap::new).insert(pc as usize, o as usize);
     if tracked_gen != 0 {
-        LIVE_WRAPPERS.lock().unwrap().get_or_insert_with(HashSet::new).insert((o as usize, tracked_gen));
-        PRIMARY_TO_WRAPPER.lock().unwrap().get_or_insert_with(HashMap::new).insert(pc as usize, (o as usize, tracked_gen));
+        LIVE_WRAPPERS.insert(o as usize, tracked_gen);
+        PRIMARY_TO_WRAPPER.insert(pc as usize, (o as usize, tracked_gen));
     }
     o as *mut c_void
 }
@@ -727,29 +727,17 @@ pub(super) fn peek_primary_calls_on_this_thread() -> u64 {
 
 #[cfg(test)]
 pub(super) fn is_live_wrapper_for_test(wrapper: usize) -> bool {
-    LIVE_WRAPPERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.iter().any(|&(w, _)| w == wrapper))
+    LIVE_WRAPPERS.contains(wrapper)
 }
 
 #[cfg(test)]
 pub(super) fn is_live_wrapper_gen_for_test(wrapper: usize, wrapper_gen: u64) -> bool {
-    LIVE_WRAPPERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(wrapper, wrapper_gen)))
+    LIVE_WRAPPERS.read(wrapper, |&g| g == wrapper_gen).unwrap_or(false)
 }
 
 #[cfg(test)]
 pub(super) fn has_primary_mapping_for_test(primary: usize) -> bool {
-    PRIMARY_TO_WRAPPER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|m| m.contains_key(&primary))
+    PRIMARY_TO_WRAPPER.contains(primary)
 }
 
 /// Look up the `(wrapper, generation)` pair owning `primary` while `primary` still has COM
@@ -760,11 +748,7 @@ pub(super) fn peek_primary_wrapper(primary: usize) -> Option<(usize, u64)> {
     if primary == 0 {
         return None;
     }
-    PRIMARY_TO_WRAPPER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&primary).copied())
+    PRIMARY_TO_WRAPPER.get(primary)
 }
 
 unsafe fn teardown_wrapper_body(primary: usize, wrapper: usize) {
@@ -825,22 +809,14 @@ pub(super) fn teardown_wrapper_if_live(primary: usize, expected_wrapper: usize, 
     if expected_wrapper == 0 || expected_gen == 0 {
         return;
     }
-    let was_live = LIVE_WRAPPERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .is_some_and(|set| set.remove(&(expected_wrapper, expected_gen)));
+    let mut was_live = false;
+    LIVE_WRAPPERS.remove_if_and(expected_wrapper, |&g| g == expected_gen, |removed| {
+        was_live = removed;
+    });
     if !was_live {
         return;
     }
-    {
-        let mut pm = PRIMARY_TO_WRAPPER.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = pm.as_mut() {
-            if m.get(&primary) == Some(&(expected_wrapper, expected_gen)) {
-                m.remove(&primary);
-            }
-        }
-    }
+    PRIMARY_TO_WRAPPER.remove_if_and(primary, |&entry| entry == (expected_wrapper, expected_gen), |_| {});
     unsafe {
         teardown_wrapper_body(primary, expected_wrapper);
     }

@@ -755,6 +755,7 @@ unsafe fn reserve_closed_segment(
     } else {
         static CLOSE_ERR: AtomicU64 = AtomicU64::new(0);
         warn(&CLOSE_ERR, "put-off segment", format_args!("Close failed ({hr:#x})"));
+        real::forget_command_list(made);
         pc::<unsafe extern "system" fn(*mut c_void) -> u32>(made, 2)(made);
         None
     }

@@ -16,7 +16,7 @@
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::core::Interface;
@@ -46,6 +46,7 @@ struct Backing {
 
 #[derive(Default)]
 struct State {
+    is_global: bool,
     /// title allocator → the PC allocator in use (absent: itself)
     cur: HashMap<usize, usize>,
     /// title allocator → PC allocators put aside
@@ -128,9 +129,43 @@ fn same_submit(a: &LastSubmit, b: &LastSubmit) -> bool {
         && a.recording == b.recording
 }
 
+impl State {
+    fn global() -> Self {
+        Self { is_global: true, ..Default::default() }
+    }
+
+    fn cur_insert(&mut self, alloc: usize, pc: usize) -> Option<usize> {
+        let prev = self.cur.insert(alloc, pc);
+        if self.is_global {
+            SWAPPED_ALLOCS.insert(alloc, pc);
+            if prev.is_none() {
+                SWAPPED_ALLOCS_COUNT.fetch_add(1, Ordering::Release);
+            }
+        }
+        prev
+    }
+
+    fn cur_remove(&mut self, alloc: usize) -> Option<usize> {
+        let prev = self.cur.remove(&alloc);
+        if self.is_global && prev.is_some() {
+            SWAPPED_ALLOCS.remove(alloc);
+            SWAPPED_ALLOCS_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        prev
+    }
+}
+
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static SWAPPED_ALLOCS: super::sharded::Sharded<usize> = super::sharded::Sharded::new();
+static SWAPPED_ALLOCS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn global_state(g: &mut Option<State>) -> &mut State {
+    let s = g.get_or_insert_with(State::global);
+    s.is_global = true;
+    s
+}
 
 /// Whether a submit marked at fence `value` must be treated as still in flight given
 /// `GetCompletedValue() == completed`. D3D12 returns `u64::MAX` after device removal; treating
@@ -1018,7 +1053,7 @@ pub(super) fn begin_submit(lists: &[*mut c_void]) -> Option<BeginSubmit> {
     let mut entries = Vec::new();
     entries.try_reserve(lists.len()).ok()?;
     let mut g = STATE.lock().unwrap();
-    let s = g.get_or_insert_with(State::default);
+    let s = global_state(&mut g);
     s.list_lifetimes.try_reserve(lists.len()).ok()?;
     s.submit_pins.try_reserve(lists.len()).ok()?;
     for &list in lists {
@@ -1176,7 +1211,7 @@ impl PendingSubmit {
         // `begin_submit` intentionally does not initialize allocator state when swapping is off;
         // a requested receipt still needs the shared queue-generation marker namespace.
         if self.entries.is_empty() {
-            STATE.lock().unwrap().get_or_insert_with(State::default);
+            global_state(&mut STATE.lock().unwrap());
         }
         self.finish_with_queue_ops_inner(key, create, signal)
     }
@@ -1717,7 +1752,7 @@ pub fn reset_list(list: usize, alloc: usize, ty: i32, reset: impl FnOnce(usize) 
         return hr;
     }
     let mut g = STATE.lock().unwrap();
-    let s = g.get_or_insert_with(State::default);
+    let s = global_state(&mut g);
     if ty >= 0 {
         s.types.insert(alloc, ty);
     }
@@ -1743,7 +1778,8 @@ pub(super) fn recording_backing(list: usize) -> Option<usize> {
 /// aside); `pc == alloc` ends that.
 #[cfg(test)]
 pub(super) fn stand_in_for_test(alloc: usize, pc: usize) {
-    STATE.lock().unwrap().get_or_insert_with(State::default).cur.insert(alloc, pc);
+    let mut g = STATE.lock().unwrap();
+    global_state(&mut g).cur_insert(alloc, pc);
 }
 
 /// Take away an allocator of a test that is no COM object and that `list` still records on: left
@@ -1777,11 +1813,14 @@ pub(super) fn remove_for_test(alloc: usize) {
 }
 
 /// The PC allocator the title's allocator `alloc` stands for now.
+///
+/// Uses an atomic swapped-allocator counter plus a 64-sharded map synchronized under `STATE`, so
+/// normal unswapped calls take zero locks and swapped calls never contend on global `STATE`.
 pub fn current(alloc: usize) -> usize {
-    if !enabled() {
+    if !enabled() || SWAPPED_ALLOCS_COUNT.load(Ordering::Acquire) == 0 {
         return alloc;
     }
-    STATE.lock().unwrap().as_ref().and_then(|s| s.cur.get(&alloc).copied()).unwrap_or(alloc)
+    SWAPPED_ALLOCS.get(alloc).unwrap_or(alloc)
 }
 
 /// `list` (of type `ty`) was made recording on the PC allocator `raw` itself
@@ -1791,7 +1830,7 @@ pub fn created_on(list: usize, raw: usize, ty: i32) {
         return;
     }
     let mut g = STATE.lock().unwrap();
-    let s = g.get_or_insert_with(State::default);
+    let s = global_state(&mut g);
     // (over what an earlier allocator at the address left: the driver took a list of this type)
     s.types.insert(raw, ty);
     move_list(s, list, raw);
@@ -2532,7 +2571,7 @@ fn ensure_list_lifetimes(lists: &[*mut c_void]) {
         return;
     }
     let mut g = lock_for_submit();
-    let s = g.get_or_insert_with(State::default);
+    let s = global_state(&mut g);
     for &l in lists {
         let list = l as usize;
         s.list_lifetimes.entry(list).or_insert_with(|| {
@@ -2696,7 +2735,7 @@ unsafe fn forget_in(s: &mut State, alloc: usize, free: &HashSet<usize>) -> (Vec<
     s.types.remove(&alloc);
     s.resetting.remove(&alloc);
     let mut mine: Vec<usize> = s.aside.remove(&alloc).unwrap_or_default();
-    mine.extend(s.cur.remove(&alloc));
+    mine.extend(s.cur_remove(alloc));
     mine.push(alloc);
     mine.sort_unstable();
     mine.dedup();
@@ -3009,7 +3048,7 @@ unsafe fn title_reset_with(
     let a = alloc as usize;
     let mut initial_snapshot = {
         let mut g = STATE.lock().unwrap();
-        let s = g.get_or_insert_with(State::default);
+        let s = global_state(&mut g);
         match try_fast_title_reset_in(s, a) {
             FastTitleReset::AlreadyResetting => return Some(crate::util::E_FAIL),
             FastTitleReset::Idle { has_own_aside, has_any_aside } => {
@@ -3031,7 +3070,7 @@ unsafe fn title_reset_with(
             Some(snapshot) => snapshot,
             None => {
                 let mut g = STATE.lock().unwrap();
-                let s = g.get_or_insert_with(State::default);
+                let s = global_state(&mut g);
                 if s.resetting.contains_key(&a) {
                     return Some(crate::util::E_FAIL);
                 }
@@ -3201,9 +3240,9 @@ fn commit_reset(
         stamp_idle_if_unused(old_backing);
     }
     if candidate == alloc {
-        s.cur.remove(&alloc);
+        s.cur_remove(alloc);
     } else {
-        s.cur.insert(alloc, candidate);
+        s.cur_insert(alloc, candidate);
     }
     if created { s.made += 1; }
     s.swaps += 1;
@@ -3304,7 +3343,7 @@ mod title_reset_fastpath_tests {
                 if let Some(s) = g.as_mut() {
                     s.backings.remove(&self.0);
                     s.resetting.remove(&self.0);
-                    s.cur.remove(&self.0);
+                    s.cur_remove(self.0);
                     s.types.remove(&self.0);
                     s.aside.remove(&self.0);
                 }
@@ -3314,7 +3353,7 @@ mod title_reset_fastpath_tests {
 
         {
             let mut g = STATE.lock().unwrap();
-            let s = g.get_or_insert_with(State::default);
+            let s = global_state(&mut g);
             let b = backing_mut(s, alloc);
             b.idle_since = Some(Instant::now() - Duration::from_secs(5));
         }

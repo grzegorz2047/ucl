@@ -801,3 +801,45 @@ fn fail_closed_slot_148_and_all_recording_slots_never_touch_closed_standby() {
         drop(Box::from_raw(standby));
     }
 }
+
+#[test]
+fn sharded_live_wrappers_and_primary_map_teardown_respects_generation_across_shards() {
+    let vt = vec![fake_release as usize; 4];
+    let mut primaries = Vec::new();
+    let mut wrappers = Vec::new();
+    for _ in 0..80 {
+        let p = Box::into_raw(Box::new(Fake { vt: vt.as_ptr(), refs: 1 }));
+        let tracked_gen = next_wrapper_gen();
+        let layout = std::alloc::Layout::from_size_align(OBJECT_BYTES, 64).unwrap();
+        let w = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!w.is_null());
+        unsafe {
+            *(w as *mut usize) = vtable();
+            *(w.add(F_TRACKED) as *mut u64) = tracked_gen;
+            *(w.add(F_PRIMARY) as *mut usize) = p as usize;
+            *(w.add(F_BACKING) as *mut usize) = p as usize;
+        }
+        LIVE_WRAPPERS.insert(w as usize, tracked_gen);
+        PRIMARY_TO_WRAPPER.insert(p as usize, (w as usize, tracked_gen));
+        assert!(is_live_wrapper_for_test(w as usize));
+        assert!(is_live_wrapper_gen_for_test(w as usize, tracked_gen));
+        assert!(has_primary_mapping_for_test(p as usize));
+        assert_eq!(peek_primary_wrapper(p as usize), Some((w as usize, tracked_gen)));
+        primaries.push(p);
+        wrappers.push((w as usize, tracked_gen));
+    }
+
+    for (&p, &(w, g)) in primaries.iter().zip(wrappers.iter()) {
+        // Stale generation must not tear down or remove the live entry.
+        teardown_wrapper_if_live(p as usize, w, g.wrapping_add(1));
+        assert!(is_live_wrapper_gen_for_test(w, g));
+        assert_eq!(peek_primary_wrapper(p as usize), Some((w, g)));
+
+        // Exact generation tears down cleanly across both sharded tables.
+        teardown_wrapper_if_live(p as usize, w, g);
+        assert!(!is_live_wrapper_for_test(w));
+        assert!(!has_primary_mapping_for_test(p as usize));
+        assert_eq!(peek_primary_wrapper(p as usize), None);
+        unsafe { drop(Box::from_raw(p)) };
+    }
+}

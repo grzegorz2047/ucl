@@ -120,7 +120,7 @@ fn release_probe_retries_a_same_address_backing_replacement() {
     let key = root.as_raw() as usize;
     let first_generation = {
         let mut g = STATE.lock().unwrap();
-        let backing = backing_mut(g.get_or_insert_with(State::default), key);
+        let backing = backing_mut(global_state(&mut g), key);
         backing.marks.insert(7, (fence.clone(), 2));
         backing.generation
     };
@@ -195,7 +195,7 @@ fn completion_queries_run_outside_allocator_state() {
     let (list, lifetime) = (0x7ffe_6a01usize, 17u64);
     {
         let mut g = STATE.lock().unwrap();
-        let s = g.get_or_insert_with(State::default);
+        let s = global_state(&mut g);
         s.list_lifetimes.insert(list, lifetime);
         s.recordings.insert(list, 3);
         s.last_submit.insert(list, LastSubmit { queue: 0x81, fence: fence.clone(), value: 1, recording: 3 });
@@ -487,8 +487,8 @@ fn released_namespace_keeps_busy_made_backing_until_retirement() {
     let (alloc, made) = (0x7ffe_6100usize, 0x7ffe_6200usize);
     {
         let mut g = STATE.lock().unwrap();
-        let s = g.get_or_insert_with(State::default);
-        s.cur.insert(alloc, made);
+        let s = global_state(&mut g);
+        s.cur_insert(alloc, made);
         s.backings.insert(made, Backing { submit_pins: 1, ..Default::default() });
     }
     assert!(unsafe { allocator_in_flight(alloc) });
@@ -551,7 +551,7 @@ fn transferred_owner_is_released_once_outside_state_after_logical_forget() {
     let owner = unsafe { ID3D12CommandAllocator::from_raw(raw) };
     {
         let mut g = STATE.lock().unwrap();
-        g.get_or_insert_with(State::default).backings.insert(
+        global_state(&mut g).backings.insert(
             raw as usize,
             Backing { submit_pins: 1, release_owner: Some(owner), ..Default::default() },
         );
@@ -609,7 +609,7 @@ fn forget_of_an_idle_owned_backing_clears_its_split_recordings() {
     let owner = unsafe { ID3D12CommandAllocator::from_raw(raw) };
     {
         let mut g = STATE.lock().unwrap();
-        g.get_or_insert_with(State::default)
+        global_state(&mut g)
             .backings
             .insert(raw as usize, Backing { release_owner: Some(owner), ..Default::default() });
     }
@@ -792,7 +792,7 @@ fn submit_reservation_keeps_pre_reset_attribution_across_queues() {
     let retired = {
         let mut g = STATE.lock().unwrap();
         let s = g.as_mut().unwrap();
-        s.cur.remove(&alloc);
+        s.cur_remove(alloc);
         s.aside.remove(&alloc);
         s.types.remove(&alloc);
         [s.backings.remove(&alloc), s.backings.remove(&next)]
@@ -1002,7 +1002,7 @@ fn reset_commit_rejects_reentrant_backing_mutation() {
     let (alloc, spare, list) = (0x7ffe_7a10usize, 0x7ffe_7a20usize, 0x7ffe_7a30usize);
     let (mine, probes, token) = {
         let mut g = STATE.lock().unwrap();
-        let s = g.get_or_insert_with(State::default);
+        let s = global_state(&mut g);
         s.types.insert(alloc, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
         move_list(s, list, alloc);
         s.aside.insert(alloc, vec![spare]);
@@ -1477,7 +1477,7 @@ fn removed_device_fence_u64_max_is_treated_as_in_flight() {
     let (list, alloc, lifetime) = (0x7ffe_6f01usize, 0x7ffe_6f02usize, 99u64);
     {
         let mut g = STATE.lock().unwrap();
-        let s = g.get_or_insert_with(State::default);
+        let s = global_state(&mut g);
         s.list_lifetimes.insert(list, lifetime);
         s.recordings.insert(list, 1);
         s.last_submit.insert(list, LastSubmit { queue: 0x91, fence: fence.clone(), value: 1, recording: 1 });
@@ -1684,7 +1684,7 @@ fn reclaim_idle_aside_still_trims_when_no_unreset_spares_need_reset() {
             let mut g = STATE.lock().unwrap();
             if let Some(s) = g.as_mut() {
                 s.aside.remove(&self.0);
-                s.cur.remove(&self.0);
+                s.cur_remove(self.0);
                 s.types.remove(&self.0);
                 s.backings.remove(&self.1);
             }
@@ -1693,9 +1693,9 @@ fn reclaim_idle_aside_still_trims_when_no_unreset_spares_need_reset() {
     let _cleanup = Cleanup(owner, spare);
     {
         let mut g = STATE.lock().unwrap();
-        let s = g.get_or_insert_with(State::default);
+        let s = global_state(&mut g);
         s.types.insert(owner, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
-        s.cur.insert(owner, owner);
+        s.cur_insert(owner, owner);
         s.aside.insert(owner, vec![spare]);
         let backing = backing_mut(s, spare);
         backing.already_reset = true;
@@ -1777,7 +1777,7 @@ fn deferred_queue_pending_list_prevents_idle_aside_trim_until_flushed() {
                     let mut g = STATE.lock().unwrap();
                     if let Some(s) = g.as_mut() {
                         s.aside.remove(&self.owner_raw);
-                        s.cur.remove(&self.owner_raw);
+                        s.cur_remove(self.owner_raw);
                         s.types.remove(&self.owner_raw);
                         vec![
                             s.backings.remove(&self.owner_raw),
@@ -1803,9 +1803,9 @@ fn deferred_queue_pending_list_prevents_idle_aside_trim_until_flushed() {
 
         {
             let mut g = STATE.lock().unwrap();
-            let s = g.get_or_insert_with(State::default);
+            let s = global_state(&mut g);
             s.types.insert(owner_raw, D3D12_COMMAND_LIST_TYPE_DIRECT.0);
-            s.cur.insert(owner_raw, owner_raw);
+            s.cur_insert(owner_raw, owner_raw);
             s.aside.insert(owner_raw, vec![spare_raw]);
             move_list(s, list_raw, spare_raw);
         }
@@ -1990,7 +1990,7 @@ fn cleanup_resubmit_test_entries(lists: &[usize], allocs: &[usize]) {
                 }
             }
             for &alloc in allocs {
-                s.cur.remove(&alloc);
+                s.cur_remove(alloc);
                 s.aside.remove(&alloc);
                 s.types.remove(&alloc);
                 if let Some(b) = s.backings.remove(&alloc) {
@@ -3305,4 +3305,64 @@ fn aside_count_excludes_title_owners_and_free_reset_repatriates_to_hard_trim_one
     assert_eq!(aside_spare_count_in(&s), 1);
     assert_eq!(s.cur.get(&owner_c), Some(&spare_c));
     assert!(s.aside[&owner_c].contains(&owner_c), "title's own owner_c is never trimmed");
+}
+
+#[test]
+fn current_resolves_swaps_without_locking_state_and_reset_list_commits_once() {
+    if !enabled() {
+        return;
+    }
+    let (alloc, spare, list) = (0x7ffe_e100usize, 0x7ffe_e200usize, 0x7ffe_e300usize);
+    struct Cleanup(usize, usize, usize);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let mut g = STATE.lock().unwrap();
+            if let Some(s) = g.as_mut() {
+                s.cur_remove(self.0);
+                s.types.remove(&self.0);
+                s.of_list.remove(&self.2);
+                s.recordings.remove(&self.2);
+                s.backings.remove(&self.0);
+                s.backings.remove(&self.1);
+            }
+        }
+    }
+    let _cleanup = Cleanup(alloc, spare, list);
+
+    // Unswapped and swapped `current(alloc)` must never acquire `STATE.lock()`.
+    {
+        let _state_guard = STATE.lock().unwrap();
+        assert_eq!(current(alloc), alloc);
+    }
+    stand_in_for_test(alloc, spare);
+    {
+        let _state_guard = STATE.lock().unwrap();
+        assert_eq!(current(alloc), spare, "swapped allocator must resolve outside STATE.lock()");
+    }
+
+    // Failed native reset does not commit `of_list` / `recordings`.
+    let hr_fail = reset_list(list, alloc, D3D12_COMMAND_LIST_TYPE_DIRECT.0, |backing| {
+        assert_eq!(backing, spare);
+        crate::util::E_FAIL
+    });
+    assert_eq!(hr_fail, crate::util::E_FAIL);
+    assert_eq!(recording_backing(list), None);
+
+    // Successful native reset commits `of_list`, `types`, and `recordings` under one STATE lock
+    // (holding STATE is forbidden during the driver reset callback, verified via `try_lock`).
+    let hr_ok = reset_list(list, alloc, D3D12_COMMAND_LIST_TYPE_DIRECT.0, |backing| {
+        assert_eq!(backing, spare);
+        assert!(STATE.try_lock().is_ok(), "STATE must not be held during reset callback");
+        0
+    });
+    assert_eq!(hr_ok, 0);
+    assert_eq!(recording_backing(list), Some(spare));
+    assert_eq!(type_for_test(alloc), Some(D3D12_COMMAND_LIST_TYPE_DIRECT.0));
+
+    // Removing the stand-in falls back cleanly to `alloc`.
+    {
+        let mut g = STATE.lock().unwrap();
+        global_state(&mut g).cur_remove(alloc);
+        assert_eq!(current(alloc), alloc);
+    }
 }
