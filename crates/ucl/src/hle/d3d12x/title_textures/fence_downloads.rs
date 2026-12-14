@@ -271,6 +271,8 @@ pub(super) unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> b
         for (offset, run_end) in changed_page_runs(at, old, new) {
             let len = run_end - offset;
             std::ptr::copy_nonoverlapping(new[offset..run_end].as_ptr(), (at + offset) as *mut u8, len);
+            // Notify aliased textures immediately so coherence never waits on a future write-watch pass.
+            gpu_wrote(at + offset, len);
             written_bytes = written_bytes.saturating_add(len as u64);
         }
         note_coherent_download_write(written_bytes);
@@ -304,6 +306,8 @@ pub(super) unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> b
             } else if !crate::util::write_current_process_checked(address, slice) {
                 return false;
             }
+            // Announce completed chunks immediately so aliases see them even if a later chunk fails.
+            gpu_wrote(address, slice.len());
             offset = chunk_end;
         }
     }

@@ -71,6 +71,20 @@ fn sampler_x_bounds_invalid_host_fields() {
 }
 
 #[test]
+fn sampler_x_legacy_toggle_switches_between_default_and_pre_2dd4d9b_modes() {
+    assert!(!sampler_x_legacy_for(None) && !sampler_x_legacy_for(Some("0")) && sampler_x_legacy_for(Some("1")));
+    let mut w = [0u32; 27];
+    w[1..4].copy_from_slice(&[0, 1, 0]);
+    w[6..12].copy_from_slice(&[4, 3, 5, 1.25f32.to_bits(), 8.0f32.to_bits(), 0.5f32.to_bits()]);
+    w[13] = 8;
+    w[16] = D3D12_COMPARISON_FUNC_LESS_EQUAL.0 as u32;
+    w[17..21].copy_from_slice(&[1.0f32, 0.25, 0.5, 1.0].map(f32::to_bits));
+    let (def, leg) = (sampler_x_desc_with(&w, true, false), sampler_x_desc_with(&w, true, true));
+    assert_eq!((def.Filter, def.BorderColor, def.MaxLOD, def.MaxAnisotropy), (D3D12_FILTER_COMPARISON_MIN_LINEAR_MAG_MIP_POINT, [1.0, 0.25, 0.5, 1.0], 1.25, 1));
+    assert_eq!((leg.Filter, leg.BorderColor, leg.MaxLOD, leg.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, [0.0; 4], 8.0, 8));
+}
+
+#[test]
 fn new_command_lists_use_the_allocator_pools_active_backing() {
     assert_eq!(active_list_allocator_with(0x1000, |alloc| {
         assert_eq!(alloc, 0x1000);

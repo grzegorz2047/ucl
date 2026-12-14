@@ -726,9 +726,43 @@ pub(super) unsafe extern "system" fn create_sampler_x(this: *mut c_void, x: *con
     real::dev_create_sampler_x(this, &d, dest);
 }
 
+/// Diagnostic toggle (`UCL_SAMPLER_X_LEGACY=1`): restore pre-`2dd4d9b` CreateSamplerX mapping.
+fn sampler_x_legacy_for(env: Option<&str>) -> bool {
+    env.is_some_and(|v| v.trim() == "1")
+}
+
+fn sampler_x_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        let on = sampler_x_legacy_for(std::env::var("UCL_SAMPLER_X_LEGACY").ok().as_deref());
+        if on {
+            crate::xlog_info!("D3D12.X: UCL_SAMPLER_X_LEGACY=1 active; using pre-2dd4d9b CreateSamplerX behavior");
+        }
+        on
+    })
+}
+
 /// Console word layout cross-checked against LARP #6531 (2026-12-14).
 /// Only comparisons other than ALWAYS/NEVER imply a comparison sampler.
 fn sampler_x_desc(w: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    sampler_x_desc_with(w, aniso_point_mip, sampler_x_legacy())
+}
+
+fn sampler_x_desc_with(w: &[u32; 27], aniso_point_mip: bool, legacy: bool) -> D3D12_SAMPLER_DESC {
+    if legacy {
+        return D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_ANISOTROPIC,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[6] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[7] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[8] as i32),
+            MipLODBias: f32::from_bits(w[11]),
+            MaxAnisotropy: w[13].clamp(1, 16),
+            ComparisonFunc: D3D12_COMPARISON_FUNC(w[16] as i32),
+            BorderColor: [0.0; 4],
+            MinLOD: f32::from_bits(w[9]),
+            MaxLOD: f32::from_bits(w[10]),
+        };
+    }
     let (mag, min, mip) = (w[1], w[2], w[3]);
     let anisotropic = matches!(mag, 2 | 3) || matches!(min, 2 | 3);
     let base = if !anisotropic {

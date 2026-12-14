@@ -590,10 +590,11 @@ fn bounded_watch_runs(
     out
 }
 
+// `UCL_WATCH_GAP_MB` caps the max coalescing gap; an explicit `UCL_WATCH_EXTRA_CALLS`
+// can still cut the largest cold holes inside those coalesced runs.
 fn watch_cut_budget() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        if std::env::var_os("UCL_WATCH_GAP_MB").is_some() { return 0; }
         std::env::var("UCL_WATCH_EXTRA_CALLS").ok()
             .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(64)
     })
@@ -602,6 +603,37 @@ fn watch_cut_budget() -> usize {
 #[cfg(test)]
 mod bounded_run_tests {
     use super::*;
+
+    #[test]
+    fn explicit_extra_calls_survive_manual_gap() {
+        // Process-wide env switches are OnceLock-cached; isolate in a fresh child process.
+        const CHILD: &str = "UCL_TEST_WATCH_CUT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::title_textures::hot_blocks::bounded_run_tests::explicit_extra_calls_survive_manual_gap",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("UCL_WATCH_GAP_MB", "32")
+                .env("UCL_WATCH_EXTRA_CALLS", "16")
+                .env("UCL_WATCH_ADAPTIVE_GAP", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "child test failed ({:?}):\n{}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+        assert_eq!(hot_gap(), 32 << 20);
+        assert!(!adaptive_watch_gap());
+        assert_eq!(watch_cut_budget(), 16);
+    }
 
     #[test]
     fn bounded_refresh_splits_largest_cold_gaps_with_no_coverage_loss() {
@@ -758,6 +790,7 @@ pub(super) fn hot_runs_with_groups_at(
     let h = g.get_or_insert_with(HotBlocks::default);
     update_alloc_regions_monotonic(h, res_gen, allocs);
     let active = std::mem::take(&mut h.alloc_regions);
+    let gap = density_gap(gap, h.hot.len(), h.known.len(), adaptive);
     let (runs, hot_now) = hot_runs_in_allocs_framed(
         h,
         ranges,

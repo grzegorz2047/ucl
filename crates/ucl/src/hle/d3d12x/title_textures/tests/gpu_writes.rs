@@ -574,3 +574,73 @@ fn coherent_download_write_counter_tracks_committed_window_writes() {
     assert_eq!(after.coherent_download_writes_count, b1.coherent_download_writes_count + 1);
     assert_eq!(after.coherent_download_writes_bytes, b1.coherent_download_writes_bytes + 4096);
 }
+
+#[test]
+fn write_changed_pages_notifies_aliases_for_completed_chunks_before_failure() {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+        PAGE_READONLY, PAGE_READWRITE,
+    };
+    const PAGE: usize = 4096;
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _refresh = hold_refresh_for_test();
+    unsafe {
+        let len = 3 * PAGE;
+        let base = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+        assert_ne!(base, 0);
+        std::ptr::write_bytes(base as *mut u8, 0, len);
+        forget_known_in(base, len);
+
+        let mut old_prot = 0u32;
+        assert_ne!(VirtualProtect((base + PAGE) as *const c_void, PAGE, PAGE_READONLY, &mut old_prot), 0);
+
+        let old = vec![0u8; len];
+        assert!(write_changed_pages(base, &old, &old));
+        assert!(known_in(base, len).is_empty(), "unchanged pages must not notify gpu_wrote");
+
+        let mut new = old.clone();
+        new[17] = 0x5A;
+        new[PAGE + 9] = 0x7E;
+        assert!(!write_changed_pages(base, &old, &new), "read-only page 1 must fail");
+        assert_eq!(*((base + 17) as *const u8), 0x5A, "completed chunk 0 must be written before page 1 fails");
+        assert_eq!(*((base + PAGE + 9) as *const u8), 0);
+
+        let notes = known_in(base, len);
+        assert_eq!(notes, vec![(base, PAGE)], "completed chunk 0 must emit gpu_wrote before later failure");
+        forget_known_in(base, len);
+
+        let mut t = Table::new();
+        t.link_src_with(1, base, PAGE, false);
+        t.link_src_with(2, base, PAGE, false);
+        t.link_src_with(3, base + 2 * PAGE, PAGE, false);
+        let mut names = Vec::new();
+        t.touched_by_into(&[notes[0].0], PAGE, &mut names);
+        names.sort_unstable();
+        assert_eq!(names, vec![1, 2], "gpu_wrote notice must reach every alias at the page");
+
+        assert_ne!(VirtualProtect((base + PAGE) as *const c_void, PAGE, PAGE_READWRITE, &mut old_prot), 0);
+        let mut partial_old = old;
+        partial_old[17] = 0x5A;
+        assert!(write_changed_pages(base, &partial_old, &new));
+        assert_eq!(*((base + PAGE + 9) as *const u8), 0x7E);
+        assert_eq!(known_in(base, len), vec![(base + PAGE, PAGE)]);
+
+        forget_known_in(base, len);
+        VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+
+        if let Some(uma) = crate::gpu::uma::get() {
+            if let Some(ptr) = uma.alloc(2 * PAGE, PAGE) {
+                let va = ptr as usize;
+                std::ptr::write_bytes(ptr, 0, 2 * PAGE);
+                forget_known_in(va, 2 * PAGE);
+                let uma_old = vec![0u8; 2 * PAGE];
+                let mut uma_new = uma_old.clone();
+                uma_new[PAGE + 3] = 0xCD;
+                assert!(write_changed_pages(va, &uma_old, &uma_new));
+                assert_eq!(known_in(va, 2 * PAGE), vec![(va + PAGE, PAGE)]);
+                forget_known_in(va, 2 * PAGE);
+                uma.free(va);
+            }
+        }
+    }
+}
