@@ -140,10 +140,16 @@ pub(in crate::hle::d3d12x) fn pressure_mip_clamp() -> u32 {
     if let Some(v) = TEST_PRESSURE_MIP_CLAMP.with(|c| c.get()) {
         return v;
     }
-    static CLAMP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *CLAMP.get_or_init(|| {
-        parse_pressure_mip_clamp(std::env::var("UCL_PRESSURE_MIP_CLAMP").ok().as_deref())
-    })
+    static CLAMP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let explicit = *CLAMP.get_or_init(|| {
+        std::env::var("UCL_PRESSURE_MIP_CLAMP").ok().filter(|v| !v.trim().is_empty())
+            .map(|v| parse_pressure_mip_clamp(Some(&v)))
+    });
+    pressure_clamp_for(explicit, super::super::governor::level())
+}
+
+fn pressure_clamp_for(explicit: Option<u32>, level: super::super::governor::Level) -> u32 {
+    explicit.unwrap_or(if level == super::super::governor::Level::Critical { 2 } else { DEFAULT_PRESSURE_MIP_CLAMP })
 }
 
 /// Live lazy-level textures with `trimmed_min_mip > 0` (O(1) fast-path gate for SRV clamping).
@@ -1340,7 +1346,10 @@ pub(super) fn srv_recorded_mip_range(
 /// streamed textures clamp and skip mip 0 BEFORE local VRAM hits the OS paging cliff.
 #[inline]
 fn mip_pressure_active() -> bool {
+    // Shared direct memory can be exhausted even while LOCAL is below its ceiling.
+    // Observe-only mode reports Green through level(). Soft only trims idle pools.
     local_budget::hard_reclaim_active() || local_budget::local_over_budget_active()
+        || super::super::governor::level() >= super::super::governor::Level::Hard
 }
 
 /// Atomically prepare a mip-clamped SRV description (when `trimmed_min_mip > 0` or hard VRAM
@@ -2329,6 +2338,20 @@ mod level_retry_clamp_tests {
         assert_eq!(lv.finest_mapped_mip(), Some(0));
         lv.set_refused_min_mip(0);
         assert_eq!(REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed), base);
+    }
+
+    #[test]
+    fn dmem_critical_clamp_respects_overrides_and_live_fine_views() {
+        use crate::hle::d3d12x::governor::Level;
+        assert_eq!(pressure_clamp_for(None, Level::Hard), 1);
+        assert_eq!(pressure_clamp_for(None, Level::Critical), 2);
+        assert_eq!(pressure_clamp_for(Some(0), Level::Critical), 0);
+        assert_eq!(pressure_clamp_for(Some(1), Level::Critical), 1);
+        let mut lv = Levels::new(&[(0, 16), (16, 4), (20, 1)], Some((21, 1)), 22, 6).unwrap();
+        assert_eq!(upload_skip_below_mip(&lv, true, true, 2), 2);
+        lv.min_srv_mip = Some(0);
+        assert_eq!(upload_skip_below_mip(&lv, true, true, 2), 0);
+        assert_eq!(trim_cutoff_mip(&lv, true, 2), 0);
     }
 
     #[test]

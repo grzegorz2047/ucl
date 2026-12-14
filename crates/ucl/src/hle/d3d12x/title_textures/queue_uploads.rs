@@ -11,10 +11,35 @@ pub(super) const BATCH_ITEMS: usize = 256;
 /// `picked_count` textures totalling `picked_bytes` on `batch_dev`. An empty batch always takes
 /// its first upload (even if larger than `BATCH_BYTES`) so progress is guaranteed.
 pub(super) fn batch_fits(picked_count: usize, picked_bytes: usize, batch_dev: usize, next_dev: usize, next_bytes: usize) -> bool {
+    batch_fits_at(picked_count, picked_bytes, batch_dev, next_dev, next_bytes, super::super::governor::level())
+}
+
+fn batch_fits_at(
+    picked_count: usize, picked_bytes: usize, batch_dev: usize, next_dev: usize,
+    next_bytes: usize, pressure: super::super::governor::Level,
+) -> bool {
+    use super::super::governor::Level;
+    let limit = match pressure {
+        Level::Green => BATCH_BYTES,
+        Level::Soft => 24 << 20,
+        Level::Hard => 16 << 20,
+        Level::Critical => 8 << 20,
+    };
     picked_count == 0
         || (picked_count < BATCH_ITEMS
             && next_dev == batch_dev
-            && picked_bytes.saturating_add(next_bytes) <= BATCH_BYTES)
+            && picked_bytes.saturating_add(next_bytes) <= limit)
+}
+
+#[test]
+fn dmem_batches_shrink_before_allocating_and_allow_single_oversize_upload() {
+    use super::super::governor::Level::*;
+    for (level, mb) in [(Green, 32), (Soft, 24), (Hard, 16), (Critical, 8)] {
+        assert!(batch_fits_at(0, 0, 0, 1, 128 << 20, level));
+        assert!(batch_fits_at(1, 1 << 20, 1, 1, (mb - 1) << 20, level));
+        assert!(!batch_fits_at(1, 1 << 20, 1, 1, mb << 20, level));
+        assert!(!batch_fits_at(1, 1, 1, 2, 1, level));
+    }
 }
 
 pub(super) struct QueueUploads {
@@ -216,6 +241,10 @@ pub(super) static AGAIN: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(s
 /// Upload `items` on `queue`, a DIRECT one: the ones that could not be, the bytes of the others and
 /// where they went (None: there were none).
 pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
+    // Driver footprint queries and rectangle planning do not touch the live bytes.
+    // Do those before the mapping wait and queue lock. Keep fill/record/execute ordered.
+    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items)))
+        .map_err(|_| "texture upload: planning the upload buffer panicked".to_string())?;
     // The textures' tile mappings made since the queue last waited for them (a texture made on
     // another thread after `refresh_once`'s wait, or its levels mapped just now by
     // `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine page fault
@@ -233,7 +262,7 @@ pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, i
     let Some(q) = slot.as_mut() else { return Err("no fence for the queue".into()) };
     // (a piece that panicked on the way into the upload buffer: the batch fails before anything
     // is executed and is tried again, `RETRY`, rather than going up with what the buffer held)
-    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::submit(dev, queue, items)));
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::submit_prepared(queue, prepared)));
     let (failed, f, bytes) = submitted.map_err(|_| "texture upload: filling the upload buffer panicked".to_string())??;
     let Some(f) = f else { return Ok((failed, 0, None)) };
     // (through the PC queue slot: a title's queue may have the console's layout)

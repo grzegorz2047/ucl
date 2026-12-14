@@ -922,7 +922,7 @@ impl Hashes<'_> {
 
 /// The texels of `pieces` into the upload buffer mapped at `ptr`, with what is kept of the items'
 /// pages brought to what was read.
-unsafe fn fill(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64) {
+unsafe fn fill(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, bytes: u64) {
     // (taken out while they are worked on)
     let taken: Vec<Option<(Vec<AtomicU64>, u64)>> = items
         .iter()
@@ -934,7 +934,7 @@ unsafe fn fill(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64) {
             Some((std::mem::take(&mut k.hashes).into_iter().map(AtomicU64::new).collect(), k.forgotten))
         })
         .collect();
-    fill_hashed(items, pieces, ptr, bytes, &taken);
+    fill_hashed(items, pieces, work, ptr, bytes, &taken);
     for (it, t) in items.iter().zip(taken) {
         if let (Some(known), Some((h, forgotten))) = (&it.known, t) {
             let mut k = known.lock().unwrap();
@@ -945,12 +945,11 @@ unsafe fn fill(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64) {
     }
 }
 
-unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64, hashes: &[Option<(Vec<AtomicU64>, u64)>]) {
+unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, bytes: u64, hashes: &[Option<(Vec<AtomicU64>, u64)>]) {
     struct Mapped(*mut u8);
     // SAFETY: the workers write disjoint parts of the buffer
     unsafe impl Sync for Mapped {}
     let to = Mapped(ptr);
-    let work = work_of(items, pieces);
     let note = |item: usize, from: usize, b: &[u8]| {
         if let Some((pages, _)) = &hashes[item] {
             let it = &items[item];
@@ -1163,6 +1162,27 @@ pub(super) fn upload_pool_pressure_active_for(
         || host_avail_phys.is_some_and(|phys| phys < UPLOAD_HOST_PHYS_TRIM_BYTES)
 }
 
+fn idle_cap(steady: u64, hard: bool, dmem: super::governor::Level) -> u64 {
+    use super::governor::Level;
+    let cap = match dmem {
+        Level::Green => steady,
+        Level::Soft => steady.min(48 << 20),
+        Level::Hard => steady.min(32 << 20),
+        Level::Critical => steady.min(16 << 20),
+    };
+    if hard { cap.min(HARD_FREE_BYTES) } else { cap }
+}
+
+#[test]
+fn dmem_idle_upload_cache_never_grows_a_smaller_explicit_cap() {
+    use super::governor::Level::*;
+    for (level, mb) in [(Green, 256), (Soft, 48), (Hard, 32), (Critical, 16)] {
+        assert_eq!(idle_cap(256 << 20, false, level), mb << 20);
+        assert_eq!(idle_cap(256 << 20, true, level), mb.min(64) << 20);
+        assert_eq!(idle_cap(0, false, level), 0);
+    }
+}
+
 fn upload_pool_pressure_active() -> bool {
     upload_pool_pressure_active_for(
         super::vram::hard_total_pressure_active(),
@@ -1283,7 +1303,9 @@ static LAST_HARD_TRIM: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// subject to `HARD_TRIM_COOLDOWN`. Local-only VRAM pressure with healthy non-local and host RAM
 /// keeps staging warm. Safe to call from any thread (drops COM handles strictly outside `FREE`).
 pub(crate) fn trim_free_under_hard_pressure() -> u64 {
-    if !upload_pool_pressure_active() {
+    let hard = upload_pool_pressure_active();
+    let dmem = super::governor::level();
+    if !hard && dmem == super::governor::Level::Green {
         return 0;
     }
     let now = std::time::Instant::now();
@@ -1294,7 +1316,7 @@ pub(crate) fn trim_free_under_hard_pressure() -> u64 {
         }
         *last = Some(now);
     }
-    let freed = trim_free_to(resolved_steady_free_bytes().min(HARD_FREE_BYTES));
+    let freed = trim_free_to(idle_cap(resolved_steady_free_bytes(), hard, dmem));
     if freed > 0 {
         super::vram::record_hard_reclaim(false, 0, 0, 0, 0, freed);
     }
@@ -1370,7 +1392,8 @@ pub(super) fn give_back(mut job: Job) {
     drop(targets);
     let hard = upload_pool_pressure_active();
     let steady = resolved_steady_free_bytes();
-    let cap = if hard { steady.min(HARD_FREE_BYTES) } else { steady };
+    let dmem = super::governor::level();
+    let cap = idle_cap(steady, hard, dmem);
     let mut dropped = Vec::new();
     {
         let mut g = FREE.lock().unwrap();
@@ -1384,7 +1407,7 @@ pub(super) fn give_back(mut job: Job) {
     }
     let trimmed_bytes: u64 = dropped.iter().map(|j| j.bytes).sum();
     drop(dropped);
-    if hard && trimmed_bytes > 0 {
+    if (hard || dmem != super::governor::Level::Green) && trimmed_bytes > 0 {
         super::vram::record_hard_reclaim(false, 0, 0, 0, 0, trimmed_bytes);
     }
 }
@@ -1392,6 +1415,21 @@ pub(super) fn give_back(mut job: Job) {
 /// Upload `items` on `queue` (a DIRECT one): the ones that could not be (with why), and the job to
 /// give back once `queue` is past here (None: nothing was submitted).
 pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[Item]) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
+    submit_prepared(queue, prepare(dev, items))
+}
+
+// Keep the plan tied to the exact immutable item slice (including resource references,
+// changed ranges and mapped mip mask). Never cache a pointer to title memory or its bytes.
+pub(super) struct Prepared<'a> {
+    dev: &'a ID3D12Device,
+    items: &'a [Item],
+    failed: Vec<(usize, String)>,
+    pieces: Vec<Piece>,
+    work: Vec<Work>,
+    bytes: u64,
+}
+
+pub(super) unsafe fn prepare<'a>(dev: &'a ID3D12Device, items: &'a [Item]) -> Prepared<'a> {
     let (mut failed, mut pieces, mut bytes) = (Vec::new(), Vec::new(), 0u64);
     for (k, it) in items.iter().enumerate() {
         let (n, at) = (pieces.len(), bytes);
@@ -1401,11 +1439,20 @@ pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, item
             failed.push((k, e));
         }
     }
+    let work = work_of(items, &pieces);
+    Prepared { dev, items, failed, pieces, work, bytes }
+}
+
+pub(super) unsafe fn submit_prepared(
+    queue: &ID3D12CommandQueue, prepared: Prepared<'_>,
+) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
+    let Prepared { dev, items, failed, pieces, work, bytes } = prepared;
     if pieces.is_empty() {
         return Ok((failed, None, 0));
     }
     let mut job = take(dev, bytes)?;
-    fill(items, &pieces, job.ptr, bytes);
+    fill(items, &pieces, &work, job.ptr, bytes);
+    drop(work);
     let e = |x: windows::core::Error| format!("texture upload: {x}");
     let recorded = (|| {
         job.alloc.Reset().map_err(e)?;

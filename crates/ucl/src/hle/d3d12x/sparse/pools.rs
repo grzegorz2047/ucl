@@ -434,12 +434,12 @@ pub(super) unsafe fn apply_pending_priorities(pending: Option<(ID3D12Device, Vec
 }
 
 /// Active pool bytes, occupied tile bytes, retired pool bytes, committed CPU page bytes, and
-/// non-local staging/readback buffer bytes for `device`, from one state lock so a pool moving to
+/// non-local staging/readback buffer bytes, plus whole free heap bytes for `device`, from one state lock so a pool moving to
 /// the retired list cannot be counted twice.
-pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, usize, usize, usize) {
+pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, usize, usize, usize, usize) {
     let g = lock_state();
     let _held = holding(Holder::Other);
-    let Some(s) = g.as_ref() else { return (0, 0, 0, 0, 0) };
+    let Some(s) = g.as_ref() else { return (0, 0, 0, 0, 0, 0) };
     let (pools, occupied, retired, committed) = memory_byte_counts(
         device,
         s.dev.as_raw() as usize,
@@ -449,7 +449,7 @@ pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, 
         s.mapped.values().filter(|e| e.src == 0).map(|e| e.holes),
     );
     if device != s.dev.as_raw() as usize {
-        return (0, 0, 0, 0, 0);
+        return (0, 0, 0, 0, 0, 0);
     }
     let mut non_local = 0usize;
     if s.staging.is_some() {
@@ -467,7 +467,9 @@ pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, 
             non_local = non_local.saturating_add(j.cap);
         }
     }
-    (pools, occupied, retired, committed, non_local)
+    let empty = s.pools.iter().enumerate()
+        .filter(|(h, pool)| pool.is_some() && s.free.heap_len(*h) == POOL_TILES as usize).count();
+    (pools, occupied, retired, committed, non_local, empty.saturating_mul(POOL_TILES as usize).saturating_mul(TILE))
 }
 
 pub(super) fn memory_byte_counts(

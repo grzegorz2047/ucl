@@ -754,12 +754,15 @@ struct Asked {
 #[derive(Clone, Copy, Default)]
 struct TexBarrierMeta {
     res: usize,
+    discard: bool,
     layout_before_undefined: bool,
     uav_involved: bool,
 }
 
 /// Result of inspecting a title's `#146 Barrier(n, groups)` call.
 pub(super) struct BarrierPlan {
+    /// Validated legacy transitions for explicit, unsplit, single-owner DISCARD candidates.
+    pub(super) discards: Vec<[u32; 8]>,
     pub(super) transitions: SmallBuf<[u32; 8], INLINE_PLAN_ITEMS>,
     /// Texture handles requiring a same-state write-sync barrier (dropped by `transitions_of`
     /// because `before == after`, e.g., `UAV -> UAV` or `COMMON -> COMMON` write sync).
@@ -823,6 +826,7 @@ fn fast_readable_slice<T>(p: *const T, count: usize) -> bool {
 /// produce the legacy transitions, same-state texture UAV targets, and global-UAV requirement.
 pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) -> BarrierPlan {
     let fallback = || BarrierPlan {
+        discards: Vec::new(),
         transitions: SmallBuf::new(),
         scoped_uav: SmallBuf::new(),
         need_global_uav: true,
@@ -846,6 +850,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     }
     let mut textures: SmallBuf<Texture, INLINE_PLAN_ITEMS> = SmallBuf::new();
     let mut tex_meta: SmallBuf<TexBarrierMeta, INLINE_PLAN_ITEMS> = SmallBuf::new();
+    let mut has_discard = false;
     let mut scoped_uav: SmallBuf<usize, INLINE_PLAN_ITEMS> = SmallBuf::new();
     let mut need_global_uav = false;
     let mut all_textures_only = true;
@@ -963,7 +968,25 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                         res,
                         range: [r.IndexOrFirstMipLevel, r.NumMipLevels, r.FirstArraySlice, r.NumArraySlices, r.FirstPlane, r.NumPlanes],
                     });
+                    // Alias normalization also manufactures UNDEFINED. Only the original
+                    // layout and flag together authorize dropping the previous contents.
+                    let explicit = tb.Flags.0 == D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0;
+                    if explicit {
+                        static SEEN: AtomicU64 = AtomicU64::new(0);
+                        let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+                        if seen.is_power_of_two() {
+                            crate::xlog_info!("D3D12.X: #146 DISCARD seen x{seen} (last layout {raw_lb:#x}->{la:#x}, direct={direct})");
+                        }
+                    }
+                    let discard = explicit && direct && raw_res == res && res != 0 && raw_lb == UNDEFINED
+                        && sb != SYNC_SPLIT && sa != SYNC_SPLIT
+                        && ((r.NumMipLevels == 0 && matches!(r.IndexOrFirstMipLevel, 0 | u32::MAX))
+                            || (r.IndexOrFirstMipLevel == 0 && r.NumMipLevels == 1
+                                && r.FirstArraySlice == 0 && r.NumArraySlices == 1
+                                && r.FirstPlane == 0 && r.NumPlanes == 1));
+                    has_discard |= discard;
                     tex_meta.push(TexBarrierMeta {
+                        discard,
                         res,
                         layout_before_undefined,
                         uav_involved,
@@ -979,6 +1002,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     }
     if textures.is_empty() {
         return BarrierPlan {
+            discards: Vec::new(),
             transitions: SmallBuf::new(),
             scoped_uav,
             need_global_uav,
@@ -1126,7 +1150,21 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         && scoped_uav.is_empty()
         && !has_texture_uav_transition
         && !any_tex_uav_or_common;
+    let mut discards = Vec::new();
+    if has_discard && all_textures_only {
+        for w in out.as_slice() {
+            let res = (w[2] as u64 | (w[3] as u64) << 32) as usize;
+            let mut matching = tex_meta.iter().filter(|m| m.res == res);
+            if w[1] == 0 && (w[5] == RENDER_TARGET || w[6] == RENDER_TARGET)
+                && matching.next().is_some_and(|m| m.discard) && matching.next().is_none()
+                && asked.iter().any(|(r, a)| *r == res && a.subresources == 1 && a.flags & 3 == 1)
+            {
+                discards.push(*w);
+            }
+        }
+    }
     BarrierPlan {
+        discards,
         transitions: out,
         scoped_uav,
         need_global_uav,
@@ -1261,6 +1299,34 @@ mod tests_hotpath {
             let p3 = plan_barriers(1, &grp as *const _ as *const c_void, true);
             assert_eq!(p3.transitions.len(), 1);
             assert_eq!(tex.calls.load(Ordering::SeqCst), 2);
+
+            let mut tb = tb;
+            tb.LayoutBefore = D3D12_BARRIER_LAYOUT(-1);
+            tb.AccessBefore = D3D12_BARRIER_ACCESS(0x80000000u32 as _);
+            let inspect = |t: &D3D12_TEXTURE_BARRIER, direct| {
+                forget(raw);
+                LAST.with(raw, |state| state.states[0] = Some(4)); // tracked RT
+                plan_barriers(1, &make_grp(t) as *const _ as *const c_void, direct)
+            };
+            assert!(inspect(&tb, true).discards.is_empty());
+            tb.Flags = D3D12_TEXTURE_BARRIER_FLAGS(1);
+            let flagged = inspect(&tb, true);
+            assert_eq!(flagged.transitions.len(), 1);
+            assert_eq!(flagged.discards.len(), 1, "lost explicit DISCARD");
+            assert_eq!(flagged.discards[0], flagged.transitions[0]);
+            assert!(inspect(&tb, false).discards.is_empty());
+            tb.Subresources = D3D12_BARRIER_SUBRESOURCE_RANGE {
+                NumMipLevels: 1, NumArraySlices: 1, NumPlanes: 1, ..Default::default()
+            };
+            assert_eq!(inspect(&tb, true).discards.len(), 1);
+            tb.Subresources.FirstArraySlice = 1;
+            assert!(inspect(&tb, true).discards.is_empty());
+            tb.Subresources.FirstArraySlice = 0;
+            tb.SyncAfter = D3D12_BARRIER_SYNC(SYNC_SPLIT as _);
+            assert!(inspect(&tb, true).discards.is_empty());
+            tb.SyncAfter = D3D12_BARRIER_SYNC(0x100);
+            tb.LayoutBefore = D3D12_BARRIER_LAYOUT(2);
+            assert!(inspect(&tb, true).discards.is_empty());
         }
 
         forget(raw);

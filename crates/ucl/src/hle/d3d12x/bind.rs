@@ -2103,7 +2103,7 @@ pub(super) fn last_draw_args() -> (bool, u32, u32, u32, i32) {
 
 #[cfg(test)]
 pub(super) fn counts_snapshot() -> [u64; 5] {
-    std::array::from_fn(|k| COUNTS[k].load(Ordering::Relaxed))
+    activity_snapshot()
 }
 
 #[cfg(test)]

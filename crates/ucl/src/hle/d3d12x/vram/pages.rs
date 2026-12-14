@@ -218,7 +218,7 @@ impl TilePool {
     /// heaps untouched lets natural texture lifetimes drain and seal heaps with zero GPU hazards.
     ///
     /// Selection tiers (all restricted to live heaps matching `evictable` with `len > 0`):
-    /// 0. `preferred` if `rem <= len < pool_pages`, except when a single fuller heap can
+    /// 0. `preferred` if `rem <= len < pool_pages`, except when up to two fuller heaps can
     ///    protect a draining preferred heap at the start of a pressure allocation;
     /// 1. Best-fit among non-draining fuller heaps (`rem <= len < drain_threshold`, smallest `len`,
     ///    lowest `h`);
@@ -335,9 +335,13 @@ impl TilePool {
         if let Some((h, _)) = best_fuller {
             return Some(h);
         }
-        // Keep placement locality if avoiding the preferred heap would split the batch.
-        if draining_preferred.is_some() {
-            return draining_preferred;
+        // Under pressure allow at most one extra chunk to protect an almost empty
+        // preferred heap. Only reuse cooled tiles of the same class. No live remaps.
+        if let Some(h) = draining_preferred {
+            if top_fuller_len >= 2 && top_fuller[0].1.saturating_add(top_fuller[1].1) >= rem {
+                return Some(top_fuller[0].0);
+            }
+            return Some(h);
         }
         // Tier 2: pack across <= `max_pack_heaps` non-draining fuller heaps if they cover `rem`.
         if top_fuller_len > 0 {
@@ -383,7 +387,8 @@ impl TilePool {
         make_heap: impl FnMut() -> Option<u32>,
     ) -> Option<Vec<Tile>> {
         let max_pack_heaps =
-            if local_budget::local_over_budget_active() || local_budget::hard_reclaim_active() {
+            if local_budget::local_over_budget_active() || local_budget::hard_reclaim_active()
+                || super::super::governor::level() >= super::super::governor::Level::Soft {
                 Self::PRESSURE_PACK_HEAPS
             } else {
                 Self::STEADY_PACK_HEAPS
@@ -410,7 +415,10 @@ impl TilePool {
         while out.len() < count {
             let rem = count - out.len();
             let pack_budget = max_pack_heaps.saturating_sub(chunks_used);
-            let h = match self.pick_heap_for_pool(rem, preferred, evictable, pool_pages, pack_budget) {
+            // After deliberately bypassing a draining preferred heap do not prefer
+            // it again for the tail of the same request.
+            let hint = if chunks_used > 0 && max_pack_heaps >= Self::PRESSURE_PACK_HEAPS { None } else { preferred };
+            let h = match self.pick_heap_for_pool(rem, hint, evictable, pool_pages, pack_budget) {
                 Some(h) => h,
                 None => {
                     let Some(new_h) = make_heap() else {
@@ -1893,12 +1901,15 @@ pub(in crate::hle::d3d12x) unsafe fn map_dedicated_reserved_resource(
     Some((heap, bytes))
 }
 
-pub(in crate::hle::d3d12x) fn page_bytes_for(device: usize) -> (usize, usize) {
+/// Active page bytes, pool capacity and entirely empty cooled heaps in the same snapshot.
+pub(in crate::hle::d3d12x) fn page_bytes_for(device: usize) -> (usize, usize, usize) {
     let g = PAGES.lock().unwrap();
-    let Some(Some(p)) = g.get(&device) else { return (0, 0) };
+    let Some(Some(p)) = g.get(&device) else { return (0, 0, 0) };
     let pages = p.pages.len().saturating_add(p.extra_pages.len()).saturating_mul(PAGE);
     let pools = p.pools.len().saturating_mul(p.pool_pages as usize).saturating_mul(PAGE);
-    (pages, pools)
+    let empty = p.pool.free_by_heap.iter().zip(&p.pool.live)
+        .filter(|(tiles, live)| **live && tiles.len() == p.pool_pages as usize).count();
+    (pages, pools, empty.saturating_mul(p.pool_pages as usize).saturating_mul(PAGE))
 }
 
 #[cfg(test)]

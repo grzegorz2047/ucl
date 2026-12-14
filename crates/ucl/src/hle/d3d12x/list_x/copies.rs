@@ -719,7 +719,6 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
     let ty = tracked_list_type(this).unwrap_or_else(|| list_type(this));
     let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
     let is_copy = ty == D3D12_COMMAND_LIST_TYPE_COPY;
-    let supports_enhanced_ty = direct || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE || is_copy;
     let elide_clean = super::super::barrier_stats::elide_clean_uav_barriers_enabled()
         && !super::super::bind::is_uav_dirty(this);
     if !super::super::barrier_groups::enabled() {
@@ -741,6 +740,81 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
         return;
     }
     let plan = super::super::barrier_groups::plan_barriers(n, barriers, direct);
+    for w in &plan.discards {
+        if w[5] == D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32 {
+            discard_exclusive_rt(this, w);
+        }
+    }
+    emit_slot146_plan(this, n, barriers, ty, elide_clean, &plan);
+    for w in &plan.discards {
+        if w[6] == D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32 {
+            discard_exclusive_rt(this, w);
+        }
+    }
+}
+
+// DiscardResource requires the resource already in RT state. No speculative state
+// transitions, extra queue submissions or clears of overlapping/unknown backings.
+unsafe fn discard_exclusive_rt(list: *mut c_void, w: &[u32; 8]) {
+    let raw = (w[2] as u64 | (w[3] as u64) << 32) as usize;
+    if !super::super::vram::texture_is_known_unaliased(raw) { return; }
+    let ptr = raw as *mut c_void;
+    let Some(tex) = ID3D12Resource::from_raw_borrowed(&ptr) else { return };
+    if !discard_color_supported(&tex.GetDesc()) { return; }
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("UCL_RT_DISCARD").as_deref() {
+        Ok("0" | "off") => 0,
+        Ok("zero") => 2,
+        _ => 1,
+    });
+    if mode == 0 { return; }
+    type Discard = unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DISCARD_REGION);
+    type Clear = unsafe extern "system" fn(*mut c_void, usize, *const [f32; 4], u32, *const c_void);
+    let cleared = mode == 2 && zero_discard_rt(tex, |h| {
+        pc::<Clear>(list, 48)(list, h.ptr, &[0.0; 4], 0, std::ptr::null());
+    });
+    if !cleared {
+        pc::<Discard>(list, 51)(list, ptr, std::ptr::null());
+    }
+    super::super::bind::mark_uav_dirty(list);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        crate::xlog_info!("D3D12.X: explicit RT discard x{n} (zeroed last={cleared})");
+    }
+}
+
+pub(super) fn discard_color_supported(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.MipLevels == 1
+        && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
+        && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && matches!(d.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT)
+}
+
+// Zero is a diagnostic policy only. The API does not specify the discarded value.
+// The CPU RTV descriptor is consumed synchronously while recording the clear.
+pub(super) unsafe fn zero_discard_rt(tex: &ID3D12Resource, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) -> bool {
+    let mut device: Option<ID3D12Device> = None;
+    if tex.GetDevice(&mut device).is_err() { return false; }
+    let Some(device) = device else { return false };
+    let Ok(heap) = device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default()
+    }) else { return false };
+    let handle = heap.GetCPUDescriptorHandleForHeapStart();
+    device.CreateRenderTargetView(tex, None, handle);
+    clear(handle);
+    true
+}
+
+unsafe fn emit_slot146_plan(
+    this: *mut c_void, n: u32, barriers: *const c_void, ty: D3D12_COMMAND_LIST_TYPE,
+    elide_clean: bool, plan: &super::super::barrier_groups::BarrierPlan,
+) {
+    let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    let is_copy = ty == D3D12_COMMAND_LIST_TYPE_COPY;
+    let supports_enhanced_ty = direct || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE || is_copy;
     if plan.tex_only_no_uav {
         super::super::barrier_stats::note_slot146_tex_only_no_uav();
     }

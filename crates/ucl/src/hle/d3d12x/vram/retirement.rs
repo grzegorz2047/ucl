@@ -1811,7 +1811,12 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     }
     let hard = local_budget::hard_reclaim_active();
     let over_local = local_budget::local_over_budget_active();
-    let policy = periodic_reclaim_policy_for(hard, over_local, keep_spare_pools());
+    let dmem = super::super::governor::level();
+    let policy = periodic_reclaim_policy_for(
+        hard || dmem >= super::super::governor::Level::Hard,
+        over_local || dmem >= super::super::governor::Level::Soft,
+        keep_spare_pools(),
+    );
     let mut synced_gen = 0u64;
     let mut do_reclaim = false;
     let mut completed_unmaps = Vec::new();

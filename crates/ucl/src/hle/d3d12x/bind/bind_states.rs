@@ -181,12 +181,17 @@ fn state_entry(key: usize) -> Arc<BindEntry> {
     entry
 }
 
-/// draws / dispatches of console code: with a translated pipeline, skipped, with a PC one
-pub(super) static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+mod activity_counts;
+static COUNTS: activity_counts::ActivityCounts = activity_counts::ActivityCounts::new();
+
+#[cfg(test)]
+pub(super) fn activity_snapshot() -> [u64; 5] {
+    COUNTS.snapshot()
+}
 
 /// draws and dispatches of console code so far (`UCL_ACTIVITY`)
 pub fn activity() -> (u64, u64) {
-    (COUNTS[DRAWS].load(Ordering::Relaxed), COUNTS[DISPATCHES].load(Ordering::Relaxed))
+    (COUNTS.total(DRAWS), COUNTS.total(DISPATCHES))
 }
 pub(super) const DRAWS: usize = 0;
 pub(super) const DRAWS_SKIPPED: usize = 1;
@@ -201,9 +206,8 @@ pub(super) fn count(k: usize) {
         DRAWS_PC => Outcome::Pc,
         _ => Outcome::Skipped,
     });
-    let n = COUNTS[k].fetch_add(1, Ordering::Relaxed) + 1;
-    if n.is_power_of_two() && n >= 64 {
-        let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if COUNTS.increment(k) {
+        let c = COUNTS.snapshot();
         let (allocators, blocks) = console_list::pending_blocks();
         let (coherent_used, coherent_total, sparse_used) = crate::gpu::uma::get()
             .map_or((0, 0, 0), |u| (u.used() >> 20, u.size() >> 20, u.sparse_used() >> 20));

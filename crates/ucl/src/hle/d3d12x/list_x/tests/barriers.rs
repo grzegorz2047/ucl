@@ -200,6 +200,15 @@ fn inline_barriers_guarantees_8_byte_alignment_for_inline_and_heap() {
 
 #[test]
 fn gpu_resource_barrier_console_hint_preserves_texture_copy() {
+    check_barrier_texture_copy(false);
+}
+
+#[test]
+fn gpu_discard_zero_overwrites_entire_previous_color() {
+    check_barrier_texture_copy(true);
+}
+
+fn check_barrier_texture_copy(zero: bool) {
     use crate::gpu::{fence, recomp::runner};
 
     let dev = match runner::device() {
@@ -230,7 +239,23 @@ fn gpu_resource_barrier_console_hint_preserves_texture_copy() {
             let rtv: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() }).unwrap();
             let handle = rtv.GetCPUDescriptorHandleForHeapStart();
             dev.CreateRenderTargetView(&texture, None, handle);
+            // A native discard makes no promise about the bytes. A full overwrite
+            // afterwards must be visible. The control never discards the resource.
+            if zero {
+                list.DiscardResource(&texture, None);
+            }
             list.ClearRenderTargetView(handle, &[0.0, 1.0, 0.0, 1.0], None);
+            if zero {
+                assert!(copies::discard_color_supported(&desc));
+                assert!(!copies::discard_color_supported(&D3D12_RESOURCE_DESC { MipLevels: 2, ..desc }));
+                assert!(!copies::discard_color_supported(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc }));
+                assert!(!copies::discard_color_supported(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_D32_FLOAT, ..desc }));
+                assert!(copies::zero_discard_rt(&texture, |h| list.ClearRenderTargetView(h, &[0.0; 4], None)));
+                if flags.len() == 2 {
+                    let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 2, bottom: 4 };
+                    list.ClearRenderTargetView(handle, &[1.0, 0.0, 0.0, 1.0], Some(&[rect]));
+                }
+            }
 
             let raw = texture.as_raw() as usize as u64;
             let input: Vec<[u32; 8]> = flags.iter().map(|&f| [0, f, raw as u32, (raw >> 32) as u32, u32::MAX, 4, 0x800, 0]).collect();
@@ -274,7 +299,12 @@ fn gpu_resource_barrier_console_hint_preserves_texture_copy() {
             readback.Map(0, None, Some(&mut ptr)).unwrap();
             let pixels: Vec<[u8; 4]> = (0..4).flat_map(|y| (0..4).map(move |x| (ptr as *const u8).add(y * 256 + x * 4).cast::<[u8; 4]>().read_unaligned())).collect();
             readback.Unmap(0, None);
-            assert_eq!(pixels, vec![[0, 255, 0, 255]; 16], "texture copy after flags {flags:x?}");
+            let pixel = if zero { [0; 4] } else { [0, 255, 0, 255] };
+            let mut expected = vec![pixel; 16];
+            if zero && flags.len() == 2 {
+                for row in expected.chunks_exact_mut(4) { row[..2].fill([255, 0, 0, 255]); }
+            }
+            assert_eq!(pixels, expected, "texture copy after flags {flags:x?}");
         }
     }
 }

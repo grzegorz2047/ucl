@@ -650,6 +650,27 @@ fn hard_total_pressure_active_ignores_local_only_pressure() {
 }
 
 #[test]
+fn pressure_two_chunks_seal_a_draining_preferred_heap_after_cooling() {
+    let now = Instant::now();
+    let mut pool = TilePool::new();
+    for (h, class, free) in [(0, true, 63), (1, true, 6), (2, true, 5), (3, false, 11)] {
+        pool.add_heap_at(h, 64, class);
+        pool.free_by_heap[h as usize].truncate(free);
+        pool.free_total -= 64 - free;
+    }
+    let limit = TilePool::PRESSURE_PACK_HEAPS;
+    assert_eq!(pool.pick_heap_for_pool(12, Some(0), true, 64, limit), Some(0));
+    let tiles = pool.take_batch_with_pack_limit(11, Some(0), true, now, 64, limit, || panic!("already fits")).unwrap();
+    assert_eq!(tiles.len(), 11);
+    assert!(tiles.iter().all(|&(h, _)| h == 1 || h == 2));
+    pool.push_cooling((0, 0), now);
+    assert!(pool.reclaim_empty_heaps(0, 64).is_empty());
+    pool.drain_cooling(now + COOL);
+    assert_eq!(pool.reclaim_empty_heaps(0, 64), [0]);
+    assert_eq!(pool.free_total, 11);
+}
+
+#[test]
 fn pressure_preserves_draining_preferred_pool_when_another_single_heap_fits() {
     let now = Instant::now();
     let mut pool = TilePool::new();

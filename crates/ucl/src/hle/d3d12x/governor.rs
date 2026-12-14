@@ -283,6 +283,10 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
         min_free = min_free.min(free);
         if let Some((was, to)) = tracker.sample(now, free) {
             LEVEL.store(to as u8, Ordering::Relaxed);
+            if to > was && ACTING.load(Ordering::Relaxed) {
+                let freed = super::texture_upload::trim_free_under_hard_pressure();
+                crate::xlog_info!("D3D12.X: dmem {} idle upload released {} KiB", to.name(), freed >> 10);
+            }
             let line = format!(
                 "D3D12.X: dmem governor: {} -> {} at {free} MB free (heading for {} in {AHEAD_S} s, {:+.0} MB/s; local {} of a {} MB budget, non-local {} of {} MB)",
                 was.name(), to.name(), tracker.projected(free), tracker.slope,

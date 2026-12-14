@@ -164,7 +164,7 @@ fn pieces_hold_the_texels_of_their_levels() {
                 }
                 for share in [0, u64::MAX] {
                     let mut buf = vec![0xA5u8; bytes as usize + 1];
-                    fill(&items, &pieces, buf.as_mut_ptr(), share);
+                    fill(&items, &pieces, &work_of(&items, &pieces), buf.as_mut_ptr(), share);
                     assert_eq!(buf[bytes as usize], 0xA5, "{kind:?}: past the buffer");
                     for p in &pieces {
                         let (w, f) = (&want[p.sub as usize], p.footprint);
@@ -179,6 +179,31 @@ fn pieces_hold_the_texels_of_their_levels() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn prepared_upload_samples_live_bytes_only_at_fill_and_rejects_bad_items() {
+    unsafe {
+        let Some(dev) = test_device() else { return };
+        let m = make(&dev, KINDS[0]);
+        let mut src = vec![0x11u8; m.tex.size() as usize];
+        let item = |states| Item {
+            res: m.res.clone(), src: src.as_ptr() as usize, tex: Arc::clone(&m.tex),
+            states, changed: None, known: None, pages: None, mapped_levels: None,
+        };
+        let items = [item(Vec::new()), item(vec![D3D12_RESOURCE_STATE_COMMON])];
+        let plan = prepare(&dev, &items);
+        assert_eq!(plan.failed.len(), 1);
+        assert_eq!(plan.failed[0].0, 0);
+        assert!(!plan.pieces.is_empty());
+        assert!(plan.pieces.iter().all(|p| p.item == 1));
+        src.fill(0x77);
+        let mut dst = vec![0u8; plan.bytes as usize];
+        fill(&items, &plan.pieces, &plan.work, dst.as_mut_ptr(), plan.bytes);
+        for piece in &plan.pieces {
+            assert_eq!(dst[piece.at as usize], 0x77);
         }
     }
 }
@@ -303,7 +328,7 @@ fn what_is_kept_is_what_went_up() {
             let (mut p, mut bytes) = (Vec::new(), 0u64);
             plan_item(&dev, 0, &it[0], &mut bytes, &mut p).unwrap();
             let mut buf = vec![0u8; bytes as usize];
-            fill(&it, &p, buf.as_mut_ptr(), bytes);
+            fill(&it, &p, &work_of(&it, &p), buf.as_mut_ptr(), bytes);
         };
         all_sent(&known, src, size);
         upload(None);

@@ -246,10 +246,10 @@ pub fn snapshot() -> Snapshot {
 
 fn snapshot_for_device(raw: *mut std::ffi::c_void) -> Snapshot {
     let device = raw as usize;
-    let (pages, page_pools) = super::vram::page_bytes_for(device);
+    let (pages, page_pools, empty_targets) = super::vram::page_bytes_for(device);
     let (arenas, arena_slack) = super::vram::arena_active_and_slack_bytes_for(device);
     let target_pools_retired = super::vram::retiring_pool_bytes_for(device);
-    let (pools, mapped, retired, sparse_commit, sparse_non_local) = super::sparse::memory_bytes_for(device);
+    let (pools, mapped, retired, sparse_commit, sparse_non_local, empty_sparse) = super::sparse::memory_bytes_for(device);
     let committed_textures = super::real::committed_default_bytes_for(device, super::real::CommittedOwner::TrackedSampledTexture)
         .saturating_add(super::vram::deferred_small_committed_bytes_for(device));
     let two_pass = super::real::committed_default_bytes_for(device, super::real::CommittedOwner::TwoPass);
@@ -275,12 +275,14 @@ fn snapshot_for_device(raw: *mut std::ffi::c_void) -> Snapshot {
         Part { owner: "sparse CPU copy", kind: Kind::Commit, bytes: b(sparse_commit) },
         Part { owner: "D3D12 heaps", kind: Kind::Commit, bytes: heap_charge(local, non_local, uma_dxgi_shared) },
         Part { owner: "target pages", kind: Kind::Video, bytes: b(pages) },
-        Part { owner: "target pools free", kind: Kind::Video, bytes: b(page_pools.saturating_sub(pages)) },
+        Part { owner: "target pools empty", kind: Kind::Video, bytes: b(empty_targets) },
+        Part { owner: "target slack incl cooling", kind: Kind::Video, bytes: b(page_pools.saturating_sub(pages).saturating_sub(empty_targets)) },
         Part { owner: "target pools retired", kind: Kind::Video, bytes: target_pools_retired },
         Part { owner: "arenas", kind: Kind::Video, bytes: arenas },
         Part { owner: "arena slack", kind: Kind::Video, bytes: arena_slack },
         Part { owner: "sparse tiles", kind: Kind::Video, bytes: b(mapped) },
-        Part { owner: "sparse pools free", kind: Kind::Video, bytes: b(pools.saturating_sub(mapped)) },
+        Part { owner: "sparse pools empty", kind: Kind::Video, bytes: b(empty_sparse) },
+        Part { owner: "sparse pool fragments", kind: Kind::Video, bytes: b(pools.saturating_sub(mapped).saturating_sub(empty_sparse)) },
         Part { owner: "sparse pools retired", kind: Kind::Video, bytes: b(retired) },
         Part { owner: "tracked committed sampled textures", kind: Kind::Video, bytes: committed_textures },
         Part { owner: "two-pass buffers", kind: Kind::Video, bytes: two_pass },

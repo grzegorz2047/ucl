@@ -1,5 +1,7 @@
 use super::*;
 
+mod bc_compute;
+
 const MODES: [u32; 14] = [1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27];
 
 fn configs() -> Vec<PipeConfig> {

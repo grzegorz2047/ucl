@@ -747,7 +747,7 @@ fn current_other_commit_bytes(
     let device = super::super::real::device_raw() as usize;
     let uma = crate::gpu::uma::existing()
         .map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
-    let (_, _, _, sparse_commit, _) = super::super::sparse::memory_bytes_for(device);
+    let (_, _, _, sparse_commit, _, _) = super::super::sparse::memory_bytes_for(device);
     let (uma_non_local, uma_local) = super::super::real::uma_dxgi_bytes_for(device);
     let uma_dxgi_shared = uma_non_local.saturating_add(uma_local);
     let heaps = super::heap_charge(local, non_local, uma_dxgi_shared);
