@@ -1,5 +1,56 @@
 use super::*;
 
+#[test]
+fn query_overrides_keep_the_same_order_for_dense_and_sparse_ranges() {
+    let m = HashMap::from([((5, 1), 8), ((5, 4), 12), ((3, 3), 15), ((5, 2), 9), ((5, u32::MAX), 20)]);
+    for limit in [5, u32::MAX] {
+        assert_eq!(super::super::graphics_state::query_overrides(&m, 5, 2, limit), [(2, 9), (4, 12)]);
+    }
+}
+
+#[test]
+fn resolve_rejects_unrepresentable_ranges_before_recording() {
+    #[repr(C)]
+    struct List { vt: *const usize, seen: Vec<u64> }
+    unsafe extern "system" fn record(this: *mut c_void, _: usize, _: D3D12_QUERY_TYPE,
+        _: u32, _: u32, _: usize, offset: u64) {
+        (*this.cast::<List>()).seen.push(offset);
+    }
+    let mut orig = [0usize; 70];
+    orig[PC_RESOLVE_QUERY_DATA] = record as usize;
+    let ext = [orig.as_ptr() as usize, 0];
+    let mut list = List { vt: unsafe { ext.as_ptr().add(1) }, seen: Vec::new() };
+    let ptr = (&mut list as *mut List).cast();
+    let dest = 0x7700_0240;
+    real::set_test_console_buffer(dest, Some((0x4560_0000, 64)));
+    let resolve = |first, count, offset| unsafe {
+        resolve_query_data_x(ptr, 0x1000, D3D12_QUERY_TYPE_TIMESTAMP, first, count, dest, offset)
+    };
+    resolve(0, 2, 48);
+    resolve(0, 2, 56);
+    resolve(0, 1, 4);
+    resolve(0, 0, 0);
+    resolve(u32::MAX, 2, 0);
+    resolve(0, 1, u64::MAX - 7);
+    unsafe {
+        // Even a single pipeline statistics record is larger than this buffer.
+        resolve_query_data_x(ptr, 0x1000, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, dest, 0);
+        resolve_query_data_x(ptr, 0, D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, dest, 0);
+        resolve_query_data_x(ptr, 0x1000, D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, 0, 0);
+    }
+    real::set_test_buffer_delta(dest, Some(4));
+    resolve(0, 1, 0);
+    real::set_test_buffer_delta(dest, Some(256));
+    resolve(0, 2, 48);
+    real::set_test_buffer_delta(dest, Some(u64::MAX - 7));
+    resolve(0, 1, 8);
+    resolve(0, 1, 0);
+    real::set_test_buffer_delta(dest, None);
+    real::set_test_console_buffer(dest, None);
+    LISTS.remove(ptr as usize);
+    assert_eq!(list.seen, [48, 304]);
+}
+
 /// Write64BitValueBottomOfPipeX / Write64BitValueTopOfPipeX with timestamp flags targeting
 /// writable memory outside unified memory resolve through the timestamp readback buffer and
 /// land once the queue completes. Unaligned and unwritable addresses are ignored.

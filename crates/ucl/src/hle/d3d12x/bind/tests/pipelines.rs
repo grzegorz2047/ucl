@@ -402,6 +402,59 @@ fn execute_indirect_uses_retained_generation_after_address_reuse() {
 }
 
 #[test]
+fn execute_indirect_checks_argument_and_count_ranges_before_submission() {
+    #[repr(C)]
+    struct List { vt: *const usize, calls: Vec<(u32, u64, u64)> }
+    unsafe extern "system" fn record(this: *mut c_void, _: usize, max: u32, _: usize, off: u64, _: usize, count_off: u64) {
+        (*this.cast::<List>()).calls.push((max, off, count_off));
+    }
+    let mut orig = [0usize; 64];
+    orig[30] = fake_noop_ptr as usize;
+    orig[59] = record as usize;
+    let mut ext = [0usize; 65];
+    ext[0] = orig.as_ptr() as usize;
+    ext[1..].copy_from_slice(&orig);
+    let mut fake = List { vt: unsafe { ext.as_ptr().add(1) }, calls: Vec::new() };
+    let list = (&mut fake as *mut List).cast();
+    let (args, count) = (0x7700_0a10, 0x7700_0b20);
+    reset(list, 0, 0x7100_5fb2);
+    real::set_test_console_buffer(args, Some((0x4560_0000, 32)));
+    real::set_test_console_buffer(count, Some((0x4561_0000, 8)));
+    real::set_test_buffer_delta(args, Some(256));
+    real::set_test_buffer_delta(count, Some(512));
+    let signature = IndirectSignatureInfo::new(true, false, Some(12));
+    let run = |max, off, buf, at| unsafe {
+        execute_indirect_classified(list, 1, max, args, off, buf, at, signature)
+    };
+    run(2, 8, count, 4);
+    run(2, 12, 0, 0);
+    run(1, 24, count, 4);
+    run(1, 2, count, 4);
+    run(1, 0, count, 2);
+    run(1, 0, count, 8);
+    run(1, 20, 0, 0);
+    run(3, 8, count, 4); // The counter can select at most two complete records.
+    run(1, u64::MAX - 3, 0, 0);
+    run(1, 0, count, u64::MAX - 3);
+    let draw = IndirectSignatureInfo::from_layout(false, false, 16, false);
+    assert_eq!(draw.dispatch_only(), None);
+    unsafe {
+        set_graphics_root_signature(list, 0x7100_5fb4usize as *mut c_void);
+        execute_indirect_classified(list, 2, 2, args, 4, 0, 0, draw);
+        execute_indirect_classified(list, 2, 2, args, 0, 0, 0, draw);
+    }
+    for resource in [args, count] {
+        real::set_test_buffer_delta(resource, None);
+        real::set_test_console_buffer(resource, None);
+    }
+    // Unknown host resources still need a representable end address.
+    run(2, u64::MAX - 15, 0, 0);
+    run(1, 0, count, u64::MAX - 3);
+    forget(list);
+    assert_eq!(fake.calls, [(2, 264, 516), (1, 276, 0), (2, 264, 516), (2, 256, 0)]);
+}
+
+#[test]
 fn execute_indirect_native_snapshot_ignores_a_later_registry_alias() {
     let mut orig_vt = [0usize; 64];
     orig_vt[1] = fake_add_ref as usize;

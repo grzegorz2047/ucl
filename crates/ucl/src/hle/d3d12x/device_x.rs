@@ -698,28 +698,62 @@ pub(super) unsafe extern "system" fn unregister_page_pool_x(_this: *mut c_void, 
     }
 }
 
-/// device #61 CreateSamplerX(desc, destination): the title uses it for anisotropic samplers;
-/// the console desc (0x6C bytes) carries the PC fields at other offsets (+0x18 address U / V /
-/// W, +0x24 / +0x28 min / max LOD, +0x2C bias, +0x34 max anisotropy, +0x40 comparison); its
-/// further anisotropy fields are not modelled
+/// Device #61 CreateSamplerX(desc, destination). Only use OPTIONS19 for the device
+/// whose capabilities we cached. Other devices use the portable aniso fallback.
 pub(super) unsafe extern "system" fn create_sampler_x(this: *mut c_void, x: *const u8, dest: u64) {
     if x.is_null() || !crate::gpu::shader::readable(x as usize, 0x6C) {
         return;
     }
-    let u = |o: usize| (x.add(o) as *const u32).read_unaligned();
-    let d = D3D12_SAMPLER_DESC {
-        Filter: D3D12_FILTER_ANISOTROPIC,
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE(u(0x18) as i32),
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE(u(0x1C) as i32),
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE(u(0x20) as i32),
-        MipLODBias: f32::from_bits(u(0x2C)),
-        MaxAnisotropy: u(0x34).clamp(1, 16),
-        ComparisonFunc: D3D12_COMPARISON_FUNC(u(0x40) as i32),
-        BorderColor: [0.0; 4],
-        MinLOD: f32::from_bits(u(0x24)),
-        MaxLOD: f32::from_bits(u(0x28)),
-    };
+    let words = x.cast::<[u32; 27]>().read_unaligned();
+    let point_mip = this == real::device_raw()
+        && super::agility_features::cached_capabilities().is_some_and(|c| c.aniso_filter_with_point_mip);
+    let d = sampler_x_desc(&words, point_mip);
     real::dev_create_sampler_x(this, &d, dest);
+}
+
+/// Console word layout cross-checked against LARP #6531 (2026-12-14).
+/// Only comparisons other than ALWAYS/NEVER imply a comparison sampler.
+fn sampler_x_desc(w: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    let (mag, min, mip) = (w[1], w[2], w[3]);
+    let anisotropic = matches!(mag, 2 | 3) || matches!(min, 2 | 3);
+    let base = if !anisotropic {
+        (i32::from(min == 1) << 4) | (i32::from(mag == 1) << 2) | i32::from(mip == 2)
+    } else if mip == 1 && aniso_point_mip {
+        D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT.0
+    } else {
+        D3D12_FILTER_ANISOTROPIC.0
+    };
+    let reduction = match (w[5], w[16]) {
+        (1, _) => D3D12_FILTER_REDUCTION_TYPE_MINIMUM,
+        (2, _) => D3D12_FILTER_REDUCTION_TYPE_MAXIMUM,
+        (_, 2..=7) => D3D12_FILTER_REDUCTION_TYPE_COMPARISON,
+        _ => D3D12_FILTER_REDUCTION_TYPE_STANDARD,
+    };
+    let address = |mode: u32| match mode {
+        1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+        _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    };
+    let number = |i: usize, fallback: f32| {
+        let value = f32::from_bits(w[i]);
+        if value.is_nan() { fallback } else { value.clamp(f32::MIN, f32::MAX) }
+    };
+    let lod = number(9, 0.0);
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(base | (reduction.0 << D3D12_FILTER_REDUCTION_TYPE_SHIFT)),
+        AddressU: address(w[6]),
+        AddressV: address(w[7]),
+        AddressW: address(w[8]),
+        MipLODBias: number(11, 0.0).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX),
+        MaxAnisotropy: if anisotropic { w[13].clamp(1, 16) } else { 1 },
+        ComparisonFunc: if reduction == D3D12_FILTER_REDUCTION_TYPE_COMPARISON {
+            D3D12_COMPARISON_FUNC(w[16] as i32)
+        } else {
+            D3D12_COMPARISON_FUNC_NEVER
+        },
+        BorderColor: std::array::from_fn(|i| number(17 + i, 0.0).clamp(0.0, 1.0)),
+        MinLOD: lod,
+        MaxLOD: if mip == 0 { lod } else { number(10, lod).max(lod) },
+    }
 }
 
 /// Whether a PC DXGI format can carry `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` on a texture
@@ -1866,7 +1900,7 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
         let stride = u32::from_le_bytes(pc[..4].try_into().unwrap());
         let dispatch_only = list.len() == 1 && dispatches
             && stride >= 12 && stride % 4 == 0;
-        let info = super::bind::IndirectSignatureInfo::new(dispatches, needs_root, dispatch_only.then_some(stride))
+        let info = super::bind::IndirectSignatureInfo::from_layout(dispatches, needs_root, stride, dispatch_only)
             .with_raw_records(raw_records)
             .with_arg_types(arg_types_mask(&list));
         super::bind::note_indirect_signature(*ppv as usize, info);

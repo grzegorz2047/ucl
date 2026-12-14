@@ -1668,6 +1668,23 @@ impl Module {
         removed
     }
 
+    /// Return the underlying predicate only for an unflagged scalar i1 inversion.
+    fn inverted_predicate(&self, v: Value) -> Option<Value> {
+        let Value::Inst(i) = v else { return None };
+        let inst = &self.insts[i as usize];
+        let Op::Bin(BinOp::Xor, a, b, 0) = inst.op else { return None };
+        if self.int_width(inst.ty) != Some(1) {
+            return None;
+        }
+        if self.const_u64(b) == Some(1) {
+            Some(a)
+        } else if self.const_u64(a) == Some(1) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
     /// Recursively derives implied constant facts from a known boolean value `v == val` (bounded
     /// depth so complex expressions stay strictly O(1)).
     fn record_fact(
@@ -1699,11 +1716,9 @@ impl Module {
                 self.record_fact(a, 0, depth - 1, facts, undo);
                 self.record_fact(b, 0, depth - 1, facts, undo);
             }
-            Op::Bin(BinOp::Xor, a, b, 0) if self.int_width(self.insts[i as usize].ty) == Some(1) => {
-                if self.const_u64(b) == Some(1) {
-                    self.record_fact(a, val ^ 1, depth - 1, facts, undo);
-                } else if self.const_u64(a) == Some(1) {
-                    self.record_fact(b, val ^ 1, depth - 1, facts, undo);
+            Op::Bin(BinOp::Xor, ..) => {
+                if let Some(predicate) = self.inverted_predicate(v) {
+                    self.record_fact(predicate, val ^ 1, depth - 1, facts, undo);
                 }
             }
             Op::Cmp(Pred::Eq, a, b) if val == 1 => {
@@ -2035,6 +2050,14 @@ impl Module {
                         Op::CondBr(c, t, f) => match self.const_u64(c).or_else(|| bfacts[b as usize].get(&c).copied()) {
                             Some(0) => Some(Op::Br(f)),
                             Some(1) => Some(Op::Br(t)),
+                            _ if t != f => {
+                                // Same edges and PHI inputs. DCE keeps the XOR if another user needs it.
+                                if let Some(predicate) = self.inverted_predicate(c) {
+                                    self.insts[i as usize].op = Op::CondBr(predicate, f, t);
+                                    iter_changed = true;
+                                }
+                                None
+                            }
                             _ => None,
                         },
                         Op::Switch(v, default, cases) => self.const_u64(v).or_else(|| bfacts[b as usize].get(&v).copied()).map(|needle| {
@@ -4496,6 +4519,53 @@ mod tests {
         let reachable = m.block_layout().0;
         assert!(reachable.iter().all(|&b| !m.blocks[b].iter().any(|&i| matches!(m.insts[i as usize].op, Op::Switch(..)))));
         assert!(m.blocks[default.0 as usize].is_empty());
+    }
+
+    #[test]
+    fn branch_xor_true_uses_the_original_predicate_and_exchanges_targets() {
+        for reverse in [false, true] {
+            let mut m = Module::new();
+            let yes = m.new_block();
+            let no = m.new_block();
+            let i1 = m.i1();
+            let ptr = m.alloca(i1, 1);
+            let cond = m.load(ptr, 1);
+            let one = m.i1c(true);
+            let neg = if reverse { m.bin(BinOp::Xor, one, cond) } else { m.bin(BinOp::Xor, cond, one) };
+            m.cond_br(neg, yes, no);
+            m.set_block(yes);
+            m.ret();
+            m.set_block(no);
+            m.ret();
+            m.optimize();
+            let last = *m.blocks[0].last().unwrap() as usize;
+            assert!(matches!(m.insts[last].op, Op::CondBr(x, t, f) if (x,t,f) == (cond,no,yes)));
+            assert!(!m.blocks[0].iter().any(|&i| matches!(m.insts[i as usize].op, Op::Bin(BinOp::Xor, ..))));
+            m.optimize();
+            let last = *m.blocks[0].last().unwrap() as usize;
+            assert!(matches!(m.insts[last].op, Op::CondBr(x, t, f) if (x, t, f) == (cond, no, yes)));
+        }
+    }
+
+    #[test]
+    fn inverted_predicate_excludes_integer_and_dynamic_xors() {
+        let mut m = Module::new();
+        let i32 = m.i32();
+        let ptr = m.alloca(i32, 4);
+        let n = m.load(ptr, 4);
+        let one = m.i32c(1);
+        let x = m.bin(BinOp::Xor, n, one);
+        assert_eq!(m.inverted_predicate(x), None);
+        let i1 = m.i1();
+        let p = m.alloca(i1, 1);
+        let q = m.alloca(i1, 1);
+        let a = m.load(p, 1);
+        let b = m.load(q, 1);
+        let x = m.bin(BinOp::Xor, a, b);
+        assert_eq!(m.inverted_predicate(x), None);
+        let one = m.i1c(true);
+        let x = m.bin_flags(BinOp::Xor, a, one, 1);
+        assert_eq!(m.inverted_predicate(x), None);
     }
 
     #[test]

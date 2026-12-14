@@ -1724,26 +1724,54 @@ fn query_result_bytes(ty: D3D12_QUERY_TYPE) -> u64 {
     }
 }
 
+/// Avoid scanning every requested query under the shared lock for sparse
+/// override tables. Preserve ascending destination order for immediate writes.
+pub(super) fn query_overrides(m: &HashMap<Query, u64>, heap: usize, first: u32, limit: u32) -> Vec<(u32, u64)> {
+    if m.capacity() >= (limit - first) as usize {
+        return (first..limit).filter_map(|i| m.get(&(heap, i)).map(|&v| (i, v))).collect();
+    }
+    let mut hits: Vec<_> = m.iter().filter_map(|(&(h, i), &value)| {
+        (h == heap && (first..limit).contains(&i)).then_some((i, value))
+    }).collect();
+    hits.sort_unstable_by_key(|&(i, _)| i);
+    hits
+}
+
 /// command list #30 ResolveQueryData(heap, type, first, count, destination, offset) (PC #54):
 /// outer occlusion queries ended early (or queries whose draws were dropped/pending) are written
 /// over the resolved data (after it, in COPY_DEST as ResolveQueryData wants the destination).
 /// Buffers placed below their console address add `buffer_delta(dest)` to the destination offset.
 pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_query_data_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, first: u32, count: u32, dest: usize, offset: u64) {
-    note_copy_into(this as usize, dest, offset, (count as u64).saturating_mul(query_result_bytes(ty)));
+    // Validate the entire write before recording it in the shadow or on the host.
+    // The logical resource size excludes the host placement prefix.
+    if heap == 0 || dest == 0 || count == 0 || offset & 7 != 0 {
+        return;
+    }
+    let Some(limit) = first.checked_add(count) else { return };
+    let bytes = u64::from(count) * query_result_bytes(ty);
+    let Some(end) = offset.checked_add(bytes) else { return };
+    let buffer = real::console_buffer(dest);
+    if buffer.is_some_and(|(p, n)| end > n as u64 || p.checked_add(end as usize).is_none()) {
+        return;
+    }
+    let Some(pc_offset) = offset.checked_add(real::buffer_delta(dest)) else { return };
+    if pc_offset & 7 != 0 || pc_offset.checked_add(bytes).is_none() {
+        return;
+    }
+    note_copy_into(this as usize, dest, offset, bytes);
     note_pending_direct_console_buf_write(this, dest);
     super::super::bind::mark_uav_dirty(this);
-    let pc_offset = offset.saturating_add(real::buffer_delta(dest));
     type F = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32, u32, usize, u64);
     pc::<F>(this, PC_RESOLVE_QUERY_DATA)(this, heap, ty, first, count, dest, pc_offset);
     if !is_occlusion(ty) {
         return;
     }
     let visible: Vec<(u32, u64)> = match VISIBLE.lock().unwrap().as_ref() {
-        Some(m) if !m.is_empty() => (first..first.saturating_add(count)).filter_map(|i| m.get(&(heap, i)).map(|&v| (i, v))).collect(),
+        Some(m) if !m.is_empty() => query_overrides(m, heap, first, limit),
         _ => return,
     };
     let dest = dest as *mut c_void;
-    if dest.is_null() || visible.is_empty() {
+    if visible.is_empty() || visible.len() > u32::MAX as usize / 2 {
         return;
     }
     // `dest` may be an adopted console ID3D12Resource whose slot 11 (`GetGPUVirtualAddress`)
@@ -1761,13 +1789,14 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_query_data_x(this: 
     if pc_va == 0 {
         return;
     }
-    let at = pc_va.saturating_add(pc_offset);
+    // Each overridden occlusion result writes two adjacent DWORDs.
+    let Some(at) = pc_va.checked_add(pc_offset).filter(|a| a.checked_add(bytes).is_some()) else { return };
     if super::super::sparse::imm_naming_enabled() {
-        if let Some((p, _)) = real::console_buffer(dest as usize) {
+        if let Some((p, _)) = buffer {
             if super::super::view_want::is_view(p as u64) {
                 super::super::sparse::check_resolve_query_not_view(
-                    p.saturating_add(offset as usize),
-                    (count as usize).saturating_mul(8),
+                    p + offset as usize,
+                    bytes as usize,
                 );
             }
         }

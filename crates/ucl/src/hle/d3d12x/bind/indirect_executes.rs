@@ -61,6 +61,28 @@ pub(super) fn resolve_indirect_pipeline(
     }
 }
 
+/// Host offset and corresponding remaining console range, if tracked. Native
+/// resources without a console mapping still need aligned, non-wrapping offsets.
+fn indirect_range(resource: usize, offset: u64, bytes: u64) -> Option<(u64, Option<(usize, usize)>)> {
+    let host = offset.checked_add(super::super::real::buffer_delta(resource))?;
+    if (offset | host) & 3 != 0 {
+        return None;
+    }
+    host.checked_add(bytes)?;
+    let console = match super::super::real::console_buffer(resource) {
+        Some((base, size)) => {
+            let remaining = size.checked_sub(usize::try_from(offset).ok()?)?;
+            if bytes > remaining as u64 {
+                return None;
+            }
+            base.checked_add(size)?;
+            Some((base + offset as usize, remaining))
+        }
+        None => None,
+    };
+    Some((host, console))
+}
+
 unsafe fn execute_indirect_snapshot(
     this: *mut c_void, sig: usize, max: u32, args: usize, args_off: u64,
     count_buf: usize, count_off: u64, signature: IndirectSignatureInfo, raw_pso: usize,
@@ -77,6 +99,37 @@ unsafe fn execute_indirect_snapshot(
             crate::hle::api_cost::Call::DrawRecord
         })
     });
+    // Validate before capture reads CPU addresses or the dispatch is deferred.
+    if max == 0 {
+        return;
+    }
+    let stride = signature.record_stride();
+    let arguments = indirect_range(args, args_off, u64::from(stride.max(4)));
+    let counter = if count_buf == 0 { Some((0, None)) } else { indirect_range(count_buf, count_off, 4) };
+    let (Some((pc_args, commands_at)), Some((pc_count, counter_at))) = (arguments, counter) else {
+        count_indirect_skip(dispatches);
+        return;
+    };
+    let count_at = counter_at.map(|(at, _)| at);
+    let max = if let Some((_, n)) = commands_at.filter(|_| stride != 0) {
+        let fits = commands_in(n, stride, max);
+        if fits < max {
+            // With a count buffer max is an upper bound. Without it dropping
+            // the tail would silently change an exact command count.
+            if count_buf == 0 {
+                count_indirect_skip(dispatches);
+                return;
+            }
+            note_clamped_indirect(max, fits, n);
+        }
+        fits
+    } else {
+        max
+    };
+    if pc_args.checked_add(u64::from(max) * u64::from(stride)).is_none() {
+        count_indirect_skip(dispatches);
+        return;
+    }
     let captured = super::super::capture::on() && dispatches;
     let _c = capture_work(this, || super::super::capture::indirect(sig, captured, max, args, args_off, count_buf, count_off), !captured);
     let retained_compute = resolution.as_ref().map(|resolution| resolution.is_compute());
@@ -102,14 +155,11 @@ unsafe fn execute_indirect_snapshot(
         count_indirect_skip(dispatches);
         return;
     };
-    // where the commands are in unified memory (a console buffer's offsets are the title's)
-    let commands_at = super::super::real::console_buffer(args).map(|(p, n)| (p + args_off as usize, n.saturating_sub(args_off as usize)));
-    let count_at = super::super::real::console_buffer(count_buf).filter(|&(_, n)| count_off as usize + 4 <= n).map(|(p, _)| p + count_off as usize);
     if super::super::targets::enabled() && dispatches {
         super::super::targets::note_indirect_compute(raw_pso, commands_at, count_at, count_buf != 0, max, super::super::indirect_guard::plain_dispatch(sig));
     }
     let args_off_title = args_off;
-    let (args_off, count_off) = (args_off + super::super::real::buffer_delta(args), count_off + super::super::real::buffer_delta(count_buf));
+    let (args_off, count_off) = (pc_args, pc_count);
     let tp = match draw_pipeline(pso, bound_unbuilt) {
         DrawPipeline::TwoPass(tp) => Some(tp),
         // A pipeline still being built (or whose build finished after the resolve): its

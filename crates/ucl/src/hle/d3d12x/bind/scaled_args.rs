@@ -245,7 +245,7 @@ pub(super) fn note_clamped_indirect(max: u32, fits: u32, n: usize) {
     static N: AtomicU64 = AtomicU64::new(0);
     let k = N.fetch_add(1, Ordering::Relaxed) + 1;
     if k <= 4 || k.is_power_of_two() {
-        crate::xlog_info!("D3D12.X: two-pass ExecuteIndirect: a maximum of {max} commands cut to the {fits} its argument buffer holds ({n} B, {k} such calls so far)");
+        crate::xlog_info!("D3D12.X: ExecuteIndirect: a maximum of {max} commands cut to the {fits} its argument buffer holds ({n} B, {k} such calls so far)");
     }
 }
 

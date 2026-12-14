@@ -14,7 +14,7 @@ pub(super) static DISPATCH_MESH_SIGS: Mutex<Option<HashMap<usize, DispatchMeshSi
 /// in one map operation prevents address reuse or concurrent execution from mixing generations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::hle::d3d12x) struct IndirectSignatureInfo {
-    dispatch_only_stride: u32,
+    record_stride: u32,
     arg_types: u16,
     flags: u8,
 }
@@ -23,13 +23,23 @@ impl IndirectSignatureInfo {
     const DISPATCHES: u8 = 1;
     const ROOT_CHANGES: u8 = 2;
     const RAW_RECORDS: u8 = 4;
+    const DISPATCH_ONLY: u8 = 8;
     const ADDRESS_MASK: u16 = (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9);
 
+    #[cfg(test)]
     pub(in crate::hle::d3d12x) fn new(dispatches: bool, root_changes: bool, dispatch_only_stride: Option<u32>) -> Self {
+        let stride = dispatch_only_stride.unwrap_or(0);
+        Self::from_layout(dispatches, root_changes, stride, stride != 0)
+    }
+
+    /// Keep every stride with its signature generation, including for draws
+    /// and root-changing commands. Only plain dispatches use the fast path.
+    pub(in crate::hle::d3d12x) fn from_layout(dispatches: bool, root_changes: bool, stride: u32, dispatch_only: bool) -> Self {
         Self {
-            dispatch_only_stride: dispatch_only_stride.unwrap_or(0),
+            record_stride: stride,
             arg_types: 0,
-            flags: (dispatches as u8) * Self::DISPATCHES | (root_changes as u8) * Self::ROOT_CHANGES,
+            flags: (dispatches as u8) * Self::DISPATCHES | (root_changes as u8) * Self::ROOT_CHANGES
+                | (dispatch_only as u8) * Self::DISPATCH_ONLY,
         }
     }
 
@@ -50,7 +60,8 @@ impl IndirectSignatureInfo {
     pub(in crate::hle::d3d12x) fn raw_records(self) -> bool { self.flags & Self::RAW_RECORDS != 0 }
     pub(in crate::hle::d3d12x) fn arg_types(self) -> u16 { self.arg_types }
     pub(in crate::hle::d3d12x) fn address_args(self) -> bool { self.arg_types & Self::ADDRESS_MASK != 0 }
-    pub(super) fn dispatch_only(self) -> Option<u32> { (self.dispatch_only_stride != 0).then_some(self.dispatch_only_stride) }
+    pub(super) fn record_stride(self) -> u32 { self.record_stride }
+    pub(super) fn dispatch_only(self) -> Option<u32> { (self.flags & Self::DISPATCH_ONLY != 0).then_some(self.record_stride) }
 }
 
 static INDIRECT_SIGNATURES: Mutex<Option<HashMap<usize, IndirectSignatureInfo>>> = Mutex::new(None);
