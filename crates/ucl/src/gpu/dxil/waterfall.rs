@@ -2905,8 +2905,8 @@ mod tests {
         // End-to-end split-wave64 compute shader: GLOBAL_STORE_DWORD -> bindless read-only
         // waterfall loop containing S_WAITCNT vmcnt(0) -> BUFFER_LOAD_DWORD.
         // 1) Under UCL_X64_LDS_MASK_DEMAND=1 alone (`UCL_X64_GLOBAL_WAITCNT_ORDER` unset,
-        //    defaulting to `x64_lds_mask_demand_wanted() == true`), the loop MUST both collapse
-        //    AND preserve `barrier(UAV_FENCE_GLOBAL)` + `meet_only` before the read!
+        //    defaulting OFF), the loop MUST collapse and omit `UAV_FENCE_GLOBAL` /
+        //    `spin_exchange` barriers.
         // 2) Under explicit `UCL_X64_GLOBAL_WAITCNT_ORDER=0`, the loop collapses and omits
         //    `UAV_FENCE_GLOBAL` / `spin_exchange` barriers.
         // 3) Under explicit `UCL_X64_GLOBAL_WAITCNT_ORDER=1`, the loop collapses and preserves
@@ -2939,19 +2939,19 @@ mod tests {
         let cs = crate::gpu::recomp::CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
         let ko = super::super::kernel::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
         {
-            // Coupled default: `_lds` is true and global waitcnt override is unset (unless env overrides it).
+            // Default: `_lds` is true and global waitcnt order defaults OFF when unset.
             if std::env::var_os("UCL_X64_GLOBAL_WAITCNT_ORDER").is_none() {
                 let k_def = super::super::kernel::translate_compute(&gcode, ko, &cs).expect("translate split-w64 lds-demand default");
                 super::super::validate::validate(&k_def.dxil).expect("validate split-w64 lds-demand default");
                 let dis_def = super::super::validate::disassemble(&k_def.dxil).expect("disasm split-w64 lds-demand default");
                 assert!(!dis_def.contains("@dx.op.waveReadLaneAt"), "waterfall loop must still collapse:\n{dis_def}");
                 assert!(
-                    dis_def.contains("call void @dx.op.barrier(i32 80, i32 2)"),
-                    "UCL_X64_LDS_MASK_DEMAND=1 default must emit UAV_FENCE_GLOBAL on S_WAITCNT:\n{dis_def}"
+                    !dis_def.contains("call void @dx.op.barrier(i32 80, i32 2)"),
+                    "UCL_X64_LDS_MASK_DEMAND=1 default must not emit UAV_FENCE_GLOBAL on S_WAITCNT:\n{dis_def}"
                 );
                 assert!(
-                    dis_def.contains("call void @dx.op.barrier(i32 80, i32 8)"),
-                    "UCL_X64_LDS_MASK_DEMAND=1 default must emit spin_exchange TGSM_FENCE on S_WAITCNT:\n{dis_def}"
+                    !dis_def.contains("call void @dx.op.barrier(i32 80, i32 8)"),
+                    "UCL_X64_LDS_MASK_DEMAND=1 default must not emit spin_exchange TGSM_FENCE on S_WAITCNT:\n{dis_def}"
                 );
             }
         }

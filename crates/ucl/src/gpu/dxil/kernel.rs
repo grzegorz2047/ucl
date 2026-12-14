@@ -728,8 +728,8 @@ fn translate_on_this_thread(
     // With LDS, a removed rendezvous can also order guest memory and larger slots
     // would cut into the guest LDS. By default keep its existing exchange schedule;
     // `UCL_X64_LDS_MASK_DEMAND=1` opts into demand-only mask elimination (1-word slot,
-    // 0 extra LDS bytes) paired with LDS WAW ordering and defaults cross-half global
-    // `s_waitcnt*` synchronization on (`UCL_X64_GLOBAL_WAITCNT_ORDER=0/1` overrides).
+    // 0 extra LDS bytes) paired with LDS WAW ordering; cross-half global `s_waitcnt*`
+    // synchronization is opt-in via `UCL_X64_GLOBAL_WAITCNT_ORDER=1`.
     let pure_lane_split = match &entry {
         Entry::Compute(cs) if split && crate::gpu::recomp::emit::x64_pure_lane_w32_wanted() => {
             super::pure_lane::is_eligible(&cfg, cs)
@@ -1319,9 +1319,8 @@ impl Lw {
                 && !pure_lane_split
                 && matches!(entry, Entry::Compute(_) | Entry::Mesh(_))
                 && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted(),
-            // Defaults to `x64_lds_mask_demand_wanted()` when `UCL_X64_GLOBAL_WAITCNT_ORDER` is
-            // unset so demand-only mask elimination cannot silently drop cross-half `store ->
-            // s_waitcnt -> load` ordering; explicit `UCL_X64_GLOBAL_WAITCNT_ORDER=0/1` overrides.
+            // Opt-in via `UCL_X64_GLOBAL_WAITCNT_ORDER=1`: emit `UAV_FENCE_GLOBAL` + meet on
+            // `s_waitcnt*` for cross-half `store -> s_waitcnt -> load` ordering.
             track_global_order: split
                 && !pure_lane_split
                 && matches!(entry, Entry::Compute(_) | Entry::Mesh(_))

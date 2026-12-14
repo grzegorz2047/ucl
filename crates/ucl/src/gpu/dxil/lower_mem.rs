@@ -819,27 +819,16 @@ impl Lw {
         let unaligned = self.lnot(aligned);
         self.guarded(unaligned, &mut |lw| lw.st_short_rmw_odd(a, v))
     }
-    /// `st_bytes`: store the low `n` bytes of `r` at byte address `a` (n ≤ 16; partial
-    /// dwords through atomics so neighbours stay intact, or native `rawBufferStore.i16`
-    /// for 2-byte-aligned 16-bit stores when `native_16bit_store` is active).
+    /// `st_bytes`: store the low `n` bytes of `r` at byte address `a` (n ≤ 16; fast
+    /// 4/8/12/16B `rawBufferStore.i32` when 4-byte aligned, plus race-free head / aligned-body /
+    /// tail lowering using native `rawBufferStore.i16` when `native_16bit_store` is active
+    /// and atomic RMW only for truly unaligned partial bytes).
     fn st_bytes(&mut self, a: Value, r: [Value; 4], n: Value) -> LResult<()> {
-        if self.native_16bit_store {
-            match self.s.m.const_u64(n) {
-                Some(2) => return self.st_short_native(a, r[0]),
-                None => {
-                    let is2 = self.cmpc(Pred::Eq, n, 2);
-                    let a1 = self.andc(a, 1);
-                    let even = self.cmpc(Pred::Eq, a1, 0);
-                    let fast16 = self.land(is2, even);
-                    self.guarded(fast16, &mut |lw| {
-                        lw.mem_st_i16(a, r[0]);
-                        Ok(())
-                    })?;
-                    let rest = self.lnot(fast16);
-                    return self.guarded(rest, &mut |lw| lw.st_bytes_rmw(a, r, n));
-                }
-                _ => {}
-            }
+        if self.s.m.const_u64(n) == Some(0) {
+            return Ok(());
+        }
+        if self.native_16bit_store && self.s.m.const_u64(n) == Some(2) {
+            return self.st_short_native(a, r[0]);
         }
         self.st_bytes_rmw(a, r, n)
     }
@@ -855,29 +844,82 @@ impl Lw {
         }
     }
 
-    fn st_whole(&mut self, hoisted: Option<RawUav>, b: Value, r: [Value; 4], n: Value) {
+    fn raw_store_i16_on(&mut self, hoisted: Option<RawUav>, a: Value, v: Value) {
+        match hoisted {
+            Some(h) => self.s.raw_store_i16(h, a, v),
+            None => self.mem_st_i16(a, v),
+        }
+    }
+
+    fn sel_dword(&mut self, r: [Value; 4], idx: Value) -> Value {
+        if let Some(k) = self.s.m.const_u64(idx) {
+            return r[(k as usize).min(3)];
+        }
+        let b0 = self.andc(idx, 1);
+        let b0 = self.cmpc(Pred::Ne, b0, 0);
+        let b1 = self.andc(idx, 2);
+        let b1 = self.cmpc(Pred::Ne, b1, 0);
+        let lo = self.sel(b0, r[1], r[0]);
+        let hi = self.sel(b0, r[3], r[2]);
+        self.sel(b1, hi, lo)
+    }
+
+    fn extract_bytes_at(&mut self, r: [Value; 4], off: Value) -> Value {
+        let z = self.c(0);
+        let idx = self.lshrc(off, 2);
+        let b = self.andc(off, 3);
+        let s = self.shlc(b, 3);
+        let lo_word = self.sel_dword(r, idx);
+        let next = [r[1], r[2], r[3], z];
+        let hi_word = self.sel_dword(next, idx);
+        let k32 = self.c(32);
+        let inv = self.sub(k32, s);
+        let inv = self.andc(inv, 31);
+        let sz = self.cmpc(Pred::Eq, s, 0);
+        let lo = self.bin(BinOp::LShr, lo_word, s);
+        let hi = self.bin(BinOp::Shl, hi_word, inv);
+        let shifted = self.or(lo, hi);
+        self.sel(sz, lo_word, shifted)
+    }
+
+    fn extract_byte_at(&mut self, r: [Value; 4], off: Value) -> Value {
+        let idx = self.lshrc(off, 2);
+        let b = self.andc(off, 3);
+        let s = self.shlc(b, 3);
+        let word = self.sel_dword(r, idx);
+        self.bin(BinOp::LShr, word, s)
+    }
+
+    fn st_whole_upto(&mut self, hoisted: Option<RawUav>, b: Value, r: [Value; 4], n: Value, max_dwords: usize) {
         let emit = |lw: &mut Lw, count: usize| match hoisted {
             Some(m) => lw.s.raw_store(m, b, &r[..count]),
             None => lw.mem_st_n(None, b, &r[..count]),
         };
+        let max_dwords = max_dwords.min(4);
         if let Some(k) = self.s.m.const_u64(n) {
-            let dwords = ((k as u32) / 4).min(4) as usize;
+            let dwords = ((k as u32) / 4).min(max_dwords as u32) as usize;
             if dwords > 0 {
                 emit(self, dwords);
             }
             return;
         }
-        let k16 = self.c(16);
-        let n_clamped = self.umin(n, k16);
+        if max_dwords == 0 {
+            return;
+        }
+        if max_dwords == 1 {
+            let do1 = self.cmpc(Pred::UGe, n, 4);
+            let _ = self.guarded(do1, &mut |lw| {
+                emit(lw, 1);
+                Ok(())
+            });
+            return;
+        }
+        let k_max = self.c((max_dwords * 4) as u32);
+        let n_clamped = self.umin(n, k_max);
         let from = self.cur();
-        let arms = [self.block(None), self.block(None), self.block(None), self.block(None)];
+        let arms: Vec<_> = (0..max_dwords).map(|_| self.block(None)).collect();
         let join = self.block(None);
-        let cases = [
-            (self.c(4), arms[0]),
-            (self.c(8), arms[1]),
-            (self.c(12), arms[2]),
-            (self.c(16), arms[3]),
-        ];
+        let cases: Vec<_> = (0..max_dwords).map(|i| (self.c(((i + 1) * 4) as u32), arms[i])).collect();
         self.s.m.switch(n_clamped, join, &cases);
         for &arm in &arms {
             self.edge(from, arm);
@@ -892,61 +934,219 @@ impl Lw {
         self.s.m.set_block(join);
     }
 
-    fn st_bytes_rmw_part(&mut self, hoisted: Option<RawUav>, b: Value, s: Value, r: [Value; 4], n: Value) -> LResult<()> {
-        // dword k of `r` holds bytes 4k..min(4k + 4, n); each lands at b + 4k with shift s
-        // and spills into the next dword when s + its bit width passes 32
-        let one = self.c(1);
-        let all = self.c(u32::MAX);
-        let k4 = self.c(4);
-        let k32 = self.c(32);
-        let snz = self.cmpc(Pred::Ne, s, 0);
-        let inv = self.sub(k32, s);
-        let inv = self.andc(inv, 31);
-        for k in 0..4u32 {
-            let has = self.cmpc(Pred::UGt, n, k * 4);
-            let rk = r[k as usize];
-            self.guarded(has, &mut |lw| {
-                let rem = lw.addc(n, (k * 4).wrapping_neg());
-                let big = lw.cmpc(Pred::UGe, rem, 4);
-                let chunk = lw.sel(big, k4, rem);
-                let c8 = lw.shlc(chunk, 3);
-                let c8m = lw.andc(c8, 31);
-                let m = lw.bin(BinOp::Shl, one, c8m);
-                let m = lw.sub(m, one);
-                let m = lw.sel(big, all, m);
-                let at = lw.addc(b, 4 * k);
-                let ms = lw.bin(BinOp::Shl, m, s);
-                let vs = lw.bin(BinOp::Shl, rk, s);
-                lw.st_part_on(hoisted, at, ms, vs);
-                let top = lw.add(s, c8);
-                let over = lw.cmpc(Pred::UGt, top, 32);
-                let spill = lw.land(snz, over);
-                lw.guarded(spill, &mut |lw| {
-                    let at4 = lw.addc(at, 4);
-                    let m2 = lw.bin(BinOp::LShr, m, inv);
-                    let v2 = lw.bin(BinOp::LShr, rk, inv);
-                    lw.st_part_on(hoisted, at4, m2, v2);
+    fn st_whole(&mut self, hoisted: Option<RawUav>, b: Value, r: [Value; 4], n: Value) {
+        self.st_whole_upto(hoisted, b, r, n, 4);
+    }
+
+    /// Lower non-`whole` byte stores (`n <= max_rem <= 16`) via race-free head / aligned-4B-body /
+    /// tail segments, using pure SSA `Value`s so enclosing `with_mem_void` / `guarded` regions keep
+    /// an empty SSA log.
+    fn st_bytes_head_body_tail(
+        &mut self,
+        hoisted: Option<RawUav>,
+        a: Value,
+        r: [Value; 4],
+        n: Value,
+        max_rem: u32,
+    ) -> LResult<()> {
+        let mut cur = a;
+        let mut rem = n;
+        let mut off = self.c(0);
+        let k1 = self.c(1);
+        let k2 = self.c(2);
+
+        if self.native_16bit_store {
+            // 1. 1B head if `(cur & 1) != 0 && rem >= 1` -> aligns `cur` to 2B for any `rem > 0`.
+            let odd = self.andc(cur, 1);
+            let is_odd = self.cmpc(Pred::Ne, odd, 0);
+            let has1 = self.cmpc(Pred::UGe, rem, 1);
+            let do_h1 = self.land(is_odd, has1);
+            if self.s.m.const_u64(do_h1) != Some(0) {
+                self.guarded(do_h1, &mut |lw| {
+                    let b = lw.andc(cur, !3);
+                    let a3 = lw.andc(cur, 3);
+                    let sh = lw.shlc(a3, 3);
+                    let m0 = lw.c(0xFF);
+                    let m = lw.bin(BinOp::Shl, m0, sh);
+                    let v = lw.bin(BinOp::Shl, r[0], sh);
+                    lw.st_part_on(hoisted, b, m, v);
                     Ok(())
-                })
-            })?;
+                })?;
+                let cur1 = self.addc(cur, 1);
+                let rem1 = self.sub(rem, k1);
+                let off1 = self.addc(off, 1);
+                cur = self.sel(do_h1, cur1, cur);
+                rem = self.sel(do_h1, rem1, rem);
+                off = self.sel(do_h1, off1, off);
+            }
+
+            // 2. 2B head if `(cur & 2) != 0 && rem >= 2` -> aligns `cur` to 4B whenever `rem >= 4`.
+            if max_rem >= 2 {
+                let bit1 = self.andc(cur, 2);
+                let at2 = self.cmpc(Pred::Ne, bit1, 0);
+                let has2 = self.cmpc(Pred::UGe, rem, 2);
+                let do_h2 = self.land(at2, has2);
+                if self.s.m.const_u64(do_h2) != Some(0) {
+                    self.guarded(do_h2, &mut |lw| {
+                        // `off` is 0 or 1 here, so both bytes fit in `r[0]`.
+                        let s = lw.shlc(off, 3);
+                        let v16 = lw.bin(BinOp::LShr, r[0], s);
+                        lw.raw_store_i16_on(hoisted, cur, v16);
+                        Ok(())
+                    })?;
+                    let cur2 = self.addc(cur, 2);
+                    let rem2 = self.sub(rem, k2);
+                    let off2 = self.addc(off, 2);
+                    cur = self.sel(do_h2, cur2, cur);
+                    rem = self.sel(do_h2, rem2, rem);
+                    off = self.sel(do_h2, off2, off);
+                }
+            }
+        } else {
+            // Unaligned 1..=3B head if `(cur & 3) != 0 && rem != 0` -> aligns `cur` to 4B whenever `rem > 0`.
+            let mis = self.andc(cur, 3);
+            let has_mis = self.cmpc(Pred::Ne, mis, 0);
+            let has_rem = self.cmpc(Pred::Ne, rem, 0);
+            let do_head = self.land(has_mis, has_rem);
+            if self.s.m.const_u64(do_head) != Some(0) {
+                let k4 = self.c(4);
+                let head_space = self.sub(k4, mis);
+                let take = self.umin(rem, head_space);
+                self.guarded(do_head, &mut |lw| {
+                    // When `do_head` is true, `1 <= mis <= 3` and `1 <= take <= 3` (single dword, no spill).
+                    let b = lw.andc(cur, !3);
+                    let sh = lw.shlc(mis, 3);
+                    let t_bits = lw.shlc(take, 3);
+                    let one = lw.c(1);
+                    let raw_m = lw.bin(BinOp::Shl, one, t_bits);
+                    let raw_m = lw.sub(raw_m, one);
+                    let m = lw.bin(BinOp::Shl, raw_m, sh);
+                    let v = lw.bin(BinOp::Shl, r[0], sh);
+                    lw.st_part_on(hoisted, b, m, v);
+                    Ok(())
+                })?;
+                let cur_h = self.add(cur, take);
+                let rem_h = self.sub(rem, take);
+                cur = self.sel(do_head, cur_h, cur);
+                rem = self.sel(do_head, rem_h, rem);
+                off = self.sel(do_head, take, off);
+            }
+        }
+
+        // 3. Aligned 4B body (`rem & !3` bytes at 4B-aligned `cur`; `off` is in `0..=3`!).
+        if max_rem >= 4 {
+            let body_bytes = self.andc(rem, !3);
+            let has_body = self.cmpc(Pred::Ne, body_bytes, 0);
+            if self.s.m.const_u64(has_body) != Some(0) {
+                let k32 = self.c(32);
+                let s = self.shlc(off, 3);
+                let inv = self.sub(k32, s);
+                let inv = self.andc(inv, 31);
+                let sz = self.cmpc(Pred::Eq, s, 0);
+                let mut body_vals = [r[0]; 4];
+                for i in 0..4usize {
+                    let lo = self.bin(BinOp::LShr, r[i], s);
+                    body_vals[i] = if i < 3 {
+                        let hi = self.bin(BinOp::Shl, r[i + 1], inv);
+                        let mixed = self.or(lo, hi);
+                        self.sel(sz, r[i], mixed)
+                    } else {
+                        self.sel(sz, r[i], lo)
+                    };
+                }
+                let max_dwords = (max_rem / 4).min(4) as usize;
+                self.st_whole_upto(hoisted, cur, body_vals, body_bytes, max_dwords);
+                let cur_b = self.add(cur, body_bytes);
+                let rem_b = self.andc(rem, 3);
+                let off_b = self.add(off, body_bytes);
+                cur = self.sel(has_body, cur_b, cur);
+                rem = self.sel(has_body, rem_b, rem);
+                off = self.sel(has_body, off_b, off);
+            }
+        }
+
+        // 4. Tail (`0..=3` remaining bytes; when `native_16bit_store`, `(cur & 1) == 0` if `rem >= 2`).
+        if self.native_16bit_store {
+            if max_rem >= 2 {
+                let do_t2 = self.cmpc(Pred::UGe, rem, 2);
+                if self.s.m.const_u64(do_t2) != Some(0) {
+                    self.guarded(do_t2, &mut |lw| {
+                        let v16 = lw.extract_bytes_at(r, off);
+                        lw.raw_store_i16_on(hoisted, cur, v16);
+                        Ok(())
+                    })?;
+                    let cur2 = self.addc(cur, 2);
+                    let rem2 = self.sub(rem, k2);
+                    let off2 = self.addc(off, 2);
+                    cur = self.sel(do_t2, cur2, cur);
+                    rem = self.sel(do_t2, rem2, rem);
+                    off = self.sel(do_t2, off2, off);
+                }
+            }
+            let do_t1 = self.cmpc(Pred::Eq, rem, 1);
+            if self.s.m.const_u64(do_t1) != Some(0) {
+                self.guarded(do_t1, &mut |lw| {
+                    let byte_val = lw.extract_byte_at(r, off);
+                    let b = lw.andc(cur, !3);
+                    let a3 = lw.andc(cur, 3);
+                    let sh = lw.shlc(a3, 3);
+                    let m0 = lw.c(0xFF);
+                    let m = lw.bin(BinOp::Shl, m0, sh);
+                    let v = lw.bin(BinOp::Shl, byte_val, sh);
+                    lw.st_part_on(hoisted, b, m, v);
+                    Ok(())
+                })?;
+            }
+        } else {
+            let has_tail = self.cmpc(Pred::Ne, rem, 0);
+            if self.s.m.const_u64(has_tail) != Some(0) {
+                self.guarded(has_tail, &mut |lw| {
+                    // `(cur & 3) == 0` and `1 <= rem <= 3` whenever `has_tail` is true.
+                    let t_bits = lw.shlc(rem, 3);
+                    let one = lw.c(1);
+                    let m = lw.bin(BinOp::Shl, one, t_bits);
+                    let m = lw.sub(m, one);
+                    let val = lw.extract_bytes_at(r, off);
+                    lw.st_part_on(hoisted, cur, m, val);
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
 
     fn st_bytes_rmw_body(&mut self, hoisted: Option<RawUav>, a: Value, r: [Value; 4], n: Value) -> LResult<()> {
-        let s = self.andc(a, 3);
-        let s = self.shlc(s, 3);
-        let b = self.andc(a, !3);
-        let sz = self.cmpc(Pred::Eq, s, 0);
-        let n3 = self.andc(n, 3);
+        if self.s.m.const_u64(n) == Some(0) {
+            return Ok(());
+        }
+        let max_rem = self.s.m.const_u64(n).map(|k| (k as u32).min(16)).unwrap_or(16);
+        let n_clamped = if self.s.m.const_u64(n).is_some_and(|k| k <= 16) {
+            n
+        } else {
+            let k16 = self.c(16);
+            self.umin(n, k16)
+        };
+        if max_rem == 1 {
+            let b = self.andc(a, !3);
+            let a3 = self.andc(a, 3);
+            let sh = self.shlc(a3, 3);
+            let m0 = self.c(0xFF);
+            let m = self.bin(BinOp::Shl, m0, sh);
+            let v = self.bin(BinOp::Shl, r[0], sh);
+            self.st_part_on(hoisted, b, m, v);
+            return Ok(());
+        }
+        let a3 = self.andc(a, 3);
+        let sz = self.cmpc(Pred::Eq, a3, 0);
+        let n3 = self.andc(n_clamped, 3);
         let nz3 = self.cmpc(Pred::Eq, n3, 0);
         let whole = self.land(sz, nz3);
         match self.s.m.const_u64(whole) {
             Some(1) => {
-                self.st_whole(hoisted, b, r, n);
+                self.st_whole(hoisted, a, r, n_clamped);
                 Ok(())
             }
-            Some(0) => self.st_bytes_rmw_part(hoisted, b, s, r, n),
+            Some(0) => self.st_bytes_head_body_tail(hoisted, a, r, n_clamped, max_rem),
             _ => {
                 let from = self.cur();
                 let then = self.block(None);
@@ -956,10 +1156,10 @@ impl Lw {
                 self.seal(then);
                 self.seal(els);
                 self.s.m.set_block(then);
-                self.st_whole(hoisted, b, r, n);
+                self.st_whole(hoisted, a, r, n_clamped);
                 self.s.m.br(join);
                 self.s.m.set_block(els);
-                self.st_bytes_rmw_part(hoisted, b, s, r, n)?;
+                self.st_bytes_head_body_tail(hoisted, a, r, n_clamped, max_rem)?;
                 self.s.m.br(join);
                 self.ssa.seal_region_join(join, from, from, Vec::new());
                 self.s.m.set_block(join);
@@ -972,6 +1172,8 @@ impl Lw {
         // Hoist one window check + UAV handle across the whole/part body whenever `with_mem_void`
         // emits a single arm (heap windows, single root window, or compile-time-constant window).
         // `VAR_WIN` is fixed for the access's 4 GiB UMA window (matching `mem_st_n` and `ld_raw`).
+        // Keep `allow_wave_hoist = false` here: dynamic wave-uniform handle hoisting regresses
+        // VGPR-addressed byte/format stores.
         let hoist = self.heap_mem.is_some()
             || self.mems.len() <= 1
             || {
@@ -1872,16 +2074,53 @@ impl Lw {
             }
             BufKind::Store => {
                 let vals: Vec<Value> = (0..count).map(|i| self.vreg(vdata + i)).collect();
-                let oks: Vec<Value> = (0..count)
+                let mut oks: Vec<Value> = (0..count)
                     .map(|i| {
                         let b = self.c(4 * i as u32 + 4);
                         in_range(self, b)
                     })
                     .collect();
-                for i in 0..count as usize {
-                    let at = self.addc(a, 4 * i as u32);
-                    let c = self.land(act, oks[i]);
-                    self.mem_st_n(Some(c), at, &[vals[i]]);
+                while oks.last().is_some_and(|&o| self.s.m.const_u64(o) == Some(0)) {
+                    oks.pop();
+                }
+                let live = oks.len();
+                if live == 0 {
+                    return Ok(());
+                }
+                let live_vals = &vals[..live];
+                if live == 1 || oks.iter().all(|&o| o == oks[0]) {
+                    let c = self.land(act, oks[0]);
+                    self.mem_st_n(Some(c), a, live_vals);
+                } else if self.s.m.const_u64(oks[live - 1]) == Some(1) {
+                    self.mem_st_n(Some(act), a, live_vals);
+                } else {
+                    // `oks[live - 1]` implies all earlier `oks[0..live - 1]` (monotonic `off + 4*(i+1)`),
+                    // so resolve one memory handle for `act` and fast-path into a single coalesced store.
+                    let a_al = self.andc(a, !3);
+                    let last_ok = oks[live - 1];
+                    self.with_mem_void(Some(act), &mut |lw, m| {
+                        let from = lw.cur();
+                        let fast = lw.block(None);
+                        let slow = lw.block(None);
+                        let join = lw.block(None);
+                        lw.cond_br(last_ok, fast, slow);
+                        lw.seal(fast);
+                        lw.seal(slow);
+                        lw.s.m.set_block(fast);
+                        lw.s.raw_store(m, a_al, live_vals);
+                        lw.s.m.br(join);
+                        lw.s.m.set_block(slow);
+                        for (i, &val) in live_vals[..live - 1].iter().enumerate() {
+                            let at = lw.addc(a_al, 4 * i as u32);
+                            let _ = lw.guarded(oks[i], &mut |lw| {
+                                lw.s.raw_store(m, at, &[val]);
+                                Ok(())
+                            });
+                        }
+                        lw.s.m.br(join);
+                        lw.ssa.seal_region_join(join, from, from, Vec::new());
+                        lw.s.m.set_block(join);
+                    });
                 }
                 Ok(())
             }
@@ -3937,26 +4176,33 @@ mod norm_decode_tests {
             ("heap_flat", 16 | HEAP_WINDOWS | HEAP_FLAT),
             ("heap_guarded", 16 | HEAP_WINDOWS),
         ] {
-            let _n16 = recomp::emit::set_native_16bit_store_for_test(false);
-            let k = kernel::translate_compute(
-                &fmt_code,
-                KernelOptions { wave64: false, split: false, mem_windows: flags, sampler_base: 0 },
-                &cs_fmt,
-            )
-            .expect(label);
-            validate::validate(&k.dxil).expect(label);
-            if recomp::dxc::location().is_ok() {
-                let dis = validate::disassemble(&k.dxil).expect(label);
-                assert_eq!(
-                    dis.matches("call %dx.types.Handle @dx.op.createHandleFromHeap(").count(),
-                    1,
-                    "{label}: st_bytes_rmw must hoist a single heap handle:\n{dis}"
-                );
-                for mask in [1u8, 3, 7, 15] {
-                    let pat = format!("i8 {mask}, i32 4)");
+            for n16 in [false, true] {
+                let _n16 = recomp::emit::set_native_16bit_store_for_test(n16);
+                let k = kernel::translate_compute(
+                    &fmt_code,
+                    KernelOptions { wave64: false, split: false, mem_windows: flags, sampler_base: 0 },
+                    &cs_fmt,
+                )
+                .expect(label);
+                validate::validate(&k.dxil).expect(label);
+                if recomp::dxc::location().is_ok() {
+                    let dis = validate::disassemble(&k.dxil).expect(label);
+                    assert_eq!(
+                        dis.matches("call %dx.types.Handle @dx.op.createHandleFromHeap(").count(),
+                        1,
+                        "{label} (n16={n16}): st_bytes_rmw must hoist a single heap handle:\n{dis}"
+                    );
+                    for mask in [1u8, 3, 7, 15] {
+                        let pat = format!("i8 {mask}, i32 4)");
+                        assert!(
+                            dis.contains(&pat),
+                            "{label} (n16={n16}): whole/body path must emit coalesced rawBufferStore mask {mask}:\n{dis}"
+                        );
+                    }
+                    let atomics = dis.matches("call i32 @dx.op.atomicBinOp.i32(").count();
                     assert!(
-                        dis.contains(&pat),
-                        "{label}: whole path must emit coalesced rawBufferStore mask {mask}:\n{dis}"
+                        atomics <= 4,
+                        "{label} (n16={n16}): head/body/tail must emit <= 4 static atomics (got {atomics}):\n{dis}"
                     );
                 }
             }
@@ -3964,12 +4210,13 @@ mod norm_decode_tests {
 
         // 2. Direct synthetic compute shader calling `Lw::st_bytes_rmw` with runtime-dynamic
         //    `(addr, n, win, payload[0..4])` loaded from memory (preventing constant folding of
-        //    either `whole` or `n`) under both `heap_flat = true` and `heap_flat = false`.
+        //    either `whole` or `n`) under `heap_flat` x `native_16bit_store`.
         //    Layout in `mem` (4096 bytes / 1024 dwords):
         //      - bytes [0..864):    36 x 24-byte target regions (lanes 0..31 test 8 sizes x 4 offs;
         //                           extra cases 32..35 test n=0, OOB win, near-4GiB 0xFFFF_FFF0)
         //      - bytes [1024..):    per-lane 8-dword descriptor `{ addr, n, win, pad, r0, r1, r2, r3 }`
-        let build_st_bytes_dxil = |flat: bool| -> Vec<u8> {
+        let build_st_bytes_dxil = |flat: bool, n16: bool| -> Vec<u8> {
+            let _n16 = recomp::emit::set_native_16bit_store_for_test(n16);
             let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
             let mem_windows = 4 | HEAP_WINDOWS | if flat { HEAP_FLAT } else { 0 };
             let opts = KernelOptions { wave64: false, split: false, mem_windows, sampler_base: 0 };
@@ -3997,8 +4244,10 @@ mod norm_decode_tests {
             k.dxil
         };
 
-        let dxil_flat = build_st_bytes_dxil(true);
-        let dxil_guarded = build_st_bytes_dxil(false);
+        let dxil_flat = build_st_bytes_dxil(true, false);
+        let dxil_guarded = build_st_bytes_dxil(false, false);
+        let dxil_flat_n16 = build_st_bytes_dxil(true, true);
+        let dxil_guarded_n16 = build_st_bytes_dxil(false, true);
 
         if runner::wave32_supported() != Ok(true) {
             runner::skip_test("no wave32 GPU");
@@ -4025,6 +4274,8 @@ mod norm_decode_tests {
         };
         let pso_flat = make_pso(&dxil_flat);
         let pso_guarded = make_pso(&dxil_guarded);
+        let pso_flat_n16 = make_pso(&dxil_flat_n16);
+        let pso_guarded_n16 = make_pso(&dxil_guarded_n16);
 
         // Initialize 1024-dword buffer (4096 bytes) with distinctive sentinel bytes in [0..1024).
         let mut init_bytes = vec![0u8; 4096];
@@ -4084,10 +4335,14 @@ mod norm_decode_tests {
             words.iter().flat_map(|w| w.to_le_bytes()).collect()
         };
 
-        // Run Batch 1 (all 32 (n, off) pairs) on both heap_flat=true and heap_flat=false.
+        // Run Batch 1 (all 32 (n, off) pairs) across heap_flat x native_16bit_store.
         let flat_main = runner::dispatch_on(&dev, &pso_flat, &rs, [1, 1, 1], &[0, 0], &init_mem).expect("GPU flat batch 1");
         let guarded_main = runner::dispatch_on(&dev, &pso_guarded, &rs, [1, 1, 1], &[0, 0], &init_mem).expect("GPU guarded batch 1");
+        let flat_n16_main = runner::dispatch_on(&dev, &pso_flat_n16, &rs, [1, 1, 1], &[0, 0], &init_mem).expect("GPU flat n16 batch 1");
+        let guarded_n16_main = runner::dispatch_on(&dev, &pso_guarded_n16, &rs, [1, 1, 1], &[0, 0], &init_mem).expect("GPU guarded n16 batch 1");
         assert_eq!(flat_main[..256], guarded_main[..256], "heap_flat and heap_guarded batch 1 must match bit-for-bit");
+        assert_eq!(flat_n16_main[..256], flat_main[..256], "native_16bit_store flat batch 1 must match bit-for-bit");
+        assert_eq!(guarded_n16_main[..256], flat_main[..256], "native_16bit_store guarded batch 1 must match bit-for-bit");
         let got_bytes = to_bytes(&flat_main[..256]);
         for lane in 0..32usize {
             let n = sizes[lane / 4];
@@ -4104,8 +4359,177 @@ mod norm_decode_tests {
         // Run Batch 2 (n=0, OOB windows, 0xFFFF_FFF0 boundary): all 1024 sentinel bytes must stay untouched!
         let flat_edge = runner::dispatch_on(&dev, &pso_flat, &rs, [1, 1, 1], &[32, 0], &init_mem).expect("GPU flat batch 2");
         let guarded_edge = runner::dispatch_on(&dev, &pso_guarded, &rs, [1, 1, 1], &[32, 0], &init_mem).expect("GPU guarded batch 2");
+        let flat_n16_edge = runner::dispatch_on(&dev, &pso_flat_n16, &rs, [1, 1, 1], &[32, 0], &init_mem).expect("GPU flat n16 batch 2");
+        let guarded_n16_edge = runner::dispatch_on(&dev, &pso_guarded_n16, &rs, [1, 1, 1], &[32, 0], &init_mem).expect("GPU guarded n16 batch 2");
         assert_eq!(flat_edge[..256], init_mem[..256], "heap_flat must drop n=0 / OOB window / 0xFFFF_FFF0 without corrupting mem");
         assert_eq!(guarded_edge[..256], init_mem[..256], "heap_guarded must drop n=0 / OOB window / 0xFFFF_FFF0 without corrupting mem");
+        assert_eq!(flat_n16_edge[..256], init_mem[..256], "native_16bit_store flat must preserve sentinels on batch 2");
+        assert_eq!(guarded_n16_edge[..256], init_mem[..256], "native_16bit_store guarded must preserve sentinels on batch 2");
+    }
+
+    #[test]
+    fn st_bytes_constant_aligned_emits_zero_atomics_and_preserves_poison() {
+        use super::super::kernel::{Entry, KernelOptions};
+        use super::super::lower::{Lw, VAR_WIN};
+        use super::super::validate;
+        use crate::gpu::recomp::{self, runner, CsInterface, KERNEL_SGPRS};
+
+        let sizes: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+        let opts = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let cs = CsInterface { threads: [1, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
+
+        // Check static DXIL atomics count for every (n, off, n16) combination and run GPU verification
+        // when D3D12 wave32 is available.
+        let mut all_dxil: Vec<(u32, u32, bool, Vec<u8>)> = Vec::new();
+        for n16 in [false, true] {
+            let _n16 = recomp::emit::set_native_16bit_store_for_test(n16);
+            for &n in &sizes {
+                for off in 0..4u32 {
+                    let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs.clone()));
+                    let _ = lw.setup_lanes_compute([1, 1, 1], false);
+                    let z = lw.c(0);
+                    lw.wr(VAR_WIN, z);
+                    // Put payload in words 8..12 (byte offset 32) and store into byte offset `off` (0..3)
+                    let (c32, c36, c40, c44) = (lw.c(32), lw.c(36), lw.c(40), lw.c(44));
+                    let r = [
+                        lw.mem_ld(c32),
+                        lw.mem_ld(c36),
+                        lw.mem_ld(c40),
+                        lw.mem_ld(c44),
+                    ];
+                    let addr = lw.c(off);
+                    let nv = lw.c(n);
+                    lw.st_bytes(addr, r, nv).expect("st_bytes");
+                    lw.s.m.ret();
+                    let k = lw.finish([1, 1, 1], 32).expect("finish");
+                    validate::validate(&k.dxil).expect("validate st_bytes");
+                    if recomp::dxc::location().is_ok() {
+                        let dis = validate::disassemble(&k.dxil).expect("disasm st_bytes");
+                        let atomics = dis.matches("call i32 @dx.op.atomicBinOp.i32(").count();
+                        let aligned_zero_atomics = (n % 4 == 0 && off == 0)
+                            || (n16 && n % 2 == 0 && off % 2 == 0);
+                        if aligned_zero_atomics {
+                            assert_eq!(
+                                atomics, 0,
+                                "aligned store (n={n}, off={off}, n16={n16}) must emit ZERO atomics:\n{dis}"
+                            );
+                        }
+                    }
+                    all_dxil.push((n, off, n16, k.dxil));
+                }
+            }
+        }
+
+        if runner::wave32_supported() != Ok(true) || runner::device().is_err() {
+            return;
+        }
+        let payload: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+        let payload_bytes: Vec<u8> = payload.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut init_mem = vec![0xDEAD_BEEFu32; 16];
+        init_mem[8..12].copy_from_slice(&payload);
+        let init_bytes: Vec<u8> = init_mem.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        for (n, off, n16, dxil) in &all_dxil {
+            let out = runner::dispatch(dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init_mem)
+                .expect("dispatch constant st_bytes");
+            let out_bytes: Vec<u8> = out[..8].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut expected = init_bytes[..32].to_vec();
+            expected[*off as usize..(*off as usize + *n as usize)].copy_from_slice(&payload_bytes[..*n as usize]);
+            assert_eq!(
+                out_bytes, expected,
+                "constant st_bytes byte mismatch for n={n}, off={off}, n16={n16}"
+            );
+        }
+    }
+
+    #[test]
+    fn buffer_store_coalesces_structured_and_fast_paths_raw_bounds() {
+        use super::super::kernel::{self, KernelOptions};
+        use super::super::validate;
+        use crate::gpu::rdna2;
+        use crate::gpu::recomp::{self, runner, CsInterface, KERNEL_SGPRS};
+
+        let cs = CsInterface { threads: [4, 1, 1], user_sgprs: 8, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let opts = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+
+        // Raw buffer path: V# in s[4..7], base in s[4..5], `v5 = tid << 4` (16B/lane, non-overlapping).
+        let mut raw_code = Vec::new();
+        for (name, enc, fields, lit) in [
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 255)][..], Some(0xAAAA_0001u32)),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 255)], Some(0xBBBB_0002u32)),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 255)], Some(0xCCCC_0003u32)),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 255)], Some(0xDDDD_0004u32)),
+            ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 132), ("VSRC1", 0)], None),
+            ("BUFFER_STORE_DWORDX4", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 5), ("SRSRC", 1), ("SOFFSET", 128), ("OFFEN", 1)], None),
+            ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ] {
+            raw_code.extend(rdna2::encode(name, enc, fields, lit).unwrap());
+        }
+        let k_raw = kernel::translate_compute(&raw_code, opts, &cs).expect("translate raw x4");
+        validate::validate(&k_raw.dxil).expect("validate raw x4");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_raw.dxil).expect("disasm raw x4");
+            // Dynamic stride/bounds emits one coalesced mask-15 fast path + slow per-dword tail.
+            assert!(
+                dis.contains("rawBufferStore.i32") && dis.contains("i8 15, i32 4)"),
+                "BUFFER_STORE_DWORDX4 must emit a coalesced mask-15 rawBufferStore:\n{dis}"
+            );
+            assert_eq!(
+                dis.matches("call void @dx.op.rawBufferStore.i32(").count(),
+                4,
+                "expected 1 fast coalesced x4 + 3 slow tail stores (not 4 separate stores):\n{dis}"
+            );
+        }
+
+        // Structured buffer path (`IDXEN=1`, constant non-zero stride via inline literal in `S_MOV_B32 s5`):
+        // all 4 `oks` collapse to `idx_ok`, emitting a SINGLE `rawBufferStore.i32` (`i8 15`).
+        let mut struct_code = Vec::new();
+        for (name, enc, fields, lit) in [
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 5), ("SSRC0", 255)][..], Some(16u32 << 16)),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 255)], Some(0x1111_0001u32)),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 255)], Some(0x2222_0002u32)),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 255)], Some(0x3333_0003u32)),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 255)], Some(0x4444_0004u32)),
+            ("BUFFER_STORE_DWORDX4", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 1), ("SOFFSET", 128), ("IDXEN", 1)], None),
+            ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ] {
+            struct_code.extend(rdna2::encode(name, enc, fields, lit).unwrap());
+        }
+        let k_struct = kernel::translate_compute(&struct_code, opts, &cs).expect("translate struct x4");
+        validate::validate(&k_struct.dxil).expect("validate struct x4");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_struct.dxil).expect("disasm struct x4");
+            assert_eq!(
+                dis.matches("call void @dx.op.rawBufferStore.i32(").count(),
+                1,
+                "structured BUFFER_STORE_DWORDX4 with known non-zero stride must emit exactly 1 rawBufferStore:\n{dis}"
+            );
+            assert!(dis.contains("i8 15, i32 4)"), "must coalesce to mask 15:\n{dis}");
+        }
+
+        // Live GPU verification for both raw partial-OOB boundary (`d2 = 56`) and structured (`d2 = 3`).
+        if runner::wave32_supported() == Ok(true) && runner::device().is_ok() {
+            let mut sgprs = [0u32; KERNEL_SGPRS];
+            sgprs[6] = 56; // 14 dwords: lanes 0..2 full, lane 3 partial OOB (only dwords 0, 1 write)
+            let init_mem = vec![0xDEAD_BEEFu32; 32];
+            let out = runner::dispatch(&k_raw.dxil, [1, 1, 1], &sgprs, &init_mem).expect("dispatch raw x4");
+            let pattern = [0xAAAA_0001u32, 0xBBBB_0002, 0xCCCC_0003, 0xDDDD_0004];
+            for w in 0..14usize {
+                assert_eq!(out[w], pattern[w % 4], "raw x4 word {w} mismatch");
+            }
+            assert_eq!(out[14], 0xDEAD_BEEFu32, "raw x4 OOB dword 2 must preserve poison");
+            assert_eq!(out[15], 0xDEAD_BEEFu32, "raw x4 OOB dword 3 must preserve poison");
+
+            sgprs[6] = 3; // 3 records of 16 bytes -> lanes 0..2 write, lane 3 is OOB
+            let out_s = runner::dispatch(&k_struct.dxil, [1, 1, 1], &sgprs, &init_mem).expect("dispatch struct x4");
+            let pat_s = [0x1111_0001u32, 0x2222_0002, 0x3333_0003, 0x4444_0004];
+            for w in 0..12usize {
+                assert_eq!(out_s[w], pat_s[w % 4], "struct x4 word {w} mismatch");
+            }
+            for w in 12..16usize {
+                assert_eq!(out_s[w], 0xDEAD_BEEFu32, "struct x4 OOB lane 3 word {w} must preserve poison");
+            }
+        }
     }
 
     #[test]

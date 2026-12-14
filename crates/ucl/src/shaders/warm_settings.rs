@@ -70,9 +70,9 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             settings.push((name, value));
             continue;
         }
-        // `UCL_WAVE_UNIFORM_HANDLES` defaults ON (and wave handle hoisting is inactive whenever
-        // `UCL_UNIFORM_MEM_HANDLES` is disabled): normalize default-on values onto the base key
-        // and opt-outs (`0`/`false`/`off`) to `"0"`.
+        // `UCL_WAVE_UNIFORM_HANDLES` defaults OFF (opt-in `1`/`true`/`on`, and inactive whenever
+        // `UCL_UNIFORM_MEM_HANDLES` is disabled): normalize opt-ins onto `"1"` and keep
+        // unset/off on the base key.
         // `UCL_X64_UNIFORM_BARRIER_SYNC` defaults OFF (opt-in `1`/`true`/`on`): normalize opt-ins
         // onto `"1"` and keep unset/off on the base key.
         if name == "UCL_WAVE_UNIFORM_HANDLES" {
@@ -93,18 +93,15 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     if lds_on {
         settings.push(("UCL_X64_LDS_MASK_DEMAND".to_string(), "1".to_string()));
     }
-    if gw_on != lds_on {
-        settings.push((
-            "UCL_X64_GLOBAL_WAITCNT_ORDER".to_string(),
-            if gw_on { "1" } else { "0" }.to_string(),
-        ));
+    if gw_on {
+        settings.push(("UCL_X64_GLOBAL_WAITCNT_ORDER".to_string(), "1".to_string()));
     }
     let uniform_mem_on =
         crate::gpu::recomp::emit::parse_opt_out_flag(raw_uniform_mem_handles.as_deref());
     let wave_uniform_on = uniform_mem_on
-        && crate::gpu::recomp::emit::parse_opt_out_flag(raw_wave_uniform_handles.as_deref());
-    if uniform_mem_on && !wave_uniform_on {
-        settings.push(("UCL_WAVE_UNIFORM_HANDLES".to_string(), "0".to_string()));
+        && crate::gpu::recomp::emit::parse_opt_in_flag(raw_wave_uniform_handles.as_deref());
+    if wave_uniform_on {
+        settings.push(("UCL_WAVE_UNIFORM_HANDLES".to_string(), "1".to_string()));
     }
     if crate::gpu::recomp::emit::parse_opt_in_flag(raw_x64_uniform_barrier_sync.as_deref()) {
         settings.push(("UCL_X64_UNIFORM_BARRIER_SYNC".to_string(), "1".to_string()));
@@ -248,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn x64_global_waitcnt_order_warm_key_matches_coupled_effective_state() {
+    fn x64_global_waitcnt_order_warm_key_matches_independent_opt_in_state() {
         let v2 = |entries: &[(&str, &str)]| {
             warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())))
         };
@@ -268,13 +265,14 @@ mod tests {
             ("UCL_X64_GLOBAL_WAITCNT_ORDER", "0"),
         ]);
 
-        // Equivalent effective pairs share identical keys.
+        // Equivalent effective pairs share identical keys (unset gw == "0" regardless of lds_on).
         assert_eq!(base, lds0);
         assert_eq!(base, gw0);
-        assert_eq!(lds1_default, lds1_gw1);
+        assert_eq!(lds1_default, lds1_gw0);
+        assert_ne!(lds1_default, lds1_gw1);
 
         // All four distinct effective (lds_mask_demand, global_waitcnt_order) states partition.
-        let distinct = [base, gw1_only, lds1_default, lds1_gw0];
+        let distinct = [base, gw1_only, lds1_default, lds1_gw1];
         for i in 0..distinct.len() {
             for j in (i + 1)..distinct.len() {
                 assert_ne!(distinct[i], distinct[j], "effective states {i} and {j} must partition warm key");
@@ -283,25 +281,27 @@ mod tests {
     }
 
     #[test]
-    fn wave_uniform_handles_opt_out_and_x64_uniform_barrier_sync_opt_in_partition_warm_settings() {
+    fn wave_uniform_handles_and_x64_uniform_barrier_sync_opt_in_partition_warm_settings() {
         let v2 = |entries: &[(&str, &str)]| {
             warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())))
         };
         let base = v2(&[("UCL_DIRECT_DXIL", "1")]);
 
-        // `UCL_WAVE_UNIFORM_HANDLES` stays opt-out default ON.
+        // `UCL_WAVE_UNIFORM_HANDLES` defaults OFF (opt-in `1`/`true`/`on` partitions).
         let wh_on_1 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WAVE_UNIFORM_HANDLES", "1")]);
         let wh_on_true = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WAVE_UNIFORM_HANDLES", "true")]);
+        let wh_on_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WAVE_UNIFORM_HANDLES", " ON ")]);
         let wh_off_0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WAVE_UNIFORM_HANDLES", "0")]);
         let wh_off_false = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WAVE_UNIFORM_HANDLES", "false")]);
         let wh_off_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_WAVE_UNIFORM_HANDLES", " OFF ")]);
         assert!(semantic_pipeline_setting("UCL_WAVE_UNIFORM_HANDLES"));
-        assert_eq!(wh_on_1, base, "UCL_WAVE_UNIFORM_HANDLES=1 must share default-on warm key");
-        assert_eq!(wh_on_true, base, "UCL_WAVE_UNIFORM_HANDLES=true must share default-on warm key");
-        assert_ne!(wh_off_0, base, "UCL_WAVE_UNIFORM_HANDLES=0 must partition warm-settings key");
-        assert_ne!(wh_off_0, wh_on_1, "UCL_WAVE_UNIFORM_HANDLES=0 must partition from =1");
-        assert_eq!(wh_off_false, wh_off_0, "UCL_WAVE_UNIFORM_HANDLES=false must normalize to =0");
-        assert_eq!(wh_off_word, wh_off_0, "UCL_WAVE_UNIFORM_HANDLES=OFF must normalize to =0");
+        assert_eq!(wh_off_0, base, "UCL_WAVE_UNIFORM_HANDLES=0 must share default-off warm key");
+        assert_eq!(wh_off_false, base, "UCL_WAVE_UNIFORM_HANDLES=false must share default-off warm key");
+        assert_eq!(wh_off_word, base, "UCL_WAVE_UNIFORM_HANDLES=OFF must share default-off warm key");
+        assert_ne!(wh_on_1, base, "UCL_WAVE_UNIFORM_HANDLES=1 must partition warm-settings key");
+        assert_ne!(wh_on_1, wh_off_0, "UCL_WAVE_UNIFORM_HANDLES=1 must partition from =0");
+        assert_eq!(wh_on_true, wh_on_1, "UCL_WAVE_UNIFORM_HANDLES=true must normalize to =1");
+        assert_eq!(wh_on_word, wh_on_1, "UCL_WAVE_UNIFORM_HANDLES=ON must normalize to =1");
 
         // `UCL_X64_UNIFORM_BARRIER_SYNC` is opt-in default OFF (`1`/`true`/`on` partitions).
         assert!(semantic_pipeline_setting("UCL_X64_UNIFORM_BARRIER_SYNC"));
@@ -318,15 +318,15 @@ mod tests {
         assert_eq!(bar_on_true, bar_on_1, "UCL_X64_UNIFORM_BARRIER_SYNC=true must normalize to =1");
         assert_eq!(bar_on_word, bar_on_1, "UCL_X64_UNIFORM_BARRIER_SYNC=ON must normalize to =1");
 
-        assert_ne!(wh_off_0, bar_on_1);
+        assert_ne!(wh_on_1, bar_on_1);
 
         // When UCL_UNIFORM_MEM_HANDLES is disabled, wave handle hoisting has no effect.
         let um_off = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_UNIFORM_MEM_HANDLES", "0")]);
-        let um_off_wh_off = v2(&[
+        let um_off_wh_on = v2(&[
             ("UCL_DIRECT_DXIL", "1"),
             ("UCL_UNIFORM_MEM_HANDLES", "0"),
-            ("UCL_WAVE_UNIFORM_HANDLES", "0"),
+            ("UCL_WAVE_UNIFORM_HANDLES", "1"),
         ]);
-        assert_eq!(um_off, um_off_wh_off);
+        assert_eq!(um_off, um_off_wh_on);
     }
 }

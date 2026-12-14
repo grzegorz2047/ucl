@@ -790,14 +790,14 @@ pub(crate) fn wave_uniform_handles_test_override() -> Option<bool> {
 
 /// Whether VGPR-indexed MUBUF/FLAT heap memory handles emit dynamic
 /// `WaveActiveAllEqual` + `WaveReadLaneFirst` uniform handle hoisting when
-/// `UCL_UNIFORM_MEM_HANDLES` is enabled. Default on (`UCL_WAVE_UNIFORM_HANDLES=0`/`false`/`off`
-/// disables).
+/// `UCL_UNIFORM_MEM_HANDLES` is enabled. Opt-in (`UCL_WAVE_UNIFORM_HANDLES=1`/`true`/`on`
+/// enables; default off).
 pub(crate) fn wave_uniform_handles_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_WAVE_UNIFORM_HANDLES.with(|c| c.get()) {
         return v;
     }
-    parse_opt_out_flag(std::env::var("UCL_WAVE_UNIFORM_HANDLES").ok().as_deref())
+    parse_opt_in_flag(std::env::var("UCL_WAVE_UNIFORM_HANDLES").ok().as_deref())
 }
 
 #[cfg(test)]
@@ -861,9 +861,8 @@ pub(crate) fn x64_lds_mask_demand_test_override() -> Option<bool> {
 /// shaders (keeping 1-word exchange slots) with precise `ENC_SOPK`/`DS_*` liveness and LDS WAW
 /// ordering. Opt-in (`UCL_X64_LDS_MASK_DEMAND=1`).
 ///
-/// Unless `UCL_X64_GLOBAL_WAITCNT_ORDER` is explicitly overridden (`=0` or `=1`), enabling
-/// `UCL_X64_LDS_MASK_DEMAND=1` also enables cross-half global `s_waitcnt*` ordering so removing
-/// incidental mask-exchange meets on LDS shaders cannot break `store -> s_waitcnt -> load`.
+/// Cross-half global `s_waitcnt*` ordering (`UCL_X64_GLOBAL_WAITCNT_ORDER`) defaults OFF and is
+/// opt-in via `UCL_X64_GLOBAL_WAITCNT_ORDER=1`.
 pub(crate) fn x64_lds_mask_demand_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_X64_LDS_MASK_DEMAND.with(|c| c.get()) {
@@ -895,20 +894,19 @@ pub(crate) fn x64_global_waitcnt_order_test_override() -> Option<bool> {
     TEST_X64_GLOBAL_WAITCNT_ORDER.with(|c| c.get())
 }
 
-/// Resolve `UCL_X64_GLOBAL_WAITCNT_ORDER` given the effective `UCL_X64_LDS_MASK_DEMAND` state:
-/// explicit `"1"` enables, any other explicit value (e.g. `"0"`) disables, and unset defaults
-/// to `lds_mask_demand`.
-pub(crate) fn parse_x64_global_waitcnt_order(raw: Option<&str>, lds_mask_demand: bool) -> bool {
+/// Resolve `UCL_X64_GLOBAL_WAITCNT_ORDER` (opt-in via `"1"`; defaults OFF regardless of
+/// `UCL_X64_LDS_MASK_DEMAND`).
+pub(crate) fn parse_x64_global_waitcnt_order(raw: Option<&str>, _lds_mask_demand: bool) -> bool {
     match raw {
         Some(v) => v.trim() == "1",
-        None => lds_mask_demand,
+        None => false,
     }
 }
 
 /// Whether split-wave64 direct compute/mesh DXIL tracks global stores/atomics in `VAR_XLW` and
 /// emits `barrier(UAV_FENCE_GLOBAL) + meet_only()` on zero-count `s_waitcnt*` instructions for
-/// cross-half `store -> s_waitcnt -> load` ordering. Defaults to `x64_lds_mask_demand_wanted()`
-/// when `UCL_X64_GLOBAL_WAITCNT_ORDER` is unset; explicit `=0` or `=1` overrides.
+/// cross-half `store -> s_waitcnt -> load` ordering. Opt-in (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`;
+/// default off).
 pub(crate) fn x64_global_waitcnt_order_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_X64_GLOBAL_WAITCNT_ORDER.with(|c| c.get()) {
@@ -1746,19 +1744,21 @@ mod opt_out_flag_tests {
     }
 
     #[test]
-    fn uniform_mem_handles_and_wave_handles_default_on_while_barrier_sync_is_opt_in() {
+    fn uniform_mem_handles_default_on_while_wave_handles_and_barrier_sync_are_opt_in() {
         if std::env::var_os("UCL_UNIFORM_MEM_HANDLES").is_none() {
             assert!(uniform_mem_handles_wanted());
         }
         if std::env::var_os("UCL_WAVE_UNIFORM_HANDLES").is_none() {
-            assert!(wave_uniform_handles_wanted());
+            assert!(!wave_uniform_handles_wanted());
         }
         if std::env::var_os("UCL_X64_UNIFORM_BARRIER_SYNC").is_none() {
             assert!(!x64_uniform_barrier_sync_wanted());
         }
         let _u = set_uniform_mem_handles_for_test(false);
         assert!(!uniform_mem_handles_wanted());
-        let _w = set_wave_uniform_handles_for_test(false);
+        let _w_on = set_wave_uniform_handles_for_test(true);
+        assert!(wave_uniform_handles_wanted());
+        let _w_off = set_wave_uniform_handles_for_test(false);
         assert!(!wave_uniform_handles_wanted());
         let _b_on = set_x64_uniform_barrier_sync_for_test(true);
         assert!(x64_uniform_barrier_sync_wanted());

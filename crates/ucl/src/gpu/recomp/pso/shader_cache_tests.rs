@@ -1130,11 +1130,11 @@ fn x64_global_waitcnt_order_salts_only_direct_compute_and_mesh_shaders() {
 }
 
 #[test]
-fn x64_global_waitcnt_order_defaults_to_x64_lds_mask_demand_in_policy_and_identity() {
+fn x64_global_waitcnt_order_defaults_off_in_policy_and_identity() {
     use crate::gpu::recomp::emit;
-    // Parser truth table: unset follows lds_mask_demand, explicit "1"/"0" overrides.
+    // Parser truth table: unset defaults OFF regardless of lds_mask_demand; explicit "1"/"0" overrides.
     assert!(!emit::parse_x64_global_waitcnt_order(None, false));
-    assert!(emit::parse_x64_global_waitcnt_order(None, true));
+    assert!(!emit::parse_x64_global_waitcnt_order(None, true));
     assert!(!emit::parse_x64_global_waitcnt_order(Some("0"), true));
     assert!(emit::parse_x64_global_waitcnt_order(Some("1"), false));
     assert!(emit::parse_x64_global_waitcnt_order(Some(" 1 "), false));
@@ -1145,7 +1145,7 @@ fn x64_global_waitcnt_order_defaults_to_x64_lds_mask_demand_in_policy_and_identi
     let blob = synthetic_fspx_blob(
         &crate::gpu::rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
     );
-    let base_id = translated::identity_from_source("test-coupled-waitcnt-default");
+    let base_id = translated::identity_from_source("test-waitcnt-default-off");
     let _n16 = emit::set_native_16bit_store_for_test(false);
     let _uni = emit::set_uniform_mem_handles_for_test(false);
     let _pl = emit::set_x64_pure_lane_w32_for_test(false);
@@ -1163,24 +1163,16 @@ fn x64_global_waitcnt_order_defaults_to_x64_lds_mask_demand_in_policy_and_identi
     assert!(!pol_off.x64_lds_mask_demand && !pol_off.x64_global_waitcnt_order);
     assert_eq!(id_off, base_id);
 
-    // LDS=true, GW=unset -> effective (true, true) — matches explicit (true, true)!
-    let (pol_coupled, id_coupled) = {
+    // LDS=true, GW=unset -> effective (true, false) — matches explicit (true, false)!
+    let (pol_lds_default, id_lds_default) = {
         let _lds = emit::set_x64_lds_mask_demand_for_test(true);
-        assert!(emit::x64_global_waitcnt_order_wanted());
+        assert!(!emit::x64_global_waitcnt_order_wanted());
         (
             compute_policy_key(),
             translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
         )
     };
-    let (pol_both, id_both) = {
-        let _lds = emit::set_x64_lds_mask_demand_for_test(true);
-        let _gw = emit::set_x64_global_waitcnt_order_for_test(true);
-        (
-            compute_policy_key(),
-            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
-        )
-    };
-    let (pol_opt_out, id_opt_out) = {
+    let (pol_lds_gw0, id_lds_gw0) = {
         let _lds = emit::set_x64_lds_mask_demand_for_test(true);
         let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
         (
@@ -1188,13 +1180,21 @@ fn x64_global_waitcnt_order_defaults_to_x64_lds_mask_demand_in_policy_and_identi
             translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
         )
     };
-    assert!(pol_coupled.x64_lds_mask_demand && pol_coupled.x64_global_waitcnt_order);
-    assert_eq!(pol_coupled, pol_both);
-    assert_eq!(id_coupled, id_both);
-    assert!(pol_opt_out.x64_lds_mask_demand && !pol_opt_out.x64_global_waitcnt_order);
-    assert_ne!(pol_coupled, pol_opt_out);
-    assert_ne!(id_coupled, id_opt_out);
-    assert_ne!(id_opt_out, base_id);
+    let (pol_opt_in, id_opt_in) = {
+        let _lds = emit::set_x64_lds_mask_demand_for_test(true);
+        let _gw = emit::set_x64_global_waitcnt_order_for_test(true);
+        (
+            compute_policy_key(),
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+        )
+    };
+    assert!(pol_lds_default.x64_lds_mask_demand && !pol_lds_default.x64_global_waitcnt_order);
+    assert_eq!(pol_lds_default, pol_lds_gw0);
+    assert_eq!(id_lds_default, id_lds_gw0);
+    assert_ne!(id_lds_default, base_id);
+    assert!(pol_opt_in.x64_lds_mask_demand && pol_opt_in.x64_global_waitcnt_order);
+    assert_ne!(pol_lds_default, pol_opt_in);
+    assert_ne!(id_lds_default, id_opt_in);
 }
 
 #[test]
@@ -1604,6 +1604,16 @@ fn wave_uniform_handles_and_uniform_barrier_sync_salt_relevant_identities() {
         translated::salt_wave_uniform_handles(0, Stage::Compute, true, true, true),
         0
     );
+    if std::env::var_os("UCL_WAVE_UNIFORM_HANDLES").is_none() {
+        let _uni = emit::set_uniform_mem_handles_for_test(true);
+        assert!(!emit::wave_uniform_handles_wanted());
+        assert!(!compute_policy_key_for_shader(&no_bar_blob).wave_uniform_handles);
+        assert_eq!(
+            translated::effective_identity_for(base_id, &no_bar_blob, Stage::Compute, true),
+            id_wh_off,
+            "wave_uniform_handles must default OFF when UCL_WAVE_UNIFORM_HANDLES is unset"
+        );
+    }
 
     // Uniform barrier sync defaults OFF (opt-in) and salts direct Compute + sets ComputePolicyKey
     // only when S_BARRIER is present and enabled.
