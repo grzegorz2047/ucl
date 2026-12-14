@@ -49,6 +49,16 @@ pub(super) const DEFAULT_LOCAL_OS_MARGIN_BYTES: u64 = DEFAULT_LOCAL_OS_MARGIN_MB
 pub(super) const LOCAL_PRESSURE_MARGIN_MB: u64 = 256;
 pub(super) const LOCAL_PRESSURE_MARGIN_BYTES: u64 = LOCAL_PRESSURE_MARGIN_MB << 20;
 
+/// Proactive severe local-VRAM compaction margin (`128 MiB` below OS `QueryVideoMemoryInfo(LOCAL).Budget`).
+/// Engages `250 ms` `HARD_IDLE` periodic/fallback sweeps and resets local reclaim zero-yield backoff
+/// BEFORE foreground allocations cross `os_budget` and hit synchronous `E_OUTOFMEMORY` pauses.
+pub(super) const PROACTIVE_COMPACT_MARGIN_MB: u64 = 128;
+pub(super) const PROACTIVE_COMPACT_MARGIN_BYTES: u64 = PROACTIVE_COMPACT_MARGIN_MB << 20;
+
+/// Local-VRAM allocation / usage growth jump above the last low-yield worker reclaim pass that resets
+/// `LocalBudgetTracker`'s zero-yield backoff streak so sudden streaming spikes reclaim promptly.
+pub(super) const LOCAL_SPIKE_RESET_BYTES: u64 = 64 << 20;
+
 /// Default proactive margin below the effective local ceiling where newly materialized cold
 /// sampled textures (no RT/DS/UAV) spill directly into `CUSTOM(L0)` non-local RAM so hot
 /// targets, depth/UAV buffers, and tiled pools keep local VRAM headroom (`UCL_LOCAL_SOFT_L0_MARGIN_MB`).
@@ -447,43 +457,45 @@ pub(super) fn parse_residency_headroom(raw: Option<&str>) -> HeadroomSetting {
     }
 }
 
-/// Parse `UCL_LOCAL_BUDGET_PRERESERVE` (default `true`; `"0"`, `"false"`, or `"off"` disables
-/// atomic in-flight pre-reservation and falls back to the original check + post-alloc `note_alloc`
-/// path so pre-reservation can be bisected without rebuilding).
-pub(super) fn parse_prereserve_enabled(raw: Option<&str>) -> bool {
+fn parse_default_on_flag(raw: Option<&str>) -> bool {
     match raw.map(str::trim) {
         Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
         _ => true,
     }
 }
 
+/// Parse `UCL_LOCAL_BUDGET_PRERESERVE` (default `true`; `"0"`, `"false"`, or `"off"` disables
+/// atomic in-flight pre-reservation and falls back to the original check + post-alloc `note_alloc`
+/// path so pre-reservation can be bisected without rebuilding).
+pub(super) fn parse_prereserve_enabled(raw: Option<&str>) -> bool {
+    parse_default_on_flag(raw)
+}
+
 /// Parse `UCL_HARD_VRAM_RECLAIM` (default `true`; `"0"`, `"false"`, or `"off"` disables the hard
 /// over-budget reclaim tier and restores prior idle/spare-pool thresholds for clean A/B testing).
 pub(super) fn parse_hard_reclaim_enabled(raw: Option<&str>) -> bool {
-    match raw.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-        _ => true,
-    }
+    parse_default_on_flag(raw)
 }
 
 /// Parse `UCL_LOCAL_BUDGET_ALL_DEFAULT` (default `true`; `"0"`, `"false"`, or `"off"` disables
 /// gating/accounting of `arenas`, `small_tex`, committed `deferred`/`device_x`, `scratch_pool`,
 /// and `bind/resource_barriers` `DEFAULT` allocations against `local_budget`).
 pub(super) fn parse_all_default_enabled(raw: Option<&str>) -> bool {
-    match raw.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-        _ => true,
-    }
+    parse_default_on_flag(raw)
 }
 
 /// Parse `UCL_LOCAL_BUDGET_L0_FALLBACK` (default `true`; `"0"`, `"false"`, or `"off"` disables
 /// spilling budget-refused committed fallbacks into `CUSTOM(L0)` non-local system RAM on discrete
 /// GPUs and keeps them on `DEFAULT`).
 pub(super) fn parse_l0_fallback_enabled(raw: Option<&str>) -> bool {
-    match raw.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-        _ => true,
-    }
+    parse_default_on_flag(raw)
+}
+
+/// Parse `UCL_VRAM_COMPACT` (default `true`; `"0"`, `"false"`, or `"off"` disables pressure-aware
+/// target/small-tex heap compaction, shortened `250 ms` `Pages` cooling, early sparse demotion,
+/// and proactive `os_budget - 128 MiB` backoff resets).
+pub(super) fn parse_vram_compact_enabled(raw: Option<&str>) -> bool {
+    parse_default_on_flag(raw)
 }
 
 const HOT_GPU_RESOURCE_FLAGS: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
@@ -863,6 +875,7 @@ impl HardReclaimSnapshot {
 static HARD_PRESSURE_LEVEL: AtomicU8 = AtomicU8::new(0);
 static LOCAL_OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 static LOCAL_PRESSURE: AtomicBool = AtomicBool::new(false);
+static LOCAL_SEVERE_PRESSURE: AtomicBool = AtomicBool::new(false);
 static NON_LOCAL_LOW_HEADROOM: AtomicBool = AtomicBool::new(false);
 static HARD_LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HARD_RECLAIM_TRIGGERS: AtomicU64 = AtomicU64::new(0);
@@ -981,7 +994,8 @@ thread_local! {
     /// Per-thread override for `local_pressure_active()` so parallel unit tests never race on the
     /// process-wide `LOCAL_PRESSURE` atomic.
     static TEST_LOCAL_PRESSURE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// Per-thread override for `all_default_enabled()` (`UCL_LOCAL_BUDGET_ALL_DEFAULT`).
+    /// Per-thread override for `compact_enabled()` (`UCL_VRAM_COMPACT`).
+    static TEST_VRAM_COMPACT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ALL_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `l0_fallback_enabled()` (`UCL_LOCAL_BUDGET_L0_FALLBACK`).
     static TEST_L0_FALLBACK_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -1094,6 +1108,25 @@ pub(in crate::hle::d3d12x) fn set_test_local_pressure(active: bool) -> TestLocal
 }
 
 #[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestVramCompactGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestVramCompactGuard {
+    fn drop(&mut self) {
+        TEST_VRAM_COMPACT_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `UCL_VRAM_COMPACT` on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_vram_compact_enabled(enabled: bool) -> TestVramCompactGuard {
+    let prev = TEST_VRAM_COMPACT_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    TestVramCompactGuard { prev }
+}
+
+#[cfg(test)]
 pub(in crate::hle::d3d12x) struct TestAllDefaultGuard {
     prev: Option<bool>,
 }
@@ -1180,6 +1213,7 @@ impl Drop for TestBudgetGuard {
         if self.counted && TEST_BUDGET_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
             LOCAL_OVER_BUDGET.store(false, Ordering::Release);
             LOCAL_PRESSURE.store(false, Ordering::Release);
+            LOCAL_SEVERE_PRESSURE.store(false, Ordering::Release);
             HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
             NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
         }
@@ -1226,6 +1260,7 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
     LOCAL_OVER_BUDGET.store(false, Ordering::Release);
     LOCAL_PRESSURE.store(false, Ordering::Release);
+    LOCAL_SEVERE_PRESSURE.store(false, Ordering::Release);
     NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
     HARD_LOGGED_ACTIVE.store(false, Ordering::Release);
     HARD_RECLAIM_TRIGGERS.store(0, Ordering::Release);
@@ -1573,6 +1608,27 @@ pub(in crate::hle::d3d12x) fn all_default_enabled() -> bool {
     })
 }
 
+/// Whether VRAM pool compaction and proactive pressure reclaiming enhancements are enabled
+/// (`UCL_VRAM_COMPACT=1`, default `true`; `"0"`, `"false"`, or `"off"` disables).
+#[inline]
+pub(in crate::hle::d3d12x) fn compact_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_VRAM_COMPACT_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("UCL_VRAM_COMPACT").ok();
+        let on = parse_vram_compact_enabled(raw.as_deref());
+        if !on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_VRAM_COMPACT=0 - VRAM pool compaction and proactive pressure reclaiming disabled"
+            );
+        }
+        on
+    })
+}
+
 /// Whether budget-refused committed fallbacks spill into `CUSTOM(L0)` non-local RAM on discrete
 /// GPUs (`UCL_LOCAL_BUDGET_L0_FALLBACK`, default `true`).
 pub(super) fn l0_fallback_enabled() -> bool {
@@ -1821,6 +1877,14 @@ pub(super) fn evaluate_local_pressure(sample: MemorySample, config: BudgetConfig
     near_os_local || evaluate_local_over_budget(sample, config)
 }
 
+/// Pure check whether local VRAM entered the severe compaction band (`sample.local_usage >
+/// sample.local_os_budget - PROACTIVE_COMPACT_MARGIN_BYTES`, i.e., `128 MiB` below OS budget).
+pub(super) fn evaluate_severe_local_pressure(sample: MemorySample) -> bool {
+    sample.local_os_budget > 0
+        && sample.local_usage
+            > sample.local_os_budget.saturating_sub(PROACTIVE_COMPACT_MARGIN_BYTES)
+}
+
 /// Lock-free check whether proactive local VRAM pressure is active (`local > os_budget - 256 MiB`,
 /// `local_over_budget_active()`, or `hard_reclaim_active()`).
 #[inline]
@@ -1834,6 +1898,16 @@ pub(in crate::hle::d3d12x) fn local_pressure_active() -> bool {
         || hard_reclaim_active()
 }
 
+/// Lock-free check whether severe local VRAM pressure is active (`local > os_budget - 128 MiB` or
+/// `hard_reclaim_active()`), gated by `UCL_VRAM_COMPACT`.
+#[inline]
+pub(in crate::hle::d3d12x) fn severe_local_pressure_active() -> bool {
+    if !compact_enabled() {
+        return false;
+    }
+    LOCAL_SEVERE_PRESSURE.load(Ordering::Acquire) || hard_reclaim_active()
+}
+
 /// Update the lock-free hard-pressure state from a fresh DXGI `MemorySample`.
 pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -> HardPressureLevel {
     let prev = HardPressureLevel::from_u8(HARD_PRESSURE_LEVEL.load(Ordering::Acquire));
@@ -1842,6 +1916,7 @@ pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -
     HARD_PRESSURE_LEVEL.store(level as u8, Ordering::Release);
     LOCAL_OVER_BUDGET.store(evaluate_local_over_budget(sample, config), Ordering::Release);
     LOCAL_PRESSURE.store(evaluate_local_pressure(sample, config), Ordering::Release);
+    LOCAL_SEVERE_PRESSURE.store(evaluate_severe_local_pressure(sample), Ordering::Release);
     let non_local_low = sample.non_local_os_budget > 0
         && sample.non_local_os_budget.saturating_sub(sample.non_local_usage)
             < super::NON_LOCAL_STAGING_KEEP_HEADROOM;
@@ -2490,6 +2565,10 @@ pub(super) struct LocalBudgetTracker {
     reclaim_in_flight: bool,
     reclaim_blocked_at: Option<Instant>,
     zero_yield_streak: u32,
+    last_zero_yield_local: Option<u64>,
+    last_zero_yield_committed_seq: u64,
+    last_zero_yield_os_over: bool,
+    last_zero_yield_severe: bool,
     reclaim_backoff_reset_epoch: u64,
     reclaimed_bytes: u64,
     refusals: u64,
@@ -2522,6 +2601,10 @@ impl LocalBudgetTracker {
             reclaim_in_flight: false,
             reclaim_blocked_at: None,
             zero_yield_streak: 0,
+            last_zero_yield_local: None,
+            last_zero_yield_committed_seq: 0,
+            last_zero_yield_os_over: false,
+            last_zero_yield_severe: false,
             reclaim_backoff_reset_epoch: 0,
             reclaimed_bytes: 0,
             refusals: 0,
@@ -2560,13 +2643,45 @@ impl LocalBudgetTracker {
 
     fn clear_reclaim_cooldown(&mut self) {
         self.reclaim_blocked_at = None;
-        self.zero_yield_streak = 0;
-        self.bump_backoff_reset_epoch();
+        self.reset_reclaim_backoff();
     }
 
     pub(super) fn reset_reclaim_backoff(&mut self) {
         self.zero_yield_streak = 0;
+        self.last_zero_yield_local = None;
+        self.last_zero_yield_os_over = false;
+        self.last_zero_yield_severe = false;
         self.bump_backoff_reset_epoch();
+    }
+
+    fn record_low_yield_snapshot(&mut self, effective: MemorySample) {
+        self.last_zero_yield_local = Some(effective.local_usage);
+        self.last_zero_yield_committed_seq = self.committed_bytes_seq;
+        self.last_zero_yield_os_over =
+            effective.local_os_budget > 0 && effective.local_usage > effective.local_os_budget;
+        self.last_zero_yield_severe = evaluate_severe_local_pressure(effective);
+    }
+
+    /// Reset exponential zero-yield backoff when usage crosses into the severe compaction band
+    /// (`os_budget - 128 MiB`), crosses `os_budget`, or jumps by `>= 64 MiB` since the last
+    /// low-yield reclaim pass, ensuring `ucl-local-reclaim` does not sleep into OOM cliffs.
+    fn maybe_reset_backoff_on_escalation(&mut self, effective: MemorySample, compact: bool) {
+        if !compact || self.zero_yield_streak == 0 {
+            return;
+        }
+        let severe_now = evaluate_severe_local_pressure(effective);
+        let os_over_now =
+            effective.local_os_budget > 0 && effective.local_usage > effective.local_os_budget;
+        let escalated =
+            (!self.last_zero_yield_severe && severe_now) || (!self.last_zero_yield_os_over && os_over_now);
+        let alloc_jump =
+            self.committed_bytes_seq.wrapping_sub(self.last_zero_yield_committed_seq) >= LOCAL_SPIKE_RESET_BYTES;
+        let usage_jump = self
+            .last_zero_yield_local
+            .is_some_and(|base| effective.local_usage >= base.saturating_add(LOCAL_SPIKE_RESET_BYTES));
+        if escalated || alloc_jump || usage_jump {
+            self.reset_reclaim_backoff();
+        }
     }
 
     #[cfg(test)]
@@ -2646,11 +2761,13 @@ impl LocalBudgetTracker {
         self.refusals = self.refusals.saturating_add(1);
         if matches!(reason, RefusalReason::TotalResidency { .. }) {
             self.total_refusals = self.total_refusals.saturating_add(1);
-            self.zero_yield_streak = 0;
+            self.reset_reclaim_backoff();
         } else if total_over {
             // `check_ceilings` reports `Local` first when both ceilings are exceeded; never let
             // local-only zero-yield backoff suppress a needed total/non-local reclaim.
-            self.zero_yield_streak = 0;
+            self.reset_reclaim_backoff();
+        } else {
+            self.maybe_reset_backoff_on_escalation(with_in_flight(before, self.in_flight_bytes), compact_enabled());
         }
         let should_log = self
             .last_refusal_log
@@ -2799,11 +2916,12 @@ impl LocalBudgetTracker {
             if !total_over_before && matches!(reason, RefusalReason::Local { .. }) {
                 if reported_local_freed < RECLAIM_LOW_YIELD_BYTES {
                     self.zero_yield_streak = self.zero_yield_streak.saturating_add(1);
+                    self.record_low_yield_snapshot(with_in_flight(before, self.in_flight_bytes));
                 } else if reported_local_freed >= RECLAIM_GOOD_YIELD_BYTES {
-                    self.zero_yield_streak = 0;
+                    self.reset_reclaim_backoff();
                 }
             } else {
-                self.zero_yield_streak = 0;
+                self.reset_reclaim_backoff();
             }
             return (0, None);
         };
@@ -2822,7 +2940,7 @@ impl LocalBudgetTracker {
                 .is_some_and(|b| exceeds_budget(effective_after.local_usage, alloc_bytes, b));
             let total_still_over = !total_residency_fits(after, self.in_flight_bytes, alloc_bytes, config);
             if total_over_before || total_still_over || !local_still_over {
-                self.zero_yield_streak = 0;
+                self.reset_reclaim_backoff();
             } else {
                 let local_freed = before
                     .local_usage
@@ -2830,6 +2948,7 @@ impl LocalBudgetTracker {
                     .max(reported_local_freed);
                 if local_freed < RECLAIM_LOW_YIELD_BYTES {
                     self.zero_yield_streak = self.zero_yield_streak.saturating_add(1);
+                    self.record_low_yield_snapshot(effective_after);
                 } else if local_freed >= RECLAIM_GOOD_YIELD_BYTES {
                     self.reset_reclaim_backoff();
                 }
@@ -3011,7 +3130,9 @@ impl LocalBudgetTracker {
         if matches!(reason, RefusalReason::TotalResidency { .. })
             || !total_residency_fits(sample, self.in_flight_bytes, 0, config)
         {
-            self.zero_yield_streak = 0;
+            self.reset_reclaim_backoff();
+        } else {
+            self.maybe_reset_backoff_on_escalation(with_in_flight(sample, self.in_flight_bytes), compact_enabled());
         }
         if suppress_reclaim || self.reclaim_pending || self.reclaim_in_flight {
             return None;
@@ -3117,7 +3238,9 @@ impl LocalBudgetTracker {
             || matches!(hard_level, HardPressureLevel::TotalNearOsBudget | HardPressureLevel::Both)
             || !total_residency_fits(sample, self.in_flight_bytes, 0, wake_config)
         {
-            self.zero_yield_streak = 0;
+            self.reset_reclaim_backoff();
+        } else {
+            self.maybe_reset_backoff_on_escalation(effective, compact_enabled());
         }
         if suppress_reclaim || self.reclaim_pending || self.reclaim_in_flight {
             return None;
@@ -5239,5 +5362,85 @@ mod over_budget_policy_tests {
             FreshProbeAction::RecoveredUnderCeiling
         );
         assert_eq!(backoff.zero_yield_streak(), 0);
+    }
+
+    #[test]
+    fn vram_compact_toggle_and_severe_threshold_reset_local_backoff() {
+        const MB: u64 = 1 << 20;
+        assert!(parse_vram_compact_enabled(None));
+        assert!(parse_vram_compact_enabled(Some("1")));
+        assert!(!parse_vram_compact_enabled(Some("0")));
+        assert!(!parse_vram_compact_enabled(Some("false")));
+        assert!(!parse_vram_compact_enabled(Some("off")));
+
+        let os_budget = 5226 * MB;
+        let auto_ceiling = 5034 * MB;
+        let cfg = BudgetConfig::local_only(auto_ceiling);
+        let below_severe = MemorySample {
+            local_usage: 5050 * MB,
+            local_os_budget: os_budget,
+            non_local_usage: 1000 * MB,
+            non_local_os_budget: 7395 * MB,
+        };
+        // os_budget - 128 MB = 5098 MB.
+        let at_severe = MemorySample {
+            local_usage: os_budget - PROACTIVE_COMPACT_MARGIN_BYTES,
+            ..below_severe
+        };
+        let over_severe = MemorySample {
+            local_usage: at_severe.local_usage + 1,
+            ..below_severe
+        };
+        assert!(!evaluate_severe_local_pressure(below_severe));
+        assert!(!evaluate_severe_local_pressure(at_severe));
+        assert!(evaluate_severe_local_pressure(over_severe));
+
+        let _compact_on = set_test_vram_compact_enabled(true);
+        let mut tracker = LocalBudgetTracker::new();
+        let mut now = Instant::now();
+        let reason = RefusalReason::Local { local_usage: below_severe.local_usage, local_budget: auto_ceiling };
+
+        // Climb to streak=2 (4 s cooldown) while still below `os_budget - 128 MB`.
+        assert!(matches!(
+            tracker.check_residency(now, 4 * MB, cfg, || Some(below_severe)),
+            CheckDecision::Refuse { request_reclaim: true, .. }
+        ));
+        let _ = tracker.finish_reclaim_sample(now, below_severe, 4 * MB, cfg, reason, Some(below_severe));
+        now += Duration::from_secs(2);
+        assert!(matches!(
+            tracker.check_residency(now, 4 * MB, cfg, || Some(below_severe)),
+            CheckDecision::Refuse { request_reclaim: true, .. }
+        ));
+        let _ = tracker.finish_reclaim_sample(now, below_severe, 4 * MB, cfg, reason, Some(below_severe));
+        assert_eq!(tracker.zero_yield_streak(), 2);
+
+        // Crossing `os_budget - 128 MB` (`5098 MB`) 1 s later resets streak immediately and wakes worker.
+        now += RECLAIM_COOLDOWN;
+        let woke = tracker.observe_sample_and_check(now, over_severe, cfg, HardPressureLevel::None, false);
+        assert!(woke.is_some());
+        assert_eq!(tracker.zero_yield_streak(), 0);
+
+        // Inside severe band, another low-yield pass builds streak=1, then a +64 MiB usage spike
+        // resets streak cleanly.
+        let _ = tracker.finish_reclaim_sample(now, over_severe, 4 * MB, cfg, reason, Some(over_severe));
+        assert_eq!(tracker.zero_yield_streak(), 1);
+        let spike = MemorySample { local_usage: over_severe.local_usage + LOCAL_SPIKE_RESET_BYTES, ..over_severe };
+        now += RECLAIM_COOLDOWN;
+        assert!(tracker.observe_sample_and_check(now, spike, cfg, HardPressureLevel::None, false).is_some());
+        assert_eq!(tracker.zero_yield_streak(), 0);
+
+        // Verify crossing OS budget resets streak cleanly too.
+        let _ = tracker.finish_reclaim_sample(now, over_severe, 4 * MB, cfg, reason, Some(over_severe));
+        assert_eq!(tracker.zero_yield_streak(), 1);
+        let over_os = MemorySample { local_usage: os_budget + MB, ..over_severe };
+        now += RECLAIM_COOLDOWN;
+        assert!(tracker
+            .observe_sample_and_check(now, over_os, cfg, HardPressureLevel::LocalOverOsBudget, false)
+            .is_some());
+        assert_eq!(tracker.zero_yield_streak(), 0);
+
+        // With `UCL_VRAM_COMPACT=0`, `severe_local_pressure_active()` stays disabled.
+        let _compact_off = set_test_vram_compact_enabled(false);
+        assert!(!severe_local_pressure_active());
     }
 }

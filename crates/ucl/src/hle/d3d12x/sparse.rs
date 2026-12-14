@@ -228,8 +228,9 @@ fn demote_textures_enabled_for(env: Option<&str>, under_wine: bool) -> bool {
 /// Whether `demote_texture_tiles` can do anything for a texture of `bytes`: to ask before its
 /// address is looked up, at every texture placed.
 pub(super) fn may_demote(bytes: usize) -> bool {
-    bytes >= TILE
-        && demote_textures_active_for(demote_textures_policy(), super::vram::hard_reclaim_active())
+    let pressure = super::vram::hard_reclaim_active()
+        || (super::vram::compact_enabled() && super::vram::local_pressure_active());
+    bytes >= TILE && demote_textures_active_for(demote_textures_policy(), pressure)
 }
 
 fn demote_textures_policy() -> DemoteTexturesPolicy {

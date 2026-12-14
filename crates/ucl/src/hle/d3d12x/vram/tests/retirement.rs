@@ -854,7 +854,7 @@ fn gpu_retire_heaps_and_sweep_respects_preparing_and_retiring_queues() {
         assert!(!retire_candidates_and_sweep_with_snapshot(
             &dev,
             dev_key,
-            RetireCandidates { pools: Vec::new(), arenas: detached },
+            RetireCandidates { pools: Vec::new(), arenas: detached, small_tex: Vec::new() },
             None,
             unavail_snap,
             Vec::new(),
@@ -884,7 +884,7 @@ fn gpu_retire_heaps_and_sweep_respects_preparing_and_retiring_queues() {
         assert!(retire_candidates_and_sweep_with_snapshot(
             &dev,
             dev_key,
-            RetireCandidates { pools: Vec::new(), arenas: detached2 },
+            RetireCandidates { pools: Vec::new(), arenas: detached2, small_tex: Vec::new() },
             None,
             ready_snap,
             Vec::new(),
@@ -1409,7 +1409,7 @@ fn gpu_partial_signal_failure_rolls_back_pool_class_and_arena_metadata() {
         };
         let sealed = retire_candidates_and_sweep_with_hooks(
             dev_key,
-            RetireCandidates { pools, arenas },
+            RetireCandidates { pools, arenas, small_tex: Vec::new() },
             None,
             snapshot,
             Vec::new(),
@@ -1973,4 +1973,42 @@ fn soft_budget_reclaim_telemetry_separates_soft_suppressed_from_oom_recovery() {
     assert!(!unsafe { reclaim_for_soft_budget_refusal_for(std::ptr::null_mut(), 4 << 20) });
     assert!(unsafe { reclaim_for_soft_budget_refusal_for(dev.as_raw(), 4 << 20) });
     assert!(!unsafe { reclaim_for_soft_budget_refusal_for(dev.as_raw(), 4 << 20) });
+}
+
+#[test]
+fn retire_candidates_include_small_tex_heaps_and_sum_separately_from_pools_and_arenas() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+
+    let mut dev: Option<ID3D12Device> = None;
+    if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
+        return crate::gpu::recomp::runner::skip_test("no GPU");
+    }
+    let dev = dev.unwrap();
+    let hd = D3D12_HEAP_DESC {
+        SizeInBytes: 64 << 10,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    if unsafe { dev.CreateHeap(&hd, &mut heap) }.is_err() {
+        return crate::gpu::recomp::runner::skip_test("CreateHeap failed");
+    }
+    let Some(heap) = heap else { return };
+
+    let cands = RetireCandidates {
+        pools: Vec::new(),
+        arenas: Vec::new(),
+        small_tex: vec![crate::hle::d3d12x::small_tex::ReclaimedSmallTexHeap {
+            heap,
+            bytes: 4 << 20,
+        }],
+    };
+    assert!(!cands.is_empty());
+    let heaps = cands.into_retiring_heaps();
+    assert_eq!(heaps.len(), 1);
+    assert_eq!(heaps[0].kind, RetiringHeapKind::SmallTex);
+    assert_eq!(heaps[0].bytes, 4 << 20);
+    // Must NOT pollute `RETIRE_BYTES` arena/target-pool counters.
+    assert_eq!(sum_retiring_heaps(&heaps), (0, 0));
 }

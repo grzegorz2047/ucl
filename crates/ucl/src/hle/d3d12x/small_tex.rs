@@ -65,6 +65,7 @@ pub(super) fn enabled() -> bool {
 /// The units of one heap: first fit of a run of `n`.
 struct Units {
     used: Vec<bool>,
+    used_units: usize,
     /// no run of this many free units is left (`usize::MAX`: not known): a full heap is not walked
     /// again at every texture placed, and a title fills a hundred of them
     no_run: usize,
@@ -72,11 +73,15 @@ struct Units {
 
 impl Units {
     fn new() -> Self {
-        Units { used: vec![false; UNITS], no_run: usize::MAX }
+        Units { used: vec![false; UNITS], used_units: 0, no_run: usize::MAX }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.used_units == 0
     }
 
     fn take(&mut self, n: usize) -> Option<usize> {
-        if n >= self.no_run {
+        if n >= self.no_run || self.used_units + n > self.used.len() {
             return None;
         }
         let mut run = 0;
@@ -85,6 +90,7 @@ impl Units {
             if run == n {
                 let first = i + 1 - n;
                 self.used[first..=i].iter_mut().for_each(|u| *u = true);
+                self.used_units += n;
                 return Some(first);
             }
         }
@@ -94,6 +100,7 @@ impl Units {
 
     fn give(&mut self, first: usize, n: usize) {
         self.used[first..first + n].iter_mut().for_each(|u| *u = false);
+        self.used_units = self.used_units.saturating_sub(n);
         self.no_run = usize::MAX;
     }
 }
@@ -101,16 +108,63 @@ impl Units {
 struct Pool {
     /// the device the heaps are of
     dev: usize,
-    heaps: Vec<(ID3D12Heap, Units)>,
+    /// backing 4 MiB heaps by stable slot index (`None` when an empty heap has been detached for GPU retirement)
+    heaps: Vec<Option<(ID3D12Heap, Units)>>,
+    free_slots: Vec<usize>,
     /// live texture → (heap, first unit, units)
     live: HashMap<usize, (usize, usize, usize)>,
     units_live: usize,
 }
 
 impl Pool {
-    fn take(&mut self, n: usize) -> Option<(usize, usize, usize)> {
-        self.heaps.iter_mut().enumerate().find_map(|(k, (h, u))| u.take(n).map(|first| (h.as_raw() as usize, k, first)))
+    fn push_heap(&mut self, heap: ID3D12Heap, units: Units) -> usize {
+        if let Some(slot) = self.free_slots.pop() {
+            debug_assert!(self.heaps[slot].is_none());
+            self.heaps[slot] = Some((heap, units));
+            slot
+        } else {
+            self.heaps.push(Some((heap, units)));
+            self.heaps.len() - 1
+        }
     }
+
+    fn take(&mut self, n: usize) -> Option<(usize, usize, usize)> {
+        if super::vram::compact_enabled() {
+            // Pack fullest non-empty fitting heaps first so sparse/nearly-empty heaps drain cleanly
+            // toward `used_units == 0` instead of being re-dirtied; use empty heaps only last.
+            let mut partial: Vec<(usize, usize)> = Vec::new();
+            let mut empty_slots: Vec<usize> = Vec::new();
+            for (k, slot) in self.heaps.iter().enumerate() {
+                let Some((_, u)) = slot else { continue };
+                if n >= u.no_run || u.used_units + n > u.used.len() {
+                    continue;
+                }
+                if u.used_units > 0 {
+                    partial.push((u.used_units, k));
+                } else {
+                    empty_slots.push(k);
+                }
+            }
+            partial.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, k) in partial.into_iter().chain(empty_slots.into_iter().map(|k| (0, k))) {
+                let (h, u) = self.heaps[k].as_mut().unwrap();
+                if let Some(first) = u.take(n) {
+                    return Some((h.as_raw() as usize, k, first));
+                }
+            }
+            None
+        } else {
+            self.heaps.iter_mut().enumerate().find_map(|(k, slot)| {
+                let (h, u) = slot.as_mut()?;
+                u.take(n).map(|first| (h.as_raw() as usize, k, first))
+            })
+        }
+    }
+}
+
+pub(super) struct ReclaimedSmallTexHeap {
+    pub(super) heap: ID3D12Heap,
+    pub(super) bytes: u64,
 }
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
@@ -123,7 +177,13 @@ fn take_units(
 ) -> Option<(usize, usize, usize)> {
     let take_existing = || {
         let mut g = POOL.lock().unwrap();
-        let pool = g.get_or_insert_with(|| Pool { dev, heaps: Vec::new(), live: HashMap::new(), units_live: 0 });
+        let pool = g.get_or_insert_with(|| Pool {
+            dev,
+            heaps: Vec::new(),
+            free_slots: Vec::new(),
+            live: HashMap::new(),
+            units_live: 0,
+        });
         (pool.dev == dev).then(|| pool.take(n))
     };
     if let Some(placement) = take_existing()? {
@@ -148,17 +208,17 @@ fn take_units(
     let raw = heap.as_ref()?.as_raw() as usize;
     let mut units = Units::new();
     let first = units.take(n)?;
-    pool.heaps.push((heap?, units));
-    let k = pool.heaps.len();
-    if k <= 4 || k.is_power_of_two() {
+    let heap_index = pool.push_heap(heap?, units);
+    let live_heaps = pool.heaps.iter().filter(|h| h.is_some()).count();
+    if live_heaps <= 4 || live_heaps.is_power_of_two() {
         let prio = if super::residency_priority::enabled() {
             "normal (UCL_RESIDENCY_PRIORITY)"
         } else {
             "default, no override (as for a committed texture)"
         };
-        crate::xlog_info!("D3D12.X: small textures: heap {k} of 4 MiB made, residency priority: {prio}");
+        crate::xlog_info!("D3D12.X: small textures: heap {live_heaps} of 4 MiB made, residency priority: {prio}");
     }
-    Some((raw, k - 1, first))
+    Some((raw, heap_index, first))
 }
 
 /// The units `desc` takes on a 4 KiB placement, or None when the PC does not place it so.
@@ -258,7 +318,9 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     let mut g = POOL.lock().unwrap();
     let pool = g.as_mut().unwrap();
     if hr < 0 || (*ppv).is_null() {
-        pool.heaps[heap_index].1.give(first, n);
+        if let Some((_, units)) = pool.heaps[heap_index].as_mut() {
+            units.give(first, n);
+        }
         static FAILED: AtomicU64 = AtomicU64::new(0);
         if FAILED.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::xlog_warn!("D3D12.X: a small texture's 4 KiB placement failed ({hr:#x}); it is made committed");
@@ -270,11 +332,11 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     static PLACED: AtomicU64 = AtomicU64::new(0);
     let k = PLACED.fetch_add(1, Ordering::Relaxed) + 1;
     if k.is_power_of_two() && k >= 64 {
+        let live_heaps = pool.heaps.iter().filter(|h| h.is_some()).count();
         crate::xlog_info!(
-            "D3D12.X: {k} small textures on 4 KiB placements so far; {} live in {} KiB of {} heaps of 4 MiB (committed: at least {} KiB)",
+            "D3D12.X: {k} small textures on 4 KiB placements so far; {} live in {} KiB of {live_heaps} heaps of 4 MiB (committed: at least {} KiB)",
             pool.live.len(),
             pool.units_live * UNIT as usize >> 10,
-            pool.heaps.len(),
             pool.live.len() * 64
         );
     }
@@ -288,11 +350,67 @@ pub(super) fn heap_bytes_for(device: usize) -> u64 {
     }
     POOL.lock().unwrap().as_ref().map_or(0, |pool| {
         if pool.dev == device {
-            (pool.heaps.len() as u64).saturating_mul(HEAP_BYTES)
+            (pool.heaps.iter().filter(|h| h.is_some()).count() as u64).saturating_mul(HEAP_BYTES)
         } else {
             0
         }
     })
+}
+
+/// Detach completely empty (`used_units == 0`) 4 MiB small-texture heaps above `keep_spare` for
+/// multi-queue GPU retirement via `vram::retirement`. Safe against concurrent `small_tex::place`
+/// because `take_units` reserves `used_units += n` under `POOL` before releasing it.
+pub(super) fn reclaim_empty_heaps(dev_key: usize, keep_spare: usize) -> Vec<ReclaimedSmallTexHeap> {
+    if !enabled() || !super::vram::compact_enabled() || dev_key == 0 {
+        return Vec::new();
+    }
+    let mut g = POOL.lock().unwrap();
+    let Some(pool) = g.as_mut().filter(|p| p.dev == dev_key) else {
+        return Vec::new();
+    };
+    let mut kept = 0usize;
+    let mut reclaimed = Vec::new();
+    for k in 0..pool.heaps.len() {
+        let is_empty = pool.heaps[k].as_ref().is_some_and(|(_, u)| u.is_empty());
+        if !is_empty {
+            continue;
+        }
+        if kept < keep_spare {
+            kept += 1;
+            continue;
+        }
+        if let Some((heap, _)) = pool.heaps[k].take() {
+            pool.free_slots.push(k);
+            reclaimed.push(ReclaimedSmallTexHeap { heap, bytes: HEAP_BYTES });
+        }
+    }
+    reclaimed
+}
+
+/// Restore detached empty small-texture heaps back into `POOL` if GPU retirement signaling failed.
+pub(super) fn restore_heaps(dev_key: usize, heaps: Vec<ReclaimedSmallTexHeap>) {
+    if heaps.is_empty() || dev_key == 0 {
+        return;
+    }
+    let mut leftover = Vec::new();
+    {
+        let mut g = POOL.lock().unwrap();
+        let pool = g.get_or_insert_with(|| Pool {
+            dev: dev_key,
+            heaps: Vec::new(),
+            free_slots: Vec::new(),
+            live: HashMap::new(),
+            units_live: 0,
+        });
+        if pool.dev == dev_key {
+            for item in heaps {
+                let _ = pool.push_heap(item.heap, Units::new());
+            }
+        } else {
+            leftover = heaps;
+        }
+    }
+    drop(leftover);
 }
 
 /// Whether `res` is currently placed in a `small_tex` 4 KiB heap (not a standalone committed resource).
@@ -322,7 +440,9 @@ pub(super) fn gone(res: usize) {
     let mut g = POOL.lock().unwrap();
     if let Some(pool) = g.as_mut() {
         if let Some((k, first, n)) = pool.live.remove(&res) {
-            pool.heaps[k].1.give(first, n);
+            if let Some((_, units)) = pool.heaps[k].as_mut() {
+                units.give(first, n);
+            }
             pool.units_live -= n;
         }
     }

@@ -1405,7 +1405,7 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
                 true,
                 || {
                     let expired = within(Part::OtherWait, || ARENAS.lock().unwrap()).sweep_dropped_arenas_for(dev_key, now);
-                    (RetireCandidates { pools: Vec::new(), arenas: expired }, None)
+                    (RetireCandidates { pools: Vec::new(), arenas: expired, small_tex: Vec::new() }, None)
                 },
                 None,
             );

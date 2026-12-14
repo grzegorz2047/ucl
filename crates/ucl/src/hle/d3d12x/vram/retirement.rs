@@ -307,23 +307,37 @@ pub(super) struct ReclaimedPoolHeap {
 pub(super) struct RetireCandidates {
     pub(super) pools: Vec<ReclaimedPoolHeap>,
     pub(super) arenas: Vec<Arena<ID3D12Heap>>,
+    pub(super) small_tex: Vec<super::super::small_tex::ReclaimedSmallTexHeap>,
 }
 
 impl RetireCandidates {
     pub(super) fn is_empty(&self) -> bool {
-        self.pools.is_empty() && self.arenas.is_empty()
+        self.pools.is_empty() && self.arenas.is_empty() && self.small_tex.is_empty()
     }
 
-    fn into_retiring_heaps(self) -> Vec<RetiringHeap> {
-        let mut out = Vec::with_capacity(self.pools.len() + self.arenas.len());
-        out.extend(self.pools.into_iter().map(|p| RetiringHeap { heap: p.heap, bytes: p.bytes, is_arena: false }));
-        out.extend(self.arenas.into_iter().map(|a| RetiringHeap { heap: a.heap, bytes: a.size as u64, is_arena: true }));
+    pub(super) fn into_retiring_heaps(self) -> Vec<RetiringHeap> {
+        let mut out = Vec::with_capacity(self.pools.len() + self.arenas.len() + self.small_tex.len());
+        out.extend(self.pools.into_iter().map(|p| RetiringHeap {
+            heap: p.heap,
+            bytes: p.bytes,
+            kind: RetiringHeapKind::Pool,
+        }));
+        out.extend(self.arenas.into_iter().map(|a| RetiringHeap {
+            heap: a.heap,
+            bytes: a.size as u64,
+            kind: RetiringHeapKind::Arena,
+        }));
+        out.extend(self.small_tex.into_iter().map(|s| RetiringHeap {
+            heap: s.heap,
+            bytes: s.bytes,
+            kind: RetiringHeapKind::SmallTex,
+        }));
         out
     }
 }
 
-/// Restore detached pool heaps and arenas back into `PAGES` and `ARENAS` with full metadata
-/// (pool `evictable` class and full `Arena` entries) when sealing failed.
+/// Restore detached pool heaps, arenas, and small-texture heaps back into `PAGES`, `ARENAS`,
+/// and `small_tex` with full metadata when sealing failed.
 fn restore_retire_candidates(dev_key: usize, candidates: RetireCandidates) {
     if !candidates.pools.is_empty() {
         let mut g = PAGES.lock().unwrap();
@@ -334,12 +348,22 @@ fn restore_retire_candidates(dev_key: usize, candidates: RetireCandidates) {
     if !candidates.arenas.is_empty() {
         ARENAS.lock().unwrap().restore(candidates.arenas);
     }
+    if !candidates.small_tex.is_empty() {
+        super::super::small_tex::restore_heaps(dev_key, candidates.small_tex);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetiringHeapKind {
+    Pool,
+    Arena,
+    SmallTex,
 }
 
 pub(super) struct RetiringHeap {
     pub(super) heap: ID3D12Heap,
     pub(super) bytes: u64,
-    pub(super) is_arena: bool,
+    pub(super) kind: RetiringHeapKind,
 }
 
 unsafe impl Send for RetireQueue<RetiringHeap, ID3D12Fence> {}
@@ -368,14 +392,14 @@ fn adjust_retire_bytes(dev_key: usize, arena_delta: i128, pool_delta: i128) {
     }
 }
 
-fn sum_retiring_heaps(heaps: &[RetiringHeap]) -> (u64, u64) {
+pub(super) fn sum_retiring_heaps(heaps: &[RetiringHeap]) -> (u64, u64) {
     let mut arena = 0u64;
     let mut pool = 0u64;
     for h in heaps {
-        if h.is_arena {
-            arena = arena.saturating_add(h.bytes);
-        } else {
-            pool = pool.saturating_add(h.bytes);
+        match h.kind {
+            RetiringHeapKind::Arena => arena = arena.saturating_add(h.bytes),
+            RetiringHeapKind::Pool => pool = pool.saturating_add(h.bytes),
+            RetiringHeapKind::SmallTex => {}
         }
     }
     (arena, pool)
@@ -650,8 +674,13 @@ pub(super) unsafe fn retire_candidates_and_sweep_with_hooks(
         sweep_completed_batches(dev_key, live_keys.as_ref());
         return true;
     }
-    let pool_count = candidates.pools.len();
-    let pool_bytes: u64 = candidates.pools.iter().map(|p| p.bytes).sum();
+    let pool_count = candidates.pools.len() + candidates.small_tex.len();
+    let pool_bytes: u64 = candidates
+        .pools
+        .iter()
+        .map(|p| p.bytes)
+        .sum::<u64>()
+        .saturating_add(candidates.small_tex.iter().map(|s| s.bytes).sum::<u64>());
     let arena_count = candidates.arenas.len();
     let state = device_retire_state(dev_key);
     let (sealed_ok, immediate, rollback, mut probes) = {
@@ -1557,7 +1586,7 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
                         let heaps = if pages_done && queues_done {
                             pages.force_reclaim_before_class(barrier_cutoff)
                         } else {
-                            let fallback_idle = if hard {
+                            let fallback_idle = if hard || local_budget::severe_local_pressure_active() {
                                 HARD_IDLE
                             } else if local_budget::local_over_budget_active()
                                 || local_budget::local_pressure_active()
@@ -1575,11 +1604,13 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
                     }
                 };
                 let arenas = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
+                let small_tex = super::super::small_tex::reclaim_empty_heaps(dev_key, 0);
                 detached_bytes = pools
                     .iter()
                     .fold(0u64, |acc, p| acc.saturating_add(p.bytes))
-                    .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)));
-                (RetireCandidates { pools, arenas }, mark)
+                    .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)))
+                    .saturating_add(small_tex.iter().fold(0u64, |acc, s| acc.saturating_add(s.bytes)));
+                (RetireCandidates { pools, arenas, small_tex }, mark)
             },
             budgets
                 .retire_wait
@@ -1813,11 +1844,12 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         measured.unmap_poll = started.elapsed();
     }
     let hard = local_budget::hard_reclaim_active();
+    let severe = local_budget::severe_local_pressure_active();
     let over_local =
         local_budget::local_over_budget_active() || local_budget::local_pressure_active();
     let dmem = super::super::governor::level();
     let policy = periodic_reclaim_policy_for(
-        hard || dmem >= super::super::governor::Level::Hard,
+        hard || severe || dmem >= super::super::governor::Level::Hard,
         over_local || dmem >= super::super::governor::Level::Soft,
         keep_spare_pools(),
     );
@@ -2007,11 +2039,13 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                     }
                 };
                 let arenas = ARENAS.lock().unwrap().sweep_dropped_arenas_with_idle_for(dev_key, now, policy.idle_age);
+                let small_tex = super::super::small_tex::reclaim_empty_heaps(dev_key, policy.keep_spare);
                 detached_bytes = pools
                     .iter()
                     .fold(0u64, |acc, p| acc.saturating_add(p.bytes))
-                    .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)));
-                (RetireCandidates { pools, arenas }, mark)
+                    .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)))
+                    .saturating_add(small_tex.iter().fold(0u64, |acc, s| acc.saturating_add(s.bytes)));
+                (RetireCandidates { pools, arenas, small_tex }, mark)
             },
             None,
         );

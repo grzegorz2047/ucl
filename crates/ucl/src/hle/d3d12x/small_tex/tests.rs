@@ -121,7 +121,8 @@ fn pool_stays_available_while_a_heap_is_being_created() {
         assert_eq!(units.take(UNITS), Some(0));
         *POOL.lock().unwrap() = Some(Pool {
             dev: DEVICE,
-            heaps: vec![(existing, units)],
+            heaps: vec![Some((existing, units))],
+            free_slots: Vec::new(),
             live: HashMap::from([(RESOURCE, (0, 0, 1))]),
             units_live: 1,
         });
@@ -216,4 +217,66 @@ fn only_textures_the_pc_places_on_4_kib_are_taken() {
         buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         assert_eq!(units_for(&dev, &buf), None);
     }
+}
+
+#[test]
+fn pool_packs_fullest_partial_heap_first_and_reclaims_empty_heaps() {
+    use std::sync::OnceLock;
+    let _compact = super::super::vram::set_test_vram_compact_enabled(true);
+
+    unsafe extern "system" fn noop_release(_this: *mut c_void) -> u32 {
+        0
+    }
+
+    fn dummy_heap() -> ID3D12Heap {
+        static VTABLE: OnceLock<[usize; 3]> = OnceLock::new();
+        let vt = VTABLE.get_or_init(|| [0, 0, noop_release as usize]).as_ptr();
+        let ptr = Box::into_raw(Box::new(vt));
+        unsafe { ID3D12Heap::from_raw(ptr.cast()) }
+    }
+
+    let mut u0 = Units::new();
+    let mut u1 = Units::new();
+    let u2 = Units::new();
+    assert_eq!(u0.take(10), Some(0)); // 10 used (partial)
+    assert_eq!(u1.take(200), Some(0)); // 200 used (fuller partial)
+    // u2 is completely empty (0 used)
+
+    let mut pool = Pool {
+        dev: 1,
+        heaps: vec![Some((dummy_heap(), u0)), Some((dummy_heap(), u1)), Some((dummy_heap(), u2))],
+        free_slots: Vec::new(),
+        live: HashMap::new(),
+        units_live: 210,
+    };
+
+    // Must pack into fuller partial heap 1 (200 used) instead of nearly-empty heap 0 or empty heap 2.
+    let (_, chosen_k, first) = pool.take(8).expect("takes from fuller partial heap");
+    assert_eq!((chosen_k, first), (1, 200));
+
+    // Freeing all units of heap 0 leaves only heaps 0 (empty) and 2 (empty); with keep_spare = 1,
+    // reclaiming detaches one empty heap and keeps slot reuse intact.
+    pool.heaps[0].as_mut().unwrap().1.give(0, 10);
+    assert!(pool.heaps[0].as_ref().unwrap().1.is_empty());
+    assert!(pool.heaps[2].as_ref().unwrap().1.is_empty());
+    let mut detached = Vec::new();
+    let mut kept = 0usize;
+    for k in 0..pool.heaps.len() {
+        if pool.heaps[k].as_ref().is_some_and(|(_, u)| u.is_empty()) {
+            if kept < 1 {
+                kept += 1;
+            } else if let Some((h, _)) = pool.heaps[k].take() {
+                pool.free_slots.push(k);
+                detached.push(h);
+            }
+        }
+    }
+    assert_eq!(detached.len(), 1);
+    assert_eq!(pool.heaps.iter().filter(|h| h.is_some()).count(), 2);
+    // Slot 2 was freed and is reused on next push_heap without growing `heaps.len()`.
+    let reused_slot = pool.push_heap(detached.pop().unwrap(), Units::new());
+    assert_eq!(reused_slot, 2);
+    assert_eq!(pool.heaps.len(), 3);
+    // Drop dummy heap boxes cleanly via leaked pointers avoided only when real D3D12 COM objects are used.
+    std::mem::forget(pool);
 }
