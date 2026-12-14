@@ -593,11 +593,19 @@ pub(super) struct ExpiredGpuWait {
     pub(super) waiting_queue_ty: i32,
 }
 
+#[cfg(test)]
+pub(super) fn take_expired_gpu_wait_at(
+    cell: &mut SyncCell, held: bool, now: Instant, timeout: Duration, held_cap: Duration,
+    held_ceiling: Duration, completions: u64,
+) -> (Option<ExpiredGpuWait>, bool) {
+    visit_expired_gpu_waits(cell, held, now, timeout, held_cap, held_ceiling, completions, |_, _| {})
+}
+
 /// Remove elapsed waits for diagnostics without advancing any fence state. An elapsed wall-clock
 /// timeout does not prove that the producer's work completed and must never synthesize completion.
 /// Also reports whether any wait crossed `held_cap` / `held_ceiling` while `title_held()` was true
 /// for the first time.
-pub(super) fn take_expired_gpu_wait_at(
+pub(super) fn visit_expired_gpu_waits(
     cell: &mut SyncCell,
     held: bool,
     now: Instant,
@@ -605,9 +613,11 @@ pub(super) fn take_expired_gpu_wait_at(
     held_cap: Duration,
     held_ceiling: Duration,
     completions: u64,
+    mut observe: impl FnMut(&ArmedGpuWait, Option<SubmittedSignal>),
 ) -> (Option<ExpiredGpuWait>, bool) {
     let mut expired = None;
     let mut dump_held_cap = false;
+    let signals = &cell.submitted_signals;
     cell.armed_waits.retain_mut(|aw| {
         let step = wait_watchdog_step(aw, held, now, timeout, held_cap, held_ceiling, completions);
         if step.dump_held_cap {
@@ -616,6 +626,9 @@ pub(super) fn take_expired_gpu_wait_at(
         if !step.expired {
             return true;
         }
+        // The largest value is only the optional CPU release target. Earlier
+        // waits on this same address can depend on entirely different queues.
+        observe(aw, signals.iter().find(|s| s.val >= aw.val).copied());
         if expired.is_none_or(|old: ExpiredGpuWait| aw.val >= old.val) {
             expired = Some(ExpiredGpuWait {
                 val: aw.val,
@@ -667,6 +680,7 @@ pub(super) fn release_expired_on_cpu(cell: &mut SyncCell, val: u64) -> Option<ID
 pub(super) fn stop_for_unresolved_wait(reason: &str) -> ! {
     let message = format!("{reason} – the title is stopped before its remaining GPU submission");
     crate::xlog_error!("{message}");
+    super::super::submit_markers::log_wait_timeout_report();
     crate::report::write_final(Some(message));
     super::super::real::end_title(0x8000_4005)
 }
@@ -697,7 +711,7 @@ pub(super) fn wake_sync_watchdog() {
             let bulk = super::super::pso_async::compile_phase()
                 == super::super::pso_async::COMPILE_PHASE_BULK_COMPILE;
             let held_ceiling = gpu_wait_held_ceiling_for_phase(bulk);
-            let (expired, rewinds, held_cap_edges) = {
+            let (mut expired, rewinds, held_cap_edges) = {
                 let mut g = SYNC_GRAPH.lock().unwrap();
                 let now = Instant::now();
                 let timeout = gpu_wait_watchdog_timeout();
@@ -733,7 +747,7 @@ pub(super) fn wake_sync_watchdog() {
                         held_cap_edges = Some(edges_of(graph));
                     }
                 }
-                let mut out: Vec<(u64, u64, usize, i32, Option<usize>, Option<i32>, u64, u64, u64)> = Vec::new();
+                let mut out = Vec::new();
                 let mut rew: Vec<(ID3D12Fence, u64)> = Vec::new();
                 let continues = wait_timeout_continues();
                 if let Some(graph) = g.as_mut() {
@@ -756,8 +770,12 @@ pub(super) fn wake_sync_watchdog() {
                             continue;
                         }
                         let before = cell.armed_waits.len();
-                        let (expired, _dump_held_cap) =
-                            take_expired_gpu_wait_at(cell, held, now, timeout, held_cap, held_ceiling, completions);
+                        let (rec, sub) = (cell.recorded_max, cell.submitted_max);
+                        let (expired, _dump_held_cap) = visit_expired_gpu_waits(
+                            cell, held, now, timeout, held_cap, held_ceiling, completions,
+                            |aw, signal| out.push((aw.first_armed_at, va, aw.val, aw.waiting_queue,
+                                aw.waiting_queue_ty, aw.wait_seq, signal, rec, sub, completed)),
+                        );
                         let removed = before - cell.armed_waits.len();
                         if removed > 0 {
                             ARMED_GPU_WAITS.fetch_sub(removed, Ordering::AcqRel);
@@ -768,17 +786,6 @@ pub(super) fn wake_sync_watchdog() {
                                     rew.push((f, expired.val));
                                 }
                             }
-                            out.push((
-                                va,
-                                expired.val,
-                                expired.waiting_queue,
-                                expired.waiting_queue_ty,
-                                cell.submitted_queue.or(cell.recorded_last_queue),
-                                cell.recorded_list_type.map(|t| t.0),
-                                cell.recorded_max,
-                                cell.submitted_max,
-                                completed,
-                            ));
                         }
                     }
                 }
@@ -806,13 +813,18 @@ pub(super) fn wake_sync_watchdog() {
             if had_expired {
                 super::super::indirect_guard::report_now();
             }
-            for &(va, val, waiter_q, waiter_ty, prod_q, prod_ty, rec, sub, done) in &expired {
+            expired.sort_by_key(|e| e.0);
+            for &(_, va, val, waiter_q, waiter_ty, seq, signal, rec, sub, done) in expired.iter().take(32) {
                 let wq = queue_id(waiter_q);
-                let pq = prod_q.map(queue_id);
+                let producer = signal.map_or_else(|| "none submitted".into(), |s|
+                    format!("q{}@{} signal={:#x}", queue_id(s.queue), s.seq, s.val));
                 crate::xlog_error!(
-                    "D3D12.X: GPU queue.Wait at {va:#x} >= {val:#x} did not complete within {} ms (waiter=q{wq}/ty{waiter_ty}, prod=q{pq:?}/ty{prod_ty:?}, recorded={rec:#x}, submitted={sub:#x}, completed={done:#x})",
+                    "D3D12.X: GPU queue.Wait at {va:#x} >= {val:#x} did not complete within {} ms (waiter=q{wq}@{seq}/ty{waiter_ty}, prod={producer}, recorded={rec:#x}, submitted={sub:#x}, completed={done:#x})",
                     gpu_wait_watchdog_timeout().as_millis()
                 );
+            }
+            if expired.len() > 32 {
+                crate::xlog_warn!("D3D12.X: showing oldest 32 of {} expired GPU waits", expired.len());
             }
             if had_expired {
                 crate::xlog_warn!("D3D12.X: pending title ID3D12Fences during GPU wait timeout: {}", super::super::fence_x::pending_summary());

@@ -30,6 +30,20 @@ fn signal(tr: &mut Tracker, queue: usize, fence: usize, value: u64) {
 }
 
 #[test]
+fn watchdog_cap_still_includes_a_suspect_after_the_first_eight_lists() {
+    let mut tr = Tracker::default();
+    let lists: Vec<usize> = (1..=12).collect();
+    for &list in &lists {
+        begin_rec(&mut tr, list as u32, list, QueueKind::Direct, Origin::Title);
+    }
+    submit(&mut tr, 0x100, &lists, 1.0, 1, &HashMap::new(), |_| {});
+    let lines = format_removal_report(&tr, &HashMap::new(), "test",
+        |s| Some((s, if s == 12 { 0 } else { s })), WATCHDOG_LISTS_PER_QUEUE);
+    let text = lines.join("\n");
+    assert!(text.contains("serial #12 ") && text.contains("IN=yes OUT=no <-- SUSPECT"), "{text}");
+}
+
+#[test]
 fn switch_off_parses_only_explicit_on_values_and_records_nothing() {
     assert!(!parse_switch(None));
     assert!(!parse_switch(Some("")));

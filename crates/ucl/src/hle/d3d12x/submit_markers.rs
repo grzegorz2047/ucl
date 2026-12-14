@@ -2236,13 +2236,29 @@ pub(super) fn sample_oldest_unfinished(
 
 /// Emit the per-queue unfinished submit marker dump into the log at device removal.
 pub(super) fn log_removal_report() {
+    log_progress_report("removal", MAX_LISTS_PER_QUEUE);
+}
+
+const WATCHDOG_LISTS_PER_QUEUE: usize = 8;
+
+pub(super) fn log_wait_timeout_report() {
+    log_progress_report("wait timeout", WATCHDOG_LISTS_PER_QUEUE);
+}
+
+fn log_progress_report(reason: &str, cap: usize) {
     if !on() {
         return;
     }
     let Some(snap) = snapshot_state() else {
-        crate::xlog_error!("submit-markers: state lock busy at removal");
+        crate::xlog_error!("submit-markers: state lock busy at {reason}");
         return;
     };
+    if cap == WATCHDOG_LISTS_PER_QUEUE {
+        for &queue in snap.queues.keys() {
+            let id = super::list_x::queue_id(queue);
+            crate::xlog_error!("submit-markers: {reason} q{id} queue {queue:#x}");
+        }
+    }
     let fence_completed = super::gpu_history::fences::completed_snapshot();
     let ring = RING.get().and_then(|o| o.as_ref());
     let backing = ring.map_or("unavailable", |r| r.backing.label());
@@ -2251,7 +2267,7 @@ pub(super) fn log_removal_report() {
         &fence_completed,
         backing,
         |serial| ring.and_then(|r| r.read_slot_rpm(serial)),
-        MAX_LISTS_PER_QUEUE,
+        cap,
     );
     for line in lines {
         crate::xlog_error!("{line}");

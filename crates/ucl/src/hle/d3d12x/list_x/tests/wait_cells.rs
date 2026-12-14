@@ -477,6 +477,35 @@ fn a_gpu_wait_does_not_expire_while_the_title_is_held_for_a_build() {
 }
 
 #[test]
+fn expired_waits_keep_their_own_signal_and_one_maximum_release_target() {
+    let now = Instant::now();
+    let timeout = Duration::from_secs(5);
+    let old = now - timeout * 2;
+    let mut cell = SyncCell {
+        submitted_max: 12,
+        submitted_signals: vec![
+            SubmittedSignal { val: 11, queue: 3, seq: 17 },
+            SubmittedSignal { val: 12, queue: 4, seq: 20 },
+        ],
+        armed_waits: vec![
+            ArmedGpuWait::new(10, 1, 0, 7, old, false),
+            ArmedGpuWait::new(12, 2, 0, 8, old, false),
+            ArmedGpuWait::new(13, 1, 0, 9, now, false),
+        ],
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    let (release, _) = visit_expired_gpu_waits(&mut cell, false, now, timeout, timeout, timeout, 0,
+        |w, s| rows.push((w.wait_seq, s.map(|s| (s.queue, s.seq)))));
+    assert_eq!(rows, vec![(7, Some((3, 17))), (8, Some((4, 20)))]);
+    assert_eq!(release.unwrap().val, 12);
+    assert_eq!(cell.cpu_signaled_max, 0);
+    assert_eq!(cell.submitted_signals.len(), 2);
+    assert_eq!(cell.armed_waits.len(), 1);
+    assert_eq!(cell.armed_waits[0].val, 13);
+}
+
+#[test]
 fn an_elapsed_gpu_wait_does_not_synthesize_fence_completion() {
     let old = Instant::now() - gpu_wait_watchdog_timeout() * 2;
     let mut cell = SyncCell {
