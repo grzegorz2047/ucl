@@ -5169,11 +5169,13 @@ mod tests {
         let list_ptr = (&mut list_obj as *mut FakeDirectList).cast::<c_void>();
 
         let mut depth_vt = [0usize; 16];
+        depth_vt[1] = fake_add_ref as usize;
+        depth_vt[2] = fake_release as usize;
         depth_vt[10] = get_depth_desc as usize;
         let depth_obj = depth_vt.as_ptr();
         let depth_raw = (&depth_obj as *const *const usize) as usize;
 
-        let mut twin_vt = [0usize; 16];
+        let twin_vt = Box::leak(Box::new([0usize; 16]));
         twin_vt[1] = twin_add_ref as usize;
         twin_vt[2] = twin_release as usize;
         let twin_obj = Box::leak(Box::new(FakeTwin {
@@ -5271,36 +5273,74 @@ mod tests {
             //    (`to_twin`) and fullscreen `PC_DRAW_INSTANCED` (`to_plane`) both leave `uav_dirty = true`.
             if let Ok(dev) = crate::gpu::recomp::runner::device() {
                 if super::super::super::depth_uav::D24Convert::of(&dev).is_some() {
+                    let make_res = |desc: &D3D12_RESOURCE_DESC,
+                                    state: D3D12_RESOURCE_STATES|
+                     -> ID3D12Resource {
+                        let mut out: Option<ID3D12Resource> = None;
+                        dev.CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            desc,
+                            state,
+                            None,
+                            &mut out,
+                        )
+                        .unwrap();
+                        out.unwrap()
+                    };
                     let (_, _, _, through_bytes) =
                         super::super::super::depth_uav::d24_staging_layout(64, 64, false);
-                    let mut through: Option<ID3D12Resource> = None;
-                    let buf_desc = D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: through_bytes,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        ..Default::default()
-                    };
-                    dev.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                        D3D12_HEAP_FLAG_NONE,
-                        &buf_desc,
+                    let through = make_res(
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: through_bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
                         D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut through,
-                    )
-                    .unwrap();
-                    let through = through.unwrap();
+                    );
+                    let d24_depth = make_res(
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 64,
+                            Height: 64,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R24G8_TYPELESS,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    );
+                    let d24_twin = make_res(
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 64,
+                            Height: 64,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                    );
                     list_obj.dev_ptr = dev.as_raw() as usize;
                     let d24_copy = super::super::super::depth_uav::PlaneCopy {
-                        depth: depth_raw,
+                        depth: d24_depth.as_raw() as usize,
                         sub: 0,
                         subs: vec![0],
-                        twin: twin_res.clone(),
+                        twin: d24_twin.clone(),
                         d24: Some(super::super::super::depth_uav::D24Staging {
                             through,
                             r16: false,
@@ -5327,6 +5367,9 @@ mod tests {
                         "D24Convert fullscreen draw in plane_copies_on must set uav_dirty = true"
                     );
                     list_obj.dev_ptr = 0;
+                    drop(d24_copy);
+                    drop(d24_twin);
+                    drop(d24_depth);
                 }
             }
 
