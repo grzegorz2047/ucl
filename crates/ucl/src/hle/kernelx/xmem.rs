@@ -645,7 +645,7 @@ pub(super) fn guest_allocated_bytes() -> u64 {
         let g = PHYS_BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
         let mut live = 0u64;
         let mut homes = Vec::with_capacity(g.len());
-        for &(count, live_pages, home) in g.values() {
+        for &PhysBlock { count, live: live_pages, home, .. } in g.values() {
             live = live.saturating_add((live_pages as u64).saturating_mul(PHYS_PAGE as u64));
             if home != 0 && count > 0 {
                 homes.push((home, count.saturating_mul(PHYS_PAGE)));

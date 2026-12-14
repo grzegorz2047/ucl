@@ -19,8 +19,44 @@ pub(super) const PHYS_PAGE: usize = 0x1_0000;
 /// Size of one console physical page (64 KiB).
 pub const PHYS_PAGE_SIZE: usize = PHYS_PAGE;
 
-/// first page index → (pages in the block, pages still allocated, the block's home)
-pub(super) static PHYS_BLOCKS: std::sync::Mutex<std::collections::BTreeMap<usize, (usize, usize, usize)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Keep the entire reservation until its last page dies. A bit is set once per
+/// released ID. The common intact block needs no bitmap or extra lookup.
+pub(super) struct PhysBlock {
+    pub(super) count: usize,
+    pub(super) live: usize,
+    pub(super) home: usize,
+    released: Vec<u64>,
+}
+
+impl PhysBlock {
+    pub(super) fn new(count: usize, home: usize) -> Self {
+        Self { count, live: count, home, released: Vec::new() }
+    }
+
+    fn home_at(&self, offset: usize) -> Option<usize> {
+        if offset >= self.count || self.live == 0
+            || (!self.released.is_empty() && self.released[offset / 64] & (1u64 << (offset % 64)) != 0)
+        {
+            return None;
+        }
+        self.home.checked_add(offset.checked_mul(PHYS_PAGE)?)
+    }
+
+    fn release(&mut self, offset: usize) -> Option<usize> {
+        let home = self.home_at(offset)?;
+        self.live -= 1;
+        if self.live != 0 {
+            if self.released.is_empty() {
+                self.released.resize(self.count.div_ceil(64), 0);
+            }
+            self.released[offset / 64] |= 1u64 << (offset % 64);
+        }
+        Some(home)
+    }
+}
+
+type PhysBlocks = std::collections::BTreeMap<usize, PhysBlock>;
+pub(super) static PHYS_BLOCKS: std::sync::Mutex<PhysBlocks> = std::sync::Mutex::new(PhysBlocks::new());
 
 /// the next page index handed out (page numbers are not addresses: a block's home is in a
 /// sparse window, the coherent one, or – without room there – plain reserved memory)
@@ -255,7 +291,7 @@ pub(super) fn log_if_phys_home_free(addr: usize, size: usize, flags: u32) {
     PHYS_HOME_FREE_SCANS.fetch_add(1, Ordering::Relaxed);
     let hit = {
         let g = PHYS_BLOCKS.lock().unwrap();
-        g.values().find_map(|&(count, live, home)| {
+        g.values().find_map(|&PhysBlock { count, live, home, .. }| {
             let len = count * PHYS_PAGE;
             (live > 0 && addr >= home && addr < home.saturating_add(len)).then_some((home, len, live))
         })
@@ -628,33 +664,27 @@ pub(super) fn page_index(page: usize) -> Option<usize> {
 }
 
 /// The home address of page `page` inside `blocks` if it belongs to a live allocation.
-pub(super) fn page_home_in(blocks: &std::collections::BTreeMap<usize, (usize, usize, usize)>, page: usize) -> Option<usize> {
+pub(super) fn page_home_in(blocks: &PhysBlocks, page: usize) -> Option<usize> {
     let index = page_index(page)?;
-    let (&first, &(count, live, home)) = blocks.range(..=index).next_back()?;
-    (live > 0 && index < first.checked_add(count)?).then(|| home.checked_add((index - first).checked_mul(PHYS_PAGE)?)).flatten()
+    let (&first, block) = blocks.range(..=index).next_back()?;
+    block.home_at(index - first)
 }
 
-/// Like `page_home_in`, caching the last matched `(first_index, end_index, home)` block so
-/// contiguous physical-page runs perform one `BTreeMap` lookup instead of one per page.
-pub(super) fn page_home_cached(
-    blocks: &std::collections::BTreeMap<usize, (usize, usize, usize)>,
-    last: &mut Option<(usize, usize, usize)>,
+/// The cached block is borrowed under the same lock. Always check its bitmap on a hit.
+pub(super) fn page_home_cached<'a>(
+    blocks: &'a PhysBlocks,
+    last: &mut Option<(usize, &'a PhysBlock)>,
     page: usize,
 ) -> Option<usize> {
     let index = page_index(page)?;
-    if let Some((first, end, home)) = *last {
-        if index >= first && index < end {
-            return home.checked_add((index - first).checked_mul(PHYS_PAGE)?);
+    if let Some((first, block)) = *last {
+        if index >= first && index - first < block.count {
+            return block.home_at(index - first);
         }
     }
-    let (&first, &(count, live, home)) = blocks.range(..=index).next_back()?;
-    let end = first.checked_add(count)?;
-    if live > 0 && index < end {
-        *last = Some((first, end, home));
-        home.checked_add((index - first).checked_mul(PHYS_PAGE)?)
-    } else {
-        None
-    }
+    let (&first, block) = blocks.range(..=index).next_back()?;
+    *last = Some((first, block));
+    block.home_at(index - first)
 }
 
 /// The home address of page `page` if it belongs to a live allocation.
@@ -958,7 +988,7 @@ pub unsafe extern "system" fn AllocateTitlePhysicalPages(_p: HANDLE, _t: u32, nu
     for i in 0..n {
         *arr.add(i) = page_number(first + i);
     }
-    PHYS_BLOCKS.lock().unwrap().insert(first, (n, n, block));
+    PHYS_BLOCKS.lock().unwrap().insert(first, PhysBlock::new(n, block));
     1
 }
 
@@ -966,6 +996,104 @@ pub unsafe extern "system" fn AllocateTitlePhysicalPages(_p: HANDLE, _t: u32, nu
 thread_local! {
     /// Tests: run once by this thread's next `FreeTitlePhysicalPages`, between the mappings and the blocks.
     pub(super) static BEFORE_BLOCKS_GO: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+// Cumulative counters distinguish partial frees from releases of whole reservations.
+// The reported bytes are committed CPU memory returned to the OS, not reserved VA.
+static FREE_CALLS: AtomicU64 = AtomicU64::new(0);
+static PARTIAL_CALLS: AtomicU64 = AtomicU64::new(0);
+static PARTIAL_PAGES: AtomicU64 = AtomicU64::new(0);
+static RETURNED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PROTECTED_PAGES: AtomicU64 = AtomicU64::new(0);
+static FAILED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn log_physical_frees() {
+    crate::xlog_info!(
+        "kernelx: physical frees calls={} partial_pages={} decommitted_KiB={} protected_pages={} failed_KiB={} partial_calls={}",
+        FREE_CALLS.load(Ordering::Relaxed),
+        PARTIAL_PAGES.load(Ordering::Relaxed),
+        RETURNED_BYTES.load(Ordering::Relaxed) / 1024,
+        PROTECTED_PAGES.load(Ordering::Relaxed),
+        FAILED_BYTES.load(Ordering::Relaxed) / 1024,
+        PARTIAL_CALLS.load(Ordering::Relaxed),
+    );
+}
+
+// Count committed subranges, including a partially committed 64 KiB page. Query
+// once per VM region, not once per 4 KiB page on Wine.
+unsafe fn committed_home_bytes(mut at: usize, end: usize) -> Option<usize> {
+    let mut bytes = 0;
+    while at < end {
+        let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if mem::VirtualQuery(at as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 {
+            return None;
+        }
+        let next = (m.BaseAddress as usize).checked_add(m.RegionSize)?.min(end);
+        if next <= at || m.State == mem::MEM_FREE {
+            return None;
+        }
+        if m.State == mem::MEM_COMMIT {
+            bytes += next - at;
+        }
+        at = next;
+    }
+    Some(bytes)
+}
+
+// AWAY is held throughout. Drop PHYS_BLOCKS before taking sparse locks. Adjacent
+// addresses in different VirtualAlloc reservations must never share a decommit.
+unsafe fn release_partial_homes(
+    away: &mut Option<Away>,
+    mut homes: Vec<(usize, usize)>,
+    detached: &std::collections::HashSet<usize>,
+) {
+    PARTIAL_PAGES.fetch_add(homes.len() as u64, Ordering::Relaxed);
+    homes.sort_unstable();
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (first, home) in homes {
+        if !lazy_home(home) || detached.contains(&home)
+            || away.as_ref().is_some_and(|a| a.at.contains_key(&home) || a.title.contains(home) || a.ready.contains(&home))
+        {
+            PROTECTED_PAGES.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if let Some((prev, _, end)) = runs.last_mut() {
+            if *prev == first && *end == home {
+                *end += PHYS_PAGE;
+                continue;
+            }
+        }
+        runs.push((first, home, home + PHYS_PAGE));
+    }
+    if runs.is_empty() {
+        return;
+    }
+    let ranges = || runs.iter().map(|&(_, start, end)| (start, end));
+    let _changing = away.as_ref().map(|a| a.title.changing(ranges()));
+    for (start, end) in ranges() {
+        let len = end - start;
+        let Some(bytes) = committed_home_bytes(start, end) else {
+            FAILED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+            continue;
+        };
+        if let Some(a) = away.as_mut() {
+            a.remove_own_home_tiles(start, end);
+        }
+        crate::hle::d3d12x::sparse::forget_physical_homes(start, len);
+        if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(start)) {
+            crate::hle::d3d12x::sparse::decommitted(start, len);
+        }
+        if !lazy::unmark_sparse_if_all(start, len) {
+            let ok = source_going(start, len, false, || mem::VirtualFree(start as *mut c_void, len, mem::MEM_DECOMMIT));
+            lazy::unmark_sparse(start, len);
+            if ok != 0 {
+                RETURNED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+            } else {
+                FAILED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+            }
+        }
+    }
+    memory_changes::note(ranges());
 }
 
 pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: *mut usize) -> BOOL {
@@ -977,10 +1105,12 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
     // (held until the blocks are gone: DirectStorage reads and writes a page by its number with it
     // held, and would go on in memory that is released)
     let mut held = AWAY.lock().unwrap();
+    let mut detached = std::collections::HashSet::new();
     // freed pages mapped elsewhere: that address keeps whatever it holds, the mapping goes
     if let Some(away) = held.as_mut() {
         for i in 0..n {
             if let Some(at) = away.page.remove(&*arr.add(i)) {
+                detached.insert(at);
                 away.at.remove(&at);
                 let _ = lazy::detach_sparse_phys(at);
                 lazy::unmark(at);
@@ -1003,22 +1133,32 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
     // before evicting any foreign `away.at` entries inside those blocks (`unmap_away` calls
     // `page_home`, which locks `PHYS_BLOCKS`).
     let mut dying_blocks: Vec<(usize, usize)> = Vec::new();
+    let mut partial = Vec::new();
     {
         let mut g = PHYS_BLOCKS.lock().unwrap();
         for i in 0..n {
             let Some(page) = page_index(*arr.add(i)) else { continue };
-            // the block holding this page
-            let Some((&first, &(count, _, home))) = g.range(..=page).next_back() else { continue };
-            if page >= first + count {
-                continue;
-            }
-            let e = g.get_mut(&first).unwrap();
-            e.1 = e.1.saturating_sub(1);
-            if e.1 == 0 {
+            let Some((&first, block)) = g.range_mut(..=page).next_back() else { continue };
+            let Some(home) = block.release(page - first) else { continue };
+            if block.live == 0 {
+                dying_blocks.push((block.home, block.count));
                 g.remove(&first);
-                dying_blocks.push((home, count));
+            } else {
+                partial.push((first, home));
             }
         }
+        if !dying_blocks.is_empty() {
+            partial.retain(|(first, _)| g.contains_key(first));
+        }
+    }
+    let is_partial = !partial.is_empty();
+    if is_partial {
+        release_partial_homes(&mut held, partial, &detached);
+    }
+    let call = FREE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let sample_partial = is_partial && (PARTIAL_CALLS.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two();
+    if call.is_power_of_two() || sample_partial {
+        log_physical_frees();
     }
     let mut scope = held.as_mut().map(AwayReclaimScope::begin);
     for (home, count) in dying_blocks {

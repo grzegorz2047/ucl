@@ -800,6 +800,7 @@ pub(in crate::hle::d3d12x) fn maybe_run_growth_sweep(
     };
     let sweep = capture();
     let tag = decision.tag();
+    crate::hle::kernelx::log_physical_frees();
     for line in sweep.format_lines(&tag) {
         crate::xlog_info!("{line}");
     }

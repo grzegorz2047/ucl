@@ -166,8 +166,8 @@ pub(crate) fn title_memory_buckets() -> TitleMemoryBuckets {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
-        .filter(|b| b.2 != 0 && b.0 != 0)
-        .map(|&(count, _, home)| (home, count.saturating_mul(PHYS_PAGE)))
+        .filter(|b| b.home != 0 && b.count != 0)
+        .map(|b| (b.home, b.count.saturating_mul(PHYS_PAGE)))
         .collect();
     if let Some(away) = AWAY.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
         phys_pool.extend(away.at.keys().map(|&va| (va, PHYS_PAGE)));
@@ -184,7 +184,7 @@ pub(crate) fn title_memory_ranges() -> Vec<(usize, usize)> {
     let mut v: Vec<(usize, usize)> = GRAPHICS_RESERVATIONS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(&b, &s)| (b, s)).collect();
     v.extend(TITLE_REGIONS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(&b, r)| (b, r.size)));
     v.extend(TITLE_COHERENT_ALLOCS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(&b, m)| (b, m.size)));
-    v.extend(PHYS_BLOCKS.lock().unwrap_or_else(PoisonError::into_inner).values().filter(|b| b.2 != 0).map(|&(count, _, home)| (home, count.saturating_mul(PHYS_PAGE))));
+    v.extend(PHYS_BLOCKS.lock().unwrap_or_else(PoisonError::into_inner).values().filter(|b| b.home != 0).map(|b| (b.home, b.count.saturating_mul(PHYS_PAGE))));
     v
 }
 

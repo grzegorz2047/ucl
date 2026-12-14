@@ -387,7 +387,7 @@ fn resolve_title_page_homes_aliases_shared_physical_pages() {
     let va2: usize = 0x6_2000_0000;
     let va_scattered: usize = 0x6_3000_0000;
     let va_unmapped: usize = 0x6_4000_0000;
-    PHYS_BLOCKS.lock().unwrap().insert(first_idx, (3, 3, fake_home));
+    PHYS_BLOCKS.lock().unwrap().insert(first_idx, PhysBlock::new(3, fake_home));
     {
         let mut g = AWAY.lock().unwrap();
         let a = g.get_or_insert_with(Away::default);
@@ -423,9 +423,9 @@ fn resolve_title_page_homes_aliases_shared_physical_pages() {
 #[test]
 fn page_home_cached_matches_page_home_in_across_blocks() {
     let mut blocks = std::collections::BTreeMap::new();
-    blocks.insert(10usize, (4usize, 4usize, 0x1_0000_0000usize));
-    blocks.insert(20usize, (3usize, 0usize, 0x2_0000_0000usize)); // freed (live == 0)
-    blocks.insert(25usize, (2usize, 2usize, 0x3_0000_0000usize));
+    blocks.insert(10usize, PhysBlock::new(4, 0x1_0000_0000));
+    blocks.insert(20usize, { let mut b = PhysBlock::new(3, 0x2_0000_0000); b.live = 0; b }); // freed (live == 0)
+    blocks.insert(25usize, PhysBlock::new(2, 0x3_0000_0000));
     let mut cache = None;
     for idx in [9, 10, 11, 13, 14, 20, 21, 25, 26, 27, 12, 10] {
         let p = page_number(idx);

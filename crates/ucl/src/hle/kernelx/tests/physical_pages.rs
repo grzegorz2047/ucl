@@ -485,3 +485,201 @@ fn a_home_decommitted_in_the_same_call_is_asked_again() {
         mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
     }
 }
+
+// Exercise the same MEM_RESERVE homes as the non-UMA fallback, without
+// exhausting the adapter or asking the test machine for a multi-GiB block.
+unsafe fn test_plain_pool(n: usize) -> (usize, Vec<usize>) {
+    let u = crate::gpu::uma::get().expect("UMA required to exercise page maps");
+    let base = mem::VirtualAlloc(std::ptr::null(), n * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+    assert_ne!(base, 0);
+    assert!(!u.contains(base) && lazy_home(base));
+    let first = NEXT_PAGE_INDEX.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    assert!(PHYS_BLOCKS.lock().unwrap().insert(first, PhysBlock::new(n, base)).is_none());
+    (base, (first..first + n).map(page_number).collect())
+}
+
+unsafe fn test_committed_pages(base: usize, n: usize) -> usize {
+    (0..n).filter(|i| committed_page(base + i * PHYS_PAGE)).count()
+}
+
+#[test]
+fn verify_plain_home_fallback_rotations() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        const N: usize = 256;
+        let (home, mut pages) = test_plain_pool(N);
+        let bytes = N * PHYS_PAGE;
+        let away = mem::VirtualAlloc(std::ptr::null(), bytes * 2, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_ne!(away, 0);
+        note_title_region(away, bytes * 2, TitleRegionKind::GpuFallback);
+        let counts = || [home, away, away + bytes].map(|p| test_committed_pages(p, N));
+        assert_eq!(counts(), [0, 0, 0]);
+        let data: Vec<u8> = (0..bytes).map(|i| ((i / PHYS_PAGE) ^ (i % 251)) as u8).collect();
+        let mut read = vec![0u8; bytes];
+        assert!(write_physical_pages(&pages, 0, &data));
+        assert_eq!(counts(), [N, 0, 0]);
+        for cycle in 0..4 {
+            for (addr, expected) in [(away, [0, N, 0]), (away + bytes, [0, 0, N])] {
+                assert_eq!(MapTitlePhysicalPages(addr as *mut c_void, N, 0, 4, pages.as_mut_ptr()) as usize, addr);
+                assert_eq!(counts(), expected, "cycle {cycle}");
+                assert!(read_physical_pages(&pages, 0, &mut read));
+                assert!(read == data);
+            }
+            let at: Vec<_> = (0..N).map(|i| (away + bytes + i * PHYS_PAGE) as *mut c_void).collect();
+            let mut ids = vec![0u64; N];
+            assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), N, ids.as_mut_ptr()), 1);
+            assert_eq!(counts(), [N, 0, 0], "unmap cycle {cycle}");
+            assert!(read_physical_pages(&pages, 0, &mut read));
+            assert!(read == data);
+            eprintln!("cycle={cycle} home/first/second={:?}, payload verified", counts());
+        }
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
+        assert!(!physical_pages_live(&pages));
+        assert_eq!(counts(), [0, 0, 0]);
+        forget_title_region(away);
+        assert_ne!(mem::VirtualFree(away as *mut c_void, 0, mem::MEM_RELEASE), 0);
+    }
+}
+
+#[test]
+fn verify_partial_free_removes_only_the_selected_pages() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        const N: usize = 128;
+        let (home, pages) = test_plain_pool(N);
+        assert!(write_physical_pages(&pages, 0, &vec![0x51; N * PHYS_PAGE]));
+        assert_eq!(test_committed_pages(home, N), N);
+        let mut freed: Vec<_> = pages.iter().step_by(2).copied().collect();
+        let mut kept: Vec<_> = pages.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), freed.len(), freed.as_mut_ptr()), 1);
+        let committed = test_committed_pages(home, N);
+        let stale = freed.iter().filter(|&&id| physical_pages_live(&[id])).count();
+        let mut sample = [0u8; 1];
+        let accepts_read = read_physical_pages(&freed[0..1], 0, &mut sample);
+        assert!(physical_pages_live(&kept));
+        for id in &kept {
+            assert!(read_physical_pages(&[*id], 0, &mut sample));
+            assert_eq!(sample, [0x51]);
+        }
+        eprintln!("partial free: released={} live_siblings={} still_committed={committed} stale_live={stale} accepts_freed_read={accepts_read}", freed.len(), kept.len());
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), kept.len(), kept.as_mut_ptr()), 1);
+        assert_eq!(test_committed_pages(home, N), 0);
+        assert_eq!((stale, accepts_read, committed), (0, false, N / 2));
+    }
+}
+
+#[test]
+fn verify_public_allocator_rejects_released_page_number() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let mut n = 4;
+        let mut ids = [0usize; 4];
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, ids.as_mut_ptr()), 1);
+        assert_eq!(n, 4);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, ids.as_mut_ptr().add(1)), 1);
+        let stale = physical_pages_live(&ids[1..2]);
+        let mut rest = [ids[0], ids[2], ids[3]];
+        assert!(physical_pages_live(&rest));
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, rest.as_mut_ptr()), 1);
+        assert!(!physical_pages_live(&rest));
+        assert!(!stale, "public allocation still accepts a released id");
+    }
+}
+
+#[test]
+fn verify_partial_free_duplicates_and_cached_lookup() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let (home, mut pages) = test_plain_pool(4);
+        assert!(write_physical_pages(&pages, 0, &vec![0x31; 4 * PHYS_PAGE]));
+        let mut duplicate = [pages[1], pages[1], pages[1]];
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, duplicate.as_mut_ptr()), 1);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, duplicate.as_mut_ptr()), 1);
+        let mut live = [pages[0], pages[2], pages[3]];
+        assert!(physical_pages_live(&live));
+        assert_eq!(test_committed_pages(home, 4), 3);
+        {
+            let blocks = PHYS_BLOCKS.lock().unwrap();
+            let mut last = None;
+            assert_eq!(page_home_cached(&blocks, &mut last, pages[0]), Some(home));
+            assert_eq!(page_home_cached(&blocks, &mut last, pages[1]), None);
+            assert_eq!(page_home_cached(&blocks, &mut last, pages[2]), Some(home + 2 * PHYS_PAGE));
+        }
+        assert!(!write_physical_pages(&pages[1..2], 0, &[0xFF]));
+        assert!(MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, pages.as_mut_ptr().add(1)).is_null());
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, live.as_mut_ptr()), 1);
+        assert_eq!(test_committed_pages(home, 4), 0);
+    }
+}
+
+#[test]
+fn verify_partial_free_preserves_moved_and_foreign_data() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let (home, mut pages) = test_plain_pool(2);
+        let (_, mut other) = test_plain_pool(1);
+        let to = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+        assert!(!to.is_null());
+        assert!(write_physical_pages(&pages, 0, &[0xA1]));
+        assert!(write_physical_pages(&other, 0, &[0xB2]));
+        let addrs = [to, home as *mut c_void];
+        let mut ids = [pages[0] as u64, other[0] as u64];
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, ids.as_mut_ptr()), 1);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages.as_mut_ptr()), 1);
+        assert!(!physical_pages_live(&pages[..1]));
+        assert!(committed_page(home) && committed_page(to as usize));
+        assert_eq!(std::ptr::read_volatile(to as *const u8), 0xA1);
+        let mut read = [0u8; 1];
+        assert!(read_physical_pages(&other, 0, &mut read));
+        assert_eq!(read, [0xB2]);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages.as_mut_ptr().add(1)), 1);
+        read[0] = 0;
+        assert!(read_physical_pages(&other, 0, &mut read));
+        assert_eq!(read, [0xB2]);
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, other.as_mut_ptr()), 1);
+        assert_ne!(mem::VirtualFree(to, 0, mem::MEM_RELEASE), 0);
+    }
+}
+
+#[test]
+fn verify_partial_free_spans_blocks_and_sparse_home() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let Some(mut sparse) = sparse_pages(3) else {
+            return crate::gpu::recomp::runner::skip_test("no sparse homes");
+        };
+        let (plain_base, plain) = test_plain_pool(3);
+        let sparse_base = page_home(sparse[0]).unwrap();
+        assert_eq!(MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, 4, sparse.as_mut_ptr()) as usize, sparse_base);
+        for p in [&plain, &sparse] {
+            assert!(write_physical_pages(p, 0, &vec![0x61; 3 * PHYS_PAGE]));
+        }
+        let mut freed = [sparse[0], plain[2], plain[1], sparse[1]];
+        let mut live = [sparse[2], plain[0]];
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), freed.len(), freed.as_mut_ptr()), 1);
+        assert_eq!(test_committed_pages(sparse_base, 3), 1);
+        assert_eq!(test_committed_pages(plain_base, 3), 1);
+        for &id in &freed {
+            assert!(!physical_pages_live(&[id]));
+        }
+        let mut read = [0u8; 1];
+        for &id in &live {
+            assert!(read_physical_pages(&[id], 0, &mut read));
+            assert_eq!(read, [0x61]);
+        }
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), live.len(), live.as_mut_ptr()), 1);
+        assert!(!physical_pages_live(&live));
+    }
+}

@@ -788,7 +788,7 @@ pub fn scan_zero_memory_snapshot(window_only: bool) -> ZeroScanReport {
         let g = PHYS_BLOCKS.lock().unwrap();
         let mut plain = Vec::new();
         let mut alloc = 0u64;
-        for &(count, live, home) in g.values() {
+        for &PhysBlock { count, live, home, .. } in g.values() {
             let bytes = count.saturating_mul(PHYS_PAGE);
             alloc = alloc.saturating_add((live.saturating_mul(PHYS_PAGE)) as u64);
             if home == 0 || bytes == 0 {
