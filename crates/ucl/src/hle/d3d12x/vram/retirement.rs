@@ -1586,7 +1586,7 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
                         let heaps = if pages_done && queues_done {
                             pages.force_reclaim_before_class(barrier_cutoff)
                         } else {
-                            let fallback_idle = if hard || local_budget::severe_local_pressure_active() {
+                            let fallback_idle = if hard {
                                 HARD_IDLE
                             } else if local_budget::local_over_budget_active()
                                 || local_budget::local_pressure_active()
@@ -1844,12 +1844,11 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         measured.unmap_poll = started.elapsed();
     }
     let hard = local_budget::hard_reclaim_active();
-    let severe = local_budget::severe_local_pressure_active();
     let over_local =
         local_budget::local_over_budget_active() || local_budget::local_pressure_active();
     let dmem = super::super::governor::level();
     let policy = periodic_reclaim_policy_for(
-        hard || severe || dmem >= super::super::governor::Level::Hard,
+        hard || dmem >= super::super::governor::Level::Hard,
         over_local || dmem >= super::super::governor::Level::Soft,
         keep_spare_pools(),
     );

@@ -790,11 +790,12 @@ fn tile_pool_packing_preserves_draining_and_empty_sealable_heaps_and_expands_und
 }
 
 #[test]
-fn vram_compact_shortens_pages_cooling_under_local_pressure_and_packs_many_fuller_holes() {
+fn vram_compact_keeps_full_2s_cooling_under_local_pressure_and_packs_many_fuller_holes() {
     let t0 = Instant::now();
     const P: u32 = 64;
 
-    // 1. Shortened 250 ms cooling under local_pressure_active() (vs 2 s when disabled/steady):
+    // 1. Even with `UCL_VRAM_COMPACT=1` and `local_pressure_active()`, un-fenced pool cooling stays
+    //    at full `2 s` `COOL` so freed tiles cannot be reused while GPU work is still in flight.
     {
         let _compact = super::super::set_test_vram_compact_enabled(true);
         let _pressure = super::super::local_budget::set_test_local_pressure(true);
@@ -806,24 +807,12 @@ fn vram_compact_shortens_pages_cooling_under_local_pressure_and_packs_many_fulle
         for tile in tiles {
             pool.push_cooling(tile, t0);
         }
-        pool.drain_cooling(t0 + super::super::COOL_PRESSURE - Duration::from_millis(1));
-        assert!(pool.reclaim_empty_heaps(0, P).is_empty(), "must wait full 250 ms cooling");
-        pool.drain_cooling(t0 + super::super::COOL_PRESSURE);
-        assert_eq!(pool.reclaim_empty_heaps(0, P), vec![0], "250 ms pressure cooling seals heap");
-    }
-
-    // With UCL_VRAM_COMPACT=0, cooling stays at full 2 s COOL even under local_pressure_active().
-    {
-        let _compact = super::super::set_test_vram_compact_enabled(false);
-        let _pressure = super::super::local_budget::set_test_local_pressure(true);
-        let mut pool = TilePool::new();
-        pool.add_heap_at(0, P, true);
-        let tile = pool.take_batch(1, None, true, t0, P, || panic!("heap 0 fits")).unwrap()[0];
-        pool.push_cooling(tile, t0);
-        pool.drain_cooling(t0 + super::super::COOL_PRESSURE);
-        assert!(pool.reclaim_empty_heaps(0, P).is_empty(), "UCL_VRAM_COMPACT=0 preserves 2 s COOL");
+        pool.drain_cooling(t0 + Duration::from_millis(250));
+        assert!(pool.reclaim_empty_heaps(0, P).is_empty(), "must never drain un-fenced tiles at 250 ms");
+        pool.drain_cooling(t0 + COOL - Duration::from_millis(1));
+        assert!(pool.reclaim_empty_heaps(0, P).is_empty(), "must wait full 2 s COOL");
         pool.drain_cooling(t0 + COOL);
-        assert_eq!(pool.reclaim_empty_heaps(0, P), vec![0]);
+        assert_eq!(pool.reclaim_empty_heaps(0, P), vec![0], "2 s cooling seals heap cleanly");
     }
 
     // 2. 16-heap + full-fuller packing protects draining (>= 3/4 free) heap even for 52-tile allocs:

@@ -47,10 +47,6 @@ pub(in crate::hle::d3d12x) unsafe fn copy_or_zeros(at: usize, to: &mut [u8]) -> 
     if to.is_empty() {
         return true;
     }
-    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, to.len())) {
-        std::ptr::copy_nonoverlapping(at as *const u8, to.as_mut_ptr(), to.len());
-        return true;
-    }
     let page = at & !(lazy::PAGE - 1);
     let marked = lazy::uncommitted(page);
     let mut read = 0usize;

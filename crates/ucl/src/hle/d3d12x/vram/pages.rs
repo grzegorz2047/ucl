@@ -91,14 +91,11 @@ impl TilePool {
         self.cooling.push_back((tile, now));
     }
 
-    /// Move every cooled tile (`>= cool`) into its pool heap's free list so best-fit allocation
-    /// sees all ready tiles at once.
-    pub(super) fn drain_cooling_with_cool(
-        &mut self,
-        now: std::time::Instant,
-        cool: std::time::Duration,
-    ) {
-        while self.cooling.front().is_some_and(|&(_, at)| now.duration_since(at) >= cool) {
+    /// Move every cooled tile (`>= COOL`) into its pool heap's free list so best-fit allocation
+    /// sees all ready tiles at once. Without per-tile queue fence quarantine, `COOL` stays at `2 s`
+    /// even under local pressure so released tiles are never reused while GPU work is still in flight.
+    pub(super) fn drain_cooling(&mut self, now: std::time::Instant) {
+        while self.cooling.front().is_some_and(|&(_, at)| now.duration_since(at) >= COOL) {
             let Some(((h, t), _)) = self.cooling.pop_front() else { break };
             let idx = h as usize;
             if idx < self.free_by_heap.len() && self.live[idx] {
@@ -107,12 +104,6 @@ impl TilePool {
                 self.free_total += 1;
             }
         }
-    }
-
-    /// Move every cooled tile (`>= effective_cool(local_pressure_active())`) into its pool heap's
-    /// free list so best-fit allocation sees all ready tiles at once.
-    pub(super) fn drain_cooling(&mut self, now: std::time::Instant) {
-        self.drain_cooling_with_cool(now, effective_cool(local_budget::local_pressure_active()));
     }
 
     /// Move every cooling tile stamped `<= cutoff` back into its pool heap's free list.

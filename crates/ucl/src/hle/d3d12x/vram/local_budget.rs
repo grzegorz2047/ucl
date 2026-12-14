@@ -49,9 +49,9 @@ pub(super) const DEFAULT_LOCAL_OS_MARGIN_BYTES: u64 = DEFAULT_LOCAL_OS_MARGIN_MB
 pub(super) const LOCAL_PRESSURE_MARGIN_MB: u64 = 256;
 pub(super) const LOCAL_PRESSURE_MARGIN_BYTES: u64 = LOCAL_PRESSURE_MARGIN_MB << 20;
 
-/// Proactive severe local-VRAM compaction margin (`128 MiB` below OS `QueryVideoMemoryInfo(LOCAL).Budget`).
-/// Engages `250 ms` `HARD_IDLE` periodic/fallback sweeps and resets local reclaim zero-yield backoff
-/// BEFORE foreground allocations cross `os_budget` and hit synchronous `E_OUTOFMEMORY` pauses.
+/// Proactive local-VRAM compaction escalation margin (`128 MiB` below OS `QueryVideoMemoryInfo(LOCAL).Budget`).
+/// Resets local reclaim zero-yield backoff BEFORE foreground allocations cross `os_budget` and hit
+/// synchronous `E_OUTOFMEMORY` pauses, without shortening un-fenced `Pages` idle/cooling lifetimes.
 pub(super) const PROACTIVE_COMPACT_MARGIN_MB: u64 = 128;
 pub(super) const PROACTIVE_COMPACT_MARGIN_BYTES: u64 = PROACTIVE_COMPACT_MARGIN_MB << 20;
 
@@ -492,8 +492,8 @@ pub(super) fn parse_l0_fallback_enabled(raw: Option<&str>) -> bool {
 }
 
 /// Parse `UCL_VRAM_COMPACT` (default `true`; `"0"`, `"false"`, or `"off"` disables pressure-aware
-/// target/small-tex heap compaction, shortened `250 ms` `Pages` cooling, early sparse demotion,
-/// and proactive `os_budget - 128 MiB` backoff resets).
+/// target/small-tex heap compaction, early GPU-fenced sparse demotion, and proactive
+/// `os_budget - 128 MiB` backoff resets).
 pub(super) fn parse_vram_compact_enabled(raw: Option<&str>) -> bool {
     parse_default_on_flag(raw)
 }
@@ -875,7 +875,6 @@ impl HardReclaimSnapshot {
 static HARD_PRESSURE_LEVEL: AtomicU8 = AtomicU8::new(0);
 static LOCAL_OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 static LOCAL_PRESSURE: AtomicBool = AtomicBool::new(false);
-static LOCAL_SEVERE_PRESSURE: AtomicBool = AtomicBool::new(false);
 static NON_LOCAL_LOW_HEADROOM: AtomicBool = AtomicBool::new(false);
 static HARD_LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HARD_RECLAIM_TRIGGERS: AtomicU64 = AtomicU64::new(0);
@@ -1213,7 +1212,6 @@ impl Drop for TestBudgetGuard {
         if self.counted && TEST_BUDGET_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
             LOCAL_OVER_BUDGET.store(false, Ordering::Release);
             LOCAL_PRESSURE.store(false, Ordering::Release);
-            LOCAL_SEVERE_PRESSURE.store(false, Ordering::Release);
             HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
             NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
         }
@@ -1260,7 +1258,6 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
     LOCAL_OVER_BUDGET.store(false, Ordering::Release);
     LOCAL_PRESSURE.store(false, Ordering::Release);
-    LOCAL_SEVERE_PRESSURE.store(false, Ordering::Release);
     NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
     HARD_LOGGED_ACTIVE.store(false, Ordering::Release);
     HARD_RECLAIM_TRIGGERS.store(0, Ordering::Release);
@@ -1898,16 +1895,6 @@ pub(in crate::hle::d3d12x) fn local_pressure_active() -> bool {
         || hard_reclaim_active()
 }
 
-/// Lock-free check whether severe local VRAM pressure is active (`local > os_budget - 128 MiB` or
-/// `hard_reclaim_active()`), gated by `UCL_VRAM_COMPACT`.
-#[inline]
-pub(in crate::hle::d3d12x) fn severe_local_pressure_active() -> bool {
-    if !compact_enabled() {
-        return false;
-    }
-    LOCAL_SEVERE_PRESSURE.load(Ordering::Acquire) || hard_reclaim_active()
-}
-
 /// Update the lock-free hard-pressure state from a fresh DXGI `MemorySample`.
 pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -> HardPressureLevel {
     let prev = HardPressureLevel::from_u8(HARD_PRESSURE_LEVEL.load(Ordering::Acquire));
@@ -1916,7 +1903,6 @@ pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -
     HARD_PRESSURE_LEVEL.store(level as u8, Ordering::Release);
     LOCAL_OVER_BUDGET.store(evaluate_local_over_budget(sample, config), Ordering::Release);
     LOCAL_PRESSURE.store(evaluate_local_pressure(sample, config), Ordering::Release);
-    LOCAL_SEVERE_PRESSURE.store(evaluate_severe_local_pressure(sample), Ordering::Release);
     let non_local_low = sample.non_local_os_budget > 0
         && sample.non_local_os_budget.saturating_sub(sample.non_local_usage)
             < super::NON_LOCAL_STAGING_KEEP_HEADROOM;
@@ -5439,8 +5425,13 @@ mod over_budget_policy_tests {
             .is_some());
         assert_eq!(tracker.zero_yield_streak(), 0);
 
-        // With `UCL_VRAM_COMPACT=0`, `severe_local_pressure_active()` stays disabled.
+        // With `UCL_VRAM_COMPACT=0`, proactive `os_budget - 128 MiB` backoff reset stays disabled.
         let _compact_off = set_test_vram_compact_enabled(false);
-        assert!(!severe_local_pressure_active());
+        assert!(!compact_enabled());
+        let _ = tracker.finish_reclaim_sample(now, below_severe, 4 * MB, cfg, reason, Some(below_severe));
+        assert_eq!(tracker.zero_yield_streak(), 1);
+        now += RECLAIM_COOLDOWN;
+        let _ = tracker.observe_sample_and_check(now, over_severe, cfg, HardPressureLevel::None, false);
+        assert_eq!(tracker.zero_yield_streak(), 1);
     }
 }

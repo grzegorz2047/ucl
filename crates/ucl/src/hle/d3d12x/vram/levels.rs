@@ -49,20 +49,6 @@ pub(in crate::hle::d3d12x) const HARD_IDLE: std::time::Duration = std::time::Dur
 /// a pool tile given back is not reused before this (the GPU may still be at work on what the
 /// title released)
 pub(super) const COOL: std::time::Duration = std::time::Duration::from_secs(2);
-/// Shortened pool-tile cooling window (250 ms) when local VRAM pressure and `UCL_VRAM_COMPACT` are
-/// active, matching `sparse` (`effective_cool`) so freed `Pages` tiles pack and empty 4 MiB heaps
-/// seal promptly instead of waiting 2 s per generation.
-pub(super) const COOL_PRESSURE: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Active cooling duration for returning freed `Pages` pool tiles to `TilePool`.
-#[inline]
-pub(super) fn effective_cool(local_pressure: bool) -> std::time::Duration {
-    if local_pressure && super::compact_enabled() {
-        COOL_PRESSURE
-    } else {
-        COOL
-    }
-}
 
 /// Minimum mip count for a lazy-level sampled texture to participate in mip trimming under
 /// VRAM pressure (protects tiny 1-3 mip UI/icon/LUT textures).
