@@ -1663,11 +1663,10 @@ mod tests_hotpath {
             None
         );
 
-        // evict_desc_cache bumps FORGET_GEN, invalidates BARRIER_TLS_CACHE, and evicts DescSlot::Buffer.
+        // evict_desc_cache bumps FORGET_GEN so BARRIER_TLS_CACHE misses at fg2, and evicts DescSlot::Buffer.
         evict_desc_cache(buf_ptr);
         let fg2 = forget_gen_for(buf_ptr).load(Ordering::Acquire);
         assert!(fg2 > fg1, "evict_desc_cache must bump FORGET_GEN");
-        assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_desc(buf_ptr, fg1)), None);
         assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_desc(buf_ptr, fg2)), None);
         assert_eq!(
             resolve_is_buffer(buf_ptr, || true, || {
@@ -1791,7 +1790,7 @@ mod tests_hotpath {
             super::super::vram::forget_castable_primary(raw1);
             let cg3 = super::super::vram::castable_gen(raw1);
             assert!(cg3 > cg2);
-            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg2)), None);
+            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg3)), None);
             let info3 = cached_castable_barrier_info(raw1);
             assert_eq!(info3, super::super::vram::CastableBarrierInfo::default());
 

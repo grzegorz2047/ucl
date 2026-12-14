@@ -665,7 +665,7 @@ fn a_split_programs_bind_sets_every_root_parameter() {
         let fake = Box::new(FakeList { vt: vt.as_ptr(), set: Mutex::new(Vec::new()) });
         let this = &*fake as *const FakeList as *mut c_void;
         let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
-        let b = Bound { rs, views: [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000], original: key, pso: first, io: 0x1000, allocator: 0 };
+        let b = Bound { rs, views: [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000], original: key, pso: first, io: 0x1000 };
         let abi: Vec<(u32, u64)> = (0..6).map(|k| (k, 0x1000 * (k as u64 + 1))).collect();
         set_abi_roots(list, &b, false);
         assert_eq!(*fake.set.lock().unwrap(), [abi.clone(), vec![(6, 0x1000), (7, 0)]].concat(), "a split program");
@@ -921,7 +921,6 @@ fn set_abi_roots_caches_rs_and_uma_windows_and_invalidates_cleanly() {
             original: 0x9999,
             pso: ID3D12PipelineState::from_raw(pso_raw),
             io,
-            allocator: 0,
         };
 
         reset(this, 0xA000, 0);

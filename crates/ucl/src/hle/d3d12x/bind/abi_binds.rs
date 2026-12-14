@@ -52,7 +52,7 @@ pub(super) fn fold_counts_within(x: u32, y: u32, z: u32, most: u32) -> (u32, [u3
 }
 
 /// What a bind on UCL's ABI set on a list, for setting it again after other work in between
-/// (`rebind`), the GPU address of its `io`, and the PC allocator the list records with.
+/// (`rebind`), and the GPU address of its `io`.
 pub(in crate::hle::d3d12x) struct Bound {
     pub(super) rs: ID3D12RootSignature,
     pub(super) views: [u64; 6],
@@ -60,7 +60,6 @@ pub(in crate::hle::d3d12x) struct Bound {
     pub(super) original: usize,
     pub(super) pso: ID3D12PipelineState,
     pub io: u64,
-    pub allocator: usize,
 }
 
 /// Decision returned by [`AbiRootBindPlan::plan_and_update`] telling `set_abi_roots` which PC
@@ -816,13 +815,13 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
     this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
     root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32,
 ) -> Result<Bound, String> {
-    let (rs_raw, views, allocator) = bind_abi_with_root_borrowed(
+    let (rs_raw, views, _) = bind_abi_with_root_borrowed(
         this, list, original, pso, gfx, root, limits, groups, group_limit,
     )?;
     let rs_ptr = rs_raw as *mut c_void;
     let rs = ID3D12RootSignature::from_raw_borrowed(&rs_ptr).ok_or("root signature")?.clone();
     let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
-    Ok(Bound { rs, views, original, pso: pc, io: views[0], allocator })
+    Ok(Bound { rs, views, original, pso: pc, io: views[0] })
 }
 
 #[cfg(test)]

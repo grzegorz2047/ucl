@@ -5816,6 +5816,7 @@ mod tests {
             QI_CALLS.fetch_add(1, Ordering::Relaxed);
             let want = pc_iid(Kind::CommandList);
             if !riid.is_null() && guid_eq(&*riid, &want) {
+                add_ref(this);
                 *ppv = this;
                 S_OK
             } else {
@@ -5895,6 +5896,7 @@ mod tests {
         unsafe extern "system" fn qi_fn(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
             let want = pc_iid(Kind::CommandList);
             if !riid.is_null() && guid_eq(&*riid, &want) {
+                add_ref(this);
                 *ppv = this;
                 S_OK
             } else {

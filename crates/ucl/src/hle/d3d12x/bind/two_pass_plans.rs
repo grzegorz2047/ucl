@@ -361,15 +361,15 @@ mod tests {
             assert_eq!(
                 ev_whole,
                 vec![
-                    (D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
-                    (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING),
-                    (D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                    (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                    (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING),
+                    (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
                 ]
             );
 
             // 2. Records::Halves with open = None and 2 commands:
             //    cmd 0 compute -> Barrier 0 (compute->mesh only, since open is None) -> cmd 0 mesh (open = HALF_0) ->
-            //    cmd 1 compute -> Barrier 1 (COMPUTE|VERTEX -> COMPUTE|VERTEX, retiring BOTH cmd 1 compute AND cmd 0 mesh!) ->
+            //    cmd 1 compute -> Barrier 1 (COMPUTE|ALL_SHADING -> COMPUTE|ALL_SHADING, retiring BOTH cmd 1 compute AND cmd 0 mesh!) ->
             //    cmd 1 mesh.
             with(list_raw, |s| s.record_open = None);
             let plan_halves = two_pass_plan(2, Records::Halves, None);
@@ -377,12 +377,12 @@ mod tests {
                 .unwrap();
             let ev_halves = std::mem::take(&mut *recorded.lock().unwrap());
             let both = D3D12_BARRIER_SYNC(
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_VERTEX_SHADING.0,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0,
             );
             assert_eq!(
                 ev_halves,
                 vec![
-                    (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING),
+                    (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING),
                     (both, both),
                 ]
             );

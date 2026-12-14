@@ -831,7 +831,9 @@ fn completed_fast_paths_do_not_take_done_lock() {
             classify_retained::<4>(standin, &p_thread),
             StructuredResolve::Initial { bound_unbuilt: true, .. }
         ));
-        assert_eq!(pin_resolved(standin, &p_thread, standin, true), (standin, None, false));
+        let (resolved, pinned_gen, cached) = pin_resolved(standin, &p_thread, standin, true);
+        assert_eq!((resolved, cached), (standin, false));
+        assert!(pinned_gen.is_none());
         tx.send(()).unwrap();
     });
     rx.recv_timeout(std::time::Duration::from_secs(10))

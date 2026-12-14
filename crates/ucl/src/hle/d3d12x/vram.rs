@@ -157,7 +157,7 @@ pub(super) use castable_alias::{
 };
 #[cfg(test)]
 pub(super) use castable_alias::{
-    castable_barrier_info, castable_primary_raw_or_self,
+    castable_primary_raw_or_self,
     is_multisub_castable_alias, reconcile_castable_transition, register_test_castable_alias,
 };
 

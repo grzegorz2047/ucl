@@ -190,7 +190,7 @@ fn own_work_execute_command_lists_bypasses_note_execute_and_drain() {
         }
     }
     let _lease_cleanup = LeaseCleanup(obj_ptr as usize);
-    let ext = unsafe { class_for(obj_ptr, orig, Kind::CommandQueue) };
+    let ext = unsafe { class_for_info(obj_ptr, orig, Kind::CommandQueue).ext };
     unsafe { *(obj_ptr as *mut usize) = ext; }
 
     let mut dummy_list = std::ptr::null_mut::<c_void>();

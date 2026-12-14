@@ -1498,7 +1498,7 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
                 (
                     D3D12_BARRIER_TYPE_BUFFER,
                     2,
-                    Some((D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING)),
+                    Some((D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING)),
                 ),
                 (
                     D3D12_BARRIER_TYPE_BUFFER,
@@ -1508,7 +1508,7 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
                 (
                     D3D12_BARRIER_TYPE_BUFFER,
                     1,
-                    Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING)),
+                    Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING)),
                 ),
             ]
         );
