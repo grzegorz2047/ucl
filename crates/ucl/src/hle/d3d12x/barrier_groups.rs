@@ -528,11 +528,126 @@ impl CachedTexDesc {
 enum DescSlot {
     /// Cached immutable texture metadata for an adopted `ID3D12Resource`.
     Cached(CachedTexDesc),
+    /// Cached buffer classification for an adopted `ID3D12Resource`.
+    Buffer,
     /// Adopted resource handed out a distinct secondary COM interface pointer from
     /// `QueryInterface` (`*ppv != this`), so its final `Release` may bypass `res_release(this)`.
     /// Suppresses caching at this address until [`forget`] (final release or `real::adopt`) clears
     /// the slot.
     Uncacheable,
+}
+
+const BARRIER_TLS_SLOTS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct BarrierTlsEntry {
+    res: usize,
+    forget_gen: u64,
+    has_desc: bool,
+    is_buffer: bool,
+    tex_desc: Option<CachedTexDesc>,
+    castable_gen: u64,
+    has_castable: bool,
+    castable: super::vram::CastableBarrierInfo,
+}
+
+impl BarrierTlsEntry {
+    const EMPTY: Self = Self {
+        res: 0,
+        forget_gen: 0,
+        has_desc: false,
+        is_buffer: false,
+        tex_desc: None,
+        castable_gen: 0,
+        has_castable: false,
+        castable: super::vram::CastableBarrierInfo {
+            primary_raw: 0,
+            needs_state_note: false,
+            needs_barrier_target: false,
+            is_multisub: false,
+            initial_state: None,
+        },
+    };
+}
+
+struct BarrierTlsCache([BarrierTlsEntry; BARRIER_TLS_SLOTS]);
+
+impl BarrierTlsCache {
+    const fn new() -> Self {
+        Self([BarrierTlsEntry::EMPTY; BARRIER_TLS_SLOTS])
+    }
+
+    #[inline]
+    fn idx(res: usize) -> usize {
+        ((res >> 4) ^ (res >> 12)) & (BARRIER_TLS_SLOTS - 1)
+    }
+
+    #[inline]
+    fn get_desc(&self, res: usize, fg: u64) -> Option<(bool, Option<CachedTexDesc>)> {
+        let e = &self.0[Self::idx(res)];
+        (e.res == res && e.has_desc && e.forget_gen == fg).then_some((e.is_buffer, e.tex_desc))
+    }
+
+    #[inline]
+    fn put_desc(&mut self, res: usize, fg: u64, is_buffer: bool, tex_desc: Option<CachedTexDesc>) {
+        let slot = &mut self.0[Self::idx(res)];
+        if slot.res != res {
+            *slot = BarrierTlsEntry {
+                res,
+                forget_gen: fg,
+                has_desc: true,
+                is_buffer,
+                tex_desc,
+                ..BarrierTlsEntry::EMPTY
+            };
+        } else {
+            slot.forget_gen = fg;
+            slot.has_desc = true;
+            slot.is_buffer = is_buffer;
+            slot.tex_desc = tex_desc;
+        }
+    }
+
+    #[inline]
+    fn invalidate_desc(&mut self, res: usize) {
+        let slot = &mut self.0[Self::idx(res)];
+        if slot.res == res {
+            slot.has_desc = false;
+            slot.is_buffer = false;
+            slot.tex_desc = None;
+        }
+    }
+
+    #[inline]
+    fn get_castable(&self, res: usize, cg: u64) -> Option<super::vram::CastableBarrierInfo> {
+        let e = &self.0[Self::idx(res)];
+        (e.res == res && e.has_castable && e.castable_gen == cg).then_some(e.castable)
+    }
+
+    #[inline]
+    fn put_castable(&mut self, res: usize, cg: u64, info: super::vram::CastableBarrierInfo) {
+        let slot = &mut self.0[Self::idx(res)];
+        if slot.res != res {
+            *slot = BarrierTlsEntry {
+                res,
+                castable_gen: cg,
+                has_castable: true,
+                castable: info,
+                ..BarrierTlsEntry::EMPTY
+            };
+        } else {
+            slot.castable_gen = cg;
+            slot.has_castable = true;
+            slot.castable = info;
+        }
+    }
+}
+
+thread_local! {
+    static BARRIER_TLS_CACHE: std::cell::RefCell<BarrierTlsCache> =
+        const { std::cell::RefCell::new(BarrierTlsCache::new()) };
+    static THREAD_STACK_LIMITS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The per-plane state each texture was last moved to by a barrier group (the title's recording order).
@@ -573,28 +688,62 @@ fn forget_gen_for(res: usize) -> &'static AtomicU64 {
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[inline]
-fn cached_tex_desc(res: usize) -> Option<CachedTexDesc> {
+fn cached_desc_slot(res: usize) -> Option<DescSlot> {
     if !DESC_CACHE_ACTIVE.load(Ordering::Acquire) {
         return None;
     }
-    match DESC_CACHE.get(res) {
-        Some(DescSlot::Cached(desc)) => Some(desc),
-        Some(DescSlot::Uncacheable) | None => None,
+    let fg = forget_gen_for(res).load(Ordering::Acquire);
+    if let Some((is_buffer, tex_desc)) = BARRIER_TLS_CACHE.with(|c| c.borrow().get_desc(res, fg)) {
+        return if is_buffer {
+            Some(DescSlot::Buffer)
+        } else {
+            tex_desc.map(DescSlot::Cached)
+        };
     }
+    let (slot, exact_fg) = DESC_CACHE.read_opt(res, |opt| (opt.copied(), forget_gen_for(res).load(Ordering::Acquire)));
+    match slot {
+        Some(DescSlot::Cached(desc)) => {
+            BARRIER_TLS_CACHE.with(|c| c.borrow_mut().put_desc(res, exact_fg, false, Some(desc)));
+        }
+        Some(DescSlot::Buffer) => {
+            BARRIER_TLS_CACHE.with(|c| c.borrow_mut().put_desc(res, exact_fg, true, None));
+        }
+        Some(DescSlot::Uncacheable) => {
+            BARRIER_TLS_CACHE.with(|c| c.borrow_mut().invalidate_desc(res));
+        }
+        None => {}
+    }
+    slot
 }
 
 #[inline]
-fn store_tex_desc(res: usize, desc: CachedTexDesc, gen_before: u64) {
-    let _ = DESC_CACHE.insert_if(res, DescSlot::Cached(desc), |existing| {
+fn store_desc_slot(res: usize, slot: DescSlot, gen_before: u64) -> bool {
+    DESC_CACHE.insert_if(res, slot, |existing| {
         forget_gen_for(res).load(Ordering::Relaxed) == gen_before
             && !matches!(existing, Some(DescSlot::Uncacheable))
-    });
+    })
+}
+
+/// Generation-guarded TLS + sharded castable lookup returning 0-lock cached metadata on repeat
+/// barriers for the same resource (`(res, CASTABLE_GEN[shard])`).
+#[inline]
+pub(super) fn cached_castable_barrier_info(res: usize) -> super::vram::CastableBarrierInfo {
+    if res == 0 || !super::vram::any_castable_primary() {
+        return super::vram::CastableBarrierInfo::default();
+    }
+    let cg = super::vram::castable_gen(res);
+    if let Some(hit) = BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(res, cg)) {
+        return hit;
+    }
+    let (info, exact_cg) = super::vram::castable_barrier_info_and_gen(res);
+    BARRIER_TLS_CACHE.with(|c| c.borrow_mut().put_castable(res, exact_cg, info));
+    info
 }
 
 /// Look up cached immutable texture metadata for `res`, falling back to `query` on miss.
 /// Snapshots [`FORGET_GEN`] BEFORE calling `adopted()` / `query()`, and inserts into `DESC_CACHE`
-/// ONLY when `adopted()` is `true`, `FORGET_GEN` has not changed under `res`'s shard lock, and
-/// `res` is not marked `Uncacheable` (TOCTOU- and ABA-safe with zero hit-path overhead).
+/// and `BARRIER_TLS_CACHE` ONLY when `adopted()` is `true`, `FORGET_GEN` has not changed under
+/// `res`'s shard lock, and `res` is not marked `Uncacheable`.
 pub(super) fn resolve_tex_desc(
     res: usize,
     adopted: impl FnOnce() -> bool,
@@ -603,8 +752,14 @@ pub(super) fn resolve_tex_desc(
     if res == 0 {
         return None;
     }
-    if let Some(hit) = cached_tex_desc(res) {
-        return Some(hit);
+    match cached_desc_slot(res) {
+        Some(DescSlot::Cached(desc)) => return Some(desc),
+        Some(DescSlot::Buffer) => return None,
+        Some(DescSlot::Uncacheable) => {
+            let d = query()?;
+            return CachedTexDesc::from_desc(&d);
+        }
+        None => {}
     }
     if !DESC_CACHE_ACTIVE.load(Ordering::Acquire) {
         DESC_CACHE_ACTIVE.store(true, Ordering::SeqCst);
@@ -612,10 +767,45 @@ pub(super) fn resolve_tex_desc(
     let gen_before = forget_gen_for(res).load(Ordering::Acquire);
     let d = query()?;
     let cached = CachedTexDesc::from_desc(&d)?;
-    if adopted() {
-        store_tex_desc(res, cached, gen_before);
+    if adopted() && store_desc_slot(res, DescSlot::Cached(cached), gen_before) {
+        BARRIER_TLS_CACHE.with(|c| c.borrow_mut().put_desc(res, gen_before, false, Some(cached)));
     }
     Some(cached)
+}
+
+/// Look up cached immutable buffer vs texture classification for `res`, falling back to `query`
+/// on miss and caching both `Buffer` and `Cached(TexDesc)` in `DESC_CACHE` + `BARRIER_TLS_CACHE`
+/// for adopted resources.
+pub(super) fn resolve_is_buffer(
+    res: usize,
+    adopted: impl FnOnce() -> bool,
+    query: impl FnOnce() -> Option<D3D12_RESOURCE_DESC>,
+) -> Option<bool> {
+    if res == 0 {
+        return None;
+    }
+    match cached_desc_slot(res) {
+        Some(DescSlot::Buffer) => return Some(true),
+        Some(DescSlot::Cached(_)) => return Some(false),
+        Some(DescSlot::Uncacheable) => {
+            let d = query()?;
+            return Some(d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        }
+        None => {}
+    }
+    if !DESC_CACHE_ACTIVE.load(Ordering::Acquire) {
+        DESC_CACHE_ACTIVE.store(true, Ordering::SeqCst);
+    }
+    let gen_before = forget_gen_for(res).load(Ordering::Acquire);
+    let d = query()?;
+    let (slot, is_buf, tex_desc) = match CachedTexDesc::from_desc(&d) {
+        Some(tex) => (DescSlot::Cached(tex), false, Some(tex)),
+        None => (DescSlot::Buffer, true, None),
+    };
+    if adopted() && store_desc_slot(res, slot, gen_before) {
+        BARRIER_TLS_CACHE.with(|c| c.borrow_mut().put_desc(res, gen_before, is_buf, tex_desc));
+    }
+    Some(is_buf)
 }
 
 /// Keep `LAST` in sync when a legacy `ResourceBarrier` transitions a tracked texture (e.g. to
@@ -628,7 +818,7 @@ pub(super) fn note_legacy_transition(res: usize, sub: u32, flags: u32, after: u3
     if flags & BEGIN_ONLY != 0 || COUNTS[0].load(Ordering::Relaxed) == 0 {
         return;
     }
-    let res = super::vram::castable_primary_raw_or_self(res);
+    let res = cached_castable_barrier_info(res).canonical_or(res);
     let _ = LAST.modify_if_present(res, |cur| {
         if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
             cur.set_all(after);
@@ -639,17 +829,18 @@ pub(super) fn note_legacy_transition(res: usize, sub: u32, flags: u32, after: u3
     });
 }
 
-/// Evict any `DescSlot::Cached` entry for `res` and bump [`FORGET_GEN`] under `res`'s shard lock
-/// without clearing `LAST` layout state or `DescSlot::Uncacheable`. Called by `real::res_release`
-/// before the native decrement on `!last` so a concurrent double-Release reaching refcount 0 never
-/// leaves a stale cached descriptor across unadopted address reuse.
+/// Evict any `DescSlot::Cached` or `DescSlot::Buffer` entry for `res` and bump [`FORGET_GEN`]
+/// under `res`'s shard lock without clearing `LAST` layout state or `DescSlot::Uncacheable`.
+/// Called by `real::res_release` before the native decrement on `!last` so a concurrent
+/// double-Release reaching refcount 0 never leaves a stale cached descriptor across unadopted
+/// address reuse.
 pub(super) fn evict_desc_cache(res: usize) {
     if res == 0 || !DESC_CACHE_ACTIVE.load(Ordering::SeqCst) {
         return;
     }
     DESC_CACHE.remove_if_and(
         res,
-        |slot| matches!(slot, DescSlot::Cached(_)),
+        |slot| matches!(slot, DescSlot::Cached(_) | DescSlot::Buffer),
         |_| {
             forget_gen_for(res).fetch_add(1, Ordering::AcqRel);
         },
@@ -731,6 +922,7 @@ struct TexBarrierMeta {
     discard: bool,
     layout_before_undefined: bool,
     uav_involved: bool,
+    castable: super::vram::CastableBarrierInfo,
 }
 
 /// Result of inspecting a title's `#146 Barrier(n, groups)` call.
@@ -761,8 +953,26 @@ pub(super) struct BarrierPlan {
     pub(super) enhanced_global: Option<D3D12_GLOBAL_BARRIER>,
 }
 
+#[inline]
+fn cached_thread_stack_limits() -> (usize, usize) {
+    THREAD_STACK_LIMITS.with(|c| {
+        let cur = c.get();
+        if cur.1 != 0 {
+            return cur;
+        }
+        let (mut lo, mut hi) = (0usize, 0usize);
+        unsafe {
+            windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
+        }
+        if hi != 0 {
+            c.set((lo, hi));
+        }
+        (lo, hi)
+    })
+}
+
 /// Fast userspace readability check for `#146` barrier structs/arrays: active stack frames between
-/// the current stack pointer and the thread's stack base are guaranteed committed and readable
+/// the current stack pointer and the thread's cached stack base are guaranteed committed and readable
 /// (Windows places the stack guard page strictly below the committed limit). Non-stack pointers
 /// fall back to `crate::gpu::shader::readable`.
 #[inline]
@@ -774,18 +984,15 @@ fn fast_readable(p: usize, len: usize) -> bool {
         return false;
     };
     let sp = (&end as *const usize) as usize;
-    let (mut lo, mut hi) = (0usize, 0usize);
-    unsafe {
-        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
-    }
-    if p >= sp && end <= hi {
+    let (lo, hi) = cached_thread_stack_limits();
+    if p >= sp && p >= lo && end <= hi {
         return true;
     }
     crate::gpu::shader::readable(p, len)
 }
 
 #[inline]
-fn fast_readable_slice<T>(p: *const T, count: usize) -> bool {
+pub(super) fn fast_readable_slice<T>(p: *const T, count: usize) -> bool {
     let addr = p as usize;
     if addr == 0 || (addr & (std::mem::align_of::<T>() - 1)) != 0 {
         return false;
@@ -889,7 +1096,8 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                 for tb in std::slice::from_raw_parts(p, nb) {
                     let r = &tb.Subresources;
                     let raw_res: usize = std::mem::transmute_copy(&tb.pResource);
-                    let res = super::vram::castable_primary_raw_or_self(raw_res);
+                    let c_info = cached_castable_barrier_info(raw_res);
+                    let res = c_info.canonical_or(raw_res);
                     let sb = tb.SyncBefore.0 as u32;
                     let sa = tb.SyncAfter.0 as u32;
                     let ab = tb.AccessBefore.0 as u32;
@@ -964,6 +1172,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                         res,
                         layout_before_undefined,
                         uav_involved,
+                        castable: c_info,
                     });
                 }
             }
@@ -989,6 +1198,12 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     }
     let mut asked: SmallBuf<(usize, Asked), INLINE_PLAN_ITEMS> = SmallBuf::new();
     let mut unemitted_indices: SmallBuf<usize, INLINE_PLAN_ITEMS> = SmallBuf::new();
+    let castable_of = |r: usize| {
+        tex_meta
+            .iter()
+            .find(|m| m.res == r)
+            .map_or_else(super::vram::CastableBarrierInfo::default, |m| m.castable)
+    };
     let mut out = transitions_of_with_noop(
         &textures,
         &mut |res| {
@@ -1011,11 +1226,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             Some(desc.shape())
         },
         &mut |res, needs_initial, apply| {
-            let initial = if needs_initial && LAST.read(res, |_| ()).is_none() {
-                super::vram::castable_primary_initial_state(res)
-            } else {
-                None
-            };
+            let initial = if needs_initial { castable_of(res).initial_state } else { None };
             LAST.with(res, |cur| {
                 if cur.plane_stride == 0 && cur.states[0].is_none() {
                     cur.states[0] = initial;
@@ -1023,7 +1234,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                 apply(cur);
             });
         },
-        &mut |res| super::vram::is_multisub_castable_alias(res),
+        &mut |res| castable_of(res).is_multisub,
         &mut |idx| unemitted_indices.push(idx),
     );
     let mut had_unemitted_undefined_or_uav = false;
@@ -1062,7 +1273,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         // `before == after` nor reject a compute transition when another subresource sits in a
         // direct-only state (`reconcile_castable_transition_expanded_with_target` resolves the
         // true per-subresource `before` state downstream in `copies.rs`).
-        let multisub_castable = super::vram::is_multisub_castable_alias(res);
+        let multisub_castable = castable_of(res).is_multisub;
         // a depth buffer the PC gave no unordered access (`device_x::pc_resource_desc`) cannot
         // be in UNORDERED_ACCESS: one `depth_uav` keeps is taken from there by
         // `depth_uav::plan_barriers`, any other rests where that would park it
@@ -1351,5 +1562,202 @@ mod tests_hotpath {
         for &k in &keys {
             forget(k);
         }
+    }
+
+    #[test]
+    fn barrier_tls_cache_caches_buffer_desc_and_stack_bounds_and_invalidates_on_gen_bump() {
+        let _guard = DESC_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let buf_ptr = 0x7E57_B800usize;
+        forget(buf_ptr);
+
+        // Unadopted buffer is never cached.
+        let mut unadopted_q = 0u32;
+        for _ in 0..2 {
+            assert_eq!(
+                resolve_is_buffer(buf_ptr, || false, || {
+                    unadopted_q += 1;
+                    Some(buf_desc)
+                }),
+                Some(true)
+            );
+        }
+        assert_eq!(unadopted_q, 2);
+
+        // Adopted buffer caches DescSlot::Buffer in both DESC_CACHE and BARRIER_TLS_CACHE.
+        let mut q = 0u32;
+        assert_eq!(
+            resolve_is_buffer(buf_ptr, || true, || {
+                q += 1;
+                Some(buf_desc)
+            }),
+            Some(true)
+        );
+        assert_eq!(q, 1);
+        let fg1 = forget_gen_for(buf_ptr).load(Ordering::Acquire);
+        assert_eq!(
+            BARRIER_TLS_CACHE.with(|c| c.borrow().get_desc(buf_ptr, fg1)),
+            Some((true, None))
+        );
+        assert_eq!(
+            resolve_is_buffer(
+                buf_ptr,
+                || panic!("buffer TLS hit must not re-check adopted"),
+                || panic!("buffer TLS hit must not re-query GetDesc"),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_tex_desc(
+                buf_ptr,
+                || panic!("cached Buffer slot must short-circuit resolve_tex_desc"),
+                || panic!("cached Buffer slot must not call GetDesc"),
+            ),
+            None
+        );
+
+        // evict_desc_cache bumps FORGET_GEN, invalidates BARRIER_TLS_CACHE, and evicts DescSlot::Buffer.
+        evict_desc_cache(buf_ptr);
+        let fg2 = forget_gen_for(buf_ptr).load(Ordering::Acquire);
+        assert!(fg2 > fg1, "evict_desc_cache must bump FORGET_GEN");
+        assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_desc(buf_ptr, fg1)), None);
+        assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_desc(buf_ptr, fg2)), None);
+        assert_eq!(
+            resolve_is_buffer(buf_ptr, || true, || {
+                q += 1;
+                Some(tex_desc)
+            }),
+            Some(false)
+        );
+        assert_eq!(q, 2, "evicted DescSlot::Buffer must re-query after reuse as texture");
+
+        // mark_uncacheable clears TLS desc and blocks caching even across evict_desc_cache.
+        mark_uncacheable(buf_ptr);
+        let fg3 = forget_gen_for(buf_ptr).load(Ordering::Acquire);
+        assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_desc(buf_ptr, fg3)), None);
+        assert_eq!(
+            resolve_is_buffer(buf_ptr, || true, || {
+                q += 1;
+                Some(buf_desc)
+            }),
+            Some(true)
+        );
+        assert_eq!(q, 3);
+        evict_desc_cache(buf_ptr);
+        assert_eq!(
+            resolve_is_buffer(buf_ptr, || true, || {
+                q += 1;
+                Some(buf_desc)
+            }),
+            Some(true)
+        );
+        assert_eq!(q, 4);
+        forget(buf_ptr);
+
+        // TLS stack bounds populate cleanly on stack check and remain cached across repeat calls.
+        let stack_probe = [1usize; 4];
+        assert!(fast_readable(stack_probe.as_ptr() as usize, std::mem::size_of_val(&stack_probe)));
+        let limits1 = THREAD_STACK_LIMITS.with(|c| c.get());
+        assert!(limits1.1 > limits1.0 && limits1.1 != 0);
+        assert!(fast_readable(stack_probe.as_ptr() as usize, std::mem::size_of_val(&stack_probe)));
+        assert_eq!(THREAD_STACK_LIMITS.with(|c| c.get()), limits1);
+    }
+
+    #[test]
+    fn barrier_tls_cache_tracks_castable_info_and_invalidates_on_castable_gen_bump() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+
+        #[repr(C)]
+        struct FakeCastRes {
+            vt: *const usize,
+            refs: AtomicU32,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*(this as *const FakeCastRes)).refs.fetch_add(1, Ordering::SeqCst) + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            (*(this as *const FakeCastRes)).refs.fetch_sub(1, Ordering::SeqCst) - 1
+        }
+        let mut vt = Box::new([0usize; 8]);
+        vt[1] = add_ref as usize;
+        vt[2] = release as usize;
+
+        let p1 = Box::new(FakeCastRes { vt: vt.as_ptr(), refs: AtomicU32::new(1) });
+        let p2 = Box::new(FakeCastRes { vt: vt.as_ptr(), refs: AtomicU32::new(1) });
+        let raw1 = &*p1 as *const FakeCastRes as usize;
+        let raw2 = &*p2 as *const FakeCastRes as usize;
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let fmts = super::super::vram::castable_formats_for(&desc).expect("R32_UINT castable formats");
+
+        unsafe {
+            let r1 = ID3D12Resource::from_raw_borrowed(&(raw1 as *mut c_void)).unwrap().clone();
+            let r2 = ID3D12Resource::from_raw_borrowed(&(raw2 as *mut c_void)).unwrap().clone();
+            // Keep p2 registered so `any_castable_primary()` remains true when p1 is forgotten.
+            super::super::vram::register_castable_primary_with_override(
+                0x7E57_F001, 0x7B00_0000, &desc, 0, false, &r1, fmts,
+            );
+            super::super::vram::register_castable_primary_with_override(
+                0x7E57_F001, 0x7B10_0000, &desc, 0, false, &r2, fmts,
+            );
+
+            let info1 = cached_castable_barrier_info(raw1);
+            assert_eq!(info1.primary_raw, raw1);
+            assert!(info1.needs_state_note);
+            assert!(!info1.needs_barrier_target);
+            assert_eq!(info1.initial_state, Some(0));
+            let cg1 = super::super::vram::castable_gen(raw1);
+            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg1)), Some(info1));
+
+            // Subresource-0 transition updates CASTABLE_GEN and TLS refreshes `initial_state`.
+            super::super::vram::note_castable_primary_subresource_state(raw1, 0, 0, 8);
+            let cg2 = super::super::vram::castable_gen(raw1);
+            assert!(cg2 > cg1);
+            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg1)), None);
+            let info2 = cached_castable_barrier_info(raw1);
+            assert_eq!(info2.initial_state, Some(8));
+
+            // Forgetting raw1 while raw2 stays live bumps CASTABLE_GEN and invalidates TLS cleanly.
+            super::super::vram::forget_castable_primary(raw1);
+            let cg3 = super::super::vram::castable_gen(raw1);
+            assert!(cg3 > cg2);
+            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg2)), None);
+            let info3 = cached_castable_barrier_info(raw1);
+            assert_eq!(info3, super::super::vram::CastableBarrierInfo::default());
+
+            super::super::vram::forget_castable_primary(raw2);
+        }
+        assert_eq!(p1.refs.load(Ordering::SeqCst), 1);
+        assert_eq!(p2.refs.load(Ordering::SeqCst), 1);
     }
 }

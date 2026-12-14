@@ -1340,7 +1340,10 @@ unsafe fn predication_buffer(list: *mut c_void) -> Option<usize> {
 /// `DEPTH_*`, `PIXEL_SHADER_RESOURCE`) back to `COMMON (0)` so subsequent COMPUTE (`type 2`) lists
 /// always see a compute-legal state without risking `Close -> E_INVALIDARG` or skipped decompress.
 pub(in crate::hle::d3d12x) unsafe fn close_castable_direct_primaries(list: *mut c_void) {
-    if list.is_null() || !super::super::vram::any_castable_alias() {
+    if list.is_null()
+        || !super::super::vram::any_castable_alias()
+        || !LISTS.has_castable_ops(list as usize)
+    {
         return;
     }
     if tracked_list_type(list).unwrap_or_else(|| list_type(list)) != D3D12_COMMAND_LIST_TYPE_DIRECT {

@@ -145,18 +145,20 @@ pub(super) use deferred::{
 mod castable_alias;
 use castable_alias::*;
 pub(super) use castable_alias::{
-    any_castable_alias, castable_alias_format, castable_alias_primary_format,
-    castable_barrier_target, castable_formats_for, castable_initial_state_and_layout,
-    castable_primary_eligible, castable_primary_initial_state, castable_primary_raw_or_self,
-    drain_fixup_pool, finalize_castable_direct_close, forget_castable_primary, is_multisub_castable_alias,
-    note_castable_primary_subresource_state, note_same_batch_uav_srv_conflict,
-    place_as_castable_alias, prepare_castable_submit_batch,
-    reconcile_castable_transition_expanded_with_target,
-    register_castable_primary_with_override, relaxed_format_casting_supported,
-    CastableBarrierExpandedAction, CastableListTransition, CastableSplitState, CastableSubmitBatch,
+    any_castable_alias, any_castable_primary, castable_alias_format, castable_alias_primary_format,
+    castable_barrier_info_and_gen, castable_barrier_target, castable_formats_for, castable_gen,
+    castable_initial_state_and_layout, castable_primary_eligible, drain_fixup_pool,
+    finalize_castable_direct_close, forget_castable_primary, note_castable_primary_subresource_state,
+    note_same_batch_uav_srv_conflict, place_as_castable_alias, prepare_castable_submit_batch,
+    reconcile_castable_transition_expanded_with_target, register_castable_primary_with_override,
+    relaxed_format_casting_supported, CastableBarrierExpandedAction, CastableBarrierInfo,
+    CastableListTransition, CastableSplitState, CastableSubmitBatch,
 };
 #[cfg(test)]
-pub(super) use castable_alias::{reconcile_castable_transition, register_test_castable_alias};
+pub(super) use castable_alias::{
+    castable_barrier_info, castable_primary_initial_state, castable_primary_raw_or_self,
+    is_multisub_castable_alias, reconcile_castable_transition, register_test_castable_alias,
+};
 
 mod levels;
 use levels::*;
@@ -212,7 +214,7 @@ pub(super) use retirement::{
     before_execute_for_upload,
 };
 
-static PLACED_TEXTURES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static PLACED_TEXTURES: super::sharded::Sharded<()> = super::sharded::Sharded::new();
 
 /// `UCL_TEXTURE_BUDGET_EVICT=1`: retain CPU-side identities for live texture SRVs. This is
 /// preparation only: recorded command lists can still name older descriptor contents, so these
@@ -344,7 +346,7 @@ pub(super) fn set_deferred_live_for_test(count: usize) -> usize {
 
 /// A texture backed by one of the aliasable D3D12 heaps.
 pub(super) fn is_placed_texture(resource: usize) -> bool {
-    PLACED_TEXTURES.lock().unwrap().as_ref().is_some_and(|textures| textures.contains(&resource))
+    PLACED_TEXTURES.contains(resource)
 }
 
 /// Conservative, non-blocking check whether canonical texture `resource` is provably unaliased

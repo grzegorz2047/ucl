@@ -1692,9 +1692,7 @@ pub(in crate::hle::d3d12x) fn forget_deferred_with_bytes(resource: usize) -> Opt
         forget_castable_alias(resource);
         return entry.materialized.map(|primary| (primary, entry.dev_key, 0));
     }
-    if let Some(textures) = PLACED_TEXTURES.lock().unwrap().as_mut() {
-        textures.remove(&resource);
-    }
+    PLACED_TEXTURES.remove(resource);
     // (as `forget_for_recycle`, which skips it now that it left `PLACED_TEXTURES`; the caller
     // or `late_release` says when it is `gone`)
     if !entry.prefer_committed {

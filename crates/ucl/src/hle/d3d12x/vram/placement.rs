@@ -373,7 +373,7 @@ unsafe fn place_on_pages_reason(
                     // with the wildcard as any committed texture) and out of `placements`.
                     if !prefer_committed {
                         note_deferred_raw_va(placeholder_raw, raw_va, va);
-                        PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(placeholder_raw);
+                        PLACED_TEXTURES.insert(placeholder_raw, ());
                         // In `placements` now, in placement order, by the title's object: older
                         // targets it supersedes leave the shared pages as for a reserved texture,
                         // and newer ones over its pages stay newer when it materializes later.
@@ -586,7 +586,7 @@ unsafe fn place_on_pages_reason(
         }
         return Err(CommittedReason::BindFailed);
     }
-    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(raw as usize);
+    PLACED_TEXTURES.insert(raw as usize, ());
     let (first, own) = owned_pages(va, console_bytes, total as usize).unwrap_or((va, 0));
     let raw_first = if raw_va == va {
         first
@@ -1469,7 +1469,7 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
         return None;
     }
     local_budget::clear_budget_refused_place();
-    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(*ppv as usize);
+    PLACED_TEXTURES.insert(*ppv as usize, ());
     ARENA_OF.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(*ppv as usize, id);
     if let (Some((fmts, pc_state, overridden)), Some(res)) = (used_castable, ID3D12Resource::from_raw_borrowed(&*ppv)) {
         register_castable_primary_with_override(dev_key, va, desc, pc_state, overridden, res, fmts);
@@ -1546,7 +1546,7 @@ pub(in crate::hle::d3d12x) unsafe fn place_in_existing_arena(
         ARENAS.lock().unwrap().release(id, std::time::Instant::now());
         return None;
     }
-    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(*ppv as usize);
+    PLACED_TEXTURES.insert(*ppv as usize, ());
     ARENA_OF.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(*ppv as usize, id);
     drop(super::super::placements::placed(
         *ppv as usize,

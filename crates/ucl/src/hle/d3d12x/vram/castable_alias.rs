@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -405,6 +405,8 @@ pub(in crate::hle::d3d12x) struct CastablePrimary {
     pub(in crate::hle::d3d12x) total_subresources: u32,
     /// Set true once at least one castable alias redirects to this primary.
     pub(in crate::hle::d3d12x) has_alias: AtomicBool,
+    /// Monotonically latched into `CASTABLE_TRACKED_COUNT` so primary/alias gate release is symmetric.
+    tracked_counted: AtomicBool,
     /// True when creation promoted a non-compute-legal initial state (e.g. `RENDER_TARGET`) to
     /// `COMMON (0)` so the primary starts compute-legal by induction; forces barrier reconciliation
     /// even before the first alias attaches so legacy transitions from the title's state match PC.
@@ -572,55 +574,188 @@ impl MultiSubListState {
     }
 }
 
-struct CastableRegistry {
+#[derive(Default)]
+struct CastableResEntry {
+    primary: Option<Arc<CastablePrimary>>,
+    alias: Option<CastableAliasInfo>,
+}
+
+/// Combined immutable + generation-guarded barrier metadata for a resource pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct CastableBarrierInfo {
+    /// Canonical primary raw pointer if `res` is a registered alias or primary, else `0`.
+    pub(in crate::hle::d3d12x) primary_raw: usize,
+    /// True iff `res` is a registered primary without attached aliases or initial override.
+    pub(in crate::hle::d3d12x) needs_state_note: bool,
+    /// True iff `res` requires per-list barrier target reconciliation.
+    pub(in crate::hle::d3d12x) needs_barrier_target: bool,
+    /// True iff `res` (or its resolved primary) has `total_subresources > 1`.
+    pub(in crate::hle::d3d12x) is_multisub: bool,
+    /// Initial recorded state of subresource 0 when `res` is a castable primary or alias.
+    pub(in crate::hle::d3d12x) initial_state: Option<u32>,
+}
+
+impl CastableBarrierInfo {
+    #[inline]
+    pub(in crate::hle::d3d12x) fn canonical_or(self, orig: usize) -> usize {
+        if self.primary_raw != 0 { self.primary_raw } else { orig }
+    }
+}
+
+impl CastableResEntry {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.primary.is_none() && self.alias.is_none()
+    }
+
+    #[inline]
+    fn barrier_info(&self) -> CastableBarrierInfo {
+        if let Some(info) = &self.alias {
+            let p = &info.primary;
+            return CastableBarrierInfo {
+                primary_raw: p.primary_raw,
+                needs_state_note: false,
+                needs_barrier_target: true,
+                is_multisub: p.is_multi_sub(),
+                initial_state: Some(p.load_record_state(0)),
+            };
+        }
+        if let Some(p) = &self.primary {
+            let has_alias = p.has_alias.load(Ordering::Acquire);
+            let needs_barrier_target = p.is_multi_sub() || has_alias || p.override_initial_common;
+            return CastableBarrierInfo {
+                primary_raw: p.primary_raw,
+                needs_state_note: !has_alias && !p.override_initial_common,
+                needs_barrier_target,
+                is_multisub: p.is_multi_sub(),
+                initial_state: Some(p.load_record_state(0)),
+            };
+        }
+        CastableBarrierInfo::default()
+    }
+}
+
+#[derive(Default)]
+struct CastableKeyIndex {
     by_key: HashMap<CastablePrimaryKey, Arc<CastablePrimary>>,
-    by_primary_raw: HashMap<usize, Arc<CastablePrimary>>,
-    by_alias_raw: HashMap<usize, CastableAliasInfo>,
     next_gen: u64,
 }
 
-impl Default for CastableRegistry {
-    fn default() -> Self {
-        Self {
-            by_key: HashMap::new(),
-            by_primary_raw: HashMap::new(),
-            by_alias_raw: HashMap::new(),
-            next_gen: 1,
+impl CastableKeyIndex {
+    fn alloc_gen(&mut self) -> u64 {
+        if self.next_gen == 0 {
+            self.next_gen = 1;
         }
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        g
     }
 }
 
-impl CastableRegistry {
-    /// Recompute O(1) atomic fast-path gates from live registry contents so releasing an alias
-    /// never clears `CASTABLE_ANY_ALIAS` while a multi-subresource, override-initial-COMMON, or
-    /// previously-aliased primary remains live, and `is_multisub_castable_alias` never locks
-    /// `CASTABLE_REG` when no multi-subresource castables exist.
-    fn refresh_fast_gates(&self) {
-        let any_primary = !self.by_primary_raw.is_empty() || !self.by_key.is_empty();
-        let any_alias = !self.by_alias_raw.is_empty()
-            || self.by_primary_raw.values().any(|p| {
-                p.total_subresources > 1
-                    || p.override_initial_common
-                    || p.has_alias.load(Ordering::Acquire)
-            });
-        let any_multisub = self.by_primary_raw.values().any(|p| p.is_multi_sub())
-            || self.by_alias_raw.values().any(|a| a.primary.is_multi_sub());
-        CASTABLE_ANY_PRIMARY.store(any_primary, Ordering::Release);
-        CASTABLE_ANY_ALIAS.store(any_alias, Ordering::Release);
-        CASTABLE_ANY_MULTISUB.store(any_multisub, Ordering::Release);
-    }
-}
-
-static CASTABLE_REG: Mutex<Option<CastableRegistry>> = Mutex::new(None);
-/// O(1) fast-path gate: false until the first castable primary is registered.
-static CASTABLE_ANY_PRIMARY: AtomicBool = AtomicBool::new(false);
-/// O(1) fast-path gate: true iff any castable alias OR tracked primary (multi-subresource,
-/// override-initial-COMMON, or previously aliased) currently requires castable barrier handling.
-static CASTABLE_ANY_ALIAS: AtomicBool = AtomicBool::new(false);
-/// O(1) fast-path gate: true iff any multi-subresource castable primary or alias of one is live.
-static CASTABLE_ANY_MULTISUB: AtomicBool = AtomicBool::new(false);
+/// Sharded registry of live castable primaries and aliases indexed by raw resource pointer.
+/// Lock order: `CASTABLE_KEYS` -> `CASTABLE_RES` (never lock two `CASTABLE_RES` shards at once).
+static CASTABLE_RES: super::super::sharded::Sharded<CastableResEntry> =
+    super::super::sharded::Sharded::new();
+static CASTABLE_KEYS: Mutex<Option<CastableKeyIndex>> = Mutex::new(None);
+/// Per-shard generation bumped strictly under `res`'s `CASTABLE_RES` shard lock on every insert,
+/// alias attach, primary/alias release forget, and subresource-0 state transition note.
+static CASTABLE_GEN: [AtomicU64; 64] = [const { AtomicU64::new(1) }; 64];
+/// Number of live castable primaries in `CASTABLE_RES`.
+static CASTABLE_PRIMARY_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Number of live castable aliases plus tracked primaries requiring castable barrier handling.
+static CASTABLE_TRACKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Number of live multi-subresource castable primaries plus aliases referencing one.
+static CASTABLE_MULTISUB_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Per-device 64 KiB placeholder heap for zero-VRAM alias handles (never touched by the GPU).
 static CASTABLE_PLACEHOLDER_HEAPS: Mutex<Option<HashMap<usize, ID3D12Heap>>> = Mutex::new(None);
+
+#[inline]
+fn bump_castable_gen(res: usize) -> u64 {
+    CASTABLE_GEN[super::super::sharded::part(res, 64)].fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Current monotonic castable generation for `res`'s shard.
+#[inline]
+pub(in crate::hle::d3d12x) fn castable_gen(res: usize) -> u64 {
+    CASTABLE_GEN[super::super::sharded::part(res, 64)].load(Ordering::Acquire)
+}
+
+#[inline]
+pub(in crate::hle::d3d12x) fn any_castable_primary() -> bool {
+    CASTABLE_PRIMARY_COUNT.load(Ordering::Acquire) > 0
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+fn any_castable_multisub() -> bool {
+    CASTABLE_MULTISUB_COUNT.load(Ordering::Acquire) > 0
+}
+
+fn insert_primary_entry(primary: Arc<CastablePrimary>) {
+    let raw = primary.primary_raw;
+    let new_tracked =
+        primary.is_multi_sub() || primary.override_initial_common || primary.has_alias.load(Ordering::Acquire);
+    primary.tracked_counted.store(new_tracked, Ordering::Release);
+    let new_multi = primary.is_multi_sub();
+    let mut prev = None;
+    CASTABLE_RES.with(raw, |e| {
+        prev = e.primary.replace(primary);
+        let old_tracked = prev.as_ref().is_some_and(|p| p.tracked_counted.load(Ordering::Acquire));
+        let old_multi = prev.as_ref().is_some_and(|p| p.is_multi_sub());
+        if prev.is_none() {
+            CASTABLE_PRIMARY_COUNT.fetch_add(1, Ordering::Release);
+        }
+        match (old_tracked, new_tracked) {
+            (false, true) => { CASTABLE_TRACKED_COUNT.fetch_add(1, Ordering::Release); }
+            (true, false) => { CASTABLE_TRACKED_COUNT.fetch_sub(1, Ordering::Release); }
+            _ => {}
+        }
+        match (old_multi, new_multi) {
+            (false, true) => { CASTABLE_MULTISUB_COUNT.fetch_add(1, Ordering::Release); }
+            (true, false) => { CASTABLE_MULTISUB_COUNT.fetch_sub(1, Ordering::Release); }
+            _ => {}
+        }
+        bump_castable_gen(raw);
+    });
+    drop(prev);
+}
+
+fn insert_alias_entry(alias_raw: usize, info: CastableAliasInfo) {
+    let new_multi = info.primary.is_multi_sub();
+    let mut prev = None;
+    CASTABLE_RES.with(alias_raw, |e| {
+        prev = e.alias.replace(info);
+        if prev.is_none() {
+            CASTABLE_TRACKED_COUNT.fetch_add(1, Ordering::Release);
+        }
+        let old_multi = prev.as_ref().is_some_and(|a| a.primary.is_multi_sub());
+        match (old_multi, new_multi) {
+            (false, true) => { CASTABLE_MULTISUB_COUNT.fetch_add(1, Ordering::Release); }
+            (true, false) => { CASTABLE_MULTISUB_COUNT.fetch_sub(1, Ordering::Release); }
+            _ => {}
+        }
+        bump_castable_gen(alias_raw);
+    });
+    drop(prev);
+}
+
+fn mark_primary_has_alias(primary: &Arc<CastablePrimary>) {
+    let raw = primary.primary_raw;
+    let updated = CASTABLE_RES.modify_if_present(raw, |e| {
+        if e.primary.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, primary)) {
+            primary.has_alias.store(true, Ordering::Release);
+            if !primary.tracked_counted.swap(true, Ordering::AcqRel) {
+                CASTABLE_TRACKED_COUNT.fetch_add(1, Ordering::Release);
+            }
+            bump_castable_gen(raw);
+        }
+        false
+    });
+    if !updated {
+        primary.has_alias.store(true, Ordering::Release);
+        bump_castable_gen(raw);
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::hle::d3d12x) struct CastableListTransition {
@@ -662,10 +797,9 @@ pub(in crate::hle::d3d12x) unsafe fn register_castable_primary_with_override(
         })
     };
     let entry = {
-        let mut g = CASTABLE_REG.lock().unwrap();
-        let reg = g.get_or_insert_with(CastableRegistry::default);
-        let generation = reg.next_gen;
-        reg.next_gen = reg.next_gen.wrapping_add(1).max(1);
+        let mut g = CASTABLE_KEYS.lock().unwrap();
+        let keys = g.get_or_insert_with(CastableKeyIndex::default);
+        let generation = keys.alloc_gen();
         let entry = Arc::new(CastablePrimary {
             primary_raw,
             key,
@@ -675,6 +809,7 @@ pub(in crate::hle::d3d12x) unsafe fn register_castable_primary_with_override(
             initial_state,
             total_subresources,
             has_alias: AtomicBool::new(false),
+            tracked_counted: AtomicBool::new(false),
             override_initial_common,
             record_state: AtomicU32::new(initial_state),
             exec_state: AtomicU32::new(initial_state),
@@ -682,9 +817,8 @@ pub(in crate::hle::d3d12x) unsafe fn register_castable_primary_with_override(
             exec_sub_states: make_sub_states(),
             generation,
         });
-        reg.by_key.insert(key, entry.clone());
-        reg.by_primary_raw.insert(primary_raw, entry.clone());
-        reg.refresh_fast_gates();
+        keys.by_key.insert(key, entry.clone());
+        insert_primary_entry(entry.clone());
         entry
     };
     // Reverse-order safety: if an unmaterialized deferred sampled placeholder already exists at
@@ -766,28 +900,21 @@ unsafe fn attach_reverse_deferred_aliases(primary: &Arc<CastablePrimary>, primar
     if attached.is_empty() {
         return;
     }
-    primary.has_alias.store(true, Ordering::Release);
-    {
-        let mut g = CASTABLE_REG.lock().unwrap();
-        let reg = g.get_or_insert_with(CastableRegistry::default);
-        for &(placeholder_raw, alias_format, _, _) in &attached {
-            reg.by_alias_raw.insert(
-                placeholder_raw,
-                CastableAliasInfo {
-                    primary: primary.clone(),
-                    primary_res: primary_res.clone(),
-                    alias_format,
-                },
-            );
-        }
-        reg.refresh_fast_gates();
+    for &(placeholder_raw, alias_format, _, _) in &attached {
+        insert_alias_entry(
+            placeholder_raw,
+            CastableAliasInfo {
+                primary: primary.clone(),
+                primary_res: primary_res.clone(),
+                alias_format,
+            },
+        );
     }
+    mark_primary_has_alias(primary);
     for (placeholder_raw, alias_fmt, desc, has_srvs) in attached {
         // Remove the placeholder from `PLACED_TEXTURES` and `placements` so it cannot supersede
         // `primary` on shared pages.
-        if let Some(textures) = PLACED_TEXTURES.lock().unwrap().as_mut() {
-            textures.remove(&placeholder_raw);
-        }
+        PLACED_TEXTURES.remove(placeholder_raw);
         super::super::placements::released(placeholder_raw);
         super::super::placements::gone(placeholder_raw);
         if has_srvs {
@@ -811,40 +938,65 @@ unsafe fn attach_reverse_deferred_aliases(primary: &Arc<CastablePrimary>, primar
     }
 }
 
-/// Forget a released primary from `CASTABLE_REG` (generation-safe: never evicts a newer primary
-/// created later at the same VA). Any live aliases keep their own strong `ID3D12Resource` clone.
+/// Forget a released primary from `CASTABLE_RES`/`CASTABLE_KEYS` (generation-safe: never evicts
+/// a newer primary created later at the same VA) and bump `CASTABLE_GEN` strictly before native
+/// `Release` frees `primary_raw`. Any live aliases keep their own strong `ID3D12Resource` clone.
 pub(in crate::hle::d3d12x) fn forget_castable_primary(primary_raw: usize) {
-    if primary_raw == 0 || !CASTABLE_ANY_PRIMARY.load(Ordering::Acquire) {
+    if primary_raw == 0
+        || !any_castable_primary()
+        || !CASTABLE_RES.read(primary_raw, |e| e.primary.is_some()).unwrap_or(false)
+    {
         return;
     }
     let removed = {
-        let mut g = CASTABLE_REG.lock().unwrap();
-        let Some(reg) = g.as_mut() else { return };
-        let Some(entry) = reg.by_primary_raw.remove(&primary_raw) else { return };
-        if reg
-            .by_key
-            .get(&entry.key)
-            .is_some_and(|cur| cur.generation == entry.generation)
-        {
-            reg.by_key.remove(&entry.key);
+        let mut keys_guard = CASTABLE_KEYS.lock().unwrap();
+        let entry = CASTABLE_RES
+            .update_if_present(primary_raw, |e| {
+                let took = e.primary.take();
+                if let Some(ref p) = took {
+                    CASTABLE_PRIMARY_COUNT.fetch_sub(1, Ordering::Release);
+                    if p.tracked_counted.load(Ordering::Acquire) {
+                        CASTABLE_TRACKED_COUNT.fetch_sub(1, Ordering::Release);
+                    }
+                    if p.is_multi_sub() {
+                        CASTABLE_MULTISUB_COUNT.fetch_sub(1, Ordering::Release);
+                    }
+                    bump_castable_gen(primary_raw);
+                }
+                (took, e.is_empty())
+            })
+            .flatten();
+        if let (Some(ref entry), Some(keys)) = (&entry, keys_guard.as_mut()) {
+            if keys
+                .by_key
+                .get(&entry.key)
+                .is_some_and(|cur| cur.generation == entry.generation)
+            {
+                keys.by_key.remove(&entry.key);
+            }
         }
-        reg.refresh_fast_gates();
         entry
     };
     drop(removed);
 }
 
 pub(super) fn forget_castable_alias(alias_raw: usize) {
-    if alias_raw == 0 || !CASTABLE_ANY_ALIAS.load(Ordering::Acquire) {
+    if alias_raw == 0 || !any_castable_alias() {
         return;
     }
-    let removed = {
-        let mut g = CASTABLE_REG.lock().unwrap();
-        let Some(reg) = g.as_mut() else { return };
-        let entry = reg.by_alias_raw.remove(&alias_raw);
-        reg.refresh_fast_gates();
-        entry
-    };
+    let removed = CASTABLE_RES
+        .update_if_present(alias_raw, |e| {
+            let took = e.alias.take();
+            if let Some(ref a) = took {
+                CASTABLE_TRACKED_COUNT.fetch_sub(1, Ordering::Release);
+                if a.primary.is_multi_sub() {
+                    CASTABLE_MULTISUB_COUNT.fetch_sub(1, Ordering::Release);
+                }
+                bump_castable_gen(alias_raw);
+            }
+            (took, e.is_empty())
+        })
+        .flatten();
     drop(removed);
 }
 
@@ -926,7 +1078,7 @@ pub(in crate::hle::d3d12x) unsafe fn place_as_castable_alias(
     riid: *const windows_sys::core::GUID,
     ppv: *mut *mut c_void,
 ) -> Option<HRESULT> {
-    if !CASTABLE_ANY_PRIMARY.load(Ordering::Acquire) {
+    if !any_castable_primary() {
         return None;
     }
     let dev = ID3D12Device::from_raw_borrowed(&this)?;
@@ -934,9 +1086,9 @@ pub(in crate::hle::d3d12x) unsafe fn place_as_castable_alias(
     let va = canonical_va(va);
     let key = CastablePrimaryKey::from_desc(dev_key, va, desc)?;
     let (primary, primary_res) = {
-        let g = CASTABLE_REG.lock().unwrap();
+        let g = CASTABLE_KEYS.lock().unwrap();
         let p = g.as_ref()?.by_key.get(&key)?.clone();
-        // Acquire a strong COM reference while `CASTABLE_REG` guarantees `p.primary_raw` has not
+        // Acquire a strong COM reference while `CASTABLE_KEYS` guarantees `p.primary_raw` has not
         // yet passed `forget_castable_primary` in `res_release`.
         let raw = p.primary_raw as *mut c_void;
         let res = ID3D12Resource::from_raw_borrowed(&raw)?.clone();
@@ -990,20 +1142,15 @@ pub(in crate::hle::d3d12x) unsafe fn place_as_castable_alias(
         return None;
     }
     let placeholder_raw = *ppv as usize;
-    primary.has_alias.store(true, Ordering::Release);
-    {
-        let mut g = CASTABLE_REG.lock().unwrap();
-        let reg = g.get_or_insert_with(CastableRegistry::default);
-        reg.by_alias_raw.insert(
-            placeholder_raw,
-            CastableAliasInfo {
-                primary: primary.clone(),
-                primary_res: primary_res.clone(),
-                alias_format: desc.Format,
-            },
-        );
-        reg.refresh_fast_gates();
-    }
+    insert_alias_entry(
+        placeholder_raw,
+        CastableAliasInfo {
+            primary: primary.clone(),
+            primary_res: primary_res.clone(),
+            alias_format: desc.Format,
+        },
+    );
+    mark_primary_has_alias(&primary);
     let mut alias_desc = *desc;
     if alias_desc.MipLevels == 0 {
         alias_desc.MipLevels = key.mips;
@@ -1047,7 +1194,7 @@ pub(in crate::hle::d3d12x) unsafe fn place_as_castable_alias(
 
 #[inline]
 pub(in crate::hle::d3d12x) fn any_castable_alias() -> bool {
-    CASTABLE_ANY_ALIAS.load(Ordering::Acquire)
+    CASTABLE_TRACKED_COUNT.load(Ordering::Acquire) > 0
 }
 
 /// Non-blocking check whether `resource` is a castable alias OR a castable primary that currently
@@ -1057,24 +1204,20 @@ pub(super) fn try_is_castable_alias_or_aliased_primary(resource: usize) -> Optio
     if resource == 0 || !any_castable_alias() {
         return Some(false);
     }
-    let g = CASTABLE_REG.try_lock().ok()?;
-    let aliased = g.as_ref().is_some_and(|reg| {
-        reg.by_alias_raw.contains_key(&resource)
-            || reg
-                .by_primary_raw
-                .get(&resource)
+    let hit = CASTABLE_RES.try_read(resource, |e| {
+        e.alias.is_some()
+            || e.primary
+                .as_ref()
                 .is_some_and(|p| p.has_alias.load(Ordering::Acquire))
-    });
-    Some(aliased)
+    })?;
+    Some(hit.unwrap_or(false))
 }
 
 #[cfg(test)]
 pub(super) fn is_castable_primary_registered(primary_raw: usize) -> bool {
-    CASTABLE_REG
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|r| r.by_primary_raw.contains_key(&primary_raw))
+    CASTABLE_RES
+        .read(primary_raw, |e| e.primary.is_some())
+        .unwrap_or(false)
 }
 
 /// Alias view format for NULL / `DXGI_FORMAT_UNKNOWN` SRV/RTV descriptors on a castable alias.
@@ -1082,13 +1225,9 @@ pub(in crate::hle::d3d12x) fn castable_alias_format(resource: usize) -> Option<u
     if resource == 0 || !any_castable_alias() {
         return None;
     }
-    CASTABLE_REG
-        .lock()
-        .unwrap()
-        .as_ref()?
-        .by_alias_raw
-        .get(&resource)
-        .map(|info| info.alias_format.0 as u32)
+    CASTABLE_RES
+        .read(resource, |e| e.alias.as_ref().map(|info| info.alias_format.0 as u32))
+        .flatten()
 }
 
 /// Primary resource format behind a castable alias (for rewriting `CopyTextureRegion` footprints).
@@ -1096,26 +1235,42 @@ pub(in crate::hle::d3d12x) fn castable_alias_primary_format(resource: usize) -> 
     if resource == 0 || !any_castable_alias() {
         return None;
     }
-    CASTABLE_REG
-        .lock()
-        .unwrap()
-        .as_ref()?
-        .by_alias_raw
-        .get(&resource)
-        .map(|info| info.primary.format)
+    CASTABLE_RES
+        .read(resource, |e| e.alias.as_ref().map(|info| info.primary.format))
+        .flatten()
+}
+
+/// Combined castable barrier lookup (`primary_raw`, `needs_state_note`, `needs_barrier_target`,
+/// `is_multisub`, `initial_state`) together with its exact in-shard `CASTABLE_GEN` token.
+pub(in crate::hle::d3d12x) fn castable_barrier_info_and_gen(
+    resource: usize,
+) -> (CastableBarrierInfo, u64) {
+    if resource == 0 || !any_castable_primary() {
+        return (CastableBarrierInfo::default(), castable_gen(resource));
+    }
+    CASTABLE_RES.read_opt(resource, |opt| {
+        let info = opt.map_or_else(CastableBarrierInfo::default, CastableResEntry::barrier_info);
+        (info, castable_gen(resource))
+    })
+}
+
+/// Combined castable barrier metadata for `resource` in a single shard lookup.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(in crate::hle::d3d12x) fn castable_barrier_info(resource: usize) -> CastableBarrierInfo {
+    castable_barrier_info_and_gen(resource).0
 }
 
 /// Resolve a castable alias handle to its primary's raw pointer, or return `resource` unchanged.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(in crate::hle::d3d12x) fn castable_primary_raw_or_self(resource: usize) -> usize {
     if resource == 0 || !any_castable_alias() {
         return resource;
     }
-    CASTABLE_REG
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|r| r.by_alias_raw.get(&resource).map(|info| info.primary.primary_raw))
+    CASTABLE_RES
+        .read(resource, |e| e.alias.as_ref().map(|info| info.primary.primary_raw))
+        .flatten()
         .unwrap_or(resource)
 }
 
@@ -1126,38 +1281,38 @@ pub(in crate::hle::d3d12x) fn castable_primary_raw_or_self(resource: usize) -> u
 /// castable primaries.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn is_multisub_castable_alias(resource: usize) -> bool {
-    if resource == 0 || !CASTABLE_ANY_MULTISUB.load(Ordering::Acquire) {
+    if resource == 0 || !any_castable_multisub() {
         return false;
     }
-    let g = CASTABLE_REG.lock().unwrap();
-    let Some(reg) = g.as_ref() else {
-        return false;
-    };
-    if let Some(info) = reg.by_alias_raw.get(&resource) {
-        return info.primary.is_multi_sub();
-    }
-    reg.by_primary_raw
-        .get(&resource)
-        .is_some_and(|p| p.is_multi_sub())
+    CASTABLE_RES
+        .read(resource, |e| {
+            e.alias
+                .as_ref()
+                .map_or_else(
+                    || e.primary.as_ref().is_some_and(|p| p.is_multi_sub()),
+                    |info| info.primary.is_multi_sub(),
+                )
+        })
+        .unwrap_or(false)
 }
 
 /// True iff `resource` is any castable alias OR tracked castable primary (multi-subresource,
 /// attached alias, or initial-state override).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn is_castable_alias_or_primary(resource: usize) -> bool {
-    if resource == 0 || !CASTABLE_ANY_ALIAS.load(Ordering::Acquire) {
+    if resource == 0 || !any_castable_alias() {
         return false;
     }
-    let g = CASTABLE_REG.lock().unwrap();
-    let Some(reg) = g.as_ref() else {
-        return false;
-    };
-    if reg.by_alias_raw.contains_key(&resource) {
-        return true;
-    }
-    reg.by_primary_raw
-        .get(&resource)
-        .is_some_and(|p| p.is_multi_sub() || p.has_alias.load(Ordering::Acquire) || p.override_initial_common)
+    CASTABLE_RES
+        .read(resource, |e| {
+            e.alias.is_some()
+                || e.primary.as_ref().is_some_and(|p| {
+                    p.is_multi_sub()
+                        || p.has_alias.load(Ordering::Acquire)
+                        || p.override_initial_common
+                })
+        })
+        .unwrap_or(false)
 }
 
 /// Current recorded subresource-0 state of a registered castable primary (used by
@@ -1165,18 +1320,19 @@ pub(in crate::hle::d3d12x) fn is_castable_alias_or_primary(resource: usize) -> b
 /// Reads live `load_record_state(0)` (initialized to `initial_state` and kept up to date across
 /// legacy transitions) so `#146` never sees a stale creation-time `initial_state` after legacy
 /// `#26` transitions.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn castable_primary_initial_state(resource: usize) -> Option<u32> {
-    if resource == 0 || !CASTABLE_ANY_PRIMARY.load(Ordering::Acquire) {
+    if resource == 0 || !any_castable_primary() {
         return None;
     }
-    let g = CASTABLE_REG.lock().unwrap();
-    let reg = g.as_ref()?;
-    if let Some(info) = reg.by_alias_raw.get(&resource) {
-        return Some(info.primary.load_record_state(0));
-    }
-    reg.by_primary_raw
-        .get(&resource)
-        .map(|p| p.load_record_state(0))
+    CASTABLE_RES
+        .read(resource, |e| {
+            if let Some(info) = &e.alias {
+                return Some(info.primary.load_record_state(0));
+            }
+            e.primary.as_ref().map(|p| p.load_record_state(0))
+        })
+        .flatten()
 }
 
 /// Look up whether `resource` is a castable alias OR a tracked primary (multi-subresource,
@@ -1185,22 +1341,28 @@ pub(in crate::hle::d3d12x) fn castable_primary_initial_state(resource: usize) ->
 pub(in crate::hle::d3d12x) unsafe fn castable_barrier_target(
     resource: usize,
 ) -> Option<(Arc<CastablePrimary>, ID3D12Resource, bool)> {
-    if resource == 0 || !CASTABLE_ANY_ALIAS.load(Ordering::Acquire) {
+    if resource == 0 || !any_castable_alias() {
         return None;
     }
-    let g = CASTABLE_REG.lock().unwrap();
-    let reg = g.as_ref()?;
-    if let Some(info) = reg.by_alias_raw.get(&resource) {
-        return Some((info.primary.clone(), info.primary_res.clone(), true));
-    }
-    let p = reg
-        .by_primary_raw
-        .get(&resource)
-        .filter(|p| p.is_multi_sub() || p.has_alias.load(Ordering::Acquire) || p.override_initial_common)?
-        .clone();
-    let raw = p.primary_raw as *mut c_void;
-    let res = ID3D12Resource::from_raw_borrowed(&raw)?.clone();
-    Some((p, res, false))
+    CASTABLE_RES
+        .read(resource, |e| {
+            if let Some(info) = &e.alias {
+                return Some((info.primary.clone(), info.primary_res.clone(), true));
+            }
+            let p = e
+                .primary
+                .as_ref()
+                .filter(|p| {
+                    p.is_multi_sub()
+                        || p.has_alias.load(Ordering::Acquire)
+                        || p.override_initial_common
+                })?
+                .clone();
+            let raw = p.primary_raw as *mut c_void;
+            let res = ID3D12Resource::from_raw_borrowed(&raw)?.clone();
+            Some((p, res, false))
+        })
+        .flatten()
 }
 
 /// Result of reconciling a transition barrier for a castable alias / aliased primary.
@@ -2085,23 +2247,32 @@ pub(in crate::hle::d3d12x) fn note_castable_primary_subresource_state(
 ) {
     if orig_res == 0
         || (flags & SPLIT_BEGIN_ONLY) != 0
-        || !CASTABLE_ANY_PRIMARY.load(Ordering::Acquire)
+        || !any_castable_primary()
     {
         return;
     }
-    let g = CASTABLE_REG.lock().unwrap();
-    if let Some(p) = g.as_ref().and_then(|r| r.by_primary_raw.get(&orig_res)) {
+    CASTABLE_RES.read(orig_res, |e| {
+        let Some(p) = e.primary.as_ref() else { return };
         if p.has_alias.load(Ordering::Acquire) || p.override_initial_common {
             return;
         }
         if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+            let changed_0 = p.record_state.load(Ordering::Acquire) != after;
             p.store_record_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, after);
             p.store_exec_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, after);
+            if changed_0 {
+                bump_castable_gen(orig_res);
+            }
         } else if sub < p.total_subresources {
+            let changed_0 =
+                (sub == 0 || !p.is_multi_sub()) && p.record_state.load(Ordering::Acquire) != after;
             p.store_record_state(sub, after);
             p.store_exec_state(sub, after);
+            if changed_0 {
+                bump_castable_gen(orig_res);
+            }
         }
-    }
+    });
 }
 
 /// Detect same-batch conflict: a single barrier call transitioning the same castable primary to
@@ -2619,24 +2790,19 @@ pub(in crate::hle::d3d12x) unsafe fn register_test_castable_alias(
         &primary_res,
         CASTABLE_32,
     );
-    let primary = {
-        let g = CASTABLE_REG.lock().unwrap();
-        g.as_ref().unwrap().by_primary_raw.get(&primary_raw).unwrap().clone()
-    };
-    primary.has_alias.store(true, Ordering::Release);
-    {
-        let mut g = CASTABLE_REG.lock().unwrap();
-        let reg = g.get_or_insert_with(CastableRegistry::default);
-        reg.by_alias_raw.insert(
-            placeholder_raw,
-            CastableAliasInfo {
-                primary,
-                primary_res: primary_res.clone(),
-                alias_format,
-            },
-        );
-        reg.refresh_fast_gates();
-    }
+    let primary = CASTABLE_RES
+        .read(primary_raw, |e| e.primary.clone())
+        .flatten()
+        .unwrap();
+    insert_alias_entry(
+        placeholder_raw,
+        CastableAliasInfo {
+            primary: primary.clone(),
+            primary_res: primary_res.clone(),
+            alias_format,
+        },
+    );
+    mark_primary_has_alias(&primary);
     let dummy_desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Alignment: 0,
@@ -2741,6 +2907,7 @@ mod tests {
                 initial_state,
                 total_subresources,
                 has_alias: AtomicBool::new(true),
+                tracked_counted: AtomicBool::new(false),
                 override_initial_common: false,
                 record_state: AtomicU32::new(initial_state),
                 exec_state: AtomicU32::new(initial_state),
@@ -3138,12 +3305,7 @@ mod tests {
         let h = FakePrimaryHarness::new(&desc, 0);
         h.primary.has_alias.store(false, Ordering::Release);
         let raw = h.primary.primary_raw;
-        {
-            let mut g = CASTABLE_REG.lock().unwrap();
-            let reg = g.get_or_insert_with(CastableRegistry::default);
-            reg.by_primary_raw.insert(raw, h.primary.clone());
-            reg.refresh_fast_gates();
-        }
+        insert_primary_entry(h.primary.clone());
 
         // Transition mip 0 only before any alias attaches: mips 1..3 must remain COMMON (0).
         note_castable_primary_subresource_state(raw, 0, 0, 8);
@@ -3589,39 +3751,37 @@ mod tests {
             );
 
             assert!(any_castable_alias());
-            assert!(CASTABLE_ANY_MULTISUB.load(Ordering::Acquire));
+            assert!(any_castable_multisub());
             assert!(is_multisub_castable_alias(multi_raw));
             assert!(!is_multisub_castable_alias(single_raw));
             assert!(castable_barrier_target(multi_raw).is_some());
             assert!(castable_barrier_target(override_raw).is_some());
 
             // Attach an alias on `single_raw`, then release that last alias via `forget_castable_alias`.
-            {
-                let mut g = CASTABLE_REG.lock().unwrap();
-                let reg = g.as_mut().unwrap();
-                let p = reg.by_primary_raw.get(&single_raw).unwrap().clone();
-                p.has_alias.store(true, Ordering::Release);
-                reg.by_alias_raw.insert(
-                    alias_raw,
-                    CastableAliasInfo {
-                        primary: p,
-                        primary_res: single_res.clone(),
-                        alias_format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-                    },
-                );
-                reg.refresh_fast_gates();
-            }
+            let single_primary = CASTABLE_RES
+                .read(single_raw, |e| e.primary.clone())
+                .flatten()
+                .unwrap();
+            insert_alias_entry(
+                alias_raw,
+                CastableAliasInfo {
+                    primary: single_primary.clone(),
+                    primary_res: single_res.clone(),
+                    alias_format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                },
+            );
+            mark_primary_has_alias(&single_primary);
             forget_castable_alias(alias_raw);
 
             // Releasing the last alias MUST keep `any_castable_alias()` true while the
             // multi-subresource (or override_initial_common) primary stays live!
             assert!(
                 any_castable_alias(),
-                "forget_castable_alias must not clear CASTABLE_ANY_ALIAS while a multi-sub primary is live"
+                "forget_castable_alias must not clear CASTABLE_TRACKED_COUNT while a multi-sub primary is live"
             );
             assert!(
-                CASTABLE_ANY_MULTISUB.load(Ordering::Acquire),
-                "CASTABLE_ANY_MULTISUB must stay true while a multi-sub primary is live"
+                any_castable_multisub(),
+                "CASTABLE_MULTISUB_COUNT must stay non-zero while a multi-sub primary is live"
             );
             assert!(is_multisub_castable_alias(multi_raw));
             assert!(
@@ -3714,5 +3874,67 @@ mod tests {
             assert_eq!(drained, FIXUP_POOL_CAP_PER_BUCKET);
             assert_eq!(drain_fixup_pool_for_device(dev_raw), 0);
         }
+    }
+
+    #[test]
+    fn sharded_castable_gen_bumps_on_register_attach_note_and_forget() {
+        let desc1 = tex2d_desc(64, 64, 1, 1, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let h = FakePrimaryHarness::new(&desc1, 0);
+        h.primary.has_alias.store(false, Ordering::Release);
+        let raw = h.primary.primary_raw;
+        let alias_raw = 0x7E57_CA57_1234usize;
+
+        unsafe {
+            let res_ref = ID3D12Resource::from_raw_borrowed(&(raw as *mut c_void)).unwrap().clone();
+            let g0 = castable_gen(raw);
+            register_castable_primary_with_override(0x7E57_D100, 0x7A00_0000, &desc1, 0, false, &res_ref, CASTABLE_32);
+            let (info1, g1) = castable_barrier_info_and_gen(raw);
+            assert_eq!(castable_barrier_info(raw), info1);
+            assert!(g1 > g0, "register must bump CASTABLE_GEN");
+            assert_eq!(info1.primary_raw, raw);
+            assert!(info1.needs_state_note);
+            assert!(!info1.needs_barrier_target);
+            assert!(!info1.is_multisub);
+            assert_eq!(info1.initial_state, Some(0));
+
+            // Subresource-0 legacy state note bumps CASTABLE_GEN and updates initial_state.
+            note_castable_primary_subresource_state(raw, 0, 0, 8);
+            let (info2, g2) = castable_barrier_info_and_gen(raw);
+            assert!(g2 > g1, "subresource-0 transition note must bump CASTABLE_GEN");
+            assert_eq!(info2.initial_state, Some(8));
+
+            // Attaching an alias updates both alias shard and primary shard generations.
+            let p_arc = CASTABLE_RES.read(raw, |e| e.primary.clone()).flatten().unwrap();
+            let ga0 = castable_gen(alias_raw);
+            insert_alias_entry(
+                alias_raw,
+                CastableAliasInfo {
+                    primary: p_arc.clone(),
+                    primary_res: res_ref,
+                    alias_format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                },
+            );
+            mark_primary_has_alias(&p_arc);
+            let (ainfo, ga1) = castable_barrier_info_and_gen(alias_raw);
+            let (info3, g3) = castable_barrier_info_and_gen(raw);
+            assert!(ga1 > ga0, "alias insert must bump alias shard CASTABLE_GEN");
+            assert!(g3 > g2, "alias attachment must bump primary shard CASTABLE_GEN");
+            assert_eq!(ainfo.primary_raw, raw);
+            assert!(ainfo.needs_barrier_target);
+            assert!(!info3.needs_state_note);
+            assert!(info3.needs_barrier_target);
+
+            // Forgetting alias & primary bumps their shards and clears CastableBarrierInfo.
+            forget_castable_alias(alias_raw);
+            let (ainfo2, ga2) = castable_barrier_info_and_gen(alias_raw);
+            assert!(ga2 > ga1, "forget_castable_alias must bump alias shard CASTABLE_GEN");
+            assert_eq!(ainfo2, CastableBarrierInfo::default());
+
+            forget_castable_primary(raw);
+            let (info4, g4) = castable_barrier_info_and_gen(raw);
+            assert!(g4 > g3, "forget_castable_primary must bump primary shard CASTABLE_GEN");
+            assert_eq!(info4, CastableBarrierInfo::default());
+        }
+        assert_eq!(h.refs(), 1);
     }
 }

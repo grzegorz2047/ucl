@@ -1182,3 +1182,156 @@ fn full_mode_scoped_uav_transition_elision_does_not_double_count_from_enhanced()
     assert!(!should_count_scoped_uav_trans_elided(false, true, true, false));
     assert!(!should_count_scoped_uav_trans_elided(false, true, false, true));
 }
+
+#[test]
+fn has_castable_ops_gates_non_castable_lists_and_is_buffer_uses_tls_cache() {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    };
+
+    #[repr(C)]
+    struct CountingRes {
+        vt: *const usize,
+        refs: AtomicUsize,
+        desc: std::cell::Cell<D3D12_RESOURCE_DESC>,
+        get_desc_calls: AtomicU32,
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const CountingRes)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        (*(this as *const CountingRes)).refs.fetch_sub(1, Ordering::SeqCst) as u32 - 1
+    }
+    unsafe extern "system" fn get_desc(
+        this: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        let obj = &*(this as *const CountingRes);
+        obj.get_desc_calls.fetch_add(1, Ordering::SeqCst);
+        out.write(obj.desc.get());
+        out
+    }
+
+    let mut vt = Box::new([0usize; 16]);
+    vt[1] = add_ref as usize;
+    vt[2] = release as usize;
+    vt[10] = get_desc as usize;
+    let vt_addr = vt.as_ptr() as usize;
+    super::super::super::real::register_test_ext_vtable(vt_addr);
+
+    let list = DirtyUavFakeList::new();
+    let ptr = list.ptr();
+    let list_key = ptr as usize;
+    drop(LISTS.replace(
+        list_key,
+        ListState { list_type: Some(D3D12_COMMAND_LIST_TYPE_DIRECT), ..Default::default() },
+    ));
+    assert!(!LISTS.has_castable_ops(list_key));
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let tex_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 128,
+        Height: 128,
+        DepthOrArraySize: 1,
+        MipLevels: 2,
+        Format: DXGI_FORMAT_R32_UINT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+
+    let res_obj = Box::new(CountingRes {
+        vt: vt.as_ptr(),
+        refs: AtomicUsize::new(1),
+        desc: std::cell::Cell::new(buf_desc),
+        get_desc_calls: AtomicU32::new(0),
+    });
+    let res_raw = &*res_obj as *const CountingRes as usize;
+    let res_lo = res_raw as u32;
+    let res_hi = (res_raw as u64 >> 32) as u32;
+    super::super::super::barrier_groups::forget(res_raw);
+
+    let cast_obj = Box::new(CountingRes {
+        vt: vt.as_ptr(),
+        refs: AtomicUsize::new(1),
+        desc: std::cell::Cell::new(tex_desc),
+        get_desc_calls: AtomicU32::new(0),
+    });
+    let cast_raw = &*cast_obj as *const CountingRes as usize;
+    let cast_ptr = cast_raw as *mut c_void;
+    let cast_lo = cast_raw as u32;
+    let cast_hi = (cast_raw as u64 >> 32) as u32;
+    const PAIR: &[DXGI_FORMAT] = &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
+    super::super::super::barrier_groups::forget(cast_raw);
+
+    unsafe {
+        let cast_res = ID3D12Resource::from_raw_borrowed(&cast_ptr).unwrap();
+        super::super::super::vram::register_castable_primary_with_override(
+            0x7E57_C400,
+            0x7940_0000,
+            &tex_desc,
+            0,
+            false,
+            cast_res,
+            PAIR,
+        );
+
+        // 1. Adopted buffer transition referencing BUFFER_ONLY_STATES queries GetDesc ONCE, hits TLS on repeat.
+        let b_vb_to_srv = [0u32, 0, res_lo, res_hi, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x1, 0x80, 0];
+        let b_srv_to_vb = [0u32, 0, res_lo, res_hi, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x80, 0x1, 0];
+        resource_barrier_x(ptr, 1, &b_vb_to_srv);
+        assert_eq!(list.take_sent(), vec![b_vb_to_srv]);
+        assert_eq!(res_obj.get_desc_calls.load(Ordering::SeqCst), 1);
+
+        resource_barrier_x(ptr, 1, &b_srv_to_vb);
+        assert_eq!(list.take_sent(), vec![b_srv_to_vb]);
+        assert_eq!(res_obj.get_desc_calls.load(Ordering::SeqCst), 1, "repeat buffer barrier must hit TLS cache");
+
+        // Eviction invalidates cached Buffer classification so reused texture strips BUFFER_ONLY_STATES.
+        super::super::super::barrier_groups::evict_desc_cache(res_raw);
+        res_obj.desc.set(tex_desc);
+        resource_barrier_x(ptr, 1, &b_vb_to_srv);
+        assert_eq!(
+            list.take_sent(),
+            vec![[0, 0, res_lo, res_hi, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x80, 0]]
+        );
+        assert_eq!(res_obj.get_desc_calls.load(Ordering::SeqCst), 2);
+
+        // Non-castable barriers never flip `has_castable_ops`, and close_castable_direct_primaries skips cleanly.
+        assert!(!LISTS.has_castable_ops(list_key));
+        close_castable_direct_primaries(ptr);
+        assert!(list.take_sent().is_empty());
+
+        // 2. First real castable transition sets `has_castable_ops = true`, enabling direct Close -> COMMON.
+        let b_cast_rt = [0u32, 0, cast_lo, cast_hi, 0, 0, 0x4, 0];
+        resource_barrier_x(ptr, 1, &b_cast_rt);
+        assert_eq!(list.take_sent(), vec![b_cast_rt]);
+        assert!(LISTS.has_castable_ops(list_key));
+
+        close_castable_direct_primaries(ptr);
+        assert_eq!(list.take_sent(), vec![[0, 0, cast_lo, cast_hi, 0, 0x4, 0, 0]]);
+
+        // 3. Clearing list segment state resets `has_castable_ops` to false and drops retained refs.
+        clear_segment_state(list_key);
+        assert!(!LISTS.has_castable_ops(list_key));
+        drop(LISTS.remove(list_key));
+    }
+
+    super::super::super::vram::forget_castable_primary(cast_raw);
+    super::super::super::barrier_groups::forget(res_raw);
+    super::super::super::barrier_groups::forget(cast_raw);
+    super::super::super::real::unregister_test_ext_vtable(vt_addr);
+    assert_eq!(res_obj.refs.load(Ordering::SeqCst), 1);
+    assert_eq!(cast_obj.refs.load(Ordering::SeqCst), 1);
+}

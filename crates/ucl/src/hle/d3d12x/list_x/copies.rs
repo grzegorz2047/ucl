@@ -411,40 +411,7 @@ pub(super) fn set_scoped_uma_window_for_test(
     ScopedUmaWindowGuard(prev)
 }
 
-/// Fast userspace readability check for `#146` barrier structs/arrays (mirrors
-/// `barrier_groups::fast_readable`): active stack frames between the current stack pointer and
-/// the thread's stack base are guaranteed committed and readable on Windows, avoiding per-call
-/// `K32QueryWorkingSetEx` syscalls. Non-stack pointers fall back to `crate::gpu::shader::readable`.
-#[inline]
-fn fast_readable(p: usize, len: usize) -> bool {
-    if p == 0 || len == 0 {
-        return false;
-    }
-    let Some(end) = p.checked_add(len) else {
-        return false;
-    };
-    let sp = (&end as *const usize) as usize;
-    let (mut lo, mut hi) = (0usize, 0usize);
-    unsafe {
-        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
-    }
-    if p >= sp && end <= hi {
-        return true;
-    }
-    crate::gpu::shader::readable(p, len)
-}
-
-#[inline]
-fn fast_readable_slice<T>(p: *const T, count: usize) -> bool {
-    let addr = p as usize;
-    if addr == 0 || (addr & (std::mem::align_of::<T>() - 1)) != 0 {
-        return false;
-    }
-    let Some(bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
-        return false;
-    };
-    fast_readable(addr, bytes)
-}
+use super::super::barrier_groups::fast_readable_slice;
 
 /// Lock-free verified-once cache of real process-lifetime UMA window raw pointers (from
 /// `real::uma_window_buffer_gpu`, never freed/reused for the lifetime of the process) already
@@ -682,7 +649,7 @@ impl ScopedUavTargets {
 /// `ALLOW_UNORDERED_ACCESS` (or has an active `depth_uav` twin). Returns `None` to fall back
 /// conservatively to global `UAV(NULL)`.
 unsafe fn resolve_scoped_uav_targets(res: usize) -> Option<ScopedUavTargets> {
-    let canon = super::super::vram::castable_primary_raw_or_self(res);
+    let canon = super::super::barrier_groups::cached_castable_barrier_info(res).canonical_or(res);
     if !super::super::vram::texture_is_known_unaliased(canon) {
         return None;
     }
@@ -1321,7 +1288,8 @@ unsafe fn resource_barrier_x_inner(
         } else {
             enhanced_slot146_global.map(|gb| (gb, super::super::barrier_stats::UavNullOrigin::Slot146))
         };
-    let any_castable = super::super::vram::any_castable_alias();
+    let any_castable_primary = super::super::vram::any_castable_primary();
+    let any_castable = any_castable_primary && super::super::vram::any_castable_alias();
     let mut list_ty_cached: Option<D3D12_COMMAND_LIST_TYPE> = None;
     let mut castable: Option<(
         HashMap<usize, u32>,
@@ -1329,6 +1297,7 @@ unsafe fn resource_barrier_x_inner(
         Vec<super::super::vram::CastableListTransition>,
         usize,
     )> = None;
+    let mut took_castable_from_lists = false;
     let mut castable_batch_conflicts: Option<CastableBatchConflictTracker> = None;
     for k in 0..n as usize {
         let mut b = barriers.add(k).read_unaligned();
@@ -1361,8 +1330,10 @@ unsafe fn resource_barrier_x_inner(
             if any_castable {
                 let r_before = (b[2] as u64 | (b[3] as u64) << 32) as usize;
                 let r_after = (b[4] as u64 | (b[5] as u64) << 32) as usize;
-                let p_before = super::super::vram::castable_primary_raw_or_self(r_before);
-                let p_after = super::super::vram::castable_primary_raw_or_self(r_after);
+                let p_before = super::super::barrier_groups::cached_castable_barrier_info(r_before)
+                    .canonical_or(r_before);
+                let p_after = super::super::barrier_groups::cached_castable_barrier_info(r_after)
+                    .canonical_or(r_after);
                 if p_before != 0 && p_before == p_after && (r_before != p_before || r_after != p_after) {
                     // Alias and primary are the exact same single PC resource now: drop the
                     // redundant ALIASING barrier and force a full non-elidable UAV/memory flush.
@@ -1378,7 +1349,8 @@ unsafe fn resource_barrier_x_inner(
                 let resource = (words[0] as u64 | (words[1] as u64) << 32) as usize;
                 if resource != 0 {
                     let resolved = if any_castable {
-                        super::super::vram::castable_primary_raw_or_self(resource)
+                        super::super::barrier_groups::cached_castable_barrier_info(resource)
+                            .canonical_or(resource)
                     } else {
                         resource
                     };
@@ -1415,7 +1387,7 @@ unsafe fn resource_barrier_x_inner(
                 }
                 if !is_buffer(r) {
                     let resolved = if any_castable {
-                        super::super::vram::castable_primary_raw_or_self(r)
+                        super::super::barrier_groups::cached_castable_barrier_info(r).canonical_or(r)
                     } else {
                         r
                     };
@@ -1492,7 +1464,12 @@ unsafe fn resource_barrier_x_inner(
                 b[5] &= !BUFFER_ONLY_STATES;
                 b[6] &= !BUFFER_ONLY_STATES;
             }
-            let castable_target = if any_castable {
+            let c_info = if any_castable_primary {
+                super::super::barrier_groups::cached_castable_barrier_info(orig_res)
+            } else {
+                super::super::vram::CastableBarrierInfo::default()
+            };
+            let castable_target = if any_castable && c_info.needs_barrier_target {
                 super::super::vram::castable_barrier_target(orig_res)
             } else {
                 None
@@ -1500,17 +1477,28 @@ unsafe fn resource_barrier_x_inner(
             if let Some(target) = castable_target {
                 let (castable_state, castable_pending_splits, castable_transitions, _) =
                     castable.get_or_insert_with(|| {
-                        let (st, ps, tr, tracked_ty) = LISTS.with(this as usize, |entry| {
-                            (
-                                std::mem::take(&mut entry.castable_state),
-                                std::mem::take(&mut entry.castable_pending_splits),
-                                std::mem::take(&mut entry.castable_transitions),
-                                entry.list_type,
-                            )
-                        });
-                        list_ty_cached = Some(tracked_ty.unwrap_or_else(|| list_type(this)));
-                        let start = tr.len();
-                        (st, ps, tr, start)
+                        if LISTS.has_castable_ops(this as usize) {
+                            took_castable_from_lists = true;
+                            let (st, ps, tr, tracked_ty) = LISTS.with(this as usize, |entry| {
+                                (
+                                    std::mem::take(&mut entry.castable_state),
+                                    std::mem::take(&mut entry.castable_pending_splits),
+                                    std::mem::take(&mut entry.castable_transitions),
+                                    entry.list_type,
+                                )
+                            });
+                            if list_ty_cached.is_none() {
+                                list_ty_cached = Some(tracked_ty.unwrap_or_else(|| list_type(this)));
+                            }
+                            let start = tr.len();
+                            (st, ps, tr, start)
+                        } else {
+                            if list_ty_cached.is_none() {
+                                list_ty_cached =
+                                    Some(tracked_list_type(this).unwrap_or_else(|| list_type(this)));
+                            }
+                            (HashMap::new(), HashMap::new(), Vec::new(), 0)
+                        }
                     });
                 let direct = list_ty_cached.unwrap() == D3D12_COMMAND_LIST_TYPE_DIRECT;
                 match super::super::vram::reconcile_castable_transition_expanded_with_target(
@@ -1530,7 +1518,7 @@ unsafe fn resource_barrier_x_inner(
                         }
                         if (b[5] | b[6]) & UNORDERED_ACCESS != 0 {
                             if scoped && !is_buffer(orig_res) {
-                                let canon = super::super::vram::castable_primary_raw_or_self(orig_res);
+                                let canon = c_info.canonical_or(orig_res);
                                 if super::super::vram::texture_is_known_unaliased(canon) {
                                     scoped_uav_trans_elided = true;
                                 } else {
@@ -1544,7 +1532,9 @@ unsafe fn resource_barrier_x_inner(
                                 }
                             }
                         }
-                        super::super::vram::note_castable_primary_subresource_state(orig_res, b[4], b[1], b[6]);
+                        if c_info.needs_state_note {
+                            super::super::vram::note_castable_primary_subresource_state(orig_res, b[4], b[1], b[6]);
+                        }
                         super::super::barrier_groups::note_legacy_transition(orig_res, b[4], b[1], b[6]);
                     }
                     super::super::vram::CastableBarrierExpandedAction::Skip { need_uav_flush } => {
@@ -1594,7 +1584,7 @@ unsafe fn resource_barrier_x_inner(
                                 }
                             }
                         }
-                        let p = super::super::vram::castable_primary_raw_or_self(orig_res);
+                        let p = c_info.canonical_or(orig_res);
                         if castable_batch_conflicts
                             .get_or_insert_with(CastableBatchConflictTracker::default)
                             .record(p, b[4], b[6])
@@ -1701,7 +1691,7 @@ unsafe fn resource_barrier_x_inner(
                 // UAV writes before (or after) the transition: the same holds for the window buffers
                 if (b[5] | b[6]) & UNORDERED_ACCESS != 0 {
                     if scoped && !is_buffer(orig_res) {
-                        let canon = super::super::vram::castable_primary_raw_or_self(orig_res);
+                        let canon = c_info.canonical_or(orig_res);
                         if super::super::vram::texture_is_known_unaliased(canon) {
                             scoped_uav_trans_elided = true;
                         } else {
@@ -1740,7 +1730,9 @@ unsafe fn resource_barrier_x_inner(
                         }
                     }
                 }
-                super::super::vram::note_castable_primary_subresource_state(orig_res, b[4], b[1], b[6]);
+                if c_info.needs_state_note {
+                    super::super::vram::note_castable_primary_subresource_state(orig_res, b[4], b[1], b[6]);
+                }
                 super::super::barrier_groups::note_legacy_transition(orig_res, b[4], b[1], b[6]);
             }
         }
@@ -1876,56 +1868,78 @@ unsafe fn resource_barrier_x_inner(
         scoped_bufs.clear();
     }
     let mut depth_in_step: Option<Vec<u64>> = None;
-    if castable.is_some() || need_depth_plan {
-        let new_primaries: Vec<ID3D12Resource> = match &castable {
-            Some((_, _, tr, start)) if tr.len() > *start => {
-                tr[*start..].iter().map(|t| t.primary_res.clone()).collect()
-            }
-            _ => Vec::new(),
-        };
-        let (unused_castable, redundant, tracked_ty) = if need_depth_plan {
-            let (redundant, tracked_ty) = LISTS.with(this as usize, |entry| {
-                let mut redundant = Vec::new();
+    let castable_dirty = match &castable {
+        Some((st, ps, tr, _)) => {
+            took_castable_from_lists || !st.is_empty() || !ps.is_empty() || !tr.is_empty()
+        }
+        None => false,
+    };
+    if castable_dirty || need_depth_plan {
+        type CastableSnapshot = (
+            HashMap<usize, u32>,
+            HashMap<usize, super::super::vram::CastableSplitState>,
+            Vec<super::super::vram::CastableListTransition>,
+            usize,
+        );
+        fn restore_into_list(
+            entry: &mut ListState,
+            save_castable: bool,
+            castable: &mut Option<CastableSnapshot>,
+            new_primaries: &mut Vec<ID3D12Resource>,
+            redundant: &mut Vec<ID3D12Resource>,
+        ) {
+            if save_castable {
                 if let Some((st, ps, tr, _)) = castable.take() {
                     entry.castable_state = st;
                     entry.castable_pending_splits = ps;
                     entry.castable_transitions = tr;
                 }
-                for r in new_primaries {
-                    if let Some(dup) = entry.retain_depth_uav(r) {
-                        redundant.push(dup);
-                    }
-                }
-                depth_in_step = Some(std::mem::take(&mut entry.depth_in_step));
-                (redundant, entry.list_type)
-            });
-            (castable.take(), redundant, tracked_ty)
-        } else {
-            let mut new_primaries = new_primaries;
-            let mut redundant = Vec::new();
-            let hit = LISTS.with_if_present(this as usize, |s| {
-                if let Some((st, ps, tr, _)) = castable.take() {
-                    s.castable_state = st;
-                    s.castable_pending_splits = ps;
-                    s.castable_transitions = tr;
-                }
-                for r in std::mem::take(&mut new_primaries) {
-                    if let Some(dup) = s.retain_depth_uav(r) {
-                        redundant.push(dup);
-                    }
-                }
-            });
-            if hit.is_none() {
-                redundant = new_primaries;
             }
-            (castable.take(), redundant, None)
+            for r in std::mem::take(new_primaries) {
+                if let Some(dup) = entry.retain_depth_uav(r) {
+                    redundant.push(dup);
+                }
+            }
+        }
+        let mut new_primaries: Vec<ID3D12Resource> = match &castable {
+            Some((_, _, tr, start)) if tr.len() > *start => {
+                tr[*start..].iter().map(|t| t.primary_res.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut redundant = Vec::new();
+        let tracked_ty = if need_depth_plan {
+            LISTS.with(this as usize, |entry| {
+                restore_into_list(entry, castable_dirty, &mut castable, &mut new_primaries, &mut redundant);
+                depth_in_step = Some(std::mem::take(&mut entry.depth_in_step));
+                entry.list_type
+            })
+        } else {
+            if took_castable_from_lists {
+                if LISTS
+                    .with_if_present(this as usize, |s| {
+                        restore_into_list(s, true, &mut castable, &mut new_primaries, &mut redundant);
+                    })
+                    .is_none()
+                {
+                    redundant = std::mem::take(&mut new_primaries);
+                }
+            } else {
+                LISTS.with(this as usize, |s| {
+                    restore_into_list(s, true, &mut castable, &mut new_primaries, &mut redundant);
+                });
+            }
+            None
         };
         // Drop any unused/redundant COM references strictly outside `LISTS`.
-        drop(unused_castable);
+        drop(castable.take());
+        drop(new_primaries);
         drop(redundant);
         if need_depth_plan && list_ty_cached.is_none() {
             list_ty_cached = Some(tracked_ty.unwrap_or_else(|| list_type(this)));
         }
+    } else {
+        drop(castable.take());
     }
     // depth buffers whose depth plane can have a twin: in PARK where the title has them in
     // UNORDERED_ACCESS, the twin copied around the transitions (`depth_uav`)
@@ -1974,7 +1988,9 @@ unsafe fn resource_barrier_x_inner(
     // (a superseded target the title moves is used again: `placements`)
     for b in out.iter().filter(|b| b[0] == 0) {
         let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
-        super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(r));
+        super::super::placements::note_use(
+            super::super::barrier_groups::cached_castable_barrier_info(r).canonical_or(r),
+        );
     }
     capture.amend(|op| {
         if let super::super::capture::Op::Barrier { sent, plane_copies: copies, .. } = op {
@@ -2438,9 +2454,24 @@ const BUFFER_ONLY_STATES: u32 = 0x1 | 0x2;
 const UNORDERED_ACCESS: u32 = 0x8;
 
 /// Whether `res` is a buffer (null / unknown: taken as one – its states are left alone).
+/// Hits `barrier_groups::BARRIER_TLS_CACHE` + `DESC_CACHE` for adopted resources so repeat
+/// barriers avoid COM `ID3D12Resource::GetDesc()`.
 unsafe fn is_buffer(res: usize) -> bool {
-    let r = res as *mut c_void;
-    ID3D12Resource::from_raw_borrowed(&r).is_none_or(|x| x.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    if res == 0 {
+        return true;
+    }
+    super::super::barrier_groups::resolve_is_buffer(
+        res,
+        || real::is_adopted_known_readable(res as *mut c_void),
+        || {
+            if !crate::gpu::shader::readable(res, 8) {
+                return None;
+            }
+            let r = res as *mut c_void;
+            Some(ID3D12Resource::from_raw_borrowed(&r)?.GetDesc())
+        },
+    )
+    .unwrap_or(true)
 }
 
 /// DMA list #9 Close: as on the PC; a failure is logged (the title stops on it)
@@ -2860,7 +2891,9 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this:
             D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
         };
         note_texture_write(this as usize, r, sub);
-        super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(r));
+        super::super::placements::note_use(
+            super::super::barrier_groups::cached_castable_barrier_info(r).canonical_or(r),
+        );
         if super::super::memory_report::tile_telemetry_enabled() {
             super::super::vram::note_touch(r, super::super::vram::TOUCH_COPY | super::super::vram::TOUCH_WRITE);
             if d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
@@ -2875,7 +2908,9 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this:
         }
         if let Some(s) = src.as_ref() {
             let sr: usize = transmute_copy(&s.pResource);
-            super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(sr));
+            super::super::placements::note_use(
+                super::super::barrier_groups::cached_castable_barrier_info(sr).canonical_or(sr),
+            );
             if super::super::memory_report::tile_telemetry_enabled() {
                 super::super::vram::note_touch(sr, super::super::vram::TOUCH_COPY);
             }
@@ -3144,7 +3179,7 @@ unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usi
             return refused();
         }
     };
-    let res = super::super::vram::castable_primary_raw_or_self(res);
+    let res = super::super::barrier_groups::cached_castable_barrier_info(res).canonical_or(res);
     let res = match uav_clear_target(this as usize, res, gpu_slot, raw_values, is_float) {
         UavClearTarget::Resource(r) => r,
         UavClearTarget::SkipZeroUnbacked => return,
@@ -3257,8 +3292,12 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut 
     }
     super::super::present::note_use(dst, super::super::present::USE_COPY);
     note_texture_write(this as usize, dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
-    super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(dst));
-    super::super::placements::note_use(super::super::vram::castable_primary_raw_or_self(src));
+    super::super::placements::note_use(
+        super::super::barrier_groups::cached_castable_barrier_info(dst).canonical_or(dst),
+    );
+    super::super::placements::note_use(
+        super::super::barrier_groups::cached_castable_barrier_info(src).canonical_or(src),
+    );
     if super::super::memory_report::tile_telemetry_enabled() {
         super::super::vram::note_touch(dst, super::super::vram::TOUCH_COPY | super::super::vram::TOUCH_WRITE);
         super::super::vram::note_touch(src, super::super::vram::TOUCH_COPY);

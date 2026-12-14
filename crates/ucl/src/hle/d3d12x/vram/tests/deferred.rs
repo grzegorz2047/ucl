@@ -428,8 +428,8 @@ fn deferred_lazy_tracking_tracks_unmaterialized_deferred_only_when_evict_off() {
 
     let deferred_res = 0xD000_1000usize;
     let regular_placed = 0xD000_2000usize;
-    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(deferred_res);
-    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(regular_placed);
+    PLACED_TEXTURES.insert(deferred_res, ());
+    PLACED_TEXTURES.insert(regular_placed, ());
     DEFERRED.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(
         deferred_res,
         DeferredEntry {
@@ -488,7 +488,7 @@ fn deferred_lazy_tracking_tracks_unmaterialized_deferred_only_when_evict_off() {
     // Clean up synthetic test entries.
     forget_srv_heap(777);
     assert!(forget_deferred(deferred_res).is_none());
-    PLACED_TEXTURES.lock().unwrap().as_mut().map(|s| s.remove(&regular_placed));
+    PLACED_TEXTURES.remove(regular_placed);
     assert!(!is_deferred(deferred_res));
 }
 
@@ -508,7 +508,7 @@ fn deferred_barrier_reasons_and_untracked_descriptor_copies() {
     assert_eq!(MaterializeWhy::NAMES.len(), MaterializeWhy::GpuWrite as usize + 1);
 
     let deferred_res = 0xD000_3000usize;
-    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(deferred_res);
+    PLACED_TEXTURES.insert(deferred_res, ());
     DEFERRED.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(
         deferred_res,
         DeferredEntry {
@@ -740,9 +740,7 @@ fn materialized_shared_deferred_copies_skips_slot_whose_words_changed() {
         fn drop(&mut self) {
             forget_srv_heap(self.heap_gen);
             let _ = forget_deferred(self.placeholder);
-            if let Some(placed) = PLACED_TEXTURES.lock().unwrap().as_mut() {
-                placed.remove(&self.placeholder);
-            }
+            PLACED_TEXTURES.remove(self.placeholder);
             DEFERRED_LAZY_FOR_TEST.store(self.prev_deferred, Ordering::SeqCst);
             SRV_TRACKING_FOR_TEST.store(self.prev_evict, Ordering::SeqCst);
         }
@@ -750,7 +748,7 @@ fn materialized_shared_deferred_copies_skips_slot_whose_words_changed() {
     let _cleanup = Cleanup { prev_deferred, prev_evict, placeholder, heap_gen: 779 };
 
     let real_raw = (&mut real_obj as *mut FakeResource).cast::<c_void>();
-    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(placeholder);
+    PLACED_TEXTURES.insert(placeholder, ());
     DEFERRED.lock().unwrap().get_or_insert_with(HashMap::new).insert(
         placeholder,
         DeferredEntry {

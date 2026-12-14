@@ -119,6 +119,18 @@ impl<V> Sharded<V> {
         self.shard(key).as_ref()?.get(&key).map(f)
     }
 
+    /// Read `key`'s presence/value while holding only its shard lock (`None` passed on miss).
+    pub fn read_opt<R>(&self, key: usize, f: impl FnOnce(Option<&V>) -> R) -> R {
+        let guard = self.shard(key);
+        f(guard.as_ref().and_then(|m| m.get(&key)))
+    }
+
+    /// Non-blocking read of `key` (`None` on shard contention, `Some(None)` if absent).
+    pub fn try_read<R>(&self, key: usize, f: impl FnOnce(&V) -> R) -> Option<Option<R>> {
+        let guard = self.0[part(key, SHARDS)].0.try_lock().ok()?;
+        Some(guard.as_ref().and_then(|m| m.get(&key).map(f)))
+    }
+
     /// Mutate `key`'s value in place if present; removes `key` when `f` returns `true`.
     pub fn modify_if_present(&self, key: usize, f: impl FnOnce(&mut V) -> bool) -> bool {
         let mut guard = self.shard(key);
@@ -132,6 +144,18 @@ impl<V> Sharded<V> {
             map.remove(&key);
         }
         true
+    }
+
+    /// Mutate `key`'s value in place if present and return `R`; removes `key` when `f` returns `(_, true)`.
+    pub fn update_if_present<R>(&self, key: usize, f: impl FnOnce(&mut V) -> (R, bool)) -> Option<R> {
+        let mut guard = self.shard(key);
+        let map = guard.as_mut()?;
+        let val = map.get_mut(&key)?;
+        let (out, remove) = f(val);
+        if remove {
+            map.remove(&key);
+        }
+        Some(out)
     }
 
     /// `f` with the value of `key` (made when there is none), with its part's lock held: `f` looks

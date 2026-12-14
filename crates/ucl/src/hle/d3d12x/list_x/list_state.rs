@@ -617,6 +617,9 @@ pub(super) struct ListEntry {
     pub(super) live: AtomicBool,
     /// Cached `list_type` (`-1` = None, otherwise `D3D12_COMMAND_LIST_TYPE(v)`) for lock-free reads.
     pub(super) list_type: std::sync::atomic::AtomicI32,
+    /// True while `state` holds non-empty `castable_*` tracking so non-castable lists skip
+    /// `LISTS` take/restore/close/submit locks.
+    pub(super) has_castable_ops: AtomicBool,
     pub(super) state: Mutex<ListState>,
 }
 
@@ -627,13 +630,27 @@ impl Default for ListEntry {
 }
 
 impl ListEntry {
+    fn has_castable(state: &ListState) -> bool {
+        !state.castable_state.is_empty()
+            || !state.castable_pending_splits.is_empty()
+            || !state.castable_transitions.is_empty()
+    }
+
     fn from_state(state: ListState) -> Self {
         let ty = state.list_type.map_or(-1, |t| t.0);
+        let castable = Self::has_castable(&state);
         Self {
             live: AtomicBool::new(true),
             list_type: std::sync::atomic::AtomicI32::new(ty),
+            has_castable_ops: AtomicBool::new(castable),
             state: Mutex::new(state),
         }
+    }
+
+    #[inline]
+    fn sync_flags(&self, state: &ListState) {
+        self.list_type.store(state.list_type.map_or(-1, |t| t.0), Ordering::Release);
+        self.has_castable_ops.store(Self::has_castable(state), Ordering::Release);
     }
 }
 
@@ -758,7 +775,7 @@ impl ListStateRegistry {
                 continue;
             }
             let out = f(&mut state);
-            entry.list_type.store(state.list_type.map_or(-1, |t| t.0), Ordering::Release);
+            entry.sync_flags(&state);
             return out;
         }
     }
@@ -773,7 +790,7 @@ impl ListStateRegistry {
                 continue;
             }
             let out = f(&mut state);
-            entry.list_type.store(state.list_type.map_or(-1, |t| t.0), Ordering::Release);
+            entry.sync_flags(&state);
             return Some(out);
         }
     }
@@ -782,6 +799,12 @@ impl ListStateRegistry {
         let entry = self.entry_if_present(key)?;
         let ty = entry.list_type.load(Ordering::Acquire);
         (ty >= 0).then_some(D3D12_COMMAND_LIST_TYPE(ty))
+    }
+
+    #[inline]
+    pub(super) fn has_castable_ops(&self, key: usize) -> bool {
+        self.entry_if_present(key)
+            .is_some_and(|entry| entry.has_castable_ops.load(Ordering::Acquire))
     }
 
     pub(super) fn contains(&self, key: usize) -> bool {
@@ -846,7 +869,7 @@ impl ListStateRegistry {
                 let mut state = entry.state.lock().unwrap();
                 if entry.live.load(Ordering::Acquire) {
                     f(&mut state);
-                    entry.list_type.store(state.list_type.map_or(-1, |t| t.0), Ordering::Release);
+                    entry.sync_flags(&state);
                 }
             }
         }

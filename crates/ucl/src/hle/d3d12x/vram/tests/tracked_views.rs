@@ -446,7 +446,8 @@ fn tracked_srv_reconciliation_does_not_remove_a_newer_generation() {
 fn tracked_srv_global_cleanup_hooks_are_gated_and_exact() {
     let _guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     SRV_TRACKING_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
-    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).extend([10, 20]);
+    PLACED_TEXTURES.insert(10, ());
+    PLACED_TEXTURES.insert(20, ());
     let (heap_40, heap_41) = (srv_slot(40, 0), srv_slot(41, 0));
     let mut tracked = TrackedSrvs::default();
     tracked.write(heap_40, Some(tracked_entry(10, 100)));
@@ -455,7 +456,7 @@ fn tracked_srv_global_cleanup_hooks_are_gated_and_exact() {
     forget_srv_heap(40);
     forget(20);
     assert!(TRACKED_SRVS.lock().unwrap().as_ref().is_some_and(|tracked| tracked.by_slot.is_empty()));
-    PLACED_TEXTURES.lock().unwrap().as_mut().unwrap().remove(&10);
+    PLACED_TEXTURES.remove(10);
     TRACKED_SRVS.lock().unwrap().take();
     SRV_TRACKING_FOR_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
 }

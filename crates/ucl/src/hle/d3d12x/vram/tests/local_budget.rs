@@ -977,12 +977,8 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
             g.insert(dev_key, Some(p));
         }
 
-        {
-            let mut pt = PLACED_TEXTURES.lock().unwrap();
-            let set = pt.get_or_insert_with(Default::default);
-            set.insert(raw_a);
-            set.insert(raw_b);
-        }
+        PLACED_TEXTURES.insert(raw_a, ());
+        PLACED_TEXTURES.insert(raw_b, ());
 
         // Register A then overlapping different-range B so A is shadowed & marked `unmapped = true`.
         title_textures::register(dev.as_raw(), res_a.as_raw(), va_a, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
@@ -1078,7 +1074,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                 },
             );
         }
-        PLACED_TEXTURES.lock().unwrap().as_mut().unwrap().insert(raw_b2);
+        PLACED_TEXTURES.insert(raw_b2, ());
         title_textures::register(dev.as_raw(), res_b2.as_raw(), va_a + PAGE, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
             .expect("register B2");
         {
@@ -1149,12 +1145,8 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                 );
             }
         }
-        {
-            let mut pt = PLACED_TEXTURES.lock().unwrap();
-            let set = pt.get_or_insert_with(Default::default);
-            set.insert(raw_e);
-            set.insert(raw_f);
-        }
+        PLACED_TEXTURES.insert(raw_e, ());
+        PLACED_TEXTURES.insert(raw_f, ());
         title_textures::register(dev.as_raw(), res_e.as_raw(), va_e, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
             .expect("register E");
         title_textures::register(dev.as_raw(), res_f.as_raw(), va_e + PAGE, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
@@ -1217,12 +1209,8 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                 );
             }
         }
-        {
-            let mut pt = PLACED_TEXTURES.lock().unwrap();
-            let set = pt.get_or_insert_with(Default::default);
-            set.insert(raw_c);
-            set.insert(raw_d);
-        }
+        PLACED_TEXTURES.insert(raw_c, ());
+        PLACED_TEXTURES.insert(raw_d, ());
         title_textures::register(dev.as_raw(), res_c.as_raw(), va_c, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
             .expect("register C");
         title_textures::register(dev.as_raw(), res_d.as_raw(), va_c + PAGE, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
@@ -1427,12 +1415,8 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                 );
             }
         }
-        {
-            let mut pt = PLACED_TEXTURES.lock().unwrap();
-            let set = pt.get_or_insert_with(Default::default);
-            set.insert(raw_q1);
-            set.insert(raw_q2);
-        }
+        PLACED_TEXTURES.insert(raw_q1, ());
+        PLACED_TEXTURES.insert(raw_q2, ());
         title_textures::register(dev.as_raw(), res_q1.as_raw(), va_q, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
             .expect("register Q1");
         title_textures::register(dev.as_raw(), res_q2.as_raw(), va_q + PAGE, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
@@ -1491,12 +1475,8 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                 );
             }
         }
-        {
-            let mut pt = PLACED_TEXTURES.lock().unwrap();
-            let set = pt.get_or_insert_with(Default::default);
-            set.insert(raw_o1);
-            set.insert(raw_o2);
-        }
+        PLACED_TEXTURES.insert(raw_o1, ());
+        PLACED_TEXTURES.insert(raw_o2, ());
         title_textures::register(dev.as_raw(), res_o1.as_raw(), va_o, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
             .expect("register O1");
         title_textures::register(dev.as_raw(), res_o2.as_raw(), va_o + PAGE, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
@@ -1565,13 +1545,9 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                 );
             }
         }
-        {
-            let mut pt = PLACED_TEXTURES.lock().unwrap();
-            let set = pt.get_or_insert_with(Default::default);
-            set.insert(raw_p1);
-            set.insert(raw_p2);
-            set.insert(raw_p3);
-        }
+        PLACED_TEXTURES.insert(raw_p1, ());
+        PLACED_TEXTURES.insert(raw_p2, ());
+        PLACED_TEXTURES.insert(raw_p3, ());
         title_textures::register(dev.as_raw(), res_p1.as_raw(), va_p, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
             .expect("register P1");
         title_textures::register(dev.as_raw(), res_p2.as_raw(), va_p + PAGE, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
@@ -1662,13 +1638,9 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                 );
             }
         }
-        {
-            let mut pt = PLACED_TEXTURES.lock().unwrap();
-            let set = pt.get_or_insert_with(Default::default);
-            set.insert(raw_r);
-            set.insert(raw_r_over);
-            set.insert(raw_z);
-        }
+        PLACED_TEXTURES.insert(raw_r, ());
+        PLACED_TEXTURES.insert(raw_r_over, ());
+        PLACED_TEXTURES.insert(raw_z, ());
         title_textures::register(dev.as_raw(), res_r.as_raw(), va_rz, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
             .expect("register R");
         title_textures::register(dev.as_raw(), res_r_over.as_raw(), va_rz + PAGE, &desc_bytes, D3D12_RESOURCE_STATE_COMMON)
@@ -1823,12 +1795,8 @@ fn pending_remaps_recover_via_worker_timer_without_new_refusal() {
             }
             g.insert(dev_key, Some(p));
         }
-        {
-            let mut pt = PLACED_TEXTURES.lock().unwrap();
-            let set = pt.get_or_insert_with(Default::default);
-            set.insert(raw_srv_a);
-            set.insert(raw_srv_b);
-        }
+        PLACED_TEXTURES.insert(raw_srv_a, ());
+        PLACED_TEXTURES.insert(raw_srv_b, ());
 
         let _ = placements::placed(raw_rt_a, va_rt, (va_rt, va_rt + span), Backing::Pages(dev_key), Kind::Target, &rt_desc);
         let _ = placements::placed(raw_rt_b, va_rt + PAGE, (va_rt + PAGE, va_rt + 2 * PAGE), Backing::Pages(dev_key), Kind::Target, &rt_desc);

@@ -587,7 +587,7 @@ pub(in crate::hle::d3d12x) unsafe fn drain_recycled() {
 }
 
 pub(in crate::hle::d3d12x) fn forget_for_recycle(resource: usize, held: bool) -> Option<RecycleInfo> {
-    let placed = PLACED_TEXTURES.lock().unwrap().as_mut().is_some_and(|textures| textures.remove(&resource));
+    let placed = PLACED_TEXTURES.remove(resource).is_some();
     if !placed {
         return None;
     }

@@ -390,18 +390,12 @@ fn texture_is_known_unaliased_fails_closed_outside_pages_and_on_sharing_or_overl
 
     // 2. Resource in PLACED_TEXTURES only (absent from PAGES) MUST fail closed (`false`).
     let placed_only = 0x7E57_A100_0003usize;
-    PLACED_TEXTURES
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashSet::new)
-        .insert(placed_only);
+    PLACED_TEXTURES.insert(placed_only, ());
     assert!(
         !texture_is_known_unaliased(placed_only),
         "PLACED_TEXTURES entry absent from PAGES must fail closed"
     );
-    if let Some(s) = PLACED_TEXTURES.lock().unwrap().as_mut() {
-        s.remove(&placed_only);
-    }
+    PLACED_TEXTURES.remove(placed_only);
 
     // 3. Resource positively tracked in PAGES with exclusive `users == 1` page and zero overlapping
     //    console buffers returns `true`.

@@ -182,13 +182,20 @@ pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk_gated<'a>(
         return ResubmitWaitOutcome::Removed;
     }
     let per_list_castable: Vec<Vec<super::super::vram::CastableListTransition>> =
-        if super::super::vram::any_castable_alias() && !lists.is_empty() {
+        if super::super::vram::any_castable_alias()
+            && !lists.is_empty()
+            && lists.iter().any(|&l| LISTS.has_castable_ops(l as usize))
+        {
             let v: Vec<Vec<_>> = lists
                 .iter()
                 .map(|&l| {
-                    LISTS
-                        .with_if_present(l as usize, |s| s.castable_transitions.clone())
-                        .unwrap_or_default()
+                    if LISTS.has_castable_ops(l as usize) {
+                        LISTS
+                            .with_if_present(l as usize, |s| s.castable_transitions.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
                 })
                 .collect();
             if v.iter().any(|x| !x.is_empty()) { v } else { Vec::new() }
