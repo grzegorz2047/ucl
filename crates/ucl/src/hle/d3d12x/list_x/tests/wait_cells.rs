@@ -341,8 +341,8 @@ fn only_proven_gpu_resolution_or_a_satisfied_cpu_wait_allows_submission() {
 }
 
 /// `wait_all_on` says whether it waited on the CPU: not for waits that held already, yes for
-/// one it had to wait for there (no queue: no GPU wait); the split's sparse update follows it
-/// only with `UCL_SPLIT_SPARSE=cpu`.
+/// one it had to wait for there (no queue: no GPU wait); the split's sparse update defaults to
+/// CPU-only (`UCL_SPLIT_SPARSE=cpu`, with lock-free pending check) and stays overridable via `=all`.
 #[test]
 fn a_split_brings_the_sparse_windows_up_to_date_after_a_cpu_wait() {
     let cell = Arc::new(AtomicU64::new(7));
@@ -366,7 +366,16 @@ fn a_split_brings_the_sparse_windows_up_to_date_after_a_cpu_wait() {
     }
     assert!(sparse_again_after_split(true, true));
     assert!(!sparse_again_after_split(false, true));
-    assert!(sparse_again_after_split(false, false) && sparse_again_after_split(true, false), "as before without the switch");
+    assert!(sparse_again_after_split(false, false) && sparse_again_after_split(true, false), "as before with UCL_SPLIT_SPARSE=all");
+    assert!(!should_remap_sparse_after_split(false, true, false));
+    assert!(should_remap_sparse_after_split(false, true, true));
+    assert!(should_remap_sparse_after_split(true, true, false));
+    assert!(split_sparse_after_cpu_waits_only_for(None));
+    assert!(split_sparse_after_cpu_waits_only_for(Some("")));
+    assert!(split_sparse_after_cpu_waits_only_for(Some("cpu")));
+    assert!(!split_sparse_after_cpu_waits_only_for(Some("all")));
+    assert!(!split_sparse_after_cpu_waits_only_for(Some("ALL")));
+    assert!(!split_sparse_after_cpu_waits_only_for(Some("0")));
 }
 
 #[test]

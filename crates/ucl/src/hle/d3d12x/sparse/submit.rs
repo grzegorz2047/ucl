@@ -370,8 +370,10 @@ impl State {
         for &(a, n) in &zero_runs {
             s.clear_sent_range(a, n);
         }
-        let mut dirty_runs = std::mem::take(&mut s.scratch_runs);
-        dirty_runs.clear();
+        let mut captured = std::mem::take(&mut s.upload_scratch.scan_captured);
+        captured.clear();
+        captured.runs = std::mem::take(&mut s.scratch_runs);
+        captured.runs.clear();
         // pages an upload before could not send (`retry_pages`, window addresses): scanned again
         // with this submit's; one that lost its video memory meanwhile stays journaled
         let mut deferred = Vec::new();
@@ -574,20 +576,20 @@ impl State {
         s.fill = fill;
         // (`UCL_LOOK_STATS=2`: the gather of the pages apart from their scan)
         let t_gathered = super::super::look_stats::deep().then(std::time::Instant::now);
-        let shares = scan_pages_with_scratch(&pages, &mut dirty_runs, &mut s.upload_scratch.scan_outs);
+        let shares = scan_pages_captured_with_scratch(&pages, &mut captured, &mut s.upload_scratch.scan_cap_outs);
         let t_scan_end = std::time::Instant::now();
-        super::super::look_stats::scan(pages.len(), &dirty_runs);
+        super::super::look_stats::scan(pages.len(), &captured.runs);
         if let Some(t_gathered) = t_gathered {
             super::super::look_stats::scan_split(t_gathered - t_locked, t_scan_end - t_gathered, shares);
         }
         if let Some((written, found)) = own {
-            let (scanned, unchanged) = own_scanned(&found, &pages, &dirty_runs);
+            let (scanned, unchanged) = own_scanned(&found, &pages, &captured.runs);
             super::super::look_stats::own_writes(written, found.len(), scanned, unchanged);
         }
         pages.clear();
         s.upload_scratch.pages = pages;
         PHASES[1].fetch_add((t_scan_end - t_locked).as_micros() as u64, Ordering::Relaxed);
-        PHASES[3].fetch_add((zero_runs.len() + dirty_runs.len()) as u64, Ordering::Relaxed);
+        PHASES[3].fetch_add((zero_runs.len() + captured.runs.len()) as u64, Ordering::Relaxed);
         let t_scanned = t_started.map(|_| t_scan_end);
         // Opt-in diagnostic parity record (`UCL_SPARSE_SEAL_LEGACY=1`, default off in production):
         // the established upload path remains authoritative and retires any sealed parity batch as
@@ -598,7 +600,7 @@ impl State {
         let mut legacy_parity = if seal_legacy_enabled() {
             let legacy_batch = s
                 .coordination
-                .seal_legacy(q as u64, &zero_runs, &retry_pages, &dirty_runs)
+                .seal_legacy(q as u64, &zero_runs, &retry_pages, &captured.runs)
                 .ok()
                 .flatten();
             let state_generation = s.generation;
@@ -616,12 +618,18 @@ impl State {
                 LegacyParityRevalidation::Ready => {}
                 LegacyParityRevalidation::RestartForGeneration => {
                     let _ = legacy_parity.take().unwrap().retry();
+                    captured.shrink_if_oversized();
+                    s.scratch_runs = std::mem::take(&mut captured.runs);
+                    s.upload_scratch.scan_captured = captured;
                     return (SubmitStep::Restart, excess);
                 }
                 LegacyParityRevalidation::RetryCurrentGeneration => {
                     rejournal_zeros(&mut s.to_zero, zero_runs);
-                    s.retry_pages = retry_journal(PreparationOutcome::RetryRequired, deferred, &dirty_runs);
+                    s.retry_pages = retry_journal(PreparationOutcome::RetryRequired, deferred, &captured.runs);
                     let _ = legacy_parity.take().unwrap().retry();
+                    captured.shrink_if_oversized();
+                    s.scratch_runs = std::mem::take(&mut captured.runs);
+                    s.upload_scratch.scan_captured = captured;
                     return (SubmitStep::Restart, excess);
                 }
             }
@@ -641,8 +649,8 @@ impl State {
                 rejournal_zeros(&mut s.to_zero, zero_runs.clone());
             }
         }
-        if outcome == PreparationOutcome::Ready && !dirty_runs.is_empty() {
-            match s.upload_dirty(&dirty_runs) {
+        if outcome == PreparationOutcome::Ready && !captured.runs.is_empty() {
+            match s.upload_dirty_captured(&captured) {
                 UploadStep::Done(done) => outcome = done,
                 UploadStep::Wait(ticket) => {
                     outcome = PreparationOutcome::RetryRequired;
@@ -657,7 +665,7 @@ impl State {
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
             static BYTES: AtomicU64 = AtomicU64::new(0);
-            let bytes: usize = zero_runs.iter().chain(dirty_runs.iter()).map(|r| r.1).sum();
+            let bytes: usize = zero_runs.iter().chain(captured.runs.iter()).map(|r| r.1).sum();
             let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
             let b = BYTES.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
             let us = SUBMIT_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed) + t0.elapsed().as_micros() as u64;
@@ -722,7 +730,7 @@ impl State {
                 );
             }
         }
-        s.retry_pages = retry_journal(outcome, deferred, &dirty_runs);
+        s.retry_pages = retry_journal(outcome, deferred, &captured.runs);
         if let Some(parity) = legacy_parity {
             let _ = parity.obsolete();
         }
@@ -735,10 +743,11 @@ impl State {
             sample.add_time(UPLOAD_US, t_uploaded.duration_since(t_scanned));
         }
         if let Some(tracker) = metric_runs.as_mut() {
-            tracker.record(upload_wait.is_some(), &zero_runs, &dirty_runs);
+            tracker.record(upload_wait.is_some(), &zero_runs, &captured.runs);
         }
-        dirty_runs.clear();
-        s.scratch_runs = dirty_runs;
+        captured.shrink_if_oversized();
+        s.scratch_runs = std::mem::take(&mut captured.runs);
+        s.upload_scratch.scan_captured = captured;
         let step = match upload_wait {
             Some(ticket) => SubmitStep::Wait(ticket),
             None => SubmitStep::Done(outcome),

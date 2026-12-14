@@ -353,6 +353,45 @@ struct CachedWant {
     path: u8,
 }
 
+/// Per-`view_want::Path` graphics root-view cache so alternating between ordinary draws
+/// (`Path::RootView`) and two-pass mesh stages (`Path::MeshStage`) never evicts each other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GfxWantCache {
+    root_view: Option<(u64, u64)>,
+    mesh_stage: Option<(u64, u64)>,
+    other: Option<CachedWant>,
+}
+
+impl GfxWantCache {
+    #[inline]
+    fn matches(&self, vw_gen: (u64, u64), path: super::view_want::Path) -> bool {
+        match path {
+            super::view_want::Path::RootView => self.root_view == Some(vw_gen),
+            super::view_want::Path::MeshStage => self.mesh_stage == Some(vw_gen),
+            other => self.other == Some(CachedWant { vw_gen, path: other as u8 }),
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, vw_gen: (u64, u64), path: super::view_want::Path) {
+        match path {
+            super::view_want::Path::RootView => self.root_view = Some(vw_gen),
+            super::view_want::Path::MeshStage => self.mesh_stage = Some(vw_gen),
+            other => self.other = Some(CachedWant { vw_gen, path: other as u8 }),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_some(&self) -> bool {
+        self.root_view.is_some() || self.mesh_stage.is_some() || self.other.is_some()
+    }
+
+    #[cfg(test)]
+    fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+}
+
 /// Stack-backed collector for root-view GPU addresses gathered under a bind-state lock so
 /// `view_want::want` always runs after releasing the lock.
 enum SmallU64<const N: usize> {
@@ -442,7 +481,7 @@ struct State {
     cached_res_at: usize,
     /// cached `want_root_views` generation/path marks for compute and graphics root descriptors
     cached_want: Option<CachedWant>,
-    cached_want_gfx: Option<CachedWant>,
+    cached_want_gfx: GfxWantCache,
     /// cached active PC root signature pointer and static UMA window VAs (`views[2..6]`) on the
     /// native PC command list, tracked separately for compute and graphics
     pc_root_compute: CachedPcRootState,
@@ -617,7 +656,7 @@ impl State {
     fn invalidate_gfx_caches(&mut self) {
         self.cached_table_gfx = None;
         self.cached_table_ms = None;
-        self.cached_want_gfx = None;
+        self.cached_want_gfx = GfxWantCache::default();
     }
 
     #[inline]
@@ -689,7 +728,7 @@ impl State {
                 t.copy_from_slice(src);
                 if gfx {
                     if is_descriptor && !keep_want {
-                        self.cached_want_gfx = None;
+                        self.cached_want_gfx = GfxWantCache::default();
                     }
                     if self.cached_table_gfx.is_some_and(|c| write_end > c.inline) {
                         self.cached_table_gfx = None;
@@ -1049,19 +1088,21 @@ fn collect_want_views_locked(
     if span.1 == 0 {
         return;
     }
-    let target = CachedWant { vw_gen, path: path as u8 };
-    let already = if gfx { s.cached_want_gfx } else { s.cached_want } == Some(target);
-    if already {
-        return;
-    }
     if gfx {
+        if s.cached_want_gfx.matches(vw_gen, path) {
+            return;
+        }
         if let Some(l) = s.layout_gfx.as_deref() {
             for (va, _) in root_views_wanted(l, &s.args_gfx, span) {
                 out.push(va);
             }
         }
-        s.cached_want_gfx = Some(target);
+        s.cached_want_gfx.record(vw_gen, path);
     } else {
+        let target = CachedWant { vw_gen, path: path as u8 };
+        if s.cached_want == Some(target) {
+            return;
+        }
         if let Some(l) = s.layout.as_deref() {
             for (va, _) in root_views_wanted(l, &s.args, span) {
                 out.push(va);

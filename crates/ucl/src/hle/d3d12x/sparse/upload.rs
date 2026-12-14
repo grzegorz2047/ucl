@@ -464,6 +464,215 @@ pub(super) fn batch_hash_plan_would_overflow(current: usize, bytes: usize) -> bo
     bytes / CHUNK > MAX_BATCH_HASH_UPDATES.saturating_sub(current)
 }
 
+/// Chunk sink for `scan_page_chunks_*_with`: allows run-only collection (`Vec<(usize, usize)>`)
+/// and single-pass volatile byte+hash snapshot (`ScanCapture`) to share the exact same scanner logic.
+pub(super) trait ChunkEmit {
+    fn emit_scalar_chunk(&mut self, addr: usize, words: [u64; 8], chunk: &[u8], hash: u64);
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn emit_avx2_chunk(
+        &mut self,
+        addr: usize,
+        v0: std::arch::x86_64::__m256i,
+        v1: std::arch::x86_64::__m256i,
+        hash: u64,
+    );
+}
+
+impl ChunkEmit for Vec<(usize, usize)> {
+    #[inline(always)]
+    fn emit_scalar_chunk(&mut self, addr: usize, _words: [u64; 8], _chunk: &[u8], _hash: u64) {
+        push_run(self, addr, CHUNK);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn emit_avx2_chunk(
+        &mut self,
+        addr: usize,
+        _v0: std::arch::x86_64::__m256i,
+        _v1: std::arch::x86_64::__m256i,
+        _hash: u64,
+    ) {
+        push_run(self, addr, CHUNK);
+    }
+}
+
+/// Single-pass volatile scan output: exact window-address runs `(at, len)` paired 1-to-1 with
+/// the exact 64-byte chunk snapshots and precomputed hashes read during scan, eliminating the
+/// second title-memory read and second chunk hash pass in `upload_dirty`.
+#[derive(Default)]
+pub(super) struct ScanCapture {
+    pub(super) runs: Vec<(usize, usize)>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) hashes: Vec<u64>,
+}
+
+impl ScanCapture {
+    pub(super) fn clear(&mut self) {
+        self.runs.clear();
+        self.bytes.clear();
+        self.hashes.clear();
+    }
+
+    /// Release excessive capacity after large transient bursts so idle host RAM stays bounded.
+    pub(super) fn shrink_if_oversized(&mut self) {
+        const MAX_KEEP_BYTES: usize = 4 << 20;
+        const KEEP_BYTES: usize = 1 << 20;
+        self.clear();
+        if self.bytes.capacity() > MAX_KEEP_BYTES {
+            self.bytes.shrink_to(KEEP_BYTES);
+            self.hashes.shrink_to(KEEP_BYTES / CHUNK);
+        }
+        if self.runs.capacity() > 16_384 {
+            self.runs.shrink_to(4096);
+        }
+    }
+
+    fn shrink_worker_if_oversized(&mut self) {
+        const MAX_WORKER_BYTES: usize = 2 << 20;
+        const KEEP_WORKER_BYTES: usize = 512 << 10;
+        self.clear();
+        if self.bytes.capacity() > MAX_WORKER_BYTES {
+            self.bytes.shrink_to(KEEP_WORKER_BYTES);
+            self.hashes.shrink_to(KEEP_WORKER_BYTES / CHUNK);
+        }
+        if self.runs.capacity() > 8_192 {
+            self.runs.shrink_to(2048);
+        }
+    }
+}
+
+impl ChunkEmit for ScanCapture {
+    #[inline(always)]
+    fn emit_scalar_chunk(&mut self, addr: usize, words: [u64; 8], chunk: &[u8], hash: u64) {
+        push_run(&mut self.runs, addr, CHUNK);
+        let old_len = self.bytes.len();
+        self.bytes.reserve(CHUNK);
+        if (chunk.as_ptr() as usize) & (std::mem::align_of::<u64>() - 1) == 0 {
+            // SAFETY: `bytes` just reserved `CHUNK` bytes and `words` holds the exact volatile u64 read.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr().cast::<u8>(),
+                    self.bytes.as_mut_ptr().add(old_len),
+                    CHUNK,
+                );
+                self.bytes.set_len(old_len + CHUNK);
+            }
+        } else {
+            self.bytes.extend_from_slice(chunk);
+        }
+        self.hashes.push(hash);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn emit_avx2_chunk(
+        &mut self,
+        addr: usize,
+        v0: std::arch::x86_64::__m256i,
+        v1: std::arch::x86_64::__m256i,
+        hash: u64,
+    ) {
+        use std::arch::x86_64::*;
+        push_run(&mut self.runs, addr, CHUNK);
+        let old_len = self.bytes.len();
+        self.bytes.reserve(CHUNK);
+        let dst = self.bytes.as_mut_ptr().add(old_len);
+        _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
+        _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), v1);
+        self.bytes.set_len(old_len + CHUNK);
+        self.hashes.push(hash);
+    }
+}
+
+#[inline(always)]
+fn read_chunk_words_volatile(c: &[u8]) -> ([u64; 8], [u8; CHUNK]) {
+    debug_assert_eq!(c.len(), CHUNK);
+    let ptr = c.as_ptr();
+    if (ptr as usize) & (std::mem::align_of::<u64>() - 1) == 0 {
+        let p = ptr.cast::<u64>();
+        // SAFETY: `p` is 8-byte aligned and valid for `CHUNK == 8 * size_of::<u64>()` bytes.
+        let words = unsafe {
+            [
+                u64::from_le(std::ptr::read_volatile(p.add(0))),
+                u64::from_le(std::ptr::read_volatile(p.add(1))),
+                u64::from_le(std::ptr::read_volatile(p.add(2))),
+                u64::from_le(std::ptr::read_volatile(p.add(3))),
+                u64::from_le(std::ptr::read_volatile(p.add(4))),
+                u64::from_le(std::ptr::read_volatile(p.add(5))),
+                u64::from_le(std::ptr::read_volatile(p.add(6))),
+                u64::from_le(std::ptr::read_volatile(p.add(7))),
+            ]
+        };
+        let mut raw = [0u8; CHUNK];
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), raw.as_mut_ptr(), CHUNK);
+        }
+        (words, raw)
+    } else {
+        let mut raw = [0u8; CHUNK];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            // SAFETY: `ptr` is valid for `CHUNK` bytes and `u8` has alignment 1.
+            *slot = unsafe { std::ptr::read_volatile(ptr.add(i)) };
+        }
+        (read_chunk_words(&raw), raw)
+    }
+}
+
+/// Scalar fallback for scanning `[chunk_lo, chunk_hi)` of a 4 KiB page into any `ChunkEmit` sink.
+/// Clean 64-byte chunks are NEVER bridged because they may hold GPU-written bytes (counters,
+/// indirect arguments, UAV outputs) that must not be overwritten with stale CPU bytes.
+#[inline]
+fn scan_page_chunks_scalar_with<E: ChunkEmit>(
+    page: &[u8],
+    pg: usize,
+    slot: &Option<Box<[u64; CHUNKS]>>,
+    chunk_lo: usize,
+    chunk_hi: usize,
+    out: &mut E,
+) {
+    let hi = chunk_hi.min(page.len() / CHUNK).min(CHUNKS);
+    let lo = chunk_lo.min(hi);
+    if lo >= hi {
+        return;
+    }
+    if let Some(sent) = slot.as_deref() {
+        for k in lo..hi {
+            let c = &page[k * CHUNK..(k + 1) * CHUNK];
+            let (w, raw) = read_chunk_words_volatile(c);
+            let expected = sent[k];
+            if expected == ZERO_HASH {
+                if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) != 0 {
+                    let h = hash_words(w);
+                    if h != ZERO_HASH {
+                        out.emit_scalar_chunk(pg + k * CHUNK, w, &raw, h);
+                    }
+                }
+            } else {
+                let h = hash_words(w);
+                if h != expected {
+                    out.emit_scalar_chunk(pg + k * CHUNK, w, &raw, h);
+                }
+            }
+        }
+        return;
+    }
+    // Page has never had non-zero data sent: skip EVERY zero chunk with a cheap OR-reduction
+    // (avoiding `hash_words` on trailing zero chunks after the first non-zero chunk too).
+    for k in lo..hi {
+        let c = &page[k * CHUNK..(k + 1) * CHUNK];
+        let (w, raw) = read_chunk_words_volatile(c);
+        if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) != 0 {
+            let h = hash_words(w);
+            if h != ZERO_HASH {
+                out.emit_scalar_chunk(pg + k * CHUNK, w, &raw, h);
+            }
+        }
+    }
+}
+
 /// Scalar fallback for scanning `[chunk_lo, chunk_hi)` of a 4 KiB page without publishing hashes.
 /// Clean 64-byte chunks are NEVER bridged because they may hold GPU-written bytes (counters,
 /// indirect arguments, UAV outputs) that must not be overwritten with stale CPU bytes.
@@ -476,55 +685,25 @@ pub(super) fn scan_page_chunks_scalar(
     chunk_hi: usize,
     out: &mut Vec<(usize, usize)>,
 ) {
-    let hi = chunk_hi.min(page.len() / CHUNK).min(CHUNKS);
-    let lo = chunk_lo.min(hi);
-    if lo >= hi {
-        return;
-    }
-    let mut run_start = 0usize;
-    let mut run_len = 0usize;
-    if let Some(sent) = slot.as_deref() {
-        for k in lo..hi {
-            let c = &page[k * CHUNK..(k + 1) * CHUNK];
-            if chunk_hash(c) != sent[k] {
-                if run_len == 0 {
-                    run_start = pg + k * CHUNK;
-                }
-                run_len += CHUNK;
-            } else if run_len != 0 {
-                push_run(out, run_start, run_len);
-                run_len = 0;
-            }
-        }
-        if run_len != 0 {
-            push_run(out, run_start, run_len);
-        }
-        return;
-    }
-    // Page has never had non-zero data sent: skip EVERY zero chunk with a cheap OR-reduction
-    // (avoiding `hash_words` on trailing zero chunks after the first non-zero chunk too).
-    for k in lo..hi {
-        let c = &page[k * CHUNK..(k + 1) * CHUNK];
-        let w = read_chunk_words(c);
-        let dirty = (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) != 0
-            && hash_words(w) != ZERO_HASH;
-        if dirty {
-            if run_len == 0 {
-                run_start = pg + k * CHUNK;
-            }
-            run_len += CHUNK;
-        } else if run_len != 0 {
-            push_run(out, run_start, run_len);
-            run_len = 0;
-        }
-    }
-    if run_len != 0 {
-        push_run(out, run_start, run_len);
-    }
+    scan_page_chunks_scalar_with(page, pg, slot, chunk_lo, chunk_hi, out);
+}
+
+/// Scalar fallback for `scan_page` that also captures single-read bytes and hashes into
+/// `ScanCapture`. Clean 64-byte chunks are NEVER bridged.
+#[cfg(test)]
+#[inline]
+pub(super) fn scan_page_captured_scalar(
+    page: &[u8],
+    pg: usize,
+    slot: &Option<Box<[u64; CHUNKS]>>,
+    out: &mut ScanCapture,
+) {
+    scan_page_chunks_scalar_with(page, pg, slot, 0, CHUNKS, out);
 }
 
 /// Scalar fallback for `scan_page`: plan exact changed 64-byte chunk runs in a 4 KiB page without
 /// publishing hashes. Clean 64-byte chunks are NEVER bridged.
+#[cfg(test)]
 #[inline]
 pub(super) fn scan_page_scalar(
     page: &[u8],
@@ -533,6 +712,95 @@ pub(super) fn scan_page_scalar(
     out: &mut Vec<(usize, usize)>,
 ) {
     scan_page_chunks_scalar(page, pg, slot, 0, CHUNKS, out);
+}
+
+/// AVX2 single-read volatile scanner for `[chunk_lo, chunk_hi)` of a 4 KiB page into `ChunkEmit`:
+/// checks zero-expected chunks in 3 instructions (`vmovdqu` + `vpor` + `vptest`), hashes non-zero
+/// chunks directly without stack store-to-load forwarding stalls, and guarantees `hashed === copied`
+/// even under concurrent CPU stores without bridging clean gaps.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn scan_page_chunks_avx2_with<E: ChunkEmit>(
+    page: &[u8],
+    pg: usize,
+    slot: &Option<Box<[u64; CHUNKS]>>,
+    chunk_lo: usize,
+    chunk_hi: usize,
+    out: &mut E,
+) {
+    use std::arch::x86_64::*;
+    let hi = chunk_hi.min(page.len() / CHUNK).min(CHUNKS);
+    let lo = chunk_lo.min(hi);
+    if lo >= hi {
+        return;
+    }
+    let base = page.as_ptr();
+    if let Some(sent) = slot.as_deref() {
+        for k in lo..hi {
+            let p = base.add(k * CHUNK);
+            let expected = sent[k];
+            let v0 = std::ptr::read_volatile(p.cast::<UnalignedM256>()).0;
+            let v1 = std::ptr::read_volatile(p.add(32).cast::<UnalignedM256>()).0;
+            if expected == ZERO_HASH {
+                let combined = _mm256_or_si256(v0, v1);
+                if _mm256_testz_si256(combined, combined) == 0 {
+                    let h = hash_m256_pair(v0, v1);
+                    if h != ZERO_HASH {
+                        out.emit_avx2_chunk(pg + k * CHUNK, v0, v1, h);
+                    }
+                }
+            } else {
+                let h = hash_m256_pair(v0, v1);
+                if h != expected {
+                    out.emit_avx2_chunk(pg + k * CHUNK, v0, v1, h);
+                }
+            }
+        }
+        return;
+    }
+    // Check 2 chunks (128 B) at once while `slot == None`, falling back to per-chunk checks
+    // whenever any byte is non-zero so clean 64-byte gaps are NEVER bridged.
+    let mut k = lo;
+    while k + 1 < hi {
+        let p = base.add(k * CHUNK);
+        let v0 = std::ptr::read_volatile(p.cast::<UnalignedM256>()).0;
+        let v1 = std::ptr::read_volatile(p.add(32).cast::<UnalignedM256>()).0;
+        let v2 = std::ptr::read_volatile(p.add(64).cast::<UnalignedM256>()).0;
+        let v3 = std::ptr::read_volatile(p.add(96).cast::<UnalignedM256>()).0;
+        let c0 = _mm256_or_si256(v0, v1);
+        let c1 = _mm256_or_si256(v2, v3);
+        let c_all = _mm256_or_si256(c0, c1);
+        if _mm256_testz_si256(c_all, c_all) != 0 {
+            k += 2;
+            continue;
+        }
+        if _mm256_testz_si256(c0, c0) == 0 {
+            let h0 = hash_m256_pair(v0, v1);
+            if h0 != ZERO_HASH {
+                out.emit_avx2_chunk(pg + k * CHUNK, v0, v1, h0);
+            }
+        }
+        if _mm256_testz_si256(c1, c1) == 0 {
+            let h1 = hash_m256_pair(v2, v3);
+            if h1 != ZERO_HASH {
+                out.emit_avx2_chunk(pg + (k + 1) * CHUNK, v2, v3, h1);
+            }
+        }
+        k += 2;
+    }
+    if k < hi {
+        let p = base.add(k * CHUNK);
+        let v0 = std::ptr::read_volatile(p.cast::<UnalignedM256>()).0;
+        let v1 = std::ptr::read_volatile(p.add(32).cast::<UnalignedM256>()).0;
+        let combined = _mm256_or_si256(v0, v1);
+        if _mm256_testz_si256(combined, combined) == 0 {
+            let h = hash_m256_pair(v0, v1);
+            if h != ZERO_HASH {
+                out.emit_avx2_chunk(pg + k * CHUNK, v0, v1, h);
+            }
+        }
+    }
 }
 
 /// AVX2 fast path for scanning `[chunk_lo, chunk_hi)` of a 4 KiB page: checks zero-expected chunks
@@ -550,111 +818,24 @@ pub(super) unsafe fn scan_page_chunks_avx2(
     chunk_hi: usize,
     out: &mut Vec<(usize, usize)>,
 ) {
-    use std::arch::x86_64::*;
-    let hi = chunk_hi.min(page.len() / CHUNK).min(CHUNKS);
-    let lo = chunk_lo.min(hi);
-    if lo >= hi {
-        return;
-    }
-    let mut run_start = 0usize;
-    let mut run_len = 0usize;
-    let base = page.as_ptr();
-    if let Some(sent) = slot.as_deref() {
-        for k in lo..hi {
-            let p = base.add(k * CHUNK);
-            let expected = sent[k];
-            let v0 = _mm256_loadu_si256(p.cast::<__m256i>());
-            let v1 = _mm256_loadu_si256(p.add(32).cast::<__m256i>());
-            let dirty = if expected == ZERO_HASH {
-                let combined = _mm256_or_si256(v0, v1);
-                if _mm256_testz_si256(combined, combined) != 0 {
-                    false
-                } else {
-                    hash_m256_pair(v0, v1) != ZERO_HASH
-                }
-            } else {
-                hash_m256_pair(v0, v1) != expected
-            };
-            if dirty {
-                if run_len == 0 {
-                    run_start = pg + k * CHUNK;
-                }
-                run_len += CHUNK;
-            } else if run_len != 0 {
-                push_run(out, run_start, run_len);
-                run_len = 0;
-            }
-        }
-        if run_len != 0 {
-            push_run(out, run_start, run_len);
-        }
-        return;
-    }
-    // Check 2 chunks (128 B) at once while `slot == None`, falling back to per-chunk checks
-    // whenever any byte is non-zero so clean 64-byte gaps are NEVER bridged.
-    let mut k = lo;
-    while k + 1 < hi {
-        let p = base.add(k * CHUNK);
-        let v0 = _mm256_loadu_si256(p.cast::<__m256i>());
-        let v1 = _mm256_loadu_si256(p.add(32).cast::<__m256i>());
-        let v2 = _mm256_loadu_si256(p.add(64).cast::<__m256i>());
-        let v3 = _mm256_loadu_si256(p.add(96).cast::<__m256i>());
-        let c0 = _mm256_or_si256(v0, v1);
-        let c1 = _mm256_or_si256(v2, v3);
-        let c_all = _mm256_or_si256(c0, c1);
-        if _mm256_testz_si256(c_all, c_all) != 0 {
-            if run_len != 0 {
-                push_run(out, run_start, run_len);
-                run_len = 0;
-            }
-            k += 2;
-            continue;
-        }
-        let dirty0 = _mm256_testz_si256(c0, c0) == 0 && hash_m256_pair(v0, v1) != ZERO_HASH;
-        if dirty0 {
-            if run_len == 0 {
-                run_start = pg + k * CHUNK;
-            }
-            run_len += CHUNK;
-        } else if run_len != 0 {
-            push_run(out, run_start, run_len);
-            run_len = 0;
-        }
-        let dirty1 = _mm256_testz_si256(c1, c1) == 0 && hash_m256_pair(v2, v3) != ZERO_HASH;
-        if dirty1 {
-            if run_len == 0 {
-                run_start = pg + (k + 1) * CHUNK;
-            }
-            run_len += CHUNK;
-        } else if run_len != 0 {
-            push_run(out, run_start, run_len);
-            run_len = 0;
-        }
-        k += 2;
-    }
-    if k < hi {
-        let p = base.add(k * CHUNK);
-        let v0 = _mm256_loadu_si256(p.cast::<__m256i>());
-        let v1 = _mm256_loadu_si256(p.add(32).cast::<__m256i>());
-        let combined = _mm256_or_si256(v0, v1);
-        let dirty = _mm256_testz_si256(combined, combined) == 0 && hash_m256_pair(v0, v1) != ZERO_HASH;
-        if dirty {
-            if run_len == 0 {
-                run_start = pg + k * CHUNK;
-            }
-            run_len += CHUNK;
-        } else if run_len != 0 {
-            push_run(out, run_start, run_len);
-            run_len = 0;
-        }
-    }
-    if run_len != 0 {
-        push_run(out, run_start, run_len);
-    }
+    scan_page_chunks_avx2_with(page, pg, slot, chunk_lo, chunk_hi, out);
+}
+
+/// AVX2 fast path for `scan_page` into `ScanCapture`.
+#[cfg(all(target_arch = "x86_64", test))]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn scan_page_captured_avx2(
+    page: &[u8],
+    pg: usize,
+    slot: &Option<Box<[u64; CHUNKS]>>,
+    out: &mut ScanCapture,
+) {
+    scan_page_chunks_avx2_with(page, pg, slot, 0, CHUNKS, out);
 }
 
 /// AVX2 fast path for `scan_page`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", test))]
 #[target_feature(enable = "avx2")]
 #[inline]
 pub(super) unsafe fn scan_page_avx2(
@@ -936,6 +1117,64 @@ fn adjacent_dirty_runs(runs: &[(usize, usize)], merge: bool) -> impl Iterator<It
     })
 }
 
+fn adjacent_captured_runs(
+    runs: &[(usize, usize, usize)],
+    merge: bool,
+) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    let mut remaining = runs.iter().copied().filter(|&(_, n, _)| n != 0).peekable();
+    std::iter::from_fn(move || {
+        let (at, mut bytes, cs) = remaining.next()?;
+        if merge {
+            while let Some(&(next, size, next_cs)) = remaining.peek() {
+                if at.checked_add(bytes) != Some(next) || next.checked_add(size).is_none() {
+                    break;
+                }
+                if cs != usize::MAX && (next_cs == usize::MAX || cs + bytes / CHUNK != next_cs) {
+                    break;
+                }
+                if cs == usize::MAX && next_cs != usize::MAX {
+                    break;
+                }
+                bytes += size;
+                remaining.next();
+            }
+        }
+        Some((at, bytes, cs))
+    })
+}
+
+fn push_filtered_run(
+    out: &mut Vec<(usize, usize, usize)>,
+    a: usize,
+    n: usize,
+    cs: usize,
+    keep: &mut impl FnMut(usize) -> bool,
+) {
+    let end = a.saturating_add(n);
+    let mut at = a;
+    while at < end {
+        let t = at & !(TILE - 1);
+        let stop = t.saturating_add(TILE).min(end);
+        if keep(t) {
+            let take = stop - at;
+            let sub_cs = if cs == usize::MAX { usize::MAX } else { cs + (at - a) / CHUNK };
+            match out.last_mut() {
+                Some(last)
+                    if last.0 + last.1 == at
+                        && ((last.2 == usize::MAX && sub_cs == usize::MAX)
+                            || (last.2 != usize::MAX
+                                && sub_cs != usize::MAX
+                                && last.2 + last.1 / CHUNK == sub_cs)) =>
+                {
+                    last.1 += take;
+                }
+                _ => out.push((at, take, sub_cs)),
+            }
+        }
+        at = stop;
+    }
+}
+
 fn merge_dirty_uploads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("UCL_SPARSE_MERGE_COPIES").is_ok_and(|s| s.trim() == "0"))
@@ -950,7 +1189,7 @@ fn push_staging_parts(
         let remaining = copy.bytes - done;
         let (src, n) = span(at + done, remaining);
         assert!(n > 0 && n <= remaining);
-        jobs.push(UploadCopyJob { at: at + done, src, off: copy.staging_offset + done, n });
+        jobs.push(UploadCopyJob { at: at + done, src, off: copy.staging_offset + done, n, cap_chunk: usize::MAX });
         done += n;
     }
 }
@@ -1503,18 +1742,18 @@ impl State {
         }
     }
 
-    /// Submit one exact dirty batch whose unpublished chunk hashes live in `hash_slices`.
-    /// Until submission succeeds its ring bytes and hashes remain provisional; a close/cast
-    /// failure rolls the ring cursor back to this batch's start without publishing hashes.
-    unsafe fn submit_dirty_batch_slices(
+    /// Submit one dirty upload batch using a caller-supplied hash publisher, keeping ring bytes and
+    /// hashes provisional until `submit_slot` signals a fence (rolling back `ring_write` cleanly on
+    /// `NotSubmitted`).
+    unsafe fn submit_dirty_batch_with(
         &mut self,
         batch: OpenDirtyBatch,
-        hash_slices: &[PieceHashes],
         reclaim: bool,
+        publish: impl FnOnce(&mut FxHashMap<usize, TileEntry>),
     ) -> Result<(), PreparationOutcome> {
         match self.submit_slot(batch.slot, super::super::sparse_submit_ring::Kind::Dirty) {
             SubmitResult::Submitted => {
-                publish_hash_run_pieces(&mut self.mapped, hash_slices);
+                publish(&mut self.mapped);
                 if reclaim {
                     self.reclaim_ring();
                 }
@@ -1674,17 +1913,36 @@ impl State {
         self.upload_dirty_with_timeout(runs, 5000)
     }
 
-    pub(super) unsafe fn upload_dirty_with_timeout(&mut self, runs: &[(usize, usize)], _wait_ms: u32) -> UploadStep {
-        if runs.is_empty() {
+    pub(super) unsafe fn upload_dirty_with_timeout(&mut self, runs: &[(usize, usize)], wait_ms: u32) -> UploadStep {
+        self.upload_dirty_inner(runs, None, wait_ms)
+    }
+
+    /// Asynchronously stage and submit single-pass captured dirty runs (`ScanCapture`), copying
+    /// directly from captured host snapshots and publishing precomputed chunk hashes without
+    /// re-reading or re-hashing title memory.
+    pub(super) unsafe fn upload_dirty_captured(&mut self, captured: &ScanCapture) -> UploadStep {
+        self.upload_dirty_inner(&captured.runs, Some(captured), 5000)
+    }
+
+    unsafe fn upload_dirty_inner(
+        &mut self,
+        plain_runs: &[(usize, usize)],
+        captured: Option<&ScanCapture>,
+        _wait_ms: u32,
+    ) -> UploadStep {
+        if plain_runs.is_empty() {
             return UploadStep::Done(PreparationOutcome::Ready);
         }
-        // Guard: never upload CPU bytes into a live or leaving page view. Skip allocating
-        // `view_kept` when no run overlaps a live/leaving view.
-        let view_kept: Vec<(usize, usize)>;
-        let mut runs = if self.any_run_hits_page_view(runs) {
+        // Guard: never upload CPU bytes into a live or leaving page view. Skip allocating filter
+        // buffers when no run overlaps a live/leaving view.
+        let mut cap_view_kept: Vec<(usize, usize, usize)> = Vec::new();
+        let live_view_kept: Vec<(usize, usize)>;
+        let mut has_cap_filter = false;
+        let mut active_plain = plain_runs;
+        if self.any_run_hits_page_view(plain_runs) {
             let mut blocked = 0u64;
             let mut last_blocked = usize::MAX;
-            view_kept = runs_where(runs, |t| {
+            let mut keep = |t: usize| {
                 if self.is_view_live_or_leaving(t) {
                     if t != last_blocked {
                         blocked += 1;
@@ -1694,37 +1952,46 @@ impl State {
                 } else {
                     true
                 }
-            });
+            };
+            if let Some(cap) = captured {
+                let mut chunk_off = 0usize;
+                for &(a, n) in &cap.runs {
+                    push_filtered_run(&mut cap_view_kept, a, n, chunk_off, &mut keep);
+                    chunk_off += n / CHUNK;
+                }
+                has_cap_filter = true;
+            } else {
+                live_view_kept = runs_where(plain_runs, keep);
+                active_plain = &live_view_kept[..];
+            }
             if blocked > 0 {
                 self.page_views.as_mut().unwrap().counts.guard += blocked;
                 crate::xlog_error!("sparse: upload_dirty guard blocked {blocked} page-view tile(s)");
             }
-            if view_kept.is_empty() {
+            if (has_cap_filter && cap_view_kept.is_empty()) || (!has_cap_filter && active_plain.is_empty()) {
                 return UploadStep::Done(PreparationOutcome::Ready);
             }
-            &view_kept[..]
-        } else {
-            runs
-        };
+        }
         if !self.uploads_ordered {
             return UploadStep::Done(PreparationOutcome::ExecutedUntracked);
         }
         // the CPU's first bytes for a tile listed with no video memory: it gets it now, and its
         // mapping is sent before the copies that fill it. One used before is cleared first, here
         // and not at the next submit (`to_zero`), which would clear these bytes with it
-        let kept: Vec<(usize, usize)>;
+        let mut cap_lazy_kept: Vec<(usize, usize, usize)> = Vec::new();
+        let live_lazy_kept: Vec<(usize, usize)>;
         if lazy_commits() || self.demoted_lazy > 0 {
             let mut reused = Vec::new();
             let (mut got, mut left) = (0, 0);
             let mut last_tile = usize::MAX;
-            for &(a, n) in runs {
+            let mut note_range = |a: usize, n: usize| {
                 if n == 0 {
-                    continue;
+                    return;
                 }
                 let first_tile = a & !(TILE - 1);
                 let end = a.saturating_add(n);
                 if first_tile == last_tile && end <= first_tile.saturating_add(TILE) {
-                    continue;
+                    return;
                 }
                 let start = if first_tile == last_tile {
                     first_tile.saturating_add(TILE)
@@ -1736,6 +2003,15 @@ impl State {
                     got += g;
                     left += l;
                     last_tile = (end - 1) & !(TILE - 1);
+                }
+            };
+            if has_cap_filter {
+                for &(a, n, _) in &cap_view_kept {
+                    note_range(a, n);
+                }
+            } else {
+                for &(a, n) in active_plain {
+                    note_range(a, n);
                 }
             }
             if got > 0 {
@@ -1757,19 +2033,38 @@ impl State {
             // goes up once there is some (`starved`)
             if left > 0 {
                 let mut starved: Vec<usize> = Vec::new();
-                kept = runs_where(runs, |t| {
+                let mut keep = |t: usize| {
                     let has = self.mapped.get(&t).is_none_or(|e| e.pool != LAZY);
                     if !has && starved.last() != Some(&t) {
                         starved.push(t);
                     }
                     has
-                });
+                };
+                if has_cap_filter {
+                    for &(a, n, cs) in &cap_view_kept {
+                        push_filtered_run(&mut cap_lazy_kept, a, n, cs, &mut keep);
+                    }
+                } else if let Some(cap) = captured {
+                    let mut chunk_off = 0usize;
+                    for &(a, n) in &cap.runs {
+                        push_filtered_run(&mut cap_lazy_kept, a, n, chunk_off, &mut keep);
+                        chunk_off += n / CHUNK;
+                    }
+                    has_cap_filter = true;
+                } else {
+                    live_lazy_kept = runs_where(active_plain, keep);
+                    active_plain = &live_lazy_kept[..];
+                }
                 for &t in &starved {
                     self.clear_sent_range(t, TILE);
                 }
                 self.starved.extend(starved);
-                runs = &kept[..];
-                if runs.is_empty() {
+                if has_cap_filter {
+                    cap_view_kept = cap_lazy_kept;
+                    if cap_view_kept.is_empty() {
+                        return UploadStep::Done(PreparationOutcome::Ready);
+                    }
+                } else if active_plain.is_empty() {
                     return UploadStep::Done(PreparationOutcome::Ready);
                 }
             }
@@ -1778,7 +2073,8 @@ impl State {
             return UploadStep::Done(PreparationOutcome::RetryRequired);
         };
         let mut scratch = std::mem::take(&mut self.upload_scratch);
-        let step = self.upload_dirty_with_scratch(runs, p, &mut scratch);
+        let filtered_cap = has_cap_filter.then_some(&cap_view_kept[..]);
+        let step = self.upload_dirty_with_scratch(active_plain, captured, filtered_cap, p, &mut scratch);
         scratch.clear();
         self.upload_scratch = scratch;
         step
@@ -1787,25 +2083,39 @@ impl State {
     unsafe fn upload_dirty_with_scratch(
         &mut self,
         runs: &[(usize, usize)],
+        captured: Option<&ScanCapture>,
+        filtered_cap: Option<&[(usize, usize, usize)]>,
         p: *mut u8,
         scratch: &mut UploadScratch,
     ) -> UploadStep {
         // The open upload slot and ring rollback cursor; unpublished hashes stay in
-        // `scratch.copy_hash.outs` so no per-submit `Vec<HashUpdate>` is allocated or copied.
+        // `scratch.copy_hash` so no per-submit `Vec<HashUpdate>` is allocated or copied.
         let mut batch: Option<OpenDirtyBatch> = None;
         let mut last_wi: Option<usize> = None;
         let mut last_cpu_tile: Option<(usize, usize)> = None;
         scratch.jobs.clear();
         scratch.uavs.clear();
+        scratch.cap_runs.clear();
+        if let Some(cap) = captured {
+            if let Some(filtered) = filtered_cap {
+                scratch.cap_runs.extend_from_slice(filtered);
+            } else {
+                scratch.cap_runs.reserve(cap.runs.len());
+                let mut chunk_off = 0usize;
+                for &(a, n) in &cap.runs {
+                    scratch.cap_runs.push((a, n, chunk_off));
+                    chunk_off += n / CHUNK;
+                }
+            }
+        }
         let ring = super::super::sparse_submit_ring::on();
-        let scattered = match self.scatter_small(runs, p, &mut batch, scratch) {
+        let scattered = match self.scatter_small(runs, captured, p, &mut batch, scratch) {
             Ok(scattered) => scattered,
             Err(step) => return step,
         };
-        let UploadScratch { single, jobs, uavs, copy_hash, .. } = scratch;
-        let rem: &[(usize, usize)] = if scattered { &single[..] } else { runs };
+        let UploadScratch { single, cap_runs, cap_single, jobs, uavs, copy_hash, .. } = scratch;
         let merge = merge_dirty_uploads();
-        for (a, n) in adjacent_dirty_runs(rem, merge) {
+        let mut plan_and_queue = |a: usize, n: usize, cs: usize| -> Result<(), UploadStep> {
             let mut done = 0usize;
             while done < n {
                 let cur = a + done;
@@ -1825,7 +2135,7 @@ impl State {
                             if let Some(batch) = batch {
                                 self.ring_write = batch.ring_start;
                             }
-                            return UploadStep::Done(PreparationOutcome::RetryRequired);
+                            return Err(UploadStep::Done(PreparationOutcome::RetryRequired));
                         }
                     },
                 };
@@ -1833,19 +2143,21 @@ impl State {
                 let win_len = self.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
                 let to_win_end = (b + win_len) - cur;
                 let want = (n - done).min(to_win_end);
-                let len = if merge { want } else { self.cpu_span_cached(cur, want, &mut last_cpu_tile).1 };
+                let len = if captured.is_some() || merge {
+                    want
+                } else {
+                    self.cpu_span_cached(cur, want, &mut last_cpu_tile).1
+                };
                 let copy = prepare_dirty_copy(cur, len, b, win_len, self.ring_write, STAGING);
-                if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, jobs, copy_hash) {
-                    return step;
-                }
+                self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, jobs, copy_hash, captured)?;
                 let slot_idx = match batch {
                     Some(open) => open.slot,
                     None => {
                         uavs.clear();
                         let idx = match self.begin_slot() {
                             BeginSlot::Ready(index) => index,
-                            BeginSlot::Wait(ticket) => return UploadStep::Wait(ticket),
-                            BeginSlot::RetryRequired => return UploadStep::Done(PreparationOutcome::RetryRequired),
+                            BeginSlot::Wait(ticket) => return Err(UploadStep::Wait(ticket)),
+                            BeginSlot::RetryRequired => return Err(UploadStep::Done(PreparationOutcome::RetryRequired)),
                         };
                         batch = Some(OpenDirtyBatch { slot: idx, ring_start: self.ring_write });
                         idx
@@ -1855,7 +2167,25 @@ impl State {
                     uavs.swap_remove(k);
                     self.slots[slot_idx].list.ResourceBarrier(&[uav_to_copy(&self.windows[wi].1)]);
                 }
-                push_staging_parts(jobs, cur, copy, |at, n| self.cpu_span_cached(at, n, &mut last_cpu_tile));
+                if let Some(cap) = captured {
+                    let cap_chunk = if cs != usize::MAX && cur % CHUNK == 0 && copy.bytes % CHUNK == 0 {
+                        cs + done / CHUNK
+                    } else {
+                        usize::MAX
+                    };
+                    // SAFETY: `cs * CHUNK + done` lies strictly within `cap.bytes` because every
+                    // `cap.runs` item corresponds 1-to-1 to contiguous chunks in `cap.bytes`.
+                    let src = unsafe { cap.bytes.as_ptr().add(cs * CHUNK + done) as usize };
+                    jobs.push(UploadCopyJob {
+                        at: cur,
+                        src,
+                        off: copy.staging_offset,
+                        n: copy.bytes,
+                        cap_chunk,
+                    });
+                } else {
+                    push_staging_parts(jobs, cur, copy, |at, n| self.cpu_span_cached(at, n, &mut last_cpu_tile));
+                }
                 let staging_res = &self.staging.as_ref().unwrap().0;
                 self.slots[slot_idx].list.CopyBufferRegion(
                     &self.windows[wi].1,
@@ -1870,9 +2200,25 @@ impl State {
                 self.ring_write = copy.ring_start + copy.bytes as u64;
                 done += copy.bytes;
             }
+            Ok(())
+        };
+        if captured.is_some() {
+            let rem_cap: &[(usize, usize, usize)] = if scattered { &cap_single[..] } else { &cap_runs[..] };
+            for (a, n, cs) in adjacent_captured_runs(rem_cap, merge) {
+                if let Err(step) = plan_and_queue(a, n, cs) {
+                    return step;
+                }
+            }
+        } else {
+            let rem: &[(usize, usize)] = if scattered { &single[..] } else { runs };
+            for (a, n) in adjacent_dirty_runs(rem, merge) {
+                if let Err(step) = plan_and_queue(a, n, usize::MAX) {
+                    return step;
+                }
+            }
         }
         if let Some(batch) = batch {
-            if let Err(outcome) = self.submit_upload(batch, jobs, copy_hash, p, false) {
+            if let Err(outcome) = self.submit_upload(batch, jobs, copy_hash, p, false, captured) {
                 return UploadStep::Done(outcome);
             }
         }
@@ -1890,6 +2236,7 @@ impl State {
         batch: &mut Option<OpenDirtyBatch>,
         jobs: &mut Vec<UploadCopyJob>,
         copy_hash: &mut CopyHashScratch,
+        captured: Option<&ScanCapture>,
     ) -> Result<(), UploadStep> {
         if end.saturating_sub(self.ring_free) <= STAGING as u64 {
             return Ok(());
@@ -1899,7 +2246,7 @@ impl State {
             return Ok(());
         }
         if let Some(ready) = batch.take() {
-            if let Err(outcome) = self.submit_upload(ready, jobs, copy_hash, p, true) {
+            if let Err(outcome) = self.submit_upload(ready, jobs, copy_hash, p, true, captured) {
                 return Err(UploadStep::Done(outcome));
             }
             if end.saturating_sub(self.ring_free) <= STAGING as u64 {
@@ -1916,11 +2263,9 @@ impl State {
         )))
     }
 
-    /// Submit the open upload `batch`: each copy hashes its aligned chunks from the title's memory
-    /// right before copying the same L1-hot bytes into the staging ring
-    /// (`run_copies_and_hash_into_scratch`; a CPU write in between leaves the chunk changed, and it
-    /// goes up again), then the submit. Hashes are published directly from the reused scratch slices
-    /// only once the slot has its fence (`submit_dirty_batch_slices`).
+    /// Submit the open upload `batch`: either copy captured single-pass bytes and publish
+    /// precomputed hashes (`run_captured_copies`), or copy+hash volatile chunks from title memory
+    /// (`run_copies_and_hash_into_scratch`), then submit and publish hashes only once fenced.
     unsafe fn submit_upload(
         &mut self,
         batch: OpenDirtyBatch,
@@ -1928,9 +2273,21 @@ impl State {
         copy_hash: &mut CopyHashScratch,
         p: *mut u8,
         reclaim: bool,
+        captured: Option<&ScanCapture>,
     ) -> Result<(), PreparationOutcome> {
+        if let Some(cap) = captured.filter(|_| jobs.iter().all(|j| j.cap_chunk != usize::MAX)) {
+            run_captured_copies(jobs, cap, p, copy_hash);
+            let res = self.submit_dirty_batch_with(batch, reclaim, |mapped| {
+                publish_hash_runs(mapped, &copy_hash.cap_hash_runs, &cap.hashes);
+            });
+            copy_hash.cap_hash_runs.clear();
+            copy_hash.pieces.clear();
+            return res;
+        }
         let active_pieces = run_copies_and_hash_into_scratch(jobs, p, copy_hash);
-        let res = self.submit_dirty_batch_slices(batch, &copy_hash.outs[..active_pieces], reclaim);
+        let res = self.submit_dirty_batch_with(batch, reclaim, |mapped| {
+            publish_hash_run_pieces(mapped, &copy_hash.outs[..active_pieces]);
+        });
         for out in &mut copy_hash.outs[..active_pieces] {
             out.clear();
         }
@@ -1969,37 +2326,56 @@ impl State {
         (s0 + (a - t0), end - a)
     }
 
-    /// Record the small ones of `runs` as dispatches (`scatter`) that put many of them in their
-    /// places at once, in the open upload (`batch`, opened here if none is). Returns `Ok(true)` if
-    /// small runs were scattered (leaving remaining runs in `scratch.single`) or `Ok(false)` when
-    /// all runs stay on the copy path. `scratch.uavs` tracks windows written by the open slot's
-    /// dispatches.
+    /// Record the small ones of `runs` (or `scratch.cap_runs` when `captured.is_some()`) as
+    /// dispatches (`scatter`) that put many of them in their places at once, in the open upload
+    /// (`batch`, opened here if none is). Returns `Ok(true)` if small runs were scattered (leaving
+    /// remaining runs in `scratch.single` or `scratch.cap_single`) or `Ok(false)` when all runs
+    /// stay on the copy path. `scratch.uavs` tracks windows written by the open slot's dispatches.
     unsafe fn scatter_small(
         &mut self,
         runs: &[(usize, usize)],
+        captured: Option<&ScanCapture>,
         p: *mut u8,
         batch: &mut Option<OpenDirtyBatch>,
         scratch: &mut UploadScratch,
     ) -> Result<bool, UploadStep> {
-        if runs.len() < SCATTER_FROM || !super::super::scatter::on() {
+        let len = if captured.is_some() { scratch.cap_runs.len() } else { runs.len() };
+        if len < SCATTER_FROM || !super::super::scatter::on() {
             return Ok(false);
         }
         // Resolve `(window, win_base, cpu_src)` once per run into reused scratch vectors instead of
         // repeating `window_index` and `cpu_span` across partition, piece planning, and emission.
-        partition_small_runs_with(
-            runs,
-            self.windows.len(),
-            |i| {
-                (
-                    self.windows[i].0,
-                    self.window_sizes.get(i).copied().unwrap_or(crate::gpu::uma::WINDOW),
-                )
-            },
-            self.mirrors.is_empty(),
-            |t| self.mapped.get(&t).map_or(t, |e| e.cpu(t)),
-            &mut scratch.small,
-            &mut scratch.single,
-        );
+        if let Some(cap) = captured {
+            partition_captured_small_runs(
+                &scratch.cap_runs,
+                cap.bytes.as_ptr() as usize,
+                self.windows.len(),
+                |i| {
+                    (
+                        self.windows[i].0,
+                        self.window_sizes.get(i).copied().unwrap_or(crate::gpu::uma::WINDOW),
+                    )
+                },
+                &mut scratch.small,
+                &mut scratch.small_cap_chunks,
+                &mut scratch.cap_single,
+            );
+        } else {
+            partition_small_runs_with(
+                runs,
+                self.windows.len(),
+                |i| {
+                    (
+                        self.windows[i].0,
+                        self.window_sizes.get(i).copied().unwrap_or(crate::gpu::uma::WINDOW),
+                    )
+                },
+                self.mirrors.is_empty(),
+                |t| self.mapped.get(&t).map_or(t, |e| e.cpu(t)),
+                &mut scratch.small,
+                &mut scratch.single,
+            );
+        }
         if scratch.small.len() < SCATTER_FROM {
             return Ok(false);
         }
@@ -2008,6 +2384,7 @@ impl State {
             staging_va,
             window_vas,
             small,
+            small_cap_chunks,
             pieces,
             jobs,
             uavs,
@@ -2015,6 +2392,7 @@ impl State {
             copy_hash,
             ..
         } = scratch;
+        let cap_mode = captured.is_some();
         let dev = &self.dev;
         let dev_raw = dev.as_raw() as usize;
         let Some(pass) = (match scatter {
@@ -2048,7 +2426,7 @@ impl State {
             if bytes > to_end {
                 at += to_end as u64;
             }
-            self.ring_room(at + bytes as u64, p, batch, jobs, copy_hash)?;
+            self.ring_room(at + bytes as u64, p, batch, jobs, copy_hash, captured)?;
             let slot_idx = match *batch {
                 Some(open) => open.slot,
                 None => {
@@ -2090,7 +2468,7 @@ impl State {
             places.reserve(piece.chunks);
             let mut place_ptr = places.as_mut_ptr();
             let mut data = off + super::super::scatter::Scatter::data_at(piece.chunks);
-            for r in &small[piece.runs.clone()] {
+            for (idx_in_piece, r) in small[piece.runs.clone()].iter().enumerate() {
                 let mut cur_rel = (r.at - piece.base) as u32;
                 let chunks = r.len / CHUNK;
                 for _ in 0..chunks {
@@ -2098,7 +2476,12 @@ impl State {
                     place_ptr = place_ptr.add(1);
                     cur_rel = cur_rel.wrapping_add(CHUNK as u32);
                 }
-                jobs.push(UploadCopyJob { at: r.at, src: r.cpu_src, off: data, n: r.len });
+                let cap_chunk = if cap_mode {
+                    small_cap_chunks[piece.runs.start + idx_in_piece]
+                } else {
+                    usize::MAX
+                };
+                jobs.push(UploadCopyJob { at: r.at, src: r.cpu_src, off: data, n: r.len, cap_chunk });
                 if ring {
                     slot.tally.write(r.win_base, r.at, r.len);
                 }
@@ -2313,9 +2696,72 @@ impl<T> DisjointSlots<T> {
     }
 }
 
+trait ScanSink: ChunkEmit + Default + Send {
+    fn clear_sink(&mut self);
+    fn reserve_merged(&mut self, slices: &[Self]);
+    fn merge_from(&mut self, other: &mut Self);
+    fn shrink_worker(&mut self);
+}
+
+impl ScanSink for Vec<(usize, usize)> {
+    #[inline]
+    fn clear_sink(&mut self) {
+        self.clear();
+    }
+
+    #[inline]
+    fn reserve_merged(&mut self, slices: &[Self]) {
+        self.reserve(slices.iter().map(Vec::len).sum());
+    }
+
+    #[inline]
+    fn merge_from(&mut self, other: &mut Self) {
+        if let Some((&first, rest)) = other.split_first() {
+            push_run(self, first.0, first.1);
+            self.extend_from_slice(rest);
+        }
+        other.clear();
+    }
+
+    #[inline]
+    fn shrink_worker(&mut self) {
+        self.clear();
+    }
+}
+
+impl ScanSink for ScanCapture {
+    #[inline]
+    fn clear_sink(&mut self) {
+        self.clear();
+    }
+
+    #[inline]
+    fn reserve_merged(&mut self, slices: &[Self]) {
+        self.runs.reserve(slices.iter().map(|s| s.runs.len()).sum());
+        self.bytes.reserve(slices.iter().map(|s| s.bytes.len()).sum());
+        self.hashes.reserve(slices.iter().map(|s| s.hashes.len()).sum());
+    }
+
+    #[inline]
+    fn merge_from(&mut self, other: &mut Self) {
+        if let Some((&first, rest)) = other.runs.split_first() {
+            push_run(&mut self.runs, first.0, first.1);
+            self.runs.extend_from_slice(rest);
+            self.bytes.extend_from_slice(&other.bytes);
+            self.hashes.extend_from_slice(&other.hashes);
+        }
+        other.clear();
+    }
+
+    #[inline]
+    fn shrink_worker(&mut self) {
+        self.shrink_worker_if_oversized();
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn scan_page_slice_avx2(slice: &[PageSlot], out: &mut Vec<(usize, usize)>) {
+unsafe fn scan_page_slice_avx2_with<E: ChunkEmit>(slice: &[PageSlot], out: &mut E) {
     for (idx, p) in slice.iter().enumerate() {
         if let Some(next) = slice.get(idx + 1) {
             let np = next.cpu as *const i8;
@@ -2323,8 +2769,61 @@ unsafe fn scan_page_slice_avx2(slice: &[PageSlot], out: &mut Vec<(usize, usize)>
             std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(np.add(64));
         }
         let bytes = std::slice::from_raw_parts(p.cpu as *const u8, PAGE);
-        scan_page_avx2(bytes, p.win, &*p.slot, out);
+        scan_page_chunks_avx2_with(bytes, p.win, &*p.slot, 0, CHUNKS, out);
     }
+}
+
+unsafe fn scan_pages_impl<S: ScanSink>(
+    pages: &[PageSlot],
+    out: &mut S,
+    scratch: &mut Vec<S>,
+) -> Option<super::super::worker_pool::Shares> {
+    /// Minimum page count to engage the parallel worker pool (128 pages = 512 KiB).
+    /// Medium looks (128..383 pages) fan out in 32-page slices; larger looks (>= 384 pages) use
+    /// 64-page slices to amortize per-slice vector merging.
+    const SHARE_FROM: usize = 128;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let scan_slice = |slice: &[PageSlot], dst: &mut S| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: AVX2 support verified above and caller guarantees valid page pointers and disjoint slots.
+            unsafe { scan_page_slice_avx2_with(slice, dst) };
+            return;
+        }
+        for p in slice {
+            // SAFETY: caller guarantees `p.cpu` is readable for `PAGE` bytes and `p.slot` is valid.
+            let (bytes, slot) = unsafe { (std::slice::from_raw_parts(p.cpu as *const u8, PAGE), &*p.slot) };
+            scan_page_chunks_scalar_with(bytes, p.win, slot, 0, CHUNKS, dst);
+        }
+    };
+    if pages.len() < SHARE_FROM {
+        scan_slice(pages, out);
+        return None;
+    }
+    let piece_len = if pages.len() < 384 { 32usize } else { 64usize };
+    let pieces = pages.len().div_ceil(piece_len);
+    if scratch.len() < pieces {
+        scratch.resize_with(pieces, S::default);
+    }
+    let slots = DisjointSlots::new(&mut scratch[..pieces]);
+    let shared = SharedPages(pages);
+    let work = |k: usize| {
+        // (the whole struct, not its field: that is what is Sync)
+        let shared = &shared;
+        let slots = &slots;
+        let slice = &shared.0[k * piece_len..((k + 1) * piece_len).min(shared.0.len())];
+        let mine = unsafe { slots.slot_mut(k) };
+        mine.clear_sink();
+        scan_slice(slice, mine);
+    };
+    let shares = super::super::worker_pool::run(pieces, &work);
+    out.reserve_merged(&scratch[..pieces]);
+    for mine in &mut scratch[..pieces] {
+        out.merge_from(mine);
+        mine.shrink_worker();
+    }
+    Some(shares)
 }
 
 /// Scan `pages` (`scan_page` on each, the bytes at their CPU address) reusing `scratch` per-piece
@@ -2335,56 +2834,17 @@ pub(super) unsafe fn scan_pages_with_scratch(
     out: &mut Vec<(usize, usize)>,
     scratch: &mut Vec<Vec<(usize, usize)>>,
 ) -> Option<super::super::worker_pool::Shares> {
-    /// Minimum page count to engage the parallel worker pool (128 pages = 512 KiB).
-    /// Medium looks (128..383 pages) fan out in 32-page slices; larger looks (>= 384 pages) use
-    /// 64-page slices to amortize per-slice vector merging.
-    const SHARE_FROM: usize = 128;
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-    let scan_slice = |slice: &[PageSlot], dst: &mut Vec<(usize, usize)>| {
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            // SAFETY: AVX2 support verified above and caller guarantees valid page pointers and disjoint slots.
-            unsafe { scan_page_slice_avx2(slice, dst) };
-            return;
-        }
-        for p in slice {
-            // SAFETY: caller guarantees `p.cpu` is readable for `PAGE` bytes and `p.slot` is valid.
-            let (bytes, slot) = unsafe { (std::slice::from_raw_parts(p.cpu as *const u8, PAGE), &*p.slot) };
-            scan_page_scalar(bytes, p.win, slot, dst);
-        }
-    };
-    if pages.len() < SHARE_FROM {
-        scan_slice(pages, out);
-        return None;
-    }
-    let piece_len = if pages.len() < 384 { 32usize } else { 64usize };
-    let pieces = pages.len().div_ceil(piece_len);
-    if scratch.len() < pieces {
-        scratch.resize_with(pieces, Vec::new);
-    }
-    let slots = DisjointSlots::new(&mut scratch[..pieces]);
-    let shared = SharedPages(pages);
-    let work = |k: usize| {
-        // (the whole struct, not its field: that is what is Sync)
-        let shared = &shared;
-        let slots = &slots;
-        let slice = &shared.0[k * piece_len..((k + 1) * piece_len).min(shared.0.len())];
-        let mine = unsafe { slots.slot_mut(k) };
-        mine.clear();
-        scan_slice(slice, mine);
-    };
-    let shares = super::super::worker_pool::run(pieces, &work);
-    let total_runs: usize = scratch[..pieces].iter().map(Vec::len).sum();
-    out.reserve(total_runs);
-    for mine in &mut scratch[..pieces] {
-        if let Some((&first, rest)) = mine.split_first() {
-            push_run(out, first.0, first.1);
-            out.extend_from_slice(rest);
-        }
-        mine.clear();
-    }
-    Some(shares)
+    scan_pages_impl(pages, out, scratch)
+}
+
+/// Single-pass volatile scan of `pages` into `ScanCapture`, producing sorted runs plus exact
+/// 64-byte snapshot bytes and precomputed chunk hashes without a second title-memory read.
+pub(super) unsafe fn scan_pages_captured_with_scratch(
+    pages: &[PageSlot],
+    out: &mut ScanCapture,
+    scratch: &mut Vec<ScanCapture>,
+) -> Option<super::super::worker_pool::Shares> {
+    scan_pages_impl(pages, out, scratch)
 }
 
 /// Standalone `scan_pages` wrapper for tests.
@@ -2405,9 +2865,10 @@ pub(super) struct SmallRun {
 
 #[derive(Default)]
 pub(super) struct CopyHashScratch {
-    /// `(from_job, to_job, piece_bytes)` ranges for parallel copy+hash workers.
+    /// `(from_job, to_job, piece_bytes)` ranges for parallel staging / copy+hash workers.
     pieces: Vec<(usize, usize, usize)>,
     outs: Vec<PieceHashes>,
+    cap_hash_runs: Vec<HashRun>,
 }
 
 #[derive(Default)]
@@ -2417,27 +2878,59 @@ pub(super) struct UploadScratch {
     staging_va: (usize, u64),
     window_vas: Vec<(usize, u64)>,
     small: Vec<SmallRun>,
+    small_cap_chunks: Vec<usize>,
     single: Vec<(usize, usize)>,
+    cap_runs: Vec<(usize, usize, usize)>,
+    cap_single: Vec<(usize, usize, usize)>,
     pieces: Vec<super::super::scatter::Piece>,
     jobs: Vec<UploadCopyJob>,
     uavs: Vec<usize>,
     places: Vec<u32>,
     pub(super) pages: Vec<PageSlot>,
     pub(super) scan_outs: Vec<Vec<(usize, usize)>>,
+    pub(super) scan_captured: ScanCapture,
+    pub(super) scan_cap_outs: Vec<ScanCapture>,
     copy_hash: CopyHashScratch,
 }
 
 impl UploadScratch {
     fn clear(&mut self) {
         self.small.clear();
+        self.small_cap_chunks.clear();
         self.single.clear();
+        self.cap_runs.clear();
+        self.cap_single.clear();
         self.pieces.clear();
         self.jobs.clear();
         self.uavs.clear();
         self.places.clear();
         self.pages.clear();
         self.copy_hash.pieces.clear();
+        self.copy_hash.cap_hash_runs.clear();
     }
+}
+
+#[inline]
+fn find_window_cached(
+    a: usize,
+    window_count: usize,
+    window_bounds: &impl Fn(usize) -> (usize, usize),
+    last: &mut Option<(usize, usize, usize)>,
+) -> Option<(usize, usize, usize)> {
+    if let Some((i, b, end)) = *last {
+        if a >= b && a < end {
+            return Some((i, b, end));
+        }
+    }
+    for i in 0..window_count {
+        let (b, len) = window_bounds(i);
+        let end = b.saturating_add(len);
+        if a >= b && a < end {
+            *last = Some((i, b, end));
+            return Some((i, b, end));
+        }
+    }
+    None
 }
 
 /// Partition `runs` into scatter-eligible `small` runs (with `(window, win_base, cpu_src)` resolved
@@ -2456,22 +2949,6 @@ pub(super) fn partition_small_runs_with(
     single.clear();
     let mut last_wi: Option<(usize, usize, usize)> = None;
     let mut last_tile: Option<(usize, usize)> = None;
-    let find_window = |a: usize, last: &mut Option<(usize, usize, usize)>| -> Option<(usize, usize, usize)> {
-        if let Some((i, b, end)) = *last {
-            if a >= b && a < end {
-                return Some((i, b, end));
-            }
-        }
-        for i in 0..window_count {
-            let (b, len) = window_bounds(i);
-            let end = b.saturating_add(len);
-            if a >= b && a < end {
-                *last = Some((i, b, end));
-                return Some((i, b, end));
-            }
-        }
-        None
-    };
     let mut lookup_tile = |t: usize| -> usize {
         if let Some((lt, ls)) = last_tile {
             if lt == t {
@@ -2486,7 +2963,7 @@ pub(super) fn partition_small_runs_with(
         // (a run that ends in the next window is cut where the window ends, by the copies; one
         // whose CPU bytes are not in one piece is cut where they break, by the copies too)
         if n > 0 && n < SCATTER_RUN && a % CHUNK == 0 && n % CHUNK == 0 {
-            if let Some((w, win_base, win_end)) = find_window(a, &mut last_wi) {
+            if let Some((w, win_base, win_end)) = find_window_cached(a, window_count, &window_bounds, &mut last_wi) {
                 if a.saturating_add(n) <= win_end {
                     if mirrors_empty {
                         small.push(SmallRun { at: a, len: n, window: w, win_base, cpu_src: a });
@@ -2520,12 +2997,51 @@ pub(super) fn partition_small_runs_with(
     }
 }
 
+/// Partition pre-captured `(at, len, cap_chunk)` runs into scatter-eligible `small` runs and
+/// `single` copy runs; because `ScanCapture::bytes` holds contiguous snapshot bytes, mirror
+/// boundaries never fragment captured scatter runs.
+#[inline]
+fn partition_captured_small_runs(
+    runs: &[(usize, usize, usize)],
+    cap_bytes_ptr: usize,
+    window_count: usize,
+    window_bounds: impl Fn(usize) -> (usize, usize),
+    small: &mut Vec<SmallRun>,
+    small_cap_chunks: &mut Vec<usize>,
+    single: &mut Vec<(usize, usize, usize)>,
+) {
+    small.clear();
+    small_cap_chunks.clear();
+    single.clear();
+    let mut last_wi: Option<(usize, usize, usize)> = None;
+    for &(a, n, cs) in runs {
+        if n > 0 && n < SCATTER_RUN && a % CHUNK == 0 && n % CHUNK == 0 {
+            if let Some((w, win_base, win_end)) = find_window_cached(a, window_count, &window_bounds, &mut last_wi) {
+                if a.saturating_add(n) <= win_end {
+                    small.push(SmallRun {
+                        at: a,
+                        len: n,
+                        window: w,
+                        win_base,
+                        cpu_src: cap_bytes_ptr + cs * CHUNK,
+                    });
+                    small_cap_chunks.push(cs);
+                    continue;
+                }
+            }
+        }
+        single.push((a, n, cs));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct UploadCopyJob {
     at: usize,
     src: usize,
     off: usize,
     n: usize,
+    /// Chunk index into `ScanCapture::{bytes, hashes}` (`usize::MAX` for uncaptured title-memory copy+hash).
+    cap_chunk: usize,
 }
 
 const _: () = assert!(CHUNK == 8 * std::mem::size_of::<u64>());
@@ -2730,6 +3246,81 @@ unsafe fn copy_and_hash_job(job: UploadCopyJob, staging: *mut u8, updates: &mut 
     copy_and_hash_job_scalar(job, staging, updates);
 }
 
+fn partition_job_pieces(jobs: &[UploadCopyJob], total: usize, pieces: &mut Vec<(usize, usize, usize)>) -> usize {
+    let target_bytes = (total / 8).max(64 << 10);
+    let target_jobs = (jobs.len() / 8).max(64);
+    pieces.clear();
+    let (mut from, mut bytes, mut count) = (0usize, 0usize, 0usize);
+    for (k, j) in jobs.iter().enumerate() {
+        bytes += j.n;
+        count += 1;
+        if bytes >= target_bytes || count >= target_jobs {
+            pieces.push((from, k + 1, bytes));
+            from = k + 1;
+            bytes = 0;
+            count = 0;
+        }
+    }
+    if from < jobs.len() {
+        pieces.push((from, jobs.len(), bytes));
+    }
+    pieces.len()
+}
+
+/// Stage captured single-pass bytes directly from `cap.bytes` into write-combined `staging` and
+/// emit merged `HashRun` spans into `scratch.cap_hash_runs` (zero re-reads from title memory and
+/// zero second hash pass).
+unsafe fn run_captured_copies(
+    jobs: &mut Vec<UploadCopyJob>,
+    cap: &ScanCapture,
+    staging: *mut u8,
+    scratch: &mut CopyHashScratch,
+) {
+    const SHARE_FROM_BYTES: usize = 512 << 10;
+    scratch.cap_hash_runs.clear();
+    if jobs.is_empty() {
+        return;
+    }
+    scratch.cap_hash_runs.reserve(jobs.len());
+    let mut total = 0usize;
+    for &job in jobs.iter() {
+        total += job.n;
+        debug_assert!(job.cap_chunk != usize::MAX && job.at % CHUNK == 0 && job.n % CHUNK == 0);
+        let start = job.cap_chunk;
+        let count = job.n / CHUNK;
+        if let Some(last) = scratch.cap_hash_runs.last_mut() {
+            if last.at + last.count * CHUNK == job.at && last.start + last.count == start {
+                last.count += count;
+                continue;
+            }
+        }
+        scratch.cap_hash_runs.push(HashRun { at: job.at, start, count });
+    }
+    let src_base = cap.bytes.as_ptr();
+    if total < SHARE_FROM_BYTES || jobs.len() < 2 || partition_job_pieces(jobs, total, &mut scratch.pieces) <= 1 {
+        for &job in jobs.iter() {
+            std::ptr::copy_nonoverlapping(src_base.add(job.cap_chunk * CHUNK), staging.add(job.off), job.n);
+        }
+        jobs.clear();
+        return;
+    }
+    struct Ptr(*const u8, *mut u8);
+    // SAFETY: `cap.bytes` is shared immutable for the call duration and `jobs` write disjoint
+    // intervals in `staging`.
+    unsafe impl Sync for Ptr {}
+    let ptrs = Ptr(src_base, staging);
+    let list: &[UploadCopyJob] = jobs;
+    let pieces: &[(usize, usize, usize)] = &scratch.pieces;
+    super::super::worker_pool::run(pieces.len(), &|k| {
+        let ptrs = &ptrs;
+        let (start, end, _) = pieces[k];
+        for &job in &list[start..end] {
+            std::ptr::copy_nonoverlapping(ptrs.0.add(job.cap_chunk * CHUNK), ptrs.1.add(job.off), job.n);
+        }
+    });
+    jobs.clear();
+}
+
 /// Hash aligned chunks and copy them from the title's memory into the staging ring in one
 /// single-read pass, writing contiguous `HashRun` + flat `u64` hashes directly into
 /// `scratch.outs[..active_pieces]` so the caller publishes straight from reused buffers without
@@ -2776,24 +3367,7 @@ unsafe fn run_copies_and_hash_into_scratch(
         return 1;
     }
     // Balance pieces by byte volume (min 64 KiB/piece so every woken worker does real WC streaming).
-    let target_bytes = (total / 8).max(64 << 10);
-    let target_jobs = (jobs.len() / 8).max(64);
-    scratch.pieces.clear();
-    let (mut from, mut bytes, mut count) = (0usize, 0usize, 0usize);
-    for (k, j) in jobs.iter().enumerate() {
-        bytes += j.n;
-        count += 1;
-        if bytes >= target_bytes || count >= target_jobs {
-            scratch.pieces.push((from, k + 1, bytes));
-            from = k + 1;
-            bytes = 0;
-            count = 0;
-        }
-    }
-    if from < jobs.len() {
-        scratch.pieces.push((from, jobs.len(), bytes));
-    }
-    let piece_count = scratch.pieces.len();
+    let piece_count = partition_job_pieces(jobs, total, &mut scratch.pieces);
     if piece_count <= 1 {
         if scratch.outs.is_empty() {
             scratch.outs.push(PieceHashes::default());
@@ -2897,6 +3471,7 @@ mod upload_hash_tests {
                 src: unsafe { src.as_ptr().add(src_off) } as usize,
                 off: dst_off,
                 n,
+                cap_chunk: usize::MAX,
             });
         }
 
@@ -2927,6 +3502,7 @@ mod upload_hash_tests {
                 src: unsafe { backing.as_ptr().add(align_off) } as usize,
                 off: 0,
                 n: 2 * CHUNK,
+                cap_chunk: usize::MAX,
             };
             unsafe {
                 copy_and_hash_job(job, staging.as_mut_ptr(), &mut updates);
@@ -3267,6 +3843,7 @@ mod upload_hash_tests {
             src: unsafe { src_buf.as_ptr().add(7) } as usize,
             off: 33,
             n: 3 * CHUNK + 29,
+            cap_chunk: usize::MAX,
         };
         unsafe {
             copy_and_hash_job_scalar(job, st_s.as_mut_ptr(), &mut upd_s);
@@ -3341,6 +3918,7 @@ mod upload_hash_tests {
                 src: unsafe { mem.as_ptr().add(k * 512) } as usize,
                 off: k * 512,
                 n: 512,
+                cap_chunk: usize::MAX,
             })
             .collect();
         let mut st_small = vec![0u8; 128 * 512];
@@ -3355,6 +3933,7 @@ mod upload_hash_tests {
                 src: unsafe { mem.as_ptr().add(k * 512) } as usize,
                 off: k * 512,
                 n: 512,
+                cap_chunk: usize::MAX,
             })
             .collect();
         let mut st_med = vec![0u8; 256 * 512];
@@ -3372,6 +3951,7 @@ mod upload_hash_tests {
                     src: unsafe { mem.as_ptr().add(k * JOB_BYTES) } as usize,
                     off: k * JOB_BYTES,
                     n: JOB_BYTES,
+                    cap_chunk: usize::MAX,
                 })
                 .collect()
         };
@@ -3719,5 +4299,176 @@ mod upload_hash_tests {
                 "sent_rev delta mismatch for tile {k:#x}"
             );
         }
+    }
+
+    #[test]
+    fn scan_pages_captured_matches_scalar_reference_and_never_bridges_clean_gaps() {
+        const NUM_PAGES: usize = 448;
+        let mut mem = vec![0u8; NUM_PAGES * PAGE];
+        for p in 0..NUM_PAGES {
+            let off = p * PAGE;
+            if p % 64 == 63 || p % 64 == 0 {
+                // Contiguous dirty tail of page 63 + head of page 64 across worker piece boundary.
+                mem[off + (CHUNKS - 1) * CHUNK] = (p + 1) as u8;
+                mem[off] = (p + 7) as u8;
+                mem[off + CHUNK + 13] = (p ^ 0x5A) as u8;
+            } else if p % 5 == 0 {
+                // Dirty chunks 2 and 4 with a clean 64 B chunk 3 between them (simulating a GPU
+                // counter/UAV chunk that MUST NOT be bridged!).
+                mem[off + 2 * CHUNK + 3] = 0x55;
+                mem[off + 4 * CHUNK + 9] = 0x66;
+            }
+        }
+        let win_base = 0x8000_0000usize;
+        let mut slots_par: Vec<Option<Box<[u64; CHUNKS]>>> = (0..NUM_PAGES).map(|_| None).collect();
+        let mut slots_ref: Vec<Option<Box<[u64; CHUNKS]>>> = (0..NUM_PAGES).map(|_| None).collect();
+        for p in (0..NUM_PAGES).step_by(2) {
+            slots_par[p] = Some(Box::new(ZERO_HASHES));
+            slots_ref[p] = Some(Box::new(ZERO_HASHES));
+        }
+        // Pre-populate page 5 chunk 3 in both slots with a matching non-zero hash so `sent != ZERO`
+        // keeps that clean chunk skipped while chunks 2 & 4 are dirty.
+        mem[5 * PAGE + 3 * CHUNK..5 * PAGE + 4 * CHUNK].fill(0x77);
+        let mut s5 = Box::new(ZERO_HASHES);
+        s5[3] = chunk_hash(&mem[5 * PAGE + 3 * CHUNK..5 * PAGE + 4 * CHUNK]);
+        slots_par[5] = Some(s5.clone());
+        slots_ref[5] = Some(s5);
+
+        let page_slots: Vec<PageSlot> = (0..NUM_PAGES)
+            .map(|p| PageSlot {
+                cpu: unsafe { mem.as_ptr().add(p * PAGE) } as usize,
+                win: win_base + p * PAGE,
+                slot: &mut slots_par[p] as *mut _,
+            })
+            .collect();
+
+        let mut cap_par = ScanCapture::default();
+        let mut scratch = Vec::new();
+        let shares = unsafe { scan_pages_captured_with_scratch(&page_slots, &mut cap_par, &mut scratch) };
+        assert!(shares.is_some(), "448 pages must engage parallel captured scan");
+
+        let mut cap_ref = ScanCapture::default();
+        for p in 0..NUM_PAGES {
+            scan_page_captured_scalar(
+                &mem[p * PAGE..(p + 1) * PAGE],
+                win_base + p * PAGE,
+                &slots_ref[p],
+                &mut cap_ref,
+            );
+        }
+        assert_eq!(cap_par.runs, cap_ref.runs, "captured runs must match scalar reference");
+        assert_eq!(cap_par.bytes, cap_ref.bytes, "captured bytes must match scalar reference");
+        assert_eq!(cap_par.hashes, cap_ref.hashes, "captured hashes must match scalar reference");
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut cap_avx = ScanCapture::default();
+            for p in 0..NUM_PAGES {
+                unsafe {
+                    scan_page_captured_avx2(
+                        &mem[p * PAGE..(p + 1) * PAGE],
+                        win_base + p * PAGE,
+                        &slots_ref[p],
+                        &mut cap_avx,
+                    );
+                }
+            }
+            assert_eq!(cap_avx.runs, cap_ref.runs);
+            assert_eq!(cap_avx.bytes, cap_ref.bytes);
+            assert_eq!(cap_avx.hashes, cap_ref.hashes);
+        }
+
+        // Verify page 5 chunk 3 (clean 64 B gap) was NOT bridged.
+        let p5_at = win_base + 5 * PAGE;
+        assert!(cap_par.runs.contains(&(p5_at + 2 * CHUNK, CHUNK)));
+        assert!(cap_par.runs.contains(&(p5_at + 4 * CHUNK, CHUNK)));
+        assert!(!cap_par.runs.iter().any(|&(a, n)| a <= p5_at + 3 * CHUNK && a + n > p5_at + 3 * CHUNK));
+
+        // Verify single-pass staging copies + hash publishing produce identical staging bytes and
+        // `sent` table as live `run_copies_and_hash`!
+        let total_bytes: usize = cap_par.runs.iter().map(|r| r.1).sum();
+        assert_eq!(cap_par.bytes.len(), total_bytes);
+        assert_eq!(cap_par.hashes.len() * CHUNK, total_bytes);
+        let mut jobs = Vec::new();
+        let mut chunk_off = 0usize;
+        let mut staging_cap = vec![0xAAu8; total_bytes];
+        for &(a, n) in &cap_par.runs {
+            jobs.push(UploadCopyJob {
+                at: a,
+                src: cap_par.bytes.as_ptr() as usize + chunk_off * CHUNK,
+                off: chunk_off * CHUNK,
+                n,
+                cap_chunk: chunk_off,
+            });
+            chunk_off += n / CHUNK;
+        }
+        let mut ch_scratch = CopyHashScratch::default();
+        unsafe { run_captured_copies(&mut jobs, &cap_par, staging_cap.as_mut_ptr(), &mut ch_scratch) };
+        assert!(jobs.is_empty());
+        assert_eq!(staging_cap, cap_par.bytes);
+        let mut off = 0usize;
+        for &hr in &ch_scratch.cap_hash_runs {
+            for k in 0..hr.count {
+                let st_chunk = &staging_cap[off..off + CHUNK];
+                assert_eq!(cap_par.hashes[hr.start + k], chunk_hash(st_chunk));
+                off += CHUNK;
+            }
+        }
+        assert_eq!(off, total_bytes);
+    }
+
+    #[test]
+    fn filter_runs_with_chunks_and_captured_partition_preserve_chunk_offsets_and_rollback() {
+        let win0 = 0x5000_0000usize;
+        // One multi-tile run crossing tile0 (keep), tile1 (drop: page view / lazy), tile2 (keep).
+        let runs = vec![
+            (win0, TILE + 2 * CHUNK),
+            (win0 + 2 * TILE, 3 * CHUNK),
+        ];
+        // Chunk counts: run0 = 1024 + 2 = 1026 chunks, run1 = 3 chunks.
+        let mut out = Vec::new();
+        let mut chunk_off = 0usize;
+        let mut keep = |t: usize| t != win0 + TILE;
+        for &(a, n) in &runs {
+            push_filtered_run(&mut out, a, n, chunk_off, &mut keep);
+            chunk_off += n / CHUNK;
+        }
+        assert_eq!(out, vec![(win0, TILE, 0), (win0 + 2 * TILE, 3 * CHUNK, 1026)]);
+
+        // Partition captured small runs without needing mirror map lookups.
+        let mut cap_bytes = vec![0u8; 1029 * CHUNK];
+        cap_bytes[1026 * CHUNK] = 0x42;
+        let mut small = Vec::new();
+        let mut small_chunks = Vec::new();
+        let mut single = Vec::new();
+        partition_captured_small_runs(
+            &out,
+            cap_bytes.as_ptr() as usize,
+            1,
+            |_| (win0, 4 * TILE),
+            &mut small,
+            &mut small_chunks,
+            &mut single,
+        );
+        // TILE (64 KiB >= SCATTER_RUN) goes to `single`; 3*CHUNK goes to `small` with chunk 1026.
+        assert_eq!(single, vec![(win0, TILE, 0)]);
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0].at, win0 + 2 * TILE);
+        assert_eq!(small_chunks, vec![1026]);
+        assert_eq!(unsafe { *(small[0].cpu_src as *const u8) }, 0x42);
+
+        // Captured adjacent run merging only merges contiguous window AND contiguous cap_chunk spans.
+        let split_same_tile = [
+            (win0 + 2 * TILE, CHUNK, 10),
+            (win0 + 2 * TILE + CHUNK, CHUNK, 11),
+            (win0 + 2 * TILE + 2 * CHUNK, CHUNK, 99), // non-contiguous chunk snapshot index!
+        ];
+        assert_eq!(
+            adjacent_captured_runs(&split_same_tile, true).collect::<Vec<_>>(),
+            vec![
+                (win0 + 2 * TILE, 2 * CHUNK, 10),
+                (win0 + 2 * TILE + 2 * CHUNK, CHUNK, 99),
+            ]
+        );
     }
 }

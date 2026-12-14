@@ -303,6 +303,75 @@ pub(super) fn alias_remove_holder(aliased: &mut FxHashMap<(u32, u32), FxHashSet<
 /// callers can skip locking `STATE` when no physical-home tile aliases exist.
 static HAS_PHYS_HOME_TILES: AtomicBool = AtomicBool::new(false);
 
+/// Batch-index physical-home aliases (`aliases`: `(home_i, old_at)`) and commit `[home, home + len)`
+/// under a single `STATE` lock acquisition.
+pub unsafe fn alias_physical_tiles_and_commit(home: usize, len: usize, aliases: &[(usize, Option<usize>)]) {
+    if len == 0 && aliases.is_empty() {
+        return;
+    }
+    if len > 0 {
+        super::super::title_textures::mark_hot(home, len);
+        ensure_windows_in_range(home, len);
+    }
+    for &(home_i, _) in aliases {
+        if len == 0 || home_i < home || home_i >= home.saturating_add(len) {
+            super::super::title_textures::mark_hot(home_i, TILE);
+            ensure_windows_in_range(home_i, TILE);
+        }
+    }
+    let mut reused_count = 0u64;
+    let pending_prio = {
+        let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
+        let _held = holding(Holder::Commits);
+        forget_released(&mut g);
+        let Some(s) = g.as_mut() else {
+            if len > 0 {
+                let (start, end) = page_span(home, len);
+                early_add(&mut EARLY.lock().unwrap(), start, end);
+                early_remove(&mut EARLY_NOT_RW.lock().unwrap(), start, end);
+            }
+            return;
+        };
+        let u = crate::gpu::uma::get();
+        for &(home_i, old_at) in aliases {
+            if (old_at.is_some() || (home_i != 0 && HAS_PHYS_HOME_TILES.load(Ordering::Acquire)))
+                && home_i.is_multiple_of(TILE)
+                && u.is_some_and(|u| u.is_sparse(home_i))
+                && s.alias_physical_tile(old_at, home_i, home_i)
+            {
+                reused_count += 1;
+            }
+        }
+        if len > 0 {
+            s.commit_range_with_protection(home, len, true);
+        }
+        s.take_pending_priority_heaps()
+    };
+    if reused_count > 0 {
+        record_alias_tile_reused(reused_count);
+    }
+    apply_pending_priorities(pending_prio);
+}
+
+#[inline]
+fn record_alias_tile_reused(count: u64) {
+    static REUSED: AtomicU64 = AtomicU64::new(0);
+    let prev = REUSED.fetch_add(count, Ordering::Relaxed);
+    let next = prev + count;
+    let mut p2 = (prev.max(15)).next_power_of_two();
+    if prev < 16 {
+        p2 = 16;
+    } else if p2 == prev {
+        p2 <<= 1;
+    }
+    if next >= p2 {
+        crate::xlog_info!(
+            "sparse windows: physical-page aliasing reused {next} tiles ({} MB) instead of duplicating pinned tiles",
+            (next as usize * TILE) >> 20,
+        );
+    }
+}
+
 /// Try to map sparse window tile `at` onto an existing pinned pool tile belonging to the same
 /// physical page (via its previous VA `old` or its physical home `home`), avoiding allocating a
 /// duplicate 64 KiB pool tile when `MapTitlePhysicalPages` moves a page away from a placed buffer.
@@ -330,14 +399,7 @@ pub unsafe fn alias_physical_tile(old: Option<usize>, home: usize, at: usize) ->
         s.alias_physical_tile(old, home, at)
     };
     if aliased {
-        static REUSED: AtomicU64 = AtomicU64::new(0);
-        let n = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() && n >= 16 {
-            crate::xlog_info!(
-                "sparse windows: physical-page aliasing reused {n} tiles ({} MB) instead of duplicating pinned tiles",
-                (n as usize * TILE) >> 20,
-            );
-        }
+        record_alias_tile_reused(1);
     }
     aliased
 }
@@ -415,6 +477,65 @@ pub unsafe fn decommitted_with_home(a: usize, n: usize, home: Option<usize>) {
         s.note_physical_home(a, h);
     }
     s.decommit_range(a, n);
+}
+
+/// Batch `decommitted_with_home` over `(addr, len, home)` runs under a single `STATE` lock
+/// acquisition, flushing parked tiles once the batch completes or crosses `effective_parked_max`.
+pub unsafe fn decommitted_ranges_with_homes(runs: &[(usize, usize, Option<usize>)]) {
+    let mut any = false;
+    for &(a, n, _) in runs {
+        if n > 0 {
+            any = true;
+            let _ = a;
+            #[cfg(test)]
+            BEFORE_DECOMMITTED_HOOK.with(|slot| {
+                if let Some(f) = slot.borrow_mut().as_mut() {
+                    f(a, n);
+                }
+            });
+        }
+    }
+    if !any {
+        return;
+    }
+    let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
+    let _held = holding(Holder::Commits);
+    forget_released(&mut g);
+    let Some(s) = g.as_mut() else {
+        let mut early = EARLY.lock().unwrap();
+        for &(a, n, _) in runs {
+            if n > 0 {
+                let (start, end) = page_span(a, n);
+                early_remove(&mut early, start, end);
+            }
+        }
+        return;
+    };
+    let local_pressure = super::super::vram::local_pressure_active();
+    let parked_limit = effective_parked_max(local_pressure);
+    for &(a, n, home) in runs {
+        if n == 0 {
+            continue;
+        }
+        if let Some(h) = home.filter(|&h| h != 0 && n == TILE && a.is_multiple_of(TILE)) {
+            s.note_physical_home(a, h);
+        }
+        s.decommit_range_with_flush(a, n, false);
+        if s.parked.len() >= parked_limit && s.flush_parked() {
+            s.drain_quarantined();
+            s.retire_free_pools();
+        }
+    }
+    if s.parked.len() >= parked_limit && s.flush_parked() {
+        s.drain_quarantined();
+        s.retire_free_pools();
+    }
+}
+
+/// Lock-free atomic hint indicating whether deferred tile mappings are waiting to flush.
+#[inline]
+pub fn has_pending_tile_maps() -> bool {
+    PENDING.load(Ordering::Acquire)
 }
 
 /// `decommitted` around the caller's decommit `os` of `[a, a + n)` in a sparse window (its
@@ -594,6 +715,10 @@ impl State {
     /// `decommitted` with the state locked: the tiles that go are parked (`flush_parked` unmaps
     /// them and frees their pool tiles)
     pub(super) unsafe fn decommit_range(&mut self, a: usize, n: usize) {
+        self.decommit_range_with_flush(a, n, true);
+    }
+
+    pub(super) unsafe fn decommit_range_with_flush(&mut self, a: usize, n: usize, flush: bool) {
         let mut pools: Vec<(usize, (u32, u32))> = Vec::new();
         let end = a.saturating_add(n);
         // tiles over a CPU view go as a whole (their holes are the CPU view's pages, not these)
@@ -608,7 +733,8 @@ impl State {
                     None => break,
                 }
             }
-            if self.parked.len() >= effective_parked_max(super::super::vram::local_pressure_active())
+            if flush
+                && self.parked.len() >= effective_parked_max(super::super::vram::local_pressure_active())
                 && self.flush_parked()
             {
                 self.retire_free_pools();
@@ -643,7 +769,8 @@ impl State {
             }
         }
         MAPPED_GEN.fetch_add(1, Ordering::Release);
-        if self.parked.len() >= effective_parked_max(super::super::vram::local_pressure_active())
+        if flush
+            && self.parked.len() >= effective_parked_max(super::super::vram::local_pressure_active())
             && self.flush_parked()
         {
             self.drain_quarantined();

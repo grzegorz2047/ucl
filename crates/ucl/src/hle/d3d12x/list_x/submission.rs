@@ -574,20 +574,33 @@ pub(super) unsafe fn mapped_after_wait(queue: *mut c_void) {
     }
 }
 
-/// `UCL_SPLIT_SPARSE=cpu` (off unless set): after a split at waits that all went to the GPU (or
-/// held already), the sparse windows are not brought up to date again (`mapped_after_wait`): the
-/// lists before and after the split went out within the submit, as an unsplit submit's do. A
-/// retail title's world split many of its ~19 submits a frame at Wait64BitValueX waits bridged to
-/// the GPU, and each split took the sparse state's lock again.
+pub(super) fn split_sparse_after_cpu_waits_only_for(env: Option<&str>) -> bool {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v.eq_ignore_ascii_case("all") || v == "0" => false,
+        _ => true,
+    }
+}
+
+/// `UCL_SPLIT_SPARSE=cpu` (default; `=all` or `=0` disables): after a split at waits that all went
+/// to the GPU (or held already), the sparse windows are not brought up to date again
+/// (`mapped_after_wait`) unless `sparse` still has pending lazy tile mappings: the lists before
+/// and after the split went out within the submit, as an unsplit submit's do.
 pub(super) fn split_sparse_after_cpu_waits_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UCL_SPLIT_SPARSE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("cpu")))
+    *ON.get_or_init(|| split_sparse_after_cpu_waits_only_for(std::env::var("UCL_SPLIT_SPARSE").ok().as_deref()))
 }
 
 /// Whether a split, whose waits were (`on_cpu`) or were not waited for on the CPU, brings the
 /// sparse windows up to date again (`only_after_cpu`: `UCL_SPLIT_SPARSE=cpu`).
 pub(super) fn sparse_again_after_split(on_cpu: bool, only_after_cpu: bool) -> bool {
     on_cpu || !only_after_cpu
+}
+
+/// Combine `sparse_again_after_split` with a lock-free check for pending deferred tile maps so a
+/// concurrent CPU lazy commit that finished racing a pre-split chunk still flushes to GPU.
+#[inline]
+pub(super) fn should_remap_sparse_after_split(on_cpu: bool, only_after_cpu: bool, pending_tile_maps: bool) -> bool {
+    sparse_again_after_split(on_cpu, only_after_cpu) || (only_after_cpu && pending_tile_maps)
 }
 
 /// Capture every mutable per-list effect once, before any part of this submission reaches the
@@ -680,7 +693,12 @@ pub(super) unsafe fn execute_submission_plan_with_completions(
         let t = Instant::now();
         let on_cpu = wait_all_on(queue, &effects.waits, &effects.write64_signals);
         let t_waited = Instant::now();
-        if sparse_again_after_split(on_cpu, split_sparse_after_cpu_waits_only()) {
+        let only_after_cpu = split_sparse_after_cpu_waits_only();
+        if should_remap_sparse_after_split(
+            on_cpu,
+            only_after_cpu,
+            only_after_cpu && super::super::sparse::has_pending_tile_maps(),
+        ) {
             mapped_after_wait(queue);
         }
         super::super::submit_cost::split(t_waited - t, t_waited.elapsed());

@@ -1700,3 +1700,34 @@ fn sparse_local_pressure_clamps_parked_max_and_cooling_window() {
         );
     }
 }
+
+#[test]
+fn batched_decommit_without_early_flush_flushes_at_end_and_keeps_home_aliases() {
+    unsafe {
+        let Some(mut v) = Views::new(16) else { return crate::gpu::recomp::runner::skip_test("no reserved buffers") };
+        let home = v.w + 8 * TILE;
+        let old0 = v.w + 0 * TILE;
+        let old1 = v.w + 1 * TILE;
+
+        // Place pinned tiles at old0 and old1, note their physical homes, and decommit both
+        // without mid-call flushes (`decommit_range_with_flush(..., false)`).
+        let (t0, _) = v.s.take_tile().expect("tile 0");
+        let (t1, _) = v.s.take_tile().expect("tile 1");
+        v.s.pinned.insert(t0, 1);
+        v.s.pinned.insert(t1, 1);
+        v.s.mapped.insert(old0, TileEntry::with_holes(t0, 0));
+        v.s.mapped.insert(old1, TileEntry::with_holes(t1, 0));
+        v.s.set_tile_phys_home(home, t0, old0);
+        v.s.set_tile_phys_home(home + TILE, t1, old1);
+
+        v.s.decommit_range_with_flush(old0, TILE, false);
+        v.s.decommit_range_with_flush(old1, TILE, false);
+        assert_eq!(v.s.parked.len(), 2, "unflushed batch leaves tiles parked until single flush");
+        assert!(v.s.alias_physical_tile(Some(old0), home, home), "batched decommit preserves home alias 0");
+        assert!(v.s.alias_physical_tile(Some(old1), home + TILE, home + TILE), "batched decommit preserves home alias 1");
+        assert_eq!(v.s.mapped[&home].pool, t0);
+        assert_eq!(v.s.mapped[&(home + TILE)].pool, t1);
+        assert!(v.s.flush_parked());
+        assert!(v.s.parked.is_empty());
+    }
+}

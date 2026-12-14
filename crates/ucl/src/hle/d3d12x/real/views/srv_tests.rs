@@ -904,3 +904,154 @@ fn late_castable_srv_fills_unknown_format_and_null_desc() {
         assert_eq!(sent.Anonymous.Texture2D.MipLevels, 2);
     }
 }
+
+#[test]
+fn non_deferred_texture_srv_and_untracked_copy_skip_global_tracked_srv_writes_lock() {
+    const CHILD: &str = "UCL_TEST_SKIP_TRACKED_SRV_WRITES_LOCK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::real::views::srv_tests::non_deferred_texture_srv_and_untracked_copy_skip_global_tracked_srv_writes_lock",
+            CHILD,
+            "skip TRACKED_SRV_WRITES for untracked non-deferred SRVs and copies",
+        );
+        return;
+    }
+
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[repr(C)]
+    struct Object {
+        vt: *const usize,
+    }
+    #[repr(C)]
+    struct FakeRes {
+        vt: *const usize,
+        desc: D3D12_RESOURCE_DESC,
+    }
+
+    unsafe extern "system" fn retain(_this: *mut c_void) -> u32 {
+        1
+    }
+    unsafe extern "system" fn fake_get_desc(
+        this: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write((*(this as *const FakeRes)).desc);
+        out
+    }
+    unsafe extern "system" fn noop_create_srv(
+        _this: *mut c_void,
+        _res: *mut c_void,
+        _desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+        _cpu: u64,
+    ) {
+    }
+    unsafe extern "system" fn noop_copy_simple(
+        _this: *mut c_void,
+        _n: u32,
+        _dst: u64,
+        _src: u64,
+        _ty: u32,
+    ) {
+    }
+
+    let mut orig_vt = [0usize; 25];
+    orig_vt[1] = retain as usize;
+    orig_vt[2] = retain as usize;
+    orig_vt[18] = noop_create_srv as usize;
+    orig_vt[24] = noop_copy_simple as usize;
+
+    let mut ext_vt = [0usize; 26];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[2] = retain as usize;
+    ext_vt[3] = retain as usize;
+    ext_vt[19] = noop_create_srv as usize;
+    ext_vt[25] = noop_copy_simple as usize;
+
+    let mut dev = Object { vt: unsafe { ext_vt.as_ptr().add(1) } };
+    let mut heap_vt = [0usize; 4];
+    heap_vt[1] = retain as usize;
+    heap_vt[2] = retain as usize;
+    let mut global_heap = Object { vt: heap_vt.as_ptr() };
+    let mut null_heap = Object { vt: heap_vt.as_ptr() };
+    let mut shared_heap = Object { vt: heap_vt.as_ptr() };
+    let mut non_shared_heap = Object { vt: heap_vt.as_ptr() };
+
+    let mut res_vt = [0usize; 16];
+    res_vt[1] = retain as usize;
+    res_vt[2] = retain as usize;
+    res_vt[10] = fake_get_desc as usize;
+    let tex_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let mut tex = FakeRes { vt: res_vt.as_ptr(), desc: tex_desc };
+
+    let slot_bytes = super::super::super::console_heap::SLOT as usize;
+    let shared_shadow = vec![0u8; 4 * slot_bytes];
+    let non_shared_shadow = vec![0u8; 4 * slot_bytes];
+    let dev_addr = &mut dev as *mut Object as usize;
+    let tex_addr = &mut tex as *mut FakeRes as usize;
+    let shared_slot0 = shared_shadow.as_ptr() as u64;
+    let shared_slot1 = shared_slot0 + slot_bytes as u64;
+
+    super::super::super::vram::set_srv_tracking_for_test(true);
+    unsafe {
+        super::super::super::console_heap::install_test_copy_heaps(
+            dev_addr as *mut c_void,
+            &mut global_heap as *mut Object as *mut c_void,
+            &mut null_heap as *mut Object as *mut c_void,
+            &mut shared_heap as *mut Object as usize,
+            shared_shadow.as_ptr() as usize,
+            &mut non_shared_heap as *mut Object as usize,
+            non_shared_shadow.as_ptr() as usize,
+        );
+    }
+
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+
+    // Hold global `TRACKED_SRV_WRITES` across both a non-deferred Texture2D SRV creation into a
+    // clean shared slot AND an untracked shared->shared `copy_console_slots`. Neither may block.
+    let held_write_lock = super::super::super::vram::lock_tracked_srv_write().expect("srv tracking active");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        unsafe {
+            dev_create_srv_inner(
+                dev_addr as *mut c_void,
+                tex_addr as *mut c_void,
+                &srv_desc,
+                shared_slot0,
+                None,
+            );
+            assert!(copy_console_slots(dev_addr as *mut c_void, 1, shared_slot1, shared_slot0, 0));
+        }
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+        "untracked non-deferred Texture2D SRV or untracked copy deadlocked on TRACKED_SRV_WRITES"
+    );
+    worker.join().unwrap();
+    drop(held_write_lock);
+
+    super::super::super::console_heap::clear_test_copy_heaps();
+    super::super::super::vram::set_srv_tracking_for_test(false);
+}

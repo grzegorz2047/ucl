@@ -1570,10 +1570,14 @@ pub(super) use pools::{memory_bytes_for, reclaim_under_pressure, tile_none_count
 
 mod commit;
 use commit::*;
-pub use commit::{committed, committed_with_protection, alias_physical_tile, forget_physical_homes, decommitted, decommitted_with_home, decommit, send_pending, known_writable, protection_changed};
+pub use commit::{
+    committed, committed_with_protection, alias_physical_tile, alias_physical_tiles_and_commit,
+    forget_physical_homes, decommitted, decommitted_with_home, decommitted_ranges_with_homes,
+    decommit, send_pending, known_writable, protection_changed,
+};
 #[cfg(test)]
 pub(crate) use commit::{set_before_decommitted_hook, is_tile_committed_for_test};
-pub(super) use commit::demote_texture_tiles;
+pub(super) use commit::{demote_texture_tiles, has_pending_tile_maps};
 
 mod page_views;
 use page_views::*;

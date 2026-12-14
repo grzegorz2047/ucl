@@ -58,10 +58,10 @@ pub(super) fn hot_block_bytes() -> usize {
     *BYTES.get_or_init(|| hot_block_bytes_for(std::env::var("UCL_WATCH_HOT_BLOCK_KB").ok().as_deref()))
 }
 /// Default coalescing gap (MiB) for adjacent hot blocks inside one `MEM_WRITE_WATCH` allocation:
-/// keeps hot-block runs tight so `take_hot` does not walk hundreds of MiB of cold gaps between
-/// sparse hot islands, while still coalescing closely spaced blocks (<= 8 MiB apart) inside the
-/// same OS allocation. Overridable via `UCL_WATCH_GAP_MB`.
-pub(super) const DEFAULT_HOT_GAP_MB: usize = 8;
+/// keeps hot-block runs tight (`2 MiB`) so `take_hot` does not walk hundreds of MiB of cold gaps
+/// between sparse hot islands, while still coalescing tightly spaced blocks inside the same OS
+/// allocation. Overridable via `UCL_WATCH_GAP_MB`.
+pub(super) const DEFAULT_HOT_GAP_MB: usize = 2;
 
 pub(super) fn hot_gap_for(env: Option<&str>) -> usize {
     env.and_then(|v| v.trim().parse::<usize>().ok())
@@ -590,14 +590,21 @@ fn bounded_watch_runs(
     out
 }
 
-// `UCL_WATCH_GAP_MB` caps the max coalescing gap; an explicit `UCL_WATCH_EXTRA_CALLS`
-// can still cut the largest cold holes inside those coalesced runs.
+/// Default maximum extra `GetWriteWatch` cuts splitting cold holes `>= 2 MiB` inside coalesced
+/// hot runs (`UCL_WATCH_EXTRA_CALLS`, clamped to `64`).
+pub(super) const DEFAULT_WATCH_EXTRA_CALLS: usize = 48;
+
+pub(super) fn watch_cut_budget_for(env: Option<&str>) -> usize {
+    env.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_WATCH_EXTRA_CALLS)
+        .min(64)
+}
+
+// `UCL_WATCH_GAP_MB` caps the max coalescing gap; `UCL_WATCH_EXTRA_CALLS` (default 48, max 64)
+// can still cut the largest cold holes >= 2 MiB inside those coalesced runs.
 fn watch_cut_budget() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        std::env::var("UCL_WATCH_EXTRA_CALLS").ok()
-            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(64)
-    })
+    *BUDGET.get_or_init(|| watch_cut_budget_for(std::env::var("UCL_WATCH_EXTRA_CALLS").ok().as_deref()))
 }
 
 #[cfg(test)]

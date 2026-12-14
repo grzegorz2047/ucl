@@ -1005,3 +1005,82 @@ fn decommit_over_away_occupant_waits_for_pending_decommit_of_occupant_home() {
         assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_q.as_mut_ptr()), 1);
     }
 }
+
+#[test]
+fn batched_query_committed_pages_matches_per_page_queries() {
+    unsafe {
+        const N: usize = 8;
+        let base = mem::VirtualAlloc(std::ptr::null(), N * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert!(base != 0);
+        for idx in [1usize, 3, 6] {
+            let at = (base + idx * PHYS_PAGE) as *const c_void;
+            assert!(!mem::VirtualAlloc(at, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            *(at as *mut u32) = 0x100 + idx as u32;
+        }
+        let addrs: Vec<usize> = vec![
+            base,
+            base + 1 * PHYS_PAGE,
+            0,
+            base + 2 * PHYS_PAGE,
+            base + 3 * PHYS_PAGE,
+            base + 6 * PHYS_PAGE,
+            base + 7 * PHYS_PAGE,
+            base + 3 * PHYS_PAGE,
+        ];
+        let batched = query_committed_pages(&addrs);
+        let expected: Vec<bool> = addrs
+            .iter()
+            .map(|&a| a != 0 && committed_page(a))
+            .collect();
+        assert_eq!(batched, expected);
+        assert_eq!(batched, vec![false, true, false, false, true, true, false, true]);
+        mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
+#[test]
+fn scatter_batched_decommits_and_reused_addrs_preserve_bytes_and_order() {
+    unsafe {
+        if crate::gpu::uma::get().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        }
+        let Some(pages) = sparse_pages(3) else {
+            return crate::gpu::recomp::runner::skip_test("no lazy sparse homes");
+        };
+        let (p0, p1, p2) = (pages[0], pages[1], pages[2]);
+        let (h0, h1, h2) = (page_home(p0).unwrap(), page_home(p1).unwrap(), page_home(p2).unwrap());
+        let r = mem::VirtualAlloc(std::ptr::null(), 3 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert!(r != 0);
+        let a0 = r as *mut c_void;
+        let a1 = (r + PHYS_PAGE) as *mut c_void;
+        let a2 = (r + 2 * PHYS_PAGE) as *mut c_void;
+
+        // Place all 3 pages into r[0..3], write sentinels, then also map foreign p1 at h0!
+        let mut init_ids = [p0 as u64, p1 as u64, p2 as u64];
+        assert_eq!(XMemMapPhysicalPagesScatter([a0, a1, a2].as_ptr(), 3, init_ids.as_mut_ptr()), 1);
+        *(a0 as *mut u32) = 0xAAAA_0001;
+        *(a1 as *mut u32) = 0xBBBB_0002;
+        *(a2 as *mut u32) = 0xCCCC_0003;
+
+        // Mixed scatter in one call:
+        // - step 0: unmap a0 (cleanly deferred candidate -> copies p0 back to h0)
+        // - step 1: unmap a1 (copies p1 back to h1)
+        // - step 2: map a2 = p0 (overlaps h0 indirectly AND reuses a2 immediately!)
+        // - step 3: unmap a2 = 0 (duplicate addr in same scatter: MUST NOT defer step 2 or leave stale!)
+        let mut mixed_ids = [0u64, 0u64, p0 as u64, 0u64];
+        let mixed_addrs = [a0, a1, a2, a2];
+        assert_eq!(XMemMapPhysicalPagesScatter(mixed_addrs.as_ptr(), 4, mixed_ids.as_mut_ptr()), 1);
+        for addr in [a0 as usize, a1 as usize, a2 as usize] {
+            assert!(!crate::gpu::shader::readable(addr, 4), "unmapped scatter slot {addr:#x} remained readable");
+        }
+        // Remap back home and verify all 3 sentinels survived.
+        assert_eq!(MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, 4, pages.as_ptr() as *mut usize) as usize, h0);
+        assert_eq!(*(h0 as *const u32), 0xAAAA_0001);
+        assert_eq!(*(h1 as *const u32), 0xBBBB_0002);
+        assert_eq!(*(h2 as *const u32), 0xCCCC_0003);
+
+        let mut free = pages;
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, free.as_mut_ptr()), 1);
+        mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}

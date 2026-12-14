@@ -836,13 +836,25 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views5);
         assert!(views5.as_slice().is_empty(), "preserved cached_want_gfx must skip redundant MeshStage view collection");
 
-        // Switching view_want::Path or bumping generation re-runs collection.
+        // Switching to Path::RootView runs collection once for RootView while preserving MeshStage cache;
+        // alternating back to MeshStage and RootView at unchanged generation skips redundant collection.
         let mut views_path = SmallU64::<16>::new();
         collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut views_path);
         assert_eq!(views_path.as_slice(), &[view_va2_off2]);
+        let mut views_mesh_again = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views_mesh_again);
+        assert!(views_mesh_again.as_slice().is_empty(), "RootView pass must NOT evict cached MeshStage");
+        let mut views_root_again = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut views_root_again);
+        assert!(views_root_again.as_slice().is_empty(), "MeshStage pass must NOT evict cached RootView");
+
+        // Bumping generation invalidates both paths independently.
         let mut views_gen = SmallU64::<16>::new();
         collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::RootView, &mut views_gen);
         assert_eq!(views_gen.as_slice(), &[view_va2_off2]);
+        let mut views_gen_mesh = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::MeshStage, &mut views_gen_mesh);
+        assert_eq!(views_gen_mesh.as_slice(), &[view_va2_off2]);
 
         // Populate table cache again before testing lifecycle invalidations.
         let _ = unsafe { write_two_pass_stage_locked(s, &u, false, 0) }.unwrap();

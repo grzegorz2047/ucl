@@ -1126,7 +1126,13 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                 let _ = completion.wait();
             }
         }
-        if sparse_again_after_split(wait_all_on(q_raw, &waits, &write64_signals), split_sparse_after_cpu_waits_only()) {
+        let on_cpu = wait_all_on(q_raw, &waits, &write64_signals);
+        let only_after_cpu = split_sparse_after_cpu_waits_only();
+        if should_remap_sparse_after_split(
+            on_cpu,
+            only_after_cpu,
+            only_after_cpu && super::super::sparse::has_pending_tile_maps(),
+        ) {
             mapped_after_wait(q_raw);
         }
     }
