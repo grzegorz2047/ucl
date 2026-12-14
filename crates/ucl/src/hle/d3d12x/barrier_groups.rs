@@ -565,7 +565,6 @@ impl BarrierTlsEntry {
             needs_state_note: false,
             needs_barrier_target: false,
             is_multisub: false,
-            initial_state: None,
         },
     };
 }
@@ -918,6 +917,7 @@ struct Asked {
 /// or scoped UAV barrier (forcing fail-closed `need_global_uav = true`).
 #[derive(Clone, Copy, Default)]
 struct TexBarrierMeta {
+    orig_res: usize,
     res: usize,
     discard: bool,
     layout_before_undefined: bool,
@@ -954,21 +954,26 @@ pub(super) struct BarrierPlan {
 }
 
 #[inline]
-fn cached_thread_stack_limits() -> (usize, usize) {
+fn cached_thread_stack_limits(sp: usize) -> (usize, usize) {
     THREAD_STACK_LIMITS.with(|c| {
         let cur = c.get();
-        if cur.1 != 0 {
+        if cur.1 != 0 && sp >= cur.0 && sp < cur.1 {
             return cur;
         }
-        let (mut lo, mut hi) = (0usize, 0usize);
-        unsafe {
-            windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
-        }
-        if hi != 0 {
-            c.set((lo, hi));
-        }
-        (lo, hi)
+        refresh_thread_stack_limits(c)
     })
+}
+
+#[cold]
+fn refresh_thread_stack_limits(c: &std::cell::Cell<(usize, usize)>) -> (usize, usize) {
+    let (mut lo, mut hi) = (0usize, 0usize);
+    unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
+    }
+    if hi != 0 {
+        c.set((lo, hi));
+    }
+    (lo, hi)
 }
 
 /// Fast userspace readability check for `#146` barrier structs/arrays: active stack frames between
@@ -984,7 +989,7 @@ fn fast_readable(p: usize, len: usize) -> bool {
         return false;
     };
     let sp = (&end as *const usize) as usize;
-    let (lo, hi) = cached_thread_stack_limits();
+    let (lo, hi) = cached_thread_stack_limits(sp);
     if p >= sp && p >= lo && end <= hi {
         return true;
     }
@@ -1168,6 +1173,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                                 && r.FirstPlane == 0 && r.NumPlanes == 1));
                     has_discard |= discard;
                     tex_meta.push(TexBarrierMeta {
+                        orig_res: raw_res,
                         discard,
                         res,
                         layout_before_undefined,
@@ -1201,7 +1207,9 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     let castable_of = |r: usize| {
         tex_meta
             .iter()
-            .find(|m| m.res == r)
+            .filter(|m| m.res == r)
+            .find(|m| m.castable.primary_raw != 0)
+            .or_else(|| tex_meta.iter().find(|m| m.res == r))
             .map_or_else(super::vram::CastableBarrierInfo::default, |m| m.castable)
     };
     let mut out = transitions_of_with_noop(
@@ -1226,13 +1234,32 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             Some(desc.shape())
         },
         &mut |res, needs_initial, apply| {
-            let initial = if needs_initial { castable_of(res).initial_state } else { None };
+            if !needs_initial || castable_of(res).primary_raw == 0 {
+                LAST.with(res, |cur| apply(cur));
+                return;
+            }
+            let mut need_cold_lookup = false;
             LAST.with(res, |cur| {
                 if cur.plane_stride == 0 && cur.states[0].is_none() {
-                    cur.states[0] = initial;
+                    need_cold_lookup = true;
+                } else {
+                    apply(cur);
                 }
-                apply(cur);
             });
+            if need_cold_lookup {
+                // Query live `record_state(0)` strictly outside the `LAST` shard lock.
+                let initial = tex_meta
+                    .iter()
+                    .filter(|m| m.res == res)
+                    .find_map(|m| super::vram::castable_primary_initial_state(m.orig_res))
+                    .or_else(|| super::vram::castable_primary_initial_state(res));
+                LAST.with(res, |cur| {
+                    if cur.plane_stride == 0 && cur.states[0].is_none() {
+                        cur.states[0] = initial;
+                    }
+                    apply(cur);
+                });
+            }
         },
         &mut |res| castable_of(res).is_multisub,
         &mut |idx| unemitted_indices.push(idx),
@@ -1684,6 +1711,21 @@ mod tests_hotpath {
     }
 
     #[test]
+    fn thread_stack_limits_refresh_when_sp_outside_cached_range() {
+        let stack_probe = [2usize; 4];
+        // Seed stale stack bounds outside the live stack pointer range (simulating SwitchToFiber).
+        THREAD_STACK_LIMITS.with(|c| c.set((0x1000, 0x2000)));
+        assert!(fast_readable(stack_probe.as_ptr() as usize, std::mem::size_of_val(&stack_probe)));
+        let refreshed = THREAD_STACK_LIMITS.with(|c| c.get());
+        assert_ne!(refreshed, (0x1000, 0x2000));
+        let sp = stack_probe.as_ptr() as usize;
+        assert!(
+            sp >= refreshed.0 && sp < refreshed.1,
+            "out-of-range sp must refresh cached thread stack bounds"
+        );
+    }
+
+    #[test]
     fn barrier_tls_cache_tracks_castable_info_and_invalidates_on_castable_gen_bump() {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
 
@@ -1735,17 +1777,15 @@ mod tests_hotpath {
             assert_eq!(info1.primary_raw, raw1);
             assert!(info1.needs_state_note);
             assert!(!info1.needs_barrier_target);
-            assert_eq!(info1.initial_state, Some(0));
+            assert!(!info1.is_multisub);
             let cg1 = super::super::vram::castable_gen(raw1);
             assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg1)), Some(info1));
 
-            // Subresource-0 transition updates CASTABLE_GEN and TLS refreshes `initial_state`.
+            // Mutating subresource state leaves structural CastableBarrierInfo + TLS hit intact.
             super::super::vram::note_castable_primary_subresource_state(raw1, 0, 0, 8);
             let cg2 = super::super::vram::castable_gen(raw1);
-            assert!(cg2 > cg1);
-            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg1)), None);
-            let info2 = cached_castable_barrier_info(raw1);
-            assert_eq!(info2.initial_state, Some(8));
+            assert_eq!(cg2, cg1);
+            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg2)), Some(info1));
 
             // Forgetting raw1 while raw2 stays live bumps CASTABLE_GEN and invalidates TLS cleanly.
             super::super::vram::forget_castable_primary(raw1);
@@ -1759,5 +1799,157 @@ mod tests_hotpath {
         }
         assert_eq!(p1.refs.load(Ordering::SeqCst), 1);
         assert_eq!(p2.refs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn barrier_tls_cache_reads_live_record_state_across_primary_and_alias_shards() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        };
+
+        let _guard = DESC_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        #[repr(C)]
+        struct FakeCastRes {
+            vt: *const usize,
+            refs: AtomicU32,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*(this as *const FakeCastRes)).refs.fetch_add(1, Ordering::SeqCst) + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            (*(this as *const FakeCastRes)).refs.fetch_sub(1, Ordering::SeqCst) - 1
+        }
+        unsafe extern "system" fn get_desc(
+            _this: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_DESC {
+            out.write(D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32_UINT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            });
+            out
+        }
+
+        let mut vt = Box::new([0usize; 16]);
+        vt[1] = add_ref as usize;
+        vt[2] = release as usize;
+        vt[10] = get_desc as usize;
+
+        let pool = Box::new(std::array::from_fn::<_, 256, _>(|_| FakeCastRes {
+            vt: vt.as_ptr(),
+            refs: AtomicU32::new(1),
+        }));
+        let raw_p = &pool[0] as *const FakeCastRes as usize;
+        let raw_a = pool[1..]
+            .iter()
+            .map(|r| r as *const FakeCastRes as usize)
+            .find(|&addr| super::super::sharded::part(addr, 64) != super::super::sharded::part(raw_p, 64))
+            .expect("distinct CASTABLE_RES shard for alias");
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+
+        let make_grp = |tb: &D3D12_TEXTURE_BARRIER| D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: tb },
+        };
+
+        unsafe {
+            let alias_guard = super::super::vram::register_test_castable_alias(
+                raw_a,
+                raw_p,
+                &desc,
+                DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                0x7B20_0000,
+            );
+            let target = super::super::vram::castable_barrier_target(raw_a)
+                .expect("registered castable alias target");
+
+            // Warm BARRIER_TLS_CACHE for both primary P and alias A (in distinct shards).
+            let cg_p = super::super::vram::castable_gen(raw_p);
+            let cg_a = super::super::vram::castable_gen(raw_a);
+            let info_p = cached_castable_barrier_info(raw_p);
+            let info_a = cached_castable_barrier_info(raw_a);
+            assert_eq!(info_p.primary_raw, raw_p);
+            assert_eq!(info_a.primary_raw, raw_p);
+
+            // Mutate record_state via store_record_state (e.g. legacy transition reconciliation)
+            // without bumping CASTABLE_GEN; TLS cache remains a hit on both P and A.
+            target.0.store_record_state(0, UNORDERED_ACCESS);
+            assert_eq!(super::super::vram::castable_gen(raw_p), cg_p);
+            assert_eq!(super::super::vram::castable_gen(raw_a), cg_a);
+            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw_p, cg_p)), Some(info_p));
+            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw_a, cg_a)), Some(info_a));
+
+            // Cold LAST on primary P must observe live UNORDERED_ACCESS, not stale 0.
+            forget(raw_p);
+            let tb_p = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(0x100),
+                SyncAfter: D3D12_BARRIER_SYNC(0x100),
+                AccessBefore: D3D12_BARRIER_ACCESS(ACCESS_NO_ACCESS as _),
+                AccessAfter: D3D12_BARRIER_ACCESS(0x4),
+                LayoutBefore: D3D12_BARRIER_LAYOUT(-1),
+                LayoutAfter: D3D12_BARRIER_LAYOUT(2), // RENDER_TARGET
+                pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(raw_p as *mut c_void))),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+            };
+            let plan_p = plan_barriers(1, &make_grp(&tb_p) as *const _ as *const c_void, true);
+            assert_eq!(plan_p.transitions.len(), 1);
+            assert_eq!(plan_p.transitions[0][5], UNORDERED_ACCESS);
+            assert_eq!(plan_p.transitions[0][6], RENDER_TARGET);
+
+            // Mutate record_state again and test cold LAST via alias A in a different shard.
+            forget(raw_p);
+            target.0.store_record_state(0, RENDER_TARGET);
+            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw_a, cg_a)), Some(info_a));
+            let tb_a = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(0x100),
+                SyncAfter: D3D12_BARRIER_SYNC(0x100),
+                AccessBefore: D3D12_BARRIER_ACCESS(0x4),
+                AccessAfter: D3D12_BARRIER_ACCESS(0x8),
+                LayoutBefore: D3D12_BARRIER_LAYOUT(2),
+                LayoutAfter: D3D12_BARRIER_LAYOUT(3), // UNORDERED_ACCESS
+                pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(raw_a as *mut c_void))),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+            };
+            let plan_a = plan_barriers(1, &make_grp(&tb_a) as *const _ as *const c_void, true);
+            assert_eq!(plan_a.transitions.len(), 1);
+            assert_eq!(plan_a.transitions[0][2], raw_p as u32);
+            assert_eq!(plan_a.transitions[0][5], RENDER_TARGET);
+            assert_eq!(plan_a.transitions[0][6], UNORDERED_ACCESS);
+
+            forget(raw_p);
+            drop(target);
+            drop(alias_guard);
+        }
+        assert_eq!(pool[0].refs.load(Ordering::SeqCst), 1);
     }
 }

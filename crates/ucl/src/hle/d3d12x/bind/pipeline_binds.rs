@@ -43,6 +43,7 @@ fn install_tracked_pipeline_state(
         s.pso = pso;
         if let Some(pc_pso) = pc_bound_pso {
             s.pc_bound_pso = pc_pso;
+            s.pc_bound_derived_for_base = 0;
         }
         std::mem::replace(&mut s.resolution, resolution)
     });

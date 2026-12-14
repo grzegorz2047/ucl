@@ -371,11 +371,14 @@ struct ShaderPool {
     next_sweep: usize,
 }
 
+/// Lock order when nested: `DEPTH_BIAS_PSOS` -> `BASES` (`BASES` shard lock must NEVER wrap
+/// `DEPTH_BIAS_PSOS`).
 static BASES: super::sharded::Sharded<Arc<Base>> = super::sharded::Sharded::new();
 /// Deduplicated shader bytecode pool shared across tracked `Base` graphics PSOs.
 static BASE_SHADERS: Mutex<Option<ShaderPool>> = Mutex::new(None);
 /// Cached derived PSOs for `RSSetDepthBiasX`: (base PSO, override) → owned derived PSO.
 /// Released when the base PSO is released in `forget_base`.
+/// Lock order: acquire `DEPTH_BIAS_PSOS` before checking `BASES` (never vice-versa).
 static DEPTH_BIAS_PSOS: Mutex<Option<HashMap<(usize, DepthBias), usize>>> = Mutex::new(None);
 
 fn rd32(d: &[u8], o: usize) -> u32 {
@@ -492,6 +495,15 @@ pub(super) fn register_test_base(pso: usize, dynamic_depth_bias: bool, static_bi
     BASES.insert(pso, base);
 }
 
+#[cfg(test)]
+pub(super) fn register_test_depth_bias_pso(base: usize, bias: DepthBias, derived: usize) {
+    DEPTH_BIAS_PSOS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert((base, bias), derived);
+}
+
 /// Remove `pso` from `BASES` and extract its cached depth-bias variants so the caller can release
 /// them outside `pipeline_library::block_loads()` without re-entering `pso_release` under the gate.
 pub(super) fn take_base_for_forget(pso: usize) -> Vec<usize> {
@@ -527,6 +539,33 @@ pub(super) fn forget_base(pso: usize) {
     release_derived_bases(take_base_for_forget(pso));
 }
 
+/// Commit a newly derived depth-bias PSO into `DEPTH_BIAS_PSOS` only while holding
+/// `DEPTH_BIAS_PSOS` and confirming `base` is still live in `BASES`, eliminating TOCTOU leaks
+/// against concurrent `take_base_for_forget(base)`. Returns `(result_pso, extra_to_release)`.
+fn commit_depth_bias_pso(base: usize, bias: DepthBias, derived: usize) -> (Option<usize>, usize) {
+    static CAP_WARN: AtomicU64 = AtomicU64::new(0);
+    // Lock order: `DEPTH_BIAS_PSOS` -> `BASES`. Never hold a `BASES` shard lock when locking
+    // `DEPTH_BIAS_PSOS` (so `take_base_for_forget` removes from `BASES` and drops its shard lock
+    // first, and here re-checking `BASES.contains(base)` under `DEPTH_BIAS_PSOS` either sees
+    // `!alive` and drops `derived` immediately or inserts while `take_base_for_forget` waits).
+    let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
+    if !BASES.contains(base) {
+        return (None, derived);
+    }
+    let map = g.get_or_insert_with(HashMap::new);
+    if let Some(&existing) = map.get(&(base, bias)) {
+        (Some(existing), derived)
+    } else if map.len() >= MAX_DEPTH_BIAS_PSOS {
+        if once(&CAP_WARN, 1) {
+            crate::xlog_warn!("D3D12.X: RSSetDepthBiasX – derived PSO cache full ({MAX_DEPTH_BIAS_PSOS})");
+        }
+        (None, derived)
+    } else {
+        map.insert((base, bias), derived);
+        (Some(derived), 0)
+    }
+}
+
 /// Derive (or reuse from cache) a graphics PSO from `base` with patched rasterizer depth-bias
 /// fields for `RSSetDepthBiasX`. Returns `None` if `base` is unknown, its shaders are gone,
 /// the cache cap is reached, or creation fails.
@@ -551,29 +590,7 @@ pub(super) unsafe fn depth_bias_pso(dev: *mut c_void, base: usize, bias: DepthBi
         return None;
     }
     let derived = out as usize;
-    let mut release_extra = 0usize;
-    let result = {
-        // re-check base liveness so we never leak a derived PSO for a concurrently released base
-        let alive = BASES.contains(base);
-        let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
-        let map = g.get_or_insert_with(HashMap::new);
-        if !alive {
-            release_extra = derived;
-            None
-        } else if let Some(&existing) = map.get(&(base, bias)) {
-            release_extra = derived;
-            Some(existing)
-        } else if map.len() >= MAX_DEPTH_BIAS_PSOS {
-            if once(&N, 1) {
-                crate::xlog_warn!("D3D12.X: RSSetDepthBiasX – derived PSO cache full ({MAX_DEPTH_BIAS_PSOS})");
-            }
-            release_extra = derived;
-            None
-        } else {
-            map.insert((base, bias), derived);
-            Some(derived)
-        }
-    };
+    let (result, release_extra) = commit_depth_bias_pso(base, bias, derived);
     if release_extra != 0 {
         super::pso_async::release(release_extra);
     }

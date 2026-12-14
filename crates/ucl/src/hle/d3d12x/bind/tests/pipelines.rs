@@ -1091,6 +1091,181 @@ fn finish_abi_bind_borrowed_elides_consecutive_set_pso_and_resets_on_invalidatio
 }
 
 #[test]
+fn fallback_depth_bias_pso_survives_consecutive_same_base_abi_binds() {
+    #[repr(C)]
+    struct FakeCom {
+        vt: *const usize,
+    }
+    thread_local! {
+        static TEST_DEVICE_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    unsafe extern "system" fn noop_addref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn noop_release(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn fake_get_device(
+        _this: *mut c_void,
+        _riid: *const windows::core::GUID,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        if out.is_null() {
+            return 0x8007_0057u32 as i32;
+        }
+        let ptr = TEST_DEVICE_PTR.with(|c| c.get()) as *mut c_void;
+        if ptr.is_null() {
+            *out = std::ptr::null_mut();
+            return 0x8000_4005u32 as i32;
+        }
+        resolution_add_ref(ptr);
+        *out = ptr;
+        0
+    }
+    unsafe extern "system" fn fake_set_gfx_rs(_: *mut c_void, _: *mut c_void) {}
+    unsafe extern "system" fn fake_set_gfx_uav(_: *mut c_void, _: u32, _: u64) {}
+
+    let res_vt = [0usize, resolution_add_ref as usize, resolution_release as usize];
+    let fake_dev = Box::new(ResolutionPso { vtable: res_vt.as_ptr(), refs: AtomicUsize::new(1) });
+    let dev_raw = &*fake_dev as *const ResolutionPso as usize;
+    TEST_DEVICE_PTR.with(|c| c.set(dev_raw));
+
+    let base_real_obj = Box::new(ResolutionPso { vtable: res_vt.as_ptr(), refs: AtomicUsize::new(1) });
+    let base_real = &*base_real_obj as *const ResolutionPso as usize;
+    let derived1_obj = Box::new(ResolutionPso { vtable: res_vt.as_ptr(), refs: AtomicUsize::new(1) });
+    let derived1 = &*derived1_obj as *const ResolutionPso as usize;
+    let derived2_obj = Box::new(ResolutionPso { vtable: res_vt.as_ptr(), refs: AtomicUsize::new(1) });
+    let derived2 = &*derived2_obj as *const ResolutionPso as usize;
+    let pso_b_obj = Box::new(ResolutionPso { vtable: res_vt.as_ptr(), refs: AtomicUsize::new(1) });
+    let pso_b = &*pso_b_obj as *const ResolutionPso as usize;
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[1] = fake_add_ref as usize;
+    orig_vt[2] = fake_release as usize;
+    orig_vt[7] = fake_get_device as usize;
+    orig_vt[25] = fake_set_pso as usize;
+    orig_vt[30] = fake_set_gfx_rs as usize;
+    orig_vt[42] = fake_set_gfx_uav as usize;
+    let mut ext_vt = vec![0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+    let fake = Box::new(FakeAdoptedList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        refs: AtomicUsize::new(1),
+        dispatch_calls: AtomicUsize::new(0),
+        set_compute_rs_calls: AtomicUsize::new(0),
+        set_compute_uav_calls: AtomicUsize::new(0),
+        set_pso_calls: AtomicUsize::new(0),
+        last_pso: AtomicUsize::new(0),
+        execute_indirect_calls: AtomicUsize::new(0),
+    });
+    let this = &*fake as *const FakeAdoptedList as *mut c_void;
+    let _class = real::test_adopted_command_list_class(
+        orig_vt.as_ptr() as usize,
+        unsafe { ext_vt.as_ptr().add(1) } as usize,
+    );
+
+    let mut com_vt = [0usize; 8];
+    com_vt[1] = noop_addref as usize;
+    com_vt[2] = noop_release as usize;
+    let fake_rs = Box::new(FakeCom { vt: com_vt.as_ptr() });
+    let rs_raw = &*fake_rs as *const FakeCom as usize;
+
+    let title_pso = 0x7100_C410usize;
+    let bias1 = device_x::DepthBias::new(-10.0, 0.0, 1.0);
+    let bias2 = device_x::DepthBias::new(-25.0, 0.0, 2.0);
+    pso_async::submit_lazy(title_pso, false, Box::new(move || base_real), 0);
+    assert_eq!(pso_async::resolve_wait(title_pso), base_real);
+    device_x::register_test_base(title_pso, false, device_x::DepthBias::ZERO);
+    device_x::register_test_depth_bias_pso(title_pso, bias1, derived1);
+    device_x::register_test_depth_bias_pso(title_pso, bias2, derived2);
+
+    let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
+    let first = u.base() as u64;
+    let win_vas = [first; 4];
+
+    unsafe {
+        let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
+        list_x::on_create(this, 0x7100_C400, title_pso, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        reset(this, 0x7100_C400, title_pso);
+        set_tracked_pipeline_state(this, title_pso);
+        list_x::on_set_pipeline_state(this, title_pso);
+        with(this, |s| s.heap_bound = true);
+        list_x::set_depth_bias_x(this, -10.0, 0.0, 1.0);
+
+        let bind_with = |pso: usize| {
+            let mut wanted = SmallU64::<16>::new();
+            let prep = with(this, |s| {
+                prepare_abi_bind_locked(
+                    s, &u, true, None, rs_raw, win_vas, [0; 3], None, 0, (0, 0), (0, 0), false, false, None, 0, pso,
+                    &mut wanted,
+                )
+            })
+            .unwrap()
+            .unwrap();
+            finish_abi_bind_borrowed(
+                this, list, &u, title_pso, pso, true, 0, rs_raw, first, win_vas, prep, &wanted, false, false,
+            )
+            .unwrap();
+        };
+
+        // Draw #1: ABI binds `base_real`, then `prepare_draw` binds fallback `derived1`.
+        bind_with(base_real);
+        list_x::prepare_draw(this);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.last_pso.load(Ordering::Acquire), derived1);
+
+        // Draw #2: same base PSO (`base_real`) + same fallback bias MUST elide `base_real`
+        // so `derived1` remains active on the PC command list without being clobbered.
+        bind_with(base_real);
+        list_x::prepare_draw(this);
+        assert_eq!(
+            fake.set_pso_calls.load(Ordering::Relaxed),
+            2,
+            "consecutive draw must not clobber active fallback depth-bias PSO with base_real"
+        );
+        assert_eq!(fake.last_pso.load(Ordering::Acquire), derived1);
+
+        // Draw #3: bias changes while `base_real` stays the same -> ABI still elides `base_real`,
+        // then `prepare_draw` updates PC PSO to `derived2` while preserving `pc_bound_derived_for_base`.
+        list_x::set_depth_bias_x(this, -25.0, 0.0, 2.0);
+        bind_with(base_real);
+        list_x::prepare_draw(this);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(fake.last_pso.load(Ordering::Acquire), derived2);
+
+        // Draw #4: consecutive draw with `derived2` elides cleanly too.
+        bind_with(base_real);
+        list_x::prepare_draw(this);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(fake.last_pso.load(Ordering::Acquire), derived2);
+
+        // Clearing depth bias restores `base_real` and clears `pc_bound_derived_for_base`, so a
+        // subsequent same-base draw elides and a different PSO `pso_b` rebinds normally.
+        list_x::set_depth_bias_x(this, 0.0, 0.0, 0.0);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(fake.last_pso.load(Ordering::Acquire), base_real);
+        bind_with(base_real);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 4);
+        bind_with(pso_b);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 5);
+        assert_eq!(fake.last_pso.load(Ordering::Acquire), pso_b);
+
+        let blocks = with(this, |s| std::mem::take(&mut s.uma));
+        for block in blocks {
+            assert!(u.free(block));
+        }
+        forget(this);
+        list_x::clear_segment_state(this as usize);
+        list_x::on_release(this as usize);
+    }
+    TEST_DEVICE_PTR.with(|c| c.set(0));
+    assert_eq!(pso_async::released(title_pso), base_real);
+    device_x::forget_base(title_pso);
+    assert_eq!(unsafe { resolution_release(base_real as *mut c_void) }, 0);
+    assert_eq!(derived1_obj.refs.load(Ordering::SeqCst), 0);
+    assert_eq!(derived2_obj.refs.load(Ordering::SeqCst), 0);
+    assert_eq!(unsafe { resolution_release(pso_b as *mut c_void) }, 0);
+    assert_eq!(fake_dev.refs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn draw_instanced_and_indexed_bypass_wrapper_reentry_on_adopted_list() {
     #[repr(C)]
     struct FakeAdoptedDrawList {

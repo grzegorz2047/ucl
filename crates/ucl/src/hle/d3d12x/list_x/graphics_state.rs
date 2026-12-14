@@ -1659,7 +1659,14 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
     };
     let resolved = resolve_and_record_pipeline(list as usize, target);
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
-    super::super::bind::set_pc_bound_pso_if_present(list, resolved);
+    if resolved == 0 {
+        super::super::bind::set_pc_bound_pso_if_present(list, 0);
+    } else if is_fallback {
+        let fallback_base = super::super::pso_async::peek(bound_pso);
+        super::super::bind::set_pc_bound_derived_pso_if_present(list, fallback_base, resolved);
+    } else {
+        super::super::bind::set_pc_bound_pso_if_present(list, resolved);
+    }
     LISTS.with_if_present(list as usize, |s| {
         s.using_fallback_pso = is_fallback;
     });

@@ -480,10 +480,14 @@ pub(super) unsafe fn prepare_abi_bind_locked(
         s.shared_view_noted = true;
     }
     let bind_pso = if root == 0 {
-        if pso_raw != 0 && s.pc_bound_pso == pso_raw {
+        if pso_raw != 0
+            && (s.pc_bound_pso == pso_raw
+                || (s.pc_bound_derived_for_base == pso_raw && s.pc_bound_pso != 0))
+        {
             false
         } else {
             s.pc_bound_pso = pso_raw;
+            s.pc_bound_derived_for_base = 0;
             true
         }
     } else {

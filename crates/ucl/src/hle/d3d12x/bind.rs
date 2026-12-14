@@ -466,6 +466,9 @@ struct State {
     /// Native `ID3D12PipelineState*` currently bound on the underlying PC command list
     /// (`0` = unknown / invalidated, forcing the next ABI bind to call `SetPipelineState`).
     pc_bound_pso: usize,
+    /// Base native `ID3D12PipelineState*` that `pc_bound_pso` is a `RSSetDepthBiasX` derived
+    /// fallback variant of (`0` when `pc_bound_pso` is not a derived depth-bias fallback).
+    pc_bound_derived_for_base: usize,
     shared: Option<Arc<Shared>>,
     shared_refused: bool,
     res_buf: Option<TwoPassBuf>,
@@ -632,6 +635,7 @@ impl State {
         self.cached_gfx_pso = (0, 0, 0);
         self.cached_cs_pso = (0, 0, 0, None);
         self.pc_bound_pso = 0;
+        self.pc_bound_derived_for_base = 0;
     }
 
     #[inline]
@@ -941,6 +945,7 @@ pub(super) fn invalidate_root_caches_if_present(list: *mut c_void) {
 pub(in crate::hle::d3d12x) fn invalidate_pc_root_cache(list: *mut c_void, gfx: bool) {
     with_if_present(list, |s| {
         s.pc_bound_pso = 0;
+        s.pc_bound_derived_for_base = 0;
         if gfx {
             s.invalidate_pc_root_gfx();
         } else {
@@ -951,7 +956,35 @@ pub(in crate::hle::d3d12x) fn invalidate_pc_root_cache(list: *mut c_void, gfx: b
 
 /// Update the tracked native `ID3D12PipelineState*` last bound on `list` if it has a `BindEntry`.
 pub(in crate::hle::d3d12x) fn set_pc_bound_pso_if_present(list: *mut c_void, pso: usize) {
-    with_if_present(list, |s| s.pc_bound_pso = pso);
+    with_if_present(list, |s| {
+        s.pc_bound_pso = pso;
+        s.pc_bound_derived_for_base = 0;
+    });
+}
+
+/// Record that `derived` is currently bound on `list` as a `RSSetDepthBiasX` fallback variant
+/// for its base native PSO so consecutive ABI binds for that base do not clobber the override.
+pub(in crate::hle::d3d12x) fn set_pc_bound_derived_pso_if_present(
+    list: *mut c_void,
+    fallback_base: usize,
+    derived: usize,
+) {
+    with_if_present(list, |s| {
+        if derived == 0 {
+            s.pc_bound_pso = 0;
+            s.pc_bound_derived_for_base = 0;
+        } else {
+            let base = if s.pc_bound_derived_for_base != 0 {
+                s.pc_bound_derived_for_base
+            } else if s.pc_bound_pso != 0 {
+                s.pc_bound_pso
+            } else {
+                fallback_base
+            };
+            s.pc_bound_derived_for_base = base;
+            s.pc_bound_pso = derived;
+        }
+    });
 }
 
 /// Invalidate both compute and graphics PC root signature / UMA window caches on `list`.
@@ -2288,6 +2321,7 @@ mod hotpath_tests {
             cached_gfx_pso: (0x1234, 0x5678, 0x9ABC),
             cached_cs_pso: (0x1234, 0x5678, 0x9ABC, Some(12)),
             pc_bound_pso: 0xDEAD,
+            pc_bound_derived_for_base: 0xBEEF,
             ..Default::default()
         };
         s.invalidate_pc_root_both();
@@ -2296,5 +2330,6 @@ mod hotpath_tests {
         assert_eq!(s.cached_gfx_pso, (0, 0, 0));
         assert_eq!(s.cached_cs_pso, (0, 0, 0, None));
         assert_eq!(s.pc_bound_pso, 0);
+        assert_eq!(s.pc_bound_derived_for_base, 0);
     }
 }

@@ -912,3 +912,57 @@ fn sharded_bases_support_insert_read_and_forget() {
     assert!(take_base_for_forget(p1).is_empty());
     assert_eq!(base_depth_bias_info(p1), None);
 }
+
+#[test]
+fn commit_depth_bias_pso_rejects_forgotten_base_without_leaking_entry() {
+    let base = 0xDEAD_C400usize;
+    let bias = DepthBias::new(-12.0, 0.0, 1.5);
+    let derived = 0xDEAD_D400usize;
+
+    register_test_base(base, false, DepthBias::ZERO);
+    // Simulate `take_base_for_forget` having removed `base` from `BASES` before commit acquires
+    // `DEPTH_BIAS_PSOS`: `commit_depth_bias_pso` checks `BASES.contains` under `DEPTH_BIAS_PSOS`
+    // and rejects `derived` instead of inserting an unreachable orphan entry.
+    drop(BASES.remove(base));
+    let (res, extra) = commit_depth_bias_pso(base, bias, derived);
+    assert_eq!(res, None);
+    assert_eq!(extra, derived);
+    assert_eq!(
+        DEPTH_BIAS_PSOS.lock().unwrap().as_ref().and_then(|m| m.get(&(base, bias)).copied()),
+        None,
+        "stale commit after BASES removal must never leave an orphan derived PSO in DEPTH_BIAS_PSOS"
+    );
+
+    // Racing commit vs `take_base_for_forget`: `derived` must be returned for release exactly once
+    // (either as `extra` from `commit_depth_bias_pso` or drained by `take_base_for_forget`), and
+    // zero entries for `base` may remain in `DEPTH_BIAS_PSOS`.
+    for round in 0..32usize {
+        let b = base + round * 0x10;
+        let d = derived + round * 0x10;
+        register_test_base(b, false, DepthBias::ZERO);
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_t = ready.clone();
+        let h = std::thread::spawn(move || {
+            ready_t.wait();
+            commit_depth_bias_pso(b, bias, d)
+        });
+        ready.wait();
+        let drained = take_base_for_forget(b);
+        let (committed, extra) = h.join().unwrap();
+        match committed {
+            None => {
+                assert_eq!(extra, d);
+                assert!(drained.is_empty());
+            }
+            Some(v) => {
+                assert_eq!(v, d);
+                assert_eq!(extra, 0);
+                assert_eq!(drained, vec![d]);
+            }
+        }
+        assert_eq!(
+            DEPTH_BIAS_PSOS.lock().unwrap().as_ref().and_then(|m| m.get(&(b, bias)).copied()),
+            None
+        );
+    }
+}

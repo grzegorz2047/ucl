@@ -580,7 +580,8 @@ struct CastableResEntry {
     alias: Option<CastableAliasInfo>,
 }
 
-/// Combined immutable + generation-guarded barrier metadata for a resource pointer.
+/// Combined structural castable barrier metadata for a resource pointer (depends only on
+/// primary/alias registration and alias attachment, never mutable transition state).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::hle::d3d12x) struct CastableBarrierInfo {
     /// Canonical primary raw pointer if `res` is a registered alias or primary, else `0`.
@@ -591,8 +592,6 @@ pub(in crate::hle::d3d12x) struct CastableBarrierInfo {
     pub(in crate::hle::d3d12x) needs_barrier_target: bool,
     /// True iff `res` (or its resolved primary) has `total_subresources > 1`.
     pub(in crate::hle::d3d12x) is_multisub: bool,
-    /// Initial recorded state of subresource 0 when `res` is a castable primary or alias.
-    pub(in crate::hle::d3d12x) initial_state: Option<u32>,
 }
 
 impl CastableBarrierInfo {
@@ -617,7 +616,6 @@ impl CastableResEntry {
                 needs_state_note: false,
                 needs_barrier_target: true,
                 is_multisub: p.is_multi_sub(),
-                initial_state: Some(p.load_record_state(0)),
             };
         }
         if let Some(p) = &self.primary {
@@ -628,7 +626,6 @@ impl CastableResEntry {
                 needs_state_note: !has_alias && !p.override_initial_common,
                 needs_barrier_target,
                 is_multisub: p.is_multi_sub(),
-                initial_state: Some(p.load_record_state(0)),
             };
         }
         CastableBarrierInfo::default()
@@ -658,7 +655,7 @@ static CASTABLE_RES: super::super::sharded::Sharded<CastableResEntry> =
     super::super::sharded::Sharded::new();
 static CASTABLE_KEYS: Mutex<Option<CastableKeyIndex>> = Mutex::new(None);
 /// Per-shard generation bumped strictly under `res`'s `CASTABLE_RES` shard lock on every insert,
-/// alias attach, primary/alias release forget, and subresource-0 state transition note.
+/// alias attach, and primary/alias release forget.
 static CASTABLE_GEN: [AtomicU64; 64] = [const { AtomicU64::new(1) }; 64];
 /// Number of live castable primaries in `CASTABLE_RES`.
 static CASTABLE_PRIMARY_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1240,8 +1237,8 @@ pub(in crate::hle::d3d12x) fn castable_alias_primary_format(resource: usize) -> 
         .flatten()
 }
 
-/// Combined castable barrier lookup (`primary_raw`, `needs_state_note`, `needs_barrier_target`,
-/// `is_multisub`, `initial_state`) together with its exact in-shard `CASTABLE_GEN` token.
+/// Combined structural castable barrier lookup (`primary_raw`, `needs_state_note`,
+/// `needs_barrier_target`, `is_multisub`) together with its exact in-shard `CASTABLE_GEN` token.
 pub(in crate::hle::d3d12x) fn castable_barrier_info_and_gen(
     resource: usize,
 ) -> (CastableBarrierInfo, u64) {
@@ -1320,7 +1317,6 @@ pub(in crate::hle::d3d12x) fn is_castable_alias_or_primary(resource: usize) -> b
 /// Reads live `load_record_state(0)` (initialized to `initial_state` and kept up to date across
 /// legacy transitions) so `#146` never sees a stale creation-time `initial_state` after legacy
 /// `#26` transitions.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn castable_primary_initial_state(resource: usize) -> Option<u32> {
     if resource == 0 || !any_castable_primary() {
         return None;
@@ -2257,20 +2253,11 @@ pub(in crate::hle::d3d12x) fn note_castable_primary_subresource_state(
             return;
         }
         if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
-            let changed_0 = p.record_state.load(Ordering::Acquire) != after;
             p.store_record_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, after);
             p.store_exec_state(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, after);
-            if changed_0 {
-                bump_castable_gen(orig_res);
-            }
         } else if sub < p.total_subresources {
-            let changed_0 =
-                (sub == 0 || !p.is_multi_sub()) && p.record_state.load(Ordering::Acquire) != after;
             p.store_record_state(sub, after);
             p.store_exec_state(sub, after);
-            if changed_0 {
-                bump_castable_gen(orig_res);
-            }
         }
     });
 }
@@ -3895,13 +3882,14 @@ mod tests {
             assert!(info1.needs_state_note);
             assert!(!info1.needs_barrier_target);
             assert!(!info1.is_multisub);
-            assert_eq!(info1.initial_state, Some(0));
+            assert_eq!(castable_primary_initial_state(raw), Some(0));
 
-            // Subresource-0 legacy state note bumps CASTABLE_GEN and updates initial_state.
+            // Subresource-0 legacy state note updates live initial state without thrashing CASTABLE_GEN.
             note_castable_primary_subresource_state(raw, 0, 0, 8);
+            assert_eq!(castable_primary_initial_state(raw), Some(8));
             let (info2, g2) = castable_barrier_info_and_gen(raw);
-            assert!(g2 > g1, "subresource-0 transition note must bump CASTABLE_GEN");
-            assert_eq!(info2.initial_state, Some(8));
+            assert_eq!(g2, g1);
+            assert_eq!(info2, info1);
 
             // Attaching an alias updates both alias shard and primary shard generations.
             let p_arc = CASTABLE_RES.read(raw, |e| e.primary.clone()).flatten().unwrap();
