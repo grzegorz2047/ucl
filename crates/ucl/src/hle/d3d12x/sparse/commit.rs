@@ -532,12 +532,6 @@ pub unsafe fn decommitted_ranges_with_homes(runs: &[(usize, usize, Option<usize>
     }
 }
 
-/// Lock-free atomic hint indicating whether deferred tile mappings are waiting to flush.
-#[inline]
-pub fn has_pending_tile_maps() -> bool {
-    PENDING.load(Ordering::Acquire)
-}
-
 /// `decommitted` around the caller's decommit `os` of `[a, a + n)` in a sparse window (its
 /// VirtualFree, called with no lock of UCL's held; its result is returned): a CPU view there (a
 /// title's reservation of 64 KiB pages that a GPU view shows) has its pages taken as holes by

@@ -413,6 +413,29 @@ pub(super) fn resolve_target_physical_ranges(
     Some(coalesce_page_ranges(&homes))
 }
 
+/// Non-blocking variant of [`resolve_target_physical_ranges`], returning `None` on lock
+/// contention, ongoing `AWAY` page mutations, or zero owned pages so callers fail closed.
+pub(super) fn try_resolve_target_physical_ranges(
+    raw_va: usize,
+    va: usize,
+    console_bytes: Option<u64>,
+    total: u32,
+) -> Option<Vec<(usize, usize)>> {
+    let (first, own) = (total > 0).then(|| owned_pages(va, console_bytes, total as usize)).flatten()?;
+    if own == 0 {
+        return None;
+    }
+    let raw_first = if raw_va == va {
+        first
+    } else {
+        owned_pages(raw_va, console_bytes, total as usize).map_or(first, |(rf, _)| rf)
+    };
+    let homes = within(Part::Homes, || {
+        crate::hle::kernelx::try_resolve_title_page_homes_for(raw_first, first, own)
+    })?;
+    Some(coalesce_page_ranges(&homes))
+}
+
 /// Whether cancelling a `HeldUnmap` in `remap_if_unmapped` must rebind the target against
 /// current physical-page homes (either already flagged `phys_dirty` or an undrained remap
 /// occurred after this device's `last_remap_seq`).

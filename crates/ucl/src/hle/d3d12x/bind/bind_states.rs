@@ -20,6 +20,11 @@ pub(super) struct BindEntry {
     /// intervening GPU work (cleared by `mark_uav_dirty`, `mark_rt_ds_dirty`, and
     /// `reset_uav_dirty`) so an immediately subsequent subsumed global barrier is elided.
     pub(super) last_global_valid: AtomicBool,
+    /// True immediately after a legacy null `D3D12_RESOURCE_BARRIER_TYPE_UAV(NULL)` was emitted
+    /// (`emit_uav_barrier_pc` / legacy fallback) with no full RT/DS/COPY/UMA sync yet: per D3D12
+    /// spec, legacy `UAV(NULL)` ONLY orders `UNORDERED_ACCESS`, so follow-up `#146` `COPY` and
+    /// `RT -> SRV` enhanced barriers must NEVER be clean-elided.
+    pub(super) legacy_uav_only: AtomicBool,
     pub(super) last_global_sb: std::sync::atomic::AtomicU32,
     pub(super) last_global_sa: std::sync::atomic::AtomicU32,
     pub(super) last_global_ab: std::sync::atomic::AtomicU32,
@@ -34,6 +39,7 @@ impl Default for BindEntry {
             uma_uav_dirty: AtomicBool::new(true),
             rt_ds_dirty: AtomicBool::new(true),
             last_global_valid: AtomicBool::new(false),
+            legacy_uav_only: AtomicBool::new(false),
             last_global_sb: std::sync::atomic::AtomicU32::new(0),
             last_global_sa: std::sync::atomic::AtomicU32::new(0),
             last_global_ab: std::sync::atomic::AtomicU32::new(0),
@@ -354,6 +360,9 @@ pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
         if entry.last_global_valid.load(Ordering::Acquire) {
             entry.last_global_valid.store(false, Ordering::Release);
         }
+        if entry.legacy_uav_only.load(Ordering::Acquire) {
+            entry.legacy_uav_only.store(false, Ordering::Release);
+        }
         if !entry.uma_uav_dirty.load(Ordering::Acquire) {
             entry.uma_uav_dirty.store(true, Ordering::Release);
         }
@@ -366,6 +375,9 @@ pub(in crate::hle::d3d12x) fn mark_rt_ds_dirty(list: *mut c_void) {
     update_entry_if_present(list, |entry| {
         if entry.last_global_valid.load(Ordering::Acquire) {
             entry.last_global_valid.store(false, Ordering::Release);
+        }
+        if entry.legacy_uav_only.load(Ordering::Acquire) {
+            entry.legacy_uav_only.store(false, Ordering::Release);
         }
         if !entry.rt_ds_dirty.load(Ordering::Acquire) {
             entry.rt_ds_dirty.store(true, Ordering::Release);
@@ -383,6 +395,9 @@ pub(in crate::hle::d3d12x) fn reset_uav_dirty(list: *mut c_void) {
     update_entry_if_present(list, |entry| {
         if entry.last_global_valid.load(Ordering::Acquire) {
             entry.last_global_valid.store(false, Ordering::Release);
+        }
+        if entry.legacy_uav_only.load(Ordering::Acquire) {
+            entry.legacy_uav_only.store(false, Ordering::Release);
         }
         if !entry.uma_uav_dirty.load(Ordering::Acquire) {
             entry.uma_uav_dirty.store(true, Ordering::Release);
@@ -455,16 +470,38 @@ pub(in crate::hle::d3d12x) fn clear_uma_uav_dirty(list: *mut c_void) {
 pub(in crate::hle::d3d12x) fn clear_rt_ds_dirty(list: *mut c_void) {
     update_live_entry(list, |entry| {
         entry.rt_ds_dirty.store(false, Ordering::Release);
+        entry.legacy_uav_only.store(false, Ordering::Release);
     });
 }
 
-/// Mark `list` clean for both UMA/UAV and RT/DS work (e.g. after legacy global `UAV(NULL)` or
-/// full `SYNC_ALL / ACCESS_COMMON` global sync). Never call after a scoped `UAV(Some(res))`.
+/// Mark `list` clean for both UMA/UAV and RT/DS work (e.g. after full `SYNC_ALL / ACCESS_COMMON`
+/// global sync). Never call after a scoped `UAV(Some(res))` or legacy `UAV(NULL)`.
 pub(in crate::hle::d3d12x) fn clear_uav_dirty(list: *mut c_void) {
     update_live_entry(list, |entry| {
         entry.uma_uav_dirty.store(false, Ordering::Release);
         entry.rt_ds_dirty.store(false, Ordering::Release);
+        entry.legacy_uav_only.store(false, Ordering::Release);
     });
+}
+
+/// Update barrier state after emitting a legacy null `D3D12_RESOURCE_BARRIER_TYPE_UAV(NULL)`:
+/// invalidates any cached `last_global_barrier` (because legacy `UAV(NULL)` ONLY orders
+/// `UNORDERED_ACCESS`, NEVER `COPY`, `RENDER_TARGET`, `DEPTH_STENCIL`, or `SHADER_RESOURCE`
+/// transitions) and marks `legacy_uav_only = true` so subsequent enhanced `#146` `COPY` and
+/// `RT -> SRV` barriers are never clean-elided while preserving legacy `UAV(NULL)` elision.
+pub(in crate::hle::d3d12x) fn clear_after_legacy_uav_barrier(list: *mut c_void) {
+    update_live_entry(list, |entry| {
+        entry.uma_uav_dirty.store(false, Ordering::Release);
+        entry.rt_ds_dirty.store(false, Ordering::Release);
+        entry.last_global_valid.store(false, Ordering::Release);
+        entry.legacy_uav_only.store(true, Ordering::Release);
+    });
+}
+
+/// True iff the list's current clean mark came solely from a legacy null `UAV` barrier with no
+/// subsequent full enhanced global sync or intervening GPU work.
+pub(in crate::hle::d3d12x) fn is_legacy_uav_only(list: *mut c_void) -> bool {
+    query_entry(list, false, |entry| entry.legacy_uav_only.load(Ordering::Acquire))
 }
 
 /// True unless a full UMA/UAV-covering global barrier ran with no intervening GPU work, reset, or
@@ -521,6 +558,7 @@ impl BindStateBench {
                 uma_uav_dirty: AtomicBool::new(true),
                 rt_ds_dirty: AtomicBool::new(false),
                 last_global_valid: AtomicBool::new(false),
+                legacy_uav_only: AtomicBool::new(false),
                 last_global_sb: std::sync::atomic::AtomicU32::new(0),
                 last_global_sa: std::sync::atomic::AtomicU32::new(0),
                 last_global_ab: std::sync::atomic::AtomicU32::new(0),

@@ -1675,6 +1675,7 @@ pub(super) unsafe fn flush_deferred_srv_rewrites_with_gate(
 /// Remove a deferred placeholder entry on final title `Release`. Cleans up its backing `PAGES` /
 /// `placements` / `PLACED_TEXTURES` entries and returns any materialized `ID3D12Resource` so the
 /// caller can release it AFTER `placeholder`'s shared-heap descriptors are nulled.
+#[cfg(test)]
 pub(in crate::hle::d3d12x) fn forget_deferred(resource: usize) -> Option<ID3D12Resource> {
     forget_deferred_with_bytes(resource).map(|(res, _, _)| res)
 }

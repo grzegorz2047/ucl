@@ -1084,3 +1084,162 @@ fn scatter_batched_decommits_and_reused_addrs_preserve_bytes_and_order() {
         mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
     }
 }
+
+#[test]
+fn pending_decommits_guard_registers_home_ranges_and_blocks_concurrent_free_and_map() {
+    let mut d = DeferredDecommits::default();
+    d.push_sparse(0x10_0000, PHYS_PAGE, Some(0x80_0000));
+    d.push_sparse(0x12_0000, PHYS_PAGE, None);
+    d.push_sparse(0x14_0000, PHYS_PAGE, Some(0));
+    let mut ranges = Vec::new();
+    d.extend_pending_ranges(&mut ranges);
+    page_map::coalesce_sorted_ranges(&mut ranges);
+    assert_eq!(
+        ranges,
+        vec![
+            (0x10_0000, 0x11_0000),
+            (0x12_0000, 0x13_0000),
+            (0x14_0000, 0x15_0000),
+            (0x80_0000, 0x81_0000),
+        ],
+        "DeferredDecommits must include non-zero home ranges in PendingDecommitGuard"
+    );
+
+    unsafe {
+        let Some(u) = crate::gpu::uma::get() else {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        };
+        let Some(mut pages_free) = sparse_pages(1) else {
+            return crate::gpu::recomp::runner::skip_test("no lazy sparse homes");
+        };
+        let Some(mut pages_map) = sparse_pages(1) else {
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_free.as_mut_ptr());
+            return crate::gpu::recomp::runner::skip_test("no lazy sparse homes");
+        };
+        let Some((va1, _)) = u.sparse_alloc(PHYS_PAGE, PHYS_PAGE) else {
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_free.as_mut_ptr());
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_map.as_mut_ptr());
+            return crate::gpu::recomp::runner::skip_test("no sparse VA");
+        };
+        let Some((va2, _)) = u.sparse_alloc(PHYS_PAGE, PHYS_PAGE) else {
+            u.sparse_release(va1);
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_free.as_mut_ptr());
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_map.as_mut_ptr());
+            return crate::gpu::recomp::runner::skip_test("no sparse VA");
+        };
+        let Some((va_remap, _)) = u.sparse_alloc(PHYS_PAGE, PHYS_PAGE) else {
+            u.sparse_release(va1);
+            u.sparse_release(va2);
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_free.as_mut_ptr());
+            FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_map.as_mut_ptr());
+            return crate::gpu::recomp::runner::skip_test("no sparse VA");
+        };
+
+        // 1. Unmap sparse va1 (untouched lazy -> give_back_runs is empty; home enters defer.sparse).
+        //    FreeTitlePhysicalPages on page_free touches only its home and MUST block until decommit finishes.
+        assert_eq!(MapTitlePhysicalPages(va1 as *mut c_void, 1, 0, 4, pages_free.as_mut_ptr()) as usize, va1);
+        let entered = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered_h = std::sync::Arc::clone(&entered);
+        let release_h = std::sync::Arc::clone(&release);
+        let t_unmap = std::thread::spawn(move || {
+            AFTER_AWAY_DECOMMIT_DROP.set(Some(Box::new(move || {
+                {
+                    let (m, cv) = &*entered_h;
+                    *m.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (m, cv) = &*release_h;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            })));
+            assert_eq!(MapTitlePhysicalPages(va1 as *mut c_void, 1, 0, 4, std::ptr::null_mut()) as usize, va1);
+        });
+        {
+            let (m, cv) = &*entered;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        let free_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let free_done_w = std::sync::Arc::clone(&free_done);
+        let p_free = pages_free[0];
+        let t_free = std::thread::spawn(move || {
+            let mut p = p_free;
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut p), 1);
+            free_done_w.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !free_done.load(Ordering::Acquire),
+            "FreeTitlePhysicalPages must wait on pending-decommit physical home range"
+        );
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        t_unmap.join().unwrap();
+        t_free.join().unwrap();
+        assert!(free_done.load(Ordering::Acquire));
+
+        // 2. Unmap sparse va2 while MapTitlePhysicalPages maps page_map to disjoint va_remap:
+        //    the map ONLY touches va_remap and home(page_map), so it MUST also block until decommit finishes.
+        assert_eq!(MapTitlePhysicalPages(va2 as *mut c_void, 1, 0, 4, pages_map.as_mut_ptr()) as usize, va2);
+        let entered2 = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release2 = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered2_h = std::sync::Arc::clone(&entered2);
+        let release2_h = std::sync::Arc::clone(&release2);
+        let t_unmap2 = std::thread::spawn(move || {
+            AFTER_AWAY_DECOMMIT_DROP.set(Some(Box::new(move || {
+                {
+                    let (m, cv) = &*entered2_h;
+                    *m.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (m, cv) = &*release2_h;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            })));
+            assert_eq!(MapTitlePhysicalPages(va2 as *mut c_void, 1, 0, 4, std::ptr::null_mut()) as usize, va2);
+        });
+        {
+            let (m, cv) = &*entered2;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        let map_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let map_done_w = std::sync::Arc::clone(&map_done);
+        let p_map = pages_map[0];
+        let t_map = std::thread::spawn(move || {
+            let mut p = p_map;
+            assert_eq!(MapTitlePhysicalPages(va_remap as *mut c_void, 1, 0, 4, &mut p) as usize, va_remap);
+            map_done_w.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !map_done.load(Ordering::Acquire),
+            "MapTitlePhysicalPages must wait on pending-decommit physical home range"
+        );
+        {
+            let (m, cv) = &*release2;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        t_unmap2.join().unwrap();
+        t_map.join().unwrap();
+        assert!(map_done.load(Ordering::Acquire));
+
+        assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages_map.as_mut_ptr()), 1);
+        u.sparse_release(va1);
+        u.sparse_release(va2);
+        u.sparse_release(va_remap);
+    }
+}

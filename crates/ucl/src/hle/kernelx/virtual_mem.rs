@@ -392,47 +392,32 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
         // skipping `PAGE_GUARD` protects guard semantics; freeing via `VirtualFree` returns budget.
         if p & 0x100 == 0 {
             if let Some(policy) = sparse_heaps_policy().filter(|pol| size >= pol.min_bytes) {
-                let rounded = size.max(1).div_ceil(align) * align;
                 let pressure = crate::hle::d3d12x::vram::sparse_coherent_pressure_active();
-                match SPARSE_COHERENT.lock().unwrap().try_reserve(rounded, policy, pressure) {
-                    Ok(_) => {
-                        if let Some((q, actual)) = crate::hle::d3d12x::sparse::alloc_lazy_above(rounded, align) {
-                            let live_bytes = SPARSE_COHERENT.lock().unwrap().confirm(q, rounded, actual);
-                            let cap_suffix = policy
-                                .max_total_bytes
-                                .map_or_else(String::new, |cap| format!(" / {} MB cap", cap >> 20));
-                            crate::xlog_info!(
-                                "kernelx: GPU heap {} MB in sparse VRAM via UCL_COHERENT_HEAPS (live {} MB{cap_suffix})",
-                                size >> 20,
-                                live_bytes >> 20,
-                            );
-                            trace_mem("VirtualAlloc (graphics heap, sparse VRAM)", 0, actual, t as u64, p, q);
-                            crate::gpu::uma::note_coherent_need(ASKED.load(Ordering::Relaxed));
-                            return q as *mut c_void;
-                        }
-                        SPARSE_COHERENT.lock().unwrap().cancel(rounded);
-                    }
-                    Err(reason) => {
-                        let stats = SPARSE_COHERENT.lock().unwrap().stats();
-                        let count = match reason {
-                            SparseRouteSkip::BudgetCap => stats.capped_heaps,
-                            SparseRouteSkip::Pressure => stats.pressure_skipped_heaps,
-                        };
-                        if count <= 4 || count.is_power_of_two() {
-                            let label = match reason {
-                                SparseRouteSkip::BudgetCap => "sparse budget cap",
-                                SparseRouteSkip::Pressure => "VRAM/RAM pressure",
-                            };
-                            crate::xlog_info!(
-                                "kernelx: coherent GPU heap {} MB kept in coherent UMA ({label}; live sparse {} MB, routed {}, capped {}, pressure-skipped {})",
-                                size >> 20,
-                                stats.live_bytes >> 20,
-                                stats.routed_heaps,
-                                stats.capped_heaps,
-                                stats.pressure_skipped_heaps,
-                            );
-                        }
-                    }
+                if let SparseCoherentOutcome::Allocated { addr: q, actual, live_bytes } =
+                    try_alloc_sparse_coherent_with(
+                        &SPARSE_COHERENT,
+                        size,
+                        align,
+                        policy,
+                        pressure,
+                        |va| va < 0x1_0000_0000 || uma.is_some_and(|u| u.window_of(va) == Some(0)),
+                        |rounded, al| crate::hle::d3d12x::sparse::alloc_lazy_above(rounded, al),
+                        |va| {
+                            let _ = crate::hle::d3d12x::sparse::free(va);
+                        },
+                    )
+                {
+                    let cap_suffix = policy
+                        .max_total_bytes
+                        .map_or_else(String::new, |cap| format!(" / {} MB cap", cap >> 20));
+                    crate::xlog_info!(
+                        "kernelx: GPU heap {} MB in sparse VRAM via UCL_COHERENT_HEAPS (live {} MB{cap_suffix})",
+                        size >> 20,
+                        live_bytes >> 20,
+                    );
+                    trace_mem("VirtualAlloc (graphics heap, sparse VRAM)", 0, actual, t as u64, p, q);
+                    crate::gpu::uma::note_coherent_need(ASKED.load(Ordering::Relaxed));
+                    return q as *mut c_void;
                 }
             }
         }
@@ -570,16 +555,99 @@ impl SparseCoherentTracker {
         self.stats.live_bytes = self.live_bytes;
     }
 
-    pub(super) fn forget(&mut self, addr: usize) -> Option<usize> {
-        let len = self.allocs.remove(&addr)?;
+    pub(super) fn take_alloc(&mut self, addr: usize) -> Option<usize> {
+        self.allocs.remove(&addr)
+    }
+
+    pub(super) fn release_budget(&mut self, len: usize) {
         self.live_bytes = self.live_bytes.saturating_sub(len);
         self.stats.live_bytes = self.live_bytes;
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget(&mut self, addr: usize) -> Option<usize> {
+        let len = self.take_alloc(addr)?;
+        self.release_budget(len);
         Some(len)
     }
 
     pub(super) fn stats(&self) -> SparseCoherentStats {
         self.stats
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SparseCoherentOutcome {
+    Allocated { addr: usize, actual: usize, live_bytes: usize },
+    Declined,
+}
+
+/// Reserve budget under `tracker` (dropping its mutex guard before entering `match`), allocate
+/// above sparse window 0 via `alloc_sparse`, reject/release any window-0 spill immediately,
+/// and confirm or cancel without ever re-entering the mutex while locked.
+pub(super) unsafe fn try_alloc_sparse_coherent_with(
+    tracker: &std::sync::Mutex<SparseCoherentTracker>,
+    size: usize,
+    align: usize,
+    policy: SparseCoherentPolicy,
+    pressure: bool,
+    is_window0: impl FnOnce(usize) -> bool,
+    alloc_sparse: impl FnOnce(usize, usize) -> Option<(usize, usize)>,
+    release_sparse: impl FnOnce(usize),
+) -> SparseCoherentOutcome {
+    let rounded = size.max(1).div_ceil(align) * align;
+    let decision = tracker.lock().unwrap().try_reserve(rounded, policy, pressure);
+    match decision {
+        Ok(_) => {
+            if let Some((q, actual)) = alloc_sparse(rounded, align) {
+                if is_window0(q) {
+                    release_sparse(q);
+                    tracker.lock().unwrap().cancel(rounded);
+                    return SparseCoherentOutcome::Declined;
+                }
+                let live_bytes = tracker.lock().unwrap().confirm(q, rounded, actual);
+                return SparseCoherentOutcome::Allocated { addr: q, actual, live_bytes };
+            }
+            tracker.lock().unwrap().cancel(rounded);
+        }
+        Err(reason) => {
+            let stats = tracker.lock().unwrap().stats();
+            let count = match reason {
+                SparseRouteSkip::BudgetCap => stats.capped_heaps,
+                SparseRouteSkip::Pressure => stats.pressure_skipped_heaps,
+            };
+            if count <= 4 || count.is_power_of_two() {
+                let label = match reason {
+                    SparseRouteSkip::BudgetCap => "sparse budget cap",
+                    SparseRouteSkip::Pressure => "VRAM/RAM pressure",
+                };
+                crate::xlog_info!(
+                    "kernelx: coherent GPU heap {} MB kept in coherent UMA ({label}; live sparse {} MB, routed {}, capped {}, pressure-skipped {})",
+                    size >> 20,
+                    stats.live_bytes >> 20,
+                    stats.routed_heaps,
+                    stats.capped_heaps,
+                    stats.pressure_skipped_heaps,
+                );
+            }
+        }
+    }
+    SparseCoherentOutcome::Declined
+}
+
+/// Remove `addr` from `tracker` BEFORE `release_va` frees the sparse reservation (preventing
+/// VA-reuse ABA), then subtract the freed budget AFTER `release_va` returns.
+pub(super) fn free_sparse_coherent_with(
+    tracker: &std::sync::Mutex<SparseCoherentTracker>,
+    addr: usize,
+    release_va: impl FnOnce(usize),
+) -> Option<usize> {
+    let bytes = tracker.lock().unwrap().take_alloc(addr);
+    release_va(addr);
+    if let Some(len) = bytes {
+        tracker.lock().unwrap().release_budget(len);
+    }
+    bytes
 }
 
 static SPARSE_COHERENT: std::sync::LazyLock<std::sync::Mutex<SparseCoherentTracker>> =
@@ -816,8 +884,9 @@ unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
             lazy::unmark_sparse_all(a, n);
             mirrors::released(a);
             let gone = mirrors::place_gone(a, n);
-            u.sparse_release(a);
-            let _ = SPARSE_COHERENT.lock().unwrap().forget(a);
+            let _ = free_sparse_coherent_with(&SPARSE_COHERENT, a, |addr| {
+                u.sparse_release(addr);
+            });
             // (tiles may show pages kept here)
             if mirrors::any_mapped() {
                 crate::hle::d3d12x::sparse::forget_mirrors(a, n);

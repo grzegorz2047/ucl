@@ -1158,18 +1158,30 @@ pub(super) fn indirect_slice_floor(need: u64, record: u64, split: u32, batch: u6
     need.max((mb.min(32) << 20).min(limit))
 }
 
-/// Default `UCL_BATCH_INDIRECT_MIN_MB` slice floor when unset: `4` MiB whenever `batch_cap >= 32 MiB`
-/// (packs 16 small `< 8 KiB` indirect draws per 64 MiB / 32 per 128 MiB batch buffer instead of
-/// forcing early flushes at 16 MiB, while large `>= 8 KiB` active indirect draws get full
-/// `single_cap` / proactive multi-slice spike headroom), or `0` for smaller `batch_cap` so
-/// `BATCH_INDIRECT_MIN` applies. Any explicit numeric `UCL_BATCH_INDIRECT_MIN_MB` env value
-/// (including `0`) overrides the default.
+/// Default `UCL_BATCH_INDIRECT_MIN_MB` slice floor when unset:
+/// - `16` MiB for `>= 32 MiB` batch buffers when `hint` is `None`/`Some(0)` (preserving first-visible
+///   burst headroom across `0 -> 682` without clamps) or when `record_bytes >= LARGE_RECORD_THRESHOLD`
+///   (`8192 B`);
+/// - `4` MiB for steady-state small-record (`< 8192 B`, `hint = Some(g > 0)`) draws, packing 16
+///   draws per 64 MiB / 32 per 128 MiB batch buffer;
+/// - `0` for smaller `< 32 MiB` batch buffers so `BATCH_INDIRECT_MIN` applies.
+/// Any explicit numeric `UCL_BATCH_INDIRECT_MIN_MB` env value (including `0`) overrides the default.
 #[inline]
-pub(super) const fn default_batch_indirect_min_mb(override_mb: Option<u64>, batch_cap: u64) -> u64 {
+pub(super) const fn default_batch_indirect_min_mb_for(
+    override_mb: Option<u64>,
+    batch_cap: u64,
+    record_bytes: u64,
+    hint: Option<u32>,
+) -> u64 {
     match override_mb {
         Some(v) => v,
-        None if batch_cap >= (32 << 20) => 4,
-        None => 0,
+        None if batch_cap < (32 << 20) => 0,
+        None if !matches!(hint, Some(g) if g > 0)
+            || record_bytes >= super::indirect_feedback::LARGE_RECORD_THRESHOLD =>
+        {
+            16
+        }
+        None => 4,
     }
 }
 
@@ -1180,8 +1192,13 @@ pub(super) fn parse_batch_indirect_min_mb_override(raw: Option<&str>) -> Option<
 
 #[cfg(test)]
 #[inline]
-fn parse_batch_indirect_min_mb(raw: Option<&str>, batch_cap: u64) -> u64 {
-    default_batch_indirect_min_mb(parse_batch_indirect_min_mb_override(raw), batch_cap)
+fn parse_batch_indirect_min_mb(
+    raw: Option<&str>,
+    batch_cap: u64,
+    record_bytes: u64,
+    hint: Option<u32>,
+) -> u64 {
+    default_batch_indirect_min_mb_for(parse_batch_indirect_min_mb_override(raw), batch_cap, record_bytes, hint)
 }
 
 #[cfg(test)]
@@ -1198,24 +1215,26 @@ fn slice_floor_covers_modest_spikes_and_preserves_caps() {
     assert_eq!(indirect_slice_floor(256, 256, 65535, 32 * mib, 16), 256);
     assert_eq!(indirect_slice_floor(22 * mib, 21008, 1, 32 * mib, 16), 22 * mib);
 
-    // Default floor resolves to 4 MiB for >=32 MiB shared batch buffers (fitting 16 small draws
-    // per 64 MiB / 32 per 128 MiB batch), 0 for tiny batch buffers, and honors explicit overrides.
-    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib), 4);
-    assert_eq!(parse_batch_indirect_min_mb(None, 32 * mib), 4);
-    assert_eq!(parse_batch_indirect_min_mb(None, 16 * mib), 0);
-    assert_eq!(parse_batch_indirect_min_mb(Some("0"), 64 * mib), 0);
-    assert_eq!(parse_batch_indirect_min_mb(Some("8"), 64 * mib), 8);
-    assert_eq!(parse_batch_indirect_min_mb(Some("bad"), 64 * mib), 4);
+    // Default floor preserves 16 MiB for `Some(0)` / `None` / large `>= 8192 B` draws on >=32 MiB
+    // shared batch buffers, lowers active `< 8192 B` draws to 4 MiB, returns 0 for tiny batch
+    // buffers, and honors explicit numeric overrides (including "0").
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 21_008, Some(0)), 16);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 2_048, Some(0)), 16);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 21_008, Some(16)), 16);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 2_048, Some(16)), 4);
+    assert_eq!(parse_batch_indirect_min_mb(None, 32 * mib, 2_048, Some(16)), 4);
+    assert_eq!(parse_batch_indirect_min_mb(None, 16 * mib, 21_008, Some(0)), 0);
+    assert_eq!(parse_batch_indirect_min_mb(Some("0"), 64 * mib, 21_008, Some(0)), 0);
+    assert_eq!(parse_batch_indirect_min_mb(Some("8"), 64 * mib, 2_048, Some(16)), 8);
+    assert_eq!(parse_batch_indirect_min_mb(Some("bad"), 64 * mib, 21_008, Some(0)), 16);
 
-    // Small-record (`< 8192 B`) indirect draws pack tightly at 4 MiB (16 draws per 64 MiB batch).
+    // Small-record (`< 8192 B`) active indirect draws pack tightly at 4 MiB (16 draws per 64 MiB batch).
     let (small_reg, small_sl) =
         plan_batch_indirect_slices_proactive(2_048, 1, Some(16), 64 * mib, 4, true);
     assert_eq!((small_reg, small_sl), (4 * mib, 1));
 
-    // Verify all 5 observed early burst cases fit with 0 clamps inside 64 MiB & 32 MiB shared batch
-    // buffers even at the lowered 4 MiB small-draw floor, via `single_cap` / proactive multi-slice.
+    // Verify all 5 observed early burst cases stay 1-slice with 0 clamps inside 64 MiB & 32 MiB.
     for batch_cap in [64 * mib, 32 * mib] {
-        let mb = parse_batch_indirect_min_mb(None, batch_cap);
         for (record_bytes, hint, raw_n) in [
             (18_960u64, Some(138u32), 596u32),
             (14_864, Some(141), 809),
@@ -1223,14 +1242,15 @@ fn slice_floor_covers_modest_spikes_and_preserves_caps() {
             (23_056, Some(90), 374),
             (21_008, Some(99), 438),
         ] {
+            let mb = parse_batch_indirect_min_mb(None, batch_cap, record_bytes, hint);
             let (region, slices) =
                 plan_batch_indirect_slices_proactive(record_bytes, 1, hint, batch_cap, mb, true);
-            assert!(slices >= 1);
+            assert_eq!(slices, 1);
             assert!(region <= batch_cap, "slice must fit inside existing shared batch buffer");
-            let cap = record_groups(region, record_bytes, 1).saturating_mul(slices);
+            let cap = record_groups(region, record_bytes, 1);
             assert!(
                 cap >= raw_n,
-                "4 MiB small-draw floor + proactive headroom must cover raw_n={raw_n} for record_bytes={record_bytes} (got cap={cap}, region={region}, slices={slices})"
+                "default floor must cover raw_n={raw_n} for record_bytes={record_bytes} (got cap={cap}, region={region})"
             );
         }
     }
@@ -2380,7 +2400,7 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
     let override_mb = *FLOOR_MB_OVERRIDE.get_or_init(|| {
         parse_batch_indirect_min_mb_override(std::env::var("UCL_BATCH_INDIRECT_MIN_MB").ok().as_deref())
     });
-    let mb = default_batch_indirect_min_mb(override_mb, batch_cap);
+    let mb = default_batch_indirect_min_mb_for(override_mb, batch_cap, record_bytes, hint);
     let split = tp.mesh_groups_per_record;
     let can_slice = tp.kind == "MS";
     let (region, slices) = plan_batch_indirect_slices_proactive(record_bytes, split, hint, batch_cap, mb, can_slice);

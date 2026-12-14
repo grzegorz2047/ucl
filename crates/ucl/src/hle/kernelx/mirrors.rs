@@ -596,6 +596,23 @@ pub fn shown_pages_at(first: usize, count: usize) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let p = read_pages();
+    shown_pages_at_in(&p, first, count)
+}
+
+/// Non-blocking variant of [`shown_pages_at`], returning `None` on lock contention.
+pub fn try_shown_pages_at(first: usize, count: usize) -> Option<Vec<(usize, usize)>> {
+    if count == 0 || MAPPED.load(Ordering::Acquire) == 0 {
+        return Some(Vec::new());
+    }
+    let p = match PAGES.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(shown_pages_at_in(&p, first, count))
+}
+
+fn shown_pages_at_in(p: &Pages, first: usize, count: usize) -> Vec<(usize, usize)> {
     if p.shown.is_empty() {
         return Vec::new();
     }

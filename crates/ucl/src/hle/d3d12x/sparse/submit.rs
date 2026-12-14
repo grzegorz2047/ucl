@@ -576,7 +576,7 @@ impl State {
         s.fill = fill;
         // (`UCL_LOOK_STATS=2`: the gather of the pages apart from their scan)
         let t_gathered = super::super::look_stats::deep().then(std::time::Instant::now);
-        let shares = scan_pages_captured_with_scratch(&pages, &mut captured, &mut s.upload_scratch.scan_cap_outs);
+        let (use_capture, shares) = scan_pages_for_submit(&pages, &mut s.upload_scratch, &mut captured);
         let t_scan_end = std::time::Instant::now();
         super::super::look_stats::scan(pages.len(), &captured.runs);
         if let Some(t_gathered) = t_gathered {
@@ -618,18 +618,18 @@ impl State {
                 LegacyParityRevalidation::Ready => {}
                 LegacyParityRevalidation::RestartForGeneration => {
                     let _ = legacy_parity.take().unwrap().retry();
-                    captured.shrink_if_oversized();
                     s.scratch_runs = std::mem::take(&mut captured.runs);
                     s.upload_scratch.scan_captured = captured;
+                    s.upload_scratch.trim_capture_retention();
                     return (SubmitStep::Restart, excess);
                 }
                 LegacyParityRevalidation::RetryCurrentGeneration => {
                     rejournal_zeros(&mut s.to_zero, zero_runs);
                     s.retry_pages = retry_journal(PreparationOutcome::RetryRequired, deferred, &captured.runs);
                     let _ = legacy_parity.take().unwrap().retry();
-                    captured.shrink_if_oversized();
                     s.scratch_runs = std::mem::take(&mut captured.runs);
                     s.upload_scratch.scan_captured = captured;
+                    s.upload_scratch.trim_capture_retention();
                     return (SubmitStep::Restart, excess);
                 }
             }
@@ -650,7 +650,12 @@ impl State {
             }
         }
         if outcome == PreparationOutcome::Ready && !captured.runs.is_empty() {
-            match s.upload_dirty_captured(&captured) {
+            let step = if use_capture {
+                s.upload_dirty_captured(&captured)
+            } else {
+                s.upload_dirty(&captured.runs)
+            };
+            match step {
                 UploadStep::Done(done) => outcome = done,
                 UploadStep::Wait(ticket) => {
                     outcome = PreparationOutcome::RetryRequired;
@@ -745,9 +750,9 @@ impl State {
         if let Some(tracker) = metric_runs.as_mut() {
             tracker.record(upload_wait.is_some(), &zero_runs, &captured.runs);
         }
-        captured.shrink_if_oversized();
         s.scratch_runs = std::mem::take(&mut captured.runs);
         s.upload_scratch.scan_captured = captured;
+        s.upload_scratch.trim_capture_retention();
         let step = match upload_wait {
             Some(ticket) => SubmitStep::Wait(ticket),
             None => SubmitStep::Done(outcome),

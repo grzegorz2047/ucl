@@ -397,15 +397,31 @@ fn texture_is_known_unaliased_fails_closed_outside_pages_and_on_sharing_or_overl
     );
     PLACED_TEXTURES.remove(placed_only);
 
+    let assert_unaliased = |res: usize, msg: &str| {
+        let ok = (0..100).any(|i| {
+            if texture_is_known_unaliased(res) {
+                true
+            } else {
+                if i >= 16 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
+                false
+            }
+        });
+        assert!(ok, "{msg}");
+    };
+
     // 3. Resource positively tracked in PAGES with exclusive `users == 1` page and zero overlapping
     //    console buffers returns `true`.
     let exclusive_res = 0x7E57_A100_0004usize;
     let exclusive_va = 0x7E57_B000_0000usize;
     unsafe {
         let _excl_guard = register_test_page_target_for_unaliased(exclusive_res, exclusive_va, 1);
-        assert!(
-            texture_is_known_unaliased(exclusive_res),
-            "exclusively owned PAGES target with no overlapping console buffer must return true"
+        assert_unaliased(
+            exclusive_res,
+            "exclusively owned PAGES target with no overlapping console buffer must return true",
         );
 
         // 4. Adding an overlapping console buffer at `exclusive_va` MUST flip it back to `false`.
@@ -416,7 +432,10 @@ fn texture_is_known_unaliased_fails_closed_outside_pages_and_on_sharing_or_overl
             "PAGES target overlapping a console buffer must fail closed"
         );
         crate::hle::d3d12x::real::forget_late_release_uma_buffer(fake_buf);
-        assert!(texture_is_known_unaliased(exclusive_res));
+        assert_unaliased(
+            exclusive_res,
+            "removing overlapping console buffer must restore unaliased status",
+        );
     }
     // Once removed from PAGES (guard dropped), it must fail closed again.
     assert!(!texture_is_known_unaliased(exclusive_res));
@@ -472,14 +491,17 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
 
     let assert_unaliased = |res: usize, msg: &str| {
         // Under parallel `cargo test`, another test thread may transiently hold `PAGES`,
-        // `CASTABLE_REG`, `DEFERRED`, or `ARENAS`, causing `texture_is_known_unaliased`'s
-        // non-blocking `try_lock()` to fail closed for a few microseconds. Retry briefly on
-        // positive assertions so parallel runs stay deterministic.
-        let ok = (0..100).any(|_| {
+        // `CASTABLE_REG`, `DEFERRED`, `ARENAS`, or `AWAY`, causing `texture_is_known_unaliased`'s
+        // non-blocking `try_lock()` to fail closed briefly. Retry briefly on positive assertions.
+        let ok = (0..100).any(|i| {
             if texture_is_known_unaliased(res) {
                 true
             } else {
-                std::thread::yield_now();
+                if i >= 16 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
                 false
             }
         });
@@ -540,8 +562,9 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         );
     }
 
-    // 2. Exclusive `ARENA_OF` arena (`users == 1`) returns `true`; `users == 2` or overlapping live
-    //    second arena fails closed (`false`).
+    // 2. `ARENA_OF` arenas ALWAYS fail closed (`false`), even with `users == 1` and zero
+    //    overlaps (another aliased handle may remain in-flight across `late_release` teardown), and
+    //    any overlapping arena in `ARENAS` forces an overlapping `PAGES` target to fail closed too.
     let arena_res = 0x7E57_A2E0_0001usize;
     let arena_va = 0x7E57_D000_0000usize;
     let arena_size = 2 * PAGE;
@@ -581,39 +604,34 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         .unwrap()
         .get_or_insert_with(HashMap::new)
         .insert(arena_res, id1);
-    assert_unaliased(
-        arena_res,
-        "exclusive non-overlapping ARENA_OF arena (users == 1) must be unaliased",
-    );
-    // Raising users -> 2 MUST fail closed.
-    {
-        let mut ag = ARENAS.lock().unwrap();
-        ag.list.iter_mut().find(|a| a.id == id1).unwrap().users = 2;
-    }
     assert!(
         !texture_is_known_unaliased(arena_res),
-        "shared ARENA_OF arena (users == 2) must fail closed"
+        "ARENA_OF arena (even users == 1) must fail closed across premature late_release decrement"
     );
-    // Restoring users -> 1 and adding an overlapping live second arena MUST fail closed.
+    // Raising users -> 2 or adding an overlapping idle arena keeps fail closed and blocks overlapping PAGES.
     {
         let mut ag = ARENAS.lock().unwrap();
-        ag.list.iter_mut().find(|a| a.id == id1).unwrap().users = 1;
+        ag.list.iter_mut().find(|a| a.id == id1).unwrap().users = 0;
         ag.list.push(Arena {
             dev: 0x7E57_A2E0,
             base: arena_va + PAGE,
             size: PAGE,
             align: PAGE,
             heap: dummy_heap.clone(),
-            users: 1,
+            users: 0,
             idle_since: None,
             id: id2,
         });
     }
-    assert!(
-        !texture_is_known_unaliased(arena_res),
-        "overlapping live second arena must fail closed"
-    );
-    // Clean up arenas.
+    assert!(!texture_is_known_unaliased(arena_res));
+    unsafe {
+        let overlap_pages_res = 0x7E57_A2E0_0099usize;
+        let _pages_guard = register_test_page_target_for_unaliased(overlap_pages_res, arena_va, 1);
+        assert!(
+            !texture_is_known_unaliased(overlap_pages_res),
+            "PAGES target overlapping an idle ARENAS entry (users == 0) must fail closed"
+        );
+    }
     if let Some(m) = ARENA_OF.lock().unwrap().as_mut() {
         m.remove(&arena_res);
     }
@@ -715,34 +733,118 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         drop(removed);
     }
 
-    // 4. Verified COMMITTED_TEXTURES:
-    //    - `va == 0` (private PC DEFAULT committed texture) -> `true`
-    //    - `va != 0` with zero overlapping resources -> `true`
-    //    - Overlapping `UMA_BUFFERS`, overlapping second committed texture, or `PLACED_TEXTURES` -> `false`
+    // 4. Committed textures ALWAYS fail closed (`false`), and VA-backed committed textures still
+    //    force any overlapping `PAGES` target to fail closed until `forget_committed_texture` runs.
     let pc_committed = 0x7E57_C0FF_0001usize;
-    let va_committed_a = 0x7E57_C0FF_0002usize;
-    let va_committed_b = 0x7E57_C0FF_0003usize;
+    let va_committed = 0x7E57_C0FF_0002usize;
     let c_va_a = 0x7E57_F800_0000usize;
+    let pages_overlap_res = 0x7E57_C0FF_0099usize;
     note_committed_texture(pc_committed, 0, 0);
-    assert_unaliased(pc_committed, "private PC DEFAULT committed texture must be unaliased");
-    forget_committed_texture(pc_committed);
-    assert!(!texture_is_known_unaliased(pc_committed));
-
-    note_committed_texture(va_committed_a, c_va_a, 2 * PAGE);
-    assert_unaliased(va_committed_a, "non-overlapping VA committed texture must be unaliased");
-    note_committed_texture(va_committed_b, c_va_a + PAGE, PAGE);
     assert!(
-        !texture_is_known_unaliased(va_committed_a),
-        "committed texture overlapping another committed texture VA must fail closed"
+        !texture_is_known_unaliased(pc_committed),
+        "committed textures must fail closed"
     );
-    forget_committed_texture(va_committed_b);
-    assert_unaliased(va_committed_a, "forgetting overlapping committed texture must restore unaliased");
+    forget_committed_texture(pc_committed);
+
+    note_committed_texture(va_committed, c_va_a, 2 * PAGE);
+    assert!(
+        !texture_is_known_unaliased(va_committed),
+        "VA-backed committed texture itself must fail closed"
+    );
     unsafe {
-        let _pages_guard = register_test_page_target_for_unaliased(0x7E57_C0FF_0099, c_va_a, 1);
+        let _pages_guard = register_test_page_target_for_unaliased(pages_overlap_res, c_va_a, 1);
         assert!(
-            !texture_is_known_unaliased(va_committed_a),
-            "committed texture overlapping a mapped PAGES target must fail closed"
+            !texture_is_known_unaliased(pages_overlap_res),
+            "PAGES target overlapping a VA-backed committed texture must fail closed"
+        );
+        forget_committed_texture(va_committed);
+        assert_unaliased(
+            pages_overlap_res,
+            "forgetting overlapping VA-backed committed texture restores unaliased PAGES status",
         );
     }
-    forget_committed_texture(va_committed_a);
+
+    // 5. `MapTitlePhysicalPages` / `PhysBlock` remapped or active physical pages fail closed even
+    //    when mapped at `V1 == P_home` or away at `V1 != P_home`, and dirty/out-of-span tiles fail closed.
+    unsafe {
+        let dirty_res = 0x7E57_F1A0_0001usize;
+        let dirty_va = 0x7E57_FA00_0000usize;
+        let guard_dirty = register_test_page_target_for_unaliased(dirty_res, dirty_va, 1);
+        assert_unaliased(dirty_res, "clean PAGES target starts unaliased");
+        {
+            let mut devs = pages::PAGES.lock().unwrap();
+            let p = devs.get_mut(&guard_dirty.dev_key).unwrap().as_mut().unwrap();
+            p.mapped_dirty.insert(dirty_res);
+        }
+        assert!(
+            !texture_is_known_unaliased(dirty_res),
+            "PAGES target with pending mapped_dirty remap must fail closed"
+        );
+        {
+            let mut devs = pages::PAGES.lock().unwrap();
+            let p = devs.get_mut(&guard_dirty.dev_key).unwrap().as_mut().unwrap();
+            p.mapped_dirty.remove(&dirty_res);
+            p.targets.get_mut(&dirty_res).unwrap().used[0] = dirty_va + 0x10_0000;
+            p.pages.insert(dirty_va + 0x10_0000, Page { tile: (0, 0), users: 1, idle_since: None });
+        }
+        assert!(
+            !texture_is_known_unaliased(dirty_res),
+            "PAGES target whose tile key moved to a distinct physical home must fail closed"
+        );
+        drop(guard_dirty);
+
+        if crate::gpu::uma::get().is_some() {
+            let (mut n, mut phys) = (1usize, [0usize; 1]);
+            if crate::hle::kernelx::AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, phys.as_mut_ptr()) == 1 {
+                let home = crate::hle::kernelx::MapTitlePhysicalPages(
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                    4,
+                    phys.as_mut_ptr(),
+                ) as usize;
+                assert_ne!(home, 0);
+                // Even when placed right at `P_home`, active `MapTitlePhysicalPages` / `PhysBlock`
+                // must fail closed (`V2` could alias the same physical page!).
+                let phys_at_home_res = 0x7E57_F1A0_0002usize;
+                let _home_guard = register_test_page_target_for_unaliased(phys_at_home_res, home, 1);
+                assert!(
+                    !texture_is_known_unaliased(phys_at_home_res),
+                    "PAGES target overlapping active MapTitlePhysicalPages/PhysBlock at P_home must fail closed"
+                );
+                drop(_home_guard);
+
+                let alias_va = crate::hle::kernelx::VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    windows_sys::Win32::System::Memory::MEM_RESERVE,
+                    windows_sys::Win32::System::Memory::PAGE_READWRITE,
+                ) as usize;
+                assert_ne!(alias_va, 0);
+                assert_eq!(
+                    crate::hle::kernelx::MapTitlePhysicalPages(
+                        alias_va as *mut c_void,
+                        1,
+                        0,
+                        4,
+                        phys.as_mut_ptr(),
+                    ) as usize,
+                    alias_va
+                );
+                let phys_away_res = 0x7E57_F1A0_0003usize;
+                let _away_guard = register_test_page_target_for_unaliased(phys_away_res, alias_va, 1);
+                assert!(
+                    !texture_is_known_unaliased(phys_away_res),
+                    "PAGES target mapped away from P_home must fail closed"
+                );
+                drop(_away_guard);
+                let _ = crate::hle::kernelx::FreeTitlePhysicalPages(std::ptr::null_mut(), 1, phys.as_mut_ptr());
+                crate::hle::kernelx::VirtualFree(
+                    alias_va as *mut c_void,
+                    0,
+                    windows_sys::Win32::System::Memory::MEM_RELEASE,
+                );
+            }
+        }
+    }
 }

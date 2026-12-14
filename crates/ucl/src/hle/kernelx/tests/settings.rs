@@ -127,6 +127,131 @@ fn sparse_coherent_tracker_enforces_cap_pressure_and_release() {
     assert_eq!(tracker.stats().routed_heaps, 3);
 }
 
+/// Caller-level test over a real `Mutex<SparseCoherentTracker>` proving:
+/// 1. `try_reserve -> confirm / cancel / stats` drops its mutex guard before matching (zero self-deadlock).
+/// 2. Window-0 spill (`addr < 0x1_0000_0000` or `is_window0(addr)`) releases the VA, cancels budget,
+///    and declines cleanly for coherent UMA fallback.
+/// 3. Concurrent VA reuse during `VirtualFree(MEM_RELEASE)` (`take_alloc` -> `sparse_release` ->
+///    concurrent `confirm` on the same VA -> `release_budget`) has zero ABA corruption.
+#[test]
+fn sparse_coherent_mutex_flow_avoids_deadlock_window0_spill_and_aba() {
+    let policy = parse_sparse_heaps_policy("sparse:16:64").unwrap();
+    let tracker = std::sync::Mutex::new(SparseCoherentTracker::new());
+    let mut released = Vec::new();
+    let va_a = 0x2_0000_0000usize;
+
+    unsafe {
+        // 1. Successful allocation + confirmation through the real mutex helper (must not deadlock).
+        let out = try_alloc_sparse_coherent_with(
+            &tracker,
+            32 << 20,
+            64 << 10,
+            policy,
+            false,
+            |q| q < 0x1_0000_0000,
+            |r, _| Some((va_a, r)),
+            |_| panic!("valid allocation must not be released"),
+        );
+        assert_eq!(
+            out,
+            SparseCoherentOutcome::Allocated {
+                addr: va_a,
+                actual: 32 << 20,
+                live_bytes: 32 << 20,
+            }
+        );
+
+        // 2. Allocator returns None -> cancel branch runs without deadlocking or leaking live_bytes.
+        let out_none = try_alloc_sparse_coherent_with(
+            &tracker,
+            16 << 20,
+            64 << 10,
+            policy,
+            false,
+            |_| false,
+            |_, _| None,
+            |_| {},
+        );
+        assert_eq!(out_none, SparseCoherentOutcome::Declined);
+        assert_eq!(tracker.lock().unwrap().stats().live_bytes, 32 << 20);
+
+        // 3. Window-0 spill (`va < 0x1_0000_0000`) immediately releases and cancels budget.
+        let low_va = 0x1000_0000usize;
+        let out_w0 = try_alloc_sparse_coherent_with(
+            &tracker,
+            16 << 20,
+            64 << 10,
+            policy,
+            false,
+            |q| q < 0x1_0000_0000,
+            |r, _| Some((low_va, r)),
+            |q| released.push(q),
+        );
+        assert_eq!(out_w0, SparseCoherentOutcome::Declined);
+        assert_eq!(released, vec![low_va]);
+        assert_eq!(tracker.lock().unwrap().stats().live_bytes, 32 << 20);
+
+        // 4. Err(Pressure) / Err(BudgetCap) stats reads run without deadlocking.
+        assert_eq!(
+            try_alloc_sparse_coherent_with(
+                &tracker,
+                16 << 20,
+                64 << 10,
+                policy,
+                true,
+                |_| false,
+                |_, _| panic!("pressure must skip allocator"),
+                |_| {},
+            ),
+            SparseCoherentOutcome::Declined
+        );
+        assert_eq!(
+            try_alloc_sparse_coherent_with(
+                &tracker,
+                48 << 20,
+                64 << 10,
+                policy,
+                false,
+                |_| false,
+                |_, _| panic!("cap overflow must skip allocator"),
+                |_| {},
+            ),
+            SparseCoherentOutcome::Declined
+        );
+        let stats = tracker.lock().unwrap().stats();
+        assert_eq!((stats.pressure_skipped_heaps, stats.capped_heaps, stats.live_bytes), (1, 1, 32 << 20));
+
+        // 5. ABA race simulation: while Thread 1 frees `va_a`, right inside `release_va(va_a)`
+        //    Thread 2 reallocates the exact same `va_a` (24 MiB) before `release_budget(32 MiB)` runs.
+        //    Result MUST keep Thread 2's live entry at `va_a` with exact `live_bytes == 24 MiB`.
+        let freed = free_sparse_coherent_with(&tracker, va_a, |freed_addr| {
+            let reuse = try_alloc_sparse_coherent_with(
+                &tracker,
+                24 << 20,
+                64 << 10,
+                policy,
+                false,
+                |q| q < 0x1_0000_0000,
+                |r, _| Some((freed_addr, r)),
+                |_| {},
+            );
+            assert_eq!(
+                reuse,
+                SparseCoherentOutcome::Allocated {
+                    addr: va_a,
+                    actual: 24 << 20,
+                    live_bytes: 56 << 20,
+                },
+                "old freed budget remains reserved until release_va completes"
+            );
+        });
+        assert_eq!(freed, Some(32 << 20));
+        assert_eq!(tracker.lock().unwrap().stats().live_bytes, 24 << 20);
+        // Reused `va_a` MUST still be tracked in `allocs` and return its 24 MiB when later freed.
+        assert_eq!(tracker.lock().unwrap().take_alloc(va_a), Some(24 << 20));
+    }
+}
+
 /// Neighbouring sparse pages a mapping call maps are committed as one run; a gap starts
 /// another, and `holds` names the pages still waiting (they are flushed before a decommit).
 #[test]

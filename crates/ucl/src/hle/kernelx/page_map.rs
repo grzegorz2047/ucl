@@ -349,7 +349,7 @@ pub(super) struct DeferredDecommits {
 
 impl DeferredDecommits {
     #[inline]
-    fn push_sparse(&mut self, addr: usize, len: usize, home: Option<usize>) {
+    pub(super) fn push_sparse(&mut self, addr: usize, len: usize, home: Option<usize>) {
         self.sparse.push((addr, len, home));
     }
 
@@ -358,10 +358,13 @@ impl DeferredDecommits {
         self.os_decommit.push((addr, len));
     }
 
-    fn extend_pending_ranges(&self, out: &mut Vec<(usize, usize)>) {
-        for &(a, n, _) in &self.sparse {
+    pub(super) fn extend_pending_ranges(&self, out: &mut Vec<(usize, usize)>) {
+        for &(a, n, home) in &self.sparse {
             if n > 0 {
                 out.push((a, a.saturating_add(n)));
+                if let Some(h) = home.filter(|&h| h != 0) {
+                    out.push((h, h.saturating_add(PHYS_PAGE)));
+                }
             }
         }
         for &(a, n) in &self.os_decommit {
@@ -372,7 +375,7 @@ impl DeferredDecommits {
     }
 }
 
-fn coalesce_sorted_ranges(ranges: &mut Vec<(usize, usize)>) {
+pub(super) fn coalesce_sorted_ranges(ranges: &mut Vec<(usize, usize)>) {
     if ranges.len() < 2 {
         return;
     }

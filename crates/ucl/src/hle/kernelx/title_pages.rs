@@ -165,6 +165,36 @@ pub(super) fn pages_at(first: usize, count: usize, held: bool) -> Option<Vec<(us
     Some((0..count).filter_map(|i| Some((i, *m.pages.get(&first.checked_add(i.checked_mul(PHYS_PAGE)?)?)?))).collect())
 }
 
+/// Non-blocking check whether `[first, first + count * PHYS_PAGE)` has any `MapTitlePhysicalPages`
+/// mapping recorded or an in-progress `changing` mutation. Returns `None` on lock contention or
+/// ongoing mutation so callers fail closed.
+pub(super) fn try_range_has_mappings(first: usize, count: usize) -> Option<bool> {
+    if count == 0 {
+        return Some(false);
+    }
+    let end = first.saturating_add(count.saturating_mul(PHYS_PAGE));
+    let g = MAP.try_read().ok()?;
+    let Some(m) = g.as_ref() else {
+        return Some(false);
+    };
+    if m.changing.iter().any(|&(a, b)| a < end && first < b) {
+        return None;
+    }
+    if m.pages.is_empty() {
+        return Some(false);
+    }
+    let hit = if count < m.pages.len() {
+        (0..count).any(|i| {
+            i.checked_mul(PHYS_PAGE)
+                .and_then(|off| first.checked_add(off))
+                .is_some_and(|a| m.pages.contains_key(&a))
+        })
+    } else {
+        m.pages.keys().any(|&a| a >= first && a < end)
+    };
+    Some(hit)
+}
+
 #[cfg(test)]
 impl TitlePages {
     pub(super) fn pages(&self) -> Vec<usize> {

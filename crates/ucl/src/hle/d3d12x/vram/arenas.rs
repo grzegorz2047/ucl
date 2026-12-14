@@ -244,24 +244,19 @@ unsafe impl Send for Arenas<ID3D12Heap> {}
 pub(super) static ARENAS: Mutex<Arenas<ID3D12Heap>> = Mutex::new(Arenas::new());
 /// resource → its arena's id
 pub(super) static ARENA_OF: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
-/// Non-blocking check whether any live arena (`users > 0`, optionally excluding `exclude_id`)
-/// overlaps `[va, va + len)`. Returns `None` on lock contention so callers fail closed.
-pub(super) fn try_any_live_arena_overlaps_va(
-    va: usize,
-    len: usize,
-    exclude_id: Option<u64>,
-) -> Option<bool> {
+/// Non-blocking check whether any arena still retained in `ARENAS` (including idle `users == 0`
+/// arenas whose resources may still be awaiting `late_release`) overlaps `[va, va + len)`.
+/// Returns `None` on lock contention so callers fail closed.
+pub(super) fn try_any_live_arena_overlaps_va(va: usize, len: usize) -> Option<bool> {
     if len == 0 {
         return Some(false);
     }
     let end = va.checked_add(len)?;
     let arenas_g = ARENAS.try_lock().ok()?;
-    let overlaps = arenas_g.list.iter().any(|a| {
-        a.users > 0
-            && exclude_id != Some(a.id)
-            && a.base < end
-            && va < a.base.saturating_add(a.size)
-    });
+    let overlaps = arenas_g
+        .list
+        .iter()
+        .any(|a| a.size > 0 && a.base < end && va < a.base.saturating_add(a.size));
     Some(overlaps)
 }
 /// bytes of every arena made

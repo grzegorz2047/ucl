@@ -498,6 +498,19 @@ impl ChunkEmit for Vec<(usize, usize)> {
     }
 }
 
+/// Maximum dirty pages per submit allowed on the single-pass `ScanCapture` path (2,048 × 4 KiB
+/// = 8 MiB). Larger dense bursts fall back to the zero-copy non-capturing scan + `upload_dirty` so
+/// dense 128 MiB bursts never allocate ~288 MiB of host capture snapshots.
+pub(super) const SCAN_CAPTURE_MAX_PAGES: usize = 2048;
+/// Hard ceiling on total persistent host capacity retained across `UploadScratch::scan_captured`
+/// plus all `scan_cap_outs` worker scratch buffers between submits.
+pub(super) const MAX_RETAINED_CAPTURE_BYTES: usize = 4 << 20;
+const MAX_MAIN_CAPTURE_BYTES: usize = 2 << 20;
+const KEEP_MAIN_CAPTURE_BYTES: usize = 1 << 20;
+const MAX_WORKER_CAPTURE_BYTES: usize = 512 << 10;
+const KEEP_WORKER_CAPTURE_BYTES: usize = 128 << 10;
+const MAX_RETAINED_CAPTURE_WORKERS: usize = 16;
+
 /// Single-pass volatile scan output: exact window-address runs `(at, len)` paired 1-to-1 with
 /// the exact 64-byte chunk snapshots and precomputed hashes read during scan, eliminating the
 /// second title-memory read and second chunk hash pass in `upload_dirty`.
@@ -515,31 +528,42 @@ impl ScanCapture {
         self.hashes.clear();
     }
 
-    /// Release excessive capacity after large transient bursts so idle host RAM stays bounded.
-    pub(super) fn shrink_if_oversized(&mut self) {
-        const MAX_KEEP_BYTES: usize = 4 << 20;
-        const KEEP_BYTES: usize = 1 << 20;
+    #[inline]
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.bytes
+            .capacity()
+            .saturating_add(self.hashes.capacity().saturating_mul(16))
+            .saturating_add(
+                self.runs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            )
+    }
+
+    pub(super) fn shrink_to_budget(&mut self, max_bytes: usize, keep_bytes: usize) {
         self.clear();
-        if self.bytes.capacity() > MAX_KEEP_BYTES {
-            self.bytes.shrink_to(KEEP_BYTES);
-            self.hashes.shrink_to(KEEP_BYTES / CHUNK);
+        if self.retained_bytes() <= max_bytes {
+            return;
         }
-        if self.runs.capacity() > 16_384 {
-            self.runs.shrink_to(4096);
+        let target_bytes = keep_bytes.min(max_bytes);
+        if self.bytes.capacity() > target_bytes {
+            self.bytes.shrink_to(target_bytes);
+        }
+        let target_hashes = target_bytes / CHUNK;
+        if self.hashes.capacity() > target_hashes {
+            self.hashes.shrink_to(target_hashes);
+        }
+        let target_runs = (target_bytes / PAGE).max(64);
+        if self.runs.capacity() > target_runs {
+            self.runs.shrink_to(target_runs);
+        }
+        if self.retained_bytes() > max_bytes {
+            *self = Self::default();
         }
     }
 
     fn shrink_worker_if_oversized(&mut self) {
-        const MAX_WORKER_BYTES: usize = 2 << 20;
-        const KEEP_WORKER_BYTES: usize = 512 << 10;
-        self.clear();
-        if self.bytes.capacity() > MAX_WORKER_BYTES {
-            self.bytes.shrink_to(KEEP_WORKER_BYTES);
-            self.hashes.shrink_to(KEEP_WORKER_BYTES / CHUNK);
-        }
-        if self.runs.capacity() > 8_192 {
-            self.runs.shrink_to(2048);
-        }
+        self.shrink_to_budget(MAX_WORKER_CAPTURE_BYTES, KEEP_WORKER_CAPTURE_BYTES);
     }
 }
 
@@ -2847,6 +2871,27 @@ pub(super) unsafe fn scan_pages_captured_with_scratch(
     scan_pages_impl(pages, out, scratch)
 }
 
+/// Scan `pages` for a submit, choosing single-pass [`ScanCapture`] when `pages.len() <=
+/// SCAN_CAPTURE_MAX_PAGES` and falling back cleanly to the non-capturing `scan_pages_with_scratch`
+/// path on larger dense bursts so peak capture memory stays strictly bounded.
+pub(super) unsafe fn scan_pages_for_submit(
+    pages: &[PageSlot],
+    scratch: &mut UploadScratch,
+    out: &mut ScanCapture,
+) -> (bool, Option<super::super::worker_pool::Shares>) {
+    out.clear();
+    if pages.is_empty() {
+        return (false, None);
+    }
+    let use_capture = pages.len() <= SCAN_CAPTURE_MAX_PAGES;
+    let shares = if use_capture {
+        scan_pages_captured_with_scratch(pages, out, &mut scratch.scan_cap_outs)
+    } else {
+        scan_pages_with_scratch(pages, &mut out.runs, &mut scratch.scan_outs)
+    };
+    (use_capture, shares)
+}
+
 /// Standalone `scan_pages` wrapper for tests.
 #[cfg(test)]
 pub(super) unsafe fn scan_pages(pages: &[PageSlot], out: &mut Vec<(usize, usize)>) -> Option<super::super::worker_pool::Shares> {
@@ -2894,6 +2939,44 @@ pub(super) struct UploadScratch {
 }
 
 impl UploadScratch {
+    pub(super) fn capture_retained_bytes(&self) -> usize {
+        self.scan_cap_outs.iter().fold(self.scan_captured.retained_bytes(), |acc, w| {
+            acc.saturating_add(w.retained_bytes())
+        })
+    }
+
+    /// Clear capture scratch and strictly bound total retained capacity across `scan_captured` +
+    /// ALL `scan_cap_outs` entries (including inactive tail entries) to `<= MAX_RETAINED_CAPTURE_BYTES`.
+    pub(super) fn trim_capture_retention(&mut self) {
+        const WORKER_TRIM_MAX: usize = 128 << 10;
+        const WORKER_TRIM_KEEP: usize = 64 << 10;
+        self.scan_captured
+            .shrink_to_budget(MAX_MAIN_CAPTURE_BYTES, KEEP_MAIN_CAPTURE_BYTES);
+        for worker in &mut self.scan_cap_outs {
+            worker.shrink_to_budget(WORKER_TRIM_MAX, WORKER_TRIM_KEEP);
+        }
+        if self.scan_cap_outs.len() > MAX_RETAINED_CAPTURE_WORKERS {
+            self.scan_cap_outs.truncate(MAX_RETAINED_CAPTURE_WORKERS);
+            self.scan_cap_outs.shrink_to(MAX_RETAINED_CAPTURE_WORKERS);
+        }
+        while self.capture_retained_bytes() > MAX_RETAINED_CAPTURE_BYTES {
+            if self.scan_cap_outs.pop().is_none() {
+                self.scan_captured = ScanCapture::default();
+                break;
+            }
+        }
+        if self.scan_outs.len() > 64 {
+            self.scan_outs.truncate(64);
+            self.scan_outs.shrink_to(64);
+        }
+        for out in &mut self.scan_outs {
+            out.clear();
+            if out.capacity() > 8_192 {
+                out.shrink_to(2_048);
+            }
+        }
+    }
+
     fn clear(&mut self) {
         self.small.clear();
         self.small_cap_chunks.clear();
@@ -2907,6 +2990,7 @@ impl UploadScratch {
         self.pages.clear();
         self.copy_hash.pieces.clear();
         self.copy_hash.cap_hash_runs.clear();
+        self.trim_capture_retention();
     }
 }
 
@@ -4469,6 +4553,81 @@ mod upload_hash_tests {
                 (win0 + 2 * TILE, 2 * CHUNK, 10),
                 (win0 + 2 * TILE + 2 * CHUNK, CHUNK, 99),
             ]
+        );
+    }
+
+    #[test]
+    fn scan_capture_burst_threshold_and_retention_stay_strictly_bounded() {
+        // 1. Dense bursts larger than `SCAN_CAPTURE_MAX_PAGES` (2048 pages = 8 MiB) must fall back
+        //    to non-capturing scan so `ScanCapture::bytes` / `hashes` / `scan_cap_outs` allocate 0 bytes.
+        const OVERSIZED_PAGES: usize = SCAN_CAPTURE_MAX_PAGES + 128;
+        let mut burst_mem = vec![0u8; OVERSIZED_PAGES * PAGE];
+        for p in 0..OVERSIZED_PAGES {
+            burst_mem[p * PAGE + 7] = (p as u8) | 1;
+        }
+        let mut burst_slots: Vec<Option<Box<[u64; CHUNKS]>>> = vec![None; OVERSIZED_PAGES];
+        let burst_page_slots: Vec<PageSlot> = (0..OVERSIZED_PAGES)
+            .map(|p| PageSlot {
+                cpu: unsafe { burst_mem.as_ptr().add(p * PAGE) } as usize,
+                win: 0x9000_0000 + p * PAGE,
+                slot: &mut burst_slots[p] as *mut _,
+            })
+            .collect();
+        let mut scratch = UploadScratch::default();
+        let mut out = ScanCapture::default();
+        let (use_cap, shares) = unsafe { scan_pages_for_submit(&burst_page_slots, &mut scratch, &mut out) };
+        assert!(!use_cap);
+        assert!(shares.is_some());
+        assert_eq!(out.bytes.capacity(), 0);
+        assert_eq!(out.hashes.capacity(), 0);
+        assert_eq!(scratch.capture_retained_bytes(), 0);
+        assert!(scratch.scan_cap_outs.is_empty());
+        assert_eq!(out.runs.len(), OVERSIZED_PAGES);
+
+        // 2. Even if `scan_cap_outs` retains hundreds of inactive worker buffers from a large burst
+        //    plus a multi-MiB main capture, a follow-up 1-page submit + idle `clear()`/`trim` MUST
+        //    drop total retained capture capacity strictly <= `MAX_RETAINED_CAPTURE_BYTES` (4 MiB).
+        scratch.scan_captured.bytes.reserve(8 << 20);
+        scratch.scan_captured.hashes.reserve((8 << 20) / CHUNK);
+        for _ in 0..512 {
+            let mut w = ScanCapture::default();
+            w.bytes.reserve(256 << 10);
+            w.hashes.reserve((256 << 10) / CHUNK);
+            scratch.scan_cap_outs.push(w);
+        }
+        assert!(scratch.capture_retained_bytes() > 128 << 20);
+
+        let one_slot = &burst_page_slots[..1];
+        let (use_one, _) = unsafe { scan_pages_for_submit(one_slot, &mut scratch, &mut out) };
+        assert!(use_one);
+        scratch.scan_captured = out;
+        scratch.clear();
+        assert!(
+            scratch.capture_retained_bytes() <= MAX_RETAINED_CAPTURE_BYTES,
+            "retained capture capacity after 1-page submit must be <= 4 MiB (got {})",
+            scratch.capture_retained_bytes()
+        );
+        assert!(scratch.scan_cap_outs.len() <= MAX_RETAINED_CAPTURE_WORKERS);
+
+        // 3. Max capture-eligible burst (`SCAN_CAPTURE_MAX_PAGES` = 2048 pages across 32 workers)
+        //    followed by idle `0`-page submit also remains strictly bounded (`<= 4 MiB`).
+        let mut max_out = std::mem::take(&mut scratch.scan_captured);
+        let (use_max, _) = unsafe {
+            scan_pages_for_submit(&burst_page_slots[..SCAN_CAPTURE_MAX_PAGES], &mut scratch, &mut max_out)
+        };
+        assert!(use_max);
+        assert!(!max_out.bytes.is_empty());
+        scratch.scan_captured = max_out;
+        scratch.trim_capture_retention();
+        let mut idle_out = std::mem::take(&mut scratch.scan_captured);
+        let (use_idle, _) = unsafe { scan_pages_for_submit(&[], &mut scratch, &mut idle_out) };
+        assert!(!use_idle);
+        scratch.scan_captured = idle_out;
+        scratch.clear();
+        assert!(
+            scratch.capture_retained_bytes() <= MAX_RETAINED_CAPTURE_BYTES,
+            "retained capture capacity after idle submit must be <= 4 MiB (got {})",
+            scratch.capture_retained_bytes()
         );
     }
 }

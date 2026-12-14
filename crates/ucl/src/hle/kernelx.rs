@@ -59,7 +59,9 @@ pub use xmem::{
 
 mod phys_pages;
 use phys_pages::*;
-pub(crate) use phys_pages::log_physical_frees;
+pub(crate) use phys_pages::{
+    log_physical_frees, try_range_has_physical_alias_activity, try_resolve_title_page_homes_for,
+};
 pub use phys_pages::{
     AllocateTitlePhysicalPages, FreeTitlePhysicalPages, PHYS_PAGE_SIZE,
     XMemAllocatePhysicalPages, XMemFreePhysicalPages, gpu_view_map_changes, gpu_view_map_gen,

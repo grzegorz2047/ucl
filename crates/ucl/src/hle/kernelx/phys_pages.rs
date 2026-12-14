@@ -985,6 +985,97 @@ pub fn resolve_title_page_homes_for(raw_first: usize, first: usize, count: usize
     out
 }
 
+/// Non-blocking variant of [`resolve_title_page_homes_for`]: returns `None` on lock contention
+/// or when a concurrent `AWAY` mutation overlaps `[first, first + count * PHYS_PAGE)` so callers
+/// (such as `vram::texture_is_known_unaliased`) fail closed without blocking.
+pub(crate) fn try_resolve_title_page_homes_for(
+    raw_first: usize,
+    first: usize,
+    count: usize,
+) -> Option<Vec<usize>> {
+    let mut out: Vec<usize> = (0..count)
+        .map(|i| first.saturating_add(i.saturating_mul(PHYS_PAGE)))
+        .collect();
+    if count == 0 {
+        return Some(out);
+    }
+    let hits = title_pages::pages_at(first, count, false)?;
+    let needs_mirror = raw_first != first && mirrors::any_mapped();
+    let shown = if needs_mirror {
+        mirrors::try_shown_pages_at(raw_first, count)?
+    } else {
+        Vec::new()
+    };
+    if hits.is_empty() && shown.is_empty() {
+        return Some(out);
+    }
+    let blocks = PHYS_BLOCKS.try_lock().ok()?;
+    let mut last_block = None;
+    for (i, p) in hits {
+        if let Some(home) = page_home_cached(&blocks, &mut last_block, p) {
+            out[i] = home;
+        }
+    }
+    for (i, p) in shown {
+        let raw_addr = raw_first.saturating_add(i.saturating_mul(PHYS_PAGE));
+        out[i] = if p != 0 {
+            page_home_cached(&blocks, &mut last_block, p).unwrap_or(raw_addr)
+        } else {
+            raw_addr
+        };
+    }
+    Some(out)
+}
+
+/// Non-blocking check whether `[start, end)` overlaps any active `MapTitlePhysicalPages`
+/// mapping, `Away` away/pending-home entry, pending decommit, or live `PhysBlock` physical-home
+/// allocation. Returns `None` on lock contention or ongoing mutation so callers fail closed.
+pub(crate) fn try_range_has_physical_alias_activity(start: usize, end: usize) -> Option<bool> {
+    if start >= end {
+        return Some(false);
+    }
+    let (lo, hi) = align_page_span(start, end - start);
+    if lo >= hi {
+        return Some(false);
+    }
+    if any_pending_decommits() {
+        let st = PENDING_DECOMMIT_STATE.try_lock().ok()?;
+        if st.ranges.iter().any(|&(_, ps, pe)| ranges_overlap((lo, hi), (ps, pe))) {
+            return Some(true);
+        }
+    }
+    let count = (hi - lo) / PHYS_PAGE;
+    if title_pages::try_range_has_mappings(lo, count)? {
+        return Some(true);
+    }
+    {
+        let away_g = AWAY.try_lock().ok()?;
+        if let Some(away) = away_g.as_ref() {
+            if away.at.range(lo..hi).next().is_some()
+                || away.gone.iter().any(|&h| h >= lo && h < hi)
+                || away.ready.iter().any(|&h| h >= lo && h < hi)
+            {
+                return Some(true);
+            }
+        }
+    }
+    let blocks = PHYS_BLOCKS.try_lock().ok()?;
+    for block in blocks.values() {
+        if block.live == 0 || block.count == 0 {
+            continue;
+        }
+        let block_end = block.home.saturating_add(block.count.saturating_mul(PHYS_PAGE));
+        if block.home < hi && lo < block_end {
+            let first_off = lo.saturating_sub(block.home) / PHYS_PAGE;
+            let last_off = (hi.min(block_end).saturating_sub(block.home)).div_ceil(PHYS_PAGE).min(block.count);
+            if (first_off..last_off).any(|off| block.home_at(off).is_some()) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
 /// If `[va, va + bytes)` is 64 KiB-aligned and every 64 KiB page in it maps via
 /// `MapTitlePhysicalPages` (`Away::title`) to a contiguous run of physical-page homes starting at
 /// `home0` (with `home0 != va`), return `Some(home0)`. Used by `vram::ARENAS` so aliased depth

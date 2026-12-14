@@ -1456,10 +1456,15 @@ pub unsafe fn alloc(size: usize, align: usize) -> Option<(usize, usize)> {
 unsafe fn alloc_lazy_with(
     size: usize,
     align: usize,
+    above_window0: bool,
     reserve: impl FnOnce(&crate::gpu::uma::Uma, usize, usize) -> Option<(usize, usize)>,
 ) -> Option<(usize, usize)> {
     let u = crate::gpu::uma::get()?;
     let (addr, rounded) = reserve(u, size, align)?;
+    if above_window0 && (addr < 0x1_0000_0000 || u.window_of(addr) == Some(0)) {
+        u.sparse_release(addr);
+        return None;
+    }
     if !crate::hle::kernelx::lazy::sparse_cpu_enabled()
         || addr % crate::hle::kernelx::lazy::PAGE != 0
         || rounded % crate::hle::kernelx::lazy::PAGE != 0
@@ -1481,13 +1486,13 @@ unsafe fn alloc_lazy_with(
 /// holes (a lazy page holds zeros, as a committed one would) – so a page committed on first use
 /// later needs telling nobody: its first write is write-watched like any other.
 pub unsafe fn alloc_lazy(size: usize, align: usize) -> Option<(usize, usize)> {
-    alloc_lazy_with(size, align, crate::gpu::uma::Uma::sparse_alloc)
+    alloc_lazy_with(size, align, false, crate::gpu::uma::Uma::sparse_alloc)
 }
 
-/// `alloc_lazy` preferring sparse windows 1+ before window 0 so large coherent-routed GPU heaps
-/// keep low-4 GiB window 0 available for 32-bit descriptor heaps and physical page homes.
+/// `alloc_lazy` strictly in sparse windows 1+ so large coherent-routed GPU heaps never fall back
+/// into low-4 GiB window 0 (preserving it for 32-bit descriptor heaps and physical page homes).
 pub unsafe fn alloc_lazy_above(size: usize, align: usize) -> Option<(usize, usize)> {
-    alloc_lazy_with(size, align, crate::gpu::uma::Uma::sparse_alloc_above)
+    alloc_lazy_with(size, align, true, crate::gpu::uma::Uma::sparse_alloc_above)
 }
 
 /// Allocate a zeroed, write-watched block strictly inside sparse window `window` (e.g.
@@ -1577,7 +1582,7 @@ pub use commit::{
 };
 #[cfg(test)]
 pub(crate) use commit::{set_before_decommitted_hook, is_tile_committed_for_test};
-pub(super) use commit::{demote_texture_tiles, has_pending_tile_maps};
+pub(super) use commit::demote_texture_tiles;
 
 mod page_views;
 use page_views::*;

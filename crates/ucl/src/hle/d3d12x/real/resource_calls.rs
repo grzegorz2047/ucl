@@ -322,10 +322,9 @@ impl Drop for ForceCommittedTrackingGuard {
 }
 
 /// Record an adopted committed DEFAULT resource's PC allocation size (queried once at creation,
-/// only when the periodic memory report is enabled) and record genuine committed DEFAULT textures
-/// (outside title-heap `CreatePlacedResource` fallbacks) in `vram::COMMITTED_TEXTURES`.
+/// only when the periodic memory report is enabled).
 pub(super) unsafe fn note_adopted_committed_resource(dev_raw: *mut c_void, res_raw: *mut c_void) {
-    if dev_raw.is_null() || res_raw.is_null() || !is_adopted(res_raw) {
+    if !committed_tracking_enabled() || dev_raw.is_null() || res_raw.is_null() || !is_adopted(res_raw) {
         return;
     }
     let Some(res) = ID3D12Resource::from_raw_borrowed(&res_raw) else { return };
@@ -334,12 +333,6 @@ pub(super) unsafe fn note_adopted_committed_resource(dev_raw: *mut c_void, res_r
         return;
     }
     let desc = res.GetDesc();
-    if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !in_placed_in_heap_x() {
-        super::super::vram::note_committed_texture(res_raw as usize, 0, 0);
-    }
-    if !committed_tracking_enabled() {
-        return;
-    }
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         desc.Width.next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64)
     } else {
@@ -619,7 +612,9 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             super::super::sparse::forget_buffer(this as usize);
         }
         committed_default = take_committed_default(this as usize);
-        super::super::vram::forget_committed_texture(this as usize);
+        if !held {
+            super::super::vram::forget_committed_texture(this as usize);
+        }
         super::super::vram::forget_castable_primary(this as usize);
         deferred_real = super::super::vram::forget_deferred_with_bytes(this as usize);
         super::super::vram::untrack_live_l0_resource(this as usize);
