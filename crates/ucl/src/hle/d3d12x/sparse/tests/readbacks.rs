@@ -975,6 +975,7 @@ fn readback_now_timeout_retires_job_and_reaps_after_late_completion() {
         let retired_val = {
             let rq = rb.lock().unwrap();
             assert_eq!(rq.retired_rb_jobs.len(), 1, "timed-out job must be parked in retired_rb_jobs");
+            assert!(rq.retired_rb_jobs[0]._pending_event.is_some(), "late completion still owns a registered event");
             assert!(rq.retired_rb_bytes >= TILE, "retired_rb_bytes must track parked job capacity");
             assert!(rq.rb_pool.is_empty(), "in-flight retired job must not enter rb_pool early");
             rq.retired_rb_jobs[0].fence_val

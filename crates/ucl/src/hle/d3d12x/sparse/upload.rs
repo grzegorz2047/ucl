@@ -2555,7 +2555,7 @@ fn uav_to_copy(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-struct TlsWaitEvent(HANDLE);
+pub(super) struct TlsWaitEvent(HANDLE);
 
 impl Drop for TlsWaitEvent {
     fn drop(&mut self) {
@@ -2572,31 +2572,33 @@ thread_local! {
 }
 
 /// Wait on `fence >= target` using a thread-local reusable auto-reset Win32 event to eliminate
-/// per-wait `CreateEventW`/`CloseHandle` kernel syscalls. On timeout or error the event handle is
-/// closed and discarded so no dangling `SetEventOnCompletion` registration can spuriously wake a
-/// future wait.
+/// per-wait kernel calls. A timeout does not cancel SetEventOnCompletion. The owner
+/// of an outstanding copy must retain its event alongside the copy until completion.
 pub(super) unsafe fn wait_fence_tls(
     fence: &ID3D12Fence,
     target: u64,
     dev: &ID3D12Device,
     timeout_ms: u32,
+    pending_event: &mut Option<TlsWaitEvent>,
 ) -> Result<(), crate::gpu::fence::FenceError> {
     if crate::gpu::fence::completed_value(fence, dev)? >= target {
         return Ok(());
     }
-    let ev = TLS_WAIT_EVENT.with(|cell| {
+    let ev = pending_event.take().or_else(|| TLS_WAIT_EVENT.with(|cell| {
         cell.take().or_else(|| {
             windows::Win32::System::Threading::CreateEventW(None, false, false, None)
                 .ok()
                 .map(TlsWaitEvent)
         })
-    });
+    }));
     let handle = ev.as_ref().map(|e| e.0);
     let res = crate::gpu::fence::wait(fence, target, dev, handle, timeout_ms);
     if res.is_ok() {
         if let Some(ev) = ev {
             TLS_WAIT_EVENT.with(|cell| cell.set(Some(ev)));
         }
+    } else if matches!(res, Err(crate::gpu::fence::FenceError::Timeout(_))) {
+        *pending_event = ev;
     }
     res
 }
@@ -2605,8 +2607,9 @@ pub(super) unsafe fn wait_fence_tls(
 /// every old-state allocator, list, staging byte and destination alive. Only an exact ticket may
 /// retire ring storage; a crossing uploader otherwise makes the caller rebuild from current state.
 pub(super) unsafe fn wait_upload_released(ticket: WaitTicket) -> bool {
+    let mut pending_event = None;
     loop {
-        match wait_fence_tls(&ticket.fence, ticket.target, &ticket.dev, 5000) {
+        match wait_fence_tls(&ticket.fence, ticket.target, &ticket.dev, 5000, &mut pending_event) {
             Ok(()) => break,
             Err(crate::gpu::fence::FenceError::Timeout(_)) => {
                 crate::xlog_warn!("sparse: upload retirement fence {} is still pending; STATE remains released", ticket.target);

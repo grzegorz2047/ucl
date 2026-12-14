@@ -75,6 +75,8 @@ pub(super) const RETIRED_RB_CAP_BYTES: usize = READBACK_STAGING * 4;
 /// without ever copying its stale bytes into CPU memory.
 pub(super) struct RetiredRbJob {
     pub(super) job: RbJob,
+    // Keep the registered handle valid until the delayed fence signal.
+    pub(super) _pending_event: Option<TlsWaitEvent>,
     pub(super) fence: ID3D12Fence,
     pub(super) fence_val: u64,
     #[allow(dead_code)] // Retained for state-generation diagnostics/auditing.
@@ -189,6 +191,7 @@ impl ReadbackQueue {
         fence: ID3D12Fence,
         fence_val: u64,
         generation: u64,
+        pending_event: Option<TlsWaitEvent>,
     ) -> Option<(ID3D12Fence, ID3D12Fence)> {
         job.copies.clear();
         let old_fences = job.fences.take();
@@ -198,7 +201,9 @@ impl ReadbackQueue {
         job.ran_link_epoch = 0;
         let bytes = job.cap;
         self.retired_rb_bytes = self.retired_rb_bytes.saturating_add(bytes);
-        self.retired_rb_jobs.push(RetiredRbJob { job, fence, fence_val, generation, bytes });
+        self.retired_rb_jobs.push(RetiredRbJob {
+            job, fence, fence_val, generation, bytes, _pending_event: pending_event,
+        });
         old_fences
     }
 
@@ -259,6 +264,7 @@ impl Drop for ReadbackQueue {
             let done = unsafe { super::super::real::fence_completed(&retired.fence) };
             if done == u64::MAX || done < retired.fence_val {
                 std::mem::forget(retired.job);
+                std::mem::forget(retired._pending_event);
             }
         }
         self.retired_rb_bytes = 0;
@@ -2386,13 +2392,14 @@ pub(super) unsafe fn readback_now_locked_on(
         // ABA/clobbering on reacquire.
         drop(held);
         drop(g);
+        let mut pending_event = None;
         let wait_res = timing.with_released(uploads, || {
             apply_pending_priorities(pending_prio);
             #[cfg(test)]
             if let Some(hook) = before_wait {
                 hook(cur_batch);
             }
-            wait_fence_tls(&fence, v_copy, &dev, wait_timeout_ms)
+            wait_fence_tls(&fence, v_copy, &dev, wait_timeout_ms, &mut pending_event)
         });
         enum DirectWaitOutcome {
             Completed,
@@ -2426,7 +2433,9 @@ pub(super) unsafe fn readback_now_locked_on(
                 // `Signal(v_copy)` succeeded and the device is still alive: park `job` in
                 // `retired_rb_jobs` so `reap_retired_rb_jobs` reclaims its staging buffer,
                 // allocator, and list once `fence >= v_copy` without ever landing stale bytes.
-                let old_fences = readbacks.lock().unwrap().push_retired_rb_job(job, fence, v_copy, gen_state);
+                let old_fences = readbacks.lock().unwrap().push_retired_rb_job(
+                    job, fence, v_copy, gen_state, pending_event,
+                );
                 drop(old_fences);
                 return (excess, None);
             }

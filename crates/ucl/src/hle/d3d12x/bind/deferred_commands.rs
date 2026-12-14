@@ -2391,10 +2391,11 @@ fn burst_floor_protects_large_mesh_records_before_feedback() {
 pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::super::real::TwoPassPso>, pso: usize, raw_pso: usize, sig: usize, msig: DispatchMeshSig, max: u32, src: usize, count: Option<usize>) -> bool {
     let record_bytes = tp.record.record_dwords() as u64 * 4;
     let fb_dev = super::super::real::list_device(this);
-    let (fb_va, fb_slot, hint) = match fb_dev.as_ref().and_then(|d| feedback_for_pipeline(d, pso, Some(tp), true)) {
-        Some((va, slot, h)) => (Some(va), slot, h),
-        None => (None, 0, None),
-    };
+    let (fb_va, fb_slot, hint, first_nonzero_transition) =
+        match fb_dev.as_ref().and_then(|d| feedback_for_pipeline_batch(d, pso, Some(tp), true)) {
+            Some((va, slot, h, trans)) => (Some(va), slot, h, trans),
+            None => (None, 0, None, false),
+        };
     let batch_cap = batch_records_bytes();
     static FLOOR_MB_OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let override_mb = *FLOOR_MB_OVERRIDE.get_or_init(|| {
@@ -2403,7 +2404,15 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
     let mb = default_batch_indirect_min_mb_for(override_mb, batch_cap, record_bytes, hint);
     let split = tp.mesh_groups_per_record;
     let can_slice = tp.kind == "MS";
-    let (region, slices) = plan_batch_indirect_slices_proactive(record_bytes, split, hint, batch_cap, mb, can_slice);
+    let (region, slices) = plan_batch_indirect_slices_for_transition(
+        record_bytes,
+        split,
+        hint,
+        batch_cap,
+        mb,
+        can_slice,
+        first_nonzero_transition,
+    );
     let region = if can_slice && slices == 1 && max == 1 {
         burst_region(region, record_bytes, split, batch_cap, burst_groups())
     } else {

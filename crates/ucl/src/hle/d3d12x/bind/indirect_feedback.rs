@@ -51,6 +51,10 @@ pub(super) fn indirect_record_need_hint(record_bytes: u64, split: u32, hint_grou
 /// split into while reusing the existing batch record buffer (zero extra VRAM). Covers 32,768+
 /// group spikes at both 32 MiB and 64 MiB batch buffer sizes while bounding corrupt indirect args.
 pub(super) const MAX_INDIRECT_SLICES: u32 = 16;
+/// Target group capacity when pre-splitting a large-record mesh shader during its single
+/// first-nonzero transition window after cold/zero feedback (covers `0 -> 682 -> 17,792` jumps
+/// across 32/64/128 MiB batch buffers without adding steady-state multi-slice overhead).
+pub(super) const FIRST_NONZERO_TRANSITION_TARGET_GROUPS: u32 = 32_768;
 
 /// Record bytes for a deferred `UCL_TWO_PASS_BATCH=2` ExecuteIndirect slice inside a `batch_cap`
 /// batch record buffer: unlike unbatched `records_for_draw` (which hands out the full 32 MiB
@@ -104,6 +108,7 @@ fn plan_batch_indirect_slices_with(
     floor_mb: u64,
     can_slice: bool,
     proactive_presplit: bool,
+    first_nonzero_transition: bool,
 ) -> (u64, u32) {
     let single_cap = record_groups(batch_cap, record_bytes, split);
     let need = indirect_record_need_batch(record_bytes, split, hint_groups, batch_cap);
@@ -112,9 +117,15 @@ fn plan_batch_indirect_slices_with(
         if g > 0 {
             let over_single = g > single_cap;
             let pre_split = proactive_presplit && g.saturating_mul(2) > single_cap;
-            if can_slice && single_cap > 0 && (over_single || pre_split) {
+            let transition_presplit = proactive_presplit
+                && first_nonzero_transition
+                && record_bytes >= LARGE_RECORD_THRESHOLD
+                && single_cap < FIRST_NONZERO_TRANSITION_TARGET_GROUPS;
+            if can_slice && single_cap > 0 && (over_single || pre_split || transition_presplit) {
                 let target = if over_single {
                     g.saturating_add(g / 9)
+                } else if transition_presplit {
+                    g.saturating_mul(2).max(FIRST_NONZERO_TRANSITION_TARGET_GROUPS)
                 } else {
                     g.saturating_mul(2)
                 };
@@ -149,11 +160,12 @@ pub(super) fn plan_batch_indirect_slices(
     floor_mb: u64,
     can_slice: bool,
 ) -> (u64, u32) {
-    plan_batch_indirect_slices_with(record_bytes, split, hint_groups, batch_cap, floor_mb, can_slice, false)
+    plan_batch_indirect_slices_with(record_bytes, split, hint_groups, batch_cap, floor_mb, can_slice, false, false)
 }
 
 /// Like [`plan_batch_indirect_slices`], plus proactive `2`-slice pre-splitting once warm `hint`
 /// exceeds `single_cap / 2` so sudden camera-cut spikes above `single_cap` avoid single-frame clamps.
+#[cfg(test)]
 pub(super) fn plan_batch_indirect_slices_proactive(
     record_bytes: u64,
     split: u32,
@@ -162,7 +174,30 @@ pub(super) fn plan_batch_indirect_slices_proactive(
     floor_mb: u64,
     can_slice: bool,
 ) -> (u64, u32) {
-    plan_batch_indirect_slices_with(record_bytes, split, hint_groups, batch_cap, floor_mb, can_slice, true)
+    plan_batch_indirect_slices_with(record_bytes, split, hint_groups, batch_cap, floor_mb, can_slice, true, false)
+}
+
+/// Like [`plan_batch_indirect_slices_proactive`], plus one-window transition pre-splitting for
+/// large-record mesh shaders immediately after their first nonzero feedback sample.
+pub(super) fn plan_batch_indirect_slices_for_transition(
+    record_bytes: u64,
+    split: u32,
+    hint_groups: Option<u32>,
+    batch_cap: u64,
+    floor_mb: u64,
+    can_slice: bool,
+    first_nonzero_transition: bool,
+) -> (u64, u32) {
+    plan_batch_indirect_slices_with(
+        record_bytes,
+        split,
+        hint_groups,
+        batch_cap,
+        floor_mb,
+        can_slice,
+        true,
+        first_nonzero_transition,
+    )
 }
 
 const FEEDBACK_HEADER_U32S: usize = 2;
@@ -256,6 +291,10 @@ pub(super) struct IndirectFeedbackSlot {
     pub(super) split: u32,
     pub(super) dirty: bool,
     ever_nonzero: bool,
+    /// Set on the first nonzero completed feedback window after cold/zero; cleared on the very
+    /// next completed feedback sample, hint clear, or slot reuse so large-record MS draws can
+    /// pre-split across the initial visibility ramp without adding steady-state multi-slice cost.
+    first_nonzero_transition: bool,
 }
 
 impl IndirectFeedbackSlot {
@@ -288,6 +327,7 @@ impl IndirectFeedbackSlot {
             split,
             dirty: false,
             ever_nonzero: false,
+            first_nonzero_transition: false,
         }
     }
 
@@ -348,6 +388,7 @@ impl IndirectFeedbackSlot {
         self.quiet = 0;
         self.hist_valid = 0;
         self.hist_idx = 0;
+        self.first_nonzero_transition = false;
     }
 
     pub(super) fn apply_window(&mut self, encoded: u32) -> ClampAttribution {
@@ -361,6 +402,7 @@ impl IndirectFeedbackSlot {
         let raw = encoded - 1;
         if raw == 0 {
             if self.ever_nonzero {
+                self.first_nonzero_transition = false;
                 return ClampAttribution::None;
             }
             self.history[self.hist_idx] = 0;
@@ -368,7 +410,9 @@ impl IndirectFeedbackSlot {
             self.hist_valid = (self.hist_valid + 1).min(FEEDBACK_HISTORY as u8);
             return ClampAttribution::None;
         }
+        let was_ever_nonzero = self.ever_nonzero;
         self.ever_nonzero = true;
+        self.first_nonzero_transition = !was_ever_nonzero;
         self.peak_ever = self.peak_ever.max(raw);
         let attribution = classify_window_clamp(raw, cap_min, cap_max);
         if attribution != ClampAttribution::None || cap_min == u32::MAX || raw > cap_min / 8 {
@@ -645,9 +689,9 @@ impl IndirectFeedback {
         self.slot_for_generation(pso, None, 0, 0, false)
     }
 
-    fn slot_for_generation(
+    fn slot_for_generation_with_transition(
         &mut self, pso: usize, generation: Option<&Arc<()>>, record_bytes: u64, split: u32, batch: bool,
-    ) -> Option<(u64, u32, Option<u32>)> {
+    ) -> Option<(u64, u32, Option<u32>, bool)> {
         if self.removed {
             return None;
         }
@@ -675,7 +719,15 @@ impl IndirectFeedback {
         } else {
             self.slots[idx].hint()
         };
-        Some((self.gpu_va, idx as u32 + 1, hint))
+        let transition = self.slots[idx].first_nonzero_transition;
+        Some((self.gpu_va, idx as u32 + 1, hint, transition))
+    }
+
+    fn slot_for_generation(
+        &mut self, pso: usize, generation: Option<&Arc<()>>, record_bytes: u64, split: u32, batch: bool,
+    ) -> Option<(u64, u32, Option<u32>)> {
+        let (va, slot, hint, _) = self.slot_for_generation_with_transition(pso, generation, record_bytes, split, batch)?;
+        Some((va, slot, hint))
     }
 }
 
@@ -684,13 +736,17 @@ pub(super) unsafe fn prepare_indirect_feedback(dev: &ID3D12Device, pso: usize) -
     feedback_for_pipeline(dev, pso, None, false)
 }
 
-pub(super) unsafe fn feedback_for_pipeline(
+pub(super) unsafe fn feedback_for_pipeline_batch(
     dev: &ID3D12Device, pso: usize, tp: Option<&super::super::real::TwoPassPso>, batch: bool,
-) -> Option<(u64, u32, Option<u32>)> {
+) -> Option<(u64, u32, Option<u32>, bool)> {
     let lookup = |fb: &mut IndirectFeedback| {
-        fb.slot_for_generation(pso, tp.map(|t| &t.feedback_generation),
+        fb.slot_for_generation_with_transition(
+            pso,
+            tp.map(|t| &t.feedback_generation),
             tp.map_or(0, |t| t.record.record_dwords() as u64 * 4),
-            tp.map_or(0, |t| t.mesh_groups_per_record), batch)
+            tp.map_or(0, |t| t.mesh_groups_per_record),
+            batch,
+        )
     };
     let dev_key = dev.as_raw() as usize;
     {
@@ -712,6 +768,13 @@ pub(super) unsafe fn feedback_for_pipeline(
     FEEDBACK_ACTIVE.store(true, Ordering::Release);
     let mut g = FEEDBACK.lock().unwrap();
     lookup(g.get_or_insert_with(HashMap::new).entry(dev_key).or_insert(created))
+}
+
+pub(super) unsafe fn feedback_for_pipeline(
+    dev: &ID3D12Device, pso: usize, tp: Option<&super::super::real::TwoPassPso>, batch: bool,
+) -> Option<(u64, u32, Option<u32>)> {
+    let (va, slot, hint, _) = feedback_for_pipeline_batch(dev, pso, tp, batch)?;
+    Some((va, slot, hint))
 }
 
 pub(super) fn mark_indirect_feedback_used(dev_key: usize, fb_slot: u32, cap: u32, queue: usize, fence: Option<(&ID3D12Fence, u64)>) {
@@ -1096,5 +1159,129 @@ mod tests {
         let (r0_ov18, _) = plan_batch_indirect_slices_proactive(rec, 1, Some(0), cap128, mb_ov18, true);
         assert_eq!(r0_ov18, 18 * mib);
         assert_eq!(record_groups(r0_ov18, rec, 1), 898);
+    }
+
+    #[test]
+    fn first_nonzero_transition_presplits_once_covers_682_to_17792_and_returns_to_single_slice() {
+        let mib = 1u64 << 20;
+        let rec = 21_008u64;
+
+        // 1. Sequence 0 -> 682 -> 17_792 across 32 / 64 / 128 MiB batch capacities (default unset override):
+        //    - After zero feedback: single slice with floor cap >= 682 (at 32/64/128 MiB).
+        //    - First nonzero feedback (682): sets transition flag; repeated draws before the next
+        //      feedback sample all pre-split with total capacity >= 17_792.
+        //    - Second completed feedback sample (17_792): clears transition flag; steady over_single
+        //      slicing continues covering >= 17_792.
+        for batch in [32 * mib, 64 * mib, 128 * mib] {
+            let mut slot = IndirectFeedbackSlot::for_pso(0x1234, rec, 1);
+            assert!(!slot.first_nonzero_transition);
+            assert_eq!(slot.hint(), None);
+
+            // Culled zero window: stays non-transition, 1 slice, cap >= 682.
+            slot.apply_window(1);
+            assert_eq!(slot.hint(), Some(0));
+            assert!(!slot.first_nonzero_transition);
+            let mb0 = super::super::deferred_commands::default_batch_indirect_min_mb_for(None, batch, rec, slot.hint());
+            let (r0, s0) = plan_batch_indirect_slices_for_transition(
+                rec, 1, slot.hint(), batch, mb0, true, slot.first_nonzero_transition,
+            );
+            assert_eq!(s0, 1);
+            assert!(record_groups(r0, rec, 1) >= 682);
+
+            // First nonzero window (682): arms transition flag.
+            slot.apply_window(683);
+            assert_eq!(slot.hint(), Some(682));
+            assert!(slot.first_nonzero_transition);
+            // Repeated draws before next feedback sample (including an empty/unwritten encoded=0 poll)
+            // all keep the transition pre-split armed and cover the 17,792 jump.
+            for _ in 0..3 {
+                let mb1 = super::super::deferred_commands::default_batch_indirect_min_mb_for(None, batch, rec, slot.hint());
+                let (r1, s1) = plan_batch_indirect_slices_for_transition(
+                    rec, 1, slot.hint(), batch, mb1, true, slot.first_nonzero_transition,
+                );
+                assert!(s1 >= 2);
+                assert!(r1 <= batch);
+                assert!(
+                    record_groups(r1, rec, 1).saturating_mul(s1) >= 17_792,
+                    "batch={} MiB transition cap {} < 17792 (slices={})",
+                    batch >> 20,
+                    record_groups(r1, rec, 1).saturating_mul(s1),
+                    s1
+                );
+            }
+            slot.apply_window(0);
+            assert!(slot.first_nonzero_transition, "empty encoded=0 window must not clear armed transition");
+
+            // Spike 17_792 completes -> clears transition flag; over_single keeps >= 17_792.
+            slot.apply_window(17_793);
+            assert!(!slot.first_nonzero_transition);
+            let mb2 = super::super::deferred_commands::default_batch_indirect_min_mb_for(None, batch, rec, slot.hint());
+            let (r2, s2) = plan_batch_indirect_slices_for_transition(
+                rec, 1, slot.hint(), batch, mb2, true, slot.first_nonzero_transition,
+            );
+            assert!(s2 >= 4);
+            assert!(record_groups(r2, rec, 1).saturating_mul(s2) >= 17_792);
+        }
+
+        // 2. Repeated stable 682 MUST clear transition on the 2nd sample and return to 1 slice!
+        let cap128 = 128 * mib;
+        let mut stable = IndirectFeedbackSlot::for_pso(0x5678, rec, 1);
+        stable.apply_window(1);
+        stable.apply_window(683);
+        assert!(stable.first_nonzero_transition);
+        let (_, s_trans) = plan_batch_indirect_slices_for_transition(rec, 1, stable.hint(), cap128, 16, true, stable.first_nonzero_transition);
+        assert_eq!(s_trans, 6);
+        assert_eq!(record_groups(cap128, rec, 1) * s_trans, 38_328);
+
+        stable.apply_window(683);
+        assert!(!stable.first_nonzero_transition, "second completed sample must clear transition flag");
+        let (r_steady, s_steady) = plan_batch_indirect_slices_for_transition(rec, 1, stable.hint(), cap128, 16, true, stable.first_nonzero_transition);
+        assert_eq!(s_steady, 1, "stable 682 must return to single-slice batching");
+        assert!(record_groups(r_steady, rec, 1) >= 682 * 4);
+
+        // 3. Subsequent zero sample after nonzero also clears transition flag; clear_hint clears it too.
+        let mut back_to_zero = IndirectFeedbackSlot::for_pso(0x9abc, rec, 1);
+        back_to_zero.apply_window(683);
+        assert!(back_to_zero.first_nonzero_transition);
+        back_to_zero.apply_window(1);
+        assert!(!back_to_zero.first_nonzero_transition);
+
+        let mut cleared = IndirectFeedbackSlot::for_pso(0xdef0, rec, 1);
+        cleared.apply_window(683);
+        assert!(cleared.first_nonzero_transition);
+        cleared.clear_hint();
+        assert!(!cleared.first_nonzero_transition);
+        assert_eq!(cleared.hint(), None);
+
+        // 4. Slot retirement & reuse starts clean with transition == false.
+        let owner_a = Arc::new(());
+        let mut reused = IndirectFeedbackSlot::for_pso(0x1111, rec, 1);
+        reused.owner = Some(Arc::downgrade(&owner_a));
+        reused.apply_window(683);
+        assert!(reused.first_nonzero_transition);
+        drop(owner_a);
+        assert!(reused.retire_after_clear().is_some());
+        let fresh = IndirectFeedbackSlot::for_pso(0x1111, rec, 1);
+        assert!(!fresh.first_nonzero_transition);
+        assert!(!fresh.ever_nonzero);
+
+        // 5. Small records (< 8192 B) and GS (can_slice = false) do not pre-split on transition;
+        //    explicit floor overrides are still honored on zero/steady single-slice draws.
+        let (r_small, s_small) = plan_batch_indirect_slices_for_transition(4_096, 1, Some(1), 32 * mib, 4, true, true);
+        assert_eq!(s_small, 1);
+        assert_eq!(record_groups(r_small, 4_096, 1), 1_024);
+
+        let (r_gs, s_gs) = plan_batch_indirect_slices_for_transition(rec, 1, Some(682), cap128, 16, false, true);
+        assert_eq!(s_gs, 1);
+        assert!(record_groups(r_gs, rec, 1) >= 682 * 4);
+
+        assert_eq!(
+            super::super::deferred_commands::default_batch_indirect_min_mb_for(Some(0), cap128, rec, Some(0)),
+            0
+        );
+        assert_eq!(
+            super::super::deferred_commands::default_batch_indirect_min_mb_for(Some(18), cap128, rec, Some(0)),
+            18
+        );
     }
 }
