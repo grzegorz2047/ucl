@@ -225,12 +225,32 @@ fn demote_textures_enabled_for(env: Option<&str>, under_wine: bool) -> bool {
     demote_textures_active_for(demote_textures_policy_for(env, under_wine), false)
 }
 
+/// Pure helper for [`may_demote`]: requires `bytes >= TILE`, healthy host physical RAM
+/// (`!host_phys_low`), and either explicit `Always` policy or hard/over-budget local VRAM
+/// pressure (`hard_reclaim || (compact && local_over_budget)`), never early `local_pressure_active()`.
+pub(super) const fn may_demote_with(
+    bytes: usize,
+    policy: DemoteTexturesPolicy,
+    hard_reclaim: bool,
+    compact: bool,
+    local_over_budget: bool,
+    host_phys_low: bool,
+) -> bool {
+    let pressure = hard_reclaim || (compact && local_over_budget);
+    bytes >= TILE && !host_phys_low && demote_textures_active_for(policy, pressure)
+}
+
 /// Whether `demote_texture_tiles` can do anything for a texture of `bytes`: to ask before its
 /// address is looked up, at every texture placed.
 pub(super) fn may_demote(bytes: usize) -> bool {
-    let pressure = super::vram::hard_reclaim_active()
-        || (super::vram::compact_enabled() && super::vram::local_pressure_active());
-    bytes >= TILE && demote_textures_active_for(demote_textures_policy(), pressure)
+    may_demote_with(
+        bytes,
+        demote_textures_policy(),
+        super::vram::hard_reclaim_active(),
+        super::vram::compact_enabled(),
+        super::vram::local_over_budget_active(),
+        super::vram::host_phys_low(),
+    )
 }
 
 fn demote_textures_policy() -> DemoteTexturesPolicy {

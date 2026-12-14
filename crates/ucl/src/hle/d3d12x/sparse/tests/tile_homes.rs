@@ -1553,6 +1553,56 @@ fn demote_textures_policy_engages_under_hard_pressure_and_respects_explicit_disa
 }
 
 #[test]
+fn sparse_may_demote_gates_on_over_budget_and_healthy_host_ram() {
+    const MIB: u64 = 1 << 20;
+    let _lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Pure policy checks: UnderHardPressure needs hard_reclaim or (compact && local_over_budget),
+    // and host_phys_low suppresses demotion across all active policies.
+    assert!(!may_demote_with(TILE - 1, DemoteTexturesPolicy::Always, true, true, true, false));
+    assert!(!may_demote_with(TILE, DemoteTexturesPolicy::Never, true, true, true, false));
+    assert!(!may_demote_with(TILE, DemoteTexturesPolicy::UnderHardPressure, false, true, false, false));
+    assert!(!may_demote_with(TILE, DemoteTexturesPolicy::UnderHardPressure, false, false, true, false));
+    assert!(may_demote_with(TILE, DemoteTexturesPolicy::UnderHardPressure, false, true, true, false));
+    assert!(may_demote_with(TILE, DemoteTexturesPolicy::UnderHardPressure, true, false, false, false));
+    assert!(!may_demote_with(TILE, DemoteTexturesPolicy::UnderHardPressure, true, true, true, true));
+    assert!(!may_demote_with(TILE, DemoteTexturesPolicy::Always, false, false, false, true));
+
+    // Integration with live vram thread-local guards when default UnderHardPressure policy is active.
+    if demote_textures_policy() == DemoteTexturesPolicy::UnderHardPressure {
+        let _hard_on = super::super::super::vram::set_test_hard_reclaim_enabled(true);
+        let _compact_on = super::super::super::vram::set_test_vram_compact_enabled(true);
+        let _pressure_on = super::super::super::vram::set_test_local_pressure(true);
+        let _over_off = super::super::super::vram::set_test_local_over_budget(false);
+        let _hard_none = super::super::super::vram::set_test_hard_pressure_level(
+            super::super::super::vram::HardPressureLevel::None,
+        );
+        let _host_ok = super::super::super::vram::set_test_host_memory_avail(Some(
+            super::super::super::vram::HostMemoryAvail { avail_phys: 2048 * MIB, avail_commit: 8192 * MIB },
+        ));
+
+        assert!(
+            !may_demote(TILE),
+            "early local_pressure_active() alone must NOT trigger sparse demotion"
+        );
+
+        let _over_on = super::super::super::vram::set_test_local_over_budget(true);
+        assert!(
+            may_demote(TILE),
+            "local_over_budget_active() with compact enabled and healthy host RAM triggers demotion"
+        );
+
+        let _host_low = super::super::super::vram::set_test_host_memory_avail(Some(
+            super::super::super::vram::HostMemoryAvail { avail_phys: 256 * MIB, avail_commit: 8192 * MIB },
+        ));
+        assert!(
+            !may_demote(TILE),
+            "host_phys_low() must suppress sparse demotion even when over budget"
+        );
+    }
+}
+
+#[test]
 fn sparse_hard_pressure_retire_interval_hold_and_cooling_before_cutoff() {
     let t0 = std::time::Instant::now();
     assert_eq!(sparse_retire_interval(false), COOL);

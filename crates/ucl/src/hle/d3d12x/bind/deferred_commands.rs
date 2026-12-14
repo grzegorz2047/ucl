@@ -2309,7 +2309,7 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
     let mb = default_batch_indirect_min_mb(override_mb, batch_cap);
     let split = tp.mesh_groups_per_record;
     let can_slice = tp.kind == "MS";
-    let (region, slices) = plan_batch_indirect_slices(record_bytes, split, hint, batch_cap, mb, can_slice);
+    let (region, slices) = plan_batch_indirect_slices_proactive(record_bytes, split, hint, batch_cap, mb, can_slice);
     let region = if can_slice && slices == 1 && max == 1 {
         burst_region(region, record_bytes, split, batch_cap, burst_groups())
     } else {

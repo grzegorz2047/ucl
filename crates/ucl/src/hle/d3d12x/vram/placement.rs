@@ -995,7 +995,13 @@ unsafe fn remap_if_unmapped_inner(
                 match pages.rebind_target_phys(&dev, res, key, std::time::Instant::now(), true) {
                     RebindTargetResult::Rebound(placement_key, ranges) => Some((placement_key, ranges)),
                     RebindTargetResult::RefusedBudget => {
-                        pages.mapped_dirty_retry_epoch = Some(local_budget::reclaim_open_epoch());
+                        let over_ceiling = local_budget::local_over_budget_active()
+                            || local_budget::hard_reclaim_active();
+                        pages.pause_mapped_dirty_retries(
+                            local_budget::reclaim_open_epoch(),
+                            std::time::Instant::now(),
+                            over_ceiling,
+                        );
                         None
                     }
                     RebindTargetResult::Unchanged => None,

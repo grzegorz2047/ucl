@@ -743,11 +743,12 @@ fn sampler_x_legacy() -> bool {
 }
 
 /// Console word layout cross-checked against LARP #6531 (2026-12-14).
-/// Console titles often leave `w[16]` (`ComparisonFunc`) set to `2..=7` on ordinary non-comparison
-/// samplers because RDNA2 shader opcodes (`image_sample` vs `image_sample_c`) select comparison.
-/// Emitting `D3D12_FILTER_REDUCTION_TYPE_COMPARISON` for standard `Sample()` calls is invalid D3D12
-/// behavior on PC drivers, so only `w[5]` `MINIMUM`/`MAXIMUM` reduction is mapped and `ComparisonFunc`
-/// stays `D3D12_COMPARISON_FUNC_NEVER`.
+/// Console titles often leave `w[16]` (`ComparisonFunc`) set on ordinary non-comparison samplers
+/// because RDNA2 shader opcodes (`image_sample` vs `image_sample_c`) select comparison. Emitting
+/// `D3D12_FILTER_REDUCTION_TYPE_COMPARISON` for standard `Sample()` calls is invalid D3D12 behavior
+/// on PC drivers, so `reduction` comes strictly from `w[5]` (`MINIMUM`/`MAXIMUM`, otherwise
+/// `STANDARD`), while valid `w[16]` (`1..=8`) is preserved in `ComparisonFunc` (falling back to
+/// `D3D12_COMPARISON_FUNC_NEVER` otherwise) for dynamic-heap comparison samplers (`SampleCmp`).
 fn sampler_x_desc(w: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     sampler_x_desc_with(w, aniso_point_mip, sampler_x_legacy())
 }
@@ -797,7 +798,11 @@ fn sampler_x_desc_with(w: &[u32; 27], aniso_point_mip: bool, legacy: bool) -> D3
         AddressW: address(w[8]),
         MipLODBias: number(11, 0.0).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX),
         MaxAnisotropy: if anisotropic { w[13].clamp(1, 16) } else { 1 },
-        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        ComparisonFunc: if matches!(w[16], 1..=8) {
+            D3D12_COMPARISON_FUNC(w[16] as i32)
+        } else {
+            D3D12_COMPARISON_FUNC_NEVER
+        },
         BorderColor: std::array::from_fn(|i| number(17 + i, 0.0).clamp(0.0, 1.0)),
         MinLOD: lod,
         MaxLOD: if mip == 0 { lod } else { number(10, lod).max(lod) },

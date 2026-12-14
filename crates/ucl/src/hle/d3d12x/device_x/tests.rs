@@ -22,26 +22,26 @@ fn sampler_x_preserves_filter_mip_and_border_at_host_boundary() {
     unsafe { create_sampler_x((&mut dev as *mut Device).cast(), words.as_ptr().cast(), 0x80) };
     let d = dev.desc;
     assert_eq!(d.Filter, D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT);
-    assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+    assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
     assert_eq!((d.MinLOD, d.MaxLOD), (1.25, 1.25));
     assert_eq!(d.BorderColor, [1.0, 0.25, 0.5, 1.0]);
     assert_eq!(d.MaxAnisotropy, 1);
 }
 
 #[test]
-fn sampler_x_with_comparison_func_and_zero_reduction_stays_standard_never() {
+fn sampler_x_with_comparison_func_and_zero_reduction_keeps_standard_reduction_and_func() {
     let mut w = [0u32; 27];
     w[1..4].copy_from_slice(&[1, 0, 0]); // mag=linear, min=point, mip=none
     w[5] = 0; // STANDARD reduction
     w[6..9].copy_from_slice(&[4, 1, 3]);
     w[9] = 2.5f32.to_bits();
     w[10] = 9.0f32.to_bits();
-    w[16] = 4; // D3D12_COMPARISON_FUNC_LESS_EQUAL left set on non-comparison sampler
+    w[16] = 4; // D3D12_COMPARISON_FUNC_LESS_EQUAL preserved without forcing COMPARISON reduction
     w[17..21].copy_from_slice(&[0.5f32, 0.75, 0.125, 1.0].map(f32::to_bits));
     let d = sampler_x_desc_with(&w, true, false);
     assert_eq!(d.Filter, D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT);
     assert_eq!((d.Filter.0 >> D3D12_FILTER_REDUCTION_TYPE_SHIFT) & 0x3, D3D12_FILTER_REDUCTION_TYPE_STANDARD.0);
-    assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+    assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC(4));
     assert_eq!(d.BorderColor, [0.5, 0.75, 0.125, 1.0]);
     assert_eq!((d.MinLOD, d.MaxLOD), (2.5, 2.5));
 }
@@ -60,7 +60,7 @@ fn sampler_x_selects_mips_and_reduction_with_and_without_options19() {
     w[5] = 1;
     let d = sampler_x_desc(&w, true);
     assert_eq!(d.Filter, D3D12_FILTER_MINIMUM_MIN_MAG_ANISOTROPIC_MIP_POINT);
-    assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+    assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS);
     assert_eq!(d.MaxAnisotropy, 16);
     w[5] = 2;
     w[3] = 2;
@@ -77,6 +77,7 @@ fn sampler_x_bounds_invalid_host_fields() {
     w[17..21].copy_from_slice(&[f32::NAN, -1.0, 0.125, f32::INFINITY].map(f32::to_bits));
     let d = sampler_x_desc(&w, false);
     assert_eq!(d.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+    assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
     assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
     assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
     assert_eq!(d.BorderColor, [0.0, 0.0, 0.125, 1.0]);
@@ -84,8 +85,10 @@ fn sampler_x_bounds_invalid_host_fields() {
     assert_eq!(d.AddressV, D3D12_TEXTURE_ADDRESS_MODE_BORDER);
     assert_eq!(d.AddressW, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
     w[9..12].fill(f32::NAN.to_bits());
+    w[16] = 0;
     let d = sampler_x_desc(&w, false);
     assert_eq!((d.MinLOD, d.MaxLOD, d.MipLODBias), (0.0, 0.0, 0.0));
+    assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
 }
 
 #[test]
@@ -98,7 +101,7 @@ fn sampler_x_legacy_toggle_switches_between_default_and_pre_2dd4d9b_modes() {
     w[16] = D3D12_COMPARISON_FUNC_LESS_EQUAL.0 as u32;
     w[17..21].copy_from_slice(&[1.0f32, 0.25, 0.5, 1.0].map(f32::to_bits));
     let (def, leg) = (sampler_x_desc_with(&w, true, false), sampler_x_desc_with(&w, true, true));
-    assert_eq!((def.Filter, def.ComparisonFunc, def.BorderColor, def.MaxLOD, def.MaxAnisotropy), (D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT, D3D12_COMPARISON_FUNC_NEVER, [1.0, 0.25, 0.5, 1.0], 1.25, 1));
+    assert_eq!((def.Filter, def.ComparisonFunc, def.BorderColor, def.MaxLOD, def.MaxAnisotropy), (D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT, D3D12_COMPARISON_FUNC_LESS_EQUAL, [1.0, 0.25, 0.5, 1.0], 1.25, 1));
     assert_eq!((leg.Filter, leg.ComparisonFunc, leg.BorderColor, leg.MaxLOD, leg.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, D3D12_COMPARISON_FUNC_LESS_EQUAL, [0.0; 4], 8.0, 8));
 }
 

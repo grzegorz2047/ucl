@@ -71,15 +71,60 @@ pub(super) fn indirect_record_need_batch(record_bytes: u64, split: u32, hint_gro
 
 /// Plan `(slice_region_bytes, slices)` for a deferred two-pass `ExecuteIndirect` (`max == 1`):
 /// - When `can_slice` (`tp.kind == "MS"`) and warm feedback `hint = Some(g)` exceeds the single-pass
-///   capacity of `batch_cap`, splits across `2..=MAX_INDIRECT_SLICES` GPU-predicated slices reusing
-///   the existing batch record buffer (zero extra VRAM, empty tail slices are GPU no-ops when
-///   `raw_n` is smaller).
-/// - When warm feedback `hint = Some(g)` exceeds half the floored single-slice capacity (closing
-///   the `1.00×` headroom cliff right below the `32 MiB` / `batch_cap / 2` soft ceiling) while
-///   fitting in 1 slice of `batch_cap`, grows the single-slice region smoothly to `2×` peak up to
-///   `batch_cap` at zero extra VRAM.
+///   capacity of `batch_cap` (or exceeds `single_cap / 2` when `proactive_presplit` is enabled to
+///   preserve `>= 2×` camera-cut spike headroom), splits across `2..=MAX_INDIRECT_SLICES`
+///   GPU-predicated slices reusing the existing batch record buffer (zero extra VRAM, empty tail
+///   slices are GPU no-ops when `raw_n` is smaller).
+/// - When warm feedback `hint = Some(g)` exceeds a quarter of the floored single-slice capacity
+///   while fitting in 1 slice of `batch_cap`, grows the single-slice region smoothly to `4×` peak
+///   up to `batch_cap` at zero extra VRAM.
 /// - Otherwise returns `(single_slice_region, 1)` preserving full single-pass batching and the
 ///   optional `UCL_BATCH_INDIRECT_MIN_MB` (`floor_mb`) slice floor.
+fn plan_batch_indirect_slices_with(
+    record_bytes: u64,
+    split: u32,
+    hint_groups: Option<u32>,
+    batch_cap: u64,
+    floor_mb: u64,
+    can_slice: bool,
+    proactive_presplit: bool,
+) -> (u64, u32) {
+    let single_cap = record_groups(batch_cap, record_bytes, split);
+    let need = indirect_record_need_batch(record_bytes, split, hint_groups, batch_cap);
+    let floored = indirect_slice_floor(need, record_bytes, split, batch_cap, floor_mb);
+    if let Some(g) = hint_groups {
+        if g > 0 {
+            let over_single = g > single_cap;
+            let pre_split = proactive_presplit && g.saturating_mul(2) > single_cap;
+            if can_slice && single_cap > 0 && (over_single || pre_split) {
+                let target = if over_single {
+                    g.saturating_add(g / 9)
+                } else {
+                    g.saturating_mul(2)
+                };
+                let slices = target.div_ceil(single_cap).clamp(2, MAX_INDIRECT_SLICES);
+                let full_region = batch_region_bytes(
+                    batch_cap.min(record_bytes.saturating_mul(single_cap as u64)),
+                )
+                .min(batch_cap);
+                return (full_region, slices);
+            }
+            if g.saturating_mul(4) > record_groups(floored, record_bytes, split) {
+                let max_groups_bytes = record_bytes.saturating_mul(65_535 / split.max(1) as u64);
+                let hard_max = max_groups_bytes.min(batch_cap);
+                let grown = record_bytes
+                    .saturating_mul(g as u64)
+                    .saturating_mul(4)
+                    .min(hard_max)
+                    .max(floored);
+                return (batch_region_bytes(grown).min(batch_cap), 1);
+            }
+        }
+    }
+    (batch_region_bytes(floored).min(batch_cap), 1)
+}
+
+#[cfg(test)]
 pub(super) fn plan_batch_indirect_slices(
     record_bytes: u64,
     split: u32,
@@ -88,33 +133,20 @@ pub(super) fn plan_batch_indirect_slices(
     floor_mb: u64,
     can_slice: bool,
 ) -> (u64, u32) {
-    let single_cap = record_groups(batch_cap, record_bytes, split);
-    let need = indirect_record_need_batch(record_bytes, split, hint_groups, batch_cap);
-    let floored = indirect_slice_floor(need, record_bytes, split, batch_cap, floor_mb);
-    if let Some(g) = hint_groups {
-        if g > 0 {
-            if can_slice && single_cap > 0 && g > single_cap {
-                let target = g.saturating_add(g / 10);
-                let slices = target.div_ceil(single_cap).clamp(2, MAX_INDIRECT_SLICES);
-                let full_region = batch_region_bytes(
-                    batch_cap.min(record_bytes.saturating_mul(single_cap as u64)),
-                )
-                .min(batch_cap);
-                return (full_region, slices);
-            }
-            if g.saturating_mul(2) > record_groups(floored, record_bytes, split) {
-                let max_groups_bytes = record_bytes.saturating_mul(65_535 / split.max(1) as u64);
-                let hard_max = max_groups_bytes.min(batch_cap);
-                let grown = record_bytes
-                    .saturating_mul(g as u64)
-                    .saturating_mul(2)
-                    .min(hard_max)
-                    .max(floored);
-                return (batch_region_bytes(grown).min(batch_cap), 1);
-            }
-        }
-    }
-    (batch_region_bytes(floored).min(batch_cap), 1)
+    plan_batch_indirect_slices_with(record_bytes, split, hint_groups, batch_cap, floor_mb, can_slice, false)
+}
+
+/// Like [`plan_batch_indirect_slices`], plus proactive `2`-slice pre-splitting once warm `hint`
+/// exceeds `single_cap / 2` so sudden camera-cut spikes above `single_cap` avoid single-frame clamps.
+pub(super) fn plan_batch_indirect_slices_proactive(
+    record_bytes: u64,
+    split: u32,
+    hint_groups: Option<u32>,
+    batch_cap: u64,
+    floor_mb: u64,
+    can_slice: bool,
+) -> (u64, u32) {
+    plan_batch_indirect_slices_with(record_bytes, split, hint_groups, batch_cap, floor_mb, can_slice, true)
 }
 
 const FEEDBACK_HEADER_U32S: usize = 2;
@@ -925,6 +957,61 @@ mod tests {
                 total_cap >= raw_n,
                 "128 MiB multi-slice plan for record_bytes={record_bytes}, raw_n={raw_n} must cover all groups (total_cap={total_cap}, sl={sl})"
             );
+        }
+    }
+
+    #[test]
+    fn proactive_multi_slice_presplit_and_4x_growth_prevent_camera_cut_clamps() {
+        let mib = 1u64 << 20;
+        let cap128 = 128 * mib;
+        let floor18 = 18;
+
+        // 1. Mid-range warm hints below single_cap / 2 keep 1 slice while growing to 4x up to
+        //    batch_cap instead of stalling at the 64 MiB soft ceiling (3194 groups for 21008 B).
+        let (reg_1000, sl_1000) =
+            plan_batch_indirect_slices_proactive(21_008, 1, Some(1_000), cap128, floor18, true);
+        assert_eq!(sl_1000, 1);
+        assert!(record_groups(reg_1000, 21_008, 1) >= 4_000);
+
+        // 2. Once hint crosses single_cap / 2 (e.g. 4000 vs single_cap=6388 for 21008 B, or
+        //    5500 vs single_cap=10472 for 12816 B), proactive planning pre-splits into 2 slices
+        //    at zero extra VRAM so a sudden camera-cut spike up to 2 * single_cap does not clamp.
+        let (reg_pre_21k, sl_pre_21k) =
+            plan_batch_indirect_slices_proactive(21_008, 1, Some(4_000), cap128, floor18, true);
+        assert_eq!(sl_pre_21k, 2);
+        let cap_pre_21k = record_groups(reg_pre_21k, 21_008, 1) * sl_pre_21k;
+        assert_eq!(cap_pre_21k, 12_776);
+        assert!(cap_pre_21k >= 12_000);
+
+        let (reg_pre_12k, sl_pre_12k) =
+            plan_batch_indirect_slices_proactive(12_816, 1, Some(5_500), cap128, floor18, true);
+        assert_eq!(sl_pre_12k, 2);
+        let cap_pre_12k = record_groups(reg_pre_12k, 12_816, 1) * sl_pre_12k;
+        assert_eq!(cap_pre_12k, 20_944);
+        assert!(cap_pre_12k >= 12_320);
+
+        // 3. GS (can_slice = false) stays single-slice and still grows to full batch_cap.
+        let (reg_gs, sl_gs) =
+            plan_batch_indirect_slices_proactive(21_008, 1, Some(4_000), cap128, floor18, false);
+        assert_eq!(sl_gs, 1);
+        assert_eq!(reg_gs, cap128);
+
+        // 4. Already-spiky draws (> single_cap) match the exact 5 / 4 / 2 slice plans at 128 MiB.
+        for (record_bytes, raw_n, expected_slices) in [
+            (16_912u64, 32_768u32, 5u32),
+            (21_008, 17_792, 4),
+            (12_816, 12_320, 2),
+        ] {
+            let (reg, sl) = plan_batch_indirect_slices_proactive(
+                record_bytes,
+                1,
+                Some(raw_n),
+                cap128,
+                floor18,
+                true,
+            );
+            assert_eq!(sl, expected_slices);
+            assert!(record_groups(reg, record_bytes, 1).saturating_mul(sl) >= raw_n);
         }
     }
 }

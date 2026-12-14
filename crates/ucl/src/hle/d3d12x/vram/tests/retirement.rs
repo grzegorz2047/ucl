@@ -2012,3 +2012,142 @@ fn retire_candidates_include_small_tex_heaps_and_sum_separately_from_pools_and_a
     // Must NOT pollute `RETIRE_BYTES` arena/target-pool counters.
     assert_eq!(sum_retiring_heaps(&heaps), (0, 0));
 }
+
+#[test]
+fn mapped_dirty_retry_epoch_resets_when_headroom_returns_or_cooldown_elapses() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    // 1. Pure state-machine checks:
+    let t0 = std::time::Instant::now();
+    // Stale pause with empty mapped_dirty clears immediately.
+    assert!(should_reset_mapped_dirty_retry_epoch(false, Some(7), Some(t0), true, 7, t0, true));
+    // Same epoch + still over ceiling + < 1 s stays paused (no reserve hammering).
+    assert!(!should_reset_mapped_dirty_retry_epoch(
+        true,
+        Some(7),
+        Some(t0),
+        true,
+        7,
+        t0 + std::time::Duration::from_millis(500),
+        true,
+    ));
+    // Dropping below local ceiling wakes immediately even when reclaim_open_epoch did NOT advance.
+    assert!(should_reset_mapped_dirty_retry_epoch(true, Some(7), Some(t0), true, 7, t0, false));
+    // Under-ceiling refusal (e.g. TotalResidency) respects 250 ms cooldown before retrying.
+    assert!(!should_reset_mapped_dirty_retry_epoch(
+        true,
+        Some(7),
+        Some(t0),
+        false,
+        7,
+        t0 + std::time::Duration::from_millis(100),
+        false,
+    ));
+    assert!(should_reset_mapped_dirty_retry_epoch(
+        true,
+        Some(7),
+        Some(t0),
+        false,
+        7,
+        t0 + MAPPED_DIRTY_HEADROOM_COOLDOWN,
+        false,
+    ));
+    // Persistent over-ceiling pause still recovers after 1 s bounded periodic cooldown.
+    assert!(should_reset_mapped_dirty_retry_epoch(
+        true,
+        Some(7),
+        Some(t0),
+        true,
+        7,
+        t0 + MAPPED_DIRTY_PERIODIC_COOLDOWN,
+        true,
+    ));
+    // Advancing reclaim_open_epoch always wakes immediately.
+    assert!(should_reset_mapped_dirty_retry_epoch(true, Some(7), Some(t0), true, 8, t0, true));
+
+    // 2. End-to-end `before_execute` integration on `Pages`:
+    let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _alias_on = set_alias_invalidate_for_test(true);
+    let _hard_on = set_test_hard_reclaim_enabled(true);
+    let _hard_none = set_test_hard_pressure_level(HardPressureLevel::None);
+    unsafe {
+        let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let mut raw = std::ptr::null_mut();
+        let hr = place_pages(dev.as_raw(), 0x7_4000_0000, &desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), None, riid, &mut raw);
+        if hr.is_none_or(|hr| hr < 0) || raw.is_null() {
+            return crate::gpu::recomp::runner::skip_test("reserved texture unavailable");
+        }
+        let resource = ID3D12Resource::from_raw(raw);
+        let key = resource.as_raw() as usize;
+        let dev_key = dev.as_raw() as usize;
+        let epoch0 = local_budget_reclaim_open_epoch();
+
+        // Pause `mapped_dirty` while over local budget at `epoch0`: stays paused on immediate submit.
+        let over_on = set_test_local_over_budget(true);
+        {
+            let mut g = PAGES.lock().unwrap();
+            let p = g.get_mut(&dev_key).and_then(Option::as_mut).unwrap();
+            p.mark_mapped_dirty(key);
+            p.pause_mapped_dirty_retries(epoch0, std::time::Instant::now(), true);
+        }
+        before_execute(&queue);
+        {
+            let g = PAGES.lock().unwrap();
+            let p = g.get(&dev_key).and_then(Option::as_ref).unwrap();
+            assert!(p.mapped_dirty.contains(&key), "while still over ceiling within cooldown, pause holds");
+            assert_eq!(p.mapped_dirty_retry_epoch, Some(epoch0));
+        }
+
+        // Drop below local ceiling with ZERO `reclaim_open_epoch` advance -> `before_execute` resets pause and retries!
+        drop(over_on);
+        let over_off = set_test_local_over_budget(false);
+        before_execute(&queue);
+        {
+            let g = PAGES.lock().unwrap();
+            let p = g.get(&dev_key).and_then(Option::as_ref).unwrap();
+            assert!(!p.mapped_dirty.contains(&key), "headroom return must clear wedged mapped_dirty retry");
+            assert_eq!(p.mapped_dirty_retry_epoch, None);
+        }
+        drop(over_off);
+
+        // Also verify bounded periodic cooldown un-wedges even while still over local ceiling.
+        let _over_still = set_test_local_over_budget(true);
+        {
+            let mut g = PAGES.lock().unwrap();
+            let p = g.get_mut(&dev_key).and_then(Option::as_mut).unwrap();
+            p.mark_mapped_dirty(key);
+            p.pause_mapped_dirty_retries(
+                epoch0,
+                std::time::Instant::now() - MAPPED_DIRTY_PERIODIC_COOLDOWN,
+                true,
+            );
+        }
+        before_execute(&queue);
+        {
+            let g = PAGES.lock().unwrap();
+            let p = g.get(&dev_key).and_then(Option::as_ref).unwrap();
+            assert!(!p.mapped_dirty.contains(&key), "periodic cooldown must un-wedge mapped_dirty");
+            assert_eq!(p.mapped_dirty_retry_epoch, None);
+        }
+
+        drop(resource);
+        sweep_idle_pages_for_test(dev_key);
+    }
+}

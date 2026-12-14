@@ -554,6 +554,13 @@ fn note_alias_rebound(changed_tiles: usize) {
 /// 64 MiB bucket granularity for `Pages::target_va_buckets` (`1 << 26`).
 pub(super) const TARGET_VA_BUCKET_SHIFT: u32 = 26;
 
+/// Cooldown before retrying `mapped_dirty` after a budget refusal while local VRAM is already
+/// under ceiling (e.g. combined total-residency ceiling refusal).
+pub(super) const MAPPED_DIRTY_HEADROOM_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
+/// Bounded periodic fallback interval before retrying `mapped_dirty` if local VRAM remains over
+/// ceiling without `reclaim_open_epoch()` advancing (e.g. cooled pool tiles became reusable).
+pub(super) const MAPPED_DIRTY_PERIODIC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Pure helper deciding whether `before_execute` should retry `mapped_dirty` targets now:
 /// retries immediately when `mapped_dirty` is non-empty and either no prior budget-refusal epoch
 /// was recorded or `local_budget::reclaim_open_epoch()` has advanced since that refusal.
@@ -564,6 +571,37 @@ pub(super) fn should_retry_mapped_dirty(
     cur_epoch: u64,
 ) -> bool {
     has_dirty && retry_epoch.is_none_or(|e| e != cur_epoch)
+}
+
+/// Pure helper deciding whether a latched `mapped_dirty_retry_epoch` pause should be cleared:
+/// clears when `mapped_dirty` is empty, `reclaim_open_epoch()` advanced, local VRAM dropped back
+/// below ceiling (`!over_ceiling_now` after an over-ceiling refusal, or after
+/// `MAPPED_DIRTY_HEADROOM_COOLDOWN`), or the bounded `MAPPED_DIRTY_PERIODIC_COOLDOWN` elapsed.
+#[inline]
+pub(super) fn should_reset_mapped_dirty_retry_epoch(
+    has_dirty: bool,
+    retry_epoch: Option<u64>,
+    retry_at: Option<std::time::Instant>,
+    was_over_ceiling: bool,
+    cur_epoch: u64,
+    now: std::time::Instant,
+    over_ceiling_now: bool,
+) -> bool {
+    if !has_dirty {
+        return retry_epoch.is_some();
+    }
+    let Some(paused_epoch) = retry_epoch else {
+        return false;
+    };
+    if paused_epoch != cur_epoch {
+        return true;
+    }
+    let elapsed = retry_at.map_or(MAPPED_DIRTY_PERIODIC_COOLDOWN, |at| now.saturating_duration_since(at));
+    if !over_ceiling_now {
+        was_over_ceiling || elapsed >= MAPPED_DIRTY_HEADROOM_COOLDOWN
+    } else {
+        elapsed >= MAPPED_DIRTY_PERIODIC_COOLDOWN
+    }
 }
 
 fn push_span_buckets(span: Option<(usize, usize)>, out: &mut Vec<usize>) {
@@ -604,6 +642,23 @@ impl Pages {
         self.mapped_dirty.insert(key);
     }
 
+    pub(super) fn pause_mapped_dirty_retries(
+        &mut self,
+        epoch: u64,
+        at: std::time::Instant,
+        was_over_ceiling: bool,
+    ) {
+        self.mapped_dirty_retry_epoch = Some(epoch);
+        self.mapped_dirty_retry_at = Some(at);
+        self.mapped_dirty_retry_was_over_ceiling = was_over_ceiling;
+    }
+
+    pub(super) fn clear_mapped_dirty_retry_pause(&mut self) {
+        self.mapped_dirty_retry_epoch = None;
+        self.mapped_dirty_retry_at = None;
+        self.mapped_dirty_retry_was_over_ceiling = false;
+    }
+
     pub(super) fn insert_target(&mut self, key: usize, meta: TargetAliasMeta, target: Target) {
         if self.targets.contains_key(&key) {
             self.remove_target(key);
@@ -625,7 +680,7 @@ impl Pages {
         });
         self.mapped_dirty.remove(&key);
         if self.mapped_dirty.is_empty() {
-            self.mapped_dirty_retry_epoch = None;
+            self.clear_mapped_dirty_retry_pause();
         }
         for b in target_buckets(meta.raw_va, target.va, target.console_bytes, target.total) {
             if let Some(vec) = self.target_va_buckets.get_mut(&b) {

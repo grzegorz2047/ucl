@@ -1858,6 +1858,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     let mut wait = None;
     let state_started = measure.then(std::time::Instant::now);
     let cur_reclaim_epoch = local_budget::reclaim_open_epoch();
+    let over_ceiling_now = local_budget::local_over_budget_active() || local_budget::hard_reclaim_active();
     let mut alias_scan: Option<(RemapDelta, Vec<(usize, ID3D12Resource)>, Vec<usize>)> = None;
     let mut retry_dirty = false;
     {
@@ -1865,6 +1866,17 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         if let Some(Some(pages)) = g.get_mut(&dev_key) {
             let gen_snap = current_submit_work_gen();
             let has_remaps = current_remap_seq() != pages.last_remap_seq;
+            if should_reset_mapped_dirty_retry_epoch(
+                !pages.mapped_dirty.is_empty(),
+                pages.mapped_dirty_retry_epoch,
+                pages.mapped_dirty_retry_at,
+                pages.mapped_dirty_retry_was_over_ceiling,
+                cur_reclaim_epoch,
+                now,
+                over_ceiling_now,
+            ) {
+                pages.clear_mapped_dirty_retry_pause();
+            }
             retry_dirty = should_retry_mapped_dirty(
                 !pages.mapped_dirty.is_empty(),
                 pages.mapped_dirty_retry_epoch,
@@ -1877,7 +1889,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                 if let Some((delta, _, _)) = alias_scan.take() {
                     pages.last_remap_seq = pages.last_remap_seq.max(delta.seq(pages.last_remap_seq));
                     if retry_dirty && !pages.mapped_dirty.is_empty() {
-                        pages.mapped_dirty_retry_epoch = Some(cur_reclaim_epoch);
+                        pages.pause_mapped_dirty_retries(cur_reclaim_epoch, now, over_ceiling_now);
                     }
                 }
                 completed_unmaps = pages.release_held_unmaps(now, |fence| {
@@ -1941,9 +1953,11 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                     }
                 }
                 if pages.mapped_dirty.is_empty() {
-                    pages.mapped_dirty_retry_epoch = None;
+                    pages.clear_mapped_dirty_retry_pause();
                 } else if saw_budget_refusal || retry_dirty {
-                    pages.mapped_dirty_retry_epoch = Some(cur_reclaim_epoch);
+                    let over_ceiling_after = local_budget::local_over_budget_active()
+                        || local_budget::hard_reclaim_active();
+                    pages.pause_mapped_dirty_retries(cur_reclaim_epoch, now, over_ceiling_after);
                 }
                 pages.last_remap_seq = pages.last_remap_seq.max(delta.seq(pages.last_remap_seq));
                 completed_unmaps = pages.release_held_unmaps(now, |fence| {

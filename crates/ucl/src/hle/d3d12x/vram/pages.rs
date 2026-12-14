@@ -823,8 +823,14 @@ pub(super) struct Pages {
     /// mapped targets whose physical-remap rebind failed (e.g. budget refusal) and must be retried
     pub(super) mapped_dirty: MappedDirtySet,
     /// `local_budget::reclaim_open_epoch()` at which `mapped_dirty` last encountered a budget
-    /// refusal; retries pause until a reclaim opens headroom (`cur_epoch != retry_epoch`).
+    /// refusal; retries pause until a reclaim opens headroom (`cur_epoch != retry_epoch`),
+    /// local headroom returns, or the bounded retry cooldown expires.
     pub(super) mapped_dirty_retry_epoch: Option<u64>,
+    /// Timestamp when `mapped_dirty_retry_epoch` was latched (`None` before any pause).
+    pub(super) mapped_dirty_retry_at: Option<std::time::Instant>,
+    /// Whether local VRAM exceeded ceiling (`local_over_budget_active || hard_reclaim_active`)
+    /// when `mapped_dirty_retry_epoch` was latched.
+    pub(super) mapped_dirty_retry_was_over_ceiling: bool,
     /// last `REMAP_SEQ` processed for this device
     pub(super) last_remap_seq: u64,
     /// queue → the fence value it last waited for
@@ -1141,6 +1147,8 @@ impl Pages {
             alias_meta: std::collections::HashMap::new(),
             mapped_dirty: MappedDirtySet::new(),
             mapped_dirty_retry_epoch: None,
+            mapped_dirty_retry_at: None,
+            mapped_dirty_retry_was_over_ceiling: false,
             last_remap_seq: current_remap_seq(),
             waited: std::collections::HashMap::new(),
             held_unmaps: HeldUnmapList::new(),
