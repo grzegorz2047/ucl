@@ -450,6 +450,7 @@ fn fallback_refusal_flag_is_consume_once_and_gated_by_budget() {
     clear_budget_refused_place();
     assert!(!take_budget_refused_place());
 
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
 
@@ -2611,6 +2612,7 @@ fn gpu_two_queue_residency_cliff_ceiling_prevents_wedge() {
 
         // Declare global lock and hooks BEFORE `guard` so `guard` always drops FIRST (even on
         // panic or early `skip_test`), draining `ucl-local-reclaim` while `_no_reclaim` is still alive.
+        let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _global = test_local_budget_global_lock();
         reset_global_local_budget_for_test();
         let cfg = LocalBudgetConfig {
@@ -2901,6 +2903,7 @@ fn budget_reservation_raii_blocks_concurrent_thread_rolls_back_on_drop_and_commi
     let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
         return crate::gpu::recomp::runner::skip_test("no GPU");
     };
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
 
@@ -2975,6 +2978,7 @@ fn budget_reservation_raii_blocks_total_residency_overshoot_and_recovers_on_drop
     let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
         return crate::gpu::recomp::runner::skip_test("no GPU");
     };
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
 
@@ -3095,6 +3099,7 @@ fn budget_reservation_kill_switch_falls_back_to_check_plus_note_alloc() {
     let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
         return crate::gpu::recomp::runner::skip_test("no GPU");
     };
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
 
@@ -3154,6 +3159,7 @@ fn concurrent_commit_during_off_lock_dxgi_query_blocks_stale_sample_overshoot() 
     let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
         return crate::gpu::recomp::runner::skip_test("no GPU");
     };
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
 
@@ -3381,6 +3387,7 @@ fn hard_reclaim_status_line_and_observe_segments_telemetry() {
     assert!(line.contains("sparse 32 MB"), "got: {line}");
     assert!(line.contains("staging/transient 96 MB"), "got: {line}");
 
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
     {
@@ -3543,6 +3550,7 @@ fn fallback_heap_properties_and_arena_budget_gate_on_real_device() {
     let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
         return crate::gpu::recomp::runner::skip_test("no GPU");
     };
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
 
@@ -4045,6 +4053,7 @@ fn fallback_heap_properties_withholds_l0_below_host_ram_floor() {
     let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
         return crate::gpu::recomp::runner::skip_test("no GPU");
     };
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
 
@@ -4296,6 +4305,7 @@ fn observe_vram_segments_refreshes_cache_and_wakes_reclaim_worker() {
     ) else {
         return crate::gpu::recomp::runner::skip_test("no GPU");
     };
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
 
@@ -4494,6 +4504,7 @@ fn reclaim_backoff_cooldown_grows_exponentially_and_resets_on_yield_or_clear() {
 fn update_hard_pressure_tracks_non_local_headroom_low_signal() {
     use crate::hle::d3d12x::vram::local_budget::{non_local_headroom_low, update_hard_pressure};
 
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_local_budget_global_lock();
     reset_global_local_budget_for_test();
     let _en = set_test_hard_reclaim_enabled(true);

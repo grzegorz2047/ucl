@@ -199,6 +199,7 @@ fn reuse_tile_packs_fuller_heaps_so_nearly_empty_pools_retire() {
 /// work submitted before could still read it.
 #[test]
 fn a_tile_given_back_is_not_used_again_before_it_cooled() {
+    let _pressure_off = super::super::super::vram::set_test_local_pressure(false);
     unsafe {
         let Some(mut v) = Views::new(113) else { return crate::gpu::recomp::runner::skip_test("no reserved buffers") };
         let (w, c) = (v.w, v.c);
@@ -248,6 +249,7 @@ fn a_submit_with_nothing_freed_retires_pools_once_tiles_cooled() {
 /// the pool's 64 MB stayed until the title gave back another tile.
 #[test]
 fn a_pool_goes_once_its_last_tile_cooled_with_nothing_parked() {
+    let _pressure_off = super::super::super::vram::set_test_local_pressure(false);
     unsafe {
         let Some(mut v) = Views::new(113) else { return crate::gpu::recomp::runner::skip_test("no reserved buffers") };
         let (w, c) = (v.w, v.c);

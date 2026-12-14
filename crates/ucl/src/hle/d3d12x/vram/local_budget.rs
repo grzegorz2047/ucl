@@ -43,6 +43,12 @@ pub(super) const DEFAULT_RESIDENCY_HEADROOM_BYTES: u64 = DEFAULT_RESIDENCY_HEADR
 pub(super) const DEFAULT_LOCAL_OS_MARGIN_MB: u64 = 192;
 pub(super) const DEFAULT_LOCAL_OS_MARGIN_BYTES: u64 = DEFAULT_LOCAL_OS_MARGIN_MB << 20;
 
+/// Proactive local-VRAM pressure threshold margin (`256 MiB` below OS `QueryVideoMemoryInfo(LOCAL).Budget`).
+/// Engages earlier sparse draining (`PARKED_MAX=512`, `COOL=250 ms`), mip-clamp pressure, pool/arena
+/// trimming, and strict L0 cap enforcement BEFORE local VRAM crosses `os_budget` or `auto` budget.
+pub(super) const LOCAL_PRESSURE_MARGIN_MB: u64 = 256;
+pub(super) const LOCAL_PRESSURE_MARGIN_BYTES: u64 = LOCAL_PRESSURE_MARGIN_MB << 20;
+
 /// Default proactive margin below the effective local ceiling where newly materialized cold
 /// sampled textures (no RT/DS/UAV) spill directly into `CUSTOM(L0)` non-local RAM so hot
 /// targets, depth/UAV buffers, and tiled pools keep local VRAM headroom (`UCL_LOCAL_SOFT_L0_MARGIN_MB`).
@@ -67,14 +73,6 @@ pub(super) const DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES: u64 = DEFAULT_SOFT_L0_COMMI
 /// once (`UCL_LOCAL_SOFT_L0_CAP_MB`, default 512 MB; `0` disables).
 pub(super) const DEFAULT_SOFT_L0_CAP_MB: u64 = 512;
 pub(super) const DEFAULT_SOFT_L0_CAP_BYTES: u64 = DEFAULT_SOFT_L0_CAP_MB << 20;
-
-/// Proximity margin below OS `local.Budget` where adaptive soft-L0 headroom engages proactively
-/// while DXGI `non_local` has ample free space, spilling cold textures to `CUSTOM(L0)` before
-/// local VRAM overflows the OS cliff and triggers WDDM PCIe paging.
-pub(super) const ADAPTIVE_L0_LOCAL_MARGIN_BYTES: u64 = 64 << 20;
-/// Minimum free DXGI `non_local` headroom required (`1 GiB`) before expanding the soft-L0 cap
-/// above `UCL_LOCAL_SOFT_L0_CAP_MB`.
-pub(super) const ADAPTIVE_L0_NON_LOCAL_HEADROOM_BYTES: u64 = 1024 << 20;
 
 /// Cache TTL for `GlobalMemoryStatusEx().ullAvailPhys` host-RAM safety checks.
 pub(super) const HOST_RAM_CACHE_TTL: Duration = Duration::from_millis(250);
@@ -296,8 +294,9 @@ pub(super) enum ProactiveViewAtTrim {
 /// Pure classifier deciding whether periodic `observe_segments` should proactively trim idle,
 /// unnamed, fence-retired `view-at` textures:
 /// - `OverBudget` when `hard_level` is active or `local_usage > effective_local_ceiling`;
-/// - `SoftApproach` when `local_usage` enters `[effective_local_ceiling - margin, ceiling]`
-///   (`margin = max(PROACTIVE_VIEW_AT_MARGIN_BYTES, soft_l0_margin + 192 MiB)`) OR `live_l0_bytes`
+/// - `SoftApproach` when `evaluate_local_pressure` holds (`local_usage > os_budget - 256 MiB`),
+///   `local_usage` enters `[effective_local_ceiling - margin, ceiling]`
+///   (`margin = max(PROACTIVE_VIEW_AT_MARGIN_BYTES, soft_l0_margin + 192 MiB)`), OR `live_l0_bytes`
 ///   reaches `>= 75%` of `soft_l0_cap`;
 /// - `None` otherwise.
 pub(super) fn evaluate_proactive_view_at_trim(
@@ -310,6 +309,9 @@ pub(super) fn evaluate_proactive_view_at_trim(
 ) -> ProactiveViewAtTrim {
     if hard_level.is_active() || evaluate_local_over_budget(sample, config) {
         return ProactiveViewAtTrim::OverBudget;
+    }
+    if evaluate_local_pressure(sample, config) {
+        return ProactiveViewAtTrim::SoftApproach;
     }
     let near_local = effective_local_ceiling(sample, config).is_some_and(|ceiling| {
         let from_soft = soft_l0_margin
@@ -653,18 +655,12 @@ pub(super) const fn soft_l0_cap_allows(
     }
 }
 
-/// Effective live-L0 cap for proactive cold-texture spilling and fallback placement:
-/// - Below `local.Budget - 64 MiB` (or when `local_os_budget == 0`), enforce the strict
-///   `soft_cap_bytes` (`UCL_LOCAL_SOFT_L0_CAP_MB`, default 512 MiB) so 16 GiB host RAM stays safe.
-/// - Once local usage approaches or exceeds OS `local.Budget` (`local_usage > local_os_budget - 64 MiB`)
-///   AND DXGI `non_local` retains `>= 1 GiB` free headroom (or strictly over OS `local.Budget`
-///   when `non_local_os_budget == 0`), expand smoothly in two RAM-guarded tiers while keeping the
-///   strict `host_floor_bytes` (`256 MiB`) and `commit_floor_bytes` (`4096 MiB`) floors intact:
-///   - Tier 2 (`2.0x` cap, default `1024 MiB`): host physical RAM retains `>= 2x host_floor` (`512 MiB`)
-///     after `alloc_bytes`, alongside `commit_floor_bytes`.
-///   - Tier 1 (`1.5x` cap, default `768 MiB`): `non_local` has `>= 1 GiB` free and host physical
-///     RAM retains `>= 1.5x host_floor` (`384 MiB`) after `alloc_bytes`, alongside `commit_floor_bytes`.
-///   - Otherwise fall back to strict `soft_cap_bytes` (`512 MiB`).
+/// Effective live-L0 cap for proactive cold-texture spilling and fallback placement.
+///
+/// Keeps `soft_cap_bytes` (`UCL_LOCAL_SOFT_L0_CAP_MB`, default 512 MiB) bounded without doubling
+/// to `1024 MiB` once local usage is above `local_os_budget - 256 MiB` (`LOCAL_PRESSURE_MARGIN_BYTES`)
+/// or under active local pressure, preventing massive PCIe L0 spill growth and forcing local
+/// reclaim to run first.
 pub(super) const fn effective_soft_l0_cap_bytes(
     sample: MemorySample,
     alloc_bytes: u64,
@@ -673,39 +669,17 @@ pub(super) const fn effective_soft_l0_cap_bytes(
     host_floor_bytes: Option<u64>,
     commit_floor_bytes: Option<u64>,
 ) -> Option<u64> {
+    let _ = (alloc_bytes, host_mem, host_floor_bytes, commit_floor_bytes);
     let Some(cap) = soft_cap_bytes else {
         return None;
     };
     if cap == 0 || sample.local_os_budget == 0 {
         return Some(cap);
     }
-    let near_os_local =
-        sample.local_usage > sample.local_os_budget.saturating_sub(ADAPTIVE_L0_LOCAL_MARGIN_BYTES);
-    if !near_os_local {
+    let under_local_pressure =
+        sample.local_usage > sample.local_os_budget.saturating_sub(LOCAL_PRESSURE_MARGIN_BYTES);
+    if under_local_pressure {
         return Some(cap);
-    }
-    let over_os_local = sample.local_usage > sample.local_os_budget;
-    let non_local_ample = sample.non_local_os_budget > 0
-        && sample.non_local_os_budget.saturating_sub(sample.non_local_usage)
-            >= ADAPTIVE_L0_NON_LOCAL_HEADROOM_BYTES;
-    if !non_local_ample && !(over_os_local && sample.non_local_os_budget == 0) {
-        return Some(cap);
-    }
-    let tier2_phys_floor = match host_floor_bytes {
-        Some(f) if f > 0 => Some(f.saturating_mul(2)),
-        other => other,
-    };
-    if host_memory_allows_l0(host_mem, alloc_bytes, tier2_phys_floor, commit_floor_bytes) {
-        return Some(cap.saturating_mul(2));
-    }
-    if non_local_ample {
-        let tier1_phys_floor = match host_floor_bytes {
-            Some(f) if f > 0 => Some(f.saturating_add(f / 2)),
-            other => other,
-        };
-        if host_memory_allows_l0(host_mem, alloc_bytes, tier1_phys_floor, commit_floor_bytes) {
-            return Some(cap.saturating_add(cap / 2));
-        }
     }
     Some(cap)
 }
@@ -888,6 +862,7 @@ impl HardReclaimSnapshot {
 
 static HARD_PRESSURE_LEVEL: AtomicU8 = AtomicU8::new(0);
 static LOCAL_OVER_BUDGET: AtomicBool = AtomicBool::new(false);
+static LOCAL_PRESSURE: AtomicBool = AtomicBool::new(false);
 static NON_LOCAL_LOW_HEADROOM: AtomicBool = AtomicBool::new(false);
 static HARD_LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HARD_RECLAIM_TRIGGERS: AtomicU64 = AtomicU64::new(0);
@@ -1003,6 +978,9 @@ thread_local! {
     /// Per-thread override for `local_over_budget_active()` so parallel unit tests never race on
     /// the process-wide `LOCAL_OVER_BUDGET` atomic.
     static TEST_LOCAL_OVER_BUDGET_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `local_pressure_active()` so parallel unit tests never race on the
+    /// process-wide `LOCAL_PRESSURE` atomic.
+    static TEST_LOCAL_PRESSURE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `all_default_enabled()` (`UCL_LOCAL_BUDGET_ALL_DEFAULT`).
     static TEST_ALL_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `l0_fallback_enabled()` (`UCL_LOCAL_BUDGET_L0_FALLBACK`).
@@ -1097,6 +1075,25 @@ pub(in crate::hle::d3d12x) fn set_test_local_over_budget(active: bool) -> TestLo
 }
 
 #[cfg(test)]
+pub(in crate::hle::d3d12x) struct TestLocalPressureGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestLocalPressureGuard {
+    fn drop(&mut self) {
+        TEST_LOCAL_PRESSURE_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `local_pressure_active()` on the current test thread; restored on drop.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_test_local_pressure(active: bool) -> TestLocalPressureGuard {
+    let prev = TEST_LOCAL_PRESSURE_OVERRIDE.with(|c| c.replace(Some(active)));
+    TestLocalPressureGuard { prev }
+}
+
+#[cfg(test)]
 pub(in crate::hle::d3d12x) struct TestAllDefaultGuard {
     prev: Option<bool>,
 }
@@ -1182,6 +1179,7 @@ impl Drop for TestBudgetGuard {
     fn drop(&mut self) {
         if self.counted && TEST_BUDGET_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
             LOCAL_OVER_BUDGET.store(false, Ordering::Release);
+            LOCAL_PRESSURE.store(false, Ordering::Release);
             HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
             NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
         }
@@ -1227,6 +1225,7 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     *TRACKER.lock().unwrap() = LocalBudgetTracker::new();
     HARD_PRESSURE_LEVEL.store(0, Ordering::Release);
     LOCAL_OVER_BUDGET.store(false, Ordering::Release);
+    LOCAL_PRESSURE.store(false, Ordering::Release);
     NON_LOCAL_LOW_HEADROOM.store(false, Ordering::Release);
     HARD_LOGGED_ACTIVE.store(false, Ordering::Release);
     HARD_RECLAIM_TRIGGERS.store(0, Ordering::Release);
@@ -1812,6 +1811,29 @@ pub(in crate::hle::d3d12x) fn local_over_budget_active() -> bool {
     LOCAL_OVER_BUDGET.load(Ordering::Acquire)
 }
 
+/// Pure check whether local VRAM is under proactive pressure: either `sample.local_usage` exceeds
+/// `sample.local_os_budget - LOCAL_PRESSURE_MARGIN_BYTES` (`256 MiB` below OS budget) OR
+/// `evaluate_local_over_budget(sample, config)` holds.
+pub(super) fn evaluate_local_pressure(sample: MemorySample, config: BudgetConfig) -> bool {
+    let near_os_local = sample.local_os_budget > 0
+        && sample.local_usage
+            > sample.local_os_budget.saturating_sub(LOCAL_PRESSURE_MARGIN_BYTES);
+    near_os_local || evaluate_local_over_budget(sample, config)
+}
+
+/// Lock-free check whether proactive local VRAM pressure is active (`local > os_budget - 256 MiB`,
+/// `local_over_budget_active()`, or `hard_reclaim_active()`).
+#[inline]
+pub(in crate::hle::d3d12x) fn local_pressure_active() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_LOCAL_PRESSURE_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    LOCAL_PRESSURE.load(Ordering::Acquire)
+        || local_over_budget_active()
+        || hard_reclaim_active()
+}
+
 /// Update the lock-free hard-pressure state from a fresh DXGI `MemorySample`.
 pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -> HardPressureLevel {
     let prev = HardPressureLevel::from_u8(HARD_PRESSURE_LEVEL.load(Ordering::Acquire));
@@ -1819,6 +1841,7 @@ pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -
     let level = evaluate_hard_pressure_with_hysteresis(sample, config, hard_reclaim_enabled(), prev_total);
     HARD_PRESSURE_LEVEL.store(level as u8, Ordering::Release);
     LOCAL_OVER_BUDGET.store(evaluate_local_over_budget(sample, config), Ordering::Release);
+    LOCAL_PRESSURE.store(evaluate_local_pressure(sample, config), Ordering::Release);
     let non_local_low = sample.non_local_os_budget > 0
         && sample.non_local_os_budget.saturating_sub(sample.non_local_usage)
             < super::NON_LOCAL_STAGING_KEEP_HEADROOM;
@@ -1907,7 +1930,7 @@ pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segm
     let level = update_hard_pressure(sample, config);
     // Drain aged idle put-aside PC command allocators steadily from this 2 s background sampler
     // thread without gating on `os_trim_backoff` or `reclaim_backoff`.
-    let hard_alloc_trim = level.is_active() || evaluate_local_over_budget(sample, config);
+    let hard_alloc_trim = level.is_active() || evaluate_local_pressure(sample, config);
     maybe_trim_alloc_pool_from_observe(hard_alloc_trim);
     // Proactively trim idle, unnamed, fence-retired `view-at` textures once local VRAM approaches
     // soft budget or `live_l0_bytes` nears `soft_l0_cap` so dead `no descriptor` textures release
@@ -1962,7 +1985,10 @@ pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segm
             e.into_inner().observe_sample_and_check(now, sample, config, level, dev.is_none())
         }
         Err(std::sync::TryLockError::WouldBlock) => {
-            if !level.is_active() && check_ceilings(sample, 0, config).is_none() {
+            if !level.is_active()
+                && !evaluate_local_pressure(sample, config)
+                && check_ceilings(sample, 0, config).is_none()
+            {
                 OS_TRIM_BACKOFF_RESET_EPOCH.fetch_add(1, Ordering::AcqRel);
                 BACKOFF_RESET_EPOCH.fetch_add(1, Ordering::AcqRel);
             }
@@ -2884,7 +2910,9 @@ impl LocalBudgetTracker {
         let effective = with_in_flight(sample, self.in_flight_bytes);
         let under_os_local =
             sample.local_os_budget == 0 || effective.local_usage <= sample.local_os_budget;
-        if (check_ceilings(effective, 0, config).is_none() && under_os_local)
+        if (check_ceilings(effective, 0, config).is_none()
+            && !evaluate_local_pressure(effective, config)
+            && under_os_local)
             || !total_residency_fits(sample, self.in_flight_bytes, 0, config)
         {
             self.reset_reclaim_backoff();
@@ -3017,8 +3045,26 @@ impl LocalBudgetTracker {
         } else {
             match hard_level {
                 HardPressureLevel::None => {
-                    self.clear_reclaim_cooldown();
-                    return None;
+                    let threshold = (sample.local_os_budget > 0)
+                        .then(|| sample.local_os_budget.saturating_sub(LOCAL_PRESSURE_MARGIN_BYTES))
+                        .filter(|&t| t > 0);
+                    if let Some(pressure_ceiling) = threshold.filter(|&t| effective.local_usage > t) {
+                        let pressure_cfg = BudgetConfig {
+                            local_bytes: Some(pressure_ceiling),
+                            local_os_margin_bytes: config.local_os_margin_bytes,
+                            total_headroom_bytes: config.total_headroom_bytes,
+                        };
+                        (
+                            RefusalReason::Local {
+                                local_usage: effective.local_usage,
+                                local_budget: pressure_ceiling,
+                            },
+                            pressure_cfg,
+                        )
+                    } else {
+                        self.clear_reclaim_cooldown();
+                        return None;
+                    }
                 }
                 HardPressureLevel::LocalOverOsBudget | HardPressureLevel::Both => {
                     if sample.local_os_budget == 0 {
@@ -4816,7 +4862,7 @@ mod over_budget_policy_tests {
     }
 
     #[test]
-    fn emergency_over_os_l0_cap_prevents_black_texture_starvation_while_keeping_ram_floors() {
+    fn soft_l0_cap_stays_bounded_without_doubling_under_local_pressure() {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
         const MB: u64 = 1 << 20;
         let cfg = resolve_config_with_os_margin(Some("auto"), None, None);
@@ -4830,99 +4876,93 @@ mod over_budget_policy_tests {
         let critical_phys = Some(HostMemoryAvail { avail_phys: 260 * MB, avail_commit: 9000 * MB });
         let low_commit = Some(HostMemoryAvail { avail_phys: 700 * MB, avail_commit: 3500 * MB });
 
-        // Well below OS local.Budget - 64 MB (5100 MB <= 5162 MB): strict 512 MB cap holds.
-        let under_os = MemorySample {
-            local_usage: 5100 * MB,
+        // At and below OS local.Budget - 256 MB (4970 MB): strict 512 MB cap holds.
+        let at_pressure_wall = MemorySample {
+            local_usage: (5226 - LOCAL_PRESSURE_MARGIN_MB) * MB,
             local_os_budget: 5226 * MB,
             non_local_usage: 2000 * MB,
             non_local_os_budget: 7395 * MB,
         };
         assert_eq!(
-            effective_soft_l0_cap_bytes(under_os, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes(at_pressure_wall, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
             Some(512 * MB)
         );
         assert!(!should_soft_spill_to_l0(
-            under_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            at_pressure_wall, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
             512 * MB, cap, healthy_mem, phys_floor, commit_floor,
         ));
 
-        // Near OS local.Budget (5180 MB > 5226 - 64 MB) with >= 1 GiB free non-local & strong RAM:
-        // proactively expands to Tier 2 (1024 MB) before crossing OS budget.
-        let near_os = MemorySample { local_usage: 5180 * MB, ..under_os };
-        assert_eq!(
-            effective_soft_l0_cap_bytes(near_os, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
-            Some(1024 * MB)
-        );
-        assert!(should_soft_spill_to_l0(
-            near_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
-        ));
+        // Above OS local.Budget - 256 MB (under_os = 5100 MB, near_os = 5180 MB, over_os = 5318 MB):
+        // NEVER doubles soft L0 cap from 512 MB -> 1024 MB even when non-local and host RAM are ample,
+        // preventing massive PCIe L0 spill bloat and forcing local reclaim first.
+        let under_os = MemorySample { local_usage: 5100 * MB, ..at_pressure_wall };
+        let near_os = MemorySample { local_usage: 5180 * MB, ..at_pressure_wall };
+        let over_os = MemorySample { local_usage: 5318 * MB, ..at_pressure_wall };
+        for sample in [under_os, near_os, over_os] {
+            assert!(evaluate_local_pressure(sample, cfg));
+            for mem in [healthy_mem, moderate_phys, tight_phys] {
+                assert_eq!(
+                    effective_soft_l0_cap_bytes(sample, 16 * MB, cap, mem, phys_floor, commit_floor),
+                    Some(512 * MB)
+                );
+            }
+            assert!(!should_soft_spill_to_l0(
+                sample, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+                512 * MB, cap, healthy_mem, phys_floor, commit_floor,
+            ));
+            // Below 512 MB (e.g. 256 MB live) still allows bounded L0 spill while host RAM floors hold.
+            assert!(should_soft_spill_to_l0(
+                sample, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+                256 * MB, cap, healthy_mem, phys_floor, commit_floor,
+            ));
+        }
 
-        // Strictly over OS local.Budget (5318 MB > 5226 MB) with >= 1 GiB free non-local:
-        // Tier 2 (1024 MB) at >= 512 MB free phys, bounded strictly at 1024 MB.
-        let over_os = MemorySample { local_usage: 5318 * MB, ..under_os };
-        assert_eq!(
-            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
-            Some(1024 * MB)
-        );
-        assert!(should_soft_spill_to_l0(
-            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
-        ));
-        assert!(!should_soft_spill_to_l0(
-            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            1024 * MB, cap, healthy_mem, phys_floor, commit_floor,
-        ));
-
-        // Moderate host physical RAM (420 MB: 404 MB after alloc >= 384 MB Tier 1 floor, < 512 MB Tier 2)
-        // with >= 1 GiB free non-local: smoothly expands to Tier 1 (768 MB) and strictly caps at 768 MB.
-        assert_eq!(
-            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, moderate_phys, phys_floor, commit_floor),
-            Some(768 * MB)
-        );
-        assert!(should_soft_spill_to_l0(
-            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            512 * MB, cap, moderate_phys, phys_floor, commit_floor,
-        ));
-        assert!(!should_soft_spill_to_l0(
-            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            768 * MB, cap, moderate_phys, phys_floor, commit_floor,
-        ));
-
-        // Tight physical RAM (< 1.5x host_floor = 384 MB) stays strictly at 512 MB; critical RAM
-        // (< 256 MB floor) and low commit (< 4096 MB) withhold L0 completely.
-        assert_eq!(
-            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, tight_phys, phys_floor, commit_floor),
-            Some(512 * MB)
-        );
-        assert!(!should_soft_spill_to_l0(
-            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            512 * MB, cap, tight_phys, phys_floor, commit_floor,
-        ));
+        // Critical physical RAM (< 256 MB floor) and low commit (< 4096 MB) still withhold L0 completely.
         assert!(!should_soft_spill_to_l0(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
             0, cap, critical_phys, phys_floor, commit_floor,
         ));
         assert!(!should_soft_spill_to_l0(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            512 * MB, cap, low_commit, phys_floor, commit_floor,
+            256 * MB, cap, low_commit, phys_floor, commit_floor,
         ));
+    }
 
-        // Insufficient non-local headroom (< 1 GiB free) keeps the strict 512 MB cap even when
-        // local is over OS budget and host RAM is healthy.
-        let low_non_local = MemorySample {
-            non_local_usage: 6500 * MB,
-            non_local_os_budget: 7395 * MB,
-            ..over_os
+    #[test]
+    fn local_pressure_threshold_engages_at_os_budget_minus_256_mb() {
+        let _vram = super::super::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global = test_global_lock();
+        reset_global_tracker_for_test();
+
+        let cfg = BudgetConfig::disabled();
+        let at_wall = MemorySample {
+            local_usage: (5226 - LOCAL_PRESSURE_MARGIN_MB) << 20,
+            local_os_budget: 5226 << 20,
+            non_local_usage: 2000 << 20,
+            non_local_os_budget: 7395 << 20,
         };
-        assert_eq!(
-            effective_soft_l0_cap_bytes(low_non_local, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
-            Some(512 * MB)
-        );
-        assert!(!should_soft_spill_to_l0(
-            low_non_local, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
-        ));
+        assert!(!evaluate_local_pressure(at_wall, cfg));
+        let _ = update_hard_pressure(at_wall, cfg);
+        assert!(!local_pressure_active());
+
+        let just_over = MemorySample {
+            local_usage: ((5226 - LOCAL_PRESSURE_MARGIN_MB) << 20) + 1,
+            ..at_wall
+        };
+        assert!(evaluate_local_pressure(just_over, cfg));
+        let _ = update_hard_pressure(just_over, cfg);
+        assert!(local_pressure_active());
+        assert!(!local_over_budget_active());
+
+        {
+            let _off = set_test_local_pressure(false);
+            assert!(!local_pressure_active());
+        }
+        assert!(local_pressure_active());
+
+        let _ = update_hard_pressure(at_wall, cfg);
+        assert!(!local_pressure_active());
+        reset_global_tracker_for_test();
     }
 
     #[test]
@@ -4988,25 +5028,24 @@ mod over_budget_policy_tests {
         assert!(used_l0_2 && !pressure2, "releasing live L0 must re-open fallback L0");
         assert_eq!(props2.Type, D3D12_HEAP_TYPE_CUSTOM);
 
-        // Strictly over OS local.Budget (5318 > 5226) with strong host RAM headroom: bounded 2x
-        // emergency cap allows 512 MB -> 528 MB, then strictly withholds at 1024 MB.
+        // Over OS local.Budget (5318 > 5226) STILL enforces the strict 512 MB L0 cap (never
+        // doubling to 1024 MB under local VRAM pressure) and flags pressure so callers reclaim first.
         let over_os = MemorySample { local_usage: 5318 * MB, ..under_os };
         let _budget_over = set_test_residency_budget(cfg, Some(Box::new(move || Some(over_os))));
         note_live_l0(0xB102, 512 * MB);
         let (props3, used_l0_3, pressure3) =
             unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
-        assert!(used_l0_3 && !pressure3, "over OS budget with healthy RAM permits bounded 2x L0 relief");
-        assert_eq!(props3.Type, D3D12_HEAP_TYPE_CUSTOM);
-
-        note_live_l0(0xB103, 512 * MB); // 1024 MB total live L0 -> hits 2x emergency ceiling
-        let (props4, used_l0_4, pressure4) =
-            unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
-        assert!(!used_l0_4 && pressure4, "2x emergency L0 ceiling must still cap fallback L0");
-        assert_eq!(props4.Type, D3D12_HEAP_TYPE_DEFAULT);
+        assert!(!used_l0_3 && pressure3, "over OS budget must NOT double L0 cap past 512 MB; reclaim local first");
+        assert_eq!(props3.Type, D3D12_HEAP_TYPE_DEFAULT);
         assert_eq!(l0_withheld_counts().2, 2);
 
+        // Once live L0 drops below 512 MB, bounded L0 fallback opens again cleanly.
         release_live_l0(0xB102);
-        release_live_l0(0xB103);
+        let (props4, used_l0_4, pressure4) =
+            unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+        assert!(used_l0_4 && !pressure4, "releasing L0 below 512 MB must re-open fallback L0");
+        assert_eq!(props4.Type, D3D12_HEAP_TYPE_CUSTOM);
+
         reset_global_tracker_for_test();
     }
 

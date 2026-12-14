@@ -42,12 +42,30 @@ const POOL_TILES: u32 = 64;
 /// tiles decommitted while no title work was submitted that stay mapped (`State::parked`) before
 /// they are unmapped together: 256 MB of video memory
 const PARKED_MAX: usize = 4096;
+/// clamped `State::parked` cap (`32 MB`) under active local VRAM pressure so idle parked tiles
+/// unmap and return to OS budget promptly instead of hoarding 256 MB during a VRAM cliff.
+const PARKED_MAX_PRESSURE: usize = 512;
 /// tiles waiting for their mapping call (`State::pending`) before they are sent at once: 256 MB
 const PENDING_MAX: usize = 4096;
 /// a pool tile freed is not reused before this (`State::cooling`): work the title submitted
 /// before its unmap may still read it on the title's queues, and the sparse queue that maps,
 /// clears and fills it for its next address does not wait for those
 const COOL: std::time::Duration = std::time::Duration::from_secs(2);
+/// shortened cooling window (`250 ms`) under active local VRAM pressure after `quarantined` has
+/// already proven completion of all sparse and title queue work submitted before unmap.
+const COOL_PRESSURE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Active `State::parked` unmap threshold: clamps `4096` (256 MB) -> `512` (32 MB) under local pressure.
+#[inline]
+pub(super) const fn effective_parked_max(local_pressure: bool) -> usize {
+    if local_pressure { PARKED_MAX_PRESSURE } else { PARKED_MAX }
+}
+
+/// Active `State::cooling` tile-reuse cooldown: clamps `2000 ms` -> `250 ms` under local pressure.
+#[inline]
+pub(super) const fn effective_cool(local_pressure: bool) -> std::time::Duration {
+    if local_pressure { COOL_PRESSURE } else { COOL }
+}
 /// bytes of the ring-buffered upload staging buffer
 const STAGING: usize = 64 << 20;
 /// alignment of sub-allocations inside the upload staging ring (write-combined cacheline)

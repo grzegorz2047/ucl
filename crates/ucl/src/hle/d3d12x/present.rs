@@ -3206,7 +3206,9 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         && !overlay_visible
         && super::pso_async::compile_phase() == super::pso_async::COMPILE_PHASE_BULK_COMPILE;
     let title_held = overlay_enabled && !overlay_visible && !in_bulk && super::pso_async::title_held();
-    let vram_pressured = super::vram::local_over_budget_active() || super::vram::hard_reclaim_active();
+    let vram_pressured = super::vram::local_over_budget_active()
+        || super::vram::local_pressure_active()
+        || super::vram::hard_reclaim_active();
     let snap_idle_for = p.last_frame_copy.as_ref().map(|s| s.last_used.elapsed());
     let snap_action = last_frame_copy_policy(
         overlay_enabled && w > 0 && h > 0,

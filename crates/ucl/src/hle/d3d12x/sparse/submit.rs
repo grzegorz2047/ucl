@@ -322,17 +322,24 @@ impl State {
         let flushed = s.flush_parked_with(Some(queue));
         s.drain_quarantined_with(|fence| observed_completion(observed, fence, |known, current| known.as_raw() == current.as_raw()));
         let hard_pressure = super::super::vram::hard_reclaim_active();
+        let local_pressure = super::super::vram::local_pressure_active();
+        let active_cool = effective_cool(local_pressure);
         if flushed
-            || retire_due_with(
+            || retire_due_with_cool(
                 &s.cooling,
                 !s.retired.is_empty() || s.free.has_empty_heap(),
                 s.retire_tried,
                 std::time::Instant::now(),
-                sparse_retire_interval(hard_pressure),
+                sparse_retire_interval(local_pressure),
+                active_cool,
             )
         {
             let sparse_done = observed_completion(observed, &s.fence, |known, current| known.as_raw() == current.as_raw());
-            let released = s.retire_free_pools_with_hold(sparse_done, sparse_retired_hold(hard_pressure));
+            let released = s.retire_free_pools_with_policy(
+                sparse_done,
+                sparse_retired_hold(local_pressure),
+                active_cool,
+            );
             let released_bytes = released.len() * POOL_TILES as usize * TILE;
             drop(released);
             if hard_pressure && released_bytes > 0 {

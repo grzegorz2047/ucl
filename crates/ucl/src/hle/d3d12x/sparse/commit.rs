@@ -608,7 +608,9 @@ impl State {
                     None => break,
                 }
             }
-            if self.parked.len() >= PARKED_MAX && self.flush_parked() {
+            if self.parked.len() >= effective_parked_max(super::super::vram::local_pressure_active())
+                && self.flush_parked()
+            {
                 self.retire_free_pools();
             }
         }
@@ -641,7 +643,9 @@ impl State {
             }
         }
         MAPPED_GEN.fetch_add(1, Ordering::Release);
-        if self.parked.len() >= PARKED_MAX && self.flush_parked() {
+        if self.parked.len() >= effective_parked_max(super::super::vram::local_pressure_active())
+            && self.flush_parked()
+        {
             self.drain_quarantined();
             self.retire_free_pools();
         }

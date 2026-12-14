@@ -556,7 +556,13 @@ impl State {
         // (a moment after a heap could not be made, only tiles at hand: parked ones and those
         // still quarantined or cooling are not)
         self.drain_quarantined();
-        let at_hand = !self.free.is_empty() || cooled(&self.cooling, std::time::Instant::now()) || !self.retired.is_empty();
+        let at_hand = !self.free.is_empty()
+            || cooled_with(
+                &self.cooling,
+                std::time::Instant::now(),
+                effective_cool(super::super::vram::local_pressure_active()),
+            )
+            || !self.retired.is_empty();
         let wait = mirror_tile_must_wait(force, at_cap, self.short_of_memory(), at_hand);
         let got = if wait { None } else { self.take_tile() };
         let Some((tile, reused)) = got else {
@@ -1185,7 +1191,9 @@ impl State {
                 }
             }
         }
-        if self.parked.len() >= PARKED_MAX && self.flush_parked() {
+        if self.parked.len() >= effective_parked_max(super::super::vram::local_pressure_active())
+            && self.flush_parked()
+        {
             self.retire_free_pools();
         }
     }
@@ -1210,7 +1218,9 @@ impl State {
                 rq.untracked_write_min_epoch.retain(|&w, _| !touches(w));
             }
         }
-        if self.parked.len() >= PARKED_MAX && self.flush_parked() {
+        if self.parked.len() >= effective_parked_max(super::super::vram::local_pressure_active())
+            && self.flush_parked()
+        {
             self.retire_free_pools();
         }
     }

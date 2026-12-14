@@ -59,13 +59,24 @@ impl FreePools {
         }
     }
 
-    /// Move every cooled tile (`>= COOL`) from `cooling` into its pool heap's free list.
-    pub(super) fn drain_cooling(&mut self, cooling: &mut VecDeque<((u32, u32), std::time::Instant)>, now: std::time::Instant) {
-        while cooling.front().is_some_and(|&(_, at)| now.duration_since(at) >= COOL) {
+    /// Move every cooled tile (`>= cool`) from `cooling` into its pool heap's free list.
+    pub(super) fn drain_cooling_with(
+        &mut self,
+        cooling: &mut VecDeque<((u32, u32), std::time::Instant)>,
+        now: std::time::Instant,
+        cool: std::time::Duration,
+    ) {
+        while cooling.front().is_some_and(|&(_, at)| now.duration_since(at) >= cool) {
             if let Some((tile, _)) = cooling.pop_front() {
                 self.push(tile);
             }
         }
+    }
+
+    /// Move every cooled tile (`>= COOL`) from `cooling` into its pool heap's free list.
+    #[cfg(test)]
+    pub(super) fn drain_cooling(&mut self, cooling: &mut VecDeque<((u32, u32), std::time::Instant)>, now: std::time::Instant) {
+        self.drain_cooling_with(cooling, now, COOL);
     }
 
     /// Move every cooling tile stamped `<= cutoff` into its pool heap's free list.
@@ -125,27 +136,54 @@ impl FreePools {
     }
 }
 
+/// Whether the oldest tile of `cooling` was freed `cool` ago or more at `now`.
+pub(super) fn cooled_with(
+    cooling: &VecDeque<((u32, u32), std::time::Instant)>,
+    now: std::time::Instant,
+    cool: std::time::Duration,
+) -> bool {
+    cooling.front().is_some_and(|&(_, at)| now.duration_since(at) >= cool)
+}
+
 /// Whether the oldest tile of `cooling` was freed `COOL` ago or more at `now`
+#[cfg(test)]
 pub(super) fn cooled(cooling: &VecDeque<((u32, u32), std::time::Instant)>, now: std::time::Instant) -> bool {
-    cooling.front().is_some_and(|&(_, at)| now.duration_since(at) >= COOL)
+    cooled_with(cooling, now, COOL)
+}
+
+/// The pool tile to use next (`State::take_tile`) using an explicit cooling window `cool`.
+pub(super) fn reuse_tile_with(
+    free: &mut FreePools,
+    cooling: &mut VecDeque<((u32, u32), std::time::Instant)>,
+    now: std::time::Instant,
+    cool: std::time::Duration,
+) -> Option<(u32, u32)> {
+    free.drain_cooling_with(cooling, now, cool);
+    free.pop_packed()
 }
 
 /// The pool tile to use next (`State::take_tile`): drain cooled tiles into their pool heaps and
 /// take from the fullest partially-used heap (or an all-free heap if none is partially used).
 /// None: neither, though tiles freed less than `COOL` ago may be cooling.
+#[cfg(test)]
 pub(super) fn reuse_tile(free: &mut FreePools, cooling: &mut VecDeque<((u32, u32), std::time::Instant)>, now: std::time::Instant) -> Option<(u32, u32)> {
-    free.drain_cooling(cooling, now);
-    free.pop_packed()
+    reuse_tile_with(free, cooling, now, COOL)
 }
 
-/// The pool heaps (`pools` of them) all of whose tiles are in `free` or cooled in `cooling` at
-/// `now` (`State::retire_free_pools`): a tile still cooling keeps its heap.
-pub(super) fn free_heaps(free: &FreePools, cooling: &VecDeque<((u32, u32), std::time::Instant)>, pools: usize, now: std::time::Instant) -> Vec<usize> {
+/// The pool heaps (`pools` of them) all of whose tiles are in `free` or cooled (`>= cool`) in
+/// `cooling` at `now` (`State::retire_free_pools`): a tile still cooling keeps its heap.
+pub(super) fn free_heaps_with(
+    free: &FreePools,
+    cooling: &VecDeque<((u32, u32), std::time::Instant)>,
+    pools: usize,
+    now: std::time::Instant,
+    cool: std::time::Duration,
+) -> Vec<usize> {
     let mut count = vec![0u32; pools];
     for (h, c) in count.iter_mut().enumerate() {
         *c = free.heap_len(h) as u32;
     }
-    for &((h, _), _) in cooling.iter().take_while(|&&(_, at)| now.duration_since(at) >= COOL) {
+    for &((h, _), _) in cooling.iter().take_while(|&&(_, at)| now.duration_since(at) >= cool) {
         if let Some(c) = count.get_mut(h as usize) {
             *c += 1;
         }
@@ -153,8 +191,29 @@ pub(super) fn free_heaps(free: &FreePools, cooling: &VecDeque<((u32, u32), std::
     (0..pools).filter(|&h| count[h] == POOL_TILES).collect()
 }
 
+/// The pool heaps (`pools` of them) all of whose tiles are in `free` or cooled in `cooling` at
+/// `now` (`State::retire_free_pools`): a tile still cooling keeps its heap.
+#[cfg(test)]
+pub(super) fn free_heaps(free: &FreePools, cooling: &VecDeque<((u32, u32), std::time::Instant)>, pools: usize, now: std::time::Instant) -> Vec<usize> {
+    free_heaps_with(free, cooling, pools, now, COOL)
+}
+
+/// Whether a submit that freed no tile tries `State::retire_free_pools` at `now` using
+/// `interval` between tries and cooling duration `cool`.
+pub(super) fn retire_due_with_cool(
+    cooling: &VecDeque<((u32, u32), std::time::Instant)>,
+    waiting: bool,
+    tried: std::time::Instant,
+    now: std::time::Instant,
+    interval: std::time::Duration,
+    cool: std::time::Duration,
+) -> bool {
+    (waiting || cooled_with(cooling, now, cool)) && now.duration_since(tried) >= interval
+}
+
 /// Whether a submit that freed no tile tries `State::retire_free_pools` at `now` using
 /// `interval` between tries.
+#[cfg(test)]
 pub(super) fn retire_due_with(
     cooling: &VecDeque<((u32, u32), std::time::Instant)>,
     waiting: bool,
@@ -162,7 +221,7 @@ pub(super) fn retire_due_with(
     now: std::time::Instant,
     interval: std::time::Duration,
 ) -> bool {
-    (waiting || cooled(cooling, now)) && now.duration_since(tried) >= interval
+    retire_due_with_cool(cooling, waiting, tried, now, interval, COOL)
 }
 
 /// Whether a submit that freed no tile tries `State::retire_free_pools` at `now`: when a tile
@@ -329,7 +388,11 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure(
             let _held = holding(Holder::Other);
             let Some(s) = g.as_mut() else { return stats };
             let done = super::super::real::fence_completed(&s.fence);
-            let mut gone = s.retire_free_pools_with_hold(done, std::time::Duration::ZERO);
+            let mut gone = s.retire_free_pools_with_policy(
+                done,
+                std::time::Duration::ZERO,
+                effective_cool(false),
+            );
             let mut kept = Vec::with_capacity(s.retired.len());
             for (heap, v, at) in std::mem::take(&mut s.retired) {
                 if done >= v {
@@ -362,8 +425,9 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure(
                 stats.cooling_drained_tiles += s.free.drain_cooling_before(&mut s.cooling, c);
             }
         }
+        let pressure_cool = effective_cool(true);
         let now = std::time::Instant::now();
-        let mut gone = s.retire_free_pools_with_hold(done, std::time::Duration::ZERO);
+        let mut gone = s.retire_free_pools_with_policy(done, std::time::Duration::ZERO, pressure_cool);
         let _ = s.retire_all_free_heaps_now(now);
         let mut kept = Vec::with_capacity(s.retired.len());
         let mut max_pending_retired = 0u64;
@@ -399,8 +463,9 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure(
                     stats.cooling_drained_tiles += s.free.drain_cooling_before(&mut s.cooling, c);
                 }
             }
+            let pressure_cool = effective_cool(true);
             let now = std::time::Instant::now();
-            let mut gone = s.retire_free_pools_with_hold(done, std::time::Duration::ZERO);
+            let mut gone = s.retire_free_pools_with_policy(done, std::time::Duration::ZERO, pressure_cool);
             let _ = s.retire_all_free_heaps_now(now);
             let mut kept = Vec::with_capacity(s.retired.len());
             for (heap, v, at) in std::mem::take(&mut s.retired) {
@@ -529,7 +594,12 @@ impl State {
             }
         }
         self.retired = kept;
-        if let Some(t) = reuse_tile(&mut self.free, &mut self.cooling, std::time::Instant::now()) {
+        if let Some(t) = reuse_tile_with(
+            &mut self.free,
+            &mut self.cooling,
+            std::time::Instant::now(),
+            effective_cool(super::super::vram::local_pressure_active()),
+        ) {
             return Some((t, true));
         }
         if let Some((h_reuse, _, _)) = self.retired.pop() {
@@ -559,7 +629,12 @@ impl State {
             return None;
         }
         self.drain_quarantined();
-        if let Some(t) = reuse_tile(&mut self.free, &mut self.cooling, std::time::Instant::now()) {
+        if let Some(t) = reuse_tile_with(
+            &mut self.free,
+            &mut self.cooling,
+            std::time::Instant::now(),
+            effective_cool(super::super::vram::local_pressure_active()),
+        ) {
             return Some((t, true));
         }
         // a pool retired a moment ago (its last tile came free) is taken back before a new
@@ -691,10 +766,11 @@ impl State {
     /// 0.29 GB of tiles in use). Call after their tiles are unmapped and signalled. `done`: the
     /// value the sparse queue's fence has reached. Returns GPU-completed retired heaps whose hold
     /// age `>= retired_hold` so callers can drop them cleanly.
-    pub(super) fn retire_free_pools_with_hold(
+    pub(super) fn retire_free_pools_with_policy(
         &mut self,
         done: u64,
         retired_hold: std::time::Duration,
+        cool: std::time::Duration,
     ) -> Vec<ID3D12Heap> {
         let now = std::time::Instant::now();
         self.retire_tried = now;
@@ -708,8 +784,8 @@ impl State {
             }
         }
         self.retired = kept;
-        self.free.drain_cooling(&mut self.cooling, now);
-        let gone: Vec<usize> = free_heaps(&self.free, &self.cooling, self.pools.len(), now)
+        self.free.drain_cooling_with(&mut self.cooling, now, cool);
+        let gone: Vec<usize> = free_heaps_with(&self.free, &self.cooling, self.pools.len(), now, cool)
             .into_iter()
             .filter(|&h| self.pools[h].is_some())
             .collect();
@@ -723,8 +799,10 @@ impl State {
     }
 
     pub(super) fn retire_free_pools_with(&mut self, done: u64) {
-        let hold = sparse_retired_hold(super::super::vram::hard_reclaim_active());
-        let released = self.retire_free_pools_with_hold(done, hold);
+        let pressure = super::super::vram::local_pressure_active();
+        let hold = sparse_retired_hold(pressure);
+        let cool = effective_cool(pressure);
+        let released = self.retire_free_pools_with_policy(done, hold, cool);
         drop(released);
     }
 
@@ -986,7 +1064,13 @@ impl State {
         let (mut got, mut left) = (0, 0);
         while t < end {
             if self.mapped.get(&t).is_some_and(|e| e.pool == LAZY) {
-                let at_hand = !self.free.is_empty() || cooled(&self.cooling, std::time::Instant::now()) || !self.retired.is_empty();
+                let at_hand = !self.free.is_empty()
+                    || cooled_with(
+                        &self.cooling,
+                        std::time::Instant::now(),
+                        effective_cool(super::super::vram::local_pressure_active()),
+                    )
+                    || !self.retired.is_empty();
                 let wait = left > 0 || (!force && self.short_of_memory() && !at_hand);
                 match if wait { None } else { self.take_tile() } {
                     Some((tile, used)) => {

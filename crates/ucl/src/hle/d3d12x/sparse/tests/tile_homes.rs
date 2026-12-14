@@ -1587,3 +1587,66 @@ fn sparse_hard_pressure_retire_interval_hold_and_cooling_before_cutoff() {
     assert_eq!(cooling.len(), 1);
     assert_eq!(cooling[0].0, (0, 3));
 }
+
+#[test]
+fn sparse_local_pressure_clamps_parked_max_and_cooling_window() {
+    let _lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _pressure_off = super::super::super::vram::set_test_local_pressure(false);
+    assert_eq!(effective_parked_max(false), 4096);
+    assert_eq!(effective_parked_max(true), 512);
+    assert_eq!(effective_cool(false), std::time::Duration::from_secs(2));
+    assert_eq!(effective_cool(true), std::time::Duration::from_millis(250));
+
+    let t0 = std::time::Instant::now();
+    let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+    let mut free = FreePools::new();
+    for t in 0..POOL_TILES - 1 {
+        free.push((0, t));
+    }
+    let mut cooling = VecDeque::from([((0, POOL_TILES - 1), ms(0))]);
+    let pressure_cool = effective_cool(true);
+
+    // At 249 ms under local pressure: still cooling (not reused, pool not free yet).
+    assert!(!cooled_with(&cooling, ms(249), pressure_cool));
+    assert!(free_heaps_with(&free, &cooling, 1, ms(249), pressure_cool).is_empty());
+    assert_eq!(reuse_tile_with(&mut free, &mut cooling, ms(249), pressure_cool), Some((0, POOL_TILES - 2)));
+    free.push((0, POOL_TILES - 2));
+
+    // At 250 ms under local pressure: cooled and pool heap becomes completely free immediately.
+    assert!(cooled_with(&cooling, ms(250), pressure_cool));
+    assert_eq!(free_heaps_with(&free, &cooling, 1, ms(250), pressure_cool), vec![0]);
+    assert!(retire_due_with_cool(
+        &cooling,
+        false,
+        ms(0),
+        ms(250),
+        sparse_retire_interval(true),
+        pressure_cool,
+    ));
+
+    // With normal cooling (2000 ms), the same 250 ms tile stays cooling.
+    assert!(!cooled_with(&cooling, ms(250), effective_cool(false)));
+    assert!(free_heaps_with(&free, &cooling, 1, ms(250), effective_cool(false)).is_empty());
+
+    // Real decommit_range threshold: stays parked at 512 tiles without pressure, flushes at 512 under pressure.
+    unsafe {
+        let Some(mut v) = Views::new(520) else { return crate::gpu::recomp::runner::skip_test("no reserved buffers") };
+        for idx in 0..513usize {
+            let (tile, _) = v.s.take_tile().expect("pool tile");
+            v.s.mapped.insert(v.w + idx * TILE, TileEntry::with_holes(tile, 0));
+        }
+        v.s.decommit_range(v.w, 512 * TILE);
+        assert_eq!(
+            v.s.parked.len(),
+            512,
+            "without local pressure, 512 decommitted tiles (< 4096) remain parked"
+        );
+
+        let _pressure_on = super::super::super::vram::set_test_local_pressure(true);
+        v.s.decommit_range(v.w + 512 * TILE, TILE);
+        assert!(
+            v.s.parked.is_empty(),
+            "under local_pressure_active(), reaching PARKED_MAX=512 must flush parked tiles immediately"
+        );
+    }
+}

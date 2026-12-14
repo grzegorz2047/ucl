@@ -1348,7 +1348,9 @@ pub(super) fn srv_recorded_mip_range(
 fn mip_pressure_active() -> bool {
     // Shared direct memory can be exhausted even while LOCAL is below its ceiling.
     // Observe-only mode reports Green through level(). Soft only trims idle pools.
-    local_budget::hard_reclaim_active() || local_budget::local_over_budget_active()
+    local_budget::hard_reclaim_active()
+        || local_budget::local_over_budget_active()
+        || local_budget::local_pressure_active()
         || super::super::governor::level() >= super::super::governor::Level::Hard
 }
 
@@ -2359,7 +2361,17 @@ mod level_retry_clamp_tests {
         let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _hard_off = local_budget::set_test_hard_pressure_level(local_budget::HardPressureLevel::None);
         let _over_off = local_budget::set_test_local_over_budget(false);
+        let _pressure_off = local_budget::set_test_local_pressure(false);
         assert!(!mip_pressure_active(), "idle local & hard state must not engage mip pressure");
+
+        {
+            let _pressure_on = local_budget::set_test_local_pressure(true);
+            assert!(
+                mip_pressure_active(),
+                "local_pressure_active (local > os_budget - 256 MB) must engage proactive mip pressure"
+            );
+        }
+        assert!(!mip_pressure_active());
 
         let _over_on = local_budget::set_test_local_over_budget(true);
         assert!(

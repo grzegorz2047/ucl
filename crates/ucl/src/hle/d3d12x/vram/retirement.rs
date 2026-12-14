@@ -1559,7 +1559,9 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
                         } else {
                             let fallback_idle = if hard {
                                 HARD_IDLE
-                            } else if local_budget::local_over_budget_active() {
+                            } else if local_budget::local_over_budget_active()
+                                || local_budget::local_pressure_active()
+                            {
                                 SOFT_OVER_BUDGET_IDLE
                             } else {
                                 IDLE
@@ -1595,8 +1597,9 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     // invoke bounded `view_at` eviction within the remaining shared `<= 45 ms` deadline so
     // `residency reclaim (local budget)` reclaims idle `view_at` VRAM instead of looping with
     // `freed 0 MB`.
-    let over_local_budget =
-        local_budget::local_over_budget_active() || local_budget::hard_reclaim_active();
+    let over_local_budget = local_budget::local_over_budget_active()
+        || local_budget::local_pressure_active()
+        || local_budget::hard_reclaim_active();
     if should_run_local_only_view_at_fallback(
         scope,
         hard,
@@ -1810,7 +1813,8 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         measured.unmap_poll = started.elapsed();
     }
     let hard = local_budget::hard_reclaim_active();
-    let over_local = local_budget::local_over_budget_active();
+    let over_local =
+        local_budget::local_over_budget_active() || local_budget::local_pressure_active();
     let dmem = super::super::governor::level();
     let policy = periodic_reclaim_policy_for(
         hard || dmem >= super::super::governor::Level::Hard,

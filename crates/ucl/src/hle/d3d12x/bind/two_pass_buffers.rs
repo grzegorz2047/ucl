@@ -72,7 +72,8 @@ pub(in crate::hle::d3d12x) fn sample_scratch_pressure() {
     let pressure = if level >= governor::Level::Hard || vram::hard_total_pressure_active() || vram::host_phys_low() {
         2
     } else if level >= governor::Level::Soft || vram::non_local_headroom_low()
-        || vram::local_over_budget_active() || vram::hard_reclaim_active()
+        || vram::local_over_budget_active() || vram::local_pressure_active()
+        || vram::hard_reclaim_active()
     {
         1
     } else {
@@ -159,7 +160,9 @@ pub(super) fn free_res_with_policy(
     use super::super::vram;
     let (presents, boundaries) = super::super::present::counters();
     let active_presenting = boundaries > 0 || presents >= 4;
-    let local_over_budget = vram::local_over_budget_active() || vram::hard_reclaim_active();
+    let local_over_budget = vram::local_over_budget_active()
+        || vram::local_pressure_active()
+        || vram::hard_reclaim_active();
     let severe_pressure = vram::hard_total_pressure_active() || vram::host_phys_low();
     let adaptive_pressure = SCRATCH_PRESSURE.load(Ordering::Relaxed);
     let (cap, keep, idle) = resolve_free_res_policy(

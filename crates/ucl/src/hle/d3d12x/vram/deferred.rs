@@ -938,10 +938,19 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
     let mut materialized_ranges: Option<Vec<(usize, usize)>> = None;
     let mut budget_refused_bind = false;
     let est = deferred_bytes.max(64 << 10);
-    let soft_l0_spill = !aliases_existing
+    let mut soft_l0_spill = !aliases_existing
         && local_budget::all_default_enabled()
         && local_budget::any_active()
         && local_budget::prefer_soft_l0_for_cold_texture(dev, desc.Flags, est);
+    if soft_l0_spill
+        && local_budget::local_pressure_active()
+        && matches!(
+            reclaim_for_soft_budget_refusal(dev, dev_key, est),
+            SoftReclaimOutcome::Ran { .. }
+        )
+    {
+        soft_l0_spill = local_budget::prefer_soft_l0_for_cold_texture(dev, desc.Flags, est);
+    }
     if !soft_l0_spill && (!prefer_committed || aliases_existing) {
         let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc };
         let mut res_attempt = within(Part::Driver, || super::super::real::native_create_reserved_resource(dev, &tiled, initial_state));
