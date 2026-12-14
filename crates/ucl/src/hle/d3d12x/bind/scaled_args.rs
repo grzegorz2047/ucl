@@ -480,16 +480,15 @@ pub(super) unsafe fn make_scaled_args_buffer(
         emit_uav_barrier(list, None);
         emit_transition(list, &dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
-    let (rs_raw, pso_raw) = (rewrite.rs as *mut c_void, rewrite.pso as *mut c_void);
     invalidate_pc_root_cache(this, false);
-    list.SetComputeRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs_raw));
-    list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
+    super::super::real::native_set_compute_root_signature(this, rewrite.rs);
+    super::super::real::native_set_pipeline_state(this, rewrite.pso);
     for (slot, va) in rewrite.views {
-        list.SetComputeRootUnorderedAccessView(slot, va);
+        super::super::real::native_set_compute_root_uav(this, slot, va);
     }
     // Internal `SCALE_ARGS_HLSL` dispatch writes only UCL-private `dst` (synced by the transition
     // right below); caller's title `ExecuteIndirect` marks `uav_dirty`.
-    list.Dispatch(rewrite.groups, 1, 1);
+    super::super::real::native_dispatch(this, rewrite.groups, 1, 1);
     emit_transition(list, &dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     if batch {
         with(this, |s| s.scratch_in_args = true);

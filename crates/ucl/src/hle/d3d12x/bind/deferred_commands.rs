@@ -52,7 +52,7 @@ unsafe fn emit_barrier_set(
     if b.is_empty() {
         return;
     }
-    list.ResourceBarrier(&b);
+    super::super::real::native_resource_barrier(list.as_raw(), &b);
     for x in &mut b {
         if x.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
             std::mem::ManuallyDrop::drop(&mut (*x.Anonymous.UAV).pResource);
@@ -466,18 +466,10 @@ unsafe fn emit_commands_with_records(
     records_raw: usize,
 ) {
     let mut next_bind = binds.iter();
-    type Ei = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
-    type Dm = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
-    let pc_ei: Ei = std::mem::transmute(super::super::real::orig_fn(this, 59));
-    let pc_dm: Dm = std::mem::transmute(super::super::real::orig_fn(this, 79));
     // (every object here is held by `draws` or the list's state until this returns)
     let res = |raw: usize| {
         let p = raw as *mut c_void;
         ID3D12Resource::from_raw_borrowed(&p).cloned()
-    };
-    let rs = |raw: usize| {
-        let p = raw as *mut c_void;
-        ID3D12RootSignature::from_raw_borrowed(&p).cloned()
     };
     let mut seen_compute_end = false;
     let mut in_rewrite_phase = false;
@@ -652,18 +644,22 @@ unsafe fn emit_commands_with_records(
             }
             Cmd::ComputeRs(r) => {
                 invalidate_pc_root_cache(this, false);
-                list.SetComputeRootSignature(rs(*r).as_ref());
+                super::super::real::native_set_compute_root_signature(this, *r);
             }
             Cmd::GraphicsRs(r) => {
                 invalidate_pc_root_cache(this, true);
-                list.SetGraphicsRootSignature(rs(*r).as_ref());
+                super::super::real::native_set_graphics_root_signature(this, *r);
             }
             Cmd::Pso(p) => {
-                let p = *p as *mut c_void;
-                list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&p));
+                super::super::real::native_set_pipeline_state(this, *p);
+                set_pc_bound_pso_if_present(this, 0);
             }
-            Cmd::ComputeView(slot, va) => list.SetComputeRootUnorderedAccessView(*slot, *va),
-            Cmd::GraphicsView(slot, va) => list.SetGraphicsRootUnorderedAccessView(*slot, *va),
+            Cmd::ComputeView(slot, va) => {
+                super::super::real::native_set_compute_root_uav(this, *slot, *va);
+            }
+            Cmd::GraphicsView(slot, va) => {
+                super::super::real::native_set_graphics_root_uav(this, *slot, *va);
+            }
             Cmd::Dispatch(n) => {
                 // UCL's internal `SCALE_ARGS_HLSL` argument-rewrite dispatches write ONLY to
                 // UCL-private `block` (immediately transitioned `UAV -> INDIRECT_ARGUMENT` by
@@ -672,11 +668,11 @@ unsafe fn emit_commands_with_records(
                 if !in_rewrite_phase {
                     mark_uav_dirty(this);
                 }
-                list.Dispatch(*n, 1, 1);
+                super::super::real::native_dispatch(this, *n, 1, 1);
             }
             Cmd::DispatchMesh(n) => {
                 mark_uav_dirty(this);
-                pc_dm(this, *n, 1, 1);
+                super::super::real::native_dispatch_mesh(this, *n, 1, 1);
             }
             Cmd::Indirect(sig, buf, at) => {
                 mark_uav_dirty(this);
@@ -738,7 +734,7 @@ unsafe fn emit_commands_with_records(
                         },
                     );
                 }
-                pc_ei(this, *sig, 1, *buf, *at, 0, 0);
+                super::super::real::native_execute_indirect(this, *sig, 1, *buf, *at, 0, 0);
             }
             Cmd::Bind(p) => {
                 let (pso, resolution) = next_bind.next().copied().unwrap_or((*p, None));
@@ -1594,6 +1590,381 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
     }
 }
 
+#[cfg(test)]
+mod pso_replay_tests {
+    use super::*;
+
+    #[repr(C)]
+    struct FakeCom {
+        vt: *const usize,
+        refs: AtomicUsize,
+    }
+
+    unsafe extern "system" fn com_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const FakeCom)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+    }
+
+    unsafe extern "system" fn com_release(this: *mut c_void) -> u32 {
+        (*(this as *const FakeCom)).refs.fetch_sub(1, Ordering::SeqCst) as u32 - 1
+    }
+
+    #[repr(C)]
+    struct FakeHookedList {
+        vt: *const usize,
+        refs: AtomicUsize,
+        native_psos: std::sync::Mutex<Vec<usize>>,
+        rb_calls: AtomicUsize,
+        crs_calls: AtomicUsize,
+        grs_calls: AtomicUsize,
+        dispatch_calls: AtomicUsize,
+        dm_calls: AtomicUsize,
+    }
+
+    unsafe extern "system" fn list_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const FakeHookedList)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+    }
+
+    unsafe extern "system" fn list_release(this: *mut c_void) -> u32 {
+        (*(this as *const FakeHookedList)).refs.fetch_sub(1, Ordering::SeqCst) as u32 - 1
+    }
+
+    unsafe extern "system" fn list_get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+
+    unsafe extern "system" fn native_set_pso(this: *mut c_void, pso: *mut c_void) {
+        (*(this as *const FakeHookedList)).native_psos.lock().unwrap().push(pso as usize);
+    }
+
+    unsafe extern "system" fn native_rb(this: *mut c_void, n: u32, _: *const D3D12_RESOURCE_BARRIER) {
+        (*(this as *const FakeHookedList)).rb_calls.fetch_add(n as usize, Ordering::SeqCst);
+    }
+
+    unsafe extern "system" fn native_crs(this: *mut c_void, _: *mut c_void) {
+        (*(this as *const FakeHookedList)).crs_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "system" fn native_grs(this: *mut c_void, _: *mut c_void) {
+        (*(this as *const FakeHookedList)).grs_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "system" fn native_dispatch(this: *mut c_void, _: u32, _: u32, _: u32) {
+        (*(this as *const FakeHookedList)).dispatch_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "system" fn native_dm(this: *mut c_void, _: u32, _: u32, _: u32) {
+        (*(this as *const FakeHookedList)).dm_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "system" fn native_uav(_: *mut c_void, _: u32, _: u64) {}
+
+    fn com_vtable() -> [usize; 3] {
+        [0usize, com_add_ref as usize, com_release as usize]
+    }
+
+    fn new_com(vt: &[usize; 3]) -> FakeCom {
+        FakeCom { vt: vt.as_ptr(), refs: AtomicUsize::new(1) }
+    }
+
+    fn com_ptr(com: &FakeCom) -> usize {
+        (com as *const FakeCom) as usize
+    }
+
+    struct HookedListHarness {
+        _orig_vt: Box<[usize; 88]>,
+        _ext_vt: Box<[usize; 89]>,
+        fake: Box<FakeHookedList>,
+        _class: super::super::super::real::TestCommandListClass,
+    }
+
+    impl HookedListHarness {
+        fn new() -> Self {
+            let mut orig_vt = Box::new([0usize; 88]);
+            orig_vt[1] = list_add_ref as usize;
+            orig_vt[2] = list_release as usize;
+            orig_vt[8] = list_get_type as usize;
+            orig_vt[14] = native_dispatch as usize;
+            orig_vt[25] = native_set_pso as usize;
+            orig_vt[26] = native_rb as usize;
+            orig_vt[29] = native_crs as usize;
+            orig_vt[30] = native_grs as usize;
+            orig_vt[41] = native_uav as usize;
+            orig_vt[42] = native_uav as usize;
+            orig_vt[79] = native_dm as usize;
+
+            let mut ext_vt = Box::new([0usize; 89]);
+            ext_vt[0] = orig_vt.as_ptr() as usize;
+            ext_vt[1..].copy_from_slice(&*orig_vt);
+            // Wire adopted slot 25 to the production `set_pipeline_state` hook so any
+            // non-bypassed call immediately overwrites `State::pso`, `State::resolution`, and `ListState`.
+            ext_vt[1 + 25] = super::super::pipeline_binds::set_pipeline_state as usize;
+
+            let ext_ptr = unsafe { ext_vt.as_ptr().add(1) };
+            let fake = Box::new(FakeHookedList {
+                vt: ext_ptr,
+                refs: AtomicUsize::new(1),
+                native_psos: std::sync::Mutex::new(Vec::new()),
+                rb_calls: AtomicUsize::new(0),
+                crs_calls: AtomicUsize::new(0),
+                grs_calls: AtomicUsize::new(0),
+                dispatch_calls: AtomicUsize::new(0),
+                dm_calls: AtomicUsize::new(0),
+            });
+            let _class = super::super::super::real::test_adopted_command_list_class(
+                orig_vt.as_ptr() as usize,
+                ext_ptr as usize,
+            );
+            Self { _orig_vt: orig_vt, _ext_vt: ext_vt, fake, _class }
+        }
+
+        fn raw(&self) -> *mut c_void {
+            (&*self.fake as *const FakeHookedList) as *mut c_void
+        }
+    }
+
+    fn make_two_pass_draw(
+        crs_raw: usize,
+        compute_pso_raw: usize,
+        grs_raw: usize,
+        mesh_pso_raw: usize,
+        title_pso: usize,
+        groups: u32,
+    ) -> DeferredDraw {
+        let tp = Arc::new(super::super::super::real::TwoPassPso {
+            feedback_generation: Default::default(),
+            compute: 0, // 0 is a no-op in `late_release::hold_pipeline`
+            compute_hash: 0,
+            compute_rs: crs_raw,
+            mesh_rs: grs_raw,
+            record: Default::default(),
+            mesh_groups_per_record: 1,
+            draw: Default::default(),
+            kind: "MS",
+        });
+        let snap = DrawSnap {
+            compute: StageBind { rs: crs_raw, pso: compute_pso_raw, views: [0; 6] },
+            mesh: StageBind { rs: grs_raw, pso: mesh_pso_raw, views: [0; 6] },
+            work: DeferredWork::Mesh { groups, mesh_groups: groups },
+        };
+        DeferredDraw {
+            snap,
+            _tp: tp,
+            _mesh_pso: None,
+            _block: None,
+            raw_pso: title_pso,
+            kind: "MS",
+            size: [groups, 1, 1],
+            indirect_input: None,
+        }
+    }
+
+    #[test]
+    fn cmd_pso_bypasses_set_pipeline_hook_and_preserves_tracked_pipeline_and_resolution() {
+        let list_h = HookedListHarness::new();
+        let this = list_h.raw();
+        let com_vt = com_vtable();
+        let pc_crs = new_com(&com_vt);
+        let pc_grs = new_com(&com_vt);
+        let pc_compute_pso = new_com(&com_vt);
+        let pc_mesh_pso = new_com(&com_vt);
+        let records_com = new_com(&com_vt);
+
+        let crs_raw = com_ptr(&pc_crs);
+        let grs_raw = com_ptr(&pc_grs);
+        let compute_pso_raw = com_ptr(&pc_compute_pso);
+        let mesh_pso_raw = com_ptr(&pc_mesh_pso);
+        let title_pso = 0x7100_D101usize;
+
+        super::super::super::pso_async::submit_lazy(title_pso, false, Box::new(move || mesh_pso_raw), 0);
+        assert_eq!(super::super::super::pso_async::resolve_wait(title_pso), mesh_pso_raw);
+        let _off = super::super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+
+        unsafe {
+            let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
+            super::super::super::list_x::on_create(this, 0x7100_D100, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            reset(this, 0x7100_D100, 0);
+            super::super::pipeline_binds::set_pipeline_state(this, title_pso as *mut c_void);
+            assert_eq!(with(this, |s| (s.pso, s.resolution.is_some(), s.pc_bound_pso)), (title_pso, true, mesh_pso_raw));
+            assert_eq!(super::super::super::list_x::bound_pipeline_for_test(this as usize), title_pso);
+            list_h.fake.native_psos.lock().unwrap().clear();
+
+            // 1. Direct `emit_commands` with `Cmd::Pso(compute/mesh)` bypasses hook #25, calls
+            //    native slot 25 directly, preserves `s.pso`, `s.resolution`, and `ListState::bound_pso`,
+            //    and invalidates `pc_bound_pso` / `pc_bound_derived_for_base`.
+            let cmds = [
+                Cmd::ComputeRs(crs_raw),
+                Cmd::Pso(compute_pso_raw),
+                Cmd::Dispatch(2),
+                Cmd::GraphicsRs(grs_raw),
+                Cmd::Pso(mesh_pso_raw),
+                Cmd::DispatchMesh(2),
+            ];
+            emit_commands(this, list, &cmds, &[], &[], None);
+
+            assert_eq!(*list_h.fake.native_psos.lock().unwrap(), vec![compute_pso_raw, mesh_pso_raw]);
+            assert_eq!(list_h.fake.crs_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(list_h.fake.grs_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(list_h.fake.dispatch_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(list_h.fake.dm_calls.load(Ordering::SeqCst), 1);
+            with(this, |s| {
+                assert_eq!(s.pso, title_pso, "Cmd::Pso must not overwrite tracked title PSO");
+                assert!(s.resolution.is_some(), "Cmd::Pso must not wipe tracked PipelineResolution");
+                assert_eq!(s.pc_bound_pso, 0, "Cmd::Pso must invalidate pc_bound_pso");
+                assert_eq!(s.pc_bound_derived_for_base, 0);
+            });
+            assert_eq!(
+                super::super::super::list_x::bound_pipeline_for_test(this as usize),
+                title_pso,
+                "Cmd::Pso must not overwrite ListState::bound_pso via hooked SetPipelineState"
+            );
+
+            // 2. Full `flush_two_pass(this, RunEnd::Full)` replay keeps `s.pso` / `s.resolution` intact.
+            list_h.fake.native_psos.lock().unwrap().clear();
+            let rec_ptr = com_ptr(&records_com) as *mut c_void;
+            let rec_res = ID3D12Resource::from_raw_borrowed(&rec_ptr).unwrap().clone();
+            let rec_raw = rec_res.as_raw() as usize;
+            let draw = make_two_pass_draw(crs_raw, compute_pso_raw, grs_raw, mesh_pso_raw, title_pso, 3);
+            with(this, |s| {
+                s.pc_bound_pso = mesh_pso_raw;
+                s.batch_buf = Some(TwoPassBuf { res: rec_res, bytes: 0, dev: 0, id: 0, path: None });
+                s.deferred.push(RunItem::Draw(draw));
+            });
+            mark_deferring(this);
+            flush_two_pass(this, RunEnd::Full);
+
+            assert_eq!(*list_h.fake.native_psos.lock().unwrap(), vec![compute_pso_raw, mesh_pso_raw]);
+            assert!(list_h.fake.rb_calls.load(Ordering::SeqCst) >= 1);
+            assert_eq!(list_h.fake.dispatch_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(list_h.fake.dm_calls.load(Ordering::SeqCst), 2);
+            with(this, |s| {
+                assert_eq!(s.pso, title_pso, "flush_two_pass must preserve title s.pso across RunEnd::Full");
+                assert!(s.resolution.is_some(), "flush_two_pass must preserve title s.resolution");
+                assert_eq!(s.pc_bound_pso, 0, "flush_two_pass must clear pc_bound_pso");
+                assert_eq!(s.pc_bound_derived_for_base, 0);
+                assert!(s.batch_buf.as_ref().is_some_and(|b| b.res.as_raw() as usize == rec_raw));
+                s.batch_buf.take();
+                s.deferred.clear();
+            });
+            assert_eq!(super::super::super::list_x::bound_pipeline_for_test(this as usize), title_pso);
+
+            forget(this);
+            super::super::super::list_x::clear_segment_state(this as usize);
+            super::super::super::list_x::on_release(this as usize);
+        }
+        assert_eq!(super::super::super::pso_async::released(title_pso), mesh_pso_raw);
+        assert_eq!(pc_mesh_pso.refs.load(Ordering::SeqCst), 1);
+        assert_eq!(records_com.refs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn next_draw_rebinds_title_pso_after_flush_two_pass_binds_pc_pso() {
+        let list_h = HookedListHarness::new();
+        let this = list_h.raw();
+        let com_vt = com_vtable();
+        let abi_rs = new_com(&com_vt);
+        let tp_crs = new_com(&com_vt);
+        let tp_grs = new_com(&com_vt);
+        let draw_pc_pso = new_com(&com_vt);
+        let tp_compute_pc_pso = new_com(&com_vt);
+        let tp_mesh_pc_pso = new_com(&com_vt);
+        let rec_com = new_com(&com_vt);
+
+        let abi_rs_raw = com_ptr(&abi_rs);
+        let tp_crs_raw = com_ptr(&tp_crs);
+        let tp_grs_raw = com_ptr(&tp_grs);
+        let draw_pc_pso_raw = com_ptr(&draw_pc_pso);
+        let tp_compute_raw = com_ptr(&tp_compute_pc_pso);
+        let tp_mesh_raw = com_ptr(&tp_mesh_pc_pso);
+        let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
+        let first = u.base() as u64;
+        let win_vas = [first; 4];
+        let _off = super::super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+
+        unsafe {
+            let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
+            reset(this, 0x7100_D200, 0);
+            with(this, |s| s.heap_bound = true);
+
+            let bind_draw = |pso_raw: usize| {
+                let mut wanted = SmallU64::<16>::new();
+                let prep = with(this, |s| {
+                    prepare_abi_bind_locked(
+                        s, &u, true, None, abi_rs_raw, win_vas, [0; 3], None, 0, (0, 0), (0, 0),
+                        false, false, None, 0, pso_raw, &mut wanted,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+                let bind_pso = prep.bind_pso;
+                let bind_rs = prep.root_plan.bind_rs;
+                finish_abi_bind_borrowed(
+                    this, list, &u, 0x7100_D201, pso_raw, true, 0, abi_rs_raw, first, win_vas, prep,
+                    &wanted, false, false,
+                )
+                .unwrap();
+                (bind_pso, bind_rs)
+            };
+
+            // 1. Two consecutive ABI draws with `draw_pc_pso_raw`: first binds, second is elided.
+            assert_eq!(bind_draw(draw_pc_pso_raw), (true, true));
+            assert_eq!(bind_draw(draw_pc_pso_raw), (false, false));
+            assert_eq!(*list_h.fake.native_psos.lock().unwrap(), vec![draw_pc_pso_raw]);
+            assert_eq!(with(this, |s| s.pc_bound_pso), draw_pc_pso_raw);
+
+            // 2. A deferred two-pass flush replays a queued `Cmd::Bind` to `draw_pc_pso_raw`, followed
+            //    by `Cmd::GraphicsRs(tp_grs)` and `Cmd::Pso(tp_mesh_raw)` onto hardware.
+            let rec_ptr = com_ptr(&rec_com) as *mut c_void;
+            let rec_res = ID3D12Resource::from_raw_borrowed(&rec_ptr).unwrap().clone();
+            let title_draw_pso = 0x7100_D250usize;
+            super::super::super::pso_async::submit_lazy(title_draw_pso, false, Box::new(move || draw_pc_pso_raw), 0);
+            assert_eq!(super::super::super::pso_async::resolve_wait(title_draw_pso), draw_pc_pso_raw);
+            let res_for_bind = super::super::super::pso_async::begin_pipeline_resolution(title_draw_pso);
+
+            let draw = make_two_pass_draw(tp_crs_raw, tp_compute_raw, tp_grs_raw, tp_mesh_raw, title_draw_pso, 1);
+            with(this, |s| {
+                s.batch_buf = Some(TwoPassBuf { res: rec_res, bytes: 0, dev: 0, id: 0, path: None });
+                s.deferred.push(RunItem::Bind { pso: title_draw_pso, resolution: res_for_bind, _held: None });
+                s.deferred.push(RunItem::Draw(draw));
+            });
+            mark_deferring(this);
+            flush_two_pass(this, RunEnd::Call(26));
+
+            assert_eq!(
+                *list_h.fake.native_psos.lock().unwrap(),
+                vec![draw_pc_pso_raw, tp_compute_raw, draw_pc_pso_raw, tp_mesh_raw]
+            );
+            with(this, |s| {
+                assert_eq!(s.pc_bound_pso, 0, "pc_bound_pso must be invalidated after flush_two_pass");
+                assert_eq!(s.pc_bound_derived_for_base, 0);
+            });
+
+            // 3. The very next draw targeting `draw_pc_pso_raw` MUST NOT be falsely elided: it must
+            //    re-emit both `SetGraphicsRootSignature` and `SetPipelineState(draw_pc_pso_raw)`.
+            assert_eq!(bind_draw(draw_pc_pso_raw), (true, true));
+            assert_eq!(
+                *list_h.fake.native_psos.lock().unwrap(),
+                vec![draw_pc_pso_raw, tp_compute_raw, draw_pc_pso_raw, tp_mesh_raw, draw_pc_pso_raw]
+            );
+            assert_eq!(list_h.fake.grs_calls.load(Ordering::SeqCst), 3);
+
+            with(this, |s| {
+                s.batch_buf.take();
+                s.deferred.clear();
+                let blocks = std::mem::take(&mut s.uma);
+                for block in blocks {
+                    assert!(u.free(block));
+                }
+            });
+            forget(this);
+            super::super::super::list_x::clear_segment_state(this as usize);
+            super::super::super::list_x::on_release(this as usize);
+        }
+        assert_eq!(super::super::super::pso_async::released(0x7100_D250), draw_pc_pso_raw);
+        assert_eq!(draw_pc_pso.refs.load(Ordering::SeqCst), 1);
+        assert_eq!(rec_com.refs.load(Ordering::SeqCst), 1);
+    }
+}
+
 /// Emit a single-command two-pass `ExecuteIndirect` (`tp.kind == "MS"`, `max == 1`) across
 /// `slices > 1` sequential compute+mesh passes reusing the existing batch record buffer (zero
 /// extra VRAM). `SCALE_ARGS_HLSL` splits `raw_n` on the GPU into `slices` contiguous chunks of at
@@ -1756,16 +2127,15 @@ unsafe fn emit_sliced_execute_indirect(
     }
 
     // One GPU `SCALE_ARGS_HLSL` dispatch populates all `slices` pairs of `(compute, mesh)` args.
-    let (rs_raw, pso_raw) = (rewrite.rs as *mut c_void, rewrite.pso as *mut c_void);
     invalidate_pc_root_cache(this, false);
-    list.SetComputeRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs_raw));
-    list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
+    super::super::real::native_set_compute_root_signature(this, rewrite.rs);
+    super::super::real::native_set_pipeline_state(this, rewrite.pso);
     for (slot, va) in rewrite.views {
-        list.SetComputeRootUnorderedAccessView(slot, va);
+        super::super::real::native_set_compute_root_uav(this, slot, va);
     }
     // Internal `SCALE_ARGS_HLSL` dispatch writes only UCL-private `block` (synced by Barrier 2);
     // title Pass-1 / Pass-2 indirect commands immediately below mark `uav_dirty`.
-    list.Dispatch(rewrite.groups, 1, 1);
+    super::super::real::native_dispatch(this, rewrite.groups, 1, 1);
 
     // Barrier 2: `block` UAV -> INDIRECT_ARGUMENT.
     emit_transition(
@@ -1775,8 +2145,6 @@ unsafe fn emit_sliced_execute_indirect(
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
 
-    type Ei = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
-    let pc_ei: Ei = std::mem::transmute(super::super::real::orig_fn(this, 59));
     let slice_stride = 2u64 * msig.byte_stride as u64;
     let c2m = super::super::list_x::enhanced_barriers::two_pass_records_compute_to_mesh(direct);
     let m2c = super::super::list_x::enhanced_barriers::two_pass_records_mesh_to_compute(direct);
@@ -1787,11 +2155,27 @@ unsafe fn emit_sliced_execute_indirect(
         let sl_base = at + (sl as u64) * slice_stride;
         emit_two_pass_stage(list, &computes[sl as usize], true);
         mark_uav_dirty(this);
-        pc_ei(this, msig.companion_dispatch, 1, block_raw, sl_base, 0, 0);
+        super::super::real::native_execute_indirect(
+            this,
+            msig.companion_dispatch,
+            1,
+            block_raw,
+            sl_base,
+            0,
+            0,
+        );
         emit_uav_barrier_with_params(list, &records_buf, c2m);
         emit_two_pass_stage(list, &mesh, false);
         mark_uav_dirty(this);
-        pc_ei(this, sig, 1, block_raw, sl_base + msig.byte_stride as u64, 0, 0);
+        super::super::real::native_execute_indirect(
+            this,
+            sig,
+            1,
+            block_raw,
+            sl_base + msig.byte_stride as u64,
+            0,
+            0,
+        );
     }
 
     super::super::gpu_times::after(this);

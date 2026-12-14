@@ -4002,6 +4002,84 @@ pub(super) unsafe fn native_draw_indexed_instanced(
     f(this, icount, inst, si, bv, sinst);
 }
 
+/// Native `ID3D12GraphicsCommandList::SetPipelineState` bypassing `cl_set_pipeline_state` so
+/// internal helper/two-pass pipeline switches never mutate title `BindState` or `ListState`.
+pub(super) unsafe fn native_set_pipeline_state(this: *mut c_void, pso: usize) {
+    type F = unsafe extern "system" fn(*mut c_void, *mut c_void);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "SetPipelineState")));
+    f(this, pso as *mut c_void);
+}
+
+/// Native `ID3D12GraphicsCommandList::ResourceBarrier` bypassing any wrapper hooks.
+pub(super) unsafe fn native_resource_barrier(this: *mut c_void, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "ResourceBarrier")));
+    f(this, barriers.len() as u32, barriers.as_ptr());
+}
+
+/// Native `ID3D12GraphicsCommandList::Dispatch` bypassing any wrapper hooks.
+pub(super) unsafe fn native_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "Dispatch")));
+    f(this, x, y, z);
+}
+
+/// Native `ID3D12GraphicsCommandList::SetComputeRootSignature` bypassing any wrapper hooks.
+pub(super) unsafe fn native_set_compute_root_signature(this: *mut c_void, rs: usize) {
+    type F = unsafe extern "system" fn(*mut c_void, *mut c_void);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "SetComputeRootSignature")));
+    f(this, rs as *mut c_void);
+}
+
+/// Native `ID3D12GraphicsCommandList::SetGraphicsRootSignature` bypassing any wrapper hooks.
+pub(super) unsafe fn native_set_graphics_root_signature(this: *mut c_void, rs: usize) {
+    type F = unsafe extern "system" fn(*mut c_void, *mut c_void);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "SetGraphicsRootSignature")));
+    f(this, rs as *mut c_void);
+}
+
+/// Native `ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView` bypassing any wrapper hooks.
+pub(super) unsafe fn native_set_compute_root_uav(this: *mut c_void, slot: u32, va: u64) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u64);
+    let f: F = std::mem::transmute(native_fn(
+        this,
+        pc_slot!("ID3D12GraphicsCommandList", "SetComputeRootUnorderedAccessView"),
+    ));
+    f(this, slot, va);
+}
+
+/// Native `ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView` bypassing any wrapper hooks.
+pub(super) unsafe fn native_set_graphics_root_uav(this: *mut c_void, slot: u32, va: u64) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u64);
+    let f: F = std::mem::transmute(native_fn(
+        this,
+        pc_slot!("ID3D12GraphicsCommandList", "SetGraphicsRootUnorderedAccessView"),
+    ));
+    f(this, slot, va);
+}
+
+/// Native `ID3D12GraphicsCommandList::ExecuteIndirect` bypassing `cl_execute_indirect`.
+pub(super) unsafe fn native_execute_indirect(
+    this: *mut c_void,
+    sig: usize,
+    max_count: u32,
+    args: usize,
+    args_off: u64,
+    count: usize,
+    count_off: u64,
+) {
+    type F = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "ExecuteIndirect")));
+    f(this, sig, max_count, args, args_off, count, count_off);
+}
+
+/// Native `ID3D12GraphicsCommandList6::DispatchMesh` bypassing any wrapper hooks.
+pub(super) unsafe fn native_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList6", "DispatchMesh")));
+    f(this, x, y, z);
+}
+
 unsafe extern "system" fn cl_set_pipeline_state(this: *mut c_void, pso: *mut c_void) {
     super::bind::set_pipeline_state(this, pso)
 }

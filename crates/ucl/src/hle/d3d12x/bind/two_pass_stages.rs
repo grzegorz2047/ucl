@@ -118,23 +118,29 @@ pub(super) struct StageBind {
     pub(super) views: [u64; 6],
 }
 
-/// `stage` on `list`: root signature, root views, pipeline.
+/// `stage` on `list`: root signature, root views, pipeline (bypassing command-list hooks so
+/// internal pass switches never clobber title `BindState` or `ListState`).
 pub(super) unsafe fn emit_two_pass_stage(list: &ID3D12GraphicsCommandList, stage: &StageBind, compute_pass: bool) {
-    invalidate_pc_root_cache(list.as_raw(), !compute_pass);
+    let raw_list = list.as_raw();
+    invalidate_pc_root_cache(raw_list, !compute_pass);
     let (rs_raw, pso_raw) = (stage.rs as *mut c_void, stage.pso as *mut c_void);
-    let (Some(rs), Some(pc)) = (ID3D12RootSignature::from_raw_borrowed(&rs_raw), ID3D12PipelineState::from_raw_borrowed(&pso_raw)) else { return };
+    if ID3D12RootSignature::from_raw_borrowed(&rs_raw).is_none()
+        || ID3D12PipelineState::from_raw_borrowed(&pso_raw).is_none()
+    {
+        return;
+    }
     if compute_pass {
-        list.SetComputeRootSignature(rs);
+        super::super::real::native_set_compute_root_signature(raw_list, stage.rs);
         for (k, &v) in stage.views.iter().enumerate() {
-            list.SetComputeRootUnorderedAccessView(k as u32, v);
+            super::super::real::native_set_compute_root_uav(raw_list, k as u32, v);
         }
     } else {
-        list.SetGraphicsRootSignature(rs);
+        super::super::real::native_set_graphics_root_signature(raw_list, stage.rs);
         for (k, &v) in stage.views.iter().enumerate() {
-            list.SetGraphicsRootUnorderedAccessView(k as u32, v);
+            super::super::real::native_set_graphics_root_uav(raw_list, k as u32, v);
         }
     }
-    list.SetPipelineState(pc);
+    super::super::real::native_set_pipeline_state(raw_list, stage.pso);
 }
 
 /// Allocate (or reuse from `cached_table_ms` / `cached_table_gfx`) the argument table and write a
