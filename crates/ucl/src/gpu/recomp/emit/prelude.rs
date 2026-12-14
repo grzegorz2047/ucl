@@ -679,6 +679,8 @@ pub(crate) fn parse_opt_out_flag(raw: Option<&str>) -> bool {
     }
 }
 
+pub(crate) use crate::hle::thread_priority::parse_opt_in_env as parse_opt_in_flag;
+
 /// Cached host result of `D3D12_FEATURE_D3D12_OPTIONS4::Native16BitShaderOpsSupported`:
 /// `-1` = unprobed, `0` = unsupported, `1` = supported.
 static NATIVE_16BIT_OPS: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
@@ -823,13 +825,13 @@ pub(crate) fn x64_uniform_barrier_sync_test_override() -> Option<bool> {
 
 /// Whether wave64-split compute shaders whose RDNA2 CFG proves all `S_BARRIER`s
 /// workgroup-uniform emit `GROUP_SYNC` instead of `safe_barrier_sync` arrival counters.
-/// Default on (`UCL_X64_UNIFORM_BARRIER_SYNC=0`/`false`/`off` disables).
+/// Opt-in (`UCL_X64_UNIFORM_BARRIER_SYNC=1`/`true`/`on` enables; default off).
 pub(crate) fn x64_uniform_barrier_sync_wanted() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_X64_UNIFORM_BARRIER_SYNC.with(|c| c.get()) {
         return v;
     }
-    parse_opt_out_flag(std::env::var("UCL_X64_UNIFORM_BARRIER_SYNC").ok().as_deref())
+    parse_opt_in_flag(std::env::var("UCL_X64_UNIFORM_BARRIER_SYNC").ok().as_deref())
 }
 
 #[cfg(test)]
@@ -1720,10 +1722,10 @@ uint fclass64(double f) {
 #[cfg(test)]
 mod opt_out_flag_tests {
     use super::{
-        parse_opt_out_flag, set_native_16bit_store_for_test, set_uniform_mem_handles_for_test,
-        set_wave_uniform_handles_for_test, set_x64_uniform_barrier_sync_for_test,
-        native_16bit_store_wanted, uniform_mem_handles_wanted, wave_uniform_handles_wanted,
-        x64_uniform_barrier_sync_wanted,
+        parse_opt_in_flag, parse_opt_out_flag, set_native_16bit_store_for_test,
+        set_uniform_mem_handles_for_test, set_wave_uniform_handles_for_test,
+        set_x64_uniform_barrier_sync_for_test, native_16bit_store_wanted,
+        uniform_mem_handles_wanted, wave_uniform_handles_wanted, x64_uniform_barrier_sync_wanted,
     };
 
     #[test]
@@ -1735,10 +1737,16 @@ mod opt_out_flag_tests {
         for off in ["0", " 0 ", "false", "FALSE", "False", "off", " OFF "] {
             assert!(!parse_opt_out_flag(Some(off)), "{off:?} must disable opt-out flag");
         }
+        for off in [None, Some(""), Some("0"), Some("false"), Some(" OFF ")] {
+            assert!(!parse_opt_in_flag(off), "{off:?} must keep opt-in flag off");
+        }
+        for on in ["1", " 1 ", "true", "TRUE", "on", " ON "] {
+            assert!(parse_opt_in_flag(Some(on)), "{on:?} must enable opt-in flag");
+        }
     }
 
     #[test]
-    fn uniform_mem_handles_wave_handles_and_barrier_sync_default_on() {
+    fn uniform_mem_handles_and_wave_handles_default_on_while_barrier_sync_is_opt_in() {
         if std::env::var_os("UCL_UNIFORM_MEM_HANDLES").is_none() {
             assert!(uniform_mem_handles_wanted());
         }
@@ -1746,13 +1754,15 @@ mod opt_out_flag_tests {
             assert!(wave_uniform_handles_wanted());
         }
         if std::env::var_os("UCL_X64_UNIFORM_BARRIER_SYNC").is_none() {
-            assert!(x64_uniform_barrier_sync_wanted());
+            assert!(!x64_uniform_barrier_sync_wanted());
         }
         let _u = set_uniform_mem_handles_for_test(false);
         assert!(!uniform_mem_handles_wanted());
         let _w = set_wave_uniform_handles_for_test(false);
         assert!(!wave_uniform_handles_wanted());
-        let _b = set_x64_uniform_barrier_sync_for_test(false);
+        let _b_on = set_x64_uniform_barrier_sync_for_test(true);
+        assert!(x64_uniform_barrier_sync_wanted());
+        let _b_off = set_x64_uniform_barrier_sync_for_test(false);
         assert!(!x64_uniform_barrier_sync_wanted());
         let _n = set_native_16bit_store_for_test(true);
         assert!(native_16bit_store_wanted());

@@ -119,6 +119,15 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
         assert!(dis.contains("@ucl_bar = external addrspace(3) global [2 x i32]"), "expected safe barrier storage: {dis}");
         assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg: {dis}");
     }
+    if std::env::var_os("UCL_X64_UNIFORM_BARRIER_SYNC").is_none() {
+        for threads in [[16, 16, 1], [64, 1, 1]] {
+            let k = kernel::translate_compute(&code, o(true, true), &cs(threads))
+                .unwrap_or_else(|e| panic!("failed to translate split default safe_barrier {threads:?}: {e}"));
+            let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+            assert!(dis.contains("@ucl_bar = external addrspace(3) global [2 x i32]"), "expected default safe barrier storage: {dis}");
+            assert!(dis.contains("cmpxchg"), "expected default safe barrier cmpxchg: {dis}");
+        }
+    }
     for threads in [[16, 16, 1], [64, 1, 1]] {
         let _off = crate::gpu::recomp::emit::set_x64_uniform_barrier_sync_for_test(false);
         let k = kernel::translate_compute(&code, o(true, true), &cs(threads))

@@ -584,6 +584,10 @@ impl Lw {
     /// pairs (per lane allowed), then reads the partner's slot at `loads`.
     fn spin_exchange(&mut self, stores: &[(Value, Value)], loads: &[Value]) -> Vec<Value> {
         use super::lower::{VAR_XDEAD, VAR_XK};
+        assert!(
+            !self.uniform_barriers,
+            "spin_exchange cannot run when uniform_barriers (GROUP_SYNC) is enabled"
+        );
         let (xs, base) = self.xs.expect("spin slots");
         let (xc, cbase) = self.xc.expect("spin counters");
         let slot = self.xslot;
@@ -1390,9 +1394,9 @@ fn inst_may_spin_exchange(d: &Decoded, spin: &SpinExchangeCtx<'_>) -> bool {
 /// threadgroup is provably guaranteed to execute the exact same sequence of `S_BARRIER`
 /// instructions cleanly down to the unique exit (`barrier(GROUP_SYNC)` safe without
 /// `safe_barrier_sync`), failing closed on any early `s_endpgm`, indirect branch, `s_cbranch_execz`,
-/// divergent/VGPR/`VCC`/`TG_SIZE`/lane-read branch skipping barriers, divergent `Partner::Spin`
-/// exchange before a barrier (`xdead_exit`), or divergent loop capable of reaching a barrier
-/// (preventing `#1727` hangs and `VAR_LOOP_PASSES` early-exit hangs).
+/// divergent/VGPR/`VCC`/`TG_SIZE`/lane-read branch skipping barriers, any `Partner::Spin`
+/// `spin_exchange` anywhere in reachable blocks (`xdead_exit`), or divergent loop capable of
+/// reaching a barrier (preventing `#1727` hangs and `VAR_LOOP_PASSES` early-exit hangs).
 pub(super) fn cfg_barriers_are_workgroup_uniform(
     cfg: &Cfg,
     cs: &CsInterface,
@@ -1441,6 +1445,12 @@ pub(super) fn cfg_barriers_are_workgroup_uniform(
         }
         for idx in cfg.blocks[b].insts.iter().copied().chain(term_idx) {
             let d = &cfg.insts[idx];
+            // With `Partner::Spin`, any cross-half `spin_exchange` in reachable blocks (straight-line,
+            // uniform branch, loop, or divergent branch) can time out / fail bounds and jump to
+            // `xdead_exit`, deadlocking surviving waves waiting at `GROUP_SYNC`.
+            if spin.uses_spin && inst_may_spin_exchange(d, spin) {
+                return false;
+            }
             let n = d.inst.name;
             if (d.inst.flags & rdna2::F_INDIRECT) != 0
                 || n == "S_TRAP"
@@ -1682,21 +1692,6 @@ pub(super) fn cfg_barriers_are_workgroup_uniform(
             .iter()
             .enumerate()
             .any(|(x, &in_reg)| in_reg && (has_barrier[x] || is_barrier_header[x]))
-        {
-            return false;
-        }
-        // With `Partner::Spin` (`xdead_exit`), a cross-half `spin_exchange` inside a divergent
-        // `cond_region` before a downstream `S_BARRIER` can time out and jump to `xdead_exit`,
-        // skipping `GROUP_SYNC` while partner waves are already waiting on it (#1727).
-        if spin.uses_spin
-            && can_reach_barrier[b]
-            && region.iter().enumerate().any(|(x, &in_reg)| {
-                in_reg
-                    && cfg.blocks[x]
-                        .insts
-                        .iter()
-                        .any(|&idx| inst_may_spin_exchange(&cfg.insts[idx], spin))
-            })
         {
             return false;
         }
@@ -2569,6 +2564,118 @@ mod uniform_barrier_sync_tests {
             assert!(
                 dis.contains("@ucl_bar") && dis.contains("cmpxchg"),
                 "VOP3_SDST_ENC carry taints SCC branch around S_BARRIER -> must fail closed:\n{dis}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_opt_in_off_straight_line_spin_and_compact_fall_back_to_safe_barrier() {
+        // (a) With UCL_X64_UNIFORM_BARRIER_SYNC unset, `x64_uniform_barrier_sync_wanted()` defaults
+        //     false and a straight-line uniform-barrier compute shader uses `safe_barrier_sync`.
+        let plain_bar = [
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+        if std::env::var_os("UCL_X64_UNIFORM_BARRIER_SYNC").is_none() {
+            assert!(!recomp::emit::x64_uniform_barrier_sync_wanted());
+            let k_def = kernel::translate_compute(&plain_bar, split_opts(), &cs(false)).expect("default safe barrier");
+            validate::validate(&k_def.dxil).expect("validate default safe barrier");
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k_def.dxil).expect("disasm default");
+                assert!(
+                    dis.contains("@ucl_bar") && dis.contains("cmpxchg"),
+                    "default off UCL_X64_UNIFORM_BARRIER_SYNC must use safe_barrier_sync:\n{dis}"
+                );
+            }
+        }
+
+        // (b) Even with UCL_X64_UNIFORM_BARRIER_SYNC=1, a Partner::Spin shader (`spin.uses_spin`)
+        //     with a straight-line (non-divergent) spin_exchange before S_BARRIER falls back to
+        //     `safe_barrier_sync` so `xdead_exit` cannot hang waiting waves at `GROUP_SYNC`.
+        let rfl_bar = [
+            encode("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+        let ds_bar = [
+            encode("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None).unwrap(),
+            encode("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None).unwrap(),
+            encode("DS_READ_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+        let vcmp_bar = [
+            encode("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 0)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+            encode("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 1)], None).unwrap(),
+            encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 129)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+        for (label, code) in [
+            ("straight_line_readfirstlane", &rfl_bar),
+            ("straight_line_ds", &ds_bar),
+            ("straight_line_vcmp_ballot", &vcmp_bar),
+        ] {
+            let k_on = {
+                let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+                kernel::translate_compute(code, split_opts(), &cs(false)).expect(label)
+            };
+            validate::validate(&k_on.dxil).expect(label);
+            let k_off = {
+                let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(false);
+                kernel::translate_compute(code, split_opts(), &cs(false)).expect(label)
+            };
+            assert_eq!(
+                k_on.dxil, k_off.dxil,
+                "{label}: Partner::Spin spin_exchange must fall back to identical safe_barrier_sync DXIL"
+            );
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k_on.dxil).expect(label);
+                assert!(dis.contains("cmpxchg"), "{label}: expected safe_barrier_sync cmpxchg:\n{dis}");
+            }
+        }
+
+        // (c) Even with UCL_X64_UNIFORM_BARRIER_SYNC=1, lowering a uniform-barrier shader in
+        //     compact mode (`plan.is_some()`) falls back to `safe_barrier_sync` while plain mode
+        //     (`compact=false`) uses `GROUP_SYNC`.
+        let body_unit = [
+            encode("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)], None).unwrap(),
+            encode("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 132)], None).unwrap(),
+            encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 1)], None).unwrap(),
+            encode("S_NOP", "ENC_SOPP", &[("SIMM16", 0)], None).unwrap(),
+        ]
+        .concat();
+        let mut uniform_cfg = [
+            encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)], None).unwrap(),
+            encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+        for _ in 0..8 {
+            uniform_cfg.extend_from_slice(&body_unit);
+        }
+        uniform_cfg.extend_from_slice(&encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+        let _g = recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
+        let k_plain = kernel::translate_compute_as(&uniform_cfg, split_opts(), &cs(false), false)
+            .expect("plain uniform compact contrast");
+        validate::validate(&k_plain.dxil).expect("validate plain uniform");
+        let k_compact = kernel::translate_compute_as(&uniform_cfg, split_opts(), &cs(false), true)
+            .expect("compact uniform fallback");
+        validate::validate(&k_compact.dxil).expect("validate compact fallback");
+        if recomp::dxc::location().is_ok() {
+            let dis_plain = validate::disassemble(&k_plain.dxil).expect("disasm plain");
+            assert!(
+                dis_plain.contains("dx.op.barrier(i32 80, i32 9)") && !dis_plain.contains("@ucl_bar"),
+                "plain uniform compute shader must emit GROUP_SYNC:\n{dis_plain}"
+            );
+            let dis_compact = validate::disassemble(&k_compact.dxil).expect("disasm compact");
+            assert!(
+                dis_compact.contains("@ucl_bar") && dis_compact.contains("cmpxchg"),
+                "compact plan.is_some() must fall back to safe_barrier_sync:\n{dis_compact}"
             );
         }
     }

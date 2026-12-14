@@ -1011,8 +1011,8 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
         lw.br(head);
         lw.seal(head);
     } else {
-        // the epilogue's reads load here
-        lw.init.mem = Some(latch);
+        // the epilogue's reads load in exit (`gate` / `xdead_exit` can bypass `latch`)
+        lw.init.mem = Some(exit);
         lw.s.m.set_block(latch);
         let next = lw.s.m.load(to, 4);
         let stop = lw.cmpc(Pred::UGe, next, n as u32);

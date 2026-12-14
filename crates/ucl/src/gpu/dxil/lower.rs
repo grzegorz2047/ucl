@@ -500,6 +500,8 @@ pub struct Lw {
     pub track_global_order: bool,
     /// Group-scoped UAV visibility at guest S_BARRIER, never at internal LDS exchanges.
     pub group_uav_fence: u32,
+    /// Workgroup-uniform `S_BARRIER` optimization active (`GROUP_SYNC` instead of `safe_bar`).
+    pub uniform_barriers: bool,
     /// split form opt-in (`UCL_X64_PURE_LANE_W32=1`): provably pure-per-lane compute shader
     /// executing each hardware wave32 independently (`Partner::Missing`, 0 TGSM/barriers/atomics,
     /// `lane = tid & 63`, `lane31 = wave_lane_index()`, `upper = false`, `half = 0`).

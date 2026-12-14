@@ -265,6 +265,7 @@ impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         for item in iter {

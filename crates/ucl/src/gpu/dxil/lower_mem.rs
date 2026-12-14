@@ -599,7 +599,13 @@ impl Lw {
             if let (Some((hi, (valid1, slot1))), Value::Inst(test), Value::Inst(slot)) = (carry_case, inside, i) {
                 self.s.m.flat_reads.push(super::module::FlatRead { hi, test, slot, valid1, slot1 });
             }
-            let nonuniform = !(self.uniform_mem_handles && (self.cur_win_uniform || self.s.m.const_u64(safe).is_some()));
+            // `safe = sel(ok, w, 0)` makes the heap index divergent across the wave whenever
+            // `guard` is present (not constant 1), even when `cur_win_uniform && self.sgprs_uniform()`.
+            let nonuniform = !(self.uniform_mem_handles
+                && ((self.cur_win_uniform
+                    && self.sgprs_uniform()
+                    && guard.map_or(true, |g| self.s.m.const_u64(g) == Some(1)))
+                    || self.s.m.const_u64(safe).is_some()));
             // Pass `Some(ok)` so speculative flat loads clamp their byte offset to 0 on `!ok`
             // lanes instead of issuing unclamped/OOB reads into `mem[0]`.
             let flat_ok = (self.s.m.const_u64(ok) != Some(1)).then_some(ok);
@@ -4252,6 +4258,127 @@ mod norm_decode_tests {
                 );
                 assert_eq!(unif_off, 0, "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must emit 0 uniform handles:\n{dis_off}");
                 assert!(nonunif_off >= 2, "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must keep nonuniform handles:\n{dis_off}");
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_sgpr_window_flat_load_does_not_mark_nonuniform_false() {
+        use super::super::kernel::{self, KernelOptions};
+        use super::super::validate;
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::recomp::{self, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let cs = CsInterface {
+            threads: [64, 1, 1],
+            user_sgprs: 8,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+        };
+        let opts_flat = KernelOptions {
+            wave64: false,
+            split: false,
+            mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT,
+            sampler_base: 0,
+        };
+        let count_handles = |dis: &str| -> (usize, usize) {
+            let unif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 false)"))
+                .count();
+            let nonunif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 true)"))
+                .count();
+            (unif, nonunif)
+        };
+
+        // Guarded (`EXEC` partially masked via `S_AND_SAVEEXEC_B32`) `MUBUF` + `FLAT` loads
+        // with SGPR-uniform `window_hi` (`s[0..3]` / `s[4..5]` from `io`):
+        // `safe = sel(ok, w, 0)` is lane-divergent, so it must NOT emit bare `nonuniform=false`.
+        // Sink both loaded values via a VGPR-addressed `GLOBAL_STORE_DWORD` (`v[6..7]` from `v0`)
+        // so DCE keeps both loads without introducing an SGPR-uniform store handle.
+        let mut guarded_code = Vec::new();
+        for (name, enc, fields) in [
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 6)][..]),
+            ("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)][..]),
+            ("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 106)][..]),
+            ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 0), ("SOFFSET", 128), ("IDXEN", 1)][..]),
+            ("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 4), ("ADDR", 3), ("SADDR", 4)][..]),
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 8)][..]),
+            ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 256 + 4), ("VSRC1", 2)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 256)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 256)][..]),
+            ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 2), ("SADDR", 0x7D)][..]),
+            ("S_ENDPGM", "ENC_SOPP", &[][..]),
+        ] {
+            guarded_code.extend(encode(name, enc, fields, None).unwrap());
+        }
+
+        // Unguarded (`EXEC` = all-ones / const-1) `MUBUF` + `FLAT` loads with the same SGPR-uniform
+        // `window_hi` must still emit `nonuniform=false` directly.
+        let mut unguarded_code = Vec::new();
+        for (name, enc, fields) in [
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 6)][..]),
+            ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 0), ("SOFFSET", 128), ("IDXEN", 1)][..]),
+            ("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 4), ("ADDR", 3), ("SADDR", 4)][..]),
+            ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 256 + 4), ("VSRC1", 2)][..]),
+            ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 3), ("DATA", 2), ("SADDR", 4)][..]),
+            ("S_ENDPGM", "ENC_SOPP", &[][..]),
+        ] {
+            unguarded_code.extend(encode(name, enc, fields, None).unwrap());
+        }
+
+        let _uh = recomp::emit::set_uniform_mem_handles_for_test(true);
+        {
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(false);
+            let k_guarded = kernel::translate_compute(&guarded_code, opts_flat, &cs).expect("guarded translate (wh=0)");
+            validate::validate(&k_guarded.dxil).expect("guarded validate (wh=0)");
+            let k_unguarded = kernel::translate_compute(&unguarded_code, opts_flat, &cs).expect("unguarded translate (wh=0)");
+            validate::validate(&k_unguarded.dxil).expect("unguarded validate (wh=0)");
+            if recomp::dxc::location().is_ok() {
+                let dis_g = validate::disassemble(&k_guarded.dxil).expect("guarded disasm (wh=0)");
+                let (unif_g, nonunif_g) = count_handles(&dis_g);
+                assert_eq!(
+                    unif_g, 0,
+                    "guarded MUBUF/FLAT loads with SGPR-uniform window_hi must NOT emit nonuniform=false:\n{dis_g}"
+                );
+                assert!(
+                    nonunif_g >= 2,
+                    "guarded MUBUF/FLAT loads must emit nonuniform=true:\n{dis_g}"
+                );
+
+                let dis_u = validate::disassemble(&k_unguarded.dxil).expect("unguarded disasm (wh=0)");
+                let (unif_u, nonunif_u) = count_handles(&dis_u);
+                assert!(
+                    unif_u >= 2 && nonunif_u == 0,
+                    "unguarded MUBUF/FLAT loads with SGPR-uniform window_hi must emit nonuniform=false:\n{dis_u}"
+                );
+            }
+        }
+        {
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(true);
+            let k_guarded = kernel::translate_compute(&guarded_code, opts_flat, &cs).expect("guarded translate (wh=1)");
+            validate::validate(&k_guarded.dxil).expect("guarded validate (wh=1)");
+            let k_unguarded = kernel::translate_compute(&unguarded_code, opts_flat, &cs).expect("unguarded translate (wh=1)");
+            validate::validate(&k_unguarded.dxil).expect("unguarded validate (wh=1)");
+            if recomp::dxc::location().is_ok() {
+                let dis_g = validate::disassemble(&k_guarded.dxil).expect("guarded disasm (wh=1)");
+                let (_, nonunif_g) = count_handles(&dis_g);
+                assert!(
+                    dis_g.contains("@dx.op.waveActiveAllEqual.") && nonunif_g >= 2,
+                    "guarded MUBUF/FLAT loads with wave_uniform_handles=1 must wave-hoist with nonuniform=true fallback:\n{dis_g}"
+                );
+
+                let dis_u = validate::disassemble(&k_unguarded.dxil).expect("unguarded disasm (wh=1)");
+                let (unif_u, nonunif_u) = count_handles(&dis_u);
+                assert!(
+                    unif_u >= 2 && nonunif_u == 0 && !dis_u.contains("@dx.op.waveActiveAllEqual."),
+                    "unguarded MUBUF/FLAT loads must emit nonuniform=false directly without waveActiveAllEqual:\n{dis_u}"
+                );
             }
         }
     }

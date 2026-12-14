@@ -218,9 +218,11 @@ fn rerouted_disk_entries_follow_the_direct_translator() {
     assert_eq!(go(enormous_blob, 7, 1, true, &mut calls), 1);
     assert_eq!(go(enormous_blob, 7, 9, true, &mut calls), 1, "rerouted hit");
     assert_eq!(calls, 1);
-    let rerouted_file = translated::file(&dir, rerouted_identity(ident, 7), enormous_blob, Stage::Compute, 0, 1, true);
+    let eff_ident = translated::effective_identity(ident, enormous_blob, Stage::Compute);
+    let eff_direct = translated::effective_identity_for(7, enormous_blob, Stage::Compute, true);
+    let rerouted_file = translated::file(&dir, rerouted_identity(eff_ident, eff_direct), enormous_blob, Stage::Compute, 0, 1, true);
     assert!(rerouted_file.exists(), "kept under the rerouted identity");
-    assert!(!translated::file(&dir, ident, enormous_blob, Stage::Compute, 0, 1, true).exists(), "not under the HLSL one");
+    assert!(!translated::file(&dir, eff_ident, enormous_blob, Stage::Compute, 0, 1, true).exists(), "not under the HLSL one");
     assert_eq!(go(plain_blob, 7, 2, false, &mut calls), 2);
     assert_eq!(calls, 2);
     // a new direct translator: the rerouted program is translated again, the HLSL one is not
@@ -1603,9 +1605,17 @@ fn wave_uniform_handles_and_uniform_barrier_sync_salt_relevant_identities() {
         0
     );
 
-    // Uniform barrier sync salts direct Compute and sets ComputePolicyKey only when S_BARRIER is
-    // present and enabled.
+    // Uniform barrier sync defaults OFF (opt-in) and salts direct Compute + sets ComputePolicyKey
+    // only when S_BARRIER is present and enabled.
     let _uni = emit::set_uniform_mem_handles_for_test(false);
+    if std::env::var_os("UCL_X64_UNIFORM_BARRIER_SYNC").is_none() {
+        assert!(!emit::x64_uniform_barrier_sync_wanted());
+        assert!(!compute_policy_key_for_shader(&bar_blob).x64_uniform_barrier_sync);
+        assert_eq!(
+            translated::effective_identity_for(base_id, &bar_blob, Stage::Compute, true),
+            base_id
+        );
+    }
     let (id_bar_on, pk_bar_on) = {
         let _ubs = emit::set_x64_uniform_barrier_sync_for_test(true);
         (

@@ -541,6 +541,12 @@ pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface,
     translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0)
 }
 
+/// `translate_compute` in the compact form (`compact = true`) or the plain one.
+#[cfg(test)]
+pub(super) fn translate_compute_as(code: &[u8], o: KernelOptions, cs: &CsInterface, compact: bool) -> Result<Kernel, String> {
+    translate_entry(code, o, Entry::Compute(cs.clone()), Some(compact), None)
+}
+
 fn translate_entry(
     code: &[u8],
     o: KernelOptions,
@@ -759,37 +765,20 @@ fn translate_on_this_thread(
         && (compute || is_mesh)
         && crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted()
         && super::lanes::has_global_store_and_load(&cfg.insts);
-    let uniform_barriers = match &entry {
-        Entry::Compute(cs)
-            if split && crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() =>
-        {
-            let total_threads: u32 = cs.threads.iter().product();
-            let empty_wl = Default::default();
-            let spin = super::lanes::SpinExchangeCtx {
-                uses_spin: !pure_lane_split && total_threads >= 33,
-                track_global_order,
-                whole_live: whole_live.as_ref().unwrap_or(&empty_wl),
-                batch_end: &masks.batch_end,
-            };
-            super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
-        }
-        _ => false,
-    };
-    let mut lw = Lw::new_with_slot(
+    let (mut lw, uses_lds_storage, storage_slot, has_s_barrier, mesh_spin) = Lw::build_with_slot(
         &cfg.insts,
         &leaders,
         o,
         &entry,
         masks.words,
         pure_lane_split,
-        uniform_barriers,
-        whole_live,
+        whole_live.clone(),
     );
     if compute && crate::gpu::recomp::needs_coherent_mem(&cfg.insts) {
         crate::gpu::recomp::log_coherent_mem_trigger("direct", code, &cfg.insts, lw.per_access_coherent);
     }
     lw.mask_batch_end = masks.batch_end;
-    lw.waterfall_seeds = waterfall_seeds;
+    lw.waterfall_seeds = waterfall_seeds.clone();
     if super::lower_valu::exact_rcp_enabled() {
         lw.exact_rcp_pcs = super::lower_valu::find_exact_rcp_pcs(&cfg);
     }
@@ -799,6 +788,37 @@ fn translate_on_this_thread(
     if kernel || cfg.insts.iter().any(|d| d.inst.name == "S_GETPC_B64") {
         lw.rodata = rodata;
     }
+    // Plan compaction BEFORE choosing `uniform_barriers` / `safe_bar` storage: the compact
+    // interpreter turns the CFG into a `switch(class)` loop with `VAR_BUDGET` early exits,
+    // which cannot use bare `GROUP_SYNC` and must always use `safe_barrier_sync`.
+    let plan = match compact {
+        _ if !compute && !kernel => None,
+        Some(false) => None,
+        Some(true) => super::compact::plan(&cfg, &lw),
+        None => super::compact::automatic_plan(&cfg, &lw, compute && split),
+    };
+    if let Some(p) = &plan {
+        crate::xlog_info!("[SHADER] direct DXIL compact form: {} blocks of {} kinds", p.order.len(), p.rep.len());
+    }
+    let uniform_barriers = match &entry {
+        Entry::Compute(cs)
+            if split
+                && plan.is_none()
+                && crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() =>
+        {
+            let total_threads: u32 = cs.threads.iter().product();
+            let spin = super::lanes::SpinExchangeCtx {
+                uses_spin: !pure_lane_split && total_threads >= 33,
+                track_global_order,
+                whole_live: &lw.whole_live,
+                batch_end: &lw.mask_batch_end,
+            };
+            super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
+        }
+        _ => false,
+    };
+    lw.uniform_barriers = uniform_barriers;
+    lw.finalize_storage(uses_lds_storage, storage_slot, has_s_barrier, mesh_spin, uniform_barriers);
     let uses_lds = lw.lds.is_some();
     let res = lw.res;
     let io = lw.init.io.expect("the I/O buffer");
@@ -888,15 +908,6 @@ fn translate_on_this_thread(
         }
     }
 
-    let plan = match compact {
-        _ if !compute && !kernel => None,
-        Some(false) => None,
-        Some(true) => super::compact::plan(&cfg, &lw),
-        None => super::compact::automatic_plan(&cfg, &lw, compute && split),
-    };
-    if let Some(p) = &plan {
-        crate::xlog_info!("[SHADER] direct DXIL compact form: {} blocks of {} kinds", p.order.len(), p.rep.len());
-    }
     let n = cfg.blocks.len();
     let mut heads: Vec<Option<Block>> = vec![None; n];
     let entry = *cfg.rpo.first().ok_or("empty program")?;
@@ -962,7 +973,7 @@ fn translate_on_this_thread(
     } else {
         None
     };
-    lw.xdead_exit = (compute || is_mesh).then_some(exit);
+    lw.xdead_exit = ((compute || is_mesh) && !uniform_barriers).then_some(exit);
     // scalar loads the program repeats keep their first values (all single-entry stages;
     // two-phase split Geometry enters GS blocks via `switch` outside the CFG)
     let reloads = if follow_loads { super::reload::analyze_with_seeds(&cfg, &lw.waterfall_seeds) } else { Default::default() };
@@ -1065,9 +1076,18 @@ fn translate_on_this_thread(
     lw.s.m.set_block(exit);
     lw.seal(exit);
     // the epilogue uses values of the program's blocks, which were created after `exit`: it goes
-    // into a block of its own after them (only a phi may refer to a later block's value)
-    let tail = lw.block(Some(1));
-    lw.br(tail);
+    // into a block of its own after them (only a phi may refer to a later block's value).
+    // In compact mode, `tail` has no SSA predecessors so epilogue reads load directly from
+    // `Init::slots` via `exit` without emitting a phi in `exit` before `Init::load`.
+    let tail = if plan.is_some() {
+        let t = lw.block(Some(0));
+        lw.s.m.br(t);
+        t
+    } else {
+        let t = lw.block(Some(1));
+        lw.br(t);
+        t
+    };
     lw.s.m.set_block(tail);
     lw.safe_barrier_exit();
     if let (Some(res), true) = (res, kernel) {
@@ -1130,20 +1150,37 @@ impl Lw {
     /// [`Lw::finish`]. #1426's block walk (`translate_on_this_thread`) and the recompiler's
     /// per-lane lowering (`recomp::lower_dxil`) both build their `Lw` here.
     pub fn new(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry) -> Lw {
-        Self::new_with_slot(insts, leaders, o, entry, 1, false, false, None)
+        let (mut lw, uses_lds, storage_slot, has_s_barrier, mesh_spin) =
+            Self::build_with_slot(insts, leaders, o, entry, 1, false, None);
+        lw.finalize_storage(uses_lds, storage_slot, has_s_barrier, mesh_spin, false);
+        lw
+    }
+
+    fn finalize_storage(
+        &mut self,
+        uses_lds: bool,
+        storage_slot: u32,
+        has_s_barrier: bool,
+        mesh_spin: bool,
+        uniform_barriers: bool,
+    ) {
+        let safe_bar = self.barrier_waves.is_some_and(|w| w > 1)
+            && has_s_barrier
+            && !uniform_barriers
+            && (crate::gpu::recomp::emit::safe_barrier_wanted() || mesh_spin);
+        self.setup_storage(uses_lds, storage_slot, safe_bar);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_with_slot(
+    fn build_with_slot(
         insts: &[Decoded],
         leaders: &BTreeSet<u64>,
         o: KernelOptions,
         entry: &Entry,
         batch_words: u32,
         pure_lane_split: bool,
-        uniform_barriers: bool,
         precomputed_whole_live: Option<BTreeMap<u64, u128>>,
-    ) -> Lw {
+    ) -> (Lw, bool, u32, bool, bool) {
         let split = o.wave64 && o.split;
         let kernel = matches!(entry, Entry::Kernel);
         let cs = match entry {
@@ -1254,6 +1291,7 @@ impl Lw {
             barrier_waves: None,
             safe_bar: None,
             group_uav_fence: 0,
+            uniform_barriers: false,
             xdead_exit: None,
             waves: 1,
             cw: z,
@@ -1373,12 +1411,7 @@ impl Lw {
             lw.group_uav_fence = super::ops::barrier::UAV_FENCE_THREAD_GROUP;
         }
         let mesh_spin = matches!(entry, Entry::Mesh(_)) && lw.partner == Partner::Spin;
-        let safe_bar = lw.barrier_waves.is_some_and(|w| w > 1)
-            && has_s_barrier
-            && !uniform_barriers
-            && (crate::gpu::recomp::emit::safe_barrier_wanted() || mesh_spin);
-        lw.setup_storage(uses_lds, if split { slot } else { 1 }, safe_bar);
-        lw
+        (lw, uses_lds, if split { slot } else { 1 }, has_s_barrier, mesh_spin)
     }
 
     /// The finished container and the static samplers the program bound, once every block
