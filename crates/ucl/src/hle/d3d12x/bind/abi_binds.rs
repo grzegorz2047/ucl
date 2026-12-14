@@ -410,6 +410,7 @@ fn fill_direct_mesh_ms_io(
     args_gfx: &[u8],
     ms_table_at: usize,
     heaps: [u32; 2],
+    dims: Option<[u32; 3]>,
 ) {
     let dst = &mut io[crate::gpu::recomp::IO_DIRECT_MS_USER_BASE
         ..crate::gpu::recomp::IO_DIRECT_MS_USER_BASE + crate::gpu::recomp::IO_DIRECT_MS_USER_WORDS];
@@ -419,6 +420,10 @@ fn fill_direct_mesh_ms_io(
             dst[8] = ms_table_at as u32;
             dst[9] = (ms_table_at >> 32) as u32;
         }
+    }
+    if let Some([x, y, _]) = dims {
+        io[crate::gpu::recomp::IO_DIRECT_MS_DIM_X] = x;
+        io[crate::gpu::recomp::IO_DIRECT_MS_DIM_XY] = x.saturating_mul(y);
     }
 }
 
@@ -537,9 +542,10 @@ unsafe fn prepare_abi_bind_mode_locked(
         let io = &mut *(io_at as *mut [u32; crate::gpu::recomp::KERNEL_SGPRS]);
         io.fill(0);
         if gfx {
-            fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit);
+            let io_groups = if mode == AbiBindMode::DirectMesh { None } else { groups };
+            fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, io_groups, group_limit);
             if let Some(ms_at) = ms_table_at {
-                fill_direct_mesh_ms_io(io, s.layout_gfx.as_deref(), &s.args_gfx, ms_at, s.heaps);
+                fill_direct_mesh_ms_io(io, s.layout_gfx.as_deref(), &s.args_gfx, ms_at, s.heaps, groups);
             }
         } else {
             fill_abi_io_into(io, s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit);
@@ -548,12 +554,13 @@ unsafe fn prepare_abi_bind_mode_locked(
     #[cfg(not(target_endian = "little"))]
     {
         let mut io = if gfx {
-            prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
+            let io_groups = if mode == AbiBindMode::DirectMesh { None } else { groups };
+            prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, io_groups, group_limit)
         } else {
             prepared_abi_io(s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
         };
         if let Some(ms_at) = ms_table_at {
-            fill_direct_mesh_ms_io(&mut io, s.layout_gfx.as_deref(), &s.args_gfx, ms_at, s.heaps);
+            fill_direct_mesh_ms_io(&mut io, s.layout_gfx.as_deref(), &s.args_gfx, ms_at, s.heaps, groups);
         }
         write_abi_io(&io, io_at as *mut u8);
     }
@@ -675,18 +682,20 @@ pub(super) unsafe fn bind_abi_graphics_borrowed(
     original: usize,
     pso: usize,
 ) -> Result<(), String> {
-    bind_abi_graphics_mode_borrowed(this, list, original, pso, AbiBindMode::Graphics)
+    bind_abi_graphics_mode_borrowed(this, list, original, pso, AbiBindMode::Graphics, None)
 }
 
 /// Bind a direct 1-pass `ms_6_6` + `ps_6_6` pipeline on UCL's ABI, populating PS user data in
-/// `io[0..34]` and MS user data in `io[40..74]`.
+/// `io[0..34]`, MS user data in `io[40..74]`, and optional 3D dispatch strides (`dims`) in
+/// `io[IO_DIRECT_MS_DIM_X..=IO_DIRECT_MS_DIM_XY]`.
 pub(super) unsafe fn bind_abi_direct_mesh_borrowed(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,
     original: usize,
     pso: usize,
+    dims: Option<[u32; 3]>,
 ) -> Result<(), String> {
-    bind_abi_graphics_mode_borrowed(this, list, original, pso, AbiBindMode::DirectMesh)
+    bind_abi_graphics_mode_borrowed(this, list, original, pso, AbiBindMode::DirectMesh, dims)
 }
 
 unsafe fn bind_abi_graphics_mode_borrowed(
@@ -695,6 +704,7 @@ unsafe fn bind_abi_graphics_mode_borrowed(
     original: usize,
     pso: usize,
     mode: AbiBindMode,
+    groups: Option<[u32; 3]>,
 ) -> Result<(), String> {
     #[cfg(test)]
     {
@@ -741,7 +751,7 @@ unsafe fn bind_abi_graphics_mode_borrowed(
     let mut wanted_views = SmallU64::<16>::new();
     let prep = match with(this, |s| {
         prepare_abi_bind_mode_locked(
-            s, u, mode, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None, 0, pso,
+            s, u, mode, None, rs_raw, win_vas, [0; 3], groups, 0, span, vw_gen, check_va, any_superseded, None, 0, pso,
             &mut wanted_views,
         )
     }) {
@@ -750,7 +760,7 @@ unsafe fn bind_abi_graphics_mode_borrowed(
             let shared = super::super::list_x::ensure_view_heap(this);
             match with(this, |s| {
                 prepare_abi_bind_mode_locked(
-                    s, u, mode, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded,
+                    s, u, mode, None, rs_raw, win_vas, [0; 3], groups, 0, span, vw_gen, check_va, any_superseded,
                     Some(shared), 0, pso, &mut wanted_views,
                 )
             }) {
@@ -1305,7 +1315,10 @@ mod abi_io_tests {
 
     #[test]
     fn direct_mesh_abi_populates_dual_ps_and_ms_io_banks_and_reuses_tables() {
-        use crate::gpu::recomp::{IO_DIRECT_MS_USER_BASE, IO_DIRECT_MS_USER_WORDS, IO_UMA_BASE_HI};
+        use crate::gpu::recomp::{
+            IO_DIRECT_MS_DIM_X, IO_DIRECT_MS_DIM_XY, IO_DIRECT_MS_USER_BASE, IO_DIRECT_MS_USER_WORDS,
+            IO_LOOP_BUDGET, IO_UMA_BASE_HI,
+        };
 
         let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
         let layout = Arc::new(Layout {
@@ -1379,8 +1392,10 @@ mod abi_io_tests {
         );
         assert_eq!(&ms_io[22..24], &[0x1234_0000, 0x5678_0000]);
         assert_eq!(io[IO_UMA_BASE_HI], (u.base() >> 32) as u32);
+        assert_eq!((io[IO_DIRECT_MS_DIM_X], io[IO_DIRECT_MS_DIM_XY]), (0, 0));
 
-        // Second bind with unchanged args must reuse both cached spill tables while allocating fresh io.
+        // Second bind with unchanged args must reuse both cached spill tables while allocating fresh io,
+        // and explicit 3D strides must populate IO_DIRECT_MS_DIM_X/XY without altering IO_LOOP_BUDGET.
         let prep2 = unsafe {
             prepare_abi_bind_mode_locked(
                 &mut s,
@@ -1390,7 +1405,7 @@ mod abi_io_tests {
                 0x200,
                 [0x1000; 4],
                 [0; 3],
-                None,
+                Some([1000, 100, 2]),
                 0,
                 (0, 0),
                 (0, 0),
@@ -1404,6 +1419,9 @@ mod abi_io_tests {
         }
         .unwrap()
         .unwrap();
+        let io2 = unsafe { std::slice::from_raw_parts(prep2.io_at as *const u32, KERNEL_SGPRS) };
+        assert_eq!((io2[IO_DIRECT_MS_DIM_X], io2[IO_DIRECT_MS_DIM_XY]), (1000, 100_000));
+        assert_eq!(io2[IO_LOOP_BUDGET], 0);
         assert_eq!(s.cached_table_gfx.unwrap().table_at, tbl_gfx.table_at);
         assert_eq!(s.cached_table_ms.unwrap().table_at, tbl_ms.table_at);
         assert_ne!(prep2.io_at, prep1.io_at);

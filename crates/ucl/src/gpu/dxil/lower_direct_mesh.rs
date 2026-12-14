@@ -288,6 +288,34 @@ fn is_wave64_scalar_mask_op(name: &str) -> bool {
     )
 }
 
+/// True if `d` writes `EXEC_LO` (`sreg(126)`) or `EXEC_HI` (`sreg(127)`), including scalar ALU /
+/// SMEM destinations in `126..=127`, `V_CMPX_*`, and SDWA `SD=1` overrides targeting `EXEC`.
+fn writes_exec(d: &Decoded) -> bool {
+    if d.inst.name.starts_with("V_CMPX") {
+        return true;
+    }
+    if rdna2::sgpr_uses(d).1.iter().any(|&r| matches!(r, 126 | 127)) {
+        return true;
+    }
+    if d.ienc
+        .operands
+        .iter()
+        .any(|o| o.output && matches!(o.ty, "OPR_EXEC" | "OPR_SDST_EXEC"))
+    {
+        return true;
+    }
+    if d.variant == Variant::Sdwa {
+        if let Some(ext) = super::lower::ext_encoding(d) {
+            if rdna2::field_value(ext, &d.words, "SD") == Some(1)
+                && matches!(rdna2::field_value(ext, &d.words, "SDST"), Some(126 | 127))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Fail-closed gate determining whether a console NGG mesh shader linked with `ps_inputs`
 /// can execute as a direct 1-pass `ms_6_6` pipeline on an adapter with `caps`.
 pub fn assess_direct_mesh_eligibility(
@@ -327,6 +355,7 @@ pub fn assess_direct_mesh_eligibility(
         return Err(DirectMeshRejectReason::SendmsgOrExport);
     }
     let mut has_wave64_scalar_mask = false;
+    let mut has_writes_exec = false;
     let mut has_half_shuffle = false;
     let mut has_dpp = false;
     let mut has_vopc_or_wave = false;
@@ -356,6 +385,10 @@ pub fn assess_direct_mesh_eligibility(
             has_wave64_scalar_mask = true;
             has_vopc_or_wave = true;
         }
+        if writes_exec(d) {
+            has_writes_exec = true;
+            has_vopc_or_wave = true;
+        }
         if name.starts_with("V_CMP") || name.contains("_CO_") {
             has_vopc_or_wave = true;
         }
@@ -370,7 +403,8 @@ pub fn assess_direct_mesh_eligibility(
             && (cross_half_hazard
                 || !report.whole_mask_branches.is_empty()
                 || !report.mask_scc_branches.is_empty()
-                || (ms.threads > 32 && (!report.mbcnt_lo.is_empty() || has_wave64_scalar_mask)))
+                || (ms.threads > 32
+                    && (!report.mbcnt_lo.is_empty() || has_wave64_scalar_mask || has_writes_exec)))
         {
             return Err(DirectMeshRejectReason::Wave64Hazard);
         }
@@ -479,7 +513,19 @@ pub fn direct_mesh_init(
     sgpr.insert(126, lo);
     sgpr.insert(127, hi);
 
-    let gid = lw.s.group_id(0);
+    // Linearize 3D SV_GroupID when optional grid strides (`IO_DIRECT_MS_DIM_X/XY`) are
+    // supplied (`0` on flattened `(groups, 1, 1)` dispatches so `gid = gx`).
+    let gx = lw.s.group_id(0);
+    let gy = lw.s.group_id(1);
+    let gz = lw.s.group_id(2);
+    let ox = lw.init.io_offset_in_entry(&mut lw.s, (crate::gpu::recomp::IO_DIRECT_MS_DIM_X * 4) as u32);
+    let oxy = lw.init.io_offset_in_entry(&mut lw.s, (crate::gpu::recomp::IO_DIRECT_MS_DIM_XY * 4) as u32);
+    let dim_x = lw.s.raw_load(io_buf, ox, 1)[0];
+    let dim_xy = lw.s.raw_load(io_buf, oxy, 1)[0];
+    let gy_off = lw.mul(gy, dim_x);
+    let gz_off = lw.mul(gz, dim_xy);
+    let g01 = lw.add(gx, gy_off);
+    let gid = lw.add(g01, gz_off);
     let kt = lw.c(ms.threads);
     let g = lw.mul(gid, kt);
     let v5 = lw.add(g, slot);
@@ -989,13 +1035,24 @@ mod tests {
             Err(DirectMeshRejectReason::WaveSizeAmbiguous)
         );
 
-        // Cross-half hazards fail closed with Wave64Hazard on guest wave64.
+        // Cross-half hazards fail closed with Wave64Hazard on guest wave64 (`threads = 64`),
+        // including SAVEEXEC/WREXEC, lane shuffles, and direct EXEC (`126`/`127`) writes.
         for bad_op in [
             ("V_MBCNT_HI_U32_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 193), ("SRC1", 256)][..]),
             ("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 106)]),
             ("S_ANDN2_WREXEC_B64", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 8)]),
             ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)]),
             ("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 8), ("ADDR", 0), ("DATA0", 1)]),
+            ("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 129)]),
+            ("S_CMOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 129)]),
+            ("S_CSELECT_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 129), ("SSRC1", 128)]),
+            ("S_AND_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 106)]),
+            ("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 106)]),
+            ("S_NOT_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]),
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 129)]),
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 128)]),
+            ("S_MOVK_I32", "ENC_SOPK", &[("SDST", 126), ("SIMM16", 1)]),
+            ("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 5)]),
         ] {
             let mut bad = ok_code[..ok_code.len() - 4].to_vec();
             bad.extend(encode(bad_op.0, bad_op.1, bad_op.2, None).unwrap());
@@ -1087,6 +1144,10 @@ mod tests {
                 assert!(ir.contains("ucl_bar"), "multi-wave S_BARRIER must emit safe_bar:\n{ir}");
                 let s16_off = format!("i32 {}", (IO_DIRECT_MS_USER_BASE + 16) * 4);
                 assert!(ir.contains(&s16_off), "MS SGPR 16 must read io[40+16]:\n{ir}");
+                let dim_x_off = format!("i32 {}", crate::gpu::recomp::IO_DIRECT_MS_DIM_X * 4);
+                let dim_xy_off = format!("i32 {}", crate::gpu::recomp::IO_DIRECT_MS_DIM_XY * 4);
+                assert!(ir.contains(&dim_x_off) && ir.contains(&dim_xy_off), "must read 3D grid strides:\n{ir}");
+                assert!(ir.contains("dx.op.groupId.i32(i32 94, i32 0)") && ir.contains("dx.op.groupId.i32(i32 94, i32 1)") && ir.contains("dx.op.groupId.i32(i32 94, i32 2)"), "must linearize 3D groupId:\n{ir}");
             }
         }
     }

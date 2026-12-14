@@ -54,8 +54,22 @@ fn dispatch_x_with_thread_dimensions_past_the_d3d12_limit_is_folded_in_groups() 
 /// and from the GS, UMA base, loop budget and group limit slots.
 #[test]
 fn dispatch_thread_limit_slots_collide_with_no_other_io_slot() {
-    use crate::gpu::recomp::{IO_GROUP_LIMIT, IO_GS_PRIMS, IO_GS_VERTICES, IO_LOOP_BUDGET, IO_MESH_GROUP_BASE, IO_THREAD_LIMIT, IO_UMA_BASE_HI, IO_USER_ZERO, KERNEL_SCC_SLOT, KERNEL_SGPRS};
-    let mut all = vec![IO_GS_PRIMS, IO_GS_VERTICES, IO_UMA_BASE_HI, IO_LOOP_BUDGET, IO_GROUP_LIMIT, IO_MESH_GROUP_BASE, IO_USER_ZERO];
+    use crate::gpu::recomp::{
+        IO_DIRECT_MS_DIM_X, IO_DIRECT_MS_DIM_XY, IO_GROUP_LIMIT, IO_GS_PRIMS, IO_GS_VERTICES,
+        IO_LOOP_BUDGET, IO_MESH_GROUP_BASE, IO_THREAD_LIMIT, IO_UMA_BASE_HI, IO_USER_ZERO,
+        KERNEL_SCC_SLOT, KERNEL_SGPRS,
+    };
+    let mut all = vec![
+        IO_GS_PRIMS,
+        IO_GS_VERTICES,
+        IO_UMA_BASE_HI,
+        IO_LOOP_BUDGET,
+        IO_GROUP_LIMIT,
+        IO_MESH_GROUP_BASE,
+        IO_USER_ZERO,
+        IO_DIRECT_MS_DIM_X,
+        IO_DIRECT_MS_DIM_XY,
+    ];
     all.extend(IO_THREAD_LIMIT);
     let mut unique = all.clone();
     unique.sort_unstable();

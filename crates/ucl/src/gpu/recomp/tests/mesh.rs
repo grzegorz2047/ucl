@@ -1205,6 +1205,11 @@ fn gpu_direct_mesh_matches_two_pass_pixels_and_isolates_ms_ps_io() {
         let px_direct = runner::direct_mesh_draw_split_sgprs(&dm.dxil, &ps_hlsl, 2, &ms_sg, &ps_sg, &mem, 32, [-1.0; 4]).unwrap();
         assert_eq!(px_direct, px_two_pass, "direct mesh (guest_w64={guest_wave64}) must match two-pass pixels");
 
+        for grid in [[1, 2, 1], [1, 1, 2]] {
+            let px_3d = runner::direct_mesh_draw_grid(&dm.dxil, &ps_hlsl, grid, true, &ms_sg, &ps_sg, &mem, 32, [-1.0; 4]).unwrap();
+            assert_eq!(px_3d, px_two_pass, "direct mesh 3D grid {grid:?} (guest_w64={guest_wave64}) must not alias v5 across Y/Z");
+        }
+
         let px_dual_io = runner::direct_mesh_draw_split_sgprs(&dm.dxil, &direct_ps.dxil, 2, &ms_sg, &ps_sg, &mem, 32, [-1.0; 4]).unwrap();
         assert_eq!(px_dual_io[29 * 32 + 3], [0.25, 0.75, 0.0, 1.0], "left triangle must receive PS s4..s5");
         assert_eq!(px_dual_io[29 * 32 + 19], [0.25, 0.75, 0.0, 1.0], "right triangle must receive MS V# and PS s4..s5");

@@ -138,6 +138,17 @@ fn direct_mesh_pso_selects_direct_pipeline_and_skips_direct_draw_or_unmatched_in
     assert!(after[DRAWS_SKIPPED] > before[DRAWS_SKIPPED]);
     assert_eq!(fake.execute_indirect_calls.load(Ordering::Relaxed), 0);
 
+    // Even with a plain DispatchMesh command signature, non-UMA args fail closed rather than
+    // dispatching unflattened 3D Indirect DispatchMesh arguments under DirectMesh.
+    let dm_sig = 0x7250_D0F1usize;
+    note_dispatch_mesh_signature(dm_sig, 0x7250_D0F2, 16, 4);
+    let before = counts_snapshot();
+    unsafe { execute_indirect(list_ptr, dm_sig, 1, 0x1000, 0, 0, 0); }
+    let after = counts_snapshot();
+    assert!(after[DRAWS_SKIPPED] > before[DRAWS_SKIPPED]);
+    assert_eq!(fake.execute_indirect_calls.load(Ordering::Relaxed), 0);
+    forget_dispatch_mesh_signature(dm_sig);
+
     forget(list_ptr);
     list_x::clear_segment_state(list_ptr as usize);
     real::forget_pso_for_test(dm_pso);

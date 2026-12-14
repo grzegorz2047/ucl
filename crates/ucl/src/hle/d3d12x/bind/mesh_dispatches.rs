@@ -75,6 +75,26 @@ pub(super) fn note_title_root_skip(why: TitleRootSkip) {
     }
 }
 
+/// Plan the PC `DispatchMesh(dx, dy, dz)` grid and optional 3D linearization strides for a
+/// direct 1-pass `ms_6_6` draw:
+/// - Flattens `(x, y, z)` to `(groups, 1, 1)` when `groups <= 65_535` so `gid.x` matches console
+///   linear group ordering with zero extra `io` stride arithmetic.
+/// - When `groups > 65_535`, preserves `(x, y, z)` (within D3D12 per-axis `65_535` limits) and
+///   supplies `[x, y, z]` so `direct_mesh_init` computes `gx + gy * dim_x + gz * dim_xy`.
+pub(super) fn direct_mesh_dispatch_plan(x: u32, y: u32, z: u32) -> Option<(u32, u32, u32, Option<[u32; 3]>)> {
+    let groups = x.checked_mul(y).and_then(|xy| xy.checked_mul(z))?;
+    if groups == 0 {
+        return Some((0, 0, 0, None));
+    }
+    if y <= 1 && z <= 1 {
+        Some((x, 1, 1, None))
+    } else if groups <= 65_535 {
+        Some((groups, 1, 1, None))
+    } else {
+        Some((x, y, z, Some([x, y, z])))
+    }
+}
+
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDraw);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
@@ -93,16 +113,20 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
         DrawPipeline::TwoPass(tp) => Some(tp),
         DrawPipeline::DirectMesh => {
             flush_two_pass(this, RunEnd::Draw);
-            let groups = x.saturating_mul(y).saturating_mul(z);
-            if groups == 0 {
+            let Some((dx, dy, dz, dims_io)) = direct_mesh_dispatch_plan(x, y, z) else {
+                mesh_work(this, super::super::targets::SKIPPED);
+                count(DRAWS_SKIPPED);
+                return;
+            };
+            if dx == 0 {
                 return;
             }
             let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
             super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [x, y, z], false);
-            let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso);
+            let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso, dims_io);
             if run.is_ok() {
                 mark_rt_ds_dirty(this);
-                pc_dm(this, x, y, z);
+                pc_dm(this, dx, dy, dz);
             }
             super::super::gpu_times::after(this);
             match run {
@@ -266,5 +290,24 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
 pub(super) unsafe fn mesh_work(this: *mut c_void, outcome: usize) {
     if super::super::targets::enabled() {
         super::super::targets::note_draw(this, outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::direct_mesh_dispatch_plan;
+
+    #[test]
+    fn direct_mesh_dispatch_plan_flattens_small_3d_grids_and_preserves_large_axes() {
+        assert_eq!(direct_mesh_dispatch_plan(0, 4, 2), Some((0, 0, 0, None)));
+        assert_eq!(direct_mesh_dispatch_plan(4, 0, 2), Some((0, 0, 0, None)));
+        assert_eq!(direct_mesh_dispatch_plan(12, 1, 1), Some((12, 1, 1, None)));
+        assert_eq!(direct_mesh_dispatch_plan(4, 2, 1), Some((8, 1, 1, None)));
+        assert_eq!(direct_mesh_dispatch_plan(3, 2, 4), Some((24, 1, 1, None)));
+        assert_eq!(
+            direct_mesh_dispatch_plan(1000, 100, 1),
+            Some((1000, 100, 1, Some([1000, 100, 1])))
+        );
+        assert_eq!(direct_mesh_dispatch_plan(u32::MAX, 2, 1), None);
     }
 }

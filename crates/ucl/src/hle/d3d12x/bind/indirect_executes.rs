@@ -167,7 +167,7 @@ unsafe fn execute_indirect_snapshot(
     let tp = match draw_pipeline(pso, bound_unbuilt) {
         DrawPipeline::TwoPass(tp) => Some(tp),
         DrawPipeline::DirectMesh => {
-            if dispatches || signature.root_changes() || dispatch_mesh_sig_of(sig).is_none() {
+            let Some(msig) = dispatch_mesh_sig_of(sig).filter(|_| !dispatches && !signature.root_changes()) else {
                 ei_work(this, dispatches, super::super::targets::SKIPPED);
                 count(DRAWS_SKIPPED);
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -177,17 +177,47 @@ unsafe fn execute_indirect_snapshot(
                     );
                 }
                 return;
-            }
+            };
             flush_two_pass(this, RunEnd::Draw);
             let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
             super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [max, 0, 0], true);
-            let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso);
-            if run.is_ok() {
-                mark_rt_ds_dirty(this);
-                fresh_indirect_arguments(this, || {
-                    pc(this, sig, max, args, args_off, count_buf, count_off);
-                });
-            }
+            let run = (|| -> Result<(), String> {
+                if max == 0 || args == 0 {
+                    return Ok(());
+                }
+                let Some((src, n)) = commands_at else {
+                    return Err(format!("its arguments are not in a console buffer in unified memory (buffer {args:#x} + {args_off_title:#x}, {max} commands of {} B)", msig.byte_stride));
+                };
+                let fits = commands_in(n, msig.byte_stride, max);
+                if fits == 0 || (fits < max && count_buf == 0) {
+                    return Err(format!("its commands do not fit its argument buffer (buffer {args:#x} + {args_off_title:#x}, {n} B left, {max} commands of {} B, count buffer {count_buf:#x})", msig.byte_stride));
+                }
+                if fits < max {
+                    note_clamped_indirect(max, fits, n);
+                }
+                let max = fits;
+                let commands = max as usize * msig.byte_stride as usize;
+                let count = match (count_buf, count_at) {
+                    (0, _) => None,
+                    (_, Some(p)) => Some(p),
+                    _ => return Err("its count is not in a console buffer in unified memory".into()),
+                };
+                let batch = two_pass_batch();
+                // Flatten `(x, y, z)` indirect dispatch grids into `(x * y * z, 1, 1)` on the GPU
+                // so Y/Z planes never alias `v5` (`direct_mesh_init` cannot observe dynamic `SV_NumWorkgroups`).
+                let (scaled, at, _scale) = make_scaled_args_buffer(
+                    this, list, src, count, max, msig.byte_stride, msig.mesh_offset, 1, 65_535, 0, batch, None, 0,
+                )?;
+                let bind = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso, None);
+                if bind.is_ok() {
+                    mark_rt_ds_dirty(this);
+                    pc(this, sig, max, scaled.as_raw() as usize, at + commands as u64, 0, 0);
+                }
+                if !batch {
+                    emit_transition(list, &scaled, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+                }
+                bind
+            })();
             super::super::gpu_times::after(this);
             match run {
                 Ok(()) => {

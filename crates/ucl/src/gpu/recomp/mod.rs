@@ -530,6 +530,10 @@ pub const IO_DIRECT_MS_USER_BASE: usize = 40;
 /// Number of console user-SGPR slots preserved for MS inside `IO_DIRECT_MS_USER_BASE`.
 pub const IO_DIRECT_MS_USER_WORDS: usize = 34;
 const _: () = assert!(IO_DIRECT_MS_USER_BASE + IO_DIRECT_MS_USER_WORDS <= IO_GS_PRIMS);
+/// Optional 3D dispatch strides (`dim_x`, `dim_x * dim_y`) read by `Entry::DirectMesh` when
+/// flattening 3D `DispatchMesh(x, y, z)` (`0` when already flattened to 1D `(groups, 1, 1)`).
+pub const IO_DIRECT_MS_DIM_X: usize = 120;
+pub const IO_DIRECT_MS_DIM_XY: usize = 121;
 
 impl GsInterface {
     /// bytes of one ES vertex in LDS (ESGS item: 16 per ES output register)

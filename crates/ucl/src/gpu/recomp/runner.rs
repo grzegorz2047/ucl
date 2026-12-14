@@ -1626,6 +1626,23 @@ pub fn direct_mesh_draw_split_sgprs(
     size: u32,
     clear: [f32; 4],
 ) -> Result<Vec<[f32; 4]>, String> {
+    direct_mesh_draw_grid(ms, ps, [groups, 1, 1], false, ms_sgprs, ps_sgprs, mem, size, clear)
+}
+
+/// Like [`direct_mesh_draw_split_sgprs`], with 3D `[x, y, z]` dispatch grid dimensions and optional
+/// `IO_DIRECT_MS_DIM_X/XY` population so 3D `DispatchMesh` group linearization can be verified on GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn direct_mesh_draw_grid(
+    ms: &[u8],
+    ps: &[u8],
+    grid: [u32; 3],
+    write_dim_strides: bool,
+    ms_sgprs: &[u32],
+    ps_sgprs: &[u32],
+    mem: &[u32],
+    size: u32,
+    clear: [f32; 4],
+) -> Result<Vec<[f32; 4]>, String> {
     let mut g = GPU.lock().unwrap();
     let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
     if !gpu.mesh {
@@ -1703,6 +1720,10 @@ pub fn direct_mesh_draw_split_sgprs(
         io[..ps_n].copy_from_slice(&ps_sgprs[..ps_n]);
         let ms_n = ms_sgprs.len().min(super::IO_DIRECT_MS_USER_WORDS);
         io[super::IO_DIRECT_MS_USER_BASE..super::IO_DIRECT_MS_USER_BASE + ms_n].copy_from_slice(&ms_sgprs[..ms_n]);
+        if write_dim_strides {
+            io[super::IO_DIRECT_MS_DIM_X] = grid[0];
+            io[super::IO_DIRECT_MS_DIM_XY] = grid[0].saturating_mul(grid[1]);
+        }
         let io_bytes = (io.len() * 4) as u64;
         let mem_len = mem.len().max(64);
         let mem_bytes = (mem_len * 4) as u64;
@@ -1741,7 +1762,7 @@ pub fn direct_mesh_draw_split_sgprs(
         list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: size as f32, Height: size as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
         list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: size as i32, bottom: size as i32 }]);
         let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(e)?;
-        list6.DispatchMesh(groups, 1, 1);
+        list6.DispatchMesh(grid[0], grid[1], grid[2]);
         list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&readback), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
         let src = D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&rt), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };

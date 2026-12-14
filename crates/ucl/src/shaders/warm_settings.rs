@@ -55,8 +55,8 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             settings.push((name, "1".to_string()));
             continue;
         }
-        // `UCL_X64_GLOBAL_WAITCNT_ORDER` defaults to `UCL_X64_LDS_MASK_DEMAND` when unset;
-        // normalize both onto their effective boolean pair so equivalent env combinations
+        // `UCL_X64_GLOBAL_WAITCNT_ORDER` and `UCL_X64_LDS_MASK_DEMAND` both default OFF (opt-in via
+        // `=1`); normalize both onto their effective boolean pair so equivalent env combinations
         // share the same warm-settings key and every distinct effective state partitions cleanly.
         if name == "UCL_X64_LDS_MASK_DEMAND" {
             raw_lds_mask_demand = Some(value);
