@@ -23,6 +23,7 @@ pub(crate) use lanes::has_global_store_and_load;
 pub(crate) use lanes::code_has_s_barrier;
 mod mask_exchange;
 pub mod lower;
+pub mod lower_direct_mesh;
 mod lower_geom;
 mod lower_gfx;
 pub(crate) mod lower_image;

@@ -415,6 +415,11 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 );
                 if (activity_ticks + 1) % 5 == 0 {
                     crate::xlog_info!("{}", crate::hle::d3d12x::real::live_native_pso_stats().line());
+                    if crate::gpu::recomp::direct_mesh_wanted() {
+                        if let Some(dm_line) = crate::gpu::dxil::coverage::direct_mesh_summary_line() {
+                            crate::xlog_info!("{dm_line}");
+                        }
+                    }
                 }
                 let ts = crate::hle::d3d12x::vram::texel_stats();
                 if ts.sampled_textures > 0 {

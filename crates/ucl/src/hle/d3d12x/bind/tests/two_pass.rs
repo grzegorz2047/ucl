@@ -71,6 +71,80 @@ fn a_draw_with_the_stand_in_of_a_two_pass_pipeline_is_not_recorded_as_its_passes
     assert!(matches!(draw_pipeline(real_mesh, false), DrawPipeline::Other));
 }
 
+#[test]
+fn direct_mesh_pso_selects_direct_pipeline_and_skips_direct_draw_or_unmatched_indirect() {
+    #[repr(C)]
+    struct FakeDmList {
+        vt: *const usize,
+        refs: AtomicUsize,
+        set_graphics_rs_calls: AtomicUsize,
+        execute_indirect_calls: AtomicUsize,
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const FakeDmList)).refs.fetch_add(1, Ordering::Relaxed) as u32 + 1
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        (*(this as *const FakeDmList)).refs.fetch_sub(1, Ordering::Relaxed) as u32 - 1
+    }
+    unsafe extern "system" fn set_graphics_rs(this: *mut c_void, _rs: *mut c_void) {
+        (*(this as *const FakeDmList)).set_graphics_rs_calls.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "system" fn exec_indirect(
+        this: *mut c_void,
+        _sig: usize,
+        _max: u32,
+        _args: usize,
+        _args_off: u64,
+        _count_buf: usize,
+        _count_off: u64,
+    ) {
+        (*(this as *const FakeDmList)).execute_indirect_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[1] = add_ref as usize;
+    orig_vt[2] = release as usize;
+    orig_vt[30] = set_graphics_rs as usize;
+    orig_vt[59] = exec_indirect as usize;
+    let mut ext_vt = vec![0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+    let fake = Box::new(FakeDmList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        refs: AtomicUsize::new(1),
+        set_graphics_rs_calls: AtomicUsize::new(0),
+        execute_indirect_calls: AtomicUsize::new(0),
+    });
+    let list_ptr = &*fake as *const FakeDmList as *mut c_void;
+
+    let dm_pso = 0x7250_D001usize;
+    real::register_direct_mesh_for_test(dm_pso);
+    assert!(matches!(draw_pipeline(dm_pso, false), DrawPipeline::DirectMesh));
+    assert!(real::is_direct_mesh_exact(dm_pso));
+    assert!(!real::is_translated_graphics(dm_pso));
+
+    reset(list_ptr, 0x7250_D100, dm_pso);
+    unsafe { set_graphics_root_signature(list_ptr, list_ptr); }
+
+    let before = counts_snapshot();
+    assert!(unsafe { graphics_bound(list_ptr) }.is_none(), "DirectMesh PSO must skip DrawInstanced");
+    let after = counts_snapshot();
+    assert!(after[DRAWS_SKIPPED] > before[DRAWS_SKIPPED]);
+    assert_eq!(fake.set_graphics_rs_calls.load(Ordering::Relaxed), 0);
+
+    let before = counts_snapshot();
+    unsafe { execute_indirect(list_ptr, 0x7250_D0F0, 1, 0, 0, 0, 0); }
+    let after = counts_snapshot();
+    assert!(after[DRAWS_SKIPPED] > before[DRAWS_SKIPPED]);
+    assert_eq!(fake.execute_indirect_calls.load(Ordering::Relaxed), 0);
+
+    forget(list_ptr);
+    list_x::clear_segment_state(list_ptr as usize);
+    real::forget_pso_for_test(dm_pso);
+    assert!(!real::is_direct_mesh_exact(dm_pso));
+    assert!(matches!(draw_pipeline(dm_pso, false), DrawPipeline::Other));
+}
+
 static FAKE_DRAWS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn fake_draw_instanced(_this: *mut c_void, _v: u32, _i: u32, _sv: u32, _si: u32) {

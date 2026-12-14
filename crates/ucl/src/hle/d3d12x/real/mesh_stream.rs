@@ -154,6 +154,230 @@ pub(super) unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_vo
     with_switch_fallback(|| translated_mesh_stream_once(this, desc, riid, ppv))
 }
 
+/// Copy the title's graphics state subobjects onto `out`, translating console render-target/DSV
+/// formats and sanitizing integer render-target blend/logic-op flags.
+unsafe fn copy_mesh_stream_state_subobjects(
+    out: &mut StreamOut,
+    subs: &[(u32, &[u8])],
+    drop_mode: crate::gpu::recomp::pso::TwoPassDraw,
+    rt_count: u32,
+    rt_formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 8],
+) {
+    for (ty, payload) in subs {
+        // (UCL_TWO_PASS_NO_VIEW_INSTANCING: the title's view instancing left out, a diagnostic)
+        let skip = two_pass_drops(*ty, drop_mode) || (*ty == 22 && two_pass_no_view_instancing());
+        if skip {
+            continue;
+        }
+        let (_, palign) = super::super::null::subobject_payload(*ty).unwrap_or((0, 4));
+        if *ty == 8 && payload.len() >= std::mem::size_of::<D3D12_BLEND_DESC>() {
+            let mut blend: D3D12_BLEND_DESC = std::ptr::read_unaligned(payload.as_ptr() as *const D3D12_BLEND_DESC);
+            sanitize_integer_rt_blend(&mut blend, rt_count, rt_formats, logic_op_supported());
+            out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
+            continue;
+        }
+        if (*ty == 15 && payload.len() >= 32) || (*ty == 16 && payload.len() >= 4) {
+            let mut p = payload.to_vec();
+            for k in 0..if *ty == 15 { 8 } else { 1 } {
+                let f = if *ty == 15 {
+                    super::super::device_x::pc_target_format(u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))
+                } else {
+                    super::super::device_x::pc_view_format(u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))
+                };
+                p[4 * k..4 * k + 4].copy_from_slice(&f.to_le_bytes());
+            }
+            out.raw(*ty, &p, palign == 8);
+            continue;
+        }
+        out.raw(*ty, payload, palign == 8);
+    }
+}
+
+/// Attempt direct 1-pass `ms_6_6` pipeline creation (`UCL_DIRECT_MESH=1`). Returns `Some(hr)`
+/// when the pipeline succeeded cleanly on the driver; returns `None` (after recording telemetry)
+/// so the caller seamlessly falls back to the 2-pass path.
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_direct_mesh_stream(
+    this: *mut c_void,
+    ms: &[u8],
+    console_ps: Option<&[u8]>,
+    ps: Option<&[u8]>,
+    subs: &[(u32, &[u8])],
+    rt_count: u32,
+    rt_formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 8],
+    rt32: u8,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> Option<HRESULT> {
+    use crate::gpu::dxil::coverage::{record_direct_mesh_fallback, record_direct_mesh_qualified, DirectMeshRejectReason};
+    use crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps;
+    use crate::gpu::recomp::pso::{console_direct_mesh, mem_windows, DirectMeshOutcome, TwoPassDraw};
+
+    let caps = DirectMeshCaps {
+        wave32_only: wave32_only(this),
+        graphics_wave32: graphics_wave32(this),
+    };
+    let windows = mem_windows();
+    let ms_compiled = match console_direct_mesh(ms, ps, caps, windows) {
+        DirectMeshOutcome::Compiled(c) => c,
+        DirectMeshOutcome::Ineligible(reason) => {
+            record_direct_mesh_fallback(reason);
+            return None;
+        }
+        DirectMeshOutcome::Failed(err) => {
+            if !crate::gpu::recomp::dxc::cached_only_missed() && err != "DXIL not compiled yet" {
+                record_direct_mesh_fallback(DirectMeshRejectReason::TranslateFailed);
+            }
+            return None;
+        }
+    };
+
+    let (ps_dxil, ps_samplers) = match two_pass_ps(ps, caps.graphics_wave32, rt32) {
+        Ok(pair) => pair,
+        Err(_) => {
+            if !crate::gpu::recomp::dxc::cached_only_missed() {
+                record_direct_mesh_fallback(DirectMeshRejectReason::TranslateFailed);
+            }
+            return None;
+        }
+    };
+    let mut samplers = ms_compiled.samplers;
+    let ms_samplers = samplers.len();
+    samplers.extend(ps_samplers);
+    let Some(rs) = abi_rs_for_mesh_stages(this, &samplers, ms_samplers) else {
+        record_direct_mesh_fallback(DirectMeshRejectReason::DriverPsoFailed);
+        return None;
+    };
+
+    let mut out = two_pass_mesh_stream(rs, TwoPassDraw::Mesh, &ms_compiled.dxil, ps_dxil.as_deref());
+    copy_mesh_stream_state_subobjects(&mut out, subs, TwoPassDraw::Vertices, rt_count, rt_formats);
+
+    let origin = driver_cache::current_blob_origin();
+    let scope = driver_cache_scope(this);
+    let shader_bytes = out.shader_bytes();
+    let disk_key = (shader_bytes != 0).then(|| scope.digest()).flatten().and_then(|scope_id| {
+        two_pass_identity::direct_mesh_stream_key(&out.0, &samplers, ms_samplers, scope_id, windows)
+    });
+    let gkey = disk_key.map(|(hash, bytes)| (hash, bytes, rs as usize));
+    let gdisk = disk_key.and_then(|(hash, bytes)| driver_cache::graphics_path_with_scope_digest(hash, bytes, scope));
+    let mut gcached = gkey.and_then(graphics_blob);
+    let gfrom_disk = gcached.is_none();
+    let mut gloaded = None;
+    if gfrom_disk {
+        gloaded = gdisk.as_deref().and_then(|p| driver_cache::load_scoped(p, scope));
+        gcached = gloaded.as_ref().map(driver_cache::LoadedBlob::shared);
+    }
+    let rejected_generation = gcached.clone();
+
+    let fs: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
+    let create_dm = |label, blob: Option<&[u8]>| {
+        let mut cached_stream;
+        let stream = if let Some(blob) = blob {
+            cached_stream = StreamOut(out.0.clone(), out.1);
+            cached_stream.put(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+                &D3D12_CACHED_PIPELINE_STATE {
+                    pCachedBlob: blob.as_ptr().cast(),
+                    CachedBlobSizeInBytes: blob.len(),
+                },
+            );
+            &cached_stream
+        } else {
+            &out
+        };
+        let d = [stream.0.len(), stream.0.as_ptr() as usize];
+        let mut raw = std::ptr::null_mut();
+        let mem_start = blob.is_some().then(memory_avail_mb).flatten();
+        let (hr, took) = driver_compile_identified(label, shader_bytes, false, None, blob.is_some(), || {
+            finish_pso(this, fs, d.as_ptr().cast(), riid, &mut raw)
+        });
+        if let Some(b) = blob {
+            driver_cache::note_blob_build(label, None, shader_bytes, hr, took, b, mem_start, || read_pso_cached_blob(raw));
+        }
+        let pso = (!raw.is_null()).then(|| ID3D12PipelineState::from_raw(raw));
+        (hr, pso, took)
+    };
+    if gcached.is_none() && gfrom_disk {
+        driver_cache::note_cold_miss(origin);
+    }
+    let (mut hr, mut dm_pso, mut took) = create_dm("direct mesh", gcached.as_deref().map(Vec::as_slice));
+    let ghash = gkey.map_or(0, |(h, _, _)| h);
+    let mut reused = gcached.is_some();
+    if (hr < 0 || dm_pso.is_none()) && gcached.is_some() {
+        drop(dm_pso.take());
+        if let (Some(key), Some(expected)) = (gkey, rejected_generation.as_ref()) {
+            forget_graphics_blob_if(key, expected);
+        }
+        if gfrom_disk {
+            driver_cache::note_result(
+                if hr < 0 { hr } else { crate::util::E_FAIL },
+                gloaded.take(),
+                origin,
+                "direct-mesh",
+                ghash,
+                scope,
+            );
+        }
+        (hr, dm_pso, took) = create_dm("direct mesh retry", None);
+        reused = false;
+    }
+    let Some(dm_pso) = dm_pso.filter(|_| hr >= 0) else {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_warn!("D3D12.X: direct 1-pass mesh PSO refused by driver ({hr:#x}) – falling back to two-pass");
+        }
+        record_direct_mesh_fallback(DirectMeshRejectReason::DriverPsoFailed);
+        return None;
+    };
+    if let Some(key) = gkey {
+        if reused {
+            if let Some(blob) = gcached.as_ref() {
+                crate::shaders::warm_replay::accepted(gdisk.as_deref(), blob);
+            }
+            if let Some(blob) = gcached.as_ref().filter(|_| gfrom_disk) {
+                GRAPHICS_BLOBS.admit(key, blob.clone(), GRAPHICS_BLOBS_MAX);
+                driver_cache::note_result(hr, gloaded.take(), origin, "direct-mesh", ghash, scope);
+            }
+        } else {
+            let kept = keep_driver_blob(
+                &GRAPHICS_BLOBS,
+                GRAPHICS_BLOBS_MAX,
+                key,
+                shader_bytes,
+                gdisk.as_deref(),
+                took,
+                || read_pso_cached_blob(dm_pso.as_raw()),
+            )
+            .or_else(|| graphics_blob(key));
+            if let (Some(path), Some(blob)) = (gdisk.as_deref(), kept) {
+                crate::shaders::warm_replay::accepted(Some(path), &blob);
+            }
+        }
+    }
+
+    let raw = dm_pso.into_raw();
+    *ppv = raw;
+    note_live_pso(raw as usize, NativePsoKind::DirectMesh, shader_bytes);
+    note_pso_rs(raw, rs);
+    note_direct_mesh(raw as usize);
+    super::super::dred::label(raw as usize, &[("ms", Some(ms)), ("ps", console_ps)]);
+    PSO_SHADERS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(raw as usize, (crate::gpu::shader::fnv64(ms), console_ps.map_or(0, crate::gpu::shader::fnv64)));
+    record_direct_mesh_qualified();
+    let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
+    if n < 5 || n % 1000 == 0 || pso_trace() {
+        crate::xlog_info!(
+            "D3D12.X: direct 1-pass mesh PSO #{n} (MS {} B + PS {} B DXIL; blob reused: {reused})",
+            ms_compiled.dxil.len(),
+            ps_dxil.as_ref().map_or(0, Vec::len)
+        );
+    }
+    Some(hr)
+}
+
 unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
     use crate::gpu::recomp::pso::{console_mesh, is_console};
     if !crate::gpu::shader::readable(desc as usize, 16) {
@@ -175,6 +399,11 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
         return None;
     }
     if let Some(a) = as_slot {
+        if crate::gpu::recomp::direct_mesh_wanted() {
+            crate::gpu::dxil::coverage::record_direct_mesh_fallback(
+                crate::gpu::dxil::coverage::DirectMeshRejectReason::AmplificationStage,
+            );
+        }
         let types: Vec<u32> = subs.iter().map(|s| s.0).collect();
         note_translation_error(format!(
             "mesh pipeline with AS {:016x} (MS {:016x}) – not supported yet; subobjects {types:?}",
@@ -204,6 +433,21 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     if let Some(p) = console_ps.filter(|p| is_console(p)) {
         super::gfx_export_audit::audit_console_ps(p, rt_count, &rt_formats);
     }
+    if crate::gpu::recomp::direct_mesh_wanted()
+        && two_pass_draw(this) == crate::gpu::recomp::pso::TwoPassDraw::Mesh
+        && !two_pass_trivial_ps()
+    {
+        if ppv.is_null() {
+            return Some(E_INVALIDARG);
+        }
+        *ppv = std::ptr::null_mut();
+        if let Some(hr) = try_direct_mesh_stream(this, ms, console_ps, ps, &subs, rt_count, &rt_formats, rt32, riid, ppv) {
+            return Some(hr);
+        }
+        if crate::gpu::recomp::dxc::cached_only_missed() {
+            return None;
+        }
+    }
     let (tp, (ps, ps_samplers)) = match (console_mesh(ms, ps, wave32_only(this), two_pass_draw(this)), two_pass_ps(ps, graphics_wave32(this), rt32)) {
         (Ok(tp), Ok(ps)) => (tp, ps),
         (Err(e), _) => {
@@ -229,35 +473,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     // the title's state (blend, rasteriser, depth, formats …) with UCL's RS and shaders
     let mut out = two_pass_mesh_stream(rs, tp.draw, &tp.ms, ps.as_deref());
     note_two_pass_view_instancing(&subs, &tp.record);
-    for (ty, payload) in &subs {
-        // (UCL_TWO_PASS_NO_VIEW_INSTANCING: the title's view instancing left out, a diagnostic)
-        let skip = two_pass_drops(*ty, tp.draw) || (*ty == 22 && two_pass_no_view_instancing());
-        if !skip {
-            let (_, palign) = super::super::null::subobject_payload(*ty).unwrap_or((0, 4));
-            // BLEND: clear BlendEnable / LogicOpEnable on integer render targets (PC D3D12 rejects them)
-            if *ty == 8 && payload.len() >= std::mem::size_of::<D3D12_BLEND_DESC>() {
-                let mut blend: D3D12_BLEND_DESC = std::ptr::read_unaligned(payload.as_ptr() as *const D3D12_BLEND_DESC);
-                sanitize_integer_rt_blend(&mut blend, rt_count, &rt_formats, logic_op_supported());
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
-                continue;
-            }
-            // RENDER_TARGET_FORMATS, DEPTH_STENCIL_FORMAT: the console's formats as the PC's
-            if (*ty == 15 && payload.len() >= 32) || (*ty == 16 && payload.len() >= 4) {
-                let mut p = payload.to_vec();
-                for k in 0..if *ty == 15 { 8 } else { 1 } {
-                    let f = if *ty == 15 {
-                        super::super::device_x::pc_target_format(u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))
-                    } else {
-                        super::super::device_x::pc_view_format(u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()))
-                    };
-                    p[4 * k..4 * k + 4].copy_from_slice(&f.to_le_bytes());
-                }
-                out.raw(*ty, &p, palign == 8);
-                continue;
-            }
-            out.raw(*ty, payload, palign == 8);
-        }
-    }
+    copy_mesh_stream_state_subobjects(&mut out, &subs, tp.draw, rt_count, &rt_formats);
     let node_mask = stream_node_mask(&subs);
     let views = view_instance_count(&subs);
     let hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, node_mask, "MS", riid, ppv);

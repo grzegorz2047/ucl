@@ -62,6 +62,48 @@ pub(super) unsafe fn abi_rs_for_stages(this: *mut c_void, samplers: &[crate::gpu
     }
 }
 
+/// `abi_rs_for` of a direct 1-pass MS + PS pipeline: `samplers` are the MS's first `ms`, then
+/// the PS's, each stage's from register 0 (`pso::stage_mesh_static_samplers`).
+pub(super) unsafe fn abi_rs_for_mesh_stages(
+    this: *mut c_void,
+    samplers: &[crate::gpu::recomp::pso::StaticSampler],
+    ms: usize,
+) -> Option<*mut c_void> {
+    if samplers.is_empty() {
+        return abi_rs_raw(this);
+    }
+    let ms = if ms < samplers.len() { ms } else { 0 };
+    if ms == 0 {
+        return abi_rs_for(this, samplers);
+    }
+    let mut key = (
+        this as usize,
+        samplers
+            .iter()
+            .flat_map(|(w, c)| w.iter().copied().chain([*c as u32]))
+            .collect::<Vec<_>>(),
+    );
+    key.1.push(0x4D53_5053); // "MSPS": distinct from VS+PS split keys
+    key.1.push(ms as u32);
+    let mut g = ABI_RS_SAMPLERS.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    if let Some(&rs) = map.get(&key) {
+        return Some(rs as *mut c_void);
+    }
+    let dev = ID3D12Device::from_raw_borrowed(&this)?;
+    match crate::gpu::recomp::pso::abi_mesh_graphics_root_signature_with(dev, samplers, ms) {
+        Ok(rs) => {
+            let raw = rs.into_raw();
+            map.insert(key, raw as usize);
+            Some(raw)
+        }
+        Err(e) => {
+            note_translation_error(format!("UCL ABI direct-mesh root signature with static samplers: {e}"));
+            None
+        }
+    }
+}
+
 /// Build a canonical RDNA2 `S#` + comparison pair for deterministic static-sampler pre-priming.
 /// Bit layout matches `crate::gpu::desc::sampler_d3d12`.
 const fn canonical_rdna2_sampler(

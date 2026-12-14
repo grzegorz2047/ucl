@@ -38,6 +38,32 @@ fn each_stage_s_static_samplers_start_at_register_zero() {
 }
 
 #[test]
+fn direct_mesh_static_samplers_split_between_mesh_and_pixel_visibility() {
+    use super::stage_mesh_static_samplers;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    let s = |k: u32| ([k, 0, 0, 0], false);
+    let layout = |samplers: &[_], ms| {
+        stage_mesh_static_samplers(samplers, ms)
+            .iter()
+            .map(|d| (d.ShaderRegister, d.RegisterSpace, d.ShaderVisibility))
+            .collect::<Vec<_>>()
+    };
+    let (all, mesh, pixel) = (
+        D3D12_SHADER_VISIBILITY_ALL,
+        D3D12_SHADER_VISIBILITY_MESH,
+        D3D12_SHADER_VISIBILITY_PIXEL,
+    );
+    assert_eq!(layout(&[s(1), s(2)], 0), [(0, 1, all), (1, 1, all)]);
+    assert_eq!(layout(&[s(1), s(2)], 2), [(0, 1, all), (1, 1, all)]);
+    assert_eq!(
+        layout(&[s(1), s(2), s(3)], 2),
+        [(0, 1, mesh), (1, 1, mesh), (0, 1, pixel)]
+    );
+}
+
+#[test]
 fn direct_and_indirect_chain_slab_parameters_have_distinct_abis() {
     let direct = chain_slab_parameter(ChainSlabBinding::RootConstants);
     let indirect = chain_slab_parameter(ChainSlabBinding::RootCbv);

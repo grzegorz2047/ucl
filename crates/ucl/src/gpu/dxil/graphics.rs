@@ -1195,6 +1195,12 @@ impl Shader {
             }
             StageInfo::Mesh { max_vertices, max_primitives, topology, payload_bytes, .. } => {
                 let groupshared_bytes = self.m.global_bytes_layout(3, native16) as u32;
+                if groupshared_bytes as usize > super::lower_direct_mesh::DIRECT_MESH_MAX_TGSM_BYTES {
+                    return Err(format!(
+                        "mesh groupshared size {groupshared_bytes} exceeds {} B limit",
+                        super::lower_direct_mesh::DIRECT_MESH_MAX_TGSM_BYTES
+                    ));
+                }
                 stage_info[0..4].copy_from_slice(&groupshared_bytes.to_le_bytes());
                 stage_info[8..12].copy_from_slice(&payload_bytes.to_le_bytes());
                 stage_info[12..14].copy_from_slice(&(max_vertices as u16).to_le_bytes());

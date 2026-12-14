@@ -171,6 +171,31 @@ pub fn translate_full(code: &[u8], o: KernelOptions) -> Result<Kernel, String> {
     translate_entry(code, o, Entry::Kernel, compact_mode(), None)
 }
 
+/// A direct 1-pass `ms_6_6` mesh shader (single-pass equivalent of an eligible NGG
+/// `MsInterface` linked to optional PS inputs `ps_inputs`).
+pub fn translate_direct_mesh_rodata(
+    code: &[u8],
+    o: KernelOptions,
+    ms: &MsInterface,
+    ps_inputs: Option<&[crate::gpu::dxbc::SigElement]>,
+    guest_wave64: bool,
+    rodata: &[(u32, Vec<u32>)],
+) -> Result<Kernel, String> {
+    translate_entry_with(
+        code,
+        KernelOptions { split: false, ..o },
+        Entry::DirectMesh {
+            ms: ms.clone(),
+            ps_inputs: ps_inputs.map(|s| s.to_vec()),
+            guest_wave64,
+        },
+        None,
+        None,
+        rodata.to_vec(),
+        0,
+    )
+}
+
 /// A mesh-mode (NGG) program: the first pass that writes one record per group into
 /// `res` (the recompiler's `Mode::Mesh`; the pass-through mesh shader draws them).
 pub fn translate_mesh(code: &[u8], o: KernelOptions, ms: &MsInterface) -> Result<Kernel, String> {
@@ -242,7 +267,7 @@ fn uses_native_16bit_store(entry: &Entry, wanted: bool) -> bool {
     wanted
         && matches!(
             entry,
-            Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_) | Entry::Vertex(_) | Entry::Pixel(_)
+            Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_) | Entry::DirectMesh { .. } | Entry::Vertex(_) | Entry::Pixel(_)
         )
 }
 
@@ -518,6 +543,11 @@ pub enum Entry {
     Kernel,
     Compute(CsInterface),
     Mesh(MsInterface),
+    DirectMesh {
+        ms: MsInterface,
+        ps_inputs: Option<Vec<crate::gpu::dxbc::SigElement>>,
+        guest_wave64: bool,
+    },
     Vertex(VsInterface),
     Pixel(PsInterface),
     Geometry(GsInterface),
@@ -696,12 +726,15 @@ fn translate_on_this_thread(
     };
     let pos_clip_base = match &entry {
         Entry::Vertex(vs) => crate::gpu::recomp::pos_clip_base(code, &vs.outputs, vs.params.as_deref(), &cfg.insts),
-        Entry::Mesh(ms) => crate::gpu::recomp::pos_clip_base(code, &ms.outputs, ms.params.as_deref(), &cfg.insts),
+        Entry::Mesh(ms) | Entry::DirectMesh { ms, .. } => {
+            crate::gpu::recomp::pos_clip_base(code, &ms.outputs, ms.params.as_deref(), &cfg.insts)
+        }
         _ => None,
     };
     let kernel = matches!(entry, Entry::Kernel);
     let follow_loads = !matches!(entry, Entry::Geometry(_));
     let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
+    let is_direct_mesh = matches!(entry, Entry::DirectMesh { .. });
     if gfx {
         let upper = crate::gpu::recomp::upper_lanes::analyze_for(&cfg.insts, o.wave64);
         if upper.reads.values().any(|&r| r == crate::gpu::recomp::upper_lanes::Read::Shadow) {
@@ -712,7 +745,7 @@ fn translate_on_this_thread(
         }
     }
     let compute = matches!(entry, Entry::Compute(_));
-    let split = o.wave64 && o.split && !gfx;
+    let split = o.wave64 && o.split && !gfx && !is_direct_mesh;
     // split wave64 LDS keeps the console wave's order through the halves' meets (`Lw::writes_lds`,
     // `lanes::lds_in_order`); `UCL_X_LDS_ORDER=0` leaves that out, and the HLSL path takes it
     if split && !matches!(entry, Entry::Geometry(_)) && !crate::gpu::recomp::emit::lds_order_wanted() && cfg.insts.iter().any(real_lds_access) {
@@ -723,7 +756,7 @@ fn translate_on_this_thread(
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
     let no_merge_pc = geo.as_ref().and_then(|g| g.gs_start).filter(|&s| s > 0);
-    let coherent_images = crate::gpu::recomp::emit::coherent_images_for_insts(&cfg.insts, gfx);
+    let coherent_images = crate::gpu::recomp::emit::coherent_images_for_insts(&cfg.insts, gfx || is_direct_mesh);
     let waterfall_seeds = super::waterfall::collapse_for_stage(&mut cfg, o.wave64, split, no_merge_pc, coherent_images);
     // With LDS, a removed rendezvous can also order guest memory and larger slots
     // would cut into the guest LDS. By default keep its existing exchange schedule;
@@ -743,6 +776,7 @@ fn translate_on_this_thread(
         && !pure_lane_split
         && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
     let is_mesh = matches!(entry, Entry::Mesh(_));
+    let has_mesh_loops = matches!(entry, Entry::Mesh(_) | Entry::DirectMesh { .. });
     let masks = if (compute || is_mesh)
         && split
         && !pure_lane_split
@@ -846,6 +880,21 @@ fn translate_on_this_thread(
             let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], uses_lds);
             lw.safe_barrier_init();
             mesh_init(&mut lw, ms, tid, io, pos_clip_base);
+            [ms.threads, 1, 1]
+        }
+        Entry::DirectMesh { ms, ps_inputs, guest_wave64 } => {
+            let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], false);
+            lw.safe_barrier_init();
+            super::lower_direct_mesh::direct_mesh_init(
+                &mut lw,
+                ms,
+                ps_inputs.as_deref(),
+                *guest_wave64,
+                &cfg.insts,
+                tid,
+                io,
+                pos_clip_base,
+            )?;
             [ms.threads, 1, 1]
         }
         Entry::Geometry(g) => {
@@ -968,7 +1017,7 @@ fn translate_on_this_thread(
     }
     let switch = if two_phase { Some(lw.block(None)) } else { None };
     // a compute or mesh program's loops: each entry has its own count of passes besides the lane's budget
-    let passes = if (compute || is_mesh) && plan.is_none() && !cfg.headers.is_empty() {
+    let passes = if (compute || has_mesh_loops) && plan.is_none() && !cfg.headers.is_empty() {
         Some(loop_passes(&mut lw, &cfg, numthreads.iter().product()))
     } else {
         None
@@ -1096,6 +1145,9 @@ fn translate_on_this_thread(
     if gfx {
         lw.finish_gfx();
     }
+    if lw.direct_mesh.is_some() {
+        lw.direct_mesh_epilogue()?;
+    }
     if geo.is_some() {
         if split {
             // the record comes from the lower hardware wave (the GS phase's)
@@ -1191,11 +1243,13 @@ impl Lw {
             Entry::Mesh(ms) => Some(ms.clone()),
             _ => None,
         };
+        let is_direct_mesh = matches!(entry, Entry::DirectMesh { .. });
         let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
-        let split = split && !gfx;
+        let split = split && !gfx && !is_direct_mesh;
         let stage = match entry {
             Entry::Vertex(_) => Stage::Vertex,
             Entry::Pixel(_) => Stage::Pixel,
+            Entry::DirectMesh { .. } => Stage::Mesh,
             _ => Stage::Compute,
         };
         let mut s = Shader::new(stage, (6, 6));
@@ -1210,7 +1264,7 @@ impl Lw {
             && heap_mem == Some(true)
             && crate::gpu::recomp::emit::per_access_coherent_wanted()
             && !crate::gpu::recomp::has_mem_cache_inv(insts);
-        let coherent_images = crate::gpu::recomp::emit::coherent_images_for_insts(insts, gfx);
+        let coherent_images = crate::gpu::recomp::emit::coherent_images_for_insts(insts, gfx || is_direct_mesh);
         let i32 = s.m.i32();
         let z = s.m.i32c(0);
         let mut lw = Lw {
@@ -1224,8 +1278,13 @@ impl Lw {
                 touched: BTreeSet::new(),
                 slots: HashMap::new(),
                 mem: None,
-                nv_user_zero: gfx && nv_user_zero_enabled(),
+                nv_user_zero: (gfx || is_direct_mesh) && nv_user_zero_enabled(),
                 user_zero_val: None,
+                io_word_offset: if is_direct_mesh {
+                    crate::gpu::recomp::IO_DIRECT_MS_USER_BASE as u32
+                } else {
+                    0
+                },
             },
             wave64: o.wave64,
             split,
@@ -1327,6 +1386,8 @@ impl Lw {
                 && crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted()
                 && super::lanes::has_global_store_and_load(insts),
             pure_lane_split,
+            direct_mesh: None,
+            add_tid_lane: None,
             exchange_error: None,
             pc: 0,
         };
@@ -1341,7 +1402,7 @@ impl Lw {
         let mut slot = batch_words.max(1);
         for d in insts {
             let n = d.inst.name;
-            if real_lds_access(d) {
+            if !is_direct_mesh && real_lds_access(d) {
                 uses_lds = true;
             }
             if n == "DS_BPERMUTE_B32" {
@@ -1363,13 +1424,13 @@ impl Lw {
             Entry::Vertex(_) | Entry::Pixel(_) => None,
             Entry::Kernel => None,
             Entry::Compute(cs) => Some(cs.threads.iter().product()),
-            Entry::Mesh(ms) => Some(ms.threads),
+            Entry::Mesh(ms) | Entry::DirectMesh { ms, .. } => Some(ms.threads),
             Entry::Geometry(_) => Some(64),
         };
         if let (Some(t), true) = (group_threads, split) {
             lw.waves = t.div_ceil(64).max(1);
         }
-        if let (Some(t), Entry::Compute(_) | Entry::Mesh(_)) = (group_threads, entry) {
+        if let (Some(t), Entry::Compute(_) | Entry::Mesh(_) | Entry::DirectMesh { .. }) = (group_threads, entry) {
             let hw_lanes = if split || !o.wave64 { 32 } else { 64 };
             lw.barrier_waves = Some(t.div_ceil(hw_lanes).max(1));
         }
@@ -1428,10 +1489,28 @@ impl Lw {
             self.uniform_mem_handles && self.gfx_half.is_none() && !self.has_ps_local_masks && !self.is_kernel_entry;
         let stage = self.s.stage;
         let mut dispatch_chain = None;
-        let c = if matches!(stage, Stage::Vertex | Stage::Pixel) {
-            let g = self.gfx.take().ok_or("graphics entry without graphics I/O")?;
-            let info = if stage == Stage::Pixel { super::graphics::StageInfo::Pixel { early_depth_stencil: false } } else { super::graphics::StageInfo::Vertex };
-            self.s.try_finish_graphics_with_refine(g.io, info, refine_uniform_handles)
+        let c = if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Mesh) {
+            let info = match stage {
+                Stage::Vertex => super::graphics::StageInfo::Vertex,
+                Stage::Pixel => super::graphics::StageInfo::Pixel { early_depth_stencil: false },
+                Stage::Mesh => {
+                    let dm = self.direct_mesh.as_ref().expect("direct mesh");
+                    super::graphics::StageInfo::Mesh {
+                        numthreads,
+                        max_vertices: dm.ms.max_vertices,
+                        max_primitives: dm.ms.max_primitives,
+                        topology: super::graphics::Topology::Triangle,
+                        payload_bytes: 0,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let g_io = if stage == Stage::Mesh {
+                self.direct_mesh.take().ok_or("direct mesh without I/O")?.io
+            } else {
+                self.gfx.take().ok_or("graphics entry without graphics I/O")?.io
+            };
+            self.s.try_finish_graphics_with_refine(g_io, info, refine_uniform_handles)
         } else if limit > 0 && (numthreads == [32, 1, 1] || split_tid.is_some()) && hw == 32 {
             self.s.m.optimize();
             // A single split wave64 meets its other half through group-shared counters its entry
@@ -2001,7 +2080,7 @@ fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value, 
 /// EXEC at entry: the console wave's threads (static per wave in the split form: no
 /// exchange); a constant when every wave of the group is full, so vector writes need no
 /// lane guard.
-fn entry_exec(lw: &mut Lw, total: u32, tid: Value) -> (Value, Value) {
+pub(super) fn entry_exec(lw: &mut Lw, total: u32, tid: Value) -> (Value, Value) {
     let zero = lw.c(0);
     if lw.pure_lane_split {
         let lo = if total % 32 == 0 {

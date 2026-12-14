@@ -2113,15 +2113,15 @@ unsafe extern "system" fn pso_release(this: *mut c_void) -> u32 {
 mod pso_notes;
 use pso_notes::*;
 pub use pso_notes::{
-    LivePsoKindStats, LivePsoStats, NativePsoKind, has_rect_list_gs, is_console_compute, is_translated_compute,
-    is_translated_graphics, live_native_pso_stats, pso_dispatch_remap, pso_layout, pso_root_signature, pso_shaders,
-    pso_threads, pso_user_sgprs, skip_named_cs,
+    LivePsoKindStats, LivePsoStats, NativePsoKind, has_rect_list_gs, is_console_compute, is_direct_mesh,
+    is_translated_compute, is_translated_graphics, live_native_pso_stats, pso_dispatch_remap, pso_layout,
+    pso_root_signature, pso_shaders, pso_threads, pso_user_sgprs, skip_named_cs,
 };
-pub(super) use pso_notes::{forget_live_pso, pso_dispatch_remap_exact, pso_root_signature_exact, pso_threads_exact, pso_user_sgprs_exact};
+pub(super) use pso_notes::{forget_live_pso, is_direct_mesh_exact, pso_dispatch_remap_exact, pso_root_signature_exact, pso_threads_exact, pso_user_sgprs_exact};
 #[cfg(test)]
 pub(crate) use pso_notes::register_threads_for_test;
 #[cfg(test)]
-pub(super) use pso_notes::{forget_pso_for_test, live_pso_entry_for_test, note_live_pso_for_test, register_compute_metadata_for_test, register_console_compute_for_test, register_rect_list_gs_for_test, register_translated_compute_for_test, register_translated_graphics_for_test};
+pub(super) use pso_notes::{forget_pso_for_test, live_pso_entry_for_test, note_live_pso_for_test, register_compute_metadata_for_test, register_console_compute_for_test, register_direct_mesh_for_test, register_rect_list_gs_for_test, register_translated_compute_for_test, register_translated_graphics_for_test};
 
 #[cfg(test)]
 pub(super) unsafe fn adopt_pipeline_for_test(raw: *mut c_void) {

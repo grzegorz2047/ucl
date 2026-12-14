@@ -1464,7 +1464,7 @@ pub fn cached_only<R>(f: impl FnOnce() -> R) -> (R, bool) {
 }
 
 /// True when the current `cached_only` probe recorded a deferred cache miss.
-pub(super) fn cached_only_missed() -> bool {
+pub(crate) fn cached_only_missed() -> bool {
     CACHED_ONLY.with(|c| c.get()) && MISSED.with(|m| m.get())
 }
 

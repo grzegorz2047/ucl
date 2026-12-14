@@ -6,6 +6,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 const TWO_PASS_CACHE_SCHEMA: u32 = 2;
 /// Native extended graphics streams have a separate identity namespace from two-pass streams.
 const GRAPHICS_STREAM_CACHE_SCHEMA: u32 = 1;
+/// Direct 1-pass `ms_6_6` streams have their own identity namespace separate from two-pass/graphics streams.
+const DIRECT_MESH_STREAM_KIND: u32 = 4;
 /// ABI root signature layout tag for two-pass pipelines (`graphics = true`: 6 root UAVs + directly indexed heaps + IA flag).
 const TWO_PASS_ABI_RS_TAG: u32 = 0x5253_0001;
 
@@ -37,7 +39,17 @@ impl Fnv64 {
     }
 }
 
+#[cfg(test)]
 fn samplers_hash_into(h: &mut Fnv64, samplers: &[crate::gpu::recomp::pso::StaticSampler], vs_samplers: usize) {
+    samplers_hash_into_with(h, samplers, vs_samplers, 0x5653_5350); // "VSSP": split VS/PS static-sampler root visibility
+}
+
+fn samplers_hash_into_with(
+    h: &mut Fnv64,
+    samplers: &[crate::gpu::recomp::pso::StaticSampler],
+    first_samplers: usize,
+    split_tag: u32,
+) {
     h.u64(samplers.len() as u64);
     for (w, cmp) in samplers {
         for word in w {
@@ -45,10 +57,10 @@ fn samplers_hash_into(h: &mut Fnv64, samplers: &[crate::gpu::recomp::pso::Static
         }
         h.bool(*cmp);
     }
-    let eff_vs = if vs_samplers < samplers.len() { vs_samplers } else { 0 };
-    if eff_vs > 0 {
-        h.u32(0x5653_5350); // "VSSP": split VS/PS static-sampler root visibility
-        h.u64(eff_vs as u64);
+    let eff_first = if first_samplers < samplers.len() { first_samplers } else { 0 };
+    if eff_first > 0 {
+        h.u32(split_tag);
+        h.u64(eff_first as u64);
     }
 }
 
@@ -249,7 +261,8 @@ unsafe fn stream_key(
     h.u32(TWO_PASS_ABI_RS_TAG);
     h.u32(mem_windows);
     h.u64(driver_id);
-    samplers_hash_into(&mut h, samplers, vs_samplers);
+    let split_tag = if kind == DIRECT_MESH_STREAM_KIND { 0x4D53_5050 } else { 0x5653_5350 };
+    samplers_hash_into_with(&mut h, samplers, vs_samplers, split_tag);
     let mut shader_bytes = 0usize;
     for (ty, payload) in subs {
         match ty {
@@ -340,6 +353,26 @@ unsafe fn graphics_stream_key_for_gen(
     stream: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], vs_samplers: usize, mem_windows: u32, generation: u32,
 ) -> Option<(u64, usize)> {
     stream_key(stream, samplers, vs_samplers, GRAPHICS_STREAM_CACHE_SCHEMA, 3, 0, mem_windows, generation)
+}
+
+/// Canonical identity for a direct 1-pass `ms_6_6` + `ps_6_6` stream (`UCL_DIRECT_MESH=1`).
+pub(super) unsafe fn direct_mesh_stream_key(
+    stream: &[u8],
+    samplers: &[crate::gpu::recomp::pso::StaticSampler],
+    ms_samplers: usize,
+    driver_id: u64,
+    mem_windows: u32,
+) -> Option<(u64, usize)> {
+    stream_key(
+        stream,
+        samplers,
+        ms_samplers,
+        GRAPHICS_STREAM_CACHE_SCHEMA,
+        DIRECT_MESH_STREAM_KIND,
+        driver_id,
+        mem_windows,
+        super::driver_cache::GENERATION,
+    )
 }
 
 #[cfg(test)]
@@ -756,6 +789,26 @@ mod tests {
             assert_ne!(k_all_ps, k_split_1, "split VS/PS static samplers must not collide with visibility=ALL");
             assert_eq!(k_all_ps, k_all_vs, "vs_samplers == samplers.len() normalizes to 0 like abi_rs_for_stages");
             assert_eq!(k_all_ps, graphics_stream_key(&s.0, &samplers, 4).unwrap());
+        }
+    }
+
+    #[test]
+    fn direct_mesh_stream_key_stays_disjoint_from_two_pass_and_graphics() {
+        let ms = [0x11u8; 32];
+        let ps = [0x22u8; 24];
+        let mut dm = StreamOut::default();
+        dm.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, &ms);
+        dm.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        let samplers = [([1, 2, 3, 4], false), ([5, 6, 7, 8], true)];
+        unsafe {
+            let k_dm0 = direct_mesh_stream_key(&dm.0, &samplers, 0, 7, 4).unwrap();
+            let k_dm1 = direct_mesh_stream_key(&dm.0, &samplers, 1, 7, 4).unwrap();
+            let k_tp = two_pass_stream_key(&dm.0, &samplers, 7, 4).unwrap();
+            let k_gfx = graphics_stream_key_for_stages(&dm.0, &samplers, 1, 4).unwrap();
+            assert_ne!(k_dm0, k_dm1);
+            assert_ne!(k_dm0, k_tp);
+            assert_ne!(k_dm1, k_tp);
+            assert_ne!(k_dm1, k_gfx);
         }
     }
 }

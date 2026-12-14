@@ -1212,7 +1212,7 @@ mod prelude;
 use prelude::*;
 pub(crate) use prelude::{
     code_needs_selective_coherent_images, code_slices_need_selective_coherent_images,
-    coherent_images_for_insts, coherent_images_mode, has_glc_or_dlc_image_load,
+    coherent_images_for_insts, coherent_images_mode, direct_mesh_wanted, has_glc_or_dlc_image_load,
     has_global_uav_sync, lds_order_wanted, native_16bit_store_wanted,
     parse_coherent_images_mode, parse_opt_in_flag, parse_opt_out_flag,
     parse_x64_global_waitcnt_order,

@@ -1596,6 +1596,175 @@ pub fn records_draw(
     }
 }
 
+/// Direct 1-pass mesh draw (`Entry::DirectMesh`): dispatches `ms` + `ps` directly without a compute
+/// producer pass or record buffer, populating PS user SGPRs (`io[0..34]`) and MS user SGPRs
+/// (`io[IO_DIRECT_MS_USER_BASE..IO_DIRECT_MS_USER_BASE + IO_DIRECT_MS_USER_WORDS]`) identically
+/// from `sgprs`.
+#[allow(clippy::too_many_arguments)]
+pub fn direct_mesh_draw(
+    ms: &[u8],
+    ps: &[u8],
+    groups: u32,
+    sgprs: &[u32],
+    mem: &[u32],
+    size: u32,
+    clear: [f32; 4],
+) -> Result<Vec<[f32; 4]>, String> {
+    direct_mesh_draw_split_sgprs(ms, ps, groups, sgprs, sgprs, mem, size, clear)
+}
+
+/// Like [`direct_mesh_draw`], with independent MS and PS initial user SGPR slices to verify
+/// dual `io` bank isolation (`0..34` for PS, `40..74` for MS).
+#[allow(clippy::too_many_arguments)]
+pub fn direct_mesh_draw_split_sgprs(
+    ms: &[u8],
+    ps: &[u8],
+    groups: u32,
+    ms_sgprs: &[u32],
+    ps_sgprs: &[u32],
+    mem: &[u32],
+    size: u32,
+    clear: [f32; 4],
+) -> Result<Vec<[f32; 4]>, String> {
+    let mut g = GPU.lock().unwrap();
+    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    if !gpu.mesh {
+        return Err("no mesh shaders".into());
+    }
+    unsafe {
+        let dev = &gpu.dev;
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let rast = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        let mut rtv_formats = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        rtv_formats.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let mut stream = MeshStream {
+            rs: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, v: gpu.rs.as_raw() },
+            front: Sub {
+                ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+                v: D3D12_SHADER_BYTECODE { pShaderBytecode: ms.as_ptr() as _, BytecodeLength: ms.len() },
+            },
+            ps: Sub {
+                ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                v: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr() as _, BytecodeLength: ps.len() },
+            },
+            blend: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, v: blend },
+            mask: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, v: u32::MAX },
+            rast: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, v: rast },
+            topology: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, v: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE },
+            depth: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, v: D3D12_DEPTH_STENCIL_DESC::default() },
+            rtv: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, v: rtv_formats },
+            samples: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, v: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 } },
+        };
+        let dev2: ID3D12Device2 = dev.cast().map_err(e)?;
+        let mpso: ID3D12PipelineState = dev2
+            .CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: std::mem::size_of::<MeshStream>(),
+                pPipelineStateSubobjectStream: &mut stream as *mut MeshStream as *mut std::ffi::c_void,
+            })
+            .map_err(|x| format!("CreatePipelineState (DirectMesh): {x}"))?;
+
+        let tex = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: size as u64,
+            Height: size,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let cv = D3D12_CLEAR_VALUE { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Anonymous: D3D12_CLEAR_VALUE_0 { Color: clear } };
+        let mut rt: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &tex,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            Some(&cv),
+            &mut rt,
+        )
+        .map_err(e)?;
+        let rt = rt.ok_or("render target")?;
+        let heap: ID3D12DescriptorHeap = dev
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+            .map_err(e)?;
+        let rtv = heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(&rt, None, rtv);
+
+        let mut io = vec![0u32; KERNEL_SGPRS];
+        let ps_n = ps_sgprs.len().min(super::IO_DIRECT_MS_USER_WORDS);
+        io[..ps_n].copy_from_slice(&ps_sgprs[..ps_n]);
+        let ms_n = ms_sgprs.len().min(super::IO_DIRECT_MS_USER_WORDS);
+        io[super::IO_DIRECT_MS_USER_BASE..super::IO_DIRECT_MS_USER_BASE + ms_n].copy_from_slice(&ms_sgprs[..ms_n]);
+        let io_bytes = (io.len() * 4) as u64;
+        let mem_len = mem.len().max(64);
+        let mem_bytes = (mem_len * 4) as u64;
+        let upload = buffer(dev, io_bytes + mem_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
+        let mut p = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut p)).map_err(e)?;
+        std::ptr::copy_nonoverlapping(io.as_ptr(), p as *mut u32, io.len());
+        let mut m = mem.to_vec();
+        m.resize(mem_len, 0);
+        std::ptr::copy_nonoverlapping(m.as_ptr(), (p as *mut u32).add(io.len()), m.len());
+        upload.Unmap(0, None);
+        let io_buf = buffer(dev, io_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)?;
+        let mem_buf = buffer(dev, mem_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)?;
+        let res_buf = buffer(dev, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)?;
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        dev.GetCopyableFootprints(&tex, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total));
+        let readback = buffer(dev, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false)?;
+
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(e)?;
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &mpso).map_err(e)?;
+        list.CopyBufferRegion(&io_buf, 0, &upload, 0, io_bytes);
+        list.CopyBufferRegion(&mem_buf, 0, &upload, io_bytes, mem_bytes);
+        list.ResourceBarrier(&[
+            transition(&io_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&mem_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&res_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        let _bound = bind_resources(dev, &list, &[], &[])?;
+        list.SetGraphicsRootSignature(&gpu.rs);
+        list.SetGraphicsRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
+        list.SetGraphicsRootUnorderedAccessView(1, res_buf.GetGPUVirtualAddress());
+        list.SetGraphicsRootUnorderedAccessView(2, mem_buf.GetGPUVirtualAddress());
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.ClearRenderTargetView(rtv, &clear, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: size as f32, Height: size as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
+        list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: size as i32, bottom: size as i32 }]);
+        let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(e)?;
+        list6.DispatchMesh(groups, 1, 1);
+        list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&readback), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+        let src = D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&rt), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        list.Close().map_err(e)?;
+        gpu.queue.ExecuteCommandLists(&[Some(list.cast().map_err(e)?)]);
+        gpu.value += 1;
+        wait_for_submission(dev, &gpu.queue, &gpu.fence, gpu.value, "direct mesh draw")?;
+        let mut q = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut q)).map_err(e)?;
+        let pitch = fp.Footprint.RowPitch as usize;
+        let mut px = Vec::with_capacity((size * size) as usize);
+        for y in 0..size as usize {
+            for x in 0..size as usize {
+                let c = (q as *const u8).add(y * pitch + x * 16) as *const f32;
+                px.push([*c, *c.add(1), *c.add(2), *c.add(3)]);
+            }
+        }
+        readback.Unmap(0, None);
+        Ok(px)
+    }
+}
+
 /// Process memory regions for `run_in_region` (see `gpu::uma`): the memory windows.
 struct Arena {
     pub windows: Vec<(*mut u8, usize)>,

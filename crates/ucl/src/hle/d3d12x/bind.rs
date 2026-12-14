@@ -1787,14 +1787,13 @@ unsafe fn finish_untranslated_graphics(
     // TWO_PASS rather than TRANSLATED_GRAPHICS. Binding the title's graphics RS and issuing
     // DrawInstanced / DrawIndexedInstanced against a mesh PSO invalidates the command list
     // (Close → E_INVALIDARG). It draws only through DispatchMesh.
-    if let Some(tp) = super::real::two_pass_of_exact(real) {
+    if super::real::two_pass_of_exact(real).is_some() || super::real::is_direct_mesh_exact(real) {
         super::targets::note_draw(this, super::targets::SKIPPED);
         count(DRAWS_SKIPPED);
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::xlog_warn!(
-                "D3D12.X: draw with two-pass {} pipeline ({real:#x}) skipped – PC pipeline is a mesh shader",
-                tp.kind
+                "D3D12.X: draw with mesh pipeline ({real:#x}) skipped – PC pipeline is a mesh shader"
             );
         }
         return None;

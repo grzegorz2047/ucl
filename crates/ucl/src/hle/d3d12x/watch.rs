@@ -48,6 +48,8 @@ pub(super) const MESH: u8 = 6;
 pub(super) const INDIRECT_MESH: u8 = 7;
 /// a DispatchMesh with a PC pipeline (a translated pass-through one)
 pub(super) const PC_MESH: u8 = 8;
+pub(super) const DIRECT_MESH: u8 = 9;
+pub(super) const INDIRECT_DIRECT_MESH: u8 = 10;
 
 fn kind_name(kind: u8) -> &'static str {
     match kind {
@@ -59,6 +61,8 @@ fn kind_name(kind: u8) -> &'static str {
         MESH => "DispatchMesh in two passes",
         INDIRECT_MESH => "ExecuteIndirect (DispatchMesh) in two passes",
         PC_MESH => "DispatchMesh",
+        DIRECT_MESH => "DispatchMesh (direct)",
+        INDIRECT_DIRECT_MESH => "ExecuteIndirect (DispatchMesh direct)",
         _ => "?",
     }
 }

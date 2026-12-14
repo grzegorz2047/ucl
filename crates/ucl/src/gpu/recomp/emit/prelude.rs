@@ -668,6 +668,7 @@ std::thread_local! {
     static TEST_X64_LDS_MASK_DEMAND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_GLOBAL_WAITCNT_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_PURE_LANE_W32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_DIRECT_MESH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Parses an opt-out environment switch: defaults ON (`true`) when unset, disabled only
@@ -948,6 +949,35 @@ pub(crate) fn x64_pure_lane_w32_wanted() -> bool {
         return v;
     }
     std::env::var("UCL_X64_PURE_LANE_W32").is_ok_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+pub(crate) struct TestDirectMeshGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestDirectMeshGuard {
+    fn drop(&mut self) {
+        TEST_DIRECT_MESH.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_direct_mesh_for_test(on: bool) -> TestDirectMeshGuard {
+    let prev = TEST_DIRECT_MESH.with(|c| c.replace(Some(on)));
+    TestDirectMeshGuard { prev }
+}
+
+/// Whether qualifying NGG mesh shaders compile to a single native `ms_6_6` pipeline instead
+/// of the 2-pass compute + record-buffer passthrough path (`UCL_DIRECT_MESH=1`).
+/// Opt-in (`1`/`true`/`on` enables; default off).
+pub(crate) fn direct_mesh_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_DIRECT_MESH.with(|c| c.get()) {
+        return v;
+    }
+    parse_opt_in_flag(std::env::var("UCL_DIRECT_MESH").ok().as_deref())
 }
 
 #[cfg(test)]
@@ -1722,8 +1752,9 @@ mod opt_out_flag_tests {
     use super::{
         parse_opt_in_flag, parse_opt_out_flag, set_native_16bit_store_for_test,
         set_uniform_mem_handles_for_test, set_wave_uniform_handles_for_test,
-        set_x64_uniform_barrier_sync_for_test, native_16bit_store_wanted,
-        uniform_mem_handles_wanted, wave_uniform_handles_wanted, x64_uniform_barrier_sync_wanted,
+        set_x64_uniform_barrier_sync_for_test, set_direct_mesh_for_test, direct_mesh_wanted,
+        native_16bit_store_wanted, uniform_mem_handles_wanted, wave_uniform_handles_wanted,
+        x64_uniform_barrier_sync_wanted,
     };
 
     #[test]
@@ -1766,5 +1797,12 @@ mod opt_out_flag_tests {
         assert!(!x64_uniform_barrier_sync_wanted());
         let _n = set_native_16bit_store_for_test(true);
         assert!(native_16bit_store_wanted());
+        if std::env::var_os("UCL_DIRECT_MESH").is_none() {
+            assert!(!direct_mesh_wanted());
+        }
+        let _dm_on = set_direct_mesh_for_test(true);
+        assert!(direct_mesh_wanted());
+        let _dm_off = set_direct_mesh_for_test(false);
+        assert!(!direct_mesh_wanted());
     }
 }

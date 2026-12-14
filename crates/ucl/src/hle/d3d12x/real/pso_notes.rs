@@ -9,6 +9,9 @@ pub(super) static TRANSLATED_COMPUTE: Sharded<()> = Sharded::new();
 /// graphics pipelines built from translated console shaders
 pub(super) static TRANSLATED_GRAPHICS: Sharded<()> = Sharded::new();
 
+/// direct 1-pass `ms_6_6` mesh pipelines (`UCL_DIRECT_MESH=1`)
+pub(super) static DIRECT_MESH: Sharded<()> = Sharded::new();
+
 /// Whether `pso` is a graphics pipeline of translated console shaders.
 /// `UCL_TRACE_FRAME`: the console VS and PS (their dump names' hashes) of a translated PSO.
 pub(super) static PSO_SHADERS: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
@@ -34,6 +37,26 @@ pub fn pso_shaders(pso: usize) -> Option<(u64, u64)> {
 
 pub fn is_translated_graphics(pso: usize) -> bool {
     pso != 0 && TRANSLATED_GRAPHICS.contains(pso)
+}
+
+/// Whether `pso` is a direct 1-pass `ms_6_6` mesh pipeline (after resolving any stand-in).
+pub fn is_direct_mesh(pso: usize) -> bool {
+    is_direct_mesh_exact(super::super::pso_async::resolve(pso))
+}
+
+pub(in crate::hle::d3d12x) fn is_direct_mesh_exact(pso: usize) -> bool {
+    pso != 0 && DIRECT_MESH.contains(pso)
+}
+
+pub(super) fn note_direct_mesh(pso: usize) {
+    if pso != 0 {
+        DIRECT_MESH.insert(pso, ());
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn register_direct_mesh_for_test(pso: usize) {
+    note_direct_mesh(pso);
 }
 
 /// graphics pipelines given the generated rect list GS (`rect_list_gs`)
@@ -125,10 +148,11 @@ pub enum NativePsoKind {
     TwoPassCompute = 4,
     StandIn = 5,
     Other = 6,
+    DirectMesh = 7,
 }
 
 impl NativePsoKind {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -162,10 +186,11 @@ impl LivePsoStats {
         let gfx = self.kind(NativePsoKind::Graphics);
         let tpm = self.kind(NativePsoKind::TwoPassMesh);
         let tpc = self.kind(NativePsoKind::TwoPassCompute);
+        let dm = self.kind(NativePsoKind::DirectMesh);
         let si = self.kind(NativePsoKind::StandIn);
         let oth = self.kind(NativePsoKind::Other);
         format!(
-            "native PSOs alive: {} ({:.1} MiB DXIL) — compute {} ({:.1} MiB), split {} ({:.1} MiB), graphics {} ({:.1} MiB), two-pass mesh {} ({:.1} MiB), two-pass compute {} ({:.1} MiB), stand-in {} ({:.1} MiB), other {} ({:.1} MiB)",
+            "native PSOs alive: {} ({:.1} MiB DXIL) — compute {} ({:.1} MiB), split {} ({:.1} MiB), graphics {} ({:.1} MiB), two-pass mesh {} ({:.1} MiB), two-pass compute {} ({:.1} MiB), direct mesh {} ({:.1} MiB), stand-in {} ({:.1} MiB), other {} ({:.1} MiB)",
             self.total_count(),
             mib(self.total_dxil_bytes()),
             cs.count,
@@ -178,6 +203,8 @@ impl LivePsoStats {
             mib(tpm.dxil_bytes),
             tpc.count,
             mib(tpc.dxil_bytes),
+            dm.count,
+            mib(dm.dxil_bytes),
             si.count,
             mib(si.dxil_bytes),
             oth.count,
@@ -251,6 +278,7 @@ pub(super) fn forget_pso_deferred(pso: usize) -> DeferredPsoDrops {
         s.remove(&pso);
     }
     TRANSLATED_GRAPHICS.remove(pso);
+    DIRECT_MESH.remove(pso);
     if let Some(s) = RECT_LIST_GS.lock().unwrap().as_mut() {
         s.remove(&pso);
     }

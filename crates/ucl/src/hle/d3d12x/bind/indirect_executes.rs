@@ -166,6 +166,47 @@ unsafe fn execute_indirect_snapshot(
     let (args_off, count_off) = (pc_args, pc_count);
     let tp = match draw_pipeline(pso, bound_unbuilt) {
         DrawPipeline::TwoPass(tp) => Some(tp),
+        DrawPipeline::DirectMesh => {
+            if dispatches || signature.root_changes() || dispatch_mesh_sig_of(sig).is_none() {
+                ei_work(this, dispatches, super::super::targets::SKIPPED);
+                count(DRAWS_SKIPPED);
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::xlog_warn!(
+                        "D3D12.X: ExecuteIndirect with a direct 1-pass mesh pipeline and a non-plain DispatchMesh signature skipped"
+                    );
+                }
+                return;
+            }
+            flush_two_pass(this, RunEnd::Draw);
+            let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+            super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [max, 0, 0], true);
+            let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso);
+            if run.is_ok() {
+                mark_rt_ds_dirty(this);
+                fresh_indirect_arguments(this, || {
+                    pc(this, sig, max, args, args_off, count_buf, count_off);
+                });
+            }
+            super::super::gpu_times::after(this);
+            match run {
+                Ok(()) => {
+                    ei_work(this, false, super::super::targets::RAN);
+                    super::super::watch::note(raw_pso, super::super::watch::INDIRECT_DIRECT_MESH, [max, 0, 0]);
+                    count(DRAWS);
+                }
+                Err(e) => {
+                    ei_work(this, false, super::super::targets::SKIPPED);
+                    count(DRAWS_SKIPPED);
+                    if let Some(n) = indirect_skip_to_log(&e) {
+                        crate::xlog_warn!(
+                            "D3D12.X: direct 1-pass mesh ExecuteIndirect skipped: {e} ({n} for this reason so far)"
+                        );
+                    }
+                }
+            }
+            return;
+        }
         // A pipeline still being built (or whose build finished after the resolve): its
         // stand-in draws nothing, and the list may hold UCL's ABI root signature from a
         // translated draw before it – the PC call with that pair is invalid (debug layer 953,
@@ -539,14 +580,13 @@ unsafe fn execute_indirect_snapshot(
         // root-changing signature) invalidates the command list (Close → E_INVALIDARG).
         // (`DrawPipeline::TwoPass` above takes these; this catches one `draw_pipeline` did not
         // see as two-pass.)
-        if let Some(tp) = super::super::real::two_pass_of_exact(pso) {
+        if super::super::real::two_pass_of_exact(pso).is_some() || super::super::real::is_direct_mesh_exact(pso) {
             ei_work(this, dispatches, super::super::targets::SKIPPED);
             count(DRAWS_SKIPPED);
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 4 {
                 crate::xlog_warn!(
-                    "D3D12.X: ExecuteIndirect with two-pass {} pipeline ({pso:#x}) skipped – PC pipeline is a mesh shader",
-                    tp.kind
+                    "D3D12.X: ExecuteIndirect with mesh pipeline ({pso:#x}) skipped – PC pipeline is a mesh shader"
                 );
             }
             return;

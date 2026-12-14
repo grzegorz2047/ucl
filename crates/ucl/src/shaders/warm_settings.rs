@@ -12,7 +12,7 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_DEBUG_MAGENTA" | "UCL_DEBUG_NO_CULL" | "UCL_DEBUG_NO_STENCIL" |
         "UCL_DEBUG_PS_EXPR" | "UCL_DEBUG_PS_SUB" | "UCL_DIRECT_COMPACT" |
         "UCL_DIRECT_COMPACT_NEST" | "UCL_DIRECT_DXIL" | "UCL_DIRECT_HUGE" |
-        "UCL_DIRECT_SPLIT_INSTRUCTIONS" | "UCL_DXIL_NO_OPT" | "UCL_EXACT_RCP" | "UCL_HEAP_FLAT" |
+        "UCL_DIRECT_MESH" | "UCL_DIRECT_SPLIT_INSTRUCTIONS" | "UCL_DXIL_NO_OPT" | "UCL_EXACT_RCP" | "UCL_HEAP_FLAT" |
         "UCL_HEAP_WINDOWS" | "UCL_LDS_TOP" | "UCL_LINK_MEM" | "UCL_MEM_ACCESSORS" |
         "UCL_MW" | "UCL_NATIVE_16BIT_STORE" | "UCL_NV_USER_ZERO_WORKAROUND" | "UCL_PAGE_ALIAS" |
         "UCL_PER_ACCESS_COHERENT" | "UCL_PER_LANE" | "UCL_PIXEL" | "UCL_POINT_SAMPLE_BIAS" |
@@ -35,6 +35,7 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     let mut raw_uniform_mem_handles: Option<String> = None;
     let mut raw_wave_uniform_handles: Option<String> = None;
     let mut raw_x64_uniform_barrier_sync: Option<String> = None;
+    let mut raw_direct_mesh: Option<String> = None;
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !semantic_pipeline_setting(&name) {
@@ -83,6 +84,10 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             raw_x64_uniform_barrier_sync = Some(value);
             continue;
         }
+        if name == "UCL_DIRECT_MESH" {
+            raw_direct_mesh = Some(value);
+            continue;
+        }
         settings.push((name, value));
     }
     let lds_on = raw_lds_mask_demand.as_deref().is_some_and(|v| v.trim() == "1");
@@ -105,6 +110,9 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     }
     if crate::gpu::recomp::emit::parse_opt_in_flag(raw_x64_uniform_barrier_sync.as_deref()) {
         settings.push(("UCL_X64_UNIFORM_BARRIER_SYNC".to_string(), "1".to_string()));
+    }
+    if crate::gpu::recomp::emit::parse_opt_in_flag(raw_direct_mesh.as_deref()) {
+        settings.push(("UCL_DIRECT_MESH".to_string(), "1".to_string()));
     }
     settings.sort();
     let mut bytes = Vec::new();
@@ -328,5 +336,20 @@ mod tests {
             ("UCL_WAVE_UNIFORM_HANDLES", "1"),
         ]);
         assert_eq!(um_off, um_off_wh_on);
+
+        // `UCL_DIRECT_MESH` is opt-in default OFF (`1`/`true`/`on` partitions).
+        assert!(semantic_pipeline_setting("UCL_DIRECT_MESH"));
+        let dm_off_0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_DIRECT_MESH", "0")]);
+        let dm_off_false = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_DIRECT_MESH", "false")]);
+        let dm_off_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_DIRECT_MESH", " OFF ")]);
+        let dm_on_1 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_DIRECT_MESH", "1")]);
+        let dm_on_true = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_DIRECT_MESH", "true")]);
+        let dm_on_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_DIRECT_MESH", " ON ")]);
+        assert_eq!(dm_off_0, base);
+        assert_eq!(dm_off_false, base);
+        assert_eq!(dm_off_word, base);
+        assert_ne!(dm_on_1, base);
+        assert_eq!(dm_on_true, dm_on_1);
+        assert_eq!(dm_on_word, dm_on_1);
     }
 }

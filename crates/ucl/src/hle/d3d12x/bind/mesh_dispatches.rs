@@ -7,6 +7,8 @@ pub(super) enum DrawPipeline {
     /// a pipeline UCL built from console MS / GS code: its two passes, with `resolved` as the
     /// mesh pass's pipeline
     TwoPass(Arc<super::super::real::TwoPassPso>),
+    /// a direct 1-pass `ms_6_6` pipeline (`UCL_DIRECT_MESH=1`)
+    DirectMesh,
     /// the stand-in of a pipeline being built (or built since the resolve: the draw still has
     /// the stand-in, which was made with the title's root signature, not the two passes')
     StandIn,
@@ -17,6 +19,9 @@ pub(super) enum DrawPipeline {
 pub(super) fn draw_pipeline(resolved: usize, bound_unbuilt: bool) -> DrawPipeline {
     if let Some(tp) = super::super::real::two_pass_of_exact(resolved) {
         return DrawPipeline::TwoPass(tp);
+    }
+    if super::super::real::is_direct_mesh_exact(resolved) {
+        return DrawPipeline::DirectMesh;
     }
     if bound_unbuilt {
         return DrawPipeline::StandIn;
@@ -86,6 +91,37 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::DispatchMesh);
     let tp = match draw_pipeline(pso, bound_unbuilt) {
         DrawPipeline::TwoPass(tp) => Some(tp),
+        DrawPipeline::DirectMesh => {
+            flush_two_pass(this, RunEnd::Draw);
+            let groups = x.saturating_mul(y).saturating_mul(z);
+            if groups == 0 {
+                return;
+            }
+            let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+            super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [x, y, z], false);
+            let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso);
+            if run.is_ok() {
+                mark_rt_ds_dirty(this);
+                pc_dm(this, x, y, z);
+            }
+            super::super::gpu_times::after(this);
+            match run {
+                Ok(()) => {
+                    mesh_work(this, super::super::targets::RAN);
+                    super::super::watch::note(raw_pso, super::super::watch::DIRECT_MESH, [x, y, z]);
+                    count(DRAWS);
+                }
+                Err(e) => {
+                    mesh_work(this, super::super::targets::SKIPPED);
+                    count(DRAWS_SKIPPED);
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::xlog_warn!("D3D12.X: direct 1-pass DispatchMesh skipped: {e}");
+                    }
+                }
+            }
+            return;
+        }
         DrawPipeline::StandIn => {
             mesh_work(this, super::super::targets::STANDIN);
             count(DRAWS_SKIPPED);

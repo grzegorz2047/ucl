@@ -337,7 +337,112 @@ pub fn fallback_summary() -> String {
     for ((st, why), n) in v {
         s.push_str(&format!("\n  {n:>5}  {st}  {why}"));
     }
+    if let Some(dm) = direct_mesh_summary_line() {
+        s.push('\n');
+        s.push_str(&dm);
+    }
     s
+}
+
+// ---- direct 1-pass ms_6_6 telemetry ------------------------------------------------------
+
+/// Reasons a console mesh pipeline did not run through direct 1-pass `ms_6_6` (`UCL_DIRECT_MESH=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DirectMeshRejectReason {
+    AmplificationStage,
+    PassthroughSplit,
+    OutputBudget,
+    LdsStage,
+    Wave64Hazard,
+    WaveSizeAmbiguous,
+    TgsmBudget,
+    SendmsgOrExport,
+    TranslateFailed,
+    DriverPsoFailed,
+}
+
+impl DirectMeshRejectReason {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AmplificationStage => "as_stage",
+            Self::PassthroughSplit => "split",
+            Self::OutputBudget => "output_budget",
+            Self::LdsStage => "lds",
+            Self::Wave64Hazard => "wave64_hazard",
+            Self::WaveSizeAmbiguous => "wave_ambig",
+            Self::TgsmBudget => "tgsm_budget",
+            Self::SendmsgOrExport => "sendmsg_export",
+            Self::TranslateFailed => "dxil_fail",
+            Self::DriverPsoFailed => "pso_fail",
+        }
+    }
+}
+
+/// Snapshot of direct 1-pass `ms_6_6` qualification and two-pass fallback counters.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DirectMeshTelemetrySnapshot {
+    pub direct_mesh_qualified: usize,
+    pub two_pass_fallback: usize,
+    pub reasons: BTreeMap<DirectMeshRejectReason, usize>,
+}
+
+impl DirectMeshTelemetrySnapshot {
+    pub fn attempts(&self) -> usize {
+        self.direct_mesh_qualified + self.two_pass_fallback
+    }
+
+    pub fn summary_line(&self) -> String {
+        let total = self.attempts();
+        let pct = if total > 0 { 100.0 * self.direct_mesh_qualified as f64 / total as f64 } else { 0.0 };
+        let mut ranked: Vec<_> = self.reasons.iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let reasons_str: Vec<String> = ranked.into_iter().map(|(r, n)| format!("{}={n}", r.label())).collect();
+        if reasons_str.is_empty() {
+            format!(
+                "direct_mesh telemetry: qualified {} / {} ({pct:.1}%), two_pass_fallback {}",
+                self.direct_mesh_qualified, total, self.two_pass_fallback
+            )
+        } else {
+            format!(
+                "direct_mesh telemetry: qualified {} / {} ({pct:.1}%), two_pass_fallback {} [{}]",
+                self.direct_mesh_qualified, total, self.two_pass_fallback, reasons_str.join(", ")
+            )
+        }
+    }
+}
+
+static DIRECT_MESH_STATS: Mutex<Option<DirectMeshTelemetrySnapshot>> = Mutex::new(None);
+
+/// Record a mesh pipeline that qualified and compiled cleanly onto direct 1-pass `ms_6_6`.
+pub fn record_direct_mesh_qualified() {
+    if let Ok(mut g) = DIRECT_MESH_STATS.lock() {
+        let s = g.get_or_insert_with(DirectMeshTelemetrySnapshot::default);
+        s.direct_mesh_qualified += 1;
+    }
+}
+
+/// Record a mesh pipeline that fell back to 2-pass with its structured rejection reason.
+pub fn record_direct_mesh_fallback(reason: DirectMeshRejectReason) {
+    if let Ok(mut g) = DIRECT_MESH_STATS.lock() {
+        let s = g.get_or_insert_with(DirectMeshTelemetrySnapshot::default);
+        s.two_pass_fallback += 1;
+        *s.reasons.entry(reason).or_default() += 1;
+    }
+}
+
+/// Current snapshot of direct 1-pass `ms_6_6` qualification and rejection reasons.
+pub fn direct_mesh_stats() -> DirectMeshTelemetrySnapshot {
+    DIRECT_MESH_STATS
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Human-readable one-line summary of direct 1-pass `ms_6_6` telemetry when any mesh PSO was tested.
+pub fn direct_mesh_summary_line() -> Option<String> {
+    let s = direct_mesh_stats();
+    (s.attempts() > 0).then(|| s.summary_line())
 }
 
 /// Prints [`fallback_summary`] to stderr and the log when `UCL_DIRECT_DXIL_STATS` is set.
@@ -420,5 +525,25 @@ mod tests {
         assert_eq!(k, "v_qq: unsupported");
         let s = fallback_summary();
         assert!(s.contains("PS  v_qq: unsupported"), "{s}");
+    }
+
+    #[test]
+    fn direct_mesh_telemetry_ranks_rejection_reasons() {
+        let mut snap = DirectMeshTelemetrySnapshot::default();
+        snap.direct_mesh_qualified = 3;
+        snap.two_pass_fallback = 7;
+        snap.reasons.insert(DirectMeshRejectReason::LdsStage, 2);
+        snap.reasons.insert(DirectMeshRejectReason::Wave64Hazard, 5);
+        let line = snap.summary_line();
+        assert!(line.contains("qualified 3 / 10 (30.0%)"), "{line}");
+        assert!(line.contains("[wave64_hazard=5, lds=2]"), "{line}");
+
+        let before = direct_mesh_stats();
+        record_direct_mesh_qualified();
+        record_direct_mesh_fallback(DirectMeshRejectReason::DriverPsoFailed);
+        let after = direct_mesh_stats();
+        assert!(after.direct_mesh_qualified > before.direct_mesh_qualified);
+        assert!(after.two_pass_fallback > before.two_pass_fallback);
+        assert!(direct_mesh_summary_line().is_some());
     }
 }

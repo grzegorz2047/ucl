@@ -2108,6 +2108,162 @@ pub fn console_mesh_cs_in(blob: &[u8], split_wave64: bool, windows: u32) -> Resu
     .map(|(cs, _)| cs)
 }
 
+/// A console NGG mesh shader compiled directly to a single-pass `ms_6_6` pipeline stage.
+#[derive(Clone)]
+pub enum DirectMeshOutcome {
+    Compiled(Compiled),
+    Ineligible(crate::gpu::dxil::coverage::DirectMeshRejectReason),
+    Failed(String),
+}
+
+fn direct_mesh_key_blob(
+    blob: &[u8],
+    ps_inputs: Option<&[crate::gpu::dxbc::SigElement]>,
+    caps: crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps,
+    exec_wave64: bool,
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(64 + blob.len());
+    b.extend_from_slice(b"UCLDM1\0\0");
+    b.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    b.extend_from_slice(blob);
+    match ps_inputs {
+        None => b.extend_from_slice(&u32::MAX.to_le_bytes()),
+        Some(ins) => {
+            b.extend_from_slice(&(ins.len() as u32).to_le_bytes());
+            for e in ins {
+                let name = e.name.as_bytes();
+                b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                b.extend_from_slice(name);
+                for x in [
+                    e.index,
+                    e.system_value,
+                    e.component_type,
+                    e.register,
+                    e.mask as u32,
+                    e.rw_mask as u32,
+                    e.stream as u32,
+                ] {
+                    b.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+        }
+    }
+    b.push(caps.wave32_only as u8);
+    b.push(caps.graphics_wave32 as u8);
+    b.push(exec_wave64 as u8);
+    b.push(crate::gpu::recomp::emit::safe_barrier_wanted() as u8);
+    b.push(crate::gpu::dxil::kernel::nv_user_zero_enabled() as u8);
+    b.push(crate::gpu::dxil::kernel::exact_rcp_enabled() as u8);
+    b.push(crate::gpu::recomp::emit::native_16bit_store_wanted() as u8);
+    b.push(crate::gpu::recomp::emit::coherent_images_mode() as u8);
+    b
+}
+
+/// Fail-closed 1-pass `ms_6_6` compiler entry for qualifying NGG console mesh shaders paired with `ps`.
+/// Rejects ineligible shaders with [`DirectMeshOutcome::Ineligible`] before code generation.
+pub fn console_direct_mesh(
+    blob: &[u8],
+    ps: Option<&[u8]>,
+    caps: crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps,
+    windows: u32,
+) -> DirectMeshOutcome {
+    let Some(sh) = xbox::parse(blob) else {
+        return DirectMeshOutcome::Failed("not a console shader container".into());
+    };
+    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)) else {
+        return DirectMeshOutcome::Failed("no NGG hardware variant".into());
+    };
+    let Some(mode) = interface(blob, &sh, f) else {
+        return DirectMeshOutcome::Failed("unknown MS interface (e.g. lines / points)".into());
+    };
+    let Mode::Mesh(ms) = mode else {
+        return DirectMeshOutcome::Failed("the container is not an MS".into());
+    };
+    let Some(p) = f.programs.first() else {
+        return DirectMeshOutcome::Failed("FSSM without a program".into());
+    };
+    let Some(code) = f.data.get(p.offset..p.offset + p.len) else {
+        return DirectMeshOutcome::Failed("truncated FSSM program".into());
+    };
+    let ps_inputs = ps.map(|p| crate::gpu::dxbc::signatures(p).0);
+    let guest_wave64 = super::fssm_wave64(f, code);
+    let elig = match crate::gpu::dxil::lower_direct_mesh::assess_direct_mesh_eligibility(
+        code,
+        &ms,
+        ps_inputs.as_deref(),
+        guest_wave64,
+        caps,
+    ) {
+        Ok(elig) => elig,
+        Err(reason) => return DirectMeshOutcome::Ineligible(reason),
+    };
+
+    let dm_windows = windows & !super::HEAP_FLAT;
+    let rodata = f.rodata(p);
+    let compile_one = || -> Result<Compiled, String> {
+        if dxc::defer() {
+            return Err("DXIL not compiled yet".into());
+        }
+        let o = crate::gpu::dxil::kernel::KernelOptions {
+            wave64: elig.exec_wave64,
+            split: false,
+            mem_windows: dm_windows,
+            sampler_base: 0,
+        };
+        let k = crate::gpu::dxil::kernel::translate_direct_mesh_rodata(
+            code,
+            o,
+            &ms,
+            ps_inputs.as_deref(),
+            guest_wave64,
+            &rodata,
+        )?;
+        dump_direct(blob, &k.dxil);
+        Ok(Compiled {
+            dispatch_chain: None,
+            dxil: k.dxil,
+            samplers: k.static_samplers,
+            dispatch_remap: None,
+        })
+    };
+
+    let res = if cache_allowed(Stage::Mesh, |name| std::env::var_os(name).is_some()) {
+        let key_blob = direct_mesh_key_blob(blob, ps_inputs.as_deref(), caps, elig.exec_wave64);
+        let dir = dxc::cache_dir();
+        let key = ShaderKey {
+            hash: crate::gpu::shader::fnv64(&key_blob),
+            stage: Stage::Mesh,
+            sampler_base: 0,
+            windows: dm_windows,
+            split_wave64: elig.exec_wave64,
+            rt32_mask: 0,
+            nv_user_zero: crate::gpu::dxil::kernel::nv_user_zero_enabled(),
+            exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
+            cache_dir: dir.clone(),
+        };
+        let from_disk = || {
+            translated::cached_for(
+                &dir,
+                &key_blob,
+                Stage::Mesh,
+                0,
+                dm_windows,
+                elig.exec_wave64,
+                0,
+                || compile_one().map(|c| (c, true)),
+            )
+        };
+        cached_shader(shader_cache(), key, &key_blob, from_disk).map(|c| c.as_ref().clone())
+    } else {
+        compile_one()
+    };
+
+    match res {
+        Ok(compiled) => DirectMeshOutcome::Compiled(compiled),
+        Err(err) => DirectMeshOutcome::Failed(err),
+    }
+}
+
 /// The mesh-shader (NGG) program of a console MS container; the pass-through carries what
 /// the pixel shader `ps` (its container: console or PC) reads, and is of the form `draw`.
 pub fn console_mesh(blob: &[u8], ps: Option<&[u8]>, split_wave64: bool, draw: TwoPassDraw) -> Result<TwoPass, String> {
@@ -2299,7 +2455,13 @@ pub fn abi_root_signature_with(dev: &ID3D12Device, graphics: bool, samplers: &[S
 /// The ABI root signature of a VS + PS pipeline whose `samplers` are the VS's first `vs` static
 /// samplers, then the PS's (`stage_static_samplers`).
 pub fn abi_graphics_root_signature_with(dev: &ID3D12Device, samplers: &[StaticSampler], vs: usize) -> Result<ID3D12RootSignature, String> {
-    abi_signature(dev, true, samplers, vs, None)
+    abi_signature_with_statics(dev, true, &stage_static_samplers(samplers, vs), None)
+}
+
+/// The ABI root signature of a direct 1-pass MS + PS pipeline whose `samplers` are the MS's
+/// first `ms` static samplers, then the PS's (`stage_mesh_static_samplers`).
+pub fn abi_mesh_graphics_root_signature_with(dev: &ID3D12Device, samplers: &[StaticSampler], ms: usize) -> Result<ID3D12RootSignature, String> {
+    abi_signature_with_statics(dev, true, &stage_mesh_static_samplers(samplers, ms), None)
 }
 
 /// The static samplers of a pipeline whose `samplers` are the VS's first `vs`, then the PS's.
@@ -2307,14 +2469,28 @@ pub fn abi_graphics_root_signature_with(dev: &ID3D12Device, samplers: &[StaticSa
 /// whatever VS it is linked with; when both stages have some, they share those registers and
 /// each stage sees only its own. With one stage's only (`vs` 0 or all), all stages see them.
 pub fn stage_static_samplers(samplers: &[StaticSampler], vs: usize) -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+    stage_static_samplers_with(samplers, vs, D3D12_SHADER_VISIBILITY_VERTEX)
+}
+
+/// The static samplers of a direct 1-pass `ms_6_6` + `ps_6_6` pipeline whose `samplers` are the
+/// MS's first `ms`, then the PS's.
+pub fn stage_mesh_static_samplers(samplers: &[StaticSampler], ms: usize) -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+    stage_static_samplers_with(samplers, ms, D3D12_SHADER_VISIBILITY_MESH)
+}
+
+fn stage_static_samplers_with(
+    samplers: &[StaticSampler],
+    first: usize,
+    first_visibility: D3D12_SHADER_VISIBILITY,
+) -> Vec<D3D12_STATIC_SAMPLER_DESC> {
     let at = |s: &[StaticSampler], visibility| -> Vec<D3D12_STATIC_SAMPLER_DESC> {
         s.iter().enumerate().map(|(k, s)| D3D12_STATIC_SAMPLER_DESC { ShaderVisibility: visibility, ..static_sampler_desc(k as u32, s) }).collect()
     };
-    if vs == 0 || vs >= samplers.len() {
+    if first == 0 || first >= samplers.len() {
         return at(samplers, D3D12_SHADER_VISIBILITY_ALL);
     }
-    let (v, p) = samplers.split_at(vs);
-    let mut out = at(v, D3D12_SHADER_VISIBILITY_VERTEX);
+    let (v, p) = samplers.split_at(first);
+    let mut out = at(v, first_visibility);
     out.extend(at(p, D3D12_SHADER_VISIBILITY_PIXEL));
     out
 }
@@ -3011,7 +3187,12 @@ fn chain_slab_parameter(binding: ChainSlabBinding) -> D3D12_ROOT_PARAMETER1 {
 fn abi_signature(
     dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler], vs: usize, split: Option<ChainSlabBinding>,
 ) -> Result<ID3D12RootSignature, String> {
-    let statics = stage_static_samplers(samplers, vs);
+    abi_signature_with_statics(dev, graphics, &stage_static_samplers(samplers, vs), split)
+}
+
+fn abi_signature_with_statics(
+    dev: &ID3D12Device, graphics: bool, statics: &[D3D12_STATIC_SAMPLER_DESC], split: Option<ChainSlabBinding>,
+) -> Result<ID3D12RootSignature, String> {
     unsafe {
         // u0 io, u1 res, u2..u5 the memory windows (`gpu::uma`; unused ones need no binding)
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = (0..6)

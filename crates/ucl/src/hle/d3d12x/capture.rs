@@ -1030,6 +1030,9 @@ fn pipe_kind(pso: usize, p: Option<&Pipe>) -> String {
     if let Some(tp) = super::real::two_pass_of(real) {
         return format!("mesh two-pass ({})", tp.kind);
     }
+    if super::real::is_direct_mesh(real) {
+        return "mesh direct (ms_6_6)".into();
+    }
     if let Some(p) = p {
         return p.kind.to_string();
     }
@@ -1424,7 +1427,7 @@ fn write(dir: &std::path::Path, f: &Frame, frame: u64) -> std::io::Result<()> {
             m.insert("set".into(), json!(p.and_then(|p| p.set).map(|s| format!("{s:016x}"))));
             m.insert("state".into(), p.map_or(Value::Null, |p| p.state.clone()));
             m.insert("wave32".into(), json!(p.map(|p| p.split)));
-            m.insert("translated_now".into(), json!(super::real::is_translated_graphics(real) || super::real::is_translated_compute(real) || super::real::two_pass_of(real).is_some()));
+            m.insert("translated_now".into(), json!(super::real::is_translated_graphics(real) || super::real::is_translated_compute(real) || super::real::two_pass_of(real).is_some() || super::real::is_direct_mesh(real)));
             m.insert("building_now".into(), json!(super::pso_async::is_pending(pso)));
             m.insert("draws".into(), json!(u.map_or(0, |u| u.draws)));
             m.insert("dispatches".into(), json!(u.map_or(0, |u| u.dispatches)));

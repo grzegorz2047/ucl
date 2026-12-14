@@ -99,6 +99,9 @@ pub struct Init {
     pub nv_user_zero: bool,
     /// Cached `io[IO_USER_ZERO]` value loaded once in `entry` when `nv_user_zero` is active.
     pub user_zero_val: Option<Value>,
+    /// Word offset applied to guest user SGPRs (`< IO_DIRECT_MS_USER_WORDS`) loaded from `io`
+    /// (`IO_DIRECT_MS_USER_BASE = 40` for `Entry::DirectMesh`, `0` otherwise).
+    pub io_word_offset: u32,
 }
 
 impl Init {
@@ -186,8 +189,21 @@ impl Init {
         self.touched.insert(var);
         let io = self.io.expect("io");
         let v = if var < VAR_VGPR {
-            let off = self.io_offset_in_entry(s, var * 4);
-            s.raw_load(io, off, 1)[0]
+            if self.io_word_offset != 0
+                && (crate::gpu::recomp::IO_DIRECT_MS_USER_WORDS as u32
+                    ..crate::gpu::recomp::IO_GS_PRIMS as u32)
+                    .contains(&var)
+            {
+                s.m.i32c(0)
+            } else {
+                let word = if var < crate::gpu::recomp::IO_DIRECT_MS_USER_WORDS as u32 {
+                    var + self.io_word_offset
+                } else {
+                    var
+                };
+                let off = self.io_offset_in_entry(s, word * 4);
+                s.raw_load(io, off, 1)[0]
+            }
         } else {
             let base = self.vgpr_base.expect("vgpr base");
             let k = s.m.i32c((var - VAR_VGPR) * 4);
@@ -223,6 +239,7 @@ mod init_tests {
             mem: None,
             nv_user_zero: false,
             user_zero_val: None,
+            io_word_offset: 0,
         };
         (s, init)
     }
@@ -506,6 +523,11 @@ pub struct Lw {
     /// executing each hardware wave32 independently (`Partner::Missing`, 0 TGSM/barriers/atomics,
     /// `lane = tid & 63`, `lane31 = wave_lane_index()`, `upper = false`, `half = 0`).
     pub pure_lane_split: bool,
+    /// Direct 1-pass `ms_6_6` (`Entry::DirectMesh`) groupshared staging and output signature.
+    pub direct_mesh: Option<super::lower_direct_mesh::DirectMeshCtx>,
+    /// Override guest lane index (`tid & 63`) for buffer `ADD_TID_ENABLE` when executing a
+    /// wave64-compiled NGG mesh shader on hardware wave32 (`DirectMesh`).
+    pub add_tid_lane: Option<Value>,
 }
 
 impl Lw {
@@ -1259,6 +1281,9 @@ impl Lw {
         }
         if name == "s_sendmsg" && self.mesh.is_some() {
             return self.mesh_sendmsg(d);
+        }
+        if name == "s_sendmsg" && self.direct_mesh.is_some() {
+            return self.direct_mesh_sendmsg(d);
         }
         if self.geom.is_some() && self.geom_inst(d, &name).is_some() {
             return Ok(());

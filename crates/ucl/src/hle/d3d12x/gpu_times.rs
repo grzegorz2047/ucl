@@ -111,6 +111,8 @@ pub(super) enum Kind {
     Graphics,
     /// a pipeline UCL built from a console MS or GS ("MS" / "GS"): a compute pass and a mesh pass
     Mesh(&'static str),
+    /// a direct 1-pass `ms_6_6` pipeline (`UCL_DIRECT_MESH=1`)
+    DirectMesh,
     /// an ExecuteIndirect with a PC pipeline
     Pc,
     /// the argument rewrites and compute passes of a run of deferred two-pass draws
@@ -687,9 +689,11 @@ fn program_text(p: &Program, wave: &dyn Fn(u64) -> Option<&'static str>) -> Stri
         Kind::Compute if p.a != 0 => format!("compute {}{}", shader_text("cs", p.a), wave(p.a).map_or(String::new(), |w| format!(", {w}"))),
         Kind::Graphics if p.a != 0 => format!("graphics {}, {}", shader_text("vs", p.a), ps(p.b)),
         Kind::Mesh(k) if p.a != 0 => format!("mesh two-pass {}, {}", shader_text(&k.to_lowercase(), p.a), ps(p.b)),
+        Kind::DirectMesh if p.a != 0 => format!("mesh direct {}, {}", shader_text("ms", p.a), ps(p.b)),
         Kind::Compute => format!("compute pipeline {:#x} (its CS not known)", p.pso),
         Kind::Graphics => format!("graphics pipeline {:#x} (its shaders not known)", p.pso),
         Kind::Mesh(k) => format!("mesh two-pass {k} pipeline {:#x} (its shaders not known)", p.pso),
+        Kind::DirectMesh => format!("mesh direct pipeline {:#x} (its shaders not known)", p.pso),
         Kind::Pc => format!("PC pipeline {:#x}", p.pso),
         Kind::MeshBatch => "mesh two-pass compute passes of deferred draws (all programs)".into(),
     }

@@ -365,6 +365,63 @@ pub(super) fn note_missing_abi_windows(
 /// which bind dedicated record buffers via `two_pass_stages`). Keeping a valid zeroed dummy VA in
 /// `u1` prevents NVIDIA root-UAV prefetch faults without burning 256 B of UMA per draw/dispatch.
 ///
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AbiBindMode {
+    Compute,
+    Graphics,
+    DirectMesh,
+}
+
+impl AbiBindMode {
+    fn is_gfx(self) -> bool {
+        matches!(self, Self::Graphics | Self::DirectMesh)
+    }
+}
+
+unsafe fn arena_table_for_gfx_slot(
+    cached: &mut Option<CachedTable>,
+    inline: usize,
+    args_gfx: &[u8],
+    u: &crate::gpu::uma::Uma,
+    arena: &mut crate::gpu::uma::Arena,
+    uma: &mut Vec<usize>,
+) -> Result<usize, usize> {
+    let args_len = args_gfx.len();
+    match *cached {
+        Some(c) if c.inline == inline && c.args_len == args_len => Ok(c.table_at),
+        _ => {
+            let table_bytes = (args_len - inline).max(16);
+            let p = arena.take(u, table_bytes, 256, uma).ok_or(table_bytes)?;
+            let spill = &args_gfx[inline..];
+            if !spill.is_empty() {
+                std::ptr::copy_nonoverlapping(spill.as_ptr(), p, spill.len());
+            }
+            let addr = p as usize;
+            *cached = Some(CachedTable { inline, args_len, table_at: addr });
+            Ok(addr)
+        }
+    }
+}
+
+#[inline]
+fn fill_direct_mesh_ms_io(
+    io: &mut [u32; crate::gpu::recomp::KERNEL_SGPRS],
+    layout: Option<&Layout>,
+    args_gfx: &[u8],
+    ms_table_at: usize,
+    heaps: [u32; 2],
+) {
+    let dst = &mut io[crate::gpu::recomp::IO_DIRECT_MS_USER_BASE
+        ..crate::gpu::recomp::IO_DIRECT_MS_USER_BASE + crate::gpu::recomp::IO_DIRECT_MS_USER_WORDS];
+    match layout {
+        Some(l) => console_list::fill_user_data_ms(l, args_gfx, ms_table_at as u64, heaps, dst),
+        None => {
+            dst[8] = ms_table_at as u32;
+            dst[9] = (ms_table_at >> 32) as u32;
+        }
+    }
+}
+
 /// Returns `Ok(None)` when `set_heap.is_none() && !s.heap_bound`, and `Err(asked_bytes)` when the
 /// recording's UMA arena is full so the caller can log outside the lock.
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +444,48 @@ pub(super) unsafe fn prepare_abi_bind_locked(
     pso_raw: usize,
     out_views: &mut SmallU64<16>,
 ) -> Result<Option<LockedAbiPrep>, usize> {
+    prepare_abi_bind_mode_locked(
+        s,
+        u,
+        if gfx { AbiBindMode::Graphics } else { AbiBindMode::Compute },
+        user_sgprs,
+        rs_raw,
+        win_vas,
+        limits,
+        groups,
+        group_limit,
+        span,
+        vw_gen,
+        check_va,
+        any_superseded,
+        set_heap,
+        root,
+        pso_raw,
+        out_views,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_abi_bind_mode_locked(
+    s: &mut State,
+    u: &crate::gpu::uma::Uma,
+    mode: AbiBindMode,
+    user_sgprs: Option<u32>,
+    rs_raw: usize,
+    win_vas: [u64; 4],
+    limits: [u32; 3],
+    groups: Option<[u32; 3]>,
+    group_limit: u32,
+    span: (u64, u64),
+    vw_gen: (u64, u64),
+    check_va: bool,
+    any_superseded: bool,
+    set_heap: Option<super::super::list_x::EnsureViewHeapResult>,
+    root: usize,
+    pso_raw: usize,
+    out_views: &mut SmallU64<16>,
+) -> Result<Option<LockedAbiPrep>, usize> {
+    let gfx = mode.is_gfx();
     let shared_view_bound = match set_heap {
         Some(res) => {
             if res.cacheable {
@@ -402,32 +501,22 @@ pub(super) unsafe fn prepare_abi_bind_locked(
             s.shared_view_bound
         }
     };
-    let args_len = if gfx { s.args_gfx.len() } else { s.args.len() };
-    let inline = if gfx {
-        s.layout_gfx.as_ref().map_or(0, |l| l.inline_gfx as usize)
+    let table_at = if gfx {
+        let inline = s.layout_gfx.as_ref().map_or(0, |l| l.inline_gfx as usize).min(s.args_gfx.len());
+        arena_table_for_gfx_slot(&mut s.cached_table_gfx, inline, &s.args_gfx, u, &mut s.arena, &mut s.uma)?
     } else {
-        s.layout.as_ref().map_or(0, |l| console_list::inline_for(l, user_sgprs) as usize)
-    }
-    .min(args_len);
-    let cached = if gfx { s.cached_table_gfx } else { s.cached_table };
-    let table_at = match cached {
-        Some(c) if c.inline == inline && c.args_len == args_len => c.table_at,
-        _ => {
-            let table_bytes = (args_len - inline).max(16);
-            let p = s.arena.take(u, table_bytes, 256, &mut s.uma).ok_or(table_bytes)?;
-            let spill = if gfx { &s.args_gfx[inline..] } else { &s.args[inline..] };
-            if !spill.is_empty() {
-                std::ptr::copy_nonoverlapping(spill.as_ptr(), p, spill.len());
-            }
-            let addr = p as usize;
-            let entry = Some(CachedTable { inline, args_len, table_at: addr });
-            if gfx {
-                s.cached_table_gfx = entry;
-            } else {
-                s.cached_table = entry;
-            }
-            addr
-        }
+        let inline = s
+            .layout
+            .as_ref()
+            .map_or(0, |l| console_list::inline_for(l, user_sgprs) as usize)
+            .min(s.args.len());
+        arena_table_for_gfx_slot(&mut s.cached_table, inline, &s.args, u, &mut s.arena, &mut s.uma)?
+    };
+    let ms_table_at = if mode == AbiBindMode::DirectMesh {
+        let ms_inline = s.layout_gfx.as_ref().map_or(0, |l| l.inline_ms as usize).min(s.args_gfx.len());
+        Some(arena_table_for_gfx_slot(&mut s.cached_table_ms, ms_inline, &s.args_gfx, u, &mut s.arena, &mut s.uma)?)
+    } else {
+        None
     };
     let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
     let io_at = s.arena.take(u, io_bytes, 256, &mut s.uma).ok_or(io_bytes)? as usize;
@@ -449,17 +538,23 @@ pub(super) unsafe fn prepare_abi_bind_locked(
         io.fill(0);
         if gfx {
             fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit);
+            if let Some(ms_at) = ms_table_at {
+                fill_direct_mesh_ms_io(io, s.layout_gfx.as_deref(), &s.args_gfx, ms_at, s.heaps);
+            }
         } else {
             fill_abi_io_into(io, s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit);
         }
     }
     #[cfg(not(target_endian = "little"))]
     {
-        let io = if gfx {
+        let mut io = if gfx {
             prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
         } else {
             prepared_abi_io(s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
         };
+        if let Some(ms_at) = ms_table_at {
+            fill_direct_mesh_ms_io(&mut io, s.layout_gfx.as_deref(), &s.args_gfx, ms_at, s.heaps);
+        }
         write_abi_io(&io, io_at as *mut u8);
     }
     collect_want_views_locked(s, gfx, span, vw_gen, super::super::view_want::Path::RootView, out_views);
@@ -580,6 +675,27 @@ pub(super) unsafe fn bind_abi_graphics_borrowed(
     original: usize,
     pso: usize,
 ) -> Result<(), String> {
+    bind_abi_graphics_mode_borrowed(this, list, original, pso, AbiBindMode::Graphics)
+}
+
+/// Bind a direct 1-pass `ms_6_6` + `ps_6_6` pipeline on UCL's ABI, populating PS user data in
+/// `io[0..34]` and MS user data in `io[40..74]`.
+pub(super) unsafe fn bind_abi_direct_mesh_borrowed(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    original: usize,
+    pso: usize,
+) -> Result<(), String> {
+    bind_abi_graphics_mode_borrowed(this, list, original, pso, AbiBindMode::DirectMesh)
+}
+
+unsafe fn bind_abi_graphics_mode_borrowed(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    original: usize,
+    pso: usize,
+    mode: AbiBindMode,
+) -> Result<(), String> {
     #[cfg(test)]
     {
         if STOP_ABI_LIST.load(Ordering::Acquire) == this as usize {
@@ -624,8 +740,8 @@ pub(super) unsafe fn bind_abi_graphics_borrowed(
     let any_superseded = super::super::placements::any_superseded();
     let mut wanted_views = SmallU64::<16>::new();
     let prep = match with(this, |s| {
-        prepare_abi_bind_locked(
-            s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None, 0, pso,
+        prepare_abi_bind_mode_locked(
+            s, u, mode, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None, 0, pso,
             &mut wanted_views,
         )
     }) {
@@ -633,13 +749,13 @@ pub(super) unsafe fn bind_abi_graphics_borrowed(
         Ok(None) => {
             let shared = super::super::list_x::ensure_view_heap(this);
             match with(this, |s| {
-                prepare_abi_bind_locked(
-                    s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded,
+                prepare_abi_bind_mode_locked(
+                    s, u, mode, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded,
                     Some(shared), 0, pso, &mut wanted_views,
                 )
             }) {
                 Ok(Some(prep)) => prep,
-                Ok(None) => unreachable!("prepare_abi_bind_locked with Some(shared) always returns Some"),
+                Ok(None) => unreachable!("prepare_abi_bind_mode_locked with Some(shared) always returns Some"),
                 Err(asked) => {
                     note_arena_full(u, asked);
                     return Err("unified memory is full".into());
@@ -1184,6 +1300,115 @@ mod abi_io_tests {
                 got, expected,
                 "real abi_binds GPU dispatch failed to deliver s6..s9 and/or IO_UMA_BASE_HI (got {got:#x?})"
             );
+        }
+    }
+
+    #[test]
+    fn direct_mesh_abi_populates_dual_ps_and_ms_io_banks_and_reuses_tables() {
+        use crate::gpu::recomp::{IO_DIRECT_MS_USER_BASE, IO_DIRECT_MS_USER_WORDS, IO_UMA_BASE_HI};
+
+        let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
+        let layout = Arc::new(Layout {
+            params: vec![
+                console_list::Param::Constants { at: 0, count: 4 },
+                console_list::Param::Constants { at: 16, count: 2 },
+                console_list::Param::Constants { at: 24, count: 2 },
+            ],
+            size: 32,
+            inline: 16,
+            inline_gfx: 16,
+            inline_ms: 24,
+            heaps: [true, true],
+        });
+        let mut args_gfx = Vec::with_capacity(32);
+        for w in 0xA000_0001u32..=0xA000_0008u32 {
+            args_gfx.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut s = State {
+            heap_bound: true,
+            layout_gfx: Some(layout),
+            args_gfx,
+            heaps: [0x1234_0000, 0x5678_0000],
+            ..Default::default()
+        };
+        let mut views = SmallU64::<16>::new();
+        let prep1 = unsafe {
+            prepare_abi_bind_mode_locked(
+                &mut s,
+                &u,
+                AbiBindMode::DirectMesh,
+                None,
+                0x200,
+                [0x1000; 4],
+                [0; 3],
+                None,
+                0,
+                (0, 0),
+                (0, 0),
+                false,
+                false,
+                None,
+                0,
+                0xBEEF,
+                &mut views,
+            )
+        }
+        .unwrap()
+        .unwrap();
+
+        let tbl_gfx = s.cached_table_gfx.expect("PS/gfx spill table cached");
+        let tbl_ms = s.cached_table_ms.expect("MS spill table cached");
+        assert_eq!(tbl_gfx.inline, 16);
+        assert_eq!(tbl_ms.inline, 24);
+        assert_ne!(tbl_gfx.table_at, tbl_ms.table_at);
+
+        let io = unsafe { std::slice::from_raw_parts(prep1.io_at as *const u32, KERNEL_SGPRS) };
+        // PS bank at io[0..34]: table ptr at io[0..2], inline args at io[8..12], heaps at io[12..14].
+        assert_eq!(io[0], tbl_gfx.table_at as u32);
+        assert_eq!(io[1], (tbl_gfx.table_at as u64 >> 32) as u32);
+        assert_eq!(&io[8..12], &[0xA000_0001, 0xA000_0002, 0xA000_0003, 0xA000_0004]);
+        assert_eq!(&io[12..14], &[0x1234_0000, 0x5678_0000]);
+
+        // MS bank at io[40..74]: table ptr at 40+8..40+10, inline args at 40+16..40+22 (`FIRST_SGPR_MS=16`), heaps at 40+22..40+24.
+        let ms_io = &io[IO_DIRECT_MS_USER_BASE..IO_DIRECT_MS_USER_BASE + IO_DIRECT_MS_USER_WORDS];
+        assert_eq!(ms_io[8], tbl_ms.table_at as u32);
+        assert_eq!(ms_io[9], (tbl_ms.table_at as u64 >> 32) as u32);
+        assert_eq!(
+            &ms_io[16..22],
+            &[0xA000_0001, 0xA000_0002, 0xA000_0003, 0xA000_0004, 0xA000_0005, 0xA000_0006]
+        );
+        assert_eq!(&ms_io[22..24], &[0x1234_0000, 0x5678_0000]);
+        assert_eq!(io[IO_UMA_BASE_HI], (u.base() >> 32) as u32);
+
+        // Second bind with unchanged args must reuse both cached spill tables while allocating fresh io.
+        let prep2 = unsafe {
+            prepare_abi_bind_mode_locked(
+                &mut s,
+                &u,
+                AbiBindMode::DirectMesh,
+                None,
+                0x200,
+                [0x1000; 4],
+                [0; 3],
+                None,
+                0,
+                (0, 0),
+                (0, 0),
+                false,
+                false,
+                None,
+                0,
+                0xBEEF,
+                &mut views,
+            )
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.cached_table_gfx.unwrap().table_at, tbl_gfx.table_at);
+        assert_eq!(s.cached_table_ms.unwrap().table_at, tbl_ms.table_at);
+        assert_ne!(prep2.io_at, prep1.io_at);
+        for block in s.uma {
+            assert!(u.free(block));
         }
     }
 }

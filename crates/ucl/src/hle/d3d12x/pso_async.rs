@@ -1074,7 +1074,8 @@ fn complete(build: &Arc<Build>, real: usize) {
         build.completed_secs.store(pressure_clock_secs(), Ordering::Relaxed);
         if build.kind == PipelineKind::Graphics && evict_graphics_enabled() {
             let evictable = super::real::is_translated_graphics(real)
-                && super::real::two_pass_of_exact(real).is_none();
+                && super::real::two_pass_of_exact(real).is_none()
+                && !super::real::is_direct_mesh_exact(real);
             build.evictable_graphics.store(evictable, Ordering::Release);
         }
     }

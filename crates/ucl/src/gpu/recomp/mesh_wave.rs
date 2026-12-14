@@ -75,11 +75,20 @@ pub struct MeshWaveReport {
     pub mbcnt_lo: Vec<u64>,
     pub mbcnt_hi: Vec<u64>,
     pub lane_reads: Vec<LaneRead>,
+    pub cross_half_ds: Vec<u64>,
     pub allocation_messages: Vec<u64>,
     pub barriers: Vec<u64>,
     pub exports: Vec<u64>,
     pub backedges: Vec<(u64, u64)>,
     pub loop_headers: BTreeSet<u64>,
+}
+
+impl MeshWaveReport {
+    /// Total cross-lane / cross-half read ops (`V_READFIRSTLANE`/`V_READLANE`/`V_WRITELANE` +
+    /// `DS_BPERMUTE`/`DS_PERMUTE`).
+    pub fn cross_half_lane_reads(&self) -> usize {
+        self.lane_reads.len() + self.cross_half_ds.len()
+    }
 }
 
 fn invalid_branch_target_reason(
@@ -417,6 +426,7 @@ pub fn analyze(code: &[u8]) -> MeshWaveReport {
         match name {
             "V_MBCNT_LO_U32_B32" => report.mbcnt_lo.push(instruction.pc),
             "V_MBCNT_HI_U32_B32" => report.mbcnt_hi.push(instruction.pc),
+            "DS_BPERMUTE_B32" | "DS_PERMUTE_B32" => report.cross_half_ds.push(instruction.pc),
             "S_BARRIER" => report.barriers.push(instruction.pc),
             "EXP" => report.exports.push(instruction.pc),
             "S_SENDMSG"
@@ -827,5 +837,14 @@ mod tests {
         clean.extend(one("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 2), ("SSRC1", 128)]));
         clean.extend(one("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0)]));
         assert!(analyze(&clean).mask_scc_branches.is_empty());
+    }
+
+    #[test]
+    fn cross_half_ds_ops_count_towards_cross_half_lane_reads() {
+        let mut code = one("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 1), ("ADDR", 0), ("DATA0", 2)]);
+        code.extend(one("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 3), ("ADDR", 0), ("DATA0", 4)]));
+        let r = analyze(&code);
+        assert_eq!(r.cross_half_ds, vec![0, 8]);
+        assert_eq!(r.cross_half_lane_reads(), 2);
     }
 }

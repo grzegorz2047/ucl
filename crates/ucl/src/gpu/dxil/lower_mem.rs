@@ -1984,7 +1984,7 @@ impl Lw {
             let t = self.andc(t, 1);
             let on = self.cmpc(Pred::Ne, t, 0);
             let z = self.c(0);
-            let lane = self.lane;
+            let lane = self.add_tid_lane.unwrap_or(self.lane);
             self.sel(on, lane, z)
         };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { self.c(0) };
@@ -2704,7 +2704,7 @@ impl Lw {
             let t = self.andc(t, 1);
             let on = self.cmpc(Pred::Ne, t, 0);
             let z = self.c(0);
-            let lane = self.lane;
+            let lane = self.add_tid_lane.unwrap_or(self.lane);
             self.sel(on, lane, z)
         };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { self.c(0) };
@@ -2823,7 +2823,7 @@ impl Lw {
         let a = if op.ends_with("_addtid") {
             self.addtid_window(d, store);
             let saddr = Self::fv(d, "SADDR");
-            let lane = self.lane;
+            let lane = self.add_tid_lane.unwrap_or(self.lane);
             let l4 = self.shlc(lane, 2);
             let base = match saddr {
                 0x7D | 0x7F => l4,
@@ -3491,6 +3491,9 @@ impl Lw {
         let srcs: Vec<Value> = (0..4).map(|i| self.vreg(f(&format!("VSRC{i}")))).collect();
         if self.mesh.is_some() {
             return self.mesh_export(d, en, tgt, compr, &srcs);
+        }
+        if self.direct_mesh.is_some() {
+            return self.direct_mesh_export(d, en, tgt, compr, &srcs);
         }
         if self.gfx.is_some() {
             return self.export_gfx(d, en, tgt, compr, &srcs);

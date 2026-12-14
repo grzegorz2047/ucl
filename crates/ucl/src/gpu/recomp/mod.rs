@@ -65,6 +65,7 @@ pub mod ps_masks;
 pub mod x64_masks;
 pub mod pso;
 pub use emit::mesh_passthrough;
+pub(crate) use emit::direct_mesh_wanted;
 pub mod runner;
 pub mod ssa;
 #[cfg(test)]
@@ -523,6 +524,12 @@ pub const IO_MESH_GROUP_BASE: usize = 118;
 /// user-data `io` byte offsets runtime-dynamic so the driver compiler cannot mis-hoist or
 /// fold constant-offset loads across mesh->PS handoff.
 pub const IO_USER_ZERO: usize = 119;
+/// Base `io` dword slot where direct 1-pass `ms_6_6` (`Entry::DirectMesh`) reads the console
+/// mesh shader's user SGPRs (`io[40..74]`), leaving `io[0..34]` dedicated to PS user data.
+pub const IO_DIRECT_MS_USER_BASE: usize = 40;
+/// Number of console user-SGPR slots preserved for MS inside `IO_DIRECT_MS_USER_BASE`.
+pub const IO_DIRECT_MS_USER_WORDS: usize = 34;
+const _: () = assert!(IO_DIRECT_MS_USER_BASE + IO_DIRECT_MS_USER_WORDS <= IO_GS_PRIMS);
 
 impl GsInterface {
     /// bytes of one ES vertex in LDS (ESGS item: 16 per ES output register)

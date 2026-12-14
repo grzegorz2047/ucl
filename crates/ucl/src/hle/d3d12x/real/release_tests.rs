@@ -452,16 +452,18 @@ fn live_native_pso_stats_tracks_kinds_and_formats_line() {
     snap.by_kind[NativePsoKind::Graphics as usize] = LivePsoKindStats { count: 20, dxil_bytes: 1 << 20 };
     snap.by_kind[NativePsoKind::TwoPassMesh as usize] = LivePsoKindStats { count: 5, dxil_bytes: 256 << 10 };
     snap.by_kind[NativePsoKind::TwoPassCompute as usize] = LivePsoKindStats { count: 5, dxil_bytes: 768 << 10 };
+    snap.by_kind[NativePsoKind::DirectMesh as usize] = LivePsoKindStats { count: 3, dxil_bytes: 512 << 10 };
     snap.by_kind[NativePsoKind::StandIn as usize] = LivePsoKindStats { count: 2, dxil_bytes: 0 };
-    assert_eq!(snap.total_count(), 46);
-    assert_eq!(snap.total_dxil_bytes(), (4 << 20) + (512 << 10));
+    assert_eq!(snap.total_count(), 49);
+    assert_eq!(snap.total_dxil_bytes(), 5 << 20);
     let line = snap.line();
-    assert!(line.contains("native PSOs alive: 46 (4.5 MiB DXIL)"), "{line}");
+    assert!(line.contains("native PSOs alive: 49 (5.0 MiB DXIL)"), "{line}");
     assert!(line.contains("compute 10 (2.0 MiB)"), "{line}");
     assert!(line.contains("split 4 (0.5 MiB)"), "{line}");
     assert!(line.contains("graphics 20 (1.0 MiB)"), "{line}");
     assert!(line.contains("two-pass mesh 5 (0.2 MiB)"), "{line}");
     assert!(line.contains("two-pass compute 5 (0.8 MiB)"), "{line}");
+    assert!(line.contains("direct mesh 3 (0.5 MiB)"), "{line}");
     assert!(line.contains("stand-in 2 (0.0 MiB)"), "{line}");
 
     // Live table insert / overwrite / forget_pso / forget_live_pso round-trip on unique addresses.
