@@ -379,7 +379,7 @@ pub(super) fn cached_watch_ranges(u: &crate::gpu::uma::Uma, measure: bool) -> (A
                     t.coarse.keys().map(|&b| (b << SRC_COARSE_SHIFT, (b + 1) << SRC_COARSE_SHIFT)),
                 );
                 let mirror_blocks = t.mirror_gpu_blocks();
-                let view_blocks = t.view_coarse.len();
+                let view_blocks = mirror_blocks.len();
                 (wanted, mirror_blocks, view_blocks)
             };
             let bytes = span_bytes(&tex_wanted);
@@ -391,12 +391,12 @@ pub(super) fn cached_watch_ranges(u: &crate::gpu::uma::Uma, measure: bool) -> (A
             }
         },
         |mirror_gpu_blocks, view_block_count| {
-            // Only watch 2 MiB mirror CPU-backing blocks whose GPU-view page overlaps a live
-            // CPU-backed texture block (both normal `coarse` and UMA view-window `view_coarse`;
+            // Only watch exact 64 KiB mirror CPU-backing spans whose GPU-view page overlaps a live
+            // GPU-view / view-window texture block (`view_coarse` / `gpu_view_coarse`;
             // `sparse::mapped_ranges()` already watches the real CPU addresses backing mapped
             // sparse tiles over GPU views).
             let (mirror_raw, all_bytes) =
-                crate::hle::kernelx::mirrors::shown_blocks_for_gpu_blocks(mirror_gpu_blocks);
+                crate::hle::kernelx::mirrors::shown_ranges_for_gpu_blocks(mirror_gpu_blocks);
             if all_bytes > 0 && view_block_count > 0 && mirror_raw.is_empty() {
                 static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, Ordering::Relaxed) {
@@ -423,4 +423,92 @@ pub(super) fn cached_watch_ranges(u: &crate::gpu::uma::Uma, measure: bool) -> (A
         }
     }
     (ranges, call_ranges)
+}
+
+#[cfg(test)]
+mod exact_mirror_watch_tests {
+    use super::*;
+    use crate::hle::kernelx::mirrors;
+
+    #[test]
+    fn watch_cache_tracks_exact_64k_mirror_spans_merges_within_gap_and_invalidates_on_shown_gen() {
+        const PAGE: usize = mirrors::PAGE;
+        let gpu = 0x5_E000_0000usize;
+        let pool = 0x6_0000_0000usize;
+        let gpu_blk = gpu >> mirrors::WATCH_BLOCK_SHIFT;
+        let uma_regions = vec![(pool, 64 << 20)];
+        let cache = Mutex::new(WatchCache::new());
+
+        let fetch_mirror = |blks: &[usize], _: usize| {
+            let (raw, all_bytes) = mirrors::shown_ranges_for_gpu_blocks(blks);
+            let wanted = merge_touching_spans(raw);
+            let bytes = span_bytes(&wanted);
+            MirrorWatchPart { wanted, bytes, all_bytes }
+        };
+        let empty_tex = || TexWatchPart {
+            wanted: Vec::new(),
+            bytes: 0,
+            mirror_gpu_blocks: vec![gpu_blk],
+            view_block_count: 1,
+        };
+        let empty_sparse = || SparseWatchPart { wanted: Vec::new(), bytes: 0 };
+
+        mirrors::set_for_watch_test(gpu, 1, pool + PAGE);
+        let key1 = WatchKey {
+            sparse_gen: 1,
+            tex_gen: 1,
+            res_gen: 1,
+            mirror_gen: mirrors::shown_gen(),
+        };
+        let (r1, _) = resolve_watch_ranges(
+            &cache,
+            key1,
+            false,
+            || uma_regions.clone(),
+            Vec::new,
+            empty_tex,
+            fetch_mirror,
+            empty_sparse,
+        );
+        assert_eq!(*r1, vec![(pool + PAGE, PAGE)]);
+
+        // Nearby 64 KiB page within WATCH_GAP in the same 2 MiB block must bump shown_gen and merge.
+        mirrors::set_for_watch_test(gpu + PAGE, 2, pool + 4 * PAGE);
+        let g2 = mirrors::shown_gen();
+        assert!(g2 > key1.mirror_gen);
+        let key2 = WatchKey { mirror_gen: g2, ..key1 };
+        let (r2, _) = resolve_watch_ranges(
+            &cache,
+            key2,
+            false,
+            || uma_regions.clone(),
+            Vec::new,
+            empty_tex,
+            fetch_mirror,
+            empty_sparse,
+        );
+        assert_eq!(*r2, vec![(pool + PAGE, 4 * PAGE)]);
+
+        // Distant 64 KiB page (> WATCH_GAP away) stays a separate exact 64 KiB span.
+        let far_place = pool + (16 << 20) + 2 * PAGE;
+        mirrors::set_for_watch_test(gpu + 2 * PAGE, 3, far_place);
+        let g3 = mirrors::shown_gen();
+        assert!(g3 > g2);
+        let key3 = WatchKey { mirror_gen: g3, ..key2 };
+        let (r3, _) = resolve_watch_ranges(
+            &cache,
+            key3,
+            false,
+            || uma_regions.clone(),
+            Vec::new,
+            empty_tex,
+            fetch_mirror,
+            empty_sparse,
+        );
+        assert_eq!(*r3, vec![(pool + PAGE, 4 * PAGE), (far_place, PAGE)]);
+
+        for off in [0, PAGE, 2 * PAGE] {
+            mirrors::unset_for_watch_test(gpu + off);
+        }
+    }
 }

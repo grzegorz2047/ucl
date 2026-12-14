@@ -117,7 +117,7 @@ mod tracked_views;
 use tracked_views::*;
 pub(super) use tracked_views::{
     SharedViewEpoch, reserve_shared_view_epoch, cancel_shared_view_epoch, attach_shared_view_epoch,
-    poison_shared_view_epoch, SrvSlot, TrackedSrvLifetimeGuard, lock_tracked_srv_write,
+    poison_shared_view_epoch, SrvSlot, TrackedSrvLifetimeGuard, TrackedSrvWriteGuard, lock_tracked_srv_write,
     lock_tracked_srv_lifetime, track_srv_with_lease, clear_tracked_srv, copy_tracked_srvs,
     untracked_deferred_copies, materialized_shared_deferred_copies, rebind_deferred_copies,
     forget_srv_heap, forget_srv_heap_after_release,

@@ -108,8 +108,13 @@ pub(super) struct Table {
     pub(super) coarse: BTreeMap<usize, u32>,
     /// 2 MiB blocks of active CPU-backed textures whose `src` lies inside an unwatchable UMA view
     /// window (`Entry::paged`): never added to `tex_wanted`, but fed into
-    /// `mirrors::shown_blocks_for_gpu_blocks` so their backing CPU mirror pool pages stay watched.
+    /// `mirrors::shown_ranges_for_gpu_blocks` so their backing CPU mirror pool pages stay watched.
     pub(super) view_coarse: BTreeMap<usize, u32>,
+    /// 2 MiB GPU-view VA blocks (`Entry::va >> SRC_COARSE_SHIFT`) for active CPU-backed textures
+    /// placed inside a paired GPU view (`Entry::in_gpu_view`). Ensures mirror-backed textures keep
+    /// coverage even when `!in_view` or `!paged` keeps them out of `view_coarse`, while excluding
+    /// unrelated regular `self.coarse` blocks.
+    pub(super) gpu_view_coarse: BTreeMap<usize, u32>,
     /// Upload telemetry for live committed fallback entries (empty for normal/placed textures).
     pub(super) fallback_uploads: BTreeMap<usize, FallbackUploadStats>,
 }
@@ -117,7 +122,8 @@ pub(super) struct Table {
 /// the size of `Table::coarse`'s blocks (2 MiB, reducing unrelated adjacent watched memory vs 16 MiB)
 pub(super) const SRC_COARSE_SHIFT: usize = 21;
 
-/// goes up whenever a block of `Table::coarse` or `Table::view_coarse` becomes used or unused
+/// goes up whenever a block of `Table::coarse`, `Table::view_coarse`, or `Table::gpu_view_coarse`
+/// becomes used or unused
 pub(super) static COARSE_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// the piece (1 MiB) of an address, for `Table::src_pieces`
@@ -173,6 +179,7 @@ impl Table {
             pending_res: std::collections::BTreeSet::new(),
             coarse: BTreeMap::new(),
             view_coarse: BTreeMap::new(),
+            gpu_view_coarse: BTreeMap::new(),
             fallback_uploads: BTreeMap::new(),
         }
     }
@@ -227,10 +234,18 @@ impl Table {
         }
     }
 
-    /// All 2 MiB GPU-view / source block indices covered by live CPU-backed textures, including
-    /// paged textures inside UMA view windows (`view_coarse`), for filtering mirror write-watch.
+    /// All 2 MiB GPU-view block indices relying on `mirrors` write-watching (`view_coarse` and
+    /// `gpu_view_coarse`), excluding unrelated regular non-GPU-view `self.coarse` blocks.
     pub(super) fn mirror_gpu_blocks(&self) -> Vec<usize> {
-        self.coarse.keys().chain(self.view_coarse.keys()).copied().collect()
+        let mut blocks: Vec<usize> = self
+            .view_coarse
+            .keys()
+            .chain(self.gpu_view_coarse.keys())
+            .copied()
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks
     }
 
     /// Append active CPU-backed texture handles whose `[src, src + size)` source range overlaps at
@@ -317,16 +332,53 @@ impl Table {
         out.into_iter().collect()
     }
 
+    fn link_gpu_view_va(&mut self, e: &Entry) {
+        if e.cpu_backed && e.in_gpu_view {
+            let last_va = e.va.saturating_add((e.tex.size() as usize).max(1) - 1);
+            for b in (e.va >> SRC_COARSE_SHIFT)..=(last_va >> SRC_COARSE_SHIFT) {
+                let c = self.gpu_view_coarse.entry(b).or_insert(0);
+                *c += 1;
+                if *c == 1 {
+                    COARSE_GEN.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    fn unlink_gpu_view_va(&mut self, e: &Entry) {
+        if e.cpu_backed && e.in_gpu_view {
+            let last_va = e.va.saturating_add((e.tex.size() as usize).max(1) - 1);
+            for b in (e.va >> SRC_COARSE_SHIFT)..=(last_va >> SRC_COARSE_SHIFT) {
+                let gone = match self.gpu_view_coarse.get_mut(&b) {
+                    Some(c) if *c > 1 => {
+                        *c -= 1;
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                if gone {
+                    self.gpu_view_coarse.remove(&b);
+                    COARSE_GEN.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+    }
+
     /// `by_res` gets and loses its entries here alone, with the count of those the CPU backs.
     fn put_active(&mut self, res: usize, e: Entry) {
         self.cpu_backed += usize::from(e.cpu_backed);
-        let before = self.by_res.insert(res, e);
-        self.cpu_backed -= usize::from(before.is_some_and(|e| e.cpu_backed));
+        self.link_gpu_view_va(&e);
+        if let Some(before) = self.by_res.insert(res, e) {
+            self.cpu_backed -= usize::from(before.cpu_backed);
+            self.unlink_gpu_view_va(&before);
+        }
     }
 
     fn take_active(&mut self, res: usize) -> Option<Entry> {
         let e = self.by_res.remove(&res)?;
         self.cpu_backed -= usize::from(e.cpu_backed);
+        self.unlink_gpu_view_va(&e);
         Some(e)
     }
 
@@ -802,5 +854,86 @@ mod touched_by_tests {
         // Unlinking removes the texture from pre-filtered results while keeping siblings intact.
         tbl.unlink_src(2, 0x10_0000_4000, 0x4000, false);
         assert_eq!(tbl.touched_by(&[0x10_0000_5000]), BTreeSet::from([5]));
+    }
+}
+
+#[cfg(test)]
+mod mirror_gpu_blocks_tests {
+    use super::*;
+
+    fn test_entry(va: usize, src: usize, in_gpu_view: bool, paged: bool, cpu_backed: bool) -> Entry {
+        let mut d = [0u8; 0x38];
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[0x10..0x18].copy_from_slice(&64u64.to_le_bytes());
+        d[0x18..0x1C].copy_from_slice(&64u32.to_le_bytes());
+        d[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+        d[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes());
+        d[0x20..0x24].copy_from_slice(&28u32.to_le_bytes());
+        d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
+        Entry {
+            device: 0,
+            committed_bytes: 0,
+            committed_reason: CommittedReason::None,
+            va,
+            src,
+            in_gpu_view,
+            in_view: false,
+            paged,
+            tex: Arc::new(xg::Texture::new(&d).unwrap()),
+            states: Vec::new(),
+            pending: false,
+            gpu_written: false,
+            written_call: 0,
+            gpu_writers: Vec::new(),
+            cpu_backed,
+            placed: true,
+            unmapped: false,
+            generation: 0,
+            known: Default::default(),
+            target: false,
+        }
+    }
+
+    #[test]
+    fn mirror_gpu_blocks_covers_gpu_views_and_excludes_unrelated_regular_coarse() {
+        let mut tbl = Table::new();
+        let regular_va = 0x20_0000_0000usize;
+        let gpu_va = 0x40_0000_0000usize;
+        let cpu_view = 0x30_0000_0000usize;
+
+        let _in_view_false = set_test_in_view_window(false);
+        // Regular non-GPU-view CPU texture: stays in `coarse` only, not `mirror_gpu_blocks`.
+        tbl.insert(1, test_entry(regular_va, regular_va, false, false, true));
+        assert!(tbl.coarse.contains_key(&(regular_va >> SRC_COARSE_SHIFT)));
+        assert!(tbl.mirror_gpu_blocks().is_empty());
+
+        // Paired GPU-view texture (`in_gpu_view = true`) with `!paged` (`src = cpu_view`) and
+        // `!in_view` must still include `gpu_va >> SRC_COARSE_SHIFT` in `mirror_gpu_blocks`.
+        let gen_before = COARSE_GEN.load(Ordering::Acquire);
+        tbl.insert(2, test_entry(gpu_va, cpu_view, true, false, true));
+        assert!(COARSE_GEN.load(Ordering::Acquire) > gen_before);
+        assert_eq!(tbl.mirror_gpu_blocks(), vec![gpu_va >> SRC_COARSE_SHIFT]);
+
+        // Direct `view_coarse` link also merges and deduplicates cleanly.
+        let view_va = 0x40_8000_0000usize;
+        tbl.link_src_with(3, gpu_va, 0x1_0000, true);
+        tbl.link_src_with(4, view_va, 0x1_0000, true);
+        assert_eq!(
+            tbl.mirror_gpu_blocks(),
+            vec![gpu_va >> SRC_COARSE_SHIFT, view_va >> SRC_COARSE_SHIFT]
+        );
+
+        let gen_unlink = COARSE_GEN.load(Ordering::Acquire);
+        let _ = tbl.remove(2);
+        assert!(COARSE_GEN.load(Ordering::Acquire) > gen_unlink);
+        assert!(tbl.gpu_view_coarse.is_empty());
+        assert_eq!(
+            tbl.mirror_gpu_blocks(),
+            vec![gpu_va >> SRC_COARSE_SHIFT, view_va >> SRC_COARSE_SHIFT]
+        );
+        tbl.unlink_src(3, gpu_va, 0x1_0000, true);
+        tbl.unlink_src(4, view_va, 0x1_0000, true);
+        assert!(tbl.mirror_gpu_blocks().is_empty());
     }
 }

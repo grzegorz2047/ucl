@@ -3,6 +3,326 @@ use super::*;
 
 pub(super) mod view_at;
 
+const TRACKED_SLOT_CAP: usize = super::super::console_heap::GLOBAL_MAX as usize / 2;
+const TRACKED_WORD_COUNT: usize = (TRACKED_SLOT_CAP + 63) / 64;
+
+/// Lock-free conservative bitset tracking shared-heap console descriptor slots that may hold an
+/// entry in `vram::TRACKED_SRVS`. Zero means the slot is guaranteed untracked so CBV/UAV/buffer/
+/// non-shared descriptor writes skip `TRACKED_SRV_WRITES` and `TRACKED_SRVS` completely.
+struct TrackedSlotBits {
+    words: [AtomicU64; TRACKED_WORD_COUNT],
+    overflow: AtomicBool,
+}
+
+impl TrackedSlotBits {
+    const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; TRACKED_WORD_COUNT],
+            overflow: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn coords(slot: &super::super::console_heap::Slot) -> Option<(usize, u64)> {
+        if (slot.index & 1) == 0 {
+            let bit = (slot.index as usize) >> 1;
+            if bit < TRACKED_SLOT_CAP {
+                return Some((bit >> 6, 1u64 << (bit & 63)));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn may_have(&self, slot: &super::super::console_heap::Slot) -> bool {
+        if slot.shared_srv == 0 {
+            return false;
+        }
+        match Self::coords(slot) {
+            Some((word, mask)) => (self.words[word].load(Ordering::Acquire) & mask) != 0,
+            None => self.overflow.load(Ordering::Acquire),
+        }
+    }
+
+    #[inline]
+    fn mark(&self, slot: &super::super::console_heap::Slot) {
+        if slot.shared_srv == 0 {
+            return;
+        }
+        match Self::coords(slot) {
+            Some((word, mask)) => {
+                let w = &self.words[word];
+                if (w.load(Ordering::Relaxed) & mask) == 0 {
+                    w.fetch_or(mask, Ordering::Release);
+                }
+            }
+            None => {
+                self.overflow.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&self, slot: &super::super::console_heap::Slot) {
+        if let Some((word, mask)) = Self::coords(slot) {
+            let w = &self.words[word];
+            if (w.load(Ordering::Relaxed) & mask) != 0 {
+                w.fetch_and(!mask, Ordering::Release);
+            }
+        }
+    }
+}
+
+static TRACKED_SLOTS: TrackedSlotBits = TrackedSlotBits::new();
+
+#[inline]
+fn slot_may_have_tracked_srv(slot: &super::super::console_heap::Slot) -> bool {
+    super::super::vram::srv_tracking_enabled() && TRACKED_SLOTS.may_have(slot)
+}
+
+#[inline]
+fn mark_slot_may_have_tracked_srv(slot: &super::super::console_heap::Slot) {
+    if super::super::vram::srv_tracking_enabled() {
+        TRACKED_SLOTS.mark(slot);
+    }
+}
+
+#[inline]
+fn clear_tracked_srv_in_slot(slot: &super::super::console_heap::Slot) {
+    super::super::vram::clear_tracked_srv(slot);
+    TRACKED_SLOTS.clear(slot);
+}
+
+const SLOT_LOCK_COUNT: usize = 64;
+const OVERFLOW_STRIPE: usize = SLOT_LOCK_COUNT - 1;
+static SLOT_LOCKS: [Mutex<()>; SLOT_LOCK_COUNT] = [const { Mutex::new(()) }; SLOT_LOCK_COUNT];
+
+#[inline]
+fn slot_stripe(slot: &super::super::console_heap::Slot) -> usize {
+    match TrackedSlotBits::coords(slot) {
+        Some((word, mask)) => {
+            let bit_in_word = mask.trailing_zeros() as usize;
+            ((word << 6) | bit_in_word) & (SLOT_LOCK_COUNT - 1)
+        }
+        None => OVERFLOW_STRIPE,
+    }
+}
+
+#[inline]
+fn add_shared_run_stripes(mask: &mut u64, base: &super::super::console_heap::Slot, run: u32) {
+    if base.shared_srv == 0 || run == 0 || *mask == u64::MAX {
+        return;
+    }
+    if (base.index & 1) != 0 {
+        *mask |= 1u64 << OVERFLOW_STRIPE;
+        return;
+    }
+    let start_bit = (base.index as usize) >> 1;
+    let end_bit = start_bit.saturating_add(run as usize);
+    if end_bit <= TRACKED_SLOT_CAP {
+        if run >= 64 {
+            *mask = u64::MAX;
+        } else {
+            let bits = (1u64 << run) - 1;
+            *mask |= bits.rotate_left((start_bit & 63) as u32);
+        }
+        return;
+    }
+    let valid = TRACKED_SLOT_CAP.saturating_sub(start_bit);
+    if valid >= 64 {
+        *mask = u64::MAX;
+    } else if valid > 0 {
+        let bits = (1u64 << valid) - 1;
+        *mask |= bits.rotate_left((start_bit & 63) as u32);
+    }
+    *mask |= 1u64 << OVERFLOW_STRIPE;
+}
+
+#[inline]
+fn visit_sorted_stripes(mut mask: u64, mut visit: impl FnMut(usize)) {
+    while mask != 0 {
+        let stripe = mask.trailing_zeros() as usize;
+        visit(stripe);
+        mask &= mask - 1;
+    }
+}
+
+struct MultiSlotLocks<'a> {
+    _guards: [Option<std::sync::MutexGuard<'a, ()>>; SLOT_LOCK_COUNT],
+}
+
+fn lock_slot_stripes_from<'a>(
+    locks: &'a [Mutex<()>; SLOT_LOCK_COUNT],
+    mask: u64,
+) -> MultiSlotLocks<'a> {
+    let mut guards = [const { None }; SLOT_LOCK_COUNT];
+    let mut len = 0usize;
+    visit_sorted_stripes(mask, |stripe| {
+        guards[len] = Some(locks[stripe].lock().unwrap());
+        len += 1;
+    });
+    MultiSlotLocks { _guards: guards }
+}
+
+#[inline]
+fn lock_slot_stripes(mask: u64) -> MultiSlotLocks<'static> {
+    lock_slot_stripes_from(&SLOT_LOCKS, mask)
+}
+
+#[inline]
+fn lock_slot_stripe(slot: &super::super::console_heap::Slot) -> std::sync::MutexGuard<'static, ()> {
+    SLOT_LOCKS[slot_stripe(slot)].lock().unwrap()
+}
+
+#[inline]
+fn overwrite_slot_if_tracked<'a, G>(
+    slot: &super::super::console_heap::Slot,
+    slot_locks: &'a [Mutex<()>; SLOT_LOCK_COUNT],
+    bits: &TrackedSlotBits,
+    tracking_enabled: bool,
+    lock_write_and_clear: impl FnOnce(&TrackedSlotBits) -> Option<G>,
+) -> (Option<G>, Option<std::sync::MutexGuard<'a, ()>>) {
+    if slot.shared_srv == 0 {
+        return (None, None);
+    }
+    let slot_lock = Some(slot_locks[slot_stripe(slot)].lock().unwrap());
+    let tracked_write = if tracking_enabled && bits.may_have(slot) {
+        lock_write_and_clear(bits)
+    } else {
+        None
+    };
+    (tracked_write, slot_lock)
+}
+
+/// Drop order matters: `_tracked_write` (`TRACKED_SRV_WRITES`) must release before `_slot_lock`.
+struct SlotWriteGuard {
+    _tracked_write: Option<super::super::vram::TrackedSrvWriteGuard>,
+    _slot_lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[inline]
+fn take_tracked_write_if_needed(
+    slot: &super::super::console_heap::Slot,
+) -> Option<super::super::vram::TrackedSrvWriteGuard> {
+    if !slot_may_have_tracked_srv(slot) {
+        return None;
+    }
+    let lock = super::super::vram::lock_tracked_srv_write();
+    clear_tracked_srv_in_slot(slot);
+    lock
+}
+
+#[inline]
+fn begin_untracked_slot_overwrite(slot: &super::super::console_heap::Slot) -> SlotWriteGuard {
+    let (_tracked_write, _slot_lock) = overwrite_slot_if_tracked(
+        slot,
+        &SLOT_LOCKS,
+        &TRACKED_SLOTS,
+        super::super::vram::srv_tracking_enabled(),
+        |_| {
+            let lock = super::super::vram::lock_tracked_srv_write();
+            clear_tracked_srv_in_slot(slot);
+            lock
+        },
+    );
+    SlotWriteGuard {
+        _tracked_write,
+        _slot_lock,
+    }
+}
+
+const PRIMARY_LUID_UNSET: u8 = 0;
+const PRIMARY_LUID_CLAIMING: u8 = 1;
+const PRIMARY_LUID_READY: u8 = 2;
+
+/// Lock-free cache for `D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW` queries on the
+/// primary adapter LUID for `0 < fmt < 256`, falling back to `device_x::pc_typed_uav_supported`
+/// for secondary adapters or `fmt >= 256`. Keying by `ID3D12Device::GetAdapterLuid()` avoids
+/// raw COM pointer ABA across device destruction and recreation.
+struct PrimaryTypedUavCache {
+    state: std::sync::atomic::AtomicU8,
+    luid: AtomicU64,
+    probed: [AtomicU64; 4],
+    supported: [AtomicU64; 4],
+}
+
+impl PrimaryTypedUavCache {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(PRIMARY_LUID_UNSET),
+            luid: AtomicU64::new(0),
+            probed: [const { AtomicU64::new(0) }; 4],
+            supported: [const { AtomicU64::new(0) }; 4],
+        }
+    }
+
+    #[inline]
+    fn matches_primary(&self, luid_u64: u64) -> bool {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                PRIMARY_LUID_READY => return self.luid.load(Ordering::Relaxed) == luid_u64,
+                PRIMARY_LUID_UNSET => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            PRIMARY_LUID_UNSET,
+                            PRIMARY_LUID_CLAIMING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        self.luid.store(luid_u64, Ordering::Relaxed);
+                        self.state.store(PRIMARY_LUID_READY, Ordering::Release);
+                        return true;
+                    }
+                }
+                _ => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn check_with(&self, luid_u64: u64, fmt: i32, probe: impl FnOnce(i32) -> bool) -> bool {
+        if fmt <= 0 {
+            return true;
+        }
+        let fmt_u = fmt as u32;
+        if fmt_u >= 256 || !self.matches_primary(luid_u64) {
+            return probe(fmt);
+        }
+        let idx = fmt_u as usize;
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        if (self.probed[word].load(Ordering::Acquire) & mask) != 0 {
+            return (self.supported[word].load(Ordering::Acquire) & mask) != 0;
+        }
+        let supported = probe(fmt);
+        if supported {
+            self.supported[word].fetch_or(mask, Ordering::Release);
+        }
+        self.probed[word].fetch_or(mask, Ordering::Release);
+        supported
+    }
+}
+
+static PRIMARY_TYPED_UAV_CACHE: PrimaryTypedUavCache = PrimaryTypedUavCache::new();
+
+#[inline]
+unsafe fn cached_pc_typed_uav_supported(dev_raw: *mut c_void, fmt: i32) -> bool {
+    if dev_raw.is_null() || fmt <= 0 {
+        return true;
+    }
+    let Some(dev) = ID3D12Device::from_raw_borrowed(&dev_raw) else {
+        return true;
+    };
+    let luid = dev.GetAdapterLuid();
+    let luid_u64 = ((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64);
+    PRIMARY_TYPED_UAV_CACHE.check_with(luid_u64, fmt, |f| {
+        super::super::device_x::pc_typed_uav_supported(dev_raw, f)
+    })
+}
+
 fn view_dim_to_image_type(dim: i32) -> Option<crate::gpu::desc::ImageType> {
     use crate::gpu::desc::ImageType as T;
     match dim {
@@ -261,7 +581,6 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
         let f: unsafe extern "system" fn(*mut c_void, *const D3D12_CONSTANT_BUFFER_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 17));
         return f(this, desc, cpu);
     };
-    let _tracked_write_lock = super::super::vram::lock_tracked_srv_write();
     let (va, size) = desc.as_ref().map_or((0, 0), |d| (d.BufferLocation, d.SizeInBytes));
     check_desc_window(super::super::va_checks::Site::DescCbv, va, size as u64);
     let words = cbv_at(crate::gpu::uma::get(), va, size).unwrap_or_else(|| {
@@ -269,7 +588,7 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
         crate::gpu::desc::cbv_words(0, 0)
     });
     super::super::view_want::want(super::super::view_want::Path::Cbv, va, size as u64);
-    super::super::vram::clear_tracked_srv(&slot);
+    let _slot_guard = begin_untracked_slot_overwrite(&slot);
     super::super::console_heap::write(&slot, &words);
 }
 
@@ -512,17 +831,26 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     let n = runs.as_slice().iter().map(|r| r.2).sum::<u32>();
     let (mut has_shared_dst, mut has_shared_src, mut has_shared_to_non_shared, mut has_shared_to_shared) =
         (false, false, false, false);
+    let mut stripe_mask = 0u64;
     if !d0.sampler {
-        for &(d, s, _) in runs.as_slice() {
+        for &(d, s, run) in runs.as_slice() {
             let d_sh = d.shared_srv != 0;
             let s_sh = s.shared_srv != 0;
             has_shared_dst |= d_sh;
             has_shared_src |= s_sh;
             has_shared_to_non_shared |= !d_sh && s_sh;
             has_shared_to_shared |= d_sh && s_sh;
+            if d_sh {
+                add_shared_run_stripes(&mut stripe_mask, &d, run);
+            }
+            if s_sh {
+                add_shared_run_stripes(&mut stripe_mask, &s, run);
+            }
         }
     }
     let has_any_shared = has_shared_dst || has_shared_src;
+    // Lock order: SLOT_LOCKS (ascending stripe index) -> TRACKED_SRV_WRITES -> SLOT_WRITES -> MADE.
+    let _slot_locks = lock_slot_stripes(stripe_mask);
     // Non-shared slots are never entered in `TRACKED_SRVS`, so copies touching zero shared-heap
     // view slots skip `TRACKED_SRV_WRITES` and all SRV-tracking locks/allocations completely.
     let _tracked_write_lock = has_any_shared.then(super::super::vram::lock_tracked_srv_write).flatten();
@@ -601,7 +929,22 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
         }
         #[cfg(test)]
         srv_tests::observe_pre_copy_tracked_srvs_in_flight();
+        let any_tracked_src = copies.iter().any(|(s, ..)| slot_may_have_tracked_srv(s));
+        if any_tracked_src {
+            for (_, d, _, _) in copies {
+                if d.shared_srv != 0 {
+                    mark_slot_may_have_tracked_srv(d);
+                }
+            }
+        }
         super::super::vram::copy_tracked_srvs(this as usize, copies);
+        if !any_tracked_src {
+            for (_, d, _, _) in copies {
+                if d.shared_srv != 0 {
+                    TRACKED_SLOTS.clear(d);
+                }
+            }
+        }
         if !direct_real.is_empty() {
             if let Some(dev) = ID3D12Device::from_raw_borrowed(&this) {
                 let drop_tracked = !super::super::vram::budget_evict_enabled();
@@ -616,15 +959,16 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
                     native_create_srv(dev, real_res.as_raw(), desc.as_ref(), dst_slot.pc_srv);
                     super::super::console_heap::republish_copied_srv(&dst_slot, placeholder, &sources);
                     if drop_tracked && !view_at::tracks_resource(placeholder) {
-                        super::super::vram::clear_tracked_srv(&dst_slot);
+                        clear_tracked_srv_in_slot(&dst_slot);
                     }
                 }
             }
         }
     }
     drop(sources);
-    // (materializing takes `TRACKED_SRV_WRITES` itself)
+    // (materializing takes `TRACKED_SRV_WRITES` itself; drop `_slot_locks` too before rebinding)
     drop(_tracked_write_lock);
+    drop(_slot_locks);
     if !rebinds.is_empty() {
         if let Some(dev) = ID3D12Device::from_raw_borrowed(&this) {
             super::super::vram::rebind_deferred_copies(dev, rebinds);
@@ -821,8 +1165,11 @@ unsafe fn dev_create_uav_checked_inner(
     } else {
         None
     };
-    let materialized_res = super::super::vram::materialized_resource(res as usize);
-    if let Some(rd) = resource_desc_for_view(res, materialized_res.as_ref(), alias_uav_fmt) {
+    let rd_opt = {
+        let materialized_res = super::super::vram::materialized_resource(res as usize);
+        resource_desc_for_view(res, materialized_res.as_ref(), alias_uav_fmt)
+    };
+    if let Some(rd) = rd_opt {
         let is_tex = rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
         let has_uav_flag = rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
         if is_tex && has_uav_flag {
@@ -846,7 +1193,7 @@ unsafe fn dev_create_uav_checked_inner(
             } else if eff_fmt != 0 && eff_fmt != res_fmt {
                 patched = Some(default_uav_desc(&rd, eff_fmt));
             }
-            if eff_fmt != 0 && !super::super::device_x::pc_typed_uav_supported(this, eff_fmt as i32) {
+            if eff_fmt != 0 && !cached_pc_typed_uav_supported(this, eff_fmt as i32) {
                 static N: AtomicU64 = AtomicU64::new(0);
                 if N.fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::xlog_warn!(
@@ -861,14 +1208,14 @@ unsafe fn dev_create_uav_checked_inner(
                     ViewDimension: null_dim,
                     ..Default::default()
                 };
-                return dev_create_uav_x(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, cpu);
+                return dev_create_uav_with_resolved(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, cpu, false, None, None);
             }
             if let Some(ref c) = patched {
-                return dev_create_uav_x(this, res, counter, c as *const _, cpu);
+                return dev_create_uav_with_resolved(this, res, counter, c as *const _, cpu, false, alias_uav_fmt, rd_opt);
             }
         }
     }
-    dev_create_uav_x(this, res, counter, desc, cpu)
+    dev_create_uav_with_resolved(this, res, counter, desc, cpu, false, alias_uav_fmt, rd_opt)
 }
 
 /// #21 CreateDepthStencilView: the console's view formats as the PC's (`pc_view_format`).
@@ -1245,66 +1592,81 @@ unsafe fn dev_create_srv_inner(
     } else {
         desc
     };
-    let mut tracked_write_lock = super::super::vram::lock_tracked_srv_write();
-    super::super::vram::clear_tracked_srv(&slot);
-    // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
-    // translated shaders read BVH nodes from UMA (`bvh_intersect`), never from a PC DXR SRV,
-    // so write the RDNA2 BVH descriptor directly and skip forwarding the console VA to PC.
-    if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
-        let va = v.Anonymous.RaytracingAccelerationStructure.Location;
-        // in a GPU view: its tiles are asked for from the root's on (the size is not known; the
-        // build wrote the nodes through views that asked for theirs, and a buffer placed there
-        // has all its tiles)
-        let view = super::super::view_want::want(super::super::view_want::Path::Bvh, va, 0x1_0000);
-        let in_uma = va != 0 && (view || crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize)));
-        // `UCL_BVH_EMPTY=1` (a test): every acceleration structure is an empty one – the title's
-        // rays hit nothing. Tells what its ray tracing shaders do to the picture and the device.
-        static EMPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let empty = *EMPTY.get_or_init(|| {
-            let on = std::env::var("UCL_BVH_EMPTY").is_ok_and(|v| v.trim() == "1");
-            if on {
-                crate::xlog_info!("D3D12.X: UCL_BVH_EMPTY: acceleration structures are given to the shaders as empty ones");
-            }
-            on
-        });
-        if in_uma && !empty {
-            // and what rays read past it: the rest of the top level, its bottom levels, the
-            // parent pointers (`bvh_want`; `UCL_BVH_WALK=0`: the 64 KiB above only)
-            super::super::bvh_want::view_made(va);
-            let w = crate::gpu::desc::bvh_words(va, true);
-            return super::super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
-        }
-        // (an all-zero descriptor is no empty structure: the shader reads its root at 0x30 of
-        // window 0)
-        if let Some(at) = empty.then(empty_bvh).flatten() {
-            let w = crate::gpu::desc::bvh_words(at, true);
-            return super::super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
-        }
-        static N: AtomicU64 = AtomicU64::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 4 {
-            crate::xlog_warn!("D3D12.X: CreateShaderResourceView(RAYTRACING_ACCELERATION_STRUCTURE) at {va:#x} is not in unified memory – writing empty BVH descriptor");
-        }
-        super::super::va_checks::note(
-            super::super::va_checks::Site::DescBvh,
-            super::super::va_checks::Reason::Zero,
-            || super::super::va_checks::Detail {
-                console: va,
-                pc: 0,
-                bytes: 0,
-                cover: super::super::va_checks::Cover::None,
-                list: 0,
-                label: 0,
-                cause: Some("non_uma_bvh_zero_fallback"),
-            },
-        );
-        return super::super::console_heap::write(&slot, &[0; 8]);
-    }
+    let is_bvh = desc.as_ref().is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE);
     // Placed buffers with `buffer_delta != 0` can have unaligned structured offsets on the PC
     // backing; write a valid null PC buffer SRV so `slot.pc_srv` and `GLOBAL` never keep a stale
     // descriptor while translated shaders read the exact UMA address via `buffer_view` below.
-    let buf_delta_null = desc
-        .as_ref()
-        .is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && buffer_delta(res as usize) != 0);
+    let buf_delta_null = !is_bvh
+        && desc
+            .as_ref()
+            .is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && buffer_delta(res as usize) != 0);
+    let is_null_or_non_deferred_buf = res.is_null()
+        || (desc.as_ref().is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+            && !super::super::vram::is_deferred(res as usize));
+    let mut slot_lock = (slot.shared_srv != 0).then(|| lock_slot_stripe(&slot));
+    let mut tracked_write_lock = if is_bvh || is_null_or_non_deferred_buf || slot.shared_srv == 0 {
+        take_tracked_write_if_needed(&slot)
+    } else {
+        let lock = super::super::vram::lock_tracked_srv_write();
+        if slot_may_have_tracked_srv(&slot) {
+            clear_tracked_srv_in_slot(&slot);
+        }
+        lock
+    };
+    // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
+    // translated shaders read BVH nodes from UMA (`bvh_intersect`), never from a PC DXR SRV,
+    // so write the RDNA2 BVH descriptor directly and skip forwarding the console VA to PC.
+    if is_bvh {
+        if let Some(v) = desc.as_ref() {
+            let va = v.Anonymous.RaytracingAccelerationStructure.Location;
+            // in a GPU view: its tiles are asked for from the root's on (the size is not known; the
+            // build wrote the nodes through views that asked for theirs, and a buffer placed there
+            // has all its tiles)
+            let view = super::super::view_want::want(super::super::view_want::Path::Bvh, va, 0x1_0000);
+            let in_uma = va != 0 && (view || crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize)));
+            // `UCL_BVH_EMPTY=1` (a test): every acceleration structure is an empty one – the application's
+            // rays hit nothing. Tells what its ray tracing shaders do to the picture and the device.
+            static EMPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let empty = *EMPTY.get_or_init(|| {
+                let on = std::env::var("UCL_BVH_EMPTY").is_ok_and(|v| v.trim() == "1");
+                if on {
+                    crate::xlog_info!("D3D12.X: UCL_BVH_EMPTY: acceleration structures are given to the shaders as empty ones");
+                }
+                on
+            });
+            if in_uma && !empty {
+                // and what rays read past it: the rest of the top level, its bottom levels, the
+                // parent pointers (`bvh_want`; `UCL_BVH_WALK=0`: the 64 KiB above only)
+                super::super::bvh_want::view_made(va);
+                let w = crate::gpu::desc::bvh_words(va, true);
+                return super::super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
+            }
+            // (an all-zero descriptor is no empty structure: the shader reads its root at 0x30 of
+            // window 0)
+            if let Some(at) = empty.then(empty_bvh).flatten() {
+                let w = crate::gpu::desc::bvh_words(at, true);
+                return super::super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
+            }
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::xlog_warn!("D3D12.X: CreateShaderResourceView(RAYTRACING_ACCELERATION_STRUCTURE) at {va:#x} is not in unified memory – writing empty BVH descriptor");
+            }
+            super::super::va_checks::note(
+                super::super::va_checks::Site::DescBvh,
+                super::super::va_checks::Reason::Zero,
+                || super::super::va_checks::Detail {
+                    console: va,
+                    pc: 0,
+                    bytes: 0,
+                    cover: super::super::va_checks::Cover::None,
+                    list: 0,
+                    label: 0,
+                    cause: Some("non_uma_bvh_zero_fallback"),
+                },
+            );
+            return super::super::console_heap::write(&slot, &[0; 8]);
+        }
+    }
     // translated shaders declare every cube T# as a TextureCubeArray: a title's TEXTURECUBE
     // view becomes the cube array of that one cube (a dimension mismatch is undefined in D3D12)
     let cube = desc.as_ref().and_then(cube_as_cube_array);
@@ -1321,6 +1683,7 @@ unsafe fn dev_create_srv_inner(
     };
     let mut desc = mip_clamped.as_ref().map_or(desc, |v| v as *const _);
     let mut late_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
+    let mut deferred_track = false;
     if buf_delta_null {
         let null_buf = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
@@ -1334,9 +1697,15 @@ unsafe fn dev_create_srv_inner(
         let mut action = super::super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
         if matches!(action, super::super::vram::DeferredSrvAction::NeedMaterialize) {
             drop(tracked_write_lock.take());
+            drop(slot_lock.take());
             let _ = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
-            tracked_write_lock = super::super::vram::lock_tracked_srv_write();
-            super::super::vram::clear_tracked_srv(&slot);
+            if slot.shared_srv != 0 {
+                slot_lock = Some(lock_slot_stripe(&slot));
+                tracked_write_lock = super::super::vram::lock_tracked_srv_write();
+                if slot_may_have_tracked_srv(&slot) {
+                    clear_tracked_srv_in_slot(&slot);
+                }
+            }
             materialized_res = super::super::vram::materialized_resource(res as usize);
             castable_fmt = super::super::vram::castable_alias_format(res as usize);
             if let Some(afmt) = castable_fmt {
@@ -1354,6 +1723,10 @@ unsafe fn dev_create_srv_inner(
             }
             action = super::super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
         }
+        deferred_track = matches!(
+            action,
+            super::super::vram::DeferredSrvAction::Deferred(_) | super::super::vram::DeferredSrvAction::NeedMaterialize
+        );
         let ticket = super::super::console_heap::capture_publish_ticket_for_slot(&slot, res as usize);
         match action {
             super::super::vram::DeferredSrvAction::NotDeferred | super::super::vram::DeferredSrvAction::NeedMaterialize => {
@@ -1379,6 +1752,7 @@ unsafe fn dev_create_srv_inner(
             }
         }
     }
+    let _slot_lock = slot_lock;
     let _tracked_write_lock = tracked_write_lock;
     super::super::console_heap::note_resource(&slot, res as usize);
     if res.is_null() || desc.as_ref().is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
@@ -1430,17 +1804,26 @@ unsafe fn dev_create_srv_inner(
             #[cfg(test)]
             view_at::run_test_between_hit_and_track(res as usize);
             let known_view_at = lease.as_ref().is_some_and(|l| l.is_leased_for(res as usize));
-            if super::super::vram::track_srv_with_lease(
-                this as usize,
-                res as usize,
-                &slot,
-                desc.as_ref().copied(),
-                t,
-                known_view_at,
-                known_view_at,
-            ) {
-                if let Some(l) = lease.as_mut() {
-                    l.disarm();
+            let need_track = slot.shared_srv != 0
+                && super::super::vram::srv_tracking_enabled()
+                && (known_view_at
+                    || deferred_track
+                    || view_at::tracks_resource(res as usize)
+                    || super::super::vram::budget_evict_enabled());
+            if need_track {
+                mark_slot_may_have_tracked_srv(&slot);
+                if super::super::vram::track_srv_with_lease(
+                    this as usize,
+                    res as usize,
+                    &slot,
+                    desc.as_ref().copied(),
+                    t,
+                    known_view_at,
+                    known_view_at,
+                ) {
+                    if let Some(l) = lease.as_mut() {
+                        l.disarm();
+                    }
                 }
             }
             return;
@@ -1494,8 +1877,7 @@ pub(super) unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdes
         let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
         let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
         let Some(slot) = super::super::console_heap::slot(cpu) else { return };
-        let _tracked_write_lock = super::super::vram::lock_tracked_srv_write();
-        super::super::vram::clear_tracked_srv(&slot);
+        let _slot_guard = begin_untracked_slot_overwrite(&slot);
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
         let (words, at, len) = buffer_words_at_checked(Some(super::super::va_checks::Site::DescBufferSrv), va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
@@ -1520,8 +1902,7 @@ pub(super) unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdes
     if v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
         let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
         let Some(slot) = super::super::console_heap::slot(cpu) else { return };
-        let _tracked_write_lock = super::super::vram::lock_tracked_srv_write();
-        super::super::vram::clear_tracked_srv(&slot);
+        let _slot_guard = begin_untracked_slot_overwrite(&slot);
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
         let (words, at, len) = buffer_words_at_checked(Some(super::super::va_checks::Site::DescBufferUav), va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
@@ -1791,6 +2172,7 @@ fn uav_companion_srv(
     Some(srv)
 }
 
+#[cfg(test)]
 unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, cpu: u64) {
     dev_create_uav_inner(this, res, counter, desc, cpu, false);
 }
@@ -1803,18 +2185,32 @@ unsafe fn dev_create_uav_inner(
     cpu: u64,
     already_pinned_uav: bool,
 ) {
-    if !already_pinned_uav && !res.is_null() {
-        view_at::pin_resource(res as usize, view_at::PinFlags::UAV);
-    }
     let alias_uav_fmt = if !res.is_null() {
         super::super::vram::castable_alias_format(res as usize)
     } else {
         None
     };
-    let mut rd_opt = {
+    let rd_opt = {
         let initial_real = super::super::vram::materialized_resource(res as usize);
         resource_desc_for_view(res, initial_real.as_ref(), alias_uav_fmt)
     };
+    dev_create_uav_with_resolved(this, res, counter, desc, cpu, already_pinned_uav, alias_uav_fmt, rd_opt);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dev_create_uav_with_resolved(
+    this: *mut c_void,
+    res: *mut c_void,
+    counter: *mut c_void,
+    desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    cpu: u64,
+    already_pinned_uav: bool,
+    alias_uav_fmt: Option<u32>,
+    mut rd_opt: Option<D3D12_RESOURCE_DESC>,
+) {
+    if !already_pinned_uav && !res.is_null() {
+        view_at::pin_resource(res as usize, view_at::PinFlags::UAV);
+    }
     // a UAV of a depth buffer with unordered access: native Agility 1.621.0 depth+UAV resources
     // bind the depth resource directly with a spec-valid concrete UAV format and `PlaneSlice = 0`;
     // depth-only fallback resources redirect to their plane's twin (`depth_uav`).
@@ -1823,7 +2219,7 @@ unsafe fn dev_create_uav_inner(
     let mut native_view: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> = None;
     let null_why = match super::super::depth_uav::resolve_uav(this, res, rd_opt.as_ref(), desc.as_ref()) {
         super::super::depth_uav::Resolve::Native(native_res, view) => {
-            if !super::super::device_x::pc_typed_uav_supported(this, view.Format.0) {
+            if !cached_pc_typed_uav_supported(this, view.Format.0) {
                 Some("native depth UAV format lacks TYPED_UNORDERED_ACCESS_VIEW")
             } else {
                 if native_res != res {
@@ -1962,8 +2358,7 @@ unsafe fn dev_create_uav_inner(
         }
     };
     let Some(slot) = super::super::console_heap::slot(cpu) else { return pc_uav(cpu) };
-    let _tracked_write_lock = super::super::vram::lock_tracked_srv_write();
-    super::super::vram::clear_tracked_srv(&slot);
+    let _slot_guard = begin_untracked_slot_overwrite(&slot);
     let uav_ticket = super::super::console_heap::capture_publish_ticket_for_slot(&slot, if no_uav { 0 } else { res as usize });
     pc_uav(slot.pc_uav);
     super::super::lut3d::slot_reused(slot.index, cpu, res as usize, || format!("an unordered access view of {res:p} (its companion view)"));
@@ -2342,5 +2737,273 @@ mod descriptor_range_walk_tests {
         assert_eq!(copies.as_slice().len(), INLINE_TRACKED_COPIES + 3);
         assert_eq!(copies.as_slice()[0].2[0], 0);
         assert_eq!(copies.as_slice()[INLINE_TRACKED_COPIES + 2].3[0], (INLINE_TRACKED_COPIES + 3) as u32);
+    }
+}
+
+#[cfg(test)]
+mod worker_recording_fastpath_tests {
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+
+    use super::super::super::console_heap::Slot;
+    use super::{
+        add_shared_run_stripes, lock_slot_stripes_from, overwrite_slot_if_tracked, slot_stripe,
+        visit_sorted_stripes, PrimaryTypedUavCache, TrackedSlotBits, OVERFLOW_STRIPE,
+        SLOT_LOCK_COUNT, TRACKED_SLOT_CAP,
+    };
+
+    fn test_slot(index: u32, shared_srv: u64) -> Slot {
+        Slot {
+            generation: 1,
+            at: 0x1000,
+            index,
+            pc_srv: 0x2000,
+            pc_uav: 0x2020,
+            pc_gpu_uav: 0x3020,
+            sampler: false,
+            shared_srv,
+            k: index / 2,
+            remaining: 1,
+        }
+    }
+
+    #[test]
+    fn primary_typed_uav_cache_caches_primary_luid_below_256_and_falls_back_otherwise() {
+        let cache = PrimaryTypedUavCache::new();
+        let luid1 = 0x0000_0001_0001_2345u64;
+        let luid2 = 0x0000_0002_0006_789Au64;
+        let probes = Cell::new(0usize);
+
+        let check = |luid: u64, fmt: i32, ans: bool| unsafe {
+            cache.check_with(luid, fmt, |_| {
+                probes.set(probes.get() + 1);
+                ans
+            })
+        };
+
+        // Non-positive formats return true without probing or latching `primary`.
+        assert!(check(luid1, 0, false));
+        assert!(check(luid1, -1, false));
+        assert_eq!(probes.get(), 0);
+
+        // First probe on `luid1` latches `primary` and populates `[AtomicU64; 4]` across all 4 words.
+        for &(fmt, expected) in &[
+            (1, true),
+            (28, true),
+            (29, false),
+            (63, false),
+            (64, true),
+            (127, false),
+            (128, true),
+            (191, false),
+            (192, true),
+            (255, true),
+        ] {
+            assert_eq!(check(luid1, fmt, expected), expected);
+        }
+        assert_eq!(probes.get(), 10);
+
+        // Subsequent calls for the same primary LUID hit cache cleanly (zero probe calls), even
+        // representing recreated COM devices on the same adapter LUID.
+        for &(fmt, expected) in &[
+            (1, true),
+            (28, true),
+            (29, false),
+            (63, false),
+            (64, true),
+            (127, false),
+            (128, true),
+            (191, false),
+            (192, true),
+            (255, true),
+        ] {
+            assert_eq!(check(luid1, fmt, !expected), expected);
+        }
+        assert_eq!(probes.get(), 10);
+
+        // `fmt >= 256` on primary LUID falls back without touching cache bits.
+        assert!(!check(luid1, 256, false));
+        assert!(check(luid1, 256, true));
+        assert_eq!(probes.get(), 12);
+
+        // Secondary LUID (e.g., WARP / multi-GPU or different adapter at same pointer address)
+        // always falls back without overwriting primary LUID cache bits.
+        assert!(!check(luid2, 28, false));
+        assert!(check(luid2, 29, true));
+        assert_eq!(probes.get(), 14);
+        assert!(check(luid1, 28, false));
+        assert!(!check(luid1, 29, true));
+        assert_eq!(probes.get(), 14);
+
+        // Explicit zero LUID (`LowPart=0, HighPart=0`) also latches cleanly without confusion.
+        let zero_cache = PrimaryTypedUavCache::new();
+        unsafe {
+            assert!(!zero_cache.check_with(0, 28, |_| false));
+            assert!(!zero_cache.check_with(0, 28, |_| true));
+            assert!(zero_cache.check_with(luid1, 28, |_| true));
+        }
+    }
+
+    #[test]
+    fn tracked_slot_bits_distinguish_non_shared_tracked_cleared_and_overflow_slots() {
+        let bits = Box::new(TrackedSlotBits::new());
+        let non_shared = test_slot(2, 0);
+        let shared_a = test_slot(4, 0x9000);
+        let shared_b = test_slot(130, 0xA000);
+        let odd_overflow = test_slot(3, 0xB000);
+        let out_of_range = test_slot(TRACKED_SLOT_CAP as u32 * 2, 0xC000);
+
+        bits.mark(&non_shared);
+        assert!(!bits.may_have(&non_shared));
+
+        assert!(!bits.may_have(&shared_a));
+        bits.mark(&shared_a);
+        bits.mark(&shared_b);
+        assert!(bits.may_have(&shared_a));
+        assert!(bits.may_have(&shared_b));
+        bits.clear(&shared_a);
+        assert!(!bits.may_have(&shared_a));
+        assert!(bits.may_have(&shared_b));
+        bits.clear(&shared_b);
+        assert!(!bits.may_have(&shared_b));
+
+        assert!(!bits.may_have(&odd_overflow));
+        bits.mark(&out_of_range);
+        assert!(bits.may_have(&odd_overflow));
+        assert!(bits.may_have(&out_of_range));
+    }
+
+    #[test]
+    fn multi_stripe_mask_dedups_sorts_ascending_and_maps_overflow_runs() {
+        let mut mask = 0u64;
+        // Non-shared runs add nothing.
+        add_shared_run_stripes(&mut mask, &test_slot(0, 0), 16);
+        assert_eq!(mask, 0);
+
+        // Two overlapping/out-of-order runs wrapping past stripe 63.
+        let r1 = test_slot(2 * 62, 0x1000); // stripes 62, 63, 0, 1
+        let r2 = test_slot(2 * 63, 0x2000); // stripes 63, 0, 1, 2
+        add_shared_run_stripes(&mut mask, &r1, 4);
+        add_shared_run_stripes(&mut mask, &r2, 4);
+        let mut order = Vec::new();
+        visit_sorted_stripes(mask, |s| order.push(s));
+        assert_eq!(order, vec![0, 1, 2, 62, 63]);
+
+        // Crossing `TRACKED_SLOT_CAP` hits exact valid stripes plus `OVERFLOW_STRIPE`.
+        let mut edge_mask = 0u64;
+        let boundary = test_slot(((TRACKED_SLOT_CAP - 2) * 2) as u32, 0x3000);
+        add_shared_run_stripes(&mut edge_mask, &boundary, 4);
+        let mut edge_order = Vec::new();
+        visit_sorted_stripes(edge_mask, |s| edge_order.push(s));
+        let mut expected = vec![
+            slot_stripe(&test_slot(((TRACKED_SLOT_CAP - 2) * 2) as u32, 0x3000)),
+            slot_stripe(&test_slot(((TRACKED_SLOT_CAP - 1) * 2) as u32, 0x3000)),
+            OVERFLOW_STRIPE,
+        ];
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(edge_order, expected);
+
+        // Large run >= 64 saturates all 64 stripes.
+        let mut full = 0u64;
+        add_shared_run_stripes(&mut full, &test_slot(10, 0x4000), 128);
+        assert_eq!(full, u64::MAX);
+    }
+
+    #[test]
+    fn slot_stripes_serialize_tracked_srv_vs_cbv_overwrites_without_stale_tracking_or_deadlock() {
+        let slot_locks: [Mutex<()>; SLOT_LOCK_COUNT] = [const { Mutex::new(()) }; SLOT_LOCK_COUNT];
+        let bits = Box::new(TrackedSlotBits::new());
+        let tracked_write = Mutex::new(());
+        let tracked_map: Mutex<HashSet<u32>> = Mutex::new(HashSet::new());
+        let desc_is_srv: [AtomicBool; 8] = [const { AtomicBool::new(false) }; 8];
+        let slots: Vec<Slot> = (0..8u32).map(|i| test_slot(i * 2, 0x8000 + (i as u64) * 64)).collect();
+
+        std::thread::scope(|scope| {
+            // Thread 1: tracked SRV creators.
+            scope.spawn(|| {
+                for iter in 0..400usize {
+                    let s = &slots[iter & 7];
+                    let _s_lock = slot_locks[slot_stripe(s)].lock().unwrap();
+                    let _w_lock = tracked_write.lock().unwrap();
+                    if bits.may_have(s) {
+                        tracked_map.lock().unwrap().remove(&s.index);
+                        bits.clear(s);
+                    }
+                    bits.mark(s);
+                    desc_is_srv[(s.index / 2) as usize].store(true, Ordering::Release);
+                    tracked_map.lock().unwrap().insert(s.index);
+                }
+            });
+
+            // Thread 2: untracked CBV overwrites via `overwrite_slot_if_tracked`.
+            scope.spawn(|| {
+                for iter in 0..400usize {
+                    let s = &slots[(iter * 3) & 7];
+                    let (w_guard, s_guard) = overwrite_slot_if_tracked(
+                        s,
+                        &slot_locks,
+                        &bits,
+                        true,
+                        |b| {
+                            let lock = tracked_write.lock().unwrap();
+                            tracked_map.lock().unwrap().remove(&s.index);
+                            b.clear(s);
+                            Some(lock)
+                        },
+                    );
+                    desc_is_srv[(s.index / 2) as usize].store(false, Ordering::Release);
+                    drop(w_guard);
+                    drop(s_guard);
+                }
+            });
+
+            // Threads 3 & 4: opposing multi-stripe copies exercising ascending stripe locking.
+            for reverse in [false, true] {
+                let slots = &slots;
+                let slot_locks = &slot_locks;
+                let bits = &bits;
+                let tracked_write = &tracked_write;
+                let tracked_map = &tracked_map;
+                let desc_is_srv = &desc_is_srv;
+                scope.spawn(move || {
+                    for iter in 0..200usize {
+                        let a = (iter & 7) as u32;
+                        let b = ((iter + 3) & 7) as u32;
+                        let (sa, sb) = if reverse {
+                            (&slots[b as usize], &slots[a as usize])
+                        } else {
+                            (&slots[a as usize], &slots[b as usize])
+                        };
+                        let mut mask = 0u64;
+                        add_shared_run_stripes(&mut mask, sa, 2);
+                        add_shared_run_stripes(&mut mask, sb, 2);
+                        let _s_locks = lock_slot_stripes_from(slot_locks, mask);
+                        let _w_lock = tracked_write.lock().unwrap();
+                        let src_tracked = bits.may_have(sa);
+                        if src_tracked {
+                            bits.mark(sb);
+                            tracked_map.lock().unwrap().insert(sb.index);
+                            desc_is_srv[(sb.index / 2) as usize].store(true, Ordering::Release);
+                        } else {
+                            tracked_map.lock().unwrap().remove(&sb.index);
+                            bits.clear(sb);
+                            desc_is_srv[(sb.index / 2) as usize].store(false, Ordering::Release);
+                        }
+                    }
+                });
+            }
+        });
+
+        // Final invariant: every slot agrees strictly across descriptor state, bitset, and tracker map.
+        let map = tracked_map.lock().unwrap();
+        for (i, s) in slots.iter().enumerate() {
+            let is_srv = desc_is_srv[i].load(Ordering::Acquire);
+            assert_eq!(map.contains(&s.index), is_srv, "slot {i} tracked_map vs desc mismatch");
+            assert_eq!(bits.may_have(s), is_srv, "slot {i} bitset vs desc mismatch");
+        }
     }
 }

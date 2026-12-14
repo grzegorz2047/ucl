@@ -268,10 +268,10 @@ struct Pages {
     by_at: BTreeSet<(usize, usize)>,
     /// 2 MiB block of a place (`place >> WATCH_BLOCK_SHIFT`) → the pages kept in it
     blocks: HashMap<usize, u32>,
-    /// `(gpu_view_block, place_block)` 2 MiB pairs → pages mapping between them; tracks when a
-    /// watched GPU-view block gains or loses a backing place block even if that place block was
-    /// already referenced by another GPU-view block.
-    pair_blocks: HashMap<(usize, usize), u32>,
+    /// `(gpu_view_block, place_page)` pairs → pages mapping between them; tracks when a watched
+    /// GPU-view block gains or loses a 64 KiB backing place page even if that page shares a 2 MiB
+    /// block with another mapping or was already referenced by another GPU-view block.
+    pair_pages: HashMap<(usize, usize), u32>,
     /// seq → GPU-view page: one entry a page, its last change
     log: BTreeMap<u64, usize>,
     seq: u64,
@@ -314,8 +314,8 @@ impl Pages {
         }
     }
 
-    /// `g`'s entry out of the indexes and the log (it stays in `shown`). Returns whether 2 MiB
-    /// block or `(gpu_view_block, place_block)` pair membership changed.
+    /// `g`'s entry out of the indexes and the log (it stays in `shown`). Returns whether place
+    /// block or `(gpu_view_block, place_page)` pair membership changed.
     fn unlink(&mut self, g: usize) -> bool {
         let Some(e) = self.shown.get(&g).copied() else { return false };
         if let Some(v) = self.by_page.get_mut(&e.page) {
@@ -329,8 +329,8 @@ impl Pages {
         gen_changed
     }
 
-    /// `g` is kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_blocks`. Returns whether
-    /// `blocks` or `pair_blocks` gained a new entry so the caller can bump `SHOWN_GEN` after
+    /// `g` is kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_pages`. Returns whether
+    /// `blocks` or `pair_pages` gained a new entry so the caller can bump `SHOWN_GEN` after
     /// `self.shown` and `MAPPED` are published.
     fn link_at(&mut self, at: usize, g: usize) -> bool {
         if at == 0 {
@@ -341,7 +341,7 @@ impl Pages {
         let n = self.blocks.entry(at_blk).or_insert(0);
         *n += 1;
         let mut changed = *n == 1;
-        let pn = self.pair_blocks.entry((g >> WATCH_BLOCK_SHIFT, at_blk)).or_insert(0);
+        let pn = self.pair_pages.entry((g >> WATCH_BLOCK_SHIFT, at)).or_insert(0);
         *pn += 1;
         if *pn == 1 {
             changed = true;
@@ -349,8 +349,8 @@ impl Pages {
         changed
     }
 
-    /// `g` is no longer kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_blocks`. Returns
-    /// whether `blocks` or `pair_blocks` lost its last entry so the caller can bump `SHOWN_GEN`
+    /// `g` is no longer kept at `at` (0: nothing) in `by_at`, `blocks`, and `pair_pages`. Returns
+    /// whether `blocks` or `pair_pages` lost its last entry so the caller can bump `SHOWN_GEN`
     /// after `self.shown` and `MAPPED` are updated.
     fn unlink_at(&mut self, at: usize, g: usize) -> bool {
         if at == 0 {
@@ -366,11 +366,11 @@ impl Pages {
                 changed = true;
             }
         }
-        let pair = (g >> WATCH_BLOCK_SHIFT, at_blk);
-        if let Some(pn) = self.pair_blocks.get_mut(&pair) {
+        let pair = (g >> WATCH_BLOCK_SHIFT, at);
+        if let Some(pn) = self.pair_pages.get_mut(&pair) {
             *pn -= 1;
             if *pn == 0 {
-                self.pair_blocks.remove(&pair);
+                self.pair_pages.remove(&pair);
                 changed = true;
             }
         }
@@ -409,7 +409,7 @@ static MAPPED: AtomicUsize = AtomicUsize::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 /// `Pages::seq`: the last change of the record.
 static CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
-/// Counts the times a 2 MiB `(gpu_view_block, place_block)` pair or place block came to hold the
+/// Counts the times a place block or `(gpu_view_block, place_page)` pair came to hold the
 /// place of a shown page, or ceased to.
 static SHOWN_GEN: AtomicU64 = AtomicU64::new(0);
 /// GPU-view pages whose page moved, and whose place followed it (`page_at`).
@@ -825,10 +825,60 @@ pub fn shown_blocks_for_gpu_blocks(gpu_blocks: &[usize]) -> (Vec<(usize, usize)>
     (ranges, all_bytes)
 }
 
-/// Changes each time a 2 MiB `(gpu_view_block, place_block)` pair or place block comes to hold a
+/// Exact 64 KiB place spans (`(start, end)`, merged when contiguous) backing mapped GPU-view
+/// pages whose GPU-view address lies inside one of `gpu_blocks` (2 MiB block indices
+/// `va >> WATCH_BLOCK_SHIFT`), plus the total byte span of all unfiltered 2 MiB mirror place
+/// blocks for diagnostics. Emits exact 64 KiB `PAGE` spans instead of rounding each mapped
+/// pool page up to an entire 2 MiB block.
+pub fn shown_ranges_for_gpu_blocks(gpu_blocks: &[usize]) -> (Vec<(usize, usize)>, usize) {
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return (Vec::new(), 0);
+    }
+    let p = read_pages();
+    let all_bytes = p.blocks.len() << WATCH_BLOCK_SHIFT;
+    if gpu_blocks.is_empty() || p.shown.is_empty() {
+        return (Vec::new(), all_bytes);
+    }
+    let mut pages = Vec::new();
+    for &gb in gpu_blocks {
+        let Some(lo) = gb.checked_shl(WATCH_BLOCK_SHIFT as u32) else { continue };
+        let hi = lo.saturating_add(WATCH_BLOCK);
+        for (_, e) in p.shown.range(lo..hi) {
+            if e.at != 0 {
+                pages.push(e.at);
+            }
+        }
+    }
+    if pages.is_empty() {
+        return (Vec::new(), all_bytes);
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for at in pages {
+        let end = at.saturating_add(PAGE);
+        match ranges.last_mut() {
+            Some(last) if at <= last.1 => last.1 = last.1.max(end),
+            _ => ranges.push((at, end)),
+        }
+    }
+    (ranges, all_bytes)
+}
+
+/// Changes each time a place block or `(gpu_view_block, place_page)` pair comes to hold a
 /// shown page, or ceases to.
 pub fn shown_gen() -> u64 {
     SHOWN_GEN.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn set_for_watch_test(g: usize, page: usize, at: usize) {
+    write_pages().set(g, page, at, false, 1);
+}
+
+#[cfg(test)]
+pub(crate) fn unset_for_watch_test(g: usize) {
+    write_pages().unset(g);
 }
 
 /// The GPU-view pages that followed their physical page to another place so far.
@@ -925,5 +975,63 @@ mod shown_pages_tests {
         assert!(!blocks_scoped_barrier(place2 + 4, 4), "unset backing page must clear");
         let (blocks3, _) = shown_blocks_for_gpu_blocks(&[gpu_blk]);
         assert!(!blocks3.contains(&(place2, place2 + WATCH_BLOCK)));
+    }
+
+    #[test]
+    fn shown_ranges_for_gpu_blocks_emits_and_merges_exact_64k_pages_and_bumps_shown_gen() {
+        let gpu = 0x5_B000_0000usize;
+        let pool = 0x5_C000_0000usize;
+        let gpu_blk = gpu >> WATCH_BLOCK_SHIFT;
+        let unrelated_blk = gpu_blk + 16;
+
+        let g0 = shown_gen();
+        {
+            let mut p = write_pages();
+            assert!(p.set(gpu, 1, pool + PAGE, false, 1));
+        }
+        let g1 = shown_gen();
+        assert!(g1 > g0, "mapping first 64 KiB page must bump shown_gen");
+        let (r1, all1) = shown_ranges_for_gpu_blocks(&[gpu_blk]);
+        assert!(all1 >= WATCH_BLOCK);
+        assert_eq!(
+            r1,
+            vec![(pool + PAGE, pool + 2 * PAGE)],
+            "single mapped 64 KiB page must yield an exact 64 KiB span, not a 2 MiB block"
+        );
+        assert!(shown_ranges_for_gpu_blocks(&[unrelated_blk]).0.is_empty());
+
+        // Map a second contiguous page and a third separated page inside the SAME 2 MiB
+        // `(gpu_blk, pool >> 21)` block pair. Both must bump `shown_gen()` and appear accurately.
+        {
+            let mut p = write_pages();
+            assert!(p.set(gpu + 2 * PAGE, 2, pool + 2 * PAGE, false, 2));
+        }
+        let g2 = shown_gen();
+        assert!(g2 > g1, "new 64 KiB page in same 2 MiB block must bump shown_gen");
+
+        {
+            let mut p = write_pages();
+            assert!(p.set(gpu + 4 * PAGE, 3, pool + 8 * PAGE, false, 3));
+        }
+        let g3 = shown_gen();
+        assert!(g3 > g2, "disjoint 64 KiB page in same 2 MiB block must bump shown_gen");
+
+        let (r2, _) = shown_ranges_for_gpu_blocks(&[gpu_blk]);
+        assert_eq!(
+            r2,
+            vec![
+                (pool + PAGE, pool + 3 * PAGE),
+                (pool + 8 * PAGE, pool + 9 * PAGE),
+            ],
+            "contiguous 64 KiB pages must merge while separate pages keep exact 64 KiB bounds"
+        );
+
+        // Clean up.
+        {
+            let mut p = write_pages();
+            for off in [0, 2 * PAGE, 4 * PAGE] {
+                p.unset(gpu + off);
+            }
+        }
     }
 }

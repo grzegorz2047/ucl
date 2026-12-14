@@ -2769,7 +2769,9 @@ unsafe fn reset_idle_aside_for(a: usize) {
         let (mine, probes) = {
             let g = STATE.lock().unwrap();
             let Some(s) = g.as_ref() else { return };
-            if s.resetting.contains_key(&a) { return }
+            if s.resetting.contains_key(&a) || s.aside.get(&a).is_none_or(Vec::is_empty) {
+                return;
+            }
             namespace_probes(s, a)
         };
         let free = probes.iter().filter(|probe| probe.free()).map(|probe| probe.raw).collect::<HashSet<_>>();
@@ -2939,6 +2941,46 @@ fn should_repatriate_owner_on_free_reset(
         && (!s.backings.contains_key(&alloc) || free.contains(&alloc))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastTitleReset {
+    AlreadyResetting,
+    Idle {
+        has_own_aside: bool,
+        has_any_aside: bool,
+    },
+    Slow,
+}
+
+/// Fast classification for `title_reset` when `a` still uses itself and has no active users,
+/// submit pins, or GPU fence marks. Clears `idle_since` in place so callers avoid unlocking and
+/// heap-allocating namespace/probe snapshots.
+fn try_fast_title_reset_in(s: &mut State, a: usize) -> FastTitleReset {
+    if s.resetting.contains_key(&a) {
+        return FastTitleReset::AlreadyResetting;
+    }
+    let current = s.cur.get(&a).copied().unwrap_or(a);
+    if current != a {
+        return FastTitleReset::Slow;
+    }
+    let idle_without_marks = match s.backings.get_mut(&a) {
+        None => true,
+        Some(backing) => {
+            if backing.users.is_empty() && backing.submit_pins == 0 && backing.marks.is_empty() {
+                backing.idle_since = None;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if !idle_without_marks {
+        return FastTitleReset::Slow;
+    }
+    let has_own_aside = s.aside.get(&a).is_some_and(|v| !v.is_empty());
+    let has_any_aside = has_own_aside || s.aside.values().any(|v| !v.is_empty());
+    FastTitleReset::Idle { has_own_aside, has_any_aside }
+}
+
 /// The title resets its allocator `alloc`. `None`: reset it as it is (nothing holds a
 /// recording on it, or this is off). `Some(hr)`: done here – the PC allocator in use was put
 /// aside with its recordings and another one took its place.
@@ -2948,20 +2990,55 @@ fn should_repatriate_owner_on_free_reset(
 /// submits the GPU has passed – not for one put aside because the GPU still runs what was
 /// recorded on it (#1358).
 pub unsafe fn title_reset(alloc: *mut c_void) -> Option<HRESULT> {
+    title_reset_with(alloc, |raw, has_own_aside| {
+        if has_own_aside {
+            reclaim_idle_aside(raw);
+        } else {
+            trim_idle_aside(false);
+        }
+    })
+}
+
+unsafe fn title_reset_with(
+    alloc: *mut c_void,
+    mut on_idle_aside: impl FnMut(*mut c_void, bool),
+) -> Option<HRESULT> {
     if !enabled() {
         return None;
     }
     let a = alloc as usize;
-    let claim = loop {
-        let (mine, probes, shared) = {
-            let mut g = STATE.lock().unwrap();
-            let s = g.get_or_insert_with(State::default);
-            if s.resetting.contains_key(&a) {
-                return Some(crate::util::E_FAIL);
+    let mut initial_snapshot = {
+        let mut g = STATE.lock().unwrap();
+        let s = g.get_or_insert_with(State::default);
+        match try_fast_title_reset_in(s, a) {
+            FastTitleReset::AlreadyResetting => return Some(crate::util::E_FAIL),
+            FastTitleReset::Idle { has_own_aside, has_any_aside } => {
+                drop(g);
+                if has_any_aside {
+                    on_idle_aside(alloc, has_own_aside);
+                }
+                return None;
             }
-            let (mine, probes) = namespace_probes(s, a);
-            let shared = s.types.get(&a).map(|&ty| shared_aside_probes(s, a, ty)).unwrap_or_default();
-            (mine, probes, shared)
+            FastTitleReset::Slow => {
+                let (mine, probes) = namespace_probes(s, a);
+                let shared = s.types.get(&a).map(|&ty| shared_aside_probes(s, a, ty)).unwrap_or_default();
+                Some((mine, probes, shared))
+            }
+        }
+    };
+    let claim = loop {
+        let (mine, probes, shared) = match initial_snapshot.take() {
+            Some(snapshot) => snapshot,
+            None => {
+                let mut g = STATE.lock().unwrap();
+                let s = g.get_or_insert_with(State::default);
+                if s.resetting.contains_key(&a) {
+                    return Some(crate::util::E_FAIL);
+                }
+                let (mine, probes) = namespace_probes(s, a);
+                let shared = s.types.get(&a).map(|&ty| shared_aside_probes(s, a, ty)).unwrap_or_default();
+                (mine, probes, shared)
+            }
         };
         let mut free: HashSet<_> = probes.iter().filter(|probe| unsafe { probe.free() }).map(|probe| probe.raw).collect();
         free.extend(shared.iter().filter_map(|(_, raw, probe)| {
@@ -2984,10 +3061,14 @@ pub unsafe fn title_reset(alloc: *mut c_void) -> Option<HRESULT> {
                         backing.marks.drain().map(|(_, (fence, _))| fence).collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                let has_own_aside = s.aside.get(&a).is_some_and(|v| !v.is_empty());
+                let has_any_aside = has_own_aside || s.aside.values().any(|v| !v.is_empty());
                 drop(g);
                 drop(retired);
                 drop(probes);
-                reclaim_idle_aside(alloc);
+                if has_any_aside {
+                    on_idle_aside(alloc, has_own_aside);
+                }
                 return None;
             }
             if should_repatriate_owner_on_free_reset(s, a, current, &free) {
@@ -3140,3 +3221,132 @@ fn commit_reset(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod title_reset_fastpath_tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn try_fast_title_reset_classifies_idle_resetting_and_slow_states() {
+        let mut s = State::default();
+        let alloc = 0x7ffe_c100usize;
+        let other = 0x7ffe_c200usize;
+        let spare = 0x7ffe_c300usize;
+        let list = 0x7ffe_c400usize;
+        let queue = 0x7ffe_c500usize;
+
+        assert_eq!(
+            try_fast_title_reset_in(&mut s, alloc),
+            FastTitleReset::Idle { has_own_aside: false, has_any_aside: false },
+        );
+
+        let b = backing_mut(&mut s, alloc);
+        b.idle_since = Some(Instant::now() - Duration::from_secs(10));
+        assert_eq!(
+            try_fast_title_reset_in(&mut s, alloc),
+            FastTitleReset::Idle { has_own_aside: false, has_any_aside: false },
+        );
+        assert!(s.backings[&alloc].idle_since.is_none());
+
+        s.aside.insert(other, Vec::new());
+        assert_eq!(
+            try_fast_title_reset_in(&mut s, alloc),
+            FastTitleReset::Idle { has_own_aside: false, has_any_aside: false },
+        );
+        s.aside.get_mut(&other).unwrap().push(spare);
+        assert_eq!(
+            try_fast_title_reset_in(&mut s, alloc),
+            FastTitleReset::Idle { has_own_aside: false, has_any_aside: true },
+        );
+        s.aside.insert(alloc, vec![spare]);
+        assert_eq!(
+            try_fast_title_reset_in(&mut s, alloc),
+            FastTitleReset::Idle { has_own_aside: true, has_any_aside: true },
+        );
+
+        s.cur.insert(alloc, other);
+        assert_eq!(try_fast_title_reset_in(&mut s, alloc), FastTitleReset::Slow);
+        s.cur.remove(&alloc);
+
+        s.backings.get_mut(&alloc).unwrap().users.insert(list);
+        assert_eq!(try_fast_title_reset_in(&mut s, alloc), FastTitleReset::Slow);
+        s.backings.get_mut(&alloc).unwrap().users.clear();
+
+        s.backings.get_mut(&alloc).unwrap().submit_pins = 1;
+        assert_eq!(try_fast_title_reset_in(&mut s, alloc), FastTitleReset::Slow);
+        s.backings.get_mut(&alloc).unwrap().submit_pins = 0;
+
+        let (receipt, _) = submission_receipt_for_test(0, 1);
+        s.backings
+            .get_mut(&alloc)
+            .unwrap()
+            .marks
+            .insert(queue, (receipt.marker.fence.clone(), 1));
+        assert_eq!(try_fast_title_reset_in(&mut s, alloc), FastTitleReset::Slow);
+        s.backings.get_mut(&alloc).unwrap().marks.clear();
+
+        let _token = reserve_reset(&mut s, alloc).expect("reserve reset");
+        assert_eq!(try_fast_title_reset_in(&mut s, alloc), FastTitleReset::AlreadyResetting);
+    }
+
+    #[test]
+    fn title_reset_with_fastpath_clears_idle_since_and_skips_slow_path() {
+        if !enabled() {
+            return;
+        }
+        let alloc = 0x7ffe_c900usize;
+        struct Cleanup(usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut g = STATE.lock().unwrap();
+                if let Some(s) = g.as_mut() {
+                    s.backings.remove(&self.0);
+                    s.resetting.remove(&self.0);
+                    s.cur.remove(&self.0);
+                    s.types.remove(&self.0);
+                    s.aside.remove(&self.0);
+                }
+            }
+        }
+        let _cleanup = Cleanup(alloc);
+
+        {
+            let mut g = STATE.lock().unwrap();
+            let s = g.get_or_insert_with(State::default);
+            let b = backing_mut(s, alloc);
+            b.idle_since = Some(Instant::now() - Duration::from_secs(5));
+        }
+
+        let mut observed_own_aside = None;
+        let res = unsafe {
+            title_reset_with(alloc as *mut c_void, |raw, own_aside| {
+                assert_eq!(raw as usize, alloc);
+                observed_own_aside = Some(own_aside);
+            })
+        };
+        assert_eq!(res, None);
+        if let Some(own) = observed_own_aside {
+            assert!(!own, "synthetic allocator has no own aside spares");
+        }
+
+        {
+            let mut g = STATE.lock().unwrap();
+            let s = g.as_mut().unwrap();
+            assert!(s.backings[&alloc].idle_since.is_none());
+            assert!(!s.cur.contains_key(&alloc));
+            assert!(!s.resetting.contains_key(&alloc));
+            let _token = reserve_reset(s, alloc).expect("reserve reset");
+        }
+
+        let mut called_when_resetting = false;
+        let res_busy = unsafe {
+            title_reset_with(alloc as *mut c_void, |_, _| {
+                called_when_resetting = true;
+            })
+        };
+        assert_eq!(res_busy, Some(crate::util::E_FAIL));
+        assert!(!called_when_resetting);
+    }
+}
