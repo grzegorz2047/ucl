@@ -203,7 +203,7 @@ pub(super) fn note_eviction_candidate_identity(build: &Arc<Build>) {
 }
 
 pub(super) fn resident_candidate(build: &Arc<Build>) -> Option<EvictionCandidate> {
-    if !build.is_evictable() {
+    if !build.is_evictable() || !build.completed.load(Ordering::Acquire) {
         return None;
     }
     let done = build.done.lock().unwrap();

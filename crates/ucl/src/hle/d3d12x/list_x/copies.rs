@@ -2443,6 +2443,7 @@ pub(super) unsafe fn restore_after_d24_convert(list: *mut c_void, touched_pso: b
         let resolved = resolve_and_record_pipeline_lazy(list as usize, bound_pso);
         if resolved != 0 {
             pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
+            super::super::bind::set_pc_bound_pso_if_present(list, resolved);
         }
     }
 }

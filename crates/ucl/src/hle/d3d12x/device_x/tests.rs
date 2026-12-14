@@ -805,11 +805,8 @@ fn base_pso_retains_shader_bytecode_after_title_buffer_changes() {
     ps.fill(0xBB);
     drop(vs);
     drop(ps);
-    let (base, base2) = {
-        let g = BASES.lock().unwrap();
-        let m = g.as_ref().expect("base map");
-        (m.get(&pso_key).cloned().expect("base PSO recorded"), m.get(&pso_key2).cloned().expect("second base PSO recorded"))
-    };
+    let base = BASES.get(pso_key).expect("base PSO recorded");
+    let base2 = BASES.get(pso_key2).expect("second base PSO recorded");
     assert!(Arc::ptr_eq(base.shader_blobs[0].as_ref().unwrap(), base2.shader_blobs[0].as_ref().unwrap()));
     assert!(Arc::ptr_eq(base.shader_blobs[1].as_ref().unwrap(), base2.shader_blobs[1].as_ref().unwrap()));
     let derived = base.desc_with_owned_shaders();
@@ -896,4 +893,22 @@ fn strip_native_depth_uav_for_retry_clears_uav_flag_and_maps_uav_state_to_depth_
     // Inside `depth_uav::by_address`, `pc_resource_desc` itself strips ALLOW_UNORDERED_ACCESS.
     let d_ba = super::super::depth_uav::by_address(|| pc_resource_desc(&x));
     assert_eq!(u32::from_le_bytes(d_ba[0x30..0x34].try_into().unwrap()), 2);
+}
+
+#[test]
+fn sharded_bases_support_insert_read_and_forget() {
+    let p0 = 0xDEAD_C300usize;
+    let p1 = (p0 + 1..)
+        .find(|&k| super::super::sharded::part(k, 64) != super::super::sharded::part(p0, 64))
+        .expect("distinct shard key");
+    register_test_base(p0, true, DepthBias::new(1.0, 0.0, 2.0));
+    register_test_base(p1, false, DepthBias::ZERO);
+
+    assert_eq!(base_depth_bias_info(p0), Some((true, DepthBias::new(1.0, 0.0, 2.0))));
+    assert_eq!(base_depth_bias_info(p1), Some((false, DepthBias::ZERO)));
+    assert!(take_base_for_forget(p0).is_empty());
+    assert_eq!(base_depth_bias_info(p0), None);
+    assert_eq!(base_depth_bias_info(p1), Some((false, DepthBias::ZERO)));
+    assert!(take_base_for_forget(p1).is_empty());
+    assert_eq!(base_depth_bias_info(p1), None);
 }

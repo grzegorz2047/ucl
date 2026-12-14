@@ -1986,7 +1986,9 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch(
             Some([x, y, z]) => list.Dispatch(x, y, z),
             None => {
                 let whole = super::remap_fallback::whole_exact(pso)?;
-                super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
+                let whole_raw = whole.as_raw() as usize;
+                super::bind_pipeline_exact(list.as_raw(), original, whole_raw);
+                super::super::bind::set_pc_bound_pso_if_present(list.as_raw(), whole_raw);
                 list.Dispatch(x, y, z);
             }
         }
@@ -1997,7 +1999,9 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch(
     if use_direct_whole {
         match chain.whole.ready() {
             Some(Ok(whole)) => {
-                super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
+                let whole_raw = whole.as_raw() as usize;
+                super::bind_pipeline_exact(list.as_raw(), original, whole_raw);
+                super::super::bind::set_pc_bound_pso_if_present(list.as_raw(), whole_raw);
                 list.Dispatch(x, y, z);
                 DIRECT_WHOLE.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
@@ -2011,7 +2015,9 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch(
     let Some(tail) = chain.tail.lock().unwrap().clone() else {
         // `tail` is retired strictly after `chain.whole` settles `Ok` under `prefer_whole_enabled()`.
         let whole = chain.whole(false)?;
-        super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
+        let whole_raw = whole.as_raw() as usize;
+        super::bind_pipeline_exact(list.as_raw(), original, whole_raw);
+        super::super::bind::set_pc_bound_pso_if_present(list.as_raw(), whole_raw);
         list.Dispatch(x, y, z);
         DIRECT_WHOLE.fetch_add(1, Ordering::Relaxed);
         return Ok(());
@@ -2030,7 +2036,9 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch(
         .flatten();
     let Some(choice) = choice else {
         let whole = chain.whole(true)?;
-        super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
+        let whole_raw = whole.as_raw() as usize;
+        super::bind_pipeline_exact(list.as_raw(), original, whole_raw);
+        super::super::bind::set_pc_bound_pso_if_present(list.as_raw(), whole_raw);
         list.Dispatch(x, y, z);
         return Ok(());
     };
@@ -2044,6 +2052,7 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch(
         std::iter::once(&first).chain(tail.iter()),
         |piece| super::bind_pipeline_exact(list.as_raw(), original, piece.as_raw() as usize),
     );
+    super::super::bind::set_pc_bound_pso_if_present(list.as_raw(), 0);
     let dev_raw = chain.builder.device.as_raw() as usize;
     scratch_pool::record_list_use(
         list_raw,
@@ -2374,6 +2383,7 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
                 }
             });
         });
+        super::super::bind::set_pc_bound_pso_if_present(list.as_raw(), 0);
     } else {
         super::super::dred::clear_last_split_meta(list.as_raw());
     }

@@ -210,9 +210,12 @@ impl From<RehydrateCompletion> for StructuredResolveFailure {
 /// Retain one point-in-time bind decision. This takes no coordinator receipt, starts no worker,
 /// and submits no work. An absent generation keeps only its exact installed eviction identity.
 pub(super) fn classify_retained<const R: usize>(original: usize, pending: &Arc<Pending>) -> StructuredResolve<R> {
+    let fallback = pending.stand(original);
+    if !pending.build.completed.load(Ordering::Acquire) {
+        return StructuredResolve::initial(original, pending.clone(), fallback, true);
+    }
     let done = pending.build.done.lock().unwrap();
     let raw = pending.build.real.load(Ordering::Acquire);
-    let fallback = pending.stand(original);
     if !*done {
         return StructuredResolve::initial(original, pending.clone(), fallback, true);
     }
@@ -268,9 +271,12 @@ pub(super) fn classify_structured_on<const E: usize, const R: usize>(
         Restore(usize),
     }
     let snapshot = || {
+        let fallback = pending.stand(original);
+        if !pending.build.completed.load(Ordering::Acquire) {
+            return Snapshot::Initial(fallback, true);
+        }
         let done = pending.build.done.lock().unwrap();
         let raw = pending.build.real.load(Ordering::Acquire);
-        let fallback = pending.stand(original);
         if !*done {
             return Snapshot::Initial(fallback, true);
         }

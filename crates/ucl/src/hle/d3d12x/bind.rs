@@ -463,6 +463,9 @@ struct State {
     /// cached translated compute PSO metadata `(gen_identity, real_pso, rs_raw, user_sgprs)` valid
     /// while `gen_identity != 0` matches the current pinned `NativeGeneration` and `root == 0`
     cached_cs_pso: (usize, usize, usize, Option<u32>),
+    /// Native `ID3D12PipelineState*` currently bound on the underlying PC command list
+    /// (`0` = unknown / invalidated, forcing the next ABI bind to call `SetPipelineState`).
+    pc_bound_pso: usize,
     shared: Option<Arc<Shared>>,
     shared_refused: bool,
     res_buf: Option<TwoPassBuf>,
@@ -628,6 +631,7 @@ impl State {
         self.last_pinned_gen = 0;
         self.cached_gfx_pso = (0, 0, 0);
         self.cached_cs_pso = (0, 0, 0, None);
+        self.pc_bound_pso = 0;
     }
 
     #[inline]
@@ -933,15 +937,21 @@ pub(super) fn invalidate_root_caches_if_present(list: *mut c_void) {
 
 /// Invalidate the cached PC root signature and static UMA windows for one side (`gfx = true` for
 /// graphics, `false` for compute) whenever a non-ABI root signature or root slot is bound directly
-/// on the PC command list.
+/// on the PC command list. Also clears `pc_bound_pso` since helper passes switch pipelines.
 pub(in crate::hle::d3d12x) fn invalidate_pc_root_cache(list: *mut c_void, gfx: bool) {
     with_if_present(list, |s| {
+        s.pc_bound_pso = 0;
         if gfx {
             s.invalidate_pc_root_gfx();
         } else {
             s.invalidate_pc_root_compute();
         }
     });
+}
+
+/// Update the tracked native `ID3D12PipelineState*` last bound on `list` if it has a `BindEntry`.
+pub(in crate::hle::d3d12x) fn set_pc_bound_pso_if_present(list: *mut c_void, pso: usize) {
+    with_if_present(list, |s| s.pc_bound_pso = pso);
 }
 
 /// Invalidate both compute and graphics PC root signature / UMA window caches on `list`.
@@ -1531,7 +1541,7 @@ unsafe fn draw_rects(this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: u
     for (slot, v) in &views {
         list.IASetVertexBuffers(*slot, Some(&[*v]));
     }
-    list.DrawInstanced(rects as u32 * 6, instances, 0, first_instance);
+    super::real::native_draw_instanced(this, rects as u32 * 6, instances, 0, first_instance);
     for &(slot, _, pc) in &vbs {
         if let Some(v) = pc {
             list.IASetVertexBuffers(slot, Some(&[v]));
@@ -1599,9 +1609,11 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
             super::list_x::note_quad_mask_draw(this, pso, false, vertices, instances);
             let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
             mark_uav_dirty(this);
+            super::submit_markers::note_op(this, super::submit_markers::OpKind::Draw);
+            super::list_x::prepare_draw(this);
             if !draw_rects(this, list, pso, vertices, instances, first_vertex, first_instance) {
                 super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
-                list.DrawInstanced(vertices, instances, first_vertex, first_instance);
+                super::real::native_draw_instanced(this, vertices, instances, first_vertex, first_instance);
             }
             super::gpu_profile::end(this, t);
             if super::tiny_uav_probe::follow_recording() {
@@ -1670,7 +1682,9 @@ unsafe fn emit_prepared_indexed_draw_resolved(
     super::list_x::note_quad_mask_draw(this, resolved_pso, true, indices, instances);
     let t = super::gpu_profile::begin(this, bound_pso, super::gpu_profile::Kind::Draw, [indices, instances, 0]);
     mark_uav_dirty(this);
-    list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+    super::submit_markers::note_op(this, super::submit_markers::OpKind::Draw);
+    super::list_x::prepare_draw(this);
+    super::real::native_draw_indexed_instanced(this, indices, instances, first_index, base_vertex, first_instance);
     super::gpu_profile::end(this, t);
     if super::tiny_uav_probe::follow_recording() {
         let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
@@ -1936,7 +1950,7 @@ unsafe fn graphics_bound_borrowed(this: *mut c_void, list: &ID3D12GraphicsComman
             s.last_pinned_gen = gen_id;
         }
         match prepare_abi_bind_locked(
-            s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None,
+            s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None, 0, real,
             &mut wanted_views,
         ) {
             Ok(Some(prep)) => Step::TranslatedFast {
@@ -2273,6 +2287,7 @@ mod hotpath_tests {
             last_pinned_gen: 0x1234,
             cached_gfx_pso: (0x1234, 0x5678, 0x9ABC),
             cached_cs_pso: (0x1234, 0x5678, 0x9ABC, Some(12)),
+            pc_bound_pso: 0xDEAD,
             ..Default::default()
         };
         s.invalidate_pc_root_both();
@@ -2280,5 +2295,6 @@ mod hotpath_tests {
         assert_eq!(s.last_pinned_gen, 0);
         assert_eq!(s.cached_gfx_pso, (0, 0, 0));
         assert_eq!(s.cached_cs_pso, (0, 0, 0, None));
+        assert_eq!(s.pc_bound_pso, 0);
     }
 }

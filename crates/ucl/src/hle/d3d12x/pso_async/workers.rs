@@ -580,6 +580,9 @@ fn run_reserved_rehydrate(build: Arc<Build>, reservation: RehydrateReservation) 
 }
 
 pub(super) fn reserve_rehydrate_on(build: &Arc<Build>) -> Result<RehydrateReservation, RehydrateRequest> {
+    if !build.completed.load(Ordering::Acquire) {
+        return Err(RehydrateRequest::NotReady);
+    }
     let done = build.done.lock().unwrap();
     if !*done { return Err(RehydrateRequest::NotReady) }
     if build.owners.load(Ordering::Acquire) == 0 || build.orphan.load(Ordering::Acquire) {
@@ -592,6 +595,9 @@ pub(super) fn reserve_rehydrate_on(build: &Arc<Build>) -> Result<RehydrateReserv
 }
 
 pub(super) fn request_rebuild_on(build: Arc<Build>, q: &BuildQueue) -> RebuildRequest {
+    if !build.completed.load(Ordering::Acquire) {
+        return RebuildRequest::NotReady;
+    }
     let recipe = {
         let done = build.done.lock().unwrap();
         if !*done {

@@ -16,7 +16,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn set_pipeline_state(this: *m
     match on_pipeline(deferring, deferring && super::super::real::two_pass_of(pso).is_some()) {
         OnPipeline::Queue => {
             let held = held_pso(pso);
-            install_tracked_pipeline_state(this, pso, resolution.clone());
+            install_tracked_pipeline_state(this, pso, resolution.clone(), None);
             with(this, |s| s.deferred.push(RunItem::Bind { pso, resolution, _held: held }));
             return;
         }
@@ -30,16 +30,20 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn set_pipeline_state(this: *m
 #[cfg(test)]
 pub(super) fn set_tracked_pipeline_state(this: *mut c_void, pso: usize) {
     let resolution = super::super::pso_async::begin_pipeline_resolution(pso);
-    install_tracked_pipeline_state(this, pso, resolution);
+    install_tracked_pipeline_state(this, pso, resolution, Some(0));
 }
 
 fn install_tracked_pipeline_state(
     this: *mut c_void,
     pso: usize,
     resolution: Option<super::super::pso_async::PipelineResolution>,
+    pc_bound_pso: Option<usize>,
 ) {
     let old_resolution = with(this, |s| {
         s.pso = pso;
+        if let Some(pc_pso) = pc_bound_pso {
+            s.pc_bound_pso = pc_pso;
+        }
         std::mem::replace(&mut s.resolution, resolution)
     });
     drop(old_resolution);
@@ -78,7 +82,7 @@ pub(super) unsafe fn set_pipeline_state_retained(
 ) {
     let (raw, generation) = native_pipeline_choice(this, pso, resolution.as_ref());
     super::super::list_x::record_native_generation(this as usize, generation);
-    install_tracked_pipeline_state(this, pso, resolution);
+    install_tracked_pipeline_state(this, pso, resolution, raw);
     if let Some(raw) = raw {
         super::super::real::bind_pipeline_exact(this, pso, raw);
     }
@@ -93,6 +97,7 @@ pub(super) unsafe fn replay_pipeline_bind(this: *mut c_void, pso: usize, resolut
     super::super::list_x::record_native_generation(this as usize, generation);
     if let Some(raw) = raw {
         super::super::real::bind_pipeline_exact(this, pso, raw);
+        set_pc_bound_pso_if_present(this, raw);
     }
     super::super::list_x::on_set_pipeline_state(this, pso);
 }

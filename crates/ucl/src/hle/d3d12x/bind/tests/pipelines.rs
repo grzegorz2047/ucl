@@ -974,3 +974,200 @@ fn the_same_root_signature_again_keeps_the_root_arguments() {
     assert!(args(false).iter().all(|b| *b == 0));
     forget(list);
 }
+
+#[test]
+fn finish_abi_bind_borrowed_elides_consecutive_set_pso_and_resets_on_invalidation() {
+    #[repr(C)]
+    struct FakeCom {
+        vt: *const usize,
+    }
+    unsafe extern "system" fn noop_addref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn noop_release(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn fake_set_gfx_rs(_: *mut c_void, _: *mut c_void) {}
+    unsafe extern "system" fn fake_set_gfx_uav(_: *mut c_void, _: u32, _: u64) {}
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[1] = fake_add_ref as usize;
+    orig_vt[2] = fake_release as usize;
+    orig_vt[25] = fake_set_pso as usize;
+    orig_vt[30] = fake_set_gfx_rs as usize;
+    orig_vt[42] = fake_set_gfx_uav as usize;
+    let mut ext_vt = vec![0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+    let fake = Box::new(FakeAdoptedList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        refs: AtomicUsize::new(1),
+        dispatch_calls: AtomicUsize::new(0),
+        set_compute_rs_calls: AtomicUsize::new(0),
+        set_compute_uav_calls: AtomicUsize::new(0),
+        set_pso_calls: AtomicUsize::new(0),
+        last_pso: AtomicUsize::new(0),
+        execute_indirect_calls: AtomicUsize::new(0),
+    });
+    let this = &*fake as *const FakeAdoptedList as *mut c_void;
+    let _class = real::test_adopted_command_list_class(
+        orig_vt.as_ptr() as usize,
+        unsafe { ext_vt.as_ptr().add(1) } as usize,
+    );
+
+    let mut com_vt = [0usize; 8];
+    com_vt[1] = noop_addref as usize;
+    com_vt[2] = noop_release as usize;
+    let fake_rs = Box::new(FakeCom { vt: com_vt.as_ptr() });
+    let rs_raw = &*fake_rs as *const FakeCom as usize;
+    let (pso_a, pso_b, pso_c) = (0x7100_C311usize, 0x7100_C322usize, 0x7100_C333usize);
+    let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
+    let first = u.base() as u64;
+    let win_vas = [first; 4];
+
+    unsafe {
+        let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
+        reset(this, 0x7100_C300, 0);
+        with(this, |s| s.heap_bound = true);
+
+        let bind_with = |pso: usize| {
+            let mut wanted = SmallU64::<16>::new();
+            let prep = with(this, |s| {
+                prepare_abi_bind_locked(
+                    s, &u, true, None, rs_raw, win_vas, [0; 3], None, 0, (0, 0), (0, 0), false, false, None, 0, pso,
+                    &mut wanted,
+                )
+            })
+            .unwrap()
+            .unwrap();
+            finish_abi_bind_borrowed(
+                this, list, &u, 0x7100_C301, pso, true, 0, rs_raw, first, win_vas, prep, &wanted, false, false,
+            )
+            .unwrap();
+        };
+
+        // Consecutive draws with pso_a emit SetPipelineState only once.
+        bind_with(pso_a);
+        bind_with(pso_a);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.last_pso.load(Ordering::Acquire), pso_a);
+
+        // Switching to pso_b binds once; repeat pso_b is elided.
+        bind_with(pso_b);
+        bind_with(pso_b);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.last_pso.load(Ordering::Acquire), pso_b);
+
+        // Helper pass / graphics invalidation forces rebind on next draw.
+        invalidate_pc_root_cache(this, true);
+        bind_with(pso_b);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 3);
+
+        // ExecuteBundle invalidation forces rebind.
+        invalidate_pc_root_cache_both(this);
+        bind_with(pso_b);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 4);
+
+        // Close cache invalidation forces rebind.
+        invalidate_root_caches_if_present(this);
+        bind_with(pso_b);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 5);
+
+        // Explicit/internal SetPipelineState tracking updates pc_bound_pso accurately.
+        set_pc_bound_pso_if_present(this, pso_c);
+        bind_with(pso_c);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 5);
+        bind_with(pso_b);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 6);
+
+        // Reset clears pc_bound_pso and rebinds on the next draw.
+        reset(this, 0x7100_C300, 0);
+        with(this, |s| s.heap_bound = true);
+        bind_with(pso_b);
+        assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 7);
+
+        let blocks = with(this, |s| std::mem::take(&mut s.uma));
+        for block in blocks {
+            assert!(u.free(block));
+        }
+        forget(this);
+    }
+}
+
+#[test]
+fn draw_instanced_and_indexed_bypass_wrapper_reentry_on_adopted_list() {
+    #[repr(C)]
+    struct FakeAdoptedDrawList {
+        vt: *const usize,
+        addref_calls: AtomicUsize,
+        release_calls: AtomicUsize,
+        native_draw_calls: AtomicUsize,
+        native_draw_indexed_calls: AtomicUsize,
+        set_gfx_rs_calls: AtomicUsize,
+    }
+    unsafe extern "system" fn count_addref(this: *mut c_void) -> u32 {
+        (*this.cast::<FakeAdoptedDrawList>()).addref_calls.fetch_add(1, Ordering::SeqCst) as u32 + 1
+    }
+    unsafe extern "system" fn count_release(this: *mut c_void) -> u32 {
+        (*this.cast::<FakeAdoptedDrawList>()).release_calls.fetch_add(1, Ordering::SeqCst) as u32 + 1
+    }
+    unsafe extern "system" fn native_draw(this: *mut c_void, _: u32, _: u32, _: u32, _: u32) {
+        (*this.cast::<FakeAdoptedDrawList>()).native_draw_calls.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "system" fn native_draw_indexed(this: *mut c_void, _: u32, _: u32, _: u32, _: i32, _: u32) {
+        (*this.cast::<FakeAdoptedDrawList>()).native_draw_indexed_calls.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "system" fn on_set_gfx_rs(this: *mut c_void, _: *mut c_void) {
+        (*this.cast::<FakeAdoptedDrawList>()).set_gfx_rs_calls.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "system" fn wrapper_reentry_draw(_: *mut c_void, _: u32, _: u32, _: u32, _: u32) {
+        panic!("draw_instanced re-entered DrawInstanced wrapper slot");
+    }
+    unsafe extern "system" fn wrapper_reentry_draw_indexed(_: *mut c_void, _: u32, _: u32, _: u32, _: i32, _: u32) {
+        panic!("draw_indexed_instanced re-entered DrawIndexedInstanced wrapper slot");
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[1] = count_addref as usize;
+    orig_vt[2] = count_release as usize;
+    orig_vt[12] = native_draw as usize;
+    orig_vt[13] = native_draw_indexed as usize;
+    orig_vt[30] = on_set_gfx_rs as usize;
+
+    let mut ext_vt = vec![0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+    // Poison wrapper slots 12 and 13 on the adopted vtable to assert native_draw_* bypasses them.
+    ext_vt[1 + 12] = wrapper_reentry_draw as usize;
+    ext_vt[1 + 13] = wrapper_reentry_draw_indexed as usize;
+
+    let ext_ptr = unsafe { ext_vt.as_ptr().add(1) };
+    let _class = real::test_adopted_command_list_class(orig_vt.as_ptr() as usize, ext_ptr as usize);
+
+    let fake_rs_vt = [0usize; 8];
+    let fake_rs = Box::new(fake_rs_vt.as_ptr());
+    let rs_raw = (&*fake_rs as *const *const usize) as usize;
+    let fake = Box::new(FakeAdoptedDrawList {
+        vt: ext_ptr,
+        addref_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        native_draw_calls: AtomicUsize::new(0),
+        native_draw_indexed_calls: AtomicUsize::new(0),
+        set_gfx_rs_calls: AtomicUsize::new(0),
+    });
+    let this = &*fake as *const FakeAdoptedDrawList as *mut c_void;
+
+    with(this, |s| {
+        s.pso = 0x7100_C399;
+        s.rs_gfx = rs_raw;
+    });
+
+    unsafe {
+        draw_instanced(this, 3, 1, 0, 0);
+        draw_indexed_instanced(this, 6, 1, 0, 0, 0);
+    }
+
+    assert_eq!(fake.native_draw_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.native_draw_indexed_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.set_gfx_rs_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.addref_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fake.release_calls.load(Ordering::SeqCst), 0);
+
+    remove_state_for_test(this);
+}

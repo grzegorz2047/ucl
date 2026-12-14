@@ -371,7 +371,7 @@ struct ShaderPool {
     next_sweep: usize,
 }
 
-static BASES: Mutex<Option<HashMap<usize, Arc<Base>>>> = Mutex::new(None);
+static BASES: super::sharded::Sharded<Arc<Base>> = super::sharded::Sharded::new();
 /// Deduplicated shader bytecode pool shared across tracked `Base` graphics PSOs.
 static BASE_SHADERS: Mutex<Option<ShaderPool>> = Mutex::new(None);
 /// Cached derived PSOs for `RSSetDepthBiasX`: (base PSO, override) → owned derived PSO.
@@ -463,7 +463,7 @@ unsafe fn note_base(pso: *mut c_void, desc: *const c_void, dynamic_depth_bias: b
     d.0[INPUT_LAYOUT..INPUT_LAYOUT + 8].copy_from_slice(&at.to_le_bytes());
     d.0[CACHED_PSO..CACHED_PSO + 16].fill(0);
     let base = Arc::new(Base { desc: d, shader_blobs, dynamic_depth_bias, static_bias, _elems: elems, _names: names });
-    BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso as usize, base);
+    BASES.insert(pso as usize, base);
 }
 
 /// Depth-bias metadata for a tracked graphics PSO: `(created_with_dynamic_depth_bias, static_bias)`.
@@ -471,7 +471,7 @@ pub(super) fn base_depth_bias_info(pso: usize) -> Option<(bool, DepthBias)> {
     if pso == 0 {
         return None;
     }
-    BASES.lock().unwrap().as_ref()?.get(&pso).map(|b| (b.dynamic_depth_bias, b.static_bias))
+    BASES.read(pso, |b| (b.dynamic_depth_bias, b.static_bias))
 }
 
 #[cfg(test)]
@@ -489,15 +489,13 @@ pub(super) fn register_test_base(pso: usize, dynamic_depth_bias: bool, static_bi
         _elems: Vec::new(),
         _names: Vec::new(),
     });
-    BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, base);
+    BASES.insert(pso, base);
 }
 
 /// Remove `pso` from `BASES` and extract its cached depth-bias variants so the caller can release
 /// them outside `pipeline_library::block_loads()` without re-entering `pso_release` under the gate.
 pub(super) fn take_base_for_forget(pso: usize) -> Vec<usize> {
-    if let Some(m) = BASES.lock().unwrap().as_mut() {
-        m.remove(&pso);
-    }
+    drop(BASES.remove(pso));
     let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
     match g.as_mut() {
         Some(m) => {
@@ -540,7 +538,7 @@ pub(super) unsafe fn depth_bias_pso(dev: *mut c_void, base: usize, bias: DepthBi
     if let Some(&cached) = DEPTH_BIAS_PSOS.lock().unwrap().as_ref().and_then(|m| m.get(&(base, bias))) {
         return Some(cached);
     }
-    let b = BASES.lock().unwrap().as_ref().and_then(|m| m.get(&base).cloned())?;
+    let b = BASES.get(base)?;
     let mut d = b.desc_with_owned_shaders();
     clear_dynamic_depth_bias(&mut d.0);
     bias.patch_desc(&mut d.0);
@@ -556,7 +554,7 @@ pub(super) unsafe fn depth_bias_pso(dev: *mut c_void, base: usize, bias: DepthBi
     let mut release_extra = 0usize;
     let result = {
         // re-check base liveness so we never leak a derived PSO for a concurrently released base
-        let alive = BASES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&base));
+        let alive = BASES.contains(base);
         let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
         let map = g.get_or_insert_with(HashMap::new);
         if !alive {
@@ -608,7 +606,7 @@ pub(super) unsafe extern "system" fn create_derived_pso_x(this: *mut c_void, bas
         return E_INVALIDARG;
     }
     *ppv = std::ptr::null_mut();
-    let found = BASES.lock().unwrap().as_ref().and_then(|m| m.get(&(base as usize)).cloned());
+    let found = BASES.get(base as usize);
     let Some(b) = found else {
         if once(&N, 4) {
             crate::xlog_warn!("D3D12.X: CreateDerivedPipelineStateX – base pipeline {base:?} unknown (its creation failed, or it has stream output)");

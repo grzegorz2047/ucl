@@ -1163,6 +1163,9 @@ enum EvictResult {
 /// eviction. Exact recording and receipt pins independently keep the detached generation alive.
 #[allow(dead_code)]
 fn try_evict_current(build: &Build) -> EvictResult {
+    if !build.completed.load(Ordering::Acquire) {
+        return EvictResult::NotReady;
+    }
     let done = build.done.lock().unwrap();
     if !*done {
         return EvictResult::NotReady;
@@ -1201,6 +1204,9 @@ fn try_evict_current(build: &Build) -> EvictResult {
 #[allow(dead_code)]
 fn rebuild_once(build: &Build) -> Option<RebuildResult> {
     let recipe = build.recipe.as_ref()?;
+    if !build.completed.load(Ordering::Acquire) {
+        return Some(RebuildResult::NotReady);
+    }
     {
         let done = build.done.lock().unwrap();
         if !*done {
@@ -1710,8 +1716,14 @@ impl Pending {
     /// `bound` was this pending pipeline's stand-in before its build finished successfully.
     /// A failed build keeps its stand-in permanently, so that is a finished pipeline choice.
     fn bound_unbuilt(&self, pso: usize, bound: usize) -> bool {
+        if bound != self.stand(pso) {
+            return false;
+        }
+        if !self.build.completed.load(Ordering::Acquire) {
+            return true;
+        }
         let done = self.build.done.lock().unwrap();
-        bound == self.stand(pso) && !(*done && self.build.real.load(Ordering::Acquire) == 0)
+        !(*done && self.build.real.load(Ordering::Acquire) == 0)
     }
 
     /// Whether this image-only compute pipeline should skip waits right now (phase-aware when
@@ -2027,7 +2039,7 @@ pub(super) fn has_real(pso: usize) -> bool {
 
 /// `pso` is a stand-in whose real pipeline is still being built.
 pub fn is_pending(pso: usize) -> bool {
-    entry(pso).is_some_and(|p| !*p.build.done.lock().unwrap())
+    entry(pso).is_some_and(|p| !p.build.completed.load(Ordering::Acquire))
 }
 
 /// `pso` is a stand-in whose real pipeline is being built or was built, and `resolved`, what a
@@ -2045,7 +2057,7 @@ pub fn gave_standin(pso: usize, resolved: usize) -> bool {
 /// on as they did, in the call, and their builds keep their place (not before the workers'
 /// queue: `need_by_submit`).
 pub fn waits_for(pso: usize) -> bool {
-    entry(pso).is_some_and(|p| !p.is_spared_now() && !p.late.load(Ordering::Acquire) && !*p.build.done.lock().unwrap())
+    entry(pso).is_some_and(|p| !p.is_spared_now() && !p.late.load(Ordering::Acquire) && !p.build.completed.load(Ordering::Acquire))
 }
 
 /// A submit is about to wait for `pso` (one of its next put-off calls): it counts among the

@@ -809,3 +809,51 @@ fn bound_wait_capture_pins_the_exact_published_generation() {
     drop(pending);
     assert_eq!(unsafe { release(raw as *mut std::ffi::c_void) }, 0);
 }
+
+#[test]
+fn completed_fast_paths_do_not_take_done_lock() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut fake = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let raw = &mut fake as *mut RebuildFakePso as usize;
+    let standin = 0x7E57_C310usize;
+    let build = Arc::new(Build::new(Box::new(move || raw), false));
+    let pending = structured_pending(build.clone(), true);
+    PENDING.insert(standin, pending.clone());
+
+    let done_guard = build.done.lock().unwrap();
+    let p_thread = pending.clone();
+    let (tx, rx) = mpsc::channel();
+    let t = std::thread::spawn(move || {
+        assert!(is_pending(standin));
+        assert!(waits_for(standin));
+        assert!(p_thread.bound_unbuilt(standin, standin));
+        assert!(matches!(
+            classify_retained::<4>(standin, &p_thread),
+            StructuredResolve::Initial { bound_unbuilt: true, .. }
+        ));
+        assert_eq!(pin_resolved(standin, &p_thread, standin, true), (standin, None, false));
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("incomplete Build fast paths took Build.done lock");
+    drop(done_guard);
+    t.join().unwrap();
+
+    // Once completed, `is_pending` and `waits_for` must also observe `completed` lock-free.
+    complete(&build, raw);
+    let done_guard = build.done.lock().unwrap();
+    let (tx2, rx2) = mpsc::channel();
+    let t2 = std::thread::spawn(move || {
+        assert!(!is_pending(standin));
+        assert!(!waits_for(standin));
+        tx2.send(()).unwrap();
+    });
+    rx2.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("completed is_pending/waits_for took Build.done lock");
+    drop(done_guard);
+    t2.join().unwrap();
+
+    drop(pending);
+    assert_eq!(released(standin), raw);
+    assert_eq!(unsafe { rebuild_fake_release(raw as *mut std::ffi::c_void) }, 0);
+}

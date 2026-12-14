@@ -135,6 +135,9 @@ pub(super) struct ListState {
     pub(super) native_generations: Vec<super::super::pso_async::NativeGeneration>,
     /// Allocation identities parallel to `native_generations`, for constant-time deduplication.
     pub(super) native_generation_identities: HashSet<usize>,
+    /// Last `NativeGeneration::identity()` pinned in this recording segment (synced to `ListEntry`
+    /// so `record_native_generation` skips `LISTS` lock on consecutive matching calls).
+    pub(super) last_recorded_gen: usize,
     /// Active `RSSetDepthBiasX` override (None = zero / disabled)
     pub(super) depth_bias: Option<DepthBias>,
     /// Last depth bias sent to `ID3D12GraphicsCommandList9::RSSetDepthBias` on this PC list
@@ -250,10 +253,12 @@ impl ListState {
         &mut self,
         generation: super::super::pso_async::NativeGeneration,
     ) -> Option<super::super::pso_async::NativeGeneration> {
+        let id = generation.identity();
+        self.last_recorded_gen = id;
         if self.native_generations.last().is_some_and(|last| last.same(&generation)) {
             return Some(generation);
         }
-        if !self.native_generation_identities.insert(generation.identity()) {
+        if !self.native_generation_identities.insert(id) {
             return Some(generation);
         }
         self.native_generations.push(generation);
@@ -262,6 +267,7 @@ impl ListState {
 
     pub(super) fn take_native_generations(&mut self) -> Vec<super::super::pso_async::NativeGeneration> {
         self.native_generation_identities.clear();
+        self.last_recorded_gen = 0;
         std::mem::take(&mut self.native_generations)
     }
 
@@ -388,10 +394,18 @@ pub(super) fn propagate_bundle_shared_view_use(states: &mut HashMap<usize, ListS
 }
 
 pub(in crate::hle::d3d12x) fn record_native_generation(list: usize, generation: Option<super::super::pso_async::NativeGeneration>) {
-    if let Some(generation) = generation {
-        let redundant = LISTS.with(list, |state| state.pin_native_generation(generation));
-        drop(redundant);
+    let Some(generation) = generation else { return };
+    let gen_id = generation.identity();
+    if gen_id != 0 {
+        if let Some(entry) = LISTS.entry_if_present(list) {
+            if entry.live.load(Ordering::Acquire) && entry.last_recorded_gen.load(Ordering::Acquire) == gen_id {
+                drop(generation);
+                return;
+            }
+        }
     }
+    let redundant = LISTS.with(list, |state| state.pin_native_generation(generation));
+    drop(redundant);
 }
 
 pub(super) fn retain_depth_uav_resource(list: usize, resource: ID3D12Resource) {
@@ -620,6 +634,8 @@ pub(super) struct ListEntry {
     /// True while `state` holds non-empty `castable_*` tracking so non-castable lists skip
     /// `LISTS` take/restore/close/submit locks.
     pub(super) has_castable_ops: AtomicBool,
+    /// Last pinned `NativeGeneration::identity()` on this recording segment (0 = none/reset).
+    pub(super) last_recorded_gen: AtomicUsize,
     pub(super) state: Mutex<ListState>,
 }
 
@@ -639,10 +655,12 @@ impl ListEntry {
     fn from_state(state: ListState) -> Self {
         let ty = state.list_type.map_or(-1, |t| t.0);
         let castable = Self::has_castable(&state);
+        let last_gen = state.last_recorded_gen;
         Self {
             live: AtomicBool::new(true),
             list_type: std::sync::atomic::AtomicI32::new(ty),
             has_castable_ops: AtomicBool::new(castable),
+            last_recorded_gen: AtomicUsize::new(last_gen),
             state: Mutex::new(state),
         }
     }
@@ -651,6 +669,7 @@ impl ListEntry {
     fn sync_flags(&self, state: &ListState) {
         self.list_type.store(state.list_type.map_or(-1, |t| t.0), Ordering::Release);
         self.has_castable_ops.store(Self::has_castable(state), Ordering::Release);
+        self.last_recorded_gen.store(state.last_recorded_gen, Ordering::Release);
     }
 }
 
@@ -725,7 +744,7 @@ pub(super) fn list_shard_index(key: usize) -> usize {
 }
 
 pub(super) struct ListStateRegistry {
-    shards: [Mutex<Option<HashMap<usize, Arc<ListEntry>>>>; LIST_SHARDS],
+    pub(super) shards: [Mutex<Option<HashMap<usize, Arc<ListEntry>>>>; LIST_SHARDS],
 }
 
 impl ListStateRegistry {
@@ -756,7 +775,7 @@ impl ListStateRegistry {
         entry
     }
 
-    fn entry_if_present(&self, key: usize) -> Option<Arc<ListEntry>> {
+    pub(super) fn entry_if_present(&self, key: usize) -> Option<Arc<ListEntry>> {
         if let Some(entry) = LIST_CACHE.with(|cache| cache.borrow_mut().get(key)) {
             return Some(entry);
         }

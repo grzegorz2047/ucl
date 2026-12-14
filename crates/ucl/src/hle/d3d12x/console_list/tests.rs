@@ -235,3 +235,21 @@ fn gpu_ensure_dispatch_heaps_binds_view_and_sampler_heaps() {
         list.Close().unwrap();
     }
 }
+
+#[test]
+fn sharded_layouts_preserve_concurrent_and_reused_root_signatures() {
+    let (rs_a, rs_b) = (0x7C01_1001usize, 0x7C01_1002usize);
+    note_root_signature(rs_a, &rts0(&[(1, 4)]));
+    note_root_signature(rs_b, &rts0(&[(4, 0), (1, 8)]));
+
+    let la = layout_of(rs_a).expect("rs_a layout");
+    let lb = layout_of(rs_b).expect("rs_b layout");
+    assert_eq!(la.params, vec![Param::Constants { at: 0, count: 4 }]);
+    assert_eq!(lb.params, vec![Param::Descriptor { at: 0 }, Param::Constants { at: 8, count: 8 }]);
+    assert!(!same_layout(&Some(la.clone()), &Some(lb)));
+
+    // Replacing a reused root signature address produces a distinct Arc<Layout>.
+    note_root_signature(rs_a, &rts0(&[(1, 4)]));
+    let la2 = layout_of(rs_a).expect("reused rs_a layout");
+    assert!(!same_layout(&Some(la), &Some(la2)));
+}

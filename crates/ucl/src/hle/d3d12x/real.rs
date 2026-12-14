@@ -864,12 +864,16 @@ static EXTS: ExtTable = ExtTable::new();
 #[cfg(test)]
 pub(super) struct TestCommandListClass {
     ext: usize,
+    in_exts: bool,
 }
 
 #[cfg(test)]
 impl Drop for TestCommandListClass {
     fn drop(&mut self) {
         CLASSES.write().unwrap_or_else(|e| e.into_inner()).retain(|c| c.ext != self.ext);
+        if self.in_exts {
+            EXTS.remove(self.ext);
+        }
         CL_VTABLE_CACHE.retain(|_, entry| {
             for slot in &mut entry.slots {
                 if slot.is_some_and(|s| s.ext == self.ext) {
@@ -1013,7 +1017,20 @@ pub(super) fn test_command_list_class(orig: usize, ext: usize) -> TestCommandLis
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .push(Class::synthetic(orig, Kind::CommandList, ext, iface));
-    TestCommandListClass { ext }
+    TestCommandListClass { ext, in_exts: false }
+}
+
+/// Register a synthetic adopted command-list vtable in both `CLASSES` and `EXTS` so tests can
+/// verify `native_fn` / `is_adopted` skip wrapper slots on extended vtables.
+#[cfg(test)]
+pub(super) fn test_adopted_command_list_class(orig: usize, ext: usize) -> TestCommandListClass {
+    let iface = layout::find("ID3D12GraphicsCommandList").expect("command-list layout");
+    CLASSES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Class::synthetic(orig, Kind::CommandList, ext, iface));
+    EXTS.insert(ext);
+    TestCommandListClass { ext, in_exts: true }
 }
 
 #[cfg(test)]
@@ -3955,6 +3972,34 @@ pub(super) unsafe fn clear_pipeline_exact(this: *mut c_void, original: usize, ra
     if original != 0 && raw != 0 {
         super::dred::mark_pipeline(this, original, raw);
     }
+}
+
+/// Native `ID3D12GraphicsCommandList::DrawInstanced` bypassing `cl_draw_instanced` re-entry
+/// once `bind` has already marked UAV dirty, noted the draw op, and prepared draw state.
+pub(super) unsafe fn native_draw_instanced(
+    this: *mut c_void,
+    vcount: u32,
+    icount: u32,
+    sv: u32,
+    si: u32,
+) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "DrawInstanced")));
+    f(this, vcount, icount, sv, si);
+}
+
+/// Native `ID3D12GraphicsCommandList::DrawIndexedInstanced` bypassing `cl_draw_indexed_instanced`.
+pub(super) unsafe fn native_draw_indexed_instanced(
+    this: *mut c_void,
+    icount: u32,
+    inst: u32,
+    si: u32,
+    bv: i32,
+    sinst: u32,
+) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32);
+    let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "DrawIndexedInstanced")));
+    f(this, icount, inst, si, bv, sinst);
 }
 
 unsafe extern "system" fn cl_set_pipeline_state(this: *mut c_void, pso: *mut c_void) {

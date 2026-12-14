@@ -68,6 +68,9 @@ fn exact_eviction_snapshot(build: &Build, max_unpinned_refs: Option<usize>) -> R
     if !build.is_evictable() {
         return Err(EvictionPreflight::Changed);
     }
+    if !build.completed.load(Ordering::Acquire) {
+        return Err(EvictionPreflight::Busy);
+    }
     let done = build.done.lock().unwrap();
     if !*done {
         return Err(EvictionPreflight::Busy);

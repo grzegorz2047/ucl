@@ -213,3 +213,60 @@ fn mirror_snapshot_keeps_order_and_refreshes_only_on_miss() {
     assert_eq!(cached_mirror(&mut cache, 2, 510, 10, || vec![first, second, third]), Some(3_010));
     assert_eq!(mirror_in(&cache.1, 550, 1), None, "ranges are half-open");
 }
+
+#[test]
+fn record_native_generation_skips_lists_lock_when_gen_matches_and_resets_on_take() {
+    let (gen_a, native_a) = test_generation(0x7E57_C301);
+    let (gen_b, native_b) = test_generation(0x7E57_C302);
+    let list = 0x7E57_C30Ausize;
+    LISTS.replace(list, ListState::default());
+
+    record_native_generation(list, Some(gen_a.clone()));
+    let entry = LISTS.entry_if_present(list).expect("list entry");
+    assert_eq!(entry.last_recorded_gen.load(Ordering::Acquire), gen_a.identity());
+
+    // Consecutive calls with the same generation must skip both shard and entry.state locks.
+    {
+        let _shard = LISTS.shards[list_shard_index(list)].lock().unwrap();
+        let _state = entry.state.lock().unwrap();
+        record_native_generation(list, Some(gen_a.clone()));
+    }
+    // Cross-thread lookup (cold TLS) must also skip entry.state lock when gen_id matches.
+    {
+        let _state = entry.state.lock().unwrap();
+        let gen_worker = gen_a.clone();
+        std::thread::spawn(move || record_native_generation(list, Some(gen_worker)))
+            .join()
+            .unwrap();
+    }
+
+    // Switching A -> B -> A -> A updates last_recorded_gen without duplicating pins.
+    record_native_generation(list, Some(gen_b.clone()));
+    assert_eq!(entry.last_recorded_gen.load(Ordering::Acquire), gen_b.identity());
+    record_native_generation(list, Some(gen_a.clone()));
+    assert_eq!(entry.last_recorded_gen.load(Ordering::Acquire), gen_a.identity());
+    assert_eq!(native_generation_count_for_test(list), 2);
+    {
+        let _shard = LISTS.shards[list_shard_index(list)].lock().unwrap();
+        let _state = entry.state.lock().unwrap();
+        record_native_generation(list, Some(gen_a.clone()));
+    }
+
+    // Resetting/taking native generations clears last_recorded_gen back to 0 so the next
+    // recording segment re-pins cleanly.
+    let taken = LISTS.with_if_present(list, |s| s.take_native_generations()).unwrap();
+    assert_eq!(entry.last_recorded_gen.load(Ordering::Acquire), 0);
+    drop(taken);
+
+    record_native_generation(list, Some(gen_a.clone()));
+    assert_eq!(native_generation_count_for_test(list), 1);
+    assert_eq!(entry.last_recorded_gen.load(Ordering::Acquire), gen_a.identity());
+
+    clear_segment_state(list);
+    LISTS.remove(list);
+    drop(gen_a);
+    drop(gen_b);
+    super::super::super::pso_async::release(super::super::super::pso_async::released(0x7E57_C301));
+    super::super::super::pso_async::release(super::super::super::pso_async::released(0x7E57_C302));
+    assert_eq!((native_a.refs.load(Ordering::Relaxed), native_b.refs.load(Ordering::Relaxed)), (0, 0));
+}

@@ -345,17 +345,17 @@ fn append_heaps(out: &mut [u32], mut idx: usize, l: &Layout, user_sgprs: Option<
     }
 }
 
-static LAYOUTS: Mutex<Option<HashMap<usize, Arc<Layout>>>> = Mutex::new(None);
+static LAYOUTS: super::sharded::Sharded<Arc<Layout>> = super::sharded::Sharded::new();
 
 /// A root signature was created from `blob`: remember its argument layout.
 pub fn note_root_signature(rs: usize, blob: &[u8]) {
     if let Some(l) = layout_from_blob(blob) {
-        LAYOUTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(rs, Arc::new(l));
+        LAYOUTS.insert(rs, Arc::new(l));
     }
 }
 
 pub(super) fn layout_of(rs: usize) -> Option<Arc<Layout>> {
-    LAYOUTS.lock().unwrap().as_ref()?.get(&rs).cloned()
+    LAYOUTS.get(rs)
 }
 
 /// Both are the layout of the same root signature object (not merely of one at the same
@@ -1198,6 +1198,7 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         }
                         super::real::dispatch_chain::set_unused_roots(&list, real, io_va);
                         super::real::bind_pipeline_exact(list.as_raw(), (*p).pc, real);
+                        super::bind::set_pc_bound_pso_if_present(list.as_raw(), real);
                         // (the span names the console's groups, the chain dispatches the folded ones)
                         super::submit_markers::note_op(list.as_raw(), super::submit_markers::OpKind::Dispatch);
                         let t = super::gpu_profile::begin(list.as_raw(), real, super::gpu_profile::Kind::Dispatch, [x, y, z]);

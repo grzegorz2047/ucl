@@ -162,7 +162,7 @@ pub(super) fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<
         };
         return resolve_within(p, pso, budget);
     }
-    if *p.build.done.lock().unwrap() {
+    if p.build.completed.load(Ordering::Acquire) {
         return built_or(p, pso);
     }
     // (the title's thread is held from here until the pipeline is built)
@@ -405,7 +405,7 @@ pub(super) fn budget_of(v: Option<&str>) -> Option<std::time::Duration> {
 /// draws and dispatches are skipped) until a worker has built it. Its build is no longer wanted
 /// (`Build::unwant`), but it was used: it goes before the builds ahead of first use.
 pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Duration) -> usize {
-    if *p.build.done.lock().unwrap() {
+    if p.build.completed.load(Ordering::Acquire) {
         return built_or(p, pso);
     }
     let priority = if budget.is_zero() { Priority::Foreground } else { Priority::BoundSoon };
@@ -475,7 +475,7 @@ fn finish_late_standin(p: &Arc<Pending>, pso: usize, budget: std::time::Duration
 /// frames. Promotes it to `Blocking` (pulling it out of `Backlog::spared` if needed), waits up to
 /// `budget`, and leaves cleanly on timeout so the frame cannot freeze indefinitely.
 pub(super) fn rescue_wait_once(p: &Arc<Pending>, budget: std::time::Duration) -> bool {
-    if *p.build.done.lock().unwrap() {
+    if p.build.completed.load(Ordering::Acquire) {
         return true;
     }
     let started = std::time::Instant::now();
@@ -710,7 +710,7 @@ fn resolve_spared(p: &Arc<Pending>, pso: usize) -> usize {
             }
             p.build.spared.store(true, Ordering::Release);
             p.build.late.store(true, Ordering::Release);
-            if !*p.build.done.lock().unwrap() {
+            if !p.build.completed.load(Ordering::Acquire) {
                 let skips = note_image_skip();
                 if !p.late.swap(true, Ordering::AcqRel) {
                     static N: AtomicUsize = AtomicUsize::new(0);

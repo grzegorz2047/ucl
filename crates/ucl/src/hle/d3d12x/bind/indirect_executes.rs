@@ -664,7 +664,7 @@ unsafe fn execute_indirect_snapshot(
                         [max, 0, 0],
                     ));
                 },
-                |root| bind_abi_with_root_resolved(this, list, raw_pso, pso, false, root, [0; 3], None, 0).map(|_| ()),
+                |root| bind_abi_with_root_borrowed(this, list, raw_pso, pso, false, root, [0; 3], None, 0).map(|_| ()),
             );
             drop(span);
             res
@@ -760,7 +760,9 @@ unsafe fn execute_indirect_snapshot(
                 }
             }
             if let Some(whole) = &whole {
-                super::super::real::bind_pipeline_exact(this, raw_pso, whole.as_raw() as usize);
+                let whole_raw = whole.as_raw() as usize;
+                super::super::real::bind_pipeline_exact(this, raw_pso, whole_raw);
+                set_pc_bound_pso_if_present(this, whole_raw);
             }
             ei_work(this, dispatches, super::super::targets::RAN);
             count(if gfx { DRAWS } else { DISPATCHES });

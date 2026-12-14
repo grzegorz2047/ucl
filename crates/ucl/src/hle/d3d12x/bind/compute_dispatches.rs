@@ -289,18 +289,20 @@ unsafe fn translated_dispatch(
     } else {
         None
     };
-    let b = bind_abi_with_root_resolved(this, list, original, pso, false, 0, limits, Some([x, y, z]), limit)?;
+    let (_, _, allocator) = bind_abi_with_root_borrowed(this, list, original, pso, false, 0, limits, Some([x, y, z]), limit)?;
     // (one span for a split program's whole chain of dispatches, cut into slabs from the folded
     // groups; the span names the console's)
     let t = super::super::gpu_profile::begin(this, pso, super::super::gpu_profile::Kind::Dispatch, [x, y, z]);
     mark_uav_dirty(this);
     let ran = match &whole {
         Some(whole) => {
-            super::super::real::bind_pipeline_exact(this, original, whole.as_raw() as usize);
+            let whole_raw = whole.as_raw() as usize;
+            super::super::real::bind_pipeline_exact(this, original, whole_raw);
+            set_pc_bound_pso_if_present(this, whole_raw);
             list.Dispatch(folded[0], folded[1], folded[2]);
             Ok(())
         }
-        None => super::super::real::dispatch_chain::dispatch(list, original, pso, b.allocator, folded),
+        None => super::super::real::dispatch_chain::dispatch(list, original, pso, allocator, folded),
     };
     super::super::gpu_profile::end(this, t);
     if ran.is_ok() && super::super::tiny_uav_probe::recording() {

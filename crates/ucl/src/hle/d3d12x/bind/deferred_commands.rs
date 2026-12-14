@@ -868,6 +868,7 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
         super::super::list_x::retain_depth_uav_resources(this as usize, retain_scoped);
     }
     with(this, |s| {
+        s.pc_bound_pso = 0;
         (s.batch_used, s.batch_open) = (0, true);
         if s.batch_buf.is_none() && s.shared.is_some() {
             s.record_open = Some(WHOLE);
@@ -1794,6 +1795,7 @@ unsafe fn emit_sliced_execute_indirect(
 
     super::super::gpu_times::after(this);
     with(this, |s| {
+        s.pc_bound_pso = 0;
         (s.batch_used, s.batch_open) = (0, true);
         if s.batch_buf.is_none() && s.shared.is_some() {
             s.record_open = Some(WHOLE);

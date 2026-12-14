@@ -105,7 +105,9 @@ impl AbiRootBindPlan {
 pub(in crate::hle::d3d12x) unsafe fn rebind(this: *mut c_void, list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
     set_abi_roots(list, b, gfx);
     // (past the hook of a title's SetPipelineState: the pipeline was resolved at the bind)
-    super::super::real::bind_pipeline_exact(this, b.original, b.pso.as_raw() as usize);
+    let pso_raw = b.pso.as_raw() as usize;
+    super::super::real::bind_pipeline_exact(this, b.original, pso_raw);
+    set_pc_bound_pso_if_present(this, pso_raw);
 }
 
 #[inline]
@@ -295,6 +297,7 @@ pub(super) struct LockedAbiPrep {
     pub(super) res_at: usize,
     pub(super) allocator: usize,
     pub(super) note_shared_view_use: bool,
+    pub(super) bind_pso: bool,
     pub(super) root_plan: AbiRootBindPlan,
     pub(super) diag: Option<(Option<Arc<Layout>>, Vec<u8>)>,
 }
@@ -381,6 +384,8 @@ pub(super) unsafe fn prepare_abi_bind_locked(
     check_va: bool,
     any_superseded: bool,
     set_heap: Option<super::super::list_x::EnsureViewHeapResult>,
+    root: usize,
+    pso_raw: usize,
     out_views: &mut SmallU64<16>,
 ) -> Result<Option<LockedAbiPrep>, usize> {
     let shared_view_bound = match set_heap {
@@ -474,11 +479,22 @@ pub(super) unsafe fn prepare_abi_bind_locked(
     if note_shared_view_use {
         s.shared_view_noted = true;
     }
+    let bind_pso = if root == 0 {
+        if pso_raw != 0 && s.pc_bound_pso == pso_raw {
+            false
+        } else {
+            s.pc_bound_pso = pso_raw;
+            true
+        }
+    } else {
+        false
+    };
     Ok(Some(LockedAbiPrep {
         io_at,
         res_at,
         allocator: s.allocator,
         note_shared_view_use,
+        bind_pso,
         root_plan,
         diag,
     }))
@@ -544,7 +560,7 @@ pub(super) unsafe fn finish_abi_bind_borrowed(
     };
     let views = [va(prep.io_at), va(prep.res_at), win_vas[0], win_vas[1], win_vas[2], win_vas[3]];
     set_abi_roots_raw(list, rs, views, pso, gfx, prep.root_plan);
-    if root == 0 {
+    if root == 0 && prep.bind_pso {
         super::super::real::bind_pipeline_exact(this, original, pso);
     }
     if prep.note_shared_view_use {
@@ -606,7 +622,7 @@ pub(super) unsafe fn bind_abi_graphics_borrowed(
     let mut wanted_views = SmallU64::<16>::new();
     let prep = match with(this, |s| {
         prepare_abi_bind_locked(
-            s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None,
+            s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded, None, 0, pso,
             &mut wanted_views,
         )
     }) {
@@ -616,7 +632,7 @@ pub(super) unsafe fn bind_abi_graphics_borrowed(
             match with(this, |s| {
                 prepare_abi_bind_locked(
                     s, u, true, None, rs_raw, win_vas, [0; 3], None, 0, span, vw_gen, check_va, any_superseded,
-                    Some(shared), &mut wanted_views,
+                    Some(shared), 0, pso, &mut wanted_views,
                 )
             }) {
                 Ok(Some(prep)) => prep,
@@ -645,13 +661,12 @@ pub(super) unsafe fn bind_abi_resolved(
     bind_abi_with_root_resolved(this, list, original, pso, gfx, 0, [0; 3], None, 0)
 }
 
-/// A bind on UCL's ABI of `pso`, the PC pipeline resolved for the title's `original`. `root`:
-/// a root signature to bind in place of the pipeline's (a split chain's indirect form; the
-/// pipeline is then not bound here).
-pub(super) unsafe fn bind_abi_with_root_resolved(
+/// Borrowed variant of [`bind_abi_with_root_resolved`] that avoids cloning `ID3D12RootSignature`
+/// and `ID3D12PipelineState` when callers do not need to store a `Bound` across helper passes.
+pub(super) unsafe fn bind_abi_with_root_borrowed(
     this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
     root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32,
-) -> Result<Bound, String> {
+) -> Result<(usize, [u64; 6], usize), String> {
     #[cfg(test)]
     {
         if STOP_ABI_LIST.load(Ordering::Acquire) == this as usize {
@@ -694,8 +709,8 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
 
     // Resolve `(rs_raw, user_sgprs)` inside the single `BindEntry::state` lock, reusing
     // `s.cached_cs_pso` on repeated dispatches with the same pinned `NativeGeneration` (skipping
-    // `PSO_RS` and `PSO_USER_SGPRS` sharded locks). Defer COM `AddRef` clones on `rs` and `pso`
-    // until after preparation and binding succeed so error paths perform zero refcount traffic.
+    // `PSO_RS` and `PSO_USER_SGPRS` sharded locks). Callers needing owned COM handles clone only
+    // after binding succeeds so hot compute dispatches perform zero refcount traffic.
     enum CsPrep {
         Ready(usize, LockedAbiPrep),
         NeedHeap(usize, Option<u32>),
@@ -750,7 +765,7 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
         }
         match prepare_abi_bind_locked(
             s, u, gfx, user_sgprs, rs_raw, win_vas, limits, groups, group_limit, span, vw_gen, check_va,
-            any_superseded, None, &mut wanted_views,
+            any_superseded, None, root, pso, &mut wanted_views,
         ) {
             Ok(Some(prep)) => CsPrep::Ready(rs_raw, prep),
             Ok(None) => CsPrep::NeedHeap(rs_raw, user_sgprs),
@@ -766,7 +781,7 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
             match with(this, |s| {
                 prepare_abi_bind_locked(
                     s, u, gfx, user_sgprs, rs_raw, win_vas, limits, groups, group_limit, span, vw_gen, check_va,
-                    any_superseded, Some(shared), &mut wanted_views,
+                    any_superseded, Some(shared), root, pso, &mut wanted_views,
                 )
             }) {
                 Ok(Some(prep)) => (rs_raw, prep),
@@ -786,6 +801,19 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
     let allocator = prep.allocator;
     let views = finish_abi_bind_borrowed(
         this, list, u, original, pso, gfx, root, rs_raw, first, win_vas, prep, &wanted_views, check_va, any_superseded,
+    )?;
+    Ok((rs_raw, views, allocator))
+}
+
+/// A bind on UCL's ABI of `pso`, the PC pipeline resolved for the title's `original`. `root`:
+/// a root signature to bind in place of the pipeline's (a split chain's indirect form; the
+/// pipeline is then not bound here).
+pub(super) unsafe fn bind_abi_with_root_resolved(
+    this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
+    root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32,
+) -> Result<Bound, String> {
+    let (rs_raw, views, allocator) = bind_abi_with_root_borrowed(
+        this, list, original, pso, gfx, root, limits, groups, group_limit,
     )?;
     let rs_ptr = rs_raw as *mut c_void;
     let rs = ID3D12RootSignature::from_raw_borrowed(&rs_ptr).ok_or("root signature")?.clone();
@@ -869,6 +897,8 @@ mod abi_io_tests {
                 false,
                 false,
                 None,
+                0,
+                0xABCD,
                 &mut views,
             )
         }
@@ -890,6 +920,8 @@ mod abi_io_tests {
                 false,
                 false,
                 None,
+                0,
+                0xABCD,
                 &mut views,
             )
         }
@@ -903,6 +935,8 @@ mod abi_io_tests {
         assert!(res_bytes.iter().all(|&b| b == 0), "cached_res_at must be zero-initialized");
         assert_eq!(p1.root_plan, AbiRootBindPlan::FULL);
         assert_eq!(p2.root_plan, AbiRootBindPlan { bind_rs: false, window_mask: 0 });
+        assert!(p1.bind_pso);
+        assert!(!p2.bind_pso, "consecutive same-PSO ABI bind must elide SetPipelineState");
 
         s.invalidate_root_caches();
         assert_eq!(s.cached_res_at, 0, "invalidate_root_caches must clear cached_res_at");
@@ -922,12 +956,15 @@ mod abi_io_tests {
                 false,
                 false,
                 None,
+                0,
+                0xABCD,
                 &mut views,
             )
         }
         .unwrap()
         .unwrap();
         assert_ne!(p3.res_at, p1.res_at, "post-invalidation bind must allocate a fresh res_at slot");
+        assert!(p3.bind_pso, "post-invalidation bind must restore SetPipelineState");
         for block in s.uma {
             assert!(u.free(block));
         }

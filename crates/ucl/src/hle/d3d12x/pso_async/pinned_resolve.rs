@@ -44,6 +44,9 @@ pub(super) fn pin_resolved(pso: usize, p: &Pending, resolved: usize, bound_unbui
         // so exact pinning does not perform a second timestamp writer round trip.
         note_eviction_candidate_identity(&p.build);
     }
+    if bound_unbuilt && !p.build.completed.load(Ordering::Acquire) {
+        return (resolved, None, false);
+    }
     let _done = p.build.done.lock().unwrap();
     let current = p.build.real.load(Ordering::Acquire);
     if current == resolved {

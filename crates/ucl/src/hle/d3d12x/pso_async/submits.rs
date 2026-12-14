@@ -157,7 +157,7 @@ fn submit_as(
             let mut shard = IN_FLIGHT.shard(&compute_key).lock().unwrap();
             let builds = shard.get_or_insert_with(HashMap::new);
             let active = builds.get(&compute_key).and_then(Weak::upgrade).and_then(|build| {
-                if build.kind != kind {
+                if build.kind != kind || build.completed.load(Ordering::Acquire) {
                     retired_build = Some(build);
                     return None;
                 }

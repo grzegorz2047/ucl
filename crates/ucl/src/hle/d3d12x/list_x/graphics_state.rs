@@ -1574,6 +1574,7 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_b
         if let Some(base) = need_restore_base {
             let resolved = resolve_and_record_pipeline(this as usize, base);
             pc::<unsafe extern "system" fn(*mut c_void, usize)>(this, PC_SET_PIPELINE_STATE)(this, resolved);
+            super::super::bind::set_pc_bound_pso_if_present(this, resolved);
         }
         if !need_native_call {
             return;
@@ -1616,6 +1617,7 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_b
     if let Some(base) = restore {
         let resolved = resolve_and_record_pipeline(this as usize, base);
         pc::<unsafe extern "system" fn(*mut c_void, usize)>(this, PC_SET_PIPELINE_STATE)(this, resolved);
+        super::super::bind::set_pc_bound_pso_if_present(this, resolved);
     }
 }
 
@@ -1657,6 +1659,7 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
     };
     let resolved = resolve_and_record_pipeline(list as usize, target);
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
+    super::super::bind::set_pc_bound_pso_if_present(list, resolved);
     LISTS.with_if_present(list as usize, |s| {
         s.using_fallback_pso = is_fallback;
     });
