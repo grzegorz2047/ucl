@@ -672,9 +672,22 @@ impl State {
                 if t == src {
                     return;
                 }
+                let keep_want = if is_descriptor
+                    && src.len() == 8
+                    && t.len() == 8
+                    && !super::view_want::has_reach_override()
+                {
+                    let old_va = u64::from_le_bytes(t[..8].try_into().unwrap());
+                    let new_va = u64::from_le_bytes(src[..8].try_into().unwrap());
+                    let span = root_view_wants::view_span();
+                    (span.1 != 0 && !in_span(span, old_va) && !in_span(span, new_va))
+                        || (old_va != 0 && new_va != 0 && same_root_view_tile_span(old_va, new_va))
+                } else {
+                    false
+                };
                 t.copy_from_slice(src);
                 if gfx {
-                    if is_descriptor {
+                    if is_descriptor && !keep_want {
                         self.cached_want_gfx = None;
                     }
                     if self.cached_table_gfx.is_some_and(|c| write_end > c.inline) {
@@ -684,7 +697,7 @@ impl State {
                         self.cached_table_ms = None;
                     }
                 } else {
-                    if is_descriptor {
+                    if is_descriptor && !keep_want {
                         self.cached_want = None;
                     }
                     if self.cached_table.is_some_and(|c| write_end > c.inline) {
@@ -1450,6 +1463,13 @@ fn note_address(va: u64) {
     }
 }
 
+#[inline]
+fn same_root_view_tile_span(a: u64, b: u64) -> bool {
+    const TILE_SHIFT: u32 = 16;
+    let span = |va: u64| (va >> TILE_SHIFT, va.saturating_add(ROOT_VIEW_BYTES - 1) >> TILE_SHIFT);
+    span(a) == span(b)
+}
+
 mod root_view_wants;
 use root_view_wants::*;
 pub(super) use root_view_wants::{check_root_views, in_span, view_span, want_root_views, want_view};
@@ -1474,7 +1494,7 @@ pub(super) use two_pass_plans::two_pass_defer;
 
 mod deferred_draws;
 use deferred_draws::*;
-pub(super) use deferred_draws::{RunEnd, before_list_call};
+pub(super) use deferred_draws::{RunEnd, before_list_call, keeps_two_pass_batch_layout_invariant};
 
 mod deferred_commands;
 use deferred_commands::*;
@@ -2012,9 +2032,9 @@ unsafe fn graphics_bound_borrowed(this: *mut c_void, list: &ID3D12GraphicsComman
             if missing_mask != 0 {
                 note_missing_abi_windows(u, first, missing_mask, super::va_checks::Site::AbiGfx, this as usize, real);
             }
-            match finish_abi_bind_borrowed(
-                this, list, u, pso, real, true, 0, rs_raw, first, win_vas, prep, &wanted_views, check_va,
-                any_superseded,
+            match finish_abi_bind_borrowed_with_gen(
+                this, list, u, pso, real, true, 0, rs_raw, first, win_vas, prep, &wanted_views, vw_gen,
+                check_va, any_superseded,
             ) {
                 Ok(_) => {
                     super::targets::note_draw(this, super::targets::RAN);

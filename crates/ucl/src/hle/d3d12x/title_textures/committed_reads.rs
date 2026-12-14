@@ -44,8 +44,15 @@ pub(in crate::hle::d3d12x) unsafe fn copy_or_zeros(at: usize, to: &mut [u8]) -> 
     use crate::hle::kernelx::lazy;
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if to.is_empty() {
+        return true;
+    }
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, to.len())) {
+        std::ptr::copy_nonoverlapping(at as *const u8, to.as_mut_ptr(), to.len());
+        return true;
+    }
     let page = at & !(lazy::PAGE - 1);
-    let marked = !to.is_empty() && lazy::uncommitted(page);
+    let marked = lazy::uncommitted(page);
     let mut read = 0usize;
     if ReadProcessMemory(GetCurrentProcess(), at as *const c_void, to.as_mut_ptr() as *mut c_void, to.len(), &mut read) == 0 || read < to.len() {
         to.fill(0);

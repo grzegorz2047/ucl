@@ -81,16 +81,6 @@ pub(super) fn uncovered_cold_spans(start: usize, end: usize, scanned: &[(usize, 
     gaps
 }
 
-/// Whether the looks take every block `[src, src + size)` lies in.
-fn all_hot(src: usize, size: usize) -> bool {
-    if !hot_looks() {
-        return true;
-    }
-    let g = HOT.lock().unwrap();
-    let Some(h) = g.as_ref() else { return false };
-    (src & !(HOT_BLOCK - 1)..src + size).step_by(HOT_BLOCK).all(|b| h.hot.contains_key(&b))
-}
-
 /// The textures of failed batches whose time came (`retry_failed`), as (texture, registration
 /// generation): one still at that generation, CPU-backed, not written by the GPU and not pending is
 /// made pending again (a whole upload); a replacement, removal, GPU writer or non-CPU-backed entry
@@ -128,6 +118,9 @@ pub(super) unsafe fn upload_all_with_scanned(
     scanned_runs: &[(usize, usize)],
 ) {
     static N: AtomicU64 = AtomicU64::new(0);
+    if todo.is_empty() {
+        return;
+    }
     let warn = |e: &str| {
         if N.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::xlog_warn!("title texture: upload failed: {e}");
@@ -140,17 +133,48 @@ pub(super) unsafe fn upload_all_with_scanned(
     // What nobody wrote may be something else all the same, where the title mapped or decommitted
     // memory. (First: what is known of those pages goes.)
     let memory_now = crate::hle::kernelx::memory_changes::now();
-    let mut moved: std::collections::VecDeque<texture_upload::Change> = {
+    let has_partial = todo.iter().any(|d| !d.whole);
+    let mut moved: std::collections::VecDeque<texture_upload::Change> = if has_partial {
         let _moved = super::super::texture_cost::part(super::super::texture_cost::Part::Moved);
         todo.iter().filter(|d| !d.whole).map(|d| texture_upload::moved(&d.known, d.src, d.tex.size() as usize, &d.pages, memory_now)).collect()
+    } else {
+        std::collections::VecDeque::new()
     };
-    let mut changes: std::collections::VecDeque<texture_upload::Change> = {
+    let mut changes: std::collections::VecDeque<texture_upload::Change> = if has_partial {
         let _compare = super::super::texture_cost::part(super::super::texture_cost::Part::Compare);
         let mut cold_to_warm: Vec<usize> = Vec::new();
+        let hot_flags: Option<Vec<bool>> = if !looked && hot_looks() {
+            let need = todo.iter().filter(|d| !d.whole).any(|d| {
+                if d.pages.is_some() {
+                    return false;
+                }
+                let size = d.tex.size() as usize;
+                let (from, to) = (dirty.partition_point(|&p| p + page <= d.src), dirty.partition_point(|&p| p < d.src + size));
+                to > from
+            });
+            need.then(|| {
+                let g = HOT.lock().unwrap();
+                todo.iter()
+                    .filter(|d| !d.whole)
+                    .map(|d| {
+                        if d.pages.is_some() {
+                            return false;
+                        }
+                        let size = d.tex.size() as usize;
+                        let (from, to) = (dirty.partition_point(|&p| p + page <= d.src), dirty.partition_point(|&p| p < d.src + size));
+                        to > from
+                            && g.as_ref().is_some_and(|h| (d.src & !(HOT_BLOCK - 1)..d.src + size).step_by(HOT_BLOCK).all(|b| h.hot.contains_key(&b)))
+                    })
+                    .collect()
+            })
+        } else {
+            None
+        };
         let pages: Vec<std::borrow::Cow<[usize]>> = todo
             .iter()
             .filter(|d| !d.whole)
-            .map(|d| {
+            .enumerate()
+            .map(|(pi, d)| {
                 let size = d.tex.size() as usize;
                 let (from, to) = (dirty.partition_point(|&p| p + page <= d.src), dirty.partition_point(|&p| p < d.src + size));
                 let mine = &dirty[from..to.max(from)];
@@ -175,7 +199,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                             found
                         })
                     }
-                } else if all_hot(d.src, size) {
+                } else if !hot_looks() || hot_flags.as_ref().is_some_and(|f| f[pi]) {
                     Vec::new()
                 } else {
                     super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || {
@@ -214,6 +238,8 @@ pub(super) unsafe fn upload_all_with_scanned(
         }
         super::super::submit_cost::textures_compared(written.len(), same as usize, compared, t.elapsed());
         changes.into()
+    } else {
+        std::collections::VecDeque::new()
     };
     /// A texture that goes up: what of it, in how many bytes, and what was found of its levels.
     struct Going {
@@ -278,6 +304,13 @@ pub(super) unsafe fn upload_all_with_scanned(
         n
     };
     let mut seen = 0usize;
+    let mut cached_title_q: Option<(usize, Option<ID3D12CommandQueue>)> = None;
+    let mut cached_waited_q: Option<(usize, usize)> = None;
+    let batch_pressure = effective_batch_pressure(
+        crate::util::under_wine(),
+        super::super::vram::host_phys_low(),
+        super::super::governor::level(),
+    );
     while !todo.is_empty() {
         // Keep deferred placeholders alive through `map_levels_found`, `levels_for_upload`, and
         // `submit_on` (`ExecuteCommandLists`), dropping them after `items` at the end of this
@@ -290,7 +323,7 @@ pub(super) unsafe fn upload_all_with_scanned(
         // (item index, raw res, generation, uploaded bytes, source had any non-zero byte)
         let mut fallback_meta: Vec<(usize, usize, u64, u64, bool)> = Vec::new();
         let (mut bytes, mut device) = (0usize, 0usize);
-        while todo.front().is_some_and(|g| batch_fits(items.len(), bytes, device, g.d.device, g.bytes)) {
+        while todo.front().is_some_and(|g| batch_fits_at(items.len(), bytes, device, g.d.device, g.bytes, batch_pressure)) {
             if seen == 0 {
                 seen = look_ahead(&mut todo);
             }
@@ -427,11 +460,15 @@ pub(super) unsafe fn upload_all_with_scanned(
         let t_submit = std::time::Instant::now();
         let _send = super::super::texture_cost::part(super::super::texture_cost::Part::Send);
         // (`submit_on` waits for the tile mappings made before it: the level pages mapped above too)
-        let done = own_work(|| match title_queue_for(dev, title) {
+        let resolved_title_q = match &cached_title_q {
+            Some((d, q)) if *d == device => q.as_ref(),
+            _ => cached_title_q.insert((device, title_queue_for(dev, title))).1.as_ref(),
+        };
+        let done = own_work(|| match resolved_title_q {
             Some(q) => {
                 // what went up on UCL's own queue first: these may be newer bytes of the same texture
-                wait_for_own_uploads(&q);
-                submit_on(dev, &q, &items)
+                wait_for_own_uploads(q);
+                submit_on(dev, q, &items)
             }
             // not from a compute or copy queue: on UCL's own, which the title's queues wait for
             None => {
@@ -451,7 +488,14 @@ pub(super) unsafe fn upload_all_with_scanned(
                     texture_upload::forget(&known[*k]);
                 }
                 if let Some(to) = to {
-                    let waited = QUEUES.lock().unwrap().get(&device).map_or(0, |q| q.as_raw() as usize);
+                    let waited = match cached_waited_q {
+                        Some((d, w)) if d == device => w,
+                        _ => {
+                            let w = QUEUES.lock().unwrap().get(&device).map_or(0, |q| q.as_raw() as usize);
+                            cached_waited_q = Some((device, w));
+                            w
+                        }
+                    };
                     for (k, it) in items.iter().enumerate().filter(|(k, _)| !failed.iter().any(|f| f.0 == *k)) {
                         // (UCL's own queue waits for none of the title's)
                         if texture_upload::sent(&known[k], it.changed.as_deref(), &to, if to.queue == waited { 0 } else { waited }) {

@@ -56,8 +56,17 @@ static FENCE_DOWNLOADS: Mutex<FenceDownloadState> = Mutex::new(FenceDownloadStat
     tying: BTreeMap::new(),
 });
 static DOWNLOADS_PENDING: AtomicBool = AtomicBool::new(false);
+static SAFE_VALUE_EPOCH: AtomicU64 = AtomicU64::new(1);
 pub(super) static SCHEDULED_DOWNLOADS: Mutex<BTreeSet<(usize, u64, u64, u32, u64)>> = Mutex::new(BTreeSet::new());
 pub(super) static SAFE_FENCE_VALUES: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+
+thread_local! {
+    /// Per-thread 8-entry cache of `(epoch, fence, max_noted)` for lock-free repeat fence polls
+    /// while `DOWNLOADS_PENDING == false`. Invalidated globally whenever a download ties.
+    static TLS_SAFE_FENCES: std::cell::RefCell<(u64, [(usize, u64); 8], usize)> = const {
+        std::cell::RefCell::new((0, [(0, 0); 8], 0))
+    };
+}
 
 pub(super) fn ensure_safe_baseline(values: &mut BTreeMap<usize, u64>, fence: usize) {
     values.entry(fence).or_insert(0);
@@ -180,6 +189,7 @@ pub(in crate::hle::d3d12x) unsafe fn tie_downloads(fence: *mut c_void, value: u6
     let Some(fence) = ID3D12Fence::from_raw_borrowed(&fence).cloned() else { return };
     let key = fence.as_raw() as usize;
     {
+        SAFE_VALUE_EPOCH.fetch_add(1, Ordering::AcqRel);
         let mut state = FENCE_DOWNLOADS.lock().unwrap();
         if state.begin_tie(key) {
             ensure_safe_baseline(&mut SAFE_FENCE_VALUES.lock().unwrap(), key);
@@ -421,7 +431,33 @@ pub(in crate::hle::d3d12x) fn complete_fence_downloads(fence: usize, value: u64)
 
 pub(in crate::hle::d3d12x) fn safe_fence_value(fence: usize, native: u64) -> u64 {
     if !DOWNLOADS_PENDING.load(Ordering::Acquire) {
-        note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), fence, native);
+        let epoch = SAFE_VALUE_EPOCH.load(Ordering::Acquire);
+        let already_noted = TLS_SAFE_FENCES.with(|cell| {
+            let Ok(mut c) = cell.try_borrow_mut() else { return false };
+            if c.0 != epoch {
+                c.0 = epoch;
+                c.1 = [(0, 0); 8];
+                c.2 = 0;
+                return false;
+            }
+            c.1.iter().any(|&(f, v)| f == fence && native <= v)
+        });
+        if !already_noted {
+            note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), fence, native);
+            TLS_SAFE_FENCES.with(|cell| {
+                if let Ok(mut c) = cell.try_borrow_mut() {
+                    if c.0 == epoch {
+                        if let Some(slot) = c.1.iter_mut().find(|slot| slot.0 == fence) {
+                            slot.1 = slot.1.max(native);
+                        } else {
+                            let idx = c.2 % c.1.len();
+                            c.1[idx] = (fence, native);
+                            c.2 = idx + 1;
+                        }
+                    }
+                }
+            });
+        }
         return native;
     }
     if native != u64::MAX && complete_fence_downloads(fence, native) {

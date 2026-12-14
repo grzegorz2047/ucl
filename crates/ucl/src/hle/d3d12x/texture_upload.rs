@@ -23,8 +23,14 @@ use crate::hle::xg;
 const PAGE: usize = 0x1000;
 /// what a worker reads at a time
 const READ: usize = 64 << 10;
+/// Maximum contiguous dirty page span coalesced for one `changed()` compare read without `PageMap`.
+const COMPARE_READ: usize = 128 << 10;
+/// Maximum `PageMap` copy buffer kept in `SCRATCH` before falling back to transient heap allocation.
+const PAGE_MAP_SCRATCH_MAX: usize = 256 << 10;
 /// uploads of fewer bytes stay on the calling thread
 const SHARE_FROM: u64 = 192 << 10;
+/// Minimum total compared bytes (across >= 2 read groups) to engage worker cores during `changed()`.
+const COMPARE_SHARE_FROM: usize = 64 << 10;
 
 /// A texture to upload, or parts of it.
 pub(super) struct Item {
@@ -52,21 +58,49 @@ pub(super) struct Item {
 
 /// A hash of `b` for "the same bytes as before" (four lanes of multiply-rotate over 8-byte words:
 /// gigabytes a second; not for anything adversarial), never 0.
+#[inline]
 pub(super) fn content_hash(b: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = [K, K.rotate_left(17), K.rotate_left(31), K.rotate_left(47)];
-    let mut chunks = b.chunks_exact(32);
-    for c in &mut chunks {
-        for (k, lane) in h.iter_mut().enumerate() {
-            let v = u64::from_le_bytes(c[k * 8..k * 8 + 8].try_into().unwrap());
-            *lane = (*lane ^ v).wrapping_mul(K).rotate_left(29);
+    let (mut h0, mut h1, mut h2, mut h3) = (K, K.rotate_left(17), K.rotate_left(31), K.rotate_left(47));
+    let mut ptr = b.as_ptr();
+    let mut rem = b.len();
+    // SAFETY: `ptr` is valid for reading `rem` bytes; unaligned `[u64; 4]` reads remain within `b`.
+    unsafe {
+        while rem >= 64 {
+            let a = ptr.cast::<[u64; 4]>().read_unaligned();
+            let c = ptr.add(32).cast::<[u64; 4]>().read_unaligned();
+            h0 = (h0 ^ u64::from_le(a[0])).wrapping_mul(K).rotate_left(29);
+            h1 = (h1 ^ u64::from_le(a[1])).wrapping_mul(K).rotate_left(29);
+            h2 = (h2 ^ u64::from_le(a[2])).wrapping_mul(K).rotate_left(29);
+            h3 = (h3 ^ u64::from_le(a[3])).wrapping_mul(K).rotate_left(29);
+            h0 = (h0 ^ u64::from_le(c[0])).wrapping_mul(K).rotate_left(29);
+            h1 = (h1 ^ u64::from_le(c[1])).wrapping_mul(K).rotate_left(29);
+            h2 = (h2 ^ u64::from_le(c[2])).wrapping_mul(K).rotate_left(29);
+            h3 = (h3 ^ u64::from_le(c[3])).wrapping_mul(K).rotate_left(29);
+            ptr = ptr.add(64);
+            rem -= 64;
+        }
+        if rem >= 32 {
+            let a = ptr.cast::<[u64; 4]>().read_unaligned();
+            h0 = (h0 ^ u64::from_le(a[0])).wrapping_mul(K).rotate_left(29);
+            h1 = (h1 ^ u64::from_le(a[1])).wrapping_mul(K).rotate_left(29);
+            h2 = (h2 ^ u64::from_le(a[2])).wrapping_mul(K).rotate_left(29);
+            h3 = (h3 ^ u64::from_le(a[3])).wrapping_mul(K).rotate_left(29);
+            ptr = ptr.add(32);
+            rem -= 32;
         }
     }
     let mut tail = b.len() as u64;
-    for (k, &x) in chunks.remainder().iter().enumerate() {
+    // SAFETY: `(ptr, rem)` covers the remaining `< 32` bytes of `b`.
+    let rem_slice = unsafe { std::slice::from_raw_parts(ptr, rem) };
+    for (k, &x) in rem_slice.iter().enumerate() {
         tail = (tail ^ ((x as u64) << (8 * (k % 8)))).wrapping_mul(K).rotate_left(23);
     }
-    h.iter().fold(tail, |a, &l| (a ^ l).wrapping_mul(K).rotate_left(27)).max(1)
+    let mut acc = (tail ^ h0).wrapping_mul(K).rotate_left(27);
+    acc = (acc ^ h1).wrapping_mul(K).rotate_left(27);
+    acc = (acc ^ h2).wrapping_mul(K).rotate_left(27);
+    acc = (acc ^ h3).wrapping_mul(K).rotate_left(27);
+    acc.max(1)
 }
 
 /// What a texture's pages held when they were last looked at.
@@ -134,13 +168,20 @@ pub(super) fn all_zero(known: &Known, src: usize, size: usize) {
     k.again = None;
 }
 
+/// Exact `content_hash` of a full zero-filled `PAGE` (4 KiB).
+#[inline]
+fn whole_zero_hash() -> u64 {
+    static WHOLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static ZEROS: [u8; PAGE] = [0; PAGE];
+    *WHOLE.get_or_init(|| content_hash(&ZEROS))
+}
+
 /// The hash page `k` of a texture of `size` bytes at `src` has while its bytes are zeros.
 fn zero_hash(src: usize, size: usize, k: usize) -> u64 {
     static ZEROS: [u8; PAGE] = [0; PAGE];
-    static WHOLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let p = src / PAGE * PAGE + k * PAGE;
     let n = (p + PAGE).min(src + size) - p.max(src);
-    if n == PAGE { *WHOLE.get_or_init(|| content_hash(&ZEROS)) } else { content_hash(&ZEROS[..n]) }
+    if n == PAGE { whole_zero_hash() } else { content_hash(&ZEROS[..n]) }
 }
 
 /// The pages of `part` (from, to) of a texture of `size` bytes at `src`: those with any byte of it,
@@ -381,20 +422,34 @@ pub(super) enum Change {
     Parts(Vec<(usize, usize)>),
 }
 
-/// The written pages of `textures` against what they held; what they hold now is remembered.
-/// Also the bytes compared. `trust` false: a written page has changed (nothing is compared).
-pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>, usize) {
-    struct Page {
-        texture: usize,
-        at: usize,
-        len: usize,
-        /// its hash among the texture's
-        slot: *mut u64,
-        differs: AtomicBool,
-    }
-    // SAFETY: each page's slot is its own, and the hashes outlive the workers' use of them
-    unsafe impl Sync for Page {}
-    let mut out: Vec<Change> = textures.iter().map(|_| Change::None).collect();
+struct ComparePage {
+    texture: usize,
+    at: usize,
+    len: usize,
+    /// its hash among the texture's
+    slot: *mut u64,
+    differs: AtomicBool,
+}
+// SAFETY: each page's slot is its own, and the hashes outlive the workers' use of them
+unsafe impl Sync for ComparePage {}
+
+#[derive(Default)]
+struct CompareScratch {
+    pages: Vec<ComparePage>,
+    groups: Vec<std::ops::Range<usize>>,
+}
+
+thread_local! {
+    static COMPARE_SCRATCH: RefCell<CompareScratch> = RefCell::new(CompareScratch::default());
+}
+
+unsafe fn changed_with_scratch(
+    textures: &[Written],
+    trust: bool,
+    pages: &mut Vec<ComparePage>,
+    groups: &mut Vec<std::ops::Range<usize>>,
+) -> (Vec<Change>, usize) {
+    let mut out: Vec<Change> = vec![Change::None; textures.len()];
     // (taken out while they are worked on, put back below)
     let mut taken: Vec<(Vec<u64>, u64)> = textures
         .iter()
@@ -403,7 +458,8 @@ pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>,
             (std::mem::take(&mut k.hashes), k.forgotten)
         })
         .collect();
-    let mut pages: Vec<Page> = Vec::new();
+    pages.clear();
+    groups.clear();
     for (k, (t, (h, _))) in textures.iter().zip(taken.iter_mut()).enumerate() {
         let (first, end) = (t.src / PAGE * PAGE, t.src + t.size);
         if h.len() != pages_of(t.src, t.size) {
@@ -415,27 +471,49 @@ pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>,
         }
         for &p in t.dirty.iter().filter(|&&p| p >= first && p < end) {
             let (at, to) = (p.max(t.src), (p + PAGE).min(end));
-            pages.push(Page { texture: k, at, len: to - at, slot: h.as_mut_ptr().add((p - first) / PAGE), differs: AtomicBool::new(!trust) });
+            pages.push(ComparePage { texture: k, at, len: to - at, slot: h.as_mut_ptr().add((p - first) / PAGE), differs: AtomicBool::new(!trust) });
         }
     }
-    let bytes = pages.iter().map(|p| p.len).sum();
-    if trust {
-        // neighbours are read together
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let bytes: usize = pages.iter().map(|p| p.len).sum();
+    if trust && !pages.is_empty() {
+        let whole_zero = whole_zero_hash();
+        // neighbours are read together (up to `COMPARE_READ` when direct/title memory so larger
+        // textures avoid splitting into 64 KiB `ReadProcessMemory` syscalls, capped at `READ` for
+        // `PageMap` reads so `SCRATCH` stays hot)
         for (k, p) in pages.iter().enumerate() {
+            let group_cap = if textures[p.texture].pages.is_some() { READ } else { COMPARE_READ };
             match groups.last_mut() {
-                Some(g) if pages[k - 1].at + pages[k - 1].len == p.at && p.at + p.len - pages[g.start].at <= READ && pages[k - 1].texture == p.texture => g.end = k + 1,
+                Some(g)
+                    if pages[k - 1].texture == p.texture
+                        && pages[k - 1].at + pages[k - 1].len == p.at
+                        && p.at + p.len - pages[g.start].at <= group_cap =>
+                {
+                    g.end = k + 1;
+                }
                 _ => groups.push(k..k + 1),
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
         let look = |g: usize| {
             let group = &pages[groups[g].clone()];
             let (first, last) = (&group[0], &group[group.len() - 1]);
             read(textures[first.texture].pages, first.at, last.at + last.len - first.at, |b| {
                 for p in group {
-                    let h = content_hash(&b[p.at - first.at..][..p.len]);
-                    // SAFETY: see `Page`
+                    let slice = &b[p.at - first.at..][..p.len];
+                    // SAFETY: see `ComparePage`
                     let slot = unsafe { &mut *p.slot };
+                    if p.len == PAGE
+                        && *slot == whole_zero
+                        && bytes_all_zero_fast(
+                            slice,
+                            #[cfg(target_arch = "x86_64")]
+                            use_avx2,
+                        )
+                    {
+                        continue;
+                    }
+                    let h = content_hash(slice);
                     if *slot != h {
                         *slot = h;
                         p.differs.store(true, Ordering::Relaxed);
@@ -443,7 +521,7 @@ pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>,
                 }
             });
         };
-        if bytes as u64 >= SHARE_FROM {
+        if bytes >= COMPARE_SHARE_FROM && groups.len() >= 2 {
             super::worker_pool::run(groups.len(), &look);
         } else {
             (0..groups.len()).for_each(look);
@@ -459,7 +537,8 @@ pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>,
             c => *c = Change::Parts(vec![(from, from + p.len)]),
         }
     }
-    drop(pages);
+    pages.clear();
+    groups.clear();
     for (t, (h, forgotten)) in textures.iter().zip(taken) {
         let mut k = t.known.lock().unwrap();
         if k.forgotten == forgotten {
@@ -467,6 +546,21 @@ pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>,
         }
     }
     (out, bytes)
+}
+
+/// The written pages of `textures` against what they held; what they hold now is remembered.
+/// Also the bytes compared. `trust` false: a written page has changed (nothing is compared).
+pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>, usize) {
+    COMPARE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            let CompareScratch { pages, groups } = &mut *scratch;
+            changed_with_scratch(textures, trust, pages, groups)
+        }
+        Err(_) => {
+            let (mut pages, mut groups) = (Vec::new(), Vec::new());
+            changed_with_scratch(textures, trust, &mut pages, &mut groups)
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -558,15 +652,16 @@ impl PageMap {
 /// zeros for pages that cannot be read. With `pages`, they are read where its table says.
 pub(super) unsafe fn read<R>(pages: Option<&PageMap>, at: usize, len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
     if let Some(m) = pages {
-        if len > READ {
+        if len > PAGE_MAP_SCRATCH_MAX {
             let mut v = vec![0u8; len];
             m.copy(at, &mut v);
             return f(&v);
         }
         return SCRATCH.with(|s| {
             let mut s = s.borrow_mut();
-            if s.len() < len {
-                s.resize(READ, 0);
+            let want = len.max(READ);
+            if s.len() < want {
+                s.resize(want, 0);
             }
             m.copy(at, &mut s[..len]);
             f(&s[..len])
@@ -575,10 +670,68 @@ pub(super) unsafe fn read<R>(pages: Option<&PageMap>, at: usize, len: usize, f: 
     super::title_textures::with_title_bytes(at, len, f)
 }
 
-/// Whether every byte of `b` is zero (256 at a time, so the compiler can take them together).
-pub(super) fn bytes_all_zero(b: &[u8]) -> bool {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bytes_all_zero_avx2(b: &[u8]) -> bool {
+    use std::arch::x86_64::*;
+    let mut ptr = b.as_ptr();
+    let mut rem = b.len();
+    while rem >= 128 {
+        let v0 = _mm256_loadu_si256(ptr.cast::<__m256i>());
+        let v1 = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+        let v2 = _mm256_loadu_si256(ptr.add(64).cast::<__m256i>());
+        let v3 = _mm256_loadu_si256(ptr.add(96).cast::<__m256i>());
+        let any = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+        if _mm256_testz_si256(any, any) == 0 {
+            return false;
+        }
+        ptr = ptr.add(128);
+        rem -= 128;
+    }
+    while rem >= 32 {
+        let v = _mm256_loadu_si256(ptr.cast::<__m256i>());
+        if _mm256_testz_si256(v, v) == 0 {
+            return false;
+        }
+        ptr = ptr.add(32);
+        rem -= 32;
+    }
+    while rem >= 8 {
+        if ptr.cast::<u64>().read_unaligned() != 0 {
+            return false;
+        }
+        ptr = ptr.add(8);
+        rem -= 8;
+    }
+    let tail = std::slice::from_raw_parts(ptr, rem);
+    tail.iter().all(|&x| x == 0)
+}
+
+#[inline]
+fn bytes_all_zero_scalar(b: &[u8]) -> bool {
     let mut blocks = b.chunks_exact(256);
     blocks.all(|b| b.chunks_exact(8).fold(0, |any, w| any | u64::from_ne_bytes(w.try_into().unwrap())) == 0) && blocks.remainder().iter().all(|&x| x == 0)
+}
+
+#[inline]
+fn bytes_all_zero_fast(b: &[u8], #[cfg(target_arch = "x86_64")] use_avx2: bool) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 support.
+        return unsafe { bytes_all_zero_avx2(b) };
+    }
+    bytes_all_zero_scalar(b)
+}
+
+/// Whether every byte of `b` is zero (AVX2 128-byte early-exit when supported, else 256-byte scalar).
+pub(super) fn bytes_all_zero(b: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    bytes_all_zero_fast(
+        b,
+        #[cfg(target_arch = "x86_64")]
+        use_avx2,
+    )
 }
 
 /// Whether the `len` bytes of the title's memory at `at` are zeros, read where `pages` says (a
@@ -750,8 +903,25 @@ struct Piece {
     footprint: D3D12_SUBRESOURCE_FOOTPRINT,
 }
 
-/// The pieces of item `k`, placed in the upload buffer from `at` on.
+#[cfg(test)]
 unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: &mut Vec<Piece>) -> Result<(), String> {
+    let (mut slice_ranges, mut part_spans, mut part_rects) = (Vec::new(), Vec::new(), Vec::new());
+    plan_item_with_scratch(dev, k, it, at, out, &mut slice_ranges, &mut part_spans, &mut part_rects)
+}
+
+const PLAN_STACK_SUBRESOURCES: usize = 16;
+
+/// The pieces of item `k`, placed in the upload buffer from `at` on.
+unsafe fn plan_item_with_scratch(
+    dev: &ID3D12Device,
+    k: usize,
+    it: &Item,
+    at: &mut u64,
+    out: &mut Vec<Piece>,
+    slice_ranges: &mut Vec<(usize, usize)>,
+    part_spans: &mut Vec<(usize, usize, usize)>,
+    part_rects: &mut Vec<(usize, Rect)>,
+) -> Result<(), String> {
     let s = it.tex.texels().ok_or("a texture without texels")?;
     let c = &s.chain;
     let (mips, array, volume) = (c.levels.len(), s.array as usize, s.depth > 0);
@@ -767,16 +937,27 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
     let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     if it.changed.is_none() || volume {
         // all of it: the levels have to be the resource's (a part of one is taken to be, after it)
-        let (mut fps, mut rows, mut row_bytes) = (vec![fp; n], vec![0u32; n], vec![0u64; n]);
-        dev.GetCopyableFootprints(&rd, 0, n as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), None);
-        for i in 0..n {
-            let l = &c.levels[i % mips];
-            let depth = if volume { l.depth } else { 1 };
-            if l.height != rows[i] as usize || l.width * bpe != row_bytes[i] as usize || depth != fps[i].Footprint.Depth as usize {
-                return Err(format!("texture subresource {i} is {}x{}x{depth} B, resource expects {}x{}x{} B", l.width * bpe, l.height, row_bytes[i], rows[i], fps[i].Footprint.Depth));
+        let check_subresources = |fps: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], rows: &[u32], row_bytes: &[u64]| -> Result<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, String> {
+            for i in 0..n {
+                let l = &c.levels[i % mips];
+                let depth = if volume { l.depth } else { 1 };
+                if l.height != rows[i] as usize || l.width * bpe != row_bytes[i] as usize || depth != fps[i].Footprint.Depth as usize {
+                    return Err(format!("texture subresource {i} is {}x{}x{depth} B, resource expects {}x{}x{} B", l.width * bpe, l.height, row_bytes[i], rows[i], fps[i].Footprint.Depth));
+                }
             }
+            Ok(fps[0])
+        };
+        if n <= PLAN_STACK_SUBRESOURCES {
+            let mut fps = [fp; PLAN_STACK_SUBRESOURCES];
+            let mut rows = [0u32; PLAN_STACK_SUBRESOURCES];
+            let mut row_bytes = [0u64; PLAN_STACK_SUBRESOURCES];
+            dev.GetCopyableFootprints(&rd, 0, n as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), None);
+            fp = check_subresources(&fps[..n], &rows[..n], &row_bytes[..n])?;
+        } else {
+            let (mut fps, mut rows, mut row_bytes) = (vec![fp; n], vec![0u32; n], vec![0u64; n]);
+            dev.GetCopyableFootprints(&rd, 0, n as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), None);
+            fp = check_subresources(&fps, &rows, &row_bytes)?;
         }
-        fp = fps[0];
     } else {
         dev.GetCopyableFootprints(&rd, 0, 1, 0, Some(&mut fp), None, None, None);
     }
@@ -823,14 +1004,17 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
     }
     let whole = [(0, c.slice_bytes * array)];
     // cut at the slices
-    let mut slice_ranges: Vec<(usize, usize)> = Vec::new();
+    slice_ranges.clear();
     let mut slice = 0;
     for &(from, to) in it.changed.as_deref().unwrap_or(&whole) {
         let (mut from, to) = (from, to.min(c.slice_bytes * array));
         while from < to {
             let of = from / c.slice_bytes;
             if of != slice && !slice_ranges.is_empty() {
-                c.parts(&slice_ranges).into_iter().for_each(|(i, r)| push(slice, i, r, 1));
+                c.parts_with_scratch(slice_ranges, part_spans, part_rects);
+                for &(i, r) in part_rects.iter() {
+                    push(slice, i, r, 1);
+                }
                 slice_ranges.clear();
             }
             slice = of;
@@ -840,7 +1024,10 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
         }
     }
     if !slice_ranges.is_empty() {
-        c.parts(&slice_ranges).into_iter().for_each(|(i, r)| push(slice, i, r, 1));
+        c.parts_with_scratch(slice_ranges, part_spans, part_rects);
+        for &(i, r) in part_rects.iter() {
+            push(slice, i, r, 1);
+        }
     }
     Ok(())
 }
@@ -908,12 +1095,23 @@ impl Hashes<'_> {
     /// gets, or older than that (a write from here on is compared with it at the next look).
     fn note(&self, from: usize, b: &[u8]) {
         let first = self.src / PAGE * PAGE;
+        let whole_zero = whole_zero_hash();
         let mut p = from / PAGE * PAGE;
         while p < from + b.len() {
             let (a, z) = (p.max(self.src), (p + PAGE).min(self.end));
             if let Some(slot) = self.pages.get((p - first) / PAGE).filter(|_| a < z) {
                 let whole = a >= from && z <= from + b.len();
-                slot.store(if whole { content_hash(&b[a - from..z - from]) } else { 0 }, Ordering::Relaxed);
+                let h = if whole {
+                    let slice = &b[a - from..z - from];
+                    if slice.len() == PAGE && slot.load(Ordering::Relaxed) == whole_zero && bytes_all_zero(slice) {
+                        whole_zero
+                    } else {
+                        content_hash(slice)
+                    }
+                } else {
+                    0
+                };
+                slot.store(h, Ordering::Relaxed);
             }
             p += PAGE;
         }
@@ -923,35 +1121,49 @@ impl Hashes<'_> {
 /// The texels of `pieces` into the upload buffer mapped at `ptr`, with what is kept of the items'
 /// pages brought to what was read.
 unsafe fn fill(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, bytes: u64) {
-    // (taken out while they are worked on)
-    let taken: Vec<Option<(Vec<AtomicU64>, u64)>> = items
+    // (taken out while they are worked on; AtomicU64 has identical layout to u64, avoiding
+    // heap-converting Vec<u64> <-> Vec<AtomicU64> on every uploaded texture)
+    let mut taken: Vec<Option<(Vec<u64>, u64)>> = items
         .iter()
         .map(|it| {
             let mut k = it.known.as_ref()?.lock().unwrap();
             if k.hashes.len() != pages_of(it.src, it.tex.size() as usize) {
                 return None;
             }
-            Some((std::mem::take(&mut k.hashes).into_iter().map(AtomicU64::new).collect(), k.forgotten))
+            Some((std::mem::take(&mut k.hashes), k.forgotten))
         })
         .collect();
-    fill_hashed(items, pieces, work, ptr, bytes, &taken);
+    {
+        let views: Vec<Option<&[AtomicU64]>> = taken
+            .iter_mut()
+            .map(|t| {
+                t.as_mut().map(|(h, _)| {
+                    // SAFETY: `AtomicU64` has the same size and alignment as `u64`, we hold
+                    // unique access to `h` while taken (`as_mut_ptr` preserves write provenance),
+                    // and only atomic shared reads/writes run inside `fill_hashed` before `views` drops.
+                    std::slice::from_raw_parts(h.as_mut_ptr().cast::<AtomicU64>(), h.len())
+                })
+            })
+            .collect();
+        fill_hashed(items, pieces, work, ptr, bytes, &views);
+    }
     for (it, t) in items.iter().zip(taken) {
         if let (Some(known), Some((h, forgotten))) = (&it.known, t) {
             let mut k = known.lock().unwrap();
             if k.forgotten == forgotten {
-                k.hashes = h.into_iter().map(AtomicU64::into_inner).collect();
+                k.hashes = h;
             }
         }
     }
 }
 
-unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, bytes: u64, hashes: &[Option<(Vec<AtomicU64>, u64)>]) {
+unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, bytes: u64, hashes: &[Option<&[AtomicU64]>]) {
     struct Mapped(*mut u8);
     // SAFETY: the workers write disjoint parts of the buffer
     unsafe impl Sync for Mapped {}
     let to = Mapped(ptr);
     let note = |item: usize, from: usize, b: &[u8]| {
-        if let Some((pages, _)) = &hashes[item] {
+        if let Some(pages) = hashes[item] {
             let it = &items[item];
             Hashes { src: it.src, end: it.src + it.tex.size() as usize, pages }.note(from, b);
         }
@@ -1041,17 +1253,26 @@ fn transition(r: &ID3D12Resource, sub: u32, from: D3D12_RESOURCE_STATES, to: D3D
 /// (of no others: a title's work may be reading those).
 unsafe fn record(list: &ID3D12GraphicsCommandList, items: &[Item], pieces: &[Piece], buf: &ID3D12Resource) {
     const COPY: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
-    let (mut there, mut back) = (Vec::new(), Vec::new());
+    let (mut there, mut back) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
+    let mut subs: Vec<u32> = Vec::new();
     for of_item in pieces.chunk_by(|a, b| a.item == b.item) {
         let it = &items[of_item[0].item];
-        let mut subs: Vec<u32> = of_item.iter().map(|p| p.sub).collect();
-        subs.sort_unstable();
-        subs.dedup();
+        subs.clear();
+        subs.extend(of_item.iter().map(|p| p.sub));
+        if subs.len() > 1 {
+            subs.sort_unstable();
+            subs.dedup();
+        }
         let n = it.tex.texels().map_or(0, |s| if s.depth > 0 { s.chain.levels.len() } else { s.chain.levels.len() * s.array as usize });
         if it.states.len() == 1 && subs.len() == n {
-            subs = vec![D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES];
+            let state = it.states[0];
+            if state != COPY {
+                there.push(transition(&it.res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, COPY));
+                back.push(transition(&it.res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, COPY, state));
+            }
+            continue;
         }
-        for sub in subs {
+        for &sub in &subs {
             let state = if it.states.len() == 1 { it.states[0] } else { it.states[sub as usize] };
             if state != COPY {
                 there.push(transition(&it.res, sub, state, COPY));
@@ -1430,10 +1651,13 @@ pub(super) struct Prepared<'a> {
 }
 
 pub(super) unsafe fn prepare<'a>(dev: &'a ID3D12Device, items: &'a [Item]) -> Prepared<'a> {
-    let (mut failed, mut pieces, mut bytes) = (Vec::new(), Vec::new(), 0u64);
+    let (mut failed, mut pieces, mut bytes) = (Vec::new(), Vec::with_capacity(items.len()), 0u64);
+    let mut slice_ranges = Vec::new();
+    let mut part_spans = Vec::new();
+    let mut part_rects = Vec::new();
     for (k, it) in items.iter().enumerate() {
         let (n, at) = (pieces.len(), bytes);
-        if let Err(e) = plan_item(dev, k, it, &mut bytes, &mut pieces) {
+        if let Err(e) = plan_item_with_scratch(dev, k, it, &mut bytes, &mut pieces, &mut slice_ranges, &mut part_spans, &mut part_rects) {
             pieces.truncate(n);
             bytes = at;
             failed.push((k, e));

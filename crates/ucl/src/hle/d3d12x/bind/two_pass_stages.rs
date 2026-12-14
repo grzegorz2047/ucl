@@ -314,7 +314,7 @@ unsafe fn prepare_two_pass_stage_inner(
         check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, stage_pso);
     }
     for &va in wanted_views.as_slice() {
-        super::super::view_want::want(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES);
+        super::super::view_want::want_with_gen(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES, vw_gen);
     }
     let rs = if compute_pass { tp.compute_rs } else { tp.mesh_rs };
     finish_stage_bind(this, u, first, io_at, res_va, rs, stage_pso, compute_pass)
@@ -375,7 +375,7 @@ pub(super) unsafe fn prepare_two_pass_pair(
         check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, real_mesh_pso);
     }
     for &va in wanted_views.as_slice() {
-        super::super::view_want::want(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES);
+        super::super::view_want::want_with_gen(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES, vw_gen);
     }
     let compute = finish_stage_bind(this, u, first, io_compute, res_va, tp.compute_rs, tp.compute, true)?;
     let mesh = finish_stage_bind(this, u, first, io_mesh, res_va, tp.mesh_rs, real_mesh_pso, false)?;

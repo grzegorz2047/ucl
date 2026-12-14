@@ -608,7 +608,7 @@ unsafe fn prepare_abi_bind_mode_locked(
 /// Complete an ABI bind after releasing `BindEntry::state` without cloning `ID3D12RootSignature`
 /// or `ID3D12PipelineState` COM handles.
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn finish_abi_bind_borrowed(
+pub(super) unsafe fn finish_abi_bind_borrowed_with_gen(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,
     u: &crate::gpu::uma::Uma,
@@ -621,6 +621,7 @@ pub(super) unsafe fn finish_abi_bind_borrowed(
     win_vas: [u64; 4],
     prep: LockedAbiPrep,
     wanted_views: &SmallU64<16>,
+    vw_gen: (u64, u64),
     check_va: bool,
     any_superseded: bool,
 ) -> Result<[u64; 6], String> {
@@ -636,7 +637,7 @@ pub(super) unsafe fn finish_abi_bind_borrowed(
         }
     }
     for &va in wanted_views.as_slice() {
-        super::super::view_want::want(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES);
+        super::super::view_want::want_with_gen(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES, vw_gen);
     }
     let w0_base = u.base();
     let w0_size = u.buffer_size(0);
@@ -672,6 +673,35 @@ pub(super) unsafe fn finish_abi_bind_borrowed(
         super::super::list_x::note_shared_view_heap_use(this);
     }
     Ok(views)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn finish_abi_bind_borrowed(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    u: &crate::gpu::uma::Uma,
+    original: usize,
+    pso: usize,
+    gfx: bool,
+    root: usize,
+    rs_raw: usize,
+    first: u64,
+    win_vas: [u64; 4],
+    prep: LockedAbiPrep,
+    wanted_views: &SmallU64<16>,
+    check_va: bool,
+    any_superseded: bool,
+) -> Result<[u64; 6], String> {
+    let vw_gen = if wanted_views.as_slice().is_empty() {
+        (0, 0)
+    } else {
+        super::super::view_want::generation()
+    };
+    finish_abi_bind_borrowed_with_gen(
+        this, list, u, original, pso, gfx, root, rs_raw, first, win_vas, prep, wanted_views, vw_gen,
+        check_va, any_superseded,
+    )
 }
 
 /// Bind a translated graphics pipeline on UCL's ABI without cloning `ID3D12RootSignature` or
@@ -777,8 +807,8 @@ unsafe fn bind_abi_graphics_mode_borrowed(
             return Err("unified memory is full".into());
         }
     };
-    finish_abi_bind_borrowed(
-        this, list, u, original, pso, true, 0, rs_raw, first, win_vas, prep, &wanted_views, check_va, any_superseded,
+    finish_abi_bind_borrowed_with_gen(
+        this, list, u, original, pso, true, 0, rs_raw, first, win_vas, prep, &wanted_views, vw_gen, check_va, any_superseded,
     )?;
     Ok(())
 }
@@ -928,8 +958,8 @@ pub(super) unsafe fn bind_abi_with_root_borrowed(
         }
     };
     let allocator = prep.allocator;
-    let views = finish_abi_bind_borrowed(
-        this, list, u, original, pso, gfx, root, rs_raw, first, win_vas, prep, &wanted_views, check_va, any_superseded,
+    let views = finish_abi_bind_borrowed_with_gen(
+        this, list, u, original, pso, gfx, root, rs_raw, first, win_vas, prep, &wanted_views, vw_gen, check_va, any_superseded,
     )?;
     Ok((rs_raw, views, allocator))
 }

@@ -771,17 +771,17 @@ impl Chain {
     /// whole blocks of a level, as few rectangles as rows of them give, and the level as a whole
     /// when most of its blocks are among them. `ranges` (from, to) are sorted and disjoint. (2D: a
     /// 3D texture's slices are layers.)
-    pub fn parts(&self, ranges: &[(usize, usize)]) -> Vec<(usize, Rect)> {
+    /// Same as [`Chain::parts`], writing rectangles into `out` and reusing `spans` and `out`
+    /// allocations across repeated items.
+    pub fn parts_with_scratch(&self, ranges: &[(usize, usize)], spans: &mut Vec<(usize, usize, usize)>, out: &mut Vec<(usize, Rect)>) {
+        out.clear();
         let t = &self.layout;
-        let mut out = Vec::new();
         let first_tail = self.first_tail();
         for i in first_tail..self.levels.len() {
             if ranges.first().is_some_and(|r| r.0 < t.block_bytes) {
                 out.push((i, Rect { x0: 0, y0: 0, x1: self.levels[i].width, y1: self.levels[i].height }));
             }
         }
-        // (row of blocks, first block, past the last one) of a level, in their order in memory
-        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
         for i in 0..first_tail {
             let l = &self.levels[i];
             let whole = self.level_bytes(i);
@@ -820,7 +820,7 @@ impl Chain {
                 continue;
             }
             let from = out.len();
-            for &(y, x0, x1) in &spans {
+            for &(y, x0, x1) in spans.iter() {
                 let r = Rect { x0: x0 * t.block_w, y0: y * t.block_h, x1: (x1 * t.block_w).min(l.width), y1: ((y + 1) * t.block_h).min(l.height) };
                 // (padding blocks beyond the level)
                 if r.x0 >= r.x1 || r.y0 >= r.y1 {
@@ -832,6 +832,12 @@ impl Chain {
                 }
             }
         }
+    }
+
+    pub fn parts(&self, ranges: &[(usize, usize)]) -> Vec<(usize, Rect)> {
+        let mut out = Vec::new();
+        let mut spans = Vec::new();
+        self.parts_with_scratch(ranges, &mut spans, &mut out);
         out
     }
 

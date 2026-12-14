@@ -905,3 +905,53 @@ fn upload_pool_pressure_keeps_staging_on_local_only_and_trims_on_non_local_or_lo
         );
     }
 }
+
+#[test]
+fn content_hash_and_bytes_all_zero_avx2_parity_and_zero_skip_invariants() {
+    fn reference_hash(b: &[u8]) -> u64 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut h = [K, K.rotate_left(17), K.rotate_left(31), K.rotate_left(47)];
+        let mut chunks = b.chunks_exact(32);
+        for c in &mut chunks {
+            for (k, lane) in h.iter_mut().enumerate() {
+                let v = u64::from_le_bytes(c[k * 8..k * 8 + 8].try_into().unwrap());
+                *lane = (*lane ^ v).wrapping_mul(K).rotate_left(29);
+            }
+        }
+        let mut tail = b.len() as u64;
+        for (k, &x) in chunks.remainder().iter().enumerate() {
+            tail = (tail ^ ((x as u64) << (8 * (k % 8)))).wrapping_mul(K).rotate_left(23);
+        }
+        h.iter().fold(tail, |a, &l| (a ^ l).wrapping_mul(K).rotate_left(27)).max(1)
+    }
+
+    let mut data = vec![0u8; 2 * PAGE + 137];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(131)) ^ (i >> 2)) as u8;
+    }
+    for len in (0..=260).chain([1024, 4096, 4097, data.len()]) {
+        assert_eq!(content_hash(&data[..len]), reference_hash(&data[..len]), "len={len}");
+    }
+
+    let zeros = vec![0u8; PAGE + 99];
+    assert!(bytes_all_zero(&zeros));
+    assert!(bytes_all_zero_scalar(&zeros));
+    for pos in [0, 1, 31, 32, 63, 127, 128, 255, 511, PAGE - 1, PAGE, zeros.len() - 1] {
+        let mut bad = zeros.clone();
+        bad[pos] = 0x40;
+        assert!(!bytes_all_zero(&bad), "non-zero byte at {pos} missed");
+    }
+
+    // Verify `changed()` whole-page zero skip stays exact on untouched zeros and detects any write.
+    let mut page_buf = vec![0u8; 4 * PAGE];
+    let src = (page_buf.as_mut_ptr() as usize).next_multiple_of(PAGE);
+    let known: Known = Default::default();
+    all_zero(&known, src, 2 * PAGE);
+    let dirty = [src, src + PAGE];
+    let (ch, bytes) = unsafe { changed(&[Written { src, size: 2 * PAGE, dirty: &dirty, known: &known, pages: None }], true) };
+    assert_eq!(ch, vec![Change::None]);
+    assert_eq!(bytes, 2 * PAGE);
+    unsafe { ((src + PAGE + 4095) as *mut u8).write_volatile(1) };
+    let (ch2, _) = unsafe { changed(&[Written { src, size: 2 * PAGE, dirty: &dirty, known: &known, pages: None }], true) };
+    assert_eq!(ch2, vec![Change::Parts(vec![(PAGE, 2 * PAGE)])]);
+}

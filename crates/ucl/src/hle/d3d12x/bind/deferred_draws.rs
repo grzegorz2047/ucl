@@ -153,9 +153,17 @@ pub(super) fn batch_region_bytes(need: u64) -> u64 {
 /// themselves: `set_pipeline_state`). Everything else – barriers, copies, clears, other draws,
 /// dispatches, render targets, viewports, heaps, queries, predication, bundles, Close, Reset,
 /// the console's own methods – records the run first.
+/// Layout-invariant console list slots that never break a deferred two-pass batch across either
+/// runtime vtable layout (`0..=8`: IUnknown/ID3D12Object/DeviceChild/Pageable/Device,
+/// `20..=25`: IA/RS/OM fixed state + SetPipelineState, `33..=46`: SetCompute/GraphicsRoot*).
+#[inline]
+pub(in crate::hle::d3d12x) const fn keeps_two_pass_batch_layout_invariant(slot: usize) -> bool {
+    matches!(slot, 0..=8 | 20..=25 | 33..=46)
+}
+
 pub(super) fn keeps_two_pass_batch(slot: usize, newer_layout: bool) -> bool {
     let (ei, db, bias, dm) = if newer_layout { (61, 70, 96, 129) } else { (59, 68, 94, 127) };
-    matches!(slot, 0..=8 | 20..=25 | 33..=46)
+    keeps_two_pass_batch_layout_invariant(slot)
         || slot == ei
         || slot == db
         || slot == bias
@@ -269,5 +277,11 @@ mod before_list_call_fast_skip_tests {
         }
         assert!(DEFERRING.contains(list as usize), "skipped calls must not flush or unmark");
         unmark_deferring(list);
+        for slot in 0..=200 {
+            if keeps_two_pass_batch_layout_invariant(slot) {
+                assert!(keeps_two_pass_batch(slot, false), "slot {slot} older layout invariant mismatch");
+                assert!(keeps_two_pass_batch(slot, true), "slot {slot} newer layout invariant mismatch");
+            }
+        }
     }
 }

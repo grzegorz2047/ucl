@@ -439,24 +439,26 @@ unsafe fn refresh_parts(
     if let (Some(sample), Some((wait, hold, visited, dirty_tests, matches, retained))) = (sample.as_deref_mut(), selection_measurement) {
         super::super::sparse::note_texture_selection(sample, wait, hold, visited, dirty_tests, matches, retained);
     }
-    let t_tex = std::time::Instant::now();
-    super::super::texture_cost::within(super::super::texture_cost::Part::Samples, || seed_stream_recheck(&todo, &ranges, recheck_frame));
-    let t_upload = std::time::Instant::now();
-    DIRTY_BUF.with(|dcell| {
-        SCANNED_RUNS_BUF.with(|scell| {
-            upload_all_with_scanned(
-                todo,
-                &dcell.borrow(),
-                page as usize,
-                ID3D12CommandQueue::from_raw_borrowed(&queue),
-                look,
-                &scell.borrow(),
-            );
+    if !todo.is_empty() {
+        let t_tex = std::time::Instant::now();
+        super::super::texture_cost::within(super::super::texture_cost::Part::Samples, || seed_stream_recheck(&todo, &ranges, recheck_frame));
+        let t_upload = std::time::Instant::now();
+        DIRTY_BUF.with(|dcell| {
+            SCANNED_RUNS_BUF.with(|scell| {
+                upload_all_with_scanned(
+                    todo,
+                    &dcell.borrow(),
+                    page as usize,
+                    ID3D12CommandQueue::from_raw_borrowed(&queue),
+                    look,
+                    &scell.borrow(),
+                );
+            });
         });
-    });
-    super::super::submit_cost::textures(t_upload.elapsed());
-    if let Some(sample) = sample.as_deref_mut() {
-        super::super::sparse::note_look_texture_upload(sample, t_tex.elapsed());
+        super::super::submit_cost::textures(t_upload.elapsed());
+        if let Some(sample) = sample.as_deref_mut() {
+            super::super::sparse::note_look_texture_upload(sample, t_tex.elapsed());
+        }
     }
     (super::super::sparse::PreparationOutcome::Ready, tracked_guard)
 }

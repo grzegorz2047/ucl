@@ -77,6 +77,7 @@ struct AskedCache {
     spans: [(u64, u64); LATELY],
     generation: (u64, u64),
     next: usize,
+    last_hit: usize,
 }
 
 thread_local! {
@@ -91,6 +92,7 @@ thread_local! {
             spans: [NO_SPAN; LATELY],
             generation: (0, 0),
             next: 0,
+            last_hit: 0,
         })
     };
 }
@@ -116,13 +118,57 @@ fn asked_lately(va: u64, len: u64, generation: (u64, u64)) -> bool {
             cache.spans = [NO_SPAN; LATELY];
             cache.generation = generation;
             cache.next = 0;
-        } else if cache.spans.iter().any(|&(first, last)| first <= span.0 && span.1 <= last) {
-            return true;
+            cache.last_hit = 0;
+        } else {
+            let hot = cache.spans[cache.last_hit];
+            if hot.0 <= span.0 && span.1 <= hot.1 {
+                return true;
+            }
+            if let Some(pos) = cache.spans.iter().position(|&(first, last)| first <= span.0 && span.1 <= last) {
+                cache.last_hit = pos;
+                return true;
+            }
         }
         let next = cache.next;
         cache.spans[next] = span;
+        cache.last_hit = next;
         cache.next = (next + 1) % LATELY;
         false
+    })
+}
+
+/// The title gave `[va, va + len)` to the GPU on `path` using a caller-supplied `view_want::generation()`
+/// snapshot (avoiding redundant generation atomic loads in callers that already snapshotted it).
+pub(super) fn want_with_gen(path: Path, va: u64, len: u64, generation: (u64, u64)) -> bool {
+    if va == 0 || len == 0 || !is_view(va) {
+        return false;
+    }
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewWant);
+    CALLS[path as usize].fetch_add(1, Ordering::Relaxed);
+    let len = reach(path, va, len);
+    if !asked_lately(va, len, generation) {
+        let queued = super::sparse::map_mirror(va as usize, len as usize) as u64;
+        if queued != 0 {
+            BYTES[path as usize].fetch_add(queued << TILE_SHIFT, Ordering::Relaxed);
+        }
+    }
+    true
+}
+
+/// Whether `UCL_VIEW_REACH_MB` extends root/mesh/BVH asks beyond their natural span.
+#[inline]
+pub(super) fn has_reach_override() -> bool {
+    reach_mb() != 0
+}
+
+fn reach_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = std::env::var("UCL_VIEW_REACH_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(4096);
+        if mb != 0 {
+            crate::xlog_info!("D3D12.X: UCL_VIEW_REACH_MB: root views, mesh stage views and acceleration structures are asked for {mb} MiB from their address on");
+        }
+        mb
     })
 }
 
@@ -138,16 +184,7 @@ pub fn want(path: Path, va: u64, len: u64) -> bool {
     if va == 0 || len == 0 || !is_view(va) {
         return false;
     }
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewWant);
-    CALLS[path as usize].fetch_add(1, Ordering::Relaxed);
-    let len = reach(path, va, len);
-    if !asked_lately(va, len, generation()) {
-        let queued = super::sparse::map_mirror(va as usize, len as usize) as u64;
-        if queued != 0 {
-            BYTES[path as usize].fetch_add(queued << TILE_SHIFT, Ordering::Relaxed);
-        }
-    }
-    true
+    want_with_gen(path, va, len, generation())
 }
 
 /// `UCL_VIEW_REACH_MB=n` (an experiment): a view whose size the title does not give – a root
@@ -156,14 +193,7 @@ pub fn want(path: Path, va: u64, len: u64) -> bool {
 /// pages are not committed get no video memory (`sparse::fill_later`), so the cost is what the
 /// title really has there. Off (0) by default.
 fn reach(path: Path, va: u64, len: u64) -> u64 {
-    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let mb = *MB.get_or_init(|| {
-        let mb = std::env::var("UCL_VIEW_REACH_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(4096);
-        if mb != 0 {
-            crate::xlog_info!("D3D12.X: UCL_VIEW_REACH_MB: root views, mesh stage views and acceleration structures are asked for {mb} MiB from their address on");
-        }
-        mb
-    });
+    let mb = reach_mb();
     if mb == 0 {
         return len;
     }

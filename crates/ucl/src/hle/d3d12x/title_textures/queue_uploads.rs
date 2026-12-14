@@ -25,6 +25,7 @@ pub(super) fn effective_batch_pressure(
 /// Whether another upload `(next_dev, next_bytes)` still fits in the current batch of
 /// `picked_count` textures totalling `picked_bytes` on `batch_dev`. An empty batch always takes
 /// its first upload (even if larger than `BATCH_BYTES`) so progress is guaranteed.
+#[cfg(test)]
 pub(super) fn batch_fits(picked_count: usize, picked_bytes: usize, batch_dev: usize, next_dev: usize, next_bytes: usize) -> bool {
     let pressure = effective_batch_pressure(
         crate::util::under_wine(),
@@ -34,7 +35,7 @@ pub(super) fn batch_fits(picked_count: usize, picked_bytes: usize, batch_dev: us
     batch_fits_at(picked_count, picked_bytes, batch_dev, next_dev, next_bytes, pressure)
 }
 
-fn batch_fits_at(
+pub(super) fn batch_fits_at(
     picked_count: usize, picked_bytes: usize, batch_dev: usize, next_dev: usize,
     next_bytes: usize, pressure: super::super::governor::Level,
 ) -> bool {

@@ -811,21 +811,38 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         let t2 = s.cached_table_gfx.unwrap().table_at;
         assert_ne!(t2, t1, "re-allocated table after spilled update");
 
-        // Changing descriptor invalidates cached_want_gfx (and cached_table_gfx since it is spilled).
+        // Changing descriptor to another 64 KiB tile invalidates cached_want_gfx (and cached_table_gfx since it is spilled).
         s.put_arg_bytes(true, 1, 0, &view_va2.to_le_bytes());
-        assert!(s.cached_want_gfx.is_none(), "descriptor write must invalidate cached_want_gfx");
+        assert!(s.cached_want_gfx.is_none(), "descriptor write to new tile must invalidate cached_want_gfx");
         assert!(s.cached_table_gfx.is_none(), "spilled descriptor write must invalidate cached_table_gfx");
         let mut views3 = SmallU64::<16>::new();
         collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views3);
         assert_eq!(views3.as_slice(), &[view_va2]);
 
+        // Crossing from aligned tile (t, t) to unaligned (t, t + 1) invalidates cached_want_gfx so the new tail tile is asked.
+        let view_va2_off1 = view_va2 + 0x100;
+        s.put_arg_bytes(true, 1, 0, &view_va2_off1.to_le_bytes());
+        assert!(s.cached_want_gfx.is_none(), "tile-boundary expansion must invalidate cached_want_gfx");
+        let mut views4 = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views4);
+        assert_eq!(views4.as_slice(), &[view_va2_off1]);
+
+        // Updating root descriptor within the exact same 64 KiB tile span preserves cached_want_gfx while invalidating spilled table.
+        let view_va2_off2 = view_va2 + 0x400;
+        s.put_arg_bytes(true, 1, 0, &view_va2_off2.to_le_bytes());
+        assert!(s.cached_want_gfx.is_some(), "same-tile root descriptor update must preserve cached_want_gfx");
+        assert!(s.cached_table_gfx.is_none(), "spilled descriptor write must still invalidate cached_table_gfx");
+        let mut views5 = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views5);
+        assert!(views5.as_slice().is_empty(), "preserved cached_want_gfx must skip redundant MeshStage view collection");
+
         // Switching view_want::Path or bumping generation re-runs collection.
         let mut views_path = SmallU64::<16>::new();
         collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut views_path);
-        assert_eq!(views_path.as_slice(), &[view_va2]);
+        assert_eq!(views_path.as_slice(), &[view_va2_off2]);
         let mut views_gen = SmallU64::<16>::new();
         collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::RootView, &mut views_gen);
-        assert_eq!(views_gen.as_slice(), &[view_va2]);
+        assert_eq!(views_gen.as_slice(), &[view_va2_off2]);
 
         // Populate table cache again before testing lifecycle invalidations.
         let _ = unsafe { write_two_pass_stage_locked(s, &u, false, 0) }.unwrap();

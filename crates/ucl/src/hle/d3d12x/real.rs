@@ -1728,7 +1728,10 @@ unsafe fn class_for_info(obj: *mut c_void, orig: usize, kind: Kind) -> ResolvedC
     // first, unless it is one that cannot change what they draw (`bind::before_list_call`)
     if kind == Kind::CommandList && super::bind::two_pass_defer() {
         for (i, e) in v.iter_mut().enumerate().skip(1) {
-            *e = super::guard::make_before(*e, (i - 1) as u64, super::bind::before_list_call);
+            let slot = i - 1;
+            if !super::bind::keeps_two_pass_batch_layout_invariant(slot) {
+                *e = super::guard::make_before(*e, slot as u64, super::bind::before_list_call);
+            }
         }
     }
     let leaked: &'static [usize] = Box::leak(v.into_boxed_slice());
