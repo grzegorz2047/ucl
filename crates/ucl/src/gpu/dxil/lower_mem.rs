@@ -1838,27 +1838,17 @@ impl Lw {
         }
     }
 
-    pub fn smem(&mut self, d: &Decoded, name: &str) -> LResult<()> {
-        if name == "s_memtime" || name == "s_memrealtime" {
-            let sdata = Self::field(d, "SDATA");
-            let z = self.c(0);
-            self.write64(&Dst::S(sdata), z, z);
-            return Ok(());
-        }
-        let count = match name.trim_start_matches("s_buffer_load_").trim_start_matches("s_load_") {
-            "dword" => 1,
-            "dwordx2" => 2,
-            "dwordx4" => 4,
-            "dwordx8" => 8,
-            "dwordx16" => 16,
-            _ => return err(d, "SMEM"),
-        };
-        let sdata = Self::field(d, "SDATA");
-        let sbase = Self::field(d, "SBASE");
-        let imm = Self::fv(d, "OFFSET") as u32;
-        let soff = rdna2::field_value(d.enc, &d.words, "SOFFSET").unwrap_or(125);
-        let soff = if soff == 125 { self.c(0) } else { self.code32(soff, None, false).ok_or_else(|| format!("{}: op", rdna2::format(d)))? };
-        let mut vals = if name.starts_with("s_buffer_load") {
+    fn smem_load_vals(
+        &mut self,
+        d: &Decoded,
+        name: &str,
+        count: u32,
+        sdata: u64,
+        sbase: u64,
+        imm: u32,
+        soff: Value,
+    ) -> LResult<Option<Vec<Value>>> {
+        let vals = if name.starts_with("s_buffer_load") {
             let (d0, d1, d2) = (self.sreg(sbase), self.sreg(sbase + 1), self.sreg(sbase + 2));
             let k = self.c(imm);
             let off = self.add(k, soff);
@@ -1904,7 +1894,7 @@ impl Lw {
                     let v = self.rd(var + i);
                     self.write32(&Dst::S(sdata + i as u64), v);
                 }
-                return Ok(());
+                return Ok(None);
             }
             let imm = ((imm << 11) as i32 >> 11) as u32;
             let b = self.sreg(sbase);
@@ -1921,6 +1911,56 @@ impl Lw {
             // (constant data in the code)
             self.rodata_loads(base_aligned, raw)
         };
+        let _ = d;
+        Ok(Some(vals))
+    }
+
+    pub fn smem(&mut self, d: &Decoded, name: &str) -> LResult<()> {
+        if name == "s_memtime" || name == "s_memrealtime" {
+            let sdata = Self::field(d, "SDATA");
+            let z = self.c(0);
+            self.write64(&Dst::S(sdata), z, z);
+            return Ok(());
+        }
+        let count = match name.trim_start_matches("s_buffer_load_").trim_start_matches("s_load_") {
+            "dword" => 1,
+            "dwordx2" => 2,
+            "dwordx4" => 4,
+            "dwordx8" => 8,
+            "dwordx16" => 16,
+            _ => return err(d, "SMEM"),
+        };
+        let sdata = Self::field(d, "SDATA");
+        let sbase = Self::field(d, "SBASE");
+        let imm = Self::fv(d, "OFFSET") as u32;
+        let soff = rdna2::field_value(d.enc, &d.words, "SOFFSET").unwrap_or(125);
+        let soff = if soff == 125 { self.c(0) } else { self.code32(soff, None, false).ok_or_else(|| format!("{}: op", rdna2::format(d)))? };
+        let mut vals = if let Some(g) = self.block_guard {
+            // Coherent SMEM inside a lockstep-predicated sync block: guard ONLY the memory load
+            // while keeping the cross-half `exchange_n` at top-level uniform control flow.
+            let tmps: Vec<u32> = (0..count).map(|_| self.tmp_var()).collect();
+            let z = self.c(0);
+            for &tv in &tmps {
+                self.wr(tv, z);
+            }
+            self.block_guard = None;
+            let r = self.guarded(g, &mut |lw| {
+                if let Some(loaded) = lw.smem_load_vals(d, name, count, sdata, sbase, imm, soff)? {
+                    for (&tv, v) in tmps.iter().zip(loaded) {
+                        lw.wr(tv, v);
+                    }
+                }
+                Ok(())
+            });
+            self.block_guard = Some(g);
+            r?;
+            tmps.into_iter().map(|tv| self.rd(tv)).collect()
+        } else {
+            let Some(v) = self.smem_load_vals(d, name, count, sdata, sbase, imm, soff)? else {
+                return Ok(());
+            };
+            v
+        };
         let coherent = ["GLC", "DLC"].iter().any(|f| rdna2::field_value(d.enc, &d.words, f) == Some(1));
         if self.split && coherent {
             // both halves take the lower half's values
@@ -1930,7 +1970,7 @@ impl Lw {
                 *v = self.sel(up, o, *v);
             }
         }
-        if self.sgprs_uniform() {
+        if self.sgprs_uniform() && self.block_guard.is_none() {
             self.uniform_smem_vals.extend(vals.iter().copied());
         }
         // (only an `s_load_dword*` without GLC / DLC has a slot)
@@ -2953,7 +2993,7 @@ impl Lw {
             }
             _ => {}
         }
-        if self.gfx.is_some() {
+        if self.gfx.is_some() || self.direct_mesh.is_some() {
             return err(d, "LDS outside compute");
         }
         if f("GDS") != 0 {

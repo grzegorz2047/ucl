@@ -36,6 +36,12 @@ pub const VAR_XLW: u32 = VAR_BUDGET + 6;
 /// `tw0 + 1` of the last image store / atomic through the k-th T# of `Lw::img_writes` (16
 /// slots; the recompiler's `ucl_iw{srsrc}`)
 pub const VAR_IMG_WRITE: u32 = VAR_BUDGET + 8;
+/// Direct 1-pass `ms_6_6` per-thread staged primitive word (`Init::first` -> `0x8000_0000`).
+pub const VAR_DM_PRIM: u32 = 512;
+/// Base SSA variable index for Direct 1-pass `ms_6_6` per-thread staged vertex components
+/// (`Init::first` -> `0`, up to `VAR_DM_VERT_MAX` dwords, strictly below `VAR_TMP = 1024`).
+pub const VAR_DM_VERT: u32 = 513;
+pub const VAR_DM_VERT_MAX: u32 = 128;
 /// loop iterations a lane may run (the recompiler's `ucl_budget`). The plain form of a compute
 /// program also counts each entry of a loop (`VAR_LOOP_PASSES`, `kernel::loop_passes`); the
 /// compact form (`compact`) and the per-lane form (`recomp::lower_dxil`) keep this budget alone.
@@ -170,6 +176,12 @@ impl Init {
             return s.m.i32c(1);
         }
         if var == VAR_FP16_RM || var == VAR_WIN || var == VAR_XK || var == VAR_XDEAD || var == VAR_XLW || (VAR_IMG_WRITE..VAR_IMG_WRITE + 16).contains(&var) {
+            return s.m.i32c(0);
+        }
+        if var == VAR_DM_PRIM {
+            return s.m.i32c(0x8000_0000);
+        }
+        if (VAR_DM_VERT..VAR_DM_VERT + VAR_DM_VERT_MAX).contains(&var) {
             return s.m.i32c(0);
         }
         if var >= super::lower_mem::VAR_TMP {
@@ -528,6 +540,14 @@ pub struct Lw {
     /// Override guest lane index (`tid & 63`) for buffer `ADD_TID_ENABLE` when executing a
     /// wave64-compiled NGG mesh shader on hardware wave32 (`DirectMesh`).
     pub add_tid_lane: Option<Value>,
+    /// Wave-uniform block-active predicate (i1) used inside lockstep-linearized wave64-split
+    /// DirectMesh sync blocks (`Partner::Present`): all architectural register writes (`var < VAR_TMP`)
+    /// select on this predicate and memory ops guard on it while `GROUP_SYNC` stays unconditional.
+    pub(super) block_guard: Option<Value>,
+    /// DirectMesh store-free `S_BARRIER` elision: with zero guest LDS and zero memory stores/atomics,
+    /// RDNA2's NGG `S_SENDMSG(9) -> S_BARRIER -> EXP` fences are semantic no-ops in `ms_6_6`
+    /// (`direct_mesh_export` writes per-thread SSA and `direct_mesh_epilogue` syncs before outputs).
+    pub(super) direct_mesh_elide_barrier: bool,
 }
 
 impl Lw {
@@ -572,6 +592,16 @@ impl Lw {
     }
 
     pub fn wr(&mut self, var: u32, v: Value) {
+        let v = if let Some(g) = self.block_guard {
+            if var < super::lower_mem::VAR_TMP {
+                let prev = self.rd(var);
+                self.sel(g, v, prev)
+            } else {
+                v
+            }
+        } else {
+            v
+        };
         self.init.touched.insert(var);
         let b = self.cur();
         self.ssa.write(b, var, v);
@@ -1134,7 +1164,11 @@ impl Lw {
         }
         let lo = self.sreg(126);
         let hi = if self.wave64 { self.sreg(127) } else { self.c(0) };
-        self.lanebit(lo, hi)
+        let base = self.lanebit(lo, hi);
+        match self.block_guard {
+            Some(g) => self.land(g, base),
+            None => base,
+        }
     }
 
     /// The wave-wide active mask (lo, hi) cross-lane instructions consult: the
@@ -1310,6 +1344,20 @@ impl Lw {
         if NOOPS.contains(&name.as_str()) {
             return Ok(());
         }
+        if let Some(g) = self.block_guard {
+            let coherent_smem = d.enc.name == "ENC_SMEM"
+                && ["GLC", "DLC"].iter().any(|f| rdna2::field_value(d.enc, &d.words, f) == Some(1));
+            if matches!(
+                d.enc.name,
+                "ENC_MUBUF" | "ENC_MTBUF" | "ENC_MIMG" | "ENC_FLAT" | "ENC_FLAT_GLBL" | "ENC_FLAT_SCRATCH"
+            ) || (d.enc.name == "ENC_SMEM" && !coherent_smem)
+            {
+                self.block_guard = None;
+                let r = self.guarded(g, &mut |lw| lw.inst(d));
+                self.block_guard = Some(g);
+                return r;
+            }
+        }
         let note_global_write = self.track_global_order && super::lanes::is_global_store_or_atomic(d);
         let res = match d.enc.name {
             "ENC_SOPP" => self.sopp(d, &name),
@@ -1369,6 +1417,9 @@ impl Lw {
     fn sopp(&mut self, d: &Decoded, name: &str) -> LResult<()> {
         match name {
             "s_barrier" => {
+                if self.direct_mesh_elide_barrier {
+                    return Ok(());
+                }
                 // A compute or mesh group of several hardware waves uses the early-exit-safe,
                 // bounded LDS arrival barrier (`safe_barrier_sync`, matching `PRELUDE_SAFE_BARRIER`),
                 // so a console wave that left early (`s_endpgm` / loop budget) or skipped a barrier

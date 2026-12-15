@@ -210,13 +210,14 @@ unsafe fn try_direct_mesh_stream(
     ppv: *mut *mut c_void,
 ) -> Option<HRESULT> {
     use crate::gpu::dxil::coverage::{record_direct_mesh_fallback, record_direct_mesh_qualified, DirectMeshRejectReason};
-    use crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps;
-    use crate::gpu::recomp::pso::{console_direct_mesh, mem_windows, DirectMeshOutcome, TwoPassDraw};
-
-    let caps = DirectMeshCaps {
-        wave32_only: wave32_only(this),
-        graphics_wave32: graphics_wave32(this),
+    use crate::gpu::recomp::pso::{
+        console_direct_mesh, direct_mesh_caps_for_device, direct_mesh_caps_from_wave_range, mem_windows,
+        DirectMeshOutcome, TwoPassDraw,
     };
+
+    let caps = ID3D12Device::from_raw_borrowed(&this)
+        .map(direct_mesh_caps_for_device)
+        .unwrap_or_else(|| direct_mesh_caps_from_wave_range(None));
     let windows = mem_windows();
     let ms_compiled = match console_direct_mesh(ms, ps, caps, windows) {
         DirectMeshOutcome::Compiled(c) => c,
@@ -232,7 +233,7 @@ unsafe fn try_direct_mesh_stream(
         }
     };
 
-    let (ps_dxil, ps_samplers) = match two_pass_ps(ps, caps.graphics_wave32, rt32) {
+    let (ps_dxil, ps_samplers) = match two_pass_ps(ps, graphics_wave32(this), rt32) {
         Ok(pair) => pair,
         Err(_) => {
             if !crate::gpu::recomp::dxc::cached_only_missed() {

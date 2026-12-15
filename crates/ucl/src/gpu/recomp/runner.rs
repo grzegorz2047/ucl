@@ -1643,6 +1643,24 @@ pub fn direct_mesh_draw_grid(
     size: u32,
     clear: [f32; 4],
 ) -> Result<Vec<[f32; 4]>, String> {
+    direct_mesh_draw_grid_opts(ms, ps, grid, write_dim_strides, false, ms_sgprs, ps_sgprs, mem, size, clear)
+}
+
+/// Like [`direct_mesh_draw_grid`], optionally binding `ResourceDescriptorHeap[MEM_HEAP_BASE..]`
+/// (`UCL_HEAP_WINDOWS=1`) so heap-window DirectMesh shaders can be verified on GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn direct_mesh_draw_grid_opts(
+    ms: &[u8],
+    ps: &[u8],
+    grid: [u32; 3],
+    write_dim_strides: bool,
+    heap_windows: bool,
+    ms_sgprs: &[u32],
+    ps_sgprs: &[u32],
+    mem: &[u32],
+    size: u32,
+    clear: [f32; 4],
+) -> Result<Vec<[f32; 4]>, String> {
     let mut g = GPU.lock().unwrap();
     let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
     if !gpu.mesh {
@@ -1753,6 +1771,32 @@ pub fn direct_mesh_draw_grid(
             transition(&res_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
         let _bound = bind_resources(dev, &list, &[], &[])?;
+        let _heap_win = if heap_windows {
+            let win_count = crate::gpu::uma::MAX_HEAP_WINDOWS;
+            let dh: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: (super::MEM_HEAP_BASE + win_count as u32).max(super::MEM_NULL_STORE + 1),
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(e)?;
+            let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            for k in 0..win_count {
+                let mut h = dh.GetCPUDescriptorHandleForHeapStart();
+                h.ptr += (super::MEM_HEAP_BASE as usize + k) * inc;
+                dev.CreateUnorderedAccessView(&mem_buf, None::<&ID3D12Resource>, Some(&raw_window_uav(mem_bytes)), h);
+            }
+            for idx in [super::MEM_NULL_LOAD, super::MEM_NULL_STORE] {
+                let mut h = dh.GetCPUDescriptorHandleForHeapStart();
+                h.ptr += idx as usize * inc;
+                dev.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw_window_uav(4)), h);
+            }
+            list.SetDescriptorHeaps(&[Some(dh.clone()), Some(_bound._heaps[1].clone())]);
+            Some(dh)
+        } else {
+            None
+        };
         list.SetGraphicsRootSignature(&gpu.rs);
         list.SetGraphicsRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
         list.SetGraphicsRootUnorderedAccessView(1, res_buf.GetGPUVirtualAddress());

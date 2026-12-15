@@ -183,7 +183,7 @@ pub fn translate_direct_mesh_rodata(
 ) -> Result<Kernel, String> {
     translate_entry_with(
         code,
-        KernelOptions { split: false, ..o },
+        o,
         Entry::DirectMesh {
             ms: ms.clone(),
             ps_inputs: ps_inputs.map(|s| s.to_vec()),
@@ -745,7 +745,10 @@ fn translate_on_this_thread(
         }
     }
     let compute = matches!(entry, Entry::Compute(_));
-    let split = o.wave64 && o.split && !gfx && !is_direct_mesh;
+    let split = o.wave64 && o.split && !gfx;
+    if is_direct_mesh && cfg.insts.iter().any(real_lds_access) {
+        return Err("direct mesh LDS access is not supported".into());
+    }
     // split wave64 LDS keeps the console wave's order through the halves' meets (`Lw::writes_lds`,
     // `lanes::lds_in_order`); `UCL_X_LDS_ORDER=0` leaves that out, and the HLSL path takes it
     if split && !matches!(entry, Entry::Geometry(_)) && !crate::gpu::recomp::emit::lds_order_wanted() && cfg.insts.iter().any(real_lds_access) {
@@ -771,12 +774,12 @@ fn translate_on_this_thread(
     };
     let has_lds = cfg.insts.iter().any(real_lds_access);
     let all_masks = std::env::var_os("UCL_X64_ALL_MASKS").is_some();
-    let precise_lds_sopk = (compute || matches!(entry, Entry::Mesh(_)))
+    let is_mesh = matches!(entry, Entry::Mesh(_) | Entry::DirectMesh { .. });
+    let precise_lds_sopk = (compute || is_mesh)
         && split
         && !pure_lane_split
         && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
-    let is_mesh = matches!(entry, Entry::Mesh(_));
-    let has_mesh_loops = matches!(entry, Entry::Mesh(_) | Entry::DirectMesh { .. });
+    let has_mesh_loops = is_mesh;
     let masks = if (compute || is_mesh)
         && split
         && !pure_lane_split
@@ -834,6 +837,7 @@ fn translate_on_this_thread(
     if let Some(p) = &plan {
         crate::xlog_info!("[SHADER] direct DXIL compact form: {} blocks of {} kinds", p.order.len(), p.rep.len());
     }
+    let mut dm_linear: Option<Vec<super::lanes::DirectMeshDagItem>> = None;
     let uniform_barriers = match &entry {
         Entry::Compute(cs)
             if split
@@ -848,6 +852,46 @@ fn translate_on_this_thread(
                 batch_end: &lw.mask_batch_end,
             };
             super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
+        }
+        Entry::DirectMesh { ms, .. } => {
+            // NVIDIA ms_6_6 serializes warps between `GROUP_SYNC` barriers, so `Partner::Spin`
+            // and `safe_bar` spin loops always time out. DirectMesh therefore uses `Partner::Present`
+            // (`GROUP_SYNC`), elides store-free NGG `S_BARRIER`s, and either proves all interior
+            // sync points workgroup-uniform or lowers them in lockstep Condensation-DAG order.
+            let elide_s_barrier = !super::lanes::has_any_mem_store_or_atomic(&cfg.insts);
+            lw.direct_mesh_elide_barrier = elide_s_barrier;
+            if !elide_s_barrier && has_s_barrier && o.wave64 {
+                lw.group_uav_fence = super::ops::barrier::UAV_FENCE_THREAD_GROUP;
+            }
+            let spin = super::lanes::SpinExchangeCtx {
+                uses_spin: split && ms.threads > 32,
+                track_global_order,
+                whole_live: &lw.whole_live,
+                batch_end: &lw.mask_batch_end,
+            };
+            let sync_uniform = super::lanes::cfg_direct_mesh_sync_uniform(
+                &cfg,
+                ms.threads,
+                o.wave64,
+                split,
+                elide_s_barrier,
+                &waterfall_seeds,
+                &spin,
+            );
+            if !sync_uniform {
+                let Some(items) = super::lanes::plan_direct_mesh_linearize(
+                    &cfg,
+                    ms.threads,
+                    o.wave64,
+                    split,
+                    elide_s_barrier,
+                    &spin,
+                ) else {
+                    return Err("direct mesh interior sync is not uniform or linearizable".into());
+                };
+                dm_linear = Some(items);
+            }
+            true
         }
         _ => false,
     };
@@ -990,7 +1034,13 @@ fn translate_on_this_thread(
         lw.partner = Partner::Missing;
         lw.xn = lw.c(0);
     }
-    let h0 = if plan.is_some() { lw.block(None) } else { head(&mut lw, entry) };
+    let h0 = if plan.is_some() {
+        lw.block(None)
+    } else if dm_linear.is_some() {
+        lw.block(Some(1))
+    } else {
+        head(&mut lw, entry)
+    };
     let exit = lw.block(None);
     // where `Block(0)` goes
     let mut first = h0;
@@ -1022,18 +1072,24 @@ fn translate_on_this_thread(
     } else {
         None
     };
-    lw.xdead_exit = ((compute || is_mesh) && !uniform_barriers).then_some(exit);
+    lw.xdead_exit = ((compute || (is_mesh && !is_direct_mesh)) && !uniform_barriers).then_some(exit);
     // scalar loads the program repeats keep their first values (all single-entry stages;
     // two-phase split Geometry enters GS blocks via `switch` outside the CFG)
-    let reloads = if follow_loads { super::reload::analyze_with_seeds(&cfg, &lw.waterfall_seeds) } else { Default::default() };
+    let reloads = if follow_loads && dm_linear.is_none() {
+        super::reload::analyze_with_seeds(&cfg, &lw.waterfall_seeds)
+    } else {
+        Default::default()
+    };
     let mut gs_entry: Option<usize> = None;
     if let Some(p) = &plan {
         match nest {
             Some(n) => super::compact::emit_with_nest(&mut lw, &cfg, p, h0, exit, n)?,
             None => super::compact::emit(&mut lw, &cfg, p, h0, exit)?,
         }
+    } else if let Some(items) = &dm_linear {
+        emit_direct_mesh_linearized(&mut lw, &cfg, items, entry, h0, exit, passes.as_ref())?;
     }
-    for &b in cfg.rpo.iter().filter(|_| plan.is_none()) {
+    for &b in cfg.rpo.iter().filter(|_| plan.is_none() && dm_linear.is_none()) {
         let h = head(&mut lw, b);
         lw.s.m.set_block(h);
         let es_block = two_phase && !in_gs(b);
@@ -1171,6 +1227,182 @@ fn translate_on_this_thread(
     lw.finish_dispatch(numthreads, hw, limit, split_tid)
 }
 
+/// Emit a Condensation-DAG lockstep-linearized DirectMesh shader (`Partner::Present`) where
+/// every sync block sits in unconditional top-level control flow (predicating writes and guarding
+/// memory ops on `cur_blk == b` when `!always_run`), while non-sync blocks and sync-free natural
+/// loops execute inside `guarded(cur_blk == id)`.
+fn emit_direct_mesh_linearized(
+    lw: &mut Lw,
+    cfg: &Cfg,
+    items: &[super::lanes::DirectMeshDagItem],
+    entry: usize,
+    h0: Block,
+    exit: Block,
+    passes: Option<&(Value, std::collections::BTreeMap<usize, Vec<usize>>)>,
+) -> Result<(), String> {
+    use super::lanes::DirectMeshDagItem;
+    const SENTINEL_EXIT: u32 = u32::MAX;
+
+    lw.s.m.set_block(h0);
+    let cur_blk_var = lw.tmp_var();
+    let init_blk = lw.c(entry as u32);
+    lw.wr(cur_blk_var, init_blk);
+
+    let eval_next = |lw: &mut Lw, b: usize| -> Result<Value, String> {
+        Ok(match cfg.blocks[b].term {
+            Term::Jump(t) => lw.c(t as u32),
+            Term::Cond(bi, t, f) => {
+                let c = lw.branch_cond(&cfg.insts[bi])?;
+                let fv = lw.c(f as u32);
+                lw.selc(c, t as u32, fv)
+            }
+            Term::End => lw.c(SENTINEL_EXIT),
+        })
+    };
+
+    for item in items {
+        match item {
+            DirectMeshDagItem::Block { b, has_sync, always_run } => {
+                let b = *b;
+                if *always_run {
+                    for &i in &cfg.blocks[b].insts {
+                        lw.inst(&cfg.insts[i])?;
+                    }
+                    let next = eval_next(lw, b)?;
+                    lw.wr(cur_blk_var, next);
+                } else if *has_sync {
+                    let cur = lw.rd(cur_blk_var);
+                    let run = lw.cmpc(Pred::Eq, cur, b as u32);
+                    lw.block_guard = Some(run);
+                    let res = (|| -> Result<(), String> {
+                        for &i in &cfg.blocks[b].insts {
+                            lw.inst(&cfg.insts[i])?;
+                        }
+                        Ok(())
+                    })();
+                    lw.block_guard = None;
+                    res?;
+                    let next = eval_next(lw, b)?;
+                    let updated = lw.sel(run, next, cur);
+                    lw.wr(cur_blk_var, updated);
+                } else {
+                    let cur = lw.rd(cur_blk_var);
+                    let run = lw.cmpc(Pred::Eq, cur, b as u32);
+                    lw.guarded(run, &mut |lw| {
+                        for &i in &cfg.blocks[b].insts {
+                            lw.inst(&cfg.insts[i])?;
+                        }
+                        let next = eval_next(lw, b)?;
+                        lw.wr(cur_blk_var, next);
+                        Ok(())
+                    })?;
+                }
+            }
+            DirectMeshDagItem::Loop { header, blocks } => {
+                let cur = lw.rd(cur_blk_var);
+                let run = lw.cmpc(Pred::Eq, cur, *header as u32);
+                lw.guarded(run, &mut |lw| {
+                    let mut in_loop: HashMap<usize, Block> = HashMap::with_capacity(blocks.len());
+                    for &b in blocks {
+                        in_loop.insert(b, lw.block(None));
+                    }
+                    let loop_exit = lw.block(None);
+                    let budget_exit = lw.block(None);
+                    let hdr_blk = in_loop[header];
+                    lw.br(hdr_blk);
+
+                    for &b in blocks {
+                        let bh = in_loop[&b];
+                        lw.s.m.set_block(bh);
+                        if cfg.headers.contains(&b) {
+                            if let Some((cap, inside)) = passes {
+                                let var = VAR_LOOP_PASSES + b as u32;
+                                let n = lw.rd(var);
+                                let none = lw.cmpc(Pred::Eq, n, 0);
+                                let cont = lw.block(Some(1));
+                                lw.cond_br(none, budget_exit, cont);
+                                lw.s.m.set_block(cont);
+                                let one = lw.c(1);
+                                let n = lw.sub(n, one);
+                                lw.wr(var, n);
+                                for &c in inside.get(&b).into_iter().flatten() {
+                                    lw.wr(VAR_LOOP_PASSES + c as u32, *cap);
+                                }
+                            }
+                            let left = lw.rd(VAR_BUDGET);
+                            let none = lw.cmpc(Pred::Eq, left, 0);
+                            let cont = lw.block(Some(1));
+                            lw.cond_br(none, budget_exit, cont);
+                            lw.s.m.set_block(cont);
+                            let one = lw.c(1);
+                            let l = lw.sub(left, one);
+                            lw.wr(VAR_BUDGET, l);
+                        }
+                        for &i in &cfg.blocks[b].insts {
+                            lw.inst(&cfg.insts[i])?;
+                        }
+                        match cfg.blocks[b].term {
+                            Term::Jump(t) => {
+                                if let Some(&tb) = in_loop.get(&t) {
+                                    lw.br(tb);
+                                } else {
+                                    let tv = lw.c(t as u32);
+                                    lw.wr(cur_blk_var, tv);
+                                    lw.br(loop_exit);
+                                }
+                            }
+                            Term::Cond(bi, t, f) => {
+                                let c = lw.branch_cond(&cfg.insts[bi])?;
+                                let (tb, t_out) = match in_loop.get(&t) {
+                                    Some(&blk) => (blk, None),
+                                    None => {
+                                        let tr = lw.block(Some(1));
+                                        (tr, Some((tr, t as u32)))
+                                    }
+                                };
+                                let (fb, f_out) = match in_loop.get(&f) {
+                                    Some(&blk) => (blk, None),
+                                    None => {
+                                        let tr = lw.block(Some(1));
+                                        (tr, Some((tr, f as u32)))
+                                    }
+                                };
+                                lw.cond_br(c, tb, fb);
+                                for (tr, target_id) in t_out.into_iter().chain(f_out) {
+                                    lw.s.m.set_block(tr);
+                                    let tv = lw.c(target_id);
+                                    lw.wr(cur_blk_var, tv);
+                                    lw.br(loop_exit);
+                                }
+                            }
+                            Term::End => {
+                                let tv = lw.c(SENTINEL_EXIT);
+                                lw.wr(cur_blk_var, tv);
+                                lw.br(loop_exit);
+                            }
+                        }
+                    }
+
+                    lw.seal(budget_exit);
+                    lw.s.m.set_block(budget_exit);
+                    let end_v = lw.c(SENTINEL_EXIT);
+                    lw.wr(cur_blk_var, end_v);
+                    lw.br(loop_exit);
+
+                    for &b in blocks {
+                        lw.seal(in_loop[&b]);
+                    }
+                    lw.seal(loop_exit);
+                    lw.s.m.set_block(loop_exit);
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    lw.br(exit);
+    Ok(())
+}
+
 /// True when a pixel shader uses RDNA2 Primitive Ordered Pixel Shading (POPS):
 /// reads `src_pops_exiting_wave_id` (operand 239) or accesses `HW_REG_POPS_PACKER`
 /// (hardware register 25 via `S_GETREG_B32` / `S_SETREG*`).
@@ -1245,7 +1477,7 @@ impl Lw {
         };
         let is_direct_mesh = matches!(entry, Entry::DirectMesh { .. });
         let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
-        let split = split && !gfx && !is_direct_mesh;
+        let split = split && !gfx;
         let stage = match entry {
             Entry::Vertex(_) => Stage::Vertex,
             Entry::Pixel(_) => Stage::Pixel,
@@ -1376,18 +1608,20 @@ impl Lw {
             writes_lds: split && !pure_lane_split && crate::gpu::recomp::emit::lds_order_wanted() && crate::gpu::recomp::emit::writes_lds(insts),
             x64_lds_mask_demand: split
                 && !pure_lane_split
-                && matches!(entry, Entry::Compute(_) | Entry::Mesh(_))
+                && matches!(entry, Entry::Compute(_) | Entry::Mesh(_) | Entry::DirectMesh { .. })
                 && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted(),
             // Opt-in via `UCL_X64_GLOBAL_WAITCNT_ORDER=1`: emit `UAV_FENCE_GLOBAL` + meet on
             // `s_waitcnt*` for cross-half `store -> s_waitcnt -> load` ordering.
             track_global_order: split
                 && !pure_lane_split
-                && matches!(entry, Entry::Compute(_) | Entry::Mesh(_))
+                && matches!(entry, Entry::Compute(_) | Entry::Mesh(_) | Entry::DirectMesh { .. })
                 && crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted()
                 && super::lanes::has_global_store_and_load(insts),
             pure_lane_split,
             direct_mesh: None,
             add_tid_lane: None,
+            block_guard: None,
+            direct_mesh_elide_barrier: false,
             exchange_error: None,
             pc: 0,
         };
@@ -1455,6 +1689,10 @@ impl Lw {
         } else if let (Some(t), true) = (group_threads, split) {
             lw.partner = match t {
                 0..=32 => Partner::Missing,
+                // DirectMesh (`ms_6_6`) uses workgroup-uniform `Partner::Present` (`GROUP_SYNC`),
+                // because wave32 mesh hardware does not guarantee concurrent warp progress across
+                // TGSM spin-wait loops without `GroupMemoryBarrierWithGroupSync`.
+                _ if is_direct_mesh => Partner::Present,
                 // One console wave in two hardware halves. The halves of a compute or mesh
                 // group meet through the bounded counters, as those of larger groups do: a
                 // group barrier at every exchange hung NVIDIA GPUs when several such programs

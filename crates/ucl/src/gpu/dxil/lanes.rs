@@ -58,7 +58,7 @@ impl Lw {
             if self.split && !self.pure_lane_split {
                 let w = self.s.groupshared("ucl_xw", i32, 1);
                 self.xw = Some((w, 0));
-                if self.waves > 1 || self.partner == Partner::Spin {
+                if self.partner == Partner::Spin {
                     let x = self.s.groupshared("ucl_xs", i32, (4 * self.xslot * self.waves) as u64);
                     self.xs = Some((x, 0));
                     let c = self.s.groupshared("ucl_xc", i32, 2 * self.waves as u64);
@@ -269,6 +269,9 @@ impl Lw {
     /// Records that this lane's bit of the mask (lo, hi) is the predicate `p` (defined before
     /// the mask): masks made by a ballot of `p`.
     pub(super) fn note_own_bit(&mut self, lo: Value, hi: Value, p: Value) {
+        if self.block_guard.is_some() {
+            return;
+        }
         let hi = if self.wave64 { hi } else { self.c(0) };
         self.own_bits.entry((lo, hi)).or_insert(p);
     }
@@ -546,7 +549,15 @@ impl Lw {
         assert!(vals.len() as u32 <= slot, "exchange of {} words, slot {slot}", vals.len());
         let h = self.half;
         let k = self.c(slot);
-        let mine = self.mul(h, k);
+        let one = self.c(1);
+        let o = self.xor(h, one);
+        let (mine_idx, theirs_idx) = if self.waves > 1 {
+            let cw2 = self.shlc(self.cw, 1);
+            (self.add(cw2, h), self.add(cw2, o))
+        } else {
+            (h, o)
+        };
+        let mine = self.mul(mine_idx, k);
         let mine = self.addc(mine, base);
         for (i, &v) in vals.iter().enumerate() {
             let at = self.addc(mine, i as u32);
@@ -554,15 +565,22 @@ impl Lw {
             self.s.m.store(p, v, 4);
         }
         self.meet();
-        let one = self.c(1);
-        let o = self.xor(h, one);
-        let theirs = self.mul(o, k);
+        let theirs = self.mul(theirs_idx, k);
         let theirs = self.addc(theirs, base);
+        let has_partner = (self.waves > 1).then(|| self.cmpc(Pred::Ne, self.xn, 0));
         let mut out = Vec::new();
         for i in 0..vals.len() {
             let at = self.addc(theirs, i as u32);
             let q = self.s.gs_ptr(xs, at);
-            out.push(self.s.m.load(q, 4));
+            let v = self.s.m.load(q, 4);
+            let v = match has_partner {
+                Some(has) => {
+                    let z = self.c(0);
+                    self.sel(has, v, z)
+                }
+                None => v,
+            };
+            out.push(v);
         }
         self.meet();
         out
@@ -876,7 +894,7 @@ impl Lw {
             return x;
         }
         let i32 = self.s.m.i32();
-        let x = self.s.groupshared("ucl_xs", i32, 2 * self.xslot as u64);
+        let x = self.s.groupshared("ucl_xs", i32, (2 * self.xslot * self.waves) as u64);
         self.xs = Some((x, 0));
         (x, 0)
     }
@@ -914,21 +932,34 @@ impl Lw {
         }
         let (xs, base) = self.xs_storage();
         let h = self.half;
-        let mine = self.shlc(h, 5);
+        let one = self.c(1);
+        let o = self.xor(h, one);
+        let (mine_idx, theirs_idx) = if self.waves > 1 {
+            let cw2 = self.shlc(self.cw, 1);
+            (self.add(cw2, h), self.add(cw2, o))
+        } else {
+            (h, o)
+        };
+        let mine = self.shlc(mine_idx, 5);
         let mine = self.addc(mine, base);
         let l31 = self.lane31;
         let at = self.add(mine, l31);
         let p = self.s.gs_ptr(xs, at);
         self.s.m.store(p, v, 4);
         self.meet();
-        let one = self.c(1);
-        let o = self.xor(h, one);
-        let theirs = self.shlc(o, 5);
+        let theirs = self.shlc(theirs_idx, 5);
         let theirs = self.addc(theirs, base);
         let src31 = self.andc(l, 31);
         let at = self.add(theirs, src31);
         let q = self.s.gs_ptr(xs, at);
         let other = self.s.m.load(q, 4);
+        let other = if self.waves > 1 {
+            let has = self.cmpc(Pred::Ne, self.xn, 0);
+            let z = self.c(0);
+            self.sel(has, other, z)
+        } else {
+            other
+        };
         self.meet();
         let own = self.s.wave_read_lane_at(v, src31);
         let lh = self.lshrc(l, 5);
@@ -1697,6 +1728,587 @@ pub(super) fn cfg_barriers_are_workgroup_uniform(
         }
     }
     true
+}
+
+/// True when `insts` contains any global/buffer/image/scalar/scratch store or atomic.
+/// When false (and with no guest LDS/GDS), DirectMesh `S_BARRIER` instructions have no cross-wave
+/// memory writes to synchronize (RDNA2's NGG `S_SENDMSG(9) -> S_BARRIER -> EXP` fences are no-ops
+/// because `direct_mesh_export` writes per-thread SSA and `direct_mesh_epilogue` syncs at `tail`).
+pub(super) fn has_any_mem_store_or_atomic(insts: &[Decoded]) -> bool {
+    insts.iter().any(|d| {
+        let n = d.inst.name;
+        is_global_store_or_atomic(d)
+            || (d.enc.name == "ENC_SMEM" && (n.contains("_STORE") || n.contains("_ATOMIC")))
+            || (d.enc.name == "ENC_FLAT_SCRATCH" && n.contains("_STORE"))
+    })
+}
+
+/// Conservative superset predicate for cross-half `Partner::Present` (`GROUP_SYNC`) exchanges in
+/// DirectMesh `ms_6_6` (identical to [`inst_may_spin_exchange`] except intra-half `DS_SWIZZLE_B32`
+/// uses wave32 `WaveReadLaneAt` with no barrier).
+fn inst_may_direct_mesh_exchange(d: &Decoded, spin: &SpinExchangeCtx<'_>) -> bool {
+    if d.enc.name == "ENC_DS" && matches!(d.inst.name, "DS_NOP" | "DS_SWIZZLE_B32") {
+        return false;
+    }
+    inst_may_spin_exchange(d, spin)
+}
+
+/// One topological item of a DirectMesh Condensation-DAG lockstep linearization plan.
+#[derive(Debug, Clone)]
+pub(super) enum DirectMeshDagItem {
+    /// A single acyclic basic block outside any loop.
+    Block {
+        b: usize,
+        has_sync: bool,
+        always_run: bool,
+    },
+    /// A reducible natural loop (including any nested loops) whose body contains ZERO interior
+    /// `GROUP_SYNC` points (so inactive waves can skip the entire loop via `guarded(run)`).
+    Loop {
+        header: usize,
+        blocks: Vec<usize>,
+    },
+}
+
+/// Hang-proof CFG workgroup-uniformity verifier for DirectMesh `ms_6_6` (`Partner::Present`
+/// cross-half exchanges and direct `GROUP_SYNC` `S_BARRIER`).
+///
+/// On wave32 mesh hardware (e.g. NVIDIA Ampere `ms_6_6`), warps of a mesh workgroup do not make
+/// concurrent forward progress across TGSM spin-wait loops (`Partner::Spin` / `safe_bar`); they
+/// synchronize via `GroupMemoryBarrierWithGroupSync` (`GROUP_SYNC`). This verifier returns `true`
+/// only when every hardware wave in the mesh workgroup is provably guaranteed to execute the exact
+/// same sequence of interior `GROUP_SYNC` points (every non-elided `S_BARRIER`, and every
+/// cross-half exchange when `split_wave64`), failing closed on any divergent branch, divergent
+/// loop, or early exit around a sync point (with `s3` tainted at entry for per-wave `s3[27:24]`).
+pub(super) fn cfg_direct_mesh_sync_uniform(
+    cfg: &Cfg,
+    threads: u32,
+    exec_wave64: bool,
+    split_wave64: bool,
+    elide_s_barrier: bool,
+    waterfall_seeds: &super::waterfall::WaterfallSeeds,
+    spin: &SpinExchangeCtx<'_>,
+) -> bool {
+    const VCC_MASK: u128 = 3 << 106;
+    const TTMP_MASK: u128 = ((1u128 << 16) - 1) << 108;
+    const SCC_BIT: u128 = 1 << 125;
+    const EXEC_MASK: u128 = 3 << 126;
+    const S3_WAVE_BIT: u128 = 1 << 3;
+
+    if cfg.rpo.is_empty() || cfg.blocks.is_empty() || cfg.insts.is_empty() {
+        return false;
+    }
+    let hw_lanes = if exec_wave64 && !split_wave64 { 64 } else { 32 };
+    if threads <= hw_lanes {
+        // Single hardware wave (`Partner::Missing`): zero inter-wave barriers inside body.
+        return true;
+    }
+
+    let nb = cfg.blocks.len();
+    let mut rpo_pos = vec![usize::MAX; nb];
+    for (i, &b) in cfg.rpo.iter().enumerate() {
+        rpo_pos[b] = i;
+    }
+
+    let mut has_sync = vec![false; nb];
+    let mut any_sync = false;
+    let mut has_dcache_inv = false;
+    let mut exits = Vec::new();
+    for &b in &cfg.rpo {
+        let term_idx = match cfg.blocks[b].term {
+            Term::Cond(bi, _, _) => Some(bi),
+            Term::End => {
+                exits.push(b);
+                None
+            }
+            Term::Jump(_) => None,
+        };
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            if (!elide_s_barrier && d.inst.name == "S_BARRIER")
+                || (split_wave64 && inst_may_direct_mesh_exchange(d, spin))
+            {
+                has_sync[b] = true;
+                any_sync = true;
+            }
+            if matches!(d.inst.name, "S_DCACHE_INV" | "S_GL1_INV" | "BUFFER_GL1_INV") {
+                has_dcache_inv = true;
+            }
+            if d.inst.name.starts_with("S_ENDPGM") {
+                return false;
+            }
+        }
+        for idx in cfg.blocks[b].insts.iter().copied().chain(term_idx) {
+            let d = &cfg.insts[idx];
+            let n = d.inst.name;
+            if (d.inst.flags & rdna2::F_INDIRECT) != 0
+                || n == "S_TRAP"
+                || n.starts_with("S_RFE")
+                || n.starts_with("S_SETPC")
+                || n.starts_with("S_SWAPPC")
+                || n.starts_with("S_CALL")
+            {
+                return false;
+            }
+        }
+    }
+    if !any_sync {
+        // Zero interior GROUP_SYNC barriers: all waves reconverge at `exit -> tail` epilogue.
+        return true;
+    }
+    if exits.len() != 1 {
+        return false;
+    }
+    let unique_exit = exits[0];
+
+    let can_reach_exit = compute_can_reach_exit(cfg);
+    if cfg.rpo.iter().any(|&b| !can_reach_exit[b]) {
+        return false;
+    }
+    let ipdom = compute_postdominators(cfg);
+    if cfg
+        .rpo
+        .iter()
+        .any(|&b| b != unique_exit && ipdom[b].is_none())
+    {
+        return false;
+    }
+
+    let mut can_reach_sync = vec![false; nb];
+    let mut q = VecDeque::new();
+    for &b in &cfg.rpo {
+        if has_sync[b] {
+            can_reach_sync[b] = true;
+            q.push_back(b);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &p in &cfg.blocks[u].preds {
+            if rpo_pos[p] != usize::MAX && !can_reach_sync[p] {
+                can_reach_sync[p] = true;
+                q.push_back(p);
+            }
+        }
+    }
+
+    let sync_loops: Vec<(usize, Vec<bool>)> = cfg
+        .headers
+        .iter()
+        .copied()
+        .filter(|&h| rpo_pos[h] != usize::MAX && can_reach_sync[h])
+        .map(|h| {
+            let mut inside = vec![false; nb];
+            inside[h] = true;
+            let mut stack: Vec<usize> = cfg.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h])
+                .collect();
+            while let Some(x) = stack.pop() {
+                if !inside[x] && rpo_pos[x] != usize::MAX {
+                    inside[x] = true;
+                    stack.extend(cfg.blocks[x].preds.iter().copied());
+                }
+            }
+            (h, inside)
+        })
+        .collect();
+    let mut is_sync_header = vec![false; nb];
+    for &(h, _) in &sync_loops {
+        is_sync_header[h] = true;
+    }
+
+    let cond_region = |b: usize, t: usize, f: usize| -> Vec<bool> {
+        let stop = ipdom[b];
+        let rt = reach_stopping_at(cfg, t, stop, None);
+        let rf = reach_stopping_at(cfg, f, stop, None);
+        (0..nb).map(|x| rt[x] || rf[x]).collect()
+    };
+
+    // Initial taint at entry: VCC, TTMP, EXEC, and `s3` (`s3[27:24]` = guest wave ID).
+    let init_taint: u128 = VCC_MASK | TTMP_MASK | EXEC_MASK | S3_WAVE_BIT;
+    let entry = cfg.rpo[0];
+    let mut in_taint = vec![0u128; nb];
+    let mut in_wf_taint = vec![0u128; nb];
+    let mut visited = vec![false; nb];
+    let mut div_block = vec![false; nb];
+    let mut cond_regions: Vec<Option<Vec<bool>>> = vec![None; nb];
+    visited[entry] = true;
+    in_taint[entry] = init_taint;
+
+    let step_block = |b: usize, mut taint: u128, mut wf_taint: u128, in_div: bool| -> (u128, u128) {
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            let (reads, uncond_writes) = inst_sgpr_scc_rw(d);
+            let all_writes = all_scalar_writes(d, uncond_writes);
+            let seed_w = waterfall_seeds.get(&d.pc).map_or(0u128, |seeds| {
+                seeds.iter().fold(0u128, |m, &(sb, _)| {
+                    if sb < 128 { m | (1u128 << sb) } else { m }
+                })
+            });
+            if seed_w != 0 {
+                wf_taint |= seed_w;
+                taint |= seed_w;
+            }
+            if in_div || (reads & wf_taint) != 0 {
+                wf_taint |= all_writes;
+            } else {
+                wf_taint &= !uncond_writes;
+            }
+            if in_div || (reads & taint) != 0 || inst_always_taints_scalar(d, has_dcache_inv) {
+                taint |= all_writes;
+            } else {
+                taint &= !uncond_writes;
+            }
+            taint |= EXEC_MASK | VCC_MASK;
+        }
+        (taint, wf_taint)
+    };
+
+    let term_is_divergent = |bn: &str, taint: u128| -> bool {
+        match bn {
+            "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (taint & SCC_BIT) != 0,
+            _ => true,
+        }
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &cfg.rpo {
+            if !visited[b] {
+                continue;
+            }
+            let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+            if let Term::Cond(bi, t, f) = cfg.blocks[b].term {
+                let bn = cfg.insts[bi].inst.name;
+                if term_is_divergent(bn, taint) {
+                    let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
+                    for (x, &in_reg) in region.iter().enumerate() {
+                        if in_reg && !div_block[x] {
+                            div_block[x] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for succ in block_succs(&cfg.blocks[b].term) {
+                if !visited[succ] {
+                    visited[succ] = true;
+                    in_taint[succ] = taint;
+                    in_wf_taint[succ] = wf_taint;
+                    changed = true;
+                } else {
+                    let nt = in_taint[succ] | taint;
+                    let nwf = in_wf_taint[succ] | wf_taint;
+                    if nt != in_taint[succ] || nwf != in_wf_taint[succ] {
+                        in_taint[succ] = nt;
+                        in_wf_taint[succ] = nwf;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for &b in &cfg.rpo {
+        if !visited[b] {
+            continue;
+        }
+        let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+        let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
+            continue;
+        };
+        let bn = cfg.insts[bi].inst.name;
+        if !matches!(
+            bn,
+            "S_CBRANCH_SCC0"
+                | "S_CBRANCH_SCC1"
+                | "S_CBRANCH_VCCZ"
+                | "S_CBRANCH_VCCNZ"
+                | "S_CBRANCH_EXECZ"
+                | "S_CBRANCH_EXECNZ"
+        ) {
+            return false;
+        }
+        let wf_at_term = !waterfall_seeds.is_empty()
+            && match bn {
+                "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (wf_taint & SCC_BIT) != 0,
+                _ => true,
+            };
+        if wf_at_term && can_reach_sync[b] {
+            return false;
+        }
+        if !term_is_divergent(bn, taint) {
+            continue;
+        }
+        for &(h, ref body) in &sync_loops {
+            if body[b] && (!body[t] || !body[f] || t == h || f == h) {
+                return false;
+            }
+        }
+        let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
+        if region
+            .iter()
+            .enumerate()
+            .any(|(x, &in_reg)| in_reg && (has_sync[x] || is_sync_header[x]))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Build a deadlock-free Condensation-DAG lockstep linearization plan for a DirectMesh `ms_6_6`
+/// shader whose cross-half `Partner::Present` exchanges fall inside wave-divergent branches
+/// (e.g. `S_CBRANCH_EXECZ` around exports or wave-0-only branches).
+///
+/// Every sync block sits at top-level unconditional control flow in topological DAG order (with
+/// per-wave `block_guard` predicating writes and guarding memory ops when `!always_run`), while
+/// non-sync blocks and sync-free reducible natural loops run inside `guarded(cur_blk == id)`.
+/// Fails closed (`None`) if any sync point lies inside a loop, any non-elided memory `S_BARRIER`
+/// exists, any loop is irreducible, or any indirect/trap/call/mid-block `S_ENDPGM` exists.
+pub(super) fn plan_direct_mesh_linearize(
+    cfg: &Cfg,
+    threads: u32,
+    exec_wave64: bool,
+    split_wave64: bool,
+    elide_s_barrier: bool,
+    spin: &SpinExchangeCtx<'_>,
+) -> Option<Vec<DirectMeshDagItem>> {
+    if cfg.rpo.is_empty() || cfg.blocks.is_empty() || cfg.insts.is_empty() {
+        return None;
+    }
+    let hw_lanes = if exec_wave64 && !split_wave64 { 64 } else { 32 };
+    if threads <= hw_lanes {
+        return None;
+    }
+    if spin.track_global_order {
+        return None;
+    }
+
+    let nb = cfg.blocks.len();
+    let mut rpo_pos = vec![usize::MAX; nb];
+    for (i, &b) in cfg.rpo.iter().enumerate() {
+        rpo_pos[b] = i;
+    }
+
+    let mut block_has_sync = vec![false; nb];
+    for &b in &cfg.rpo {
+        let term_idx = match cfg.blocks[b].term {
+            Term::Cond(bi, _, _) => {
+                let bn = cfg.insts[bi].inst.name;
+                if !matches!(
+                    bn,
+                    "S_CBRANCH_SCC0"
+                        | "S_CBRANCH_SCC1"
+                        | "S_CBRANCH_VCCZ"
+                        | "S_CBRANCH_VCCNZ"
+                        | "S_CBRANCH_EXECZ"
+                        | "S_CBRANCH_EXECNZ"
+                ) {
+                    return None;
+                }
+                Some(bi)
+            }
+            Term::Jump(_) | Term::End => None,
+        };
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            if !elide_s_barrier && d.inst.name == "S_BARRIER" {
+                return None;
+            }
+            if d.inst.name.starts_with("S_ENDPGM") {
+                return None;
+            }
+            if split_wave64 && inst_may_direct_mesh_exchange(d, spin) {
+                block_has_sync[b] = true;
+            }
+        }
+        for idx in cfg.blocks[b].insts.iter().copied().chain(term_idx) {
+            let d = &cfg.insts[idx];
+            let n = d.inst.name;
+            if (d.inst.flags & rdna2::F_INDIRECT) != 0
+                || n == "S_TRAP"
+                || n.starts_with("S_RFE")
+                || n.starts_with("S_SETPC")
+                || n.starts_with("S_SWAPPC")
+                || n.starts_with("S_CALL")
+            {
+                return None;
+            }
+        }
+    }
+
+    // Group reachable natural loops into outermost single-entry loops and verify zero sync inside.
+    let mut headers: Vec<usize> = cfg
+        .headers
+        .iter()
+        .copied()
+        .filter(|&h| rpo_pos[h] != usize::MAX)
+        .collect();
+    headers.sort_by_key(|&h| rpo_pos[h]);
+
+    let mut loop_owner: Vec<Option<usize>> = vec![None; nb];
+    for h in headers {
+        let mut inside = vec![false; nb];
+        inside[h] = true;
+        let mut stack: Vec<usize> = cfg.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h])
+            .collect();
+        while let Some(x) = stack.pop() {
+            if !inside[x] && rpo_pos[x] != usize::MAX {
+                inside[x] = true;
+                stack.extend(cfg.blocks[x].preds.iter().copied());
+            }
+        }
+        // Any sync block inside a loop would require barrier lockstep across dynamic loop counts.
+        if (0..nb).any(|x| inside[x] && block_has_sync[x]) {
+            return None;
+        }
+        if let Some(outer) = loop_owner[h] {
+            // Nested loop: every block of this inner loop must already lie inside `outer`.
+            if (0..nb).any(|x| inside[x] && loop_owner[x] != Some(outer)) {
+                return None;
+            }
+        } else {
+            // Top-level loop: must be disjoint from other loops and single-entry at `h`.
+            for x in 0..nb {
+                if !inside[x] {
+                    continue;
+                }
+                if loop_owner[x].is_some() {
+                    return None;
+                }
+                if x != h
+                    && cfg.blocks[x]
+                        .preds
+                        .iter()
+                        .any(|&p| rpo_pos[p] != usize::MAX && !inside[p])
+                {
+                    return None;
+                }
+            }
+            for x in 0..nb {
+                if inside[x] {
+                    loop_owner[x] = Some(h);
+                }
+            }
+        }
+    }
+
+    // Build topological Condensation-DAG items in RPO order.
+    let mut items: Vec<DirectMeshDagItem> = Vec::new();
+    let mut item_of = vec![usize::MAX; nb];
+    for &b in &cfg.rpo {
+        match loop_owner[b] {
+            None => {
+                let idx = items.len();
+                item_of[b] = idx;
+                items.push(DirectMeshDagItem::Block {
+                    b,
+                    has_sync: block_has_sync[b],
+                    always_run: false,
+                });
+            }
+            Some(h) if b == h => {
+                let idx = items.len();
+                let blocks: Vec<usize> = cfg
+                    .rpo
+                    .iter()
+                    .copied()
+                    .filter(|&x| loop_owner[x] == Some(h))
+                    .collect();
+                for &x in &blocks {
+                    item_of[x] = idx;
+                }
+                items.push(DirectMeshDagItem::Loop { header: h, blocks });
+            }
+            Some(_) => {}
+        }
+    }
+
+    // Verify strict forward DAG invariant (every cross-item edge goes to a strictly later item,
+    // and any edge entering a loop targets its unique header).
+    for (idx, item) in items.iter().enumerate() {
+        let check_block = |u: usize, allow_self: bool| -> bool {
+            for v in block_succs(&cfg.blocks[u].term) {
+                let dst = item_of[v];
+                if dst == usize::MAX {
+                    return false;
+                }
+                if dst == idx {
+                    if !allow_self {
+                        return false;
+                    }
+                } else if dst < idx {
+                    return false;
+                } else if let DirectMeshDagItem::Loop { header, .. } = items[dst] {
+                    if v != header {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        match item {
+            DirectMeshDagItem::Block { b, .. } => {
+                if !check_block(*b, false) {
+                    return None;
+                }
+            }
+            DirectMeshDagItem::Loop { blocks, .. } => {
+                for &u in blocks.iter() {
+                    if !check_block(u, true) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Mark post-dominating cut-vertex blocks (`always_run = true`) so uniform backbone blocks
+    // pay zero `cur_blk == b` or `block_guard` select overhead.
+    let mut max_fwd = 0usize;
+    let mut can_exit_early = false;
+    for (idx, item) in items.iter_mut().enumerate() {
+        if let DirectMeshDagItem::Block { always_run, .. } = item {
+            if idx == 0 || (!can_exit_early && max_fwd == idx) {
+                *always_run = true;
+            }
+        }
+        match item {
+            DirectMeshDagItem::Block { b, .. } => {
+                if matches!(cfg.blocks[*b].term, Term::End) {
+                    can_exit_early = true;
+                }
+                for v in block_succs(&cfg.blocks[*b].term) {
+                    let dst = item_of[v];
+                    if dst != idx {
+                        max_fwd = max_fwd.max(dst);
+                    }
+                }
+            }
+            DirectMeshDagItem::Loop { blocks, .. } => {
+                // Loop budget / pass guard can early-exit a loop to `u32::MAX`.
+                can_exit_early = true;
+                for &u in blocks.iter() {
+                    for v in block_succs(&cfg.blocks[u].term) {
+                        let dst = item_of[v];
+                        if dst != idx {
+                            max_fwd = max_fwd.max(dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(items)
 }
 
 #[cfg(test)]

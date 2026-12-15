@@ -1194,7 +1194,7 @@ impl Shader {
                     as u8;
             }
             StageInfo::Mesh { max_vertices, max_primitives, topology, payload_bytes, .. } => {
-                let groupshared_bytes = self.m.global_bytes_layout(3, native16) as u32;
+                let groupshared_bytes = self.m.live_global_bytes_layout(3, native16) as u32;
                 if groupshared_bytes as usize > super::lower_direct_mesh::DIRECT_MESH_MAX_TGSM_BYTES {
                     return Err(format!(
                         "mesh groupshared size {groupshared_bytes} exceeds {} B limit",

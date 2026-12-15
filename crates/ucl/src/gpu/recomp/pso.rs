@@ -2116,14 +2116,15 @@ pub enum DirectMeshOutcome {
     Failed(String),
 }
 
-fn direct_mesh_key_blob(
+pub(crate) fn direct_mesh_key_blob(
     blob: &[u8],
     ps_inputs: Option<&[crate::gpu::dxbc::SigElement]>,
     caps: crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps,
     exec_wave64: bool,
+    split_wave64: bool,
 ) -> Vec<u8> {
     let mut b = Vec::with_capacity(64 + blob.len());
-    b.extend_from_slice(b"UCLDM1\0\0");
+    b.extend_from_slice(b"UCLDM2\0\0");
     b.extend_from_slice(&(blob.len() as u64).to_le_bytes());
     b.extend_from_slice(blob);
     match ps_inputs {
@@ -2151,11 +2152,14 @@ fn direct_mesh_key_blob(
     b.push(caps.wave32_only as u8);
     b.push(caps.graphics_wave32 as u8);
     b.push(exec_wave64 as u8);
+    b.push(split_wave64 as u8);
     b.push(crate::gpu::recomp::emit::safe_barrier_wanted() as u8);
     b.push(crate::gpu::dxil::kernel::nv_user_zero_enabled() as u8);
     b.push(crate::gpu::dxil::kernel::exact_rcp_enabled() as u8);
     b.push(crate::gpu::recomp::emit::native_16bit_store_wanted() as u8);
     b.push(crate::gpu::recomp::emit::coherent_images_mode() as u8);
+    b.push(crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted() as u8);
+    b.push(crate::gpu::recomp::emit::x64_lds_mask_demand_wanted() as u8);
     b
 }
 
@@ -2206,7 +2210,7 @@ pub fn console_direct_mesh(
         }
         let o = crate::gpu::dxil::kernel::KernelOptions {
             wave64: elig.exec_wave64,
-            split: false,
+            split: elig.split_wave64,
             mem_windows: dm_windows,
             sampler_base: 0,
         };
@@ -2228,14 +2232,14 @@ pub fn console_direct_mesh(
     };
 
     let res = if cache_allowed(Stage::Mesh, |name| std::env::var_os(name).is_some()) {
-        let key_blob = direct_mesh_key_blob(blob, ps_inputs.as_deref(), caps, elig.exec_wave64);
+        let key_blob = direct_mesh_key_blob(blob, ps_inputs.as_deref(), caps, elig.exec_wave64, elig.split_wave64);
         let dir = dxc::cache_dir();
         let key = ShaderKey {
             hash: crate::gpu::shader::fnv64(&key_blob),
             stage: Stage::Mesh,
             sampler_base: 0,
             windows: dm_windows,
-            split_wave64: elig.exec_wave64,
+            split_wave64: elig.split_wave64,
             rt32_mask: 0,
             nv_user_zero: crate::gpu::dxil::kernel::nv_user_zero_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
@@ -2248,7 +2252,7 @@ pub fn console_direct_mesh(
                 Stage::Mesh,
                 0,
                 dm_windows,
-                elig.exec_wave64,
+                elig.split_wave64,
                 0,
                 || compile_one().map(|c| (c, true)),
             )
@@ -2311,6 +2315,27 @@ fn wave_range(device: &ID3D12Device) -> Option<(u32, u32)> {
 
 pub fn wave32_only_for_device(device: &ID3D12Device) -> bool {
     split_wave64_forced() || wave_range(device).is_none_or(|(min, max)| wave32_only(min, max))
+}
+
+/// Hardware wave-execution capabilities for SM 6.6 `ms_6_6` (`DirectMesh`), which cannot declare
+/// `[WaveSize]`. Ignores `UCL_SPLIT_WAVE64=1` and requires strictly `min == 32 && max == 32` for
+/// `wave32_only` so variable-wave adapters (e.g. 8..32 or 32..64) fail closed as ambiguous.
+pub fn direct_mesh_caps_from_wave_range(range: Option<(u32, u32)>) -> crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps {
+    match range {
+        Some((min, max)) => crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps {
+            wave32_only: min == 32 && max == 32,
+            graphics_wave32: graphics_wave32(min, max),
+        },
+        None => crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps {
+            wave32_only: false,
+            graphics_wave32: true,
+        },
+    }
+}
+
+/// Hardware [`DirectMeshCaps`] queried directly from `device`.
+pub fn direct_mesh_caps_for_device(device: &ID3D12Device) -> crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps {
+    direct_mesh_caps_from_wave_range(wave_range(device))
 }
 
 /// `graphics_wave32` for the device: the split flag for a wave64 VS / PS. Unknown: assume so.

@@ -1844,6 +1844,17 @@ impl Module {
     pub fn global_bytes_layout(&self, addrspace: u32, native16: bool) -> u64 {
         self.globals.iter().filter(|g| g.addrspace == addrspace).map(|g| self.alloc_size_layout(g.ty, native16)).sum()
     }
+    /// Total allocation size of the live (bitcode-emitted) global variables in `addrspace`.
+    pub fn live_global_bytes_layout(&self, addrspace: u32, native16: bool) -> u64 {
+        let (order, pos) = self.block_layout();
+        let (gused, _, _) = self.live_values(&order, &pos);
+        self.globals
+            .iter()
+            .enumerate()
+            .filter(|(i, g)| gused[*i] && g.addrspace == addrspace)
+            .map(|(_, g)| self.alloc_size_layout(g.ty, native16))
+            .sum()
+    }
 }
 
 #[cfg(test)]

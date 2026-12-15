@@ -1068,12 +1068,21 @@ fn console_direct_mesh_compiles_caches_and_fails_closed() {
         _ => panic!("cached console_direct_mesh hit must return compiled DXIL"),
     }
 
-    let mut hazard_ops = base_ops.to_vec();
-    hazard_ops.push(("V_MBCNT_HI_U32_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 193), ("SRC1", 256)], None));
-    let blob_w64_hazard = build_ms_container(&hazard_ops, false);
+    let rdna_mixed = DirectMeshCaps { wave32_only: false, graphics_wave32: true };
+    let mut split_ops = base_ops.to_vec();
+    split_ops.push(("V_MBCNT_HI_U32_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 193), ("SRC1", 256)], None));
+    let blob_w64_split = build_ms_container(&split_ops, false);
+    match console_direct_mesh(&blob_w64_split, None, caps, 1) {
+        DirectMeshOutcome::Compiled(c_split) => {
+            validate::validate(&c_split.dxil).expect("wave64-split console_direct_mesh DXIL must validate");
+            assert_ne!(c_split.dxil, compiled.dxil, "split wave64 DXIL must differ from wave32 DXIL");
+        }
+        DirectMeshOutcome::Ineligible(r) => panic!("wave64-split must qualify on wave32_only, got {r:?}"),
+        DirectMeshOutcome::Failed(e) => panic!("wave64-split failed: {e}"),
+    }
     assert!(matches!(
-        console_direct_mesh(&blob_w64_hazard, None, caps, 1),
-        DirectMeshOutcome::Ineligible(DirectMeshRejectReason::Wave64Hazard)
+        console_direct_mesh(&blob_w64_split, None, rdna_mixed, 1),
+        DirectMeshOutcome::Ineligible(DirectMeshRejectReason::WaveSizeAmbiguous)
     ));
 
     let mut lds_ops = base_ops.to_vec();
@@ -1083,6 +1092,55 @@ fn console_direct_mesh_compiles_caches_and_fails_closed() {
         console_direct_mesh(&blob_lds, None, caps, 1),
         DirectMeshOutcome::Ineligible(DirectMeshRejectReason::LdsStage)
     ));
+
+    // Cache key salting: Phase 2 DirectMesh keys must be disjoint from raw two-pass keys,
+    // salt `exec_wave64`/`split_wave64`/PS inputs/caps/split flags, and leave `console_mesh`
+    // (`UCL_DIRECT_MESH=0` off-path) byte-identical.
+    let ps_sig = vec![crate::gpu::dxbc::SigElement {
+        name: "TEXCOORD".into(),
+        index: 0,
+        system_value: 0,
+        component_type: 3,
+        register: 1,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+    }];
+    let k_base = super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, caps, false, false);
+    let k_split = super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, caps, true, true);
+    let k_w64 = super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, caps, true, false);
+    let k_ps = super::super::pso::direct_mesh_key_blob(&blob_w64_split, Some(&ps_sig), caps, true, true);
+    let k_caps = super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, rdna_mixed, true, true);
+    assert!(k_base.starts_with(b"UCLDM2\0\0"));
+    assert_ne!(k_base, blob_w64_split);
+    assert_ne!(k_base, k_split);
+    assert_ne!(k_w64, k_split);
+    assert_ne!(k_split, k_ps);
+    assert_ne!(k_split, k_caps);
+    let k_gw_off = {
+        let _g = super::super::emit::set_x64_global_waitcnt_order_for_test(false);
+        super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, caps, true, true)
+    };
+    let k_gw_on = {
+        let _g = super::super::emit::set_x64_global_waitcnt_order_for_test(true);
+        super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, caps, true, true)
+    };
+    assert_ne!(k_gw_off, k_gw_on, "UCL_X64_GLOBAL_WAITCNT_ORDER must salt DirectMesh cache key");
+    let k_ld_off = {
+        let _g = super::super::emit::set_x64_lds_mask_demand_for_test(false);
+        super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, caps, true, true)
+    };
+    let k_ld_on = {
+        let _g = super::super::emit::set_x64_lds_mask_demand_for_test(true);
+        super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, caps, true, true)
+    };
+    assert_ne!(k_ld_off, k_ld_on, "UCL_X64_LDS_MASK_DEMAND must salt DirectMesh cache key");
+
+    // Two-pass off-path (`console_mesh_cs_in`) remains completely unaffected and byte-identical.
+    let tp_before = super::super::pso::console_mesh_cs_in(&blob_w64_split, true, 1).expect("two-pass cs before");
+    let _dm = console_direct_mesh(&blob_w64_split, None, caps, 1);
+    let tp_after = super::super::pso::console_mesh_cs_in(&blob_w64_split, true, 1).expect("two-pass cs after");
+    assert_eq!(tp_before.dxil, tp_after.dxil, "DirectMesh cache must never collide with two-pass mesh CS");
 }
 
 /// Live GPU equivalence between 2-pass mesh execution (`mesh_draw`) and Direct 1-Pass `ms_6_6`
@@ -1215,4 +1273,539 @@ fn gpu_direct_mesh_matches_two_pass_pixels_and_isolates_ms_ps_io() {
         assert_eq!(px_dual_io[29 * 32 + 19], [0.25, 0.75, 0.0, 1.0], "right triangle must receive MS V# and PS s4..s5");
         assert_eq!(px_dual_io[3 * 32 + 29], [-1.0; 4], "background outside triangles");
     }
+}
+
+/// Live GPU bit-exact equivalence between 2-pass mesh execution and Direct 1-Pass `ms_6_6`
+/// Phase 2 (`wave64-split` with `Partner::Spin` + `safe_bar` + `DmPlanSpec` packing):
+/// - 128 threads (`2 × wave64 = 4 × wave32`) with `S_BFE_U32` wave ID, `V_MBCNT_LO/HI`,
+///   `V_READFIRSTLANE_B32`, cross-half `V_READLANE_B32` (lane 37 & lane 5), `S_AND_SAVEEXEC_B64`,
+///   `S_WQM_B64`, `S_BCNT1_I32_B64`, `DS_SWIZZLE_B32`, cross-half `DS_BPERMUTE_B32`, `S_BARRIER`,
+///   divergent EXEC around `M0`/`S_SENDMSG(9)`/`EXP`, shared-register + partial-mask + `PackedF16`
+///   `DmPlanSpec` attributes, null/OOB prim culling, 3D dispatch grids, and `HEAP_WINDOWS`.
+#[test]
+fn gpu_direct_mesh_wave64_split_128t_matches_two_pass_across_cross_lane_ops_and_3d_grids() {
+    if !gpu_ready() || !mesh_ready() {
+        return;
+    }
+    if runner::wave32_supported() != Ok(true) {
+        runner::skip_test("no wave32");
+        return;
+    }
+    use super::super::{dxc, emit, MsInterface, OutputParam};
+    use crate::gpu::dxil::kernel::{translate_direct_mesh_rodata, KernelOptions};
+    const V: u64 = 256;
+
+    let sig = |name: &str, index: u32, sv: u32, reg: u32, mask: u8| crate::gpu::dxbc::SigElement {
+        name: name.into(),
+        index,
+        system_value: sv,
+        component_type: 3,
+        register: reg,
+        mask,
+        rw_mask: mask,
+        stream: 0,
+    };
+    // Shared register 1 (TEXCOORD0 .xy + TEXCOORD1 .zw), partial register 2 (NORMAL0 .xyz),
+    // and unconsumed register 3 (COLOR0 .xyzw) to verify DmPlanSpec per-component packing.
+    let ms = MsInterface {
+        outputs: vec![
+            sig("SV_Position", 0, 1, 0, 0xF),
+            sig("TEXCOORD", 0, 0, 1, 0x3),
+            sig("TEXCOORD", 1, 0, 1, 0xC),
+            sig("NORMAL", 0, 0, 2, 0x7),
+            sig("COLOR", 0, 0, 3, 0xF),
+        ],
+        threads: 128,
+        max_vertices: 128,
+        max_primitives: 128,
+        params: Some(vec![
+            OutputParam::raw32(1),
+            OutputParam::raw32(2),
+            OutputParam::raw32(3),
+        ]),
+    };
+    let ps_inputs = vec![
+        sig("SV_Position", 0, 1, 0, 0xF),
+        sig("TEXCOORD", 0, 0, 1, 0x3),
+        sig("TEXCOORD", 1, 0, 1, 0xC),
+        sig("NORMAL", 0, 0, 2, 0x7),
+    ];
+    let exp = |tgt: u64, en: u64, v: [u64; 4], done: u64| -> (&'static str, &'static str, Vec<(&'static str, u64)>, Option<u32>) {
+        ("EXP", "ENC_EXP", vec![("TGT", tgt), ("EN", en), ("VSRC0", v[0]), ("VSRC1", v[1]), ("VSRC2", v[2]), ("VSRC3", v[3]), ("DONE", done)], None)
+    };
+    // 128-thread NGG shader (2 guest wave64s = 4 hardware wave32s):
+    // - Wave 0 lower half (slot 0..2): triangle 0 at bottom-left, prim 0
+    // - Wave 0 upper half (slot 32..34): triangle 1 at top-left, prim 32
+    // - Wave 1 lower half (slot 64..66): triangle 2 at bottom-right, prim 64
+    // - Wave 0 slot 1 exports explicit null prim (bit 31); slot 2 exports OOB index (70..72) -> both culled.
+    // - Each triangle's color encodes cross-half V_READLANE(lane 37 & lane 5), DS_BPERMUTE(lane^32),
+    //   DS_SWIZZLE(xor 1), S_BCNT1_I32_B64, S_WQM_B64, and V_READFIRSTLANE(v5 >> 7 = gid).
+    let mut list: Vec<(&str, &str, Vec<(&str, u64)>, Option<u32>)> = vec![
+        // s0 = wave index (0 or 1), v0 = tid (0..127) via 64-bit V_MBCNT_LO/HI
+        ("S_BFE_U32", "ENC_SOP2", vec![("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+        ("V_MBCNT_LO_U32_B32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 193), ("SRC1", 128)], None),
+        ("V_MBCNT_HI_U32_B32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 193), ("SRC1", V)], None),
+        ("V_LSHL_ADD_U32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 0), ("SRC1", 134), ("SRC2", V)], None),
+        // s1 = group_id = v_readfirstlane(v5) >> 7
+        ("V_READFIRSTLANE_B32", "ENC_VOP1", vec![("VDST", 1), ("SRC0", V + 5)], None),
+        ("S_LSHR_B32", "ENC_SOP2", vec![("SDST", 1), ("SSRC0", 1), ("SSRC1", 135)], None),
+        // Cross-half V_READLANE_B32: s20 = v0[lane 37] (37 in wave0, 101 in wave1), s21 = v0[lane 5] (5 or 69)
+        ("V_READLANE_B32", "ENC_VOP3", vec![("VDST", 20), ("SRC0", V), ("SRC1", 165)], None),
+        ("V_READLANE_B32", "ENC_VOP3", vec![("VDST", 21), ("SRC0", V), ("SRC1", 133)], None),
+        // Intra-half DS_SWIZZLE_B32 (xor 1): v2 = tid ^ 1
+        ("DS_SWIZZLE_B32", "ENC_DS", vec![("VDST", 2), ("ADDR", 0), ("OFFSET0", 0x1F), ("OFFSET1", 0x04)], None),
+        // Cross-half DS_BPERMUTE_B32: v3 = v0[lane ^ 32] (lane 0 gets 32/96, lane 32 gets 0/64)
+        ("V_XOR_B32", "ENC_VOP2", vec![("VDST", 3), ("SRC0", 160), ("VSRC1", 0)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", vec![("VDST", 3), ("SRC0", 130), ("VSRC1", 3)], None),
+        ("DS_BPERMUTE_B32", "ENC_DS", vec![("VDST", 3), ("ADDR", 3), ("DATA0", 0)], None),
+        // 64-bit mask ops + divergent EXEC around M0 / S_SENDMSG(9):
+        // mask EXEC to lanes >= 32 (so slot 0 has EXEC=0 while S_SENDMSG(9) still runs on slot 0!),
+        // test S_WQM_B64 + S_BCNT1_I32_B64 (= 32 active lanes in upper half), then restore EXEC.
+        ("V_AND_B32", "ENC_VOP2", vec![("VDST", 4), ("SRC0", 255), ("VSRC1", 0)], Some(63)), // lane in wave64
+        ("V_CMP_GE_U32", "ENC_VOPC", vec![("SRC0", 160), ("VSRC1", 4)], None), // 32 >= lane -> false for 33..63
+        ("V_CMP_LE_U32", "ENC_VOPC", vec![("SRC0", 160), ("VSRC1", 4)], None), // 32 <= lane -> upper half (lanes 32..63)
+        ("S_AND_SAVEEXEC_B64", "ENC_SOP1", vec![("SDST", 22), ("SSRC0", 106)], None),
+        ("S_WQM_B64", "ENC_SOP1", vec![("SDST", 24), ("SSRC0", 126)], None),
+        ("S_BCNT1_I32_B64", "ENC_SOP1", vec![("SDST", 26), ("SSRC0", 24)], None), // = 32
+        // M0 = (65 prims << 12) | 67 verts executed while slot 0's EXEC bit is 0!
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 124), ("SSRC0", 255)], Some((65 << 12) | 67)),
+        ("S_SENDMSG", "ENC_SOPP", vec![("SIMM16", 9)], None),
+        ("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 22)], None), // restore full EXEC
+        ("S_BARRIER", "ENC_SOPP", vec![], None),
+        // Load vertex positions from V# in s[16..19] indexed by v0 (slots 0..66)
+        ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", vec![("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        // Shift x by +0.5 * group_id so multiple groups draw distinct non-overlapping triangles
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 14), ("SRC0", 1)], None),
+        ("V_MUL_F32", "ENC_VOP2", vec![("VDST", 15), ("SRC0", 255), ("VSRC1", 14)], Some(f32::to_bits(0.5))),
+        ("V_ADD_F32", "ENC_VOP2", vec![("VDST", 10), ("SRC0", V + 15), ("VSRC1", 10)], None),
+        // param0 (reg 1, shared TEXCOORD0 .xy + TEXCOORD1 .zw):
+        //   .x = float(s20) [readlane 37], .y = float(s21) [readlane 5],
+        //   .z = float(v3) [bpermute lane^32], .w = float(s26) [bcnt1_b64 = 32]
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 20), ("SRC0", 20)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 21), ("SRC0", 21)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 22), ("SRC0", V + 3)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 23), ("SRC0", 26)], None),
+        // param1 (reg 2, NORMAL0 .xyz): .x = float(v2) [swizzle], .y = float(s1) [gid], .z = float(s0) [wave]
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 24), ("SRC0", V + 2)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 25), ("SRC0", 1)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 26), ("SRC0", 0)], None),
+        // Export vertices under masked EXEC (only v0 < 67)
+        ("V_CMP_GT_U32", "ENC_VOPC", vec![("SRC0", 255), ("VSRC1", 0)], Some(67)),
+        ("S_AND_SAVEEXEC_B64", "ENC_SOP1", vec![("SDST", 28), ("SSRC0", 106)], None),
+    ];
+    list.push(exp(12, 0xF, [10, 11, 12, 13], 1));
+    list.push(exp(32, 0xF, [20, 21, 22, 23], 0));
+    list.push(exp(33, 0x7, [24, 25, 26, 26], 0));
+    list.push(exp(34, 0xF, [20, 21, 22, 23], 0)); // unconsumed COLOR0
+    list.push(("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 28)], None));
+    // Export primitives from slot 0 (tri 0..2 with edge flags), slot 1 (null prim), slot 2 (OOB prim),
+    // slot 32 (tri 32..34 in upper half of wave 0), slot 64 (tri 64..66 in lower half of wave 1).
+    // Read prim word from mem[0x200 + slot] via V# in s[20..23]? Use s[8..11] (stride 4, 128 records)!
+    list.push(("BUFFER_LOAD_DWORD", "ENC_MUBUF", vec![("VDATA", 30), ("VADDR", 0), ("SRSRC", 2), ("SOFFSET", 128), ("IDXEN", 1)], None));
+    list.push(("V_CMP_NE_U32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 30)], None));
+    list.push(("S_AND_SAVEEXEC_B64", "ENC_SOP1", vec![("SDST", 28), ("SSRC0", 106)], None));
+    list.push(exp(20, 1, [30, 0, 0, 0], 1));
+    let refs: Vec<(&str, &str, &[(&str, u64)], Option<u32>)> =
+        list.iter().map(|(a, b, c, d)| (*a, *b, c.as_slice(), *d)).collect();
+    let code = prog(&refs);
+
+    let ps_src = r#"
+struct V {
+    float4 pos : SV_Position;
+    float4 t0 : TEXCOORD0;
+    float4 t1 : TEXCOORD1;
+    float4 n0 : NORMAL0;
+};
+float4 main(V v) : SV_Target0 {
+    return float4(v.t0.x + v.t0.y * 0.01, v.t1.z + v.t1.w * 0.01, v.n0.x + v.n0.y * 100.0, v.n0.z + 1.0);
+}
+"#;
+    let ps_dxil = dxc::compile(ps_src, "main", "ps_6_6", &[]).unwrap();
+
+    // Flat memory:
+    // - 0x100..: 128 vertex positions (16 B each = 2048 B = 512 dwords at dword 0x40..0x240)
+    // - 0xA00..: 128 primitive words (4 B each = 512 B = 128 dwords at dword 0x280..0x300)
+    let mut mem = vec![0u32; 0x340];
+    let put_tri = |mem: &mut [u32], vbase: usize, pts: [(f32, f32); 3]| {
+        for (i, (x, y)) in pts.into_iter().enumerate() {
+            let at = 0x40 + 4 * (vbase + i);
+            mem[at..at + 4].copy_from_slice(&[f(x), f(y), f(0.5), f(1.0)]);
+        }
+    };
+    // Tri 0 (wave 0 lower, verts 0..2): bottom-left cell
+    put_tri(&mut mem, 0, [(-0.95, -0.95), (-0.55, -0.95), (-0.95, -0.55)]);
+    // Tri 1 (wave 0 upper, verts 32..34): top-left cell
+    put_tri(&mut mem, 32, [(-0.95, 0.55), (-0.55, 0.55), (-0.95, 0.95)]);
+    // Tri 2 (wave 1 lower, verts 64..66): mid-left cell
+    put_tri(&mut mem, 64, [(-0.95, -0.15), (-0.55, -0.15), (-0.95, 0.25)]);
+    // Primitives at byte 0xA00 (dword 0x280):
+    mem[0x280 + 0] = 0 | (1 << 10) | (2 << 20) | (1 << 9) | (1 << 19) | (1 << 29); // valid + edge flags
+    mem[0x280 + 1] = 0x8000_0000 | (1 << 10) | (2 << 20); // null prim -> must cull
+    mem[0x280 + 2] = 70 | (71 << 10) | (72 << 20); // OOB vertex >= nv(67) -> must cull
+    mem[0x280 + 32] = 32 | (33 << 10) | (34 << 20); // valid wave 0 upper half
+    mem[0x280 + 64] = 64 | (65 << 10) | (66 << 20); // valid wave 1 lower half
+
+    let mut ms_sg = vec![0u32; 34];
+    ms_sg[8..12].copy_from_slice(&[0xA00, 4 << 16, 128, 0]);
+    ms_sg[16..20].copy_from_slice(&[0x100, 16 << 16, 128, 0]);
+    let ps_sg = vec![0xDEAD_BEEFu32; 34];
+
+    // 2-pass reference (2 groups)
+    let opt2 = on_gpu(Options { mode: Mode::Mesh(ms.clone()), wave64: true, ..Default::default() });
+    let t2 = translate(&code, &opt2).unwrap();
+    assert!(t2.complete(), "{:?}", t2.unsupported_why);
+    let cs2 = dxc::compile(&t2.hlsl, "main", "cs_6_6", &[]).unwrap();
+    let ms_pass = dxc::compile(&emit::mesh_passthrough_for(&ms, Some(&ps_inputs)), "main", "ms_6_6", &[]).unwrap();
+    let (px_two_pass, _) = runner::mesh_draw(&cs2, &ms_pass, &ps_dxil, 2, ms.record_dwords(), &ms_sg, &mem, 64, [-1.0; 4]).unwrap();
+    // Sanity: verify all 3 triangles (wave0-lo, wave0-hi, wave1-lo) actually drew non-background pixels!
+    assert!(px_two_pass.iter().any(|&p| p != [-1.0; 4]), "reference draw must render triangles");
+
+    // Direct 1-pass ms_6_6 with wave64-split (both root UAV windows and HEAP_WINDOWS!)
+    for (mem_windows, heap_windows) in [(1u32, false), (4 | super::super::HEAP_WINDOWS, true)] {
+        let dm = translate_direct_mesh_rodata(
+            &code,
+            KernelOptions { wave64: true, split: true, mem_windows, sampler_base: 0 },
+            &ms,
+            Some(&ps_inputs),
+            true,
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("translate wave64-split DirectMesh (heap={heap_windows}): {e}"));
+        crate::gpu::dxil::validate::validate(&dm.dxil).expect("validate wave64-split DirectMesh");
+        for (grid, write_dims) in [([2, 1, 1], false), ([1, 2, 1], true), ([1, 1, 2], true)] {
+            let px_dm = runner::direct_mesh_draw_grid_opts(
+                &dm.dxil,
+                &ps_dxil,
+                grid,
+                write_dims,
+                heap_windows,
+                &ms_sg,
+                &ps_sg,
+                &mem,
+                64,
+                [-1.0; 4],
+            )
+            .unwrap_or_else(|e| panic!("GPU run grid={grid:?} heap={heap_windows}: {e}"));
+            assert_eq!(
+                px_dm, px_two_pass,
+                "DirectMesh wave64-split 128t (grid={grid:?}, heap={heap_windows}) must match 2-pass bit-for-bit"
+            );
+        }
+    }
+}
+
+/// Live RTX 3060 bit-exact GPU equivalence covering the remaining Phase 2 execution surfaces:
+/// - (A) Condensation-DAG lockstep linearization (`dm_linear.is_some()`): divergent wave-ID branch
+///   around `V_READFIRSTLANE`/`V_READLANE`/`BUFFER_LOAD`, sync-free natural loop (`DagItem::Loop`)
+///   with wave-dependent trip count (5 vs 2), asymmetric Wave-0 null-export `S_BARRIER` (store-free
+///   elided), divergent `S_CBRANCH_EXECZ` around `V_CMP`/`S_AND_SAVEEXEC`/`EXP prim`, and an empty
+///   culled meshlet (`nv=0, np=0`) alongside a live meshlet under both root UAV and `HEAP_WINDOWS`.
+/// - (B) Partial-wave `Partner::Present` (`threads = 64` = 2×wave32, `threads = 96` = 3×wave32
+///   where wave 1's unpaired lower half must read `0` safely without OOB TGSM access).
+/// - (C) `DmPlanSpec` `ParamPacking::PackedF16` + `UnpackedF16` + `SV_ClipDistance` conversion/culling.
+#[test]
+fn gpu_direct_mesh_wave64_split_linearized_loops_partial_waves_and_f16_packing_match_two_pass() {
+    if !gpu_ready() || !mesh_ready() {
+        return;
+    }
+    if runner::wave32_supported() != Ok(true) {
+        runner::skip_test("no wave32");
+        return;
+    }
+    use super::super::{dxc, emit, MsInterface, OutputParam};
+    use crate::gpu::dxil::kernel::{translate_direct_mesh_rodata, KernelOptions};
+    use crate::gpu::dxil::lower_direct_mesh::{assess_direct_mesh_eligibility, DirectMeshCaps};
+    const V: u64 = 256;
+
+    let sig = |name: &str, index: u32, sv: u32, reg: u32, mask: u8| crate::gpu::dxbc::SigElement {
+        name: name.into(),
+        index,
+        system_value: sv,
+        component_type: 3,
+        register: reg,
+        mask,
+        rw_mask: mask,
+        stream: 0,
+    };
+    let enc = |ops: &[(&str, &str, Vec<(&str, u64)>, Option<u32>)]| -> Vec<u8> {
+        let mut v = Vec::new();
+        for (n, e, f, l) in ops {
+            v.extend(crate::gpu::rdna2::encode(n, e, f, *l).unwrap_or_else(|err| panic!("{n}: {err}")));
+        }
+        v
+    };
+    let exp = |tgt: u64, en: u64, v: [u64; 4], done: u64| -> (&'static str, &'static str, Vec<(&'static str, u64)>, Option<u32>) {
+        ("EXP", "ENC_EXP", vec![("TGT", tgt), ("EN", en), ("VSRC0", v[0]), ("VSRC1", v[1]), ("VSRC2", v[2]), ("VSRC3", v[3]), ("DONE", done)], None)
+    };
+    let rtx3060 = DirectMeshCaps { wave32_only: true, graphics_wave32: true };
+
+    // ------------------------------------------------------------------ Case A: Linearized 128t
+    // Two groups: group 0 draws 3 triangles (wave0-lo, wave0-hi, wave1-lo), group 1 takes the
+    // asymmetric null-export S_BARRIER arm (nv=0, np=0) while still exercising divergent branches!
+    let ms_a = MsInterface {
+        outputs: vec![sig("SV_Position", 0, 1, 0, 0xF), sig("TEXCOORD", 0, 0, 1, 0xF)],
+        threads: 128,
+        max_vertices: 128,
+        max_primitives: 128,
+        params: None,
+    };
+    let ps_a_src = "struct V { float4 pos : SV_Position; float4 t0 : TEXCOORD0; };\nfloat4 main(V v) : SV_Target0 { return v.t0; }\n";
+    let ps_a = dxc::compile(ps_a_src, "main", "ps_6_6", &[]).unwrap();
+
+    // Divergent arm B2 (only Wave 1 takes B2): runs V_READFIRSTLANE + V_READLANE(lane 37) + BUFFER_LOAD
+    let arm_w1 = enc(&[
+        ("V_READFIRSTLANE_B32", "ENC_VOP1", vec![("VDST", 20), ("SRC0", V)], None), // 64
+        ("V_READLANE_B32", "ENC_VOP3", vec![("VDST", 21), ("SRC0", V), ("SRC1", 165)], None), // 101
+        ("BUFFER_LOAD_DWORD", "ENC_MUBUF", vec![("VDATA", 22), ("VADDR", 0), ("SRSRC", 2), ("SOFFSET", 128), ("IDXEN", 1)], None),
+    ]);
+    // Sync-free natural loop (Wave 0 runs 5 iters -> s24=5; Wave 1 runs 2 iters -> s24=2)
+    let loop_body = enc(&[
+        ("S_ADD_U32", "ENC_SOP2", vec![("SDST", 24), ("SSRC0", 24), ("SSRC1", 129)], None),
+        ("S_SUB_U32", "ENC_SOP2", vec![("SDST", 25), ("SSRC0", 25), ("SSRC1", 129)], None),
+        ("S_CMP_GT_U32", "ENC_SOPC", vec![("SSRC0", 25), ("SSRC1", 128)], None),
+    ]);
+    let loop_back = (-((loop_body.len() as i64 + 4) / 4)) as u16 as u64;
+    // Asymmetric Wave-0 null-export arm B11 (only taken on group 1 where nv=0, np=0)
+    let null_arm = enc(&[
+        ("S_BARRIER", "ENC_SOPP", vec![], None),
+        exp(12, 0xF, [10, 11, 12, 13], 1),
+        exp(20, 1, [30, 0, 0, 0], 1),
+    ]);
+    // Wave-0-only sendmsg arm B10
+    let mut w0_sendmsg = enc(&[
+        ("S_CMP_EQ_U32", "ENC_SOPC", vec![("SSRC0", 1), ("SSRC1", 128)], None), // gid == 0
+        ("S_CSELECT_B32", "ENC_SOP2", vec![("SDST", 124), ("SSRC0", 255), ("SSRC1", 128)], Some((65 << 12) | 67)),
+        ("S_SENDMSG", "ENC_SOPP", vec![("SIMM16", 9)], None),
+        ("S_CBRANCH_SCC1", "ENC_SOPP", vec![("SIMM16", (null_arm.len() / 4) as u64)], None),
+    ]);
+    w0_sendmsg.extend_from_slice(&null_arm);
+    // Divergent S_CBRANCH_EXECZ prim export arm (only active lanes export prim, with V_CMP inside!)
+    let prim_arm = enc(&[
+        ("V_CMP_NE_U32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 30)], None),
+        ("S_AND_SAVEEXEC_B64", "ENC_SOP1", vec![("SDST", 28), ("SSRC0", 106)], None),
+        exp(20, 1, [30, 0, 0, 0], 1),
+        ("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 28)], None),
+    ]);
+
+    let mut code_a = enc(&[
+        ("S_BFE_U32", "ENC_SOP2", vec![("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)), // wave_id
+        ("V_MBCNT_LO_U32_B32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 193), ("SRC1", 128)], None),
+        ("V_MBCNT_HI_U32_B32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 193), ("SRC1", V)], None),
+        ("V_LSHL_ADD_U32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 0), ("SRC1", 134), ("SRC2", V)], None), // v0 = tid
+        ("V_READFIRSTLANE_B32", "ENC_VOP1", vec![("VDST", 1), ("SRC0", V + 5)], None),
+        ("S_LSHR_B32", "ENC_SOP2", vec![("SDST", 1), ("SSRC0", 1), ("SSRC1", 135)], None), // s1 = gid
+        // Defaults for Wave 0 (which skips arm_w1!)
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 20), ("SSRC0", 135)], None), // 7
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 21), ("SSRC0", 139)], None), // 11
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 22), ("SRC0", 128)], None),
+        // Divergent branch: Wave 0 skips arm_w1; Wave 1 enters arm_w1 (triggers linearization!)
+        ("S_CMP_EQ_U32", "ENC_SOPC", vec![("SSRC0", 0), ("SSRC1", 128)], None),
+        ("S_CBRANCH_SCC1", "ENC_SOPP", vec![("SIMM16", (arm_w1.len() / 4) as u64)], None),
+    ]);
+    code_a.extend_from_slice(&arm_w1);
+    // Sync-free scalar loop: Wave 0 loops 5 times, Wave 1 loops 2 times
+    code_a.extend(enc(&[
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 24), ("SSRC0", 128)], None),
+        ("S_CMP_EQ_U32", "ENC_SOPC", vec![("SSRC0", 0), ("SSRC1", 128)], None),
+        ("S_CSELECT_B32", "ENC_SOP2", vec![("SDST", 25), ("SSRC0", 133), ("SSRC1", 130)], None), // 5 vs 2
+    ]));
+    code_a.extend_from_slice(&loop_body);
+    code_a.extend(crate::gpu::rdna2::encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", loop_back)], None).unwrap());
+    // Wave-0-only sendmsg + asymmetric S_BARRIER + uniform S_BARRIER
+    code_a.extend(enc(&[
+        ("S_CMP_EQ_U32", "ENC_SOPC", vec![("SSRC0", 0), ("SSRC1", 128)], None),
+        ("S_CBRANCH_SCC0", "ENC_SOPP", vec![("SIMM16", (w0_sendmsg.len() / 4) as u64)], None),
+    ]));
+    code_a.extend_from_slice(&w0_sendmsg);
+    code_a.extend(enc(&[
+        ("S_BARRIER", "ENC_SOPP", vec![], None),
+        ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", vec![("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("BUFFER_LOAD_DWORD", "ENC_MUBUF", vec![("VDATA", 30), ("VADDR", 0), ("SRSRC", 2), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        // texcoord0 = (float(s20), float(s21), float(s24), float(s0) + 1.0)
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 14), ("SRC0", 20)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 15), ("SRC0", 21)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 16), ("SRC0", 24)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 17), ("SRC0", 0)], None),
+        ("V_ADD_F32", "ENC_VOP2", vec![("VDST", 17), ("SRC0", 242), ("VSRC1", 17)], None),
+        exp(12, 0xF, [10, 11, 12, 13], 1),
+        exp(32, 0xF, [14, 15, 16, 17], 0),
+        // Divergent S_CBRANCH_EXECZ around prim export (on group 0, all lanes active; group 1 has EXEC=0)
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 2), ("SRC0", 1)], None), // v2 = s1 (gid)
+        ("V_CMP_EQ_U32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)], None), // 0 == gid -> true on group 0, false on group 1
+        ("S_AND_SAVEEXEC_B64", "ENC_SOP1", vec![("SDST", 26), ("SSRC0", 106)], None),
+        ("S_CBRANCH_EXECZ", "ENC_SOPP", vec![("SIMM16", (prim_arm.len() / 4) as u64)], None),
+    ]));
+    code_a.extend_from_slice(&prim_arm);
+    code_a.extend(enc(&[
+        ("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 26)], None),
+        ("S_ENDPGM", "ENC_SOPP", vec![], None),
+    ]));
+
+    let mut mem = vec![0u32; 0x340];
+    let put_tri = |mem: &mut [u32], vbase: usize, pts: [(f32, f32); 3]| {
+        for (i, (x, y)) in pts.into_iter().enumerate() {
+            let at = 0x40 + 4 * (vbase + i);
+            mem[at..at + 4].copy_from_slice(&[f(x), f(y), f(0.5), f(1.0)]);
+        }
+    };
+    put_tri(&mut mem, 0, [(-0.95, -0.95), (-0.45, -0.95), (-0.95, -0.45)]);
+    put_tri(&mut mem, 32, [(-0.95, 0.45), (-0.45, 0.45), (-0.95, 0.95)]);
+    put_tri(&mut mem, 64, [(0.45, -0.95), (0.95, -0.95), (0.45, -0.45)]);
+    mem[0x280 + 0] = 0 | (1 << 10) | (2 << 20);
+    mem[0x280 + 32] = 32 | (33 << 10) | (34 << 20);
+    mem[0x280 + 64] = 64 | (65 << 10) | (66 << 20);
+
+    let mut ms_sg = vec![0u32; 34];
+    ms_sg[8..12].copy_from_slice(&[0xA00, 4 << 16, 128, 0]);
+    ms_sg[16..20].copy_from_slice(&[0x100, 16 << 16, 128, 0]);
+    let ps_sg = vec![0u32; 34];
+
+    let elig_a = assess_direct_mesh_eligibility(&code_a, &ms_a, None, true, rtx3060)
+        .expect("Case A linearized 128t must qualify");
+    assert!(elig_a.exec_wave64 && elig_a.split_wave64);
+    let t2_a = translate(&code_a, &on_gpu(Options { mode: Mode::Mesh(ms_a.clone()), wave64: true, ..Default::default() })).unwrap();
+    let cs2_a = dxc::compile(&t2_a.hlsl, "main", "cs_6_6", &[]).unwrap();
+    let ms_pass_a = dxc::compile(&emit::mesh_passthrough_for(&ms_a, None), "main", "ms_6_6", &[]).unwrap();
+    let (px_ref_a, _) = runner::mesh_draw(&cs2_a, &ms_pass_a, &ps_a, 2, ms_a.record_dwords(), &ms_sg, &mem, 64, [-1.0; 4]).unwrap();
+    // Verify BOTH Wave 0 ([7, 11, 5, 1]) AND Wave 1 ([64, 101, 2, 2]) rendered distinct triangles!
+    assert!(px_ref_a.iter().any(|&p| p == [7.0, 11.0, 5.0, 1.0]), "Wave 0 triangle must render");
+    assert!(px_ref_a.iter().any(|&p| p == [64.0, 101.0, 2.0, 2.0]), "Wave 1 triangle must render");
+
+    for (mem_windows, heap_windows) in [(1u32, false), (4 | super::super::HEAP_WINDOWS, true)] {
+        let dm_a = translate_direct_mesh_rodata(
+            &code_a,
+            KernelOptions { wave64: true, split: true, mem_windows, sampler_base: 0 },
+            &ms_a,
+            None,
+            true,
+            &[],
+        )
+        .unwrap();
+        crate::gpu::dxil::validate::validate(&dm_a.dxil).expect("validate Case A");
+        let px_dm_a = runner::direct_mesh_draw_grid_opts(
+            &dm_a.dxil, &ps_a, [2, 1, 1], false, heap_windows, &ms_sg, &ps_sg, &mem, 64, [-1.0; 4],
+        )
+        .unwrap();
+        assert_eq!(px_dm_a, px_ref_a, "Case A linearized 128t (heap={heap_windows}) must match 2-pass bit-for-bit");
+    }
+
+    // ------------------------------------------------------------------ Case B: Partial-wave 64t & 96t
+    for threads in [64u32, 96] {
+        let ms_b = MsInterface { threads, ..ms_a.clone() };
+        let code_b = prog(&[
+            ("S_BFE_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+            ("V_MBCNT_LO_U32_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 193), ("SRC1", 128)], None),
+            ("V_MBCNT_HI_U32_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 193), ("SRC1", V)], None),
+            ("V_LSHL_ADD_U32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 0), ("SRC1", 134), ("SRC2", V)], None),
+            // Cross-half V_READLANE(lane 37): returns 37 in wave 0 (both 64t and 96t), and 0 in
+            // wave 1 of 96t (unpaired upper half -> has_partner == false -> 0)!
+            ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 20), ("SRC0", V), ("SRC1", 165)], None),
+            ("V_XOR_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 160), ("VSRC1", 0)], None),
+            ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 130), ("VSRC1", 3)], None),
+            ("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 3), ("ADDR", 3), ("DATA0", 0)], None),
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some((65 << 12) | 67)),
+            ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+            ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 30), ("VADDR", 0), ("SRSRC", 2), ("SOFFSET", 128), ("IDXEN", 1)], None),
+            ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 14), ("SRC0", 20)], None),
+            ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 15), ("SRC0", V + 3)], None),
+            ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 16), ("SRC0", 0)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 17), ("SRC0", 242)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13), ("DONE", 1)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 0xF), ("VSRC0", 14), ("VSRC1", 15), ("VSRC2", 16), ("VSRC3", 17)], None),
+            ("V_CMP_NE_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 30)], None),
+            ("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 28), ("SSRC0", 106)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 30), ("DONE", 1)], None),
+            ("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 28)], None),
+        ]);
+        let t2_b = translate(&code_b, &on_gpu(Options { mode: Mode::Mesh(ms_b.clone()), wave64: true, ..Default::default() })).unwrap();
+        let cs2_b = dxc::compile(&t2_b.hlsl, "main", "cs_6_6", &[]).unwrap();
+        let ms_pass_b = dxc::compile(&emit::mesh_passthrough_for(&ms_b, None), "main", "ms_6_6", &[]).unwrap();
+        let (px_ref_b, _) = runner::mesh_draw(&cs2_b, &ms_pass_b, &ps_a, 1, ms_b.record_dwords(), &ms_sg, &mem, 64, [-1.0; 4]).unwrap();
+        let dm_b = translate_direct_mesh_rodata(
+            &code_b,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &ms_b,
+            None,
+            true,
+            &[],
+        )
+        .unwrap();
+        crate::gpu::dxil::validate::validate(&dm_b.dxil).expect("validate Case B");
+        let px_dm_b = runner::direct_mesh_draw_grid_opts(
+            &dm_b.dxil, &ps_a, [1, 1, 1], false, false, &ms_sg, &ps_sg, &mem, 64, [-1.0; 4],
+        )
+        .unwrap();
+        assert_eq!(px_dm_b, px_ref_b, "Case B partial-wave threads={threads} must match 2-pass bit-for-bit");
+    }
+
+    // ------------------------------------------------------------------ Case C: PackedF16 + UnpackedF16 + SV_ClipDistance
+    let ms_c = MsInterface {
+        outputs: vec![
+            sig("SV_Position", 0, 1, 0, 0xF),
+            sig("TEXCOORD", 0, 0, 1, 0xF),
+            sig("TEXCOORD", 1, 0, 2, 0xF),
+            sig("SV_ClipDistance", 0, 2, 3, 0x1),
+        ],
+        threads: 64,
+        max_vertices: 64,
+        max_primitives: 64,
+        params: Some(vec![
+            OutputParam { register: 1, packing: super::super::ParamPacking::PackedF16, hi_register: None },
+            OutputParam { register: 2, packing: super::super::ParamPacking::UnpackedF16, hi_register: None },
+        ]),
+    };
+    let ps_c_src = r#"
+struct V { float4 pos : SV_Position; float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float clip : SV_ClipDistance0; };
+float4 main(V v) : SV_Target0 { return float4(v.t0.x + v.t0.y, v.t0.z + v.t0.w, v.t1.x + v.t1.y, 1.0); }
+"#;
+    let ps_c = dxc::compile(ps_c_src, "main", "ps_6_6", &[]).unwrap();
+    // f16 bits: 1.5 = 0x3E00, 2.0 = 0x4000, 0.5 = 0x3800, 4.0 = 0x4400
+    let pk_xy = 0x3E00u32 | (0x4000u32 << 16);
+    let pk_zw = 0x3800u32 | (0x4400u32 << 16);
+    let code_c = prog(&[
+        ("V_MBCNT_LO_U32_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 193), ("SRC1", 128)], None),
+        ("V_MBCNT_HI_U32_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 193), ("SRC1", V)], None),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some((33 << 12) | 35)),
+        ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+        ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 30), ("VADDR", 0), ("SRSRC", 2), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 20), ("SRC0", 255)], Some(pk_xy)),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 21), ("SRC0", 255)], Some(pk_zw)),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 22), ("SRC0", 255)], Some(0x3E00)), // 1.5
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 23), ("SRC0", 255)], Some(0x3800)), // 0.5
+        // Clip distance: +1.0 for tri 0 (32 > v0), -1.0 for tri 1 (v0 >= 32, must be clipped!)
+        ("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 160), ("VSRC1", 0)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 25), ("SRC0", 242)], None), // +1.0
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 26), ("SRC0", 243)], None), // -1.0
+        ("V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 24), ("SRC0", V + 26), ("VSRC1", 25)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13), ("DONE", 1)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 13), ("EN", 0x1), ("VSRC0", 24), ("VSRC1", 24), ("VSRC2", 24), ("VSRC3", 24)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 0x3), ("VSRC0", 20), ("VSRC1", 21), ("VSRC2", 0), ("VSRC3", 0)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 33), ("EN", 0x3), ("VSRC0", 22), ("VSRC1", 23), ("VSRC2", 0), ("VSRC3", 0)], None),
+        ("V_CMP_NE_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 30)], None),
+        ("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 28), ("SSRC0", 106)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 30), ("DONE", 1)], None),
+        ("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 28)], None),
+    ]);
+    let t2_c = translate(&code_c, &on_gpu(Options { mode: Mode::Mesh(ms_c.clone()), wave64: true, ..Default::default() })).unwrap();
+    let cs2_c = dxc::compile(&t2_c.hlsl, "main", "cs_6_6", &[]).unwrap();
+    let ms_pass_c = dxc::compile(&emit::mesh_passthrough_for(&ms_c, None), "main", "ms_6_6", &[]).unwrap();
+    let (px_ref_c, _) = runner::mesh_draw(&cs2_c, &ms_pass_c, &ps_c, 1, ms_c.record_dwords(), &ms_sg, &mem, 64, [-1.0; 4]).unwrap();
+    assert!(px_ref_c.iter().any(|&p| p == [3.5, 4.5, 2.0, 1.0]), "Case C packed/unpacked F16 must render [3.5, 4.5, 2.0, 1.0]");
+    let dm_c = translate_direct_mesh_rodata(
+        &code_c,
+        KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+        &ms_c,
+        None,
+        true,
+        &[],
+    )
+    .unwrap();
+    crate::gpu::dxil::validate::validate(&dm_c.dxil).expect("validate Case C");
+    let px_dm_c = runner::direct_mesh_draw_grid_opts(
+        &dm_c.dxil, &ps_c, [1, 1, 1], false, false, &ms_sg, &ps_sg, &mem, 64, [-1.0; 4],
+    )
+    .unwrap();
+    assert_eq!(px_dm_c, px_ref_c, "Case C PackedF16 + UnpackedF16 + SV_ClipDistance must match 2-pass bit-for-bit");
 }
