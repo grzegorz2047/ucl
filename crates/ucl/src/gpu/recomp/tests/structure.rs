@@ -59,7 +59,7 @@ fn gpu_safe_s_barrier_multi_warp_and_early_endpgm() {
         ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 7), ("DATA", 5), ("SADDR", 0x7D)], None),
     ]);
 
-    let cs = CsInterface { threads: [128, 1, 1], user_sgprs: 2, tgid: [false, false, false], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [128, 1, 1], user_sgprs: 2, tgid: [false, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let base = 0x100usize;
     let mut io = vec![0u32; 128];
     io[0] = base as u32;
@@ -434,7 +434,7 @@ fn jumps_to_outer_loop_heads_are_structured() {
 /// backends follow the same predicate.
 #[test]
 fn compute_globallycoherent_only_when_needed() {
-    let cs = super::super::CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = super::super::CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let enc = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
     let prog = |insts: &[(&str, &str, &[(&str, u64)])]| {
         let mut c = Vec::new();
@@ -528,7 +528,7 @@ fn gpu_compute_coherent_and_cached_loads() {
     if !gpu_ready() {
         return;
     }
-    let cs = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let enc = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
 
     // 1. Plain cached compute: each thread reads a uniform dword via SMEM (s[0:1] = 0x100) and
@@ -638,7 +638,7 @@ fn first_coherent_trigger_reports_first_glc_atomic_or_inv() {
 /// / `BUFFER_GL0_INV`) is present. Also verifies identical real-GPU results on both backends.
 #[test]
 fn gpu_per_access_coherent_keeps_plain_loads_cached_and_matches_whole_program() {
-    let cs = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let enc = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
 
     // Compute shader with plain (non-GLC) weight loads + one GLC store at the end (mirroring
@@ -864,7 +864,7 @@ fn gpu_per_access_coherent_same_address_raw_across_plain_and_glc_views() {
     };
 
     // Case A: 32 lanes (1 wave32) — runs on BOTH Direct DXIL and HLSL.
-    let cs32 = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs32 = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let opt32 = Options { mode: Mode::Compute(cs32.clone()), wave64: false, mem_windows: 2, heap_windows: true, ..Default::default() };
     let ko = crate::gpu::dxil::kernel::KernelOptions {
         wave64: false,
@@ -874,7 +874,7 @@ fn gpu_per_access_coherent_same_address_raw_across_plain_and_glc_views() {
     };
 
     // Case B: 64 lanes (2 hardware wave32s in one group) — tests cross-wave RAW on HLSL.
-    let cs64 = super::super::CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs64 = super::super::CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let opt64 = Options { mode: Mode::Compute(cs64), wave64: false, mem_windows: 2, heap_windows: true, ..Default::default() };
 
     let (direct32_on, hlsl32_on, hlsl64_on) = {
@@ -1009,7 +1009,7 @@ fn gpu_native_16bit_raw_store_handles_even_odd_and_8bit() {
         ("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 6)], None),
     ]);
 
-    let cs = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     let ko = crate::gpu::dxil::kernel::KernelOptions {
         wave64: false,
         split: false,

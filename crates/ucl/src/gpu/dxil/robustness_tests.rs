@@ -69,7 +69,7 @@ fn translate_all() -> Vec<Vec<u8>> {
         input_ena: 0x302,
         attrs: None,
     };
-    let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let o = |wave64, split| KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
     let mut out = Vec::new();
     for (w, s) in [(false, false), (true, true), (true, false)] {
@@ -107,7 +107,7 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
     }
     let code = prog(&[("S_BARRIER", "ENC_SOPP", &[], None)]);
     let o = |wave64, split| KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
-    let cs = |threads| CsInterface { threads, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = |threads| CsInterface { threads, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     // 16 x 16 threads: 8 hardware waves in the split form, 4 native 64-lane ones, 8 of a
     // 32-lane program; and the two 32-lane halves of one console wave.
     // Non-split multi-wave compute always uses `safe_barrier_sync`; split compute skips it
@@ -233,7 +233,7 @@ fn gpu_a_multi_wave_barrier_after_the_f32_mode_is_set_to_zero_still_waits() {
         ("S_ROUND_MODE", "ENC_SOPP", &[("SIMM16", 1)], None),
     ]);
     let threads = 128u32;
-    let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     for (wave64, split) in [(false, false), (true, true)] {
         let o = KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
         let k = kernel::translate_compute(&code, o, &cs).unwrap_or_else(|e| panic!("wave64 {wave64}: {e}"));
@@ -248,7 +248,7 @@ fn gpu_a_multi_wave_barrier_after_the_f32_mode_is_set_to_zero_still_waits() {
 fn split_wave64_real_lds_is_left_to_the_hlsl_path() {
     let write = prog(&[("DS_WRITE_B32", "ENC_DS", &[("ADDR", 0), ("DATA0", 1)], None)]);
     let swizzle = prog(&[("DS_SWIZZLE_B32", "ENC_DS", &[("VDST", 1), ("ADDR", 0), ("OFFSET0", 0x1F), ("OFFSET1", 4)], None)]);
-    let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let o = |wave64, split| KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
 
     // the direct translator orders split LDS itself (`UCL_X_LDS_ORDER`, on by default); without
@@ -269,7 +269,7 @@ fn split_wave64_real_lds_is_left_to_the_hlsl_path() {
 fn split_wave64_spin_uses_fail_closed_direct_dxil() {
     const V: u64 = 256;
     let code = prog(&[("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", V)], None)]);
-    let cs = CsInterface { threads: [128, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [128, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     let options = |split| KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 };
     kernel::translate_compute(&code, options(true), &cs).expect("counter-paired direct DXIL translation");
     kernel::translate_compute(&code, options(false), &cs).expect("native wave64 translation");

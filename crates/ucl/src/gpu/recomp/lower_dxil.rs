@@ -1577,6 +1577,7 @@ mod tests {
             tgid: [false, false, false],
             tg_size: false,
             tid_components: 1,
+            lds_bytes: None,
         };
 
         // 1. VSCNT-only synchronizing CS (no BUFFER_GL0_INV): proves S_WAITCNT_VSCNT null, 0

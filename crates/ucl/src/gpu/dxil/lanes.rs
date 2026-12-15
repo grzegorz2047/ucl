@@ -153,6 +153,12 @@ impl Lw {
             let t = self.s.m.i1c(true);
             let rank = self.s.wave_prefix_bit_count(t);
             self.add(base, rank)
+        } else if y * z > 1 && total <= lanes {
+            // Single native hardware wave: `base` is identically 0, so `WaveGetLaneIndex()`
+            // maps 1:1 to flat thread index `0..total-1` with zero `ucl_wt` TGSM, atomics,
+            // or `GROUP_SYNC` barriers while `gtid` is decoded from `tid` so `v0..v2` and
+            // lane operations (`v_readlane`/DPP/ballot) agree 100%.
+            self.s.wave_lane_index()
         } else if y * z > 1 {
             let i32 = self.s.m.i32();
             let (g, at) = match (self.lds, lds_top_word) {
@@ -1134,6 +1140,9 @@ impl Lw {
         }
         let l31 = self.andc(l, 31);
         let m = self.s.wave_read_lane_at(v, l31);
+        if self.pure_lane_split {
+            return m;
+        }
         let o = self.exchange(m);
         let lh = self.lshrc(l, 5);
         let mine = self.cmp(Pred::Eq, lh, self.half);
@@ -2835,7 +2844,7 @@ mod ps_ballot_tests {
             ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 4), ("DATA", 1), ("SADDR", 125)]),
             ins("S_ENDPGM", "ENC_SOPP", &[]),
         ].concat();
-        let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
         let k = kernel::translate_compute(
             &code,
             KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
@@ -2885,6 +2894,7 @@ mod uniform_barrier_sync_tests {
             tgid: [true, false, false],
             tg_size,
             tid_components: 1,
+            lds_bytes: None,
         }
     }
 
@@ -3289,6 +3299,114 @@ mod uniform_barrier_sync_tests {
                 dis_compact.contains("@ucl_bar") && dis_compact.contains("cmpxchg"),
                 "compact plan.is_some() must fall back to safe_barrier_sync:\n{dis_compact}"
             );
+        }
+    }
+
+    #[test]
+    fn gpu_single_wave32_2d_3d_fast_path_elides_tgsm_and_preserves_gtid_and_lane_ops() {
+        use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let opts_w32 = KernelOptions {
+            wave64: false,
+            split: false,
+            mem_windows: 1,
+            sampler_base: 0,
+        };
+
+        for (label, threads, tid_comp) in [
+            ("2D_8x4x1", [8u32, 4, 1], 2u32),
+            ("3D_4x4x2", [4, 4, 2], 3),
+            ("2D_4x4x1_partial", [4, 4, 1], 2),
+        ] {
+            let [dx, dy, dz] = threads;
+            let total = (dx * dy * dz) as usize;
+            // Compute `flat = v0 + v1 * dx + v2 * dx * dy`, pack `(v2<<16)|(v1<<8)|v0` into v3,
+            // read lane `flat` via `V_READLANE_B32` (must agree with `gtid`!), and ballot `flat == 5`
+            // (bit 5 must be set in `s8`!) to prove 1:1 agreement between `gtid` and `WaveGetLaneIndex()`.
+            let mut code = Vec::new();
+            // v4 = v1 * dx
+            code.extend(encode("V_MUL_LO_U32", "ENC_VOP3", &[("VDST", 4), ("SRC0", 256 + 1), ("SRC1", 128 + dx as u64)], None).unwrap());
+            // v4 = v4 + v0
+            code.extend(ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 256 + 4), ("VSRC1", 0)]));
+            if tid_comp == 3 {
+                code.extend(encode("V_MUL_LO_U32", "ENC_VOP3", &[("VDST", 5), ("SRC0", 256 + 2), ("SRC1", 128 + (dx * dy) as u64)], None).unwrap());
+                code.extend(ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 256 + 4), ("VSRC1", 5)]));
+            }
+            // v3 = (v2 << 16) | (v1 << 8) | v0 (v2 is 0 when tid_comp == 2)
+            code.extend(ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 136), ("VSRC1", 1)])); // v1 << 8
+            code.extend(ins("V_OR_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 256 + 3), ("VSRC1", 0)]));
+            if tid_comp == 3 {
+                code.extend(ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 144), ("VSRC1", 2)])); // v2 << 16
+                code.extend(ins("V_OR_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 256 + 3), ("VSRC1", 6)]));
+            }
+            // v_readlane_b32 s9, v3, 5 -> must read the packed coord of flat_tid == 5!
+            code.extend(ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 9), ("SRC0", 256 + 3), ("SRC1", 133)]));
+            // v_cmp_eq_u32 vcc_lo, 5, v4 -> ballot bit 5 must equal 1 << 5!
+            code.extend(ins("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 133), ("VSRC1", 4)]));
+            // Store mem[flat] = v3; lane 0 also stores mem[32] = s9 (readlane 5) and mem[33] = vcc_lo.
+            code.extend(ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 8), ("SRC0", 130), ("VSRC1", 4)]));
+            code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 128)]));
+            code.extend(ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 3), ("SADDR", 125)]));
+            code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 9)])); // s9
+            code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 11), ("SRC0", 106)])); // vcc_lo
+            code.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 255)], Some(32 * 4)).unwrap());
+            code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 13), ("SRC0", 128)]));
+            code.extend(ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 12), ("DATA", 10), ("SADDR", 125)]));
+            code.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 255)], Some(33 * 4)).unwrap());
+            code.extend(ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 12), ("DATA", 11), ("SADDR", 125)]));
+            code.extend(ins("S_ENDPGM", "ENC_SOPP", &[]));
+
+            let cs = CsInterface {
+                threads,
+                tid_components: tid_comp,
+                ..Default::default()
+            };
+            let k = kernel::translate_compute(&code, opts_w32, &cs).expect(label);
+            validate::validate(&k.dxil).expect(label);
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect(label);
+                assert!(
+                    !dis.contains("@ucl_wt"),
+                    "{label}: single-wave32 2D/3D must elide @ucl_wt:\n{dis}"
+                );
+                assert!(
+                    !dis.contains("atomicrmw"),
+                    "{label}: single-wave32 2D/3D must elide atomicrmw:\n{dis}"
+                );
+                assert!(
+                    !dis.contains("@dx.op.barrier"),
+                    "{label}: single-wave32 2D/3D must elide GROUP_SYNC barriers:\n{dis}"
+                );
+            }
+            if runner::wave32_supported() == Ok(true) {
+                let out = runner::dispatch(&k.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &[0xFFFF_FFFFu32; 40]).unwrap();
+                for flat in 0..total {
+                    let x = (flat as u32) % dx;
+                    let y = ((flat as u32) / dx) % dy;
+                    let z = if tid_comp == 3 { (flat as u32) / (dx * dy) } else { 0 };
+                    let want = (z << 16) | (y << 8) | x;
+                    assert_eq!(out[flat], want, "{label}: gtid mismatch at flat={flat}");
+                }
+                assert_eq!(out[32], out[5], "{label}: V_READLANE_B32 lane 5 must match flat_tid 5");
+                assert_eq!(out[33], 1u32 << 5, "{label}: ballot bit for flat_tid 5 must be 1<<5");
+            }
+        }
+
+        // Control: multi-wave 2D `[8, 8, 1]` (64 threads > 32 lanes) still uses `@ucl_wt` + barriers.
+        let cs_multi = CsInterface { threads: [8, 8, 1], tid_components: 2, ..Default::default() };
+        let simple_2d = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 8), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 1), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let k_multi = kernel::translate_compute(&simple_2d, opts_w32, &cs_multi).expect("2D_8x8x1");
+        validate::validate(&k_multi.dxil).expect("validate 2D_8x8x1");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_multi.dxil).expect("disasm 2D_8x8x1");
+            assert!(dis.contains("@ucl_wt"), "multi-wave 2D [8,8,1] must keep @ucl_wt:\n{dis}");
         }
     }
 }

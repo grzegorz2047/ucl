@@ -1659,3 +1659,91 @@ fn wave_uniform_handles_and_uniform_barrier_sync_salt_relevant_identities() {
         base_id
     );
 }
+
+#[test]
+fn run47_compute_cache_key_salting_and_default_policy_flags() {
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::emit;
+
+    // Direct DXIL translator version must be bumped past Run46 (v12 -> v13).
+    assert!(
+        crate::gpu::dxil::kernel::TRANSLATOR_VERSION >= 13,
+        "expected TRANSLATOR_VERSION >= 13 for Run47 compute optimizations"
+    );
+
+    // Default flags when env vars are unset: LDS mask-demand ON, global waitcnt & wave hoist OFF.
+    if std::env::var_os("UCL_X64_LDS_MASK_DEMAND").is_none() {
+        assert!(emit::x64_lds_mask_demand_wanted());
+    }
+    if std::env::var_os("UCL_X64_GLOBAL_WAITCNT_ORDER").is_none() {
+        assert!(!emit::x64_global_waitcnt_order_wanted());
+    }
+    if std::env::var_os("UCL_WAVE_UNIFORM_HANDLES").is_none() {
+        assert!(!emit::wave_uniform_handles_wanted());
+    }
+
+    let blob = synthetic_fspx_blob(&encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let base_id = translated::identity_from_source("run47-cache-salt-check");
+
+    let _n16 = emit::set_native_16bit_store_for_test(false);
+    let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
+    let _wh = emit::set_wave_uniform_handles_for_test(false);
+    let _ubs = emit::set_x64_uniform_barrier_sync_for_test(false);
+    let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
+
+    // Verify each bumped Run47 salt produces an identity distinct from both base and Run46 tags.
+    let run46_salt = |tag: &str| translated::identity_for(&base_id.to_string(), tag);
+
+    // 1. `UCL_X64_LDS_MASK_DEMAND` salts direct Compute & Mesh and differs from Run46 `-1` tag.
+    let (id_lds_on, id_lds_off, pk_lds_on, pk_lds_off) = {
+        let _uni = emit::set_uniform_mem_handles_for_test(false);
+        let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+        let on = {
+            let _g = emit::set_x64_lds_mask_demand_for_test(true);
+            (
+                translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+                compute_policy_key_for_shader(&blob),
+            )
+        };
+        let off = {
+            let _g = emit::set_x64_lds_mask_demand_for_test(false);
+            (
+                translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+                compute_policy_key_for_shader(&blob),
+            )
+        };
+        (on.0, off.0, on.1, off.1)
+    };
+    assert_ne!(id_lds_on, id_lds_off);
+    assert_ne!(id_lds_on, run46_salt("ucl-x64-lds-mask-demand-1"));
+    assert_eq!(id_lds_on, run46_salt("ucl-x64-lds-mask-demand-2"));
+    assert!(pk_lds_on.x64_lds_mask_demand);
+    assert!(!pk_lds_off.x64_lds_mask_demand);
+    assert_ne!(pk_lds_on, pk_lds_off);
+
+    // 2. `UCL_UNIFORM_MEM_HANDLES` differs from Run46 `-1` tag.
+    let id_uni_on = {
+        let _lds = emit::set_x64_lds_mask_demand_for_test(false);
+        let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+        let _uni = emit::set_uniform_mem_handles_for_test(true);
+        translated::effective_identity_for(base_id, &blob, Stage::Compute, true)
+    };
+    assert_ne!(id_uni_on, base_id);
+    assert_ne!(id_uni_on, run46_salt("ucl-uniform-mem-handles-1"));
+    assert_eq!(id_uni_on, run46_salt("ucl-uniform-mem-handles-2"));
+
+    // 3. `UCL_X64_PURE_LANE_W32` differs from Run46 `-2` tag (via direct pure-lane identity path).
+    let id_pl_on = translated::effective_identity_with_pure_lane(
+        base_id,
+        Stage::Compute,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+    );
+    assert_ne!(id_pl_on, base_id);
+    assert_ne!(id_pl_on, run46_salt("ucl-x64-pure-lane-w32-2"));
+    assert_eq!(id_pl_on, run46_salt("ucl-x64-pure-lane-w32-3"));
+}

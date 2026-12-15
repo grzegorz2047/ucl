@@ -188,7 +188,8 @@ impl Lw {
         if !self.windowed() {
             return;
         }
-        self.cur_win_uniform = self.sgprs_uniform() && self.is_uniform_val(hi, 32);
+        self.cur_win_uniform = self.can_trust_uniform_ssa() && self.is_uniform_val(hi, 32);
+        self.cur_win_bounded_fast = None;
         let base = self.uma_base();
         let mut w = self.sub(hi, base);
         if !write {
@@ -298,6 +299,113 @@ impl Lw {
         if self.windowed() {
             let hi = self.andc(d1, 0xFFFF);
             self.window_at(hi, d0, adds, write);
+        }
+    }
+
+    /// Bounded `MUBUF` window selection: when the V# descriptor (`d0`, `d1`, `d2`) and `soff`
+    /// are wave-uniform, `d2 != u32::MAX`, and `(d0 + soff) + lim` does not wrap across the
+    /// 32-bit / 4 GiB UMA window boundary, every in-bounds lane stays in the uniform base
+    /// window even under VGPR `idxen` / `offen` addressing (failing closed on any potential
+    /// overflow or `d2 == u32::MAX`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn buffer_window_bounded(
+        &mut self,
+        d0: Value,
+        d1: Value,
+        d2: Value,
+        stride: Value,
+        soff: Value,
+        voff: Value,
+        imm_off: u32,
+        index: Value,
+        offen: bool,
+        srsrc_mask: u128,
+        write: bool,
+    ) {
+        if !self.windowed() {
+            return;
+        }
+        let adds = [Ea::U(soff), Ea::U(voff), Ea::K(imm_off), Ea::Mul(stride, index)];
+        let uniform_desc = self.uniform_mem_handles
+            && self.sgprs_uniform_for(srsrc_mask)
+            && self.is_uniform_val(d0, 32)
+            && self.is_uniform_val(d1, 32)
+            && self.is_uniform_val(d2, 32)
+            && self.is_uniform_val(soff, 32);
+        if !uniform_desc {
+            self.buffer_window(d0, d1, &adds, write);
+            return;
+        }
+
+        let hi0 = self.andc(d1, 0xFFFF);
+        let (base_hi_s, base_lo_s) = if self.s.m.const_u64(soff) == Some(0) {
+            (hi0, d0)
+        } else {
+            let sum = self.add(d0, soff);
+            let carry = self.cmp(Pred::ULt, sum, d0);
+            let i32 = self.s.m.i32();
+            let c32 = self.s.m.cast(CastOp::ZExt, carry, i32);
+            (self.add(hi0, c32), sum)
+        };
+
+        let not_unbounded = self.cmpc(Pred::Ne, d2, u32::MAX);
+        let szero = self.cmpc(Pred::Eq, stride, 0);
+        let (lim_ok, span_lo) = if offen {
+            // When `offen` is set and `stride != 0`, `voff` is unchecked by `index < d2` so
+            // fail closed; when `stride == 0`, in-bounds accesses satisfy `off < d2`.
+            (szero, d2)
+        } else if self.s.m.const_u64(szero) == Some(1) {
+            (self.b(true), d2)
+        } else {
+            let (prod_hi, prod_lo) = match (self.s.m.const_u64(stride), self.s.m.const_u64(d2)) {
+                (Some(ks), Some(kd)) => {
+                    let prod = (ks as u32 as u64) * (kd as u32 as u64);
+                    (self.c((prod >> 32) as u32), self.c(prod as u32))
+                }
+                _ => self.s.umul_wide(stride, d2),
+            };
+            let prod_ok = self.cmpc(Pred::Eq, prod_hi, 0);
+            // Add `imm_off + 16` safety margin for multi-dword / 128-bit formatted accesses.
+            if let Some(extra) = imm_off.checked_add(16) {
+                let span_s = self.addc(prod_lo, extra);
+                let span_nw = self.cmp(Pred::UGe, span_s, prod_lo);
+                let stride_ok = self.land(prod_ok, span_nw);
+                let t = self.b(true);
+                let lim_ok = self.sel(szero, t, stride_ok);
+                let span_lo = self.sel(szero, d2, span_s);
+                (lim_ok, span_lo)
+            } else {
+                (szero, d2)
+            }
+        };
+
+        let end_lo = self.add(base_lo_s, span_lo);
+        let no_wrap = self.cmp(Pred::UGe, end_lo, base_lo_s);
+        let no_carry = self.land(not_unbounded, lim_ok);
+        let no_carry = self.land(no_carry, no_wrap);
+
+        match self.s.m.const_u64(no_carry) {
+            Some(1) => {
+                // Statically bounded and non-wrapping: stay in the uniform base window directly.
+                self.window_hi(base_hi_s, write);
+            }
+            Some(0) => {
+                // Statically unbounded (`d2 == u32::MAX`) or may wrap: full 64-bit carry.
+                self.buffer_window(d0, d1, &adds, write);
+            }
+            _ => {
+                self.buffer_window(d0, d1, &adds, write);
+                if !self.cur_win_uniform && self.heap_mem.is_some() {
+                    let base = self.uma_base();
+                    let mut base_w = self.sub(base_hi_s, base);
+                    if !write {
+                        let z_hi = self.cmpc(Pred::Eq, base_hi_s, 0);
+                        let zero = self.c(0);
+                        base_w = self.sel(z_hi, zero, base_w);
+                    }
+                    self.cur_win_bounded_fast = Some((no_carry, base_w));
+                }
+            }
         }
     }
 

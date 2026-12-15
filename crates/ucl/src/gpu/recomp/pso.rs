@@ -1036,10 +1036,10 @@ mod translated {
             && direct_backend
             && uniform_mem_handles
         {
-            out = identity_for(&out.to_string(), "ucl-uniform-mem-handles-1");
+            out = identity_for(&out.to_string(), "ucl-uniform-mem-handles-2");
         }
         if out != 0 && matches!(stage, Stage::Compute | Stage::Mesh) && direct_backend && x64_lds_mask_demand {
-            out = identity_for(&out.to_string(), "ucl-x64-lds-mask-demand-1");
+            out = identity_for(&out.to_string(), "ucl-x64-lds-mask-demand-2");
         }
         out
     }
@@ -1064,7 +1064,7 @@ mod translated {
             x64_lds_mask_demand,
         );
         if out != 0 && stage == Stage::Compute && direct_backend && x64_pure_lane_w32 {
-            out = identity_for(&out.to_string(), "ucl-x64-pure-lane-w32-2");
+            out = identity_for(&out.to_string(), "ucl-x64-pure-lane-w32-3");
         }
         out
     }

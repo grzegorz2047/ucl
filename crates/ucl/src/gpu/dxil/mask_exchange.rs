@@ -48,8 +48,13 @@ fn uses_with(d: &Decoded, precise_lds_sopk: bool) -> Uses {
     // Relative operands, B32 EXEC updates and special control instructions do not
     // necessarily read/replace the registers described by the ordinary operand list.
     let opaque = || Uses { read: !0, written: 0, if_live: 0, inputs: 0, save: 0 };
+    if name == "S_SETREG_IMM32_B32" {
+        // Writes an immediate literal to a hardware register (e.g. MODE rounding/denorm);
+        // does not read or write any SGPR, EXEC, VCC, or SCC.
+        return Uses { read: 0, written: 0, if_live: 0, inputs: 0, save: 0 };
+    }
     if name.contains("MOVREL") || name.contains("SETREG") || name.contains("WREXEC")
-        || (name.contains("SAVEEXEC") && name != "S_AND_SAVEEXEC_B64")
+        || (name.contains("SAVEEXEC") && !matches!(name, "S_AND_SAVEEXEC_B64" | "S_OR_SAVEEXEC_B64"))
     {
         return opaque();
     }
@@ -137,6 +142,7 @@ fn uses_with(d: &Decoded, precise_lds_sopk: bool) -> Uses {
             if o.input { read |= SCC; }
             // Only kill SCC for operations whose lowering unconditionally sets it.
             if o.output && (name.starts_with("S_CMP_") || matches!(name, "S_AND_SAVEEXEC_B64"
+                | "S_OR_SAVEEXEC_B64"
                 | "S_AND_B64" | "S_OR_B64" | "S_XOR_B64" | "S_ANDN2_B64" | "S_ORN2_B64" | "S_NAND_B64"
                 | "S_NOR_B64" | "S_XNOR_B64" | "S_NOT_B64" | "S_AND_B32"
                 | "S_XOR_B32" | "S_ADD_I32" | "S_SUB_I32" | "S_ADD_U32" | "S_ADDC_U32"
@@ -156,7 +162,7 @@ fn uses_with(d: &Decoded, precise_lds_sopk: bool) -> Uses {
     }
 
     let mut u = Uses { read, written, if_live: 0, inputs: 0, save: 0 };
-    let save = name == "S_AND_SAVEEXEC_B64";
+    let save = matches!(name, "S_AND_SAVEEXEC_B64" | "S_OR_SAVEEXEC_B64");
     if save || matches!(name, "S_MOV_B64" | "S_AND_B64" | "S_OR_B64" | "S_XOR_B64" | "S_ANDN2_B64" | "S_ORN2_B64"
         | "S_NAND_B64" | "S_NOR_B64" | "S_XNOR_B64" | "S_NOT_B64" | "S_CSELECT_B64") {
         // Odd pairs change which half owns a bit. Pseudo-sources like EXECZ reduce both words.
@@ -657,6 +663,83 @@ mod tests {
                 on_atomics < off_atomics,
                 "precise mode must eliminate dead V_CMP spin exchanges (off={off_atomics}, on={on_atomics})"
             );
+        }
+    }
+
+    #[test]
+    fn s_setreg_imm32_and_s_or_saveexec_model_exact_mask_dataflow() {
+        // 1. `S_SETREG_IMM32_B32` does not touch EXEC/VCC/SGPR masks -> non-opaque;
+        //    `S_SETREG_B32` reads an SGPR and remains opaque.
+        let with_setreg_imm = [
+            cmp(106, 130),
+            ins("V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 128), ("VSRC1", 0)]),
+            rdna2::encode("S_SETREG_IMM32_B32", "ENC_SOPK", &[("SIMM16", 1)], Some(0)).unwrap(),
+        ];
+        assert_eq!(
+            plan_with(&program(&with_setreg_imm), true, false).demand[&0],
+            0,
+            "S_SETREG_IMM32_B32 must not act as an opaque mask barrier"
+        );
+        let with_setreg_reg = [
+            cmp(2, 130),
+            ins("S_SETREG_B32", "ENC_SOPK", &[("SDST", 2), ("SIMM16", 1)]),
+        ];
+        assert_ne!(
+            plan_with(&program(&with_setreg_reg), true, false).demand[&0],
+            0,
+            "S_SETREG_B32 reading SGPR must stay opaque / whole-live"
+        );
+
+        // 2. `S_OR_SAVEEXEC_B64` models exact EXEC + src/dst + SCC dataflow:
+        //    - An unrelated dead compare across WWM `s_or_saveexec_b64 s[6:7], -1` -> restore EXEC
+        //      must have demand == 0 (no opaque barrier).
+        let or_wwm_dead = [
+            cmp(2, 130),
+            ins("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 128), ("SRC1", 256), ("SRC2", 2)]),
+            ins("S_OR_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 6), ("SSRC0", 193)]), // -1
+            mov64(126, 6),
+        ];
+        assert_eq!(
+            plan_with(&program(&or_wwm_dead), true, false).demand[&0],
+            0,
+            "unrelated dead compare across S_OR_SAVEEXEC_B64 WWM must have demand == 0"
+        );
+        //    - When `S_OR_SAVEEXEC_B64` consumes `s[2:3]` and only lane-local ops run before
+        //      restoring saved EXEC, demand == 0; if SCC or EXECZ or readfirstlane observes it,
+        //      demand != 0.
+        let or_masked = [
+            cmp(2, 130),
+            ins("S_OR_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 6), ("SSRC0", 2)]),
+            mov64(126, 6),
+        ];
+        assert_eq!(
+            plan_with(&program(&or_masked), true, false).demand[&0],
+            0,
+            "unobserved S_OR_SAVEEXEC_B64 mask update must have demand == 0"
+        );
+        for (label, obs) in [
+            ("scc", scalar(8, 253)),
+            ("execz", scalar(8, 252)),
+            ("readfirstlane", ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)])),
+        ] {
+            let mut body = or_masked.to_vec();
+            body.insert(2, obs);
+            assert_ne!(
+                plan_with(&program(&body), true, false).demand[&0],
+                0,
+                "S_OR_SAVEEXEC_B64 observed via {label} must keep compare whole-live"
+            );
+        }
+
+        // 3. Default policy flags: LDS mask-demand ON, global waitcnt order & wave uniform handles OFF.
+        if std::env::var_os("UCL_X64_LDS_MASK_DEMAND").is_none() {
+            assert!(crate::gpu::recomp::emit::x64_lds_mask_demand_wanted());
+        }
+        if std::env::var_os("UCL_X64_GLOBAL_WAITCNT_ORDER").is_none() {
+            assert!(!crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted());
+        }
+        if std::env::var_os("UCL_WAVE_UNIFORM_HANDLES").is_none() {
+            assert!(!crate::gpu::recomp::emit::wave_uniform_handles_wanted());
         }
     }
 }

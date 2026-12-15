@@ -221,7 +221,7 @@ fn nv_user_zero_emits_dynamic_offset_for_ps_and_vs_only() {
         ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 8)], None),
         ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 4), ("SADDR", 0x7D), ("OFFSET", 8)], None),
     ]);
-    let csi = CsInterface { threads: [64, 1, 1], user_sgprs: 12, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let csi = CsInterface { threads: [64, 1, 1], user_sgprs: 12, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let cs_on = {
         let _g = OverrideGuard::set(&NV_USER_ZERO_OVERRIDE, Some(true));
         kernel::translate_compute(&cs_code, ko, &csi).expect("CS on").dxil
@@ -621,7 +621,7 @@ fn gpu_exact_rcp_f32_double_div_accuracy_and_specials() {
     ] {
         cs_code.extend(encode(name, enc, fields, None).unwrap());
     }
-    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let ko = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
     let k = {
         let _g = OverrideGuard::set(&EXACT_RCP_OVERRIDE, Some(true));

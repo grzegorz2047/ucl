@@ -70,7 +70,7 @@ fn gpu_compute_mode_dispatch_abi() {
         return;
     }
     use super::super::{dxc, CsInterface};
-    let cs = CsInterface { threads: [16, 8, 1], user_sgprs: 2, tgid: [true, true, false], tg_size: false, tid_components: 2 };
+    let cs = CsInterface { threads: [16, 8, 1], user_sgprs: 2, tgid: [true, true, false], tg_size: false, tid_components: 2, lds_bytes: None };
     let p = prog(&[
         ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 132), ("VSRC1", 1)], None), // y · 16
         ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", V + 2), ("VSRC1", 0)], None), // index in group
@@ -363,7 +363,7 @@ fn gpu_compute_tg_size_counts_a_partial_last_wave() {
     ]);
     for (threads, wave64) in [(96u32, true), (96, false), (64, true), (40, false), (128, true)] {
         let lanes = if wave64 { 64 } else { 32 };
-        let cs = super::super::CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: true, tid_components: 1 };
+        let cs = super::super::CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: true, tid_components: 1, lds_bytes: None };
         let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64, ..Default::default() });
         let t = translate(&p, &opt).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
@@ -433,7 +433,7 @@ fn dispatch_loop_budget_shrinks_with_the_groups() {
 /// the HLSL of every other program (and with it the DXIL cache's key) is as it was.
 #[test]
 fn only_compute_programs_with_a_loop_read_the_dispatch_loop_budget() {
-    let cs = super::super::CsInterface { threads: [8, 4, 2], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = super::super::CsInterface { threads: [8, 4, 2], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     let compute = Options { mode: Mode::Compute(cs), wave64: false, ..Default::default() };
     let looping = translate(&endless_loop_program(), &compute).unwrap();
     assert!(looping.complete(), "{:?}", looping.unsupported_why);
@@ -464,7 +464,7 @@ fn compute_loop_counts_compile() {
     if super::super::dxc::location().is_err() {
         return runner::skip_test("no DXC");
     }
-    let cs = super::super::CsInterface { threads: [8, 4, 2], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = super::super::CsInterface { threads: [8, 4, 2], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     for wave64 in [false, true] {
         let compute = Options { mode: Mode::Compute(cs.clone()), wave64, ..Default::default() };
         for code in [endless_loop_program(), endless_loop_entered_three_times()] {
@@ -488,7 +488,7 @@ fn gpu_compute_loop_passes_follow_the_dispatch() {
     }
     let threads = 64u32;
     let run = |p: &[u8], wave64: bool, slot: u32| -> u32 {
-        let cs = super::super::CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let cs = super::super::CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
         let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64, ..Default::default() });
         let t = translate(p, &opt).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
@@ -548,7 +548,7 @@ fn gpu_compute_folded_dispatch_runs_each_console_group_once() {
             assert_eq!(got, if k < 100 { k as u32 } else { 0xFFFF_FFFF }, "{what}: unfolded group {k}");
         }
     };
-    let cs = super::super::CsInterface { threads: [1, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = super::super::CsInterface { threads: [1, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     // the native wave64 forms need a GPU that runs wave64 (the split form runs anywhere)
     let wave64_ok = runner::wave64_supported() == Ok(true);
     for wave64 in [false, true] {
@@ -594,7 +594,7 @@ fn compute_prologues_leave_the_lanes_past_a_thread_limit_out_of_exec() {
         (false, false, [64, 1, 1], true),
     ] {
         let what = format!("wave64 {wave64}, split {split}, {threads:?}, barrier {with_barrier}");
-        let cs = super::super::CsInterface { threads, user_sgprs: 2, tgid: [true, true, false], tg_size: false, tid_components: 2 };
+        let cs = super::super::CsInterface { threads, user_sgprs: 2, tgid: [true, true, false], tg_size: false, tid_components: 2, lds_bytes: None };
         let mut lines = store.to_vec();
         if with_barrier {
             lines.insert(0, ("S_BARRIER", "ENC_SOPP", &[], None));
@@ -662,7 +662,7 @@ fn gpu_compute_thread_limits_leave_the_lanes_past_them_out() {
         forms.push(("direct wave64", true, |l, cs| translate_compute(&code_of(l), KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }, cs).unwrap().dxil));
         forms.push(("per-lane wave64", true, |l, cs| super::super::lower_dxil::compute_code(&code_of(l), cs, true).unwrap()));
     }
-    let cs = |threads: [u32; 3], y: bool| CsInterface { threads, user_sgprs: 2, tgid: [true, y, false], tg_size: false, tid_components: if y { 2 } else { 1 } };
+    let cs = |threads: [u32; 3], y: bool| CsInterface { threads, user_sgprs: 2, tgid: [true, y, false], tg_size: false, tid_components: if y { 2 } else { 1 }, lds_bytes: None };
     let io = |x: u32, y: u32, folded: u32| {
         let mut io = vec![0u32; 128];
         (io[IO_THREAD_LIMIT[0]], io[IO_THREAD_LIMIT[1]], io[IO_GROUP_LIMIT]) = (x, y, folded);

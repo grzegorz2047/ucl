@@ -109,7 +109,7 @@ fn split_wave64_meet_form_by_group_size() {
     let lane = prog(&[("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", V)], None)]);
     for dims in [[64u32, 1, 1], [8, 8, 1], [4, 4, 4], [40, 1, 1], [256, 1, 1], [8, 8, 4]] {
         let threads = dims.iter().product::<u32>();
-        let cs = CsInterface { threads: dims, user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let cs = CsInterface { threads: dims, user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
         let t = translate(&lane, &Options { mode: Mode::Compute(cs), wave64: true, split_wave64: true, no_remap: true, ..Default::default() }).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
         assert!(t.hlsl.contains(&format!("#define UCL_X_THREADS {threads}u")), "{dims:?}");
@@ -117,14 +117,14 @@ fn split_wave64_meet_form_by_group_size() {
         assert!(t.hlsl.contains(&format!("#define UCL_X_SPIN {}\n", want as u8)), "{dims:?}");
     }
     // A half without a partner (32 threads or fewer: `ucl_xn == 0`) leaves before either form.
-    let t = translate(&lane, &Options { mode: Mode::Compute(CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 }), wave64: true, split_wave64: true, ..Default::default() }).unwrap();
+    let t = translate(&lane, &Options { mode: Mode::Compute(CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None }), wave64: true, split_wave64: true, ..Default::default() }).unwrap();
     let meet = &t.hlsl[t.hlsl.find("bool ucl_x_meet()").unwrap()..];
     let (leave, spin, barrier) = (meet.find("if (ucl_xn == 0u) return false;").unwrap(), meet.find("#if UCL_X_SPIN").unwrap(), meet.find("GroupMemoryBarrierWithGroupSync();").unwrap());
     assert!(leave < spin && spin < barrier);
 
     // A multi-wave production entry checks both its initial EXEC exchange and an
     // instruction exchange before any following instruction can consume the timeout value.
-    let cs = CsInterface { threads: [128, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [128, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     let split = translate(&lane, &Options { mode: Mode::Compute(cs.clone()), wave64: true, split_wave64: true, no_remap: true, ..Default::default() }).unwrap();
     assert!(split.hlsl.contains("static const uint UCL_X_FAIL = 0x80000000u;"));
     assert!(split.hlsl.contains("((o | (o + lanes) | need) & UCL_X_FAIL) != 0u"));
@@ -206,7 +206,7 @@ fn split_wave64_lds_reads_meet_after_writes() {
     }
     // a compute group of several console waves (the counters' meet) and one of a single half
     for threads in [128u32, 32] {
-        let cs = super::super::CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let cs = super::super::CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
         let h = hlsl(&[write, read], &Options { mode: Mode::Compute(cs), ..split.clone() });
         assert!(h.contains(AFTER_WRITE) && h.contains(WROTE), "{threads} threads");
     }
@@ -653,7 +653,7 @@ fn gpu_split_wave64_local_and_exchanged_masks_in_diverging_waves() {
     ]);
     for dims in [[256u32, 1, 1], [8, 8, 4]] {
         let threads = dims.iter().product::<u32>();
-        let cs = CsInterface { threads: dims, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 3 };
+        let cs = CsInterface { threads: dims, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 3, lds_bytes: None };
         let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() });
         let t = translate(&p, &opt).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
@@ -733,7 +733,7 @@ fn gpu_split_wave64_waves_diverge() {
     ]);
     for dims in [[256u32, 1, 1], [64, 1, 1], [8, 8, 4], [16, 4, 1]] {
         let threads = dims.iter().product::<u32>();
-        let cs = CsInterface { threads: dims, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 3 };
+        let cs = CsInterface { threads: dims, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 3, lds_bytes: None };
         let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() });
         let t = translate(&p, &opt).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
@@ -851,7 +851,7 @@ fn gpu_split_wave64_lds_write_then_read_across_halves() {
     let base = 0x1000usize;
     let groups = 64usize;
     for threads in [64u32, 128, 256] {
-        let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 5, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+        let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 5, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
         let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() });
         let t = translate(&p, &opt).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
@@ -908,7 +908,7 @@ fn gpu_split_wave64_one_wave_groups_end_early() {
         ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 7), ("DATA", 4), ("SADDR", 0x7D)], None),
     ]);
     for threads in [64u32, 48, 40] {
-        let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+        let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
         let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() });
         let t = translate(&p, &opt).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
@@ -972,7 +972,7 @@ fn lds_order_program() -> Vec<u8> {
 }
 
 fn lds_order_cs(threads: u32) -> super::super::CsInterface {
-    super::super::CsInterface { threads: [threads, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 }
+    super::super::CsInterface { threads: [threads, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None }
 }
 
 #[test]
@@ -1173,7 +1173,7 @@ fn wave_local_remap_decision_and_console_ids() {
         ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 0), ("SADDR", 0x7D)], None),
     ]);
     let translate_as = |code: &[u8], threads, tgid, no_remap| {
-        let cs = CsInterface { threads, user_sgprs: 2, tgid, tg_size: false, tid_components: 3 };
+        let cs = CsInterface { threads, user_sgprs: 2, tgid, tg_size: false, tid_components: 3, lds_bytes: None };
         translate(code, &Options { mode: Mode::Compute(cs), wave64: true, split_wave64: true, no_remap, ..Default::default() }).unwrap()
     };
     for (threads, remap, shape, group_id) in [
@@ -1208,7 +1208,7 @@ fn dispatch_thread_limits_seed_compute_exec_for_native_and_remapped_groups() {
         translate(
             &p,
             &Options {
-                mode: Mode::Compute(CsInterface { threads, user_sgprs: 2, tgid: [true; 3], tg_size: false, tid_components: 3 }),
+                mode: Mode::Compute(CsInterface { threads, user_sgprs: 2, tgid: [true; 3], tg_size: false, tid_components: 3, lds_bytes: None }),
                 wave64: true,
                 split_wave64,
                 ..Default::default()
@@ -1283,7 +1283,7 @@ fn bench_split_wave64() {
             let mut exchanges = 0;
             let mut spin = false;
             for wave64 in [false, true] {
-                let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+                let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
                 let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64, ..Default::default() });
                 let t = translate(&p, &opt).unwrap();
                 // the loop's exchanges: masks read whole (`x64_masks`: not the v_cndmask

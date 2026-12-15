@@ -380,6 +380,14 @@ pub struct Lw {
     /// Shader may hold wave-divergent SGPR values (`V_READFIRSTLANE_B32`/`V_READLANE_B32`
     /// on any stage, or Pixel shader with non-empty `ps_masks`).
     pub gfx_sgpr_divergent: bool,
+    /// Conservative per-SGPR divergence taint bitset (`0..=127`, bit 125 = SCC, 106..107 = VCC,
+    /// 126..127 = EXEC): union across the shader (`u128::MAX` fail-closed on Vertex/Pixel or
+    /// collapsed waterfalls).
+    pub sgpr_divergent_all: u128,
+    /// Per-PC per-SGPR divergence taint computed by forward CFG fixpoint on Compute/Mesh/Kernel.
+    pub sgpr_divergent_at_pc: std::collections::BTreeMap<u64, u128>,
+    /// PCs inside control-dependent regions of tainted scalar branches.
+    pub sgpr_div_branch_pcs: HashSet<u64>,
     /// Pixel shader has non-empty `ps_masks` (per-lane `ballot_ps_local` masks); disables
     /// post-`optimize()` heap-handle uniformity refinement.
     pub has_ps_local_masks: bool,
@@ -389,6 +397,14 @@ pub struct Lw {
     /// True while lowering an instruction whose active memory window (`VAR_WIN`) is provably
     /// wave-uniform (e.g. RDNA2 SMEM `s_load_*` / `s_buffer_load_*`).
     pub cur_win_uniform: bool,
+    /// Bounded `MUBUF` runtime wave-uniform no-carry fast path `(no_carry_i1, base_window_i32)`:
+    /// when `no_carry_i1` holds at runtime, the access stays in wave-uniform `base_window_i32`
+    /// even with VGPR `idxen`/`offen` addressing.
+    pub cur_win_bounded_fast: Option<(Value, Value)>,
+    /// Per-instruction `NonUniformResourceIndex` flags for the current MIMG instruction's
+    /// texture (`srsrc`) and sampler (`ssamp`) descriptors.
+    pub cur_img_srsrc_nonuniform: bool,
+    pub cur_img_ssamp_nonuniform: bool,
     /// Heap windows read without a branch (`recomp::HEAP_FLAT`; compute and two-pass mesh programs).
     pub heap_flat: bool,
     pub res: Option<RawUav>,
@@ -550,8 +566,55 @@ pub struct Lw {
     pub(super) direct_mesh_elide_barrier: bool,
 }
 
+/// Bitmask over `0..=127` covering `count` consecutive SGPRs starting at `base`.
+#[inline]
+pub(super) fn sgpr_range_mask(base: u64, count: u64) -> u128 {
+    if base >= 128 || count == 0 {
+        return 0;
+    }
+    let n = count.min(128 - base);
+    let bits = if n >= 128 { u128::MAX } else { (1u128 << n) - 1 };
+    bits << base
+}
+
 impl Lw {
-    /// True when SGPRs are provably wave-uniform across the shader:
+    /// True when stage-level SSA uniformity tracking is safe to trust (no collapsed waterfall
+    /// per-lane seeds, non-Vertex/Pixel, no Pixel `ps_masks`, and no Wave32-in-Wave64 graphics half).
+    pub(super) fn can_trust_uniform_ssa(&self) -> bool {
+        self.waterfall_seeds.is_empty()
+            && self.gfx.is_none()
+            && !self.has_ps_local_masks
+            && self.gfx_half.is_none()
+    }
+
+    /// Conservative per-SGPR divergence bitset at the current instruction PC (`u128::MAX` on
+    /// Vertex/Pixel, collapsed waterfalls, `ps_masks`, or `gfx_half`).
+    pub(super) fn cur_sgpr_divergent(&self) -> u128 {
+        if !self.can_trust_uniform_ssa() {
+            return u128::MAX;
+        }
+        if self.compact_blk_pc.is_some() || self.sgpr_divergent_at_pc.is_empty() {
+            self.sgpr_divergent_all
+        } else {
+            self.sgpr_divergent_at_pc
+                .get(&self.pc)
+                .copied()
+                .unwrap_or(self.sgpr_divergent_all)
+        }
+    }
+
+    /// True when the current PC lies inside the control-dependent region of a divergent scalar branch.
+    pub(super) fn cur_in_div_branch(&self) -> bool {
+        (self.compact_blk_pc.is_some() && !self.sgpr_div_branch_pcs.is_empty())
+            || self.sgpr_div_branch_pcs.contains(&self.pc)
+    }
+
+    /// True when EVERY SGPR bit in `reg_mask` is provably wave-uniform at the current PC.
+    pub(super) fn sgprs_uniform_for(&self, reg_mask: u128) -> bool {
+        self.can_trust_uniform_ssa() && (self.cur_sgpr_divergent() & reg_mask) == 0
+    }
+
+    /// True when SGPRs are provably wave-uniform across the entire shader:
     /// - no collapsed waterfall per-lane seeds (`waterfall_seeds.is_empty()`),
     /// - no Wave32-in-Wave64 graphics half emulation (`gfx_half.is_none()`, where two
     ///   independent console waves share one hardware wave64),
@@ -561,11 +624,20 @@ impl Lw {
         self.waterfall_seeds.is_empty() && !self.gfx_sgpr_divergent && self.gfx_half.is_none()
     }
 
-    /// Whether heap image/sampler handles must carry `NonUniformResourceIndex`.
-    /// All RDNA2 MIMG `srsrc`/`ssamp` descriptors come from SGPRs, so when
-    /// `UCL_UNIFORM_MEM_HANDLES=1` is active and `sgprs_uniform()` holds, handles are uniform.
+    /// Whether a heap image/sampler descriptor whose SGPRs are `reg_mask` must carry
+    /// `NonUniformResourceIndex`.
+    pub(super) fn image_handle_nonuniform_for(&self, reg_mask: u128) -> bool {
+        !self.uniform_mem_handles || !self.sgprs_uniform_for(reg_mask)
+    }
+
+    /// Whether the current MIMG instruction's texture handle must carry `NonUniformResourceIndex`.
     pub(super) fn image_handle_nonuniform(&self) -> bool {
-        !self.uniform_mem_handles || !self.sgprs_uniform()
+        self.cur_img_srsrc_nonuniform
+    }
+
+    /// Whether the current MIMG instruction's sampler handle must carry `NonUniformResourceIndex`.
+    pub(super) fn sampler_handle_nonuniform(&self) -> bool {
+        self.cur_img_ssamp_nonuniform
     }
 
     /// True when dynamic `WaveActiveAllEqual` + `WaveReadLaneFirst` memory-handle hoisting is
@@ -1302,6 +1374,9 @@ impl Lw {
         self.pc = d.pc;
         self.dpp_enable = None;
         self.cur_win_uniform = false;
+        self.cur_win_bounded_fast = None;
+        self.cur_img_srsrc_nonuniform = !self.uniform_mem_handles || !self.sgprs_uniform();
+        self.cur_img_ssamp_nonuniform = self.cur_img_srsrc_nonuniform;
         self.cur_mem_coherent = !self.per_access_coherent
             || crate::gpu::recomp::inst_is_coherent_mem(d).is_some();
         if let Some(seeds) = self.waterfall_seeds.get(&d.pc).cloned() {

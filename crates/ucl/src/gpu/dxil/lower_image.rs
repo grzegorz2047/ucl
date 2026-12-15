@@ -107,7 +107,7 @@ impl Lw {
             },
             None => {
                 let si = self.andc(s3, SAMPLER_HEAP_MASK);
-                let nu = self.image_handle_nonuniform();
+                let nu = self.sampler_handle_nonuniform();
                 self.s.heap_sampler(si, has_c, nu)
             }
         }
@@ -1019,6 +1019,11 @@ impl Lw {
         let dim = f("DIM");
         let dmask = f("DMASK");
         let (vdata, srsrc, ssamp) = (f("VDATA"), Self::field(d, "SRSRC"), Self::field(d, "SSAMP"));
+        let srsrc_words = if f("R128") == 1 { 4 } else { 8 };
+        self.cur_img_srsrc_nonuniform =
+            self.image_handle_nonuniform_for(super::lower::sgpr_range_mask(srsrc, srsrc_words));
+        self.cur_img_ssamp_nonuniform =
+            self.image_handle_nonuniform_for(super::lower::sgpr_range_mask(ssamp, 4));
         let nsa = f("NSA");
         let nsa_enc = rdna2::encoding(&format!("MIMG_NSA{nsa}"));
         let addr_reg = |j: u64| -> u64 {
@@ -1723,9 +1728,15 @@ impl Lw {
                 // fall back safely to the SRV). `image_load` only – a UAV view is one mip.
                 let mut rw = None;
                 if base == "load" && !self.img_writes.is_empty() {
-                    let t1 = self.addc(tw0, 1);
+                    let mut t1 = None;
                     for k in 0..self.img_writes.len() {
                         let w = self.rd(super::lower::VAR_IMG_WRITE + k as u32);
+                        // Skip the UAV/SRV runtime split when SSA proves no `image_store` /
+                        // `image_atomic` can reach this `image_load` on slot `k` (`0` sentinel).
+                        if self.s.m.const_u64(w) == Some(0) {
+                            continue;
+                        }
+                        let t1 = *t1.get_or_insert_with(|| self.addc(tw0, 1));
                         let e = self.cmp(Pred::Eq, w, t1);
                         rw = Some(match rw {
                             Some(r) => self.lor(r, e),
@@ -2535,7 +2546,7 @@ mod heap_bounds_tests {
 
         // User SGPRs: s[4:11] = tex0 (1x1 UAV), s[12:19] = tex1 (1x1 counter UAV), s[20:27] = tex2 (1x1 SRV-only).
         // `user_sgprs = 28` => `s28 = tgid.x`, `v0 = tid.x` (0..31).
-        let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 28, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+        let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 28, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
         let initial_val: u32 = 0xDEAD_0000;
         let written_val: u32 = 0x1234_5678;
         let srv_sentinel: u32 = 0xCAFE_BABE;
@@ -2700,7 +2711,7 @@ mod heap_bounds_tests {
 
         let opts_w32 = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
         let opts_w64 = kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
-        let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 20, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 20, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
         let ms = MsInterface { outputs: vec![sig("SV_Position", 1, 0)], threads: 32, max_vertices: 32, max_primitives: 32, params: None };
         let vs = VsInterface { inputs: vec![], outputs: vec![sig("SV_Position", 1, 0)], attr_base: 4, params: None };
         let ps = PsInterface { inputs: vec![sig("SV_Position", 1, 0)], outputs: vec![sig("SV_Target", 64, 0)], input_ena: 0x2, attrs: None };
@@ -2856,5 +2867,81 @@ mod heap_bounds_tests {
                 "off mode must keep NonUniformResourceIndex (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
             );
         }
+    }
+
+    #[test]
+    fn image_load_skips_var_img_write_split_when_no_store_reaches() {
+        let enc = |n: &str, e: &str, f: &[(&str, u64)]| {
+            rdna2::encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"))
+        };
+        let opts = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let cs = recomp::CsInterface { threads: [32, 1, 1], user_sgprs: 16, tid_components: 1, ..Default::default() };
+        let _coh = recomp::emit::set_coherent_images_for_test(false);
+
+        let img_load = enc("IMAGE_LOAD", "ENC_MIMG", &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 0), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1)]);
+        let img_store = enc("IMAGE_STORE", "ENC_MIMG", &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 8 / 4), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1)]);
+        let endpgm = enc("S_ENDPGM", "ENC_SOPP", &[]);
+
+        let count_tex_loads = |code: &[u8], label: &str| -> usize {
+            let k = kernel::translate_compute(code, opts, &cs).expect(label);
+            validate::validate(&k.dxil).expect(label);
+            let dis = validate::disassemble(&k.dxil).expect(label);
+            dis.lines()
+                .filter(|l| l.contains("call ") && l.contains("@dx.op.textureLoad."))
+                .count()
+        };
+
+        if recomp::dxc::location().is_err() {
+            return;
+        }
+
+        // 1. IMAGE_LOAD BEFORE IMAGE_STORE (straight-line): no store reaches load -> skips
+        //    VAR_IMG_WRITE UAV/SRV split (only 3 SRV textureLoads: U32/I32/F32, 0 UAV loads).
+        let before_code = [img_load.clone(), img_store.clone(), endpgm.clone()].concat();
+        assert_eq!(
+            count_tex_loads(&before_code, "load_before_store"),
+            3,
+            "IMAGE_LOAD before IMAGE_STORE must emit only 3 SRV textureLoads (no UAV split)"
+        );
+
+        // 2. IMAGE_LOAD AFTER IMAGE_STORE: store reaches load -> keeps UAV/SRV runtime split
+        //    (6 textureLoads: 3 SRV + 3 UAV).
+        let after_code = [
+            img_store.clone(),
+            img_load.clone(),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 128)]),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 128)]),
+            enc("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 4), ("SADDR", 0x7D)]),
+            endpgm.clone(),
+        ]
+        .concat();
+        assert_eq!(
+            count_tex_loads(&after_code, "load_after_store"),
+            6,
+            "IMAGE_LOAD after IMAGE_STORE must keep the 3 SRV + 3 UAV runtime split"
+        );
+
+        // 3. IMAGE_LOAD inside a loop BEFORE IMAGE_STORE: loop backedge feeds VAR_IMG_WRITE back
+        //    into header -> SSA phi is non-const -> MUST keep the 3 SRV + 3 UAV runtime split!
+        let loop_body = [
+            img_load,
+            img_store,
+            enc("S_ADD_U32", "ENC_SOP2", &[("SDST", 20), ("SSRC0", 20), ("SSRC1", 129)]),
+            enc("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 20), ("SSRC1", 132)]),
+        ]
+        .concat();
+        let back = (-((loop_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let loop_code = [
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 20), ("SSRC0", 128)]),
+            loop_body,
+            enc("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back)]),
+            endpgm,
+        ]
+        .concat();
+        assert_eq!(
+            count_tex_loads(&loop_code, "load_in_loop_with_store"),
+            6,
+            "IMAGE_LOAD in loop with IMAGE_STORE backedge must keep the 3 SRV + 3 UAV runtime split"
+        );
     }
 }

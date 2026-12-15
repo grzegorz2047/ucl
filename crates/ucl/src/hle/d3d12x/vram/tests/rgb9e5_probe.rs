@@ -454,7 +454,7 @@ fn gpu_probe_rgb9e5_aliasing_r32_uint_store_and_srgb_typeless() {
         // 1. Direct DXIL IMAGE_STORE dmask:0xf into R32_UINT (2D & 3D), R8_UINT (2D), R8_UNORM (2D)
         let enc = |n: &str, e: &str, f: &[(&str, u64)]| rdna2::encode(n, e, f, None).unwrap();
         let enc_lit = |n: &str, e: &str, f: &[(&str, u64)], lit: u32| rdna2::encode(n, e, f, Some(lit)).unwrap();
-        let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 12, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 12, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
         let kopts = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
         let wave32 = runner::wave32_supported() == Ok(true);
         if !wave32 {

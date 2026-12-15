@@ -55,9 +55,10 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             settings.push((name, "1".to_string()));
             continue;
         }
-        // `UCL_X64_GLOBAL_WAITCNT_ORDER` and `UCL_X64_LDS_MASK_DEMAND` both default OFF (opt-in via
-        // `=1`); normalize both onto their effective boolean pair so equivalent env combinations
-        // share the same warm-settings key and every distinct effective state partitions cleanly.
+        // `UCL_X64_LDS_MASK_DEMAND` defaults ON (opt-out via `0`/`false`/`off`), while
+        // `UCL_X64_GLOBAL_WAITCNT_ORDER` defaults OFF (opt-in via `=1`); normalize both onto
+        // their effective boolean pair so equivalent env combinations share the same
+        // warm-settings key and every distinct effective state partitions cleanly.
         if name == "UCL_X64_LDS_MASK_DEMAND" {
             raw_lds_mask_demand = Some(value);
             continue;
@@ -90,7 +91,7 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
         }
         settings.push((name, value));
     }
-    let lds_on = raw_lds_mask_demand.as_deref().is_some_and(|v| v.trim() == "1");
+    let lds_on = crate::gpu::recomp::emit::parse_opt_out_flag(raw_lds_mask_demand.as_deref());
     let gw_on = crate::gpu::recomp::emit::parse_x64_global_waitcnt_order(
         raw_global_waitcnt_order.as_deref(),
         lds_on,
@@ -116,7 +117,7 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     }
     settings.sort();
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"ucl-pipeline-settings-v2\0");
+    bytes.extend_from_slice(b"ucl-pipeline-settings-v3\0");
     for (name, value) in settings {
         bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
         bytes.extend_from_slice(name.as_bytes());
@@ -183,7 +184,6 @@ mod tests {
         for var in [
             "UCL_UNIFORM_MEM_HANDLES",
             "UCL_X64_GLOBAL_WAITCNT_ORDER",
-            "UCL_X64_LDS_MASK_DEMAND",
             "UCL_X64_PURE_LANE_W32",
         ] {
             assert!(semantic_pipeline_setting(var), "{var} must be a semantic pipeline setting");
@@ -193,6 +193,17 @@ mod tests {
                 "{var}=1 must partition warm-library settings key"
             );
         }
+        assert!(semantic_pipeline_setting("UCL_X64_LDS_MASK_DEMAND"));
+        assert_eq!(
+            plain,
+            key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_LDS_MASK_DEMAND", "1")]),
+            "UCL_X64_LDS_MASK_DEMAND defaults ON and shares base key with =1"
+        );
+        assert_ne!(
+            plain,
+            key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_LDS_MASK_DEMAND", "0")]),
+            "UCL_X64_LDS_MASK_DEMAND=0 must partition warm-library settings key"
+        );
     }
 
     #[test]
@@ -259,6 +270,16 @@ mod tests {
         };
         let base = v2(&[("UCL_DIRECT_DXIL", "1")]);
         let lds0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_LDS_MASK_DEMAND", "0")]);
+        let lds0_gw0 = v2(&[
+            ("UCL_DIRECT_DXIL", "1"),
+            ("UCL_X64_LDS_MASK_DEMAND", "0"),
+            ("UCL_X64_GLOBAL_WAITCNT_ORDER", "0"),
+        ]);
+        let lds0_gw1 = v2(&[
+            ("UCL_DIRECT_DXIL", "1"),
+            ("UCL_X64_LDS_MASK_DEMAND", "0"),
+            ("UCL_X64_GLOBAL_WAITCNT_ORDER", "1"),
+        ]);
         let gw0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_GLOBAL_WAITCNT_ORDER", "0")]);
         let gw1_only = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_GLOBAL_WAITCNT_ORDER", "1")]);
         let lds1_default = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_LDS_MASK_DEMAND", "1")]);
@@ -273,14 +294,17 @@ mod tests {
             ("UCL_X64_GLOBAL_WAITCNT_ORDER", "0"),
         ]);
 
-        // Equivalent effective pairs share identical keys (unset gw == "0" regardless of lds_on).
-        assert_eq!(base, lds0);
+        // Equivalent effective pairs share identical keys (LDS defaults ON; GW defaults OFF).
+        assert_eq!(base, lds1_default);
         assert_eq!(base, gw0);
-        assert_eq!(lds1_default, lds1_gw0);
-        assert_ne!(lds1_default, lds1_gw1);
+        assert_eq!(base, lds1_gw0);
+        assert_eq!(lds0, lds0_gw0);
+        assert_eq!(gw1_only, lds1_gw1);
+        assert_ne!(base, lds0);
+        assert_ne!(base, lds1_gw1);
 
         // All four distinct effective (lds_mask_demand, global_waitcnt_order) states partition.
-        let distinct = [base, gw1_only, lds1_default, lds1_gw1];
+        let distinct = [lds0, lds0_gw1, lds1_default, lds1_gw1];
         for i in 0..distinct.len() {
             for j in (i + 1)..distinct.len() {
                 assert_ne!(distinct[i], distinct[j], "effective states {i} and {j} must partition warm key");

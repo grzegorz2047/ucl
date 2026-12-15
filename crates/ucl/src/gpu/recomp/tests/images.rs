@@ -301,7 +301,7 @@ fn gpu_static_samplers_from_constants_in_code() {
         ("GLOBAL_STORE_DWORDX2", "ENC_FLAT_GLBL", vec![("ADDR", 8), ("DATA", 10), ("SADDR", 0x7D)], None),
     ]);
     let refs: Vec<_> = compute.iter().map(|(n, e, fields, literal)| (*n, *e, fields.as_slice(), *literal)).collect();
-    let cs = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 24, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = super::super::CsInterface { threads: [32, 1, 1], user_sgprs: 24, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     let options = crate::gpu::dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
     let translated = crate::gpu::dxil::kernel::translate_compute(&prog(&refs), options, &cs).unwrap();
     assert_eq!(translated.static_samplers, [(point, false), (linear, false)]);

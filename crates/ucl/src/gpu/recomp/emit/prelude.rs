@@ -859,8 +859,9 @@ pub(crate) fn x64_lds_mask_demand_test_override() -> Option<bool> {
 }
 
 /// Whether split-wave64 direct compute/mesh DXIL enables demand-only `mask_exchange` on LDS
-/// shaders (keeping 1-word exchange slots) with precise `ENC_SOPK`/`DS_*` liveness and LDS WAW
-/// ordering. Opt-in (`UCL_X64_LDS_MASK_DEMAND=1`).
+/// shaders (with 3-word compare batching when guest LDS + scratch fits within 32 KiB TGSM),
+/// precise `ENC_SOPK`/`DS_*` liveness, and LDS WAW ordering. Default on
+/// (`UCL_X64_LDS_MASK_DEMAND=0`/`false`/`off` disables).
 ///
 /// Cross-half global `s_waitcnt*` ordering (`UCL_X64_GLOBAL_WAITCNT_ORDER`) defaults OFF and is
 /// opt-in via `UCL_X64_GLOBAL_WAITCNT_ORDER=1`.
@@ -869,7 +870,7 @@ pub(crate) fn x64_lds_mask_demand_wanted() -> bool {
     if let Some(v) = TEST_X64_LDS_MASK_DEMAND.with(|c| c.get()) {
         return v;
     }
-    std::env::var("UCL_X64_LDS_MASK_DEMAND").is_ok_and(|v| v.trim() == "1")
+    parse_opt_out_flag(std::env::var("UCL_X64_LDS_MASK_DEMAND").ok().as_deref())
 }
 
 #[cfg(test)]

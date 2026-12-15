@@ -187,7 +187,6 @@ fn inst_statically_allowed(d: &Decoded) -> bool {
             | "S_TRAP"
             | "S_TTRACEDATA"
             | "S_TTRACEDATA_IMM"
-            | "V_READFIRSTLANE_B32"
             | "V_READLANE_B32"
             | "V_WRITELANE_B32"
             | "V_PERMLANE16_B32"
@@ -456,17 +455,265 @@ struct ExecBranch {
     nonzero_target: usize,
 }
 
+type VgprSet = [u64; 4];
+
+#[inline]
+fn vgpr_get(set: VgprSet, v: u64) -> bool {
+    v < 256 && ((set[(v >> 6) as usize] >> (v & 63)) & 1) != 0
+}
+
+#[inline]
+fn vgpr_set(set: &mut VgprSet, v: u64) {
+    if v < 256 {
+        set[(v >> 6) as usize] |= 1u64 << (v & 63);
+    }
+}
+
+#[inline]
+fn vgpr_clear(set: &mut VgprSet, v: u64) {
+    if v < 256 {
+        set[(v >> 6) as usize] &= !(1u64 << (v & 63));
+    }
+}
+
+#[inline]
+fn vgpr_and(a: VgprSet, b: VgprSet) -> VgprSet {
+    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FlowState {
+    taint: u128,
+    scc_exec: bool,
+    uniform_vgpr: VgprSet,
+    /// Aligned 64-bit SGPR pairs (including `EXEC`) known to equal the entry launch `EXEC`.
+    full_exec_copies: u128,
+    /// True iff every reaching path guarantees this wave32 half has `EXEC != 0`.
+    exec_nonempty: bool,
+    /// True iff every reaching path set `VCC` via a plain `V_CMP_*` on wave-uniform operands
+    /// under full launch `EXEC`, with no intervening write to `VCC`.
+    vcc_uniform: bool,
+}
+
+impl FlowState {
+    #[inline]
+    fn exec_is_full(&self) -> bool {
+        (self.full_exec_copies & EXEC) == EXEC
+    }
+}
+
+/// True iff every explicit/implicit source operand of `d` is proven wave-uniform
+/// (untainted SGPRs, inline constants/literals, or VGPRs currently in `u_vgpr`).
+fn all_sources_wave_uniform(d: &Decoded, taint: u128, u_vgpr: VgprSet) -> bool {
+    if d.variant != Variant::Plain {
+        return false;
+    }
+    let (vreads, _) = rdna2::vgpr_uses(d);
+    if !vreads.into_iter().all(|v| vgpr_get(u_vgpr, v)) {
+        return false;
+    }
+    let (sreads, _) = inst_sgpr_scc_rw(d);
+    if (sreads & taint) != 0 {
+        return false;
+    }
+    for o in d.ienc.operands {
+        if !o.input || o.implicit {
+            continue;
+        }
+        let Some(f) = o.field else {
+            return false;
+        };
+        if f == "LITERAL" {
+            continue;
+        }
+        let Some(v) = field(d, f) else {
+            return false;
+        };
+        let n = (o.size as u64).div_ceil(32).max(1);
+        let width = d.enc.field_width(f);
+        if o.ty.starts_with("OPR_VGPR") && width <= 8 {
+            if !(v..v + n).all(|r| vgpr_get(u_vgpr, r)) {
+                return false;
+            }
+        } else if o.ty.starts_with("OPR_SRC")
+            || o.ty.starts_with("OPR_VGPR")
+            || o.ty.starts_with("OPR_SSRC")
+        {
+            if (256..512).contains(&v) {
+                let r0 = v - 256;
+                if !(r0..r0 + n).all(|r| vgpr_get(u_vgpr, r)) {
+                    return false;
+                }
+            } else if v <= 124 {
+                if v + n > 125 {
+                    return false;
+                }
+                let mask = ((1u128 << n) - 1) << v;
+                if (taint & mask) != 0 {
+                    return false;
+                }
+            } else if v == 125
+                || (128..=208).contains(&v)
+                || (240..=248).contains(&v)
+                || v == 255
+            {
+                // NULL, inline integer/float constant, or 32-bit literal.
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn step_flow(d: &Decoded, mut st: FlowState) -> Option<FlowState> {
+    let n = d.inst.name;
+
+    // Wave-uniform `V_READFIRSTLANE_B32`: allowed ONLY when `SRC0` is a VGPR proven
+    // wave-uniform across all lanes AND execution is either unmasked (`exec_is_full`) or
+    // guaranteed non-empty (`exec_nonempty`, e.g. guarded by `s_cbranch_execz`).
+    if n == "V_READFIRSTLANE_B32" {
+        if d.variant != Variant::Plain || !(st.exec_is_full() || st.exec_nonempty) {
+            return None;
+        }
+        let sdst = field(d, "VDST")?;
+        if sdst >= 106 {
+            return None;
+        }
+        let src0 = field(d, "SRC0")?;
+        if !(256..512).contains(&src0) || !vgpr_get(st.uniform_vgpr, src0 - 256) {
+            return None;
+        }
+        let bit = 1u128 << sdst;
+        st.taint &= !bit;
+        st.full_exec_copies &= !bit;
+        return Some(st);
+    }
+
+    let (new_taint, new_scc_exec) = step_mask_taint(d, st.taint, st.scc_exec)?;
+
+    // Track `vcc_uniform`: true iff `VCC` was just written by a plain `V_CMP_*` whose
+    // operands are all wave-uniform under full launch `EXEC`.
+    let (_, uncond_w) = inst_sgpr_scc_rw(d);
+    if d.variant == Variant::Plain
+        && n.starts_with("V_CMP_")
+        && valu_mask_dst(d) == Some(VCC)
+    {
+        st.vcc_uniform = st.exec_is_full() && all_sources_wave_uniform(d, st.taint, st.uniform_vgpr);
+    } else {
+        let writes_vcc = (uncond_w & VCC) != 0
+            || (is_valu_mask_producer(d) && valu_mask_dst(d).is_some_and(|m| (m & VCC) != 0))
+            || field(d, "SDST").is_some_and(|r| r == 106 || r == 107);
+        if writes_vcc {
+            st.vcc_uniform = false;
+        }
+    }
+
+    // Track `uniform_vgpr`: only pure unmasked VALU writes whose sources are all wave-uniform
+    // produce a uniform VGPR; every other write (masked, memory, divergent, accumulator/D16)
+    // invalidates the destination VGPR(s).
+    let (_, vwrites) = rdna2::vgpr_uses(d);
+    if !vwrites.is_empty() {
+        let pure_uniform_valu = st.exec_is_full()
+            && d.variant == Variant::Plain
+            && matches!(d.enc.name, "ENC_VOP1" | "ENC_VOP2" | "ENC_VOP3" | "ENC_VOP3P")
+            && !is_per_lane_mask_consumer(n)
+            && !n.contains("INTERP")
+            && !n.contains("_D16")
+            && !n.contains("FMAC")
+            && !n.contains("MAC_")
+            && !n.contains("DOT2C")
+            && !n.contains("DOT4C")
+            && !n.contains("DOT8C")
+            && all_sources_wave_uniform(d, st.taint, st.uniform_vgpr);
+        if pure_uniform_valu {
+            for v in vwrites {
+                vgpr_set(&mut st.uniform_vgpr, v);
+            }
+        } else {
+            for v in vwrites {
+                vgpr_clear(&mut st.uniform_vgpr, v);
+            }
+        }
+    }
+
+    // Track `full_exec_copies` and `exec_nonempty`.
+    match n {
+        "S_MOV_B64" => {
+            let dm = field(d, "SDST").and_then(dst64_mask).unwrap_or(0);
+            let s0_full = field(d, "SSRC0").is_some_and(|c| {
+                c <= 126 && c != 125 && c % 2 == 0 && (st.full_exec_copies & (3u128 << c)) == (3u128 << c)
+            });
+            if s0_full {
+                st.full_exec_copies |= dm;
+            } else {
+                st.full_exec_copies &= !dm;
+            }
+            if dm == EXEC {
+                st.exec_nonempty = s0_full;
+            }
+        }
+        "S_AND_SAVEEXEC_B64" | "S_ANDN2_SAVEEXEC_B64" | "S_OR_SAVEEXEC_B64" | "S_XOR_SAVEEXEC_B64" => {
+            let dm = field(d, "SDST").and_then(dst64_mask).unwrap_or(0);
+            let was_full = st.exec_is_full();
+            if was_full {
+                st.full_exec_copies |= dm;
+            } else {
+                st.full_exec_copies &= !dm;
+            }
+            st.full_exec_copies &= !EXEC;
+            st.exec_nonempty = false;
+        }
+        _ => {
+            let mut killed = uncond_w;
+            if is_valu_mask_producer(d) {
+                killed |= valu_mask_dst(d).unwrap_or(0);
+            }
+            if let Some(sdst) = field(d, "SDST").filter(|&r| r <= 127 && r != 125) {
+                killed |= 1u128 << sdst;
+                if n.ends_with("_B64") && sdst + 1 <= 127 {
+                    killed |= 1u128 << (sdst + 1);
+                }
+            }
+            st.full_exec_copies &= !killed;
+            if (killed & EXEC) != 0 {
+                st.exec_nonempty = false;
+            }
+        }
+    }
+
+    st.taint = new_taint;
+    st.scc_exec = new_scc_exec;
+    Some(st)
+}
+
 fn analyze_mask_taint_and_branches(cfg: &Cfg) -> Option<Vec<ExecBranch>> {
     let nb = cfg.blocks.len();
     let mut visited = vec![false; nb];
-    let mut in_taint = vec![0u128; nb];
-    // `scc_exec_nz[b]` is true only if on ALL reaching paths to `b`, `SCC == (EXEC != 0)`.
-    let mut in_scc_exec = vec![false; nb];
+    let mut in_st = vec![
+        FlowState {
+            taint: 0,
+            scc_exec: false,
+            uniform_vgpr: [0; 4],
+            full_exec_copies: 0,
+            exec_nonempty: false,
+            vcc_uniform: false,
+        };
+        nb
+    ];
 
     let entry = cfg.rpo[0];
     visited[entry] = true;
-    in_taint[entry] = EXEC;
-    in_scc_exec[entry] = false;
+    in_st[entry] = FlowState {
+        taint: EXEC,
+        scc_exec: false,
+        uniform_vgpr: [0; 4],
+        full_exec_copies: EXEC,
+        exec_nonempty: true,
+        vcc_uniform: false,
+    };
 
     let mut changed = true;
     while changed {
@@ -475,36 +722,77 @@ fn analyze_mask_taint_and_branches(cfg: &Cfg) -> Option<Vec<ExecBranch>> {
             if !visited[b] {
                 continue;
             }
-            let mut taint = in_taint[b];
-            let mut scc_exec = in_scc_exec[b];
+            let mut st = in_st[b];
             for &idx in &cfg.blocks[b].insts {
-                (taint, scc_exec) = step_mask_taint(&cfg.insts[idx], taint, scc_exec)?;
+                st = step_flow(&cfg.insts[idx], st)?;
             }
-            // Validate terminator branch against current taint & `scc_exec`.
-            if let Term::Cond(bi, _, _) = cfg.blocks[b].term {
-                let bn = cfg.insts[bi].inst.name;
-                match bn {
-                    "S_CBRANCH_EXECZ" | "S_CBRANCH_EXECNZ" => {}
-                    "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => {
-                        if (taint & SCC) != 0 && !scc_exec {
-                            return None;
+            // Validate terminator branch against current taint, `scc_exec`, and `vcc_uniform`,
+            // and compute per-successor `exec_nonempty` refinements.
+            let mut edges: [(Option<usize>, FlowState); 2] = [(None, st), (None, st)];
+            match cfg.blocks[b].term {
+                Term::End => {}
+                Term::Jump(t) => {
+                    edges[0] = (Some(t), st);
+                }
+                Term::Cond(bi, taken, fallthrough) => {
+                    let bn = cfg.insts[bi].inst.name;
+                    let (mut st_t, mut st_f) = (st, st);
+                    match bn {
+                        "S_CBRANCH_EXECZ" => {
+                            st_t.exec_nonempty = false;
+                            st_f.exec_nonempty = true;
                         }
+                        "S_CBRANCH_EXECNZ" => {
+                            st_t.exec_nonempty = true;
+                            st_f.exec_nonempty = false;
+                        }
+                        "S_CBRANCH_SCC0" => {
+                            if (st.taint & SCC) != 0 {
+                                if !st.scc_exec {
+                                    return None;
+                                }
+                                st_t.exec_nonempty = false;
+                                st_f.exec_nonempty = true;
+                            }
+                        }
+                        "S_CBRANCH_SCC1" => {
+                            if (st.taint & SCC) != 0 {
+                                if !st.scc_exec {
+                                    return None;
+                                }
+                                st_t.exec_nonempty = true;
+                                st_f.exec_nonempty = false;
+                            }
+                        }
+                        "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" => {
+                            if !st.vcc_uniform {
+                                return None;
+                            }
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
+                    edges[0] = (Some(taken), st_t);
+                    edges[1] = (Some(fallthrough), st_f);
                 }
             }
-            for succ in block_succs(&cfg.blocks[b].term) {
+            for (succ_opt, edge_st) in edges {
+                let Some(succ) = succ_opt else { continue };
                 if !visited[succ] {
                     visited[succ] = true;
-                    in_taint[succ] = taint;
-                    in_scc_exec[succ] = scc_exec;
+                    in_st[succ] = edge_st;
                     changed = true;
                 } else {
-                    let nt = in_taint[succ] | taint;
-                    let ns = in_scc_exec[succ] && scc_exec;
-                    if nt != in_taint[succ] || ns != in_scc_exec[succ] {
-                        in_taint[succ] = nt;
-                        in_scc_exec[succ] = ns;
+                    let old = in_st[succ];
+                    let merged = FlowState {
+                        taint: old.taint | edge_st.taint,
+                        scc_exec: old.scc_exec && edge_st.scc_exec,
+                        uniform_vgpr: vgpr_and(old.uniform_vgpr, edge_st.uniform_vgpr),
+                        full_exec_copies: old.full_exec_copies & edge_st.full_exec_copies,
+                        exec_nonempty: old.exec_nonempty && edge_st.exec_nonempty,
+                        vcc_uniform: old.vcc_uniform && edge_st.vcc_uniform,
+                    };
+                    if merged != old {
+                        in_st[succ] = merged;
                         changed = true;
                     }
                 }
@@ -518,10 +806,9 @@ fn analyze_mask_taint_and_branches(cfg: &Cfg) -> Option<Vec<ExecBranch>> {
         if !visited[b] {
             continue;
         }
-        let mut taint = in_taint[b];
-        let mut scc_exec = in_scc_exec[b];
+        let mut st = in_st[b];
         for &idx in &cfg.blocks[b].insts {
-            (taint, scc_exec) = step_mask_taint(&cfg.insts[idx], taint, scc_exec)?;
+            st = step_flow(&cfg.insts[idx], st)?;
         }
         if let Term::Cond(bi, taken, fallthrough) = cfg.blocks[b].term {
             let bn = cfg.insts[bi].inst.name;
@@ -536,8 +823,8 @@ fn analyze_mask_taint_and_branches(cfg: &Cfg) -> Option<Vec<ExecBranch>> {
                     zero_target: fallthrough,
                     nonzero_target: taken,
                 }),
-                "S_CBRANCH_SCC0" if (taint & SCC) != 0 => {
-                    if !scc_exec {
+                "S_CBRANCH_SCC0" if (st.taint & SCC) != 0 => {
+                    if !st.scc_exec {
                         return None;
                     }
                     branches.push(ExecBranch {
@@ -546,8 +833,8 @@ fn analyze_mask_taint_and_branches(cfg: &Cfg) -> Option<Vec<ExecBranch>> {
                         nonzero_target: fallthrough,
                     });
                 }
-                "S_CBRANCH_SCC1" if (taint & SCC) != 0 => {
-                    if !scc_exec {
+                "S_CBRANCH_SCC1" if (st.taint & SCC) != 0 => {
+                    if !st.scc_exec {
                         return None;
                     }
                     branches.push(ExecBranch {
@@ -557,6 +844,11 @@ fn analyze_mask_taint_and_branches(cfg: &Cfg) -> Option<Vec<ExecBranch>> {
                     });
                 }
                 "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => {}
+                "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" => {
+                    if !st.vcc_uniform {
+                        return None;
+                    }
+                }
                 _ => return None,
             }
         }
@@ -856,70 +1148,119 @@ pub(super) fn compute_can_reach_exit(cfg: &Cfg) -> Vec<bool> {
 
 /// Iterative immediate post-dominator (`None` means virtual EXIT node, unreachable, or a
 /// block with no path to `Term::End` / a successor trapped in a non-exiting cycle).
+/// Uses Cooper-Harvey-Kennedy iterative post-dominators (`O(V + E)` memory and time).
 pub(super) fn compute_postdominators(cfg: &Cfg) -> Vec<Option<usize>> {
     let nb = cfg.blocks.len();
     let exit_node = nb;
     let can_reach_exit = compute_can_reach_exit(cfg);
-    // Full post-dominator bitsets over `0..=nb` represented as `Vec<Vec<bool>>` (CFGs are small).
-    // Only blocks with `can_reach_exit[b]` are initialized to all-true and participate in the
-    // fixpoint; blocks in non-exiting cycles remain all-false and keep `ipdom[b] = None` so they
-    // never receive a bogus `ipdom` from all-true initialization (and any branch with a
-    // non-exiting successor intersects with all-false and also receives `ipdom = None`).
-    let mut pdom = vec![vec![false; nb + 1]; nb + 1];
+
+    // Build reverse CFG adjacency over blocks that can reach `Term::End`, rooted at `exit_node`.
+    let mut rev_succs = vec![Vec::new(); nb + 1];
     for &b in &cfg.rpo {
-        if can_reach_exit[b] {
-            pdom[b].fill(true);
+        if !can_reach_exit[b] {
+            continue;
+        }
+        let mut has_succ = false;
+        for succ in block_succs(&cfg.blocks[b].term) {
+            has_succ = true;
+            if can_reach_exit[succ] {
+                rev_succs[succ].push(b);
+            }
+        }
+        if !has_succ {
+            rev_succs[exit_node].push(b);
         }
     }
-    pdom[exit_node][exit_node] = true;
+
+    // Iterative DFS post-order from `exit_node` -> reverse post-order (`rev_rpo`).
+    let mut seen = vec![false; nb + 1];
+    let mut postorder = Vec::with_capacity(nb + 1);
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(nb + 1);
+    seen[exit_node] = true;
+    stack.push((exit_node, 0));
+    while let Some((u, idx)) = stack.pop() {
+        if idx < rev_succs[u].len() {
+            stack.push((u, idx + 1));
+            let v = rev_succs[u][idx];
+            if !seen[v] {
+                seen[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            postorder.push(u);
+        }
+    }
+    postorder.reverse();
+    let rev_rpo = postorder;
+    let mut rpo_num = vec![usize::MAX; nb + 1];
+    for (pos, &node) in rev_rpo.iter().enumerate() {
+        rpo_num[node] = pos;
+    }
+
+    const UNDEF: usize = usize::MAX;
+    const NO_PDOM: usize = usize::MAX - 1;
+    let mut idom = vec![UNDEF; nb + 1];
+    idom[exit_node] = exit_node;
+
+    let intersect = |idom: &[usize], rpo_num: &[usize], mut a: usize, mut b: usize| -> usize {
+        if a == NO_PDOM || b == NO_PDOM {
+            return NO_PDOM;
+        }
+        while a != b {
+            while rpo_num[a] > rpo_num[b] {
+                a = idom[a];
+                if a == NO_PDOM || a == UNDEF {
+                    return NO_PDOM;
+                }
+            }
+            while rpo_num[b] > rpo_num[a] {
+                b = idom[b];
+                if b == NO_PDOM || b == UNDEF {
+                    return NO_PDOM;
+                }
+            }
+        }
+        a
+    };
 
     let mut changed = true;
     while changed {
         changed = false;
-        for &b in cfg.rpo.iter().rev() {
-            if !can_reach_exit[b] {
-                continue;
-            }
-            let mut new_set = vec![true; nb + 1];
+        for &b in rev_rpo.iter().skip(1) {
+            let mut new_idom = UNDEF;
             let mut has_succ = false;
             for succ in block_succs(&cfg.blocks[b].term) {
                 has_succ = true;
-                for i in 0..=nb {
-                    new_set[i] &= pdom[succ][i];
+                if !can_reach_exit[succ] {
+                    // A successor trapped in a non-exiting cycle prevents any node from
+                    // post-dominating `b`.
+                    new_idom = NO_PDOM;
+                    break;
                 }
+                if idom[succ] == UNDEF {
+                    continue;
+                }
+                new_idom = if new_idom == UNDEF {
+                    succ
+                } else {
+                    intersect(&idom, &rpo_num, new_idom, succ)
+                };
             }
             if !has_succ {
-                // `Term::End` connects to virtual EXIT.
-                for i in 0..=nb {
-                    new_set[i] &= pdom[exit_node][i];
-                }
+                new_idom = exit_node;
             }
-            new_set[b] = true;
-            if new_set != pdom[b] {
-                pdom[b] = new_set;
+            if new_idom != UNDEF && idom[b] != new_idom {
+                idom[b] = new_idom;
                 changed = true;
             }
         }
     }
 
-    // Immediate post-dominator: strict post-dominator `d != b` with the largest pdom set
-    // (equivalently, every other strict post-dominator of `b` also post-dominates `d`).
     let mut ipdom = vec![None; nb];
     for &b in &cfg.rpo {
-        if !can_reach_exit[b] {
-            continue;
+        if can_reach_exit[b] && idom[b] < nb {
+            ipdom[b] = Some(idom[b]);
         }
-        let mut best: Option<(usize, usize)> = None;
-        for d in 0..nb {
-            if d == b || !pdom[b][d] {
-                continue;
-            }
-            let sz = pdom[d].iter().filter(|&&x| x).count();
-            if best.is_none_or(|(_, bsz)| sz > bsz) {
-                best = Some((d, sz));
-            }
-        }
-        ipdom[b] = best.map(|(d, _)| d);
     }
     ipdom
 }
@@ -965,6 +1306,11 @@ fn written_non_exec_in_region(cfg: &Cfg, region: &[bool]) -> u128 {
                 written |= 1u128 << sdst;
                 if d.inst.name.ends_with("_B64") && sdst + 1 < 125 {
                     written |= 1u128 << (sdst + 1);
+                }
+            }
+            if d.inst.name == "V_READFIRSTLANE_B32" {
+                if let Some(vdst) = field(d, "VDST").filter(|&r| r < 125) {
+                    written |= 1u128 << vdst;
                 }
             }
         }
@@ -1765,5 +2111,172 @@ mod tests {
             !code_is_pure_lane_split_eligible(&side_infinite_cycle, &base_cs),
             "side-branched non-exiting cycle reachable from zero_target must fail closed"
         );
+    }
+
+    #[test]
+    fn gpu_w3_uniform_readfirstlane_and_vcc_branch_pure_lane() {
+        let base_cs = cs([64, 1, 1], 1);
+        let user_cs = CsInterface {
+            threads: [64, 1, 1],
+            user_sgprs: 4,
+            tid_components: 1,
+            ..Default::default()
+        };
+
+        // ---- Reject cases (must fail closed!) ----
+
+        // 1. Divergent VGPR `v0` (tid.x) fed to `V_READFIRSTLANE_B32` -> REJECT.
+        let rfl_divergent = assemble(&[
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        assert!(!code_is_pure_lane_split_eligible(&rfl_divergent, &user_cs));
+
+        // 2. Unguarded masked `V_READFIRSTLANE_B32` (after `s_and_saveexec_b64` WITHOUT
+        //    `s_cbranch_execz`, so an empty wave32 half could read an inactive lane!) -> REJECT.
+        let rfl_unguarded_masked = assemble(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 0)]), // uniform v2 = s0
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 2)]),
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        assert!(
+            !code_is_pure_lane_split_eligible(&rfl_unguarded_masked, &user_cs),
+            "unguarded masked V_READFIRSTLANE_B32 must fail closed"
+        );
+
+        // 3. VGPR written under masked EXEC becomes non-uniform (inactive lanes keep old value)
+        //    -> `V_READFIRSTLANE_B32` after restoring EXEC MUST reject.
+        let rfl_masked_write = assemble(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]), // uniform 0
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 129)]), // masked write -> divergent!
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)]),
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 2)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        assert!(
+            !code_is_pure_lane_split_eligible(&rfl_masked_write, &user_cs),
+            "VGPR written under masked EXEC must not be treated as uniform"
+        );
+
+        // 4. Divergent `V_CMP` -> `S_CBRANCH_VCCNZ` -> REJECT.
+        let vccnz_divergent = assemble(&[
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 144)]),
+            ins("S_CBRANCH_VCCNZ", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 129)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        assert!(!code_is_pure_lane_split_eligible(&vccnz_divergent, &base_cs));
+
+        // 5. Uniform `V_CMP` under masked EXEC -> `S_CBRANCH_VCCNZ` -> REJECT (empty half yields VCC=0).
+        let vccnz_masked_exec = assemble(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 0)]),
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 256), ("VSRC1", 160)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+            ins("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 1), ("VSRC1", 2)]),
+            ins("S_CBRANCH_VCCNZ", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 130)]),
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        assert!(
+            !code_is_pure_lane_split_eligible(&vccnz_masked_exec, &user_cs),
+            "V_CMP under masked EXEC feeding S_CBRANCH_VCCNZ must fail closed"
+        );
+
+        // 6. Loop-carried non-uniform VGPR phi -> `V_READFIRSTLANE_B32` -> REJECT.
+        let rfl_loop_phi = assemble(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]), // uniform init 0
+            // loop header (2 instructions inside loop before branch):
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 2)]), // 4B
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 256 + 0), ("VSRC1", 2)]), // 4B: becomes divergent!
+            ins("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 132)]), // 4B
+            ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", (-4i16) as u16 as u64)]), // 4B
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        assert!(
+            !code_is_pure_lane_split_eligible(&rfl_loop_phi, &user_cs),
+            "loop-carried non-uniform VGPR feeding V_READFIRSTLANE_B32 must fail closed"
+        );
+
+        // ---- Accept + live RTX 3060 GPU parity cases ----
+
+        // A. Top-level uniform VGPR (`v2 = s0 + 7`) -> `V_READFIRSTLANE_B32 s8, v2` +
+        //    `s_cbranch_execz`-guarded uniform `V_READFIRSTLANE_B32 s9, v3` (divergent EXEC where
+        //    only lanes `v0 < 16` enter, so half 1 has EXEC == 0 and skips cleanly!) +
+        //    uniform `V_CMP_EQ_U32 v2, s1` -> `S_CBRANCH_VCCNZ` / `S_CBRANCH_VCCZ`.
+        let prog_w3 = assemble(&[
+            // Uniform VGPRs derived purely from SGPRs/constants:
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 0)]),                         // v2 = s0
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 135), ("VSRC1", 2)]),      // v2 = s0 + 7
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 131), ("VSRC1", 2)]),      // v3 = s0 + 10
+            // Top-level uniform V_READFIRSTLANE_B32:
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 2)]),         // s8 = s0 + 7
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 8), ("VSRC1", 0)]),        // v4 = (s0 + 7) + v0
+            // s_cbranch_execz-guarded uniform V_READFIRSTLANE_B32 (only lanes v0 < 16 active -> half 1 empty!):
+            ins("V_CMP_LT_U32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 256), ("SRC1", 144)]),   // v0 < 16
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 106)]),
+            ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 2)]),
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 256 + 3)]),         // s9 dead at join!
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 9), ("VSRC1", 4)]),        // v4 += s0 + 10 (lanes < 16)
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 10)]),
+            // Uniform V_CMP_EQ_U32 (v2 == s1) -> S_CBRANCH_VCCNZ (branch on wave-uniform VCC):
+            ins("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 1), ("VSRC1", 2)]),                     // vcc = (s1 == s0 + 7)
+            ins("S_CBRANCH_VCCNZ", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 148), ("VSRC1", 4)]),      // if !=: v4 += 20
+            // Uniform V_CMP_GT_U32 (s2 > v2) -> S_CBRANCH_VCCZ:
+            ins("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 2), ("VSRC1", 2)]),                     // vcc = (s2 > s0 + 7)
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 158), ("VSRC1", 4)]),      // if s2 > s0+7: v4 += 30
+            // Store v4 to mem[v0]:
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 8), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]);
+        assert!(
+            code_is_pure_lane_split_eligible(&prog_w3, &user_cs),
+            "wave-uniform V_READFIRSTLANE_B32 + S_CBRANCH_VCCZ/VCCNZ must qualify for pure_lane"
+        );
+
+        let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let k_ref = {
+            let _g = emit::set_x64_pure_lane_w32_for_test(false);
+            kernel::translate_compute(&prog_w3, o, &user_cs).expect("translate ref")
+        };
+        let k_pl = {
+            let _g = emit::set_x64_pure_lane_w32_for_test(true);
+            kernel::translate_compute(&prog_w3, o, &user_cs).expect("translate pure_lane")
+        };
+        super::super::validate::validate(&k_ref.dxil).expect("ref DXIL valid");
+        super::super::validate::validate(&k_pl.dxil).expect("pure_lane DXIL valid");
+        if crate::gpu::recomp::dxc::location().is_ok() {
+            let dis = super::super::validate::disassemble(&k_pl.dxil).expect("disasm");
+            assert!(
+                !dis.contains("ucl_xw") && !dis.contains("ucl_xs") && !dis.contains("ucl_xc"),
+                "pure_lane W3 DXIL must not emit split TGSM arrays:\n{dis}"
+            );
+        }
+
+        if runner::wave32_supported() != Ok(true) {
+            return runner::skip_test("no wave32");
+        }
+        for (s0, s1, s2) in [(10u32, 17u32, 25u32), (10, 99, 5), (5, 12, 12)] {
+            let mut io = [0u32; KERNEL_SGPRS];
+            io[0] = s0;
+            io[1] = s1;
+            io[2] = s2;
+            let out_ref = runner::dispatch(&k_ref.dxil, [1, 1, 1], &io, &[0u32; 64]).unwrap();
+            let out_pl = runner::dispatch(&k_pl.dxil, [1, 1, 1], &io, &[0u32; 64]).unwrap();
+            assert_eq!(
+                &out_pl[..64],
+                &out_ref[..64],
+                "pure_lane W3 must match split-wave64 bit-for-bit for s0={s0}, s1={s1}, s2={s2}"
+            );
+        }
     }
 }

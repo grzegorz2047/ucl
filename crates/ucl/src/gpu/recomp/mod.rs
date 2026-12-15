@@ -576,6 +576,9 @@ pub struct CsInterface {
     pub tg_size: bool,
     /// thread id VGPRs: 1 (v0), 2 (v0, v1) or 3 (v0..v2)
     pub tid_components: u32,
+    /// Declared guest LDS reservation in bytes from `COMPUTE_PGM_RSRC2.LDS_SIZE`
+    /// (`((rsrc2 >> 15) & 0x1FF) * 512`), or `None` when unknown / zero.
+    pub lds_bytes: Option<u32>,
 }
 
 impl CsInterface {
@@ -591,12 +594,14 @@ impl CsInterface {
     }
 
     fn from_rsrc2(threads: [u32; 3], r: u32) -> Self {
+        let lds_blocks = (r >> 15) & 0x1FF;
         Self {
             threads,
             user_sgprs: (r >> 1) & 31,
             tgid: [(r >> 7) & 1 == 1, (r >> 8) & 1 == 1, (r >> 9) & 1 == 1],
             tg_size: (r >> 10) & 1 == 1,
             tid_components: ((r >> 11) & 3) + 1,
+            lds_bytes: (lds_blocks > 0).then_some(lds_blocks * 512),
         }
     }
 }

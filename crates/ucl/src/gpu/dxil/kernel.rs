@@ -9,7 +9,7 @@
 //! `recomp::CsInterface`): user SGPRs from `io`, then the enabled group ids
 //! and TG_SIZE; v0..v2 = thread id in the group; results only through memory.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::cfg::{Cfg, Term};
 use super::container::Stage;
@@ -38,7 +38,7 @@ pub struct KernelOptions {
 /// identity (`recomp::pso`): bump it when `pso::direct_compute` / `direct_graphics` change the
 /// containers. An edit of `gpu/dxil` needs no bump, `UCL_DIRECT_DXIL_SOURCE_ID` is its hash
 /// (the `gpu/dxil` sources are not in build.rs's translator source hash).
-pub const TRANSLATOR_VERSION: u32 = 12;
+pub const TRANSLATOR_VERSION: u32 = 13;
 
 /// Console compute shaders (and the kernel tests) go through this translator, with the HLSL
 /// path as the fallback for what it cannot translate yet: the default, and `UCL_DIRECT_DXIL=1`.
@@ -324,7 +324,7 @@ fn only_compute_entries_emit_native_16bit_stores() {
         stream: 0,
     };
     let opts = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
-    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     let msi = MsInterface {
         outputs: vec![sig("SV_Position", 1, 0)],
         threads: 32,
@@ -392,7 +392,7 @@ fn uniform_mem_handles_marks_smem_uniform_and_dedups_st_part_handles() {
         mem_windows: 4 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT,
         sampler_base: 0,
     };
-    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
 
     let base_k = {
         let _g = crate::gpu::recomp::emit::set_uniform_mem_handles_for_test(false);
@@ -780,13 +780,14 @@ fn translate_on_this_thread(
         && !pure_lane_split
         && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
     let has_mesh_loops = is_mesh;
+    let allow_batch = !has_lds || (precise_lds_sopk && allow_lds_compare_batch(&entry, &cfg.insts));
     let masks = if (compute || is_mesh)
         && split
         && !pure_lane_split
         && !all_masks
         && (!has_lds || precise_lds_sopk)
     {
-        super::mask_exchange::plan_with(&cfg, precise_lds_sopk, !has_lds)
+        super::mask_exchange::plan_with(&cfg, precise_lds_sopk, allow_batch)
     } else {
         Default::default()
     };
@@ -816,6 +817,11 @@ fn translate_on_this_thread(
     }
     lw.mask_batch_end = masks.batch_end;
     lw.waterfall_seeds = waterfall_seeds.clone();
+    let (sgpr_div_all, sgpr_div_at_pc, sgpr_div_branch_pcs) =
+        compute_sgpr_divergence(&cfg, gfx || !waterfall_seeds.is_empty() || lw.has_ps_local_masks);
+    lw.sgpr_divergent_all = sgpr_div_all;
+    lw.sgpr_divergent_at_pc = sgpr_div_at_pc;
+    lw.sgpr_div_branch_pcs = sgpr_div_branch_pcs;
     if super::lower_valu::exact_rcp_enabled() {
         lw.exact_rcp_pcs = super::lower_valu::find_exact_rcp_pcs(&cfg);
     }
@@ -1425,6 +1431,298 @@ fn uses_pops(insts: &[Decoded]) -> bool {
     })
 }
 
+/// True when a split-wave64 compute shader with guest LDS has enough headroom inside the 32 KiB
+/// D3D12 TGSM limit (`ucl_lds[8192]`) to allow 3-word compare batching without overlapping guest
+/// LDS (`guest_lds_bytes + batch_scratch_bytes <= 32768`). `Entry::DirectMesh`, `Entry::Mesh`,
+/// and shaders with unknown guest LDS size (`lds_bytes == None`) fail closed.
+fn allow_lds_compare_batch(entry: &Entry, insts: &[Decoded]) -> bool {
+    const TGSM_LIMIT_BYTES: u32 = 32_768;
+    let Entry::Compute(cs) = entry else {
+        return false;
+    };
+    let Some(guest_lds_bytes) = cs.lds_bytes else {
+        return false;
+    };
+    let threads = cs.threads.iter().product::<u32>();
+    let waves = threads.div_ceil(64).max(1);
+    let mut base_slot = 1u32;
+    let mut has_s_barrier = false;
+    for d in insts {
+        let n = d.inst.name;
+        if n == "S_BARRIER" {
+            has_s_barrier = true;
+        }
+        if n == "DS_BPERMUTE_B32" {
+            base_slot = base_slot.max(32);
+        }
+        if d.enc.name == "ENC_SMEM"
+            && ["GLC", "DLC"]
+                .iter()
+                .any(|f| crate::gpu::rdna2::field_value(d.enc, &d.words, f) == Some(1))
+        {
+            let w = match n.rsplit('_').next().unwrap_or("") {
+                "DWORDX2" => 2,
+                "DWORDX4" => 4,
+                "DWORDX8" => 8,
+                "DWORDX16" => 16,
+                _ => 1,
+            };
+            base_slot = base_slot.max(w);
+        }
+    }
+    let batch_slot = base_slot.max(3);
+    let bar_words = if has_s_barrier { 2 } else { 0 };
+    // Exact upper bound on `lanes::setup_storage` split overhead in `ucl_lds[0..8192]`:
+    // `slots = 4 * xslot * waves`, `counters = 2 * waves`, `xw = 1`, `safe_bar = 0|2`.
+    let scratch_words = 4u32
+        .saturating_mul(batch_slot)
+        .saturating_mul(waves)
+        .saturating_add(2u32.saturating_mul(waves))
+        .saturating_add(1 + bar_words);
+    let scratch_bytes = scratch_words.saturating_mul(4);
+    guest_lds_bytes
+        .checked_add(scratch_bytes)
+        .is_some_and(|total| total <= TGSM_LIMIT_BYTES)
+}
+
+/// Conservative forward CFG fixpoint computing per-SGPR divergence taint (`u128` over `0..=127`,
+/// with bit 125 = SCC, 106..=107 = VCC, 124 = M0, 126..=127 = EXEC) for Compute/Mesh/Kernel
+/// shaders. Vertex/Pixel stages and collapsed waterfalls pass `fail_closed = true` and return
+/// `u128::MAX` (all SGPRs divergent).
+///
+/// Returns `(shader_union_taint, per_pc_taint_before_inst, divergent_branch_pcs)`.
+fn compute_sgpr_divergence(
+    cfg: &Cfg,
+    fail_closed: bool,
+) -> (u128, BTreeMap<u64, u128>, HashSet<u64>) {
+    const M0: u128 = 1 << 124;
+    const SCC: u128 = 1 << 125;
+    const VCC: u128 = 3 << 106;
+    const EXEC: u128 = 3 << 126;
+
+    if fail_closed || cfg.blocks.is_empty() || cfg.rpo.is_empty() {
+        return (u128::MAX, BTreeMap::new(), HashSet::new());
+    }
+
+    // Fast O(N) scan: without any lane-to-SGPR read, system-reg read, or indirect control
+    // transfer, no SGPR can ever become wave-divergent on Compute/Mesh/Kernel.
+    let has_div_source = cfg.insts.iter().any(|d| {
+        let n = d.inst.name;
+        (d.inst.flags & crate::gpu::rdna2::F_INDIRECT) != 0
+            || matches!(
+                n,
+                "V_READFIRSTLANE_B32"
+                    | "V_READLANE_B32"
+                    | "S_GETREG_B32"
+                    | "S_SETPC_B64"
+                    | "S_SWAPPC_B64"
+            )
+            || n.starts_with("S_CALL")
+    });
+    if !has_div_source {
+        return (0, BTreeMap::new(), HashSet::new());
+    }
+
+    let inst_rw_all = |d: &Decoded| -> (u128, u128, u128) {
+        let (mut r, mut uncond_w) = super::pure_lane::inst_sgpr_scc_rw(d);
+        let mut all_w = uncond_w;
+        let (sr, sw) = crate::gpu::rdna2::sgpr_uses(d);
+        for reg in sr {
+            if reg <= 127 && reg != 125 {
+                r |= 1u128 << reg;
+            }
+        }
+        for reg in sw {
+            if reg <= 127 && reg != 125 {
+                all_w |= 1u128 << reg;
+            }
+        }
+        if super::pure_lane::is_valu_mask_producer(d) {
+            if let Some(dst) = super::pure_lane::valu_mask_dst(d) {
+                all_w |= dst;
+                uncond_w |= dst;
+            }
+        }
+        let n = d.inst.name;
+        if matches!(
+            n,
+            "V_CNDMASK_B32" | "V_ADD_CO_CI_U32" | "V_SUB_CO_CI_U32" | "V_SUBREV_CO_CI_U32"
+        ) {
+            let code = crate::gpu::rdna2::field_value(d.enc, &d.words, "SRC2").unwrap_or(106);
+            if code <= 126 && code != 125 {
+                r |= 3u128 << code;
+            } else if code == 127 {
+                r |= 1u128 << 127;
+            }
+        }
+        if n == "V_READFIRSTLANE_B32" {
+            r |= EXEC;
+        }
+        if n.starts_with("S_CMOV")
+            || matches!(
+                n,
+                "S_ADDK_I32"
+                    | "S_MULK_I32"
+                    | "S_BITSET0_B32"
+                    | "S_BITSET1_B32"
+                    | "S_BITSET0_B64"
+                    | "S_BITSET1_B64"
+            )
+        {
+            if let Some(sdst) = crate::gpu::rdna2::field_value(d.enc, &d.words, "SDST")
+                .filter(|&reg| reg <= 127 && reg != 125)
+            {
+                let width = if n.ends_with("_B64") { 2 } else { 1 };
+                let dm = super::lower::sgpr_range_mask(sdst, width) & !SCC;
+                r |= dm;
+                all_w |= dm;
+                uncond_w &= !dm;
+            }
+        }
+        if n.starts_with("S_MOVRELS") {
+            let base = crate::gpu::rdna2::field_value(d.enc, &d.words, "SSRC0")
+                .unwrap_or(0)
+                .min(106);
+            r |= M0 | super::lower::sgpr_range_mask(base, 106 - base);
+        }
+        (r, all_w, uncond_w)
+    };
+
+    let branch_reads = |d: &Decoded| -> u128 {
+        let n = d.inst.name;
+        if n.starts_with("S_CBRANCH_SCC") {
+            SCC
+        } else if n.starts_with("S_CBRANCH_VCC") {
+            VCC
+        } else if n.starts_with("S_CBRANCH_EXEC") {
+            EXEC
+        } else {
+            u128::MAX
+        }
+    };
+
+    let step = |d: &Decoded, div: u128, in_div_branch: bool| -> u128 {
+        let n = d.inst.name;
+        if (d.inst.flags & crate::gpu::rdna2::F_INDIRECT) != 0
+            || matches!(n, "S_SETPC_B64" | "S_SWAPPC_B64")
+            || n.starts_with("S_CALL")
+        {
+            return u128::MAX;
+        }
+        if matches!(n, "V_READFIRSTLANE_B32" | "V_READLANE_B32" | "S_GETREG_B32") {
+            let (_, all_w, _) = inst_rw_all(d);
+            let mut dst = all_w;
+            for f in ["VDST", "SDST"] {
+                if let Some(reg) = crate::gpu::rdna2::field_value(d.enc, &d.words, f)
+                    .filter(|&r| r <= 127 && r != 125)
+                {
+                    dst |= 1u128 << reg;
+                }
+            }
+            return div | dst;
+        }
+        if n.starts_with("S_MOVRELD") || n.starts_with("S_MOVRELSD") {
+            let (r, _, _) = inst_rw_all(d);
+            if in_div_branch || ((r | M0) & div) != 0 {
+                let base = crate::gpu::rdna2::field_value(d.enc, &d.words, "SDST")
+                    .unwrap_or(0)
+                    .min(106);
+                return div | super::lower::sgpr_range_mask(base, 106 - base);
+            }
+            return div;
+        }
+        let (r, all_w, uncond_w) = inst_rw_all(d);
+        if in_div_branch || (r & div) != 0 {
+            div | all_w
+        } else {
+            div & !uncond_w
+        }
+    };
+
+    let nb = cfg.blocks.len();
+    let mut ipdom: Option<Vec<Option<usize>>> = None;
+    let mut visited = vec![false; nb];
+    let mut in_div = vec![0u128; nb];
+    let mut cd_div = vec![false; nb];
+    let mut cd_expanded = vec![false; nb];
+    let entry = cfg.rpo[0];
+    visited[entry] = true;
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &cfg.rpo {
+            if !visited[b] {
+                continue;
+            }
+            let mut div = in_div[b];
+            let in_branch = cd_div[b];
+            for &idx in &cfg.blocks[b].insts {
+                div = step(&cfg.insts[idx], div, in_branch);
+            }
+            if !cd_expanded[b] {
+                if let Term::Cond(bi, t, f) = cfg.blocks[b].term {
+                    if in_branch || (div & branch_reads(&cfg.insts[bi])) != 0 {
+                        cd_expanded[b] = true;
+                        let ip = ipdom.get_or_insert_with(|| {
+                            super::pure_lane::compute_postdominators(cfg)
+                        });
+                        let stop = ip[b];
+                        for target in [t, f] {
+                            let region =
+                                super::pure_lane::reach_stopping_at(cfg, target, stop, None);
+                            for (u, &in_r) in region.iter().enumerate() {
+                                if in_r && !cd_div[u] {
+                                    cd_div[u] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for succ in super::pure_lane::block_succs(&cfg.blocks[b].term) {
+                if !visited[succ] {
+                    visited[succ] = true;
+                    in_div[succ] = div;
+                    changed = true;
+                } else {
+                    let next = in_div[succ] | div;
+                    if next != in_div[succ] {
+                        in_div[succ] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_div = 0u128;
+    let mut div_at_pc: BTreeMap<u64, u128> = BTreeMap::new();
+    let mut div_branch_pcs: HashSet<u64> = HashSet::new();
+    for &b in &cfg.rpo {
+        if !visited[b] {
+            continue;
+        }
+        let mut div = in_div[b];
+        let in_branch = cd_div[b];
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            div_at_pc
+                .entry(d.pc)
+                .and_modify(|m| *m |= div)
+                .or_insert(div);
+            all_div |= div;
+            if in_branch {
+                div_branch_pcs.insert(d.pc);
+            }
+            div = step(d, div, in_branch);
+            all_div |= div;
+        }
+    }
+    (all_div, div_at_pc, div_branch_pcs)
+}
+
 impl Lw {
     /// The translator's state for a program (`insts`, its blocks starting at `leaders`) at
     /// `entry`: the shader with its buffers,
@@ -1534,9 +1832,21 @@ impl Lw {
                 && crate::gpu::recomp::emit::wave_uniform_handles_wanted(),
             uniform_smem_vals: Default::default(),
             gfx_sgpr_divergent: insts.iter().any(|d| matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32")),
+            sgpr_divergent_all: if gfx
+                || insts.iter().any(|d| matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32"))
+            {
+                u128::MAX
+            } else {
+                0
+            },
+            sgpr_divergent_at_pc: Default::default(),
+            sgpr_div_branch_pcs: Default::default(),
             has_ps_local_masks: false,
             is_kernel_entry: kernel,
             cur_win_uniform: false,
+            cur_win_bounded_fast: None,
+            cur_img_srsrc_nonuniform: true,
+            cur_img_ssamp_nonuniform: true,
             heap_flat: reads_heap_flat(entry, heap_mem.is_some(), o.mem_windows),
             res,
             fmt_table: None,
@@ -1680,6 +1990,7 @@ impl Lw {
             // wave-divergent across live/helper lanes.
             if !lw.ps_masks.is_empty() {
                 lw.gfx_sgpr_divergent = true;
+                lw.sgpr_divergent_all = u128::MAX;
                 lw.has_ps_local_masks = true;
             }
         }
@@ -1889,7 +2200,7 @@ fn a_split_wave64_compute_program_stays_whole() {
 fn a_dispatch_chain_leaves_the_lanes_past_a_thread_limit_out() {
     use crate::gpu::recomp::{runner, IO_THREAD_LIMIT};
     let threads = [32, 1, 1];
-    let cs = CsInterface { threads, user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads, user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
     let mut lw = Lw::new(&[], &Default::default(), options, &Entry::Compute(cs.clone()));
     let (tid, gtid) = lw.setup_lanes_compute(threads, false);
@@ -2491,7 +2802,7 @@ fn gpu_compact_slots_use_the_dispatch_prologues_exec_mask() {
     ] {
         code.extend(encode(name, enc, fields, None).unwrap());
     }
-    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
     let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
     let kernel = translate_entry(&code, options, Entry::Compute(cs), Some(true), None).unwrap();
     let initial = [0xa5a5_5a5a; 32];
@@ -2504,5 +2815,247 @@ fn gpu_compact_slots_use_the_dispatch_prologues_exec_mask() {
             *word = lane as u32;
         }
         assert_eq!(&got[..initial.len()], &expected, "DispatchX thread limit {limit}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lds_compare_batch_gates_on_tgsm_budget_and_skips_direct_mesh() {
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::{emit, runner, MsInterface, KERNEL_SGPRS};
+
+    let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+    let cmp = |dst: u64, src: u64| ins("V_CMP_EQ_U32", "ENC_VOP3", &[("VDST", dst), ("SRC0", src), ("SRC1", 256)]);
+
+    // Split-wave64 compute shader with LDS access + 3 consecutive independent whole-live V_CMPs.
+    let code = [
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)]), // addr 0
+        ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)]),
+        cmp(2, 128),
+        cmp(4, 132),
+        cmp(6, 160),
+        ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 2), ("SSRC1", 4)]),
+        ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 7)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 10)]),
+        ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+        ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+        ins("S_ENDPGM", "ENC_SOPP", &[]),
+    ]
+    .concat();
+    let cfg = Cfg::build(&code).expect("cfg");
+
+    // 1. Unit checks on `allow_lds_compare_batch` TGSM budget gating:
+    //    For `[64, 1, 1]` (waves=1, no S_BARRIER, no DS_BPERMUTE):
+    //    scratch_words = 4 * 3 * 1 + 2 * 1 + 1 = 15 words = 60 bytes -> max guest LDS = 32708.
+    let mk_cs = |lds_bytes: Option<u32>| CsInterface {
+        threads: [64, 1, 1],
+        tid_components: 1,
+        lds_bytes,
+        ..Default::default()
+    };
+    assert!(allow_lds_compare_batch(&Entry::Compute(mk_cs(Some(4096))), &cfg.insts));
+    assert!(allow_lds_compare_batch(&Entry::Compute(mk_cs(Some(32_768 - 60))), &cfg.insts));
+    assert!(!allow_lds_compare_batch(&Entry::Compute(mk_cs(Some(32_768 - 56))), &cfg.insts));
+    assert!(!allow_lds_compare_batch(&Entry::Compute(mk_cs(Some(32_768))), &cfg.insts));
+    assert!(!allow_lds_compare_batch(&Entry::Compute(mk_cs(None)), &cfg.insts));
+
+    let ms = MsInterface { outputs: Vec::new(), threads: 64, max_vertices: 64, max_primitives: 64, params: None };
+    assert!(!allow_lds_compare_batch(&Entry::Mesh(ms.clone()), &cfg.insts));
+    assert!(!allow_lds_compare_batch(&Entry::DirectMesh { ms, ps_inputs: None, guest_wave64: true }, &cfg.insts));
+
+    // 2. Compare DXIL atomic exchange count: `lds_bytes: Some(4096)` batches the 3 compares into
+    //    1 exchange (fewer `atomicrmw`s than `lds_bytes: Some(32768)` / `None`).
+    let opts = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    let _lds = emit::set_x64_lds_mask_demand_for_test(true);
+    let k_fit = translate_compute(&code, opts, &mk_cs(Some(4096))).expect("translate lds fit");
+    let k_over = translate_compute(&code, opts, &mk_cs(Some(32_768))).expect("translate lds overflow");
+    super::validate::validate(&k_fit.dxil).expect("validate lds fit");
+    super::validate::validate(&k_over.dxil).expect("validate lds overflow");
+    if crate::gpu::recomp::dxc::location().is_ok() {
+        let dis_fit = super::validate::disassemble(&k_fit.dxil).expect("disasm fit");
+        let dis_over = super::validate::disassemble(&k_over.dxil).expect("disasm over");
+        let a_fit = dis_fit.matches("atomicrmw").count();
+        let a_over = dis_over.matches("atomicrmw").count();
+        assert!(
+            a_fit < a_over,
+            "LDS-fit 3-word compare batching must emit fewer atomicrmw exchanges (fit={a_fit}, over={a_over})"
+        );
+    }
+
+    // 3. Live RTX 3060 GPU parity between batched (fit) and unbatched (overflow) LDS shaders.
+    if runner::wave32_supported() == Ok(true) {
+        let out_fit = runner::dispatch(&k_fit.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &[0u32; 64]).unwrap();
+        let out_over = runner::dispatch(&k_over.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &[0u32; 64]).unwrap();
+        assert_eq!(&out_fit[..64], &out_over[..64], "batched LDS compare shader must match unbatched output");
+        assert!(out_fit[..64].iter().all(|&v| v == 18), "expected 1 + 16 + 1 = 18 across all 64 lanes");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn per_sgpr_divergence_taint_isolates_tainted_descriptors_from_uniform_smem() {
+    use crate::gpu::dxbc::SigElement;
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::{emit, MsInterface, PsInterface, VsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+    let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+    let count_handles = |dxil: &[u8]| -> (usize, usize) {
+        super::validate::validate(dxil).expect("valid DXIL");
+        let dis = super::validate::disassemble(dxil).expect("disasm");
+        let unif = dis
+            .lines()
+            .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 false)"))
+            .count();
+        let nonunif = dis
+            .lines()
+            .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 true)"))
+            .count();
+        (unif, nonunif)
+    };
+
+    // (a) Compute shader with BOTH:
+    //     1) Tainted `V_READFIRSTLANE_B32 s8, v0` -> SALU `s12 = s8 + 4` -> `S_LOAD_DWORDX4 s[16:19], s[12:13]`
+    //        (feeding a tainted MUBUF descriptor load -> MUST stay `nonUniform=true`!), AND
+    //     2) Independent untainted `S_LOAD_DWORDX4 s[20:23], s[0:1]` -> feeding a uniform MUBUF
+    //        descriptor load (MUST promote to `nonUniform=false`!).
+    let mixed_code = [
+        ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)]),
+        ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 12), ("SSRC0", 8), ("SSRC1", 132)]),
+        ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 13), ("SSRC0", 128)]),
+        ins("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 12 / 2), ("OFFSET", 0), ("SOFFSET", 125)]),
+        ins("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 20), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)]),
+        ins("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 16 / 4), ("SOFFSET", 128)]),
+        ins("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 3), ("VADDR", 1), ("SRSRC", 20 / 4), ("SOFFSET", 128)]),
+        ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 256 + 3), ("VSRC1", 2)]),
+        ins("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 20 / 4), ("SOFFSET", 128)]),
+        ins("S_ENDPGM", "ENC_SOPP", &[]),
+    ]
+    .concat();
+
+    // Verify per-SGPR divergence bitset directly: s8, s12, s16..s19 tainted; s0..s1, s20..s23 untainted!
+    let cfg = Cfg::build(&mixed_code).expect("cfg mixed");
+    let (all_div, _, _) = compute_sgpr_divergence(&cfg, false);
+    assert_ne!(all_div & (1u128 << 8), 0, "V_READFIRSTLANE dst s8 must be tainted");
+    assert_ne!(all_div & (1u128 << 12), 0, "SALU reading s8 must taint s12");
+    assert_ne!(all_div & (0xFu128 << 16), 0, "SMEM from tainted s[12:13] must taint s[16:19]");
+    assert_eq!(all_div & (3u128 << 0), 0, "untainted s[0:1] must remain clean");
+    assert_eq!(all_div & (0xFu128 << 20), 0, "SMEM from clean s[0:1] must keep s[20:23] clean");
+
+    // Loop & divergent scalar-branch propagation: taint created at loop latch propagates back to
+    // header, and SGPR written inside a divergent scalar branch (`s_cmp` on tainted s8) is tainted.
+    let loop_and_branch = [
+        ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)]), // s8 = 0 initially
+        // loop header (pc=4):
+        ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 9), ("SSRC0", 8)]), // s9 reads loop-carried s8!
+        ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 9), ("SSRC1", 128)]),
+        ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+        ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 14), ("SSRC0", 129)]), // control-dependent write to s14!
+        ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)]), // taints s8 at latch
+        ins("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 132)]),
+        ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", (-7i16) as u16 as u64)]),
+        ins("S_ENDPGM", "ENC_SOPP", &[]),
+    ]
+    .concat();
+    let cfg_lb = Cfg::build(&loop_and_branch).expect("cfg loop_and_branch");
+    let (div_lb, _, div_br_pcs) = compute_sgpr_divergence(&cfg_lb, false);
+    assert_ne!(div_lb & (1u128 << 9), 0, "loop-carried taint must reach header copy s9");
+    assert_ne!(div_lb & (1u128 << 14), 0, "divergent scalar branch must taint s14");
+    assert!(!div_br_pcs.is_empty(), "divergent scalar branch region must be recorded");
+    assert_eq!(div_lb & (1u128 << 0), 0, "unrelated s0 must remain untainted");
+
+    // Translate Compute with heap windows + `UCL_UNIFORM_MEM_HANDLES=1`:
+    // tainted handle (`s[16:19]`) stays nonUniform=true; untainted (`s[0:1]` & `s[20:23]`) promote!
+    let cs = CsInterface {
+        threads: [32, 1, 1],
+        user_sgprs: 4,
+        tid_components: 1,
+        ..Default::default()
+    };
+    let opts_heap = KernelOptions {
+        wave64: false,
+        split: false,
+        mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT,
+        sampler_base: 0,
+    };
+    let _uh = emit::set_uniform_mem_handles_for_test(true);
+    let _wh = emit::set_wave_uniform_handles_for_test(false);
+    let k_cs = translate_compute(&mixed_code, opts_heap, &cs).expect("translate mixed cs");
+    if crate::gpu::recomp::dxc::location().is_ok() {
+        let (unif, nonunif) = count_handles(&k_cs.dxil);
+        assert!(
+            unif >= 2 && nonunif >= 1,
+            "Compute must promote untainted SMEM descriptors while keeping tainted V_READFIRSTLANE descriptor nonUniform=true (unif={unif}, nonunif={nonunif})"
+        );
+    }
+
+    // (b) Pixel and Vertex stages MUST stay unconditionally `NonUniform=true` (fail-closed!).
+    let sig = |name: &str, system_value: u32| SigElement {
+        name: name.into(),
+        index: 0,
+        system_value,
+        component_type: 3,
+        register: 0,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+    };
+    let clean_load_ps = [
+        ins("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 20), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)]),
+        ins("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 20 / 4), ("SOFFSET", 128)]),
+        ins("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 2), ("VSRC2", 2), ("VSRC3", 2), ("DONE", 1), ("VM", 1)]),
+        ins("S_ENDPGM", "ENC_SOPP", &[]),
+    ]
+    .concat();
+    let clean_load_vs = [
+        ins("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 20), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)]),
+        ins("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 20 / 4), ("SOFFSET", 128)]),
+        ins("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 2), ("VSRC2", 2), ("VSRC3", 2), ("DONE", 1)]),
+        ins("S_ENDPGM", "ENC_SOPP", &[]),
+    ]
+    .concat();
+    let opts_gfx = KernelOptions {
+        wave64: true,
+        split: false,
+        mem_windows: 4 | HEAP_WINDOWS,
+        sampler_base: 0,
+    };
+    let ps = PsInterface {
+        inputs: vec![sig("SV_Position", 1)],
+        outputs: vec![sig("SV_Target", 64)],
+        input_ena: 0x2,
+        attrs: None,
+    };
+    let vs = VsInterface {
+        inputs: vec![],
+        outputs: vec![sig("SV_Position", 1)],
+        attr_base: 4,
+        params: None,
+    };
+    let ms = MsInterface {
+        outputs: vec![sig("SV_Position", 1)],
+        threads: 32,
+        max_vertices: 32,
+        max_primitives: 32,
+        params: None,
+    };
+    if crate::gpu::recomp::dxc::location().is_ok() {
+        let k_ps = translate_pixel(&clean_load_ps, opts_gfx, &ps).expect("translate ps");
+        let (unif_ps, nonunif_ps) = count_handles(&k_ps.dxil);
+        assert_eq!(unif_ps, 0, "Pixel stage must stay unconditionally nonUniform=true (nonunif={nonunif_ps})");
+        assert!(nonunif_ps >= 1);
+
+        let k_vs = translate_vertex(&clean_load_vs, opts_gfx, &vs).expect("translate vs");
+        let (unif_vs, nonunif_vs) = count_handles(&k_vs.dxil);
+        assert_eq!(unif_vs, 0, "Vertex stage must stay unconditionally nonUniform=true (nonunif={nonunif_vs})");
+        assert!(nonunif_vs >= 1);
+
+        // Contrast: Mesh stage with clean SMEM promotes!
+        let k_ms = translate_mesh(&clean_load_vs, opts_heap, &ms).expect("translate ms");
+        let (unif_ms, _) = count_handles(&k_ms.dxil);
+        assert!(unif_ms >= 1, "Mesh stage with untainted SMEM must promote to nonUniform=false");
     }
 }

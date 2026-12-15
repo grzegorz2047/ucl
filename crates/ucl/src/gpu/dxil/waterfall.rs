@@ -2936,7 +2936,7 @@ mod tests {
         let gseeds = collapse_for_stage(&mut gcfg, true, true, None, false);
         assert!(!gseeds.is_empty() && gcfg.headers.is_empty(), "split-w64 global+waterfall loop must collapse");
 
-        let cs = crate::gpu::recomp::CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let cs = crate::gpu::recomp::CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
         let ko = super::super::kernel::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
         {
             // Default: `_lds` is true and global waitcnt order defaults OFF when unset.

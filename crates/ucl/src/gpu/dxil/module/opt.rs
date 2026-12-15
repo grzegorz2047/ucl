@@ -3558,7 +3558,6 @@ impl Module {
                 let name = self.funcs[*f as usize].name.as_str();
                 let is_write = name.starts_with("dx.op.rawBufferStore.")
                     || name.starts_with("dx.op.bufferStore.")
-                    || name.starts_with("dx.op.textureStore.")
                     || name.starts_with("dx.op.atomicBinOp.")
                     || name.starts_with("dx.op.atomicCompareExchange.");
                 if !is_write {
@@ -3914,6 +3913,55 @@ impl Module {
                         args[3] = i1_false;
                     }
                 }
+            }
+            // Block-local CSE of newly-identical `(index, is_sampler, nonUniform)`
+            // `createHandleFromHeap` and `(handle, props)` `annotateHandle` calls
+            // (preserving RDNA4 block-locality: never shares across blocks).
+            self.cse_block_local_heap_handles(&order);
+        }
+    }
+
+    fn cse_block_local_heap_handles(&mut self, order: &[u32]) {
+        let mut repl: FxHashMap<u32, Value> = FxHashMap::default();
+        let mut dead: Vec<bool> = vec![false; self.insts.len()];
+        let mut any_cse = false;
+        for &b in order {
+            let mut seen: FxHashMap<(u32, Vec<Value>), Value> = FxHashMap::default();
+            let len = self.blocks[b as usize].len();
+            for pos in 0..len {
+                let i = self.blocks[b as usize][pos];
+                if !repl.is_empty() {
+                    self.insts[i as usize].op.map_operands(|v| match v {
+                        Value::Inst(j) => repl.get(&j).copied().unwrap_or(v),
+                        _ => v,
+                    });
+                }
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                let fname = self.funcs[*f as usize].name.as_str();
+                if fname != "dx.op.createHandleFromHeap" && fname != "dx.op.annotateHandle" {
+                    continue;
+                }
+                let key = (*f, args.clone());
+                if let Some(&prev) = seen.get(&key) {
+                    repl.insert(i, prev);
+                    dead[i as usize] = true;
+                    any_cse = true;
+                } else {
+                    seen.insert(key, Value::Inst(i));
+                }
+            }
+        }
+        if any_cse {
+            for &b in order {
+                for &i in &self.blocks[b as usize] {
+                    if !dead[i as usize] {
+                        self.insts[i as usize].op.map_operands(|v| match v {
+                            Value::Inst(j) => repl.get(&j).copied().unwrap_or(v),
+                            _ => v,
+                        });
+                    }
+                }
+                self.blocks[b as usize].retain(|&i| !dead[i as usize]);
             }
         }
     }
@@ -7233,6 +7281,95 @@ mod int_minmax_tests {
 
         let dxil = s.finish_optimized([32, 1, 1], None).expect("finish mixed uniformity shader");
         validate::validate(&dxil).expect("validate mixed uniformity shader");
+    }
+
+    #[test]
+    fn refine_uniform_heap_handles_ignores_texture_store_and_cses_block_local_handles() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::ops::{CompType, TexKind};
+        use crate::gpu::dxil::shader::Shader;
+        use crate::gpu::dxil::validate;
+
+        let count_heap_handles_in_block = |m: &Module, b: Block| -> (usize, usize) {
+            let (mut unif, mut nonunif) = (0usize, 0usize);
+            for &i in &m.blocks[b.0 as usize] {
+                if let Op::Call(f, args) = &m.insts[i as usize].op {
+                    if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" && args.len() == 4 {
+                        match m.const_u64(args[3]) {
+                            Some(0) => unif += 1,
+                            Some(1) => nonunif += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (unif, nonunif)
+        };
+
+        // 1. `dx.op.textureStore` must NOT poison subsequent descriptor `rawBufferLoad` uniformity,
+        //    and newly-uniform duplicate `(idx, is_sampler, false)` heap handles CSE within a block
+        //    while staying separate across blocks (RDNA4 block-locality).
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let u0 = s.raw_uav(0, 0);
+        let out = s.raw_uav(1, 0);
+        let z0 = s.m.i32c(0);
+        let c4 = s.m.i32c(4);
+        let c8 = s.m.i32c(8);
+        let f1 = s.m.f32c(1.0f32.to_bits());
+        let slot_desc = s.raw_load(u0, z0, 1)[0];
+        let slot_tex = s.raw_load(u0, c4, 1)[0];
+        let cond_val = s.raw_load(u0, c8, 1)[0];
+        let cond = s.m.cmp(Pred::Ne, cond_val, z0);
+
+        // Emit a `textureStore` BEFORE reading a descriptor table from a heap raw buffer.
+        let tex_uav = s.heap_texture(slot_tex, TexKind::D2, true, CompType::F32, 4, true);
+        s.texture_store(tex_uav, &[z0, z0], [f1, f1, f1, f1]);
+
+        // Two identical `(slot_desc, coherent=false)` handles in the entry block -> must CSE to 1!
+        let desc_buf_a = s.heap_raw_buffer(slot_desc, false, true);
+        let desc_buf_b = s.heap_raw_buffer(slot_desc, false, true);
+        let idx_a = s.raw_load(desc_buf_a, z0, 1)[0];
+        let idx_b = s.raw_load(desc_buf_b, c4, 1)[0];
+        let dep_buf = s.heap_raw_buffer(idx_a, false, true);
+        let v_entry = s.raw_load(dep_buf, z0, 1)[0];
+        let sum_entry = s.m.bin(BinOp::Add, v_entry, idx_b);
+        s.raw_store(out, z0, &[sum_entry]);
+
+        let entry_b = s.m.current_block();
+        let then_b = s.m.new_block();
+        let done_b = s.m.new_block();
+        s.m.cond_br(cond, then_b, done_b);
+
+        // Separate block reusing the same `slot_desc` -> MUST keep its own block-local handle!
+        s.m.set_block(then_b);
+        let desc_buf_then = s.heap_raw_buffer(slot_desc, false, true);
+        let v_then = s.raw_load(desc_buf_then, c8, 1)[0];
+        s.raw_store(out, c4, &[v_then]);
+        s.m.br(done_b);
+
+        s.m.set_block(done_b);
+        s.m.ret();
+
+        s.m.optimize();
+        s.m.refine_uniform_heap_handles();
+
+        // Entry block had 4 heap handles (`tex_uav`, `desc_buf_a`, `desc_buf_b`, `dep_buf`).
+        // All 4 become uniform (`textureStore` does NOT poison `dep_buf`!) and `desc_buf_a/b` CSE
+        // into 1 -> exactly 3 uniform handles in `entry_b`, 0 non-uniform.
+        assert_eq!(
+            count_heap_handles_in_block(&s.m, entry_b),
+            (3, 0),
+            "textureStore must not poison rawBufferLoad uniformity and duplicate entry handles must CSE"
+        );
+        // `then_b` must retain its own block-local uniform handle (no cross-block CSE).
+        assert_eq!(
+            count_heap_handles_in_block(&s.m, then_b),
+            (1, 0),
+            "block-local heap handle CSE must not share handles across basic blocks"
+        );
+
+        let dxil = s.finish_optimized([32, 1, 1], None).expect("finish textureStore+CSE shader");
+        validate::validate(&dxil).expect("validate textureStore+CSE shader");
     }
 
 }
