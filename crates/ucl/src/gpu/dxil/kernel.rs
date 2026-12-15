@@ -866,7 +866,7 @@ fn translate_on_this_thread(
             // sync points workgroup-uniform or lowers them in lockstep Condensation-DAG order.
             let elide_s_barrier = !super::lanes::has_any_mem_store_or_atomic(&cfg.insts);
             lw.direct_mesh_elide_barrier = elide_s_barrier;
-            if !elide_s_barrier && has_s_barrier && o.wave64 {
+            if !elide_s_barrier && has_s_barrier {
                 lw.group_uav_fence = super::ops::barrier::UAV_FENCE_THREAD_GROUP;
             }
             let spin = super::lanes::SpinExchangeCtx {

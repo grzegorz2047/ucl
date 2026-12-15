@@ -2124,7 +2124,7 @@ pub(crate) fn direct_mesh_key_blob(
     split_wave64: bool,
 ) -> Vec<u8> {
     let mut b = Vec::with_capacity(64 + blob.len());
-    b.extend_from_slice(b"UCLDM2\0\0");
+    b.extend_from_slice(b"UCLDM3\0\0");
     b.extend_from_slice(&(blob.len() as u64).to_le_bytes());
     b.extend_from_slice(blob);
     match ps_inputs {

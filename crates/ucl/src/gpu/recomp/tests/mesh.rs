@@ -1111,7 +1111,7 @@ fn console_direct_mesh_compiles_caches_and_fails_closed() {
     let k_w64 = super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, caps, true, false);
     let k_ps = super::super::pso::direct_mesh_key_blob(&blob_w64_split, Some(&ps_sig), caps, true, true);
     let k_caps = super::super::pso::direct_mesh_key_blob(&blob_w64_split, None, rdna_mixed, true, true);
-    assert!(k_base.starts_with(b"UCLDM2\0\0"));
+    assert!(k_base.starts_with(b"UCLDM3\0\0"));
     assert_ne!(k_base, blob_w64_split);
     assert_ne!(k_base, k_split);
     assert_ne!(k_w64, k_split);
@@ -1808,4 +1808,71 @@ float4 main(V v) : SV_Target0 { return float4(v.t0.x + v.t0.y, v.t0.z + v.t0.w, 
     )
     .unwrap();
     assert_eq!(px_dm_c, px_ref_c, "Case C PackedF16 + UnpackedF16 + SV_ClipDistance must match 2-pass bit-for-bit");
+
+    // ------------------------------------------------------------------ Case D: 128t exec_wave64=false
+    // Store-present uniform S_BARRIER cross-wave UAV visibility (BUFFER_STORE -> S_WAITCNT -> S_BARRIER
+    // -> BUFFER_LOAD from another hardware wave) for both guest32 and guest64 on wave32_only adapter.
+    let mut mem_d = mem.clone();
+    mem_d.resize(0x440, 0);
+    let mut ms_sg_d = ms_sg.clone();
+    // SRSRC=5 (s[20..24]): scratch UAV buffer at byte offset 0xD00, stride 4, 128 elements.
+    ms_sg_d[20..24].copy_from_slice(&[0xD00, 4 << 16, 128, 0]);
+    let code_d = prog(&[
+        // v5 carries `(group << 7) | tid` in 128t NGG/MS mode; extract flat thread id `v0` (0..127)
+        // with NO wave64 cross-half ops so `exec_wave64=false, split_wave64=false`.
+        ("V_AND_B32", "ENC_VOP2", &[("VDST", 0), ("SRC0", 255), ("VSRC1", 5)], Some(0x7F)),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 145), ("VSRC1", 0)], None), // v1 = 17 + tid
+        ("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 5), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)], None),
+        ("S_BARRIER", "ENC_SOPP", &[], None),
+        // Cross-wave read: tid 0..31 (wave 0) reads slot tid^96 (written by wave 3, tid 96..127).
+        ("V_XOR_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 255), ("VSRC1", 0)], Some(96)),
+        ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 3), ("VADDR", 2), ("SRSRC", 5), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)], None),
+        // Allocate 1 prim, 3 verts (from wave 0) and export vertex 0..2 pos + cross-wave loaded color.
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some((1 << 12) | 3)),
+        ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+        ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 30), ("VADDR", 0), ("SRSRC", 2), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 14), ("SRC0", V + 3)], None), // loaded cross-wave val (113..115 for v0=0..2)
+        ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 15), ("SRC0", V + 2)], None), // peer tid (96..98)
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 16), ("SRC0", 242)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 17), ("SRC0", 242)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13), ("DONE", 1)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 0xF), ("VSRC0", 14), ("VSRC1", 15), ("VSRC2", 16), ("VSRC3", 17)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 30), ("DONE", 1)], None),
+    ]);
+    for guest_w64 in [false, true] {
+        let elig_d = assess_direct_mesh_eligibility(&code_d, &ms_a, None, guest_w64, rtx3060)
+            .expect("Case D 128t wave32 store+barrier DirectMesh must qualify");
+        assert!(!elig_d.exec_wave64 && !elig_d.split_wave64, "Case D guest_w64={guest_w64} must execute wave32 unsplit");
+        let t2_d = translate(&code_d, &on_gpu(Options { mode: Mode::Mesh(ms_a.clone()), wave64: guest_w64, ..Default::default() })).unwrap();
+        let cs2_d = dxc::compile(&t2_d.hlsl, "main", "cs_6_6", &[]).unwrap();
+        let ms_pass_d = dxc::compile(&emit::mesh_passthrough_for(&ms_a, None), "main", "ms_6_6", &[]).unwrap();
+        let (px_ref_d, _) = runner::mesh_draw(&cs2_d, &ms_pass_d, &ps_a, 1, ms_a.record_dwords(), &ms_sg_d, &mem_d, 64, [-1.0; 4]).unwrap();
+        assert!(
+            px_ref_d.iter().any(|&p| p[0] >= 113.0 && p[0] <= 115.0 && p[1] >= 96.0 && p[1] <= 98.0),
+            "Case D reference must observe Wave 3 cross-wave UAV stores (113..115)"
+        );
+        let dm_d = translate_direct_mesh_rodata(
+            &code_d,
+            KernelOptions { wave64: elig_d.exec_wave64, split: elig_d.split_wave64, mem_windows: 1, sampler_base: 0 },
+            &ms_a,
+            None,
+            guest_w64,
+            &[],
+        )
+        .unwrap();
+        crate::gpu::dxil::validate::validate(&dm_d.dxil).expect("validate Case D");
+        let ir_d = crate::gpu::dxil::validate::disassemble(&dm_d.dxil).expect("disasm Case D");
+        assert!(
+            ir_d.contains("dx.op.barrier(i32 80, i32 13)"),
+            "Case D guest_w64={guest_w64} must emit interior barrier mode 13:\n{ir_d}"
+        );
+        let px_dm_d = runner::direct_mesh_draw_grid_opts(
+            &dm_d.dxil, &ps_a, [1, 1, 1], false, false, &ms_sg_d, &ps_sg, &mem_d, 64, [-1.0; 4],
+        )
+        .unwrap();
+        assert_eq!(px_dm_d, px_ref_d, "Case D guest_w64={guest_w64} cross-wave UAV barrier parity must match 2-pass bit-for-bit");
+    }
 }

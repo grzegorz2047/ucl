@@ -1576,7 +1576,46 @@ mod tests {
             );
         }
 
-        // (c) Store-present + divergent S_BARRIER: must FAIL CLOSED (`NonUniformSync`).
+        // (b2) Store-present + uniform S_BARRIER with NO cross-half op (`exec_wave64=false`,
+        // `split_wave64=false`) on both guest32 and guest64 on `wave32_only`: must still emit
+        // barrier mode 13 (`GROUP_SYNC | TGSM | UAV_FENCE_THREAD_GROUP`).
+        let store_unif_w32 = prog(&[
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 145)], None),
+            ("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+            ("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)], None),
+            ("S_BARRIER", "ENC_SOPP", &[], None),
+            ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+            ("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)], None),
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some((1 << 12) | 3)),
+            ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 2), ("VSRC2", 2), ("VSRC3", 2)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 2), ("VSRC2", 2), ("VSRC3", 2)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 0), ("DONE", 1)], None),
+        ]);
+        for guest_w64 in [false, true] {
+            let el = assess_direct_mesh_eligibility(&store_unif_w32, &ms128, None, guest_w64, rtx3060)
+                .expect("128t store-present uniform wave32 DirectMesh must qualify");
+            assert!(!el.exec_wave64 && !el.split_wave64, "guest_w64={guest_w64} without cross-half ops must run wave32 unsplit");
+            let kw = translate_direct_mesh_rodata(
+                &store_unif_w32,
+                KernelOptions { wave64: el.exec_wave64, split: el.split_wave64, mem_windows: 1, sampler_base: 0 },
+                &ms128,
+                None,
+                guest_w64,
+                &[],
+            )
+            .expect("wave32 store-present DirectMesh must translate");
+            validate::validate(&kw.dxil).expect("wave32 store-present DirectMesh must validate");
+            if crate::gpu::recomp::dxc::create_instance().is_some() {
+                let ir = validate::disassemble(&kw.dxil).expect("disasm");
+                assert!(
+                    ir.contains("dx.op.barrier(i32 80, i32 13)"),
+                    "guest_w64={guest_w64} exec_wave64=false store-present S_BARRIER must emit mode 13:\n{ir}"
+                );
+            }
+        }
+
+        // (c) Store-present + divergent S_BARRIER: must FAIL CLOSED (`NonUniformSync`) for both guest32 and guest64.
         let store_bar_arm = enc(&[
             ("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 0), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
             ("S_BARRIER", "ENC_SOPP", &[], None),
@@ -1588,11 +1627,13 @@ mod tests {
         ]);
         store_div.extend_from_slice(&store_bar_arm);
         store_div.extend_from_slice(&tail_exp);
-        assert_eq!(
-            assess_direct_mesh_eligibility(&store_div, &ms128, None, true, rtx3060),
-            Err(DirectMeshRejectReason::NonUniformSync),
-            "store-present divergent S_BARRIER must fail closed"
-        );
+        for guest_w64 in [false, true] {
+            assert_eq!(
+                assess_direct_mesh_eligibility(&store_div, &ms128, None, guest_w64, rtx3060),
+                Err(DirectMeshRejectReason::NonUniformSync),
+                "guest_w64={guest_w64} store-present divergent S_BARRIER must fail closed"
+            );
+        }
 
         // (d) Cross-half V_READLANE inside a divergent loop: must FAIL CLOSED (`NonUniformSync`).
         let loop_sync_body = enc(&[
