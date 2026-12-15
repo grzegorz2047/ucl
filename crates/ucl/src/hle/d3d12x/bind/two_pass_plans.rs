@@ -143,7 +143,7 @@ pub(super) unsafe fn run_two_pass_plan(
                         super::super::list_x::enhanced_barriers::two_pass_records_global_barrier(),
                     )
                 {
-                    super::super::barrier_stats::note_uav_scoped_two_pass();
+                    // Counted in `enhanced_global` (not a scoped buffer barrier).
                 } else {
                     let open_now = with(this, |s| s.record_open);
                     let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);

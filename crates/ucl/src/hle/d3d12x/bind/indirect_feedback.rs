@@ -27,12 +27,12 @@ pub(super) fn indirect_record_need(record_bytes: u64, split: u32) -> u64 {
 }
 
 /// Minimum record-buffer slice reserved for a deferred `UCL_TWO_PASS_BATCH=2` indirect draw
-/// with small records (`< 8 KiB`): 4 MiB fits 16 small indirect draws inside a 64 MiB batch
+/// with small records (`< 4 KiB`): 4 MiB fits 16 small indirect draws inside a 64 MiB batch
 /// buffer (32 inside 128 MiB) while still giving 512–16,384+ group spike headroom.
 pub(super) const BATCH_INDIRECT_MIN: u64 = 4 << 20;
 /// Floor for previously frustum-culled (`hint = Some(0)`) indirect mesh draws whose record size
-/// is `>= LARGE_RECORD_THRESHOLD` (8 KiB): 8 MiB covers 176+ groups at 47 KiB/record.
-pub(super) const LARGE_RECORD_THRESHOLD: u64 = 8192;
+/// is `>= LARGE_RECORD_THRESHOLD` (4 KiB): 8 MiB covers 176+ groups at 47 KiB/record.
+pub(super) const LARGE_RECORD_THRESHOLD: u64 = 4096;
 pub(super) const LARGE_BATCH_INDIRECT_MIN: u64 = 8 << 20;
 
 /// Record bytes sized from async GPU `SCALE_ARGS_HLSL` feedback (`hint_groups`): `None` (cold)
@@ -63,8 +63,8 @@ pub(super) const FIRST_NONZERO_TRANSITION_TARGET_GROUPS: u32 = 32_768;
 /// meshlet groups.
 /// - `None` (cold): full `soft_cap = (batch_cap / 2).max(INDIRECT_RECORDS).min(batch_cap)` up to
 ///   the 65,535-group X limit.
-/// - `Some(0)`: `BATCH_INDIRECT_MIN` (4 MiB) for small records (`< 8192 B`), or
-///   `LARGE_BATCH_INDIRECT_MIN` (8 MiB) for `>= 8192 B` records (raised to `16 MiB` by
+/// - `Some(0)`: `BATCH_INDIRECT_MIN` (4 MiB) for small records (`< 4096 B`), or
+///   `LARGE_BATCH_INDIRECT_MIN` (8 MiB) for `>= 4096 B` records (raised to `16 MiB` by
 ///   `default_batch_indirect_min_mb_for` when `UCL_BATCH_INDIRECT_MIN_MB` is unset).
 /// - `Some(g)` (`g > 0`): `4×` peak headroom bounded by `soft_cap` and floored at `min_floor`
 ///   (`BATCH_INDIRECT_MIN` or `LARGE_BATCH_INDIRECT_MIN`), keeping steady-state draws single-slice
@@ -938,7 +938,7 @@ mod tests {
         assert_eq!(LARGE_BATCH_INDIRECT_MIN, 8 * mib);
         assert_eq!(FEEDBACK_WINDOW_MS, 64);
 
-        // Large-record (`>= 8192 B`) keeps 8 MiB min floor in `indirect_record_need_batch`
+        // Large-record (`>= 4096 B`) keeps 8 MiB min floor in `indirect_record_need_batch`
         // (176+ groups at 47,632 B) while scaling smoothly at 4× up to `soft_cap` (32 MiB) so
         // steady-state draws batch tightly inside the shared batch record buffer.
         let rec = 47_632u64;
@@ -952,7 +952,7 @@ mod tests {
         assert!(medium > 8 * mib && medium < 32 * mib);
         assert_eq!(indirect_record_need_batch(rec, 1, Some(500), cap), 32 * mib);
 
-        // Small-record (`< 8192 B`) indirect draws use the 4 MiB floor (fitting 16 draws/64 MiB batch).
+        // Small-record (`< 4096 B`) indirect draws use the 4 MiB floor (fitting 16 draws/64 MiB batch).
         let small_rec = 2_048u64;
         assert_eq!(indirect_record_need_batch(small_rec, 1, Some(0), cap), 4 * mib);
         assert_eq!(indirect_record_need_batch(small_rec, 1, Some(16), cap), 4 * mib);
@@ -1024,7 +1024,7 @@ mod tests {
         let floor16 = 16;
 
         // 1. Steady-state small-hint draws keep 1 slice and pack tightly in 128 MiB:
-        //    `< 8192 B` packs 32 draws at 4 MiB; `>= 8192 B` packs 8 draws at 16 MiB (default) or
+        //    `< 4096 B` packs 32 draws at 4 MiB; `>= 4096 B` packs 8 draws at 16 MiB (default) or
         //    16 draws at 8 MiB (explicit low floor).
         let (reg_tiny, sl_tiny) = plan_batch_indirect_slices(2_048, 1, Some(16), cap128, floor4, true);
         assert_eq!(sl_tiny, 1);
@@ -1088,7 +1088,7 @@ mod tests {
         let mib = 1u64 << 20;
         let cap128 = 128 * mib;
 
-        // 1. Steady-state small/mid-range draws (including `record_bytes >= 8192` with `hint <= single_cap / 2`)
+        // 1. Steady-state small/mid-range draws (including `record_bytes >= 4096` with `hint <= single_cap / 2`)
         //    MUST stay 1 slice and batched instead of triggering unconditional multi-slice barriers!
         let (reg_small, sl_small) =
             plan_batch_indirect_slices_proactive(21_008, 1, Some(16), cap128, 16, true);
@@ -1265,11 +1265,11 @@ mod tests {
         assert!(!fresh.first_nonzero_transition);
         assert!(!fresh.ever_nonzero);
 
-        // 5. Small records (< 8192 B) and GS (can_slice = false) do not pre-split on transition;
+        // 5. Small records (< 4096 B) and GS (can_slice = false) do not pre-split on transition;
         //    explicit floor overrides are still honored on zero/steady single-slice draws.
-        let (r_small, s_small) = plan_batch_indirect_slices_for_transition(4_096, 1, Some(1), 32 * mib, 4, true, true);
+        let (r_small, s_small) = plan_batch_indirect_slices_for_transition(2_048, 1, Some(1), 32 * mib, 4, true, true);
         assert_eq!(s_small, 1);
-        assert_eq!(record_groups(r_small, 4_096, 1), 1_024);
+        assert_eq!(record_groups(r_small, 2_048, 1), 2_048);
 
         let (r_gs, s_gs) = plan_batch_indirect_slices_for_transition(rec, 1, Some(682), cap128, 16, false, true);
         assert_eq!(s_gs, 1);

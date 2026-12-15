@@ -2241,13 +2241,9 @@ unsafe fn resource_barrier_x_inner(
         let mut trans_n = 0u64;
         let mut alias_n = 0u64;
         let mut emitted_global_uav = false;
-        let mut emitted_uav_trans = false;
         for b in out.as_slice() {
             if b[0] == 0 {
                 trans_n += 1;
-                if (b[5] | b[6]) & UNORDERED_ACCESS != 0 {
-                    emitted_uav_trans = true;
-                }
             } else if b[0] == 1 {
                 alias_n += 1;
             } else if b[0] == 2 && b[2] == 0 && b[3] == 0 {
@@ -2261,7 +2257,7 @@ unsafe fn resource_barrier_x_inner(
             "D3D12_RESOURCE_BARRIER buffer must be 8-byte aligned",
         );
         pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(this, PC_RESOURCE_BARRIER)(this, out.len() as u32, out.as_ptr());
-        if emitted_enhanced_slot146_global && emitted_uav_trans {
+        if emitted_enhanced_slot146_global && emitted_global_uav {
             super::super::barrier_stats::note_slot146_double_uav_null();
         }
         if emitted_global_uav {
@@ -5917,17 +5913,46 @@ mod tests {
                     "clean-elided enhanced global + UAV transition must NOT count 146_dbl"
                 );
 
-                // 3. Dirty list in Off mode where BOTH enhanced global AND UAV transition co-emit -> +1 `146_dbl`.
+                // 3. Dirty list under ENH=1 (both Off and Full) emitting ONE D3D12_GLOBAL_BARRIER
+                //    + legacy texture UAV transition WITHOUT a second legacy UAV(NULL) must NOT
+                //    falsely increment `146_dbl`.
+                list_obj.legacy_barriers.lock().unwrap().clear();
                 bind::mark_uav_dirty(list_ptr);
                 uav_barrier_x(list_ptr, grps.len() as u32, grps.as_ptr().cast::<c_void>());
                 assert_eq!(
-                    barrier_stats::slot146_double_uav_null_thread_total() - before,
-                    1,
-                    "co-emitted enhanced global + legacy texture UAV transition must count 146_dbl once"
+                    barrier_stats::slot146_double_uav_null_thread_total(),
+                    before,
+                    "ENH=1 single D3D12_GLOBAL_BARRIER + legacy texture transition (no second UAV(NULL)) must NOT count 146_dbl"
+                );
+                assert!(
+                    !list_obj
+                        .legacy_barriers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|b| b[0] == 2 && b[2] == 0 && b[3] == 0),
+                    "ENH=1 #146 path must not emit a legacy UAV(NULL) alongside D3D12_GLOBAL_BARRIER"
                 );
 
+                // 3b. Same under ENH=1 + SCOPED=Full (global + texture UAV transition -> 1 enhanced
+                //     global + 1 legacy texture transition, 0 legacy UAV(NULL), 0 `146_dbl`).
+                {
+                    let _scoped_full = barrier_stats::set_scoped_barriers_mode_for_test(
+                        barrier_stats::ScopedBarriersMode::Full,
+                    );
+                    list_obj.legacy_barriers.lock().unwrap().clear();
+                    bind::mark_uav_dirty(list_ptr);
+                    super::super::super::barrier_groups::forget(tex_raw);
+                    uav_barrier_x(list_ptr, grps.len() as u32, grps.as_ptr().cast::<c_void>());
+                    assert_eq!(
+                        barrier_stats::slot146_double_uav_null_thread_total(),
+                        before,
+                        "ENH=1 + SCOPED=1 global + texture transition without second UAV(NULL) must NOT count 146_dbl"
+                    );
+                }
+
                 // 4. Immediately repeating a subsumed `#146` global+UAV barrier with ZERO intervening GPU
-                //    work elides the duplicate enhanced global barrier (no second `146_dbl`).
+                //    work elides the duplicate enhanced global barrier (no `146_dbl`, +1 `elided_clean`).
                 let dbl_before_repeat = barrier_stats::slot146_double_uav_null_thread_total();
                 let elided_before_repeat = barrier_stats::uav_null_elided_clean_thread_total();
                 super::super::super::barrier_groups::forget(tex_raw);
@@ -5942,6 +5967,22 @@ mod tests {
                     1,
                     "subsumed back-to-back #146 global barrier must increment elided_clean once"
                 );
+
+                // 5. Legacy ENH=0 + SCOPED=Off with elide_clean OFF genuinely emits upfront UAV(NULL)
+                //    plus a second fallback UAV(NULL) on the UAV texture transition -> +1 `146_dbl`.
+                {
+                    let _enh_off = enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+                    let _elide_off = barrier_stats::set_elide_clean_uav_barriers_for_test(false);
+                    let dbl_before_leg = barrier_stats::slot146_double_uav_null_thread_total();
+                    bind::mark_uav_dirty(list_ptr);
+                    super::super::super::barrier_groups::forget(tex_raw);
+                    uav_barrier_x(list_ptr, grps.len() as u32, grps.as_ptr().cast::<c_void>());
+                    assert_eq!(
+                        barrier_stats::slot146_double_uav_null_thread_total() - dbl_before_leg,
+                        1,
+                        "legacy ENH=0 upfront UAV(NULL) + second UAV(NULL) must still count 146_dbl once"
+                    );
+                }
                 std::mem::ManuallyDrop::drop(&mut tb.pResource);
             }
 

@@ -435,20 +435,25 @@ fn default_batch_record_size_scales_down_on_6gib_caps() {
 #[test]
 fn batch_indirect_record_need_uses_safe_floor_and_4x_headroom() {
     let mib = 1u64 << 20;
-    let rec = 4_096u64;
+    let small_rec = 2_048u64;
     let cap = 64 * mib;
     // Cold (None) keeps full indirect_record_need (32 MiB) capped at batch_cap.
-    assert_eq!(indirect_record_need_batch(rec, 1, None, cap), 32 * mib);
-    // Previously frustum-culled PSO (Some(0)) keeps at least BATCH_INDIRECT_MIN (4 MiB),
-    // never shrinking to RECORD_MIN (256 KiB).
-    assert_eq!(indirect_record_need_batch(rec, 1, Some(0), cap), BATCH_INDIRECT_MIN);
+    assert_eq!(indirect_record_need_batch(small_rec, 1, None, cap), 32 * mib);
+    // Previously frustum-culled small-record PSO (Some(0), < LARGE_RECORD_THRESHOLD) keeps at
+    // least BATCH_INDIRECT_MIN (4 MiB), never shrinking to RECORD_MIN (256 KiB).
+    assert_eq!(indirect_record_need_batch(small_rec, 1, Some(0), cap), BATCH_INDIRECT_MIN);
     // Small non-zero hint stays at least BATCH_INDIRECT_MIN.
-    assert_eq!(indirect_record_need_batch(rec, 1, Some(16), cap), BATCH_INDIRECT_MIN);
-    // Larger non-zero hint reserves 4x records (e.g. 512 * 4 * 4 KiB = 8 MiB).
-    assert_eq!(indirect_record_need_batch(rec, 1, Some(512), cap), 8 * mib);
+    assert_eq!(indirect_record_need_batch(small_rec, 1, Some(16), cap), BATCH_INDIRECT_MIN);
+    // Larger non-zero hint reserves 4x records (e.g. 1024 * 4 * 2 KiB = 8 MiB).
+    assert_eq!(indirect_record_need_batch(small_rec, 1, Some(1024), cap), 8 * mib);
     // Very large hint is capped at indirect_record_need and batch_cap.
-    assert_eq!(indirect_record_need_batch(rec, 1, Some(10_000), cap), 32 * mib);
-    assert_eq!(indirect_record_need_batch(rec, 1, Some(10_000), 16 * mib), 16 * mib);
+    assert_eq!(indirect_record_need_batch(small_rec, 1, Some(10_000), cap), 32 * mib);
+    assert_eq!(indirect_record_need_batch(small_rec, 1, Some(10_000), 16 * mib), 16 * mib);
+    // Records >= LARGE_RECORD_THRESHOLD (4096 B) get LARGE_BATCH_INDIRECT_MIN (8 MiB) floor.
+    let large_rec = 4_096u64;
+    assert_eq!(indirect_record_need_batch(large_rec, 1, Some(0), cap), LARGE_BATCH_INDIRECT_MIN);
+    assert_eq!(indirect_record_need_batch(large_rec, 1, Some(16), cap), LARGE_BATCH_INDIRECT_MIN);
+    assert_eq!(indirect_record_need_batch(large_rec, 1, Some(1024), cap), 16 * mib);
 }
 
 #[test]

@@ -353,37 +353,57 @@ struct CachedWant {
     path: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GfxWantSlot {
+    vw_gen: Option<(u64, u64)>,
+    /// Per-root-parameter dirty bitmask for `param_index < 64` (bit `i` set => root descriptor
+    /// slot `i` changed 64 KiB tile span since this path's last collection at `vw_gen`).
+    dirty_mask: u64,
+    full_dirty: bool,
+}
+
+impl GfxWantSlot {
+    #[inline]
+    fn mark_slot_dirty(&mut self, i: u32) {
+        if self.vw_gen.is_none() {
+            return;
+        }
+        if i < 64 {
+            self.dirty_mask |= 1u64 << i;
+        } else {
+            self.full_dirty = true;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_clean(&self) -> bool {
+        self.vw_gen.is_some() && !self.full_dirty && self.dirty_mask == 0
+    }
+}
+
 /// Per-`view_want::Path` graphics root-view cache so alternating between ordinary draws
-/// (`Path::RootView`) and two-pass mesh stages (`Path::MeshStage`) never evicts each other.
+/// (`Path::RootView`) and two-pass mesh stages (`Path::MeshStage`) never evicts each other,
+/// and updating a single root descriptor re-checks only that dirty slot instead of rescanning
+/// every graphics root descriptor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GfxWantCache {
-    root_view: Option<(u64, u64)>,
-    mesh_stage: Option<(u64, u64)>,
+    root_view: GfxWantSlot,
+    mesh_stage: GfxWantSlot,
     other: Option<CachedWant>,
 }
 
 impl GfxWantCache {
     #[inline]
-    fn matches(&self, vw_gen: (u64, u64), path: super::view_want::Path) -> bool {
-        match path {
-            super::view_want::Path::RootView => self.root_view == Some(vw_gen),
-            super::view_want::Path::MeshStage => self.mesh_stage == Some(vw_gen),
-            other => self.other == Some(CachedWant { vw_gen, path: other as u8 }),
-        }
-    }
-
-    #[inline]
-    fn record(&mut self, vw_gen: (u64, u64), path: super::view_want::Path) {
-        match path {
-            super::view_want::Path::RootView => self.root_view = Some(vw_gen),
-            super::view_want::Path::MeshStage => self.mesh_stage = Some(vw_gen),
-            other => self.other = Some(CachedWant { vw_gen, path: other as u8 }),
-        }
+    fn mark_slot_dirty(&mut self, i: u32) {
+        self.root_view.mark_slot_dirty(i);
+        self.mesh_stage.mark_slot_dirty(i);
+        self.other = None;
     }
 
     #[cfg(test)]
     fn is_some(&self) -> bool {
-        self.root_view.is_some() || self.mesh_stage.is_some() || self.other.is_some()
+        self.root_view.is_clean() || self.mesh_stage.is_clean() || self.other.is_some()
     }
 
     #[cfg(test)]
@@ -728,7 +748,7 @@ impl State {
                 t.copy_from_slice(src);
                 if gfx {
                     if is_descriptor && !keep_want {
-                        self.cached_want_gfx = GfxWantCache::default();
+                        self.cached_want_gfx.mark_slot_dirty(i);
                     }
                     if self.cached_table_gfx.is_some_and(|c| write_end > c.inline) {
                         self.cached_table_gfx = None;
@@ -1089,15 +1109,55 @@ fn collect_want_views_locked(
         return;
     }
     if gfx {
-        if s.cached_want_gfx.matches(vw_gen, path) {
-            return;
-        }
-        if let Some(l) = s.layout_gfx.as_deref() {
-            for (va, _) in root_views_wanted(l, &s.args_gfx, span) {
-                out.push(va);
+        let slot = match path {
+            super::view_want::Path::RootView => Some(&mut s.cached_want_gfx.root_view),
+            super::view_want::Path::MeshStage => Some(&mut s.cached_want_gfx.mesh_stage),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            if slot.vw_gen == Some(vw_gen) && !slot.full_dirty {
+                let mut dirty = slot.dirty_mask;
+                if dirty == 0 {
+                    return;
+                }
+                if let Some(l) = s.layout_gfx.as_deref() {
+                    while dirty != 0 {
+                        let idx = dirty.trailing_zeros() as usize;
+                        dirty &= dirty - 1;
+                        if let Some(&Param::Descriptor { at }) = l.params.get(idx) {
+                            let at = at as usize;
+                            if let Some(bytes) = s.args_gfx.get(at..at + 8) {
+                                let va = u64::from_le_bytes(bytes.try_into().unwrap());
+                                if in_span(span, va) {
+                                    out.push(va);
+                                }
+                            }
+                        }
+                    }
+                }
+                slot.dirty_mask = 0;
+                return;
             }
+            if let Some(l) = s.layout_gfx.as_deref() {
+                for (va, _) in root_views_wanted(l, &s.args_gfx, span) {
+                    out.push(va);
+                }
+            }
+            slot.vw_gen = Some(vw_gen);
+            slot.dirty_mask = 0;
+            slot.full_dirty = false;
+        } else {
+            let target = CachedWant { vw_gen, path: path as u8 };
+            if s.cached_want_gfx.other == Some(target) {
+                return;
+            }
+            if let Some(l) = s.layout_gfx.as_deref() {
+                for (va, _) in root_views_wanted(l, &s.args_gfx, span) {
+                    out.push(va);
+                }
+            }
+            s.cached_want_gfx.other = Some(target);
         }
-        s.cached_want_gfx.record(vw_gen, path);
     } else {
         let target = CachedWant { vw_gen, path: path as u8 };
         if s.cached_want == Some(target) {

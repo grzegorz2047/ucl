@@ -557,12 +557,15 @@ fn a_pipeline_binds_go_on_without_is_not_built_by_the_workers_binds_wait_for() {
     let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
     let standin = 0x7E57_B0A3usize;
     let (tx, rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
     submit_lazy(standin, true, Box::new(move || {
         let _ = tx.send(std::thread::current().name().map(str::to_owned));
+        let _ = gate_rx.recv_timeout(std::time::Duration::from_secs(10));
         0x5C5C
     }), 0);
     image_only(standin);
     assert_eq!(resolve_wait_for(standin, Some(std::time::Duration::from_millis(30))), standin, "still being built: the stand-in");
+    let _ = gate_tx.send(());
     let on = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a worker builds it");
     assert!(on.as_deref().is_some_and(|n| n.starts_with("ucl-pso-ahead-")), "built on {on:?}");
     let start = std::time::Instant::now();

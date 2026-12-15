@@ -14,7 +14,7 @@ CHECKS = [
     "dependency_trace_uses_only_later_reads_and_checked_word_addresses",
     "indirect_reads_protect_only_the_preceding_deferred_segments",
     "producer_scope_is_nested_and_the_extra_window_expires",
-    "batch_hints_require_new_nonzero_windows_and_restore_full_peak_on_rebound",
+    "batch_hints_never_decay_by_default_and_force_decays_until_rebound",
     "adjacent_uploads_keep_mirror_sources_and_respect_holes_windows_and_wrap",
     "refresh_gap_replay_preserves_all_hot_bytes_and_reports_scan_cost",
     "hot_block_granularity_env_and_cold_walk_union_invariant",

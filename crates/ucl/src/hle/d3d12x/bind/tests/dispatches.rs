@@ -885,6 +885,115 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
 }
 
 #[test]
+fn gfx_want_cache_per_slot_dirty_mask_rechecks_only_changed_slots() {
+    let list = 0x7E57_9042usize as *mut c_void;
+    reset(list, 0x7E57_9041, 0);
+
+    // 4 root descriptors at params 1, 2, 3, 5 (with inline constants at 0 and 4).
+    let layout = Arc::new(Layout {
+        params: vec![
+            Param::Constants { at: 0, count: 4 },
+            Param::Descriptor { at: 16 },
+            Param::Descriptor { at: 24 },
+            Param::Descriptor { at: 32 },
+            Param::Constants { at: 40, count: 2 },
+            Param::Descriptor { at: 48 },
+        ],
+        size: 56,
+        inline: 16,
+        inline_gfx: 16,
+        heaps: [false; 2],
+        inline_ms: 16,
+    });
+
+    let span = (0x8_0000_0000u64, 0x1_0000_0000u64);
+    let va1 = 0x8_0001_0000u64;
+    let va2 = 0x8_0002_0000u64;
+    let va3 = 0x8_0003_0000u64;
+    let va5 = 0x8_0005_0000u64;
+    let outside_va = 0x1_0000_0000u64;
+
+    with(list, |s| {
+        s.layout_gfx = Some(layout.clone());
+        s.args_gfx = vec![0u8; 56];
+        s.put_arg_bytes(true, 1, 0, &va1.to_le_bytes());
+        s.put_arg_bytes(true, 2, 0, &va2.to_le_bytes());
+        s.put_arg_bytes(true, 3, 0, &va3.to_le_bytes());
+        s.put_arg_bytes(true, 5, 0, &va5.to_le_bytes());
+
+        // 1. Initial MeshStage & RootView collections perform a full scan of all 4 slots.
+        let mut init_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut init_ms);
+        assert_eq!(init_ms.as_slice(), &[va1, va2, va3, va5]);
+
+        let mut init_rv = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut init_rv);
+        assert_eq!(init_rv.as_slice(), &[va1, va2, va3, va5]);
+
+        // 2. Single-slot tile-span change (slot 2 moves to a new 64 KiB tile):
+        //    MeshStage re-emits ONLY slot 2 (not slots 1, 3, 5), and RootView independently
+        //    still sees slot 2 dirty and re-emits ONLY slot 2!
+        let va2_new = 0x8_0020_0000u64;
+        s.put_arg_bytes(true, 2, 0, &va2_new.to_le_bytes());
+
+        let mut single_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut single_ms);
+        assert_eq!(single_ms.as_slice(), &[va2_new], "single-slot change must re-check only dirty slot 2");
+
+        let mut repeat_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut repeat_ms);
+        assert!(repeat_ms.as_slice().is_empty(), "clean MeshStage after single-slot flush must emit nothing");
+
+        let mut single_rv = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut single_rv);
+        assert_eq!(single_rv.as_slice(), &[va2_new], "RootView must independently flush only dirty slot 2");
+
+        // 3. Multiple-slot tile-span update (slots 1 and 5 change, slot 3 stays within same tile):
+        //    only slots 1 and 5 are re-emitted (in param order, skipping unchanged slots 2 and 3).
+        let va1_new = 0x8_0010_0000u64;
+        let va3_same_tile = va3; // identical -> no-op
+        let va5_new = 0x8_0050_0000u64;
+        s.put_arg_bytes(true, 5, 0, &va5_new.to_le_bytes());
+        s.put_arg_bytes(true, 1, 0, &va1_new.to_le_bytes());
+        s.put_arg_bytes(true, 3, 0, &va3_same_tile.to_le_bytes());
+
+        let mut multi_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut multi_ms);
+        assert_eq!(multi_ms.as_slice(), &[va1_new, va5_new], "multi-slot update must emit only dirty slots 1 and 5");
+
+        // 4. Moving slot 3 outside view span and back in: outside emits nothing; back in emits slot 3 only.
+        s.put_arg_bytes(true, 3, 0, &outside_va.to_le_bytes());
+        let mut out_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut out_ms);
+        assert!(out_ms.as_slice().is_empty(), "dirty slot moved outside span must emit nothing");
+        let va3_back = 0x8_0033_0000u64;
+        s.put_arg_bytes(true, 3, 0, &va3_back.to_le_bytes());
+        let mut back_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut back_ms);
+        assert_eq!(back_ms.as_slice(), &[va3_back], "slot moved back into span must be emitted");
+
+        // 5. Generation bump (`vw_gen = (2, 0)`) performs a full refresh of all 4 slots even when clean.
+        let mut gen_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::MeshStage, &mut gen_ms);
+        assert_eq!(gen_ms.as_slice(), &[va1_new, va2_new, va3_back, va5_new], "generation bump must refresh all slots");
+
+        // 6. Full invalidation (`invalidate_gfx_caches`) performs a full refresh even at same generation.
+        s.invalidate_gfx_caches();
+        let mut inv_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::MeshStage, &mut inv_ms);
+        assert_eq!(inv_ms.as_slice(), &[va1_new, va2_new, va3_back, va5_new], "invalidation must refresh all slots");
+
+        // 7. Parameter index >= 64 fails closed to full scan (`full_dirty = true`).
+        s.cached_want_gfx.mark_slot_dirty(64);
+        let mut hi_ms = SmallU64::<16>::new();
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::MeshStage, &mut hi_ms);
+        assert_eq!(hi_ms.as_slice(), &[va1_new, va2_new, va3_back, va5_new], "param >= 64 must fail closed to full scan");
+    });
+
+    let _ = take_state(list as usize);
+}
+
+#[test]
 fn set_abi_roots_caches_rs_and_uma_windows_and_invalidates_cleanly() {
     #[derive(Debug, PartialEq, Eq)]
     enum RootCall {

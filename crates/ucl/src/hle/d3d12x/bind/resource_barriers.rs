@@ -22,6 +22,7 @@ pub(super) unsafe fn emit_uav_barrier_with_params(
     params: super::super::list_x::enhanced_barriers::BufferBarrierParams,
 ) {
     if is_safe_enhanced_two_pass_buffer(res)
+        && super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled()
         && super::super::list_x::enhanced_barriers::emit_buffer_barriers(
             list.as_raw(),
             &[(res, params)],
@@ -35,7 +36,9 @@ pub(super) unsafe fn emit_uav_barrier_with_params(
 
 pub(super) unsafe fn emit_uav_barrier(list: &ID3D12GraphicsCommandList, res: Option<&ID3D12Resource>) {
     if let Some(r) = res {
-        if is_safe_enhanced_two_pass_buffer(r) {
+        if is_safe_enhanced_two_pass_buffer(r)
+            && super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled()
+        {
             let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
             let params = super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(direct);
             if super::super::list_x::enhanced_barriers::emit_buffer_barriers(
@@ -79,7 +82,9 @@ unsafe fn emit_uav_barrier_legacy(list: &ID3D12GraphicsCommandList, res: Option<
 }
 
 pub(super) unsafe fn emit_transition(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
-    if is_safe_enhanced_two_pass_buffer(res) {
+    if is_safe_enhanced_two_pass_buffer(res)
+        && super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled()
+    {
         if let Some(params) =
             super::super::list_x::enhanced_barriers::two_pass_scratch_transition_params(before, after)
         {
@@ -123,7 +128,10 @@ pub(super) unsafe fn emit_scoped_uavs_and_transition(
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) {
-    if !uavs.is_empty() && is_safe_enhanced_two_pass_buffer(dst) {
+    if !uavs.is_empty()
+        && is_safe_enhanced_two_pass_buffer(dst)
+        && super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled()
+    {
         if let Some(dst_params) =
             super::super::list_x::enhanced_barriers::two_pass_scratch_transition_params(before, after)
         {
@@ -163,7 +171,9 @@ pub(super) unsafe fn emit_scoped_uavs_and_transition(
 /// else legacy `UAV(NULL)`) and a transition of `res` from `before` to `after`.
 pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, uav: Option<&ID3D12Resource>, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
     if uav.is_none() {
-        if is_safe_enhanced_two_pass_buffer(res) {
+        if is_safe_enhanced_two_pass_buffer(res)
+            && super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled()
+        {
             if let Some(params) =
                 super::super::list_x::enhanced_barriers::two_pass_scratch_transition_params(before, after)
             {
@@ -199,7 +209,9 @@ pub(super) unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, u
         super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::ScaledArgs);
     } else {
         let u = uav.unwrap();
-        if is_safe_enhanced_two_pass_buffer(res) {
+        if is_safe_enhanced_two_pass_buffer(res)
+            && super::super::list_x::enhanced_barriers::enhanced_tp_buf_barrier_enabled()
+        {
             if let Some(tr_params) =
                 super::super::list_x::enhanced_barriers::two_pass_scratch_transition_params(before, after)
             {
@@ -405,7 +417,57 @@ mod tests {
                 .expect("tex");
             let tex = tex.unwrap();
 
-            // 1. Verified non-console buffers emit D3D12_BUFFER_BARRIER and increment enhanced_buf.
+            // 0. Default `UCL_ENHANCED_TP_BUF_BARRIER=0` (with Enhanced Barriers ON):
+            //    emits ZERO `D3D12_BUFFER_BARRIER`s across every `resource_barriers` helper,
+            //    keeping `emit_uav_and_transition(None, ...)` on `D3D12_GLOBAL_BARRIER` + legacy
+            //    transition and all scoped transitions/UAVs strictly on legacy `ResourceBarrier`.
+            {
+                let _tp_off =
+                    super::super::super::list_x::enhanced_barriers::set_enhanced_tp_buf_barrier_for_test(
+                        Some(false),
+                    );
+                let params = super::super::super::list_x::enhanced_barriers::two_pass_uav_buffer_params(true);
+                emit_uav_barrier_with_params(list, &buf_a, params);
+                emit_uav_barrier(list, Some(&buf_a));
+                emit_transition(list, &buf_b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                emit_uav_and_transition(
+                    list,
+                    Some(&buf_a),
+                    &buf_b,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                );
+                emit_uav_and_transition(
+                    list,
+                    None,
+                    &buf_b,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                emit_scoped_uavs_and_transition(
+                    list,
+                    std::slice::from_ref(&buf_a),
+                    &buf_b,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                let ev_off = std::mem::take(&mut *recorded.lock().unwrap());
+                assert_eq!(
+                    ev_off,
+                    vec![(D3D12_BARRIER_TYPE_GLOBAL, 1)],
+                    "tp_buf_barrier=0 must emit zero D3D12_BUFFER_BARRIERs (only 1 scaled-args GLOBAL), got {ev_off:?}"
+                );
+                // 1 + 1 + 1 + 2 (UAV+trans) + 1 (trans after GLOBAL) + 2 (UAV+trans) = 8 legacy barriers
+                assert_eq!(fake_list.legacy_calls.load(Ordering::Relaxed), 8);
+                fake_list.legacy_calls.store(0, Ordering::Relaxed);
+            }
+
+            // 1. With `UCL_ENHANCED_TP_BUF_BARRIER=1`, verified non-console buffers emit
+            //    D3D12_BUFFER_BARRIER and increment enhanced_buf.
+            let _tp_on =
+                super::super::super::list_x::enhanced_barriers::set_enhanced_tp_buf_barrier_for_test(
+                    Some(true),
+                );
             let buf_before = super::super::super::barrier_stats::enhanced_counts_total().1;
             emit_uav_barrier(list, Some(&buf_a));
             emit_transition(list, &buf_b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

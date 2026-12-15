@@ -173,3 +173,120 @@ fn pass_rejects_zero_va_overflow_and_past_width_before_clamp_setup() {
         assert!(fake_list.reached_device.load(Ordering::SeqCst), "valid arguments must pass validation and reach clamp::get");
     }
 }
+
+/// With `UCL_ENHANCED_BARRIERS=1` and `UCL_ENHANCED_TP_BUF_BARRIER=0` (default), `clamp`'s
+/// post-dispatch and `done` barriers MUST emit zero `D3D12_BUFFER_BARRIER`s (using a
+/// `D3D12_GLOBAL_BARRIER` + legacy transitions instead), while `UCL_ENHANCED_TP_BUF_BARRIER=1`
+/// emits `D3D12_BUFFER_BARRIER` with zero legacy calls and `UCL_ENHANCED_BARRIERS=0` stays purely
+/// legacy.
+#[test]
+fn clamp_barriers_enforce_zero_buffer_barriers_when_tp_buf_barrier_disabled() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no GPU for clamp barrier test");
+        return;
+    };
+
+    #[repr(C)]
+    struct FakeList {
+        vt: *const usize,
+        legacy_barriers: AtomicUsize,
+    }
+    unsafe extern "system" fn fake_addref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn fake_release(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn fake_get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+    unsafe extern "system" fn fake_resource_barrier(
+        this: *mut c_void,
+        n: u32,
+        _: *const D3D12_RESOURCE_BARRIER,
+    ) {
+        (*(this as *const FakeList))
+            .legacy_barriers
+            .fetch_add(n as usize, Ordering::Relaxed);
+    }
+
+    let mut vt = [0usize; 64];
+    vt[1] = fake_addref as usize;
+    vt[2] = fake_release as usize;
+    vt[8] = fake_get_type as usize;
+    vt[26] = fake_resource_barrier as usize;
+    let fake_list = FakeList {
+        vt: vt.as_ptr(),
+        legacy_barriers: AtomicUsize::new(0),
+    };
+    let list_raw = (&fake_list as *const FakeList) as *mut c_void;
+
+    let recorded: Arc<Mutex<Vec<(D3D12_BARRIER_TYPE, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_cb = recorded.clone();
+    let _spy = super::super::list_x::enhanced_barriers::set_barrier_spy_for_test(
+        move |_list, groups| {
+            let mut out = rec_cb.lock().unwrap();
+            for g in groups {
+                out.push((g.Type, g.NumBarriers));
+            }
+            true
+        },
+    );
+    let _on = super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+
+    unsafe {
+        let list = ID3D12GraphicsCommandList::from_raw_borrowed(&list_raw).unwrap();
+        let (buf, _) = visible(&dev, 256);
+
+        // 1. Enhanced Barriers ON + `UCL_ENHANCED_TP_BUF_BARRIER=0`:
+        //    post-dispatch emits 1 GLOBAL + 1 legacy transition (0 BUFFER);
+        //    done emits 0 enhanced + 1 legacy transition (0 BUFFER).
+        {
+            let _tp_off =
+                super::super::list_x::enhanced_barriers::set_enhanced_tp_buf_barrier_for_test(
+                    Some(false),
+                );
+            emit_clamp_post_dispatch_barrier(list, &buf);
+            emit_clamp_done_barrier(list, &buf);
+            let ev = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(
+                ev,
+                vec![(D3D12_BARRIER_TYPE_GLOBAL, 1)],
+                "tp_buf_barrier=0 must emit zero D3D12_BUFFER_BARRIERs in clamp (expected only GLOBAL), got {ev:?}"
+            );
+            assert_eq!(fake_list.legacy_barriers.swap(0, Ordering::Relaxed), 2);
+        }
+
+        // 2. Enhanced Barriers ON + `UCL_ENHANCED_TP_BUF_BARRIER=1`:
+        //    post-dispatch emits [BUFFER(1), GLOBAL(1)]; done emits [BUFFER(1)]; 0 legacy calls.
+        {
+            let _tp_on =
+                super::super::list_x::enhanced_barriers::set_enhanced_tp_buf_barrier_for_test(
+                    Some(true),
+                );
+            emit_clamp_post_dispatch_barrier(list, &buf);
+            emit_clamp_done_barrier(list, &buf);
+            let ev = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(
+                ev,
+                vec![
+                    (D3D12_BARRIER_TYPE_BUFFER, 1),
+                    (D3D12_BARRIER_TYPE_GLOBAL, 1),
+                    (D3D12_BARRIER_TYPE_BUFFER, 1),
+                ],
+                "tp_buf_barrier=1 must emit BUFFER+GLOBAL post-dispatch and BUFFER on done"
+            );
+            assert_eq!(fake_list.legacy_barriers.swap(0, Ordering::Relaxed), 0);
+        }
+
+        // 3. Enhanced Barriers OFF: purely legacy (transition + UAV(NULL) post-dispatch, transition done).
+        {
+            drop(_on);
+            let _off =
+                super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+            emit_clamp_post_dispatch_barrier(list, &buf);
+            emit_clamp_done_barrier(list, &buf);
+            assert!(recorded.lock().unwrap().is_empty());
+            assert_eq!(fake_list.legacy_barriers.swap(0, Ordering::Relaxed), 3);
+        }
+    }
+}
