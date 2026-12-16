@@ -1324,23 +1324,45 @@ pub(crate) fn code_needs_selective_coherent_images(code: &[u8]) -> bool {
 /// compiles to `bar.sync 0`, which waits for every warp in the CTA forever if any warp exits early
 /// (`s_endpgm`), exhausts `ucl_budget` (`LOOP_GUARD`), or diverges after a split-wave64 desync.
 ///
-/// `UCL_BAR_ALIVE` counts live warps (decremented once on exit); `UCL_BAR_STATE` packs
-/// `(gen: 20 bits, arrived: 12 bits)` so advancing `gen` atomically resets `arrived = 0`.
+/// All barrier state lives in a single 32-bit TGSM word `UCL_BAR_STATE`:
+/// `(gen: 16 bits [31:16], alive: 8 bits [15:8], arrived: 8 bits [7:0])` (D3D12 workgroups have
+/// `<= 1024` threads = `<= 32` Wave32 waves, well within 8 bits). Every arrival, early exit, and
+/// timeout withdrawal (`alive - 1` and `arrived - 1` simultaneously) executes via a single-word
+/// atomic CAS (`<= 256` retries) so no polling wave can ever observe a decremented `alive` with a
+/// timed-out wave's stale arrival still counted. `UCL_BAR_ALIVE` is kept zero-initialized as the
+/// companion 2-word storage slot and per-group TGSM timeout diagnostic counter.
 pub(super) const PRELUDE_SAFE_BARRIER: &str = r#"
 static bool ucl_bar_alive = true;
 void ucl_s_barrier_init(uint gi) {
     if (gi == 0u) { UCL_BAR_ALIVE = 0u; UCL_BAR_STATE = 0u; }
     GroupMemoryBarrierWithGroupSync();
-    if (WaveIsFirstLane()) { uint _o; InterlockedAdd(UCL_BAR_ALIVE, 1u, _o); }
+    if (WaveIsFirstLane()) { uint _o; InterlockedAdd(UCL_BAR_STATE, 1u << 8, _o); }
     GroupMemoryBarrierWithGroupSync();
+}
+void ucl_s_barrier_dec_alive() {
+    uint _cur;
+    InterlockedAdd(UCL_BAR_STATE, 0u, _cur);
+    [loop] for (uint _t = 0u; _t < 256u; _t++) {
+        uint _gen = _cur >> 16;
+        uint _alive = (_cur >> 8) & 0xFFu;
+        uint _arr = _cur & 0xFFu;
+        uint _new_alive = _alive != 0u ? (_alive - 1u) : 0u;
+        bool _adv = (_new_alive == 0u || _arr >= _new_alive);
+        uint _next_gen = (_gen + 1u) & 0xFFFFu;
+        uint _desired = _adv ? ((_next_gen << 16) | (_new_alive << 8)) : ((_gen << 16) | (_new_alive << 8) | _arr);
+        uint _orig;
+        InterlockedCompareExchange(UCL_BAR_STATE, _cur, _desired, _orig);
+        if (_orig == _cur) break;
+        _cur = _orig;
+    }
 }
 void ucl_s_barrier_exit() {
     if (ucl_bar_alive) {
+        GroupMemoryBarrier();
         ucl_bar_alive = false;
         uint _act = WaveActiveCountBits(true);
         if (WaveIsFirstLane() && _act != 0u) {
-            uint _o;
-            InterlockedAdd(UCL_BAR_ALIVE, 0xFFFFFFFFu, _o);
+            ucl_s_barrier_dec_alive();
         }
     }
 }
@@ -1350,44 +1372,65 @@ void ucl_s_barrier() {
     uint _lanes = WaveActiveCountBits(true);
     uint _ok = 1u;
     if (WaveIsFirstLane() && _lanes != 0u) {
-        uint _old;
-        InterlockedAdd(UCL_BAR_STATE, 1u, _old);
-        uint _gen = _old >> 12;
-        uint _gen_bits = _gen << 12;
-        uint _next = ((_gen + 1u) & 0xFFFFFu) << 12;
-        [loop] for (uint _n = 0u; ; ) {
-            uint _s, _alive;
-            InterlockedAdd(UCL_BAR_STATE, 0u, _s);
-            if ((_s >> 12) != _gen) break;
-            InterlockedAdd(UCL_BAR_ALIVE, 0u, _alive);
-            if ((int)_alive <= 0 || (_s & 0xFFFu) >= _alive) {
-                uint _orig;
-                InterlockedCompareExchange(UCL_BAR_STATE, _s, _next, _orig);
-                if (_orig == _s) break;
-            }
-            uint _delay = min(4u + (_n >> 6), 32u);
-            uint _acc = _s ^ _n;
-            [loop] for (uint _bi = 0u; _bi < _delay; _bi++) {
-                _acc = _acc * 1664525u + 1013904223u;
-            }
-            _n = _n + 1u + (_acc == 0xA5A55A5Au ? 1u : 0u);
-            if (_n >= (1u << 22)) {
-                _ok = 0u;
-                uint _orig;
-                InterlockedAdd(UCL_BAR_ALIVE, 0xFFFFFFFFu, _orig);
-                uint _cur = _s;
-                [loop] for (uint _t = 0u; _t < 64u; _t++) {
-                    if ((_cur >> 12) != _gen) break;
-                    uint _arr = _cur & 0xFFFu;
-                    uint _rem = _arr != 0u ? (_arr - 1u) : 0u;
-                    uint _alive_now;
-                    InterlockedAdd(UCL_BAR_ALIVE, 0u, _alive_now);
-                    uint _desired = ((int)_alive_now <= 0 || _rem >= _alive_now) ? _next : (_gen_bits | _rem);
-                    InterlockedCompareExchange(UCL_BAR_STATE, _cur, _desired, _orig);
-                    if (_orig == _cur) break;
-                    _cur = _orig;
+        uint _cur;
+        InterlockedAdd(UCL_BAR_STATE, 0u, _cur);
+        bool _arrived_ok = false;
+        bool _completed = false;
+        uint _gen = 0u;
+        [loop] for (uint _at = 0u; _at < 256u; _at++) {
+            _gen = _cur >> 16;
+            uint _alive = (_cur >> 8) & 0xFFu;
+            uint _arr = _cur & 0xFFu;
+            uint _new_arr = _arr + 1u;
+            bool _adv = (_alive == 0u || _new_arr >= _alive);
+            uint _next_gen = (_gen + 1u) & 0xFFFFu;
+            uint _desired = _adv ? ((_next_gen << 16) | (_alive << 8)) : ((_gen << 16) | (_alive << 8) | _new_arr);
+            uint _orig;
+            InterlockedCompareExchange(UCL_BAR_STATE, _cur, _desired, _orig);
+            if (_orig == _cur) { _arrived_ok = true; _completed = _adv; break; }
+            _cur = _orig;
+        }
+        if (!_arrived_ok) {
+            _ok = 0u;
+            uint _diag_a;
+            InterlockedAdd(UCL_BAR_ALIVE, 1u, _diag_a);
+            ucl_s_barrier_dec_alive();
+        } else if (!_completed) {
+            [loop] for (uint _n = 0u; ; ) {
+                uint _s;
+                InterlockedAdd(UCL_BAR_STATE, 0u, _s);
+                if ((_s >> 16) != _gen) break;
+                uint _delay = min(4u + (_n >> 6), 32u);
+                uint _acc = _s ^ _n;
+                [loop] for (uint _bi = 0u; _bi < _delay; _bi++) {
+                    _acc = _acc * 1664525u + 1013904223u;
                 }
-                break;
+                _n = _n + 1u + (_acc == 0xA5A55A5Au ? 1u : 0u);
+                if (_n >= (1u << 22)) {
+                    uint _tcur = _s;
+                    bool _raced_ok = false;
+                    [loop] for (uint _tt = 0u; _tt < 256u; _tt++) {
+                        if ((_tcur >> 16) != _gen) { _raced_ok = true; break; }
+                        uint _talive = (_tcur >> 8) & 0xFFu;
+                        uint _tarr = _tcur & 0xFFu;
+                        uint _tnew_alive = _talive != 0u ? (_talive - 1u) : 0u;
+                        uint _trem_arr = _tarr != 0u ? (_tarr - 1u) : 0u;
+                        bool _tadv = (_tnew_alive == 0u || _trem_arr >= _tnew_alive);
+                        uint _tnext_gen = (_gen + 1u) & 0xFFFFu;
+                        uint _tdesired = _tadv ? ((_tnext_gen << 16) | (_tnew_alive << 8)) : ((_gen << 16) | (_tnew_alive << 8) | _trem_arr);
+                        uint _torig;
+                        InterlockedCompareExchange(UCL_BAR_STATE, _tcur, _tdesired, _torig);
+                        if (_torig == _tcur) break;
+                        _tcur = _torig;
+                    }
+                    if (!_raced_ok && (_tcur >> 16) != _gen) _raced_ok = true;
+                    if (!_raced_ok) {
+                        _ok = 0u;
+                        uint _diag_t;
+                        InterlockedAdd(UCL_BAR_ALIVE, 1u, _diag_t);
+                    }
+                    break;
+                }
             }
         }
     }

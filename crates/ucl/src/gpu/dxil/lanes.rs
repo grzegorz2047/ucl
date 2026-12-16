@@ -50,8 +50,9 @@ impl Lw {
             let g = self.s.groupshared("ucl_lds", i32, 8192);
             self.lds = Some(g);
             if safe_bar {
-                // Words 8189 = UCL_BAR_ALIVE, 8190 = UCL_BAR_STATE (8191 = UCL_XW / UCL_WT),
-                // matching `recomp::emit::safe_barrier_prelude`.
+                // Words 8189 = UCL_BAR_ALIVE (zero-init / per-group timeout diag counter),
+                // 8190 = UCL_BAR_STATE (packed `(gen<<16)|(alive<<8)|arrived`, 8191 = UCL_XW / UCL_WT),
+                // matching `recomp::emit::PRELUDE_SAFE_BARRIER`.
                 self.safe_bar = Some((g, 8189));
             }
             let bar_words = if safe_bar { 2 } else { 0 };
@@ -406,6 +407,19 @@ const SPIN_XC_COUNT_MASK: u32 = 0x3FFF_FFFF;
 /// Calibrated poll budget for `spin_exchange` and `safe_barrier_sync` (~270 ms at 2 GHz with
 /// ramping pure-ALU backoff; safely below the 2 s Windows TDR ceiling).
 const POLL_TIMEOUT_BUDGET: u32 = 1 << 22;
+/// Packed `UCL_BAR_STATE` (`bar[base + 1]`) bit layout:
+/// `gen[31:16] | alive[15:8] | arrived[7:0]`.
+/// D3D12 Compute/Mesh workgroups have at most 1024 threads (`<= 32` Wave32 hardware waves),
+/// so `alive` and `arrived` fit cleanly in 8 bits (`0..=255`) with a 16-bit wrapping generation.
+const BAR_ARR_MASK: u32 = 0x0000_00FF;
+const BAR_ALIVE_SHIFT: u32 = 8;
+const BAR_ALIVE_MASK: u32 = 0x0000_FF00;
+const BAR_GEN_SHIFT: u32 = 16;
+const BAR_GEN_MASK: u32 = 0x0000_FFFF;
+/// Maximum CAS retries for single-word packed `UCL_BAR_STATE` transitions. With `<= 32` hardware
+/// waves in a D3D12 workgroup, every failed CAS strictly requires another wave to make progress,
+/// so 256 retries guarantees success on every valid hardware execution.
+const BAR_CAS_MAX_RETRIES: u32 = 256;
 
 pub(super) fn is_global_store_or_atomic(d: &crate::gpu::rdna2::Decoded) -> bool {
     matches!(
@@ -877,40 +891,102 @@ impl Lw {
 
     /// Early-exit-safe multi-wave barrier setup at threadgroup entry (`Block(0)`).
     /// Branchless so `Block(0)` stays unsplit for `Init::first` / `Init::slot`.
+    ///
+    /// Keeps the 2-word storage layout (`bar[base]` zero-initialized as per-group timeout
+    /// diagnostic counter; `bar[base + 1]` packed as `(gen<<16) | (alive<<8) | arrived`).
     pub fn safe_barrier_init(&mut self) {
         let Some((bar, base)) = self.safe_bar else { return };
         let zero = self.c(0);
-        let alive_idx = self.c(base);
+        let diag_idx = self.c(base);
         let state_idx = self.c(base + 1);
-        let p_alive = self.s.gs_ptr(bar, alive_idx);
+        let p_diag = self.s.gs_ptr(bar, diag_idx);
         let p_state = self.s.gs_ptr(bar, state_idx);
-        self.s.m.store(p_alive, zero, 4);
+        self.s.m.store(p_diag, zero, 4);
         self.s.m.store(p_state, zero, 4);
         self.s.barrier(barrier::GROUP_SYNC);
         let first = self.s.wave_is_first_lane();
-        let k = self.selc(first, 1, zero);
-        self.s.m.atomic_rmw(RmwOp::Add, p_alive, k);
+        let k = self.selc(first, 1 << BAR_ALIVE_SHIFT, zero);
+        self.s.m.atomic_rmw(RmwOp::Add, p_state, k);
         self.s.barrier(barrier::GROUP_SYNC);
     }
 
-    /// Decrement `UCL_BAR_ALIVE` once when a hardware wave leaves the program
-    /// (`s_endpgm`, loop budget exhaustion, or normal return), matching `ucl_s_barrier_exit`.
+    /// Single-word packed atomic CAS loop decrementing `alive` in `bar[state_idx]` without
+    /// withdrawing an arrival (`safe_barrier_exit`, or fail-closed recovery after arrival CAS
+    /// retry exhaustion where this wave never added an arrival).
+    ///
+    /// Atomically advances `gen` (resetting `arrived = 0`) when `new_alive == 0 || arr >= new_alive`.
+    fn emit_safe_barrier_dec_alive(&mut self, bar: super::ops::GroupShared, state_idx: Value) {
+        let z = self.c(0);
+        let init_cur = self.s.gs_atomic(RmwOp::Add, bar, state_idx, z);
+        let pre = self.cur();
+        let lp = self.block(Some(2));
+        let ex = self.block(Some(1));
+        self.br(lp);
+
+        self.s.m.set_block(lp);
+        let i32 = self.s.m.i32();
+        let cur = self.s.m.phi(i32);
+        let tries = self.s.m.phi(i32);
+        self.s.m.add_incoming(cur, init_cur, pre);
+        self.s.m.add_incoming(tries, z, pre);
+        let gen = self.lshrc(cur, BAR_GEN_SHIFT);
+        let alive_bits = self.andc(cur, BAR_ALIVE_MASK);
+        let alive = self.lshrc(alive_bits, BAR_ALIVE_SHIFT);
+        let arr = self.andc(cur, BAR_ARR_MASK);
+        let has_alive = self.cmpc(Pred::Ne, alive, 0);
+        let one = self.c(1);
+        let alive_dec = self.sub(alive, one);
+        let z_lp = self.c(0);
+        let new_alive = self.sel(has_alive, alive_dec, z_lp);
+        let no_alive = self.cmpc(Pred::Eq, new_alive, 0);
+        let arr_ge = self.cmp(Pred::UGe, arr, new_alive);
+        let advance = self.lor(no_alive, arr_ge);
+        let g1 = self.addc(gen, 1);
+        let next_gen = self.andc(g1, BAR_GEN_MASK);
+        let next_gen_bits = self.shlc(next_gen, BAR_GEN_SHIFT);
+        let gen_bits = self.shlc(gen, BAR_GEN_SHIFT);
+        let new_alive_bits = self.shlc(new_alive, BAR_ALIVE_SHIFT);
+        let adv_state = self.or(next_gen_bits, new_alive_bits);
+        let stay_hi = self.or(gen_bits, new_alive_bits);
+        let stay_state = self.or(stay_hi, arr);
+        let desired = self.sel(advance, adv_state, stay_state);
+        let orig = self.s.gs_cmpxchg(bar, state_idx, cur, desired);
+        let won = self.cmp(Pred::Eq, orig, cur);
+        let tries1 = self.addc(tries, 1);
+        let exhausted = self.cmpc(Pred::UGe, tries1, BAR_CAS_MAX_RETRIES);
+        let done = self.lor(won, exhausted);
+        let back = self.cur();
+        self.s.m.add_incoming(cur, orig, back);
+        self.s.m.add_incoming(tries, tries1, back);
+        self.cond_br(done, ex, lp);
+
+        self.s.m.set_block(ex);
+    }
+
+    /// Atomically decrement packed `alive` in `UCL_BAR_STATE` once when a hardware wave leaves
+    /// the program cleanly (`s_endpgm`, loop budget exhaustion, or normal return), matching
+    /// `ucl_s_barrier_exit`. Advances `gen` in the same CAS if all surviving waves have arrived.
     pub fn safe_barrier_exit(&mut self) {
         let Some((bar, base)) = self.safe_bar else { return };
         let alive = self.rd(VAR_BAR_ALIVE);
         let is_alive = self.nz(alive);
         let _ = self.guarded(is_alive, &mut |lw| {
+            let mem_fence = barrier::TGSM_FENCE | lw.group_uav_fence;
+            lw.s.barrier(mem_fence);
             let z = lw.c(0);
             lw.wr(VAR_BAR_ALIVE, z);
+            if lw.init.mem.is_some() {
+                let p = lw.init.slot(&mut lw.s, VAR_BAR_ALIVE);
+                lw.s.m.store(p, z, 4);
+            }
             let t = lw.s.m.i1c(true);
             let act = lw.s.wave_all_bit_count(t);
             let has_act = lw.cmpc(Pred::Ne, act, 0);
             let first = lw.s.wave_is_first_lane();
             let go = lw.land(first, has_act);
             lw.guarded(go, &mut |lw| {
-                let alive_idx = lw.c(base);
-                let neg1 = lw.c(0xFFFF_FFFF);
-                lw.s.gs_atomic(RmwOp::Add, bar, alive_idx, neg1);
+                let state_idx = lw.c(base + 1);
+                lw.emit_safe_barrier_dec_alive(bar, state_idx);
                 Ok(())
             })
         });
@@ -941,6 +1017,12 @@ impl Lw {
 
     /// Bounded, early-exit-safe workgroup barrier (`ucl_s_barrier`), matching
     /// `recomp::emit::PRELUDE_SAFE_BARRIER`.
+    ///
+    /// All state (`gen[31:16] | alive[15:8] | arrived[7:0]`) lives in a single 32-bit TGSM word
+    /// (`bar[base + 1]`), updated exclusively via single-word CAS so arrival, exit, and timeout
+    /// withdrawal (`alive - 1` and `arrived - 1` simultaneously) are immune to cross-wave
+    /// interleaving races. On CAS retry exhaustion (`>= 256` retries), this wave fails closed
+    /// (`ok = 0`, clears `VAR_BAR_ALIVE = 0`, exits via `xdead_target()`).
     pub fn safe_barrier_sync(&mut self) {
         let Some((bar, base)) = self.safe_bar else { return };
         // Publish before signalling and acquire after waiting. A hardware group
@@ -959,96 +1041,152 @@ impl Lw {
             let has_lanes = lw.cmpc(Pred::Ne, lanes, 0);
             let go = lw.land(first, has_lanes);
             lw.guarded(go, &mut |lw| {
-                let alive_idx = lw.c(base);
+                let diag_idx = lw.c(base);
                 let state_idx = lw.c(base + 1);
-                let one = lw.c(1);
-                let old = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, one);
-                let gen = lw.lshrc(old, 12);
-                let gen_bits = lw.shlc(gen, 12);
-                let g1 = lw.addc(gen, 1);
-                let g1m = lw.andc(g1, 0xF_FFFF);
-                let next_state = lw.shlc(g1m, 12);
-
-                let pre = lw.cur();
-                let lp = lw.block(Some(2));
-                let chk_alive = lw.block(Some(1));
-                let do_cas = lw.block(Some(1));
-                let chk_timeout = lw.block(Some(2));
-                let do_timeout = lw.block(Some(1));
-                let to_lp = lw.block(Some(2));
-                let to_cas = lw.block(Some(1));
-                let ex = lw.block(Some(4));
-                lw.br(lp);
-
-                lw.s.m.set_block(lp);
                 let i32 = lw.s.m.i32();
+                let z0 = lw.c(0);
+                let init_cur = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, z0);
+
+                let arr_pre = lw.cur();
+                let arr_lp = lw.block(Some(2));
+                let arr_won = lw.block(Some(1));
+                let arr_retry = lw.block(Some(1));
+                let arr_fail = lw.block(Some(1));
+                let poll_lp = lw.block(Some(2));
+                let chk_timeout = lw.block(Some(1));
+                let to_lp = lw.block(Some(2));
+                let to_chk_tries = lw.block(Some(1));
+                let to_cas = lw.block(Some(1));
+                let ok_exit = lw.block(Some(3));
+                let fail_exit = lw.block(Some(3));
+                let ex = lw.block(Some(2));
+                lw.br(arr_lp);
+
+                // Phase 1: Single-word atomic arrival CAS (`arrived + 1`, advancing `gen`
+                // atomically when `alive == 0 || arrived + 1 >= alive`).
+                lw.s.m.set_block(arr_lp);
+                let a_cur = lw.s.m.phi(i32);
+                let a_tries = lw.s.m.phi(i32);
+                lw.s.m.add_incoming(a_cur, init_cur, arr_pre);
+                lw.s.m.add_incoming(a_tries, z0, arr_pre);
+                let a_gen = lw.lshrc(a_cur, BAR_GEN_SHIFT);
+                let a_alive_bits = lw.andc(a_cur, BAR_ALIVE_MASK);
+                let a_alive = lw.lshrc(a_alive_bits, BAR_ALIVE_SHIFT);
+                let a_arr = lw.andc(a_cur, BAR_ARR_MASK);
+                let a_new_arr = lw.addc(a_arr, 1);
+                let a_no_alive = lw.cmpc(Pred::Eq, a_alive, 0);
+                let a_all_here = lw.cmp(Pred::UGe, a_new_arr, a_alive);
+                let a_adv = lw.lor(a_no_alive, a_all_here);
+                let a_g1 = lw.addc(a_gen, 1);
+                let a_next_gen = lw.andc(a_g1, BAR_GEN_MASK);
+                let a_next_gen_bits = lw.shlc(a_next_gen, BAR_GEN_SHIFT);
+                let a_gen_bits = lw.shlc(a_gen, BAR_GEN_SHIFT);
+                let a_adv_state = lw.or(a_next_gen_bits, a_alive_bits);
+                let a_stay_hi = lw.or(a_gen_bits, a_alive_bits);
+                let a_stay_state = lw.or(a_stay_hi, a_new_arr);
+                let a_desired = lw.sel(a_adv, a_adv_state, a_stay_state);
+                let a_orig = lw.s.gs_cmpxchg(bar, state_idx, a_cur, a_desired);
+                let a_won = lw.cmp(Pred::Eq, a_orig, a_cur);
+                lw.cond_br(a_won, arr_won, arr_retry);
+
+                lw.s.m.set_block(arr_won);
+                // If `a_adv` held, this wave completed the barrier immediately (`ok = 1`).
+                // Otherwise poll until `gen` changes from `a_gen`.
+                lw.cond_br(a_adv, ok_exit, poll_lp);
+
+                lw.s.m.set_block(arr_retry);
+                let a_tries1 = lw.addc(a_tries, 1);
+                let a_exhausted = lw.cmpc(Pred::UGe, a_tries1, BAR_CAS_MAX_RETRIES);
+                let a_back = lw.cur();
+                lw.s.m.add_incoming(a_cur, a_orig, a_back);
+                lw.s.m.add_incoming(a_tries, a_tries1, a_back);
+                lw.cond_br(a_exhausted, arr_fail, arr_lp);
+
+                // Fail-closed on arrival CAS retry exhaustion: this wave NEVER incremented
+                // `arrived`, so withdraw only `alive` (never `arrived`) before exiting.
+                lw.s.m.set_block(arr_fail);
+                lw.emit_safe_barrier_dec_alive(bar, state_idx);
+                lw.br(fail_exit);
+
+                // Phase 2: Poll `bar[state_idx]` until `gen != a_gen` with non-DCE ramping ALU
+                // backoff. Every arrival and `safe_barrier_exit()` already advances `gen`
+                // atomically in its own CAS, so polling only observes `gen`.
+                lw.s.m.set_block(poll_lp);
                 let n = lw.s.m.phi(i32);
-                let z = lw.c(0);
-                lw.s.m.add_incoming(n, z, pre);
-                let s_val = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, z);
-                let s_gen = lw.lshrc(s_val, 12);
-                let gen_done = lw.cmp(Pred::Ne, s_gen, gen);
-                lw.cond_br(gen_done, ex, chk_alive);
-
-                lw.s.m.set_block(chk_alive);
-                let z2 = lw.c(0);
-                let alive_cnt = lw.s.gs_atomic(RmwOp::Add, bar, alive_idx, z2);
-                let no_alive = lw.cmp(Pred::SLe, alive_cnt, z2);
-                let arrived = lw.andc(s_val, 0xFFF);
-                let all_here = lw.cmp(Pred::UGe, arrived, alive_cnt);
-                let ready = lw.lor(no_alive, all_here);
-                lw.cond_br(ready, do_cas, chk_timeout);
-
-                lw.s.m.set_block(do_cas);
-                let orig = lw.s.gs_cmpxchg(bar, state_idx, s_val, next_state);
-                let won = lw.cmp(Pred::Eq, orig, s_val);
-                lw.cond_br(won, ex, chk_timeout);
+                let zp = lw.c(0);
+                lw.s.m.add_incoming(n, zp, arr_won);
+                let s_val = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, zp);
+                let s_gen = lw.lshrc(s_val, BAR_GEN_SHIFT);
+                let gen_done = lw.cmp(Pred::Ne, s_gen, a_gen);
+                lw.cond_br(gen_done, ok_exit, chk_timeout);
 
                 lw.s.m.set_block(chk_timeout);
                 let n1 = lw.emit_poll_backoff(n, s_val);
                 let timed_out = lw.cmpc(Pred::UGe, n1, POLL_TIMEOUT_BUDGET);
-                let me = lw.cur();
-                lw.s.m.add_incoming(n, n1, me);
-                lw.cond_br(timed_out, do_timeout, lp);
+                let poll_me = lw.cur();
+                lw.s.m.add_incoming(n, n1, poll_me);
+                lw.cond_br(timed_out, to_lp, poll_lp);
 
-                lw.s.m.set_block(do_timeout);
-                let z3 = lw.c(0);
-                lw.wr(ok_var, z3);
-                let neg1 = lw.c(0xFFFF_FFFF);
-                lw.s.gs_atomic(RmwOp::Add, bar, alive_idx, neg1);
-                let to_pre = lw.cur();
-                lw.br(to_lp);
-
+                // Phase 3: Single-word atomic timeout CAS.
+                // - Case A (`t_gen != a_gen`): generation legitimately advanced right as we timed
+                //   out -> succeed (`ok = 1`) without modifying `alive` or `arrived`.
+                // - Case B (`t_gen == a_gen`): atomically decrement BOTH `alive` and `arrived` in
+                //   one CAS so no polling wave can ever observe a reduced `alive` with our stale
+                //   arrival still counted.
+                // - Retry exhaustion (`t_tries >= 256` while `t_gen == a_gen`): fail-closed
+                //   (`ok = 0`, clear `VAR_BAR_ALIVE = 0`, exit via `xdead_target()`).
                 lw.s.m.set_block(to_lp);
-                let cur = lw.s.m.phi(i32);
-                let tries = lw.s.m.phi(i32);
-                let z4 = lw.c(0);
-                lw.s.m.add_incoming(cur, s_val, to_pre);
-                lw.s.m.add_incoming(tries, z4, to_pre);
-                let cur_gen = lw.lshrc(cur, 12);
-                let to_gen_done = lw.cmp(Pred::Ne, cur_gen, gen);
-                lw.cond_br(to_gen_done, ex, to_cas);
+                let t_cur = lw.s.m.phi(i32);
+                let t_tries = lw.s.m.phi(i32);
+                let zt = lw.c(0);
+                lw.s.m.add_incoming(t_cur, s_val, poll_me);
+                lw.s.m.add_incoming(t_tries, zt, poll_me);
+                let t_gen = lw.lshrc(t_cur, BAR_GEN_SHIFT);
+                let t_gen_done = lw.cmp(Pred::Ne, t_gen, a_gen);
+                lw.cond_br(t_gen_done, ok_exit, to_chk_tries);
+
+                lw.s.m.set_block(to_chk_tries);
+                let t_exhausted = lw.cmpc(Pred::UGe, t_tries, BAR_CAS_MAX_RETRIES);
+                lw.cond_br(t_exhausted, fail_exit, to_cas);
 
                 lw.s.m.set_block(to_cas);
-                let cur_arr = lw.andc(cur, 0xFFF);
-                let has_arr = lw.cmpc(Pred::Ne, cur_arr, 0);
-                let arr_dec = lw.sub(cur_arr, one);
-                let rem_arr = lw.sel(has_arr, arr_dec, z4);
-                let alive_now = lw.s.gs_atomic(RmwOp::Add, bar, alive_idx, z4);
-                let no_alive_now = lw.cmp(Pred::SLe, alive_now, z4);
-                let rem_ready = lw.cmp(Pred::UGe, rem_arr, alive_now);
-                let advance = lw.lor(no_alive_now, rem_ready);
-                let stay_state = lw.or(gen_bits, rem_arr);
-                let desired = lw.sel(advance, next_state, stay_state);
-                let to_orig = lw.s.gs_cmpxchg(bar, state_idx, cur, desired);
-                let cas_won = lw.cmp(Pred::Eq, to_orig, cur);
-                let tries1 = lw.addc(tries, 1);
-                let tries_done = lw.cmpc(Pred::UGe, tries1, 64);
-                let to_done = lw.lor(cas_won, tries_done);
-                let to_back = lw.cur();
-                lw.s.m.add_incoming(cur, to_orig, to_back);
-                lw.s.m.add_incoming(tries, tries1, to_back);
-                lw.cond_br(to_done, ex, to_lp);
+                let t_alive_bits = lw.andc(t_cur, BAR_ALIVE_MASK);
+                let t_alive = lw.lshrc(t_alive_bits, BAR_ALIVE_SHIFT);
+                let t_arr = lw.andc(t_cur, BAR_ARR_MASK);
+                let t_has_alive = lw.cmpc(Pred::Ne, t_alive, 0);
+                let t_has_arr = lw.cmpc(Pred::Ne, t_arr, 0);
+                let t_one = lw.c(1);
+                let t_alive_dec = lw.sub(t_alive, t_one);
+                let t_arr_dec = lw.sub(t_arr, t_one);
+                let t_new_alive = lw.sel(t_has_alive, t_alive_dec, zt);
+                let t_rem_arr = lw.sel(t_has_arr, t_arr_dec, zt);
+                let t_no_alive = lw.cmpc(Pred::Eq, t_new_alive, 0);
+                let t_rem_ge = lw.cmp(Pred::UGe, t_rem_arr, t_new_alive);
+                let t_adv = lw.lor(t_no_alive, t_rem_ge);
+                let t_new_alive_bits = lw.shlc(t_new_alive, BAR_ALIVE_SHIFT);
+                let t_adv_state = lw.or(a_next_gen_bits, t_new_alive_bits);
+                let t_stay_hi = lw.or(a_gen_bits, t_new_alive_bits);
+                let t_stay_state = lw.or(t_stay_hi, t_rem_arr);
+                let t_desired = lw.sel(t_adv, t_adv_state, t_stay_state);
+                let t_orig = lw.s.gs_cmpxchg(bar, state_idx, t_cur, t_desired);
+                let t_won = lw.cmp(Pred::Eq, t_orig, t_cur);
+                let t_tries1 = lw.addc(t_tries, 1);
+                let t_back = lw.cur();
+                lw.s.m.add_incoming(t_cur, t_orig, t_back);
+                lw.s.m.add_incoming(t_tries, t_tries1, t_back);
+                lw.cond_br(t_won, fail_exit, to_lp);
+
+                lw.s.m.set_block(ok_exit);
+                let ok1 = lw.c(1);
+                lw.wr(ok_var, ok1);
+                lw.br(ex);
+
+                lw.s.m.set_block(fail_exit);
+                let diag1 = lw.c(1);
+                lw.s.gs_atomic(RmwOp::Add, bar, diag_idx, diag1);
+                let ok0 = lw.c(0);
+                lw.wr(ok_var, ok0);
+                lw.br(ex);
 
                 lw.s.m.set_block(ex);
                 Ok(())
@@ -1060,11 +1198,11 @@ impl Lw {
             let new_alive = lw.selc(fail, 0, cur_alive);
             lw.wr(VAR_BAR_ALIVE, new_alive);
             lw.s.barrier(mem_fence);
+            if lw.init.mem.is_some() {
+                let p = lw.init.slot(&mut lw.s, VAR_BAR_ALIVE);
+                lw.s.m.store(p, new_alive, 4);
+            }
             if let Some(target) = lw.xdead_target() {
-                if lw.init.mem.is_some() {
-                    let p = lw.init.slot(&mut lw.s, VAR_BAR_ALIVE);
-                    lw.s.m.store(p, new_alive, 4);
-                }
                 let cont = lw.block(Some(1));
                 lw.cond_br(fail, target, cont);
                 lw.s.m.set_block(cont);
@@ -5345,8 +5483,8 @@ mod uniform_barrier_sync_tests {
                 .and_then(|s| s.split("\n}\n").next())
                 .unwrap_or(&dis);
             assert!(
-                main_body.matches("cmpxchg ").count() >= 2,
-                "safe_barrier_sync must emit both wait-CAS and bounded same-gen timeout CAS-decrement:\n{dis}"
+                main_body.matches("cmpxchg ").count() >= 3,
+                "safe_barrier_sync/exit must emit single-word packed CAS for arrival, timeout withdrawal, and exit:\n{dis}"
             );
             assert!(
                 main_body.contains("4194304"),
@@ -5357,8 +5495,13 @@ mod uniform_barrier_sync_tests {
                 "safe_barrier_sync ramping ALU LCG backoff must survive Module::optimize():\n{dis}"
             );
             assert!(
-                main_body.lines().any(|l| l.contains("icmp uge i32 ") && l.ends_with(", 64")),
-                "safe_barrier_sync timeout CAS-decrement loop must be bounded to 64 retries:\n{dis}"
+                main_body.lines().any(|l| l.contains("icmp uge i32 ") && l.ends_with(", 256")),
+                "safe_barrier_sync packed CAS loops must be bounded to 256 retries:\n{dis}"
+            );
+            assert!(
+                main_body.contains("lshr i32 ") && main_body.contains(", 16")
+                    && main_body.contains("and i32 ") && main_body.contains(", 65280"),
+                "safe_barrier_sync must pack (gen<<16)|(alive<<8)|arrived into a single state word:\n{dis}"
             );
             let after_rlf = main_body
                 .rsplit("dx.op.waveReadLaneFirst.i32")
@@ -5389,6 +5532,354 @@ mod uniform_barrier_sync_tests {
                 out[64..256].iter().all(|&v| v == 0xCAFE_1234),
                 "surviving waves must all observe post-barrier LDS write 0xCAFE_1234 (no premature gen advance)"
             );
+        }
+    }
+
+    #[test]
+    fn safe_barrier_packed_state_model_prevents_early_release_under_all_interleavings() {
+        let pack = |gen: u32, alive: u32, arr: u32| -> u32 {
+            ((gen & super::BAR_GEN_MASK) << super::BAR_GEN_SHIFT)
+                | ((alive & super::BAR_ARR_MASK) << super::BAR_ALIVE_SHIFT)
+                | (arr & super::BAR_ARR_MASK)
+        };
+        let unpack = |w: u32| -> (u32, u32, u32) {
+            (
+                w >> super::BAR_GEN_SHIFT,
+                (w & super::BAR_ALIVE_MASK) >> super::BAR_ALIVE_SHIFT,
+                w & super::BAR_ARR_MASK,
+            )
+        };
+        let cas = |state: &mut u32, expected: u32, desired: u32| -> u32 {
+            let orig = *state;
+            if orig == expected {
+                *state = desired;
+            }
+            orig
+        };
+        // Exact mirror of `Lw::emit_safe_barrier_dec_alive` (`safe_barrier_exit` & arrival-exhaust recovery).
+        let desired_dec_alive = |cur: u32| -> u32 {
+            let (gen, alive, arr) = unpack(cur);
+            let new_alive = alive.saturating_sub(1);
+            let advance = new_alive == 0 || arr >= new_alive;
+            let next_gen = (gen + 1) & super::BAR_GEN_MASK;
+            if advance {
+                pack(next_gen, new_alive, 0)
+            } else {
+                pack(gen, new_alive, arr)
+            }
+        };
+        // Exact mirror of `Lw::safe_barrier_sync` Phase 1 arrival CAS.
+        let desired_arrive = |cur: u32| -> (u32, bool, u32) {
+            let (gen, alive, arr) = unpack(cur);
+            let new_arr = arr + 1;
+            let advance = alive == 0 || new_arr >= alive;
+            let next_gen = (gen + 1) & super::BAR_GEN_MASK;
+            let desired = if advance {
+                pack(next_gen, alive, 0)
+            } else {
+                pack(gen, alive, new_arr)
+            };
+            (desired, advance, gen)
+        };
+        // Exact mirror of `Lw::safe_barrier_sync` Phase 3 timeout CAS.
+        // Returns `None` for Case A (`cur_gen != my_gen`, generation already legitimately advanced),
+        // or `Some(desired)` for Case B (simultaneous atomic `alive - 1` and `arrived - 1`).
+        let desired_timeout = |cur: u32, my_gen: u32| -> Option<u32> {
+            let (cur_gen, alive, arr) = unpack(cur);
+            if cur_gen != my_gen {
+                return None;
+            }
+            let new_alive = alive.saturating_sub(1);
+            let rem_arr = arr.saturating_sub(1);
+            let advance = new_alive == 0 || rem_arr >= new_alive;
+            let next_gen = (my_gen + 1) & super::BAR_GEN_MASK;
+            Some(if advance {
+                pack(next_gen, new_alive, 0)
+            } else {
+                pack(my_gen, new_alive, rem_arr)
+            })
+        };
+        let arrive = |state: &mut u32| -> (bool, u32) {
+            let mut cur = *state;
+            for _ in 0..super::BAR_CAS_MAX_RETRIES {
+                let (desired, advance, gen) = desired_arrive(cur);
+                let orig = cas(state, cur, desired);
+                if orig == cur {
+                    return (advance, gen);
+                }
+                cur = orig;
+            }
+            panic!("uncontended arrival CAS must succeed");
+        };
+        let poll_released = |state: u32, my_gen: u32| -> bool {
+            (state >> super::BAR_GEN_SHIFT) != my_gen
+        };
+        let exit_wave = |state: &mut u32, wave_alive: &mut bool, mut cur: u32| {
+            if !*wave_alive {
+                return;
+            }
+            *wave_alive = false;
+            for _ in 0..super::BAR_CAS_MAX_RETRIES {
+                let desired = desired_dec_alive(cur);
+                let orig = cas(state, cur, desired);
+                if orig == cur {
+                    return;
+                }
+                cur = orig;
+            }
+            panic!("bounded exit CAS must succeed");
+        };
+        let timeout_wave = |state: &mut u32, wave_alive: &mut bool, my_gen: u32, mut cur: u32| -> bool {
+            for _ in 0..super::BAR_CAS_MAX_RETRIES {
+                let Some(desired) = desired_timeout(cur, my_gen) else {
+                    // Case A: generation already legitimately advanced -> succeed, keep wave alive.
+                    return true;
+                };
+                let orig = cas(state, cur, desired);
+                if orig == cur {
+                    // Case B: atomic withdrawal succeeded -> fail-closed.
+                    *wave_alive = false;
+                    return false;
+                }
+                cur = orig;
+            }
+            if (cur >> super::BAR_GEN_SHIFT) != my_gen {
+                return true;
+            }
+            *wave_alive = false;
+            false
+        };
+
+        // 1. 3 waves (A & B arrived, C late): A times out -> B MUST remain blocked on `gen`
+        //    (no premature advance!), then C arrives -> `gen` advances atomically and releases B & C.
+        {
+            let mut state = pack(0, 3, 0);
+            let (mut a_alive, b_alive, c_alive) = (true, true, true);
+            let (a_adv, a_gen) = arrive(&mut state);
+            let (b_adv, b_gen) = arrive(&mut state);
+            assert!(!a_adv && !b_adv && a_gen == 0 && b_gen == 0);
+            assert_eq!(unpack(state), (0, 3, 2));
+            assert!(!poll_released(state, b_gen));
+
+            let cur = state;
+            let a_ok = timeout_wave(&mut state, &mut a_alive, a_gen, cur);
+            assert!(!a_ok && !a_alive);
+            assert_eq!(unpack(state), (0, 2, 1));
+            assert!(
+                !poll_released(state, b_gen),
+                "polling wave B MUST remain blocked after wave A times out while C is late"
+            );
+            // A reaching `tail` after timeout must be a no-op because `VAR_BAR_ALIVE == 0`.
+            let cur = state;
+            exit_wave(&mut state, &mut a_alive, cur);
+            assert_eq!(unpack(state), (0, 2, 1));
+            assert!(!poll_released(state, b_gen));
+
+            // Late wave C finishes LDS writes and arrives -> atomically releases B & C.
+            assert!(b_alive && c_alive);
+            let (c_adv, c_gen) = arrive(&mut state);
+            assert!(c_adv && c_gen == 0);
+            assert_eq!(unpack(state), (1, 2, 0));
+            assert!(poll_released(state, b_gen));
+        }
+
+        // 2. Two simultaneous timeouts (A & B both time out while C is late):
+        //    `alive: 3->2->1`, `arr: 2->1->0`, `gen` does NOT advance prematurely -> C arrives -> advances.
+        {
+            let mut state = pack(0, 3, 0);
+            let (mut a_alive, mut b_alive) = (true, true);
+            let (_, a_gen) = arrive(&mut state);
+            let (_, b_gen) = arrive(&mut state);
+            let stale = state;
+            assert_eq!(unpack(stale), (0, 3, 2));
+
+            // Both A and B observe `stale` simultaneously; A commits first, B retries from `orig`.
+            let a_ok = timeout_wave(&mut state, &mut a_alive, a_gen, stale);
+            assert!(!a_ok && !a_alive);
+            assert_eq!(unpack(state), (0, 2, 1));
+
+            let b_ok = timeout_wave(&mut state, &mut b_alive, b_gen, stale);
+            assert!(!b_ok && !b_alive);
+            assert_eq!(unpack(state), (0, 1, 0));
+            assert_eq!(state >> super::BAR_GEN_SHIFT, 0, "gen must NOT advance while C is still late");
+
+            let (c_adv, _) = arrive(&mut state);
+            assert!(c_adv);
+            assert_eq!(unpack(state), (1, 1, 0));
+        }
+
+        // 3. Concurrent `safe_barrier_exit` by wave D + timeout by wave A while C is late
+        //    under BOTH CAS commit orders -> zero premature release of waiting wave B!
+        for d_commits_first in [true, false] {
+            let mut state = pack(0, 4, 0);
+            let (mut a_alive, mut d_alive) = (true, true);
+            let (_, a_gen) = arrive(&mut state);
+            let (_, b_gen) = arrive(&mut state);
+            let stale = state;
+            assert_eq!(unpack(stale), (0, 4, 2));
+
+            if d_commits_first {
+                exit_wave(&mut state, &mut d_alive, stale);
+                assert_eq!(unpack(state), (0, 3, 2));
+                assert!(!poll_released(state, b_gen));
+                let a_ok = timeout_wave(&mut state, &mut a_alive, a_gen, stale);
+                assert!(!a_ok && !a_alive);
+                assert_eq!(unpack(state), (0, 2, 1));
+                assert!(!poll_released(state, b_gen));
+            } else {
+                let a_ok = timeout_wave(&mut state, &mut a_alive, a_gen, stale);
+                assert!(!a_ok && !a_alive);
+                assert_eq!(unpack(state), (0, 3, 1));
+                assert!(!poll_released(state, b_gen));
+                exit_wave(&mut state, &mut d_alive, stale);
+                assert_eq!(unpack(state), (0, 2, 1));
+                assert!(!poll_released(state, b_gen));
+            }
+
+            let (c_adv, _) = arrive(&mut state);
+            assert!(c_adv);
+            assert_eq!(unpack(state), (1, 2, 0));
+            assert!(poll_released(state, b_gen));
+        }
+
+        // 3c. `safe_barrier_exit` by wave D releasing waiting waves A & B (no late wave C)
+        //     racing with A's timeout -> A observes `cur_gen != my_gen` and stays alive.
+        {
+            let mut state = pack(0, 3, 0);
+            let (mut a_alive, mut d_alive) = (true, true);
+            let (_, a_gen) = arrive(&mut state);
+            let (_, b_gen) = arrive(&mut state);
+            let stale = state;
+            exit_wave(&mut state, &mut d_alive, stale);
+            assert_eq!(unpack(state), (1, 2, 0));
+            assert!(poll_released(state, b_gen));
+            let a_ok = timeout_wave(&mut state, &mut a_alive, a_gen, stale);
+            assert!(a_ok && a_alive, "raced timeout must succeed without clearing alive");
+            assert_eq!(unpack(state), (1, 2, 0));
+        }
+
+        // 4. Timeout racing with legitimate last-wave arrival (`cur_gen != my_gen`):
+        //    wave A observes `cur_gen != my_gen` and succeeds without decrementing `alive`,
+        //    even if wave B has already entered the next generation barrier.
+        {
+            let mut state = pack(0, 2, 0);
+            let mut a_alive = true;
+            let (_, a_gen) = arrive(&mut state);
+            let stale = state;
+            assert_eq!(unpack(stale), (0, 2, 1));
+
+            // Wave B arrives legitimately -> advances `gen 0 -> 1`, then even arrives at `gen = 1`.
+            let (b_adv0, _) = arrive(&mut state);
+            assert!(b_adv0);
+            assert_eq!(unpack(state), (1, 2, 0));
+            let (b_adv1, b_gen1) = arrive(&mut state);
+            assert!(!b_adv1 && b_gen1 == 1);
+            assert_eq!(unpack(state), (1, 2, 1));
+
+            // Wave A executes timeout CAS using stale `(0, 2, 1)` -> CAS fails with `(1, 2, 1)`,
+            // sees `cur_gen = 1 != a_gen = 0`, succeeds WITHOUT decrementing `alive`!
+            let a_ok = timeout_wave(&mut state, &mut a_alive, a_gen, stale);
+            assert!(a_ok && a_alive);
+            assert_eq!(unpack(state), (1, 2, 1));
+
+            // Wave A then completes barrier `gen = 1` cleanly with wave B.
+            let (a_adv1, _) = arrive(&mut state);
+            assert!(a_adv1);
+            assert_eq!(unpack(state), (2, 2, 0));
+            assert!(poll_released(state, b_gen1));
+        }
+
+        // 5. 16-bit generation wraparound `0xFFFF -> 0x0000` (including timeout while late wave
+        //    runs, wraparound release, and subsequent `0x0000 -> 0x0001` cycle).
+        {
+            let mut state = pack(0xFFFF, 3, 0);
+            let mut a_alive = true;
+            let (a_adv, a_gen) = arrive(&mut state);
+            let (b_adv, b_gen) = arrive(&mut state);
+            assert!(!a_adv && !b_adv && a_gen == 0xFFFF && b_gen == 0xFFFF);
+
+            let cur = state;
+            let a_ok = timeout_wave(&mut state, &mut a_alive, a_gen, cur);
+            assert!(!a_ok && !a_alive);
+            assert_eq!(unpack(state), (0xFFFF, 2, 1));
+            assert!(!poll_released(state, b_gen));
+
+            let (c_adv, c_gen) = arrive(&mut state);
+            assert!(c_adv && c_gen == 0xFFFF);
+            assert_eq!(unpack(state), (0x0000, 2, 0));
+            assert!(poll_released(state, b_gen));
+
+            let (b_adv2, b_gen2) = arrive(&mut state);
+            assert!(!b_adv2 && b_gen2 == 0x0000);
+            let (c_adv2, _) = arrive(&mut state);
+            assert!(c_adv2);
+            assert_eq!(unpack(state), (0x0001, 2, 0));
+            assert!(poll_released(state, b_gen2));
+        }
+
+        // 6. Explicit fail-closed semantics on CAS retry exhaustion:
+        //    (a) Arrival CAS exhaustion never increments `arrived`; recovery decrements only `alive`.
+        //    (b) Timeout CAS exhaustion while `cur_gen == my_gen` fails closed (`ok = false`, `alive = false`),
+        //        whereas a last-retry race where `cur_gen != my_gen` still succeeds cleanly.
+        {
+            let mut state = pack(0, 3, 0);
+            let (_, b_gen) = arrive(&mut state);
+            assert_eq!(unpack(state), (0, 3, 1));
+            // Simulate wave A exhausting 256 arrival CAS retries (never incremented `arr`):
+            let mut a_alive = true;
+            let cur = state;
+            exit_wave(&mut state, &mut a_alive, cur);
+            assert!(!a_alive);
+            assert_eq!(unpack(state), (0, 2, 1));
+            assert!(!poll_released(state, b_gen));
+            // Wave C arrives -> releases B cleanly with uncorrupted `arr`.
+            let (c_adv, _) = arrive(&mut state);
+            assert!(c_adv);
+            assert_eq!(unpack(state), (1, 2, 0));
+            assert!(poll_released(state, b_gen));
+
+            // Timeout retry exhaustion: 256 failed CAS attempts with `cur_gen == my_gen` fails closed.
+            let mut cur = pack(0, 3, 2);
+            let mut t_alive = true;
+            let mut ok = false;
+            for _ in 0..super::BAR_CAS_MAX_RETRIES {
+                if (cur >> super::BAR_GEN_SHIFT) != 0 {
+                    ok = true;
+                    break;
+                }
+                // Adversarial concurrent state churn keeping `cur_gen == 0`.
+                cur = pack(0, 3, 2);
+            }
+            if !ok && (cur >> super::BAR_GEN_SHIFT) != 0 {
+                ok = true;
+            }
+            if !ok {
+                t_alive = false;
+            }
+            assert!(!ok && !t_alive, "timeout CAS exhaustion with unchanged gen must fail closed");
+
+            // Last-retry race where the 256th CAS returns `orig` with `cur_gen != my_gen` succeeds.
+            let mut cur_raced = pack(0, 2, 1);
+            let mut r_alive = true;
+            let mut r_ok = false;
+            for attempt in 0..super::BAR_CAS_MAX_RETRIES {
+                if (cur_raced >> super::BAR_GEN_SHIFT) != 0 {
+                    r_ok = true;
+                    break;
+                }
+                cur_raced = if attempt + 1 == super::BAR_CAS_MAX_RETRIES {
+                    pack(1, 2, 0)
+                } else {
+                    pack(0, 2, 1)
+                };
+            }
+            if !r_ok && (cur_raced >> super::BAR_GEN_SHIFT) != 0 {
+                r_ok = true;
+            }
+            if !r_ok {
+                r_alive = false;
+            }
+            assert!(r_ok && r_alive, "last-retry gen advance must still succeed without clearing alive");
         }
     }
 

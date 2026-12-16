@@ -1235,8 +1235,14 @@ fn dispatch_thread_limits_seed_compute_exec_for_native_and_remapped_groups() {
 fn hlsl_safe_barrier_prelude_uses_same_gen_cas_decrement_and_ramping_backoff() {
     use super::super::{dxc, CsInterface, Mode, Options};
 
-    let code = prog(&[("S_BARRIER", "ENC_SOPP", &[], None)]);
-    let cs = CsInterface { threads: [128, 1, 1], ..Default::default() };
+    let code = prog(&[
+        ("S_BARRIER", "ENC_SOPP", &[], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 129), ("VSRC1", 0)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ]);
+    let cs = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
     let t = translate(
         &code,
         &Options { mode: Mode::Compute(cs), wave64: true, split_wave64: true, no_remap: true, ..Default::default() },
@@ -1244,15 +1250,29 @@ fn hlsl_safe_barrier_prelude_uses_same_gen_cas_decrement_and_ramping_backoff() {
     .unwrap();
     assert!(t.complete(), "{:?}", t.unsupported_why);
     assert!(
-        t.hlsl.contains("1u << 22")
+        t.hlsl.contains("1u << 8")
+            && t.hlsl.contains("1u << 22")
             && t.hlsl.contains("1664525u")
-            && t.hlsl.contains("_t < 64u")
-            && t.hlsl.contains("_gen_bits | _rem"),
-        "HLSL ucl_s_barrier must mirror bounded same-gen CAS-decrement and ramping ALU backoff:\n{}",
+            && t.hlsl.contains("_t < 256u")
+            && t.hlsl.contains("_at < 256u")
+            && t.hlsl.contains("_tt < 256u")
+            && t.hlsl.contains("((_gen << 16) | (_tnew_alive << 8) | _trem_arr)")
+            && t.hlsl.contains("if (!_raced_ok && (_tcur >> 16) != _gen) _raced_ok = true;")
+            && !t.hlsl.contains("InterlockedAdd(UCL_BAR_ALIVE, 0xFFFFFFFFu"),
+        "HLSL ucl_s_barrier must mirror single-word packed (gen<<16)|(alive<<8)|arrived CAS protocol:\n{}",
         t.hlsl
     );
     if dxc::location().is_ok() {
-        dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("HLSL safe barrier DXC compile failed: {e}\n{}", t.hlsl));
+        let dxil = dxc::compile(&t.hlsl, "main", "cs_6_6", &[])
+            .unwrap_or_else(|e| panic!("HLSL safe barrier DXC compile failed: {e}\n{}", t.hlsl));
+        if gpu_ready() && runner::wave32_supported() == Ok(true) {
+            let io = vec![0u32; 128];
+            let mem = vec![0u32; 128];
+            let out = runner::dispatch(&dxil, [1, 1, 1], &io, &mem).unwrap();
+            for (i, &v) in out.iter().enumerate() {
+                assert_eq!(v, (i as u32) + 1, "HLSL safe barrier GPU dispatch lane {i}");
+            }
+        }
     }
 }
 
