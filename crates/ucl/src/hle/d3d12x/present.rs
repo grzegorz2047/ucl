@@ -338,7 +338,10 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
     super::pso_async::on_present();
     super::barrier_stats::on_present(frames);
     super::tiny_uav_probe::present(frames);
-    super::bvh_want::frame();
+    {
+        let _bvh = present_part(true, PresentPart::Bvh);
+        super::bvh_want::frame();
+    }
     if frames % 300 == 0 {
         // the title's frame rate, for comparing runs (every 300 frames)
         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);

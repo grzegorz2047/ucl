@@ -8,9 +8,10 @@
 
 use super::view_want::{self, Path};
 use crate::gpu::bvh;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 /// top levels kept (the one walked least lately goes)
 const TOPS: usize = 64;
@@ -20,6 +21,10 @@ const BOTTOMS: usize = 1 << 16;
 const A_FRAME: usize = 2;
 /// Maximum backoff shift (`1 << 6 = 64` frames) for repeated transient-incomplete walks.
 const MAX_RETRY_SHIFT: u8 = 6;
+/// Cap on per-tile CPU write entries tracked during an active walk; exceeding it fails closed.
+const IN_FLIGHT_TILES_CAP: usize = 16_384;
+/// Threshold (microseconds) for explicit slow-walk phase-breakdown logging (10 ms).
+const SLOW_WALK_LOG_US: u64 = 10_000;
 const TILE: u64 = bvh::WALK_TILE;
 
 struct Top {
@@ -58,13 +63,154 @@ struct Reg {
     watch: HashMap<u64, Vec<u64>>,
     frame: u64,
     bottoms_stale: bool,
-    /// writes found where a walk read (`mark_written`), so far
+    /// Monotonic write sequence incremented when `mark_written` hits a watched structure or
+    /// records a dirty tile while `active_walks > 0`.
     writes: u64,
+    /// Number of walks currently in flight (`begin_walk` .. `finish_walk`).
+    active_walks: usize,
+    /// While `active_walks > 0`, CPU tile indices written by `mark_written` → latest `writes`
+    /// sequence (including brand-new tiles not yet in `watch`). Cleared once `active_walks == 0`.
+    in_flight_tiles: HashMap<u64, u64>,
+    /// While `active_walks > 0`, watched top VAs written → latest `writes` sequence.
+    in_flight_tops: HashMap<u64, u64>,
+    /// While `active_walks > 0`, watched bottom VAs written → latest `writes` sequence.
+    in_flight_bottoms: HashMap<u64, u64>,
+    /// Fail-closed sequence stamped if `in_flight_tiles` exceeds `IN_FLIGHT_TILES_CAP`.
+    in_flight_overflow_seq: u64,
 }
 
 static REG: LazyLock<Mutex<Reg>> = LazyLock::new(Default::default);
 /// whether `Reg::watch` has a tile
 static WATCHING: AtomicBool = AtomicBool::new(false);
+/// whether any top-level acceleration structure has been registered (`view_made`)
+static HAS_TOPS: AtomicBool = AtomicBool::new(false);
+/// number of global `walk()` calls currently in flight so `written()` tracks new tiles too
+static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
+/// monotonic frame sequence fed to the background walker on each `PresentX`
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn seq_after(seq: u64, since: u64) -> bool {
+    let diff = seq.wrapping_sub(since);
+    diff != 0 && diff <= (u64::MAX / 2)
+}
+
+/// `UCL_BVH_WALK_SYNC=1`: run `bvh_want::frame()` synchronously on the `PresentX` thread instead
+/// of handing off to the background `ucl-bvh-walk` worker (opt-in fallback for debugging/tests).
+fn sync_walk_enabled() -> bool {
+    static SYNC: LazyLock<bool> = LazyLock::new(|| {
+        let sync = std::env::var("UCL_BVH_WALK_SYNC").is_ok_and(|v| v.trim() == "1");
+        if sync {
+            crate::xlog_info!("D3D12.X: UCL_BVH_WALK_SYNC=1: running BVH frame re-walks synchronously on PresentX");
+        }
+        sync
+    });
+    *SYNC
+}
+
+struct FrameWakeState {
+    pending: bool,
+    latest_frame: u64,
+    enqueued_at: Option<Instant>,
+    #[cfg(test)]
+    stop: bool,
+}
+
+impl FrameWakeState {
+    const fn new() -> Self {
+        Self {
+            pending: false,
+            latest_frame: 0,
+            enqueued_at: None,
+            #[cfg(test)]
+            stop: false,
+        }
+    }
+}
+
+/// Bounded single-slot coalescing wake state for the background BVH walk worker.
+/// `PresentX` only updates `latest_frame` + sets `pending = true` and notifies the condvar (<1 µs);
+/// multiple frames arriving while a walk is in flight coalesce into one wake carrying the newest
+/// frame number and queue-wait lag.
+struct FrameWorker {
+    state: Mutex<FrameWakeState>,
+    cv: Condvar,
+}
+
+impl FrameWorker {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(FrameWakeState::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn notify_frame(&self, frame: u64) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.latest_frame = st.latest_frame.max(frame);
+            if !st.pending {
+                st.pending = true;
+                st.enqueued_at = Some(Instant::now());
+            }
+        }
+        self.cv.notify_one();
+    }
+
+    fn take_pending_blocking(&self) -> Option<(u64, u64)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.pending {
+                st.pending = false;
+                let frame = st.latest_frame;
+                let lag_us = st
+                    .enqueued_at
+                    .take()
+                    .map_or(0, |t| u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX));
+                return Some((frame, lag_us));
+            }
+            #[cfg(test)]
+            if st.stop {
+                return None;
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+        }
+        self.cv.notify_all();
+    }
+}
+
+static FRAME_WORKER: FrameWorker = FrameWorker::new();
+
+fn bg_worker() -> &'static FrameWorker {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("ucl-bvh-walk".into())
+            .spawn(|| {
+                while let Some((target_frame, lag_us)) = FRAME_WORKER.take_pending_blocking() {
+                    let any_invalidated = run_due_walks_at(target_frame, lag_us);
+                    // One bounded immediate retry if a concurrent write/remap invalidated a walk
+                    // and no newer PresentX frame has already queued another wakeup.
+                    if any_invalidated && !FRAME_WORKER.has_pending() {
+                        let _ = run_due_walks_at(target_frame, 0);
+                    }
+                }
+            });
+    });
+    &FRAME_WORKER
+}
 
 fn with<R>(f: impl FnOnce(&mut Reg) -> R) -> R {
     f(&mut REG.lock().unwrap_or_else(|e| e.into_inner()))
@@ -221,28 +367,48 @@ pub fn view_made(va: u64) {
     if !on() {
         return;
     }
+    HAS_TOPS.store(true, Ordering::Relaxed);
     let gen = view_want::generation();
     let known = with(|r| view_made_lookup(r, va, gen));
     match known {
         Some(tiles) => ask(&tiles),
-        None => walk(va),
+        None => {
+            let _ = walk(va, 0);
+        }
     }
 }
 
-/// Once a frame: the top levels the CPU wrote (or whose bottom levels it wrote) since their
-/// walk are walked again, `A_FRAME` at most, the least lately walked first.
+/// Once a frame (`PresentX`): hand off stale top-level re-walks to the coalesced background
+/// `ucl-bvh-walk` worker in `<1 µs` (or run synchronously when `UCL_BVH_WALK_SYNC=1`).
 pub fn frame() {
     if !on() {
         return;
     }
-    for va in with(due) {
-        walk(va);
+    let frame = FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    if sync_walk_enabled() {
+        for va in with(due) {
+            let _ = walk(va, 0);
+        }
+        return;
     }
+    if !HAS_TOPS.load(Ordering::Relaxed) {
+        return;
+    }
+    bg_worker().notify_frame(frame);
 }
 
-/// `frame` with the registry locked: the top levels to walk again
-fn due(r: &mut Reg) -> Vec<u64> {
-    r.frame += 1;
+fn run_due_walks_at(target_frame: u64, lag_us: u64) -> bool {
+    let mut any_invalidated = false;
+    for (idx, va) in with(|r| due_at(r, target_frame)).into_iter().enumerate() {
+        let lag = if idx == 0 { lag_us } else { 0 };
+        if walk(va, lag) {
+            any_invalidated = true;
+        }
+    }
+    any_invalidated
+}
+
+fn due_select(r: &mut Reg) -> Vec<u64> {
     propagate_bottoms_stale(r);
     let frame = r.frame;
     let mut due: Vec<(u64, u64)> = r
@@ -255,10 +421,25 @@ fn due(r: &mut Reg) -> Vec<u64> {
     due.into_iter().take(A_FRAME).map(|d| d.1).collect()
 }
 
+/// `frame` with the registry locked: the top levels to walk again
+fn due(r: &mut Reg) -> Vec<u64> {
+    r.frame += 1;
+    due_select(r)
+}
+
+fn due_at(r: &mut Reg, target_frame: u64) -> Vec<u64> {
+    if target_frame > r.frame {
+        r.frame = target_frame;
+    } else {
+        r.frame = r.frame.saturating_add(1);
+    }
+    due_select(r)
+}
+
 /// Before a submit, the CPU pages written (`page` bytes each): the structures walked there are
 /// walked again (`frame`).
 pub fn written(dirty: &[usize], page: usize) {
-    if !WATCHING.load(Ordering::Relaxed) || dirty.is_empty() {
+    if (!WATCHING.load(Ordering::Relaxed) && ACTIVE_WALKS.load(Ordering::Acquire) == 0) || dirty.is_empty() {
         return;
     }
     with(|r| mark_written(r, dirty, page as u64));
@@ -267,32 +448,53 @@ pub fn written(dirty: &[usize], page: usize) {
 fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
     let mut keys = Vec::new();
     let mut last = u64::MAX;
+    let track_in_flight = r.active_walks > 0;
+    let mut any_dirty_tile = false;
+    let next_seq = r.writes.wrapping_add(1);
     for &a in dirty {
         for t in a as u64 / TILE..=(a as u64 + page.max(1) - 1) / TILE {
             if t != last {
                 last = t;
+                if track_in_flight {
+                    any_dirty_tile = true;
+                    if r.in_flight_tiles.contains_key(&t) || r.in_flight_tiles.len() < IN_FLIGHT_TILES_CAP {
+                        r.in_flight_tiles.insert(t, next_seq);
+                    } else {
+                        r.in_flight_overflow_seq = next_seq;
+                    }
+                }
                 keys.extend(r.watch.get(&t).into_iter().flatten().copied());
             }
         }
     }
     keys.sort_unstable();
     keys.dedup();
-    r.writes += !keys.is_empty() as u64;
+    if !keys.is_empty() || any_dirty_tile {
+        r.writes = next_seq;
+    }
     let mut any_bottom_written = false;
     for k in keys {
         if k & 1 != 0 {
             let b_addr = k & !1;
+            if track_in_flight {
+                r.in_flight_bottoms.insert(b_addr, next_seq);
+            }
             if let Some(b) = r.bottoms.get_mut(&b_addr) {
                 b.stale = true;
                 b.dirty_write = true;
                 r.bottoms_stale = true;
                 any_bottom_written = true;
             }
-        } else if let Some(t) = r.tops.iter_mut().find(|t| t.va == k) {
-            t.stale = true;
-            t.dirty_write = true;
-            t.retry_shift = 0;
-            t.next_retry_frame = 0;
+        } else {
+            if track_in_flight {
+                r.in_flight_tops.insert(k, next_seq);
+            }
+            if let Some(t) = r.tops.iter_mut().find(|t| t.va == k) {
+                t.stale = true;
+                t.dirty_write = true;
+                t.retry_shift = 0;
+                t.next_retry_frame = 0;
+            }
         }
     }
     if any_bottom_written {
@@ -329,9 +531,41 @@ fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
     let t = r.tops.iter_mut().find(|t| t.va == va)?;
     t.walking = true;
     t.dirty_write = false;
+    r.active_walks = r.active_walks.saturating_add(1);
     Some((r.frame, r.writes))
 }
 
+fn begin_walk_with_fresh(r: &mut Reg, va: u64) -> Option<(u64, u64, HashSet<u64>)> {
+    let (frame, write_seq) = begin_walk(r, va)?;
+    let fresh_bottoms: HashSet<u64> = r
+        .bottoms
+        .iter()
+        .filter_map(|(&addr, b)| (!b.stale).then_some(addr))
+        .collect();
+    Some((frame, write_seq, fresh_bottoms))
+}
+
+fn end_active_walk(r: &mut Reg) {
+    r.active_walks = r.active_walks.saturating_sub(1);
+    if r.active_walks == 0 {
+        r.in_flight_tiles.clear();
+        r.in_flight_tops.clear();
+        r.in_flight_bottoms.clear();
+    }
+}
+
+fn abort_walk(r: &mut Reg, va: u64) {
+    if let Some(t) = r.tops.iter_mut().find(|t| t.va == va) {
+        t.walking = false;
+        t.stale = true;
+        t.dirty_write = true;
+        t.retry_shift = 0;
+        t.next_retry_frame = 0;
+    }
+    end_active_walk(r);
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn finish_walk(
     r: &mut Reg,
@@ -345,8 +579,82 @@ fn finish_walk(
     tiles: &mut Vec<(u64, u64)>,
     bottoms_cap: usize,
 ) -> (u64, u64) {
+    let (nodes, bottom_bytes, _) =
+        finish_walk_checked(r, va, frame, writes, gen, false, s, top_cpu, bottoms_cpu, tiles, bottoms_cap);
+    (nodes, bottom_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_walk_checked(
+    r: &mut Reg,
+    va: u64,
+    frame: u64,
+    writes: u64,
+    gen: (u64, u64),
+    gen_changed: bool,
+    s: &bvh::Scene,
+    top_cpu: Vec<u64>,
+    bottoms_cpu: Vec<Vec<u64>>,
+    tiles: &mut Vec<(u64, u64)>,
+    bottoms_cap: usize,
+) -> (u64, u64, bool) {
+    // If GPU-view mappings or ask-forget generation changed mid-walk, do not publish torn/remapped
+    // tiles: retain prior coverage and mark stale for an immediate clean retry.
+    if gen_changed {
+        let mut prior_nodes = 0;
+        let mut prior_bottom_bytes = 0;
+        if let Some(t) = r.tops.iter_mut().find(|t| t.va == va) {
+            t.walking = false;
+            t.stale = true;
+            t.dirty_write = true;
+            t.retry_shift = 0;
+            t.next_retry_frame = 0;
+            prior_nodes = t.nodes;
+            let refs = t.referenced.clone();
+            prior_bottom_bytes = refs
+                .iter()
+                .filter_map(|a| r.bottoms.get(a))
+                .flat_map(|b| &b.tiles)
+                .map(|x| x.1)
+                .sum();
+        }
+        tiles.clear();
+        end_active_walk(r);
+        WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
+        return (prior_nodes, prior_bottom_bytes, true);
+    }
+
+    // Per-TLAS / shared-BLAS / newly-discovered-tile write invalidation since `begin_walk`:
+    // unrelated writes to other TLASes or unreferenced BLASes do NOT mark this walk stale.
+    let overflow = seq_after(r.in_flight_overflow_seq, writes);
+    let top_dirty_flag = r.tops.iter().find(|t| t.va == va).is_some_and(|t| t.dirty_write);
+    let top_in_flight_hit = r.in_flight_tops.get(&va).is_some_and(|&seq| seq_after(seq, writes));
+    let top_tile_hit = top_cpu
+        .iter()
+        .any(|tile| r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes)));
+    let top_missed = overflow || top_dirty_flag || top_in_flight_hit || top_tile_hit;
+
+    let bottoms_missed: Vec<bool> = s
+        .bottoms
+        .iter()
+        .zip(&bottoms_cpu)
+        .map(|(b, b_cpu)| {
+            overflow
+                || r.in_flight_bottoms.get(&b.base).is_some_and(|&seq| seq_after(seq, writes))
+                || b_cpu
+                    .iter()
+                    .any(|tile| r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes)))
+        })
+        .collect();
+    let ref_bottom_missed = overflow
+        || s.referenced.iter().any(|a| {
+            r.in_flight_bottoms.get(a).is_some_and(|&seq| seq_after(seq, writes))
+        })
+        || bottoms_missed.iter().any(|&m| m);
+    let missed = top_missed || ref_bottom_missed;
+
     let mut cleared_bottoms = false;
-    if r.bottoms.len() + s.bottoms.len() > bottoms_cap {
+    if !missed && r.bottoms.len() + s.bottoms.len() > bottoms_cap {
         r.bottoms.clear();
         r.watch.retain(|_, keys| {
             keys.retain(|k| k & 1 == 0);
@@ -361,15 +669,25 @@ fn finish_walk(
         }
         cleared_bottoms = true;
     }
-    // (a write the walk may have missed: all of it again next frame)
-    let missed = r.writes != writes;
+
     let mut any_bottom_stale = false;
-    for (b, cpu) in s.bottoms.iter().zip(bottoms_cpu) {
+    for ((b, cpu), b_missed) in s.bottoms.iter().zip(bottoms_cpu).zip(bottoms_missed) {
+        let b_incomplete = is_transient_incomplete(b);
+        let retain_prior_bottom = (b_missed || (b_incomplete && b.tiles.is_empty()))
+            && r.bottoms.get(&b.base).is_some_and(|old| !old.tiles.is_empty());
+        if retain_prior_bottom {
+            if let Some(old) = r.bottoms.get_mut(&b.base) {
+                old.stale = true;
+                old.dirty_write |= b_missed;
+            }
+            any_bottom_stale = true;
+            continue;
+        }
         if let Some(old) = r.bottoms.remove(&b.base) {
             watch(&mut r.watch, &old.cpu, b.base | 1, false);
         }
         watch(&mut r.watch, &cpu, b.base | 1, true);
-        let b_stale = is_transient_incomplete(b) || missed;
+        let b_stale = b_incomplete || b_missed;
         if b_stale {
             any_bottom_stale = true;
         }
@@ -380,80 +698,159 @@ fn finish_walk(
                 cpu,
                 nodes: b.nodes,
                 stale: b_stale,
-                dirty_write: missed,
+                dirty_write: b_missed,
             },
         );
     }
-    let Reg { tops, bottoms, watch: w, bottoms_stale, .. } = r;
-    let Some(t) = tops.iter_mut().find(|t| t.va == va) else {
-        if any_bottom_stale {
-            *bottoms_stale = true;
-        }
-        WATCHING.store(!w.is_empty(), Ordering::Relaxed);
-        return (0, 0);
-    };
-    watch(w, &t.cpu, va, false);
-    watch(w, &top_cpu, va, true);
-    let known: Vec<&Bottom> = s.referenced.iter().filter_map(|a| bottoms.get(a)).collect();
-    let any_ref_bottom_stale = any_bottom_stale || known.iter().any(|b| b.stale);
-    if any_ref_bottom_stale {
-        *bottoms_stale = true;
-    }
-    // (the bottom levels known already: their tiles again once asks were forgotten since)
-    if t.gen != gen {
-        let walked: std::collections::HashSet<u64> = s.bottoms.iter().map(|b| b.base).collect();
-        tiles.extend(
-            s.referenced
-                .iter()
-                .filter(|a| !walked.contains(a))
-                .filter_map(|a| bottoms.get(a))
-                .flat_map(|b| b.tiles.iter().copied()),
-        );
-    }
+
     let top_incomplete = is_transient_incomplete(&s.top);
-    let dropped_cached_bottoms = cleared_bottoms && s.referenced.len() > s.bottoms.len();
-    let total_nodes = s.top.nodes + known.iter().map(|b| b.nodes).sum::<u64>();
-    let made_progress = total_nodes > t.nodes || s.top.tiles != t.tiles;
-    let (stale, dirty_write, retry_shift, next_retry_frame) = if missed || dropped_cached_bottoms {
-        (true, missed, 0, 0)
-    } else if top_incomplete || any_ref_bottom_stale {
-        let shift = if made_progress { 0 } else { t.retry_shift };
-        let delay = 1u64 << shift;
-        (true, false, shift.saturating_add(1).min(MAX_RETRY_SHIFT), frame.saturating_add(delay))
-    } else {
-        (false, false, 0, 0)
+    let result = {
+        let Reg { tops, bottoms, watch: w, bottoms_stale, .. } = r;
+        if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
+            let has_prior_top = !t.tiles.is_empty() || !t.referenced.is_empty();
+            let retain_prior_top = has_prior_top && (missed || (top_incomplete && s.top.tiles.is_empty()));
+            if retain_prior_top {
+                // Retain prior valid coverage until a clean replacement walk completes.
+                if missed {
+                    tiles.clear();
+                    t.stale = true;
+                    t.dirty_write = true;
+                    t.retry_shift = 0;
+                    t.next_retry_frame = 0;
+                } else {
+                    let shift = t.retry_shift;
+                    let delay = 1u64 << shift;
+                    t.stale = true;
+                    t.dirty_write = false;
+                    t.retry_shift = shift.saturating_add(1).min(MAX_RETRY_SHIFT);
+                    t.next_retry_frame = frame.saturating_add(delay);
+                }
+                t.walking = false;
+                t.frame = frame;
+                if any_bottom_stale {
+                    *bottoms_stale = true;
+                }
+                let prior_bottom_bytes = t
+                    .referenced
+                    .iter()
+                    .filter_map(|a| bottoms.get(a))
+                    .flat_map(|b| &b.tiles)
+                    .map(|x| x.1)
+                    .sum();
+                (t.nodes, prior_bottom_bytes, missed)
+            } else {
+                watch(w, &t.cpu, va, false);
+                watch(w, &top_cpu, va, true);
+                let known: Vec<&Bottom> = s.referenced.iter().filter_map(|a| bottoms.get(a)).collect();
+                let any_ref_bottom_stale = any_bottom_stale || known.iter().any(|b| b.stale);
+                if any_ref_bottom_stale {
+                    *bottoms_stale = true;
+                }
+                // (the bottom levels known already: their tiles again once asks were forgotten since)
+                if t.gen != gen {
+                    let walked: HashSet<u64> = s.bottoms.iter().map(|b| b.base).collect();
+                    tiles.extend(
+                        s.referenced
+                            .iter()
+                            .filter(|a| !walked.contains(a))
+                            .filter_map(|a| bottoms.get(a))
+                            .flat_map(|b| b.tiles.iter().copied()),
+                    );
+                }
+                let dropped_cached_bottoms = cleared_bottoms && s.referenced.len() > s.bottoms.len();
+                let total_nodes = s.top.nodes + known.iter().map(|b| b.nodes).sum::<u64>();
+                let made_progress = total_nodes > t.nodes || s.top.tiles != t.tiles;
+                let (stale, dirty_write, retry_shift, next_retry_frame) = if missed || dropped_cached_bottoms {
+                    (true, missed, 0, 0)
+                } else if top_incomplete || any_ref_bottom_stale {
+                    let shift = if made_progress { 0 } else { t.retry_shift };
+                    let delay = 1u64 << shift;
+                    (true, false, shift.saturating_add(1).min(MAX_RETRY_SHIFT), frame.saturating_add(delay))
+                } else {
+                    (false, false, 0, 0)
+                };
+                *t = Top {
+                    va,
+                    tiles: s.top.tiles.clone(),
+                    cpu: top_cpu,
+                    referenced: s.referenced.clone(),
+                    nodes: total_nodes,
+                    stale,
+                    dirty_write,
+                    retry_shift,
+                    next_retry_frame,
+                    walking: false,
+                    frame,
+                    gen,
+                };
+                let bottom_bytes = known.iter().flat_map(|b| &b.tiles).map(|x| x.1).sum::<u64>();
+                (total_nodes, bottom_bytes, missed)
+            }
+        } else {
+            if any_bottom_stale {
+                *bottoms_stale = true;
+            }
+            (0, 0, missed)
+        }
     };
-    *t = Top {
-        va,
-        tiles: s.top.tiles.clone(),
-        cpu: top_cpu,
-        referenced: s.referenced.clone(),
-        nodes: total_nodes,
-        stale,
-        dirty_write,
-        retry_shift,
-        next_retry_frame,
-        walking: false,
-        frame,
-        gen,
-    };
-    WATCHING.store(!w.is_empty(), Ordering::Relaxed);
-    (total_nodes, known.iter().flat_map(|b| &b.tiles).map(|x| x.1).sum::<u64>())
+    end_active_walk(r);
+    WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
+    result
 }
 
-fn walk(va: u64) {
-    let Some((frame, writes)) = with(|r| begin_walk(r, va)) else { return };
-    let t0 = std::time::Instant::now();
-    let s = bvh::walk_scene(&mut read_title, va, &bvh::Limits::default(), &mut |b| with(|r| r.bottoms.get(&b).is_none_or(|x| x.stale)));
-    let us = t0.elapsed().as_micros();
-    let gen = view_want::generation();
+struct WalkGuard {
+    va: u64,
+    finished: bool,
+}
+
+impl Drop for WalkGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            with(|r| abort_walk(r, self.va));
+        }
+        ACTIVE_WALKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Returns `true` if the walk was invalidated mid-flight by a concurrent write or remap/generation
+/// change so the background worker may schedule a bounded retry.
+fn walk(va: u64, queue_lag_us: u64) -> bool {
+    let total_t0 = Instant::now();
+    ACTIVE_WALKS.fetch_add(1, Ordering::AcqRel);
+    let gen_before = view_want::generation();
+    let Some((frame, writes, fresh_bottoms)) = with(|r| begin_walk_with_fresh(r, va)) else {
+        ACTIVE_WALKS.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    };
+    let mut guard = WalkGuard { va, finished: false };
+
+    let walk_t0 = Instant::now();
+    let s = bvh::walk_scene(&mut read_title, va, &bvh::Limits::default(), &mut |b| !fresh_bottoms.contains(&b));
+    let walk_us = u64::try_from(walk_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+    let cpu_t0 = Instant::now();
     let mut tiles: Vec<(u64, u64)> = s.top.tiles.iter().chain(s.bottoms.iter().flat_map(|b| &b.tiles)).copied().collect();
     let top_cpu = cpu_tiles(va, &s.top.tiles, &s.top.unreadable_tiles);
     let bottoms_cpu: Vec<Vec<u64>> = s.bottoms.iter().map(|b| cpu_tiles(b.base, &b.tiles, &b.unreadable_tiles)).collect();
-    let (nodes, bottom_bytes) = with(|r| finish_walk(r, va, frame, writes, gen, &s, top_cpu, bottoms_cpu, &mut tiles, BOTTOMS));
+    let gen_after = view_want::generation();
+    let gen_changed = gen_after != gen_before;
+    let cpu_tiles_us = u64::try_from(cpu_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+    let finish_t0 = Instant::now();
+    let (nodes, bottom_bytes, invalidated) = with(|r| {
+        finish_walk_checked(r, va, frame, writes, gen_after, gen_changed, &s, top_cpu, bottoms_cpu, &mut tiles, BOTTOMS)
+    });
+    guard.finished = true;
+    drop(guard);
+    let finish_us = u64::try_from(finish_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+    let ask_t0 = Instant::now();
     ask(&tiles);
+    let ask_us = u64::try_from(ask_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let total_us = u64::try_from(total_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
     if let Some(c) = s.cut_info {
-        static SEEN_CUTS: LazyLock<Mutex<std::collections::HashSet<(u64, u64, u32, u32, u32, u64, &'static str)>>> =
+        static SEEN_CUTS: LazyLock<Mutex<HashSet<(u64, u64, u32, u32, u32, u64, &'static str)>>> =
             LazyLock::new(Default::default);
         let first = {
             let mut g = SEEN_CUTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -471,6 +868,19 @@ fn walk(va: u64) {
             );
         }
     }
+    if total_us >= SLOW_WALK_LOG_US {
+        static SLOW_WALKS: AtomicU64 = AtomicU64::new(0);
+        let sn = SLOW_WALKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if sn <= 8 || sn.is_power_of_two() {
+            let top_kib = s.top.tiles.iter().map(|x| x.1).sum::<u64>() >> 10;
+            crate::xlog_info!(
+                "D3D12.X: slow acceleration structure walk at {va:#x} (frame={frame}, slow #{sn}): total={total_us} µs (walk={walk_us} cpu_tiles={cpu_tiles_us} finish={finish_us} ask={ask_us} queue_lag={queue_lag_us} µs), {nodes} nodes, {top_kib} KiB top, {} BLAS ({} walked, {} KiB), invalidated={invalidated}",
+                s.referenced.len(),
+                s.bottoms.len(),
+                bottom_bytes >> 10,
+            );
+        }
+    }
     static WALKS: AtomicU64 = AtomicU64::new(0);
     let n = WALKS.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
@@ -478,12 +888,240 @@ fn walk(va: u64) {
         let cut = s.cut.map_or(String::new(), |c| format!(", truncated: {c}"));
         let parents = if s.top.nodes != 0 && s.top.parents.is_none() { ", no parent array" } else { "" };
         crate::xlog_info!(
-            "D3D12.X: acceleration structure at {va:#x}: {nodes} nodes, {top_kib} KiB of top level, {} bottom levels ({} KiB) asked for; walk {us} µs{cut}{parents} (walk {n})",
+            "D3D12.X: acceleration structure at {va:#x}: {nodes} nodes, {top_kib} KiB of top level, {} bottom levels ({} KiB) asked for; total {total_us} µs (walk={walk_us} cpu_tiles={cpu_tiles_us} finish={finish_us} ask={ask_us} lag={queue_lag_us} µs){cut}{parents} (walk {n})",
             s.referenced.len(),
             bottom_bytes >> 10
         );
     }
+    invalidated
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bg_walk_tests {
+    use super::*;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    fn build_tlas_and_blas(blas_va: u64) -> (Vec<u8>, Vec<u8>) {
+        let blas = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
+        let inst = bvh::Instance {
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            id: 1,
+            mask: 0xFF,
+            contribution: 0,
+            flags: 0,
+            blas_address: blas_va,
+            blas_root: blas.root,
+            blas_bounds: blas.bounds(),
+        };
+        let mut tlas_mem = bvh::build_top(&[inst]).data;
+        tlas_mem.resize(TILE as usize, 0);
+        let mut blas_mem = blas.data;
+        blas_mem.resize(TILE as usize, 0);
+        (tlas_mem, blas_mem)
+    }
+
+    fn walk_with_mid_hook(
+        r: &mut Reg,
+        va: u64,
+        gen: (u64, u64),
+        gen_changed: bool,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+        during_walk: impl FnOnce(&mut Reg),
+    ) -> (Vec<(u64, u64)>, bool) {
+        let (frame, writes, fresh) = begin_walk_with_fresh(r, va).expect("begin_walk_with_fresh");
+        let s = bvh::walk_scene(read, va, &bvh::Limits::default(), &mut |b| !fresh.contains(&b));
+        during_walk(r);
+        let mut tiles: Vec<(u64, u64)> = s
+            .top
+            .tiles
+            .iter()
+            .chain(s.bottoms.iter().flat_map(|b| &b.tiles))
+            .copied()
+            .collect();
+        let top_cpu = cpu_tiles_with(va, &s.top.tiles, &s.top.unreadable_tiles, |a| a);
+        let bottoms_cpu: Vec<Vec<u64>> = s
+            .bottoms
+            .iter()
+            .map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a))
+            .collect();
+        let (_, _, invalidated) =
+            finish_walk_checked(r, va, frame, writes, gen, gen_changed, &s, top_cpu, bottoms_cpu, &mut tiles, BOTTOMS);
+        (tiles, invalidated)
+    }
+
+    #[test]
+    fn unrelated_write_during_walk_does_not_force_rewalk_while_overlapping_write_invalidates() {
+        const TLAS_A: u64 = 0x1000_0000;
+        const BLAS_1: u64 = 0x2000_0000;
+        const TLAS_B: u64 = 0x3000_0000;
+        const BLAS_2: u64 = 0x4000_0000;
+        const UNRELATED_PAGE: u64 = 0x5000_0000;
+
+        let (t_a, b_1) = build_tlas_and_blas(BLAS_1);
+        let (t_b, b_2) = build_tlas_and_blas(BLAS_2);
+        let mut read = |a: u64, out: &mut [u8]| {
+            for (base, data) in [(TLAS_A, &t_a), (BLAS_1, &b_1), (TLAS_B, &t_b), (BLAS_2, &b_2)] {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut r = Reg::default();
+        // 1. Initial walk of TLAS_B -> BLAS_2 so it is watched.
+        let (_, inv_b) = walk_with_mid_hook(&mut r, TLAS_B, (1, 1), false, &mut read, |_| {});
+        assert!(!inv_b);
+        assert!(!r.tops.iter().find(|t| t.va == TLAS_B).unwrap().stale);
+
+        // 2. Walk TLAS_A -> BLAS_1 while UNRELATED writes hit TLAS_B, BLAS_2, and an unwatched page.
+        // Previously `r.writes != writes` forced an infinite every-frame re-walk of TLAS_A!
+        let (tiles_a, inv_a) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |reg| {
+            mark_written(reg, &[TLAS_B as usize, BLAS_2 as usize, UNRELATED_PAGE as usize], 0x1000);
+        });
+        assert!(!inv_a, "unrelated writes outside TLAS_A/BLAS_1 must NOT invalidate TLAS_A");
+        assert!(tiles_a.contains(&(TLAS_A, TILE)) && tiles_a.contains(&(BLAS_1, TILE)));
+        let top_a = r.tops.iter().find(|t| t.va == TLAS_A).unwrap();
+        assert!(!top_a.stale && !top_a.dirty_write, "TLAS_A must commit clean despite unrelated writes");
+        assert_eq!(due(&mut r), vec![TLAS_B], "only TLAS_B (actually written) should be due");
+        assert_eq!(r.active_walks, 0);
+        assert!(r.in_flight_tiles.is_empty() && r.in_flight_tops.is_empty() && r.in_flight_bottoms.is_empty());
+
+        // 3. Overlapping write to TLAS_A during a walk MUST invalidate, retain prior coverage, and
+        // schedule TLAS_A for immediate retry.
+        let (tiles_overlap, inv_overlap) =
+            walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |reg| {
+                mark_written(reg, &[TLAS_A as usize], 0x1000);
+            });
+        assert!(inv_overlap, "overlapping write to TLAS_A during walk must invalidate");
+        assert!(tiles_overlap.is_empty(), "torn walk must not emit replacement asks while prior coverage is retained");
+        let top_a = r.tops.iter().find(|t| t.va == TLAS_A).unwrap();
+        assert!(top_a.stale && top_a.dirty_write);
+        assert_eq!(top_a.tiles, vec![(TLAS_A, TILE)], "prior valid TLAS coverage must be retained");
+        assert_eq!(top_a.referenced, vec![BLAS_1], "prior referenced BLAS list must be retained");
+        assert!(due(&mut r).contains(&TLAS_A));
+
+        // 4. Overlapping write to a cached/shared BLAS referenced by TLAS_A (even when BLAS_1 was
+        // skipped by `fresh_bottoms` during walk_scene) MUST invalidate TLAS_A.
+        let (_, inv_shared_blas) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |reg| {
+            mark_written(reg, &[BLAS_1 as usize], 0x1000);
+        });
+        assert!(inv_shared_blas, "write to shared referenced BLAS during walk must invalidate TLAS_A");
+        assert!(r.bottoms[&BLAS_1].stale && r.bottoms[&BLAS_1].dirty_write);
+        assert!(r.tops.iter().find(|t| t.va == TLAS_A).unwrap().stale);
+
+        // 4b. Subsequent clean re-walk after the pre-existing BLAS_1 write must re-walk BLAS_1
+        // and clear both BLAS_1 and TLAS_A stale/dirty_write flags (no self-invalidation loop).
+        let (tiles_clean, inv_clean) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |_| {});
+        assert!(!inv_clean, "clean re-walk after pre-existing BLAS write must succeed");
+        assert!(tiles_clean.contains(&(TLAS_A, TILE)) && tiles_clean.contains(&(BLAS_1, TILE)));
+        assert!(!r.bottoms[&BLAS_1].stale && !r.bottoms[&BLAS_1].dirty_write);
+        let top_a = r.tops.iter().find(|t| t.va == TLAS_A).unwrap();
+        assert!(!top_a.stale && !top_a.dirty_write);
+
+        // 5. Write to a BRAND-NEW tile discovered for the first time during a walk (not yet in
+        // `r.watch` when `begin_walk` started) MUST also invalidate.
+        const TLAS_NEW: u64 = 0x6000_0000;
+        const BLAS_NEW: u64 = 0x7000_0000;
+        let (t_new, b_new) = build_tlas_and_blas(BLAS_NEW);
+        let mut read_new = |a: u64, out: &mut [u8]| {
+            for (base, data) in [(TLAS_NEW, &t_new), (BLAS_NEW, &b_new)] {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+        let (_, inv_new) = walk_with_mid_hook(&mut r, TLAS_NEW, (1, 1), false, &mut read_new, |reg| {
+            assert!(!reg.watch.contains_key(&(BLAS_NEW / TILE)));
+            mark_written(reg, &[BLAS_NEW as usize], 0x1000);
+        });
+        assert!(inv_new, "write to newly discovered unwatched BLAS tile during walk must invalidate");
+        assert!(r.tops.iter().find(|t| t.va == TLAS_NEW).unwrap().stale);
+    }
+
+    #[test]
+    fn generation_change_during_walk_retains_prior_coverage_and_schedules_retry() {
+        const TLAS_A: u64 = 0x1200_0000;
+        const BLAS_1: u64 = 0x2200_0000;
+        let (t_a, b_1) = build_tlas_and_blas(BLAS_1);
+        let mut read = |a: u64, out: &mut [u8]| {
+            for (base, data) in [(TLAS_A, &t_a), (BLAS_1, &b_1)] {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut r = Reg::default();
+        let (_, inv1) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |_| {});
+        assert!(!inv1);
+        let prior_tiles = r.tops[0].tiles.clone();
+        let prior_refs = r.tops[0].referenced.clone();
+        assert!(!prior_tiles.is_empty() && prior_refs == vec![BLAS_1]);
+
+        // Second walk sees a remap/generation change mid-walk (`gen_changed == true`) and unreadable memory.
+        let mut unreadable = |_a: u64, _out: &mut [u8]| false;
+        let (tiles2, inv2) = walk_with_mid_hook(&mut r, TLAS_A, (2, 1), true, &mut unreadable, |_| {});
+        assert!(inv2, "generation change mid-walk must invalidate");
+        assert!(tiles2.is_empty(), "remapped walk must not ask torn tiles");
+        assert_eq!(r.tops[0].tiles, prior_tiles, "prior TLAS tiles must be retained across remapped walk");
+        assert_eq!(r.tops[0].referenced, prior_refs, "prior BLAS refs must be retained across remapped walk");
+        assert!(r.tops[0].stale && r.tops[0].dirty_write && !r.tops[0].walking);
+        assert_eq!(due(&mut r), vec![TLAS_A]);
+    }
+
+    #[test]
+    fn background_worker_coalesces_bursts_and_returns_without_blocking_caller() {
+        let worker = Arc::new(FrameWorker::new());
+        let (entered1_tx, entered1_rx) = mpsc::channel();
+        let (release1_tx, release1_rx) = mpsc::channel();
+        let (frames_tx, frames_rx) = mpsc::channel();
+        let w = worker.clone();
+        let handle = std::thread::spawn(move || {
+            let mut first = true;
+            while let Some((frame, _lag_us)) = w.take_pending_blocking() {
+                frames_tx.send(frame).unwrap();
+                if first {
+                    first = false;
+                    entered1_tx.send(()).unwrap();
+                    let _ = release1_rx.recv_timeout(Duration::from_secs(2));
+                }
+            }
+        });
+
+        // Kick off walk #1 and wait until worker is actively inside it.
+        worker.notify_frame(1);
+        entered1_rx.recv_timeout(Duration::from_secs(2)).expect("worker started frame 1");
+
+        // Burst frames 2..=10 while walk #1 is blocked: caller must NOT block, and all 9 frames
+        // must coalesce into a single wakeup delivering `latest_frame == 10`.
+        let t0 = Instant::now();
+        for f in 2..=10 {
+            worker.notify_frame(f);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "notify_frame must not block on in-flight walk (took {:?})",
+            t0.elapsed()
+        );
+
+        release1_tx.send(()).unwrap();
+        assert_eq!(frames_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(frames_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 10);
+        assert!(
+            frames_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "burst frames 2..=10 must coalesce into one follow-up walk"
+        );
+        worker.shutdown();
+        handle.join().unwrap();
+    }
+}

@@ -279,7 +279,7 @@ static CPU_SUBMIT_SRV_RW_US: AtomicU64 = AtomicU64::new(0);
 static CPU_SUBMIT_PREV_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static CPU_SUBMIT_EXEC_US: AtomicU64 = AtomicU64::new(0);
 static CPU_PRESENT_US: AtomicU64 = AtomicU64::new(0);
-const PRESENT_PARTS: usize = 9;
+const PRESENT_PARTS: usize = 10;
 static PRESENT_US: [AtomicU64; PRESENT_PARTS] = [const { AtomicU64::new(0) }; PRESENT_PARTS];
 
 /// Coarse `title_other` and worker (`rec`) sub-phase buckets (nanosecond accumulators, zero locks,
@@ -406,7 +406,7 @@ fn rec_parts_suffix(parts_ns: [u64; TITLE_OTHER_PARTS], frames: u64, always: boo
 
 #[derive(Clone, Copy)]
 pub(super) enum PresentPart {
-    Gate, Deferred, CopyFence, Record, Queue, Swap, DumpFence, DumpCpu, Srv,
+    Gate, Deferred, CopyFence, Record, Queue, Swap, DumpFence, DumpCpu, Srv, Bvh,
 }
 
 /// Disjoint scopes inside serialized PresentX after on_present sampled the previous frame.
@@ -451,10 +451,10 @@ fn present_suffix(total_us: u64, parts: [u64; PRESENT_PARTS], frames: u64) -> St
         return String::new();
     }
     let ms = |us: u64| us as f64 / (1000.0 * frames as f64);
-    let [gate, deferred, copy, record, queue, swap, dump_wait, dump_cpu, srv] = parts.map(ms);
+    let [gate, deferred, copy, record, queue, swap, dump_wait, dump_cpu, srv, bvh] = parts.map(ms);
     let other = ms(total_us.saturating_sub(accounted));
     format!(
-        " | pres_parts_ms(gate={gate:.2} deferred={deferred:.2} copy_fence={copy:.2} record={record:.2} queue={queue:.2} swap={swap:.2} dump_fence={dump_wait:.2} dump_cpu={dump_cpu:.2} srv={srv:.2} other={other:.2})"
+        " | pres_parts_ms(gate={gate:.2} deferred={deferred:.2} copy_fence={copy:.2} record={record:.2} queue={queue:.2} swap={swap:.2} dump_fence={dump_wait:.2} dump_cpu={dump_cpu:.2} srv={srv:.2} bvh={bvh:.2} other={other:.2})"
     )
 }
 static CPU_PRESENT_REENTRY_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1215,7 +1215,16 @@ mod slow_frame_tests {
         end.pres_parts[PresentPart::CopyFence as usize] += 32_000;
         let d = end.sub(start);
         let s = present_suffix(d.pres, d.pres_parts, 2);
-        assert!(s.contains("copy_fence=16.00") && s.contains("swap=80.00") && s.contains("other=5.00"));
+        assert!(
+            s.contains("copy_fence=16.00")
+                && s.contains("swap=80.00")
+                && s.contains("bvh=0.00")
+                && s.contains("other=5.00")
+        );
+        let mut with_bvh = d;
+        with_bvh.pres_parts[PresentPart::Bvh as usize] += 4_000;
+        let sb = present_suffix(with_bvh.pres, with_bvh.pres_parts, 2);
+        assert!(sb.contains("bvh=2.00") && sb.contains("other=3.00"), "{sb}");
         let line = format_slow_frame_line(17, 1200.0, d);
         assert!(line.contains("present=202.0 | title_other=998.0 ms"));
         assert!(line.contains("swap=160.00") && line.contains("other=10.00"));
