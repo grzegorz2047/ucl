@@ -706,6 +706,7 @@ pub(super) struct ReboundLevelGroup {
     pub(super) sub: u32,
     pub(super) tiles: Vec<Tile>,
     pub(super) released: Vec<usize>,
+    pub(super) released_extra: Vec<(usize, usize)>,
 }
 
 /// Outcome of [`rebind_levels_groups`].
@@ -732,16 +733,22 @@ pub(super) fn should_skip_private_cpu_levels_remap(
         && !aliases_gpu_pages_for(meta.raw_va, target.va, target.console_bytes, pages, gpu_pages)
 }
 
-/// Pure core for rebinding mapped shared-page groups of a `Levels` target against `all_new_keys`.
+/// Pure core for rebinding mapped shared-page groups of a `Levels` target against `all_new_keys`
+/// (and promoting any remaining per-group private `PRIVATE_LEVEL_EXTRA_BIT` groups once shared
+/// mode is active).
 ///
 /// Guarantees:
 /// - Skips isolated private CPU-level targets (`levels.private_cpu_levels == true`) completely.
-/// - Skips any group whose tiles live in `extra_pages` (`group_tiles[k].0.len() != own_hi - own_lo`).
-/// - Passes `evictable` through to [`rebind_owned_keys`].
-/// - Even if a later group hits `RefusedBudget` or `Failed`, every earlier already-rebound group
-///   still advances `levels.rebind_gen` and global `REBIND_GEN`, sets `levels.owed |= 1 << k`
-///   (only when `!levels.gpu_written` so newer GPU writes are preserved), and collects
-///   `changed_levels` (only when `!levels.gpu_written`).
+/// - Promotes still-private groups (`levels.private_groups` / `PRIVATE_LEVEL_EXTRA_BIT`) onto
+///   shared `pages` keys instead of silently skipping empty `group_tiles[k].0`, while leaving
+///   genuine non-private `extra_pages` tiles untouched.
+/// - Passes `evictable` through to [`rebind_owned_keys`] and promotion allocations.
+/// - Even if a later group hits `RefusedBudget` or `Failed`, every earlier already-rebound or
+///   already-promoted group still advances `levels.rebind_gen` and global `REBIND_GEN`, sets
+///   `levels.owed |= 1 << k` (only when `!levels.gpu_written` so newer GPU writes are preserved),
+///   collects `changed_levels` (only when `!levels.gpu_written`), and keeps failed/refused private
+///   groups marked in `levels.private_groups` for retry.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rebind_levels_groups(
     levels: &mut Levels,
@@ -750,6 +757,37 @@ pub(super) fn rebind_levels_groups(
     pool: &mut TilePool,
     pool_pages: u32,
     evictable: bool,
+    now: std::time::Instant,
+    alloc_heap: impl FnMut() -> Result<u32, bool>,
+) -> RebindLevelsOutcome {
+    let promote_private = !levels.private_cpu_levels;
+    rebind_levels_groups_with_promotion(
+        levels,
+        all_new_keys,
+        pages,
+        None,
+        pool,
+        pool_pages,
+        evictable,
+        promote_private,
+        now,
+        alloc_heap,
+    )
+}
+
+/// Full core for rebinding shared groups and promoting still-private (`PRIVATE_LEVEL_EXTRA_BIT`)
+/// mapped mip groups onto shared `pages` (and genuine non-private `extra_pages` for overflow tiles
+/// past `all_new_keys.len()` when `extra_ctx` is provided).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rebind_levels_groups_with_promotion(
+    levels: &mut Levels,
+    all_new_keys: &[usize],
+    pages: &mut HashMap<usize, Page>,
+    mut extra_ctx: Option<(&mut HashMap<(usize, usize), Page>, usize)>,
+    pool: &mut TilePool,
+    pool_pages: u32,
+    evictable: bool,
+    promote_private: bool,
     now: std::time::Instant,
     mut alloc_heap: impl FnMut() -> Result<u32, bool>,
 ) -> RebindLevelsOutcome {
@@ -761,7 +799,7 @@ pub(super) fn rebind_levels_groups(
         any_failed: false,
         any_refused_budget: false,
     };
-    if levels.private_cpu_levels {
+    if levels.private_cpu_levels && !promote_private {
         return out;
     }
     let own = all_new_keys.len();
@@ -771,8 +809,116 @@ pub(super) fn rebind_levels_groups(
         if !mapped {
             continue;
         }
-        let own_lo = (first_tile as usize).min(own);
-        let own_hi = (first_tile as usize).saturating_add(num_tiles as usize).min(own);
+        let first = first_tile as usize;
+        let tile_end = first.saturating_add(num_tiles as usize);
+        let own_lo = first.min(own);
+        let own_hi = tile_end.min(own);
+
+        if levels.group_needs_private_promotion_when(k, promote_private) {
+            let extra_start = first.max(own);
+            let need_extra_count = tile_end.saturating_sub(extra_start);
+            if need_extra_count > 0 && extra_ctx.is_none() {
+                // Overflow tiles past `own` need `extra_pages` to bind genuine non-private keys;
+                // do not silently skip — mark failed so retry with full context completes promotion.
+                out.any_failed = true;
+                continue;
+            }
+            let owned_slice = if own_lo < own_hi { &all_new_keys[own_lo..own_hi] } else { &[] };
+            let extra_keys_needed: Vec<(usize, usize)> = if need_extra_count > 0 {
+                let va = extra_ctx.as_ref().unwrap().1;
+                (extra_start..tile_end).map(|i| (va, i)).collect()
+            } else {
+                Vec::new()
+            };
+            let mut missing = 0usize;
+            let mut preferred: Option<u32> = None;
+            let mut seen_missing_own: HashSet<usize> = HashSet::new();
+            for &new_k in owned_slice {
+                if let Some(p) = pages.get(&new_k) {
+                    if preferred.is_none() {
+                        preferred = Some(p.tile.0);
+                    }
+                } else if seen_missing_own.insert(new_k) {
+                    missing += 1;
+                }
+            }
+            if let Some((extra_pages, _)) = extra_ctx.as_ref() {
+                let mut seen_missing_extra: HashSet<(usize, usize)> = HashSet::new();
+                for &ek in &extra_keys_needed {
+                    if let Some(p) = extra_pages.get(&ek) {
+                        if preferred.is_none() {
+                            preferred = Some(p.tile.0);
+                        }
+                    } else if seen_missing_extra.insert(ek) {
+                        missing += 1;
+                    }
+                }
+            }
+            let mut refused_budget = false;
+            let Some(fresh) = pool.take_batch(missing, preferred, evictable, now, pool_pages, || {
+                match alloc_heap() {
+                    Ok(slot) => Some(slot),
+                    Err(budget) => {
+                        refused_budget = budget;
+                        None
+                    }
+                }
+            }) else {
+                out.any_failed = true;
+                if refused_budget {
+                    out.any_refused_budget = true;
+                    break;
+                }
+                continue;
+            };
+            let mut fresh_iter = fresh.into_iter();
+            let mut tiles = Vec::with_capacity(num_tiles as usize);
+            let mut new_used = Vec::with_capacity(owned_slice.len());
+            for &new_k in owned_slice {
+                let tile = match pages.get_mut(&new_k) {
+                    Some(p) => {
+                        p.users += 1;
+                        p.idle_since = None;
+                        p.tile
+                    }
+                    None => {
+                        let t = fresh_iter.next().expect("fresh tile count matches deduplicated missing keys");
+                        pages.insert(new_k, Page { tile: t, users: 1, idle_since: None });
+                        t
+                    }
+                };
+                new_used.push(new_k);
+                tiles.push(tile);
+            }
+            let mut new_extra = Vec::with_capacity(extra_keys_needed.len());
+            if let Some((extra_pages, _)) = extra_ctx.as_mut() {
+                for &ek in &extra_keys_needed {
+                    let tile = match extra_pages.get_mut(&ek) {
+                        Some(p) => {
+                            p.users += 1;
+                            p.idle_since = None;
+                            p.tile
+                        }
+                        None => {
+                            let t = fresh_iter.next().expect("fresh tile count matches deduplicated missing keys");
+                            extra_pages.insert(ek, Page { tile: t, users: 1, idle_since: None });
+                            t
+                        }
+                    };
+                    new_extra.push(ek);
+                    tiles.push(tile);
+                }
+            }
+            for unused in fresh_iter {
+                pool.push_cooling(unused, now);
+            }
+            let (released, released_extra) = commit_promoted_level_group(levels, k, new_used, new_extra);
+            out.total_changed_tiles += tiles.len();
+            rebound_groups.push(k);
+            out.pending_maps.push(ReboundLevelGroup { sub, tiles, released, released_extra });
+            continue;
+        }
+
         if own_lo >= own_hi || levels.group_tiles[k].0.len() != own_hi - own_lo {
             continue;
         }
@@ -790,10 +936,24 @@ pub(super) fn rebind_levels_groups(
             &mut alloc_heap,
         ) {
             RebindRangeOutcome::Unchanged => {}
-            RebindRangeOutcome::Rebound { tiles, released, changed_tiles } => {
+            RebindRangeOutcome::Rebound { mut tiles, released, changed_tiles } => {
+                if let Some((extra_pages, _)) = extra_ctx.as_ref() {
+                    if !levels.group_tiles[k].1.is_empty() && tiles.len() < num_tiles as usize {
+                        for &ek in &levels.group_tiles[k].1 {
+                            if let Some(p) = extra_pages.get(&ek) {
+                                tiles.push(p.tile);
+                            }
+                        }
+                    }
+                }
                 out.total_changed_tiles += changed_tiles;
                 rebound_groups.push(k);
-                out.pending_maps.push(ReboundLevelGroup { sub, tiles, released });
+                out.pending_maps.push(ReboundLevelGroup {
+                    sub,
+                    tiles,
+                    released,
+                    released_extra: Vec::new(),
+                });
             }
             RebindRangeOutcome::RefusedBudget => {
                 out.any_failed = true;
@@ -804,6 +964,9 @@ pub(super) fn rebind_levels_groups(
                 out.any_failed = true;
             }
         }
+    }
+    if promote_private && !levels.has_any_private_group() && !out.any_failed {
+        levels.private_cpu_levels = false;
     }
     if !rebound_groups.is_empty() {
         let new_gen = bump_rebind_gen();
@@ -1038,14 +1201,15 @@ impl Pages {
                 target.is_private_cpu_levels(),
             )
         };
-        if is_private_cpu {
+        let meta = self.target_meta(key, va);
+        let aliases_gpu = aliases_gpu_pages_for(meta.raw_va, va, console_bytes, &self.pages, &self.gpu_pages);
+        if is_private_cpu && !aliases_gpu {
             self.mapped_dirty.remove(&key);
             if let Some(m) = self.alias_meta.get_mut(&key) {
                 m.phys_dirty = false;
             }
             return RebindTargetOutcome::default();
         }
-        let meta = self.target_meta(key, va);
         let Some((first, own)) = (total > 0).then(|| owned_pages(va, console_bytes, total as usize)).flatten() else {
             self.mapped_dirty.remove(&key);
             if let Some(m) = self.alias_meta.get_mut(&key) {
@@ -1156,11 +1320,15 @@ impl Pages {
             let Some(mut levels) = self.targets.get_mut(&key).unwrap().levels.take() else {
                 return RebindTargetOutcome::default();
             };
-            let needs_sweep = !levels.private_cpu_levels
+            let promote_private = aliases_gpu || !levels.private_cpu_levels;
+            let needs_sweep = (!levels.private_cpu_levels || aliases_gpu)
                 && (0..levels.groups.len()).any(|k| {
                     let (_, first_tile, num_tiles, mapped) = levels.groups[k];
                     if !mapped {
                         return false;
+                    }
+                    if levels.group_needs_private_promotion_when(k, promote_private) {
+                        return true;
                     }
                     let own_lo = (first_tile as usize).min(own);
                     let own_hi = (first_tile as usize).saturating_add(num_tiles as usize).min(own);
@@ -1179,13 +1347,15 @@ impl Pages {
             };
             let pools = &mut self.pools;
             let pending_priorities = &mut self.pending_priorities;
-            let outcome = rebind_levels_groups(
+            let outcome = rebind_levels_groups_with_promotion(
                 &mut levels,
                 &all_new_keys,
                 &mut self.pages,
+                Some((&mut self.extra_pages, va)),
                 &mut self.pool,
                 pool_pages,
                 evictable,
+                promote_private,
                 now,
                 || {
                     if !allow_alloc {
@@ -1206,7 +1376,7 @@ impl Pages {
             self.targets.get_mut(&key).unwrap().levels = Some(levels);
             for g in outcome.pending_maps {
                 self.map(res, g.sub, &g.tiles);
-                self.release_tiles(g.released, Vec::new(), now, false);
+                self.release_tiles(g.released, g.released_extra, now, false);
             }
             if outcome.any_failed {
                 self.mark_mapped_dirty(key);

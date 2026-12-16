@@ -232,6 +232,7 @@ fn codex_2304_rebind_between_planning_and_submit_replans_and_retains_retry_debt(
         real_key: 0x6000,
         planned_rebind_gen: lv.rebind_gen,
         consumed_owed_levels: vec![1],
+        suppressed_gpu_written: false,
     };
     let mut changed: Option<Vec<(usize, usize)>> = Some(vec![(0x100, 0x200)]);
     let mut mapped_levels = Some(0b1111u64);
@@ -320,16 +321,520 @@ fn codex_2304_rebind_between_planning_and_submit_replans_and_retains_retry_debt(
         ReboundUploadDelta::Unchanged,
         "GPU-written target must skip CPU replan after rebind"
     );
-    let unchanged_before = changed.clone();
-    assert!(!apply_rebound_delta_to_plan(
-        &mut changed,
-        &mut mapped_levels,
-        &mut meta,
-        true,
-        ReboundUploadDelta::Whole { rebind_gen: u64::MAX },
-        |cur, _| cur,
-    ));
-    assert_eq!(changed, unchanged_before);
+    assert!(
+        apply_rebound_delta_to_plan(
+            &mut changed,
+            &mut mapped_levels,
+            &mut meta,
+            true,
+            ReboundUploadDelta::Whole { rebind_gen: u64::MAX },
+            |cur, _| cur,
+        ),
+        "GPU-written item must actively suppress previously planned stale CPU copy ranges"
+    );
+    assert!(meta.suppressed_gpu_written);
+    assert!(meta.consumed_owed_levels.is_empty());
+    assert_eq!(changed, Some(Vec::new()));
+    assert_eq!(mapped_levels, Some(0));
+    assert!(
+        !apply_rebound_delta_to_plan(
+            &mut changed,
+            &mut mapped_levels,
+            &mut meta,
+            true,
+            ReboundUploadDelta::Whole { rebind_gen: u64::MAX },
+            |cur, _| cur,
+        ),
+        "already-suppressed GPU-written item is idempotent"
+    );
+}
+
+fn make_aliased_levels_for_upload_test(
+    pool: &mut TilePool,
+    pages: &mut HashMap<usize, Page>,
+    homes: [usize; 4],
+    pool_cap: usize,
+    now: Instant,
+) -> Levels {
+    let init = pool.take_batch(4, None, false, now, pool_cap as u32, || None).unwrap();
+    for (&k, &tile) in homes.iter().zip(&init) {
+        pages.insert(k, Page { tile, users: 1, idle_since: None });
+    }
+    let mut lv = Levels::new(&[(0, 2), (2, 1)], Some((3, 1)), 4, 4).unwrap();
+    lv.private_cpu_levels = false;
+    lv.groups[0].3 = true;
+    lv.group_tiles[0].0 = vec![homes[0], homes[1]];
+    lv.groups[1].3 = true;
+    lv.group_tiles[1].0 = vec![homes[2]];
+    lv.groups[2].3 = true;
+    lv.group_tiles[2].0 = vec![homes[3]];
+    lv
+}
+
+#[test]
+fn codex_2322_mixed_batch_suppresses_gpu_written_copies_and_catches_second_remap() {
+    let now = Instant::now();
+    let mut pool = TilePool::new();
+    pool.add_heap_at(0, 32, false);
+    let mut pages = HashMap::new();
+    let lv0 = make_aliased_levels_for_upload_test(
+        &mut pool,
+        &mut pages,
+        [0x100_0000, 0x101_0000, 0x102_0000, 0x103_0000],
+        32,
+        now,
+    );
+    let lv1 = make_aliased_levels_for_upload_test(
+        &mut pool,
+        &mut pages,
+        [0x110_0000, 0x111_0000, 0x112_0000, 0x113_0000],
+        32,
+        now,
+    );
+    let lv2 = make_aliased_levels_for_upload_test(
+        &mut pool,
+        &mut pages,
+        [0x120_0000, 0x121_0000, 0x122_0000, 0x123_0000],
+        32,
+        now,
+    );
+
+    struct SimState {
+        pool: TilePool,
+        pages: HashMap<usize, Page>,
+        levels: [Levels; 3],
+        gpu_written: [bool; 3],
+        rebind_gen: u64,
+        before_execute_calls: usize,
+    }
+
+    let state = std::cell::RefCell::new(SimState {
+        pool,
+        pages,
+        levels: [lv0, lv1, lv2],
+        gpu_written: [false, false, false],
+        rebind_gen: 0,
+        before_execute_calls: 0,
+    });
+
+    // Mixed batch: [Item 0: CPU, Item 1: becomes GPU-written in Round 1, Item 2: CPU + 2nd remap in Round 2].
+    let mut item_plans: Vec<(Option<Vec<(usize, usize)>>, Option<u64>)> = vec![
+        (Some(vec![(0x200, 0x300)]), Some(0b1111)),
+        (Some(vec![(0x400, 0x500)]), Some(0b1111)),
+        (Some(vec![(0x600, 0x700)]), Some(0b1111)),
+    ];
+    let mut planned = vec![
+        PlannedUploadItem {
+            title_key: 0x7000,
+            real_key: 0x8000,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+        PlannedUploadItem {
+            title_key: 0x7001,
+            real_key: 0x8001,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+        PlannedUploadItem {
+            title_key: 0x7002,
+            real_key: 0x8002,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+    ];
+
+    let recorded_batches: std::cell::RefCell<
+        Vec<Vec<(usize, Option<Vec<(usize, usize)>>, Option<u64>)>>,
+    > = std::cell::RefCell::new(Vec::new());
+
+    let result = PlannedUploadItem::plan_and_converge_upload_batch_with(
+        &mut item_plans,
+        &mut planned,
+        0,
+        |attempt| {
+            let s = &mut *state.borrow_mut();
+            s.before_execute_calls += 1;
+            match attempt {
+                0 => {
+                    // Round 1: remap Item 0 (mip 0) AND mark Item 1 GPU-written before submit.
+                    let out0 = rebind_levels_groups(
+                        &mut s.levels[0],
+                        &[0x200_0000, 0x201_0000, 0x102_0000, 0x103_0000],
+                        &mut s.pages,
+                        &mut s.pool,
+                        32,
+                        false,
+                        now,
+                        || Err(false),
+                    );
+                    assert_eq!(out0.changed_levels, vec![0]);
+                    s.rebind_gen = out0.new_rebind_gen.expect("round 1 must advance rebind_gen");
+                    s.gpu_written[1] = true;
+                    s.levels[1].gpu_written = true;
+                    s.levels[1].owed = 0;
+                }
+                1 => {
+                    // Round 2: inject a SECOND remap on Item 2 (mip 0) during the second before_execute.
+                    let out2 = rebind_levels_groups(
+                        &mut s.levels[2],
+                        &[0x220_0000, 0x221_0000, 0x122_0000, 0x123_0000],
+                        &mut s.pages,
+                        &mut s.pool,
+                        32,
+                        false,
+                        now,
+                        || Err(false),
+                    );
+                    assert_eq!(out2.changed_levels, vec![0]);
+                    s.rebind_gen = out2.new_rebind_gen.expect("round 2 must advance rebind_gen");
+                }
+                2 => {
+                    // Round 3: converges cleanly with no further remap.
+                }
+                other => panic!("unexpected extra before_execute round {other}"),
+            }
+        },
+        || state.borrow().rebind_gen,
+        |real_key, planned_gen| {
+            let s = &mut *state.borrow_mut();
+            let idx = real_key - 0x8000;
+            take_rebound_levels_in(&mut s.levels[idx], planned_gen)
+        },
+        |title_key| {
+            let s = state.borrow();
+            s.gpu_written[title_key - 0x7000]
+        },
+        |orig_idx, cur, owed| {
+            let mut spans = cur?;
+            for &l in owed {
+                if l == 0 {
+                    let mip0 = match orig_idx {
+                        0 => (0x000, 0x100),
+                        1 => (0x010, 0x110),
+                        _ => (0x020, 0x120),
+                    };
+                    spans.push(mip0);
+                }
+            }
+            spans.sort_unstable();
+            spans.dedup();
+            Some(spans)
+        },
+        |active| {
+            recorded_batches.borrow_mut().push(active.to_vec());
+            Ok(active.iter().map(|(orig_idx, _, _)| *orig_idx).collect::<Vec<usize>>())
+        },
+    );
+
+    assert_eq!(
+        result,
+        Ok(Some(vec![0, 2])),
+        "final submit must preserve original batch indices 0 and 2 while omitting suppressed Item 1"
+    );
+    let s = state.borrow();
+    assert_eq!(s.before_execute_calls, 3, "must converge after round 1 remap, round 2 remap, and round 3 check");
+    let batches = recorded_batches.borrow();
+    assert_eq!(batches.len(), 1, "copies must only be recorded once after full generation convergence");
+    let final_copies = &batches[0];
+    assert_eq!(final_copies.len(), 2, "only the 2 CPU-owned items may emit final copy destinations");
+    assert_eq!(
+        final_copies[0],
+        (0, Some(vec![(0x000, 0x100), (0x200, 0x300)]), Some(0b1111)),
+        "Item 0 must record its rebound mip 0 copy at original index 0"
+    );
+    assert!(
+        !final_copies.iter().any(|(idx, _, _)| *idx == 1),
+        "GPU-written Item 1 must have 0 recorded copy destinations even though it started with stale ranges"
+    );
+    assert_eq!(
+        final_copies[1],
+        (2, Some(vec![(0x020, 0x120), (0x600, 0x700)]), Some(0b1111)),
+        "Item 2 must record its second-remap mip 0 copy at original index 2"
+    );
+
+    assert!(!planned[0].suppressed_gpu_written);
+    assert_eq!(planned[0].planned_rebind_gen, s.levels[0].rebind_gen);
+    assert_eq!(planned[0].consumed_owed_levels, vec![0, 1]);
+    assert!(planned[1].suppressed_gpu_written);
+    assert!(planned[1].consumed_owed_levels.is_empty());
+    assert_eq!(item_plans[1], (Some(Vec::new()), Some(0)));
+    assert!(!planned[2].suppressed_gpu_written);
+    assert_eq!(planned[2].planned_rebind_gen, s.levels[2].rebind_gen);
+    assert_eq!(planned[2].consumed_owed_levels, vec![0, 1]);
+    assert_eq!(s.levels[0].owed, 0);
+    assert_eq!(s.levels[1].owed, 0);
+    assert_eq!(s.levels[2].owed, 0);
+}
+
+#[test]
+fn codex_2322_late_gpu_write_at_queue_handoff_suppresses_without_rebind() {
+    let mut item_plans: Vec<(Option<Vec<(usize, usize)>>, Option<u64>)> = vec![
+        (Some(vec![(0x100, 0x200)]), Some(0b1111)),
+        (Some(vec![(0x300, 0x400)]), Some(0b1111)),
+        (Some(vec![(0x500, 0x600)]), Some(0b1111)),
+    ];
+    let mut planned = vec![
+        PlannedUploadItem {
+            title_key: 0x9000,
+            real_key: 0xA000,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+        PlannedUploadItem {
+            title_key: 0x9001,
+            real_key: 0xA001,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+        PlannedUploadItem {
+            title_key: 0x9002,
+            real_key: 0xA002,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+    ];
+
+    // Item 1 flips GPU-written only on its second live check (during prepare/queue-handoff), with
+    // zero `rebind_gen` change: the handoff check must abort stale submit, suppress Item 1, and
+    // submit only original indices 0 and 2.
+    let item1_checks = std::cell::Cell::new(0usize);
+    let before_execute_calls = std::cell::Cell::new(0usize);
+    let recorded: std::cell::RefCell<Vec<Vec<(usize, Option<Vec<(usize, usize)>>, Option<u64>)>>> =
+        std::cell::RefCell::new(Vec::new());
+
+    let res = PlannedUploadItem::plan_and_converge_upload_batch_with(
+        &mut item_plans,
+        &mut planned,
+        0,
+        |_| before_execute_calls.set(before_execute_calls.get() + 1),
+        || 0,
+        |_, _| ReboundUploadDelta::Unchanged,
+        |title_key| {
+            if title_key == 0x9001 {
+                let n = item1_checks.get() + 1;
+                item1_checks.set(n);
+                n >= 2
+            } else {
+                false
+            }
+        },
+        |_, cur, _| cur,
+        |active| {
+            recorded.borrow_mut().push(active.to_vec());
+            Ok(active.iter().map(|(idx, _, _)| *idx).collect::<Vec<usize>>())
+        },
+    );
+
+    assert_eq!(res, Ok(Some(vec![0, 2])));
+    assert_eq!(before_execute_calls.get(), 2);
+    let batches = recorded.borrow();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0],
+        vec![
+            (0, Some(vec![(0x100, 0x200)]), Some(0b1111)),
+            (2, Some(vec![(0x500, 0x600)]), Some(0b1111)),
+        ]
+    );
+    assert!(planned[1].suppressed_gpu_written);
+    assert!(planned[1].consumed_owed_levels.is_empty());
+    assert_eq!(item_plans[1], (Some(Vec::new()), Some(0)));
+}
+
+#[test]
+fn codex_2322_rebind_churn_fails_closed_and_retains_debt_only_for_cpu_items() {
+    let now = Instant::now();
+    let mut pool = TilePool::new();
+    pool.add_heap_at(0, 64, false);
+    let mut pages = HashMap::new();
+    let lv0 = make_aliased_levels_for_upload_test(
+        &mut pool,
+        &mut pages,
+        [0x100_0000, 0x101_0000, 0x102_0000, 0x103_0000],
+        64,
+        now,
+    );
+    let lv1 = make_aliased_levels_for_upload_test(
+        &mut pool,
+        &mut pages,
+        [0x110_0000, 0x111_0000, 0x112_0000, 0x113_0000],
+        64,
+        now,
+    );
+    let lv2 = make_aliased_levels_for_upload_test(
+        &mut pool,
+        &mut pages,
+        [0x120_0000, 0x121_0000, 0x122_0000, 0x123_0000],
+        64,
+        now,
+    );
+
+    struct ChurnState {
+        pool: TilePool,
+        pages: HashMap<usize, Page>,
+        levels: [Levels; 3],
+        gpu_written: [bool; 3],
+        rebind_gen: u64,
+        before_execute_calls: usize,
+    }
+
+    let state = std::cell::RefCell::new(ChurnState {
+        pool,
+        pages,
+        levels: [lv0, lv1, lv2],
+        gpu_written: [false, false, false],
+        rebind_gen: 0,
+        before_execute_calls: 0,
+    });
+
+    let mut item_plans: Vec<(Option<Vec<(usize, usize)>>, Option<u64>)> = vec![
+        (Some(vec![(0x200, 0x300)]), Some(0b1111)),
+        (Some(vec![(0x400, 0x500)]), Some(0b1111)),
+        (Some(vec![(0x600, 0x700)]), Some(0b1111)),
+    ];
+    let mut planned = vec![
+        PlannedUploadItem {
+            title_key: 0x7000,
+            real_key: 0x8000,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+        PlannedUploadItem {
+            title_key: 0x7001,
+            real_key: 0x8001,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+        PlannedUploadItem {
+            title_key: 0x7002,
+            real_key: 0x8002,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        },
+    ];
+
+    let recorded_batches: std::cell::RefCell<
+        Vec<Vec<(usize, Option<Vec<(usize, usize)>>, Option<u64>)>>,
+    > = std::cell::RefCell::new(Vec::new());
+
+    let result = PlannedUploadItem::plan_and_converge_upload_batch_with(
+        &mut item_plans,
+        &mut planned,
+        0,
+        |attempt| {
+            let s = &mut *state.borrow_mut();
+            s.before_execute_calls += 1;
+            if attempt == 0 {
+                // Item 1 becomes GPU-written during round 1 and must never regain retry debt.
+                s.gpu_written[1] = true;
+                s.levels[1].gpu_written = true;
+                s.levels[1].owed = 0;
+            }
+            let out0 = rebind_levels_groups(
+                &mut s.levels[0],
+                &[
+                    0x300_0000 + attempt * 0x2_0000,
+                    0x301_0000 + attempt * 0x2_0000,
+                    0x102_0000,
+                    0x103_0000,
+                ],
+                &mut s.pages,
+                &mut s.pool,
+                64,
+                false,
+                now,
+                || Err(false),
+            );
+            s.rebind_gen = out0.new_rebind_gen.expect("churn round must advance rebind_gen");
+            if attempt == 1 {
+                let out2 = rebind_levels_groups(
+                    &mut s.levels[2],
+                    &[0x420_0000, 0x421_0000, 0x122_0000, 0x123_0000],
+                    &mut s.pages,
+                    &mut s.pool,
+                    64,
+                    false,
+                    now,
+                    || Err(false),
+                );
+                s.rebind_gen = out2.new_rebind_gen.expect("item 2 remap must advance rebind_gen");
+            }
+        },
+        || state.borrow().rebind_gen,
+        |real_key, planned_gen| {
+            let s = &mut *state.borrow_mut();
+            let idx = real_key - 0x8000;
+            take_rebound_levels_in(&mut s.levels[idx], planned_gen)
+        },
+        |title_key| {
+            let s = state.borrow();
+            s.gpu_written[title_key - 0x7000]
+        },
+        |_, cur, owed| {
+            let mut spans = cur?;
+            for &l in owed {
+                if l == 0 {
+                    spans.push((0x000, 0x100));
+                }
+            }
+            spans.sort_unstable();
+            spans.dedup();
+            Some(spans)
+        },
+        |active| {
+            recorded_batches.borrow_mut().push(active.to_vec());
+            Ok(())
+        },
+    );
+
+    assert!(
+        result.is_err(),
+        "sustained churn past MAX_REBIND_REPLAN_ROUNDS must fail closed"
+    );
+    assert!(
+        recorded_batches.borrow().is_empty(),
+        "failed-closed churn must submit 0 stale copies"
+    );
+    assert_eq!(
+        state.borrow().before_execute_calls,
+        PlannedUploadItem::MAX_REBIND_REPLAN_ROUNDS + 1,
+        "loop must stop after 1 initial check + MAX_REBIND_REPLAN_ROUNDS replans"
+    );
+    assert!(!planned[0].suppressed_gpu_written);
+    assert_eq!(planned[0].consumed_owed_levels, vec![0, 1]);
+    assert!(planned[1].suppressed_gpu_written);
+    assert!(planned[1].consumed_owed_levels.is_empty());
+    assert!(!planned[2].suppressed_gpu_written);
+    assert_eq!(planned[2].consumed_owed_levels, vec![0, 1]);
+
+    // Mirror `upload_rounds.rs`'s `Err` recovery: restore `Levels::owed` and queue retry ONLY
+    // for non-GPU-written items (never for suppressed Item 1).
+    let mut retried_indices = Vec::new();
+    {
+        let s = &mut *state.borrow_mut();
+        for (idx, meta) in planned.iter().enumerate() {
+            if meta.suppressed_gpu_written {
+                continue;
+            }
+            restore_owed_levels_in(&mut s.levels[idx], &meta.consumed_owed_levels);
+            retried_indices.push(idx);
+        }
+    }
+    assert_eq!(retried_indices, vec![0, 2], "only CPU-owned items 0 and 2 retain retry debt");
+    let s = state.borrow();
+    assert_eq!(s.levels[0].owed, (1u64 << 0) | (1u64 << 1));
+    assert_eq!(s.levels[1].owed, 0, "GPU-written Item 1 must have zero restored retry debt");
+    assert_eq!(s.levels[2].owed, (1u64 << 0) | (1u64 << 1));
 }
 
 #[test]

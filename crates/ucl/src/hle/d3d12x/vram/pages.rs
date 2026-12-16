@@ -9,6 +9,9 @@ use super::*;
 pub(super) enum CoolingFence {
     Native(Arc<(ID3D12Fence, u64)>),
     NativeAll(Arc<Vec<(ID3D12Fence, u64)>>),
+    /// Sentinel proof that never completes on the GPU; used to hold quarantined compaction
+    /// temporary COM objects until process/device teardown when a completion signal fails.
+    Quarantined,
     #[cfg(test)]
     Test(Arc<std::sync::atomic::AtomicU64>, u64),
 }
@@ -40,6 +43,7 @@ impl CoolingFence {
         match self {
             Self::Native(arc) => (Arc::as_ptr(arc) as usize, arc.1),
             Self::NativeAll(arc) => (Arc::as_ptr(arc) as usize, arc.len() as u64),
+            Self::Quarantined => (0, 0),
             #[cfg(test)]
             Self::Test(arc, value) => (Arc::as_ptr(arc) as usize, *value),
         }
@@ -56,6 +60,7 @@ impl CoolingFence {
                 let got = unsafe { super::super::real::native_fence_completed(fence) };
                 got != u64::MAX && got >= *value
             }),
+            Self::Quarantined => false,
             #[cfg(test)]
             Self::Test(completed, value) => {
                 let got = completed.load(std::sync::atomic::Ordering::Acquire);
@@ -166,10 +171,18 @@ pub(super) fn parse_coarse_emergency_cap_bytes(raw: Option<&str>) -> u64 {
     }
 }
 
+pub(super) fn parse_vram_pool_compact_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_COARSE_RESERVE_TILES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TEST_COARSE_EMERGENCY_CAP_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_VRAM_POOL_COMPACT_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -200,6 +213,38 @@ impl Drop for TestCoarseEmergencyCapGuard {
 #[cfg(test)]
 pub(super) fn set_test_coarse_emergency_cap_bytes(bytes: u64) -> TestCoarseEmergencyCapGuard {
     TestCoarseEmergencyCapGuard(TEST_COARSE_EMERGENCY_CAP_BYTES.with(|c| c.replace(Some(bytes))))
+}
+
+#[cfg(test)]
+pub(super) struct TestVramPoolCompactGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TestVramPoolCompactGuard {
+    fn drop(&mut self) {
+        TEST_VRAM_POOL_COMPACT_ENABLED.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_vram_pool_compact_enabled(enabled: bool) -> TestVramPoolCompactGuard {
+    TestVramPoolCompactGuard(TEST_VRAM_POOL_COMPACT_ENABLED.with(|c| c.replace(Some(enabled))))
+}
+
+/// Independent opt-in gate for live draining-pool tile compaction (`UCL_VRAM_POOL_COMPACT`,
+/// default OFF; only `1`/`true`/`on` enables — never enabled merely by `UCL_VRAM_COMPACT=1`).
+pub(super) fn vram_pool_compact_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_VRAM_POOL_COMPACT_ENABLED.with(|c| c.get()) {
+        return ov;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_vram_pool_compact_enabled(std::env::var("UCL_VRAM_POOL_COMPACT").ok().as_deref());
+        if on {
+            crate::xlog_info!("D3D12.X: UCL_VRAM_POOL_COMPACT=1 - draining-pool live tile compaction enabled");
+        }
+        on
+    })
 }
 
 pub(super) fn resolved_coarse_reserve_tiles() -> usize {
@@ -430,6 +475,10 @@ pub(super) struct TilePool {
     pub(super) cooling: std::collections::VecDeque<CoolingEntry>,
     /// Number of entries currently in `cooling` carrying a GPU fence proof (`Some(CoolingFence)`).
     pub(super) fenced_cooling: usize,
+    /// Tiles permanently held off the free list until device teardown because a compaction
+    /// copy/swap completion fence could not be proven (never eligible for wall-clock `COOL`
+    /// expiry, free-list return, or empty-heap reclamation).
+    pub(super) quarantined: HashSet<Tile>,
     /// Whether heap index h has a heap (false: reclaimed by `reclaim_empty_heaps`, its slot free
     /// for the next `add_heap_at`).
     pub(super) live: Vec<bool>,
@@ -473,6 +522,7 @@ impl TilePool {
             free_total: 0,
             cooling: std::collections::VecDeque::new(),
             fenced_cooling: 0,
+            quarantined: HashSet::new(),
             live: Vec::new(),
             coarse_reserve: [Vec::new(), Vec::new()],
             coarse_reserve_target,
@@ -686,7 +736,7 @@ impl TilePool {
                 continue;
             }
             let full = self.heap_cap(h, pool_pages);
-            if full == 0 || self.free_by_heap[h].len() != full {
+            if full == 0 || self.free_by_heap[h].len() != full || self.has_quarantined_in_heap(h as u32) {
                 continue;
             }
             let evictable = self.heap_evictable[h];
@@ -739,16 +789,46 @@ impl TilePool {
         self.reclaim_empty_heaps_with_class(keep_spare, pool_pages).into_iter().map(|(h, _)| h).collect()
     }
 
+    pub(super) fn quarantine_tile(&mut self, tile: Tile) {
+        self.quarantined.insert(tile);
+    }
+
+    pub(super) fn quarantine_tiles(&mut self, tiles: &[Tile]) {
+        for &tile in tiles {
+            self.quarantine_tile(tile);
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_quarantined_in_heap(&self, heap: u32) -> bool {
+        !self.quarantined.is_empty() && self.quarantined.iter().any(|&(h, _)| h == heap)
+    }
+
+    #[cfg(test)]
+    pub(super) fn quarantined_len(&self) -> usize {
+        self.quarantined.len()
+    }
+
     pub(super) fn push_cooling(&mut self, tile: Tile, now: std::time::Instant) {
+        if self.quarantined.contains(&tile) {
+            return;
+        }
         self.cooling.push_back(CoolingEntry(tile, now, None));
     }
 
     pub(super) fn push_cooling_fenced(&mut self, tile: Tile, now: std::time::Instant, fence: CoolingFence) {
+        if self.quarantined.contains(&tile) {
+            return;
+        }
         self.cooling.push_back(CoolingEntry(tile, now, Some(fence)));
         self.fenced_cooling += 1;
     }
 
-    fn return_cooled_tile(&mut self, (h, t): Tile) {
+    fn return_cooled_tile(&mut self, tile: Tile) {
+        if self.quarantined.contains(&tile) {
+            return;
+        }
+        let (h, t) = tile;
         let idx = h as usize;
         if idx < self.free_by_heap.len() && self.live[idx] {
             self.free_by_heap[idx].push(t);
@@ -935,7 +1015,7 @@ impl TilePool {
                 continue;
             }
             let h_u32 = h as u32;
-            if self.cooling.iter().any(|e| e.0.0 == h_u32) {
+            if self.cooling.iter().any(|e| e.0.0 == h_u32) || self.has_quarantined_in_heap(h_u32) {
                 continue;
             }
             let evictable = self.heap_evictable.get(h).copied().unwrap_or(false);
@@ -1028,7 +1108,11 @@ impl TilePool {
     }
 
     pub(super) fn return_tiles(&mut self, tiles: &[Tile]) {
-        for &(h, t) in tiles {
+        for &tile in tiles {
+            if self.quarantined.contains(&tile) {
+                continue;
+            }
+            let (h, t) = tile;
             let idx = h as usize;
             if idx < self.free_by_heap.len() && self.live[idx] {
                 self.free_by_heap[idx].push(t);
@@ -2343,9 +2427,10 @@ impl Pages {
         self.reclaim_empty_heaps_with_class(0)
     }
 
-    /// Map every tile of `res` (`tiles[i]`: overall tile i) – one call per pool heap.
-    /// `tiles` for the tiles of `res` from the first one of subresource `sub` on.
-    pub(super) unsafe fn map(&mut self, res: &ID3D12Resource, sub: u32, tiles: &[Tile]) {
+    /// Map every tile of `res` (`tiles[i]`: overall tile i) on `self.queue` without advancing
+    /// `self.value` or signaling `self.fence`. Used by batched operations that submit multiple
+    /// `UpdateTileMappings` / `ExecuteCommandLists` steps behind a single verified post-batch signal.
+    pub(super) unsafe fn map_no_signal(&mut self, res: &ID3D12Resource, sub: u32, tiles: &[Tile]) {
         if tiles.is_empty() {
             return;
         }
@@ -2404,6 +2489,15 @@ impl Pages {
                 );
             });
         }
+    }
+
+    /// Map every tile of `res` (`tiles[i]`: overall tile i) – one call per pool heap.
+    /// `tiles` for the tiles of `res` from the first one of subresource `sub` on.
+    pub(super) unsafe fn map(&mut self, res: &ID3D12Resource, sub: u32, tiles: &[Tile]) {
+        if tiles.is_empty() {
+            return;
+        }
+        self.map_no_signal(res, sub, tiles);
         self.value += 1;
         bump_submit_work_gen();
         let _ = super::super::real::native_queue_signal(&self.queue, &self.fence, self.value);
@@ -2531,6 +2625,7 @@ impl Pages {
                     LEVEL_STATS[2].fetch_sub(levels.mapped_tiles(), std::sync::atomic::Ordering::Relaxed);
                     levels.groups.iter_mut().for_each(|group| group.3 = false);
                     levels.owed = 0;
+                    levels.private_groups = 0;
                 }
                 if let Some(tm) = self.targets.get_mut(&key).and_then(|target| target.texels.as_mut()) {
                     if tm.resident_texels > 0 {
@@ -2687,6 +2782,13 @@ impl Pages {
     #[inline]
     pub(super) const fn private_level_extra_key(raw_va: usize, tile_idx: usize) -> (usize, usize) {
         (raw_va | Self::PRIVATE_LEVEL_EXTRA_BIT, tile_idx)
+    }
+
+    /// Whether `key` is a tagged private CPU-level key (`PRIVATE_LEVEL_EXTRA_BIT` set), as
+    /// opposed to a genuine non-private overflow `extra_pages` tile `(va, tile_idx)`.
+    #[inline]
+    pub(super) const fn is_private_level_extra_key((va, _tile_idx): (usize, usize)) -> bool {
+        (va & Self::PRIVATE_LEVEL_EXTRA_BIT) != 0
     }
 
     /// `bind_range` preserving `raw_va`, with explicit [`PoolBudgetPolicy`] control.
@@ -3458,26 +3560,286 @@ pub(super) struct CompactionOutcome {
     pub(super) bytes_reclaimable: u64,
 }
 
-struct CompactGroupPlan {
-    key: usize,
-    adopted: bool,
-    group_idx: usize,
-    sub: u32,
-    levels_range: std::ops::Range<u32>,
-    old_tiles: Vec<Tile>,
-    own_keys: Vec<usize>,
-    extra_keys: Vec<(usize, usize)>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompactGroupPlan {
+    pub(super) key: usize,
+    pub(super) adopted: bool,
+    pub(super) group_idx: usize,
+    pub(super) sub: u32,
+    pub(super) levels_range: std::ops::Range<u32>,
+    pub(super) old_tiles: Vec<Tile>,
+    pub(super) own_keys: Vec<usize>,
+    pub(super) extra_keys: Vec<(usize, usize)>,
+    pub(super) residency_gen: u64,
+    pub(super) last_activity_ms: u64,
 }
 
-/// Safe draining-pool compaction (`UCL_VRAM_COMPACT=1`): finds fragmented local pools (`>= 75%`
-/// free, `0 < live_tiles <= 64`) whose remaining live tiles belong exclusively to cold, single-owner,
-/// read-only mapped `Levels` textures, migrates those tiles into denser existing pools via shadow
-/// `COMMON`-state reserved resources (`CopyTextureRegion`) + `UpdateTileMappings` on `pages.queue`,
-/// locks the drained heap against re-allocation, and stamps its old tiles behind a GPU `CoolingFence`
-/// so the emptied heap seals back to the OS without concurrent tile hazards or premature frees.
-pub(super) unsafe fn compact_draining_pools(dev: &ID3D12Device, dev_key: usize) -> CompactionOutcome {
+/// Whether every tile of a mip group resides strictly in `src_h` (non-empty). Mixed-heap groups
+/// (`[H0, H1]`) MUST be rejected by draining-pool compaction so shadow `CopyTextureRegion` never
+/// aliases and simultaneously reads/writes the same physical tile in a non-`src_h` heap.
+#[inline]
+pub(super) fn group_is_pure_single_heap(tiles: &[Tile], src_h: u32) -> bool {
+    !tiles.is_empty() && tiles.iter().all(|&(h, _)| h == src_h)
+}
+
+/// Poll every `(fence, value)` mark until all complete (`completed != u64::MAX && completed >= value`)
+/// or `timeout` elapses. Fails closed (`false`) on timeout or device-removed (`u64::MAX`).
+pub(super) fn wait_cooling_marks_with<F>(
+    marks: &[(F, u64)],
+    timeout: std::time::Duration,
+    mut completed: impl FnMut(&F) -> u64,
+) -> bool {
+    if marks.is_empty() {
+        return true;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        if marks.iter().all(|(f, v)| {
+            let got = completed(f);
+            got != u64::MAX && got >= *v
+        }) {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Pre-copy drain for draining-pool compaction: signals a fresh fence on every active/retiring
+/// title queue and waits up to `queue_wait` for BOTH all title queues AND `pages_mark` (`pages.fence`)
+/// to complete. Fails closed (`false`) on unavailable queue snapshot, any signal error, device
+/// removal, or incomplete drain within `queue_wait`. Strictly called outside `PAGES`.
+unsafe fn drain_compaction_queues_and_pages_fence(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    pages_mark: (ID3D12Fence, u64),
+    queue_wait: std::time::Duration,
+) -> bool {
+    if dev.GetDeviceRemovedReason().is_err() {
+        return false;
+    }
+    let Some(mut marks) = signal_device_queues_cooling_fences(dev, dev_key) else {
+        return false;
+    };
+    marks.push(pages_mark);
+    let done = wait_cooling_marks_with(&marks, queue_wait, |f| {
+        super::super::real::native_fence_completed(f)
+    });
+    done && dev.GetDeviceRemovedReason().is_ok()
+}
+
+/// Pure Step-1 planner for draining-pool compaction: verifies EVERY live tile in `cand.heap`
+/// belongs exclusively to cold, single-owner, read-only mapped `Levels` groups whose tiles all
+/// reside strictly inside `cand.heap` (`group_is_pure_single_heap`). Rejects mixed-heap groups
+/// cleanly (`None`) so shadow copies can never self-overlap.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_draining_heap_compaction(
+    cand: DrainingHeapCandidate,
+    pages_map: &HashMap<usize, Page>,
+    extra_pages: &HashMap<(usize, usize), Page>,
+    gpu_pages: &HashSet<usize>,
+    targets: &HashMap<usize, Target>,
+    mapped_dirty: &MappedDirtySet,
+    target_adopted: impl Fn(usize, usize) -> bool,
+    now_ms: u64,
+) -> Option<Vec<CompactGroupPlan>> {
+    let src_h = cand.heap;
+    let mut own_in_heap: HashSet<usize> = HashSet::new();
+    let mut extra_in_heap: HashSet<(usize, usize)> = HashSet::new();
+    for (&pk, pg) in pages_map {
+        if pg.tile.0 == src_h {
+            if pg.users != 1 || pg.idle_since.is_some() || gpu_pages.contains(&pk) {
+                return None;
+            }
+            own_in_heap.insert(pk);
+        }
+    }
+    for (&ek, pg) in extra_pages {
+        if pg.tile.0 == src_h {
+            if pg.users != 1 || pg.idle_since.is_some() {
+                return None;
+            }
+            extra_in_heap.insert(ek);
+        }
+    }
+    if own_in_heap.is_empty() && extra_in_heap.is_empty() {
+        return None;
+    }
+    if own_in_heap.len().saturating_add(extra_in_heap.len()) != cand.live_tiles {
+        return None;
+    }
+    let mut plans: Vec<CompactGroupPlan> = Vec::new();
+    let mut covered_own = 0usize;
+    let mut covered_extra = 0usize;
+    for (&key, t) in targets {
+        if !t.mapped || mapped_dirty.contains(&key) {
+            continue;
+        }
+        if t.used.iter().any(|pk| own_in_heap.contains(pk))
+            || t.used_extra.iter().any(|ek| extra_in_heap.contains(ek))
+        {
+            return None;
+        }
+        let Some(lv) = t.levels.as_ref() else { continue };
+        let touches = lv.group_tiles.iter().any(|(u, ue)| {
+            u.iter().any(|pk| own_in_heap.contains(pk)) || ue.iter().any(|ek| extra_in_heap.contains(ek))
+        });
+        if !touches {
+            continue;
+        }
+        if lv.gpu_written
+            || lv.owed != 0
+            || lv.pending_evict_cutoff != 0
+            || lv.width == 0
+            || lv.height == 0
+            || now_ms.saturating_sub(lv.last_activity_ms) < COMPACT_MIN_COLD_MS
+        {
+            return None;
+        }
+        let adopted = target_adopted(key, t.va);
+        for (k, grp) in lv.groups.iter().enumerate() {
+            if !grp.3 {
+                continue;
+            }
+            let (ref u, ref ue) = lv.group_tiles[k];
+            let own_hits = u.iter().filter(|pk| own_in_heap.contains(pk)).count();
+            let extra_hits = ue.iter().filter(|ek| extra_in_heap.contains(ek)).count();
+            if own_hits == 0 && extra_hits == 0 {
+                continue;
+            }
+            let mut old_tiles = Vec::with_capacity(u.len() + ue.len());
+            for &pk in u {
+                let pg = pages_map.get(&pk)?;
+                old_tiles.push(pg.tile);
+            }
+            for &ek in ue {
+                let pg = extra_pages.get(&ek)?;
+                old_tiles.push(pg.tile);
+            }
+            if old_tiles.len() != grp.2 as usize || !group_is_pure_single_heap(&old_tiles, src_h) {
+                return None;
+            }
+            covered_own += own_hits;
+            covered_extra += extra_hits;
+            plans.push(CompactGroupPlan {
+                key,
+                adopted,
+                group_idx: k,
+                sub: grp.0,
+                levels_range: lv.levels_of(k),
+                old_tiles,
+                own_keys: u.clone(),
+                extra_keys: ue.clone(),
+                residency_gen: lv.residency_gen,
+                last_activity_ms: lv.last_activity_ms,
+            });
+        }
+    }
+    if covered_own != own_in_heap.len() || covered_extra != extra_in_heap.len() || plans.is_empty() {
+        return None;
+    }
+    Some(plans)
+}
+
+/// Pair every pure-`src_h` group in `plans` with physically disjoint destination tiles (`dst.0 != src_h`).
+/// Fails closed (`None`) if any group is mixed-heap, any destination tile lands in `src_h`, or tile
+/// counts mismatch.
+pub(super) fn build_compaction_tile_swaps(
+    plans: &[CompactGroupPlan],
+    src_h: u32,
+    dst_tiles: &[Tile],
+) -> Option<(Vec<Vec<Tile>>, Vec<Tile>, Vec<(PageKey, Tile)>)> {
+    let mut dst_iter = dst_tiles.iter().copied();
+    let mut group_new_tiles: Vec<Vec<Tile>> = Vec::with_capacity(plans.len());
+    let mut old_tiles_to_cool: Vec<Tile> = Vec::with_capacity(dst_tiles.len());
+    let mut page_updates: Vec<(PageKey, Tile)> = Vec::with_capacity(dst_tiles.len());
+    for p in plans {
+        if !group_is_pure_single_heap(&p.old_tiles, src_h) {
+            return None;
+        }
+        let own_len = p.own_keys.len();
+        if p.old_tiles.len() != own_len.saturating_add(p.extra_keys.len()) {
+            return None;
+        }
+        let mut new_tiles = Vec::with_capacity(p.old_tiles.len());
+        for (idx, &tile) in p.old_tiles.iter().enumerate() {
+            let new_tile = dst_iter.next()?;
+            if tile.0 != src_h || new_tile.0 == src_h {
+                return None;
+            }
+            old_tiles_to_cool.push(tile);
+            let pk = if idx < own_len {
+                PageKey::Own(p.own_keys[idx])
+            } else {
+                let ek = p.extra_keys[idx - own_len];
+                PageKey::Extra(ek.0, ek.1)
+            };
+            page_updates.push((pk, new_tile));
+            new_tiles.push(new_tile);
+        }
+        group_new_tiles.push(new_tiles);
+    }
+    if dst_iter.next().is_some() {
+        return None;
+    }
+    Some((group_new_tiles, old_tiles_to_cool, page_updates))
+}
+
+/// Retire evacuated `old_tiles` after compaction: when a verified GPU `combined_fence` covers both
+/// `pages.queue` and every active/retiring title queue, push fenced cooling entries; when completion
+/// proof is missing (`None`), NEVER fall back to wall-clock `push_cooling` — quarantine the tiles
+/// off the free list until device teardown. Returns `true` iff fenced cooling was armed.
+pub(super) fn finalize_compacted_old_tiles(
+    pool: &mut TilePool,
+    old_tiles: &[Tile],
+    now: std::time::Instant,
+    combined_fence: Option<&CoolingFence>,
+) -> bool {
+    match combined_fence {
+        Some(f) => {
+            for &old_tile in old_tiles {
+                pool.push_cooling_fenced(old_tile, now, f.clone());
+            }
+            true
+        }
+        None => {
+            pool.quarantine_tiles(old_tiles);
+            false
+        }
+    }
+}
+
+/// Abort handler when the post-swap `pages.fence` `Signal` fails after `ExecuteCommandLists` and
+/// live `UpdateTileMappings` were already submitted: quarantines BOTH `old_tiles` and `new_tiles`
+/// off the free list until device teardown and locks `src_h` against fresh allocations.
+pub(super) fn abort_compaction_post_swap_signal_failure(
+    pool: &mut TilePool,
+    src_h: u32,
+    old_tiles: &[Tile],
+    new_tiles: &[Tile],
+) {
+    pool.quarantine_tiles(old_tiles);
+    pool.quarantine_tiles(new_tiles);
+    pool.lock_draining_heap(src_h);
+}
+
+/// Safe draining-pool compaction (`UCL_VRAM_POOL_COMPACT=1`, default OFF): finds fragmented local
+/// pools (`>= 75%` free, `0 < live_tiles <= 64`) whose remaining live tiles belong exclusively to
+/// cold, single-owner, read-only, pure-single-heap mapped `Levels` groups, drains all active/retiring
+/// title queues and `pages.fence` before copying, migrates those tiles into denser existing pools
+/// via shadow `COMMON`-state reserved resources (`CopyTextureRegion` bracketed by global aliasing
+/// barriers) + `UpdateTileMappings` on `pages.queue`, publishes a verified post-swap `pages.fence`
+/// wait, locks the drained heap against re-allocation, and stamps old tiles behind a GPU
+/// `CoolingFence` (quarantining off the free list on any signal failure).
+pub(super) unsafe fn compact_draining_pools(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    queue_wait: std::time::Duration,
+) -> CompactionOutcome {
     drain_completed_compaction_drops();
-    if !super::compact_enabled() || dev.GetDeviceRemovedReason().is_err() {
+    if !vram_pool_compact_enabled() || dev.GetDeviceRemovedReason().is_err() {
         return CompactionOutcome::default();
     }
     if COMPACT_IN_FLIGHT
@@ -3508,12 +3870,14 @@ pub(super) unsafe fn compact_draining_pools(dev: &ID3D12Device, dev_key: usize) 
         *last = Some(now);
     }
 
+    let deadline = now + queue_wait;
     let mut outcome = CompactionOutcome::default();
     for _ in 0..COMPACT_MAX_HEAPS_PER_PASS {
         if dev.GetDeviceRemovedReason().is_err() {
             break;
         }
-        match compact_one_draining_heap(dev, dev_key, now) {
+        let rem_wait = deadline.saturating_duration_since(std::time::Instant::now());
+        match compact_one_draining_heap(dev, dev_key, now, rem_wait) {
             Some((migrated, heap_bytes)) => {
                 outcome.heaps_evacuated += 1;
                 outcome.tiles_migrated = outcome.tiles_migrated.saturating_add(migrated as u64);
@@ -3548,11 +3912,12 @@ unsafe fn compact_one_draining_heap(
     dev: &ID3D12Device,
     dev_key: usize,
     now: std::time::Instant,
+    queue_wait: std::time::Duration,
 ) -> Option<(usize, u64)> {
     let now_ms = live_evict_clock_ms();
 
     // Step 1: Under `PAGES`, pick the cheapest draining candidate heap whose EVERY live page
-    // belongs exclusively to a cold, single-owner, read-only mapped `Levels` group.
+    // belongs exclusively to a cold, single-owner, read-only, pure-single-heap mapped `Levels` group.
     let (candidate, plans, mut unadopted_leased, adopted_keys) = {
         let mut g = lock_pages();
         let pages = g.get_mut(&dev_key)?.as_mut()?;
@@ -3560,124 +3925,18 @@ unsafe fn compact_one_draining_heap(
         let candidates = pages.pool.draining_compaction_candidates(pages.pool_pages);
         let mut chosen = None;
         for cand in candidates {
-            let src_h = cand.heap;
-            let mut own_in_heap: HashSet<usize> = HashSet::new();
-            let mut extra_in_heap: HashSet<(usize, usize)> = HashSet::new();
-            let mut migratable = true;
-            for (&pk, pg) in &pages.pages {
-                if pg.tile.0 == src_h {
-                    if pg.users != 1 || pg.idle_since.is_some() || pages.gpu_pages.contains(&pk) {
-                        migratable = false;
-                        break;
-                    }
-                    own_in_heap.insert(pk);
-                }
-            }
-            if !migratable {
+            let Some(plans) = plan_draining_heap_compaction(
+                cand,
+                &pages.pages,
+                &pages.extra_pages,
+                &pages.gpu_pages,
+                &pages.targets,
+                &pages.mapped_dirty,
+                |key, va| pages.target_meta(key, va).adopted,
+                now_ms,
+            ) else {
                 continue;
-            }
-            for (&ek, pg) in &pages.extra_pages {
-                if pg.tile.0 == src_h {
-                    if pg.users != 1 || pg.idle_since.is_some() {
-                        migratable = false;
-                        break;
-                    }
-                    extra_in_heap.insert(ek);
-                }
-            }
-            if !migratable || (own_in_heap.is_empty() && extra_in_heap.is_empty()) {
-                continue;
-            }
-            if own_in_heap.len().saturating_add(extra_in_heap.len()) != cand.live_tiles {
-                continue;
-            }
-            let mut plans: Vec<CompactGroupPlan> = Vec::new();
-            let mut covered_own = 0usize;
-            let mut covered_extra = 0usize;
-            for (&key, t) in &pages.targets {
-                if !t.mapped || pages.mapped_dirty.contains(&key) {
-                    continue;
-                }
-                if t.used.iter().any(|pk| own_in_heap.contains(pk))
-                    || t.used_extra.iter().any(|ek| extra_in_heap.contains(ek))
-                {
-                    migratable = false;
-                    break;
-                }
-                let Some(lv) = t.levels.as_ref() else { continue };
-                let touches = lv.group_tiles.iter().any(|(u, ue)| {
-                    u.iter().any(|pk| own_in_heap.contains(pk)) || ue.iter().any(|ek| extra_in_heap.contains(ek))
-                });
-                if !touches {
-                    continue;
-                }
-                if lv.gpu_written
-                    || lv.owed != 0
-                    || lv.pending_evict_cutoff != 0
-                    || lv.width == 0
-                    || lv.height == 0
-                    || now_ms.saturating_sub(lv.last_activity_ms) < COMPACT_MIN_COLD_MS
-                {
-                    migratable = false;
-                    break;
-                }
-                let meta = pages.target_meta(key, t.va);
-                for (k, grp) in lv.groups.iter().enumerate() {
-                    if !grp.3 {
-                        continue;
-                    }
-                    let (ref u, ref ue) = lv.group_tiles[k];
-                    let own_hits = u.iter().filter(|pk| own_in_heap.contains(pk)).count();
-                    let extra_hits = ue.iter().filter(|ek| extra_in_heap.contains(ek)).count();
-                    if own_hits == 0 && extra_hits == 0 {
-                        continue;
-                    }
-                    let mut old_tiles = Vec::with_capacity(u.len() + ue.len());
-                    for &pk in u {
-                        let Some(pg) = pages.pages.get(&pk) else {
-                            migratable = false;
-                            break;
-                        };
-                        old_tiles.push(pg.tile);
-                    }
-                    if !migratable {
-                        break;
-                    }
-                    for &ek in ue {
-                        let Some(pg) = pages.extra_pages.get(&ek) else {
-                            migratable = false;
-                            break;
-                        };
-                        old_tiles.push(pg.tile);
-                    }
-                    if !migratable || old_tiles.len() != grp.2 as usize {
-                        migratable = false;
-                        break;
-                    }
-                    covered_own += own_hits;
-                    covered_extra += extra_hits;
-                    plans.push(CompactGroupPlan {
-                        key,
-                        adopted: meta.adopted,
-                        group_idx: k,
-                        sub: grp.0,
-                        levels_range: lv.levels_of(k),
-                        old_tiles,
-                        own_keys: u.clone(),
-                        extra_keys: ue.clone(),
-                    });
-                }
-                if !migratable {
-                    break;
-                }
-            }
-            if !migratable
-                || covered_own != own_in_heap.len()
-                || covered_extra != extra_in_heap.len()
-                || plans.is_empty()
-            {
-                continue;
-            }
+            };
             let mut unadopted: HashMap<usize, ID3D12Resource> = HashMap::new();
             let mut adopted: Vec<usize> = Vec::new();
             let mut lease_ok = true;
@@ -3776,9 +4035,31 @@ unsafe fn compact_one_draining_heap(
         }
     };
 
+    // Step 2.5: Strictly outside `PAGES` and BEFORE recording `CopyTextureRegion` or issuing ANY
+    // `UpdateTileMappings`, signal and wait for ALL active/retiring title queues AND `pages.fence`
+    // to drain completely. Fails closed on incomplete drain, signal failure, or device removal.
+    let pages_mark: Option<(ID3D12Fence, u64)> = {
+        let g = lock_pages();
+        g.get(&dev_key)
+            .and_then(Option::as_ref)
+            .map(|p| (p.fence.clone(), p.value))
+    };
+    let drained = match pages_mark {
+        Some(mark) => drain_compaction_queues_and_pages_fence(dev, dev_key, mark, queue_wait),
+        None => false,
+    };
+    if !drained {
+        drop(list);
+        drop(alloc);
+        drop(shadows);
+        drop(unadopted_leased);
+        return None;
+    }
+
     // Step 3: Re-lock `PAGES`, revalidate all invariants atomically, allocate destination tiles in
-    // denser pools, copy via shadow `COMMON` reserved resources, remap live targets, and lock the
-    // evacuated heap behind a GPU `CoolingFence`.
+    // denser pools, record shadow copies bracketed by aliasing barriers, remap live targets, and
+    // publish a verified post-swap `pages.fence` signal (quarantining both old & new tiles if the
+    // post-swap signal fails).
     let (migrated_result, pending_drop) = {
         let mut g = lock_pages();
         let Some(Some(pages)) = g.get_mut(&dev_key) else {
@@ -3794,17 +4075,26 @@ unsafe fn compact_one_draining_heap(
         let still_valid = pages.pool.live.get(src_idx).copied().unwrap_or(false)
             && !pages.pool.heap_draining_locked.get(src_idx).copied().unwrap_or(false)
             && !pages.pool.cooling.iter().any(|e| e.0.0 == src_h)
+            && !pages.pool.has_quarantined_in_heap(src_h)
             && pages
                 .pool
                 .denser_free_tiles_for_class(candidate.evictable, src_idx, pages.pool_pages)
                 >= candidate.live_tiles
             && plans.iter().all(|p| {
+                if !group_is_pure_single_heap(&p.old_tiles, src_h) {
+                    return false;
+                }
                 let Some(t) = pages.targets.get(&p.key) else { return false };
                 if !t.mapped || pages.mapped_dirty.contains(&p.key) {
                     return false;
                 }
                 let Some(lv) = t.levels.as_ref() else { return false };
-                if lv.gpu_written || lv.owed != 0 || lv.pending_evict_cutoff != 0 {
+                if lv.gpu_written
+                    || lv.owed != 0
+                    || lv.pending_evict_cutoff != 0
+                    || lv.residency_gen != p.residency_gen
+                    || lv.last_activity_ms != p.last_activity_ms
+                {
                     return false;
                 }
                 let Some(grp) = lv.groups.get(p.group_idx) else { return false };
@@ -3817,13 +4107,19 @@ unsafe fn compact_one_draining_heap(
                 }
                 let mut idx = 0usize;
                 for &pk in u {
-                    if pages.pages.get(&pk).is_none_or(|pg| pg.users != 1 || pg.tile != p.old_tiles[idx]) {
+                    if pages.gpu_pages.contains(&pk)
+                        || pages.pages.get(&pk).is_none_or(|pg| {
+                            pg.users != 1 || pg.idle_since.is_some() || pg.tile != p.old_tiles[idx]
+                        })
+                    {
                         return false;
                     }
                     idx += 1;
                 }
                 for &ek in ue {
-                    if pages.extra_pages.get(&ek).is_none_or(|pg| pg.users != 1 || pg.tile != p.old_tiles[idx]) {
+                    if pages.extra_pages.get(&ek).is_none_or(|pg| {
+                        pg.users != 1 || pg.idle_since.is_some() || pg.tile != p.old_tiles[idx]
+                    }) {
                         return false;
                     }
                     idx += 1;
@@ -3852,46 +4148,34 @@ unsafe fn compact_one_draining_heap(
             return None;
         };
 
-        // Record `CopyTextureRegion` on shadow resources before mutating live mappings.
-        let mut dst_iter = dst_tiles.iter().copied();
-        let mut group_new_tiles: Vec<Vec<Tile>> = Vec::with_capacity(plans.len());
-        let mut old_tiles_to_cool: Vec<Tile> = Vec::with_capacity(candidate.live_tiles);
-        let mut page_updates: Vec<(PageKey, Tile)> = Vec::with_capacity(candidate.live_tiles);
-        for p in &plans {
-            let mut new_tiles = Vec::with_capacity(p.old_tiles.len());
-            let own_len = p.own_keys.len();
-            for (idx, &tile) in p.old_tiles.iter().enumerate() {
-                if tile.0 == src_h {
-                    let Some(new_tile) = dst_iter.next() else {
-                        pages.pool.return_tiles(&dst_tiles);
-                        drop(g);
-                        drop(list);
-                        drop(alloc);
-                        drop(shadows);
-                        drop(unadopted_leased);
-                        return None;
-                    };
-                    old_tiles_to_cool.push(tile);
-                    let pk = if idx < own_len {
-                        PageKey::Own(p.own_keys[idx])
-                    } else {
-                        let ek = p.extra_keys[idx - own_len];
-                        PageKey::Extra(ek.0, ek.1)
-                    };
-                    page_updates.push((pk, new_tile));
-                    new_tiles.push(new_tile);
-                } else {
-                    new_tiles.push(tile);
-                }
-            }
-            group_new_tiles.push(new_tiles);
-        }
+        let Some((group_new_tiles, old_tiles_to_cool, page_updates)) =
+            build_compaction_tile_swaps(&plans, src_h, &dst_tiles)
+        else {
+            pages.pool.return_tiles(&dst_tiles);
+            drop(g);
+            drop(list);
+            drop(alloc);
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        };
 
-        // Map shadow source/destination reserved resources and record subresource copies.
-        for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
+        // Record shadow `CopyTextureRegion` commands bracketed by global `ALIASING` barriers and
+        // close the command list BEFORE issuing any `UpdateTileMappings` on `pages.queue` so a
+        // `Close()` failure rolls back cleanly with zero GPU submissions.
+        let global_aliasing_barrier = || D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: std::mem::ManuallyDrop::new(None),
+                    pResourceAfter: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        list.ResourceBarrier(&[global_aliasing_barrier()]);
+        for p in &plans {
             let (ref tmp_src, ref tmp_dst) = shadows[&p.key];
-            pages.map(tmp_src, p.sub, &p.old_tiles);
-            pages.map(tmp_dst, p.sub, new_tiles);
             for sub in p.levels_range.clone() {
                 let mut src_loc = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::ManuallyDrop::new(Some(tmp_src.clone())),
@@ -3908,16 +4192,23 @@ unsafe fn compact_one_draining_heap(
                 std::mem::ManuallyDrop::drop(&mut src_loc.pResource);
             }
         }
+        list.ResourceBarrier(&[global_aliasing_barrier()]);
         let closed_cmd: Option<ID3D12CommandList> = list.Close().ok().and_then(|_| list.cast().ok());
         match closed_cmd {
             Some(cmd) => {
+                // Map physically disjoint shadow source (`src_h`) and destination (`!= src_h`)
+                // tiles, execute the aliased copy batch, and remap live resources onto `new_tiles`
+                // strictly ordered on `pages.queue` behind one verified post-swap fence signal.
+                for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
+                    let (ref tmp_src, ref tmp_dst) = shadows[&p.key];
+                    pages.map_no_signal(tmp_src, p.sub, &p.old_tiles);
+                    pages.map_no_signal(tmp_dst, p.sub, new_tiles);
+                }
                 super::super::real::native_queue_execute(&pages.queue, &cmd);
                 drop(cmd);
-                // Switch live resources onto the populated destination tiles (strictly ordered
-                // AFTER `CopyTextureRegion` on `pages.queue`).
                 for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
                     let res = &unadopted_leased[&p.key];
-                    pages.map(res, p.sub, new_tiles);
+                    pages.map_no_signal(res, p.sub, new_tiles);
                 }
                 for (pk, new_tile) in page_updates {
                     match pk {
@@ -3933,38 +4224,56 @@ unsafe fn compact_one_draining_heap(
                         }
                     }
                 }
-                pages.value += 1;
-                bump_submit_work_gen();
-                let signaled = super::super::real::native_queue_signal(&pages.queue, &pages.fence, pages.value).is_ok();
-                let copy_mark = signaled.then(|| (pages.fence.clone(), pages.value));
-                let copy_fence = CoolingFence::from_pages_fence(&pages.fence, pages.value);
-                pages.pool.lock_draining_heap(src_h);
+                let next_val = pages.value + 1;
+                let signaled =
+                    super::super::real::native_queue_signal(&pages.queue, &pages.fence, next_val).is_ok();
                 let shadow_res: Vec<ID3D12Resource> = shadows.into_values().flat_map(|(a, b)| [a, b]).collect();
-                let pd = PendingCompactionDrop {
-                    fence: copy_fence,
-                    resources: shadow_res,
-                    alloc: Some(alloc),
-                    list: Some(list),
-                };
-                let heap_bytes = candidate.capacity as u64 * PAGE as u64;
-                (
-                    Some((old_tiles_to_cool, copy_mark, heap_bytes)),
-                    Some(pd),
-                )
+                if signaled {
+                    // Publish the new `pages.value` and bump `SUBMIT_WORK_GEN` so every subsequent
+                    // title/upload submit (`before_execute` / `before_execute_for_upload`) waits on
+                    // `pages.fence >= pages.value` before reading the remapped `new_tiles`.
+                    pages.value = next_val;
+                    bump_submit_work_gen();
+                    let copy_mark = (pages.fence.clone(), pages.value);
+                    let copy_fence = CoolingFence::from_pages_fence(&pages.fence, pages.value);
+                    pages.pool.lock_draining_heap(src_h);
+                    let pd = PendingCompactionDrop {
+                        fence: copy_fence,
+                        resources: shadow_res,
+                        alloc: Some(alloc),
+                        list: Some(list),
+                    };
+                    let heap_bytes = candidate.capacity as u64 * PAGE as u64;
+                    (Some((old_tiles_to_cool, copy_mark, heap_bytes)), Some(pd))
+                } else {
+                    // Post-swap `Signal` failed: do NOT advance `pages.value` (avoid deadlocking
+                    // future queue waits on an unsignaled fence), quarantine BOTH old & new tiles
+                    // off the free list until teardown, and hold temporary COM objects indefinitely.
+                    abort_compaction_post_swap_signal_failure(
+                        &mut pages.pool,
+                        src_h,
+                        &old_tiles_to_cool,
+                        &dst_tiles,
+                    );
+                    let pd = PendingCompactionDrop {
+                        fence: CoolingFence::Quarantined,
+                        resources: shadow_res,
+                        alloc: Some(alloc),
+                        list: Some(list),
+                    };
+                    (None, Some(pd))
+                }
             }
             None => {
-                // `tmp_src`/`tmp_dst` already received `UpdateTileMappings`; hold them behind
-                // `pages.fence` and roll back `dst_tiles` (zero live resources were mutated).
+                // Zero `UpdateTileMappings` or `ExecuteCommandLists` ran on `pages.queue`: return
+                // `dst_tiles` and drop temporary COM objects outside `PAGES`.
                 pages.pool.return_tiles(&dst_tiles);
-                let fence = CoolingFence::from_pages_fence(&pages.fence, pages.value);
-                let shadow_res: Vec<ID3D12Resource> = shadows.into_values().flat_map(|(a, b)| [a, b]).collect();
-                let pd = PendingCompactionDrop {
-                    fence,
-                    resources: shadow_res,
-                    alloc: Some(alloc),
-                    list: Some(list),
-                };
-                (None, Some(pd))
+                drop(g);
+                drop(list);
+                drop(alloc);
+                drop(shadows);
+                drop(unadopted_leased);
+                return None;
             }
         }
     };
@@ -3978,23 +4287,20 @@ unsafe fn compact_one_draining_heap(
         // Signal every active/retiring title queue strictly outside `PAGES` so evacuated old tiles
         // cannot be reused (nor `src_h` reclaimed) until BOTH `pages.queue`'s copy/remap AND every
         // in-flight title queue that may have read the old tiles have completed on the GPU.
-        let combined_fence = match (copy_mark, signal_device_queues_cooling_fences(dev, dev_key)) {
-            (Some(cm), Some(mut qmarks)) => {
-                qmarks.push(cm);
-                Some(CoolingFence::from_fences(qmarks))
-            }
-            _ => None,
-        };
+        // If queue signaling fails, quarantine old tiles off the free list until teardown — NEVER
+        // fall back to unfenced wall-clock `push_cooling`.
+        let combined_fence = signal_device_queues_cooling_fences(dev, dev_key).map(|mut qmarks| {
+            qmarks.push(copy_mark);
+            CoolingFence::from_fences(qmarks)
+        });
         let mut g = lock_pages();
-        if let Some(Some(pages)) = g.get_mut(&dev_key) {
-            for old_tile in old_tiles_to_cool {
-                match combined_fence.as_ref() {
-                    Some(f) => pages.pool.push_cooling_fenced(old_tile, now, f.clone()),
-                    None => pages.pool.push_cooling(old_tile, now),
-                }
-            }
-        }
-        Some((migrated_len, heap_bytes))
+        let fenced_ok = if let Some(Some(pages)) = g.get_mut(&dev_key) {
+            finalize_compacted_old_tiles(&mut pages.pool, &old_tiles_to_cool, now, combined_fence.as_ref())
+        } else {
+            false
+        };
+        drop(g);
+        Some((migrated_len, if fenced_ok { heap_bytes } else { 0 }))
     } else {
         None
     };

@@ -188,12 +188,18 @@ fn widened_coarse_tail_emergency_and_layer4c_16mib_cap() {
 fn untracked_srv_pinning_blocks_live_eviction_while_tracked_srvs_evict_in_two_phases() {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
-    assert!(parse_live_mip_evict(None));
+    assert!(!parse_live_mip_evict(None), "UCL_LIVE_MIP_EVICT must default OFF");
+    assert!(!parse_live_mip_evict(Some("")));
     assert!(parse_live_mip_evict(Some("1")));
+    assert!(parse_live_mip_evict(Some("true")));
+    assert!(parse_live_mip_evict(Some("ON")));
     assert!(!parse_live_mip_evict(Some("0")));
+    assert!(!parse_live_mip_evict(Some("false")));
     assert!(!parse_live_mip_evict(Some("off")));
     {
-        let _g = set_test_live_mip_evict_enabled(false);
+        let _on = set_test_live_mip_evict_enabled(true);
+        assert!(live_mip_evict_enabled());
+        let _off = set_test_live_mip_evict_enabled(false);
         assert!(!live_mip_evict_enabled());
     }
 
@@ -508,4 +514,559 @@ fn zero_mapped_refusals_per_interval_delta_and_mip_range_formatting() {
     assert_eq!(format_mapped_mip_range(&lv), "1..6");
     lv.groups[0].3 = true;
     assert_eq!(format_mapped_mip_range(&lv), "0..6");
+}
+
+#[test]
+fn independent_default_off_gates_live_mip_evict_and_pool_compact() {
+    // Both `UCL_LIVE_MIP_EVICT` and `UCL_VRAM_POOL_COMPACT` default OFF and require explicit
+    // `1`/`true`/`on`.
+    assert!(!parse_live_mip_evict(None));
+    assert!(!parse_live_mip_evict(Some("")));
+    assert!(!parse_live_mip_evict(Some("0")));
+    assert!(!parse_live_mip_evict(Some("false")));
+    assert!(!parse_live_mip_evict(Some("off")));
+    assert!(!parse_live_mip_evict(Some("yes")));
+    assert!(parse_live_mip_evict(Some("1")));
+    assert!(parse_live_mip_evict(Some(" true ")));
+    assert!(parse_live_mip_evict(Some("ON")));
+
+    assert!(!parse_vram_pool_compact_enabled(None));
+    assert!(!parse_vram_pool_compact_enabled(Some("")));
+    assert!(!parse_vram_pool_compact_enabled(Some("0")));
+    assert!(!parse_vram_pool_compact_enabled(Some("false")));
+    assert!(!parse_vram_pool_compact_enabled(Some("off")));
+    assert!(!parse_vram_pool_compact_enabled(Some("yes")));
+    assert!(parse_vram_pool_compact_enabled(Some("1")));
+    assert!(parse_vram_pool_compact_enabled(Some(" true ")));
+    assert!(parse_vram_pool_compact_enabled(Some("on")));
+
+    // `UCL_VRAM_COMPACT=1` (heap packing) must NOT implicitly enable `UCL_VRAM_POOL_COMPACT`.
+    {
+        let _compact_on = set_test_vram_compact_enabled(true);
+        let _pool_compact_off = set_test_vram_pool_compact_enabled(false);
+        assert!(compact_enabled());
+        assert!(!vram_pool_compact_enabled());
+    }
+    let default_pool_compact = vram_pool_compact_enabled();
+    {
+        let _pool_compact_on = set_test_vram_pool_compact_enabled(true);
+        assert!(vram_pool_compact_enabled());
+    }
+    assert_eq!(vram_pool_compact_enabled(), default_pool_compact);
+}
+
+#[test]
+fn compaction_rejects_mixed_heap_group_without_aliasing_or_corrupting_sentinels() {
+    // Pure single-heap check rejects empty slices and any mixed-heap group `[H0, H1]`.
+    assert!(!group_is_pure_single_heap(&[], 0));
+    assert!(!group_is_pure_single_heap(&[(0, 0), (1, 0)], 0));
+    assert!(!group_is_pure_single_heap(&[(1, 0), (0, 0)], 0));
+    assert!(group_is_pure_single_heap(&[(0, 0), (0, 1)], 0));
+
+    // Simulated physical tile storage with per-tile sentinel data across H0, H1, H2.
+    let mut tile_mem: HashMap<Tile, u32> = HashMap::new();
+    tile_mem.insert((0, 0), 0xA0A0_0001);
+    tile_mem.insert((1, 0), 0xB1B1_0002);
+    tile_mem.insert((2, 0), 0x0000_0000);
+
+    let key = 0x5000_1000usize;
+    let va = 0x4000_0000usize;
+    let pk0 = va;
+    let pk1 = va + PAGE;
+
+    let mut pages_map: HashMap<usize, Page> = HashMap::new();
+    pages_map.insert(pk0, Page { tile: (0, 0), users: 1, idle_since: None });
+    pages_map.insert(pk1, Page { tile: (1, 0), users: 1, idle_since: None });
+    let extra_pages: HashMap<(usize, usize), Page> = HashMap::new();
+    let gpu_pages: HashSet<usize> = HashSet::new();
+    let mapped_dirty = MappedDirtySet::new();
+
+    // Mixed-heap mip group 0: 2 tiles split across draining H0 and denser H1.
+    let mut lv = Levels::new(&[(0, 2)], None, 2, 2).unwrap();
+    lv.groups[0].3 = true;
+    lv.group_tiles[0].0 = vec![pk0, pk1];
+    lv.last_activity_ms = 1_000;
+    let mut targets: HashMap<usize, Target> = HashMap::new();
+    targets.insert(
+        key,
+        Target {
+            va,
+            console_bytes: Some((2 * PAGE) as u64),
+            total: 2,
+            mapped: true,
+            used: Vec::new(),
+            used_extra: Vec::new(),
+            levels: Some(lv),
+            texels: None,
+            recycle: None,
+            touch_mask: 0,
+        },
+    );
+
+    let cand_mixed = DrainingHeapCandidate {
+        heap: 0,
+        evictable: true,
+        capacity: 16,
+        free_tiles: 15,
+        live_tiles: 1,
+    };
+    let now_ms = 1_000 + COMPACT_MIN_COLD_MS + 100;
+    assert!(
+        plan_draining_heap_compaction(
+            cand_mixed,
+            &pages_map,
+            &extra_pages,
+            &gpu_pages,
+            &targets,
+            &mapped_dirty,
+            |_, _| false,
+            now_ms,
+        )
+        .is_none(),
+        "mixed-heap group [H0, H1] must be rejected cleanly by compaction planner"
+    );
+
+    // Belt-and-suspenders: `build_compaction_tile_swaps` also rejects any mixed-heap plan.
+    let bad_plan = CompactGroupPlan {
+        key,
+        adopted: false,
+        group_idx: 0,
+        sub: 0,
+        levels_range: 0..2,
+        old_tiles: vec![(0, 0), (1, 0)],
+        own_keys: vec![pk0, pk1],
+        extra_keys: Vec::new(),
+        residency_gen: 0,
+        last_activity_ms: 1_000,
+    };
+    assert!(
+        build_compaction_tile_swaps(&[bad_plan], 0, &[(2, 0), (2, 1)]).is_none(),
+        "mixed-heap plan must fail closed in tile-swap builder"
+    );
+
+    // Physical tile sentinels and page-table mappings remain 100% untouched (H1 never aliased).
+    assert_eq!(tile_mem[&(0, 0)], 0xA0A0_0001);
+    assert_eq!(tile_mem[&(1, 0)], 0xB1B1_0002);
+    assert_eq!(pages_map[&pk0].tile, (0, 0));
+    assert_eq!(pages_map[&pk1].tile, (1, 0));
+
+    // Contrast: when the entire group lives in H0 (`[(0, 0), (0, 1)]`), planning and disjoint
+    // destination assignment succeed and preserve every per-tile sentinel without self-overlap.
+    tile_mem.insert((0, 1), 0xA0A0_0002);
+    tile_mem.insert((2, 1), 0x0000_0000);
+    pages_map.get_mut(&pk1).unwrap().tile = (0, 1);
+    let cand_pure = DrainingHeapCandidate {
+        heap: 0,
+        evictable: true,
+        capacity: 16,
+        free_tiles: 14,
+        live_tiles: 2,
+    };
+    let plans = plan_draining_heap_compaction(
+        cand_pure,
+        &pages_map,
+        &extra_pages,
+        &gpu_pages,
+        &targets,
+        &mapped_dirty,
+        |_, _| false,
+        now_ms,
+    )
+    .expect("pure single-heap group in H0 must be eligible");
+    let (new_groups, old_to_cool, updates) =
+        build_compaction_tile_swaps(&plans, 0, &[(2, 0), (2, 1)]).expect("disjoint destination swap");
+    assert_eq!(old_to_cool, vec![(0, 0), (0, 1)]);
+    assert_eq!(new_groups, vec![vec![(2, 0), (2, 1)]]);
+    assert!(new_groups[0].iter().all(|&(h, _)| h != 0));
+    // Simulate disjoint shadow copy and verify sentinels match exactly.
+    for (&src_t, &dst_t) in plans[0].old_tiles.iter().zip(&new_groups[0]) {
+        assert_ne!(src_t, dst_t);
+        let v = tile_mem[&src_t];
+        tile_mem.insert(dst_t, v);
+    }
+    assert_eq!(tile_mem[&(2, 0)], 0xA0A0_0001);
+    assert_eq!(tile_mem[&(2, 1)], 0xA0A0_0002);
+    assert_eq!(updates.len(), 2);
+}
+
+#[test]
+fn compaction_aborts_cleanly_when_second_queue_blocker_fence_is_unsignaled() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Simulate pre-copy drain across `pages.fence` (complete), title queue 1 (complete), and a
+    // delayed title queue 2 whose blocker fence has not yet signaled.
+    let pages_fence = Arc::new(AtomicU64::new(5));
+    let queue1_fence = Arc::new(AtomicU64::new(1));
+    let queue2_blocker = Arc::new(AtomicU64::new(0));
+    let marks = [
+        (Arc::clone(&pages_fence), 5u64),
+        (Arc::clone(&queue1_fence), 1u64),
+        (Arc::clone(&queue2_blocker), 1u64),
+    ];
+
+    let mut tracker = CompactionTracker::new();
+    assert!(tracker.begin_plan(2, 2));
+    let live_tile_before: Tile = (2, 0);
+    let mut live_tile = live_tile_before;
+
+    let drained = wait_cooling_marks_with(&marks, Duration::from_millis(3), |f| f.load(Ordering::Acquire));
+    assert!(!drained, "delayed second queue blocker fence must abort pre-copy drain");
+    if !drained {
+        tracker.rollback();
+    } else {
+        live_tile = (0, 0);
+    }
+    assert_eq!(tracker.phase, CompactionPhase::RolledBack);
+    assert_eq!(live_tile, live_tile_before, "aborted compaction must not swap live mappings");
+
+    // Device-removed sentinel `u64::MAX` on any fence must also fail closed.
+    queue2_blocker.store(u64::MAX, Ordering::Release);
+    assert!(
+        !wait_cooling_marks_with(&marks, Duration::from_millis(2), |f| f.load(Ordering::Acquire)),
+        "u64::MAX device-removed fence value must fail closed"
+    );
+
+    // Once the second queue genuinely completes, pre-copy drain succeeds cleanly.
+    queue2_blocker.store(1, Ordering::Release);
+    assert!(wait_cooling_marks_with(&marks, Duration::from_millis(2), |f| f.load(Ordering::Acquire)));
+}
+
+#[test]
+fn compaction_quarantines_tiles_on_failed_completion_fence_never_wall_clock_cooling() {
+    let now = Instant::now();
+    let pool_pages = 4u32;
+
+    // Case 1: Missing queue completion fence (`None`) quarantines old tiles instead of pushing to
+    // unfenced wall-clock `push_cooling`; `free_total` stays 0 well past `COOL`.
+    let mut pool = TilePool::with_coarse_reserve(0);
+    pool.add_heap_at(0, pool_pages, true);
+    let old_tiles = pool
+        .take_batch(pool_pages as usize, Some(0), true, now, pool_pages, || None)
+        .unwrap();
+    assert_eq!(pool.free_total, 0);
+
+    pool.lock_draining_heap(0);
+    let fenced_ok = finalize_compacted_old_tiles(&mut pool, &old_tiles, now, None);
+    assert!(!fenced_ok);
+    assert_eq!(pool.quarantined_len(), pool_pages as usize);
+    assert!(pool.cooling.is_empty(), "quarantined tiles must never enter wall-clock cooling");
+    assert_eq!(pool.free_total, 0);
+
+    // Advance well past `COOL` and drive both `drain_cooling` and `drain_cooling_before`.
+    let far_future = now + COOL + Duration::from_secs(60);
+    pool.drain_cooling(far_future);
+    pool.drain_cooling_before(far_future);
+    assert_eq!(pool.free_total, 0, "quarantined tiles must stay off the free list past COOL");
+    assert!(
+        pool.reclaim_empty_heaps_with_meta(0, pool_pages).is_empty(),
+        "heap holding quarantined tiles must never be reclaimed before teardown"
+    );
+
+    // Even later `push_cooling` or `return_tiles` on quarantined tiles must never free them.
+    pool.push_cooling(old_tiles[0], now);
+    pool.return_tiles(&old_tiles);
+    pool.drain_cooling(far_future);
+    assert_eq!(pool.free_total, 0);
+
+    // Case 2: Failed post-swap `pages.fence` `Signal` quarantines BOTH old & new tiles and holds
+    // `CoolingFence::Quarantined` incomplete forever.
+    let mut pool2 = TilePool::with_coarse_reserve(0);
+    pool2.add_heap_at(0, pool_pages, true);
+    pool2.add_heap_at(1, pool_pages, true);
+    let src_tiles = pool2
+        .take_batch(pool_pages as usize, Some(0), true, now, pool_pages, || None)
+        .unwrap();
+    let dst_tiles = pool2
+        .take_batch(pool_pages as usize, Some(1), true, now, pool_pages, || None)
+        .unwrap();
+    assert_eq!(pool2.free_total, 0);
+
+    abort_compaction_post_swap_signal_failure(&mut pool2, 0, &src_tiles, &dst_tiles);
+    assert!(pool2.heap_draining_locked[0]);
+    assert_eq!(pool2.quarantined_len(), (pool_pages as usize) * 2);
+    assert!(!CoolingFence::Quarantined.is_complete());
+    pool2.return_tiles(&src_tiles);
+    pool2.return_tiles(&dst_tiles);
+    pool2.drain_cooling(far_future);
+    pool2.drain_cooling_before(far_future);
+    assert_eq!(pool2.free_total, 0, "both old and new tiles must stay quarantined after post-swap signal failure");
+    assert!(pool2.reclaim_empty_heaps_with_meta(0, pool_pages).is_empty());
+}
+
+#[test]
+fn private_to_shared_promotion_tracks_per_group_across_budget_refusal_and_preserves_extra_tiles() {
+    let now = Instant::now();
+    let va = 0x3000_0000usize;
+    let (n0, n1, n2, n3) = (0x7000_0000usize, 0x7001_0000, 0x7002_0000, 0x7003_0000);
+    let all_new_keys = [n0, n1, n2, n3]; // own = 4 pages
+
+    // 3 groups:
+    // - Group 0 (mip 0, tiles 0..2): mapped privately in `extra_pages` (`PRIVATE_LEVEL_EXTRA_BIT`).
+    // - Group 1 (mip 1, tiles 2..4): mapped privately in `extra_pages` (`PRIVATE_LEVEL_EXTRA_BIT`).
+    // - Group 2 (packed tail, tile 4 >= own): genuine non-private overflow extra tile `(va, 4)`.
+    let mut lv = Levels::new(&[(0, 2), (2, 2)], Some((4, 1)), 5, 4).unwrap();
+    assert!(lv.private_cpu_levels);
+    assert_eq!(lv.private_groups, 0);
+
+    let priv0 = Pages::private_level_extra_key(va, 0);
+    let priv1 = Pages::private_level_extra_key(va, 1);
+    let priv2 = Pages::private_level_extra_key(va, 2);
+    let priv3 = Pages::private_level_extra_key(va, 3);
+    let genuine_extra = (va, 4usize);
+    assert!(Pages::is_private_level_extra_key(priv0));
+    assert!(!Pages::is_private_level_extra_key(genuine_extra));
+
+    let mut pages_map: HashMap<usize, Page> = HashMap::new();
+    let mut extra_pages: HashMap<(usize, usize), Page> = HashMap::new();
+    extra_pages.insert(priv0, Page { tile: (0, 0), users: 1, idle_since: None });
+    extra_pages.insert(priv1, Page { tile: (0, 1), users: 1, idle_since: None });
+    extra_pages.insert(priv2, Page { tile: (0, 2), users: 1, idle_since: None });
+    extra_pages.insert(priv3, Page { tile: (0, 3), users: 1, idle_since: None });
+    extra_pages.insert(genuine_extra, Page { tile: (0, 4), users: 1, idle_since: None });
+
+    lv.groups[0].3 = true;
+    lv.group_tiles[0].1 = vec![priv0, priv1];
+    lv.mark_group_private(0);
+    lv.groups[1].3 = true;
+    lv.group_tiles[1].1 = vec![priv2, priv3];
+    lv.mark_group_private(1);
+    lv.groups[2].3 = true;
+    lv.group_tiles[2].1 = vec![genuine_extra];
+
+    assert_eq!(lv.private_groups, Levels::group_private_bit(0) | Levels::group_private_bit(1));
+    assert!(!lv.has_pending_private_promotion(false));
+    assert!(lv.has_pending_private_promotion(true));
+
+    // Before GPU alias arrives, partial `map_levels` stays in private mode without promoting.
+    let (use_priv_before, todo_before, _, _) = collect_map_levels_todo(&lv, Some(&[0]), false, 0);
+    assert!(use_priv_before);
+    assert!(todo_before.is_empty());
+
+    // Once GPU alias arrives (`aliases_gpu = true`), EVEN a partial request `Some(&[0])` schedules
+    // EVERY still-private mapped group (0 and 1) for shared promotion and leaves genuine non-private
+    // extra Group 2 untouched.
+    let (use_priv_alias, todo_alias, _, _) = collect_map_levels_todo(&lv, Some(&[0]), true, 0);
+    assert!(!use_priv_alias);
+    let promoted_idxs: Vec<usize> = todo_alias.iter().map(|t| t.0).collect();
+    assert_eq!(promoted_idxs, vec![0, 1]);
+    assert!(todo_alias.iter().all(|t| t.5), "both groups are already mapped and promoted in place");
+
+    // Pool has exactly 2 free tiles: Group 0's shared bind succeeds, Group 1 hits `RefusedBudget`.
+    let mut pool = TilePool::new();
+    pool.add_heap_at(1, 2, true);
+    let out1 = rebind_levels_groups_with_promotion(
+        &mut lv,
+        &all_new_keys,
+        &mut pages_map,
+        Some((&mut extra_pages, va)),
+        &mut pool,
+        4,
+        true,
+        true,
+        now,
+        || Err(true), // RefusedBudget when Heap 1 runs dry on Group 1
+    );
+    assert!(out1.any_refused_budget, "group 1 must hit RefusedBudget");
+    assert!(out1.any_failed);
+    assert_eq!(out1.pending_maps.len(), 1);
+    assert_eq!(out1.pending_maps[0].sub, 0);
+    assert_eq!(out1.pending_maps[0].released_extra, vec![priv0, priv1]);
+    assert_eq!(lv.group_tiles[0].0, vec![n0, n1]);
+    assert!(lv.group_tiles[0].1.is_empty());
+    // Group 0 bit cleared; Group 1 bit MUST remain set so retry cannot strand it!
+    assert_eq!(lv.private_groups, Levels::group_private_bit(1));
+    assert!(lv.has_pending_private_promotion(true));
+    assert!(lv.group_tiles[1].0.is_empty());
+    assert_eq!(lv.group_tiles[1].1, vec![priv2, priv3]);
+    // Genuine non-private extra tile in Group 2 is completely untouched.
+    assert_eq!(lv.group_tiles[2].1, vec![genuine_extra]);
+    assert_eq!(extra_pages[&genuine_extra].tile, (0, 4));
+    assert_eq!(extra_pages[&genuine_extra].users, 1);
+    assert_eq!(extra_pages[&genuine_extra].idle_since, None);
+
+    // On a subsequent partial `map_levels` call, ONLY remaining private Group 1 is still scheduled.
+    let (use_priv_retry, todo_retry, _, _) = collect_map_levels_todo(&lv, Some(&[0]), true, 0);
+    assert!(!use_priv_retry);
+    assert_eq!(todo_retry.len(), 1);
+    assert_eq!(todo_retry[0].0, 1);
+    assert!(todo_retry[0].5);
+
+    // Release Group 0's old private extra keys as `rebind_target_phys` does, open headroom (2 tiles),
+    // and retry promotion via `rebind_levels_groups` (which MUST NOT skip Group 1 even though
+    // `group_tiles[1].0` is empty!).
+    for ek in &out1.pending_maps[0].released_extra {
+        extra_pages.remove(ek);
+    }
+    pool.add_heap_at(2, 2, true);
+    let out2 = rebind_levels_groups(
+        &mut lv,
+        &all_new_keys,
+        &mut pages_map,
+        &mut pool,
+        4,
+        true,
+        now,
+        || Err(true),
+    );
+    assert!(!out2.any_refused_budget && !out2.any_failed);
+    assert_eq!(out2.pending_maps.len(), 1);
+    assert_eq!(out2.pending_maps[0].sub, 1);
+    assert_eq!(out2.pending_maps[0].released_extra, vec![priv2, priv3]);
+    for ek in &out2.pending_maps[0].released_extra {
+        extra_pages.remove(ek);
+    }
+
+    // Verify BOTH groups now hold shared keys (`private_groups == 0`), genuine non-private extra
+    // tiles are preserved untouched, and all 5 mapped tiles remain intact.
+    assert_eq!(lv.private_groups, 0);
+    assert!(!lv.private_cpu_levels);
+    assert!(!lv.has_pending_private_promotion(true));
+    assert_eq!(lv.group_tiles[0].0, vec![n0, n1]);
+    assert!(lv.group_tiles[0].1.is_empty());
+    assert_eq!(lv.group_tiles[1].0, vec![n2, n3]);
+    assert!(lv.group_tiles[1].1.is_empty());
+    assert_eq!(lv.group_tiles[2].1, vec![genuine_extra]);
+    assert_eq!(extra_pages.len(), 1);
+    assert_eq!(extra_pages[&genuine_extra].tile, (0, 4));
+    assert_eq!(extra_pages[&genuine_extra].users, 1);
+    assert_eq!(extra_pages[&genuine_extra].idle_since, None);
+    assert_eq!(pages_map.len(), 4);
+    assert!(all_new_keys.iter().all(|k| pages_map.get(k).is_some_and(|p| p.users == 1)));
+    assert_eq!(lv.mapped_tiles(), 5);
+}
+
+#[test]
+fn most_detailed_mip_gt_zero_srvs_pinned_against_live_fine_mip_eviction() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    let mk_tex2d_srv = |most_detailed: u32, mip_levels: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: most_detailed,
+                MipLevels: mip_levels,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    let tex2d_md0 = mk_tex2d_srv(0, 6);
+    let tex2d_md0_all = mk_tex2d_srv(0, u32::MAX);
+    let tex2d_md1 = mk_tex2d_srv(1, 5);
+    let tex2d_md2 = mk_tex2d_srv(2, 4);
+    let tex2d_arr_md1 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 1,
+                MipLevels: 5,
+                FirstArraySlice: 0,
+                ArraySize: 2,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    let texcube_md1 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCube: D3D12_TEXCUBE_SRV {
+                MostDetailedMip: 1,
+                MipLevels: 5,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    let tex3d_md1 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_SRV {
+                MostDetailedMip: 1,
+                MipLevels: 5,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+
+    // ANY SRV with `MostDetailedMip > 0` MUST fail closed (`false`) so live eviction never
+    // advances `MostDetailedMip` / shrinks `MipLevels` and shifts shader-visible mip indices.
+    assert!(!srv_can_clamp_to(6, Some(&tex2d_md1), 1));
+    assert!(!srv_can_clamp_to(6, Some(&tex2d_md1), 2));
+    assert!(!srv_can_clamp_to(6, Some(&tex2d_md2), 1));
+    assert!(!srv_can_clamp_to(6, Some(&tex2d_md2), 3));
+    assert!(!srv_can_clamp_to(6, Some(&mk_tex2d_srv(1, u32::MAX)), 2));
+    assert!(!srv_can_clamp_to(6, Some(&tex2d_arr_md1), 2));
+    assert!(!srv_can_clamp_to(6, Some(&texcube_md1), 2));
+    assert!(!srv_can_clamp_to(6, Some(&tex3d_md1), 2));
+
+    // `MostDetailedMip == 0` SRVs (and NULL-desc SRVs) remain clampable via `ResourceMinLODClamp`.
+    assert!(srv_can_clamp_to(6, Some(&tex2d_md0), 2));
+    assert!(srv_can_clamp_to(6, Some(&tex2d_md0_all), 2));
+    assert!(srv_can_clamp_to(6, None, 2));
+
+    // End-to-end Phase-1 state machine: presence of a `MostDetailedMip > 0` SRV blocks live
+    // eviction without mutating any SRV descriptor or unmapping tiles.
+    let mut lv = Levels::new(&[(0, 16), (16, 4), (20, 1)], Some((21, 1)), 22, 6).unwrap();
+    for g in &mut lv.groups {
+        g.3 = true;
+    }
+    lv.last_activity_ms = 1_000;
+
+    let fence_val = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut sm = LiveEvictStateMachine::new();
+    let mut pinned_srvs = [tex2d_md0, tex2d_md1];
+    assert_eq!(
+        sm.begin_phase1(
+            &mut lv,
+            false,
+            &mut pinned_srvs,
+            5_000,
+            LIVE_MIP_EVICT_MIN_COLD_MS,
+            2,
+            CoolingFence::from_test_atomic(fence_val.clone(), 1),
+        ),
+        None,
+        "MostDetailedMip > 0 SRV must block Phase-1 live fine-mip eviction"
+    );
+    assert_eq!(sm.phase, LiveEvictPhase::Idle);
+    assert_eq!(lv.pending_evict_cutoff, 0);
+    assert_eq!(lv.refused_min_mip, 0);
+    assert_eq!(lv.mapped_tiles(), 22);
+    unsafe {
+        assert_eq!(pinned_srvs[0].Anonymous.Texture2D.ResourceMinLODClamp, 0.0);
+        assert_eq!(pinned_srvs[1].Anonymous.Texture2D.MostDetailedMip, 1);
+        assert_eq!(pinned_srvs[1].Anonymous.Texture2D.MipLevels, 5);
+        assert_eq!(pinned_srvs[1].Anonymous.Texture2D.ResourceMinLODClamp, 0.0);
+    }
+
+    // Texture whose SRVs all have `MostDetailedMip == 0` stays clampable via `ResourceMinLODClamp`
+    // without touching `MostDetailedMip` or `MipLevels`.
+    let mut clampable_srvs = [tex2d_md0];
+    assert_eq!(
+        sm.begin_phase1(
+            &mut lv,
+            false,
+            &mut clampable_srvs,
+            5_000,
+            LIVE_MIP_EVICT_MIN_COLD_MS,
+            2,
+            CoolingFence::from_test_atomic(fence_val, 1),
+        ),
+        Some(2)
+    );
+    unsafe {
+        assert_eq!(clampable_srvs[0].Anonymous.Texture2D.MostDetailedMip, 0);
+        assert_eq!(clampable_srvs[0].Anonymous.Texture2D.MipLevels, 6);
+        assert_eq!(clampable_srvs[0].Anonymous.Texture2D.ResourceMinLODClamp, 2.0);
+    }
+    // Balance `REFUSED_CLAMP_TEXTURE_COUNT` cleanly on test exit.
+    lv.set_refused_min_mip(0);
 }

@@ -264,8 +264,9 @@ pub(super) static AGAIN: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(s
 
 /// Per-item rebind & retry-debt state carried from upload planning (`upload_rounds.rs`) through
 /// [`submit_on_planned`] so any `vram::rebind_target_phys` triggered inside
-/// `vram::before_execute_for_upload` replans the affected item before `submit_prepared`, and any
-/// failed submit restores consumed `Levels::owed` retry debt.
+/// `vram::before_execute_for_upload` replans the affected item before `submit_prepared`, newly
+/// GPU-written items have stale CPU copies suppressed while preserving original batch indices,
+/// and any failed submit restores consumed `Levels::owed` retry debt only for non-GPU-written items.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::hle::d3d12x) struct PlannedUploadItem {
     /// Registration key in `title_textures::TEXTURES` (placeholder raw pointer for deferred textures).
@@ -277,20 +278,171 @@ pub(in crate::hle::d3d12x) struct PlannedUploadItem {
     /// `Levels::owed` / newly mapped mip levels consumed during planning (plus any consumed during
     /// post-rebind replanning) so a failed submit restores retry debt cleanly without losing them.
     pub(in crate::hle::d3d12x) consumed_owed_levels: Vec<u32>,
+    /// Set once live validation observes that this entry became GPU-written (or non-CPU-backed)
+    /// before final submit: suppresses all stale CPU copies and retry-debt restoration while
+    /// preserving its original batch index for sibling receipts, failures, and SRV unclamps.
+    pub(in crate::hle::d3d12x) suppressed_gpu_written: bool,
 }
 
-fn is_entry_gpu_written(title_key: usize) -> bool {
-    let t = TEXTURES.lock().unwrap();
+impl PlannedUploadItem {
+    /// Maximum post-rebind replan rounds before failing closed on sustained VRAM remap churn so
+    /// stale copies are never submitted and non-GPU-written items retain retry debt.
+    pub(in crate::hle::d3d12x) const MAX_REBIND_REPLAN_ROUNDS: usize = 4;
+
+    /// Suppress any pending stale CPU copy on an item that became GPU-written before final submit,
+    /// clearing both changed byte ranges and mapped mip mask (so 2D/array/3D uploads emit zero
+    /// copies) and dropping consumed `Levels::owed` retry debt while preserving its batch index.
+    /// Returns `true` if this call cleared remaining copy state or newly marked the item suppressed.
+    pub(in crate::hle::d3d12x) fn suppress_gpu_written_item(
+        changed: &mut Option<Vec<(usize, usize)>>,
+        mapped_levels: &mut Option<u64>,
+        meta: &mut PlannedUploadItem,
+    ) -> bool {
+        let modified = !meta.suppressed_gpu_written
+            || changed.as_ref().is_none_or(|v| !v.is_empty())
+            || *mapped_levels != Some(0)
+            || !meta.consumed_owed_levels.is_empty();
+        meta.suppressed_gpu_written = true;
+        meta.consumed_owed_levels.clear();
+        *changed = Some(Vec::new());
+        *mapped_levels = Some(0);
+        modified
+    }
+
+    /// Pure/injectable entry point over [`converge_and_submit_upload_batch_core`] so unit tests
+    /// can inject multi-round remaps and live GPU-written transitions and assert directly on the
+    /// final recorded copy destinations with original batch indices preserved.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::hle::d3d12x) fn plan_and_converge_upload_batch_with<T>(
+        item_plans: &mut [(Option<Vec<(usize, usize)>>, Option<u64>)],
+        planned: &mut [PlannedUploadItem],
+        batch_rebind_gen: u64,
+        before_execute_hook: impl FnMut(usize),
+        rebind_gen_fn: impl FnMut() -> u64,
+        mut delta_fn: impl FnMut(usize, u64) -> super::super::vram::ReboundUploadDelta,
+        gpu_written_fn: impl FnMut(usize) -> bool,
+        mut merge_levels_fn: impl FnMut(usize, Option<Vec<(usize, usize)>>, &[u32]) -> Option<Vec<(usize, usize)>>,
+        mut record_copies_fn: impl FnMut(&[(usize, Option<Vec<(usize, usize)>>, Option<u64>)]) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        converge_and_submit_upload_batch_core(
+            item_plans,
+            planned,
+            batch_rebind_gen,
+            before_execute_hook,
+            rebind_gen_fn,
+            gpu_written_fn,
+            |plans, planned, gpu_written| {
+                for ((changed, mapped_levels), meta) in plans.iter_mut().zip(planned.iter_mut()) {
+                    if meta.suppressed_gpu_written || gpu_written(meta.title_key) {
+                        let _ = PlannedUploadItem::suppress_gpu_written_item(changed, mapped_levels, meta);
+                    }
+                }
+            },
+            |plans, planned, gpu_written| {
+                for (orig_idx, ((changed, mapped_levels), meta)) in
+                    plans.iter_mut().zip(planned.iter_mut()).enumerate()
+                {
+                    let is_gpu = meta.suppressed_gpu_written || gpu_written(meta.title_key);
+                    let delta = if is_gpu {
+                        super::super::vram::ReboundUploadDelta::Unchanged
+                    } else {
+                        delta_fn(meta.real_key, meta.planned_rebind_gen)
+                    };
+                    let _ = apply_rebound_delta_to_plan(
+                        changed,
+                        mapped_levels,
+                        meta,
+                        is_gpu,
+                        delta,
+                        |cur, owed| merge_levels_fn(orig_idx, cur, owed),
+                    );
+                }
+            },
+            |plans, planned, expected_gen, rebind_gen, gpu_written| {
+                let active: Vec<(usize, Option<Vec<(usize, usize)>>, Option<u64>)> = plans
+                    .iter()
+                    .zip(planned.iter())
+                    .enumerate()
+                    .filter_map(|(orig_idx, ((changed, mapped_levels), meta))| {
+                        (!meta.suppressed_gpu_written).then(|| (orig_idx, changed.clone(), *mapped_levels))
+                    })
+                    .collect();
+                if active.is_empty() {
+                    return SubmitStep::Submitted(None);
+                }
+                if rebind_gen() != expected_gen {
+                    return SubmitStep::RebindAdvanced;
+                }
+                if planned
+                    .iter()
+                    .any(|meta| !meta.suppressed_gpu_written && gpu_written(meta.title_key))
+                {
+                    return SubmitStep::NewlyGpuWritten;
+                }
+                match record_copies_fn(&active) {
+                    Ok(res) => SubmitStep::Submitted(Some(res)),
+                    Err(err) => SubmitStep::Fatal(err),
+                }
+            },
+            || None,
+        )
+    }
+}
+
+fn is_entry_gpu_written_in_table(t: &Table, title_key: usize) -> bool {
     t.by_res
         .get(&title_key)
         .or_else(|| t.shadowed.get(&title_key))
         .is_some_and(|e| !e.cpu_backed || e.gpu_written)
 }
 
+pub(super) fn is_entry_gpu_written(title_key: usize) -> bool {
+    let t = TEXTURES.lock().unwrap();
+    is_entry_gpu_written_in_table(&t, title_key)
+}
+
+fn any_active_entry_gpu_written(planned: &[PlannedUploadItem]) -> bool {
+    let t = TEXTURES.lock().unwrap();
+    planned
+        .iter()
+        .any(|meta| !meta.suppressed_gpu_written && is_entry_gpu_written_in_table(&t, meta.title_key))
+}
+
+fn suppress_gpu_written_entries(
+    items: &mut [texture_upload::Item],
+    planned: &mut [PlannedUploadItem],
+) {
+    let t = TEXTURES.lock().unwrap();
+    for (it, meta) in items.iter_mut().zip(planned.iter_mut()) {
+        if meta.suppressed_gpu_written || is_entry_gpu_written_in_table(&t, meta.title_key) {
+            let _ = PlannedUploadItem::suppress_gpu_written_item(
+                &mut it.changed,
+                &mut it.mapped_levels,
+                meta,
+            );
+        }
+    }
+}
+
+fn clone_upload_item(it: &texture_upload::Item) -> texture_upload::Item {
+    texture_upload::Item {
+        res: it.res.clone(),
+        src: it.src,
+        tex: Arc::clone(&it.tex),
+        states: it.states.clone(),
+        changed: it.changed.clone(),
+        known: it.known.clone(),
+        pages: it.pages.clone(),
+        mapped_levels: it.mapped_levels,
+    }
+}
+
 /// Pure per-item reconciliation core called by [`replan_items_after_rebind`]: applies a
 /// post-planning [`super::super::vram::ReboundUploadDelta`] to one item's
 /// `(changed, mapped_levels, meta)` without requiring a live `ID3D12Resource`.
-/// Strictly skips items with `is_gpu_written == true` so newer GPU writes are never overwritten.
+/// When `is_gpu_written || meta.suppressed_gpu_written`, actively suppresses any original stale
+/// CPU copy ranges and clears consumed `Levels::owed` retry debt instead of only skipping deltas.
 pub(in crate::hle::d3d12x) fn apply_rebound_delta_to_plan(
     changed: &mut Option<Vec<(usize, usize)>>,
     mapped_levels: &mut Option<u64>,
@@ -299,8 +451,8 @@ pub(in crate::hle::d3d12x) fn apply_rebound_delta_to_plan(
     delta: super::super::vram::ReboundUploadDelta,
     merge_levels: impl FnOnce(Option<Vec<(usize, usize)>>, &[u32]) -> Option<Vec<(usize, usize)>>,
 ) -> bool {
-    if is_gpu_written {
-        return false;
+    if is_gpu_written || meta.suppressed_gpu_written {
+        return PlannedUploadItem::suppress_gpu_written_item(changed, mapped_levels, meta);
     }
     match delta {
         super::super::vram::ReboundUploadDelta::Unchanged => false,
@@ -328,16 +480,15 @@ pub(in crate::hle::d3d12x) fn apply_rebound_delta_to_plan(
 }
 
 /// Reconcile planned upload items after `vram::before_execute_for_upload` when global
-/// `vram::current_rebind_gen()` advanced between planning and submit (Codex #2304).
+/// `vram::current_rebind_gen()` advanced between planning and submit (Codex #2304 / #2322).
 fn replan_items_after_rebind(
     items: &mut [texture_upload::Item],
     planned: &mut [PlannedUploadItem],
     is_gpu_written: impl Fn(usize) -> bool,
     mut take_delta: impl FnMut(usize, u64) -> super::super::vram::ReboundUploadDelta,
-) -> bool {
-    let mut any_replanned = false;
+) {
     for (it, meta) in items.iter_mut().zip(planned.iter_mut()) {
-        let gpu_written = is_gpu_written(meta.title_key);
+        let gpu_written = meta.suppressed_gpu_written || is_gpu_written(meta.title_key);
         let delta = if gpu_written {
             super::super::vram::ReboundUploadDelta::Unchanged
         } else {
@@ -351,37 +502,138 @@ fn replan_items_after_rebind(
             gpu_written,
             delta,
             |cur, owed| with_fresh_levels(cur, owed, tex),
-        ) {
-            if it.changed.is_none() {
-                if let Some(ref k) = it.known {
-                    texture_upload::all_sent(k, it.src, it.tex.size() as usize);
-                }
+        ) && !meta.suppressed_gpu_written
+            && it.changed.is_none()
+        {
+            if let Some(ref k) = it.known {
+                texture_upload::all_sent(k, it.src, it.tex.size() as usize);
             }
-            any_replanned = true;
         }
     }
-    any_replanned
 }
 
-unsafe fn submit_prepared_on_queue(
+enum SubmitStep<T> {
+    Submitted(T),
+    RebindAdvanced,
+    NewlyGpuWritten,
+    Fatal(String),
+}
+
+/// Core bounded convergence, GPU-written suppression, and queue-handoff revalidation loop shared
+/// by production [`submit_on_planned`] and [`PlannedUploadItem::plan_and_converge_upload_batch_with`].
+#[allow(clippy::too_many_arguments)]
+fn converge_and_submit_upload_batch_core<I, R, RG, GW>(
+    items: &mut [I],
+    planned: &mut [PlannedUploadItem],
+    batch_rebind_gen: u64,
+    mut before_execute: impl FnMut(usize),
+    mut rebind_gen: RG,
+    mut gpu_written: GW,
+    mut revalidate_gpu_written: impl FnMut(&mut [I], &mut [PlannedUploadItem], &mut GW),
+    mut replan_non_suppressed: impl FnMut(&mut [I], &mut [PlannedUploadItem], &mut GW),
+    mut prepare_and_submit: impl FnMut(&[I], &[PlannedUploadItem], u64, &mut RG, &mut GW) -> SubmitStep<R>,
+    empty_result: impl Fn() -> R,
+) -> Result<R, String>
+where
+    RG: FnMut() -> u64,
+{
+    debug_assert_eq!(items.len(), planned.len());
+    if items.is_empty() {
+        return Ok(empty_result());
+    }
+    let mut cur_gen = batch_rebind_gen;
+    let mut attempt = 0usize;
+    let mut replan_rounds = 0usize;
+    let mut suppress_rebuilds = 0usize;
+    let max_suppress_rebuilds = planned.len();
+    loop {
+        before_execute(attempt);
+        attempt += 1;
+        revalidate_gpu_written(items, planned, &mut gpu_written);
+        if !planned.is_empty() && planned.iter().all(|m| m.suppressed_gpu_written) {
+            return Ok(empty_result());
+        }
+        let gen_after = rebind_gen();
+        if !planned.is_empty() && gen_after != cur_gen {
+            if replan_rounds >= PlannedUploadItem::MAX_REBIND_REPLAN_ROUNDS {
+                return Err(format!(
+                    "texture upload: vram rebind generation did not converge after {} replan rounds",
+                    PlannedUploadItem::MAX_REBIND_REPLAN_ROUNDS
+                ));
+            }
+            replan_non_suppressed(items, planned, &mut gpu_written);
+            cur_gen = gen_after;
+            replan_rounds += 1;
+            continue;
+        }
+        match prepare_and_submit(&*items, &*planned, cur_gen, &mut rebind_gen, &mut gpu_written) {
+            SubmitStep::Submitted(res) => return Ok(res),
+            SubmitStep::Fatal(err) => return Err(err),
+            SubmitStep::RebindAdvanced => {
+                if replan_rounds >= PlannedUploadItem::MAX_REBIND_REPLAN_ROUNDS {
+                    return Err(format!(
+                        "texture upload: vram rebind generation did not converge after {} replan rounds",
+                        PlannedUploadItem::MAX_REBIND_REPLAN_ROUNDS
+                    ));
+                }
+                continue;
+            }
+            SubmitStep::NewlyGpuWritten => {
+                revalidate_gpu_written(items, planned, &mut gpu_written);
+                if !planned.is_empty() && planned.iter().all(|m| m.suppressed_gpu_written) {
+                    return Ok(empty_result());
+                }
+                suppress_rebuilds += 1;
+                if suppress_rebuilds > max_suppress_rebuilds {
+                    return Err("texture upload: gpu-written suppression did not converge".into());
+                }
+                continue;
+            }
+        }
+    }
+}
+
+unsafe fn submit_prepared_on_queue_validated(
     dev: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     prepared: texture_upload::Prepared<'_>,
-) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
+    validate_under_slot: Option<(u64, &[PlannedUploadItem])>,
+) -> SubmitStep<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>)> {
     let key = queue.as_raw() as usize;
     let state = queue_upload_state(key);
     let mut slot = state.lock().unwrap();
+    if let Some((expected_gen, planned)) = validate_under_slot {
+        if super::super::vram::current_rebind_gen() != expected_gen {
+            return SubmitStep::RebindAdvanced;
+        }
+        if any_active_entry_gpu_written(planned) {
+            return SubmitStep::NewlyGpuWritten;
+        }
+    }
     if slot.is_none() {
         // (before anything runs that it would have to follow)
-        let fence = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+        let fence = match dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
+            Ok(f) => f,
+            Err(e) => return SubmitStep::Fatal(e.to_string()),
+        };
         *slot = Some(QueueUploads { fence, value: 0, in_flight: std::collections::VecDeque::new(), bytes: 0 });
     }
-    let Some(q) = slot.as_mut() else { return Err("no fence for the queue".into()) };
+    let Some(q) = slot.as_mut() else {
+        return SubmitStep::Fatal("no fence for the queue".into());
+    };
     // (a piece that panicked on the way into the upload buffer: the batch fails before anything
     // is executed and is tried again, `RETRY`, rather than going up with what the buffer held)
-    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::submit_prepared(queue, prepared)));
-    let (failed, f, bytes) = submitted.map_err(|_| "texture upload: filling the upload buffer panicked".to_string())??;
-    let Some(f) = f else { return Ok((failed, 0, None)) };
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        texture_upload::submit_prepared(queue, prepared)
+    }));
+    let (failed, f, bytes) = match submitted {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return SubmitStep::Fatal(e),
+        Err(_) => return SubmitStep::Fatal("texture upload: filling the upload buffer panicked".to_string()),
+    };
+    let Some(f) = f else {
+        return SubmitStep::Submitted((failed, 0, None));
+    };
     // (through the PC queue slot: a title's queue may have the console's layout)
     if let Err(e) = super::super::real::native_queue_signal(queue, &q.fence, q.value + 1) {
         drop(slot);
@@ -390,7 +642,7 @@ unsafe fn submit_prepared_on_queue(
             Ok(()) => drop(f),
             Err(_) => std::mem::forget(f),
         }
-        return Err(e.to_string());
+        return SubmitStep::Fatal(e.to_string());
     }
     q.value += 1;
     q.bytes += f.bytes;
@@ -404,12 +656,15 @@ unsafe fn submit_prepared_on_queue(
     retired.extend(reclaim(q, hard_cap, 10_000));
     drop(slot);
     retired.into_iter().for_each(texture_upload::give_back);
-    Ok((failed, bytes, Some(sent)))
+    SubmitStep::Submitted((failed, bytes, Some(sent)))
 }
 
-/// Upload `items` on `queue`, a DIRECT one: the ones that could not be, the bytes of the others and
-/// where they went (None: there were none). Replans any `!gpu_written` item whose VRAM tiles were
-/// rebound inside `before_execute_for_upload` between planning and `submit_prepared` (Codex #2304).
+/// Upload `items` on `queue`, a DIRECT one: the ones that could not be (with original batch
+/// indices preserved), the bytes of the others and where they went (None: there were none).
+/// Revalidates live GPU-written status and `vram::current_rebind_gen()` across bounded
+/// `before_execute_for_upload` rounds and through queue handoff before `submit_prepared`,
+/// suppressing stale CPU copies for GPU-written items and failing closed on sustained rebind churn
+/// (Codex #2304 / #2322).
 pub(super) unsafe fn submit_on_planned(
     dev: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -417,37 +672,104 @@ pub(super) unsafe fn submit_on_planned(
     planned: &mut [PlannedUploadItem],
     batch_rebind_gen: u64,
 ) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
-    // Driver footprint queries and rectangle planning do not touch the live bytes.
-    // Do those before the mapping wait and queue lock. Keep fill/record/execute ordered.
-    let prepared = {
-        let items_ref: &[texture_upload::Item] = &*items;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items_ref)))
-            .map_err(|_| "texture upload: planning the upload buffer panicked".to_string())?
-    };
-    // The textures' tile mappings made since the queue last waited for them (a texture made on
-    // another thread after `refresh_once`'s wait, or its levels mapped just now by
-    // `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine page fault
-    // on NVIDIA (`DmaPageFaultWrite`). Uses the `SUBMIT_WORK_GEN` fast path to skip re-locking
-    // `PAGES` when no new mappings or physical remaps happened since this queue last synced.
-    super::super::vram::before_execute_for_upload(queue);
-    if !planned.is_empty() && super::super::vram::current_rebind_gen() != batch_rebind_gen {
-        drop(prepared);
-        let replanned = replan_items_after_rebind(
-            items,
-            planned,
-            is_entry_gpu_written,
-            super::super::vram::take_rebound_upload_since,
-        );
-        if replanned {
+    converge_and_submit_upload_batch_core(
+        items,
+        planned,
+        batch_rebind_gen,
+        |_attempt| {
+            // The textures' tile mappings made since the queue last waited for them (a texture
+            // made on another thread after `refresh_once`'s wait, or its levels mapped just now
+            // by `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine
+            // page fault on NVIDIA (`DmaPageFaultWrite`). Uses the `SUBMIT_WORK_GEN` fast path to
+            // skip re-locking `PAGES` when no new mappings or physical remaps happened since this
+            // queue last synced.
             super::super::vram::before_execute_for_upload(queue);
-        }
-        let items_ref: &[texture_upload::Item] = &*items;
-        let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items_ref)))
-            .map_err(|_| "texture upload: replanning the upload buffer panicked".to_string())?;
-        submit_prepared_on_queue(dev, queue, prepared)
-    } else {
-        submit_prepared_on_queue(dev, queue, prepared)
-    }
+        },
+        super::super::vram::current_rebind_gen,
+        (),
+        |items, planned, _| suppress_gpu_written_entries(items, planned),
+        |items, planned, _| {
+            replan_items_after_rebind(
+                items,
+                planned,
+                is_entry_gpu_written,
+                super::super::vram::take_rebound_upload_since,
+            );
+        },
+        |items, planned, expected_gen, rebind_gen, _| {
+            let any_suppressed = planned.iter().any(|m| m.suppressed_gpu_written);
+            if !any_suppressed {
+                // Driver footprint queries and rectangle planning do not touch live bytes; keep
+                // them outside the queue lock and revalidate `rebind_gen` + live GPU-written
+                // status through queue handoff right before `submit_prepared`.
+                let prepared = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    texture_upload::prepare(dev, items)
+                })) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return SubmitStep::Fatal(
+                            "texture upload: planning the upload buffer panicked".to_string(),
+                        );
+                    }
+                };
+                if rebind_gen() != expected_gen {
+                    return SubmitStep::RebindAdvanced;
+                }
+                if any_active_entry_gpu_written(planned) {
+                    return SubmitStep::NewlyGpuWritten;
+                }
+                submit_prepared_on_queue_validated(
+                    dev,
+                    queue,
+                    prepared,
+                    Some((expected_gen, planned)),
+                )
+            } else {
+                let mut active_indices = Vec::with_capacity(items.len());
+                let mut active_items = Vec::with_capacity(items.len());
+                for (orig_idx, (it, meta)) in items.iter().zip(planned.iter()).enumerate() {
+                    if !meta.suppressed_gpu_written {
+                        active_indices.push(orig_idx);
+                        active_items.push(clone_upload_item(it));
+                    }
+                }
+                if active_items.is_empty() {
+                    return SubmitStep::Submitted((Vec::new(), 0, None));
+                }
+                let prepared = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    texture_upload::prepare(dev, &active_items)
+                })) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return SubmitStep::Fatal(
+                            "texture upload: planning the upload buffer panicked".to_string(),
+                        );
+                    }
+                };
+                if rebind_gen() != expected_gen {
+                    return SubmitStep::RebindAdvanced;
+                }
+                if any_active_entry_gpu_written(planned) {
+                    return SubmitStep::NewlyGpuWritten;
+                }
+                match submit_prepared_on_queue_validated(
+                    dev,
+                    queue,
+                    prepared,
+                    Some((expected_gen, planned)),
+                ) {
+                    SubmitStep::Submitted((mut failed, bytes, sent)) => {
+                        for (idx, _) in &mut failed {
+                            *idx = active_indices[*idx];
+                        }
+                        SubmitStep::Submitted((failed, bytes, sent))
+                    }
+                    other => other,
+                }
+            }
+        },
+        || (Vec::new(), 0, None),
+    )
 }
 
 /// Test-only direct wrapper for unit tests that submit static `Item` slices without batch tracking.
@@ -456,5 +778,9 @@ pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, i
     let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items)))
         .map_err(|_| "texture upload: planning the upload buffer panicked".to_string())?;
     super::super::vram::before_execute_for_upload(queue);
-    submit_prepared_on_queue(dev, queue, prepared)
+    match submit_prepared_on_queue_validated(dev, queue, prepared, None) {
+        SubmitStep::Submitted(res) => Ok(res),
+        SubmitStep::Fatal(e) => Err(e),
+        SubmitStep::RebindAdvanced | SubmitStep::NewlyGpuWritten => unreachable!(),
+    }
 }

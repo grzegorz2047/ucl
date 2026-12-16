@@ -336,6 +336,9 @@ pub(super) unsafe fn upload_all_with_scanned(
             let Some(mut g) = todo.pop_front() else { break };
             seen -= 1;
             let title_key = g.d.res.as_raw() as usize;
+            if is_entry_gpu_written(title_key) {
+                continue;
+            }
             // (what it is may have changed since: it is looked at now then)
             let levels = match g.levels.take() {
                 Some(f) => f,
@@ -478,6 +481,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 real_key,
                 planned_rebind_gen: item_rebind_gen,
                 consumed_owed_levels,
+                suppressed_gpu_written: false,
             });
             items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
             known.push(d.known);
@@ -517,6 +521,9 @@ pub(super) unsafe fn upload_all_with_scanned(
                     let at = std::time::Instant::now() + RETRY_AFTER;
                     let mut retry_items = Vec::with_capacity(failed.len());
                     for (k, e) in &failed {
+                        if planned[*k].suppressed_gpu_written {
+                            continue;
+                        }
                         warn(e);
                         texture_upload::forget(&known[*k]);
                         super::super::vram::restore_owed_levels(
@@ -525,15 +532,23 @@ pub(super) unsafe fn upload_all_with_scanned(
                         );
                         retry_items.push((at, title_keys[*k], generations[*k]));
                     }
-                    RETRY.lock().unwrap().extend(retry_items);
+                    if !retry_items.is_empty() {
+                        RETRY.lock().unwrap().extend(retry_items);
+                    }
                 }
                 for (idx, key) in whole_deferred_keys {
-                    if !failed.iter().any(|f| f.0 == idx) && items[idx].mapped_levels != Some(0) {
+                    if !planned[idx].suppressed_gpu_written
+                        && !failed.iter().any(|f| f.0 == idx)
+                        && items[idx].mapped_levels != Some(0)
+                    {
                         super::super::vram::deferred_uploaded_whole(key);
                     }
                 }
                 for (idx, key) in refused_unclamp_keys {
-                    if !failed.iter().any(|f| f.0 == idx) && items[idx].mapped_levels != Some(0) {
+                    if !planned[idx].suppressed_gpu_written
+                        && !failed.iter().any(|f| f.0 == idx)
+                        && items[idx].mapped_levels != Some(0)
+                    {
                         super::super::vram::enqueue_pending_deferred_rewrite(key);
                     }
                 }
@@ -546,7 +561,11 @@ pub(super) unsafe fn upload_all_with_scanned(
                             w
                         }
                     };
-                    for (k, it) in items.iter().enumerate().filter(|(k, _)| !failed.iter().any(|f| f.0 == *k)) {
+                    for (k, it) in items
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, _)| !planned[*k].suppressed_gpu_written && !failed.iter().any(|f| f.0 == *k))
+                    {
                         // (UCL's own queue waits for none of the title's)
                         if texture_upload::sent(&known[k], it.changed.as_deref(), &to, if to.queue == waited { 0 } else { waited }) {
                             AGAIN.lock().unwrap().insert(title_keys[k]);
@@ -557,26 +576,35 @@ pub(super) unsafe fn upload_all_with_scanned(
                     if !fallback_meta.is_empty() {
                         let mut t = TEXTURES.lock().unwrap();
                         for (idx, res_raw, generation, sent_bytes, nonzero) in fallback_meta {
-                            if !failed.iter().any(|f| f.0 == idx) {
+                            if !planned[idx].suppressed_gpu_written && !failed.iter().any(|f| f.0 == idx) {
                                 t.record_fallback_upload(res_raw, generation, sent_bytes, nonzero);
                             }
                         }
                     }
                 }
-                UPLOADS.fetch_add((items.len() - failed.len()) as u64, Ordering::Relaxed);
-                super::super::submit_cost::textures_uploaded(items.len() - failed.len(), bytes as usize, t_submit.elapsed());
+                let suppressed = planned.iter().filter(|m| m.suppressed_gpu_written).count();
+                let uploaded = items.len().saturating_sub(failed.len() + suppressed);
+                UPLOADS.fetch_add(uploaded as u64, Ordering::Relaxed);
+                super::super::submit_cost::textures_uploaded(uploaded, bytes as usize, t_submit.elapsed());
                 #[cfg(test)]
                 SENT_BYTES.with(|n| n.set(n.get() + bytes));
             }
             Err(e) => {
                 warn(&e);
-                known.iter().for_each(texture_upload::forget);
-                for meta in &planned {
-                    super::super::vram::restore_owed_levels(meta.real_key, &meta.consumed_owed_levels);
-                }
-                // (no memory for a buffer, most likely: again in a moment)
                 let at = std::time::Instant::now() + RETRY_AFTER;
-                RETRY.lock().unwrap().extend(title_keys.iter().zip(&generations).map(|(&key, &generation)| (at, key, generation)));
+                let mut retry_items = Vec::new();
+                for (k, meta) in planned.iter().enumerate() {
+                    if meta.suppressed_gpu_written {
+                        continue;
+                    }
+                    texture_upload::forget(&known[k]);
+                    super::super::vram::restore_owed_levels(meta.real_key, &meta.consumed_owed_levels);
+                    retry_items.push((at, title_keys[k], generations[k]));
+                }
+                // (no memory for a buffer or rebind churn: again in a moment)
+                if !retry_items.is_empty() {
+                    RETRY.lock().unwrap().extend(retry_items);
+                }
             }
         }
     }

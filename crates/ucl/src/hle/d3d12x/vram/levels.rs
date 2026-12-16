@@ -311,8 +311,8 @@ pub(super) fn live_evict_clock_ms() -> u64 {
 
 pub(super) fn parse_live_mip_evict(val: Option<&str>) -> bool {
     match val.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-        _ => true,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        _ => false,
     }
 }
 
@@ -336,8 +336,8 @@ pub(super) fn set_test_live_mip_evict_enabled(enabled: bool) -> TestLiveMipEvict
     TestLiveMipEvictGuard(TEST_LIVE_MIP_EVICT_ENABLED.with(|c| c.replace(Some(enabled))))
 }
 
-/// Kill switch for Layer 4B 2-phase live fine-mip eviction under local VRAM pressure
-/// (`UCL_LIVE_MIP_EVICT`, default ON; `=0` disables).
+/// Opt-in gate for Layer 4B 2-phase live fine-mip eviction under local VRAM pressure
+/// (`UCL_LIVE_MIP_EVICT`, default OFF; `=1`/`true`/`on` enables).
 pub(super) fn live_mip_evict_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_LIVE_MIP_EVICT_ENABLED.with(|c| c.get()) {
@@ -346,8 +346,8 @@ pub(super) fn live_mip_evict_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_live_mip_evict(std::env::var("UCL_LIVE_MIP_EVICT").ok().as_deref());
-        if !on {
-            crate::xlog_info!("D3D12.X: UCL_LIVE_MIP_EVICT=0 - 2-phase live fine-mip eviction disabled");
+        if on {
+            crate::xlog_info!("D3D12.X: UCL_LIVE_MIP_EVICT=1 - 2-phase live fine-mip eviction enabled");
         }
         on
     })
@@ -1074,8 +1074,14 @@ pub(super) struct Levels {
     /// True while this lazy-level sampled texture's tiles are isolated in private `extra_pages`
     /// keys (`raw_va | PRIVATE_LEVEL_EXTRA_BIT`) so neither global physical-home sharing nor
     /// `rebind_target_phys` can swap its PC tiles (whose mip-0-first tiling disagrees with
-    /// Console GFX10 mip-tail-first byte order). Cleared if the texture aliases GPU-owned pages.
+    /// Console GFX10 mip-tail-first byte order). Cleared only after a group successfully binds or
+    /// promotes onto shared `Pages::pages` keys; individual unpromoted groups remain tracked in
+    /// `private_groups`.
     pub(super) private_cpu_levels: bool,
+    /// Per-group bitmask (`1 << k` for group `k < 32`) of mapped mip groups currently backed by
+    /// private `PRIVATE_LEVEL_EXTRA_BIT` keys in `extra_pages`. Set when group `k` binds privately
+    /// and cleared ONLY after group `k` is unmapped or its shared bind + swap succeeds.
+    pub(super) private_groups: u32,
     /// Global `REBIND_GEN` value from the most recent `rebind_target_phys` / `rebind_levels_groups`
     /// tile swap on this target (0 if never rebound).
     pub(super) rebind_gen: u64,
@@ -1118,6 +1124,7 @@ impl Levels {
             last_activity_ms: 0,
             residency_gen: 0,
             private_cpu_levels: true,
+            private_groups: 0,
             rebind_gen: 0,
         })
     }
@@ -1151,8 +1158,66 @@ impl Levels {
             last_activity_ms: 0,
             residency_gen: 0,
             private_cpu_levels: true,
+            private_groups: 0,
             rebind_gen: 0,
         })
+    }
+
+    #[inline]
+    pub(super) const fn group_private_bit(k: usize) -> u32 {
+        if k < 32 { 1u32 << k } else { 0 }
+    }
+
+    /// Record that mapped group `k` holds private (`PRIVATE_LEVEL_EXTRA_BIT`) `extra_pages` tiles.
+    #[inline]
+    pub(super) fn mark_group_private(&mut self, k: usize) {
+        self.private_groups |= Self::group_private_bit(k);
+    }
+
+    /// Clear private status for group `k` (called ONLY after group `k` is unmapped or its shared
+    /// bind + tile swap succeeds).
+    #[inline]
+    pub(super) fn clear_group_private(&mut self, k: usize) {
+        self.private_groups &= !Self::group_private_bit(k);
+    }
+
+    /// Whether group `k`'s `extra_pages` list contains any tagged `PRIVATE_LEVEL_EXTRA_BIT` key
+    /// (as opposed to genuine non-private overflow `extra_pages` tiles).
+    #[inline]
+    pub(super) fn group_has_private_extra_keys(&self, k: usize) -> bool {
+        k < self.group_tiles.len()
+            && self.group_tiles[k].1.iter().any(|&ek| Pages::is_private_level_extra_key(ek))
+    }
+
+    /// Whether mapped group `k` is currently backed by private `PRIVATE_LEVEL_EXTRA_BIT` tiles.
+    #[inline]
+    pub(super) fn group_is_private(&self, k: usize) -> bool {
+        k < self.groups.len()
+            && self.groups[k].3
+            && ((self.private_groups & Self::group_private_bit(k)) != 0
+                || self.group_has_private_extra_keys(k))
+    }
+
+    /// Whether any mapped group still carries private `PRIVATE_LEVEL_EXTRA_BIT` tiles.
+    #[inline]
+    pub(super) fn has_any_private_group(&self) -> bool {
+        self.private_groups != 0
+            || (0..self.groups.len()).any(|k| self.groups[k].3 && self.group_has_private_extra_keys(k))
+    }
+
+    /// Whether mapped group `k` must be promoted onto shared `Pages::pages` keys when
+    /// `promote_private` is active. Requires tagged `PRIVATE_LEVEL_EXTRA_BIT` keys so genuine
+    /// non-private `extra_pages` overflow tiles are never touched or removed.
+    #[inline]
+    pub(super) fn group_needs_private_promotion_when(&self, k: usize, promote_private: bool) -> bool {
+        promote_private && self.group_is_private(k) && self.group_has_private_extra_keys(k)
+    }
+
+    /// Whether this texture still has mapped private groups waiting to promote onto shared keys.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn has_pending_private_promotion(&self, aliases_gpu: bool) -> bool {
+        (aliases_gpu || !self.private_cpu_levels) && self.has_any_private_group()
     }
 
     /// Finest mip level whose group currently has physical pages mapped (`None` if 0 groups mapped).
@@ -1724,10 +1789,12 @@ pub(super) fn format_mapped_mip_range(lv: &Levels) -> String {
     }
 }
 
-/// Whether `desc` can be safely clamped via `clamp_srv_desc_min_lod` so shaders sample only mips
-/// `>= target_min_mip` while keeping at least one valid visible mip (`target_min_mip < view_end`).
-/// Fails closed (`false`) for single-mip mip-0 SRVs (`end <= target_min_mip`), MSAA/buffer/BVH
-/// views, and unknown dimensions.
+/// Whether `desc` can be safely clamped via `clamp_srv_desc_min_lod` for Layer 4B live fine-mip
+/// eviction so shaders sample only mips `>= target_min_mip` while keeping at least one valid
+/// visible mip (`target_min_mip < view_end`) and preserving shader-visible mip indices.
+/// Fails closed (`false`) for ANY SRV with `MostDetailedMip > 0` (live eviction must never advance
+/// `MostDetailedMip` or shrink `MipLevels`), single-mip mip-0 SRVs (`end <= target_min_mip`),
+/// MSAA/buffer/BVH views, and unknown dimensions.
 pub(super) fn srv_can_clamp_to(
     res_mips: u32,
     desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
@@ -1752,10 +1819,13 @@ pub(super) fn srv_can_clamp_to(
             _ => return false,
         }
     };
+    if most_detailed > 0 {
+        return false;
+    }
     let end = if mip_levels == 0 || mip_levels == u32::MAX {
         res_mips
     } else {
-        most_detailed.saturating_add(mip_levels).min(res_mips)
+        mip_levels.min(res_mips)
     };
     target_min_mip < end
 }
@@ -1892,6 +1962,7 @@ impl LiveEvictStateMachine {
         for k in 0..coarsest_idx {
             if lv.groups[k].3 && lv.levels_of(k).end <= target_cutoff {
                 lv.groups[k].3 = false;
+                lv.clear_group_private(k);
                 freed = freed.saturating_add(lv.groups[k].2 as u64);
             }
         }
@@ -2115,7 +2186,8 @@ pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim_status(
         let Some(lv) = t.levels.as_mut() else { return (None, false) };
         lv.last_activity_ms = live_evict_clock_ms();
         // Fail closed against Layer 4B live fine-mip eviction if an explicit non-null texture SRV
-        // views only mip 0 (`end <= 1`, cannot clamp past mip 0) or an unclampable view dimension.
+        // views only mip 0 (`end <= 1`), starts at `MostDetailedMip > 0` (clamping would shift
+        // shader-visible mip indices), or uses an unclampable view dimension.
         if let Some(v) = desc {
             if !srv_can_clamp_to(lv.mips, Some(v), 1) {
                 lv.untracked_srv = true;
@@ -2374,6 +2446,7 @@ pub(super) unsafe fn poll_live_fine_mip_eviction_filtered(dev_filter: Option<usi
                 }
                 let (sub, _, n, _) = lv.groups[k];
                 lv.groups[k].3 = false;
+                lv.clear_group_private(k);
                 lv.owed &= !(1u64.checked_shl(k as u32).unwrap_or(0));
                 ranges.push((sub, n));
                 freed_tiles = freed_tiles.saturating_add(n as u64);
@@ -2845,8 +2918,9 @@ pub(super) unsafe fn begin_live_fine_mip_eviction(
 ///   `effective_pressure_clamp` ONLY for textures without any live unclamped SRV.
 /// - Phase 1 trigger (Layer 4B): under local pressure, clamps tracked SRVs on cold live textures
 ///   and queues their fine mips for Phase 2 unmap behind a GPU `CoolingFence`.
-/// - Draining-pool compaction (`UCL_VRAM_COMPACT=1`): evacuates remaining live tiles out of
-///   `>= 75%` free pools into denser pools so emptied heaps seal back to the OS.
+/// - Draining-pool compaction (`UCL_VRAM_POOL_COMPACT=1`, default OFF): evacuates remaining live
+///   tiles out of `>= 75%` free pools into denser pools after draining all active queues &
+///   `pages.fence` so emptied heaps seal back to the OS.
 ///
 /// Returns `(trimmed_plus_evicted_textures, trimmed_plus_evicted_tiles)`.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2863,8 +2937,8 @@ pub(super) unsafe fn trim_levels_under_pressure_with_wait(
     let (trimmed_textures, trimmed_tiles) = run_pass1_pass2_mip_trim(dev, dev_key, queue_wait);
     if mip_pressure_active() {
         let _ = begin_live_fine_mip_eviction(dev, dev_key, queue_wait);
-        if super::compact_enabled() {
-            let _ = compact_draining_pools(dev, dev_key);
+        if vram_pool_compact_enabled() {
+            let _ = compact_draining_pools(dev, dev_key, queue_wait);
         }
     }
     (
@@ -2972,6 +3046,7 @@ unsafe fn run_pass1_pass2_mip_trim(
                         }
                         let (sub, _, n, _) = lv.groups[k];
                         lv.groups[k].3 = false;
+                        lv.clear_group_private(k);
                         lv.owed &= !(1u64.checked_shl(k as u32).unwrap_or(0));
                         ranges.push((sub, n));
                         freed_tiles = freed_tiles.saturating_add(n as u64);
@@ -3103,6 +3178,79 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels(res: &ID3D12Resource, levels: Op
     outcome.fresh
 }
 
+/// Pure planner for `map_levels_checked`: determines whether fresh binds should use private
+/// `PRIVATE_LEVEL_EXTRA_BIT` keys (`use_private_keys`) and builds the ordered list of groups to
+/// bind/promote without mutating `lv.private_cpu_levels` or `lv.private_groups` up front.
+/// Whenever `aliases_gpu` is true (or `lv` already entered shared mode with remaining
+/// `private_groups`), EVERY still-private mapped group is included for shared-key promotion even on
+/// partial `levels = Some(...)` calls, while genuine non-private `extra_pages` tiles are untouched.
+pub(super) fn collect_map_levels_todo(
+    lv: &Levels,
+    levels: Option<&[u32]>,
+    aliases_gpu: bool,
+    skip_below: u32,
+) -> (bool, Vec<(usize, u32, u32, u32, std::ops::Range<u32>, bool)>, u32, u64) {
+    let promote_private = aliases_gpu || !lv.private_cpu_levels;
+    let use_private_keys = lv.private_cpu_levels && !aliases_gpu;
+    let mut wanted: Vec<usize> = match levels {
+        Some(l) => l.iter().map(|&x| lv.group_of(x)).collect(),
+        None => (0..lv.groups.len()).collect(),
+    };
+    if promote_private && lv.has_any_private_group() {
+        for k in 0..lv.groups.len() {
+            if lv.group_needs_private_promotion_when(k, promote_private) {
+                wanted.push(k);
+            }
+        }
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut skipped_end = 0u32;
+    let mut skipped_groups = 0u64;
+    let mut todo = Vec::with_capacity(wanted.len());
+    for k in wanted {
+        if lv.groups[k].3 {
+            if lv.group_needs_private_promotion_when(k, promote_private) {
+                todo.push((k, lv.groups[k].0, lv.groups[k].1, lv.groups[k].2, lv.levels_of(k), true));
+            }
+            continue;
+        }
+        let range = lv.levels_of(k);
+        if skip_below > 0 && range.end <= skip_below {
+            skipped_end = skipped_end.max(range.end);
+            skipped_groups += 1;
+            continue;
+        }
+        todo.push((k, lv.groups[k].0, lv.groups[k].1, lv.groups[k].2, range, false));
+    }
+    (use_private_keys, todo, skipped_end, skipped_groups)
+}
+
+/// Commit a successfully bound shared replacement for a previously private mapped group `k`:
+/// replaces `l.group_tiles[k]` with `(used, used_extra)`, clears bit `k` in `l.private_groups`
+/// ONLY now that the shared bind succeeded, transitions `l.private_cpu_levels = false`, and returns
+/// `(old_used, release_extra)` containing ONLY replaced owned keys and tagged
+/// `PRIVATE_LEVEL_EXTRA_BIT` extra keys (preserving any genuine non-private `extra_pages` tiles).
+pub(super) fn commit_promoted_level_group(
+    l: &mut Levels,
+    k: usize,
+    used: Vec<usize>,
+    used_extra: Vec<(usize, usize)>,
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let (old_used, old_extra) = std::mem::replace(&mut l.group_tiles[k], (used, used_extra));
+    let mut release_extra = Vec::with_capacity(old_extra.len());
+    for ek in old_extra {
+        if Pages::is_private_level_extra_key(ek) || l.group_tiles[k].1.contains(&ek) {
+            release_extra.push(ek);
+        } else {
+            l.group_tiles[k].1.push(ek);
+        }
+    }
+    l.clear_group_private(k);
+    l.private_cpu_levels = false;
+    (old_used, release_extra)
+}
+
 /// Like [`map_levels`], also reporting whether any requested, non-trimmed level group was refused
 /// by `UCL_LOCAL_BUDGET` / total residency ceilings so callers can retry on the next reclaim-open
 /// edge instead of leaving those levels permanently unmapped.
@@ -3169,18 +3317,9 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 // Isolate CPU-owned (`!aliases_gpu`) lazy-level sampled textures in private
                 // `extra_pages` tile keys so PC mip-0-first tiles never alias foreign resources or
                 // get swapped by `rebind_target_phys`. If the texture now aliases GPU-owned pages
-                // (e.g. reverse-order RT/DS/UAV alias), promote it onto shared `self.pages`.
-                let promote_from_private = aliases_gpu && lv.private_cpu_levels;
-                if promote_from_private {
-                    lv.private_cpu_levels = false;
-                }
-                let use_private_keys = lv.private_cpu_levels && !aliases_gpu;
-                let mut wanted: Vec<usize> = match levels {
-                    Some(l) => l.iter().map(|&x| lv.group_of(x)).collect(),
-                    None => (0..lv.groups.len()).collect(),
-                };
-                wanted.sort_unstable();
-                wanted.dedup();
+                // (e.g. reverse-order RT/DS/UAV alias), promote still-private groups onto shared
+                // `self.pages` one group at a time, clearing each group's `private_groups` bit
+                // ONLY after its shared bind succeeds.
                 let hard_active = levels.is_some() && mip_pressure_active();
                 let dim_pclamp = if hard_active {
                     live_pressure_clamp_for_dims(u64::from(lv.width), lv.height)
@@ -3197,27 +3336,8 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 } else {
                     0
                 };
-                let mut skipped_end = 0u32;
-                let mut skipped_groups = 0u64;
-                let mut todo = Vec::with_capacity(wanted.len());
-                for k in wanted {
-                    if lv.groups[k].3 {
-                        if promote_from_private
-                            && lv.group_tiles[k].0.is_empty()
-                            && !lv.group_tiles[k].1.is_empty()
-                        {
-                            todo.push((k, lv.groups[k].0, lv.groups[k].1, lv.groups[k].2, lv.levels_of(k), true));
-                        }
-                        continue;
-                    }
-                    let range = lv.levels_of(k);
-                    if skip_below > 0 && range.end <= skip_below {
-                        skipped_end = skipped_end.max(range.end);
-                        skipped_groups += 1;
-                        continue;
-                    }
-                    todo.push((k, lv.groups[k].0, lv.groups[k].1, lv.groups[k].2, range, false));
-                }
+                let (use_private_keys, todo, skipped_end, skipped_groups) =
+                    collect_map_levels_todo(lv, levels, aliases_gpu, skip_below);
                 if skipped_end > lv.trimmed_min_mip {
                     if lv.trimmed_min_mip == 0 {
                         TRIMMED_TEXTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3311,7 +3431,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                     };
                     if was_mapped {
                         if let Some(l) = t.levels.as_mut() {
-                            replaced_tiles = Some(std::mem::replace(&mut l.group_tiles[k], (used, used_extra)));
+                            replaced_tiles = Some(commit_promoted_level_group(l, k, used, used_extra));
                             if gpu_write && k < 64 {
                                 l.owed |= 1 << k;
                             }
@@ -3334,6 +3454,12 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                             }
                             l.group_tiles[k].0.extend(used);
                             l.group_tiles[k].1.extend(used_extra);
+                            if use_private_keys {
+                                l.mark_group_private(k);
+                            } else {
+                                l.clear_group_private(k);
+                                l.private_cpu_levels = false;
+                            }
                             l.last_activity_ms = live_evict_clock_ms();
                             l.residency_gen = l.residency_gen.wrapping_add(1);
                             if levels.start < l.pending_evict_cutoff {
@@ -3477,6 +3603,7 @@ pub(in crate::hle::d3d12x) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[
             }
             let (sub, _, n, _) = lv.groups[k];
             lv.groups[k].3 = false;
+            lv.clear_group_private(k);
             lv.owed &= !(1u64.checked_shl(k as u32).unwrap_or(0));
             ranges.push((sub, n));
             // (the pages the group owns)
