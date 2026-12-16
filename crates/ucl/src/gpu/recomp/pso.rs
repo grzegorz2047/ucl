@@ -48,6 +48,8 @@ pub(crate) struct ComputePolicyKey {
     pub x64_global_waitcnt_order: bool,
     pub x64_pure_lane_w32: bool,
     pub x64_uniform_barrier_sync: bool,
+    pub x64_partner_present_verified: bool,
+    pub two_pass_mesh_preclear_nan: bool,
     pub direct_compact: Option<bool>,
     pub direct_compact_nest: Option<String>,
     pub direct_piece_limit: usize,
@@ -214,6 +216,8 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         x64_global_waitcnt_order: crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted(),
         x64_pure_lane_w32: crate::gpu::recomp::emit::x64_pure_lane_w32_wanted(),
         x64_uniform_barrier_sync: crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted(),
+        x64_partner_present_verified: crate::gpu::recomp::emit::x64_partner_present_verified_wanted(),
+        two_pass_mesh_preclear_nan: crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
         direct_compact_nest: crate::gpu::dxil::kernel::compact_nest_tag(),
@@ -1152,6 +1156,36 @@ mod translated {
         }
     }
 
+    pub(super) fn salt_x64_partner_present_verified(
+        ident: u64,
+        stage: Stage,
+        direct_backend: bool,
+        x64_partner_present_verified: bool,
+    ) -> u64 {
+        if ident != 0
+            && matches!(stage, Stage::Compute | Stage::Mesh)
+            && direct_backend
+            && !x64_partner_present_verified
+        {
+            identity_for(&ident.to_string(), "ucl-x64-partner-present-off-1")
+        } else {
+            ident
+        }
+    }
+
+    pub(super) fn salt_two_pass_mesh_preclear_nan(
+        ident: u64,
+        stage: Stage,
+        direct_backend: bool,
+        two_pass_mesh_preclear_nan: bool,
+    ) -> u64 {
+        if ident != 0 && stage == Stage::Mesh && direct_backend && !two_pass_mesh_preclear_nan {
+            identity_for(&ident.to_string(), "ucl-two-pass-mesh-preclear-nan-off-1")
+        } else {
+            ident
+        }
+    }
+
     /// Per-shader cache identity: keeps the base `ident` (preserving warm translated DXIL and
     /// driver PSO caches) unless a selective opt-in translator switch affects this shader.
     pub(super) fn effective_identity(ident: u64, blob: &[u8], stage: Stage) -> u64 {
@@ -1188,6 +1222,8 @@ mod translated {
         let lds_mask = crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
         let global_waitcnt = crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted();
         let uniform_barrier_sync = crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted();
+        let partner_present_verified = crate::gpu::recomp::emit::x64_partner_present_verified_wanted();
+        let two_pass_mesh_preclear_nan = crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted();
         let has_s_barrier = ident != 0
             && stage == Stage::Compute
             && direct
@@ -1216,7 +1252,9 @@ mod translated {
         );
         let out = salt_x64_global_waitcnt_order(out, stage, direct, global_waitcnt);
         let out = salt_wave_uniform_handles(out, stage, direct, uniform, wave_uniform);
-        salt_x64_uniform_barrier_sync(out, stage, direct, uniform_barrier_sync, has_s_barrier)
+        let out = salt_x64_uniform_barrier_sync(out, stage, direct, uniform_barrier_sync, has_s_barrier);
+        let out = salt_x64_partner_present_verified(out, stage, direct, partner_present_verified);
+        salt_two_pass_mesh_preclear_nan(out, stage, direct, two_pass_mesh_preclear_nan)
     }
 
     pub(super) fn cached_rerouted_for(

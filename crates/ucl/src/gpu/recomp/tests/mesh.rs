@@ -1854,25 +1854,132 @@ float4 main(V v) : SV_Target0 { return float4(v.t0.x + v.t0.y, v.t0.z + v.t0.w, 
             px_ref_d.iter().any(|&p| p[0] >= 113.0 && p[0] <= 115.0 && p[1] >= 96.0 && p[1] <= 98.0),
             "Case D reference must observe Wave 3 cross-wave UAV stores (113..115)"
         );
-        let dm_d = translate_direct_mesh_rodata(
-            &code_d,
-            KernelOptions { wave64: elig_d.exec_wave64, split: elig_d.split_wave64, mem_windows: 1, sampler_base: 0 },
+        for (mem_windows, heap_windows) in [(1u32, false), (4 | super::super::HEAP_WINDOWS, true)] {
+            let dm_d = translate_direct_mesh_rodata(
+                &code_d,
+                KernelOptions { wave64: elig_d.exec_wave64, split: elig_d.split_wave64, mem_windows, sampler_base: 0 },
+                &ms_a,
+                None,
+                guest_w64,
+                &[],
+            )
+            .unwrap();
+            crate::gpu::dxil::validate::validate(&dm_d.dxil).expect("validate Case D");
+            let ir_d = crate::gpu::dxil::validate::disassemble(&dm_d.dxil).expect("disasm Case D");
+            assert!(
+                ir_d.contains("dx.op.barrier(i32 80, i32 13)"),
+                "Case D guest_w64={guest_w64} heap={heap_windows} must emit interior barrier mode 13:\n{ir_d}"
+            );
+            let px_dm_d = runner::direct_mesh_draw_grid_opts(
+                &dm_d.dxil, &ps_a, [1, 1, 1], false, heap_windows, &ms_sg_d, &ps_sg, &mem_d, 64, [-1.0; 4],
+            )
+            .unwrap();
+            assert_eq!(
+                px_dm_d, px_ref_d,
+                "Case D guest_w64={guest_w64} heap={heap_windows} cross-wave UAV barrier parity must match 2-pass bit-for-bit"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------ Case E (P1 + P5 Step 2):
+    // 1. P1: Two-pass `Entry::Mesh` CS (`translate_mesh`) on Case A (linearized 128t split-wave64)
+    //    uses `Partner::Present` (0 `ucl_xc` / 0 `ucl_bar`) and matches HLSL 2-pass bit-for-bit!
+    // 2. P5 Step 2: 128t DirectMesh shader with a wave-divergent sync-bearing natural loop
+    //    (Wave 0 iterates 1 time, Wave 1 iterates 3 times; each iteration executes a cross-half
+    //    `V_READLANE_B32` accumulating into `s10`) runs lockstep via `ucl_dm_loop_any[2]` and
+    //    matches 2-pass HLSL bit-for-bit on the live GPU (both root and HEAP_WINDOWS)!
+    {
+        let k_mesh_p1 = crate::gpu::dxil::kernel::translate_mesh(
+            &code_a,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &ms_a,
+        )
+        .expect("P1 two-pass Entry::Mesh linearized Partner::Present translate");
+        crate::gpu::dxil::validate::validate(&k_mesh_p1.dxil).expect("validate P1 Entry::Mesh");
+        let dis_p1 = crate::gpu::dxil::validate::disassemble(&k_mesh_p1.dxil).expect("disasm P1");
+        assert!(
+            !dis_p1.contains("@ucl_xc") && !dis_p1.contains("@ucl_bar"),
+            "P1 two-pass Entry::Mesh must use Partner::Present (0 spin counters):\n{dis_p1}"
+        );
+        let (px_p1, _) = runner::mesh_draw(
+            &k_mesh_p1.dxil, &ms_pass_a, &ps_a, 2, ms_a.record_dwords(), &ms_sg, &mem, 64, [-1.0; 4],
+        )
+        .unwrap();
+        assert_eq!(px_p1, px_ref_a, "P1 two-pass Entry::Mesh Partner::Present must match HLSL bit-for-bit");
+    }
+
+    let loop_body_e = enc(&[
+        // Cross-half `V_READLANE_B32(v0, 37)`: returns 37 in Wave 0, 101 in Wave 1!
+        ("V_READLANE_B32", "ENC_VOP3", vec![("VDST", 11), ("SRC0", V), ("SRC1", 165)], None),
+        ("S_ADD_U32", "ENC_SOP2", vec![("SDST", 10), ("SSRC0", 10), ("SSRC1", 11)], None),
+        ("S_SUB_U32", "ENC_SOP2", vec![("SDST", 12), ("SSRC0", 12), ("SSRC1", 129)], None),
+        ("S_CMP_GT_U32", "ENC_SOPC", vec![("SSRC0", 12), ("SSRC1", 128)], None),
+    ]);
+    let back_e = (-((loop_body_e.len() as i64 + 4) / 4)) as u16 as u64;
+    let mut code_e = enc(&[
+        ("S_BFE_U32", "ENC_SOP2", vec![("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+        ("V_MBCNT_LO_U32_B32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 193), ("SRC1", 128)], None),
+        ("V_MBCNT_HI_U32_B32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 193), ("SRC1", V)], None),
+        ("V_LSHL_ADD_U32", "ENC_VOP3", vec![("VDST", 0), ("SRC0", 0), ("SRC1", 134), ("SRC2", V)], None),
+        // Wave 0 -> s12 = 1 iteration (s10 = 37); Wave 1 -> s12 = 3 iterations (s10 = 303).
+        ("S_LSHL_B32", "ENC_SOP2", vec![("SDST", 12), ("SSRC0", 0), ("SSRC1", 129)], None),
+        ("S_ADD_U32", "ENC_SOP2", vec![("SDST", 12), ("SSRC0", 12), ("SSRC1", 129)], None),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 10), ("SSRC0", 128)], None),
+    ]);
+    code_e.extend_from_slice(&loop_body_e);
+    code_e.extend(crate::gpu::rdna2::encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_e)], None).unwrap());
+    code_e.extend_from_slice(&enc(&[
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 124), ("SSRC0", 255)], Some((65 << 12) | 67)),
+        ("S_SENDMSG", "ENC_SOPP", vec![("SIMM16", 9)], None),
+        ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", vec![("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("BUFFER_LOAD_DWORD", "ENC_MUBUF", vec![("VDATA", 30), ("VADDR", 0), ("SRSRC", 2), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 14), ("SRC0", 10)], None), // 37.0 (Wave 0) or 303.0 (Wave 1)
+        ("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 15), ("SRC0", 0)], None),  // 0.0 (Wave 0) or 1.0 (Wave 1)
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 16), ("SRC0", 242)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 17), ("SRC0", 242)], None),
+        ("EXP", "ENC_EXP", vec![("TGT", 12), ("EN", 0xF), ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13), ("DONE", 1)], None),
+        ("EXP", "ENC_EXP", vec![("TGT", 32), ("EN", 0xF), ("VSRC0", 14), ("VSRC1", 15), ("VSRC2", 16), ("VSRC3", 17)], None),
+        ("EXP", "ENC_EXP", vec![("TGT", 20), ("EN", 1), ("VSRC0", 30), ("DONE", 1)], None),
+        ("S_ENDPGM", "ENC_SOPP", vec![], None),
+    ]));
+    let elig_e = assess_direct_mesh_eligibility(&code_e, &ms_a, None, true, rtx3060)
+        .expect("Case E divergent sync-bearing loop DirectMesh must qualify");
+    assert!(elig_e.exec_wave64 && elig_e.split_wave64);
+    let t2_e = translate(&code_e, &on_gpu(Options { mode: Mode::Mesh(ms_a.clone()), wave64: true, ..Default::default() })).unwrap();
+    let cs2_e = dxc::compile(&t2_e.hlsl, "main", "cs_6_6", &[]).unwrap();
+    let (px_ref_e, _) = runner::mesh_draw(&cs2_e, &ms_pass_a, &ps_a, 1, ms_a.record_dwords(), &ms_sg, &mem, 64, [-1.0; 4]).unwrap();
+    assert!(px_ref_e.iter().any(|&p| p == [37.0, 0.0, 1.0, 1.0]), "Case E Wave 0 (1 iter -> 37) must render");
+    assert!(px_ref_e.iter().any(|&p| p == [303.0, 1.0, 1.0, 1.0]), "Case E Wave 1 (3 iters -> 303) must render");
+    for (mem_windows, heap_windows) in [(1u32, false), (4 | super::super::HEAP_WINDOWS, true)] {
+        let dm_e = translate_direct_mesh_rodata(
+            &code_e,
+            KernelOptions { wave64: true, split: true, mem_windows, sampler_base: 0 },
             &ms_a,
             None,
-            guest_w64,
+            true,
             &[],
         )
         .unwrap();
-        crate::gpu::dxil::validate::validate(&dm_d.dxil).expect("validate Case D");
-        let ir_d = crate::gpu::dxil::validate::disassemble(&dm_d.dxil).expect("disasm Case D");
-        assert!(
-            ir_d.contains("dx.op.barrier(i32 80, i32 13)"),
-            "Case D guest_w64={guest_w64} must emit interior barrier mode 13:\n{ir_d}"
-        );
-        let px_dm_d = runner::direct_mesh_draw_grid_opts(
-            &dm_d.dxil, &ps_a, [1, 1, 1], false, false, &ms_sg_d, &ps_sg, &mem_d, 64, [-1.0; 4],
+        crate::gpu::dxil::validate::validate(&dm_e.dxil).expect("validate Case E");
+        let dis_e = crate::gpu::dxil::validate::disassemble(&dm_e.dxil).expect("disasm Case E");
+        assert!(dis_e.contains("@ucl_dm_loop_any"), "Case E must emit ucl_dm_loop_any:\n{dis_e}");
+        let px_dm_e = runner::direct_mesh_draw_grid_opts(
+            &dm_e.dxil, &ps_a, [1, 1, 1], false, heap_windows, &ms_sg, &ps_sg, &mem, 64, [-1.0; 4],
         )
         .unwrap();
-        assert_eq!(px_dm_d, px_ref_d, "Case D guest_w64={guest_w64} cross-wave UAV barrier parity must match 2-pass bit-for-bit");
+        assert_eq!(px_dm_e, px_ref_e, "Case E divergent sync loop (heap={heap_windows}) must match 2-pass bit-for-bit");
     }
+    // Also verify P1 two-pass Entry::Mesh runs Case E with Partner::Present + ucl_dm_loop_any cleanly!
+    let k_mesh_e = crate::gpu::dxil::kernel::translate_mesh(
+        &code_e,
+        KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+        &ms_a,
+    )
+    .expect("P1 Entry::Mesh Case E divergent sync loop translate");
+    crate::gpu::dxil::validate::validate(&k_mesh_e.dxil).expect("validate P1 Entry::Mesh Case E");
+    let (px_mesh_e, _) = runner::mesh_draw(
+        &k_mesh_e.dxil, &ms_pass_a, &ps_a, 1, ms_a.record_dwords(), &ms_sg, &mem, 64, [-1.0; 4],
+    )
+    .unwrap();
+    assert_eq!(px_mesh_e, px_ref_e, "P1 Entry::Mesh Case E divergent sync loop must match HLSL bit-for-bit");
 }

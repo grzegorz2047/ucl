@@ -435,6 +435,7 @@ mod tests {
         let cs = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
         let mut shaders = Vec::new();
         for (split, uniform) in [(true, true), (true, false), (false, false)] {
+            let _pp = emit::set_x64_partner_present_verified_for_test(uniform);
             let _g = emit::set_x64_uniform_barrier_sync_for_test(uniform);
             let o = kernel::KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 };
             let k = kernel::translate_compute(&code, o, &cs).unwrap();
@@ -657,11 +658,21 @@ mod tests {
             super::super::validate::disassemble(&dxil_off),
             super::super::validate::disassemble(&dxil_on),
         ) {
-            let off_atomics = dis_off.matches("atomicrmw").count();
-            let on_atomics = dis_on.matches("atomicrmw").count();
+            let off_bars = dis_off.matches("@dx.op.barrier(").count();
+            let on_bars = dis_on.matches("@dx.op.barrier(").count();
+            assert!(
+                on_bars < off_bars,
+                "precise mode under Partner::Present must eliminate dead V_CMP barrier exchanges (off={off_bars}, on={on_bars})"
+            );
+            let _pp_off = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
+            let (_, _, dxil_off_s, dxil_on_s) = run_both(&vcmp_chain_code, 128, &vec![0; 128], false);
+            let dis_off_s = super::super::validate::disassemble(&dxil_off_s).unwrap();
+            let dis_on_s = super::super::validate::disassemble(&dxil_on_s).unwrap();
+            let off_atomics = dis_off_s.matches("atomicrmw").count();
+            let on_atomics = dis_on_s.matches("atomicrmw").count();
             assert!(
                 on_atomics < off_atomics,
-                "precise mode must eliminate dead V_CMP spin exchanges (off={off_atomics}, on={on_atomics})"
+                "precise mode under Partner::Spin must eliminate dead V_CMP spin exchanges (off={off_atomics}, on={on_atomics})"
             );
         }
     }

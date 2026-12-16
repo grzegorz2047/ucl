@@ -2,7 +2,7 @@
 //! translator's form of the HLSL kernel's `window_read` / `window_write` and of its
 //! `ucl_m*` accessors with `Options::heap_windows` (`recomp::emit::mem_accessors`).
 
-use super::lower::{Lw, VAR_WIN};
+use super::lower::{BoundedFast, Lw, VAR_WIN};
 use super::module::{CastOp, InstInfo, Pred, Value};
 use crate::gpu::rdna2::Decoded;
 
@@ -138,10 +138,16 @@ impl Lw {
     }
 
     /// True when `v` is provably wave-uniform from its defining SSA DAG (dispatch/workgroup
-    /// constants, dispatch-uniform `io` buffer loads, SMEM scalar results recorded when SGPRs
-    /// are uniform, and pure ALU/cast/compare/select/extract combinations of them). Fails closed
-    /// on phis, per-lane intrinsics (`threadId*`, `waveGetLaneIndex`), and heap/memory loads.
+    /// constants, dispatch-uniform `io` buffer loads, SMEM/SGPR values recorded when SGPRs
+    /// are uniform — including loop-header and uniform-branch `Op::Phi`s — and pure ALU/cast/
+    /// compare/select/extract combinations of them). Fails closed on divergent phis, per-lane
+    /// intrinsics (`threadId*`, `waveGetLaneIndex`), and writable heap/memory loads.
     pub(super) fn is_uniform_val(&self, v: Value, depth: u8) -> bool {
+        let mut visiting = Vec::new();
+        self.is_uniform_val_rec(v, depth, &mut visiting)
+    }
+
+    fn is_uniform_val_rec(&self, v: Value, depth: u8, visiting: &mut Vec<u32>) -> bool {
         if self.s.m.const_u64(v).is_some() || self.uniform_smem_vals.contains(&v) {
             return true;
         }
@@ -151,10 +157,41 @@ impl Lw {
         let Value::Inst(idx) = v else {
             return false;
         };
+        if visiting.contains(&idx) {
+            // Self-referential / cycle edge on a phi: only valid if every non-cycle edge is uniform.
+            return true;
+        }
         let next = depth - 1;
         match self.s.m.inst_info(idx) {
             InstInfo::Other(ops) if !ops.is_empty() => {
-                ops.into_iter().all(|op| self.is_uniform_val(op, next))
+                visiting.push(idx);
+                let ok = ops.into_iter().all(|op| self.is_uniform_val_rec(op, next, visiting));
+                visiting.pop();
+                ok
+            }
+            InstInfo::Phi(inc) if !inc.is_empty() => {
+                // Only accept trivial / loop-invariant phis where every non-self incoming edge
+                // carries the exact same SSA value (guaranteed lane-independent even after
+                // per-lane `guarded(act)` joins; multi-valued uniform SGPR phis are already
+                // recorded in `uniform_smem_vals` by `Lw::sreg` via `sgprs_uniform_for`).
+                let mut distinct_non_self: Option<Value> = None;
+                for &(val, _) in inc {
+                    if val == v {
+                        continue;
+                    }
+                    match distinct_non_self {
+                        None => distinct_non_self = Some(val),
+                        Some(prev) if prev == val => {}
+                        Some(_) => return false,
+                    }
+                }
+                let Some(src) = distinct_non_self else {
+                    return false;
+                };
+                visiting.push(idx);
+                let ok = self.is_uniform_val_rec(src, next, visiting);
+                visiting.pop();
+                ok
             }
             InstInfo::Call(name, args) => {
                 if name.starts_with("dx.op.groupId.") || name == "dx.op.waveGetLaneCount" {
@@ -163,18 +200,33 @@ impl Lw {
                     // Dispatch/SGPR init loads from `u0` (`self.init.io`) at uniform offsets are
                     // dispatch-uniform (unlike `Entry::Kernel` per-lane `vgpr_base` loads).
                     self.init.io.is_some_and(|io| args[1] == io.handle)
-                        && self.is_uniform_val(args[2], next)
+                        && self.is_uniform_val_rec(args[2], next, visiting)
                 } else if name.starts_with("dx.op.binary.")
                     || name.starts_with("dx.op.unaryBits.")
                     || name.starts_with("dx.op.tertiary.")
                 {
-                    args.iter().skip(1).all(|&a| self.is_uniform_val(a, next))
+                    visiting.push(idx);
+                    let ok = args
+                        .iter()
+                        .skip(1)
+                        .all(|&a| self.is_uniform_val_rec(a, next, visiting));
+                    visiting.pop();
+                    ok
                 } else if name.starts_with("dx.op.unary.") {
                     let is_deriv = args
                         .first()
                         .and_then(|&a| self.s.m.const_u64(a))
                         .is_some_and(|id| matches!(id, 83..=86));
-                    !is_deriv && args.iter().skip(1).all(|&a| self.is_uniform_val(a, next))
+                    if is_deriv {
+                        return false;
+                    }
+                    visiting.push(idx);
+                    let ok = args
+                        .iter()
+                        .skip(1)
+                        .all(|&a| self.is_uniform_val_rec(a, next, visiting));
+                    visiting.pop();
+                    ok
                 } else {
                     false
                 }
@@ -302,6 +354,22 @@ impl Lw {
         }
     }
 
+    /// If `v` is `select(act, t, _)` written by a VALU op under the current EXEC mask `act`
+    /// and `t` is wave-uniform, return `t` so window selection observes the active lanes' uniform
+    /// offset directly without spurious `EXEC` dependence.
+    fn peel_active_uniform(&mut self, v: Value) -> Value {
+        if !self.uniform_mem_handles || !self.can_trust_uniform_ssa() {
+            return v;
+        }
+        if let Some((c, t, _)) = self.s.m.select_of(v) {
+            let act = self.act();
+            if c == act && self.is_uniform_val(t, 32) {
+                return t;
+            }
+        }
+        v
+    }
+
     /// Bounded `MUBUF` window selection: when the V# descriptor (`d0`, `d1`, `d2`) and `soff`
     /// are wave-uniform, `d2 != u32::MAX`, and `(d0 + soff) + lim` does not wrap across the
     /// 32-bit / 4 GiB UMA window boundary, every in-bounds lane stays in the uniform base
@@ -325,6 +393,8 @@ impl Lw {
         if !self.windowed() {
             return;
         }
+        let voff = self.peel_active_uniform(voff);
+        let index = self.peel_active_uniform(index);
         let adds = [Ea::U(soff), Ea::U(voff), Ea::K(imm_off), Ea::Mul(stride, index)];
         let uniform_desc = self.uniform_mem_handles
             && self.sgprs_uniform_for(srsrc_mask)
@@ -381,17 +451,38 @@ impl Lw {
 
         let end_lo = self.add(base_lo_s, span_lo);
         let no_wrap = self.cmp(Pred::UGe, end_lo, base_lo_s);
-        let no_carry = self.land(not_unbounded, lim_ok);
-        let no_carry = self.land(no_carry, no_wrap);
+        let no_carry_d2 = self.land(not_unbounded, lim_ok);
+        let no_carry_d2 = self.land(no_carry_d2, no_wrap);
+
+        // Tier 2: Static unsigned upper bound on `voff + imm_off + stride * index` (works even for
+        // unbounded raw `V#` with `d2 = u32::MAX` with ZERO wave intrinsics!).
+        let max_voff = if offen {
+            self.s.m.unsigned_range_i32(voff, 8).1 as u64
+        } else {
+            0u64
+        };
+        let max_stride = self.s.m.unsigned_range_i32(stride, 8).1 as u64;
+        let max_idx = self.s.m.unsigned_range_i32(index, 8).1 as u64;
+        let max_total = max_voff
+            .saturating_add(imm_off as u64)
+            .saturating_add(max_stride.saturating_mul(max_idx));
+        let no_carry_static = if max_total == 0 {
+            Some(self.b(true))
+        } else if max_total <= (u32::MAX - 1) as u64 {
+            let lim = u32::MAX - max_total as u32;
+            Some(self.cmpc(Pred::ULe, base_lo_s, lim))
+        } else {
+            None
+        };
+        let no_carry = match no_carry_static {
+            Some(s) => self.lor(no_carry_d2, s),
+            None => no_carry_d2,
+        };
 
         match self.s.m.const_u64(no_carry) {
             Some(1) => {
                 // Statically bounded and non-wrapping: stay in the uniform base window directly.
                 self.window_hi(base_hi_s, write);
-            }
-            Some(0) => {
-                // Statically unbounded (`d2 == u32::MAX`) or may wrap: full 64-bit carry.
-                self.buffer_window(d0, d1, &adds, write);
             }
             _ => {
                 self.buffer_window(d0, d1, &adds, write);
@@ -403,7 +494,18 @@ impl Lw {
                         let zero = self.c(0);
                         base_w = self.sel(z_hi, zero, base_w);
                     }
-                    self.cur_win_bounded_fast = Some((no_carry, base_w));
+                    if no_carry_static.is_some() {
+                        // Static offset range bound: pure SGPR-uniform `no_carry` (0 wave ops,
+                        // works even when `d2 == u32::MAX`).
+                        self.cur_win_bounded_fast = Some(BoundedFast::Uniform(no_carry, base_w));
+                    } else if self.gfx.is_none() && !self.is_kernel_entry {
+                        // Unbounded or dynamic `d2` with SGPR-uniform `base_w`: single `VOTE.ALL`
+                        // (`WaveActiveAllTrue(!guard || w == base_w)`), no `WaveActiveAllEqual` or
+                        // `WaveReadLaneFirst`.
+                        self.cur_win_bounded_fast = Some(BoundedFast::WaveAllSame(base_w));
+                    } else if self.s.m.const_u64(no_carry).is_none() {
+                        self.cur_win_bounded_fast = Some(BoundedFast::Uniform(no_carry, base_w));
+                    }
                 }
             }
         }
@@ -419,14 +521,53 @@ impl Lw {
         let saddr = Self::fv(d, "SADDR");
         let addr = Self::fv(d, "ADDR");
         let raw = Self::fv(d, "OFFSET") as u32;
+        let signed_off = ((raw << 20) as i32) >> 20;
         let off = if global {
-            Ea::S(self.c((((raw << 20) as i32) >> 20) as u32))
+            Ea::S(self.c(signed_off as u32))
         } else {
             Ea::U(self.c(raw))
         };
         if global && saddr != 0x7D && saddr != 0x7F {
-            let (lo, hi, v) = (self.sreg(saddr), self.sreg(saddr + 1), self.vreg(addr));
+            let (lo, hi, v_raw) = (self.sreg(saddr), self.sreg(saddr + 1), self.vreg(addr));
+            let v = self.peel_active_uniform(v_raw);
             self.window_at(hi, lo, &[Ea::U(v), off], write);
+            if !self.cur_win_uniform
+                && self.uniform_mem_handles
+                && self.heap_mem.is_some()
+                && self.gfx.is_none()
+                && !self.is_kernel_entry
+                && self.can_trust_uniform_ssa()
+                && self.sgprs_uniform_for(super::lower::sgpr_range_mask(saddr, 2))
+                && self.is_uniform_val(hi, 32)
+            {
+                let base = self.uma_base();
+                let mut base_w = self.sub(hi, base);
+                if !write {
+                    let z_hi = self.cmpc(Pred::Eq, hi, 0);
+                    let zero = self.c(0);
+                    base_w = self.sel(z_hi, zero, base_w);
+                }
+                let max_total = if signed_off >= 0 && self.is_uniform_val(lo, 32) {
+                    let max_v = self.s.m.unsigned_range_i32(v, 8).1 as u64;
+                    max_v.saturating_add(signed_off as u64)
+                } else {
+                    u64::MAX
+                };
+                if max_total <= (u32::MAX - 1) as u64 {
+                    let no_carry = if max_total == 0 {
+                        self.b(true)
+                    } else {
+                        self.cmpc(Pred::ULe, lo, u32::MAX - max_total as u32)
+                    };
+                    if self.s.m.const_u64(no_carry) == Some(1) {
+                        self.window_hi(hi, write);
+                    } else {
+                        self.cur_win_bounded_fast = Some(BoundedFast::Uniform(no_carry, base_w));
+                    }
+                } else {
+                    self.cur_win_bounded_fast = Some(BoundedFast::WaveAllSame(base_w));
+                }
+            }
         } else {
             let (lo, hi) = (self.vreg(addr), self.vreg(addr + 1));
             self.window_at(hi, lo, &[off], write);

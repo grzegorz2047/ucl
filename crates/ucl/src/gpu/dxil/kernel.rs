@@ -636,6 +636,10 @@ fn translate_entry_with(
     #[cfg(test)]
     let x64_uniform_barrier_sync_test = crate::gpu::recomp::emit::x64_uniform_barrier_sync_test_override();
     #[cfg(test)]
+    let x64_partner_present_verified_test = crate::gpu::recomp::emit::x64_partner_present_verified_test_override();
+    #[cfg(test)]
+    let two_pass_mesh_preclear_nan_test = crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_test_override();
+    #[cfg(test)]
     let nv_user_zero_override = NV_USER_ZERO_OVERRIDE.with(|c| c.get());
     #[cfg(test)]
     let point_sample_bias_override = super::lower_image::POINT_SAMPLE_BIAS_OVERRIDE.with(|c| c.get());
@@ -667,6 +671,10 @@ fn translate_entry_with(
             let _pure_lane_guard = x64_pure_lane_w32_test.map(crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test);
             #[cfg(test)]
             let _uniform_barrier_guard = x64_uniform_barrier_sync_test.map(crate::gpu::recomp::emit::set_x64_uniform_barrier_sync_for_test);
+            #[cfg(test)]
+            let _partner_present_guard = x64_partner_present_verified_test.map(crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test);
+            #[cfg(test)]
+            let _two_pass_preclear_nan_guard = two_pass_mesh_preclear_nan_test.map(crate::gpu::recomp::emit::set_two_pass_mesh_preclear_nan_for_test);
             #[cfg(test)]
             NV_USER_ZERO_OVERRIDE.with(|c| c.set(nv_user_zero_override));
             #[cfg(test)]
@@ -844,12 +852,9 @@ fn translate_on_this_thread(
         crate::xlog_info!("[SHADER] direct DXIL compact form: {} blocks of {} kinds", p.order.len(), p.rep.len());
     }
     let mut dm_linear: Option<Vec<super::lanes::DirectMeshDagItem>> = None;
+    let mut loop_break_targets: BTreeMap<usize, usize> = BTreeMap::new();
     let uniform_barriers = match &entry {
-        Entry::Compute(cs)
-            if split
-                && plan.is_none()
-                && crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() =>
-        {
+        Entry::Compute(cs) if split && plan.is_none() => {
             let total_threads: u32 = cs.threads.iter().product();
             let spin = super::lanes::SpinExchangeCtx {
                 uses_spin: !pure_lane_split && total_threads >= 33,
@@ -857,7 +862,85 @@ fn translate_on_this_thread(
                 whole_live: &lw.whole_live,
                 batch_end: &lw.mask_batch_end,
             };
-            super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
+            if !pure_lane_split
+                && total_threads > 32
+                && crate::gpu::recomp::emit::x64_partner_present_verified_wanted()
+            {
+                match super::lanes::cfg_compute_partner_present_safe(
+                    &cfg,
+                    cs,
+                    &waterfall_seeds,
+                    &spin,
+                ) {
+                    Some(super::lanes::ComputePartnerPlan::NoSync) => {
+                        lw.partner = Partner::Missing;
+                        true
+                    }
+                    Some(super::lanes::ComputePartnerPlan::Present(breaks)) => {
+                        lw.partner = Partner::Present;
+                        loop_break_targets = breaks;
+                        true
+                    }
+                    None if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() => {
+                        super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
+                    }
+                    None => false,
+                }
+            } else if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() {
+                super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
+            } else {
+                false
+            }
+        }
+        Entry::Mesh(ms)
+            if split
+                && ms.threads > 32
+                && crate::gpu::recomp::emit::x64_partner_present_verified_wanted() =>
+        {
+            let has_mem_writes = super::lanes::has_any_mem_store_or_atomic(&cfg.insts);
+            let elide_s_barrier = !has_lds && !has_mem_writes;
+            let spin = super::lanes::SpinExchangeCtx {
+                uses_spin: true,
+                track_global_order,
+                whole_live: &lw.whole_live,
+                batch_end: &lw.mask_batch_end,
+            };
+            if let Some(breaks) = super::lanes::cfg_direct_mesh_sync_uniform_with_breaks(
+                &cfg,
+                ms.threads,
+                o.wave64,
+                split,
+                elide_s_barrier,
+                &waterfall_seeds,
+                &spin,
+            ) {
+                lw.partner = Partner::Present;
+                lw.direct_mesh_elide_barrier = elide_s_barrier;
+                if !elide_s_barrier && has_s_barrier && (lw.track_global_order || has_mem_writes) {
+                    lw.group_uav_fence = super::ops::barrier::UAV_FENCE_THREAD_GROUP;
+                }
+                loop_break_targets = breaks;
+                true
+            } else if !has_lds {
+                if let Some(items) = super::lanes::plan_direct_mesh_linearize(
+                    &cfg,
+                    ms.threads,
+                    o.wave64,
+                    split,
+                    elide_s_barrier,
+                    &waterfall_seeds,
+                    &spin,
+                ) {
+                    lw.partner = Partner::Present;
+                    lw.direct_mesh_elide_barrier = elide_s_barrier;
+                    dm_linear = Some(items);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         }
         Entry::DirectMesh { ms, .. } => {
             // NVIDIA ms_6_6 serializes warps between `GROUP_SYNC` barriers, so `Partner::Spin`
@@ -875,7 +958,7 @@ fn translate_on_this_thread(
                 whole_live: &lw.whole_live,
                 batch_end: &lw.mask_batch_end,
             };
-            let sync_uniform = super::lanes::cfg_direct_mesh_sync_uniform(
+            if let Some(breaks) = super::lanes::cfg_direct_mesh_sync_uniform_with_breaks(
                 &cfg,
                 ms.threads,
                 o.wave64,
@@ -883,14 +966,16 @@ fn translate_on_this_thread(
                 elide_s_barrier,
                 &waterfall_seeds,
                 &spin,
-            );
-            if !sync_uniform {
+            ) {
+                loop_break_targets = breaks;
+            } else {
                 let Some(items) = super::lanes::plan_direct_mesh_linearize(
                     &cfg,
                     ms.threads,
                     o.wave64,
                     split,
                     elide_s_barrier,
+                    &waterfall_seeds,
                     &spin,
                 ) else {
                     return Err("direct mesh interior sync is not uniform or linearizable".into());
@@ -901,12 +986,14 @@ fn translate_on_this_thread(
         }
         _ => false,
     };
+    let mesh_spin = mesh_spin && lw.partner == Partner::Spin;
     lw.uniform_barriers = uniform_barriers;
     lw.finalize_storage(uses_lds_storage, storage_slot, has_s_barrier, mesh_spin, uniform_barriers);
     let uses_lds = lw.lds.is_some();
     let res = lw.res;
     let io = lw.init.io.expect("the I/O buffer");
     let mut split_tid = None;
+    let mut mesh_tid = None;
     // a compute program: whether this group runs (`compute_init`: not past a folded dispatch's count)
     let mut group_runs = None;
     let numthreads = match &entry {
@@ -928,22 +1015,33 @@ fn translate_on_this_thread(
         }
         Entry::Mesh(ms) => {
             let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], uses_lds);
+            mesh_tid = Some(tid);
             lw.safe_barrier_init();
             mesh_init(&mut lw, ms, tid, io, pos_clip_base);
             [ms.threads, 1, 1]
         }
         Entry::DirectMesh { ms, ps_inputs, guest_wave64 } => {
             let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], false);
+            mesh_tid = Some(tid);
             lw.safe_barrier_init();
+            let extra_tgsm_bytes = if dm_linear
+                .as_deref()
+                .is_some_and(super::lanes::dm_linear_needs_loop_any)
+            {
+                8
+            } else {
+                0
+            };
             super::lower_direct_mesh::direct_mesh_init(
                 &mut lw,
                 ms,
                 ps_inputs.as_deref(),
                 *guest_wave64,
-                &cfg.insts,
+                &cfg,
                 tid,
                 io,
                 pos_clip_base,
+                extra_tgsm_bytes,
             )?;
             [ms.threads, 1, 1]
         }
@@ -1020,11 +1118,42 @@ fn translate_on_this_thread(
             heads[t] = Some(lw.block(Some(gs_preds + es as usize)));
         }
     }
+    // a compute or mesh program's loops: each entry has its own count of passes besides the lane's budget
+    let passes = if (compute || has_mesh_loops) && plan.is_none() && !cfg.headers.is_empty() {
+        Some(loop_passes(&mut lw, &cfg, numthreads.iter().product()))
+    } else {
+        None
+    };
+    // Divergent sync-free loops upstream of a `GROUP_SYNC` break out to their post-loop target on
+    // pass/budget exhaustion and use a separate divergent loop budget so shared `VAR_BUDGET` stays
+    // workgroup-uniform across all waves and never strands sibling waves at a later `GROUP_SYNC`.
+    let div_budget_var = (plan.is_none() && dm_linear.is_none() && !loop_break_targets.is_empty()).then(|| {
+        let v = lw.tmp_var();
+        let cur = lw.cur();
+        let before = lw.s.m.set_insert_before_term(true);
+        lw.s.m.set_block(lw.init.entry);
+        let init = lw.c(LOOP_BUDGET);
+        lw.wr(v, init);
+        lw.s.m.set_block(cur);
+        lw.s.m.set_insert_before_term(before);
+        v
+    });
+    let mut extra_break_preds = vec![0usize; n];
+    if plan.is_none() && dm_linear.is_none() {
+        for &brk in loop_break_targets.values() {
+            if passes.is_some() {
+                extra_break_preds[brk] += 1;
+            }
+            if div_budget_var.is_some() {
+                extra_break_preds[brk] += 1;
+            }
+        }
+    }
     let mut head = |lw: &mut Lw, b: usize| -> Block {
         if let Some(h) = heads[b] {
             return h;
         }
-        let preds = cfg.blocks[b].preds.len() + (b == entry) as usize;
+        let preds = cfg.blocks[b].preds.len() + (b == entry) as usize + extra_break_preds[b];
         let h = lw.block(Some(preds));
         heads[b] = Some(h);
         h
@@ -1060,11 +1189,11 @@ fn translate_on_this_thread(
     } else if let Some(st) = group_runs {
         // a folded dispatch's groups past the console's count leave at once (the whole group:
         // no barrier waits on them), and the lanes past a thread limit (`compute_gate`) unless
-        // the program has a group barrier
+        // the program has a group barrier or `Partner::Present` (`GROUP_SYNC` exchanges)
         let gate = lw.block(Some(1));
         lw.edge(prologue, gate);
         lw.s.m.set_block(gate);
-        let leave = !cfg.insts.iter().any(|d| d.inst.name == "S_BARRIER");
+        let leave = !has_s_barrier && lw.partner != Partner::Present;
         let runs = compute_gate(&mut lw, &st, leave);
         lw.cond_br(runs, h0, exit);
         first = gate;
@@ -1072,12 +1201,6 @@ fn translate_on_this_thread(
         lw.edge(prologue, h0);
     }
     let switch = if two_phase { Some(lw.block(None)) } else { None };
-    // a compute or mesh program's loops: each entry has its own count of passes besides the lane's budget
-    let passes = if (compute || has_mesh_loops) && plan.is_none() && !cfg.headers.is_empty() {
-        Some(loop_passes(&mut lw, &cfg, numthreads.iter().product()))
-    } else {
-        None
-    };
     lw.xdead_exit = ((compute || (is_mesh && !is_direct_mesh)) && !uniform_barriers).then_some(exit);
     // scalar loads the program repeats keep their first values (all single-entry stages;
     // two-phase split Geometry enters GS blocks via `switch` outside the CFG)
@@ -1093,7 +1216,7 @@ fn translate_on_this_thread(
             None => super::compact::emit(&mut lw, &cfg, p, h0, exit)?,
         }
     } else if let Some(items) = &dm_linear {
-        emit_direct_mesh_linearized(&mut lw, &cfg, items, entry, h0, exit, passes.as_ref())?;
+        emit_direct_mesh_linearized(&mut lw, &cfg, items, entry, h0, exit, mesh_tid, passes.as_ref())?;
     }
     for &b in cfg.rpo.iter().filter(|_| plan.is_none() && dm_linear.is_none()) {
         let h = head(&mut lw, b);
@@ -1110,18 +1233,22 @@ fn translate_on_this_thread(
         }
         let end = if es_block { switch.unwrap() } else { exit };
         if cfg.headers.contains(&b) {
+            let (loop_end, budget_var) = match loop_break_targets.get(&b) {
+                Some(&brk) => (head(&mut lw, brk), div_budget_var.unwrap_or(VAR_BUDGET)),
+                None => (end, VAR_BUDGET),
+            };
             if let Some((cap, inside)) = &passes {
                 // this entry of the loop has a pass less (`Em::loop_guard`'s `ucl_n<k>`), and the
                 // loops directly inside it start afresh. In a reducible CFG every path that enters
                 // a loop, first or again, passes the head of the loop around it, which lies outside
                 // the inner one: a reset there is one on each entry. A loop that runs out leaves to
-                // `end` and ends the lane's program, where the HLSL path's break goes on after the
-                // loop: both end a loop that ran away, neither gives a right result.
+                // `loop_end` (`end`, or the post-loop break block when a divergent sync-free loop
+                // precedes a workgroup `GROUP_SYNC`).
                 let var = VAR_LOOP_PASSES + b as u32;
                 let n = lw.rd(var);
                 let none = lw.cmpc(Pred::Eq, n, 0);
                 let cont = lw.block(Some(1));
-                lw.cond_br(none, end, cont);
+                lw.cond_br(none, loop_end, cont);
                 lw.s.m.set_block(cont);
                 let one = lw.c(1);
                 let n = lw.sub(n, one);
@@ -1131,14 +1258,14 @@ fn translate_on_this_thread(
                 }
             }
             // a lane's loop iterations are capped (the recompiler's LOOP_GUARD)
-            let left = lw.rd(VAR_BUDGET);
+            let left = lw.rd(budget_var);
             let none = lw.cmpc(Pred::Eq, left, 0);
             let cont = lw.block(Some(1));
-            lw.cond_br(none, end, cont);
+            lw.cond_br(none, loop_end, cont);
             lw.s.m.set_block(cont);
             let one = lw.c(1);
             let l = lw.sub(left, one);
-            lw.wr(VAR_BUDGET, l);
+            lw.wr(budget_var, l);
         }
         for &i in &cfg.blocks[b].insts {
             lw.reload = reloads.get(b, i);
@@ -1247,10 +1374,13 @@ fn translate_on_this_thread(
     lw.finish_dispatch(numthreads, hw, limit, split_tid)
 }
 
-/// Emit a Condensation-DAG lockstep-linearized DirectMesh shader (`Partner::Present`) where
-/// every sync block sits in unconditional top-level control flow (predicating writes and guarding
-/// memory ops on `cur_blk == b` when `!always_run`), while non-sync blocks and sync-free natural
-/// loops execute inside `guarded(cur_blk == id)`.
+/// Emit a Condensation-DAG lockstep-linearized DirectMesh / two-pass Mesh shader
+/// (`Partner::Present`) where every sync block sits in unconditional top-level (or `SyncLoop`-body)
+/// control flow (predicating writes and guarding memory ops on `cur_blk == b` when `!always_run`),
+/// while non-sync blocks and sync-free natural loops execute inside `guarded(cur_blk == id)`.
+/// Single-level sync-bearing natural loops step either in zero-TGSM uniform lockstep or via an
+/// 8-byte double-buffered `ucl_dm_loop_any[2]` groupshared flag.
+#[allow(clippy::too_many_arguments)]
 fn emit_direct_mesh_linearized(
     lw: &mut Lw,
     cfg: &Cfg,
@@ -1258,15 +1388,32 @@ fn emit_direct_mesh_linearized(
     entry: usize,
     h0: Block,
     exit: Block,
+    mesh_tid: Option<Value>,
     passes: Option<&(Value, std::collections::BTreeMap<usize, Vec<usize>>)>,
 ) -> Result<(), String> {
-    use super::lanes::DirectMeshDagItem;
-    const SENTINEL_EXIT: u32 = u32::MAX;
-
     lw.s.m.set_block(h0);
     let cur_blk_var = lw.tmp_var();
     let init_blk = lw.c(entry as u32);
     lw.wr(cur_blk_var, init_blk);
+    let mut any_tgsm: Option<super::ops::GroupShared> = None;
+    emit_dm_dag_items(lw, cfg, items, cur_blk_var, mesh_tid, &mut any_tgsm, passes, false)?;
+    lw.br(exit);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dm_dag_items(
+    lw: &mut Lw,
+    cfg: &Cfg,
+    items: &[super::lanes::DirectMeshDagItem],
+    cur_blk_var: u32,
+    mesh_tid: Option<Value>,
+    any_tgsm: &mut Option<super::ops::GroupShared>,
+    passes: Option<&(Value, std::collections::BTreeMap<usize, Vec<usize>>)>,
+    force_guarded: bool,
+) -> Result<(), String> {
+    use super::lanes::DirectMeshDagItem;
+    const SENTINEL_EXIT: u32 = u32::MAX;
 
     let eval_next = |lw: &mut Lw, b: usize| -> Result<Value, String> {
         Ok(match cfg.blocks[b].term {
@@ -1284,7 +1431,7 @@ fn emit_direct_mesh_linearized(
         match item {
             DirectMeshDagItem::Block { b, has_sync, always_run } => {
                 let b = *b;
-                if *always_run {
+                if *always_run && !force_guarded {
                     for &i in &cfg.blocks[b].insts {
                         lw.inst(&cfg.insts[i])?;
                     }
@@ -1417,9 +1564,142 @@ fn emit_direct_mesh_linearized(
                     Ok(())
                 })?;
             }
+            DirectMeshDagItem::SyncLoop { header, body_items, uniform_lockstep } => {
+                let header = *header;
+                // Loop-local uniform iteration cap: initialized identically across all waves so
+                // divergent inner sync-free loops can never cause asymmetric budget exits.
+                let iter_var = lw.tmp_var();
+                let cap_val = passes
+                    .map(|&(cap, _)| cap)
+                    .unwrap_or_else(|| lw.c(LOOP_BUDGET));
+                lw.wr(iter_var, cap_val);
+
+                if *uniform_lockstep {
+                    let loop_head = lw.block(None);
+                    let loop_check_cap = lw.block(Some(1));
+                    let loop_timeout = lw.block(Some(1));
+                    let loop_body = lw.block(Some(1));
+                    let loop_done = lw.block(Some(2));
+                    lw.br(loop_head);
+
+                    lw.s.m.set_block(loop_head);
+                    let cur = lw.rd(cur_blk_var);
+                    let active = lw.cmpc(Pred::Eq, cur, header as u32);
+                    lw.cond_br(active, loop_check_cap, loop_done);
+
+                    lw.s.m.set_block(loop_check_cap);
+                    let left = lw.rd(iter_var);
+                    let exhausted = lw.cmpc(Pred::Eq, left, 0);
+                    lw.cond_br(exhausted, loop_timeout, loop_body);
+
+                    lw.s.m.set_block(loop_timeout);
+                    let end_v = lw.c(SENTINEL_EXIT);
+                    lw.wr(cur_blk_var, end_v);
+                    lw.br(loop_done);
+
+                    lw.s.m.set_block(loop_body);
+                    let one = lw.c(1);
+                    let left2 = lw.sub(left, one);
+                    lw.wr(iter_var, left2);
+                    if let Some((cap, inside)) = passes {
+                        for &c in inside.get(&header).into_iter().flatten() {
+                            lw.wr(VAR_LOOP_PASSES + c as u32, *cap);
+                        }
+                    }
+                    emit_dm_dag_items(lw, cfg, body_items, cur_blk_var, mesh_tid, any_tgsm, passes, true)?;
+                    lw.br(loop_head);
+
+                    lw.seal(loop_head);
+                    lw.s.m.set_block(loop_done);
+                } else {
+                    // Double-buffered 8-byte `ucl_dm_loop_any[2]` lockstep coordination:
+                    // guarantees zero WAR/WAW races even when a body iteration executes 0 barriers.
+                    let tgsm = match *any_tgsm {
+                        Some(g) => g,
+                        None => {
+                            let i32_ty = lw.s.m.i32();
+                            let g = lw.s.groupshared("ucl_dm_loop_any", i32_ty, 2);
+                            *any_tgsm = Some(g);
+                            g
+                        }
+                    };
+                    let tid = mesh_tid.unwrap_or_else(|| lw.s.thread_id_in_group(0));
+                    let is_tid0 = lw.cmpc(Pred::Eq, tid, 0);
+                    lw.guarded(is_tid0, &mut |lw| {
+                        let z = lw.c(0);
+                        let i0 = lw.c(0);
+                        let i1 = lw.c(1);
+                        lw.s.gs_store(tgsm, i0, z);
+                        lw.s.gs_store(tgsm, i1, z);
+                        Ok(())
+                    })?;
+                    lw.s.barrier(super::ops::barrier::GROUP_SYNC);
+
+                    let parity_var = lw.tmp_var();
+                    let z0 = lw.c(0);
+                    lw.wr(parity_var, z0);
+
+                    let loop_head = lw.block(None);
+                    let loop_timeout = lw.block(Some(1));
+                    let loop_probe = lw.block(Some(1));
+                    let loop_body = lw.block(Some(1));
+                    let loop_done = lw.block(Some(2));
+                    lw.br(loop_head);
+
+                    lw.s.m.set_block(loop_head);
+                    let left = lw.rd(iter_var);
+                    let exhausted = lw.cmpc(Pred::Eq, left, 0);
+                    lw.cond_br(exhausted, loop_timeout, loop_probe);
+
+                    lw.s.m.set_block(loop_timeout);
+                    let cur_t = lw.rd(cur_blk_var);
+                    let still_in = lw.cmpc(Pred::Eq, cur_t, header as u32);
+                    let nxt_t = lw.selc(still_in, SENTINEL_EXIT, cur_t);
+                    lw.wr(cur_blk_var, nxt_t);
+                    lw.br(loop_done);
+
+                    lw.s.m.set_block(loop_probe);
+                    let parity = lw.rd(parity_var);
+                    let one = lw.c(1);
+                    let next_slot = lw.xor(parity, one);
+                    let cur_p = lw.rd(cur_blk_var);
+                    let active = lw.cmpc(Pred::Eq, cur_p, header as u32);
+                    let lane31 = lw.lane31;
+                    let first_lane = lw.cmpc(Pred::Eq, lane31, 0);
+                    let vote = lw.land(active, first_lane);
+                    lw.guarded(vote, &mut |lw| {
+                        let _ = lw.s.gs_atomic(super::module::RmwOp::Or, tgsm, parity, one);
+                        Ok(())
+                    })?;
+                    lw.s.barrier(super::ops::barrier::GROUP_SYNC);
+                    let any_active = lw.s.gs_load(tgsm, parity);
+                    lw.guarded(is_tid0, &mut |lw| {
+                        let z = lw.c(0);
+                        lw.s.gs_store(tgsm, next_slot, z);
+                        Ok(())
+                    })?;
+                    lw.s.barrier(super::ops::barrier::GROUP_SYNC);
+                    let stop = lw.cmpc(Pred::Eq, any_active, 0);
+                    lw.cond_br(stop, loop_done, loop_body);
+
+                    lw.s.m.set_block(loop_body);
+                    let left2 = lw.sub(left, one);
+                    lw.wr(iter_var, left2);
+                    if let Some((cap, inside)) = passes {
+                        for &c in inside.get(&header).into_iter().flatten() {
+                            lw.wr(VAR_LOOP_PASSES + c as u32, *cap);
+                        }
+                    }
+                    emit_dm_dag_items(lw, cfg, body_items, cur_blk_var, mesh_tid, any_tgsm, passes, true)?;
+                    lw.wr(parity_var, next_slot);
+                    lw.br(loop_head);
+
+                    lw.seal(loop_head);
+                    lw.s.m.set_block(loop_done);
+                }
+            }
         }
     }
-    lw.br(exit);
     Ok(())
 }
 
@@ -1909,6 +2189,7 @@ impl Lw {
             uniform_barriers: false,
             xdead_exit: None,
             mesh_dead: None,
+            two_pass_mesh_preclear_nan: crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted(),
             waves: 1,
             cw: z,
             xn: z,
@@ -2077,17 +2358,16 @@ impl Lw {
             self.s.try_finish_graphics_with_refine(g_io, info, refine_uniform_handles)
         } else if limit > 0 && (numthreads == [32, 1, 1] || split_tid.is_some()) && hw == 32 {
             self.s.m.optimize();
-            // A single split wave64 meets its other half through group-shared counters its entry
-            // zeroes (`Partner::Spin`), and the exchange's running number counts from the
-            // program's start: a later piece of a chain, a new dispatch, would wait for counts
-            // its own counters never reach. Such a program stays whole.
-            if split_tid.is_some() && self.partner == Partner::Spin {
+            // A split wave64 compute program that exchanges across halves (`Partner::Spin` or
+            // `Partner::Present`) cannot be split across independent dispatches: a later piece
+            // would restart group-shared exchange counters/barriers without the partner's state.
+            if split_tid.is_some() && self.partner != Partner::Missing {
                 let size: usize = (0..self.s.m.block_count()).map(|b| self.s.m.block_insts(Block(b as u32)).len()).sum();
                 if size > limit {
                     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if n < 4 || n.is_power_of_two() {
-                        crate::xlog_info!("compute split: a split wave64 compute program of {size} instructions stays whole: its halves exchange through group-shared counters a later dispatch would start again at zero ({} so far)", n + 1);
+                        crate::xlog_info!("compute split: a split wave64 compute program of {size} instructions stays whole: its halves exchange through group-shared storage/barriers ({} so far)", n + 1);
                     }
                 }
             } else {
@@ -2643,22 +2923,43 @@ fn mesh_preclear_record(
         });
     }
 
-    // Pre-poison each vertex slot's `pos.x` with qNaN (`0x7FC0_0000`, 1 dword per vertex) so a
-    // primitive indexing an unexported vertex from a recycled `FREE_RES` record is cleanly culled
-    // by the hardware rasterizer instead of stretching to a previous draw's vertex position.
-    let vd = ms.vert_dwords() as u32;
-    let vpasses = ms.max_vertices.div_ceil(threads);
-    if vpasses <= 4 {
-        for pass in 0..vpasses {
-            if pass == 0 {
-                lw.guarded(vok, &mut |lw| {
-                    let off = lw.shlc(vtx, 2);
-                    let qnan = lw.c(QNAN_POS_X);
-                    lw.s.raw_store(res, off, &[qnan]);
-                    Ok(())
-                }).expect("mesh vert preclear pass 0");
-            } else {
-                let idx = lw.addc(slot, pass * threads);
+    // Pre-poison each vertex slot's `pos.x` with qNaN (`0x7FC0_0000`, 1 dword per vertex) when
+    // `UCL_TWO_PASS_MESH_PRECLEAR_NAN` is enabled (default ON) so a primitive indexing an
+    // unexported vertex from a recycled `FREE_RES` record is cleanly culled by the hardware
+    // rasterizer instead of stretching to a previous draw's vertex position.
+    if lw.two_pass_mesh_preclear_nan {
+        let vd = ms.vert_dwords() as u32;
+        let vpasses = ms.max_vertices.div_ceil(threads);
+        if vpasses <= 4 {
+            for pass in 0..vpasses {
+                if pass == 0 {
+                    lw.guarded(vok, &mut |lw| {
+                        let off = lw.shlc(vtx, 2);
+                        let qnan = lw.c(QNAN_POS_X);
+                        lw.s.raw_store(res, off, &[qnan]);
+                        Ok(())
+                    }).expect("mesh vert preclear pass 0");
+                } else {
+                    let idx = lw.addc(slot, pass * threads);
+                    let ok = lw.cmpc(Pred::ULt, idx, ms.max_vertices);
+                    lw.guarded(ok, &mut |lw| {
+                        let kvd = lw.c(vd);
+                        let dv = lw.mul(idx, kvd);
+                        let base = lw.addc(rec, MESH_HEADER as u32);
+                        let at = lw.add(base, dv);
+                        let off = lw.shlc(at, 2);
+                        let qnan = lw.c(QNAN_POS_X);
+                        lw.s.raw_store(res, off, &[qnan]);
+                        Ok(())
+                    }).expect("mesh vert preclear stride");
+                }
+            }
+        } else {
+            let n = lw.c(vpasses);
+            lw.counted_loop(n, &mut |lw, k| {
+                let step = lw.c(threads);
+                let off_t = lw.mul(k, step);
+                let idx = lw.add(slot, off_t);
                 let ok = lw.cmpc(Pred::ULt, idx, ms.max_vertices);
                 lw.guarded(ok, &mut |lw| {
                     let kvd = lw.c(vd);
@@ -2669,27 +2970,9 @@ fn mesh_preclear_record(
                     let qnan = lw.c(QNAN_POS_X);
                     lw.s.raw_store(res, off, &[qnan]);
                     Ok(())
-                }).expect("mesh vert preclear stride");
-            }
+                }).expect("mesh vert preclear loop");
+            });
         }
-    } else {
-        let n = lw.c(vpasses);
-        lw.counted_loop(n, &mut |lw, k| {
-            let step = lw.c(threads);
-            let off_t = lw.mul(k, step);
-            let idx = lw.add(slot, off_t);
-            let ok = lw.cmpc(Pred::ULt, idx, ms.max_vertices);
-            lw.guarded(ok, &mut |lw| {
-                let kvd = lw.c(vd);
-                let dv = lw.mul(idx, kvd);
-                let base = lw.addc(rec, MESH_HEADER as u32);
-                let at = lw.add(base, dv);
-                let off = lw.shlc(at, 2);
-                let qnan = lw.c(QNAN_POS_X);
-                lw.s.raw_store(res, off, &[qnan]);
-                Ok(())
-            }).expect("mesh vert preclear loop");
-        });
     }
 
     // Single-wave groups (`threads <= hw_lanes`) omit the barrier because program order within
@@ -2940,8 +3223,9 @@ fn lds_compare_batch_gates_on_tgsm_budget_and_skips_direct_mesh() {
     assert!(!allow_lds_compare_batch(&Entry::Mesh(ms.clone()), &cfg.insts));
     assert!(!allow_lds_compare_batch(&Entry::DirectMesh { ms, ps_inputs: None, guest_wave64: true }, &cfg.insts));
 
-    // 2. Compare DXIL atomic exchange count: `lds_bytes: Some(4096)` batches the 3 compares into
-    //    1 exchange (fewer `atomicrmw`s than `lds_bytes: Some(32768)` / `None`).
+    // 2. Compare DXIL exchange count: `lds_bytes: Some(4096)` batches the 3 compares into
+    //    1 exchange (fewer `dx.op.barrier` calls under default-ON `Partner::Present`, and fewer
+    //    `atomicrmw` spin exchanges under `UCL_X64_PARTNER_PRESENT_VERIFIED=0`).
     let opts = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
     let _lds = emit::set_x64_lds_mask_demand_for_test(true);
     let k_fit = translate_compute(&code, opts, &mk_cs(Some(4096))).expect("translate lds fit");
@@ -2951,11 +3235,22 @@ fn lds_compare_batch_gates_on_tgsm_budget_and_skips_direct_mesh() {
     if crate::gpu::recomp::dxc::location().is_ok() {
         let dis_fit = super::validate::disassemble(&k_fit.dxil).expect("disasm fit");
         let dis_over = super::validate::disassemble(&k_over.dxil).expect("disasm over");
-        let a_fit = dis_fit.matches("atomicrmw").count();
-        let a_over = dis_over.matches("atomicrmw").count();
+        let b_fit = dis_fit.matches("@dx.op.barrier(").count();
+        let b_over = dis_over.matches("@dx.op.barrier(").count();
+        assert!(
+            b_fit < b_over,
+            "LDS-fit 3-word compare batching under Partner::Present must emit fewer barriers (fit={b_fit}, over={b_over})"
+        );
+        let _pp_off = emit::set_x64_partner_present_verified_for_test(false);
+        let k_fit_spin = translate_compute(&code, opts, &mk_cs(Some(4096))).expect("translate lds fit spin");
+        let k_over_spin = translate_compute(&code, opts, &mk_cs(Some(32_768))).expect("translate lds over spin");
+        let dis_fit_s = super::validate::disassemble(&k_fit_spin.dxil).expect("disasm fit spin");
+        let dis_over_s = super::validate::disassemble(&k_over_spin.dxil).expect("disasm over spin");
+        let a_fit = dis_fit_s.matches("atomicrmw").count();
+        let a_over = dis_over_s.matches("atomicrmw").count();
         assert!(
             a_fit < a_over,
-            "LDS-fit 3-word compare batching must emit fewer atomicrmw exchanges (fit={a_fit}, over={a_over})"
+            "LDS-fit 3-word compare batching under Partner::Spin must emit fewer atomicrmw exchanges (fit={a_fit}, over={a_over})"
         );
     }
 

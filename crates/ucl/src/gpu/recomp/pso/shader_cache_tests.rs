@@ -1746,4 +1746,81 @@ fn run47_compute_cache_key_salting_and_default_policy_flags() {
     assert_ne!(id_pl_on, base_id);
     assert_ne!(id_pl_on, run46_salt("ucl-x64-pure-lane-w32-2"));
     assert_eq!(id_pl_on, run46_salt("ucl-x64-pure-lane-w32-3"));
+
+    // 4. `UCL_X64_PARTNER_PRESENT_VERIFIED`: defaults ON (shares base identity), opt-out (`=0`)
+    //    salts direct Compute/Mesh and updates ComputePolicyKey without affecting Pixel/HLSL.
+    if std::env::var_os("UCL_X64_PARTNER_PRESENT_VERIFIED").is_none() {
+        assert!(emit::x64_partner_present_verified_wanted());
+        assert!(compute_policy_key_for_shader(&blob).x64_partner_present_verified);
+    }
+    let (id_pp_on, id_pp_off, id_pp_mesh_off, id_pp_ps_off, id_pp_hlsl_off, pk_pp_on, pk_pp_off) = {
+        let _lds = emit::set_x64_lds_mask_demand_for_test(false);
+        let _uni = emit::set_uniform_mem_handles_for_test(false);
+        let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+        let (on, pk_on) = {
+            let _pp = emit::set_x64_partner_present_verified_for_test(true);
+            (
+                translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+                compute_policy_key_for_shader(&blob),
+            )
+        };
+        let (off, mesh_off, ps_off, hlsl_off, pk_off) = {
+            let _pp = emit::set_x64_partner_present_verified_for_test(false);
+            (
+                translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+                translated::effective_identity_for(base_id, &blob, Stage::Mesh, true),
+                translated::effective_identity_for(base_id, &blob, Stage::Pixel, true),
+                translated::effective_identity_for(base_id, &blob, Stage::Compute, false),
+                compute_policy_key_for_shader(&blob),
+            )
+        };
+        (on, off, mesh_off, ps_off, hlsl_off, pk_on, pk_off)
+    };
+    assert_eq!(id_pp_on, base_id, "default-ON Partner::Present shares base identity");
+    assert_ne!(id_pp_off, base_id, "opt-out Partner::Present=0 must salt direct Compute");
+    assert_eq!(id_pp_mesh_off, id_pp_off, "opt-out Partner::Present=0 must salt direct Mesh identically");
+    assert_eq!(id_pp_ps_off, base_id, "Pixel stage must ignore UCL_X64_PARTNER_PRESENT_VERIFIED");
+    assert_eq!(id_pp_hlsl_off, base_id, "HLSL backend must ignore UCL_X64_PARTNER_PRESENT_VERIFIED");
+    assert!(pk_pp_on.x64_partner_present_verified);
+    assert!(!pk_pp_off.x64_partner_present_verified);
+    assert_ne!(pk_pp_on, pk_pp_off);
+
+    // 5. `UCL_TWO_PASS_MESH_PRECLEAR_NAN`: defaults ON (shares base identity), opt-out (`=0`)
+    //    salts direct Stage::Mesh and updates ComputePolicyKey without affecting Compute/Pixel/HLSL.
+    if std::env::var_os("UCL_TWO_PASS_MESH_PRECLEAR_NAN").is_none() {
+        assert!(emit::two_pass_mesh_preclear_nan_wanted());
+        assert!(compute_policy_key_for_shader(&blob).two_pass_mesh_preclear_nan);
+    }
+    let (id_nan_mesh_on, id_nan_mesh_off, id_nan_cs_off, id_nan_ps_off, id_nan_hlsl_off, pk_nan_on, pk_nan_off) = {
+        let _lds = emit::set_x64_lds_mask_demand_for_test(false);
+        let _uni = emit::set_uniform_mem_handles_for_test(false);
+        let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+        let _pp = emit::set_x64_partner_present_verified_for_test(true);
+        let (on, pk_on) = {
+            let _nan = emit::set_two_pass_mesh_preclear_nan_for_test(true);
+            (
+                translated::effective_identity_for(base_id, &blob, Stage::Mesh, true),
+                compute_policy_key_for_shader(&blob),
+            )
+        };
+        let (off, cs_off, ps_off, hlsl_off, pk_off) = {
+            let _nan = emit::set_two_pass_mesh_preclear_nan_for_test(false);
+            (
+                translated::effective_identity_for(base_id, &blob, Stage::Mesh, true),
+                translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+                translated::effective_identity_for(base_id, &blob, Stage::Pixel, true),
+                translated::effective_identity_for(base_id, &blob, Stage::Mesh, false),
+                compute_policy_key_for_shader(&blob),
+            )
+        };
+        (on, off, cs_off, ps_off, hlsl_off, pk_on, pk_off)
+    };
+    assert_eq!(id_nan_mesh_on, base_id, "default-ON two-pass mesh preclear qNaN shares base identity");
+    assert_ne!(id_nan_mesh_off, base_id, "opt-out UCL_TWO_PASS_MESH_PRECLEAR_NAN=0 must salt direct Mesh");
+    assert_eq!(id_nan_cs_off, base_id, "Compute stage must ignore UCL_TWO_PASS_MESH_PRECLEAR_NAN");
+    assert_eq!(id_nan_ps_off, base_id, "Pixel stage must ignore UCL_TWO_PASS_MESH_PRECLEAR_NAN");
+    assert_eq!(id_nan_hlsl_off, base_id, "HLSL backend must ignore UCL_TWO_PASS_MESH_PRECLEAR_NAN");
+    assert!(pk_nan_on.two_pass_mesh_preclear_nan);
+    assert!(!pk_nan_off.two_pass_mesh_preclear_nan);
+    assert_ne!(pk_nan_on, pk_nan_off);
 }

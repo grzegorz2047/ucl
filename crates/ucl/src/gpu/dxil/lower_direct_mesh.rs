@@ -138,11 +138,313 @@ fn param_conv_kind(e: &SigElement, raw32_compr_regs: &BTreeSet<u32>) -> DmConvKi
     }
 }
 
-/// Maximum whole-record `max_vertices` that DXIL `ms_6_6` accepts for `elements` attributes
-/// besides `SV_Position` (D3D12 32 KiB mesh output cap, accounted in 32-vertex chunks).
-fn direct_mesh_max_vertices_cap(elements: usize) -> u32 {
-    let vbytes = 16 * (1 + elements as u32);
+/// Maximum whole-record `max_vertices` that DXIL `ms_6_6` accepts for `total_rows` packed
+/// `float4` vertex output rows (including `SV_Position`), accounted in 32-vertex chunks
+/// against the 32 KiB mesh payload ceiling.
+fn direct_mesh_max_vertices_cap_rows(total_rows: u32) -> u32 {
+    let vbytes = 16 * total_rows.max(1);
     (32_768 / vbytes).min(256) / 32 * 32
+}
+
+/// Conservative forward dataflow upper bound on `M0 & 0x3FF` (`vtx_cnt`) across every reachable
+/// `S_SENDMSG(GS_ALLOC_REQ)` (`SIMM16 & 0xF == 9`). Fails closed to `ms.max_vertices` on any
+/// dynamic/unbounded `M0` source, indirect transfer, or missing `GS_ALLOC_REQ`.
+pub(super) fn static_gs_alloc_max_vertices(
+    cfg: &super::cfg::Cfg,
+    ms: &MsInterface,
+    waterfall_seeds: &super::waterfall::WaterfallSeeds,
+) -> u32 {
+    if cfg.rpo.is_empty() || cfg.blocks.is_empty() {
+        return ms.max_vertices;
+    }
+    const TOP: (u32, Option<u32>) = (0x3FF, None);
+    let nb = cfg.blocks.len();
+    let mut in_state: Vec<[(u32, Option<u32>); 125]> = vec![[TOP; 125]; nb];
+    let mut visited = vec![false; nb];
+    let entry = cfg.rpo[0];
+    visited[entry] = true;
+
+    let read_src = |st: &[(u32, Option<u32>); 125], code: u64, lit: Option<u32>| -> (u32, Option<u32>) {
+        match code {
+            0..=124 => st[code as usize],
+            125 => (0, Some(0)),
+            128..=192 => {
+                let k = (code - 128) as u32;
+                (k & 0x3FF, Some(k))
+            }
+            193..=208 => {
+                let k = (-((code - 192) as i32)) as u32;
+                (k & 0x3FF, Some(k))
+            }
+            255 => match lit {
+                Some(k) => (k & 0x3FF, Some(k)),
+                None => TOP,
+            },
+            _ => TOP,
+        }
+    };
+
+    let step_inst = |d: &Decoded, st: &mut [(u32, Option<u32>); 125]| {
+        let n = d.inst.name;
+        if (d.inst.flags & rdna2::F_INDIRECT) != 0
+            || matches!(n, "S_SETPC_B64" | "S_SWAPPC_B64")
+            || n.starts_with("S_CALL")
+        {
+            *st = [TOP; 125];
+            return;
+        }
+        if let Some(seeds) = waterfall_seeds.get(&d.pc) {
+            for &(sb, _) in seeds {
+                if (sb as usize) < 125 {
+                    st[sb as usize] = TOP;
+                }
+            }
+        }
+        // Snapshot old `SDST` before conservative clobbering for read-modify-write scalar ops.
+        let sdst_opt = rdna2::field_value(d.enc, &d.words, "SDST").filter(|&r| r < 125);
+        let old_sdst = sdst_opt.map(|r| st[r as usize]).unwrap_or(TOP);
+        let s0 = rdna2::field_value(d.enc, &d.words, "SSRC0").map(|c| read_src(st, c, d.literal));
+        let s1 = rdna2::field_value(d.enc, &d.words, "SSRC1").map(|c| read_src(st, c, d.literal));
+
+        let computed: Option<(usize, (u32, Option<u32>))> = sdst_opt.and_then(|dst| {
+            let di = dst as usize;
+            let val = match n {
+                "S_MOV_B32" => s0?,
+                "S_MOVK_I32" => {
+                    let imm = rdna2::field_value(d.enc, &d.words, "SIMM16")? as i16 as i32 as u32;
+                    (imm & 0x3FF, Some(imm))
+                }
+                "S_AND_B32" => {
+                    let (a, b) = (s0?, s1?);
+                    match (a.1, b.1) {
+                        (Some(ka), Some(kb)) => {
+                            let c = ka & kb;
+                            (c & 0x3FF, Some(c))
+                        }
+                        _ => (a.0.min(b.0), None),
+                    }
+                }
+                "S_OR_B32" => {
+                    let (a, b) = (s0?, s1?);
+                    match (a.1, b.1) {
+                        (Some(ka), Some(kb)) => {
+                            let c = ka | kb;
+                            (c & 0x3FF, Some(c))
+                        }
+                        _ => (a.0.saturating_add(b.0).min(0x3FF), None),
+                    }
+                }
+                "S_LSHL_B32" => {
+                    let (a, b) = (s0?, s1?);
+                    match (a.1, b.1) {
+                        (Some(ka), Some(kb)) => {
+                            let c = ka.wrapping_shl(kb & 31);
+                            (c & 0x3FF, Some(c))
+                        }
+                        (None, Some(kb)) => {
+                            let sh = kb & 31;
+                            if sh >= 10 {
+                                (0, None)
+                            } else {
+                                (a.0.checked_shl(sh).unwrap_or(0x3FF).min(0x3FF), None)
+                            }
+                        }
+                        _ => TOP,
+                    }
+                }
+                "S_LSHR_B32" => {
+                    let (a, b) = (s0?, s1?);
+                    match (a.1, b.1) {
+                        (Some(ka), Some(kb)) => {
+                            let c = ka.wrapping_shr(kb & 31);
+                            (c & 0x3FF, Some(c))
+                        }
+                        _ => TOP,
+                    }
+                }
+                "S_MIN_U32" => {
+                    let (a, b) = (s0?, s1?);
+                    match (a.1, b.1) {
+                        (Some(ka), Some(kb)) => {
+                            let c = ka.min(kb);
+                            (c & 0x3FF, Some(c))
+                        }
+                        (Some(ka), None) if ka <= 0x3FF => (ka, None),
+                        (None, Some(kb)) if kb <= 0x3FF => (kb, None),
+                        _ => TOP,
+                    }
+                }
+                "S_ADD_U32" | "S_ADD_I32" => {
+                    let (a, b) = (s0?, s1?);
+                    match (a.1, b.1) {
+                        (Some(ka), Some(kb)) => {
+                            let c = ka.wrapping_add(kb);
+                            (c & 0x3FF, Some(c))
+                        }
+                        _ => (a.0.saturating_add(b.0).min(0x3FF), None),
+                    }
+                }
+                "S_ADDK_I32" => {
+                    let imm = rdna2::field_value(d.enc, &d.words, "SIMM16")? as i16 as i32 as u32;
+                    match old_sdst.1 {
+                        Some(ka) => {
+                            let c = ka.wrapping_add(imm);
+                            (c & 0x3FF, Some(c))
+                        }
+                        None if (imm as i32) >= 0 => (old_sdst.0.saturating_add(imm & 0x3FF).min(0x3FF), None),
+                        None => TOP,
+                    }
+                }
+                "S_BFE_U32" => {
+                    let (a, b) = (s0?, s1?);
+                    match (a.1, b.1) {
+                        (Some(ka), Some(kb)) => {
+                            let off = kb & 31;
+                            let width = (kb >> 16) & 0x7F;
+                            let c = if width == 0 {
+                                0
+                            } else if width >= 32 {
+                                ka >> off
+                            } else {
+                                (ka >> off) & ((1u32 << width) - 1)
+                            };
+                            (c & 0x3FF, Some(c))
+                        }
+                        (None, Some(kb)) => {
+                            let width = (kb >> 16) & 0x7F;
+                            if width == 0 {
+                                (0, Some(0))
+                            } else if width < 10 {
+                                ((1u32 << width) - 1, None)
+                            } else {
+                                TOP
+                            }
+                        }
+                        _ => TOP,
+                    }
+                }
+                "S_BCNT1_I32_B32" => (32, None),
+                "S_BCNT1_I32_B64" => (64, None),
+                "S_PACK_LL_B32_B16" => {
+                    let (a, b) = (s0?, s1?);
+                    match (a.1, b.1) {
+                        (Some(ka), Some(kb)) => {
+                            let c = (ka & 0xFFFF) | ((kb & 0xFFFF) << 16);
+                            (c & 0x3FF, Some(c))
+                        }
+                        _ => (a.0, None),
+                    }
+                }
+                "S_BFI_B32" => {
+                    let (mask, ins) = (s0?, s1?);
+                    match (mask.1, ins.1, old_sdst.1) {
+                        (Some(km), Some(ki), Some(ko)) => {
+                            let c = (km & ki) | (!km & ko);
+                            (c & 0x3FF, Some(c))
+                        }
+                        (Some(km), _, _) if (km & 0x3FF) == 0 => (old_sdst.0, None),
+                        (Some(km), _, _) if (km & 0x3FF) == 0x3FF => (ins.0, None),
+                        _ => TOP,
+                    }
+                }
+                "S_CSELECT_B32" => {
+                    let (a, b) = (s0?, s1?);
+                    (a.0.max(b.0), if a.1 == b.1 { a.1 } else { None })
+                }
+                "S_CMOV_B32" => {
+                    let a = s0?;
+                    (old_sdst.0.max(a.0), if old_sdst.1 == a.1 { old_sdst.1 } else { None })
+                }
+                _ => return None,
+            };
+            Some((di, val))
+        });
+
+        // Conservatively clobber every scalar register written by `d`.
+        let (_, sw) = rdna2::sgpr_uses(d);
+        for reg in sw {
+            if (reg as usize) < 125 {
+                st[reg as usize] = TOP;
+            }
+        }
+        if let Some(r) = sdst_opt {
+            st[r as usize] = TOP;
+        }
+        if matches!(n, "V_READLANE_B32" | "V_READFIRSTLANE_B32") {
+            if let Some(r) = rdna2::field_value(d.enc, &d.words, "VDST").filter(|&r| r < 125) {
+                st[r as usize] = TOP;
+            }
+        }
+        if n.starts_with("S_MOVRELD") || n.starts_with("S_MOVRELSD") {
+            let base = rdna2::field_value(d.enc, &d.words, "SDST").unwrap_or(0).min(106) as usize;
+            for slot in &mut st[base..106] {
+                *slot = TOP;
+            }
+        }
+        if let Some((di, val)) = computed {
+            st[di] = val;
+        }
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &cfg.rpo {
+            if !visited[b] {
+                continue;
+            }
+            let mut st = in_state[b];
+            for &idx in &cfg.blocks[b].insts {
+                step_inst(&cfg.insts[idx], &mut st);
+            }
+            let succs: [Option<usize>; 2] = match cfg.blocks[b].term {
+                super::cfg::Term::Jump(t) => [Some(t), None],
+                super::cfg::Term::Cond(_, t, f) => [Some(t), Some(f)],
+                super::cfg::Term::End => [None, None],
+            };
+            for succ in succs.into_iter().flatten() {
+                if !visited[succ] {
+                    visited[succ] = true;
+                    in_state[succ] = st;
+                    changed = true;
+                } else {
+                    let dst = &mut in_state[succ];
+                    for r in 0..125 {
+                        let hi = dst[r].0.max(st[r].0);
+                        let cv = if dst[r].1 == st[r].1 { dst[r].1 } else { None };
+                        if dst[r] != (hi, cv) {
+                            dst[r] = (hi, cv);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen_alloc = false;
+    let mut max_vtx = 0u32;
+    for &b in &cfg.rpo {
+        if !visited[b] {
+            continue;
+        }
+        let mut st = in_state[b];
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            if d.inst.name == "S_SENDMSG"
+                && (rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(0) & 0xF) == 9
+            {
+                seen_alloc = true;
+                max_vtx = max_vtx.max(st[124].0);
+            }
+            step_inst(d, &mut st);
+        }
+    }
+    if !seen_alloc {
+        ms.max_vertices
+    } else {
+        max_vtx.max(1).min(ms.max_vertices)
+    }
 }
 
 fn check_tgsm_budget(tgsm_bytes: usize) -> Result<(), DirectMeshRejectReason> {
@@ -389,6 +691,16 @@ impl DmPlanSpec {
             vert_dwords: next_dword,
         }
     }
+
+    /// Exact number of packed DXIL `OSG1` `float4` vertex output rows (matching
+    /// `GraphicsIo::place(Dir::Out)`), packing narrow clip/cull distances and `<4`-col outputs.
+    fn packed_output_rows(&self) -> u32 {
+        let mut gfx_io = GraphicsIo::new(super::container::Stage::Mesh);
+        for spec in &self.outputs {
+            let _ = gfx_io.output(GSig::new(&spec.name, spec.index, spec.kind, spec.ct, spec.cols));
+        }
+        gfx_io.output_vectors()
+    }
 }
 
 fn is_wave64_scalar_mask_op(name: &str) -> bool {
@@ -446,21 +758,14 @@ pub fn assess_direct_mesh_eligibility(
     guest_wave64: bool,
     caps: DirectMeshCaps,
 ) -> Result<DirectMeshEligibility, DirectMeshRejectReason> {
-    let elements = crate::gpu::recomp::emit::passthrough_elements(ms, ps_inputs);
     if ms.threads == 0
         || ms.threads > 128
         || ms.max_vertices == 0
         || ms.max_vertices > 256
         || ms.max_primitives == 0
         || ms.max_primitives > 256
-        || elements > 31
     {
         return Err(DirectMeshRejectReason::OutputBudget);
-    }
-    if ms.max_vertices > direct_mesh_max_vertices_cap(elements)
-        || crate::gpu::recomp::emit::passthrough_split(ms, elements) != 1
-    {
-        return Err(DirectMeshRejectReason::PassthroughSplit);
     }
 
     let report = crate::gpu::recomp::mesh_wave::analyze(code);
@@ -574,7 +879,8 @@ pub fn assess_direct_mesh_eligibility(
 
     let pos_clip_base = crate::gpu::recomp::pos_clip_base(code, &ms.outputs, ms.params.as_deref(), &cfg.insts);
     let plan = DmPlanSpec::compute(ms, ps_inputs, &cfg.insts, pos_clip_base);
-    if plan.vert_dwords > VAR_DM_VERT_MAX {
+    let total_rows = plan.packed_output_rows();
+    if total_rows == 0 || total_rows > 32 || plan.vert_dwords > VAR_DM_VERT_MAX {
         return Err(DirectMeshRejectReason::OutputBudget);
     }
     let has_real_s_barrier = !report.barriers.is_empty();
@@ -583,6 +889,10 @@ pub fn assess_direct_mesh_eligibility(
     let coherent_images = crate::gpu::recomp::emit::coherent_images_for_insts(&cfg.insts, true);
     let waterfall_seeds =
         super::waterfall::collapse_for_stage(&mut cfg, exec_wave64, split_wave64, None, coherent_images);
+    let effective_max_vertices = static_gs_alloc_max_vertices(&cfg, ms, &waterfall_seeds);
+    if effective_max_vertices > direct_mesh_max_vertices_cap_rows(total_rows) {
+        return Err(DirectMeshRejectReason::PassthroughSplit);
+    }
     let all_masks = std::env::var_os("UCL_X64_ALL_MASKS").is_some();
     let precise_lds_sopk =
         split_wave64 && crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
@@ -617,19 +927,22 @@ pub fn assess_direct_mesh_eligibility(
         &waterfall_seeds,
         &spin,
     );
-    if !sync_uniform
-        && super::lanes::plan_direct_mesh_linearize(
+    let dm_linear_plan = if sync_uniform {
+        None
+    } else {
+        let Some(lin) = super::lanes::plan_direct_mesh_linearize(
             &cfg,
             ms.threads,
             exec_wave64,
             split_wave64,
             elide_s_barrier,
+            &waterfall_seeds,
             &spin,
-        )
-        .is_none()
-    {
-        return Err(DirectMeshRejectReason::NonUniformSync);
-    }
+        ) else {
+            return Err(DirectMeshRejectReason::NonUniformSync);
+        };
+        Some(lin)
+    };
 
     let split_bar_bytes = split_and_barrier_tgsm_bytes(
         &cfg.insts,
@@ -637,7 +950,15 @@ pub fn assess_direct_mesh_eligibility(
         split_wave64,
         if split_wave64 { masks.words.max(1) } else { 1 },
     );
-    let tgsm_bytes = DIRECT_MESH_COUNTS_BYTES + split_bar_bytes;
+    let loop_any_bytes = if dm_linear_plan
+        .as_deref()
+        .is_some_and(super::lanes::dm_linear_needs_loop_any)
+    {
+        8
+    } else {
+        0
+    };
+    let tgsm_bytes = DIRECT_MESH_COUNTS_BYTES + split_bar_bytes + loop_any_bytes;
     check_tgsm_budget(tgsm_bytes)?;
 
     Ok(DirectMeshEligibility {
@@ -657,12 +978,13 @@ pub fn direct_mesh_init(
     ms: &MsInterface,
     ps_inputs: Option<&[SigElement]>,
     guest_wave64: bool,
-    insts: &[Decoded],
+    cfg: &super::cfg::Cfg,
     tid: Value,
     io_buf: RawUav,
     pos_clip_base: Option<u64>,
+    extra_tgsm_bytes: usize,
 ) -> LResult<()> {
-    let plan = DmPlanSpec::compute(ms, ps_inputs, insts, pos_clip_base);
+    let plan = DmPlanSpec::compute(ms, ps_inputs, &cfg.insts, pos_clip_base);
     if plan.vert_dwords > VAR_DM_VERT_MAX {
         return Err(format!(
             "direct mesh staged component count {} exceeds limit ({VAR_DM_VERT_MAX})",
@@ -670,12 +992,16 @@ pub fn direct_mesh_init(
         ));
     }
     let existing_tgsm_bytes = lw.s.m.global_bytes_layout(3, false) as usize;
-    if existing_tgsm_bytes + DIRECT_MESH_COUNTS_BYTES > DIRECT_MESH_MAX_TGSM_BYTES {
+    if existing_tgsm_bytes + DIRECT_MESH_COUNTS_BYTES + extra_tgsm_bytes > DIRECT_MESH_MAX_TGSM_BYTES {
         return Err(format!(
             "direct mesh groupshared budget exceeded ({} > {DIRECT_MESH_MAX_TGSM_BYTES})",
-            existing_tgsm_bytes + DIRECT_MESH_COUNTS_BYTES
+            existing_tgsm_bytes + DIRECT_MESH_COUNTS_BYTES + extra_tgsm_bytes
         ));
     }
+
+    let eff_max_vertices = static_gs_alloc_max_vertices(cfg, ms, &lw.waterfall_seeds);
+    let mut ms_eff = ms.clone();
+    ms_eff.max_vertices = eff_max_vertices;
 
     let guest_shift = if guest_wave64 { 6 } else { 5 };
     let guest_wave = lw.lshrc(tid, guest_shift);
@@ -684,8 +1010,8 @@ pub fn direct_mesh_init(
         lw.add_tid_lane = Some(lw.andc(tid, 63));
     }
 
-    let vok = lw.cmpc(Pred::ULt, slot, ms.max_vertices);
-    let pok = lw.cmpc(Pred::ULt, slot, ms.max_primitives);
+    let vok = lw.cmpc(Pred::ULt, slot, ms_eff.max_vertices);
+    let pok = lw.cmpc(Pred::ULt, slot, ms_eff.max_primitives);
     let zero = lw.c(0);
     let mut sgpr = HashMap::new();
     let o3 = lw.init.io_offset_in_entry(&mut lw.s, ((IO_DIRECT_MS_USER_BASE + 3) * 4) as u32);
@@ -766,7 +1092,7 @@ pub fn direct_mesh_init(
 
     lw.direct_mesh = Some(DirectMeshCtx {
         io: gfx_io,
-        ms: ms.clone(),
+        ms: ms_eff,
         slot,
         vok,
         pok,
@@ -1252,7 +1578,16 @@ mod tests {
         );
 
         // Whole-vertex output cap (80 verts x 22 rows -> DXC accounts 96 verts = 33,792 B > 32 KiB)
-        // must fail closed even when 1 primitive makes `passthrough_split == 1` via compact copies.
+        // must fail closed when `M0` is dynamic (unbounded), while qualifying when `S_SENDMSG(9)`
+        // proves a tight static vertex bound (`ok_code` allocates `nv = 3 <= 64`, or `S_BCNT1_I32_B64` <= 64).
+        let dyn_m0_code: Vec<u8> = [
+            encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 0)], None).unwrap(),
+            encode("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None).unwrap(),
+            encode("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 3), ("VSRC2", 3), ("VSRC3", 4), ("DONE", 1)], None).unwrap(),
+            encode("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 5), ("DONE", 1)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
         let compact_only_ms = MsInterface {
             outputs: std::iter::once(sig("SV_Position", 1, 3, 0, 0xF))
                 .chain((0..21).map(|i| SigElement { index: i, ..sig("TEXCOORD", 0, 3, 1 + i, 0xF) }))
@@ -1263,9 +1598,22 @@ mod tests {
             params: None,
         };
         assert_eq!(
-            assess_direct_mesh_eligibility(&ok_code, &compact_only_ms, None, false, rtx3060),
-            Err(DirectMeshRejectReason::PassthroughSplit)
+            assess_direct_mesh_eligibility(&dyn_m0_code, &compact_only_ms, None, false, rtx3060),
+            Err(DirectMeshRejectReason::PassthroughSplit),
+            "dynamic M0 exceeding 32 KiB cap must fail closed"
         );
+        assess_direct_mesh_eligibility(&ok_code, &compact_only_ms, None, false, rtx3060)
+            .expect("static M0 (nv=3 <= 64) must tighten max_vertices and qualify");
+        let k_tight = translate_direct_mesh_rodata(
+            &ok_code,
+            KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 },
+            &compact_only_ms,
+            None,
+            false,
+            &[],
+        )
+        .expect("translate tightened static-M0 mesh");
+        validate::validate(&k_tight.dxil).expect("validate tightened static-M0 mesh");
 
         // Real LDS rejects cleanly with LdsStage.
         let mut lds = ok_code[..ok_code.len() - 4].to_vec();
@@ -1276,7 +1624,8 @@ mod tests {
             Err(DirectMeshRejectReason::LdsStage)
         );
 
-        // Passthrough split > 1 rejects cleanly with PassthroughSplit.
+        // Passthrough split > 1 rejects cleanly with dynamic M0, while qualifying with `S_BCNT1_I32_B64`
+        // (`nv <= 64 <= cap(17 rows) = 96`) and with tightly packed narrow `SV_ClipDistance`/`SV_CullDistance` rows.
         let split_ms = MsInterface {
             outputs: std::iter::once(sig("SV_Position", 1, 3, 0, 0xF))
                 .chain((0..16).map(|i| SigElement { index: i, ..sig("TEXCOORD", 0, 3, 1 + i, 0xF) }))
@@ -1287,9 +1636,61 @@ mod tests {
             params: None,
         };
         assert_eq!(
-            assess_direct_mesh_eligibility(&ok_code, &split_ms, None, false, rtx3060),
+            assess_direct_mesh_eligibility(&dyn_m0_code, &split_ms, None, false, rtx3060),
             Err(DirectMeshRejectReason::PassthroughSplit)
         );
+        let bcnt64_code: Vec<u8> = [
+            encode("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 0)], None).unwrap(),
+            encode("S_LSHL_B32", "ENC_SOP2", &[("SDST", 11), ("SSRC0", 2), ("SSRC1", 140)], None).unwrap(), // << 12
+            encode("S_OR_B32", "ENC_SOP2", &[("SDST", 124), ("SSRC0", 10), ("SSRC1", 11)], None).unwrap(),
+            encode("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None).unwrap(),
+            encode("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 3), ("VSRC2", 3), ("VSRC3", 4), ("DONE", 1)], None).unwrap(),
+            encode("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 5), ("DONE", 1)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+        assess_direct_mesh_eligibility(&bcnt64_code, &split_ms, None, false, rtx3060)
+            .expect("S_BCNT1_I32_B64 static upper bound (<=64 <= 96) must qualify for 17-row mesh");
+        let k_bcnt = translate_direct_mesh_rodata(
+            &bcnt64_code,
+            KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 },
+            &split_ms,
+            None,
+            false,
+            &[],
+        )
+        .expect("translate S_BCNT1_I32_B64 tightened mesh");
+        validate::validate(&k_bcnt.dxil).expect("validate S_BCNT1_I32_B64 tightened mesh");
+
+        // Packed rows: SV_Position + 14 float4 TEXCOORD + 4 scalar SV_ClipDistance/SV_CullDistance
+        // = 19 unpacked elements (old cap 96 < 128), but only 16 packed float4 rows (cap 128 == 128!).
+        let packed_clip_ms = MsInterface {
+            outputs: std::iter::once(sig("SV_Position", 1, 3, 0, 0xF))
+                .chain((0..14).map(|i| SigElement { index: i, ..sig("TEXCOORD", 0, 3, 1 + i, 0xF) }))
+                .chain([
+                    SigElement { index: 0, ..sig("SV_ClipDistance", 2, 3, 15, 0x1) },
+                    SigElement { index: 1, ..sig("SV_ClipDistance", 2, 3, 16, 0x1) },
+                    SigElement { index: 0, ..sig("SV_CullDistance", 3, 3, 17, 0x1) },
+                    SigElement { index: 1, ..sig("SV_CullDistance", 3, 3, 18, 0x1) },
+                ])
+                .collect(),
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            params: None,
+        };
+        assess_direct_mesh_eligibility(&dyn_m0_code, &packed_clip_ms, None, false, rtx3060)
+            .expect("16 packed float4 rows (19 unpacked elements) must fit 128 verts in 32 KiB");
+        let k_packed = translate_direct_mesh_rodata(
+            &dyn_m0_code,
+            KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 },
+            &packed_clip_ms,
+            None,
+            false,
+            &[],
+        )
+        .expect("translate packed clip/cull mesh");
+        validate::validate(&k_packed.dxil).expect("validate packed clip/cull mesh");
 
         // Wide outputs (256 verts x 7 rows -> split=1 at 128B/vert) now fit effortlessly under
         // 28 KiB TGSM via per-thread SSA staging (`ucl_dm_stage[2]` = 8 B), while `check_tgsm_budget`
@@ -1635,7 +2036,8 @@ mod tests {
             );
         }
 
-        // (d) Cross-half V_READLANE inside a divergent loop: must FAIL CLOSED (`NonUniformSync`).
+        // (d) Cross-half V_READLANE inside a single-entry divergent loop: qualifies via
+        //     P5 Step 2 (`ucl_dm_loop_any[2]` lockstep coordination, +8 B TGSM) and validates!
         let loop_sync_body = enc(&[
             ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", V + 5), ("SRC1", 165)], None),
             ("S_SUB_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 129)], None),
@@ -1649,10 +2051,99 @@ mod tests {
         loop_sync.extend_from_slice(&loop_sync_body);
         loop_sync.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_sync)], None).unwrap());
         loop_sync.extend_from_slice(&tail_exp);
+        let elig_d = assess_direct_mesh_eligibility(&loop_sync, &ms128, None, true, rtx3060)
+            .expect("single-entry divergent sync loop must qualify via ucl_dm_loop_any");
+        assert!(elig_d.split_wave64 && elig_d.tgsm_bytes >= (DIRECT_MESH_COUNTS_BYTES + 8) as u32);
+        let kd = translate_direct_mesh_rodata(
+            &loop_sync,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &ms128,
+            None,
+            true,
+            &[],
+        )
+        .expect("divergent sync loop DirectMesh must translate");
+        validate::validate(&kd.dxil).expect("divergent sync loop DirectMesh must validate");
+        if crate::gpu::recomp::dxc::location().is_ok() {
+            let dis_d = validate::disassemble(&kd.dxil).expect("disasm divergent sync loop");
+            assert!(
+                dis_d.contains("@ucl_dm_loop_any = external addrspace(3) global [2 x i32]"),
+                "divergent SyncLoop must allocate 8-byte double-buffered ucl_dm_loop_any[2]:\n{dis_d}"
+            );
+            assert!(!dis_d.contains("@ucl_bar"), "must use GROUP_SYNC, not safe_bar:\n{dis_d}");
+        }
+
+        // (d1) Step 1: Uniform sync-bearing natural loop wrapping a divergent interior sync diamond:
+        //      qualifies with ZERO `ucl_dm_loop_any` (`uniform_lockstep = true`) and validates!
+        let inner_arm = enc(&[
+            ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", V + 5), ("SRC1", 165)], None),
+        ]);
+        let inner_tail = enc(&[
+            ("S_SUB_U32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 4), ("SSRC1", 129)], None),
+            ("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 4), ("SSRC1", 128)], None),
+        ]);
+        let mut uloop_body = enc(&[
+            ("S_BFE_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+            ("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None),
+            ("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (inner_arm.len() / 4) as u64)], None),
+        ]);
+        uloop_body.extend_from_slice(&inner_arm);
+        uloop_body.extend_from_slice(&inner_tail);
+        let back_u = (-((uloop_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut uloop_sync = enc(&[
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 131)], None), // uniform count = 3
+        ]);
+        uloop_sync.extend_from_slice(&uloop_body);
+        uloop_sync.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_u)], None).unwrap());
+        uloop_sync.extend_from_slice(&tail_exp);
+        assess_direct_mesh_eligibility(&uloop_sync, &ms128, None, true, rtx3060)
+            .expect("uniform sync loop with interior divergent sync diamond must qualify");
+        let ku = translate_direct_mesh_rodata(
+            &uloop_sync,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &ms128,
+            None,
+            true,
+            &[],
+        )
+        .expect("uniform sync loop DirectMesh must translate");
+        validate::validate(&ku.dxil).expect("uniform sync loop DirectMesh must validate");
+        if crate::gpu::recomp::dxc::location().is_ok() {
+            let dis_u = validate::disassemble(&ku.dxil).expect("disasm uniform sync loop");
+            assert!(
+                !dis_u.contains("@ucl_dm_loop_any"),
+                "uniform SyncLoop (Step 1) must NOT allocate ucl_dm_loop_any:\n{dis_u}"
+            );
+        }
+
+        // (d2) Nested sync-bearing loops MUST still fail closed (`NonUniformSync`).
+        let inner_sync = enc(&[
+            ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", V + 5), ("SRC1", 165)], None),
+            ("S_SUB_U32", "ENC_SOP2", &[("SDST", 1), ("SSRC0", 1), ("SSRC1", 129)], None),
+            ("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 1), ("SSRC1", 128)], None),
+        ]);
+        let back_in = (-((inner_sync.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut outer_body = enc(&[
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 1), ("SSRC0", 130)], None),
+        ]);
+        outer_body.extend_from_slice(&inner_sync);
+        outer_body.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_in)], None).unwrap());
+        outer_body.extend_from_slice(&enc(&[
+            ("S_SUB_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 129)], None),
+            ("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None),
+        ]));
+        let back_out = (-((outer_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut nested_sync = enc(&[
+            ("S_BFE_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+            ("S_ADD_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 129)], None),
+        ]);
+        nested_sync.extend_from_slice(&outer_body);
+        nested_sync.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_out)], None).unwrap());
+        nested_sync.extend_from_slice(&tail_exp);
         assert_eq!(
-            assess_direct_mesh_eligibility(&loop_sync, &ms128, None, true, rtx3060),
+            assess_direct_mesh_eligibility(&nested_sync, &ms128, None, true, rtx3060),
             Err(DirectMeshRejectReason::NonUniformSync),
-            "sync inside a divergent loop must fail closed"
+            "nested sync-bearing loops must fail closed"
         );
 
         // (e) Sync-free scalar loop BEFORE a divergent sync block: must qualify & validate!

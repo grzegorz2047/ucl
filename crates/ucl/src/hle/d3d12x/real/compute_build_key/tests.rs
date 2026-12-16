@@ -16,6 +16,8 @@ fn policy() -> ComputePolicyKey {
         x64_global_waitcnt_order: false,
         x64_pure_lane_w32: false,
         x64_uniform_barrier_sync: false,
+        x64_partner_present_verified: false,
+        two_pass_mesh_preclear_nan: false,
         wave64_spin: true,
         safe_barrier: true,
         per_access_coherent: false,
@@ -68,6 +70,8 @@ fn every_compute_build_input_splits_the_key() {
     mutate_policy(|p| p.x64_global_waitcnt_order = true);
     mutate_policy(|p| p.x64_pure_lane_w32 = true);
     mutate_policy(|p| p.x64_uniform_barrier_sync = true);
+    mutate_policy(|p| p.x64_partner_present_verified = true);
+    mutate_policy(|p| p.two_pass_mesh_preclear_nan = true);
     mutate_policy(|p| p.wave64_spin = false);
     mutate_policy(|p| p.safe_barrier = false);
     mutate_policy(|p| p.per_access_coherent = true);

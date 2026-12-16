@@ -564,8 +564,67 @@ impl Module {
         }
     }
 
+    /// Conservative bitmask of bits provably `0` in an `i32` value, up to `depth` steps deep.
+    pub(in crate::gpu::dxil) fn known_zero_bits_i32(&self, v: Value, depth: u8) -> u32 {
+        if let Some(c) = self.const_u64(v) {
+            return !(c as u32);
+        }
+        if depth == 0 {
+            return 0;
+        }
+        let Value::Inst(j) = v else { return 0 };
+        let d = depth - 1;
+        let low_mask = |tz: u32| -> u32 {
+            if tz >= 32 { !0u32 } else if tz == 0 { 0 } else { (1u32 << tz) - 1 }
+        };
+        match &self.insts[j as usize].op {
+            Op::Bin(BinOp::And, x, y, 0) => {
+                self.known_zero_bits_i32(*x, d) | self.known_zero_bits_i32(*y, d)
+            }
+            Op::Bin(BinOp::Or | BinOp::Xor, x, y, 0) => {
+                self.known_zero_bits_i32(*x, d) & self.known_zero_bits_i32(*y, d)
+            }
+            Op::Bin(BinOp::Shl, x, sh, 0) => match self.const_u64(*sh) {
+                Some(0) => self.known_zero_bits_i32(*x, d),
+                Some(s) if s < 32 => {
+                    (self.known_zero_bits_i32(*x, d) << s) | low_mask(s as u32)
+                }
+                _ => 0,
+            },
+            Op::Bin(BinOp::LShr, x, sh, 0) => match self.const_u64(*sh) {
+                Some(0) => self.known_zero_bits_i32(*x, d),
+                Some(s) if s < 32 => {
+                    (self.known_zero_bits_i32(*x, d) >> s) | (!0u32 << (32 - s))
+                }
+                _ => 0,
+            },
+            Op::Bin(BinOp::Add | BinOp::Sub, x, y, 0) => {
+                let tz = self
+                    .known_zero_bits_i32(*x, d)
+                    .trailing_ones()
+                    .min(self.known_zero_bits_i32(*y, d).trailing_ones());
+                low_mask(tz)
+            }
+            Op::Bin(BinOp::Mul, x, y, 0) => {
+                let tz = self
+                    .known_zero_bits_i32(*x, d)
+                    .trailing_ones()
+                    .saturating_add(self.known_zero_bits_i32(*y, d).trailing_ones());
+                low_mask(tz)
+            }
+            Op::Select(_, t, f) => {
+                self.known_zero_bits_i32(*t, d) & self.known_zero_bits_i32(*f, d)
+            }
+            Op::Cast(CastOp::ZExt, inner, _) => match self.int_width(self.value_ty(*inner)) {
+                Some(iw) if iw < 32 => !((1u32 << iw) - 1),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
     /// Conservative unsigned `[lo, hi]` value range of an `i32` value, up to `depth` steps deep.
-    fn unsigned_range_i32(&self, v: Value, depth: u8) -> (u32, u32) {
+    pub(in crate::gpu::dxil) fn unsigned_range_i32(&self, v: Value, depth: u8) -> (u32, u32) {
         if let Some(c) = self.const_u64(v) {
             let k = c as u32;
             return (k, k);
@@ -576,14 +635,38 @@ impl Module {
         let Value::Inst(j) = v else { return (0, u32::MAX) };
         let d = depth - 1;
         match &self.insts[j as usize].op {
-            Op::Bin(BinOp::And, x, y, 0) => match self.const_u64(*x).or_else(|| self.const_u64(*y)) {
-                Some(m) => (0, m as u32),
-                None => (0, u32::MAX),
-            },
-            Op::Bin(BinOp::LShr, _, sh, 0) => match self.const_u64(*sh) {
-                Some(s) if s < 32 => (0, u32::MAX >> s),
+            Op::Bin(BinOp::And, x, y, 0) => {
+                let (_, hx) = self.unsigned_range_i32(*x, d);
+                let (_, hy) = self.unsigned_range_i32(*y, d);
+                (0, hx.min(hy))
+            }
+            Op::Bin(BinOp::LShr, a, sh, 0) => match self.const_u64(*sh) {
+                Some(s) if s < 32 => {
+                    let (la, ha) = self.unsigned_range_i32(*a, d);
+                    (la >> s, ha >> s)
+                }
                 _ => (0, u32::MAX),
             },
+            Op::Bin(BinOp::Shl, a, sh, 0) => match self.const_u64(*sh) {
+                Some(s) if s < 32 => {
+                    let (la, ha) = self.unsigned_range_i32(*a, d);
+                    if ((ha as u64) << s) <= u32::MAX as u64 {
+                        (la << s, ha << s)
+                    } else {
+                        (0, u32::MAX)
+                    }
+                }
+                _ => (0, u32::MAX),
+            },
+            Op::Bin(BinOp::Add, x, y, 0) => {
+                let (lx, hx) = self.unsigned_range_i32(*x, d);
+                let (ly, hy) = self.unsigned_range_i32(*y, d);
+                if (hx as u64) + (hy as u64) <= u32::MAX as u64 {
+                    (lx + ly, hx + hy)
+                } else {
+                    (0, u32::MAX)
+                }
+            }
             Op::Cast(CastOp::ZExt, inner, _) => match self.int_width(self.value_ty(*inner)) {
                 Some(iw) if iw < 32 => (0, (1u32 << iw) - 1),
                 _ => (0, u32::MAX),
@@ -3438,6 +3521,7 @@ impl Module {
             }
         }
         if candidates.is_empty() {
+            self.cse_block_local_heap_handles(&order);
             return;
         }
 
@@ -3545,9 +3629,22 @@ impl Module {
                 }
             }
         }
+        const MEM_HEAP_BASE: u64 = crate::gpu::recomp::MEM_HEAP_BASE as u64;
+        const ALL_HEAP_SLOTS: u64 = u64::MAX;
+        let heap_slot_bit = |m: &Module, idx: Value| -> u64 {
+            match m.const_u64(idx) {
+                Some(k) if (MEM_HEAP_BASE..MEM_HEAP_BASE + 64).contains(&k) => {
+                    1u64 << (k - MEM_HEAP_BASE)
+                }
+                _ => ALL_HEAP_SLOTS,
+            }
+        };
         let mut inst_block: Vec<usize> = vec![usize::MAX; self.insts.len()];
         let mut inst_pos: Vec<usize> = vec![usize::MAX; self.insts.len()];
-        let mut first_heap_write_pos: Vec<usize> = vec![usize::MAX; nblocks];
+        // Per-block list of `(pos, written_slot_mask)` for heap writes, plus the total mask
+        // written anywhere in the block (`block_gen_write_mask`).
+        let mut block_heap_writes: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nblocks];
+        let mut block_gen_write_mask: Vec<u64> = vec![0u64; nblocks];
         let mut heap_write_blocks: Vec<usize> = Vec::new();
         for &b in &order {
             let bu = b as usize;
@@ -3563,42 +3660,60 @@ impl Module {
                 if !is_write {
                     continue;
                 }
-                let may_alias_heap = match args.get(1) {
-                    None => true,
+                let write_mask = match args.get(1) {
+                    None => ALL_HEAP_SLOTS,
                     Some(&h_arg) => match peel_annotate(self, h_arg) {
                         Value::Inst(hi) => match &self.insts[hi as usize].op {
-                            Op::Call(hf, _) => self.funcs[*hf as usize].name != "dx.op.createHandleFromBinding",
-                            _ => true,
+                            Op::Call(hf, hargs) => match self.funcs[*hf as usize].name.as_str() {
+                                "dx.op.createHandleFromBinding" => 0,
+                                "dx.op.createHandleFromHeap" if hargs.len() == 4 => {
+                                    heap_slot_bit(self, hargs[1])
+                                }
+                                _ => ALL_HEAP_SLOTS,
+                            },
+                            _ => ALL_HEAP_SLOTS,
                         },
-                        _ => true,
+                        _ => ALL_HEAP_SLOTS,
                     },
                 };
-                if may_alias_heap && first_heap_write_pos[bu] == usize::MAX {
-                    first_heap_write_pos[bu] = pos;
-                    heap_write_blocks.push(bu);
+                if write_mask != 0 {
+                    if block_gen_write_mask[bu] == 0 {
+                        heap_write_blocks.push(bu);
+                    }
+                    block_gen_write_mask[bu] |= write_mask;
+                    block_heap_writes[bu].push((pos, write_mask));
                 }
             }
         }
-        // Forward CFG reachability from any block with a heap store/atomic: if a heap write can
-        // reach a `rawBufferLoad` on a heap handle (earlier in the same block or in any reachable
-        // predecessor/loop iteration), fail closed against Volta+ ITS divergent-store races.
-        let mut block_in_has_heap_write = vec![false; nblocks];
+        // Forward CFG reachability of written heap-slot masks from any block with a heap
+        // store/atomic: preserves Volta+ ITS protection on writable heap buffers while avoiding
+        // false poisoning across disjoint constant UMA heap windows (and never poisoning `u0` /
+        // `GroupId` / constants / pre-store loads).
+        let mut block_in_write_mask = vec![0u64; nblocks];
         let mut wf_work: Vec<usize> = Vec::new();
         for &wb in &heap_write_blocks {
+            let out_m = block_in_write_mask[wb] | block_gen_write_mask[wb];
             for s in self.successors(wb) {
                 let su = s.0 as usize;
-                if su < nblocks && reach[su] && !block_in_has_heap_write[su] {
-                    block_in_has_heap_write[su] = true;
-                    wf_work.push(su);
+                if su < nblocks && reach[su] {
+                    let next = block_in_write_mask[su] | out_m;
+                    if next != block_in_write_mask[su] {
+                        block_in_write_mask[su] = next;
+                        wf_work.push(su);
+                    }
                 }
             }
         }
         while let Some(u) = wf_work.pop() {
+            let out_m = block_in_write_mask[u] | block_gen_write_mask[u];
             for s in self.successors(u) {
                 let su = s.0 as usize;
-                if su < nblocks && reach[su] && !block_in_has_heap_write[su] {
-                    block_in_has_heap_write[su] = true;
-                    wf_work.push(su);
+                if su < nblocks && reach[su] {
+                    let next = block_in_write_mask[su] | out_m;
+                    if next != block_in_write_mask[su] {
+                        block_in_write_mask[su] = next;
+                        wf_work.push(su);
+                    }
                 }
             }
         }
@@ -3632,11 +3747,12 @@ impl Module {
             preds: &'a [Vec<usize>],
             inst_block: &'a [usize],
             inst_pos: &'a [usize],
-            first_heap_write_pos: &'a [usize],
-            block_in_has_heap_write: &'a [bool],
+            block_heap_writes: &'a [Vec<(usize, u64)>],
+            block_in_write_mask: &'a [u64],
             u0_handles: &'a [Value],
-            /// 0 = Unvisited, 1 = Visiting, 2 = Uniform, 3 = NonUniform
+            /// 0 = Unvisited, 1 = Visiting/Tentative in current query, 2 = Proven Uniform, 3 = NonUniform
             state: Vec<u8>,
+            tentative: Vec<u32>,
             block_stamp: Vec<u32>,
             cur_stamp: u32,
         }
@@ -3644,6 +3760,30 @@ impl Module {
         impl<'a> UniformityCtx<'a> {
             fn is_undef(&self, v: Value) -> bool {
                 matches!(v, Value::Const(c) if matches!(self.m.consts[c as usize], super::ConstDef::Undef(_)))
+            }
+
+            /// Top-level cycle-safe optimistic uniformity query: any loop-carried phi cycle whose
+            /// entire dependency & control-dependence closure has zero non-uniform leaves is
+            /// committed as uniform (`state = 2`); on failure, tentative nodes revert to `0` while
+            /// the failed root is cached as `3`.
+            fn query_uniform(&mut self, v: Value) -> bool {
+                self.tentative.clear();
+                let ok = self.is_uniform(v, 0);
+                if ok {
+                    for idx in self.tentative.drain(..) {
+                        self.state[idx as usize] = 2;
+                    }
+                } else {
+                    for idx in self.tentative.drain(..) {
+                        if self.state[idx as usize] == 1 {
+                            self.state[idx as usize] = 0;
+                        }
+                    }
+                    if let Value::Inst(root) = v {
+                        self.state[root as usize] = 3;
+                    }
+                }
+                ok
             }
 
             fn is_uniform(&mut self, v: Value, depth: u16) -> bool {
@@ -3667,12 +3807,19 @@ impl Module {
                         let idx = i as usize;
                         match self.state[idx] {
                             2 => return true,
-                            3 | 1 => return false,
+                            3 => return false,
+                            1 => return true, // Optimistically assume cycle; committed only if whole closure succeeds.
                             _ => {}
                         }
+                        if self.tentative.len() >= 1024 {
+                            return false;
+                        }
                         self.state[idx] = 1;
+                        self.tentative.push(i);
                         let res = self.eval_inst(i, depth + 1);
-                        self.state[idx] = if res { 2 } else { 3 };
+                        if !res {
+                            self.state[idx] = 3;
+                        }
                         res
                     }
                 }
@@ -3797,12 +3944,29 @@ impl Module {
                 true
             }
 
-            fn heap_written_before(&self, inst_idx: u32) -> bool {
+            fn heap_written_before(&self, inst_idx: u32, load_slot_idx: Value) -> bool {
                 let b = self.inst_block[inst_idx as usize];
                 if b == usize::MAX {
                     return true;
                 }
-                self.block_in_has_heap_write[b] || self.first_heap_write_pos[b] < self.inst_pos[inst_idx as usize]
+                let mut written = self.block_in_write_mask[b];
+                let pos = self.inst_pos[inst_idx as usize];
+                for &(wpos, wmask) in &self.block_heap_writes[b] {
+                    if wpos < pos {
+                        written |= wmask;
+                    } else {
+                        break;
+                    }
+                }
+                if written == 0 {
+                    return false;
+                }
+                match self.m.const_u64(load_slot_idx) {
+                    Some(k) if (MEM_HEAP_BASE..MEM_HEAP_BASE + 64).contains(&k) => {
+                        (written & (1u64 << (k - MEM_HEAP_BASE))) != 0
+                    }
+                    _ => true,
+                }
             }
 
             fn eval_call(&mut self, inst_idx: u32, f: u32, args: &[Value], depth: u16) -> bool {
@@ -3850,7 +4014,9 @@ impl Module {
                                 // Fail closed on ROV / globallycoherent heap loads (which may poll
                                 // cross-wave writes) and whenever any heap store/atomic can reach
                                 // this load along the CFG (preventing Volta+ ITS divergent races).
-                                if handle_is_coherent_or_rov(m, handle) || self.heap_written_before(inst_idx) {
+                                if handle_is_coherent_or_rov(m, handle)
+                                    || self.heap_written_before(inst_idx, hargs[1])
+                                {
                                     return false;
                                 }
                                 return self.is_uniform(hargs[1], depth);
@@ -3892,16 +4058,17 @@ impl Module {
                 preds: &preds,
                 inst_block: &inst_block,
                 inst_pos: &inst_pos,
-                first_heap_write_pos: &first_heap_write_pos,
-                block_in_has_heap_write: &block_in_has_heap_write,
+                block_heap_writes: &block_heap_writes,
+                block_in_write_mask: &block_in_write_mask,
                 u0_handles: &u0_handles,
                 state: vec![0u8; self.insts.len()],
+                tentative: Vec::new(),
                 block_stamp: vec![0u32; nblocks],
                 cur_stamp: 0,
             };
             candidates
                 .into_iter()
-                .filter_map(|(inst_idx, idx_val)| ctx.is_uniform(idx_val, 0).then_some(inst_idx))
+                .filter_map(|(inst_idx, idx_val)| ctx.query_uniform(idx_val).then_some(inst_idx))
                 .collect()
         };
 
@@ -3914,11 +4081,10 @@ impl Module {
                     }
                 }
             }
-            // Block-local CSE of newly-identical `(index, is_sampler, nonUniform)`
-            // `createHandleFromHeap` and `(handle, props)` `annotateHandle` calls
-            // (preserving RDNA4 block-locality: never shares across blocks).
-            self.cse_block_local_heap_handles(&order);
         }
+        // Block-local CSE of identical `(index, is_sampler, nonUniform)` `createHandleFromHeap`
+        // and `(handle, props)` `annotateHandle` calls (preserving RDNA4 block-locality).
+        self.cse_block_local_heap_handles(&order);
     }
 
     fn cse_block_local_heap_handles(&mut self, order: &[u32]) {
@@ -7054,7 +7220,6 @@ mod int_minmax_tests {
 
         let slot = s.m.alloca(i32_ty, 4);
         let u0_init = s.raw_load(u0, z0, 1)[0];
-        let u0_lim = s.raw_load(u0, c4, 1)[0];
         let tid = s.thread_id(0);
         let div_cond = s.m.cmp(Pred::Eq, tid, z0);
 
@@ -7098,11 +7263,11 @@ mod int_minmax_tests {
         }
         s.m.br(loop_hdr);
 
-        // (d) Loop-carried Phi (cycle -> must fail closed even with uniform init & bound)
+        // (d) Divergent loop-carried Phi (`loop_phi < tid` -> must fail closed!)
         s.m.set_block(loop_hdr);
         let loop_phi = s.m.phi(i32_ty);
         s.m.add_incoming(loop_phi, u0_init, join_b);
-        let cont = s.m.cmp(Pred::ULt, loop_phi, u0_lim);
+        let cont = s.m.cmp(Pred::ULt, loop_phi, tid);
         s.m.cond_br(cont, loop_body, loop_exit);
 
         s.m.set_block(loop_body);
@@ -7120,10 +7285,55 @@ mod int_minmax_tests {
         s.m.refine_uniform_heap_handles();
 
         let (unif, nonunif) = count_heap_handles(&s.m);
-        assert_eq!(unif, 0, "divergent/alloca/wave/loop handles must NOT become uniform (unif={unif}, nonunif={nonunif})");
+        assert_eq!(unif, 0, "divergent/alloca/wave/divergent-loop handles must NOT become uniform (unif={unif}, nonunif={nonunif})");
         assert_eq!(nonunif, 6, "all 6 non-uniform handles must survive with nonUniform=true");
         let dxil = s.finish_optimized([32, 1, 1], None).expect("finish fail-closed shader");
         validate::validate(&dxil).expect("validate fail-closed shader");
+
+        // 1b. Uniform loop-carried Phi (`loop_phi = Phi(u0_init, loop_phi + 1)` with uniform
+        //     `loop_phi < u0_lim`) MUST be promoted to `nonUniform=false` by cycle-safe phi analysis.
+        let mut s_uloop = Shader::new(Stage::Compute, (6, 6));
+        let u0_ul = s_uloop.raw_uav(0, 0);
+        let out_ul = s_uloop.raw_uav(1, 0);
+        let i32_ul = s_uloop.m.i32();
+        let z0_ul = s_uloop.m.i32c(0);
+        let c1_ul = s_uloop.m.i32c(1);
+        let c4_ul = s_uloop.m.i32c(4);
+        let init_ul = s_uloop.raw_load(u0_ul, z0_ul, 1)[0];
+        let lim_ul = s_uloop.raw_load(u0_ul, c4_ul, 1)[0];
+        let entry_ul = s_uloop.m.current_block();
+        let hdr_ul = s_uloop.m.new_block();
+        let body_ul = s_uloop.m.new_block();
+        let exit_ul = s_uloop.m.new_block();
+        s_uloop.m.br(hdr_ul);
+
+        s_uloop.m.set_block(hdr_ul);
+        let phi_ul = s_uloop.m.phi(i32_ul);
+        s_uloop.m.add_incoming(phi_ul, init_ul, entry_ul);
+        let cond_ul = s_uloop.m.cmp(Pred::ULt, phi_ul, lim_ul);
+        s_uloop.m.cond_br(cond_ul, body_ul, exit_ul);
+
+        s_uloop.m.set_block(body_ul);
+        let h_ul = s_uloop.heap_raw_buffer(phi_ul, false, true);
+        let v_ul = s_uloop.raw_load(h_ul, z0_ul, 1)[0];
+        s_uloop.raw_store(out_ul, z0_ul, &[v_ul]);
+        let next_ul = s_uloop.m.bin(BinOp::Add, phi_ul, c1_ul);
+        s_uloop.m.add_incoming(phi_ul, next_ul, body_ul);
+        s_uloop.m.br(hdr_ul);
+
+        s_uloop.m.set_block(exit_ul);
+        s_uloop.m.ret();
+
+        s_uloop.m.optimize();
+        s_uloop.m.refine_uniform_heap_handles();
+        let (unif_ul, nonunif_ul) = count_heap_handles(&s_uloop.m);
+        assert_eq!(
+            (unif_ul, nonunif_ul),
+            (1, 0),
+            "uniform loop-carried phi handle must promote to nonUniform=false (unif={unif_ul}, nonunif={nonunif_ul})"
+        );
+        let dxil_ul = s_uloop.finish_optimized([32, 1, 1], None).expect("finish uniform-loop shader");
+        validate::validate(&dxil_ul).expect("validate uniform-loop shader");
 
         // 2. Any write to `u0` clears `u0_handles`, so a `rawBufferLoad(u0, const)` handle stays nonUniform=true.
         let mut s2 = Shader::new(Stage::Compute, (6, 6));
@@ -7370,6 +7580,89 @@ mod int_minmax_tests {
 
         let dxil = s.finish_optimized([32, 1, 1], None).expect("finish textureStore+CSE shader");
         validate::validate(&dxil).expect("validate textureStore+CSE shader");
+    }
+
+    #[test]
+    fn refine_uniform_heap_handles_narrow_heap_written_before_preserves_u0_and_disjoint_slots() {
+        use super::super::super::container::Stage;
+        use super::super::super::shader::Shader;
+        use super::super::super::validate;
+
+        let count_heap_handles = |m: &Module| -> (usize, usize) {
+            let (mut unif, mut nonunif) = (0usize, 0usize);
+            for b in &m.blocks {
+                for &i in b {
+                    if let Op::Call(f, args) = &m.insts[i as usize].op {
+                        if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" && args.len() == 4 {
+                            match m.const_u64(args[3]) {
+                                Some(0) => unif += 1,
+                                Some(1) => nonunif += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            (unif, nonunif)
+        };
+
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let u0 = s.raw_uav(0, 0);
+        let out = s.raw_uav(1, 0);
+        let z0 = s.m.i32c(0);
+        let c4 = s.m.i32c(4);
+        let c8 = s.m.i32c(8);
+        let c12 = s.m.i32c(12);
+        let base = crate::gpu::recomp::MEM_HEAP_BASE;
+        let slot_written = s.m.i32c(base + 1);
+        let slot_ro = s.m.i32c(base + 2);
+
+        // Write to heap slot `base + 1` FIRST (UAV handle).
+        let h_wr = s.heap_raw_buffer(slot_written, true, true);
+        let u0_val = s.raw_load(u0, z0, 1)[0];
+        s.raw_store(h_wr, z0, &[u0_val]);
+
+        // (1) Handle from `u0` load AFTER heap store -> MUST promote to uniform!
+        let idx_u0 = s.raw_load(u0, c4, 1)[0];
+        let h_u0 = s.heap_raw_buffer(idx_u0, true, true);
+        let v1 = s.raw_load(h_u0, z0, 1)[0];
+
+        // (2) Handle from `GroupId` AFTER heap store -> MUST promote to uniform!
+        let gid = s.group_id(0);
+        let h_gid = s.heap_raw_buffer(gid, true, true);
+        let v2 = s.raw_load(h_gid, z0, 1)[0];
+
+        // (3) Handle loaded from DISJOINT constant heap slot `base + 2` AFTER store to `base + 1` -> MUST promote!
+        let h_ro = s.heap_raw_buffer(slot_ro, true, true);
+        let idx_ro = s.raw_load(h_ro, z0, 1)[0];
+        let h_from_ro = s.heap_raw_buffer(idx_ro, true, true);
+        let v3 = s.raw_load(h_from_ro, z0, 1)[0];
+
+        // (4) Handle loaded from WRITTEN heap slot `base + 1` AFTER store to `base + 1` -> MUST stay nonUniform=true!
+        let h_wr2 = s.heap_raw_buffer(slot_written, true, true);
+        let idx_wr = s.raw_load(h_wr2, z0, 1)[0];
+        let h_from_wr = s.heap_raw_buffer(idx_wr, true, true);
+        let v4 = s.raw_load(h_from_wr, z0, 1)[0];
+
+        s.raw_store(out, z0, &[v1]);
+        s.raw_store(out, c4, &[v2]);
+        s.raw_store(out, c8, &[v3]);
+        s.raw_store(out, c12, &[v4]);
+        s.m.ret();
+
+        s.m.optimize();
+        s.m.refine_uniform_heap_handles();
+
+        // Expected: `h_wr` (CSE'd with `h_wr2`), `h_u0`, `h_gid`, `h_ro`, `h_from_ro` are uniform (5);
+        // ONLY `h_from_wr` stays non-uniform (1)!
+        let (unif, nonunif) = count_heap_handles(&s.m);
+        assert_eq!(
+            (unif, nonunif),
+            (5, 1),
+            "post-store u0/GroupId/disjoint-slot handles must promote while same-slot post-store load stays nonUniform (unif={unif}, nonunif={nonunif})"
+        );
+        let dxil = s.finish_optimized([32, 1, 1], None).expect("finish narrow heap_written_before shader");
+        validate::validate(&dxil).expect("validate narrow heap_written_before shader");
     }
 
 }

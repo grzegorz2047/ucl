@@ -19,10 +19,10 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_RECOMP_DXIL" | "UCL_RECOMP_NO_STRUCTURED" | "UCL_SAFE_BARRIER" |
         "UCL_SPLIT_WAVE64" | "UCL_TWO_PASS_DRAW" | "UCL_TWO_PASS_EMPTY_MESH" |
         "UCL_TWO_PASS_FINITE_POS" | "UCL_TWO_PASS_NO_VIEW_INSTANCING" |
-        "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_UNIFORM_MEM_HANDLES" | "UCL_WAVE64_SPIN" |
+        "UCL_TWO_PASS_MESH_PRECLEAR_NAN" | "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_UNIFORM_MEM_HANDLES" | "UCL_WAVE64_SPIN" |
         "UCL_WAVE_UNIFORM_HANDLES" | "UCL_WT" |
         "UCL_X64_ALL_MASKS" | "UCL_X64_GLOBAL_WAITCNT_ORDER" | "UCL_X64_LDS_MASK_DEMAND" |
-        "UCL_X64_PURE_LANE_W32" | "UCL_X64_UNIFORM_BARRIER_SYNC" |
+        "UCL_X64_PARTNER_PRESENT_VERIFIED" | "UCL_X64_PURE_LANE_W32" | "UCL_X64_UNIFORM_BARRIER_SYNC" |
         "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
         "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
         || matches!(name, "UCL_DXIL_OPT_V2" | "UCL_WATERFALL_COLLAPSE")
@@ -35,6 +35,8 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     let mut raw_uniform_mem_handles: Option<String> = None;
     let mut raw_wave_uniform_handles: Option<String> = None;
     let mut raw_x64_uniform_barrier_sync: Option<String> = None;
+    let mut raw_x64_partner_present_verified: Option<String> = None;
+    let mut raw_two_pass_mesh_preclear_nan: Option<String> = None;
     let mut raw_direct_mesh: Option<String> = None;
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
@@ -85,6 +87,14 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             raw_x64_uniform_barrier_sync = Some(value);
             continue;
         }
+        if name == "UCL_X64_PARTNER_PRESENT_VERIFIED" {
+            raw_x64_partner_present_verified = Some(value);
+            continue;
+        }
+        if name == "UCL_TWO_PASS_MESH_PRECLEAR_NAN" {
+            raw_two_pass_mesh_preclear_nan = Some(value);
+            continue;
+        }
         if name == "UCL_DIRECT_MESH" {
             raw_direct_mesh = Some(value);
             continue;
@@ -111,6 +121,12 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     }
     if crate::gpu::recomp::emit::parse_opt_in_flag(raw_x64_uniform_barrier_sync.as_deref()) {
         settings.push(("UCL_X64_UNIFORM_BARRIER_SYNC".to_string(), "1".to_string()));
+    }
+    if !crate::gpu::recomp::emit::parse_opt_out_flag(raw_x64_partner_present_verified.as_deref()) {
+        settings.push(("UCL_X64_PARTNER_PRESENT_VERIFIED".to_string(), "0".to_string()));
+    }
+    if !crate::gpu::recomp::emit::parse_opt_out_flag(raw_two_pass_mesh_preclear_nan.as_deref()) {
+        settings.push(("UCL_TWO_PASS_MESH_PRECLEAR_NAN".to_string(), "0".to_string()));
     }
     if crate::gpu::recomp::emit::parse_opt_in_flag(raw_direct_mesh.as_deref()) {
         settings.push(("UCL_DIRECT_MESH".to_string(), "1".to_string()));
@@ -203,6 +219,28 @@ mod tests {
             plain,
             key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_LDS_MASK_DEMAND", "0")]),
             "UCL_X64_LDS_MASK_DEMAND=0 must partition warm-library settings key"
+        );
+        assert!(semantic_pipeline_setting("UCL_X64_PARTNER_PRESENT_VERIFIED"));
+        assert_eq!(
+            plain,
+            key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_PARTNER_PRESENT_VERIFIED", "1")]),
+            "UCL_X64_PARTNER_PRESENT_VERIFIED defaults ON and shares base key with =1"
+        );
+        assert_ne!(
+            plain,
+            key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_PARTNER_PRESENT_VERIFIED", "0")]),
+            "UCL_X64_PARTNER_PRESENT_VERIFIED=0 must partition warm-library settings key"
+        );
+        assert!(semantic_pipeline_setting("UCL_TWO_PASS_MESH_PRECLEAR_NAN"));
+        assert_eq!(
+            plain,
+            key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_TWO_PASS_MESH_PRECLEAR_NAN", "1")]),
+            "UCL_TWO_PASS_MESH_PRECLEAR_NAN defaults ON and shares base key with =1"
+        );
+        assert_ne!(
+            plain,
+            key(&[("UCL_DIRECT_DXIL", "1"), ("UCL_TWO_PASS_MESH_PRECLEAR_NAN", "0")]),
+            "UCL_TWO_PASS_MESH_PRECLEAR_NAN=0 must partition warm-library settings key"
         );
     }
 

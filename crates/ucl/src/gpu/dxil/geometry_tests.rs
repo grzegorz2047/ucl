@@ -681,24 +681,74 @@ fn two_pass_mesh_barrier_timeout_zeroes_header_and_validates() {
         max_primitives: 64,
         params: None,
     };
-    for (label, wave64, split) in [("wave32", false, false), ("wave64_split", true, true)] {
+    // 1. Under `Partner::Spin` / `safe_bar` (`UCL_X64_PARTNER_PRESENT_VERIFIED=0` for wave64_split,
+    //    and always for wave32), both preclear and `mesh_dead` timeout header (0,0) stores exist.
+    {
+        let _pp_off = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
+        for (label, wave64, split) in [("wave32", false, false), ("wave64_split_spin", true, true)] {
+            let k = super::kernel::translate_mesh(
+                &code,
+                KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 },
+                &ms,
+            )
+            .unwrap_or_else(|e| panic!("{label}: translate_mesh: {e}"));
+            super::validate::validate(&k.dxil).unwrap_or_else(|e| panic!("{label}: validate: {e}"));
+            if dxc::create_instance().is_some() {
+                let dis = super::validate::disassemble(&k.dxil).expect("disasm");
+                let header_zero_stores = dis.matches("i32 0, i32 0, i32 undef, i32 undef, i8 3, i32 4").count();
+                assert!(
+                    header_zero_stores >= 2,
+                    "{label}: expected both preclear and mesh_dead header (0,0) stores, got {header_zero_stores}:\n{dis}"
+                );
+                assert!(
+                    dis.contains("i32 2143289344, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
+                    "{label}: expected qNaN vertex pos.x preclear store:\n{dis}"
+                );
+            }
+        }
+    }
+    // 2. Under P1 default-ON (`Partner::Present`), uniform `wave64_split` uses `GROUP_SYNC` with
+    //    no `safe_bar`/`mesh_dead` timeout path while keeping entry preclear + qNaN pos.x intact.
+    {
         let k = super::kernel::translate_mesh(
             &code,
-            KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 },
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
             &ms,
         )
-        .unwrap_or_else(|e| panic!("{label}: translate_mesh: {e}"));
-        super::validate::validate(&k.dxil).unwrap_or_else(|e| panic!("{label}: validate: {e}"));
+        .expect("wave64_split Partner::Present translate_mesh");
+        super::validate::validate(&k.dxil).expect("wave64_split Partner::Present validate");
+        if dxc::create_instance().is_some() {
+            let dis = super::validate::disassemble(&k.dxil).expect("disasm");
+            assert!(!dis.contains("@ucl_bar"), "P1 uniform wave64_split must not emit safe_bar:\n{dis}");
+            assert!(
+                dis.contains("i32 0, i32 0, i32 undef, i32 undef, i8 3, i32 4")
+                    && dis.contains("i32 2143289344, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
+                "P1 uniform wave64_split must preserve entry header (0,0) + qNaN pos.x preclear:\n{dis}"
+            );
+        }
+    }
+    // 3. Opt-out `UCL_TWO_PASS_MESH_PRECLEAR_NAN=0`: omits qNaN vertex preclear and `mesh_dead`
+    //    timeout header-zero while keeping entry `(nv, np)` header preclear intact and valid.
+    {
+        let _pp_off = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
+        let _nan_off = crate::gpu::recomp::emit::set_two_pass_mesh_preclear_nan_for_test(false);
+        let k = super::kernel::translate_mesh(
+            &code,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &ms,
+        )
+        .expect("opt-out UCL_TWO_PASS_MESH_PRECLEAR_NAN=0 translate_mesh");
+        super::validate::validate(&k.dxil).expect("opt-out UCL_TWO_PASS_MESH_PRECLEAR_NAN=0 validate");
         if dxc::create_instance().is_some() {
             let dis = super::validate::disassemble(&k.dxil).expect("disasm");
             let header_zero_stores = dis.matches("i32 0, i32 0, i32 undef, i32 undef, i8 3, i32 4").count();
-            assert!(
-                header_zero_stores >= 2,
-                "{label}: expected both preclear and mesh_dead header (0,0) stores, got {header_zero_stores}:\n{dis}"
+            assert_eq!(
+                header_zero_stores, 1,
+                "UCL_TWO_PASS_MESH_PRECLEAR_NAN=0 must omit mesh_dead timeout header-zero:\n{dis}"
             );
             assert!(
-                dis.contains("i32 2143289344, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
-                "{label}: expected qNaN vertex pos.x preclear store:\n{dis}"
+                !dis.contains("i32 2143289344"),
+                "UCL_TWO_PASS_MESH_PRECLEAR_NAN=0 must omit qNaN vertex pos.x preclear:\n{dis}"
             );
         }
     }

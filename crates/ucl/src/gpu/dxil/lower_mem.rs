@@ -347,6 +347,33 @@ impl Lw {
         self.with_mem_many_tys_opt(guard, true, out_tys, f)
     }
 
+    /// Evaluates the fast-path branch condition and uniform `base_w` for [`BoundedFast`].
+    fn eval_bounded_fast(
+        &mut self,
+        fast: super::lower::BoundedFast,
+        w: Value,
+        guard: Option<Value>,
+    ) -> (Value, Value) {
+        match fast {
+            super::lower::BoundedFast::Uniform(no_carry, base_w) => (no_carry, base_w),
+            super::lower::BoundedFast::WaveAllSame(base_w) => {
+                let same = self.cmp(Pred::Eq, w, base_w);
+                let lane_ok = match guard {
+                    Some(g) => {
+                        let ng = self.lnot(g);
+                        self.lor(ng, same)
+                    }
+                    None => same,
+                };
+                if self.s.m.const_u64(lane_ok) == Some(1) {
+                    (self.b(true), base_w)
+                } else {
+                    (self.s.wave_all_true(lane_ok), base_w)
+                }
+            }
+        }
+    }
+
     fn with_mem_many_tys_opt(
         &mut self,
         mut guard: Option<Value>,
@@ -367,9 +394,10 @@ impl Lw {
             let windows = self.mems.len() as u32;
             let w = self.rd(super::lower::VAR_WIN);
             let nonuniform = !(self.uniform_mem_handles && (self.cur_win_uniform || self.s.m.const_u64(w).is_some()));
-            if nonuniform && allow_wave_hoist && self.uniform_mem_handles {
-                if let Some((no_carry, base_w)) = self.cur_win_bounded_fast {
+            if nonuniform && self.uniform_mem_handles {
+                if let Some(bf) = self.cur_win_bounded_fast {
                     let prev_fast = self.cur_win_bounded_fast.take();
+                    let (no_carry, base_w) = self.eval_bounded_fast(bf, w, guard);
                     let from = self.cur();
                     let fast = self.block(None);
                     let slow = self.block(None);
@@ -425,7 +453,7 @@ impl Lw {
                     self.s.m.br(join);
 
                     self.s.m.set_block(slow);
-                    let slow_vals = self.with_mem_many_tys_opt(guard, allow_wave_hoist, out_tys, f);
+                    let slow_vals = self.with_mem_many_tys_opt(guard, false, out_tys, f);
                     let slow_end = self.cur();
                     self.s.m.br(join);
 
@@ -675,6 +703,16 @@ impl Lw {
         n: usize,
         f: &mut dyn FnMut(&mut Lw, RawUav, Option<Value>) -> Vec<Value>,
     ) -> Vec<Value> {
+        self.with_mem_i32s_opt(guard, true, n, f)
+    }
+
+    fn with_mem_i32s_opt(
+        &mut self,
+        guard: Option<Value>,
+        allow_wave_hoist: bool,
+        n: usize,
+        f: &mut dyn FnMut(&mut Lw, RawUav, Option<Value>) -> Vec<Value>,
+    ) -> Vec<Value> {
         if let (Some(coherent), true) = (self.heap_mem_coherent(), self.heap_flat) {
             let z = self.c(0);
             if guard.is_some_and(|g| self.s.m.const_u64(g) == Some(0)) {
@@ -684,8 +722,9 @@ impl Lw {
             let guard = guard.filter(|&g| self.s.m.const_u64(g) != Some(1));
             let win_uniform = self.cur_win_uniform && self.can_trust_uniform_ssa();
             if !win_uniform && self.uniform_mem_handles {
-                if let Some((no_carry, base_w)) = self.cur_win_bounded_fast {
+                if let Some(bf) = self.cur_win_bounded_fast {
                     let prev_fast = self.cur_win_bounded_fast.take();
+                    let (no_carry, base_w) = self.eval_bounded_fast(bf, w, guard);
                     let from = self.cur();
                     let fast = self.block(None);
                     let slow = self.block(None);
@@ -708,7 +747,7 @@ impl Lw {
                     self.s.m.br(join);
 
                     self.s.m.set_block(slow);
-                    let slow_vals = self.with_mem_i32s(guard, n, f);
+                    let slow_vals = self.with_mem_i32s_opt(guard, false, n, f);
                     let slow_end = self.cur();
                     self.s.m.br(join);
 
@@ -745,7 +784,7 @@ impl Lw {
             let flat_ok = (self.s.m.const_u64(ok) != Some(1)).then_some(ok);
             let i32 = self.s.m.i32();
             let tys = vec![i32; n];
-            let vals = self.with_heap_uav_maybe_hoist(i, coherent, nonuniform, true, &tys, &mut |lw, m| {
+            let vals = self.with_heap_uav_maybe_hoist(i, coherent, nonuniform, allow_wave_hoist, &tys, &mut |lw, m| {
                 f(lw, m, flat_ok)
             });
             debug_assert_eq!(vals.len(), n);
@@ -776,9 +815,10 @@ impl Lw {
             }
             let w = self.rd(super::lower::VAR_WIN);
             let guard = guard.filter(|&g| self.s.m.const_u64(g) != Some(1));
-            if !self.cur_win_uniform && allow_wave_hoist && self.uniform_mem_handles && self.s.m.const_u64(w).is_none() {
-                if let Some((no_carry, base_w)) = self.cur_win_bounded_fast {
+            if !self.cur_win_uniform && self.uniform_mem_handles && self.s.m.const_u64(w).is_none() {
+                if let Some(bf) = self.cur_win_bounded_fast {
                     let prev_fast = self.cur_win_bounded_fast.take();
+                    let (no_carry, base_w) = self.eval_bounded_fast(bf, w, guard);
                     let from = self.cur();
                     let fast = self.block(None);
                     let slow = self.block(None);
@@ -799,7 +839,7 @@ impl Lw {
                     self.s.m.br(join);
 
                     self.s.m.set_block(slow);
-                    self.with_mem_void_opt(guard, allow_wave_hoist, f);
+                    self.with_mem_void_opt(guard, false, f);
                     self.s.m.br(join);
 
                     self.ssa.seal_region_join(join, from, from, Vec::new());
@@ -976,6 +1016,10 @@ impl Lw {
     }
     /// 16-bit store using native `rawBufferStore.i16` when 2-byte-aligned and atomic RMW when odd.
     fn st_short_native(&mut self, a: Value, v: Value) -> LResult<()> {
+        if (self.s.m.known_zero_bits_i32(a, 8) & 1) == 1 {
+            self.mem_st_i16(a, v);
+            return Ok(());
+        }
         let odd = self.andc(a, 1);
         let aligned = self.cmpc(Pred::Eq, odd, 0);
         self.guarded(aligned, &mut |lw| {
@@ -1121,12 +1165,21 @@ impl Lw {
         let k1 = self.c(1);
         let k2 = self.c(2);
 
+        let a_kz = self.s.m.known_zero_bits_i32(a, 8);
+        let n_kz = self.s.m.known_zero_bits_i32(n, 8);
+        let start_a2_aligned = (a_kz & 1) == 1;
+        let start_n_even = (n_kz & 1) == 1;
+
         if self.native_16bit_store {
             // 1. 1B head if `(cur & 1) != 0 && rem >= 1` -> aligns `cur` to 2B for any `rem > 0`.
-            let odd = self.andc(cur, 1);
-            let is_odd = self.cmpc(Pred::Ne, odd, 0);
-            let has1 = self.cmpc(Pred::UGe, rem, 1);
-            let do_h1 = self.land(is_odd, has1);
+            let do_h1 = if start_a2_aligned {
+                self.b(false)
+            } else {
+                let odd = self.andc(cur, 1);
+                let is_odd = self.cmpc(Pred::Ne, odd, 0);
+                let has1 = self.cmpc(Pred::UGe, rem, 1);
+                self.land(is_odd, has1)
+            };
             if self.s.m.const_u64(do_h1) != Some(0) {
                 self.guarded(do_h1, &mut |lw| {
                     let b = lw.andc(cur, !3);
@@ -1249,7 +1302,11 @@ impl Lw {
                     off = self.sel(do_t2, off2, off);
                 }
             }
-            let do_t1 = self.cmpc(Pred::Eq, rem, 1);
+            let do_t1 = if start_a2_aligned && start_n_even {
+                self.b(false)
+            } else {
+                self.cmpc(Pred::Eq, rem, 1)
+            };
             if self.s.m.const_u64(do_t1) != Some(0) {
                 self.guarded(do_t1, &mut |lw| {
                     let byte_val = lw.extract_byte_at(r, off);
@@ -1302,17 +1359,68 @@ impl Lw {
             self.st_part_on(hoisted, b, m, v);
             return Ok(());
         }
-        let a3 = self.andc(a, 3);
-        let sz = self.cmpc(Pred::Eq, a3, 0);
-        let n3 = self.andc(n_clamped, 3);
-        let nz3 = self.cmpc(Pred::Eq, n3, 0);
+        let a_kz = self.s.m.known_zero_bits_i32(a, 8);
+        let n_kz = self.s.m.known_zero_bits_i32(n_clamped, 8);
+        let sz = if (a_kz & 3) == 3 {
+            self.b(true)
+        } else {
+            let a3 = self.andc(a, 3);
+            self.cmpc(Pred::Eq, a3, 0)
+        };
+        let nz3 = if (n_kz & 3) == 3 {
+            self.b(true)
+        } else {
+            let n3 = self.andc(n_clamped, 3);
+            self.cmpc(Pred::Eq, n3, 0)
+        };
         let whole = self.land(sz, nz3);
+        let emit_non_whole = |lw: &mut Lw| -> LResult<()> {
+            // When `native_16bit_store` is active, short-circuit 2-byte-aligned 2B stores
+            // (`(a & 1) == 0 && n == 2`, common in dynamic `FormatStore`) directly to a single
+            // `rawBufferStore.i16` before entering the 15-block head/body/tail RMW CFG.
+            if lw.native_16bit_store && max_rem >= 2 {
+                let a2_aligned = if (a_kz & 1) == 1 {
+                    lw.b(true)
+                } else {
+                    let odd = lw.andc(a, 1);
+                    lw.cmpc(Pred::Eq, odd, 0)
+                };
+                let is_n2 = lw.cmpc(Pred::Eq, n_clamped, 2);
+                let fast_i16 = lw.land(a2_aligned, is_n2);
+                match lw.s.m.const_u64(fast_i16) {
+                    Some(1) => {
+                        lw.raw_store_i16_on(hoisted, a, r[0]);
+                        return Ok(());
+                    }
+                    Some(0) => {}
+                    _ => {
+                        let from = lw.cur();
+                        let t16 = lw.block(None);
+                        let slow = lw.block(None);
+                        let join = lw.block(None);
+                        lw.cond_br(fast_i16, t16, slow);
+                        lw.seal(t16);
+                        lw.seal(slow);
+                        lw.s.m.set_block(t16);
+                        lw.raw_store_i16_on(hoisted, a, r[0]);
+                        lw.s.m.br(join);
+                        lw.s.m.set_block(slow);
+                        lw.st_bytes_head_body_tail(hoisted, a, r, n_clamped, max_rem)?;
+                        lw.s.m.br(join);
+                        lw.ssa.seal_region_join(join, from, from, Vec::new());
+                        lw.s.m.set_block(join);
+                        return Ok(());
+                    }
+                }
+            }
+            lw.st_bytes_head_body_tail(hoisted, a, r, n_clamped, max_rem)
+        };
         match self.s.m.const_u64(whole) {
             Some(1) => {
                 self.st_whole(hoisted, a, r, n_clamped);
                 Ok(())
             }
-            Some(0) => self.st_bytes_head_body_tail(hoisted, a, r, n_clamped, max_rem),
+            Some(0) => emit_non_whole(self),
             _ => {
                 let from = self.cur();
                 let then = self.block(None);
@@ -1325,7 +1433,7 @@ impl Lw {
                 self.st_whole(hoisted, a, r, n_clamped);
                 self.s.m.br(join);
                 self.s.m.set_block(els);
-                self.st_bytes_head_body_tail(hoisted, a, r, n_clamped, max_rem)?;
+                emit_non_whole(self)?;
                 self.s.m.br(join);
                 self.ssa.seal_region_join(join, from, from, Vec::new());
                 self.s.m.set_block(join);
@@ -2275,10 +2383,13 @@ impl Lw {
         let soff_code = f("SOFFSET");
         let soff = self.code32(soff_code, None, false).ok_or_else(|| format!("{}: op", rdna2::format(d)))?;
         let srsrc_mask = super::lower::sgpr_range_mask(srsrc, 4)
-            | if soff_code <= 127 && soff_code != 125 {
-                1u128 << soff_code
-            } else {
-                0
+            | match soff_code {
+                0..=124 | 126 | 127 => 1u128 << soff_code,
+                251 => 3u128 << 106,
+                252 => 3u128 << 126,
+                253 => 1u128 << 125,
+                235..=239 | 249 | 250 | 254 => u128::MAX,
+                _ => 0,
             };
         let (offen, idxen) = (f("OFFEN") != 0, f("IDXEN") != 0);
         let (d0, d1, d2, d3) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 2), self.sreg(srsrc + 3));
@@ -3029,10 +3140,13 @@ impl Lw {
         let soff_code = f("SOFFSET");
         let soff = self.code32(soff_code, None, false).ok_or_else(|| format!("{}: op", rdna2::format(d)))?;
         let srsrc_mask = super::lower::sgpr_range_mask(srsrc, 4)
-            | if soff_code <= 127 && soff_code != 125 {
-                1u128 << soff_code
-            } else {
-                0
+            | match soff_code {
+                0..=124 | 126 | 127 => 1u128 << soff_code,
+                251 => 3u128 << 106,
+                252 => 3u128 << 126,
+                253 => 1u128 << 125,
+                235..=239 | 249 | 250 | 254 => u128::MAX,
+                _ => 0,
             };
         let (offen, idxen) = (f("OFFEN") != 0, f("IDXEN") != 0);
         let (d0, d1, d2) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 2));
@@ -3677,14 +3791,21 @@ impl Lw {
         };
         let res = self.res.expect("res");
         let first = self.cmpc(Pred::Eq, slot, 0);
-        self.guarded(first, &mut |lw| {
+        let cond = match self.block_guard {
+            Some(g) => self.land(g, first),
+            None => first,
+        };
+        let prev_guard = self.block_guard.take();
+        let r = self.guarded(cond, &mut |lw| {
             let v = lw.andc(m0, 0x3FF);
             let p = lw.lshrc(m0, 12);
             let p = lw.andc(p, 0x7FF);
             let a = lw.shlc(rec, 2);
             lw.s.raw_store(res, a, &[v, p]);
             Ok(())
-        })
+        });
+        self.block_guard = prev_guard;
+        r
     }
 
     /// Mesh mode exports: position / params into this thread's vertex slot, `prim` into its
@@ -4544,11 +4665,29 @@ mod norm_decode_tests {
                 validate::validate(&k.dxil).expect(label);
                 if recomp::dxc::location().is_ok() {
                     let dis = validate::disassemble(&k.dxil).expect(label);
+                    let unif = dis
+                        .lines()
+                        .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 false)"))
+                        .count();
+                    let nonunif = dis
+                        .lines()
+                        .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 true)"))
+                        .count();
                     assert_eq!(
-                        dis.matches("call %dx.types.Handle @dx.op.createHandleFromHeap(").count(),
-                        1,
-                        "{label} (n16={n16}): st_bytes_rmw must hoist a single heap handle:\n{dis}"
+                        (unif, nonunif),
+                        (1, 1),
+                        "{label} (n16={n16}): st_bytes_rmw under SGPR-uniform V# must hoist 1 uniform fast-path + 1 fallback handle:\n{dis}"
                     );
+                    assert!(
+                        !dis.contains("@dx.op.waveActiveAllEqual."),
+                        "{label} (n16={n16}): bounded fast path must not emit waveActiveAllEqual:\n{dis}"
+                    );
+                    if n16 {
+                        assert!(
+                            dis.contains("@dx.op.rawBufferStore.i16("),
+                            "{label} (n16=true): dynamic st_bytes_rmw must emit 2B-aligned rawBufferStore.i16 fast path:\n{dis}"
+                        );
+                    }
                     for mask in [1u8, 3, 7, 15] {
                         let pat = format!("i8 {mask}, i32 4)");
                         assert!(
@@ -4558,8 +4697,8 @@ mod norm_decode_tests {
                     }
                     let atomics = dis.matches("call i32 @dx.op.atomicBinOp.i32(").count();
                     assert!(
-                        atomics <= 4,
-                        "{label} (n16={n16}): head/body/tail must emit <= 4 static atomics (got {atomics}):\n{dis}"
+                        atomics <= 8,
+                        "{label} (n16={n16}): head/body/tail across fast+slow paths must emit <= 8 static atomics (got {atomics}):\n{dis}"
                     );
                 }
             }
@@ -5039,7 +5178,14 @@ mod norm_decode_tests {
                     !dis_off.contains("@dx.op.waveActiveAllEqual."),
                     "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must not emit waveActiveAllEqual:\n{dis_off}"
                 );
-                assert_eq!(unif_off, 0, "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must emit 0 uniform handles:\n{dis_off}");
+                assert!(
+                    !dis_off.contains("@dx.op.waveReadLaneFirst."),
+                    "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must not emit waveReadLaneFirst:\n{dis_off}"
+                );
+                assert_eq!(
+                    unif_off, 1,
+                    "{label}: SGPR-uniform unbounded MUBUF gets 1 WaveAllSame uniform fast-path handle while 64-bit VGPR store stays non-uniform:\n{dis_off}"
+                );
                 assert!(nonunif_off >= 2, "{label}: UCL_WAVE_UNIFORM_HANDLES=0 must keep nonuniform handles:\n{dis_off}");
             }
         }
@@ -5391,9 +5537,30 @@ mod norm_decode_tests {
             for (lbl, k) in [("unbounded_u32_max", &k_su), ("wrapping_d0_lim", &k_sw)] {
                 let dis = validate::disassemble(&k.dxil).unwrap();
                 let (u, nu) = count_handles(&dis);
-                assert_eq!(u, 0, "{lbl}: must fail closed to nonuniform handles (u={u}, nu={nu}):\n{dis}");
-                assert!(nu >= 1, "{lbl}: expected nonuniform handles:\n{dis}");
+                assert!(
+                    u >= 2 && nu >= 2,
+                    "{lbl}: SGPR-uniform base_w emits WaveAllSame uniform fast path + slow fallback (u={u}, nu={nu}):\n{dis}"
+                );
+                assert!(
+                    dis.contains("@dx.op.waveAllTrue(") && !dis.contains("@dx.op.waveActiveAllEqual."),
+                    "{lbl}: must use waveAllTrue without waveActiveAllEqual:\n{dis}"
+                );
             }
+            // Truly non-uniform 64-bit VGPR GLOBAL access must still fail closed (`u == 0`).
+            let truly_vgpr: Vec<u8> = [
+                encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 256)], None).unwrap(),
+                encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 256)], None).unwrap(),
+                encode("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 2), ("ADDR", 4), ("SADDR", 0x7D)], None).unwrap(),
+                encode("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 4), ("DATA", 2), ("SADDR", 0x7D)], None).unwrap(),
+                encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+            ]
+            .concat();
+            let k_vg = kernel::translate_compute(&truly_vgpr, opts_heap, &cs).expect("truly vgpr");
+            validate::validate(&k_vg.dxil).expect("validate truly vgpr");
+            let dis_vg = validate::disassemble(&k_vg.dxil).unwrap();
+            let (u_vg, nu_vg) = count_handles(&dis_vg);
+            assert_eq!(u_vg, 0, "truly VGPR 64-bit address must fail closed (u={u_vg}, nu={nu_vg}):\n{dis_vg}");
+            assert!(nu_vg >= 2, "truly VGPR 64-bit address must keep nonuniform handles:\n{dis_vg}");
             let dis_db = validate::disassemble(&k_db.dxil).unwrap();
             let (u_db, nu_db) = count_handles(&dis_db);
             assert!(
@@ -5496,6 +5663,147 @@ mod norm_decode_tests {
             let got_max = runner::dispatch(&k_fmax.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &mem).unwrap()[32];
             assert_eq!(got_min, want_min, "GLOBAL_ATOMIC_FMIN {label}: got={got_min:#010x} want={want_min:#010x}");
             assert_eq!(got_max, want_max, "GLOBAL_ATOMIC_FMAX {label}: got={got_max:#010x} want={want_max:#010x}");
+        }
+    }
+
+    #[test]
+    fn p2_p3_aligned_st_bytes_fast_path_and_phi_carried_uniform_vsharp() {
+        use super::super::kernel::{self, KernelOptions};
+        use super::super::validate;
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::recomp::{self, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let cs = CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 8,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+            lds_bytes: None,
+        };
+        let opts_heap = KernelOptions {
+            wave64: false,
+            split: false,
+            mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT,
+            sampler_base: 0,
+        };
+        let count_handles = |dis: &str| -> (usize, usize) {
+            let unif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 false)"))
+                .count();
+            let nonunif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 true)"))
+                .count();
+            (unif, nonunif)
+        };
+
+        // 1. P2: Statically 2B-aligned `BUFFER_STORE_SHORT` (`n == 2`, `v1 = v0 << 1`, `d0 = 0`, `stride = 0`,
+        //    `d2 = 128`) under `native_16bit_store = true` emits `rawBufferStore.i16` with ZERO atomics!
+        let short_aligned: Vec<u8> = [
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 128)]),
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 1), ("SSRC0", 128)]),
+            encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 2), ("SSRC0", 255)], Some(128)).unwrap(),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 129), ("VSRC1", 0)]), // v0 << 1 (2B aligned!)
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 133)]),
+            ins("BUFFER_STORE_SHORT", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        {
+            let _n16 = recomp::emit::set_native_16bit_store_for_test(true);
+            let _uh = recomp::emit::set_uniform_mem_handles_for_test(true);
+            let k = kernel::translate_compute(&short_aligned, opts_heap, &cs).expect("aligned short store");
+            validate::validate(&k.dxil).expect("validate aligned short store");
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect("disasm aligned short store");
+                assert!(
+                    dis.contains("@dx.op.rawBufferStore.i16("),
+                    "statically 2B-aligned BUFFER_STORE_SHORT must emit rawBufferStore.i16:\n{dis}"
+                );
+                assert!(
+                    !dis.contains("@dx.op.atomicBinOp."),
+                    "statically 2B-aligned BUFFER_STORE_SHORT must emit 0 atomics:\n{dis}"
+                );
+                let (u, nu) = count_handles(&dis);
+                assert_eq!((u, nu), (1, 0), "bounded aligned short store must use 1 uniform handle:\n{dis}");
+            }
+        }
+
+        // 2. P3: Loop-carried `Op::Phi` SGPR-uniform `V#` (`s0` incremented by 16 per uniform loop iter):
+        //    `sreg` + `sgprs_uniform_for` recognizes the phi-carried `V#` as uniform -> fast uniform handle
+        //    with ZERO `waveActiveAllEqual`!
+        let phi_loop_body = [
+            ins("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("IDXEN", 1)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 256 + 3), ("VSRC1", 2)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 144)]), // s0 += 16 (phi!)
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 4), ("SSRC1", 129)]),
+            ins("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 4), ("SSRC1", 132)]),          // s4 < 4
+        ]
+        .concat();
+        let phi_back = (-((phi_loop_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut phi_vsharp = [
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]),
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 128)]),
+        ]
+        .concat();
+        phi_vsharp.extend_from_slice(&phi_loop_body);
+        phi_vsharp.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", phi_back)], None).unwrap());
+        phi_vsharp.extend_from_slice(&[
+            ins("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 3), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("IDXEN", 1)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+        {
+            let _uh = recomp::emit::set_uniform_mem_handles_for_test(true);
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(false);
+            let k = kernel::translate_compute(&phi_vsharp, opts_heap, &cs).expect("phi-carried V#");
+            validate::validate(&k.dxil).expect("validate phi-carried V#");
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect("disasm phi-carried V#");
+                let (u, _) = count_handles(&dis);
+                assert!(
+                    u >= 2,
+                    "loop-carried Op::Phi SGPR-uniform V# must emit uniform fast-path handles (u={u}):\n{dis}"
+                );
+                assert!(
+                    !dis.contains("@dx.op.waveActiveAllEqual."),
+                    "phi-carried V# must not emit waveActiveAllEqual:\n{dis}"
+                );
+            }
+        }
+
+        // 3. P3 Tier-2 static offset range bound: unbounded raw `V#` (`d2 = u32::MAX`) with masked small
+        //    VGPR offset `v1 = (v0 & 0xFF) << 2` (max 1020 B) emits pure SGPR-uniform `no_carry`
+        //    (`BoundedFast::Uniform`) with ZERO `waveAllTrue` and ZERO `waveActiveAllEqual`!
+        let tier2_code: Vec<u8> = [
+            encode("S_AND_B32", "ENC_SOP2", &[("SDST", 1), ("SSRC0", 1), ("SSRC1", 255)], Some(0xFFFF)).unwrap(),
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 2), ("SSRC0", 193)]), // d2 = u32::MAX
+            encode("V_AND_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 255), ("VSRC1", 0)], Some(0xFF)).unwrap(),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 1)]), // <= 1020
+            ins("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1)]),
+            ins("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1), ("OFFSET", 16)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        {
+            let _uh = recomp::emit::set_uniform_mem_handles_for_test(true);
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(false);
+            let k = kernel::translate_compute(&tier2_code, opts_heap, &cs).expect("tier2 static range");
+            validate::validate(&k.dxil).expect("validate tier2 static range");
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect("disasm tier2 static range");
+                let (u, _) = count_handles(&dis);
+                assert!(
+                    u >= 2,
+                    "d2=u32::MAX with masked small offset must emit SGPR-uniform fast-path handles (u={u}):\n{dis}"
+                );
+                assert!(
+                    !dis.contains("@dx.op.waveAllTrue(") && !dis.contains("@dx.op.waveActiveAllEqual."),
+                    "Tier-2 static range bound must need ZERO wave intrinsics:\n{dis}"
+                );
+            }
         }
     }
 }

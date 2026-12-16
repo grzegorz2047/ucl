@@ -665,6 +665,8 @@ std::thread_local! {
     static TEST_UNIFORM_MEM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_WAVE_UNIFORM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_UNIFORM_BARRIER_SYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_X64_PARTNER_PRESENT_VERIFIED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_TWO_PASS_MESH_PRECLEAR_NAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_LDS_MASK_DEMAND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_GLOBAL_WAITCNT_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_PURE_LANE_W32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -833,6 +835,76 @@ pub(crate) fn x64_uniform_barrier_sync_wanted() -> bool {
         return v;
     }
     parse_opt_in_flag(std::env::var("UCL_X64_UNIFORM_BARRIER_SYNC").ok().as_deref())
+}
+
+#[cfg(test)]
+pub(crate) struct TestX64PartnerPresentVerifiedGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestX64PartnerPresentVerifiedGuard {
+    fn drop(&mut self) {
+        TEST_X64_PARTNER_PRESENT_VERIFIED.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_x64_partner_present_verified_for_test(on: bool) -> TestX64PartnerPresentVerifiedGuard {
+    let prev = TEST_X64_PARTNER_PRESENT_VERIFIED.with(|c| c.replace(Some(on)));
+    TestX64PartnerPresentVerifiedGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn x64_partner_present_verified_test_override() -> Option<bool> {
+    TEST_X64_PARTNER_PRESENT_VERIFIED.with(|c| c.get())
+}
+
+/// Whether split-wave64 compute and two-pass mesh shaders proven sync-uniform (or
+/// Condensation-DAG linearizable for two-pass mesh) use `Partner::Present` (`GROUP_SYNC`)
+/// instead of `Partner::Spin` + `safe_barrier_sync`. Default on
+/// (`UCL_X64_PARTNER_PRESENT_VERIFIED=0`/`false`/`off` disables).
+pub(crate) fn x64_partner_present_verified_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_X64_PARTNER_PRESENT_VERIFIED.with(|c| c.get()) {
+        return v;
+    }
+    parse_opt_out_flag(std::env::var("UCL_X64_PARTNER_PRESENT_VERIFIED").ok().as_deref())
+}
+
+#[cfg(test)]
+pub(crate) struct TestTwoPassMeshPreclearNanGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestTwoPassMeshPreclearNanGuard {
+    fn drop(&mut self) {
+        TEST_TWO_PASS_MESH_PRECLEAR_NAN.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_two_pass_mesh_preclear_nan_for_test(on: bool) -> TestTwoPassMeshPreclearNanGuard {
+    let prev = TEST_TWO_PASS_MESH_PRECLEAR_NAN.with(|c| c.replace(Some(on)));
+    TestTwoPassMeshPreclearNanGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn two_pass_mesh_preclear_nan_test_override() -> Option<bool> {
+    TEST_TWO_PASS_MESH_PRECLEAR_NAN.with(|c| c.get())
+}
+
+/// Whether two-pass `Entry::Mesh` compute shaders preclear unexported vertex `pos.x` slots with
+/// quiet NaN (`0x7FC0_0000`) and zero the record `(nv, np)` header on `spin_exchange` /
+/// `safe_barrier_sync` timeout (`mesh_dead`). Default on
+/// (`UCL_TWO_PASS_MESH_PRECLEAR_NAN=0`/`false`/`off` disables).
+pub(crate) fn two_pass_mesh_preclear_nan_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_TWO_PASS_MESH_PRECLEAR_NAN.with(|c| c.get()) {
+        return v;
+    }
+    parse_opt_out_flag(std::env::var("UCL_TWO_PASS_MESH_PRECLEAR_NAN").ok().as_deref())
 }
 
 #[cfg(test)]

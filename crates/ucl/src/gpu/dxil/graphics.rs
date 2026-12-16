@@ -501,6 +501,11 @@ impl GraphicsIo {
         }
     }
 
+    /// Number of packed `float4` rows occupied by the declared output signature (`OSG1`).
+    pub fn output_vectors(&self) -> u32 {
+        vectors(&self.place(Dir::Out))
+    }
+
     /// DXC's default prefix-stable first-fit packing.
     fn place(&self, dir: Dir) -> Vec<Placed> {
         let list = match dir {

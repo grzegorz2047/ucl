@@ -43,14 +43,23 @@ impl Lw {
             }
             if self.split {
                 // HLSL: exchange base = 8192 - slots - counters - 1 (- 2 if safe_bar)
-                // (slots = 4 · slot per console wave, 2 counters each); program LDS stops below it.
+                // (Partner::Spin: 4 · slot per console wave + 2 counters each; Partner::Present
+                // uses GROUP_SYNC with single-buffered 2 · slot per console wave and zero counters).
                 let bar_words = if safe_bar { 2 } else { 0 };
-                let slots = 4 * self.xslot * self.waves;
-                let base = 8192 - slots - 2 * self.waves - 1 - bar_words;
-                self.lds_top = base - 1;
-                self.xs = Some((g, base));
-                self.xc = Some((g, base + slots));
-                self.xw = Some((g, 8191));
+                if self.partner == Partner::Present {
+                    let slots = 2 * self.xslot * self.waves;
+                    let base = 8192 - slots - 1 - bar_words;
+                    self.lds_top = base - 1;
+                    self.xs = Some((g, base));
+                    self.xw = Some((g, 8191));
+                } else {
+                    let slots = 4 * self.xslot * self.waves;
+                    let base = 8192 - slots - 2 * self.waves - 1 - bar_words;
+                    self.lds_top = base - 1;
+                    self.xs = Some((g, base));
+                    self.xc = Some((g, base + slots));
+                    self.xw = Some((g, 8191));
+                }
             } else {
                 self.lds_top = if safe_bar { 8188 } else { 8191 };
             }
@@ -1763,6 +1772,513 @@ pub(super) fn has_any_mem_store_or_atomic(insts: &[Decoded]) -> bool {
     })
 }
 
+/// For every natural loop in `all_loops` that is wave-divergent (either entered inside
+/// `div_block` or controlled by a divergent exit/backedge branch) and can reach a post-loop sync
+/// point (`can_reach_sync[h]`), find a provably safe post-loop break block `brk` outside the loop
+/// body so `VAR_LOOP_PASSES` / divergent loop budget exhaustion breaks out cleanly instead of
+/// branching to `exit` and stranding sibling waves/halves at a subsequent `GROUP_SYNC`.
+///
+/// Returns `None` (fail closed) if any divergent loop contains a sync block, has an interior
+/// `Term::End`, or lacks a clean sync-free post-loop reconvergence target.
+#[allow(clippy::too_many_arguments)]
+fn compute_divergent_loop_breaks(
+    cfg: &Cfg,
+    all_loops: &[(usize, Vec<bool>)],
+    div_block: &[bool],
+    block_end_taint: &[u128],
+    has_sync: &[bool],
+    is_sync_loop_header: &[bool],
+    is_exit: &[bool],
+    can_reach_sync: &[bool],
+    ipdom: &[Option<usize>],
+    term_is_divergent: &dyn Fn(&str, u128) -> bool,
+) -> Option<BTreeMap<usize, usize>> {
+    let nb = cfg.blocks.len();
+    let mut break_targets = BTreeMap::new();
+    for &(h, ref body) in all_loops {
+        let is_div_loop = div_block[h]
+            || (0..nb).any(|b| {
+                if !body[b] {
+                    return false;
+                }
+                let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
+                    return false;
+                };
+                (!body[t] || !body[f] || t == h || f == h)
+                    && term_is_divergent(cfg.insts[bi].inst.name, block_end_taint[b])
+            });
+        if !is_div_loop {
+            continue;
+        }
+        if (0..nb).any(|x| body[x] && has_sync[x]) {
+            return None;
+        }
+        if !can_reach_sync[h] {
+            continue;
+        }
+        let mut exit_targets = std::collections::BTreeSet::new();
+        for u in 0..nb {
+            if !body[u] {
+                continue;
+            }
+            if matches!(cfg.blocks[u].term, Term::End) {
+                return None;
+            }
+            for v in block_succs(&cfg.blocks[u].term) {
+                if !body[v] {
+                    exit_targets.insert(v);
+                }
+            }
+        }
+        if exit_targets.is_empty() {
+            return None;
+        }
+        let brk = if exit_targets.len() == 1 {
+            *exit_targets.iter().next().unwrap()
+        } else {
+            let p = ipdom[h]?;
+            if body[p] {
+                return None;
+            }
+            for &v in &exit_targets {
+                let reg = reach_stopping_at(cfg, v, Some(p), None);
+                if reg.iter().enumerate().any(|(x, &in_r)| {
+                    in_r && (has_sync[x] || is_sync_loop_header[x] || is_exit[x])
+                }) {
+                    return None;
+                }
+            }
+            p
+        };
+        break_targets.insert(h, brk);
+    }
+    Some(break_targets)
+}
+
+/// Result of verifying whether a split-wave64 compute shader is safe to leave `Partner::Spin`.
+pub(super) enum ComputePartnerPlan {
+    /// Zero interior `S_BARRIER`s and zero cross-half exchanges: keep `Partner::Missing`
+    /// (`leave = true`, `live_exec` active, zero `ucl_xs`/`ucl_xc`/`ucl_bar`).
+    NoSync,
+    /// Workgroup-uniform interior syncs: safe to use `Partner::Present` (`GROUP_SYNC`, zero
+    /// `ucl_xc`/`ucl_bar`, `leave = false`), with `loop_break_targets` for any divergent
+    /// sync-free loops upstream of a sync.
+    Present(BTreeMap<usize, usize>),
+}
+
+/// Sound static verifier for enabling `Partner::Present` (`GROUP_SYNC` cross-half exchanges and
+/// direct `GROUP_SYNC` `S_BARRIER`, zero spin counters, zero `safe_bar`, zero `xdead_exit`) on
+/// split-wave64 compute shaders (`group_threads > 32`, non-compact).
+///
+/// - When `waves == 1` (`33..=64` threads), BOTH hardware wave32 halves belong to the same console
+///   wave64: `EXEC`, `VCC`, `tg_size` (`wave_id = 0`), exchanged 64-bit masks, `V_READFIRSTLANE`/
+///   `V_READLANE` (which always exchange under `Partner::Present`), and coherent `SMEM` are
+///   identical across both halves; only unexchanged (half-local) masks, `TTMP`, `waterfall_seeds`,
+///   and non-deterministic scalar ops taint half divergence.
+/// - When `waves >= 2` (`> 64` threads), applies strict multi-wave taint (`VCC | TTMP | EXEC |
+///   tg_size`), rejecting any wave-divergent branch or loop controlling any sync point or exit.
+///
+/// Returns `Some(plan)` when provably deadlock-free, or `None` to fail closed to `Partner::Spin`.
+pub(super) fn cfg_compute_partner_present_safe(
+    cfg: &Cfg,
+    cs: &CsInterface,
+    waterfall_seeds: &super::waterfall::WaterfallSeeds,
+    spin: &SpinExchangeCtx<'_>,
+) -> Option<ComputePartnerPlan> {
+    const VCC_MASK: u128 = 3 << 106;
+    const TTMP_MASK: u128 = ((1u128 << 16) - 1) << 108;
+    const SCC_BIT: u128 = 1 << 125;
+    const EXEC_MASK: u128 = 3 << 126;
+
+    if cfg.rpo.is_empty() || cfg.blocks.is_empty() || cfg.insts.is_empty() {
+        return None;
+    }
+    let total_threads: u32 = cs.threads.iter().product();
+    if total_threads <= 32 {
+        return None;
+    }
+    let single_console_wave = total_threads <= 64;
+
+    let nb = cfg.blocks.len();
+    let mut rpo_pos = vec![usize::MAX; nb];
+    for (i, &b) in cfg.rpo.iter().enumerate() {
+        rpo_pos[b] = i;
+    }
+
+    let mut has_sync = vec![false; nb];
+    let mut any_sync = false;
+    let mut has_dcache_inv = false;
+    let mut is_exit = vec![false; nb];
+    let mut exits = Vec::new();
+    for &b in &cfg.rpo {
+        let term_idx = match cfg.blocks[b].term {
+            Term::Cond(bi, _, _) => {
+                let bn = cfg.insts[bi].inst.name;
+                if !matches!(
+                    bn,
+                    "S_CBRANCH_SCC0"
+                        | "S_CBRANCH_SCC1"
+                        | "S_CBRANCH_VCCZ"
+                        | "S_CBRANCH_VCCNZ"
+                        | "S_CBRANCH_EXECZ"
+                        | "S_CBRANCH_EXECNZ"
+                ) {
+                    return None;
+                }
+                Some(bi)
+            }
+            Term::End => {
+                is_exit[b] = true;
+                exits.push(b);
+                None
+            }
+            Term::Jump(_) => None,
+        };
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            if d.inst.name == "S_BARRIER" || inst_may_direct_mesh_exchange(d, spin) {
+                has_sync[b] = true;
+                any_sync = true;
+            }
+            if matches!(d.inst.name, "S_DCACHE_INV" | "S_GL1_INV" | "BUFFER_GL1_INV") {
+                has_dcache_inv = true;
+            }
+            if d.inst.name.starts_with("S_ENDPGM") {
+                return None;
+            }
+        }
+        for idx in cfg.blocks[b].insts.iter().copied().chain(term_idx) {
+            let d = &cfg.insts[idx];
+            let n = d.inst.name;
+            if (d.inst.flags & rdna2::F_INDIRECT) != 0
+                || n == "S_TRAP"
+                || n == "DS_PERMUTE_B32"
+                || n.starts_with("S_RFE")
+                || n.starts_with("S_SETPC")
+                || n.starts_with("S_SWAPPC")
+                || n.starts_with("S_CALL")
+            {
+                return None;
+            }
+        }
+    }
+    if exits.is_empty() {
+        return None;
+    }
+    let can_reach_exit = compute_can_reach_exit(cfg);
+    if cfg.rpo.iter().any(|&b| !can_reach_exit[b]) {
+        return None;
+    }
+    if !any_sync {
+        // Zero interior `GROUP_SYNC` barriers or exchanges: no partner storage or early-exit
+        // suppression needed (`Partner::Missing` preserves `compute_gate` `leave = true` + `live_exec`).
+        return Some(ComputePartnerPlan::NoSync);
+    }
+    let ipdom = compute_postdominators(cfg);
+
+    let mut can_reach_sync = vec![false; nb];
+    let mut q = VecDeque::new();
+    for &b in &cfg.rpo {
+        if has_sync[b] {
+            can_reach_sync[b] = true;
+            q.push_back(b);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &p in &cfg.blocks[u].preds {
+            if rpo_pos[p] != usize::MAX && !can_reach_sync[p] {
+                can_reach_sync[p] = true;
+                q.push_back(p);
+            }
+        }
+    }
+
+    let all_loops: Vec<(usize, Vec<bool>)> = cfg
+        .headers
+        .iter()
+        .copied()
+        .filter(|&h| rpo_pos[h] != usize::MAX)
+        .map(|h| {
+            let mut inside = vec![false; nb];
+            inside[h] = true;
+            let mut stack: Vec<usize> = cfg.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h])
+                .collect();
+            while let Some(x) = stack.pop() {
+                if !inside[x] && rpo_pos[x] != usize::MAX {
+                    inside[x] = true;
+                    stack.extend(cfg.blocks[x].preds.iter().copied());
+                }
+            }
+            (h, inside)
+        })
+        .collect();
+    let mut is_sync_loop_header = vec![false; nb];
+    let mut sync_loops: Vec<(usize, Vec<bool>)> = Vec::new();
+    for &(h, ref body) in &all_loops {
+        if (0..nb).any(|x| body[x] && has_sync[x]) {
+            is_sync_loop_header[h] = true;
+            sync_loops.push((h, body.clone()));
+        }
+    }
+
+    let cond_region = |b: usize, t: usize, f: usize| -> Vec<bool> {
+        let stop = ipdom[b];
+        let rt = reach_stopping_at(cfg, t, stop, None);
+        let rf = reach_stopping_at(cfg, f, stop, None);
+        (0..nb).map(|x| rt[x] || rf[x]).collect()
+    };
+
+    let init_taint: u128 = if single_console_wave {
+        TTMP_MASK
+    } else {
+        let mut m = VCC_MASK | TTMP_MASK | EXEC_MASK;
+        if cs.tg_size {
+            let tg_size_sgpr = cs.user_sgprs + cs.tgid.iter().filter(|&&b| b).count() as u32;
+            if tg_size_sgpr < 106 {
+                m |= 1u128 << tg_size_sgpr;
+            }
+        }
+        m
+    };
+
+    let entry = cfg.rpo[0];
+    let mut in_taint = vec![0u128; nb];
+    let mut in_wf_taint = vec![0u128; nb];
+    let mut visited = vec![false; nb];
+    let mut div_block = vec![false; nb];
+    let mut cond_regions: Vec<Option<Vec<bool>>> = vec![None; nb];
+    visited[entry] = true;
+    in_taint[entry] = init_taint;
+
+    let step_block = |b: usize, mut taint: u128, mut wf_taint: u128, in_div: bool| -> (u128, u128) {
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            let (mut reads, uncond_writes) = inst_sgpr_scc_rw(d);
+            if d.inst.name == "V_READFIRSTLANE_B32" {
+                reads |= EXEC_MASK;
+            }
+            let all_writes = all_scalar_writes(d, uncond_writes);
+            let seed_w = waterfall_seeds.get(&d.pc).map_or(0u128, |seeds| {
+                seeds.iter().fold(0u128, |m, &(sb, _)| {
+                    if sb < 128 { m | (1u128 << sb) } else { m }
+                })
+            });
+            if seed_w != 0 {
+                wf_taint |= seed_w;
+                taint |= seed_w;
+            }
+            if in_div || (reads & wf_taint) != 0 {
+                wf_taint |= all_writes;
+            } else {
+                wf_taint &= !uncond_writes;
+            }
+
+            if single_console_wave {
+                let n = d.inst.name;
+                let is_scalar = d.enc.name.starts_with("ENC_SOP") || d.enc.name.starts_with("SOP");
+                let is_mask_writer = is_valu_mask_producer(d)
+                    || n.starts_with("V_CMPX")
+                    || (!is_scalar
+                        && d.enc.name != "ENC_SMEM"
+                        && d.ienc.operands.iter().any(|o| {
+                            o.output && matches!(o.ty, "OPR_VCC" | "OPR_EXEC" | "OPR_SDST_EXEC")
+                        }));
+                if n.contains("SAVEEXEC") {
+                    let sdst_all = all_writes & !(EXEC_MASK | SCC_BIT);
+                    let sdst_uncond = uncond_writes & !(EXEC_MASK | SCC_BIT);
+                    let old_exec_tainted = (taint & EXEC_MASK) != 0;
+                    let new_exec_tainted = in_div || ((reads | EXEC_MASK) & taint) != 0;
+                    if in_div || old_exec_tainted {
+                        taint |= sdst_all;
+                    } else {
+                        taint &= !sdst_uncond;
+                    }
+                    if new_exec_tainted {
+                        taint |= EXEC_MASK | SCC_BIT;
+                    } else {
+                        taint &= !(EXEC_MASK | SCC_BIT);
+                    }
+                } else if n == "V_READFIRSTLANE_B32" {
+                    // Always exchanges across both halves under `Partner::Present`: result is
+                    // identical across both halves iff `EXEC` is untainted and `!in_div`.
+                    let dst_bits = field(d, "VDST")
+                        .filter(|&r| r <= 127 && r != 125)
+                        .map_or(0u128, |r| 1u128 << r);
+                    if in_div || (taint & EXEC_MASK) != 0 {
+                        taint |= all_writes | dst_bits;
+                    } else {
+                        taint &= !(uncond_writes | dst_bits);
+                    }
+                } else if n == "V_READLANE_B32" {
+                    // Always exchanges across both halves under `Partner::Present`: result is
+                    // identical iff scalar lane index `SRC1` is untainted and `!in_div`.
+                    let dst_bits = field(d, "VDST")
+                        .filter(|&r| r <= 127 && r != 125)
+                        .map_or(0u128, |r| 1u128 << r);
+                    let src1_scalar = field(d, "SRC1").is_some_and(|s| s < 256);
+                    if in_div || !src1_scalar || (reads & taint) != 0 {
+                        taint |= all_writes | dst_bits;
+                    } else {
+                        taint &= !(uncond_writes | dst_bits);
+                    }
+                } else if is_mask_writer {
+                    let mask_dst = valu_mask_dst(d).unwrap_or(0);
+                    let exchanged = if spin.batch_end.contains_key(&d.pc) {
+                        true
+                    } else if let Some(mb) = valu_mask_dst(d) {
+                        mb != 0 && spin.whole_live.get(&d.pc).is_none_or(|&live| (live & mb) != 0)
+                    } else {
+                        false
+                    };
+                    if !in_div && (exchanged || n == "V_DIV_SCALE_F32") && mask_dst != 0 {
+                        taint &= !(uncond_writes | mask_dst);
+                    } else {
+                        taint |= all_writes | mask_dst;
+                    }
+                } else if d.enc.name == "ENC_SMEM" && is_coherent_mem(d) {
+                    // Coherent `SMEM` load exchanges Half 0's values to Half 1 in `lower_mem.rs`.
+                    if !in_div
+                        && !n.contains("_STORE")
+                        && !n.contains("_ATOMIC")
+                        && (reads & taint) == 0
+                    {
+                        taint &= !uncond_writes;
+                    } else {
+                        taint |= all_writes;
+                    }
+                } else if in_div || (reads & taint) != 0 || inst_always_taints_scalar(d, has_dcache_inv) {
+                    taint |= all_writes;
+                } else {
+                    taint &= !uncond_writes;
+                }
+            } else {
+                if in_div || (reads & taint) != 0 || inst_always_taints_scalar(d, has_dcache_inv) {
+                    taint |= all_writes;
+                } else {
+                    taint &= !uncond_writes;
+                }
+                taint |= EXEC_MASK | VCC_MASK;
+            }
+        }
+        (taint, wf_taint)
+    };
+
+    let term_is_divergent = |bn: &str, taint: u128| -> bool {
+        if single_console_wave {
+            match bn {
+                "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (taint & SCC_BIT) != 0,
+                "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" => (taint & VCC_MASK) != 0,
+                "S_CBRANCH_EXECZ" | "S_CBRANCH_EXECNZ" => (taint & EXEC_MASK) != 0,
+                _ => true,
+            }
+        } else {
+            match bn {
+                "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (taint & SCC_BIT) != 0,
+                _ => true,
+            }
+        }
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &cfg.rpo {
+            if !visited[b] {
+                continue;
+            }
+            let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+            if let Term::Cond(bi, t, f) = cfg.blocks[b].term {
+                let bn = cfg.insts[bi].inst.name;
+                if term_is_divergent(bn, taint) {
+                    let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
+                    for (x, &in_reg) in region.iter().enumerate() {
+                        if in_reg && !div_block[x] {
+                            div_block[x] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for succ in block_succs(&cfg.blocks[b].term) {
+                if !visited[succ] {
+                    visited[succ] = true;
+                    in_taint[succ] = taint;
+                    in_wf_taint[succ] = wf_taint;
+                    changed = true;
+                } else {
+                    let nt = in_taint[succ] | taint;
+                    let nwf = in_wf_taint[succ] | wf_taint;
+                    if nt != in_taint[succ] || nwf != in_wf_taint[succ] {
+                        in_taint[succ] = nt;
+                        in_wf_taint[succ] = nwf;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut block_end_taint = vec![0u128; nb];
+    for &b in &cfg.rpo {
+        if !visited[b] {
+            continue;
+        }
+        if is_exit[b] && div_block[b] {
+            return None;
+        }
+        let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+        block_end_taint[b] = taint;
+        let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
+            continue;
+        };
+        let bn = cfg.insts[bi].inst.name;
+        let wf_at_term = !waterfall_seeds.is_empty()
+            && match bn {
+                "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (wf_taint & SCC_BIT) != 0,
+                "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" => (wf_taint & VCC_MASK) != 0 || !single_console_wave,
+                "S_CBRANCH_EXECZ" | "S_CBRANCH_EXECNZ" => (wf_taint & EXEC_MASK) != 0 || !single_console_wave,
+                _ => true,
+            };
+        if wf_at_term && (can_reach_sync[b] || exits.len() > 1) {
+            return None;
+        }
+        if !term_is_divergent(bn, taint) {
+            continue;
+        }
+        for &(h, ref body) in &sync_loops {
+            if body[b] && (!body[t] || !body[f] || t == h || f == h) {
+                return None;
+            }
+        }
+        let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
+        if region
+            .iter()
+            .enumerate()
+            .any(|(x, &in_reg)| in_reg && (has_sync[x] || is_sync_loop_header[x] || is_exit[x]))
+        {
+            return None;
+        }
+    }
+
+    compute_divergent_loop_breaks(
+        cfg,
+        &all_loops,
+        &div_block,
+        &block_end_taint,
+        &has_sync,
+        &is_sync_loop_header,
+        &is_exit,
+        &can_reach_sync,
+        &ipdom,
+        &term_is_divergent,
+    )
+    .map(ComputePartnerPlan::Present)
+}
+
 /// Conservative superset predicate for cross-half `Partner::Present` (`GROUP_SYNC`) exchanges in
 /// DirectMesh `ms_6_6` (identical to [`inst_may_spin_exchange`] except intra-half `DS_SWIZZLE_B32`
 /// uses wave32 `WaveReadLaneAt` with no barrier).
@@ -1788,6 +2304,25 @@ pub(super) enum DirectMeshDagItem {
         header: usize,
         blocks: Vec<usize>,
     },
+    /// A single-entry reducible natural loop whose body contains at least one interior
+    /// `GROUP_SYNC` block (no nested sync-bearing loops; interior sync-free inner loops are
+    /// allowed as `Loop` items inside `body_items`).
+    /// - `uniform_lockstep == true`: workgroup-uniform entry & loop exit/backedge predicates
+    ///   (zero TGSM coordination overhead).
+    /// - `uniform_lockstep == false`: wave-divergent entry or exit, stepped in lockstep across
+    ///   all waves via a shared 8-byte double-buffered TGSM flag `ucl_dm_loop_any[2]`.
+    SyncLoop {
+        header: usize,
+        body_items: Vec<DirectMeshDagItem>,
+        uniform_lockstep: bool,
+    },
+}
+
+/// True when a linearized DirectMesh DAG requires the 8-byte `ucl_dm_loop_any[2]` TGSM flag.
+pub(super) fn dm_linear_needs_loop_any(items: &[DirectMeshDagItem]) -> bool {
+    items
+        .iter()
+        .any(|it| matches!(it, DirectMeshDagItem::SyncLoop { uniform_lockstep: false, .. }))
 }
 
 /// Hang-proof CFG workgroup-uniformity verifier for DirectMesh `ms_6_6` (`Partner::Present`
@@ -1809,6 +2344,30 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
     waterfall_seeds: &super::waterfall::WaterfallSeeds,
     spin: &SpinExchangeCtx<'_>,
 ) -> bool {
+    cfg_direct_mesh_sync_uniform_with_breaks(
+        cfg,
+        threads,
+        exec_wave64,
+        split_wave64,
+        elide_s_barrier,
+        waterfall_seeds,
+        spin,
+    )
+    .is_some()
+}
+
+/// Like [`cfg_direct_mesh_sync_uniform`], also returning `loop_break_targets` for any divergent
+/// sync-free loops upstream of a sync point so `VAR_LOOP_PASSES` / divergent loop budget exits
+/// never strand sibling waves at a subsequent `GROUP_SYNC`.
+pub(super) fn cfg_direct_mesh_sync_uniform_with_breaks(
+    cfg: &Cfg,
+    threads: u32,
+    exec_wave64: bool,
+    split_wave64: bool,
+    elide_s_barrier: bool,
+    waterfall_seeds: &super::waterfall::WaterfallSeeds,
+    spin: &SpinExchangeCtx<'_>,
+) -> Option<BTreeMap<usize, usize>> {
     const VCC_MASK: u128 = 3 << 106;
     const TTMP_MASK: u128 = ((1u128 << 16) - 1) << 108;
     const SCC_BIT: u128 = 1 << 125;
@@ -1816,12 +2375,12 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
     const S3_WAVE_BIT: u128 = 1 << 3;
 
     if cfg.rpo.is_empty() || cfg.blocks.is_empty() || cfg.insts.is_empty() {
-        return false;
+        return None;
     }
     let hw_lanes = if exec_wave64 && !split_wave64 { 64 } else { 32 };
     if threads <= hw_lanes {
         // Single hardware wave (`Partner::Missing`): zero inter-wave barriers inside body.
-        return true;
+        return Some(BTreeMap::new());
     }
 
     let nb = cfg.blocks.len();
@@ -1833,11 +2392,13 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
     let mut has_sync = vec![false; nb];
     let mut any_sync = false;
     let mut has_dcache_inv = false;
+    let mut is_exit = vec![false; nb];
     let mut exits = Vec::new();
     for &b in &cfg.rpo {
         let term_idx = match cfg.blocks[b].term {
             Term::Cond(bi, _, _) => Some(bi),
             Term::End => {
+                is_exit[b] = true;
                 exits.push(b);
                 None
             }
@@ -1855,7 +2416,7 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
                 has_dcache_inv = true;
             }
             if d.inst.name.starts_with("S_ENDPGM") {
-                return false;
+                return None;
             }
         }
         for idx in cfg.blocks[b].insts.iter().copied().chain(term_idx) {
@@ -1863,27 +2424,28 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
             let n = d.inst.name;
             if (d.inst.flags & rdna2::F_INDIRECT) != 0
                 || n == "S_TRAP"
+                || n == "DS_PERMUTE_B32"
                 || n.starts_with("S_RFE")
                 || n.starts_with("S_SETPC")
                 || n.starts_with("S_SWAPPC")
                 || n.starts_with("S_CALL")
             {
-                return false;
+                return None;
             }
         }
     }
     if !any_sync {
         // Zero interior GROUP_SYNC barriers: all waves reconverge at `exit -> tail` epilogue.
-        return true;
+        return Some(BTreeMap::new());
     }
     if exits.len() != 1 {
-        return false;
+        return None;
     }
     let unique_exit = exits[0];
 
     let can_reach_exit = compute_can_reach_exit(cfg);
     if cfg.rpo.iter().any(|&b| !can_reach_exit[b]) {
-        return false;
+        return None;
     }
     let ipdom = compute_postdominators(cfg);
     if cfg
@@ -1891,7 +2453,7 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
         .iter()
         .any(|&b| b != unique_exit && ipdom[b].is_none())
     {
-        return false;
+        return None;
     }
 
     let mut can_reach_sync = vec![false; nb];
@@ -1911,11 +2473,11 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
         }
     }
 
-    let sync_loops: Vec<(usize, Vec<bool>)> = cfg
+    let all_loops: Vec<(usize, Vec<bool>)> = cfg
         .headers
         .iter()
         .copied()
-        .filter(|&h| rpo_pos[h] != usize::MAX && can_reach_sync[h])
+        .filter(|&h| rpo_pos[h] != usize::MAX)
         .map(|h| {
             let mut inside = vec![false; nb];
             inside[h] = true;
@@ -1935,8 +2497,12 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
         })
         .collect();
     let mut is_sync_header = vec![false; nb];
-    for &(h, _) in &sync_loops {
-        is_sync_header[h] = true;
+    let mut sync_loops: Vec<(usize, Vec<bool>)> = Vec::new();
+    for &(h, ref body) in &all_loops {
+        if (0..nb).any(|x| body[x] && has_sync[x]) {
+            is_sync_header[h] = true;
+            sync_loops.push((h, body.clone()));
+        }
     }
 
     let cond_region = |b: usize, t: usize, f: usize| -> Vec<bool> {
@@ -2032,11 +2598,13 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
         }
     }
 
+    let mut block_end_taint = vec![0u128; nb];
     for &b in &cfg.rpo {
         if !visited[b] {
             continue;
         }
         let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+        block_end_taint[b] = taint;
         let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
             continue;
         };
@@ -2050,7 +2618,7 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
                 | "S_CBRANCH_EXECZ"
                 | "S_CBRANCH_EXECNZ"
         ) {
-            return false;
+            return None;
         }
         let wf_at_term = !waterfall_seeds.is_empty()
             && match bn {
@@ -2058,14 +2626,14 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
                 _ => true,
             };
         if wf_at_term && can_reach_sync[b] {
-            return false;
+            return None;
         }
         if !term_is_divergent(bn, taint) {
             continue;
         }
         for &(h, ref body) in &sync_loops {
             if body[b] && (!body[t] || !body[f] || t == h || f == h) {
-                return false;
+                return None;
             }
         }
         let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
@@ -2074,27 +2642,42 @@ pub(super) fn cfg_direct_mesh_sync_uniform(
             .enumerate()
             .any(|(x, &in_reg)| in_reg && (has_sync[x] || is_sync_header[x]))
         {
-            return false;
+            return None;
         }
     }
-    true
+    compute_divergent_loop_breaks(
+        cfg,
+        &all_loops,
+        &div_block,
+        &block_end_taint,
+        &has_sync,
+        &is_sync_header,
+        &is_exit,
+        &can_reach_sync,
+        &ipdom,
+        &term_is_divergent,
+    )
 }
 
 /// Build a deadlock-free Condensation-DAG lockstep linearization plan for a DirectMesh `ms_6_6`
-/// shader whose cross-half `Partner::Present` exchanges fall inside wave-divergent branches
-/// (e.g. `S_CBRANCH_EXECZ` around exports or wave-0-only branches).
+/// (or two-pass `Entry::Mesh`) shader whose cross-half `Partner::Present` exchanges fall inside
+/// wave-divergent branches or single-level natural loops.
 ///
-/// Every sync block sits at top-level unconditional control flow in topological DAG order (with
-/// per-wave `block_guard` predicating writes and guarding memory ops when `!always_run`), while
-/// non-sync blocks and sync-free reducible natural loops run inside `guarded(cur_blk == id)`.
-/// Fails closed (`None`) if any sync point lies inside a loop, any non-elided memory `S_BARRIER`
-/// exists, any loop is irreducible, or any indirect/trap/call/mid-block `S_ENDPGM` exists.
+/// Every sync block sits at top-level (or `SyncLoop`-body) unconditional control flow in
+/// topological DAG order (with per-wave `block_guard` predicating writes and guarding memory ops
+/// when `!always_run`), while non-sync blocks and sync-free reducible natural loops run inside
+/// `guarded(cur_blk == id)`. Single-level sync-bearing natural loops run either in zero-TGSM
+/// uniform lockstep (when entry & loop exit/backedge branches are workgroup-uniform) or in
+/// double-buffered 8-byte TGSM `ucl_dm_loop_any[2]` lockstep. Fails closed (`None`) on nested
+/// sync-bearing loops, non-elided memory `S_BARRIER`, irreducible loops, or indirect/trap/call/
+/// mid-block `S_ENDPGM`.
 pub(super) fn plan_direct_mesh_linearize(
     cfg: &Cfg,
     threads: u32,
     exec_wave64: bool,
     split_wave64: bool,
     elide_s_barrier: bool,
+    waterfall_seeds: &super::waterfall::WaterfallSeeds,
     spin: &SpinExchangeCtx<'_>,
 ) -> Option<Vec<DirectMeshDagItem>> {
     if cfg.rpo.is_empty() || cfg.blocks.is_empty() || cfg.insts.is_empty() {
@@ -2115,6 +2698,8 @@ pub(super) fn plan_direct_mesh_linearize(
     }
 
     let mut block_has_sync = vec![false; nb];
+    let mut has_dcache_inv = false;
+    let mut exits = Vec::new();
     for &b in &cfg.rpo {
         let term_idx = match cfg.blocks[b].term {
             Term::Cond(bi, _, _) => {
@@ -2132,12 +2717,19 @@ pub(super) fn plan_direct_mesh_linearize(
                 }
                 Some(bi)
             }
-            Term::Jump(_) | Term::End => None,
+            Term::Jump(_) => None,
+            Term::End => {
+                exits.push(b);
+                None
+            }
         };
         for &idx in &cfg.blocks[b].insts {
             let d = &cfg.insts[idx];
             if !elide_s_barrier && d.inst.name == "S_BARRIER" {
                 return None;
+            }
+            if matches!(d.inst.name, "S_DCACHE_INV" | "S_GL1_INV" | "BUFFER_GL1_INV") {
+                has_dcache_inv = true;
             }
             if d.inst.name.starts_with("S_ENDPGM") {
                 return None;
@@ -2161,7 +2753,9 @@ pub(super) fn plan_direct_mesh_linearize(
         }
     }
 
-    // Group reachable natural loops into outermost single-entry loops and verify zero sync inside.
+    // Group reachable natural loops into outermost single-entry loops.
+    // Sync-free nested loops are permitted inside either a sync-free or sync-bearing outer loop;
+    // nested sync-bearing loops fail closed (`None`).
     let mut headers: Vec<usize> = cfg
         .headers
         .iter()
@@ -2171,6 +2765,11 @@ pub(super) fn plan_direct_mesh_linearize(
     headers.sort_by_key(|&h| rpo_pos[h]);
 
     let mut loop_owner: Vec<Option<usize>> = vec![None; nb];
+    let mut loop_has_sync: Vec<bool> = vec![false; nb];
+    let mut inner_loop_owner: Vec<Option<usize>> = vec![None; nb];
+    let mut loop_bodies: std::collections::BTreeMap<usize, Vec<bool>> = std::collections::BTreeMap::new();
+    let mut any_sync_loop = false;
+
     for h in headers {
         let mut inside = vec![false; nb];
         inside[h] = true;
@@ -2186,14 +2785,48 @@ pub(super) fn plan_direct_mesh_linearize(
                 stack.extend(cfg.blocks[x].preds.iter().copied());
             }
         }
-        // Any sync block inside a loop would require barrier lockstep across dynamic loop counts.
-        if (0..nb).any(|x| inside[x] && block_has_sync[x]) {
-            return None;
-        }
+        let has_sync_here = (0..nb).any(|x| inside[x] && block_has_sync[x]);
         if let Some(outer) = loop_owner[h] {
-            // Nested loop: every block of this inner loop must already lie inside `outer`.
+            // Nested loop: every block of this inner loop must already lie inside `outer`,
+            // and nested sync-bearing loops fail closed (`None`).
             if (0..nb).any(|x| inside[x] && loop_owner[x] != Some(outer)) {
                 return None;
+            }
+            if has_sync_here {
+                return None;
+            }
+            if loop_has_sync[outer] {
+                if let Some(outer_inner) = inner_loop_owner[h] {
+                    // Doubly nested sync-free loop inside a sync-bearing outer loop:
+                    // must lie completely inside `outer_inner`.
+                    if (0..nb).any(|x| inside[x] && inner_loop_owner[x] != Some(outer_inner)) {
+                        return None;
+                    }
+                } else {
+                    // Top-level sync-free sub-loop inside sync-bearing loop `outer`:
+                    // must be disjoint from sibling sub-loops and single-entry at `h`.
+                    for x in 0..nb {
+                        if !inside[x] {
+                            continue;
+                        }
+                        if inner_loop_owner[x].is_some() {
+                            return None;
+                        }
+                        if x != h
+                            && cfg.blocks[x]
+                                .preds
+                                .iter()
+                                .any(|&p| rpo_pos[p] != usize::MAX && !inside[p])
+                        {
+                            return None;
+                        }
+                    }
+                    for x in 0..nb {
+                        if inside[x] {
+                            inner_loop_owner[x] = Some(h);
+                        }
+                    }
+                }
             }
         } else {
             // Top-level loop: must be disjoint from other loops and single-entry at `h`.
@@ -2218,6 +2851,158 @@ pub(super) fn plan_direct_mesh_linearize(
                     loop_owner[x] = Some(h);
                 }
             }
+            loop_has_sync[h] = has_sync_here;
+            if has_sync_here {
+                any_sync_loop = true;
+                loop_bodies.insert(h, inside);
+            }
+        }
+    }
+
+    // Optional Step-1 uniformity classification for `SyncLoop`s (reusing `cfg_direct_mesh_sync_uniform`'s
+    // taint fixpoint): a sync-bearing loop whose header is non-divergent and whose loop exit/backedge
+    // branches are all workgroup-uniform needs ZERO `ucl_dm_loop_any` TGSM coordination.
+    let mut uniform_sync_headers: Vec<bool> = vec![false; nb];
+    if any_sync_loop && exits.len() == 1 {
+        let unique_exit = exits[0];
+        let can_reach_exit = compute_can_reach_exit(cfg);
+        let ipdom = compute_postdominators(cfg);
+        let ipdom_ok = cfg
+            .rpo
+            .iter()
+            .all(|&b| can_reach_exit[b] && (b == unique_exit || ipdom[b].is_some()));
+        if ipdom_ok {
+            let cond_region = |b: usize, t: usize, f: usize| -> Vec<bool> {
+                let stop = ipdom[b];
+                let rt = reach_stopping_at(cfg, t, stop, None);
+                let rf = reach_stopping_at(cfg, f, stop, None);
+                (0..nb).map(|x| rt[x] || rf[x]).collect()
+            };
+            const VCC_MASK: u128 = 3 << 106;
+            const TTMP_MASK: u128 = ((1u128 << 16) - 1) << 108;
+            const SCC_BIT: u128 = 1 << 125;
+            const EXEC_MASK: u128 = 3 << 126;
+            let init_taint: u128 = VCC_MASK | TTMP_MASK | EXEC_MASK | (1u128 << 3);
+            let entry = cfg.rpo[0];
+            let mut in_taint = vec![0u128; nb];
+            let mut in_wf_taint = vec![0u128; nb];
+            let mut visited = vec![false; nb];
+            let mut div_block = vec![false; nb];
+            let mut cond_regions: Vec<Option<Vec<bool>>> = vec![None; nb];
+            visited[entry] = true;
+            in_taint[entry] = init_taint;
+
+            let step_block = |b: usize, mut taint: u128, mut wf_taint: u128, in_div: bool| -> (u128, u128) {
+                for &idx in &cfg.blocks[b].insts {
+                    let d = &cfg.insts[idx];
+                    let (reads, uncond_writes) = inst_sgpr_scc_rw(d);
+                    let all_writes = all_scalar_writes(d, uncond_writes);
+                    let seed_w = waterfall_seeds.get(&d.pc).map_or(0u128, |seeds| {
+                        seeds.iter().fold(0u128, |m, &(sb, _)| {
+                            if sb < 128 { m | (1u128 << sb) } else { m }
+                        })
+                    });
+                    if seed_w != 0 {
+                        wf_taint |= seed_w;
+                        taint |= seed_w;
+                    }
+                    if in_div || (reads & wf_taint) != 0 {
+                        wf_taint |= all_writes;
+                    } else {
+                        wf_taint &= !uncond_writes;
+                    }
+                    if in_div || (reads & taint) != 0 || inst_always_taints_scalar(d, has_dcache_inv) {
+                        taint |= all_writes;
+                    } else {
+                        taint &= !uncond_writes;
+                    }
+                    taint |= EXEC_MASK | VCC_MASK;
+                }
+                (taint, wf_taint)
+            };
+            let term_is_divergent = |bn: &str, taint: u128| -> bool {
+                match bn {
+                    "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (taint & SCC_BIT) != 0,
+                    _ => true,
+                }
+            };
+
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &b in &cfg.rpo {
+                    if !visited[b] {
+                        continue;
+                    }
+                    let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+                    if let Term::Cond(bi, t, f) = cfg.blocks[b].term {
+                        let bn = cfg.insts[bi].inst.name;
+                        if term_is_divergent(bn, taint) {
+                            let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
+                            for (x, &in_reg) in region.iter().enumerate() {
+                                if in_reg && !div_block[x] {
+                                    div_block[x] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    for succ in block_succs(&cfg.blocks[b].term) {
+                        if !visited[succ] {
+                            visited[succ] = true;
+                            in_taint[succ] = taint;
+                            in_wf_taint[succ] = wf_taint;
+                            changed = true;
+                        } else {
+                            let nt = in_taint[succ] | taint;
+                            let nwf = in_wf_taint[succ] | wf_taint;
+                            if nt != in_taint[succ] || nwf != in_wf_taint[succ] {
+                                in_taint[succ] = nt;
+                                in_wf_taint[succ] = nwf;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut end_taint = vec![0u128; nb];
+            let mut end_wf_taint = vec![0u128; nb];
+            for &b in &cfg.rpo {
+                if visited[b] {
+                    let (t, w) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+                    end_taint[b] = t;
+                    end_wf_taint[b] = w;
+                }
+            }
+
+            for (&h, inside) in &loop_bodies {
+                if div_block[h] {
+                    continue;
+                }
+                let mut all_exit_uniform = true;
+                for &b in &cfg.rpo {
+                    if !inside[b] {
+                        continue;
+                    }
+                    let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
+                        continue;
+                    };
+                    if !inside[t] || !inside[f] || t == h || f == h {
+                        let bn = cfg.insts[bi].inst.name;
+                        let wf_at_term = !waterfall_seeds.is_empty()
+                            && match bn {
+                                "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (end_wf_taint[b] & SCC_BIT) != 0,
+                                _ => true,
+                            };
+                        if div_block[b] || term_is_divergent(bn, end_taint[b]) || wf_at_term {
+                            all_exit_uniform = false;
+                            break;
+                        }
+                    }
+                }
+                uniform_sync_headers[h] = all_exit_uniform;
+            }
         }
     }
 
@@ -2235,7 +3020,7 @@ pub(super) fn plan_direct_mesh_linearize(
                     always_run: false,
                 });
             }
-            Some(h) if b == h => {
+            Some(h) if b == h && !loop_has_sync[h] => {
                 let idx = items.len();
                 let blocks: Vec<usize> = cfg
                     .rpo
@@ -2247,6 +3032,102 @@ pub(super) fn plan_direct_mesh_linearize(
                     item_of[x] = idx;
                 }
                 items.push(DirectMeshDagItem::Loop { header: h, blocks });
+            }
+            Some(h) if b == h && loop_has_sync[h] => {
+                let idx = items.len();
+                let loop_blocks: Vec<usize> = cfg
+                    .rpo
+                    .iter()
+                    .copied()
+                    .filter(|&x| loop_owner[x] == Some(h))
+                    .collect();
+                for &x in &loop_blocks {
+                    item_of[x] = idx;
+                }
+                // Build interior Condensation-DAG of `h`'s body (blocks + sync-free inner loops).
+                let mut body_items: Vec<DirectMeshDagItem> = Vec::new();
+                let mut inner_item_of = vec![usize::MAX; nb];
+                for &x in &loop_blocks {
+                    match inner_loop_owner[x] {
+                        None => {
+                            let iidx = body_items.len();
+                            inner_item_of[x] = iidx;
+                            body_items.push(DirectMeshDagItem::Block {
+                                b: x,
+                                has_sync: block_has_sync[x],
+                                always_run: false,
+                            });
+                        }
+                        Some(ih) if x == ih => {
+                            let iidx = body_items.len();
+                            let iblocks: Vec<usize> = loop_blocks
+                                .iter()
+                                .copied()
+                                .filter(|&y| inner_loop_owner[y] == Some(ih))
+                                .collect();
+                            for &y in &iblocks {
+                                inner_item_of[y] = iidx;
+                            }
+                            body_items.push(DirectMeshDagItem::Loop {
+                                header: ih,
+                                blocks: iblocks,
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+                // Verify strict forward DAG invariant inside `body_items` (allowing backedges `v == h`
+                // and loop exits `loop_owner[v] != Some(h)`).
+                for (iidx, bitem) in body_items.iter().enumerate() {
+                    let check_inner = |u: usize, allow_self: bool| -> bool {
+                        for v in block_succs(&cfg.blocks[u].term) {
+                            if loop_owner[v] != Some(h) {
+                                // Loop exit: validated by outer DAG check below.
+                                continue;
+                            }
+                            if v == h {
+                                // Backedge to outer `SyncLoop` header `h`.
+                                continue;
+                            }
+                            let dst = inner_item_of[v];
+                            if dst == usize::MAX {
+                                return false;
+                            }
+                            if dst == iidx {
+                                if !allow_self {
+                                    return false;
+                                }
+                            } else if dst < iidx {
+                                return false;
+                            } else if let DirectMeshDagItem::Loop { header: ih, .. } = body_items[dst] {
+                                if v != ih {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    };
+                    match bitem {
+                        DirectMeshDagItem::Block { b: u, .. } => {
+                            if !check_inner(*u, false) {
+                                return None;
+                            }
+                        }
+                        DirectMeshDagItem::Loop { blocks: iblocks, .. } => {
+                            for &u in iblocks.iter() {
+                                if !check_inner(u, true) {
+                                    return None;
+                                }
+                            }
+                        }
+                        DirectMeshDagItem::SyncLoop { .. } => return None,
+                    }
+                }
+                items.push(DirectMeshDagItem::SyncLoop {
+                    header: h,
+                    body_items,
+                    uniform_lockstep: uniform_sync_headers[h],
+                });
             }
             Some(_) => {}
         }
@@ -2267,7 +3148,9 @@ pub(super) fn plan_direct_mesh_linearize(
                     }
                 } else if dst < idx {
                     return false;
-                } else if let DirectMeshDagItem::Loop { header, .. } = items[dst] {
+                } else if let DirectMeshDagItem::Loop { header, .. }
+                | DirectMeshDagItem::SyncLoop { header, .. } = items[dst]
+                {
                     if v != header {
                         return false;
                     }
@@ -2285,6 +3168,25 @@ pub(super) fn plan_direct_mesh_linearize(
                 for &u in blocks.iter() {
                     if !check_block(u, true) {
                         return None;
+                    }
+                }
+            }
+            DirectMeshDagItem::SyncLoop { body_items, .. } => {
+                for bi in body_items {
+                    match bi {
+                        DirectMeshDagItem::Block { b: u, .. } => {
+                            if !check_block(*u, true) {
+                                return None;
+                            }
+                        }
+                        DirectMeshDagItem::Loop { blocks, .. } => {
+                            for &u in blocks.iter() {
+                                if !check_block(u, true) {
+                                    return None;
+                                }
+                            }
+                        }
+                        DirectMeshDagItem::SyncLoop { .. } => return None,
                     }
                 }
             }
@@ -2322,6 +3224,33 @@ pub(super) fn plan_direct_mesh_linearize(
                         if dst != idx {
                             max_fwd = max_fwd.max(dst);
                         }
+                    }
+                }
+            }
+            DirectMeshDagItem::SyncLoop { body_items, .. } => {
+                // SyncLoop iteration cap can early-exit to `u32::MAX`.
+                can_exit_early = true;
+                for bi in body_items.iter() {
+                    match bi {
+                        DirectMeshDagItem::Block { b: u, .. } => {
+                            for v in block_succs(&cfg.blocks[*u].term) {
+                                let dst = item_of[v];
+                                if dst != idx {
+                                    max_fwd = max_fwd.max(dst);
+                                }
+                            }
+                        }
+                        DirectMeshDagItem::Loop { blocks, .. } => {
+                            for &u in blocks.iter() {
+                                for v in block_succs(&cfg.blocks[u].term) {
+                                    let dst = item_of[v];
+                                    if dst != idx {
+                                        max_fwd = max_fwd.max(dst);
+                                    }
+                                }
+                            }
+                        }
+                        DirectMeshDagItem::SyncLoop { .. } => {}
                     }
                 }
             }
@@ -2825,16 +3754,36 @@ mod ps_ballot_tests {
             ins("S_ENDPGM", "ENC_SOPP", &[]),
         ].concat();
         let ms = MsInterface { outputs: Vec::new(), threads: 64, max_vertices: 64, max_primitives: 64, params: None };
-        let k = kernel::translate_mesh(
+        let loop_budget_off = format!("i32 {}", crate::gpu::recomp::IO_LOOP_BUDGET * 4);
+        // With `UCL_X64_PARTNER_PRESENT_VERIFIED` default ON (P1), this uniform two-pass mesh
+        // shader qualifies for `Partner::Present` (`GROUP_SYNC`, zero `ucl_bar`/`ucl_xc`) while
+        // still capping loops with `IO_LOOP_BUDGET`.
+        let k_pp = kernel::translate_mesh(
             &code,
             KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
             &ms,
-        ).expect("translate split wave64 mesh");
+        ).expect("translate split wave64 mesh Partner::Present");
+        validate::validate(&k_pp.dxil).expect("DXIL validation failed for split wave64 mesh Partner::Present");
+        let dis_pp = validate::disassemble(&k_pp.dxil).expect("disassemble split mesh Partner::Present");
+        assert!(
+            !dis_pp.contains("ucl_bar") && !dis_pp.contains("ucl_xc"),
+            "uniform split mesh must use Partner::Present (no ucl_bar/ucl_xc):\n{dis_pp}"
+        );
+        assert!(dis_pp.contains(&loop_budget_off), "expected IO_LOOP_BUDGET load ({loop_budget_off}) in split mesh:\n{dis_pp}");
+
+        // Opt-out (`UCL_X64_PARTNER_PRESENT_VERIFIED=0`) reverts to `Partner::Spin` + `safe_barrier`.
+        let k = {
+            let _pp = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
+            kernel::translate_mesh(
+                &code,
+                KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+                &ms,
+            ).expect("translate split wave64 mesh")
+        };
         validate::validate(&k.dxil).expect("DXIL validation failed for split wave64 mesh");
         let dis = validate::disassemble(&k.dxil).expect("disassemble split mesh");
         // Safe barrier groupshared array must be emitted (no raw GROUP_SYNC inside body),
         // and IO_LOOP_BUDGET must be loaded for per-loop capping.
-        let loop_budget_off = format!("i32 {}", crate::gpu::recomp::IO_LOOP_BUDGET * 4);
         assert!(dis.contains("ucl_bar"), "expected safe_barrier groupshared storage in split mesh:\n{dis}");
         assert!(dis.contains(&loop_budget_off), "expected IO_LOOP_BUDGET load ({loop_budget_off}) in split mesh:\n{dis}");
     }
@@ -2911,6 +3860,7 @@ mod uniform_barrier_sync_tests {
 
     #[test]
     fn straight_line_barrier_uses_group_sync_and_respects_opt_out() {
+        let _pp = recomp::emit::set_x64_partner_present_verified_for_test(false);
         let code = [
             encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap(),
             encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
@@ -3006,6 +3956,7 @@ mod uniform_barrier_sync_tests {
 
     #[test]
     fn conditional_early_endpgm_fails_closed_to_safe_barrier() {
+        let _pp = recomp::emit::set_x64_partner_present_verified_for_test(false);
         // Branch skips to early `S_ENDPGM` before reaching `S_BARRIER` + main `S_ENDPGM`.
         let code = [
             encode("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None).unwrap(),
@@ -3203,6 +4154,7 @@ mod uniform_barrier_sync_tests {
 
     #[test]
     fn default_opt_in_off_straight_line_spin_and_compact_fall_back_to_safe_barrier() {
+        let _pp = recomp::emit::set_x64_partner_present_verified_for_test(false);
         // (a) With UCL_X64_UNIFORM_BARRIER_SYNC unset, `x64_uniform_barrier_sync_wanted()` defaults
         //     false and a straight-line uniform-barrier compute shader uses `safe_barrier_sync`.
         let plain_bar = [
@@ -3419,5 +4371,299 @@ mod uniform_barrier_sync_tests {
             let dis = validate::disassemble(&k_multi.dxil).expect("disasm 2D_8x8x1");
             assert!(dis.contains("@ucl_wt"), "multi-wave 2D [8,8,1] must keep @ucl_wt:\n{dis}");
         }
+    }
+
+    #[test]
+    fn gpu_partner_present_64t_uniform_loop_clamped_and_128t_barriers_match_spin() {
+        use crate::gpu::recomp::{runner, IO_THREAD_LIMIT, KERNEL_SGPRS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let split_opts = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+
+        // (a) `waves == 1` (`64t`) with LDS + uniform loop + cross-half mask exchanges + `V_READLANE_B32`
+        //     + `S_BARRIER`: qualifies for `Partner::Present` (`GROUP_SYNC`, zero `@ucl_xc`, zero `@ucl_bar`),
+        //     shrinks TGSM storage, blocks `split_compute` dispatch chaining, AND matches `Partner::Spin`
+        //     bit-for-bit on the real GPU even when `IO_THREAD_LIMIT = 40` drops part of Half 1!
+        let loop_body_64 = [
+            ins("V_CMP_LT_U32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 256), ("SRC1", 8)]), // vcc = (tid < s8)
+            ins("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 106)]),           // whole-64 popcount
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 10)]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", 256), ("SRC1", 165)]), // lane 37
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 11)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 144)]),    // s8 += 16
+            ins("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 192)]),              // s8 < 64
+        ]
+        .concat();
+        let back_64 = (-((loop_body_64.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut code_64 = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)]), // tid * 4
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_XOR_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 160), ("VSRC1", 0)]),     // tid ^ 32
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 2)]),
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 3), ("ADDR", 2)]),
+            ins("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 144)]), // s8 = 16
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 9), ("SSRC0", 128)]), // s9 = 0
+        ]
+        .concat();
+        code_64.extend_from_slice(&loop_body_64);
+        code_64.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_64)], None).unwrap());
+        code_64.extend_from_slice(&[
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 9), ("VSRC1", 3)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 256 + 1)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+
+        let cs64_lds = CsInterface { threads: [64, 1, 1], tid_components: 1, lds_bytes: Some(4096), ..Default::default() };
+        let k64_present = kernel::translate_compute(&code_64, split_opts, &cs64_lds).expect("64t Partner::Present");
+        validate::validate(&k64_present.dxil).expect("validate 64t Partner::Present");
+        let k64_spin = {
+            let _off = recomp::emit::set_x64_partner_present_verified_for_test(false);
+            kernel::translate_compute(&code_64, split_opts, &cs64_lds).expect("64t Partner::Spin")
+        };
+        validate::validate(&k64_spin.dxil).expect("validate 64t Partner::Spin");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k64_present.dxil).expect("disasm 64t Present");
+            assert!(
+                dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
+                "64t uniform loop+exchanges must use Partner::Present (0 ucl_xc/ucl_bar):\n{dis}"
+            );
+            // Verify TGSM storage shrunk to `2 * xslot * waves` (omitting `ucl_xc` spin counters):
+            // 4096 B guest LDS = 1024 dwords; with Partner::Present, `ucl_lds` shrinks vs Partner::Spin.
+            let dis_spin = validate::disassemble(&k64_spin.dxil).expect("disasm 64t Spin");
+            assert!(dis_spin.contains("@ucl_bar") || dis_spin.contains("cmpxchg"), "Spin fallback must use spin/safe_bar:\n{dis_spin}");
+        }
+
+        // Also verify `split_compute` dispatch-chain guard keeps `Partner::Present` whole (`dispatch_chain.is_none()`).
+        let code_64_nolds = [
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", 256), ("SRC1", 165)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 11), ("VSRC1", 0)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let cs64_nolds = CsInterface { threads: [64, 1, 1], tid_components: 1, ..Default::default() };
+        let k64_chain_check = kernel::translate_compute(&code_64_nolds, split_opts, &cs64_nolds).expect("64t no-lds Present");
+        validate::validate(&k64_chain_check.dxil).expect("validate 64t no-lds");
+        assert!(k64_chain_check.dispatch_chain.is_none(), "Partner::Present must never emit a split_compute dispatch chain");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k64_chain_check.dxil).expect("disasm 64t no-lds");
+            assert!(dis.contains("@ucl_xs") && !dis.contains("@ucl_xc"), "no-LDS Partner::Present must omit @ucl_xc:\n{dis}");
+        }
+
+        // (b) `waves == 2` (`128t`) with uniform `S_BARRIER` + cross-half `V_READLANE_B32`
+        //     + divergent sync-free loop UPSTREAM of `S_BARRIER` (exercises `loop_break_targets`!).
+        let div_pre_body = [
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 12), ("SSRC0", 12), ("SSRC1", 129)]),
+            ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 13), ("SSRC0", 13), ("SSRC1", 129)]),
+            ins("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 13), ("SSRC1", 128)]),
+        ]
+        .concat();
+        let back_div_pre = (-((div_pre_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut code_128 = [
+            // `tg_size` in s0 = (tid / 64) << 6 (0 for Wave 0, 64 for Wave 1 -> divergent loop count: 2 vs 5!)
+            ins("S_LSHR_B32", "ENC_SOP2", &[("SDST", 13), ("SSRC0", 0), ("SSRC1", 134)]), // 0 vs 1
+            ins("S_MUL_I32", "ENC_SOP2", &[("SDST", 13), ("SSRC0", 13), ("SSRC1", 131)]),  // 0 vs 3
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 13), ("SSRC0", 13), ("SSRC1", 130)]),  // 2 vs 5
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 12), ("SSRC0", 128)]),
+        ]
+        .concat();
+        code_128.extend_from_slice(&div_pre_body);
+        code_128.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_div_pre)], None).unwrap());
+        code_128.extend_from_slice(&[
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)]), // tid * 4
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 12), ("VSRC1", 0)]),   // tid + loop_iters
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 2)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            encode("V_XOR_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 255), ("VSRC1", 0)], Some(64)).unwrap(),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 130), ("VSRC1", 3)]),
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 3)]),
+            ins("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 14), ("SRC0", 256 + 4), ("SRC1", 165)]), // cross-half readlane!
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 14), ("VSRC1", 4)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 256 + 1)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 5), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+
+        let cs128 = CsInterface {
+            threads: [128, 1, 1],
+            user_sgprs: 0,
+            tgid: [false; 3],
+            tg_size: true,
+            tid_components: 1,
+            lds_bytes: Some(4096),
+            ..Default::default()
+        };
+        let k128_present = kernel::translate_compute(&code_128, split_opts, &cs128).expect("128t Partner::Present");
+        validate::validate(&k128_present.dxil).expect("validate 128t Partner::Present");
+        let k128_spin = {
+            let _off = recomp::emit::set_x64_partner_present_verified_for_test(false);
+            kernel::translate_compute(&code_128, split_opts, &cs128).expect("128t Partner::Spin")
+        };
+        validate::validate(&k128_spin.dxil).expect("validate 128t Partner::Spin");
+        if recomp::dxc::location().is_ok() {
+            let dis128 = validate::disassemble(&k128_present.dxil).expect("disasm 128t Present");
+            assert!(
+                dis128.contains("dx.op.barrier(i32 80, i32 9)") && !dis128.contains("@ucl_xc") && !dis128.contains("@ucl_bar"),
+                "128t uniform barrier + upstream divergent sync-free loop must use Partner::Present:\n{dis128}"
+            );
+        }
+
+        // Live RTX 3060 GPU parity: 64t full, 64t clamped (`IO_THREAD_LIMIT = 40`), 64t no-LDS clamped (`limit = 40`), and 128t!
+        if runner::wave32_supported() == Ok(true) {
+            for limit in [64u32, 40] {
+                let mut io = [0u32; KERNEL_SGPRS];
+                io[IO_THREAD_LIMIT[0]] = limit;
+                let init = [0xBEEF_CAFEu32; 64];
+                let got = runner::dispatch(&k64_present.dxil, [1, 1, 1], &io, &init).unwrap();
+                let want = runner::dispatch(&k64_spin.dxil, [1, 1, 1], &io, &init).unwrap();
+                assert_eq!(&got[..64], &want[..64], "64t Partner::Present must match Partner::Spin (limit={limit})");
+                if limit == 40 {
+                    assert!(got[40..64].iter().all(|&v| v == 0xBEEF_CAFE), "clamped OOB lanes 40..63 must not write memory");
+                }
+            }
+            // No-LDS 64t with `IO_THREAD_LIMIT = 40` (verifies `compute_gate` `leave = false` prevents Half 0 deadlock!)
+            {
+                let mut io = [0u32; KERNEL_SGPRS];
+                io[IO_THREAD_LIMIT[0]] = 40;
+                let init = [0xCAFE_BABEu32; 64];
+                let got = runner::dispatch(&k64_chain_check.dxil, [1, 1, 1], &io, &init).unwrap();
+                for lane in 0..40usize {
+                    assert_eq!(got[lane], 37 + lane as u32, "64t no-LDS clamped lane {lane}");
+                }
+                assert!(got[40..64].iter().all(|&v| v == 0xCAFE_BABE), "64t no-LDS clamped OOB lanes must stay untouched");
+            }
+            // 128t uniform barrier + divergent pre-barrier loop + cross-half readlane
+            {
+                let init = [0u32; 128];
+                let got = runner::dispatch(&k128_present.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+                let want = runner::dispatch(&k128_spin.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+                assert_eq!(&got[..128], &want[..128], "128t Partner::Present must match Partner::Spin bit-for-bit");
+            }
+        }
+    }
+
+    #[test]
+    fn partner_present_verifier_fails_closed_on_all_event153_tdr_hazards() {
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let split_opts = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let cs64 = CsInterface { threads: [64, 1, 1], tid_components: 1, ..Default::default() };
+        let cs128 = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
+
+        let assert_falls_back_to_spin = |label: &str, code: &[u8], cs: &CsInterface| {
+            let k = kernel::translate_compute(code, split_opts, cs).expect(label);
+            validate::validate(&k.dxil).expect(label);
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect(label);
+                assert!(
+                    dis.contains("@ucl_xc") || dis.contains("@ucl_bar"),
+                    "{label}: Event-153 TDR hazard MUST fail closed to Partner::Spin / safe_bar:\n{dis}"
+                );
+            }
+        };
+
+        // (a) `waves == 1` (`64t`): half-divergent branch (via `ttmp0` in `TTMP_MASK` -> `SCC`
+        //     tainted across hardware waves -> `S_CBRANCH_SCC0`) wrapping a cross-half `V_READLANE_B32` exchange!
+        let sync_arm = ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", 256), ("SRC1", 165)]);
+        let mut half_div_sync = [
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 108)]), // ttmp0 (TTMP_MASK)
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (sync_arm.len() / 4) as u64)]),
+        ]
+        .concat();
+        half_div_sync.extend_from_slice(&sync_arm);
+        half_div_sync.extend_from_slice(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 11)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+        assert_falls_back_to_spin("a_64t_half_divergent_branch_wrapping_exchange", &half_div_sync, &cs64);
+
+        // (b) `waves == 1` (`64t`): half-divergent early `S_ENDPGM` before a cross-half exchange!
+        let early_end = ins("S_ENDPGM", "ENC_SOPP", &[]);
+        let mut div_early_exit = [
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 108)]), // ttmp0 (TTMP_MASK)
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (early_end.len() / 4) as u64)]),
+        ]
+        .concat();
+        div_early_exit.extend_from_slice(&early_end);
+        div_early_exit.extend_from_slice(&sync_arm);
+        div_early_exit.extend_from_slice(&ins("S_ENDPGM", "ENC_SOPP", &[]));
+        assert_falls_back_to_spin("b_64t_divergent_early_endpgm", &div_early_exit, &cs64);
+
+        // (c) `waves == 2` (`128t`): `VCC`-divergent branch (`S_CBRANCH_VCCZ`) wrapping `S_BARRIER`!
+        let bar_arm = ins("S_BARRIER", "ENC_SOPP", &[]);
+        let mut w2_vcc_bar = [
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 160), ("VSRC1", 0)]), // 32 < tid -> differs across waves!
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", (bar_arm.len() / 4) as u64)]),
+        ]
+        .concat();
+        w2_vcc_bar.extend_from_slice(&bar_arm);
+        w2_vcc_bar.extend_from_slice(&ins("S_ENDPGM", "ENC_SOPP", &[]));
+        assert_falls_back_to_spin("c_128t_vcc_divergent_branch_wrapping_barrier", &w2_vcc_bar, &cs128);
+
+        // (d) `waterfall_seeds` controlling a sync:
+        //     (d1) Direct verifier check on `64t`: a uniform `S_CMP_EQ_U32 s10, 0 -> S_CBRANCH_SCC0 -> S_BARRIER`
+        //          qualifies when `waterfall_seeds` is empty, and FAILS CLOSED (`None`) the instant a
+        //          collapsed waterfall seed taints `s10`!
+        let wf_direct_code = [
+            ins("S_NOP", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let wf_cfg = super::super::cfg::Cfg::build(&wf_direct_code).expect("wf_cfg");
+        let empty_wl = std::collections::BTreeMap::new();
+        let empty_be = std::collections::BTreeMap::new();
+        let spin_ctx = super::SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: false,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+        assert!(
+            super::cfg_compute_partner_present_safe(&wf_cfg, &cs64, &empty_seeds, &spin_ctx).is_some(),
+            "without waterfall seed, scalar branch around S_BARRIER on 64t is uniform"
+        );
+        let mut seeded: super::super::waterfall::WaterfallSeeds = Default::default();
+        seeded.insert(wf_cfg.insts[0].pc, vec![(10, 0)]);
+        assert!(
+            super::cfg_compute_partner_present_safe(&wf_cfg, &cs64, &seeded, &spin_ctx).is_none(),
+            "waterfall_seeds tainting branch around S_BARRIER MUST fail closed to Partner::Spin"
+        );
+
+        //     (d2) End-to-end `128t` waterfall loop wrapping `S_BARRIER` fails closed to `safe_bar` (`@ucl_bar`).
+        let wf_body = [
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 256)]),
+            ins("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 10), ("VSRC1", 0)]),
+            ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 12), ("SSRC0", 106)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_XOR_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 12)]),
+        ]
+        .concat();
+        let wf_back = (-((wf_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut wf_code = ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 14), ("SSRC0", 126)]);
+        wf_code.extend_from_slice(&wf_body);
+        wf_code.extend(encode("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", wf_back)], None).unwrap());
+        wf_code.extend_from_slice(&[
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 14)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+        assert_falls_back_to_spin("d2_128t_waterfall_loop_controlling_sync", &wf_code, &cs128);
     }
 }

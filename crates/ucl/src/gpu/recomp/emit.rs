@@ -1217,22 +1217,25 @@ pub(crate) use prelude::{
     parse_coherent_images_mode, parse_opt_in_flag, parse_opt_out_flag,
     parse_x64_global_waitcnt_order,
     per_access_coherent_wanted,
-    safe_barrier_wanted, set_native_16bit_ops_supported, uniform_mem_handles_wanted,
+    safe_barrier_wanted, set_native_16bit_ops_supported, two_pass_mesh_preclear_nan_wanted,
+    uniform_mem_handles_wanted,
     wave_uniform_handles_wanted, writes_lds, x64_global_waitcnt_order_wanted,
-    x64_lds_mask_demand_wanted, x64_lds_order, x64_pure_lane_w32_wanted,
-    x64_uniform_barrier_sync_wanted, CoherentImagesMode,
+    x64_lds_mask_demand_wanted, x64_lds_order, x64_partner_present_verified_wanted,
+    x64_pure_lane_w32_wanted, x64_uniform_barrier_sync_wanted, CoherentImagesMode,
 };
 #[cfg(test)]
 pub(crate) use prelude::{
     coherent_images_test_override, native_16bit_store_test_override,
     per_access_coherent_test_override, set_coherent_images_for_test,
     set_coherent_images_mode_for_test, set_native_16bit_store_for_test,
-    set_per_access_coherent_for_test, set_uniform_mem_handles_for_test,
+    set_per_access_coherent_for_test, set_two_pass_mesh_preclear_nan_for_test,
+    set_uniform_mem_handles_for_test,
     set_wave_uniform_handles_for_test, set_x64_global_waitcnt_order_for_test,
-    set_x64_lds_mask_demand_for_test, set_x64_pure_lane_w32_for_test,
-    set_x64_uniform_barrier_sync_for_test, uniform_mem_handles_test_override,
-    wave_uniform_handles_test_override, x64_global_waitcnt_order_test_override,
-    x64_lds_mask_demand_test_override, x64_pure_lane_w32_test_override,
+    set_x64_lds_mask_demand_for_test, set_x64_partner_present_verified_for_test,
+    set_x64_pure_lane_w32_for_test, set_x64_uniform_barrier_sync_for_test,
+    two_pass_mesh_preclear_nan_test_override, uniform_mem_handles_test_override, wave_uniform_handles_test_override,
+    x64_global_waitcnt_order_test_override, x64_lds_mask_demand_test_override,
+    x64_partner_present_verified_test_override, x64_pure_lane_w32_test_override,
     x64_uniform_barrier_sync_test_override,
 };
 pub(super) use prelude::linked_form;

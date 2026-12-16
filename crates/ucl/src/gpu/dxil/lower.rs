@@ -338,6 +338,19 @@ pub struct Mods {
     pub opsel: u64,
 }
 
+/// Fast path for heap memory handles whose base window is SGPR-uniform:
+/// - `Uniform(no_carry, base_w)`: `no_carry` is a wave-uniform `i1` (e.g., bounded `V#` `d2` or
+///   static offset range check); zero wave intrinsics required.
+/// - `WaveAllSame(base_w)`: `base_w` is SGPR-uniform (`is_uniform_val`), while the lane offset is
+///   dynamic (e.g., unbounded raw `V#` with `d2 = u32::MAX`); guarded by a single `VOTE.ALL`
+///   (`WaveActiveAllTrue(!guard || w == base_w)`), with zero `WaveActiveAllEqual` or
+///   `WaveReadLaneFirst`.
+#[derive(Clone, Copy, Debug)]
+pub enum BoundedFast {
+    Uniform(Value, Value),
+    WaveAllSame(Value),
+}
+
 pub struct Lw {
     pub s: Shader,
     pub ssa: Ssa,
@@ -397,10 +410,10 @@ pub struct Lw {
     /// True while lowering an instruction whose active memory window (`VAR_WIN`) is provably
     /// wave-uniform (e.g. RDNA2 SMEM `s_load_*` / `s_buffer_load_*`).
     pub cur_win_uniform: bool,
-    /// Bounded `MUBUF` runtime wave-uniform no-carry fast path `(no_carry_i1, base_window_i32)`:
-    /// when `no_carry_i1` holds at runtime, the access stays in wave-uniform `base_window_i32`
-    /// even with VGPR `idxen`/`offen` addressing.
-    pub cur_win_bounded_fast: Option<(Value, Value)>,
+    /// Bounded `MUBUF` / SGPR-base `FLAT` runtime wave-uniform fast path:
+    /// either a wave-uniform `no_carry` predicate (`BoundedFast::Uniform`) or a single-`VOTE.ALL`
+    /// same-window check against SGPR-uniform `base_w` (`BoundedFast::WaveAllSame`).
+    pub cur_win_bounded_fast: Option<BoundedFast>,
     /// Per-instruction `NonUniformResourceIndex` flags for the current MIMG instruction's
     /// texture (`srsrc`) and sampler (`ssamp`) descriptors.
     pub cur_img_srsrc_nonuniform: bool,
@@ -490,6 +503,9 @@ pub struct Lw {
     /// Lazily created block for two-pass `Entry::Mesh` shaders that zeroes the group's `(nv, np)`
     /// record header before branching to `exit` on `spin_exchange` or `safe_barrier_sync` timeout.
     pub mesh_dead: Option<Block>,
+    /// `UCL_TWO_PASS_MESH_PRECLEAR_NAN` (default ON): preclear unexported two-pass mesh vertex
+    /// `pos.x` slots with qNaN (`0x7FC0_0000`) and zero `(nv, np)` on timeout (`mesh_dead`).
+    pub two_pass_mesh_preclear_nan: bool,
     /// console waves per group, this thread's console wave and its partner half's lanes
     pub waves: u32,
     pub cw: Value,
@@ -687,7 +703,7 @@ impl Lw {
     /// block that zeroes the group's `(nv, np)` header before branching to `exit`.
     pub fn xdead_target(&mut self) -> Option<Block> {
         let exit = self.xdead_exit?;
-        if self.mesh.is_some() {
+        if self.mesh.is_some() && self.two_pass_mesh_preclear_nan {
             if self.mesh_dead.is_none() {
                 self.mesh_dead = Some(self.block(None));
             }
@@ -1079,7 +1095,17 @@ impl Lw {
 
     pub fn sreg(&mut self, code: u64) -> Value {
         match code {
-            0..=124 | 126 | 127 => self.rd(code as u32),
+            0..=124 | 126 | 127 => {
+                let v = self.rd(code as u32);
+                if (code < 106 || code == 124)
+                    && self.uniform_mem_handles
+                    && self.can_trust_uniform_ssa()
+                    && self.sgprs_uniform_for(1u128 << code)
+                {
+                    self.uniform_smem_vals.insert(v);
+                }
+                v
+            }
             _ => self.c(0),
         }
     }
