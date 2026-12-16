@@ -116,6 +116,76 @@ pub(super) fn note_content(va: usize, r: &ID3D12Resource, subs: &[texture::Subre
     );
 }
 
+/// Number of GPU content probe readbacks skipped fail-closed because VRAM tile-mapping sync
+/// remained unordered or a covering queue `Wait` failed.
+static PROBE_VRAM_UNORDERED_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn probe_vram_unordered_skips() -> u64 {
+    PROBE_VRAM_UNORDERED_SKIPS.load(Ordering::Relaxed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeSubmitAbort {
+    VramUnordered,
+    SignalFailed(String),
+}
+
+/// Core VRAM-ordered probe readback submitter shared by production [`probe_gpu_content`] and unit
+/// tests:
+/// 1. Enters `VRAM_COMPACTION_HANDOFF_GATE` before `before_execute` and holds it through the final
+///    `queue_submit::with(queue_key)` execute+signal turn so draining-pool compaction cannot swap
+///    live mappings across prepare -> execute.
+/// 2. Checks `before_execute()`; on `false`, counts the skip and returns `Err` before recording or
+///    executing any GPU readback work.
+/// 3. Inside one `queue_submit::with(queue_key)` turn, re-verifies `verify_in_turn()` before
+///    running `execute_and_signal()`; on `false`, counts the skip and skips GPU submission cleanly.
+/// 4. Drops the handoff guard and releases `queue_submit::with` strictly before any fence wait.
+fn execute_probe_readback_ordered<P, E>(
+    queue_key: usize,
+    before_execute: impl FnOnce() -> bool,
+    prepare_work: impl FnOnce() -> Result<P, String>,
+    verify_in_turn: impl FnOnce() -> bool,
+    execute_and_signal: impl FnOnce(&P) -> Result<(), String>,
+    on_signal_failed: impl FnOnce(P, String) -> E,
+) -> Result<P, E>
+where
+    E: From<String>,
+{
+    let vram_handoff_guard = super::super::real::VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
+    if !before_execute() {
+        drop(vram_handoff_guard);
+        let skips = PROBE_VRAM_UNORDERED_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+        return Err(E::from(format!(
+            "VRAM tile mapping sync is unordered or covering queue Wait failed; skipped probe readback (skips={skips})"
+        )));
+    }
+    let prepared = match prepare_work() {
+        Ok(p) => p,
+        Err(e) => {
+            drop(vram_handoff_guard);
+            return Err(E::from(e));
+        }
+    };
+    let turn_res = super::super::queue_submit::with(queue_key, || -> Result<(), ProbeSubmitAbort> {
+        if !verify_in_turn() {
+            return Err(ProbeSubmitAbort::VramUnordered);
+        }
+        execute_and_signal(&prepared).map_err(ProbeSubmitAbort::SignalFailed)
+    });
+    drop(vram_handoff_guard);
+    match turn_res {
+        Ok(()) => Ok(prepared),
+        Err(ProbeSubmitAbort::VramUnordered) => {
+            let skips = PROBE_VRAM_UNORDERED_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+            Err(E::from(format!(
+                "VRAM tile mapping sync became unordered before probe submit turn; skipped probe readback (skips={skips})"
+            )))
+        }
+        Err(ProbeSubmitAbort::SignalFailed(err)) => Err(on_signal_failed(prepared, err)),
+    }
+}
+
 /// `UCL_TRACE_FRAME`: what the GPU holds in each level of the first slice of title texture `res`
 /// (read back on UCL's queue; the texture is taken to be in a shader-resource state) against the
 /// CPU's view of the memory now. Each texture once, four at most (`UCL_TRACE_PROBES=n`: n).
@@ -145,54 +215,85 @@ pub unsafe fn probe_gpu_content(res: usize) {
     let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels];
     let (mut rows, mut row_bytes, mut total) = (vec![0u32; levels], vec![0u64; levels], 0u64);
     dev.GetCopyableFootprints(&rd, 0, levels as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), Some(&mut total));
+    struct PreparedProbe {
+        _alloc: ID3D12CommandAllocator,
+        _list: ID3D12GraphicsCommandList,
+        _marker_guard: super::super::submit_markers::UclListGuard,
+        cmd: ID3D12CommandList,
+        rb: ID3D12Resource,
+        fence: ID3D12Fence,
+    }
     let result = own_work(|| -> Result<Vec<Vec<u8>>, String> {
         let queue = upload_queue(dev, device)?;
-        super::super::vram::before_execute(&queue);
-        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
-        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
-        let _marker_guard = super::super::submit_markers::UclListGuard::new(list.as_raw());
-        super::super::submit_markers::begin_ucl_list(dev, &list, "tex-probe");
-        let mut rb: Option<ID3D12Resource> = None;
-        dev.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            D3D12_HEAP_FLAG_NONE,
-            &D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: total,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                ..Default::default()
+        let prepared = execute_probe_readback_ordered(
+            queue.as_raw() as usize,
+            || super::super::vram::before_execute(&queue),
+            || {
+                let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
+                let marker_guard = super::super::submit_markers::UclListGuard::new(list.as_raw());
+                super::super::submit_markers::begin_ucl_list(dev, &list, "tex-probe");
+                let mut rb: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: total,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb,
+                )
+                .map_err(|e| e.to_string())?;
+                let rb = rb.ok_or("no readback buffer")?;
+                let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+                let barrier = |sub: u32, a: D3D12_RESOURCE_STATES, b: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(r), Subresource: sub, StateBefore: a, StateAfter: b }),
+                    },
+                };
+                let srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+                for (i, fp) in fps.iter().enumerate() {
+                    list.ResourceBarrier(&[barrier(i as u32, srv, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
+                    let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 } };
+                    list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    list.ResourceBarrier(&[barrier(i as u32, D3D12_RESOURCE_STATE_COPY_SOURCE, srv)]);
+                }
+                super::super::submit_markers::close_ucl_list(&list, super::super::submit_markers::OpKind::Copy).map_err(|e| e.to_string())?;
+                let cmd: ID3D12CommandList = list.cast().map_err(|e| e.to_string())?;
+                Ok(PreparedProbe { _alloc: alloc, _list: list, _marker_guard: marker_guard, cmd, rb, fence })
             },
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            None,
-            &mut rb,
-        )
-        .map_err(|e| e.to_string())?;
-        let rb = rb.ok_or("no readback buffer")?;
-        let barrier = |sub: u32, a: D3D12_RESOURCE_STATES, b: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(r), Subresource: sub, StateBefore: a, StateAfter: b }),
+            || super::super::real::verify_vram_ordered_for_submit_in_turn(queue.as_raw()),
+            |prepared| {
+                super::super::real::native_queue_execute(&queue, &prepared.cmd);
+                super::super::real::native_queue_signal(&queue, &prepared.fence, 1).map_err(|e| e.to_string())
             },
-        };
-        let srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-        for (i, fp) in fps.iter().enumerate() {
-            list.ResourceBarrier(&[barrier(i as u32, srv, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
-            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 } };
-            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-            list.ResourceBarrier(&[barrier(i as u32, D3D12_RESOURCE_STATE_COPY_SOURCE, srv)]);
+            |prepared, err| {
+                // `ExecuteCommandLists` already ran on `queue`: wait on a fallback fence before
+                // dropping in-flight COM objects, or leak them if the device is lost.
+                if texture::wait(dev, &queue).is_err() {
+                    std::mem::forget(prepared);
+                }
+                format!("probe readback Signal failed: {err}")
+            },
+        )?;
+        if let Err(e) = crate::gpu::fence::wait(&prepared.fence, 1, dev, None, 10_000) {
+            // The GPU may still execute `list` / write `rb`: never free them while in flight.
+            std::mem::forget(prepared);
+            return Err(format!("probe readback fence wait failed: {e}"));
         }
-        super::super::submit_markers::close_ucl_list(&list, super::super::submit_markers::OpKind::Copy).map_err(|e| e.to_string())?;
-        let cmd: ID3D12CommandList = list.cast().map_err(|e| e.to_string())?;
-        super::super::real::native_queue_execute(&queue, &cmd);
-        texture::wait(dev, &queue)?;
         let mut p: *mut c_void = std::ptr::null_mut();
-        rb.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+        prepared.rb.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(levels);
         for (i, fp) in fps.iter().enumerate() {
             let mut level = Vec::with_capacity(rows[i] as usize * row_bytes[i] as usize);
@@ -201,35 +302,37 @@ pub unsafe fn probe_gpu_content(res: usize) {
             }
             out.push(level);
         }
-        rb.Unmap(0, None);
+        prepared.rb.Unmap(0, None);
         Ok(out)
     });
+    let gpu = match result {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            crate::xlog_warn!("frame trace: GPU content of title texture {res:#x}: {e}");
+            return;
+        }
+    };
     // (a texture read through its pages: where they are kept, with a table of its own)
     let pages = if paged { page_map(va, tex.size() as usize, false) } else { None };
     let cpu = subresources_in(va, &tex, pages.as_deref());
-    match result {
-        Ok(gpu) => {
-            let nonzero = |b: &[u8]| b.iter().filter(|&&x| x != 0).count();
-            let per: Vec<String> = gpu
-                .iter()
-                .enumerate()
-                .map(|(i, g)| {
-                    let c = cpu.get(i).map_or(&[][..], |s| s.data.as_slice());
-                    format!("L{i} {} B: GPU {} not zero, CPU {}, {} equal", g.len(), nonzero(g), nonzero(c), g.iter().zip(c.iter()).filter(|(a, b)| a == b).count())
-                })
-                .collect();
-            crate::xlog_info!(
-                "frame trace: GPU content of title texture {res:#x} at {va:#x} ({}x{} format {}, {} mips, GPU-written {gpu_written}): {}; first bytes of level 0 {:02x?}",
-                rd.Width,
-                rd.Height,
-                rd.Format.0,
-                rd.MipLevels,
-                per.join("; "),
-                gpu.first().map_or(&[][..], |g| &g[..g.len().min(16)])
-            );
-        }
-        Err(e) => crate::xlog_warn!("frame trace: GPU content of title texture {res:#x}: {e}"),
-    }
+    let nonzero = |b: &[u8]| b.iter().filter(|&&x| x != 0).count();
+    let per: Vec<String> = gpu
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let c = cpu.get(i).map_or(&[][..], |s| s.data.as_slice());
+            format!("L{i} {} B: GPU {} not zero, CPU {}, {} equal", g.len(), nonzero(g), nonzero(c), g.iter().zip(c.iter()).filter(|(a, b)| a == b).count())
+        })
+        .collect();
+    crate::xlog_info!(
+        "frame trace: GPU content of title texture {res:#x} at {va:#x} ({}x{} format {}, {} mips, GPU-written {gpu_written}): {}; first bytes of level 0 {:02x?}",
+        rd.Width,
+        rd.Height,
+        rd.Format.0,
+        rd.MipLevels,
+        per.join("; "),
+        gpu.first().map_or(&[][..], |g| &g[..g.len().min(16)])
+    );
 }
 
 /// UCL's upload queues made so far.
@@ -254,4 +357,95 @@ pub(super) unsafe fn upload_queue(dev: &ID3D12Device, device: usize) -> Result<I
 #[cfg(test)]
 pub(in crate::hle::d3d12x) unsafe fn create_upload_queue_for_test(dev: &ID3D12Device) -> Result<ID3D12CommandQueue, String> {
     upload_queue(dev, dev.as_raw() as usize)
+}
+
+#[cfg(test)]
+mod probe_ordering_tests {
+    use super::*;
+
+    #[test]
+    fn probe_readback_skips_submit_when_before_execute_or_in_turn_verify_fails_and_holds_queue_turn_through_signal() {
+        let skips0 = probe_vram_unordered_skips();
+
+        // 1. `before_execute` returning `false` must fail closed before preparing or executing GPU work.
+        let mut prepared = false;
+        let mut executed = false;
+        let res1: Result<(), String> = execute_probe_readback_ordered(
+            0x1111_0001,
+            || false,
+            || {
+                prepared = true;
+                Ok(())
+            },
+            || true,
+            |_| {
+                executed = true;
+                Ok(())
+            },
+            |_, err| err,
+        );
+        assert!(res1.is_err());
+        assert!(!prepared, "prepare_work must not run when before_execute returns false");
+        assert!(!executed, "execute_and_signal must not run when before_execute returns false");
+        assert_eq!(probe_vram_unordered_skips(), skips0 + 1);
+
+        // 2. In-turn `verify_in_turn` returning `false` must skip execute+signal cleanly and count the skip.
+        let mut prepared2 = false;
+        let mut executed2 = false;
+        let mut verify_held_turn = false;
+        let res2: Result<(), String> = execute_probe_readback_ordered(
+            0x1111_0002,
+            || true,
+            || {
+                prepared2 = true;
+                Ok(())
+            },
+            || {
+                verify_held_turn = crate::hle::d3d12x::queue_submit::holding_any();
+                false
+            },
+            |_| {
+                executed2 = true;
+                Ok(())
+            },
+            |_, err| err,
+        );
+        assert!(res2.is_err());
+        assert!(prepared2);
+        assert!(verify_held_turn, "verify_in_turn must run inside queue_submit::with turn");
+        assert!(!executed2, "execute_and_signal must be skipped when verify_in_turn returns false");
+        assert!(!crate::hle::d3d12x::queue_submit::holding_any(), "queue_submit turn must be released on abort");
+        assert_eq!(probe_vram_unordered_skips(), skips0 + 2);
+
+        // 3. Happy path: runs verify + execute + signal inside one `queue_submit::with` turn while
+        //    holding `VRAM_COMPACTION_HANDOFF_GATE`, then releases both before returning for fence wait.
+        let mut saw_gate_busy_in_turn = false;
+        let mut saw_queue_turn_in_exec = false;
+        let res3: Result<u32, String> = execute_probe_readback_ordered(
+            0x1111_0003,
+            || {
+                assert!(
+                    crate::hle::d3d12x::real::VRAM_COMPACTION_HANDOFF_GATE.try_snapshot().is_none(),
+                    "VRAM handoff gate must already be held before before_execute"
+                );
+                true
+            },
+            || Ok(42u32),
+            || crate::hle::d3d12x::queue_submit::holding_any(),
+            |&val| {
+                assert_eq!(val, 42);
+                saw_queue_turn_in_exec = crate::hle::d3d12x::queue_submit::holding_any();
+                saw_gate_busy_in_turn = crate::hle::d3d12x::real::VRAM_COMPACTION_HANDOFF_GATE
+                    .try_snapshot()
+                    .is_none();
+                Ok(())
+            },
+            |_, err| err,
+        );
+        assert_eq!(res3, Ok(42));
+        assert!(saw_queue_turn_in_exec, "execute_and_signal must run inside queue_submit::with");
+        assert!(saw_gate_busy_in_turn, "VRAM handoff gate must remain held through execute+signal");
+        assert!(!crate::hle::d3d12x::queue_submit::holding_any(), "queue_submit turn must be released before fence wait");
+        assert_eq!(probe_vram_unordered_skips(), skips0 + 2);
+    }
 }
