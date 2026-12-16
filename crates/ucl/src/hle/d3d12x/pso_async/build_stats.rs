@@ -497,10 +497,35 @@ pub(super) fn note_image_skip() -> u64 {
     total
 }
 
-/// Completed pipeline waits at or above this threshold (ms) are aggregated per `(key/recipe,
+/// Completed pipeline waits at or above this threshold (ms) are aggregated per `(kind, target_id,
 /// generation, cause)` and logged independently of `Build.warned` so repeated waits across
 /// generations (e.g. cold build vs eviction restoration) are never suppressed.
 pub(super) const SLOW_WAIT_LOG_MS: u64 = 100;
+
+/// Tagged pipeline identity for slow-wait attribution, preferring exact `recipe` over shader `key`
+/// over compute `record` so distinct graphics PSOs sharing shaders never merge into one bucket
+/// and fallback namespaces never collide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum WaitTargetId {
+    Recipe(u64),
+    Key(u64),
+    Record(u64),
+    Unknown,
+}
+
+impl WaitTargetId {
+    pub(super) fn from_sample(sample: &SlowWaitSample) -> Self {
+        if sample.recipe != 0 {
+            Self::Recipe(sample.recipe)
+        } else if sample.key != 0 {
+            Self::Key(sample.key)
+        } else if sample.record != 0 {
+            Self::Record(sample.record)
+        } else {
+            Self::Unknown
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SlowWaitSample {
@@ -542,10 +567,23 @@ pub(super) struct SlowWaitSummary {
     pub(super) paused_preload: SlowWaitBucket,
 }
 
+impl SlowWaitSummary {
+    fn add(&mut self, cause: &'static str, waited_ms: u64) {
+        self.total.add(waited_ms);
+        match cause {
+            "restoration" => self.restoration.add(waited_ms),
+            "backlog" | "backlog_spared" => self.backlog.add(waited_ms),
+            "paused_preload" => self.paused_preload.add(waited_ms),
+            _ => self.cold.add(waited_ms),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SlowWaitTracker {
     pub(super) summary: SlowWaitSummary,
-    per_gen: HashMap<(u64, u64, &'static str), SlowWaitBucket>,
+    pub(super) gameplay_summary: SlowWaitSummary,
+    per_gen: HashMap<(&'static str, WaitTargetId, u64, &'static str), SlowWaitBucket>,
 }
 
 impl SlowWaitTracker {
@@ -553,21 +591,12 @@ impl SlowWaitTracker {
         if sample.waited_ms < SLOW_WAIT_LOG_MS {
             return None;
         }
-        self.summary.total.add(sample.waited_ms);
-        match sample.cause {
-            "restoration" => self.summary.restoration.add(sample.waited_ms),
-            "backlog" | "backlog_spared" => self.summary.backlog.add(sample.waited_ms),
-            "paused_preload" => self.summary.paused_preload.add(sample.waited_ms),
-            _ => self.summary.cold.add(sample.waited_ms),
+        self.summary.add(sample.cause, sample.waited_ms);
+        if sample.phase == CompilePhase::Gameplay {
+            self.gameplay_summary.add(sample.cause, sample.waited_ms);
         }
-        let identity = if sample.key != 0 {
-            sample.key
-        } else if sample.recipe != 0 {
-            sample.recipe
-        } else {
-            sample.record
-        };
-        let key = (identity, sample.generation, sample.cause);
+        let target = WaitTargetId::from_sample(&sample);
+        let key = (sample.kind, target, sample.generation, sample.cause);
         if self.per_gen.len() < 512 || self.per_gen.contains_key(&key) {
             let bucket = self.per_gen.entry(key).or_default();
             bucket.add(sample.waited_ms);
@@ -580,7 +609,91 @@ impl SlowWaitTracker {
     }
 }
 
+/// All-duration wait totals for a single cause bucket (microsecond precision).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaitCauseBucket {
+    pub(super) count: u64,
+    pub(super) total_us: u64,
+    pub(super) max_us: u64,
+}
+
+impl WaitCauseBucket {
+    const fn new() -> Self {
+        Self { count: 0, total_us: 0, max_us: 0 }
+    }
+
+    pub(super) fn add(&mut self, us: u64) {
+        self.count = self.count.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+
+    pub(super) const fn total_ms(self) -> u64 {
+        self.total_us / 1000
+    }
+
+    pub(super) const fn max_ms(self) -> u64 {
+        self.max_us / 1000
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaitCauseBreakdown {
+    pub(super) total: WaitCauseBucket,
+    pub(super) cold: WaitCauseBucket,
+    pub(super) restoration: WaitCauseBucket,
+    pub(super) backlog: WaitCauseBucket,
+    pub(super) paused_preload: WaitCauseBucket,
+}
+
+impl WaitCauseBreakdown {
+    const fn new() -> Self {
+        Self {
+            total: WaitCauseBucket::new(),
+            cold: WaitCauseBucket::new(),
+            restoration: WaitCauseBucket::new(),
+            backlog: WaitCauseBucket::new(),
+            paused_preload: WaitCauseBucket::new(),
+        }
+    }
+
+    pub(super) fn record(&mut self, cause: &'static str, waited_us: u64) {
+        self.total.add(waited_us);
+        match cause {
+            "restoration" => self.restoration.add(waited_us),
+            "backlog" | "backlog_spared" => self.backlog.add(waited_us),
+            "paused_preload" => self.paused_preload.add(waited_us),
+            _ => self.cold.add(waited_us),
+        }
+    }
+}
+
+/// All-duration wait counters broken down by cause under consistent start-phase filters:
+/// `gameplay` (`start_phase == CompilePhase::Gameplay`) and `all` (every phase).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AllDurationWaitSummary {
+    pub(super) all: WaitCauseBreakdown,
+    pub(super) gameplay: WaitCauseBreakdown,
+}
+
+impl AllDurationWaitSummary {
+    pub(super) const fn new() -> Self {
+        Self {
+            all: WaitCauseBreakdown::new(),
+            gameplay: WaitCauseBreakdown::new(),
+        }
+    }
+
+    pub(super) fn record(&mut self, phase: CompilePhase, cause: &'static str, waited_us: u64) {
+        self.all.record(cause, waited_us);
+        if phase == CompilePhase::Gameplay {
+            self.gameplay.record(cause, waited_us);
+        }
+    }
+}
+
 static SLOW_WAITS: Mutex<Option<SlowWaitTracker>> = Mutex::new(None);
+static ALL_DURATION_WAITS: Mutex<AllDurationWaitSummary> = Mutex::new(AllDurationWaitSummary::new());
 
 pub(super) fn format_slow_wait_line(sample: &SlowWaitSample, bucket: SlowWaitBucket) -> String {
     format!(
@@ -621,6 +734,34 @@ pub(super) fn format_slow_wait_summary_line(s: &SlowWaitSummary) -> String {
     )
 }
 
+pub(super) fn format_all_wait_causes_line(s: &AllDurationWaitSummary) -> String {
+    format!(
+        "D3D12.X: pipeline waits by cause (all durations): [gameplay] total={} ({} ms, max={} ms) [cold={}({} ms) restoration={}({} ms) backlog={}({} ms) paused_preload={}({} ms)]; [all] total={} ({} ms, max={} ms) [cold={}({} ms) restoration={}({} ms) backlog={}({} ms) paused_preload={}({} ms)]",
+        s.gameplay.total.count,
+        s.gameplay.total.total_ms(),
+        s.gameplay.total.max_ms(),
+        s.gameplay.cold.count,
+        s.gameplay.cold.total_ms(),
+        s.gameplay.restoration.count,
+        s.gameplay.restoration.total_ms(),
+        s.gameplay.backlog.count,
+        s.gameplay.backlog.total_ms(),
+        s.gameplay.paused_preload.count,
+        s.gameplay.paused_preload.total_ms(),
+        s.all.total.count,
+        s.all.total.total_ms(),
+        s.all.total.max_ms(),
+        s.all.cold.count,
+        s.all.cold.total_ms(),
+        s.all.restoration.count,
+        s.all.restoration.total_ms(),
+        s.all.backlog.count,
+        s.all.backlog.total_ms(),
+        s.all.paused_preload.count,
+        s.all.paused_preload.total_ms(),
+    )
+}
+
 pub(super) fn record_completed_slow_wait(sample: SlowWaitSample) {
     if sample.waited_ms < SLOW_WAIT_LOG_MS {
         return;
@@ -636,34 +777,65 @@ pub(super) fn record_completed_slow_wait(sample: SlowWaitSample) {
     }
 }
 
-pub(super) fn slow_wait_summary_snapshot() -> SlowWaitSummary {
+pub(super) fn slow_wait_summaries_snapshot() -> (SlowWaitSummary, SlowWaitSummary) {
     let g = SLOW_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().map_or_else(SlowWaitSummary::default, |t| t.summary)
+    g.as_ref().map_or_else(
+        || (SlowWaitSummary::default(), SlowWaitSummary::default()),
+        |t| (t.summary, t.gameplay_summary),
+    )
 }
 
-/// Strict leaf table of active bind waits `(id, started_at)` so 2 s telemetry and watchdog dumps
-/// observe the age of an in-flight wait before it returns.
-static ACTIVE_WAITS: Mutex<Vec<(u64, std::time::Instant)>> = Mutex::new(Vec::new());
+pub(super) fn all_duration_wait_summary_snapshot() -> AllDurationWaitSummary {
+    *ALL_DURATION_WAITS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Strict leaf table of active bind waits `(id, started_at, start_phase)` so 2 s telemetry and
+/// watchdog dumps observe the age of an in-flight wait before it returns, and restoration waits
+/// retain a consistent start-phase filter.
+static ACTIVE_WAITS: Mutex<Vec<(u64, std::time::Instant, CompilePhase)>> = Mutex::new(Vec::new());
 
 pub(super) fn begin_active_wait(start: std::time::Instant) -> u64 {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    ACTIVE_WAITS.lock().unwrap_or_else(|e| e.into_inner()).push((id, start));
+    let phase = current_compile_phase();
+    ACTIVE_WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, start, phase));
     id
 }
 
-pub(super) fn end_active_wait(id: u64, waited_us: u64) {
-    {
-        let mut active = ACTIVE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = active.iter().position(|&(x, _)| x == id) {
-            active.swap_remove(pos);
-        }
-    }
+fn remove_active_wait(id: u64) -> Option<CompilePhase> {
+    let mut active = ACTIVE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = active.iter().position(|&(x, _, _)| x == id)?;
+    Some(active.swap_remove(pos).2)
+}
+
+fn record_completed_wait(waited_us: u64, phase: CompilePhase, cause: &'static str) {
     MAX_WAIT_US_WINDOW.fetch_max(waited_us, Ordering::Relaxed);
-    if current_compile_phase() == CompilePhase::Gameplay {
+    if phase == CompilePhase::Gameplay {
         GAMEPLAY_WAIT_COUNT.fetch_add(1, Ordering::Relaxed);
         GAMEPLAY_WAIT_US.fetch_add(waited_us, Ordering::Relaxed);
     }
+    ALL_DURATION_WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(phase, cause, waited_us);
+}
+
+pub(super) fn end_active_wait(id: u64, waited_us: u64) {
+    let phase = remove_active_wait(id).unwrap_or_else(current_compile_phase);
+    record_completed_wait(waited_us, phase, "restoration");
+}
+
+pub(super) fn end_active_wait_with_cause(
+    id: u64,
+    waited_us: u64,
+    phase: CompilePhase,
+    cause: &'static str,
+) {
+    let _ = remove_active_wait(id);
+    record_completed_wait(waited_us, phase, cause);
 }
 
 pub(super) fn active_longest_wait_us_try() -> Option<u64> {
@@ -671,7 +843,7 @@ pub(super) fn active_longest_wait_us_try() -> Option<u64> {
     let now = std::time::Instant::now();
     let max_us = active
         .iter()
-        .map(|&(_, started)| now.saturating_duration_since(started).as_micros().min(u64::MAX as u128) as u64)
+        .map(|&(_, started, _)| now.saturating_duration_since(started).as_micros().min(u64::MAX as u128) as u64)
         .max()
         .unwrap_or(0);
     Some(max_us)
@@ -981,7 +1153,8 @@ pub(super) fn start_stats() {
             let mut last_standin_draws = STANDIN_DRAWS.load(Ordering::Relaxed);
             let mut last_image_skips = IMAGE_SKIPS.load(Ordering::Relaxed);
             let mut last_cs_skips = CS_UNBUILT_SKIPS.load(Ordering::Relaxed);
-            let mut last_slow_wait_count = slow_wait_summary_snapshot().total.count;
+            let mut last_slow_wait_count = slow_wait_summaries_snapshot().0.total.count;
+            let mut last_all_wait_count = all_duration_wait_summary_snapshot().all.total.count;
             let mut last_blob_total = 0u64;
             let mut last_blob_outcome_total = 0u64;
             let mut blob_ticks = 0u64;
@@ -1125,9 +1298,31 @@ pub(super) fn start_stats() {
                     };
                     crate::xlog_info!("{line}");
                 }
-                let slow_waits = slow_wait_summary_snapshot();
+                let all_waits = all_duration_wait_summary_snapshot();
+                if all_waits.all.total.count > last_all_wait_count {
+                    crate::xlog_info!("{}", format_all_wait_causes_line(&all_waits));
+                    last_all_wait_count = all_waits.all.total.count;
+                }
+                let (slow_waits, slow_waits_gameplay) = slow_wait_summaries_snapshot();
                 if slow_waits.total.count > last_slow_wait_count {
                     crate::xlog_info!("{}", format_slow_wait_summary_line(&slow_waits));
+                    if slow_waits_gameplay.total.count > 0 {
+                        crate::xlog_info!(
+                            "D3D12.X: slow pipeline waits (>={} ms, gameplay): total={} ({} ms, max={} ms) [cold={}({} ms) restoration={}({} ms) backlog={}({} ms) paused_preload={}({} ms)]",
+                            SLOW_WAIT_LOG_MS,
+                            slow_waits_gameplay.total.count,
+                            slow_waits_gameplay.total.total_ms,
+                            slow_waits_gameplay.total.max_ms,
+                            slow_waits_gameplay.cold.count,
+                            slow_waits_gameplay.cold.total_ms,
+                            slow_waits_gameplay.restoration.count,
+                            slow_waits_gameplay.restoration.total_ms,
+                            slow_waits_gameplay.backlog.count,
+                            slow_waits_gameplay.backlog.total_ms,
+                            slow_waits_gameplay.paused_preload.count,
+                            slow_waits_gameplay.paused_preload.total_ms,
+                        );
+                    }
                     last_slow_wait_count = slow_waits.total.count;
                 }
                 blob_ticks += 1;

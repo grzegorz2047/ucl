@@ -341,7 +341,7 @@ impl Drop for Wait<'_> {
         let waited = self.start.elapsed();
         let waited_us = waited.as_micros().min(u64::MAX as u128) as u64;
         let waited_ms = waited_us / 1000;
-        end_active_wait(self.active_id, waited_us);
+        end_active_wait_with_cause(self.active_id, waited_us, self.start_phase, self.cause);
         if self.at_submit {
             SUBMITS_HELD.fetch_sub(1, Ordering::AcqRel);
             SUBMIT_WAITS.fetch_add(1, Ordering::Relaxed);

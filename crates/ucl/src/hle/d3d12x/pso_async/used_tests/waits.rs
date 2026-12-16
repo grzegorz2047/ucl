@@ -2410,3 +2410,160 @@ fn slow_wait_telemetry_joins_key_recipe_and_aggregates_per_generation() {
     b.in_driver.store(1, Ordering::Release);
     assert_eq!(snapshot_worker_stage(&b), "driver");
 }
+
+#[test]
+fn slow_wait_keys_by_recipe_first_and_tags_fallback_identities() {
+    let mut tracker = SlowWaitTracker::default();
+    let shared_key = 0xDEAD_BEEF_0001u64;
+
+    // Two distinct graphics PSO recipes sharing the exact same shader `key` MUST stay in separate
+    // slow-wait buckets (count=1 each, never merged into count=2).
+    let gfx_recipe_a = SlowWaitSample {
+        wait_id: 10,
+        kind: "graphics",
+        cause: "cold",
+        stage: "driver",
+        generation: 0,
+        outcome: "built",
+        record: 0,
+        key: shared_key,
+        recipe: 0x1001,
+        phase: CompilePhase::Gameplay,
+        at_submit: false,
+        waited_ms: 150,
+    };
+    let gfx_recipe_b = SlowWaitSample {
+        wait_id: 11,
+        recipe: 0x2002,
+        waited_ms: 220,
+        ..gfx_recipe_a
+    };
+    assert_eq!(WaitTargetId::from_sample(&gfx_recipe_a), WaitTargetId::Recipe(0x1001));
+    assert_eq!(WaitTargetId::from_sample(&gfx_recipe_b), WaitTargetId::Recipe(0x2002));
+    assert_eq!(
+        tracker.record(gfx_recipe_a),
+        Some(SlowWaitBucket { count: 1, total_ms: 150, max_ms: 150 })
+    );
+    assert_eq!(
+        tracker.record(gfx_recipe_b),
+        Some(SlowWaitBucket { count: 1, total_ms: 220, max_ms: 220 })
+    );
+
+    // Tagged fallback when `recipe == 0`: falls back to `Key`, then `Record`, then `Unknown`,
+    // and tagged enum variants never collide even if their numeric hashes match `0x1001`.
+    let key_fallback = SlowWaitSample {
+        wait_id: 12,
+        recipe: 0,
+        key: 0x1001,
+        record: 0x9999,
+        waited_ms: 130,
+        ..gfx_recipe_a
+    };
+    assert_eq!(WaitTargetId::from_sample(&key_fallback), WaitTargetId::Key(0x1001));
+    assert_eq!(
+        tracker.record(key_fallback),
+        Some(SlowWaitBucket { count: 1, total_ms: 130, max_ms: 130 })
+    );
+
+    let record_fallback = SlowWaitSample {
+        wait_id: 13,
+        recipe: 0,
+        key: 0,
+        record: 0x1001,
+        waited_ms: 140,
+        ..gfx_recipe_a
+    };
+    assert_eq!(WaitTargetId::from_sample(&record_fallback), WaitTargetId::Record(0x1001));
+    assert_eq!(
+        tracker.record(record_fallback),
+        Some(SlowWaitBucket { count: 1, total_ms: 140, max_ms: 140 })
+    );
+
+    let unknown_fallback = SlowWaitSample {
+        wait_id: 14,
+        recipe: 0,
+        key: 0,
+        record: 0,
+        waited_ms: 160,
+        ..gfx_recipe_a
+    };
+    assert_eq!(WaitTargetId::from_sample(&unknown_fallback), WaitTargetId::Unknown);
+    assert_eq!(
+        tracker.record(unknown_fallback),
+        Some(SlowWaitBucket { count: 1, total_ms: 160, max_ms: 160 })
+    );
+
+    // Different pipeline `kind` ("compute" vs "graphics") with identical `Key(0x1001)` stays separate.
+    let compute_same_key = SlowWaitSample {
+        wait_id: 15,
+        kind: "compute",
+        waited_ms: 180,
+        ..key_fallback
+    };
+    assert_eq!(
+        tracker.record(compute_same_key),
+        Some(SlowWaitBucket { count: 1, total_ms: 180, max_ms: 180 })
+    );
+    assert_eq!(tracker.summary.total.count, 6);
+}
+
+#[test]
+fn all_duration_wait_causes_use_consistent_phase_filter() {
+    let mut summary = AllDurationWaitSummary::new();
+    summary.record(CompilePhase::Gameplay, "cold", 5_000);
+    summary.record(CompilePhase::Gameplay, "restoration", 150_000);
+    summary.record(CompilePhase::Gameplay, "backlog_spared", 25_000);
+    summary.record(CompilePhase::Gameplay, "paused_preload", 80_000);
+    summary.record(CompilePhase::BulkCompile, "cold", 400_000);
+    summary.record(CompilePhase::Idle, "restoration", 120_000);
+
+    // Consistent `[gameplay]` filter includes all durations (including < 100 ms) from Gameplay only.
+    assert_eq!(summary.gameplay.total, WaitCauseBucket { count: 4, total_us: 260_000, max_us: 150_000 });
+    assert_eq!(summary.gameplay.cold, WaitCauseBucket { count: 1, total_us: 5_000, max_us: 5_000 });
+    assert_eq!(summary.gameplay.restoration, WaitCauseBucket { count: 1, total_us: 150_000, max_us: 150_000 });
+    assert_eq!(summary.gameplay.backlog, WaitCauseBucket { count: 1, total_us: 25_000, max_us: 25_000 });
+    assert_eq!(summary.gameplay.paused_preload, WaitCauseBucket { count: 1, total_us: 80_000, max_us: 80_000 });
+    assert_eq!(
+        summary.gameplay.cold.count
+            + summary.gameplay.restoration.count
+            + summary.gameplay.backlog.count
+            + summary.gameplay.paused_preload.count,
+        summary.gameplay.total.count
+    );
+
+    // Consistent `[all]` filter includes all durations across every phase.
+    assert_eq!(summary.all.total, WaitCauseBucket { count: 6, total_us: 780_000, max_us: 400_000 });
+    assert_eq!(summary.all.cold, WaitCauseBucket { count: 2, total_us: 405_000, max_us: 400_000 });
+    assert_eq!(summary.all.restoration, WaitCauseBucket { count: 2, total_us: 270_000, max_us: 150_000 });
+
+    let line = format_all_wait_causes_line(&summary);
+    assert_eq!(
+        line,
+        "D3D12.X: pipeline waits by cause (all durations): [gameplay] total=4 (260 ms, max=150 ms) [cold=1(5 ms) restoration=1(150 ms) backlog=1(25 ms) paused_preload=1(80 ms)]; [all] total=6 (780 ms, max=400 ms) [cold=2(405 ms) restoration=2(270 ms) backlog=1(25 ms) paused_preload=1(80 ms)]"
+    );
+
+    // SlowWaitTracker's `gameplay_summary` matches the same Gameplay start-phase filter for >= 100 ms waits.
+    let mut slow = SlowWaitTracker::default();
+    let base = SlowWaitSample {
+        wait_id: 20,
+        kind: "graphics",
+        cause: "cold",
+        stage: "driver",
+        generation: 0,
+        outcome: "built",
+        record: 0,
+        key: 0xAA,
+        recipe: 0xBB,
+        phase: CompilePhase::BulkCompile,
+        at_submit: false,
+        waited_ms: 400,
+    };
+    let _ = slow.record(base);
+    let _ = slow.record(SlowWaitSample { wait_id: 21, cause: "restoration", phase: CompilePhase::Gameplay, waited_ms: 150, ..base });
+    assert_eq!(slow.summary.total.count, 2);
+    assert_eq!(slow.summary.total.total_ms, 550);
+    assert_eq!(slow.gameplay_summary.total.count, 1);
+    assert_eq!(slow.gameplay_summary.total.total_ms, 150);
+    assert_eq!(slow.gameplay_summary.restoration.count, 1);
+    assert_eq!(slow.gameplay_summary.cold.count, 0);
+}
