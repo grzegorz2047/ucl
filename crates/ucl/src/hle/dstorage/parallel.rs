@@ -51,7 +51,10 @@ pub(super) fn parallel_bcpack_enabled() -> bool {
 pub(super) fn parallel_zlib_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        parse_parallel_enabled(std::env::var("UCL_DSTORAGE_PARALLEL_DECOMPRESS").ok().as_deref())
+        parse_parallel_enabled_for(
+            std::env::var("UCL_DSTORAGE_PARALLEL_DECOMPRESS").ok().as_deref(),
+            crate::util::under_wine(),
+        )
     })
 }
 
@@ -445,13 +448,20 @@ static DECOMPRESS_POOL: OnceLock<Option<Arc<DecompressPool>>> = OnceLock::new();
 /// hosts), so only acute physical-RAM exhaustion falls back inline.
 pub(super) const PARALLEL_MIN_AVAIL_PHYS: u64 = 128 << 20;
 
-/// Parse `UCL_DSTORAGE_PARALLEL_DECOMPRESS` (enabled by default; `"0"` / `"false"` / `"off"`
-/// disables parallel zlib worker dispatch).
+/// Parse `UCL_DSTORAGE_PARALLEL_DECOMPRESS`: enabled by default on native Windows, disabled by
+/// default under Wine/PS5 (where dmem/commit is tighter and `GlobalMemoryStatusEx` headroom is
+/// unproven) unless explicitly opted in via `"1"` / `"true"` / `"on"`.
+pub(super) fn parse_parallel_enabled_for(val: Option<&str>, under_wine: bool) -> bool {
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        _ => !under_wine,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn parse_parallel_enabled(val: Option<&str>) -> bool {
-    !matches!(
-        val.map(str::trim),
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-    )
+    parse_parallel_enabled_for(val, false)
 }
 
 /// Pure headroom predicate: parallel staging requires at least `128 MiB` available physical RAM.

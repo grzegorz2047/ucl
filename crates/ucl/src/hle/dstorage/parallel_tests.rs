@@ -842,6 +842,12 @@ fn parallel_decompress_defaults_on_and_gates_on_ram_headroom() {
     assert!(!parse_parallel_enabled(Some("FALSE")));
     assert!(!parse_parallel_enabled(Some("off")));
     assert!(!parse_parallel_enabled(Some(" OFF ")));
+    // Wine/PS5 defaults off until console-measured, while still honoring explicit opt-in/out.
+    assert!(!parse_parallel_enabled_for(None, true));
+    assert!(!parse_parallel_enabled_for(Some(""), true));
+    assert!(parse_parallel_enabled_for(Some("1"), true));
+    assert!(parse_parallel_enabled_for(Some("true"), true));
+    assert!(!parse_parallel_enabled_for(Some("0"), true));
     assert!(parallel_ram_headroom_ok(Some(PARALLEL_MIN_AVAIL_PHYS)));
     assert!(!parallel_ram_headroom_ok(Some(PARALLEL_MIN_AVAIL_PHYS - 1)));
     assert!(parallel_ram_headroom_ok(None));
@@ -1568,5 +1574,75 @@ fn parallel_zlib_into_physical_pages_decodes_on_workers_and_delivers_fifo() {
         assert_eq!(got1, p1);
         assert_eq!(got2, p2);
         assert_eq!(got3, p3);
+    });
+}
+
+#[test]
+fn parallel_zlib_into_physical_pages_drains_before_memory_source_read() {
+    with_deadline(|| {
+        let p1: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
+        let file = TestFile::compressed(&[&p1]);
+        let mut n = 2usize;
+        let mut pages = vec![0usize; 2];
+        assert_ne!(
+            unsafe { crate::hle::kernelx::AllocateTitlePhysicalPages(null_mut(), 0, &mut n, pages.as_mut_ptr()) },
+            0
+        );
+        struct PhysGuard(Vec<usize>);
+        impl Drop for PhysGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = crate::hle::kernelx::FreeTitlePhysicalPages(null_mut(), self.0.len(), self.0.as_mut_ptr());
+                }
+            }
+        }
+        let pages = PhysGuard(pages);
+        let mut read_out = vec![0u8; p1.len()];
+
+        let pool = test_pool(2, TEST_BUDGET);
+        let queue = TestQueue::new(Some(pool.clone()), None);
+        let phys_zlib = ZLIB_BIT | DEST_PHYS_PAGES_BIT;
+        let file_req = Request {
+            options: phys_zlib,
+            source: file.raw as u64,
+            source_size: file.chunks[0].1,
+            offset: file.chunks[0].0,
+            destination: pages.0.as_ptr() as u64,
+            destination_size: p1.len() as u32,
+            ..Default::default()
+        };
+        let mem_read_req = Request {
+            options: SOURCE_MEMORY_BIT | SOURCE_PHYS_PAGES_BIT,
+            source: pages.0.as_ptr() as u64,
+            source_size: p1.len() as u32,
+            destination: read_out.as_mut_ptr() as u64,
+            destination_size: p1.len() as u32,
+            ..Default::default()
+        };
+        let batch = vec![
+            Entry::Request {
+                seq: 1,
+                req: file_req,
+                file: Some(Arc::clone(unsafe { inner::<FileInner>(file.raw) })),
+                dest_pages: Some(pages.0.clone()),
+                dest_on_stack: false,
+                src_pages: None,
+            },
+            Entry::Request {
+                seq: 2,
+                req: mem_read_req,
+                file: None,
+                dest_pages: None,
+                dest_on_stack: false,
+                src_pages: Some(pages.0.clone()),
+            },
+        ];
+        let mut since_status = S_OK;
+        let mut file_input = Vec::new();
+        let mut seq_scratch = WorkerScratch::default();
+        run_batch(queue.inner(), pool.clone(), batch, &mut since_status, &mut file_input, &mut seq_scratch);
+        assert_eq!(since_status, S_OK);
+        assert_eq!(pool.metrics().jobs_completed, 1, "first physical-page zlib request must run on worker pool");
+        assert_eq!(read_out, p1, "memory-source read of same physical pages must drain parallel zlib before reading");
     });
 }
