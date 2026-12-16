@@ -81,7 +81,7 @@ pub struct OtherMemorySweep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RawVaRegion {
+pub(crate) struct RawVaRegion {
     pub base: usize,
     pub alloc_base: usize,
     pub size: usize,
@@ -101,7 +101,7 @@ pub(super) struct KnownRanges {
 }
 
 /// Normalize `(base, len)` ranges into sorted, non-overlapping `[start, end)` half-open intervals.
-fn merge_intervals(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+pub(crate) fn merge_intervals(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|&&(_, len)| len > 0)
@@ -123,7 +123,7 @@ fn merge_intervals(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 }
 
 /// Split `intervals` against sorted disjoint `mask`, returning `(overlap_bytes, remainder_intervals)`.
-fn split_against_mask(intervals: &[(usize, usize)], mask: &[(usize, usize)]) -> (u64, Vec<(usize, usize)>) {
+pub(crate) fn split_against_mask(intervals: &[(usize, usize)], mask: &[(usize, usize)]) -> (u64, Vec<(usize, usize)>) {
     if intervals.is_empty() || mask.is_empty() {
         return (0, intervals.to_vec());
     }
@@ -382,7 +382,7 @@ fn capture_heap_summaries() -> (HeapSummaryReport, HashSet<usize>) {
 }
 
 /// Walk the entire user-mode VA space with `VirtualQuery` (metadata only, zero memory reads).
-fn snapshot_va_regions() -> Vec<RawVaRegion> {
+pub(crate) fn snapshot_va_regions() -> Vec<RawVaRegion> {
     let mut out = Vec::with_capacity(2048);
     unsafe {
         let mut si: SYSTEM_INFO = std::mem::zeroed();

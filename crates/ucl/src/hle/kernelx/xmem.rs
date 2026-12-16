@@ -25,6 +25,52 @@ impl XAllocAttrs {
 }
 
 static XMEM_HEAP_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Leaf lock tracking live `XMemAlloc` / `runtime_alloc` / `aligned_heap_alloc` ranges when
+/// `ram_telemetry` VA/resident/WS-watch tracking is active (default OFF: zero mutex traffic).
+static XMEM_HOOK_RANGES: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static XMEM_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static XMEM_PROVIDER_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn ensure_xmem_provider_registered() {
+    if !XMEM_PROVIDER_REGISTERED.load(Ordering::Relaxed)
+        && !XMEM_PROVIDER_REGISTERED.swap(true, Ordering::AcqRel)
+    {
+        crate::ram_telemetry::register_xmem_provider(xmem_hook_ranges, xmem_heap_live_bytes);
+    }
+}
+
+#[inline]
+fn note_xmem_hook_alloc(ptr: usize, size: usize) {
+    if ptr == 0 || size == 0 || !crate::ram_telemetry::xmem_tracking_active() {
+        return;
+    }
+    ensure_xmem_provider_registered();
+    let mut g = XMEM_HOOK_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(ptr, size);
+    XMEM_HOOK_COUNT.store(g.len(), Ordering::Relaxed);
+}
+
+#[inline]
+fn forget_xmem_hook_alloc(ptr: usize) {
+    if ptr == 0 || XMEM_HOOK_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut g = XMEM_HOOK_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    g.remove(&ptr);
+    XMEM_HOOK_COUNT.store(g.len(), Ordering::Relaxed);
+}
+
+pub(super) fn xmem_hook_ranges() -> Vec<(usize, usize)> {
+    XMEM_HOOK_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&base, &len)| (base, len))
+        .collect()
+}
 
 unsafe fn aligned_heap_alloc(size: usize, align: usize) -> *mut c_void {
     let Some(total) = size.checked_add(align).and_then(|n| n.checked_add(16)) else {
@@ -40,6 +86,8 @@ unsafe fn aligned_heap_alloc(size: usize, align: usize) -> *mut c_void {
     *((aligned - 8) as *mut usize) = raw;
     *((aligned - 16) as *mut usize) = size;
     XMEM_HEAP_LIVE_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+    ensure_xmem_provider_registered();
+    note_xmem_hook_alloc(aligned, size);
     aligned as *mut c_void
 }
 
@@ -47,6 +95,7 @@ unsafe fn aligned_heap_free(p: *mut c_void) {
     if p.is_null() {
         return;
     }
+    forget_xmem_hook_alloc(p as usize);
     let raw = *((p as usize - 8) as *const usize);
     let size = *((p as usize - 16) as *const usize);
     XMEM_HEAP_LIVE_BYTES.fetch_sub(size as u64, Ordering::Relaxed);
@@ -132,14 +181,23 @@ static XMEM_FREE_HOOK: AtomicUsize = AtomicUsize::new(0);
 pub unsafe extern "system" fn XMemAlloc(size: usize, attrs: u64) -> *mut c_void {
     match XMEM_ALLOC_HOOK.load(Ordering::Acquire) {
         0 => XMemAllocDefault(size, attrs),
-        f => std::mem::transmute::<usize, XMemAllocFn>(f)(size, attrs),
+        f => {
+            let p = std::mem::transmute::<usize, XMemAllocFn>(f)(size, attrs);
+            if !p.is_null() {
+                note_xmem_hook_alloc(p as usize, size);
+            }
+            p
+        }
     }
 }
 
 pub unsafe extern "system" fn XMemFree(p: *mut c_void, attrs: u64) {
     match XMEM_FREE_HOOK.load(Ordering::Acquire) {
         0 => XMemFreeDefault(p, attrs),
-        f => std::mem::transmute::<usize, XMemFreeFn>(f)(p, attrs),
+        f => {
+            forget_xmem_hook_alloc(p as usize);
+            std::mem::transmute::<usize, XMemFreeFn>(f)(p, attrs);
+        }
     }
 }
 
@@ -178,10 +236,14 @@ pub unsafe fn runtime_alloc(size: usize, attrs: u64) -> Option<usize> {
         return None;
     }
     let p = std::mem::transmute::<usize, XMemAllocFn>(f)(size, attrs) as usize;
+    if p != 0 {
+        note_xmem_hook_alloc(p, size);
+    }
     (p != 0).then_some(p)
 }
 
 pub unsafe fn runtime_free(p: usize, attrs: u64) {
+    forget_xmem_hook_alloc(p);
     let f = TITLE_HOOKS[1].load(Ordering::Acquire);
     if f != 0 {
         std::mem::transmute::<usize, XMemFreeFn>(f)(p as *mut c_void, attrs);

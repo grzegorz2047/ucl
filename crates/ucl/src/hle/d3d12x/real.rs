@@ -221,7 +221,8 @@ use compute_pso::*;
 mod uma_windows;
 use uma_windows::*;
 pub use uma_windows::{console_buffer, console_buffers, uma_gpu_va, uma_va_of, uma_window_vas};
-pub(super) use uma_windows::{UniqueConsoleBuffer, forget_late_release_uma_buffer, set_uma_window, try_any_console_buffer_overlaps_va, try_any_other_console_buffer_overlaps_va, try_unique_console_buffer_at_va, uma_dxgi_bytes_for, uma_window_buffer_gpu, uma_window_va};
+pub(super) use uma_windows::{UniqueConsoleBuffer, forget_late_release_uma_buffer, set_uma_window, try_any_console_buffer_overlaps_va, try_any_other_console_buffer_overlaps_va, try_unique_console_buffer_at_va, uma_window_buffer_gpu, uma_window_va};
+pub(crate) use uma_windows::uma_dxgi_bytes_for;
 #[cfg(test)]
 pub(super) use uma_windows::note_test_late_release_uma_buffer;
 pub(crate) use uma_windows::console_buffer_ranges;
@@ -3499,6 +3500,7 @@ pub fn end_title(code: u32) -> ! {
     // (with every other thread suspended below, nobody could write it any more)
     super::gpu_history::wait_for_report();
     crate::shaders::pipeline_library::log_telemetry_summary();
+    crate::ram_telemetry::flush_final("end_title");
     unsafe {
         // a last resort: the process ends within 15 s whatever happens below (a suspended
         // thread may hold a lock the drain needs)
@@ -3662,6 +3664,8 @@ pub(crate) mod driver_cache;
 
 mod driver_blobs;
 use driver_blobs::*;
+pub(crate) use driver_blobs::ram_telemetry_stats as driver_blobs_ram_telemetry_stats;
+pub(crate) use super::standin::ram_telemetry_stats as standin_ram_telemetry_stats;
 #[cfg(test)]
 pub(super) use driver_blobs::graphics_blob_key;
 

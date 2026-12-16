@@ -205,6 +205,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::state::set_boot(boot.clone());
     crate::ram_budget::start();
     crate::dxcache_trim::start();
+    crate::ram_telemetry::start(&boot.logs_dir());
     if let Err(e) = crate::hle::d3d12x::present::preparation::before_guest(&boot) {
         crate::xlog_error!("Shader preparation: {e}");
         eprintln!("ucl: {e}");
@@ -759,6 +760,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
             let (shown, presented) = crate::hle::d3d12x::present::counters();
             crate::xlog_info!("UCL_RUN_SECONDS: {secs} s – ending the title ({shown} frames shown, {presented} PresentX calls)");
             crate::report::write_final(None);
+            crate::ram_telemetry::flush_final("run_seconds");
             crate::log::flush();
             crate::hle::d3d12x::pso_async::shutdown_used();
             crate::hle::d3d12x::real::shutdown_indirect_split_records(std::time::Duration::from_millis(500));
@@ -780,6 +782,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     let code = crate::loader::run_main(&main);
     crate::xlog_info!("game entry point returned code {code}");
     crate::report::write_final(None);
+    crate::ram_telemetry::flush_final("host_exit");
     crate::log::flush();
     crate::hle::d3d12x::pso_async::shutdown_used();
     crate::hle::d3d12x::real::shutdown_indirect_split_records(std::time::Duration::from_millis(500));
@@ -910,6 +913,7 @@ pub mod bench {
                     let summary = Summary { version: 1, identity, status: "no-frames".into(), ..Summary::default() };
                     write(&out, &summary);
                     crate::xlog_warn!("bench: no frame in {} s", FIRST_FRAME_TIMEOUT.as_secs());
+                    crate::ram_telemetry::flush_final("bench_no_frames");
                     crate::log::flush();
                     std::process::exit(3);
                 }
@@ -935,6 +939,7 @@ pub mod bench {
                 summary.stalls_100ms,
                 out.display()
             );
+            crate::ram_telemetry::flush_final("bench_exit");
             crate::log::flush();
             std::process::exit(0);
         });

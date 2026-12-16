@@ -831,6 +831,9 @@ pub(super) unsafe fn scan_walk_ranges_with_block(
                 if GetWriteWatch(0, from as *const c_void, stop - from, buf.as_mut_ptr(), &mut n, &mut page) != 0 || n == 0 {
                     break;
                 }
+                if crate::ram_telemetry::idle_dup::is_active() {
+                    crate::ram_telemetry::idle_dup::note_cpu_write_ptrs(&buf[..n]);
+                }
                 let mut last_group = usize::MAX;
                 for &p in &buf[..n] {
                     let group = p as usize & mask;

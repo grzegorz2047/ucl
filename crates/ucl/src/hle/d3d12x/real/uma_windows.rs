@@ -16,7 +16,7 @@ static UMA_DXGI_BYTES: Mutex<(usize, u64, u64)> = Mutex::new((0, 0, 0));
 
 /// Coherent UMA bytes counted by DXGI for `device`: `(non_local, local)`.
 /// Never initializes the UMA region.
-pub(in crate::hle::d3d12x) fn uma_dxgi_bytes_for(device: usize) -> (u64, u64) {
+pub(crate) fn uma_dxgi_bytes_for(device: usize) -> (u64, u64) {
     let &(dev, non_local, local) = &*UMA_DXGI_BYTES.lock().unwrap();
     if dev == device && device != 0 { (non_local, local) } else { (0, 0) }
 }

@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::core::{Interface, IUnknown, GUID};
@@ -59,6 +59,40 @@ impl Drop for Shared {
 }
 
 static SHARED: Mutex<Option<HashMap<Key, Weak<Shared>>>> = Mutex::new(None);
+static LIVE_SHELLS: AtomicUsize = AtomicUsize::new(0);
+static PRIVATE_DATA_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAST_TOUCH_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn touch_telemetry() {
+    LAST_TOUCH_MS.store(crate::ram_telemetry::now_ms().saturating_add(1), Ordering::Relaxed);
+}
+
+#[inline]
+fn data_bytes(d: &Data) -> u64 {
+    match d {
+        Data::Bytes(b) => b.len() as u64,
+        Data::Interface(_) => std::mem::size_of::<usize>() as u64,
+    }
+}
+
+fn sub_private_data_bytes(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = PRIVATE_DATA_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(bytes))
+    });
+}
+
+/// Cheap RAM telemetry snapshot: `(live_shells, estimated_bytes, last_touch_ms)`.
+pub(crate) fn ram_telemetry_stats() -> (usize, u64, Option<u64>) {
+    let shells = LIVE_SHELLS.load(Ordering::Relaxed);
+    let base = (shells as u64).saturating_mul(std::mem::size_of::<Shell>() as u64);
+    let priv_bytes = PRIVATE_DATA_BYTES.load(Ordering::Relaxed);
+    let raw_touch = LAST_TOUCH_MS.load(Ordering::Relaxed);
+    (shells, base.saturating_add(priv_bytes), (raw_touch > 0).then(|| raw_touch - 1))
+}
 
 /// A driver pipeline no shell stands on any more is let go (its reference is taken over).
 fn let_go(pipeline: usize) {
@@ -119,6 +153,8 @@ pub unsafe fn shell(key: Key, make: impl FnOnce() -> Result<usize, HRESULT>) -> 
     };
     let pipeline = shared.pipeline;
     let p = Box::into_raw(Box::new(Shell { vtable: vtable() as *const usize, refs: AtomicU32::new(1), shared, data: Mutex::new(Vec::new()) }));
+    LIVE_SHELLS.fetch_add(1, Ordering::Relaxed);
+    touch_telemetry();
     Ok((p as *mut c_void, pipeline))
 }
 
@@ -179,7 +215,20 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let n = (&*(this as *const Shell)).refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if n == 0 {
         super::real::standin_released(this as usize);
-        drop(Box::from_raw(this as *mut Shell));
+        let mut boxed = Box::from_raw(this as *mut Shell);
+        let freed: u64 = boxed
+            .data
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, d)| data_bytes(d))
+            .sum();
+        sub_private_data_bytes(freed);
+        let _ = LIVE_SHELLS.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(1))
+        });
+        touch_telemetry();
+        drop(boxed);
     }
     n
 }
@@ -220,6 +269,7 @@ unsafe fn put(this: *mut c_void, guid: *const GUID, d: Option<Data>) -> HRESULT 
         return E_INVALIDARG;
     }
     let id = (*guid).to_u128();
+    let new_bytes = d.as_ref().map_or(0, data_bytes);
     let old = {
         let mut data = (&*(this as *const Shell)).data.lock().unwrap();
         let old = data.iter().position(|(g, _)| *g == id).map(|i| data.swap_remove(i));
@@ -228,6 +278,13 @@ unsafe fn put(this: *mut c_void, guid: *const GUID, d: Option<Data>) -> HRESULT 
         }
         old
     };
+    let old_bytes = old.as_ref().map_or(0, |(_, od)| data_bytes(od));
+    if new_bytes > old_bytes {
+        PRIVATE_DATA_BYTES.fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
+    } else if old_bytes > new_bytes {
+        sub_private_data_bytes(old_bytes - new_bytes);
+    }
+    touch_telemetry();
     // (outside the lock: an interface's Release is the title's code)
     drop(old);
     S_OK

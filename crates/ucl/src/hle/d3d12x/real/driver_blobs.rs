@@ -5,15 +5,40 @@ use super::*;
 pub(super) struct DriverBlobs<K> {
     pub(super) blobs: Mutex<Option<(HashMap<K, std::sync::Arc<Vec<u8>>>, usize)>>,
     keeping: Mutex<Option<(HashSet<K>, HashMap<K, std::sync::Weak<Vec<u8>>>)>>,
+    /// Encoded monotonic timestamp (`0` = untouched; `ms + 1` = last touch in `ram_telemetry::now_ms`).
+    last_touch_ms: AtomicU64,
 }
 
 impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
     pub(super) const fn new() -> Self {
-        Self { blobs: Mutex::new(None), keeping: Mutex::new(None) }
+        Self {
+            blobs: Mutex::new(None),
+            keeping: Mutex::new(None),
+            last_touch_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn touch(&self) {
+        self.last_touch_ms
+            .store(crate::ram_telemetry::now_ms().saturating_add(1), Ordering::Relaxed);
+    }
+
+    fn telemetry_stats(&self) -> (u64, usize, Option<u64>) {
+        let (bytes, entries) = {
+            let g = self.blobs.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map_or((0, 0), |(map, total)| (*total as u64, map.len()))
+        };
+        let raw = self.last_touch_ms.load(Ordering::Relaxed);
+        (bytes, entries, (raw > 0).then(|| raw - 1))
     }
 
     fn get(&self, key: K) -> Option<std::sync::Arc<Vec<u8>>> {
-        self.blobs.lock().unwrap().as_ref().and_then(|(map, _)| map.get(&key).cloned())
+        let got = self.blobs.lock().unwrap().as_ref().and_then(|(map, _)| map.get(&key).cloned());
+        if got.is_some() {
+            self.touch();
+        }
+        got
     }
 
     fn contains(&self, key: K) -> bool {
@@ -47,6 +72,7 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
         *total += blob.len();
         persisted.insert(key, std::sync::Arc::downgrade(&blob));
         map.insert(key, blob);
+        self.touch();
         true
     }
 
@@ -60,6 +86,7 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
                 *total += blob.len();
                 map.insert(key, blob);
                 generation = map.get(&key).map(std::sync::Arc::downgrade);
+                self.touch();
             }
         }
         let mut guard = self.keeping.lock().unwrap();
@@ -283,6 +310,17 @@ pub(super) fn graphics_blob(key: (u64, usize, usize)) -> Option<std::sync::Arc<V
 
 pub(super) fn forget_graphics_blob_if(key: (u64, usize, usize), expected: &std::sync::Arc<Vec<u8>>) -> bool {
     GRAPHICS_BLOBS.forget_if(key, expected)
+}
+
+/// Cheap RAM telemetry snapshot: `(compute_bytes, graphics_bytes, total_entries, last_touch_ms)`.
+pub(crate) fn ram_telemetry_stats() -> (u64, u64, usize, Option<u64>) {
+    let (cb, ce, ct) = COMPUTE_BLOBS.telemetry_stats();
+    let (gb, ge, gt) = GRAPHICS_BLOBS.telemetry_stats();
+    let last_touch = match (ct, gt) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    (cb, gb, ce.saturating_add(ge), last_touch)
 }
 
 /// Deterministic FNV-1a digest of every field in a translated PC graphics PSO (shaders, static

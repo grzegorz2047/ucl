@@ -458,6 +458,7 @@ where
                     if let Some(ref job) = job {
                         let _ = job.assign_child(&child);
                     }
+                    crate::ram_telemetry::workers::on_spawn(child.id(), "compute");
                     schedule.note_initial_spawn(true, false);
                     let reader = child.stderr.take().map(|err| {
                         spawn_stderr_reader(s, err, &pool_progress, slot, chunk_records[chunk_idx])
@@ -481,6 +482,8 @@ where
             if progress.cancel.load(Ordering::Relaxed) {
                 for slot_opt in active.iter_mut() {
                     if let Some(mut running) = slot_opt.take() {
+                        let pid = running.child.id();
+                        crate::ram_telemetry::workers::on_exit(pid);
                         let _ = running.child.kill();
                         let _ = running.child.wait();
                         if let Some(reader) = running.reader {
@@ -491,6 +494,7 @@ where
                 break true;
             }
 
+            crate::ram_telemetry::workers::poll_active();
             let mut any_running = false;
             let mut progress_made = false;
             for slot in 0..concurrency {
@@ -509,6 +513,7 @@ where
                 if let Some(wait_result) = finished_status {
                     let mut running = active[slot].take().unwrap();
                     let chunk_idx = running.chunk_idx;
+                    crate::ram_telemetry::workers::on_exit(running.child.id());
                     match wait_result {
                         Ok(st) if st.success() => {}
                         Ok(st) => {
@@ -537,6 +542,7 @@ where
                                 if let Some(ref job) = job {
                                     let _ = job.assign_child(&child);
                                 }
+                                crate::ram_telemetry::workers::on_spawn(child.id(), "compute");
                                 let reader = child.stderr.take().map(|err| {
                                     spawn_stderr_reader(s, err, &pool_progress, slot, chunk_records[chunk_idx])
                                 });

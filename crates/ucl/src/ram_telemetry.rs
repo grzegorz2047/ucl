@@ -1,0 +1,1121 @@
+//! Step 0 RAM-only no-paging telemetry (`UCL_RAM_TELEMETRY=1`).
+//!
+//! Default OFF with zero runtime overhead and no background thread spawned when disabled.
+//! Per-item switches (`UCL_RAM_TELEMETRY_{PAGING,RESIDENT,VA_WALK,WS_WATCH,IDLE_DUP,WORKERS,DXCACHE}`)
+//! allow fine-grained opt-in or per-item overrides under the master switch.
+//!
+//! Safety & architecture invariants:
+//! - Never initializes UMA lazily (always uses `crate::gpu::uma::existing()`).
+//! - Never calls `GetWriteWatch(RESET)` or `ResetWriteWatch`.
+//! - Never acquires any telemetry mutex inside `AWAY` or VEH fault handlers.
+//! - Never writes raw file paths, user directories, executable names, or title names to JSON or logs.
+//! - Keeps `UCL_RAM_MB` (`ram_budget.rs`) completely untouched and separate.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+pub(crate) mod idle_dup;
+pub(crate) mod ledger;
+pub(crate) mod report;
+pub(crate) mod win32;
+pub(crate) mod workers;
+
+#[cfg(test)]
+mod tests;
+
+use ledger::{KnownOwnerRanges, KnownResidentTracker, OwnerId, RamLedger, Subcounts, VaKind, VaRegionInput};
+use report::{
+    AttributionReport, DxcacheReport, HostRamReport, OtherBaseEntry, OwnerRow, PagingReport,
+    RamReport, RamVerdict, SubcountsReport, TopOwnerBrief, WorkerEntry, WorkersReport,
+    WsWatchReport,
+};
+use win32::{MonotonicU32, ProcessMemorySample, WsWatchState, PRIVATE_MINUS_WS_PROXY_NOTE, WS_SAMPLE_STRIDE};
+
+const BASE_TICK_MS: u64 = 250;
+const PAGING_TICKS: u64 = 4; // 1 s
+const RESIDENT_TICKS: u64 = 20; // 5 s
+const VA_WALK_TICKS: u64 = 40; // 10 s
+const PERIODIC_WRITE_TICKS: u64 = 40; // 10 s
+const STEADY_PLAY_START_SECS: f64 = 60.0;
+
+/// Per-item telemetry switch configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Switches {
+    pub paging: bool,
+    pub resident: bool,
+    pub va_walk: bool,
+    pub ws_watch: bool,
+    pub idle_dup: bool,
+    pub workers: bool,
+    pub dxcache: bool,
+}
+
+impl Switches {
+    pub const fn all_off() -> Self {
+        Self {
+            paging: false,
+            resident: false,
+            va_walk: false,
+            ws_watch: false,
+            idle_dup: false,
+            workers: false,
+            dxcache: false,
+        }
+    }
+
+    pub const fn all_on() -> Self {
+        Self {
+            paging: true,
+            resident: true,
+            va_walk: true,
+            ws_watch: true,
+            idle_dup: true,
+            workers: true,
+            dxcache: true,
+        }
+    }
+
+    pub const fn any_enabled(&self) -> bool {
+        self.paging
+            || self.resident
+            || self.va_walk
+            || self.ws_watch
+            || self.idle_dup
+            || self.workers
+            || self.dxcache
+    }
+}
+
+fn parse_bool_env(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolve master + per-item switches with deterministic precedence:
+/// - `master == Some(false)` (`0`/`off`/`false`): forces EVERY item OFF.
+/// - `master == Some(true)` (`1`/`on`/`true`): defaults EVERY item ON, individually overridable to OFF.
+/// - `master == None` (unset): defaults EVERY item OFF, individually opt-in to ON.
+pub(crate) fn parse_switches(master: Option<&str>, items: [Option<&str>; 7]) -> Switches {
+    let master_val = parse_bool_env(master);
+    if master_val == Some(false) {
+        return Switches::all_off();
+    }
+    let default_on = master_val == Some(true);
+    let resolve = |item: Option<&str>| parse_bool_env(item).unwrap_or(default_on);
+    Switches {
+        paging: resolve(items[0]),
+        resident: resolve(items[1]),
+        va_walk: resolve(items[2]),
+        ws_watch: resolve(items[3]),
+        idle_dup: resolve(items[4]),
+        workers: resolve(items[5]),
+        dxcache: resolve(items[6]),
+    }
+}
+
+fn switches_from_env() -> Switches {
+    let get = |k: &str| std::env::var(k).ok();
+    let master = get("UCL_RAM_TELEMETRY");
+    let items = [
+        get("UCL_RAM_TELEMETRY_PAGING"),
+        get("UCL_RAM_TELEMETRY_RESIDENT"),
+        get("UCL_RAM_TELEMETRY_VA_WALK"),
+        get("UCL_RAM_TELEMETRY_WS_WATCH"),
+        get("UCL_RAM_TELEMETRY_IDLE_DUP"),
+        get("UCL_RAM_TELEMETRY_WORKERS"),
+        get("UCL_RAM_TELEMETRY_DXCACHE"),
+    ];
+    parse_switches(
+        master.as_deref(),
+        [
+            items[0].as_deref(),
+            items[1].as_deref(),
+            items[2].as_deref(),
+            items[3].as_deref(),
+            items[4].as_deref(),
+            items[5].as_deref(),
+            items[6].as_deref(),
+        ],
+    )
+}
+
+// -------------------------------------------------------------------------------------------------
+// Monotonic process timestamp & XMem provider hook (keeps `kernelx.rs` boundary untouched)
+// -------------------------------------------------------------------------------------------------
+
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+pub(crate) fn now_ms() -> u64 {
+    let epoch = EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+type XmemRangesFn = fn() -> Vec<(usize, usize)>;
+type XmemLiveBytesFn = fn() -> u64;
+
+static XMEM_TRACKING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static XMEM_PROVIDER: OnceLock<(XmemRangesFn, XmemLiveBytesFn)> = OnceLock::new();
+
+/// Fast-path check used by `kernelx::xmem` so default-OFF runs pay a single relaxed load and
+/// zero mutex traffic.
+#[inline]
+pub(crate) fn xmem_tracking_active() -> bool {
+    XMEM_TRACKING_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// One-time registration called from `kernelx::xmem` so `ram_telemetry` can read XMem hook ranges
+/// and heap live bytes without modifying `kernelx.rs`.
+pub(crate) fn register_xmem_provider(ranges: XmemRangesFn, live_bytes: XmemLiveBytesFn) {
+    let _ = XMEM_PROVIDER.set((ranges, live_bytes));
+}
+
+pub(crate) fn snapshot_xmem_ranges() -> Vec<(usize, usize)> {
+    XMEM_PROVIDER.get().map_or_else(Vec::new, |(f, _)| f())
+}
+
+pub(crate) fn snapshot_xmem_heap_live_bytes() -> u64 {
+    XMEM_PROVIDER.get().map_or(0, |(_, f)| f())
+}
+
+// -------------------------------------------------------------------------------------------------
+// OS snapshot helpers (run strictly outside `STATE` lock; NEVER lazily initialize UMA)
+// -------------------------------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn snapshot_va_regions_input() -> Vec<VaRegionInput> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE};
+    crate::hle::d3d12x::memory_report::other_sweep::snapshot_va_regions()
+        .into_iter()
+        .map(|r| VaRegionInput {
+            base: r.base,
+            alloc_base: r.alloc_base,
+            size: r.size,
+            is_commit: r.state == MEM_COMMIT,
+            kind: match r.mem_type {
+                MEM_PRIVATE => VaKind::Private,
+                MEM_MAPPED => VaKind::Mapped,
+                MEM_IMAGE => VaKind::Image,
+                _ => VaKind::Other,
+            },
+            protect: r.protect,
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn snapshot_va_regions_input() -> Vec<VaRegionInput> {
+    Vec::new()
+}
+
+/// Collect known address ranges from all UCL registries without EVER initializing UMA.
+fn snapshot_known_owner_ranges() -> KnownOwnerRanges {
+    let mut known = KnownOwnerRanges::default();
+    if let Some(u) = crate::gpu::uma::existing() {
+        known.uma_committed = u.committed_ranges();
+        known.sparse_cpu_copy = u.sparse_window_ranges();
+        known.uma_aperture = vec![u.span()];
+    }
+    let kx = crate::hle::kernelx::title_memory_buckets();
+    known.kernelx_gpu_fallback = kx.gpu_fallback;
+    known.kernelx_cpu_plain = kx.cpu_plain;
+    known.kernelx_phys_pool = kx.phys_pool;
+    known.title_xmem_hook = snapshot_xmem_ranges();
+    known
+}
+
+/// Collect non-additive subcounts (DXGI segments, driver blobs, live PSOs, stand-ins, gfx_records,
+/// xmem heap) without initializing UMA or D3D12 devices.
+fn snapshot_subcounts() -> Subcounts {
+    let mut sc = Subcounts::default();
+    let device = crate::hle::d3d12x::real::device_raw() as usize;
+    if device != 0 {
+        let (local, non_local) = crate::hle::d3d12x::memory_report::video_segments();
+        if let Some(l) = local {
+            sc.d3d12_heaps_dxgi_local_bytes = Some(l.usage);
+            sc.d3d12_heaps_dxgi_local_budget_bytes = Some(l.budget);
+        }
+        if let Some(n) = non_local {
+            sc.d3d12_heaps_dxgi_non_local_bytes = Some(n.usage);
+            sc.d3d12_heaps_dxgi_non_local_budget_bytes = Some(n.budget);
+        }
+        if let (Some(l), Some(n)) = (local, non_local) {
+            let (uma_nl, uma_l) = crate::hle::d3d12x::real::uma_dxgi_bytes_for(device);
+            let uma_shared = uma_nl.saturating_add(uma_l);
+            sc.d3d12_heaps_net_commit_bytes =
+                Some(l.usage.saturating_add(n.usage).saturating_sub(uma_shared));
+        }
+    }
+    let (compute_b, graphics_b, entries, blob_touch) =
+        crate::hle::d3d12x::real::driver_blobs_ram_telemetry_stats();
+    sc.driver_blobs_compute_bytes = compute_b;
+    sc.driver_blobs_graphics_bytes = graphics_b;
+    sc.driver_blobs_entries = entries;
+    sc.driver_blobs_last_touch_ms = blob_touch;
+
+    let live_pso = crate::hle::d3d12x::real::live_native_pso_stats();
+    sc.live_pso_count = live_pso.total_count();
+    sc.live_pso_dxil_bytes = live_pso.total_dxil_bytes();
+
+    let (shells, standin_bytes, standin_touch) =
+        crate::hle::d3d12x::real::standin_ram_telemetry_stats();
+    sc.standin_live_shells = shells;
+    sc.standin_bytes = standin_bytes;
+    sc.standin_last_touch_ms = standin_touch;
+
+    let (gfx_seen, gfx_bytes, gfx_touch) =
+        crate::hle::d3d12x::gfx_records::ram_telemetry_stats();
+    sc.gfx_records_seen = gfx_seen;
+    sc.gfx_records_bytes = gfx_bytes;
+    sc.gfx_records_last_touch_ms = gfx_touch;
+
+    sc.xmem_heap_live_bytes = snapshot_xmem_heap_live_bytes();
+    // Translation cache lives privately inside `gpu/recomp/pso.rs`: report honest `None`.
+    sc.translation_cache_bytes = None;
+    sc
+}
+
+// -------------------------------------------------------------------------------------------------
+// Sampler state
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct HostRamState {
+    total_phys_bytes: Option<u64>,
+    avail_phys_start_bytes: Option<u64>,
+    avail_phys_last_bytes: Option<u64>,
+    avail_phys_min_bytes: Option<u64>,
+    avail_phys_min_uptime_s: Option<f64>,
+    system_commit_bytes: Option<u64>,
+    system_commit_limit_bytes: Option<u64>,
+}
+
+impl HostRamState {
+    fn update(&mut self, s: win32::HostMemoryStatus, uptime_s: f64) {
+        if s.total_phys_bytes.is_some() {
+            self.total_phys_bytes = s.total_phys_bytes;
+        }
+        if let Some(avail) = s.avail_phys_bytes {
+            if self.avail_phys_start_bytes.is_none() {
+                self.avail_phys_start_bytes = Some(avail);
+            }
+            self.avail_phys_last_bytes = Some(avail);
+            if self.avail_phys_min_bytes.is_none_or(|m| avail < m) {
+                self.avail_phys_min_bytes = Some(avail);
+                self.avail_phys_min_uptime_s = Some(uptime_s);
+            }
+        }
+        if s.system_commit_bytes.is_some() {
+            self.system_commit_bytes = s.system_commit_bytes;
+        }
+        if s.system_commit_limit_bytes.is_some() {
+            self.system_commit_limit_bytes = s.system_commit_limit_bytes;
+        }
+    }
+}
+
+#[derive(Default)]
+struct PagingState {
+    hard_faults: MonotonicU32,
+    last_hf_sample_uptime_s: Option<f64>,
+    hard_faults_per_s_last: Option<f64>,
+    hard_faults_per_s_peak: Option<f64>,
+    steady_anchor: Option<(f64, u64)>,
+    hard_faults_per_s_steady: Option<f64>,
+    last_pmc: Option<ProcessMemorySample>,
+    ws_peak_bytes: Option<u64>,
+    pws_peak_bytes: Option<u64>,
+    commit_peak_bytes: Option<u64>,
+}
+
+impl PagingState {
+    fn update(
+        &mut self,
+        sys_proc: Option<win32::SystemProcessSample>,
+        pmc: Option<ProcessMemorySample>,
+        uptime_s: f64,
+    ) {
+        if let Some(sp) = sys_proc {
+            let delta = self.hard_faults.update(sp.hard_fault_count);
+            if let Some(prev_t) = self.last_hf_sample_uptime_s {
+                let dt = uptime_s - prev_t;
+                if dt > 0.05 {
+                    let rate = delta as f64 / dt;
+                    self.hard_faults_per_s_last = Some(rate);
+                    self.hard_faults_per_s_peak =
+                        Some(self.hard_faults_per_s_peak.unwrap_or(0.0).max(rate));
+                }
+            } else {
+                self.hard_faults_per_s_last = Some(0.0);
+            }
+            self.last_hf_sample_uptime_s = Some(uptime_s);
+
+            if uptime_s >= STEADY_PLAY_START_SECS {
+                if let Some(total) = self.hard_faults.total_since_start() {
+                    match self.steady_anchor {
+                        None => {
+                            self.steady_anchor = Some((uptime_s, total));
+                            self.hard_faults_per_s_steady = Some(0.0);
+                        }
+                        Some((t0, hf0)) => {
+                            let dt = uptime_s - t0;
+                            if dt > 0.5 {
+                                self.hard_faults_per_s_steady =
+                                    Some(total.saturating_sub(hf0) as f64 / dt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(m) = pmc {
+            let ws_peak = m.working_set_bytes.max(m.peak_working_set_bytes);
+            self.ws_peak_bytes = Some(self.ws_peak_bytes.unwrap_or(0).max(ws_peak));
+            if let Some(pws) = m.private_working_set_bytes {
+                self.pws_peak_bytes = Some(self.pws_peak_bytes.unwrap_or(0).max(pws));
+            }
+            self.commit_peak_bytes =
+                Some(self.commit_peak_bytes.unwrap_or(0).max(m.private_commit_bytes));
+            self.last_pmc = Some(m);
+        }
+    }
+}
+
+#[derive(Default)]
+struct DxcacheState {
+    mapped_bytes: Option<u64>,
+    mapped_peak_bytes: Option<u64>,
+    resident_bytes: Option<u64>,
+    resident_peak_bytes: Option<u64>,
+    region_count: Option<usize>,
+    alloc_base_count: Option<usize>,
+}
+
+struct SamplerState {
+    switches: Switches,
+    logs_dir: PathBuf,
+    started_at: Instant,
+    host_ram: HostRamState,
+    paging: PagingState,
+    ws_watch: WsWatchState,
+    known_resident: KnownResidentTracker,
+    mem_change_cursor: u64,
+    resident_phase: usize,
+    has_owner_intervals: bool,
+    has_va_partition: bool,
+    dxcache: DxcacheState,
+    ledger: RamLedger,
+}
+
+impl SamplerState {
+    fn new(switches: Switches, logs_dir: PathBuf) -> Self {
+        let mut ws_watch = WsWatchState::new();
+        if switches.ws_watch {
+            ws_watch.initialized = true;
+            ws_watch.available = win32::init_ws_watch();
+        }
+        Self {
+            switches,
+            logs_dir,
+            started_at: Instant::now(),
+            host_ram: HostRamState::default(),
+            paging: PagingState::default(),
+            ws_watch,
+            known_resident: KnownResidentTracker::new(),
+            mem_change_cursor: crate::hle::kernelx::memory_changes::now(),
+            resident_phase: 0,
+            has_owner_intervals: false,
+            has_va_partition: false,
+            dxcache: DxcacheState::default(),
+            ledger: RamLedger::default(),
+        }
+    }
+
+    fn uptime_s(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+
+    fn sync_memory_changes(&mut self) {
+        let latest = crate::hle::kernelx::memory_changes::now();
+        if latest != self.mem_change_cursor {
+            let changed = crate::hle::kernelx::memory_changes::after(
+                self.mem_change_cursor,
+                0,
+                usize::MAX,
+            );
+            self.known_resident.invalidate_ranges(changed.as_deref());
+            self.mem_change_cursor = latest;
+        }
+    }
+
+    fn build_report(&self, reason: &str, merge_etw: bool) -> RamReport {
+        let uptime_s = self.uptime_s();
+        let now = now_ms();
+        let sw = self.switches;
+
+        let host_ram = HostRamReport {
+            total_phys_bytes: self.host_ram.total_phys_bytes,
+            avail_phys_start_bytes: self.host_ram.avail_phys_start_bytes,
+            avail_phys_last_bytes: self.host_ram.avail_phys_last_bytes,
+            avail_phys_min_bytes: self.host_ram.avail_phys_min_bytes,
+            avail_phys_min_uptime_s: self.host_ram.avail_phys_min_uptime_s,
+            system_commit_bytes: self.host_ram.system_commit_bytes,
+            system_commit_limit_bytes: self.host_ram.system_commit_limit_bytes,
+        };
+
+        let pmc = self.paging.last_pmc;
+        let paging = PagingReport {
+            hard_faults_total: sw.paging.then(|| self.paging.hard_faults.process_total()).flatten(),
+            hard_faults_since_start: sw
+                .paging
+                .then(|| self.paging.hard_faults.total_since_start())
+                .flatten(),
+            hard_faults_per_s_last: sw.paging.then_some(self.paging.hard_faults_per_s_last).flatten(),
+            hard_faults_per_s_peak: sw.paging.then_some(self.paging.hard_faults_per_s_peak).flatten(),
+            hard_faults_per_s_steady_after_60s: sw
+                .paging
+                .then_some(self.paging.hard_faults_per_s_steady)
+                .flatten(),
+            working_set_bytes: pmc.map(|m| m.working_set_bytes),
+            working_set_peak_bytes: self.paging.ws_peak_bytes,
+            private_working_set_bytes: pmc.and_then(|m| m.private_working_set_bytes),
+            private_working_set_peak_bytes: self.paging.pws_peak_bytes,
+            private_working_set_source: pmc
+                .map(|m| m.private_working_set_source)
+                .unwrap_or("unavailable")
+                .to_string(),
+            private_commit_bytes: pmc.map(|m| m.private_commit_bytes),
+            private_commit_peak_bytes: self.paging.commit_peak_bytes,
+            shared_commit_bytes: pmc.and_then(|m| m.shared_commit_bytes),
+            private_minus_ws_proxy_bytes: pmc.map(|m| m.private_minus_ws_proxy_bytes),
+            private_minus_ws_proxy_note: PRIVATE_MINUS_WS_PROXY_NOTE.to_string(),
+        };
+
+        let ws_active = sw.ws_watch && self.ws_watch.available;
+        let total_refault_pages = self.ledger.total_refault_known_resident_pages();
+        let total_refault_bpm = ws_active.then(|| {
+            if uptime_s > 0.0 {
+                ((total_refault_pages as f64) * (win32::PAGE_BYTES as f64)) / (uptime_s / 60.0)
+            } else {
+                0.0
+            }
+        });
+        let ws_watch = WsWatchReport {
+            enabled: sw.ws_watch,
+            available: self.ws_watch.available,
+            observed_events: ws_active.then_some(self.ws_watch.observed_events),
+            lost_events: ws_active.then_some(self.ws_watch.lost_events),
+            overflow_polls: ws_active.then_some(self.ws_watch.overflow_polls),
+            coverage_ratio: if sw.ws_watch {
+                self.ws_watch.coverage_ratio()
+            } else {
+                None
+            },
+            total_initial_ws_addition_pages: ws_active
+                .then(|| self.ledger.total_initial_ws_addition_pages()),
+            total_evicted_refault_known_resident_pages: ws_active.then_some(total_refault_pages),
+            evicted_refault_bytes_per_min: total_refault_bpm,
+        };
+
+        let part = &self.ledger.last_partition;
+        let attribution = if self.has_va_partition {
+            AttributionReport {
+                va_commit_private_bytes: Some(part.va_commit_private_bytes),
+                va_commit_mapped_bytes: Some(part.va_commit_mapped_bytes),
+                va_commit_image_bytes: Some(part.va_commit_image_bytes),
+                va_commit_other_bytes: Some(part.va_commit_other_bytes),
+                other_commit_bytes: Some(
+                    part.committed_by_owner[OwnerId::DriverOrHeapOther as usize],
+                ),
+                other_commit_pct: part.other_commit_pct(),
+                top_other_bases: part
+                    .top_other_bases
+                    .iter()
+                    .map(|b| OtherBaseEntry {
+                        alloc_base_hex: format!("{:#x}", b.alloc_base),
+                        committed_bytes: b.committed_bytes,
+                        regions: b.regions,
+                        dominant_protect_hex: format!("{:#x}", b.dominant_protect),
+                    })
+                    .collect(),
+            }
+        } else {
+            AttributionReport::default()
+        };
+
+        let owners: Vec<OwnerRow> = OwnerId::ALL
+            .iter()
+            .map(|&owner| {
+                let e = &self.ledger.owners[owner as usize];
+                OwnerRow {
+                    owner: owner.as_str().to_string(),
+                    committed_bytes: e.committed_bytes,
+                    committed_peak_bytes: e.committed_peak_bytes,
+                    resident_bytes: e.resident_bytes,
+                    resident_peak_bytes: e.resident_peak_bytes,
+                    resident_avg_bytes: e.resident_avg_bytes(),
+                    resident_shared_bytes: e.resident_shared_bytes,
+                    idle_10s_bytes: e.idle_10s_bytes,
+                    idle_60s_bytes: e.idle_60s_bytes,
+                    gpu_duplicated_bytes: e.gpu_duplicated_bytes,
+                    reclaimable_idle_10s_gpu_dup_bytes: e.reclaimable_idle_10s_gpu_dup_bytes,
+                    reclaimable_idle_60s_gpu_dup_bytes: e.reclaimable_idle_60s_gpu_dup_bytes,
+                    initial_ws_addition_pages: ws_active.then_some(e.initial_ws_addition_pages),
+                    refault_known_resident_pages: ws_active
+                        .then_some(e.refault_known_resident_pages),
+                    refault_bytes_per_min: if ws_active {
+                        e.refault_bytes_per_min(uptime_s)
+                    } else {
+                        None
+                    },
+                    reclaimer: e.reclaimer.map(str::to_string),
+                    freed_by_ladder_bytes: e.freed_by_ladder_bytes,
+                    restore_stalls: e.restore_stalls,
+                }
+            })
+            .collect();
+
+        let sc = &self.ledger.last_subcounts;
+        let idle_s = |last_touch: Option<u64>| {
+            last_touch.map(|t| now.saturating_sub(t) as f64 / 1000.0)
+        };
+        let subcounts = SubcountsReport {
+            d3d12_heaps_dxgi_local_bytes: sc.d3d12_heaps_dxgi_local_bytes,
+            d3d12_heaps_dxgi_local_budget_bytes: sc.d3d12_heaps_dxgi_local_budget_bytes,
+            d3d12_heaps_dxgi_non_local_bytes: sc.d3d12_heaps_dxgi_non_local_bytes,
+            d3d12_heaps_dxgi_non_local_budget_bytes: sc.d3d12_heaps_dxgi_non_local_budget_bytes,
+            d3d12_heaps_net_commit_bytes: sc.d3d12_heaps_net_commit_bytes,
+            driver_blobs_compute_bytes: sc.driver_blobs_compute_bytes,
+            driver_blobs_graphics_bytes: sc.driver_blobs_graphics_bytes,
+            driver_blobs_entries: sc.driver_blobs_entries,
+            driver_blobs_idle_s: idle_s(sc.driver_blobs_last_touch_ms),
+            live_pso_count: sc.live_pso_count,
+            live_pso_dxil_bytes: sc.live_pso_dxil_bytes,
+            standin_live_shells: sc.standin_live_shells,
+            standin_bytes: sc.standin_bytes,
+            standin_idle_s: idle_s(sc.standin_last_touch_ms),
+            gfx_records_seen: sc.gfx_records_seen,
+            gfx_records_bytes: sc.gfx_records_bytes,
+            gfx_records_idle_s: idle_s(sc.gfx_records_last_touch_ms),
+            xmem_heap_live_bytes: sc.xmem_heap_live_bytes,
+            translation_cache_bytes: sc.translation_cache_bytes,
+        };
+
+        let dxcache = DxcacheReport {
+            enabled: sw.dxcache,
+            mapped_bytes: sw.dxcache.then_some(self.dxcache.mapped_bytes).flatten(),
+            mapped_peak_bytes: sw.dxcache.then_some(self.dxcache.mapped_peak_bytes).flatten(),
+            resident_bytes: sw.dxcache.then_some(self.dxcache.resident_bytes).flatten(),
+            resident_peak_bytes: sw
+                .dxcache
+                .then_some(self.dxcache.resident_peak_bytes)
+                .flatten(),
+            region_count: sw.dxcache.then_some(self.dxcache.region_count).flatten(),
+            alloc_base_count: sw
+                .dxcache
+                .then_some(self.dxcache.alloc_base_count)
+                .flatten(),
+        };
+
+        let wsnap = if sw.workers {
+            workers::snapshot()
+        } else {
+            workers::WorkersSnapshot::default()
+        };
+        let workers_report = WorkersReport {
+            enabled: sw.workers,
+            total_spawned: wsnap.total_spawned,
+            active_count: wsnap.active_count,
+            concurrent_peak_count: wsnap.concurrent_peak_count,
+            max_single_worker_peak_ws_bytes: sw
+                .workers
+                .then_some(wsnap.max_single_worker_peak_ws_bytes)
+                .flatten(),
+            concurrent_peak_ws_bytes: sw
+                .workers
+                .then_some(wsnap.concurrent_peak_working_set_bytes)
+                .flatten(),
+            concurrent_peak_private_ws_bytes: sw
+                .workers
+                .then_some(wsnap.concurrent_peak_private_ws_bytes)
+                .flatten(),
+            concurrent_peak_commit_bytes: sw
+                .workers
+                .then_some(wsnap.concurrent_peak_commit_bytes)
+                .flatten(),
+            sum_of_worker_peaks_ws_bytes: sw
+                .workers
+                .then_some(wsnap.sum_of_worker_peaks_ws_bytes)
+                .flatten(),
+            workers: wsnap
+                .workers
+                .into_iter()
+                .map(|w| WorkerEntry {
+                    pid: w.pid,
+                    kind: w.kind.to_string(),
+                    active: w.active,
+                    samples: w.samples,
+                    peak_working_set_bytes: w.peak_working_set_bytes,
+                    peak_private_ws_bytes: w.peak_private_ws_bytes,
+                    peak_commit_bytes: w.peak_commit_bytes,
+                })
+                .collect(),
+        };
+
+        let etw_hardfaults = if merge_etw {
+            report::load_etw_sidecar(&self.logs_dir)
+        } else {
+            None
+        };
+
+        let to_mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let mut top_owners: Vec<TopOwnerBrief> = owners
+            .iter()
+            .filter(|o| o.committed_bytes > 0 || o.resident_peak_bytes.unwrap_or(0) > 0)
+            .map(|o| TopOwnerBrief {
+                owner: o.owner.clone(),
+                resident_peak_mb: o.resident_peak_bytes.map(to_mb),
+                committed_mb: to_mb(o.committed_bytes),
+                refault_known_resident_pages: o.refault_known_resident_pages,
+            })
+            .collect();
+        top_owners.sort_by(|a, b| {
+            let ka = a.resident_peak_mb.unwrap_or(a.committed_mb);
+            let kb = b.resident_peak_mb.unwrap_or(b.committed_mb);
+            kb.total_cmp(&ka)
+        });
+        top_owners.truncate(5);
+
+        let status = if paging
+            .hard_faults_per_s_steady_after_60s
+            .is_some_and(|r| r >= 50.0)
+            || etw_hardfaults
+                .as_ref()
+                .and_then(|e| e.steady_after_60s_pagefile_hard_faults)
+                .is_some_and(|n| n > 0)
+        {
+            "paging_detected"
+        } else if paging.hard_faults_per_s_steady_after_60s.is_some() {
+            "measured"
+        } else {
+            "partial"
+        };
+
+        let verdict = RamVerdict {
+            status: status.to_string(),
+            hard_faults_steady_per_s: paging.hard_faults_per_s_steady_after_60s,
+            hard_faults_peak_per_s: paging.hard_faults_per_s_peak,
+            etw_pagefile_hard_faults: etw_hardfaults.as_ref().and_then(|e| e.pagefile_hard_faults),
+            etw_file_backed_hard_faults: etw_hardfaults
+                .as_ref()
+                .and_then(|e| e.file_backed_hard_faults),
+            etw_nv_dxcache_hard_faults: etw_hardfaults
+                .as_ref()
+                .and_then(|e| e.nv_dxcache_hard_faults),
+            etw_unresolved_hard_faults: etw_hardfaults
+                .as_ref()
+                .and_then(|e| e.unresolved_hard_faults),
+            evicted_refault_mb_per_min: ws_watch
+                .evicted_refault_bytes_per_min
+                .map(|b| b / (1024.0 * 1024.0)),
+            ws_watch_coverage_ratio: ws_watch.coverage_ratio,
+            ws_watch_lost_events: ws_watch.lost_events,
+            min_avail_ram_mb: host_ram.avail_phys_min_bytes.map(to_mb),
+            peak_ws_mb: paging.working_set_peak_bytes.map(to_mb),
+            peak_private_ws_mb: paging.private_working_set_peak_bytes.map(to_mb),
+            private_ws_source: paging.private_working_set_source.clone(),
+            peak_commit_mb: paging.private_commit_peak_bytes.map(to_mb),
+            private_minus_ws_proxy_mb: paging.private_minus_ws_proxy_bytes.map(to_mb),
+            private_minus_ws_proxy_note: paging.private_minus_ws_proxy_note.clone(),
+            other_commit_pct: attribution.other_commit_pct,
+            workers_concurrent_peak_ws_mb: workers_report.concurrent_peak_ws_bytes.map(to_mb),
+            dxcache_resident_peak_mb: dxcache.resident_peak_bytes.map(to_mb),
+            top_owners,
+        };
+
+        RamReport {
+            version: report::REPORT_VERSION,
+            reason: report::sanitize_clean_room_token(reason),
+            uptime_s,
+            switches: sw,
+            host_ram,
+            paging,
+            ws_watch,
+            attribution,
+            owners,
+            subcounts,
+            dxcache,
+            workers: workers_report,
+            etw_hardfaults,
+            verdict,
+        }
+    }
+}
+
+static STATE: OnceLock<Mutex<SamplerState>> = OnceLock::new();
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static VERDICT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Execute one sampling cycle with OS queries strictly outside `STATE` lock.
+fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
+    let (switches, ws_available, mut ws_buf_entries, run_va_initial) = {
+        let g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.switches,
+            g.ws_watch.available,
+            g.ws_watch.buffer_entries,
+            !g.has_owner_intervals
+                && (g.switches.va_walk
+                    || g.switches.resident
+                    || g.switches.dxcache
+                    || g.switches.ws_watch),
+        )
+    };
+
+    let do_va = run_va_initial
+        || ((switches.va_walk || switches.dxcache || switches.resident || switches.ws_watch)
+            && tick % VA_WALK_TICKS == 0);
+    let do_resident = switches.resident && (tick == 0 || tick % RESIDENT_TICKS == 0);
+    let do_paging = switches.paging && (tick == 0 || tick % PAGING_TICKS == 0);
+    let do_workers = switches.workers && tick % PAGING_TICKS == 0;
+
+    // 1. Optional VA walk + DXCache classification (outside lock).
+    // When `va_walk` and `dxcache` are both OFF, build owner intervals solely from registered
+    // ranges without calling `VirtualQuery`.
+    let va_update = if do_va {
+        let known = snapshot_known_owner_ranges();
+        if switches.va_walk || switches.dxcache {
+            let regions = snapshot_va_regions_input();
+            let dxcache_match = if switches.dxcache {
+                let mapped: Vec<(usize, usize, usize)> = regions
+                    .iter()
+                    .filter(|r| r.is_commit && r.kind == VaKind::Mapped && r.size > 0)
+                    .map(|r| (r.base, r.alloc_base, r.size))
+                    .collect();
+                win32::classify_mapped_dxcache(&mapped)
+            } else {
+                win32::DxcacheMappedMatch::default()
+            };
+            let partition =
+                ledger::partition_va_regions(&regions, &known, &dxcache_match.alloc_bases);
+            Some((partition, dxcache_match, true))
+        } else {
+            let mut raw_known = Vec::new();
+            raw_known.extend_from_slice(&known.uma_committed);
+            raw_known.extend_from_slice(&known.sparse_cpu_copy);
+            raw_known.extend_from_slice(&known.kernelx_gpu_fallback);
+            raw_known.extend_from_slice(&known.kernelx_cpu_plain);
+            raw_known.extend_from_slice(&known.kernelx_phys_pool);
+            raw_known.extend_from_slice(&known.title_xmem_hook);
+            let merged =
+                crate::hle::d3d12x::memory_report::other_sweep::merge_intervals(&raw_known);
+            let synthetic: Vec<VaRegionInput> = merged
+                .into_iter()
+                .filter_map(|(s, e)| {
+                    (e > s).then_some(VaRegionInput {
+                        base: s,
+                        alloc_base: s,
+                        size: e - s,
+                        is_commit: true,
+                        kind: VaKind::Private,
+                        protect: 0,
+                    })
+                })
+                .collect();
+            let partition =
+                ledger::partition_va_regions(&synthetic, &known, &std::collections::HashSet::new());
+            Some((partition, win32::DxcacheMappedMatch::default(), false))
+        }
+    } else {
+        None
+    };
+
+    if let Some((partition, dxcache_match, from_va_walk)) = va_update {
+        let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.ledger.apply_partition(partition);
+        g.has_owner_intervals = true;
+        if from_va_walk {
+            g.has_va_partition = true;
+        }
+        if switches.dxcache {
+            g.dxcache.mapped_bytes = Some(dxcache_match.committed_bytes);
+            g.dxcache.mapped_peak_bytes = Some(
+                g.dxcache
+                    .mapped_peak_bytes
+                    .unwrap_or(0)
+                    .max(dxcache_match.committed_bytes),
+            );
+            g.dxcache.region_count = Some(dxcache_match.region_count);
+            g.dxcache.alloc_base_count = Some(dxcache_match.alloc_bases.len());
+        }
+    }
+
+    // 2. Every 250 ms: WS-watch poll (outside lock, merged under lock with memory_changes sync).
+    if switches.ws_watch && ws_available {
+        let batch_opt = win32::poll_ws_changes(&mut ws_buf_entries);
+        if let Some(batch) = batch_opt {
+            let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.ws_watch.buffer_entries = ws_buf_entries;
+            g.sync_memory_changes();
+            g.ws_watch.record_batch(&batch);
+            for &(page_va, _pc, _tid) in &batch.events {
+                let kind = g.known_resident.classify_ws_addition(page_va);
+                g.ledger.record_ws_fault(page_va, kind);
+            }
+        }
+    }
+
+    // 3. Every 5 s: rotating 1-in-16 QueryWorkingSetEx + optional idle/GPU-dup intersection.
+    if do_resident {
+        let (owner_ranges, phase, has_part): (Vec<(OwnerId, Vec<(usize, usize)>)>, usize, bool) = {
+            let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let phase = g.resident_phase;
+            g.resident_phase = (g.resident_phase + 1) % WS_SAMPLE_STRIDE;
+            let ranges = OwnerId::ALL
+                .iter()
+                .map(|&o| (o, g.ledger.last_partition.intervals.ranges_for(o)))
+                .collect();
+            (ranges, phase, g.has_owner_intervals)
+        };
+        if has_part {
+            let mut results: Vec<(OwnerId, win32::WorkingSetSampleResult)> =
+                Vec::with_capacity(OwnerId::COUNT);
+            for (owner, ranges) in owner_ranges {
+                let sample = win32::query_working_set_ex_ranges(&ranges, phase, WS_SAMPLE_STRIDE);
+                results.push((owner, sample));
+            }
+            let idle_inputs = if switches.idle_dup {
+                let writes = idle_dup::snapshot_last_writes();
+                let gpu_dup = idle_dup::collect_gpu_duplicated_intervals();
+                Some((writes, gpu_dup, now_ms()))
+            } else {
+                None
+            };
+
+            let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.sync_memory_changes();
+            let uptime_ms = u64::try_from(g.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            for (owner, sample) in results {
+                if !sample.valid_page_vas.is_empty() {
+                    g.known_resident.note_resident_pages(&sample.valid_page_vas);
+                }
+                g.ledger.owners[owner as usize].record_resident(
+                    sample.estimated_resident_bytes,
+                    sample.estimated_shared_bytes,
+                );
+                if owner == OwnerId::MappedNvDxcache && switches.dxcache {
+                    g.dxcache.resident_bytes = Some(sample.estimated_resident_bytes);
+                    g.dxcache.resident_peak_bytes = Some(
+                        g.dxcache
+                            .resident_peak_bytes
+                            .unwrap_or(0)
+                            .max(sample.estimated_resident_bytes),
+                    );
+                }
+                if let Some((ref writes, ref gpu_dup, now)) = idle_inputs {
+                    let res = idle_dup::compute_owner_idle_dup(
+                        owner,
+                        true,
+                        &sample.block_resident_bytes,
+                        writes,
+                        gpu_dup,
+                        now,
+                        uptime_ms,
+                    );
+                    let entry = &mut g.ledger.owners[owner as usize];
+                    entry.idle_10s_bytes = res.idle_10s_bytes;
+                    entry.idle_60s_bytes = res.idle_60s_bytes;
+                    entry.gpu_duplicated_bytes = res.gpu_duplicated_bytes;
+                    entry.reclaimable_idle_10s_gpu_dup_bytes =
+                        res.reclaimable_idle_10s_gpu_dup_bytes;
+                    entry.reclaimable_idle_60s_gpu_dup_bytes =
+                        res.reclaimable_idle_60s_gpu_dup_bytes;
+                }
+            }
+        }
+    }
+
+    // 4. Every 1 s: host RAM, process paging/hard faults, workers poll, subcounts, 1 Hz log line.
+    if do_workers {
+        workers::poll_active();
+    }
+
+    if do_paging || tick % PAGING_TICKS == 0 {
+        let host_status = win32::query_host_memory_status();
+        let (sys_proc, pmc) = if do_paging {
+            let pid = win32::current_pid();
+            let sp = win32::query_system_process_info(pid);
+            let pmc = win32::query_current_process_memory(sp.and_then(|s| s.working_set_private_bytes));
+            (sp, pmc)
+        } else {
+            (None, None)
+        };
+        let subcounts = snapshot_subcounts();
+
+        let (report_opt, report_path) = {
+            let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let uptime_s = g.uptime_s();
+            g.host_ram.update(host_status, uptime_s);
+            if do_paging {
+                g.paging.update(sys_proc, pmc, uptime_s);
+            }
+            g.ledger.last_subcounts = subcounts;
+            let write_now = tick > 0 && tick % PERIODIC_WRITE_TICKS == 0;
+            let r = g.build_report("periodic", false);
+            let path = write_now.then(|| g.logs_dir.join(report::REPORT_FILE_NAME));
+            (Some(r), path)
+        };
+
+        if let Some(rep) = report_opt {
+            if !SHUTDOWN.load(Ordering::Acquire) {
+                crate::xlog_info!("{}", report::format_1hz_line(&rep));
+                if let Some(path) = report_path {
+                    let _ = report::write_atomic(&path, &rep);
+                }
+            }
+        }
+    }
+}
+
+/// Start Step 0 RAM telemetry when enabled via `UCL_RAM_TELEMETRY=1` (or any per-item switch).
+/// Default OFF: returns immediately with zero threads and zero overhead.
+pub fn start(logs_dir: &Path) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let switches = switches_from_env();
+    if !switches.any_enabled() {
+        return;
+    }
+
+    let _ = EPOCH.get_or_init(Instant::now);
+    if switches.va_walk || switches.resident || switches.ws_watch {
+        XMEM_TRACKING_ACTIVE.store(true, Ordering::Release);
+    }
+    idle_dup::set_active(switches.idle_dup);
+    workers::set_active(switches.workers);
+
+    let state = SamplerState::new(switches, logs_dir.to_path_buf());
+    let ws_ok = state.ws_watch.available;
+    let _ = STATE.set(Mutex::new(state));
+
+    crate::xlog_info!(
+        "ram-telemetry: started (paging={} resident={} va_walk={} ws_watch={}({}) idle_dup={} workers={} dxcache={})",
+        switches.paging as u8,
+        switches.resident as u8,
+        switches.va_walk as u8,
+        switches.ws_watch as u8,
+        if !switches.ws_watch {
+            "off"
+        } else if ws_ok {
+            "ok"
+        } else {
+            "unavailable"
+        },
+        switches.idle_dup as u8,
+        switches.workers as u8,
+        switches.dxcache as u8,
+    );
+
+    let _ = std::thread::Builder::new()
+        .name("ucl-ram-telemetry".into())
+        .spawn(|| {
+            let Some(state_lock) = STATE.get() else {
+                return;
+            };
+            let mut tick = 0u64;
+            while !SHUTDOWN.load(Ordering::Acquire) {
+                run_tick(state_lock, tick);
+                tick = tick.saturating_add(1);
+                if SHUTDOWN.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(BASE_TICK_MS));
+            }
+        });
+}
+
+fn flush_impl(reason: &str, final_shutdown: bool) {
+    let Some(state_lock) = STATE.get() else {
+        return;
+    };
+    if final_shutdown {
+        SHUTDOWN.store(true, Ordering::Release);
+    }
+
+    // Quick host + paging + subcount sample outside lock so shutdown never blocks on slow walks.
+    let host_status = win32::query_host_memory_status();
+    let pid = win32::current_pid();
+    let sp = win32::query_system_process_info(pid);
+    let pmc = win32::query_current_process_memory(sp.and_then(|s| s.working_set_private_bytes));
+    let subcounts = snapshot_subcounts();
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let guard = loop {
+        match state_lock.try_lock() {
+            Ok(g) => break Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let Some(mut g) = guard else {
+        return;
+    };
+    let uptime_s = g.uptime_s();
+    g.host_ram.update(host_status, uptime_s);
+    if g.switches.paging {
+        g.paging.update(sp, pmc, uptime_s);
+    }
+    g.ledger.last_subcounts = subcounts;
+    let out_path = g.logs_dir.join(report::REPORT_FILE_NAME);
+    let rep = g.build_report(reason, final_shutdown);
+    drop(g);
+
+    let _ = report::write_atomic(&out_path, &rep);
+    if final_shutdown && !VERDICT_LOGGED.swap(true, Ordering::AcqRel) {
+        crate::xlog_info!("{}", report::format_verdict_line(&rep));
+    }
+}
+
+/// Write an up-to-date `ram-report.json` snapshot without stopping the background sampler thread
+/// (used by intermediate `report::write_final(None)` calls before guest execution starts).
+/// Zero cost when telemetry is OFF.
+pub fn flush_snapshot(reason: &str) {
+    flush_impl(reason, false);
+}
+
+/// Flush final `ram-report.json` (merging optional `etw-hardfaults.json` sidecar) and log the
+/// `ram-verdict` line. Safe to call multiple times and bounded-lock safe during shutdown/crash.
+/// Zero cost when telemetry is OFF.
+pub fn flush_final(reason: &str) {
+    flush_impl(reason, true);
+}
+
+/// Execute one self-contained live sampling tick into an isolated `SamplerState` (used by unit
+/// tests to prove a full telemetry tick never initializes UMA).
+#[cfg(test)]
+pub(crate) fn run_isolated_tick_for_test(logs_dir: &Path) -> RamReport {
+    let state = Mutex::new(SamplerState::new(Switches::all_on(), logs_dir.to_path_buf()));
+    run_tick(&state, 0);
+    let g = state.lock().unwrap();
+    g.build_report("test", true)
+}

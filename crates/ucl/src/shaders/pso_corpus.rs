@@ -225,6 +225,8 @@ fn run_graphics(path: &Path, count: usize, windows: u32, parallel: usize, progre
         }
         Err(e) => return Err(e.to_string()),
     };
+    let child_pid = child.id();
+    crate::ram_telemetry::workers::on_spawn(child_pid, "graphics");
     let stderr = child.stderr.take().expect("worker_command pipes stderr");
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -235,8 +237,13 @@ fn run_graphics(path: &Path, count: usize, windows: u32, parallel: usize, progre
     let mut summary = None;
     let mut last = String::new();
     let mut made = 0;
+    let mut last_worker_poll = std::time::Instant::now();
     let result = loop {
         if progress.cancel.load(Ordering::Acquire) { break Err("Pipeline preparation cancelled".to_string()); }
+        if last_worker_poll.elapsed() >= Duration::from_millis(250) {
+            crate::ram_telemetry::workers::poll_active();
+            last_worker_poll = std::time::Instant::now();
+        }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(line)) => {
                 if let Some(n) = progress_count(&line) {
@@ -257,9 +264,11 @@ fn run_graphics(path: &Path, count: usize, windows: u32, parallel: usize, progre
             Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
         }
     };
+    crate::ram_telemetry::workers::poll_active();
     if result.is_err() { let _ = child.kill(); }
     drop(rx);
     let status = child.wait().map_err(|e| e.to_string())?;
+    crate::ram_telemetry::workers::on_exit(child_pid);
     reader.join().map_err(|_| "Could not read graphics worker output")?;
     result?;
     if !status.success() || !matches!(summary, Some([n, 0, _, _]) if n == count) {

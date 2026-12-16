@@ -1588,6 +1588,57 @@ pub unsafe fn free(p: usize) -> bool {
 /// After `queue.ExecuteCommandLists`: copy GPU-written sparse ranges (e.g. `Write32/64`,
 /// `FillMemoryWith32BitValueX`, `CopyMemoryToMemoryX`) back to their CPU view so CPU reads
 /// and spin-waits see the GPU writes without clobbering `sent` hashes.
+/// Read-only snapshot of CPU-side `(base, len)` ranges backed by live mapped GPU sparse tiles
+/// (`pool != LAZY`), merged into contiguous 64 KiB runs. Never initializes sparse `STATE` or UMA
+/// and avoids self-deadlock if called while the current thread holds `STATE`.
+pub(crate) fn mapped_tile_ranges() -> Vec<(usize, usize)> {
+    if state_held_by_current_thread() {
+        return Vec::new();
+    }
+    let mut tiles: Vec<usize> = {
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(s.mapped.len());
+        let mut cached_no_src: Option<usize> = None;
+        for (&tile, e) in &s.mapped {
+            if e.pool == LAZY || e.holes == 0xFFFF {
+                continue;
+            }
+            let cpu = if e.src == 0 {
+                tile
+            } else {
+                let ns = *cached_no_src.get_or_insert_with(no_source);
+                if e.src == ns {
+                    continue;
+                }
+                e.src
+            };
+            if cpu != 0 {
+                out.push(cpu);
+            }
+        }
+        out
+    };
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    tiles.sort_unstable();
+    tiles.dedup();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for t in tiles {
+        if let Some(last) = ranges.last_mut() {
+            if last.0.saturating_add(last.1) == t {
+                last.1 = last.1.saturating_add(TILE);
+                continue;
+            }
+        }
+        ranges.push((t, TILE));
+    }
+    ranges
+}
+
 /// The queue tile mappings go out on, once there is one. Answered without `STATE` (`QUEUE`):
 /// a caller may be inside a D3D12 call that a holder of `STATE` waits for.
 pub fn queue() -> Option<ID3D12CommandQueue> {

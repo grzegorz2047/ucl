@@ -41,6 +41,7 @@ pub mod mutant;
 pub mod pe;
 pub mod preflight;
 pub mod ram_budget;
+pub mod ram_telemetry;
 pub mod report;
 pub mod resolver;
 pub mod rpf;

@@ -190,7 +190,11 @@ pub(super) unsafe fn take_written_with_options(
         if failed {
             return false;
         }
+        let before_len = dirty.len();
         dirty.extend(buf[..n].iter().map(|&p| p as usize));
+        if n > 0 && crate::ram_telemetry::idle_dup::is_active() {
+            crate::ram_telemetry::idle_dup::note_cpu_write_pages(&dirty[before_len..]);
+        }
         if n == 0 || n < capacity {
             break;
         }

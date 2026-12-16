@@ -304,6 +304,11 @@ pub fn write_final(crash: Option<String>) {
     crate::hle::kbm::release();
     // `UCL_DIRECT_DXIL_STATS=1`: the direct DXIL translator's live fallback summary
     crate::gpu::dxil::coverage::dump_fallbacks();
+    if crash.is_some() {
+        crate::ram_telemetry::flush_final("crash");
+    } else {
+        crate::ram_telemetry::flush_snapshot("write_final");
+    }
     // a crash is kept even while another thread writes the report, and is written once that
     // thread is done – the process ends right after (#106); other calls give way at once
     let wait = if crash.is_some() { Duration::from_secs(2) } else { Duration::ZERO };
