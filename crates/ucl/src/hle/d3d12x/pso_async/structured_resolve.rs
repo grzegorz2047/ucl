@@ -185,7 +185,7 @@ impl<const R: usize> StructuredResolve<R> {
                 raw: generation.raw(), pin: Some(generation.clone()), bound_unbuilt: false,
             })),
             Self::Deferred { .. } => Ok(None),
-            Self::Restoring { ticket, .. } => ticket.wait_and_take_pin()
+            Self::Restoring { pending, ticket, .. } => ticket.wait_and_take_pin_for(Some(pending))
                 .map(|pin| Some(StructuredResolvedPipeline { raw: pin.raw(), pin: Some(pin), bound_unbuilt: false }))
                 .map_err(StructuredResolveFailure::from),
             Self::Terminal { failure, .. } => Err(*failure),

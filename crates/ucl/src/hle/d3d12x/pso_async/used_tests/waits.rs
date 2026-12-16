@@ -407,19 +407,30 @@ fn concurrent_first_submit_demand_calls_publish_one_shared_state() {
 fn a_waiting_bind_makes_the_builds_compiles_wanted() {
     let standin = 0x7E57_B005usize;
     let (tx, rx) = mpsc::channel();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
     submit(standin, true, Box::new(move || {
         tx.send(wanted_here()).unwrap();
         let t = std::time::Instant::now();
         while !build_is_wanted() && t.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        let _ = seen_tx.send(build_is_wanted());
+        let _ = go_rx.recv_timeout(std::time::Duration::from_secs(10));
         0x5454
     }));
     let wanted = rx.recv().unwrap();
     assert!(!wanted(), "nobody waits yet");
-    assert_eq!(resolve_wait_for(standin, None), 0x5454);
-    assert!(wanted());
+    let waiter = std::thread::spawn(move || resolve_wait_for(standin, None));
+    assert!(seen_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("worker observed wait"), "worker saw wanted");
+    assert!(wanted(), "wanted_here() must observe true while bind waits");
+    let _ = go_tx.send(());
+    assert_eq!(waiter.join().unwrap(), 0x5454);
+    assert!(!wanted(), "demand balances back to false once wait finishes");
     assert!(!wanted_here()());
+    let p = entry(standin).unwrap();
+    assert_eq!(p.build.blocked.load(Ordering::Acquire), 0);
+    assert_eq!(p.build.demand.lock().unwrap().waiters, 0);
     let _ = released(standin);
 }
 
@@ -943,15 +954,12 @@ fn a_peek_changes_nothing() {
 #[test]
 fn gfx_and_cs_wait_budgets_are_phase_aware_by_default() {
     use std::time::Duration;
-    for raw in [None, Some(""), Some("   "), Some("invalid")] {
+    for raw in [None, Some(""), Some("   "), Some("invalid"), Some("false"), Some("FALSE")] {
         let gfx_setting = parse_gfx_wait_setting(raw);
-        assert_eq!(gfx_setting, GfxWaitSetting::DefaultPhaseAware, "raw={raw:?}");
-        assert_eq!(effective_gfx_wait_budget(gfx_setting, CompilePhase::Idle), None);
-        assert_eq!(effective_gfx_wait_budget(gfx_setting, CompilePhase::BulkCompile), None);
-        assert_eq!(
-            effective_gfx_wait_budget(gfx_setting, CompilePhase::Gameplay),
-            Some(Duration::from_millis(DEFAULT_GFX_WAIT_MS))
-        );
+        assert_eq!(gfx_setting, GfxWaitSetting::Unbounded, "gfx default must be unbounded: raw={raw:?}");
+        for phase in [CompilePhase::Idle, CompilePhase::BulkCompile, CompilePhase::Gameplay] {
+            assert_eq!(effective_gfx_wait_budget(gfx_setting, phase), None);
+        }
 
         let cs_setting = parse_cs_wait_setting(raw);
         assert_eq!(cs_setting, GfxWaitSetting::Unbounded, "cs default must be unbounded: raw={raw:?}");
@@ -960,6 +968,10 @@ fn gfx_and_cs_wait_budgets_are_phase_aware_by_default() {
         }
     }
 
+    if std::env::var_os("UCL_GFX_PSO_WAIT_MS").is_none() {
+        let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
+        assert_eq!(gfx_wait_budget(), None, "live gfx_wait_budget() must default to None");
+    }
     if std::env::var_os("UCL_CS_PSO_WAIT_MS").is_none() {
         let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
         assert_eq!(cs_wait_budget(), None, "live cs_wait_budget() must default to None");
@@ -972,6 +984,15 @@ fn gfx_and_cs_wait_budgets_are_phase_aware_by_default() {
     }
 
     for raw in [Some("phase"), Some(" PHASE "), Some("auto"), Some("Auto")] {
+        let gfx_setting = parse_gfx_wait_setting(raw);
+        assert_eq!(gfx_setting, GfxWaitSetting::DefaultPhaseAware, "raw={raw:?}");
+        assert_eq!(effective_gfx_wait_budget(gfx_setting, CompilePhase::Idle), None);
+        assert_eq!(effective_gfx_wait_budget(gfx_setting, CompilePhase::BulkCompile), None);
+        assert_eq!(
+            effective_gfx_wait_budget(gfx_setting, CompilePhase::Gameplay),
+            Some(Duration::from_millis(DEFAULT_GFX_WAIT_MS))
+        );
+
         let cs_setting = parse_cs_wait_setting(raw);
         assert_eq!(cs_setting, GfxWaitSetting::DefaultPhaseAware, "raw={raw:?}");
         assert_eq!(effective_cs_wait_budget(cs_setting, CompilePhase::Idle), None);
@@ -1211,13 +1232,15 @@ fn gfx_standin_fallback_is_phase_aware_counts_draws_and_deduplicates_first_log()
         0x5EED_E811,
     );
     {
+        let _gfx_opt = TestGfxWaitGuard::set(GfxWaitSetting::DefaultPhaseAware);
         let _phase = TestPhaseGuard::set(CompilePhase::BulkCompile);
         assert_eq!(resolve_wait(bulk_gfx), 0x8383, "graphics bind must wait in BulkCompile");
     }
     let _ = released(bulk_gfx);
 
-    // During Gameplay, a slow graphics pipeline falls back to its stand-in and counts both the
-    // initial timeout and subsequent late binds in `STANDIN_DRAWS` and `GAMEPLAY_STANDIN_DRAWS`.
+    // During Gameplay with explicit phase-aware opt-in, a slow graphics pipeline falls back to its
+    // stand-in and counts both the initial timeout and subsequent late binds in `STANDIN_DRAWS`
+    // and `GAMEPLAY_STANDIN_DRAWS`.
     let gp_gfx = 0x7E57_E812usize;
     let (go, finish) = mpsc::channel::<()>();
     submit_lazy(
@@ -1232,6 +1255,7 @@ fn gfx_standin_fallback_is_phase_aware_counts_draws_and_deduplicates_first_log()
     let draws_before = STANDIN_DRAWS.load(Ordering::Relaxed);
     let gp_draws_before = GAMEPLAY_STANDIN_DRAWS.load(Ordering::Relaxed);
     {
+        let _gfx_opt = TestGfxWaitGuard::set(GfxWaitSetting::DefaultPhaseAware);
         let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
         let p = entry(gp_gfx).unwrap();
         assert_eq!(gfx_standin_hash(&p), 0x5EED_E812);
@@ -1380,6 +1404,7 @@ fn compile_phase_classification_telemetry_and_watchdog_summary() {
 
 #[test]
 fn pinned_and_indirect_resolve_enforce_gameplay_gfx_wait_budget() {
+    let _gfx_opt = TestGfxWaitGuard::set(GfxWaitSetting::DefaultPhaseAware);
     let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
     let standin = 0x7E57_D552usize;
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1892,4 +1917,494 @@ fn gfx_wait_floor_and_zero_budget_fast_path_avoid_micro_waits() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = released(standin);
+}
+
+#[test]
+fn unbounded_gfx_default_waits_past_old_budget_and_binds_real_pso_once() {
+    use std::time::{Duration, Instant};
+
+    // 1. Default unbounded graphics wait (with global UCL_PSO_WAIT_MS unset): a slow valid
+    //    graphics build (~60 ms, well past the old 16 ms budget) waits cleanly in Gameplay, runs
+    //    once, binds the real PSO without stand-in fallback, and balances all demand counters.
+    assert_eq!(budget_for(false, None, effective_gfx_wait_budget(GfxWaitSetting::Unbounded, CompilePhase::Gameplay), None), None);
+    assert_eq!(
+        budget_for(false, Some(Duration::from_millis(25)), effective_gfx_wait_budget(GfxWaitSetting::Unbounded, CompilePhase::Gameplay), None),
+        Some(Duration::from_millis(25)),
+        "global UCL_PSO_WAIT_MS fallback still applies when UCL_GFX_PSO_WAIT_MS is unbounded"
+    );
+
+    let standin = 0x7E57_A201usize;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let runs_c = runs.clone();
+    submit_lazy(
+        standin,
+        false,
+        Box::new(move || {
+            runs_c.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(60));
+            0xA201
+        }),
+        0x5EED_A201,
+    );
+    let p = entry(standin).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let p_wait = p.clone();
+    let waiter = std::thread::spawn(move || {
+        let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
+        let _gfx = TestGfxWaitGuard::set(GfxWaitSetting::Unbounded);
+        let bound = resolve_wait_pending_budgets(&p_wait, standin, None, gfx_wait_budget(), None);
+        tx.send(bound).unwrap();
+    });
+    let bound = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("unbounded valid slow graphics wait timed out");
+    waiter.join().unwrap();
+    assert_eq!(bound, 0xA201, "must wait past 16 ms and bind real PSO");
+    assert_eq!(runs.load(Ordering::Relaxed), 1, "graphics build must run once");
+    assert!(!p.late.load(Ordering::Acquire), "unbounded wait must not mark pipeline late");
+    assert_eq!(p.build.blocked.load(Ordering::Acquire), 0, "blocked counter must balance to 0");
+    assert_eq!(p.build.demand.lock().unwrap().waiters, 0, "demand waiters must balance to 0");
+    assert!(!p.build.wanted.load(Ordering::Acquire), "wanted must balance to false");
+    let _ = released(standin);
+
+    // 2. Retained pinned & indirect paths also wait past 16 ms under default Unbounded and bind
+    //    the real generation once.
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut fake = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let fake_raw = &mut fake as *mut RebuildFakePso as usize;
+    let standin2 = 0x7E57_A202usize;
+    let runs2 = Arc::new(AtomicUsize::new(0));
+    let runs2_c = runs2.clone();
+    let build2 = Arc::new(Build::new_keyed_kind(
+        Box::new(move || {
+            runs2_c.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+            fake_raw
+        }),
+        false,
+        None,
+        None,
+        PipelineKind::Graphics,
+    ));
+    let p2 = Arc::new(Pending {
+        build: build2.clone(),
+        driver: AtomicUsize::new(0),
+        compute: false,
+        key: 0x5EED_A202,
+        manifest_recipe: AtomicU64::new(0xBEEF_A202),
+        track_used: false,
+        used: Default::default(),
+        late: Default::default(),
+        spared: Default::default(),
+        on_use: Default::default(),
+    });
+    PENDING.insert(standin2, p2.clone());
+    let pr = begin_pipeline_resolution(standin2).expect("begin_pipeline_resolution");
+    {
+        let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
+        let _gfx = TestGfxWaitGuard::set(GfxWaitSetting::Unbounded);
+        let choice = pr.resolve_for_indirect_with_budgets(None, gfx_wait_budget(), None);
+        assert!(
+            matches!(choice, IndirectPipelineChoice::Exact { raw, .. } if raw == fake_raw),
+            "indirect graphics resolution under default Unbounded must bind real generation"
+        );
+    }
+    assert_eq!(runs2.load(Ordering::Relaxed), 1);
+    assert_eq!(build2.blocked.load(Ordering::Acquire), 0);
+    assert_eq!(build2.demand.lock().unwrap().waiters, 0);
+    drop(pr);
+    let rel_raw = released(standin2);
+    release(rel_raw);
+    assert_eq!(fake.refs.load(Ordering::Acquire), 0);
+
+    // 3. Explicit finite opt-in (`Fixed(15 ms)`) stays bounded and returns stand-in promptly.
+    let standin3 = 0x7E57_A203usize;
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    submit_lazy(
+        standin3,
+        false,
+        Box::new(move || {
+            let _ = go_rx.recv_timeout(Duration::from_secs(5));
+            0xA203
+        }),
+        0x5EED_A203,
+    );
+    let p3 = entry(standin3).unwrap();
+    let t = Instant::now();
+    let bound3 = resolve_wait_pending_budgets(
+        &p3,
+        standin3,
+        None,
+        effective_gfx_wait_budget(GfxWaitSetting::Fixed(Duration::from_millis(15)), CompilePhase::Gameplay),
+        None,
+    );
+    assert_eq!(bound3, standin3, "explicit finite opt-in must stay bounded");
+    assert!(t.elapsed() < Duration::from_millis(400), "explicit finite opt-in waited {:?}", t.elapsed());
+    assert_eq!(p3.build.blocked.load(Ordering::Acquire), 0);
+    assert_eq!(p3.build.demand.lock().unwrap().waiters, 0);
+    let _ = go_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_pending(standin3) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = released(standin3);
+}
+
+#[test]
+fn unbounded_gfx_wait_wakes_on_failure_and_panic_and_balances_demand() {
+    use std::time::Duration;
+
+    for (case_idx, should_panic) in [(0usize, false), (1usize, true)] {
+        let standin = 0x7E57_A210usize + case_idx;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runs_c = runs.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        submit_lazy(
+            standin,
+            false,
+            Box::new(move || {
+                runs_c.fetch_add(1, Ordering::Relaxed);
+                let _ = started_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(5));
+                if should_panic {
+                    panic!("simulated gfx build panic");
+                }
+                0
+            }),
+            0x5EED_A210 + case_idx as u64,
+        );
+        let p = entry(standin).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let p = p.clone();
+                let tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
+                    let _gfx = TestGfxWaitGuard::set(GfxWaitSetting::Unbounded);
+                    let bound = resolve_wait_pending_budgets(&p, standin, None, gfx_wait_budget(), None);
+                    tx.send(bound).unwrap();
+                })
+            })
+            .collect();
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("worker started gfx build");
+        let _ = go_tx.send(());
+        for i in 0..2 {
+            let bound = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("waiter {i} hung on gfx failure (panic={should_panic})"));
+            assert_eq!(bound, standin, "failed/panicking build must return stand-in");
+        }
+        for w in waiters {
+            w.join().unwrap();
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert!(p.build.completed.load(Ordering::Acquire));
+        assert!(p.build.failed_recorded.load(Ordering::Acquire), "failure must be recorded");
+        assert_eq!(p.build.blocked.load(Ordering::Acquire), 0, "blocked must balance to 0");
+        assert_eq!(p.build.demand.lock().unwrap().waiters, 0, "demand waiters must balance to 0");
+        assert!(!p.build.wanted.load(Ordering::Acquire), "wanted must balance to false");
+        let _ = released(standin);
+    }
+}
+
+#[test]
+fn evicted_restoration_failure_and_panic_wake_all_waiters_and_balance_demand() {
+    use std::time::Duration;
+
+    for (case_idx, should_panic) in [(0usize, false), (1usize, true)] {
+        let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+        let mut fake = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+        let initial_raw = &mut fake as *mut RebuildFakePso as usize;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_c = phase.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = Arc::new(Mutex::new(go_rx));
+        let recipe = Recipe::new(move || {
+            if phase_c.load(Ordering::Acquire) == 0 {
+                return initial_raw;
+            }
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            if should_panic {
+                panic!("simulated evicted restoration panic");
+            }
+            0
+        });
+        let build = Arc::new(Build::new_keyed_kind(
+            recipe.initial_job(),
+            false,
+            None,
+            Some(recipe.clone()),
+            PipelineKind::Graphics,
+        ));
+        let init_job = build.job.lock().unwrap().take().unwrap();
+        complete(&build, init_job());
+        build.evictable_graphics.store(true, Ordering::Release);
+        let pending = Arc::new(Pending {
+            build: build.clone(),
+            driver: AtomicUsize::new(0),
+            compute: false,
+            key: 0x5EED_A220 + case_idx as u64,
+            manifest_recipe: AtomicU64::new(0xBEEF_A220 + case_idx as u64),
+            track_used: false,
+            used: Default::default(),
+            late: Default::default(),
+            spared: Default::default(),
+            on_use: Default::default(),
+        });
+
+        let coordinator = RestorationCoordinator::<4, 4>::new(220 + case_idx as u64).unwrap();
+        let pin = recipe.pin_with_residency(initial_raw).0.unwrap();
+        let evicted = coordinator.install_eviction(&build, pin.ledger_identity()).unwrap().commit();
+        drop(pin);
+        assert_eq!(try_evict_current(&build), EvictResult::Evicted { generation: 1 });
+        assert_eq!(fake.refs.load(Ordering::Acquire), 0);
+
+        phase.store(1, Ordering::Release);
+        let q = Arc::new(BuildQueue::new());
+        let ticket = coordinator
+            .request_exact_on(&evicted, RehydratePriority::Foreground, &q)
+            .expect("restoration ticket");
+        let q_worker = q.clone();
+        let worker = std::thread::spawn(move || {
+            assert!(q_worker.try_run_one_between(Priority::BoundSoon, Priority::Blocking));
+        });
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let ticket = ticket.clone();
+                let pending = pending.clone();
+                let tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    let res = ticket.wait_and_take_pin_for(Some(&pending));
+                    tx.send(res.err()).unwrap();
+                })
+            })
+            .collect();
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("restoration worker started");
+        let _ = go_tx.send(());
+        for i in 0..2 {
+            let err = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("restoration waiter {i} hung (panic={should_panic})"));
+            assert_eq!(err, Some(RehydrateCompletion::BuildFailed));
+        }
+        for w in waiters {
+            w.join().unwrap();
+        }
+        worker.join().unwrap();
+        assert_eq!(ticket.waiter_count(), 0, "restoration attempt waiters must balance to 0");
+        assert_eq!(build.blocked.load(Ordering::Acquire), 0);
+        assert_eq!(build.demand.lock().unwrap().waiters, 0);
+        assert!(!build.wanted.load(Ordering::Acquire));
+        assert_eq!(coordinator.reconcile(4), 1);
+    }
+}
+
+#[test]
+fn paused_preload_last_owner_release_while_waiter_pinned_wakes_and_balances() {
+    use std::time::Duration;
+
+    struct ForceHeadroomOffGuard;
+    impl Drop for ForceHeadroomOffGuard {
+        fn drop(&mut self) {
+            used::set_force_preload_headroom_off(false);
+        }
+    }
+    used::set_force_preload_headroom_off(true);
+    let _guard = ForceHeadroomOffGuard;
+
+    // Case A: Paused preload, waiter pins `Arc<Pending>`, last owner calls `released(standin)`
+    // before waiter enters unbounded `resolve_wait_pending` -> returns stand-in cleanly, no hang,
+    // all demand counters balance to 0.
+    let standin_a = 0x7E57_A231usize;
+    let q_a = BuildQueue::new();
+    let build_a = Arc::new(Build::new_keyed_kind(
+        Box::new(|| 0xA231),
+        true,
+        None,
+        None,
+        PipelineKind::Graphics,
+    ));
+    let pending_a = Arc::new(Pending {
+        build: build_a.clone(),
+        driver: AtomicUsize::new(0),
+        compute: false,
+        key: 0x5EED_A231,
+        manifest_recipe: AtomicU64::new(0xBEEF_A231),
+        track_used: false,
+        used: Default::default(),
+        late: Default::default(),
+        spared: Default::default(),
+        on_use: Default::default(),
+    });
+    PENDING.insert(standin_a, pending_a.clone());
+    enqueue_on(&q_a, &build_a, Priority::Preload, true);
+    PRELOAD_WORKER.set(true);
+    assert!(q_a.try_run_one(), "case A preload must pause");
+    PRELOAD_WORKER.set(false);
+    assert!(build_a.paused_preload.load(Ordering::Acquire));
+    assert!(!build_a.sent.load(Ordering::Acquire));
+
+    // Waiter already pinned `pending_a`; last owner releases `standin_a`.
+    assert_eq!(released(standin_a), 0);
+    assert!(build_a.orphan.load(Ordering::Acquire));
+    assert!(build_a.completed.load(Ordering::Acquire));
+
+    let (tx_a, rx_a) = mpsc::channel();
+    let p_a = pending_a.clone();
+    let waiter_a = std::thread::spawn(move || {
+        let bound = resolve_wait_pending(&p_a, standin_a, None);
+        tx_a.send(bound).unwrap();
+    });
+    assert_eq!(
+        rx_a.recv_timeout(Duration::from_secs(5)).expect("case A waiter hung"),
+        standin_a
+    );
+    waiter_a.join().unwrap();
+    assert_eq!(build_a.blocked.load(Ordering::Acquire), 0);
+    assert_eq!(build_a.demand.lock().unwrap().waiters, 0);
+    assert!(!build_a.wanted.load(Ordering::Acquire));
+
+    // Case B: Paused preload re-scheduled by pinned waiter onto normal workers, worker starts
+    // running, last owner calls `released(standin)` while waiter is actively blocked -> worker
+    // finishes orphaned build, waiter wakes with stand-in, all demand counters balance to 0.
+    let standin_b = 0x7E57_A232usize;
+    let q_b = BuildQueue::new();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut fake = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let fake_raw = &mut fake as *mut RebuildFakePso as usize;
+    let build_b = Arc::new(Build::new_keyed_kind(
+        Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = go_rx.recv_timeout(Duration::from_secs(5));
+            fake_raw
+        }),
+        true,
+        None,
+        None,
+        PipelineKind::Graphics,
+    ));
+    let pending_b = Arc::new(Pending {
+        build: build_b.clone(),
+        driver: AtomicUsize::new(0),
+        compute: false,
+        key: 0x5EED_A232,
+        manifest_recipe: AtomicU64::new(0xBEEF_A232),
+        track_used: false,
+        used: Default::default(),
+        late: Default::default(),
+        spared: Default::default(),
+        on_use: Default::default(),
+    });
+    PENDING.insert(standin_b, pending_b.clone());
+    enqueue_on(&q_b, &build_b, Priority::Preload, true);
+    PRELOAD_WORKER.set(true);
+    assert!(q_b.try_run_one(), "case B preload must pause");
+    PRELOAD_WORKER.set(false);
+    assert!(build_b.paused_preload.load(Ordering::Acquire));
+
+    let (tx_b, rx_b) = mpsc::channel();
+    let p_b = pending_b.clone();
+    let waiter_b = std::thread::spawn(move || {
+        let bound = resolve_wait_pending(&p_b, standin_b, None);
+        tx_b.send(bound).unwrap();
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).expect("paused preload did not resume for waiter");
+    assert_eq!(released(standin_b), 0, "last owner release while worker running must mark orphan");
+    assert!(build_b.orphan.load(Ordering::Acquire));
+    let _ = go_tx.send(());
+    assert_eq!(
+        rx_b.recv_timeout(Duration::from_secs(5)).expect("case B waiter hung after orphan release"),
+        standin_b,
+        "orphaned build must return stand-in and release built native pipeline"
+    );
+    waiter_b.join().unwrap();
+    assert_eq!(fake.refs.load(Ordering::Acquire), 0, "orphaned build must release native pipeline");
+    assert_eq!(build_b.blocked.load(Ordering::Acquire), 0);
+    assert_eq!(build_b.demand.lock().unwrap().waiters, 0);
+    assert!(!build_b.wanted.load(Ordering::Acquire));
+}
+
+#[test]
+fn slow_wait_telemetry_joins_key_recipe_and_aggregates_per_generation() {
+    let mut tracker = SlowWaitTracker::default();
+    let sub_threshold = SlowWaitSample {
+        wait_id: 1,
+        kind: "graphics",
+        cause: "cold",
+        stage: "queued",
+        generation: 0,
+        outcome: "built",
+        record: 0,
+        key: 0xABCD_0001,
+        recipe: 0x1234_5678_9ABC_DEF0,
+        phase: CompilePhase::Gameplay,
+        at_submit: false,
+        waited_ms: SLOW_WAIT_LOG_MS - 1,
+    };
+    assert!(tracker.record(sub_threshold).is_none());
+
+    let cold_sample = SlowWaitSample { waited_ms: 250, ..sub_threshold };
+    let b1 = tracker.record(cold_sample).expect("cold >= 100 ms recorded");
+    assert_eq!(b1, SlowWaitBucket { count: 1, total_ms: 250, max_ms: 250 });
+
+    let line = format_slow_wait_line(&cold_sample, b1);
+    assert!(line.contains("wait_id=1 cause=cold stage=queued gen=0 outcome=built"), "{line}");
+    assert!(line.contains("record=0000000000000000 key=00000000abcd0001 recipe=123456789abcdef0"), "{line}");
+
+    // Same key/recipe restored in generation 1 is tracked independently from generation 0 cold build.
+    let restore_sample = SlowWaitSample {
+        wait_id: 2,
+        cause: "restoration",
+        stage: "running",
+        generation: 1,
+        outcome: "restored",
+        waited_ms: 1400,
+        ..cold_sample
+    };
+    let b2 = tracker.record(restore_sample).expect("restoration gen 1 recorded");
+    assert_eq!(b2, SlowWaitBucket { count: 1, total_ms: 1400, max_ms: 1400 });
+    let b3 = tracker
+        .record(SlowWaitSample { wait_id: 3, waited_ms: 300, ..restore_sample })
+        .expect("repeat wait on same gen aggregated");
+    assert_eq!(b3, SlowWaitBucket { count: 2, total_ms: 1700, max_ms: 1400 });
+
+    let summary_line = format_slow_wait_summary_line(&tracker.summary);
+    assert_eq!(
+        summary_line,
+        "D3D12.X: slow pipeline waits (>=100 ms): total=3 (1950 ms, max=1400 ms) [cold=1(250 ms) restoration=2(1700 ms) backlog=0(0 ms) paused_preload=0(0 ms)]"
+    );
+
+    // Pre-sleep cause/stage snapshots reflect paused_preload vs cold vs driver accurately.
+    let b = Arc::new(Build::new_keyed_kind(Box::new(|| 0), false, None, None, PipelineKind::Graphics));
+    let p = Pending {
+        build: b.clone(),
+        driver: AtomicUsize::new(0),
+        compute: false,
+        key: 0xABCD_0002,
+        manifest_recipe: AtomicU64::new(0x1111_2222),
+        track_used: false,
+        used: Default::default(),
+        late: Default::default(),
+        spared: Default::default(),
+        on_use: Default::default(),
+    };
+    assert_eq!(snapshot_wait_cause(&p), "cold");
+    assert_eq!(snapshot_worker_stage(&b), "unsent");
+    b.paused_preload.store(true, Ordering::Release);
+    assert_eq!(snapshot_wait_cause(&p), "paused_preload");
+    assert_eq!(snapshot_worker_stage(&b), "paused_preload");
+    b.paused_preload.store(false, Ordering::Release);
+    b.in_driver.store(1, Ordering::Release);
+    assert_eq!(snapshot_worker_stage(&b), "driver");
 }

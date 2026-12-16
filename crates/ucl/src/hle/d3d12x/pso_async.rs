@@ -7,11 +7,10 @@
 //! of earlier runs in their order (`used::rank`), every other one at the lowest priority
 //! (`Backlog`). A draw or dispatch with a pipeline still being built waits for it
 //! (`resolve_wait`) where it is used, a `Dispatch` at its submit (`waits_for`,
-//! `need_by_submit`): a dispatch until it is built (a skipped one corrupts what it computes)
-//! unless `UCL_CS_PSO_WAIT_MS` limits that, a draw only while its thread has waited less than
-//! `UCL_GFX_PSO_WAIT_MS` in the last second when that is set (`gfx_wait_left`) – then it and
-//! the later draws of that pipeline draw nothing until it is built. An ExecuteIndirect whose
-//! pipeline is still being built after that is skipped.
+//! `need_by_submit`): both compute dispatches and graphics draws wait until built by default
+//! (skipping either leaves out persistent work or geometry) unless `UCL_CS_PSO_WAIT_MS` or
+//! `UCL_GFX_PSO_WAIT_MS` explicitly limits that (`gfx_wait_left`) – then late draws draw nothing
+//! until built. An ExecuteIndirect whose pipeline is still being built after that is skipped.
 //! `UCL_ASYNC_PSO=0` builds every pipeline in the call, as before.
 
 use std::collections::{HashMap, HashSet};
@@ -230,6 +229,14 @@ impl Drop for Build {
 
 mod eviction_queue;
 use eviction_queue::*;
+
+struct WantGuard<'a>(&'a Build);
+
+impl Drop for WantGuard<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
 
 /// Who waits for the pipeline, and the lower-priority workers currently building it.
 #[derive(Default)]
@@ -847,7 +854,8 @@ impl Build {
 
     /// One of the title's threads waits for it from now on: the worker building it goes on, at a
     /// normal priority, and before that it goes ahead of the builds nobody stands still for. A
-    /// wait that ends before the build does leaves with `leave`.
+    /// wait that ends leaves with `leave` (prefer [`Self::want_guard`] so demand counters balance
+    /// across completion, failure, timeout, orphan, and unwind).
     fn want(self: &Arc<Self>) {
         self.add_waiter(&mut self.demand.lock().unwrap());
         // (before the promotions: `schedule`, `queue_helper` and `leave` look at it under the locks
@@ -857,6 +865,13 @@ impl Build {
         for helper in self.helpers.lock().unwrap().iter() {
             let _ = helper.promote(Priority::Blocking);
         }
+    }
+
+    /// RAII wrapper around [`Self::want`] / [`Self::leave`] so `blocked`, `demand.waiters`, and
+    /// `wanted` always balance when a wait ends.
+    fn want_guard(self: &Arc<Self>) -> WantGuard<'_> {
+        self.want();
+        WantGuard(self)
     }
 
     /// What a new waiter starts besides its count (not under the `demand` lock: `promote` takes
@@ -1519,6 +1534,10 @@ impl Recipe {
             rebuild: Mutex::new(RebuildState::default()),
             rebuild_done: Condvar::new(),
         }))
+    }
+
+    fn resident_generation(&self) -> u64 {
+        self.0.resident_generation.load(Ordering::Acquire)
     }
 
     fn run(&self) -> usize {

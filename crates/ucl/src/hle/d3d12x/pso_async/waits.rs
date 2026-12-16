@@ -170,10 +170,17 @@ pub(super) fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<
     let mut wait = Wait::new(p);
     // Mark it wanted before an unsent build is queued: the worker and its DXC/driver
     // admission see demand from their first instruction. An already queued build is
-    // promoted by `want`.
-    p.build.want();
+    // promoted by `want`. `want_guard` balances `blocked`/`waiters`/`wanted` on exit.
+    let want = p.build.want_guard();
     schedule(&p.build, Priority::Blocking, false, None);
-    wait.until_done(None);
+    let built = wait.until_done(None);
+    wait.set_outcome(if built && p.build.real.load(Ordering::Acquire) != 0 {
+        "built"
+    } else {
+        "failed"
+    });
+    drop(want);
+    drop(wait);
     built_or(p, pso)
 }
 
@@ -185,16 +192,60 @@ fn built_or(p: &Pending, pso: usize) -> usize {
     }
 }
 
+/// Snapshot wait cause lock-free / `try_lock`-only before `want()` / `schedule()` mutates state.
+pub(super) fn snapshot_wait_cause(p: &Pending) -> &'static str {
+    if p.build.eviction.try_lock().ok().is_some_and(|g| g.is_some()) {
+        "restoration"
+    } else if p.build.paused_preload.load(Ordering::Acquire) {
+        "paused_preload"
+    } else if p.spared.load(Ordering::Acquire) || p.build.spared.load(Ordering::Acquire) {
+        "backlog_spared"
+    } else if p.build.sent.load(Ordering::Acquire)
+        && p.build.queued.try_lock().ok().is_some_and(|g| g.is_none())
+        && p.build.job.try_lock().ok().is_some_and(|g| g.is_some())
+    {
+        "backlog"
+    } else {
+        "cold"
+    }
+}
+
+/// Snapshot worker stage lock-free / `try_lock`-only before sleeping.
+pub(super) fn snapshot_worker_stage(build: &Build) -> &'static str {
+    if build.completed.load(Ordering::Acquire) {
+        "done"
+    } else if build.is_in_driver() {
+        "driver"
+    } else if build.job.try_lock().ok().is_some_and(|g| g.is_none()) {
+        "translate_or_gate"
+    } else if build.paused_preload.load(Ordering::Acquire) {
+        "paused_preload"
+    } else if !build.sent.load(Ordering::Acquire) {
+        "unsent"
+    } else if build.queued.try_lock().ok().is_some_and(|g| g.is_some()) {
+        "queued"
+    } else {
+        "backlog"
+    }
+}
+
 /// A wait of one of the title's threads for a pipeline still being built: the title is held
-/// (`title_held`), the time is counted (`api_cost::Call::PipelineWait`, the pipeline line), and
-/// the first wait for a pipeline that passes 1 s is logged with the thread and the pipeline's
-/// kind – a draw or dispatch of the title stands still meanwhile.
+/// (`title_held`), the time is counted (`api_cost::Call::PipelineWait`, the pipeline line),
+/// the first wait for a pipeline that passes 1 s is logged with the thread, cause, stage, key,
+/// and recipe – and every completed wait >= 100 ms is separately aggregated per generation so
+/// `Build.warned` never suppresses repeat waits across generations.
 pub(super) struct Wait<'a> {
     p: &'a Pending,
     start: std::time::Instant,
     active_id: u64,
     at_submit: bool,
     start_phase: CompilePhase,
+    cause: &'static str,
+    stage: &'static str,
+    generation: u64,
+    key: u64,
+    recipe: u64,
+    outcome: &'static str,
     /// this wait logged that it passed 1 s
     logged: bool,
     _held: Held,
@@ -212,16 +263,27 @@ impl<'a> Wait<'a> {
         if at_submit {
             SUBMITS_HELD.fetch_add(1, Ordering::AcqRel);
         }
+        let generation = p.build.recipe.as_ref().map_or(0, Recipe::resident_generation);
         Wait {
             p,
             start,
             active_id,
             at_submit,
             start_phase: current_compile_phase(),
+            cause: snapshot_wait_cause(p),
+            stage: snapshot_worker_stage(&p.build),
+            generation,
+            key: p.key,
+            recipe: p.manifest_recipe.load(Ordering::Acquire),
+            outcome: "ended",
             logged: false,
             _held: Held::new(),
             _cost: crate::hle::api_cost::time(crate::hle::api_cost::Call::PipelineWait),
         }
+    }
+
+    fn set_outcome(&mut self, outcome: &'static str) {
+        self.outcome = outcome;
     }
 
     fn kind(&self) -> &'static str {
@@ -237,10 +299,20 @@ impl<'a> Wait<'a> {
             if waited >= LONG_WAIT && !build.warned.swap(true, Ordering::Relaxed) {
                 self.logged = true;
                 crate::xlog_warn!(
-                    "D3D12.X: thread {} has waited {} ms for a {} pipeline still being built (its draw or dispatch stands still) record={:016x} phase={} at_submit={} budget_ms={:?}",
+                    "D3D12.X: thread {} has waited {} ms for a {} pipeline still being built (its draw or dispatch stands still) wait_id={} cause={} stage={} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={} budget_ms={:?}",
                     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
                     waited.as_millis(),
-                    self.kind(), build.record, self.start_phase.as_str(), self.at_submit, budget.map(|b| b.as_millis())
+                    self.kind(),
+                    self.active_id,
+                    self.cause,
+                    self.stage,
+                    self.generation,
+                    build.record,
+                    self.key,
+                    self.recipe,
+                    self.start_phase.as_str(),
+                    self.at_submit,
+                    budget.map(|b| b.as_millis())
                 );
             }
             let mut step = budget.map(|b| b.saturating_sub(waited));
@@ -268,6 +340,7 @@ impl Drop for Wait<'_> {
     fn drop(&mut self) {
         let waited = self.start.elapsed();
         let waited_us = waited.as_micros().min(u64::MAX as u128) as u64;
+        let waited_ms = waited_us / 1000;
         end_active_wait(self.active_id, waited_us);
         if self.at_submit {
             SUBMITS_HELD.fetch_sub(1, Ordering::AcqRel);
@@ -276,11 +349,36 @@ impl Drop for Wait<'_> {
         }
         if self.logged || (waited >= LONG_WAIT && !self.p.build.warned.swap(true, Ordering::Relaxed)) {
             crate::xlog_warn!(
-                "D3D12.X: thread {} waited {} ms for a {} pipeline being built record={:016x} phase={} at_submit={}",
+                "D3D12.X: thread {} waited {} ms for a {} pipeline being built wait_id={} cause={} stage={} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={}",
                 unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
                 waited.as_millis(),
-                self.kind(), self.p.build.record, self.start_phase.as_str(), self.at_submit
+                self.kind(),
+                self.active_id,
+                self.cause,
+                self.stage,
+                self.generation,
+                self.p.build.record,
+                self.key,
+                self.recipe,
+                self.start_phase.as_str(),
+                self.at_submit
             );
+        }
+        if waited_ms >= SLOW_WAIT_LOG_MS {
+            record_completed_slow_wait(SlowWaitSample {
+                wait_id: self.active_id,
+                kind: self.kind(),
+                cause: self.cause,
+                stage: self.stage,
+                generation: self.generation,
+                outcome: self.outcome,
+                record: self.p.build.record,
+                key: self.key,
+                recipe: self.recipe,
+                phase: self.start_phase,
+                at_submit: self.at_submit,
+                waited_ms,
+            });
         }
     }
 }
@@ -299,34 +397,45 @@ pub(in crate::hle::d3d12x) fn waits_bounded() -> bool {
     wait_budget().is_some()
 }
 
-/// Default per-second thread wait budget for unbuilt graphics pipelines during `Gameplay` (16 ms)
-/// so cold graphics compiles never stall frame submission for seconds while still allowing fast
-/// blob loads to land synchronously. During `Idle` and `BulkCompile`, the default waits normally
-/// (`None`) so once-only loading/LUT/atlas/UI draws are never permanently skipped.
+/// Per-second thread wait budget for unbuilt graphics pipelines when explicitly opted into
+/// phase-aware mode (`UCL_GFX_PSO_WAIT_MS=phase` or `auto`): 16 ms in `Gameplay`, unbounded in
+/// `Idle` and `BulkCompile`. By default (`UCL_GFX_PSO_WAIT_MS` unset), graphics pipelines wait
+/// until built so required scene/decal/cutscene draws are never silently replaced by stand-ins.
 pub(super) const DEFAULT_GFX_WAIT_MS: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GfxWaitSetting {
-    /// Unset / empty / invalid: apply `DEFAULT_GFX_WAIT_MS` (16 ms/s) only in `Gameplay`, and
-    /// wait normally (`None`) during `Idle` and `BulkCompile`.
+    /// Explicit `"phase"` / `"auto"`: apply `DEFAULT_GFX_WAIT_MS` / `DEFAULT_CS_WAIT_MS` (16 ms)
+    /// only in `Gameplay`, and wait normally (`None`) during `Idle` and `BulkCompile`.
     DefaultPhaseAware,
-    /// Explicit `UCL_GFX_PSO_WAIT_MS=0`, `unbounded`, or `off`: unbounded wait in all phases.
+    /// Default (unset / empty / invalid) or explicit `0`, `unbounded`, `off`, `false`: unbounded
+    /// wait in all phases (falling back to `UCL_PSO_WAIT_MS` if explicitly set).
     Unbounded,
-    /// Explicit `UCL_GFX_PSO_WAIT_MS=<N>` (`N > 0`): honor `N ms/s` in all phases.
+    /// Explicit `<N>` (`N > 0`): honor `N ms` in all phases.
     Fixed(std::time::Duration),
 }
 
+/// Parse `UCL_GFX_PSO_WAIT_MS`: unset / empty / invalid / `"0"` / `"unbounded"` / `"off"` /
+/// `"false"` -> `Unbounded` (`None` in all phases so draws wait until built rather than skipping);
+/// explicit `"phase"` / `"auto"` -> `DefaultPhaseAware` (`DEFAULT_GFX_WAIT_MS` in `Gameplay`,
+/// unbounded in `Idle`/`BulkCompile`); explicit `<N>` (`N > 0`) -> `Fixed(N ms)` across all phases.
 pub(super) fn parse_gfx_wait_setting(raw: Option<&str>) -> GfxWaitSetting {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return GfxWaitSetting::DefaultPhaseAware;
-    };
-    if v.eq_ignore_ascii_case("unbounded") || v.eq_ignore_ascii_case("off") {
         return GfxWaitSetting::Unbounded;
+    };
+    if v.eq_ignore_ascii_case("unbounded")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+    {
+        return GfxWaitSetting::Unbounded;
+    }
+    if v.eq_ignore_ascii_case("phase") || v.eq_ignore_ascii_case("auto") {
+        return GfxWaitSetting::DefaultPhaseAware;
     }
     match v.parse::<u64>() {
         Ok(0) => GfxWaitSetting::Unbounded,
         Ok(ms) => GfxWaitSetting::Fixed(std::time::Duration::from_millis(ms)),
-        Err(_) => GfxWaitSetting::DefaultPhaseAware,
+        Err(_) => GfxWaitSetting::Unbounded,
     }
 }
 
@@ -344,14 +453,42 @@ pub(super) fn effective_gfx_wait_budget(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_GFX_WAIT_OVERRIDE: std::cell::Cell<Option<GfxWaitSetting>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestGfxWaitGuard(Option<GfxWaitSetting>);
+
+#[cfg(test)]
+impl TestGfxWaitGuard {
+    pub(super) fn set(setting: GfxWaitSetting) -> Self {
+        Self(TEST_GFX_WAIT_OVERRIDE.with(|c| c.replace(Some(setting))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestGfxWaitGuard {
+    fn drop(&mut self) {
+        TEST_GFX_WAIT_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
 fn gfx_wait_setting() -> GfxWaitSetting {
+    #[cfg(test)]
+    if let Some(setting) = TEST_GFX_WAIT_OVERRIDE.with(std::cell::Cell::get) {
+        return setting;
+    }
     static S: OnceLock<GfxWaitSetting> = OnceLock::new();
     *S.get_or_init(|| parse_gfx_wait_setting(std::env::var("UCL_GFX_PSO_WAIT_MS").ok().as_deref()))
 }
 
 /// How long a thread's draws wait in a second for graphics pipelines still being built
-/// (`UCL_GFX_PSO_WAIT_MS`, default 16 ms in `Gameplay` and unbounded in `Idle`/`BulkCompile`;
-/// explicit `N > 0` applies in all phases; `0`/`unbounded`/`off` disables the bound in all phases).
+/// (`UCL_GFX_PSO_WAIT_MS`, default unbounded / `None` in all phases so required draws are never
+/// silently dropped; explicit `phase`/`auto` opts into 16 ms/s in `Gameplay`; explicit `N > 0`
+/// applies `N ms/s` in all phases; explicit `UCL_PSO_WAIT_MS=<ms>` still applies as fallback).
 pub(super) fn gfx_wait_budget() -> Option<std::time::Duration> {
     effective_gfx_wait_budget(gfx_wait_setting(), current_compile_phase())
 }
@@ -462,17 +599,25 @@ pub(super) fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Du
     // (the title's thread is held from here until the pipeline is built or the budget is over)
     let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
     let mut wait = Wait::new(p);
-    p.build.want();
+    let want = p.build.want_guard();
     // Like the unlimited path, publish demand before the worker can reach
     // driver admission. A bounded bind already has a title thread waiting.
     schedule(&p.build, priority, false, None);
     if wait.until_done(Some(budget)) {
+        wait.set_outcome(if p.build.real.load(Ordering::Acquire) != 0 {
+            "built"
+        } else {
+            "failed"
+        });
+        drop(want);
+        drop(wait);
         return built_or(p, pso);
     }
+    wait.set_outcome("timeout");
     drop(wait);
     p.late.store(true, Ordering::Release);
     p.build.late.store(true, Ordering::Release);
-    p.build.leave();
+    drop(want);
     p.build.unwant_ahead();
     finish_late_standin(p, pso, budget)
 }
@@ -537,7 +682,7 @@ pub(super) fn rescue_wait_once(p: &Arc<Pending>, budget: std::time::Duration) ->
     let started = std::time::Instant::now();
     let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
     let mut wait = Wait::new(p);
-    p.build.want();
+    let want = p.build.want_guard();
     schedule(&p.build, Priority::Blocking, false, None);
     let needs_enqueue = p.build.queued.lock().unwrap().is_none()
         && p.build.job.try_lock().is_ok_and(|g| g.is_some());
@@ -546,10 +691,17 @@ pub(super) fn rescue_wait_once(p: &Arc<Pending>, budget: std::time::Duration) ->
         p.build.promote(Priority::Blocking);
     }
     let built = wait.until_done(Some(budget));
+    wait.set_outcome(if built {
+        if p.build.real.load(Ordering::Acquire) != 0 {
+            "built"
+        } else {
+            "failed"
+        }
+    } else {
+        "timeout"
+    });
     drop(wait);
-    if !built {
-        p.build.leave();
-    }
+    drop(want);
     crate::xlog_info!(
         "D3D12.X: compute PSO {:016x} skipped across {} gameplay frames — one-time rescue wait {} ms (built={built})",
         gfx_standin_hash(p),

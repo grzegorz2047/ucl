@@ -737,9 +737,77 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
 impl<const R: usize> RestorationTicket<R> {
     pub(super) fn token(&self) -> &RehydrateAttemptToken { &self.attempt.token }
 
+    #[cfg(test)]
+    pub(super) fn waiter_count(&self) -> usize { self.attempt.waiters.load(Ordering::Acquire) }
+
     /// Waits only on this queue job, with no Build, recipe, ledger, list, or coordinator lock.
     pub(super) fn wait_and_take_pin(&self) -> Result<NativeGeneration, RehydrateCompletion> {
+        self.wait_and_take_pin_for(None)
+    }
+
+    /// Like [`Self::wait_and_take_pin`], enriching slow-wait (>= 100 ms) and long-wait (>= 1 s)
+    /// diagnostics with `Pending.key` and `Pending.manifest_recipe` when available.
+    pub(super) fn wait_and_take_pin_for(
+        &self,
+        pending: Option<&Pending>,
+    ) -> Result<NativeGeneration, RehydrateCompletion> {
         let waiting = self.attempt.outcome.lock().unwrap().is_none();
+        let start = std::time::Instant::now();
+        let start_phase = current_compile_phase();
+        let at_submit = is_at_submit();
+        let stage = if !waiting {
+            "done"
+        } else {
+            match self
+                .attempt
+                .job
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(JobHandle::try_status))
+            {
+                Some(JobStatus::Queued) => "queued",
+                Some(JobStatus::Running) => "running",
+                Some(JobStatus::Complete) => "completing",
+                Some(JobStatus::Cancelled) => "cancelled",
+                Some(JobStatus::Panicked) => "panicked",
+                None => "submitting",
+            }
+        };
+        let (kind, record, key, recipe) = match pending {
+            Some(p) => (
+                if p.compute { "compute" } else { "graphics" },
+                p.build.record,
+                p.key,
+                p.manifest_recipe.load(Ordering::Acquire),
+            ),
+            None => {
+                let build = self.attempt.token.evicted.build.upgrade();
+                (
+                    build.as_ref().map_or("graphics", |b| {
+                        if b.is_compute() { "compute" } else { "graphics" }
+                    }),
+                    build.as_ref().map_or(0, |b| b.record),
+                    0,
+                    0,
+                )
+            }
+        };
+        let evicted_generation = self.attempt.token.evicted.native.id;
+        struct ActiveRestoreWaitGuard {
+            id: u64,
+            start: std::time::Instant,
+        }
+        impl Drop for ActiveRestoreWaitGuard {
+            fn drop(&mut self) {
+                let waited_us = self.start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                end_active_wait(self.id, waited_us);
+            }
+        }
+        let active_guard = waiting.then(|| ActiveRestoreWaitGuard {
+            id: begin_active_wait(start),
+            start,
+        });
+        let wait_id = active_guard.as_ref().map_or(0, |g| g.id);
         let _waiter = waiting.then(|| {
             self.attempt.foreground.store(true, Ordering::Release);
             let guard = self.attempt.enter_waiter();
@@ -760,7 +828,7 @@ impl<const R: usize> RestorationTicket<R> {
             job.wait()
         });
         let outcome = self.attempt.outcome.lock().unwrap();
-        match outcome.as_ref() {
+        let result = match outcome.as_ref() {
             Some(RestorationOutcome::Succeeded(pin)) => Ok(pin.clone()),
             Some(RestorationOutcome::Failed(completion)) => Err(*completion),
             None => {
@@ -775,7 +843,49 @@ impl<const R: usize> RestorationTicket<R> {
                 }
                 Err(completion)
             }
+        };
+        drop(active_guard);
+        if waiting {
+            let waited = start.elapsed();
+            let waited_ms = waited.as_millis().min(u64::MAX as u128) as u64;
+            let report_gen = match &result {
+                Ok(pin) => pin.id(),
+                Err(_) => evicted_generation,
+            };
+            if waited >= std::time::Duration::from_secs(1) {
+                crate::xlog_warn!(
+                    "D3D12.X: thread {} waited {} ms for a {} pipeline restoration wait_id={} cause=restoration stage={} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={}",
+                    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+                    waited_ms,
+                    kind,
+                    wait_id,
+                    stage,
+                    report_gen,
+                    record,
+                    key,
+                    recipe,
+                    start_phase.as_str(),
+                    at_submit,
+                );
+            }
+            if waited_ms >= SLOW_WAIT_LOG_MS {
+                record_completed_slow_wait(SlowWaitSample {
+                    wait_id,
+                    kind,
+                    cause: "restoration",
+                    stage,
+                    generation: report_gen,
+                    outcome: if result.is_ok() { "restored" } else { "restore_failed" },
+                    record,
+                    key,
+                    recipe,
+                    phase: start_phase,
+                    at_submit,
+                    waited_ms,
+                });
+            }
         }
+        result
     }
 }
 

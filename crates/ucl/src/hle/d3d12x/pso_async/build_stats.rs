@@ -466,6 +466,150 @@ pub(super) fn note_image_skip() -> u64 {
     total
 }
 
+/// Completed pipeline waits at or above this threshold (ms) are aggregated per `(key/recipe,
+/// generation, cause)` and logged independently of `Build.warned` so repeated waits across
+/// generations (e.g. cold build vs eviction restoration) are never suppressed.
+pub(super) const SLOW_WAIT_LOG_MS: u64 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SlowWaitSample {
+    pub(super) wait_id: u64,
+    pub(super) kind: &'static str,
+    pub(super) cause: &'static str,
+    pub(super) stage: &'static str,
+    pub(super) generation: u64,
+    pub(super) outcome: &'static str,
+    pub(super) record: u64,
+    pub(super) key: u64,
+    pub(super) recipe: u64,
+    pub(super) phase: CompilePhase,
+    pub(super) at_submit: bool,
+    pub(super) waited_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SlowWaitBucket {
+    pub(super) count: u64,
+    pub(super) total_ms: u64,
+    pub(super) max_ms: u64,
+}
+
+impl SlowWaitBucket {
+    fn add(&mut self, ms: u64) {
+        self.count = self.count.saturating_add(1);
+        self.total_ms = self.total_ms.saturating_add(ms);
+        self.max_ms = self.max_ms.max(ms);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SlowWaitSummary {
+    pub(super) total: SlowWaitBucket,
+    pub(super) cold: SlowWaitBucket,
+    pub(super) restoration: SlowWaitBucket,
+    pub(super) backlog: SlowWaitBucket,
+    pub(super) paused_preload: SlowWaitBucket,
+}
+
+#[derive(Default)]
+pub(super) struct SlowWaitTracker {
+    pub(super) summary: SlowWaitSummary,
+    per_gen: HashMap<(u64, u64, &'static str), SlowWaitBucket>,
+}
+
+impl SlowWaitTracker {
+    pub(super) fn record(&mut self, sample: SlowWaitSample) -> Option<SlowWaitBucket> {
+        if sample.waited_ms < SLOW_WAIT_LOG_MS {
+            return None;
+        }
+        self.summary.total.add(sample.waited_ms);
+        match sample.cause {
+            "restoration" => self.summary.restoration.add(sample.waited_ms),
+            "backlog" | "backlog_spared" => self.summary.backlog.add(sample.waited_ms),
+            "paused_preload" => self.summary.paused_preload.add(sample.waited_ms),
+            _ => self.summary.cold.add(sample.waited_ms),
+        }
+        let identity = if sample.key != 0 {
+            sample.key
+        } else if sample.recipe != 0 {
+            sample.recipe
+        } else {
+            sample.record
+        };
+        let key = (identity, sample.generation, sample.cause);
+        if self.per_gen.len() < 512 || self.per_gen.contains_key(&key) {
+            let bucket = self.per_gen.entry(key).or_default();
+            bucket.add(sample.waited_ms);
+            Some(*bucket)
+        } else {
+            let mut single = SlowWaitBucket::default();
+            single.add(sample.waited_ms);
+            Some(single)
+        }
+    }
+}
+
+static SLOW_WAITS: Mutex<Option<SlowWaitTracker>> = Mutex::new(None);
+
+pub(super) fn format_slow_wait_line(sample: &SlowWaitSample, bucket: SlowWaitBucket) -> String {
+    format!(
+        "D3D12.X: slow pipeline wait {} ms (count={} total={} ms max={} ms) kind={} wait_id={} cause={} stage={} gen={} outcome={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={}",
+        sample.waited_ms,
+        bucket.count,
+        bucket.total_ms,
+        bucket.max_ms,
+        sample.kind,
+        sample.wait_id,
+        sample.cause,
+        sample.stage,
+        sample.generation,
+        sample.outcome,
+        sample.record,
+        sample.key,
+        sample.recipe,
+        sample.phase.as_str(),
+        sample.at_submit,
+    )
+}
+
+pub(super) fn format_slow_wait_summary_line(s: &SlowWaitSummary) -> String {
+    format!(
+        "D3D12.X: slow pipeline waits (>={} ms): total={} ({} ms, max={} ms) [cold={}({} ms) restoration={}({} ms) backlog={}({} ms) paused_preload={}({} ms)]",
+        SLOW_WAIT_LOG_MS,
+        s.total.count,
+        s.total.total_ms,
+        s.total.max_ms,
+        s.cold.count,
+        s.cold.total_ms,
+        s.restoration.count,
+        s.restoration.total_ms,
+        s.backlog.count,
+        s.backlog.total_ms,
+        s.paused_preload.count,
+        s.paused_preload.total_ms,
+    )
+}
+
+pub(super) fn record_completed_slow_wait(sample: SlowWaitSample) {
+    if sample.waited_ms < SLOW_WAIT_LOG_MS {
+        return;
+    }
+    let bucket = {
+        let mut g = SLOW_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(SlowWaitTracker::default).record(sample)
+    };
+    if let Some(bucket) = bucket {
+        if bucket.count == 1 || bucket.count.is_power_of_two() {
+            crate::xlog_info!("{}", format_slow_wait_line(&sample, bucket));
+        }
+    }
+}
+
+pub(super) fn slow_wait_summary_snapshot() -> SlowWaitSummary {
+    let g = SLOW_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().map_or_else(SlowWaitSummary::default, |t| t.summary)
+}
+
 /// Strict leaf table of active bind waits `(id, started_at)` so 2 s telemetry and watchdog dumps
 /// observe the age of an in-flight wait before it returns.
 static ACTIVE_WAITS: Mutex<Vec<(u64, std::time::Instant)>> = Mutex::new(Vec::new());
@@ -804,6 +948,7 @@ pub(super) fn start_stats() {
             let mut last_standin_draws = STANDIN_DRAWS.load(Ordering::Relaxed);
             let mut last_image_skips = IMAGE_SKIPS.load(Ordering::Relaxed);
             let mut last_cs_skips = CS_UNBUILT_SKIPS.load(Ordering::Relaxed);
+            let mut last_slow_wait_count = slow_wait_summary_snapshot().total.count;
             let mut last_blob_total = 0u64;
             let mut last_blob_outcome_total = 0u64;
             let mut blob_ticks = 0u64;
@@ -940,6 +1085,11 @@ pub(super) fn start_stats() {
                         }
                     };
                     crate::xlog_info!("{line}");
+                }
+                let slow_waits = slow_wait_summary_snapshot();
+                if slow_waits.total.count > last_slow_wait_count {
+                    crate::xlog_info!("{}", format_slow_wait_summary_line(&slow_waits));
+                    last_slow_wait_count = slow_waits.total.count;
                 }
                 blob_ticks += 1;
                 if blob_ticks % 5 == 0 {

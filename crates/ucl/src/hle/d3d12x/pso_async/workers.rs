@@ -1386,7 +1386,7 @@ pub(in crate::hle::d3d12x) fn build_pieces(jobs: Vec<Job>, largest: usize) -> Ve
 /// Unlike `build_pieces`, the caller never drains or executes the job itself.
 pub(in crate::hle::d3d12x) fn build_foreground(job: Job) -> usize {
     let build = Arc::new(Build::new(job, false));
-    build.want();
+    let _want = build.want_guard();
     schedule(&build, Priority::Blocking, false, None);
     let _held = Held::new();
     let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);

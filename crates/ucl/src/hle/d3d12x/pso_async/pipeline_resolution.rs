@@ -286,7 +286,7 @@ impl PipelineResolution {
             StructuredResolve::Deferred { pending, restoration, .. } => {
                 let generation = match restoration.request(pending) {
                     DeferredDemand::Ready(generation) => Some(generation),
-                    DeferredDemand::Restoring(ticket) => ticket.wait_and_take_pin().ok(),
+                    DeferredDemand::Restoring(ticket) => ticket.wait_and_take_pin_for(Some(pending)).ok(),
                     DeferredDemand::Failed(failure) => { let _terminal = failure; None }
                 }.or_else(|| RestorationDemand::resident(pending));
                 // Clone/take the exact success pin above before terminal reconciliation can drop
