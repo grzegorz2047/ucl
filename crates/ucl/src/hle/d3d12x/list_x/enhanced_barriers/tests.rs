@@ -3043,3 +3043,310 @@ fn enhanced_tp_buf_barrier_switch_and_global_subsumption_work() {
     assert!(!global_barrier_subsumes(&narrow, &wider));
     assert!(!global_barrier_subsumes(&wider, &full));
 }
+
+#[test]
+fn bug2a_rt_and_bvh_barriers_include_compute_shading_and_uav_srv() {
+    let build_as = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    let copy_as = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    let rt_sync = D3D12_BARRIER_SYNC_RAYTRACING.0 as u32;
+    let cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let ps = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+    let as_write = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+    let as_read = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+
+    for direct in [true, false] {
+        // BUILD_RT_AS -> COPY_RT_AS with AS_WRITE -> AS_READ must include COMPUTE_SHADING and
+        // UAV | SRV on both sides, with zero direct-only bits on COMPUTE lists.
+        let mut acc_bvh = GlobalBarrierAccum::new();
+        acc_bvh.push(build_as, copy_as, as_write, as_read, true);
+        let gb_bvh = acc_bvh.finish(direct).expect("bvh barrier");
+        assert_ne!(gb_bvh.SyncBefore.0 as u32 & build_as, 0);
+        assert_ne!(gb_bvh.SyncBefore.0 as u32 & cs, 0);
+        assert_ne!(gb_bvh.SyncAfter.0 as u32 & copy_as, 0);
+        assert_ne!(gb_bvh.SyncAfter.0 as u32 & cs, 0);
+        assert_eq!(gb_bvh.AccessBefore.0 as u32 & (uav | srv), uav | srv);
+        assert_eq!(gb_bvh.AccessAfter.0 as u32 & (uav | srv), uav | srv);
+        if !direct {
+            assert_eq!(gb_bvh.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
+            assert_eq!(gb_bvh.SyncAfter.0 as u32 & SYNC_DIRECT_ONLY, 0);
+            assert_eq!(gb_bvh.AccessBefore.0 as u32 & ACCESS_DIRECT_ONLY, 0);
+            assert_eq!(gb_bvh.AccessAfter.0 as u32 & ACCESS_DIRECT_ONLY, 0);
+        }
+
+        // BUILD_RT_AS -> RAYTRACING (AS_WRITE -> AS_READ): RAYTRACING adds COMPUTE_SHADING
+        // (+ PIXEL_SHADING ONLY on DIRECT) and UAV | SRV.
+        let mut acc_rt = GlobalBarrierAccum::new();
+        acc_rt.push(build_as, rt_sync, as_write, as_read, false);
+        let gb_rt = acc_rt.finish(direct).expect("rt barrier");
+        assert_ne!(gb_rt.SyncBefore.0 as u32 & cs, 0);
+        assert_ne!(gb_rt.SyncAfter.0 as u32 & cs, 0);
+        assert_eq!(gb_rt.AccessBefore.0 as u32 & (uav | srv), uav | srv);
+        assert_eq!(gb_rt.AccessAfter.0 as u32 & (uav | srv), uav | srv);
+        if direct {
+            assert_ne!(gb_rt.SyncAfter.0 as u32 & ps, 0);
+        } else {
+            assert_eq!(gb_rt.SyncAfter.0 as u32 & ps, 0);
+            assert_eq!(gb_rt.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
+            assert_eq!(gb_rt.SyncAfter.0 as u32 & SYNC_DIRECT_ONLY, 0);
+            assert_eq!(gb_rt.AccessBefore.0 as u32 & ACCESS_DIRECT_ONLY, 0);
+            assert_eq!(gb_rt.AccessAfter.0 as u32 & ACCESS_DIRECT_ONLY, 0);
+        }
+
+        // RAYTRACING -> RAYTRACING with non-AS access (UAV -> SRV) also widens sync + UAV|SRV.
+        let mut acc_rt_uav = GlobalBarrierAccum::new();
+        acc_rt_uav.push(rt_sync, rt_sync, uav, srv, false);
+        let gb_rt_uav = acc_rt_uav.finish(direct).expect("rt uav barrier");
+        assert_ne!(gb_rt_uav.SyncBefore.0 as u32 & cs, 0);
+        assert_ne!(gb_rt_uav.SyncAfter.0 as u32 & cs, 0);
+        assert_eq!(gb_rt_uav.AccessBefore.0 as u32 & (uav | srv), uav | srv);
+        assert_eq!(gb_rt_uav.AccessAfter.0 as u32 & (uav | srv), uav | srv);
+        if direct {
+            assert_ne!(gb_rt_uav.SyncBefore.0 as u32 & ps, 0);
+            assert_ne!(gb_rt_uav.SyncAfter.0 as u32 & ps, 0);
+        } else {
+            assert_eq!(gb_rt_uav.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
+            assert_eq!(gb_rt_uav.SyncAfter.0 as u32 & SYNC_DIRECT_ONLY, 0);
+        }
+    }
+}
+
+#[test]
+fn bug2b_non_pixel_shading_widens_on_direct_and_does_not_subsume_compute_or_rt() {
+    let non_pixel = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+    let cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+
+    // On DIRECT lists, NON_PIXEL_SHADING widens with COMPUTE_SHADING (two-pass mesh Pass 1).
+    let mut acc = GlobalBarrierAccum::new();
+    acc.push(non_pixel, non_pixel, uav, srv, false);
+    let gb_dir = acc.finish(true).expect("direct non_pixel barrier");
+    assert_ne!(gb_dir.SyncBefore.0 as u32 & non_pixel, 0);
+    assert_ne!(gb_dir.SyncBefore.0 as u32 & cs, 0);
+    assert_ne!(gb_dir.SyncAfter.0 as u32 & non_pixel, 0);
+    assert_ne!(gb_dir.SyncAfter.0 as u32 & cs, 0);
+
+    // On COMPUTE lists, NON_PIXEL_SHADING is stripped and widened to COMPUTE_SHADING only.
+    let mut acc_comp = GlobalBarrierAccum::new();
+    acc_comp.push(non_pixel, non_pixel, uav, srv, false);
+    let gb_comp = acc_comp.finish(false).expect("compute non_pixel barrier");
+    assert_eq!(gb_comp.SyncBefore.0 as u32 & SYNC_DIRECT_ONLY, 0);
+    assert_eq!(gb_comp.SyncAfter.0 as u32 & SYNC_DIRECT_ONLY, 0);
+    assert_ne!(gb_comp.SyncBefore.0 as u32 & cs, 0);
+    assert_ne!(gb_comp.SyncAfter.0 as u32 & cs, 0);
+
+    // global_barrier_subsumes: NON_PIXEL_SHADING covers VERTEX_SHADING, but MUST NOT subsume
+    // COMPUTE_SHADING or RAYTRACING.
+    let prev_non_pixel = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        ),
+    };
+    let next_vs = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        ..prev_non_pixel
+    };
+    let next_cs = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        ..prev_non_pixel
+    };
+    let next_rt = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_RAYTRACING,
+        SyncAfter: D3D12_BARRIER_SYNC_RAYTRACING,
+        ..prev_non_pixel
+    };
+    assert!(global_barrier_subsumes(&prev_non_pixel, &next_vs));
+    assert!(
+        !global_barrier_subsumes(&prev_non_pixel, &next_cs),
+        "NON_PIXEL_SHADING must NOT subsume COMPUTE_SHADING"
+    );
+    assert!(
+        !global_barrier_subsumes(&prev_non_pixel, &next_rt),
+        "NON_PIXEL_SHADING must NOT subsume RAYTRACING"
+    );
+}
+
+#[test]
+fn bug2c_same_layout_rt_and_depth_write_slot146_emits_sync_under_full_mode() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[repr(C)]
+    struct FakeList {
+        vt: *const usize,
+        ty: D3D12_COMMAND_LIST_TYPE,
+        legacy_barriers: AtomicUsize,
+    }
+    unsafe extern "system" fn fake_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        (*(this as *const FakeList)).ty
+    }
+    unsafe extern "system" fn fake_resource_barrier(this: *mut c_void, n: u32, _: *const [u32; 8]) {
+        (*(this as *const FakeList)).legacy_barriers.fetch_add(n as usize, Ordering::Relaxed);
+    }
+    unsafe extern "system" fn get_rt_desc(
+        _: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        });
+        out
+    }
+    unsafe extern "system" fn get_ds_desc(
+        _: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(40), // D32_FLOAT
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        });
+        out
+    }
+
+    let mut orig_vt = [0usize; 64];
+    orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+    orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
+    let mut ext_vt = [0usize; 65];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt);
+
+    let mut list = FakeList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        legacy_barriers: AtomicUsize::new(0),
+    };
+    let list_ptr = (&mut list as *mut FakeList).cast::<c_void>();
+    unsafe { on_create(list_ptr, 0xA2C0, 0, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+
+    let mut rt_vt = Box::new([0usize; 16]);
+    rt_vt[10] = get_rt_desc as usize;
+    let rt_obj = Box::new(rt_vt.as_ptr());
+    let rt_raw = &*rt_obj as *const *const usize as usize;
+
+    let mut ds_vt = Box::new([0usize; 16]);
+    ds_vt[10] = get_ds_desc as usize;
+    let ds_obj = Box::new(ds_vt.as_ptr());
+    let ds_raw = &*ds_obj as *const *const usize as usize;
+
+    let recorded: Arc<Mutex<Vec<D3D12_GLOBAL_BARRIER>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_cb = recorded.clone();
+    let _spy = set_barrier_spy_for_test(move |_list, groups| {
+        let mut out = rec_cb.lock().unwrap();
+        for g in groups {
+            if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 0 {
+                out.push(unsafe { *g.Anonymous.pGlobalBarriers });
+            }
+        }
+        true
+    });
+
+    let _full = barrier_stats::set_scoped_barriers_mode_for_test(
+        barrier_stats::ScopedBarriersMode::Full,
+    );
+
+    let tb_rt = D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+        SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+        AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        pResource: ManuallyDrop::new(unsafe {
+            std::mem::transmute_copy::<usize, Option<ID3D12Resource>>(&rt_raw)
+        }),
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    };
+    let grp_rt = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_rt },
+    };
+
+    let tb_ds = D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+        SyncAfter: D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+        AccessBefore: D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+        AccessAfter: D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        pResource: ManuallyDrop::new(unsafe {
+            std::mem::transmute_copy::<usize, Option<ID3D12Resource>>(&ds_raw)
+        }),
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    };
+    let grp_ds = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_ds },
+    };
+
+    // ENH=1: RT->RT and DSW->DSW must emit full_global_barrier() even if only rt_ds_dirty is set
+    // (uma_uav_dirty cleared by an earlier UMA barrier), and must clear rt_ds_dirty afterward.
+    {
+        let _on = set_enhanced_barriers_for_test(Some(true));
+        crate::hle::d3d12x::bind::mark_rt_ds_dirty(list_ptr);
+        crate::hle::d3d12x::bind::clear_uma_uav_dirty(list_ptr);
+        unsafe { uav_barrier_x(list_ptr, 1, (&grp_rt as *const D3D12_BARRIER_GROUP).cast::<c_void>()) };
+        let ev_rt = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(ev_rt.len(), 1);
+        assert!(is_full_global_sync(&ev_rt[0]), "expected full_global_barrier for RT->RT, got {:?}", ev_rt[0]);
+        assert!(!crate::hle::d3d12x::bind::is_rt_ds_dirty(list_ptr));
+        assert!(flushes_uma_buffer_scopes(&ev_rt[0], true));
+        assert!(clears_rt_ds_dirty(&ev_rt[0], true));
+
+        crate::hle::d3d12x::bind::mark_rt_ds_dirty(list_ptr);
+        crate::hle::d3d12x::bind::clear_uma_uav_dirty(list_ptr);
+        unsafe { uav_barrier_x(list_ptr, 1, (&grp_ds as *const D3D12_BARRIER_GROUP).cast::<c_void>()) };
+        let ev_ds = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(ev_ds.len(), 1);
+        assert!(is_full_global_sync(&ev_ds[0]), "expected full_global_barrier for DSW->DSW, got {:?}", ev_ds[0]);
+        assert!(!crate::hle::d3d12x::bind::is_rt_ds_dirty(list_ptr));
+    }
+
+    // ENH=0: RT->RT and DSW->DSW must emit legacy UAV(NULL) rather than dropping silently.
+    {
+        let _off = set_enhanced_barriers_for_test(Some(false));
+        list.legacy_barriers.store(0, Ordering::Relaxed);
+        crate::hle::d3d12x::bind::mark_rt_ds_dirty(list_ptr);
+        unsafe { uav_barrier_x(list_ptr, 1, (&grp_rt as *const D3D12_BARRIER_GROUP).cast::<c_void>()) };
+        assert_eq!(list.legacy_barriers.load(Ordering::Relaxed), 1);
+
+        crate::hle::d3d12x::bind::mark_rt_ds_dirty(list_ptr);
+        unsafe { uav_barrier_x(list_ptr, 1, (&grp_ds as *const D3D12_BARRIER_GROUP).cast::<c_void>()) };
+        assert_eq!(list.legacy_barriers.load(Ordering::Relaxed), 2);
+    }
+
+    crate::hle::d3d12x::barrier_groups::forget(rt_raw);
+    crate::hle::d3d12x::barrier_groups::forget(ds_raw);
+    on_release(list_ptr as usize);
+    crate::hle::d3d12x::bind::forget(list_ptr);
+}

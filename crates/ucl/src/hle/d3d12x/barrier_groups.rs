@@ -78,6 +78,11 @@ fn layout_is_uav(layout: u32) -> bool {
 fn layout_is_common(layout: u32) -> bool {
     matches!(layout, 0 | 18 | 24 | 30)
 }
+
+#[inline]
+fn layout_is_rt_or_dsw(layout: u32) -> bool {
+    matches!(layout, 2 | 4)
+}
 /// D3D12_RESOURCE_STATE_*
 const RENDER_TARGET: u32 = 0x4;
 const UNORDERED_ACCESS: u32 = 0x8;
@@ -350,8 +355,29 @@ pub(super) type PlaneStates = [Option<u32>; 2];
 /// mips, slices and planes, even when the next barrier starts at UNDEFINED.
 type WithState<'a> = dyn FnMut(usize, bool, &mut dyn FnMut(&mut Tracked)) + 'a;
 
+// Only track the SRV bits emitted for this command-list type. Otherwise
+// Present or a later UNDEFINED transition inherits PS_SRV after a compute
+// barrier whose actual StateAfter was NON_PIXEL_SHADER_RESOURCE.
+fn pt40_layout(layout: u32, access: u32, depth: bool, compute: bool) -> Option<u32> {
+    let state = state_of(layout, access, depth)?;
+    Some(if compute { state & !0x80 } else { state })
+}
+
+#[test]
+fn pt40_compute_layout_matches_emitted_shader_bits() {
+    for layout in [1, 6, 25, 27, 31] {
+        let direct = state_of(layout, 0, false).unwrap();
+        assert_eq!(pt40_layout(layout, 0, false, true), legal(direct, 0, false));
+        assert_eq!(pt40_layout(layout, 0, false, false), Some(direct));
+    }
+    assert_eq!(pt40_layout(25, 0, false, true), Some(0x840));
+    assert_eq!(pt40_layout(27, 0, false, true), Some(0x40));
+    assert_eq!(pt40_layout(UNDEFINED, 0, false, true), None);
+}
+
 fn transitions_of_with_noop(
     b: &[Texture],
+    compute: bool,
     shape: &mut dyn FnMut(usize) -> Option<Shape>,
     with_state: &mut WithState<'_>,
     keep_noop: &mut dyn FnMut(usize) -> bool,
@@ -366,10 +392,10 @@ fn transitions_of_with_noop(
             }
             let Some((depth, mips, array, planes)) = shape(t.res) else { break 'barrier };
             let stride = mips.max(1) * array.max(1);
-            let after = state_of(t.layout.1, t.access.1, depth);
+            let after = pt40_layout(t.layout.1, t.access.1, depth, compute);
             let explicit_before = match t.layout.0 {
                 UNDEFINED => None,
-                l => state_of(l, t.access.0, depth),
+                l => pt40_layout(l, t.access.0, depth, compute),
             };
             if t.layout.1 != UNDEFINED && after.is_none() || t.layout.0 != UNDEFINED && explicit_before.is_none() {
                 unknown_layout(t.layout);
@@ -922,6 +948,7 @@ struct TexBarrierMeta {
     discard: bool,
     layout_before_undefined: bool,
     uav_involved: bool,
+    same_layout_rt_ds: bool,
     castable: super::vram::CastableBarrierInfo,
 }
 
@@ -934,15 +961,22 @@ pub(super) struct BarrierPlan {
     /// because `before == after`, e.g., `UAV -> UAV` or `COMMON -> COMMON` write sync).
     pub(super) scoped_uav: SmallBuf<usize, INLINE_PLAN_ITEMS>,
     /// True when any `GLOBAL`/`BUFFER`/unknown/unreadable barrier group, or any unemitted
-    /// `LayoutBefore == UNDEFINED` / UAV-involved texture barrier, requires a global `UAV(NULL)`.
+    /// `LayoutBefore == UNDEFINED` / UAV-involved / same-layout RT-DS texture barrier, requires a
+    /// global barrier.
     pub(super) need_global_uav: bool,
     /// True when at least one `#146` `TEXTURE` barrier with `LayoutBefore == UNDEFINED` or UAV
     /// involvement produced no emitted transition/scoped UAV barrier (forces `need_global_uav`).
     pub(super) had_unemitted_undefined_or_uav: bool,
-    /// True when any `#146` `TEXTURE` barrier in this batch had `LayoutBefore == UNDEFINED` or UAV
-    /// involvement (including multi-subresource castables kept by `force_keep_noop` whose true
-    /// per-subresource state may later reconcile to `Skip { need_uav_flush: false }` in `copies.rs`,
-    /// which MUST then fail closed to global `UAV(NULL)` instead of emitting 0 barriers).
+    /// True when at least one `#146` `TEXTURE` barrier with same-layout `RENDER_TARGET ->
+    /// RENDER_TARGET` or `DEPTH_STENCIL_WRITE -> DEPTH_STENCIL_WRITE` (needing synchronization)
+    /// was dropped as a legacy transition no-op (`before == after`), requiring a full RT/DS-aware
+    /// global sync (`full_global_barrier()` when `ENH=1` or legacy `UAV(NULL)` when `ENH=0`).
+    pub(super) had_same_layout_rt_ds: bool,
+    /// True when any `#146` `TEXTURE` barrier in this batch had `LayoutBefore == UNDEFINED`, UAV
+    /// involvement, or same-layout RT/DS sync (including multi-subresource castables kept by
+    /// `force_keep_noop` whose true per-subresource state may later reconcile to
+    /// `Skip { need_uav_flush: false }` in `copies.rs`, which MUST then fail closed to global sync
+    /// instead of emitting 0 barriers).
     pub(super) has_undefined_or_uav_texture: bool,
     /// Diagnostic: `#146` call contained only `TEXTURE` barriers with no UAV/write-same-state needs.
     pub(super) tex_only_no_uav: bool,
@@ -1017,6 +1051,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         scoped_uav: SmallBuf::new(),
         need_global_uav: true,
         had_unemitted_undefined_or_uav: false,
+        had_same_layout_rt_ds: false,
         has_undefined_or_uav_texture: false,
         tex_only_no_uav: false,
         has_texture_uav_transition: false,
@@ -1148,6 +1183,9 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                         || layout_is_uav(la)
                         || (ab | aa) & ACCESS_UNORDERED_ACCESS != 0
                         || (group_sync_access_needs_uav(sb, sa, ab, aa) && touches_uav_or_common);
+                    let same_layout_rt_ds = raw_lb == la
+                        && layout_is_rt_or_dsw(raw_lb)
+                        && buffer_or_global_entry_needs_sync(sb, sa, ab, aa);
                     textures.push(Texture {
                         sync: (sb, sa),
                         access: (ab, aa),
@@ -1178,6 +1216,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                         res,
                         layout_before_undefined,
                         uav_involved,
+                        same_layout_rt_ds,
                         castable: c_info,
                     });
                 }
@@ -1196,6 +1235,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
             scoped_uav,
             need_global_uav,
             had_unemitted_undefined_or_uav: false,
+            had_same_layout_rt_ds: false,
             has_undefined_or_uav_texture: false,
             tex_only_no_uav: false,
             has_texture_uav_transition: false,
@@ -1214,6 +1254,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     };
     let mut out = transitions_of_with_noop(
         &textures,
+        !direct,
         &mut |res| {
             let desc = resolve_tex_desc(
                 res,
@@ -1265,6 +1306,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         &mut |idx| unemitted_indices.push(idx),
     );
     let mut had_unemitted_undefined_or_uav = false;
+    let mut had_same_layout_rt_ds = false;
     for &idx in unemitted_indices.as_slice() {
         let m = tex_meta[idx];
         // Never suppress `LayoutBefore == UNDEFINED` via recording-time `LAST`: cross-queue/order
@@ -1275,24 +1317,33 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         {
             had_unemitted_undefined_or_uav = true;
         }
+        // Same-layout `RENDER_TARGET -> RENDER_TARGET` or `DEPTH_STENCIL_WRITE ->
+        // DEPTH_STENCIL_WRITE` barriers are dropped as legacy transition no-ops (`before == after`),
+        // so flag them to emit an RT/DS-aware full global barrier rather than discarding sync.
+        if m.same_layout_rt_ds {
+            had_same_layout_rt_ds = true;
+        }
     }
     out.retain_mut(|w| {
         let res = (w[2] as u64 | (w[3] as u64) << 32) as usize;
-        let note_dropped = |had: &mut bool| {
-            if tex_meta.iter().any(|m| {
-                m.res == res
-                    && (m.layout_before_undefined
-                        || (m.uav_involved && !scoped_uav.contains(&res)))
-            }) {
-                *had = true;
+        let note_dropped = |had_undef_uav: &mut bool, had_rt_ds: &mut bool| {
+            for m in tex_meta.iter().filter(|m| m.res == res) {
+                if m.layout_before_undefined
+                    || (m.uav_involved && !scoped_uav.contains(&res))
+                {
+                    *had_undef_uav = true;
+                }
+                if m.same_layout_rt_ds {
+                    *had_rt_ds = true;
+                }
             }
         };
         let Some(a) = asked.iter().find(|a| a.0 == res).map(|a| a.1) else {
-            note_dropped(&mut had_unemitted_undefined_or_uav);
+            note_dropped(&mut had_unemitted_undefined_or_uav, &mut had_same_layout_rt_ds);
             return false;
         };
         if w[4] != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && w[4] >= a.subresources {
-            note_dropped(&mut had_unemitted_undefined_or_uav);
+            note_dropped(&mut had_unemitted_undefined_or_uav, &mut had_same_layout_rt_ds);
             return refused(w, a, "a subresource the texture does not have");
         }
         // Multi-subresource castable aliases track exact per-subresource states in
@@ -1317,18 +1368,18 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
                 Some(s) => w[i] = s,
                 None if i == 5 && multisub_castable => w[i] = 0,
                 None => {
-                    note_dropped(&mut had_unemitted_undefined_or_uav);
+                    note_dropped(&mut had_unemitted_undefined_or_uav, &mut had_same_layout_rt_ds);
                     return refused(w, a, if direct { "a state the PC's texture cannot be in" } else { "a state a compute list cannot move a texture to or from" });
                 }
             }
         }
         let keep = w[5] != w[6] || multisub_castable;
         if !keep {
-            note_dropped(&mut had_unemitted_undefined_or_uav);
+            note_dropped(&mut had_unemitted_undefined_or_uav, &mut had_same_layout_rt_ds);
         }
         keep
     });
-    if had_unemitted_undefined_or_uav {
+    if had_unemitted_undefined_or_uav || had_same_layout_rt_ds {
         need_global_uav = true;
         global_accum.mark_fail_closed();
     }
@@ -1353,7 +1404,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
     }
     let has_undefined_or_uav_texture = tex_meta
         .iter()
-        .any(|m| m.layout_before_undefined || m.uav_involved);
+        .any(|m| m.layout_before_undefined || m.uav_involved || m.same_layout_rt_ds);
     let has_texture_uav_transition = out.iter().any(|w| (w[5] | w[6]) & UNORDERED_ACCESS != 0);
     let tex_only_no_uav = all_textures_only
         && !need_global_uav
@@ -1379,6 +1430,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         scoped_uav,
         need_global_uav,
         had_unemitted_undefined_or_uav,
+        had_same_layout_rt_ds,
         has_undefined_or_uav_texture,
         tex_only_no_uav,
         has_texture_uav_transition,

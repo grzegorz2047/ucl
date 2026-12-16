@@ -91,9 +91,28 @@ fn t(res: usize, layout: (u32, u32), access: (u32, u32)) -> Texture {
     Texture { sync: (0, 0), access, layout, res, range: [u32::MAX, 0, 0, 0, 0, 0] }
 }
 
+#[test]
+fn pt40_compute_last_drives_undefined_direct_transition() {
+    let mut last = std::collections::HashMap::<usize, Tracked>::new();
+    let _ = transitions_of_with_noop(
+        &[t(99, (26, 25), (0, 0))],
+        true,
+        &mut |_| Some((false, 1, 1, 1)),
+        &mut |res, _, apply| apply(last.entry(res).or_default()),
+        &mut |_| false,
+        &mut |_| {},
+    );
+    assert_eq!(last[&99].at(0), Some(0x840));
+    let out = run(&[t(99, (UNDEFINED, 8), (0, 0))], &mut last);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].2, 0x840);
+    assert_eq!(last[&99].at(0), Some(COPY_DEST));
+}
+
 fn run(b: &[Texture], last: &mut std::collections::HashMap<usize, Tracked>) -> Vec<(usize, u32, u32, u32, u32)> {
     let out = transitions_of_with_noop(
         b,
+        false,
         &mut |res| match res {
             0xBAD => None,
             0xA2 => Some((false, 2, 2, 1)),
@@ -1112,4 +1131,181 @@ fn plan_barriers_forces_need_global_uav_when_uav_access_uses_non_uav_layouts() {
     }
 
     forget(raw);
+}
+
+#[test]
+fn plan_barriers_flags_same_layout_rt_and_depth_write_sync() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    unsafe extern "system" fn get_rt_desc(
+        _: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        });
+        out
+    }
+    unsafe extern "system" fn get_ds_desc(
+        _: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(40), // D32_FLOAT
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        });
+        out
+    }
+
+    let mut rt_vt = Box::new([0usize; 16]);
+    rt_vt[10] = get_rt_desc as usize;
+    let rt_obj = Box::new(rt_vt.as_ptr());
+    let rt_raw = &*rt_obj as *const *const usize as usize;
+
+    let mut ds_vt = Box::new([0usize; 16]);
+    ds_vt[10] = get_ds_desc as usize;
+    let ds_obj = Box::new(ds_vt.as_ptr());
+    let ds_raw = &*ds_obj as *const *const usize as usize;
+
+    let make_tb = |raw: usize, sb: D3D12_BARRIER_SYNC, sa: D3D12_BARRIER_SYNC, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS, lb: u32, la: u32| unsafe {
+        D3D12_TEXTURE_BARRIER {
+            SyncBefore: sb,
+            SyncAfter: sa,
+            AccessBefore: ab,
+            AccessAfter: aa,
+            LayoutBefore: D3D12_BARRIER_LAYOUT(lb as i32),
+            LayoutAfter: D3D12_BARRIER_LAYOUT(la as i32),
+            pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(raw as *mut c_void))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        }
+    };
+
+    unsafe {
+        // 1. Same-layout RENDER_TARGET -> RENDER_TARGET must set had_same_layout_rt_ds,
+        //    need_global_uav, and fail-closed full_global_barrier().
+        forget(rt_raw);
+        let tb_rt = make_tb(
+            rt_raw,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            2,
+            2,
+        );
+        let grp_rt = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_rt },
+        };
+        let p_rt = plan_barriers(1, &grp_rt as *const _ as *const c_void, true);
+        assert!(p_rt.transitions.is_empty());
+        assert!(p_rt.had_same_layout_rt_ds);
+        assert!(p_rt.need_global_uav);
+        assert!(!p_rt.tex_only_no_uav);
+        let gb_rt = p_rt.enhanced_global.expect("full global barrier for RT->RT");
+        assert!(crate::hle::d3d12x::list_x::enhanced_barriers::is_full_global_sync(&gb_rt));
+
+        // 2. Same-layout DEPTH_STENCIL_WRITE -> DEPTH_STENCIL_WRITE must also flag and fail closed.
+        forget(ds_raw);
+        let tb_ds = make_tb(
+            ds_raw,
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+            4,
+            4,
+        );
+        let grp_ds = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_ds },
+        };
+        let p_ds = plan_barriers(1, &grp_ds as *const _ as *const c_void, true);
+        assert!(p_ds.transitions.is_empty());
+        assert!(p_ds.had_same_layout_rt_ds);
+        assert!(p_ds.need_global_uav);
+        assert!(!p_ds.tex_only_no_uav);
+        let gb_ds = p_ds.enhanced_global.expect("full global barrier for DSW->DSW");
+        assert!(crate::hle::d3d12x::list_x::enhanced_barriers::is_full_global_sync(&gb_ds));
+
+        // 3. Controls: RT -> SRV transition, SYNC_NONE RT->RT, and same-layout SRV->SRV do NOT flag.
+        let tb_rt_to_srv = make_tb(
+            rt_raw,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            2,
+            6,
+        );
+        let grp_rt_to_srv = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_rt_to_srv },
+        };
+        let p_rt_srv = plan_barriers(1, &grp_rt_to_srv as *const _ as *const c_void, true);
+        assert!(!p_rt_srv.had_same_layout_rt_ds);
+        assert!(!p_rt_srv.need_global_uav);
+        assert_eq!(p_rt_srv.transitions.len(), 1);
+
+        let tb_rt_noop = make_tb(
+            rt_raw,
+            D3D12_BARRIER_SYNC_NONE,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            2,
+            2,
+        );
+        let grp_rt_noop = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_rt_noop },
+        };
+        let p_rt_noop = plan_barriers(1, &grp_rt_noop as *const _ as *const c_void, true);
+        assert!(!p_rt_noop.had_same_layout_rt_ds);
+        assert!(!p_rt_noop.need_global_uav);
+
+        let tb_srv_srv = make_tb(
+            rt_raw,
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            6,
+            6,
+        );
+        let grp_srv_srv = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb_srv_srv },
+        };
+        let p_srv_srv = plan_barriers(1, &grp_srv_srv as *const _ as *const c_void, true);
+        assert!(!p_srv_srv.had_same_layout_rt_ds);
+        assert!(!p_srv_srv.need_global_uav);
+    }
+
+    forget(rt_raw);
+    forget(ds_raw);
 }

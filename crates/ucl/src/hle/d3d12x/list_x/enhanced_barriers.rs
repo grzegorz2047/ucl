@@ -334,9 +334,7 @@ pub(crate) fn global_barrier_subsumes(
                 | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32;
         }
         if (s & (D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32)) != 0 {
-            s |= (D3D12_BARRIER_SYNC_VERTEX_SHADING.0
-                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-                | D3D12_BARRIER_SYNC_RAYTRACING.0) as u32;
+            s |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
         }
         if (s & (D3D12_BARRIER_SYNC_DRAW.0 as u32)) != 0 {
             s |= (D3D12_BARRIER_SYNC_INDEX_INPUT.0
@@ -1402,7 +1400,9 @@ const SYNC_SHADING_ANY: u32 = (D3D12_BARRIER_SYNC_ALL.0
     | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
     | D3D12_BARRIER_SYNC_RAYTRACING.0
     | D3D12_BARRIER_SYNC_ALL_SHADING.0
-    | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32;
+    | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
+    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0) as u32;
 
 const ACCESS_DIRECT_ONLY: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
     | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
@@ -1698,13 +1698,49 @@ fn finalize_side(
         return (sync_all, ACCESS_COMMON_BITS);
     }
 
-    // Console Mesh/Amplification shaders execute under `DRAW` / `VERTEX_SHADING`, whereas UCL
-    // runs Pass 1 of two-pass mesh shaders as `Dispatch` (`COMPUTE_SHADING`) on DIRECT lists.
-    // Include `COMPUTE_SHADING` whenever `DRAW` or `VERTEX_SHADING` is synchronized on DIRECT.
+    // Console Mesh/Amplification shaders execute under `DRAW` / `VERTEX_SHADING` /
+    // `NON_PIXEL_SHADING`, whereas UCL runs Pass 1 of two-pass mesh shaders as `Dispatch`
+    // (`COMPUTE_SHADING`) on DIRECT lists. Include `COMPUTE_SHADING` whenever `DRAW`,
+    // `VERTEX_SHADING`, or `NON_PIXEL_SHADING` is synchronized on DIRECT.
     if direct
-        && (sync & (D3D12_BARRIER_SYNC_DRAW.0 | D3D12_BARRIER_SYNC_VERTEX_SHADING.0) as u32) != 0
+        && (sync
+            & (D3D12_BARRIER_SYNC_DRAW.0
+                | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32)
+            != 0
     {
         sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    }
+
+    // Console BVH build/copy shaders run as translated compute shaders accessing UMA buffers via
+    // UAV/SRV, so `BUILD_RT_AS` / `COPY_RT_AS` must also synchronize `COMPUTE_SHADING` (and
+    // `UNORDERED_ACCESS | SHADER_RESOURCE` when RT-AS access bits are present).
+    const SYNC_RT_AS_BUILD_OR_COPY: u32 = (D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0) as u32;
+    const ACCESS_RT_AS_RW: u32 = (D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0) as u32;
+    if (sync & SYNC_RT_AS_BUILD_OR_COPY) != 0 {
+        sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+        if access != ACCESS_COMMON_BITS
+            && access != ACCESS_NO_ACCESS_BITS
+            && (access & ACCESS_RT_AS_RW) != 0
+        {
+            access |= (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0) as u32;
+        }
+    }
+
+    // Console raytracing dispatches/inline RT shaders execute in compute (or pixel on DIRECT)
+    // shaders reading/writing UMA buffers via UAV/SRV.
+    if (sync & D3D12_BARRIER_SYNC_RAYTRACING.0 as u32) != 0 {
+        sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+        if direct {
+            sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+        }
+        if access != ACCESS_COMMON_BITS && access != ACCESS_NO_ACCESS_BITS {
+            access |= (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0) as u32;
+        }
     }
 
     // Translated console shaders access title buffers through UCL's UMA memory window UAVs.

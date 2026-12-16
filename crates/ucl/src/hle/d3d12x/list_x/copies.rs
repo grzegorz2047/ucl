@@ -585,6 +585,13 @@ unsafe fn try_plan_slot146_scoped_buffers(
                             | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS
                     )
                 };
+                let is_rt_or_dsw_layout = |l: D3D12_BARRIER_LAYOUT| {
+                    matches!(
+                        l,
+                        D3D12_BARRIER_LAYOUT_RENDER_TARGET
+                            | D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
+                    )
+                };
                 for tb in std::slice::from_raw_parts(p, nb) {
                     let has_uav_access = ((tb.AccessBefore.0 | tb.AccessAfter.0)
                         & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0)
@@ -592,6 +599,17 @@ unsafe fn try_plan_slot146_scoped_buffers(
                     if has_uav_access
                         && !is_uav_layout(tb.LayoutBefore)
                         && !is_uav_layout(tb.LayoutAfter)
+                    {
+                        return None;
+                    }
+                    if tb.LayoutBefore == tb.LayoutAfter
+                        && is_rt_or_dsw_layout(tb.LayoutBefore)
+                        && super::super::barrier_groups::buffer_or_global_entry_needs_sync(
+                            tb.SyncBefore.0 as u32,
+                            tb.SyncAfter.0 as u32,
+                            tb.AccessBefore.0 as u32,
+                            tb.AccessAfter.0 as u32,
+                        )
                     {
                         return None;
                     }
@@ -757,9 +775,14 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_
     let use_enhanced = enhanced_barriers::enabled() && supports_enhanced_ty;
     let need_tex_uav_sync = plan.has_texture_uav_transition || !plan.scoped_uav.is_empty();
     let planned_gb = (!is_copy && use_enhanced).then(|| {
-        enhanced_barriers::slot146_global_for_plan(plan.enhanced_global, need_tex_uav_sync, direct)
+        if plan.had_same_layout_rt_ds {
+            enhanced_barriers::full_global_barrier()
+        } else {
+            enhanced_barriers::slot146_global_for_plan(plan.enhanced_global, need_tex_uav_sync, direct)
+        }
     });
     let needs_rt_ds = is_copy
+        || plan.had_same_layout_rt_ds
         || planned_gb
             .as_ref()
             .is_none_or(enhanced_barriers::global_barrier_requires_rt_ds_sync);
@@ -845,6 +868,8 @@ unsafe fn emit_slot146_plan(
     let plan_global = || {
         if is_copy {
             enhanced_barriers::copy_queue_global_barrier()
+        } else if plan.had_same_layout_rt_ds {
+            enhanced_barriers::full_global_barrier()
         } else {
             enhanced_barriers::slot146_global_for_plan(plan.enhanced_global, need_tex_uav_sync, direct)
         }
@@ -977,15 +1002,19 @@ unsafe fn emit_slot146_plan(
     }
     let mut scoped_bufs = ScopedBufferPlan::new();
     let mut slot146_fallback_gb = None;
-    let mut need_global = plan.need_global_uav || plan.had_unemitted_undefined_or_uav;
+    let mut need_global = plan.need_global_uav
+        || plan.had_unemitted_undefined_or_uav
+        || plan.had_same_layout_rt_ds;
     // Never downgrade to scoped buffer barriers when `barrier_groups::plan_barriers` already
     // escalated to a fail-closed full global sync (e.g., unreadable `pTextureBarriers`, unknown
-    // texture layout `state_of == None`, or `ACCESS_UNORDERED_ACCESS` on non-UAV texture layouts).
+    // texture layout `state_of == None`, same-layout RT/DS sync, or `ACCESS_UNORDERED_ACCESS` on
+    // non-UAV texture layouts).
     let fail_closed_global = plan
         .enhanced_global
         .is_some_and(|gb| enhanced_barriers::is_full_global_sync(&gb));
     if plan.need_global_uav
         && !plan.had_unemitted_undefined_or_uav
+        && !plan.had_same_layout_rt_ds
         && !fail_closed_global
         && use_enhanced
         && !is_copy
