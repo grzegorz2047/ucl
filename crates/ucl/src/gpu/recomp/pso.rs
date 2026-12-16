@@ -49,6 +49,7 @@ pub(crate) struct ComputePolicyKey {
     pub x64_pure_lane_w32: bool,
     pub x64_uniform_barrier_sync: bool,
     pub x64_partner_present_verified: bool,
+    pub x64_compute_linearize: bool,
     pub two_pass_mesh_preclear_nan: bool,
     pub direct_compact: Option<bool>,
     pub direct_compact_nest: Option<String>,
@@ -217,6 +218,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         x64_pure_lane_w32: crate::gpu::recomp::emit::x64_pure_lane_w32_wanted(),
         x64_uniform_barrier_sync: crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted(),
         x64_partner_present_verified: crate::gpu::recomp::emit::x64_partner_present_verified_wanted(),
+        x64_compute_linearize: crate::gpu::recomp::emit::x64_compute_linearize_wanted(),
         two_pass_mesh_preclear_nan: crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
@@ -1225,6 +1227,19 @@ mod translated {
         }
     }
 
+    pub(super) fn salt_x64_compute_linearize(
+        ident: u64,
+        stage: Stage,
+        direct_backend: bool,
+        x64_compute_linearize: bool,
+    ) -> u64 {
+        if ident != 0 && stage == Stage::Compute && direct_backend && x64_compute_linearize {
+            identity_for(&ident.to_string(), "ucl-x64-compute-linearize-1")
+        } else {
+            ident
+        }
+    }
+
     pub(super) fn salt_two_pass_mesh_preclear_nan(
         ident: u64,
         stage: Stage,
@@ -1275,6 +1290,7 @@ mod translated {
         let global_waitcnt = crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted();
         let uniform_barrier_sync = crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted();
         let partner_present_verified = crate::gpu::recomp::emit::x64_partner_present_verified_wanted();
+        let compute_linearize = crate::gpu::recomp::emit::x64_compute_linearize_wanted();
         let two_pass_mesh_preclear_nan = crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted();
         let has_s_barrier = ident != 0
             && stage == Stage::Compute
@@ -1306,6 +1322,7 @@ mod translated {
         let out = salt_wave_uniform_handles(out, stage, direct, uniform, wave_uniform);
         let out = salt_x64_uniform_barrier_sync(out, stage, direct, uniform_barrier_sync, has_s_barrier);
         let out = salt_x64_partner_present_verified(out, stage, direct, partner_present_verified);
+        let out = salt_x64_compute_linearize(out, stage, direct, compute_linearize);
         salt_two_pass_mesh_preclear_nan(out, stage, direct, two_pass_mesh_preclear_nan)
     }
 

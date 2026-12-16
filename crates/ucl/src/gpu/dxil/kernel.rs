@@ -663,6 +663,8 @@ fn translate_entry_with(
     #[cfg(test)]
     let x64_partner_present_verified_test = crate::gpu::recomp::emit::x64_partner_present_verified_test_override();
     #[cfg(test)]
+    let x64_compute_linearize_test = crate::gpu::recomp::emit::x64_compute_linearize_test_override();
+    #[cfg(test)]
     let two_pass_mesh_preclear_nan_test = crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_test_override();
     #[cfg(test)]
     let nv_user_zero_override = NV_USER_ZERO_OVERRIDE.with(|c| c.get());
@@ -698,6 +700,8 @@ fn translate_entry_with(
             let _uniform_barrier_guard = x64_uniform_barrier_sync_test.map(crate::gpu::recomp::emit::set_x64_uniform_barrier_sync_for_test);
             #[cfg(test)]
             let _partner_present_guard = x64_partner_present_verified_test.map(crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test);
+            #[cfg(test)]
+            let _compute_linearize_guard = x64_compute_linearize_test.map(crate::gpu::recomp::emit::set_x64_compute_linearize_for_test);
             #[cfg(test)]
             let _two_pass_preclear_nan_guard = two_pass_mesh_preclear_nan_test.map(crate::gpu::recomp::emit::set_two_pass_mesh_preclear_nan_for_test);
             #[cfg(test)]
@@ -908,10 +912,50 @@ fn translate_on_this_thread(
                         loop_break_targets = breaks;
                         true
                     }
-                    None if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() => {
-                        super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
+                    None => {
+                        let compute_init_taint = if cs.tg_size {
+                            let s = cs.user_sgprs + cs.tgid.iter().filter(|&&b| b).count() as u32;
+                            if s < 106 { 1u128 << s } else { 0 }
+                        } else {
+                            0
+                        };
+                        if crate::gpu::recomp::emit::x64_compute_linearize_wanted()
+                            && cfg.blocks.len() <= 256
+                        {
+                            if let Some(items) = super::lanes::plan_linearize(
+                                &cfg,
+                                total_threads,
+                                o.wave64,
+                                split,
+                                super::lanes::LinearizeBarrierMode::Linearize,
+                                compute_init_taint,
+                                &waterfall_seeds,
+                                &spin,
+                            ) {
+                                lw.partner = Partner::Present;
+                                dm_linear = Some(items);
+                                true
+                            } else if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() {
+                                super::lanes::cfg_barriers_are_workgroup_uniform(
+                                    &cfg,
+                                    cs,
+                                    &waterfall_seeds,
+                                    &spin,
+                                )
+                            } else {
+                                false
+                            }
+                        } else if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() {
+                            super::lanes::cfg_barriers_are_workgroup_uniform(
+                                &cfg,
+                                cs,
+                                &waterfall_seeds,
+                                &spin,
+                            )
+                        } else {
+                            false
+                        }
                     }
-                    None => false,
                 }
             } else if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() {
                 super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
@@ -1015,12 +1059,22 @@ fn translate_on_this_thread(
     };
     let mesh_spin = mesh_spin && lw.partner == Partner::Spin;
     lw.uniform_barriers = uniform_barriers;
-    lw.finalize_storage(uses_lds_storage, storage_slot, has_s_barrier, mesh_spin, uniform_barriers);
+    let needs_dm_loop_any = dm_linear
+        .as_deref()
+        .is_some_and(super::lanes::dm_linear_needs_loop_any);
+    let dm_loop_any = lw.finalize_storage(
+        uses_lds_storage,
+        storage_slot,
+        has_s_barrier,
+        mesh_spin,
+        uniform_barriers,
+        needs_dm_loop_any,
+    );
     let uses_lds = lw.lds.is_some();
     let res = lw.res;
     let io = lw.init.io.expect("the I/O buffer");
     let mut split_tid = None;
-    let mut mesh_tid = None;
+    let mut linear_tid = None;
     // a compute program: whether this group runs (`compute_init`: not past a folded dispatch's count)
     let mut group_runs = None;
     let numthreads = match &entry {
@@ -1035,6 +1089,7 @@ fn translate_on_this_thread(
         }
         Entry::Compute(cs) => {
             let (tid, gtid) = lw.setup_lanes_compute(cs.threads, uses_lds);
+            linear_tid = Some(tid);
             lw.safe_barrier_init();
             if split && !uses_lds && cs.threads == [64, 1, 1] { split_tid = Some(tid); }
             group_runs = Some(compute_init(&mut lw, cs, tid, gtid));
@@ -1042,23 +1097,17 @@ fn translate_on_this_thread(
         }
         Entry::Mesh(ms) => {
             let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], uses_lds);
-            mesh_tid = Some(tid);
+            linear_tid = Some(tid);
             lw.safe_barrier_init();
             mesh_init(&mut lw, ms, tid, io, pos_clip_base);
             [ms.threads, 1, 1]
         }
         Entry::DirectMesh { ms, ps_inputs, guest_wave64 } => {
             let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], false);
-            mesh_tid = Some(tid);
+            linear_tid = Some(tid);
             lw.safe_barrier_init();
-            let extra_tgsm_bytes = if dm_linear
-                .as_deref()
-                .is_some_and(super::lanes::dm_linear_needs_loop_any)
-            {
-                8
-            } else {
-                0
-            };
+            // `ucl_dm_loop_any[2]` (when `needs_dm_loop_any`) is already allocated in `finalize_storage`
+            // above and therefore already included in `lw.s.m.global_bytes_layout(3, false)`.
             super::lower_direct_mesh::direct_mesh_init(
                 &mut lw,
                 ms,
@@ -1068,7 +1117,7 @@ fn translate_on_this_thread(
                 tid,
                 io,
                 pos_clip_base,
-                extra_tgsm_bytes,
+                0,
             )?;
             [ms.threads, 1, 1]
         }
@@ -1206,6 +1255,7 @@ fn translate_on_this_thread(
     let exit = lw.block(None);
     // where `Block(0)` goes
     let mut first = h0;
+    let mut spin_exit_guard = None;
     if gs_only {
         // the GS alone: in the lower hardware wave only
         let gate = lw.block(Some(1));
@@ -1222,6 +1272,9 @@ fn translate_on_this_thread(
         lw.s.m.set_block(gate);
         let leave = !has_s_barrier && lw.partner != Partner::Present;
         let runs = compute_gate(&mut lw, &st, leave);
+        if leave && lw.partner == Partner::Spin {
+            spin_exit_guard = Some(runs);
+        }
         lw.cond_br(runs, h0, exit);
         first = gate;
     } else {
@@ -1243,7 +1296,7 @@ fn translate_on_this_thread(
             None => super::compact::emit(&mut lw, &cfg, p, h0, exit)?,
         }
     } else if let Some(items) = &dm_linear {
-        emit_direct_mesh_linearized(&mut lw, &cfg, items, entry, h0, exit, mesh_tid, passes.as_ref())?;
+        emit_direct_mesh_linearized(&mut lw, &cfg, items, entry, h0, exit, linear_tid, dm_loop_any, passes.as_ref())?;
     }
     for &b in cfg.rpo.iter().filter(|_| plan.is_none() && dm_linear.is_none()) {
         let h = head(&mut lw, b);
@@ -1369,6 +1422,14 @@ fn translate_on_this_thread(
     };
     lw.s.m.set_block(tail);
     lw.safe_barrier_exit();
+    if let Some(entered) = spin_exit_guard {
+        let _ = lw.guarded(entered, &mut |lw| {
+            lw.spin_exchange_exit();
+            Ok(())
+        });
+    } else {
+        lw.spin_exchange_exit();
+    }
     if let (Some(res), true) = (res, kernel) {
         store_registers(&mut lw, res);
     }
@@ -1415,15 +1476,15 @@ fn emit_direct_mesh_linearized(
     entry: usize,
     h0: Block,
     exit: Block,
-    mesh_tid: Option<Value>,
+    linear_tid: Option<Value>,
+    dm_loop_any: Option<(super::ops::GroupShared, u32)>,
     passes: Option<&(Value, std::collections::BTreeMap<usize, Vec<usize>>)>,
 ) -> Result<(), String> {
     lw.s.m.set_block(h0);
     let cur_blk_var = lw.tmp_var();
     let init_blk = lw.c(entry as u32);
     lw.wr(cur_blk_var, init_blk);
-    let mut any_tgsm: Option<super::ops::GroupShared> = None;
-    emit_dm_dag_items(lw, cfg, items, cur_blk_var, mesh_tid, &mut any_tgsm, passes, false)?;
+    emit_dm_dag_items(lw, cfg, items, cur_blk_var, linear_tid, dm_loop_any, passes, false)?;
     lw.br(exit);
     Ok(())
 }
@@ -1434,8 +1495,8 @@ fn emit_dm_dag_items(
     cfg: &Cfg,
     items: &[super::lanes::DirectMeshDagItem],
     cur_blk_var: u32,
-    mesh_tid: Option<Value>,
-    any_tgsm: &mut Option<super::ops::GroupShared>,
+    linear_tid: Option<Value>,
+    dm_loop_any: Option<(super::ops::GroupShared, u32)>,
     passes: Option<&(Value, std::collections::BTreeMap<usize, Vec<usize>>)>,
     force_guarded: bool,
 ) -> Result<(), String> {
@@ -1633,29 +1694,23 @@ fn emit_dm_dag_items(
                             lw.wr(VAR_LOOP_PASSES + c as u32, *cap);
                         }
                     }
-                    emit_dm_dag_items(lw, cfg, body_items, cur_blk_var, mesh_tid, any_tgsm, passes, true)?;
+                    emit_dm_dag_items(lw, cfg, body_items, cur_blk_var, linear_tid, dm_loop_any, passes, true)?;
                     lw.br(loop_head);
 
                     lw.seal(loop_head);
                     lw.s.m.set_block(loop_done);
                 } else {
-                    // Double-buffered 8-byte `ucl_dm_loop_any[2]` lockstep coordination:
+                    // Double-buffered 8-byte TGSM lockstep coordination (carved inside `ucl_lds[8192]`
+                    // when LDS is active to stay <= 32 KiB, or `ucl_dm_loop_any[2]` otherwise):
                     // guarantees zero WAR/WAW races even when a body iteration executes 0 barriers.
-                    let tgsm = match *any_tgsm {
-                        Some(g) => g,
-                        None => {
-                            let i32_ty = lw.s.m.i32();
-                            let g = lw.s.groupshared("ucl_dm_loop_any", i32_ty, 2);
-                            *any_tgsm = Some(g);
-                            g
-                        }
-                    };
-                    let tid = mesh_tid.unwrap_or_else(|| lw.s.thread_id_in_group(0));
+                    let (tgsm, tgsm_base) = dm_loop_any
+                        .expect("dm_loop_any storage must be allocated for divergent SyncLoop");
+                    let tid = linear_tid.unwrap_or_else(|| lw.s.flattened_thread_id_in_group());
                     let is_tid0 = lw.cmpc(Pred::Eq, tid, 0);
                     lw.guarded(is_tid0, &mut |lw| {
                         let z = lw.c(0);
-                        let i0 = lw.c(0);
-                        let i1 = lw.c(1);
+                        let i0 = lw.c(tgsm_base);
+                        let i1 = lw.c(tgsm_base + 1);
                         lw.s.gs_store(tgsm, i0, z);
                         lw.s.gs_store(tgsm, i1, z);
                         Ok(())
@@ -1689,20 +1744,22 @@ fn emit_dm_dag_items(
                     let parity = lw.rd(parity_var);
                     let one = lw.c(1);
                     let next_slot = lw.xor(parity, one);
+                    let cur_idx = if tgsm_base == 0 { parity } else { lw.addc(parity, tgsm_base) };
+                    let next_idx = if tgsm_base == 0 { next_slot } else { lw.addc(next_slot, tgsm_base) };
                     let cur_p = lw.rd(cur_blk_var);
                     let active = lw.cmpc(Pred::Eq, cur_p, header as u32);
                     let lane31 = lw.lane31;
                     let first_lane = lw.cmpc(Pred::Eq, lane31, 0);
                     let vote = lw.land(active, first_lane);
                     lw.guarded(vote, &mut |lw| {
-                        let _ = lw.s.gs_atomic(super::module::RmwOp::Or, tgsm, parity, one);
+                        let _ = lw.s.gs_atomic(super::module::RmwOp::Or, tgsm, cur_idx, one);
                         Ok(())
                     })?;
                     lw.s.barrier(super::ops::barrier::GROUP_SYNC);
-                    let any_active = lw.s.gs_load(tgsm, parity);
+                    let any_active = lw.s.gs_load(tgsm, cur_idx);
                     lw.guarded(is_tid0, &mut |lw| {
                         let z = lw.c(0);
-                        lw.s.gs_store(tgsm, next_slot, z);
+                        lw.s.gs_store(tgsm, next_idx, z);
                         Ok(())
                     })?;
                     lw.s.barrier(super::ops::barrier::GROUP_SYNC);
@@ -1717,7 +1774,7 @@ fn emit_dm_dag_items(
                             lw.wr(VAR_LOOP_PASSES + c as u32, *cap);
                         }
                     }
-                    emit_dm_dag_items(lw, cfg, body_items, cur_blk_var, mesh_tid, any_tgsm, passes, true)?;
+                    emit_dm_dag_items(lw, cfg, body_items, cur_blk_var, linear_tid, dm_loop_any, passes, true)?;
                     lw.wr(parity_var, next_slot);
                     lw.br(loop_head);
 
@@ -2055,7 +2112,7 @@ impl Lw {
     pub fn new(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry) -> Lw {
         let (mut lw, uses_lds, storage_slot, has_s_barrier, mesh_spin) =
             Self::build_with_slot(insts, leaders, o, entry, 1, false, None);
-        lw.finalize_storage(uses_lds, storage_slot, has_s_barrier, mesh_spin, false);
+        let _ = lw.finalize_storage(uses_lds, storage_slot, has_s_barrier, mesh_spin, false, false);
         lw
     }
 
@@ -2066,12 +2123,13 @@ impl Lw {
         has_s_barrier: bool,
         mesh_spin: bool,
         uniform_barriers: bool,
-    ) {
+        needs_dm_loop_any: bool,
+    ) -> Option<(super::ops::GroupShared, u32)> {
         let safe_bar = self.barrier_waves.is_some_and(|w| w > 1)
             && has_s_barrier
             && !uniform_barriers
             && (crate::gpu::recomp::emit::safe_barrier_wanted() || mesh_spin);
-        self.setup_storage(uses_lds, storage_slot, safe_bar);
+        self.setup_storage_with_dm_loop(uses_lds, storage_slot, safe_bar, needs_dm_loop_any)
     }
 
     #[allow(clippy::too_many_arguments)]

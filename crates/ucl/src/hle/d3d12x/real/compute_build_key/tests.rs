@@ -17,6 +17,7 @@ fn policy() -> ComputePolicyKey {
         x64_pure_lane_w32: false,
         x64_uniform_barrier_sync: false,
         x64_partner_present_verified: false,
+        x64_compute_linearize: false,
         two_pass_mesh_preclear_nan: false,
         wave64_spin: true,
         safe_barrier: true,
@@ -71,6 +72,7 @@ fn every_compute_build_input_splits_the_key() {
     mutate_policy(|p| p.x64_pure_lane_w32 = true);
     mutate_policy(|p| p.x64_uniform_barrier_sync = true);
     mutate_policy(|p| p.x64_partner_present_verified = true);
+    mutate_policy(|p| p.x64_compute_linearize = true);
     mutate_policy(|p| p.two_pass_mesh_preclear_nan = true);
     mutate_policy(|p| p.wave64_spin = false);
     mutate_policy(|p| p.safe_barrier = false);

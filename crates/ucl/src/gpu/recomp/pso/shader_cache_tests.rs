@@ -1150,6 +1150,7 @@ fn x64_global_waitcnt_order_defaults_off_in_policy_and_identity() {
     let _n16 = emit::set_native_16bit_store_for_test(false);
     let _uni = emit::set_uniform_mem_handles_for_test(false);
     let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+    let _cl = emit::set_x64_compute_linearize_for_test(false);
     let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
 
     // LDS=false, GW=unset -> effective (false, false)
@@ -1563,6 +1564,7 @@ fn wave_uniform_handles_and_uniform_barrier_sync_salt_relevant_identities() {
     let _lds = emit::set_x64_lds_mask_demand_for_test(false);
     let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
     let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+    let _cl = emit::set_x64_compute_linearize_for_test(false);
     let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
 
     // Wave handle hoisting salts direct Compute/Mesh only when BOTH uniform_mem_handles and
@@ -1691,6 +1693,7 @@ fn run47_compute_cache_key_salting_and_default_policy_flags() {
     let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
     let _wh = emit::set_wave_uniform_handles_for_test(false);
     let _ubs = emit::set_x64_uniform_barrier_sync_for_test(false);
+    let _cl = emit::set_x64_compute_linearize_for_test(false);
     let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
 
     // Verify each bumped Run47 salt produces an identity distinct from both base and Run46 tags.
@@ -1825,4 +1828,65 @@ fn run47_compute_cache_key_salting_and_default_policy_flags() {
     assert!(pk_nan_on.two_pass_mesh_preclear_nan);
     assert!(!pk_nan_off.two_pass_mesh_preclear_nan);
     assert_ne!(pk_nan_on, pk_nan_off);
+}
+
+#[test]
+fn compute_linearize_flag_salts_only_direct_compute_and_partitions_warm_settings() {
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::emit;
+
+    let blob = synthetic_fspx_blob(&encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let base_id = translated::identity_from_source("compute-linearize-cache-salt-check");
+
+    if std::env::var_os("UCL_X64_COMPUTE_LINEARIZE").is_none() {
+        assert!(!emit::x64_compute_linearize_wanted());
+        assert!(!compute_policy_key_for_shader(&blob).x64_compute_linearize);
+    }
+
+    let _n16 = emit::set_native_16bit_store_for_test(false);
+    let _lds = emit::set_x64_lds_mask_demand_for_test(false);
+    let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
+    let _uni = emit::set_uniform_mem_handles_for_test(false);
+    let _wh = emit::set_wave_uniform_handles_for_test(false);
+    let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+    let _ubs = emit::set_x64_uniform_barrier_sync_for_test(false);
+    let _pp = emit::set_x64_partner_present_verified_for_test(true);
+    let _nan = emit::set_two_pass_mesh_preclear_nan_for_test(true);
+    let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
+
+    let (id_off, pk_off) = {
+        let _cl = emit::set_x64_compute_linearize_for_test(false);
+        (
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+            compute_policy_key_for_shader(&blob),
+        )
+    };
+    let (id_cs_on, id_ms_on, id_ps_on, id_vs_on, id_gs_on, id_hlsl_on, pk_on) = {
+        let _cl = emit::set_x64_compute_linearize_for_test(true);
+        (
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Mesh, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Pixel, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Vertex, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Geometry, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, false),
+            compute_policy_key_for_shader(&blob),
+        )
+    };
+
+    assert_eq!(id_off, base_id, "default-OFF UCL_X64_COMPUTE_LINEARIZE must keep base identity");
+    assert_ne!(id_cs_on, base_id, "opt-in UCL_X64_COMPUTE_LINEARIZE=1 must salt direct Stage::Compute");
+    assert_eq!(
+        id_cs_on,
+        translated::identity_for(&base_id.to_string(), "ucl-x64-compute-linearize-1")
+    );
+    assert_eq!(id_ms_on, base_id, "Stage::Mesh must ignore UCL_X64_COMPUTE_LINEARIZE");
+    assert_eq!(id_ps_on, base_id, "Stage::Pixel must ignore UCL_X64_COMPUTE_LINEARIZE");
+    assert_eq!(id_vs_on, base_id, "Stage::Vertex must ignore UCL_X64_COMPUTE_LINEARIZE");
+    assert_eq!(id_gs_on, base_id, "Stage::Geometry must ignore UCL_X64_COMPUTE_LINEARIZE");
+    assert_eq!(id_hlsl_on, base_id, "HLSL Compute backend must ignore UCL_X64_COMPUTE_LINEARIZE");
+    assert_eq!(translated::salt_x64_compute_linearize(0, Stage::Compute, true, true), 0);
+    assert!(!pk_off.x64_compute_linearize);
+    assert!(pk_on.x64_compute_linearize);
+    assert_ne!(pk_on, pk_off);
 }

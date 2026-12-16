@@ -31,6 +31,19 @@ impl Lw {
     /// words — in the top of the LDS block when there is one (D3D12 allows
     /// 32 KB, the whole LDS), as the HLSL kernel lays it out.
     pub fn setup_storage(&mut self, lds: bool, slot: u32, safe_bar: bool) {
+        let _ = self.setup_storage_with_dm_loop(lds, slot, safe_bar, false);
+    }
+
+    /// Like [`Lw::setup_storage`], also provisioning the 2-word double-buffered lockstep flag for
+    /// divergent `SyncLoop`s inside `ucl_lds[8192]` when `lds == true` (staying within the 32 KiB
+    /// `cs_6_6` TGSM cap) or as a dedicated `ucl_dm_loop_any[2]` groupshared array when `!lds`.
+    pub(super) fn setup_storage_with_dm_loop(
+        &mut self,
+        lds: bool,
+        slot: u32,
+        safe_bar: bool,
+        needs_dm_loop_any: bool,
+    ) -> Option<(super::ops::GroupShared, u32)> {
         let i32 = self.s.m.i32();
         self.xslot = slot.max(1);
         if lds {
@@ -41,28 +54,37 @@ impl Lw {
                 // matching `recomp::emit::safe_barrier_prelude`.
                 self.safe_bar = Some((g, 8189));
             }
+            let bar_words = if safe_bar { 2 } else { 0 };
+            let dm_words = if needs_dm_loop_any { 2 } else { 0 };
+            let dm_loop_any = needs_dm_loop_any.then(|| (g, 8191 - bar_words - 2));
             if self.split {
-                // HLSL: exchange base = 8192 - slots - counters - 1 (- 2 if safe_bar)
+                // HLSL: exchange base = 8192 - slots - counters - 1 (- 2 if safe_bar) (- 2 if dm_loop_any)
                 // (Partner::Spin: 4 · slot per console wave + 2 counters each; Partner::Present
                 // uses GROUP_SYNC with single-buffered 2 · slot per console wave and zero counters).
-                let bar_words = if safe_bar { 2 } else { 0 };
                 if self.partner == Partner::Present {
                     let slots = 2 * self.xslot * self.waves;
-                    let base = 8192 - slots - 1 - bar_words;
+                    let base = 8192 - slots - 1 - bar_words - dm_words;
                     self.lds_top = base - 1;
                     self.xs = Some((g, base));
                     self.xw = Some((g, 8191));
                 } else {
                     let slots = 4 * self.xslot * self.waves;
-                    let base = 8192 - slots - 2 * self.waves - 1 - bar_words;
+                    let base = 8192 - slots - 2 * self.waves - 1 - bar_words - dm_words;
                     self.lds_top = base - 1;
                     self.xs = Some((g, base));
                     self.xc = Some((g, base + slots));
                     self.xw = Some((g, 8191));
                 }
             } else {
-                self.lds_top = if safe_bar { 8188 } else { 8191 };
+                self.lds_top = if needs_dm_loop_any {
+                    8188 - bar_words
+                } else if safe_bar {
+                    8188
+                } else {
+                    8191
+                };
             }
+            dm_loop_any
         } else {
             if self.split && !self.pure_lane_split {
                 let w = self.s.groupshared("ucl_xw", i32, 1);
@@ -78,6 +100,7 @@ impl Lw {
                 let b = self.s.groupshared("ucl_bar", i32, 2);
                 self.safe_bar = Some((b, 0));
             }
+            needs_dm_loop_any.then(|| (self.s.groupshared("ucl_dm_loop_any", i32, 2), 0))
         }
     }
 
@@ -372,6 +395,18 @@ impl Lw {
 /// or atomic still needs a UAV fence (`UCL_X64_GLOBAL_WAITCNT_ORDER=1`).
 const GLOBAL_WROTE_BIT: u32 = 4;
 
+/// Bit 31 of `xc[cbase + 2*cw + half]`: partner timed out or counter overflowed (fail-closed).
+const SPIN_XC_FAIL: u32 = 0x8000_0000;
+/// Bit 30 of `xc[cbase + 2*cw + half]`: partner reached `tail` and exited cleanly.
+const SPIN_XC_EXIT: u32 = 0x4000_0000;
+/// Upper status bits of `xc` (`FAIL | EXIT`).
+const SPIN_XC_FLAGS: u32 = SPIN_XC_FAIL | SPIN_XC_EXIT;
+/// Lower 30-bit arrival counter mask (`0x3FFF_FFFF`).
+const SPIN_XC_COUNT_MASK: u32 = 0x3FFF_FFFF;
+/// Calibrated poll budget for `spin_exchange` and `safe_barrier_sync` (~270 ms at 2 GHz with
+/// ramping pure-ALU backoff; safely below the 2 s Windows TDR ceiling).
+const POLL_TIMEOUT_BUDGET: u32 = 1 << 22;
+
 pub(super) fn is_global_store_or_atomic(d: &crate::gpu::rdna2::Decoded) -> bool {
     matches!(
         d.enc.name,
@@ -465,6 +500,15 @@ impl Lw {
                 self.meet_only();
                 self.global_and_lds_met();
             }
+            None if self.partner == Partner::Present => {
+                // Under `Partner::Present`, `meet_only()` emits `GROUP_SYNC`, which must NEVER sit
+                // inside a wave-divergent branch (`VAR_XLW` can differ across waves after a
+                // divergent global store or linearized block). `global_and_lds_met()` predicates
+                // its `VAR_XLW` write via `wr()` / `block_guard`.
+                self.s.barrier(barrier::UAV_FENCE_GLOBAL);
+                self.meet_only();
+                self.global_and_lds_met();
+            }
             None => {
                 let b = self.andc(w, GLOBAL_WROTE_BIT);
                 let c = self.nz(b);
@@ -499,6 +543,12 @@ impl Lw {
             match self.s.m.const_u64(w) {
                 Some(v) if v as u32 & wait == 0 => {}
                 Some(_) => self.meet_only(),
+                None if self.partner == Partner::Present => {
+                    // Under `Partner::Present`, `meet_only()` emits `GROUP_SYNC`, which would
+                    // deadlock if gated on a wave-divergent `VAR_XLW` value. `lds_met()` inside
+                    // `meet()` still predicates its `VAR_XLW` write on `block_guard`.
+                    self.meet_only();
+                }
                 None => {
                     let b = self.andc(w, wait);
                     let c = self.nz(b);
@@ -613,6 +663,47 @@ impl Lw {
         self.spin_exchange(&stores, &loads)
     }
 
+    /// Pure-ALU ramping poll backoff (`delay = min(4 + (n >> 6), 32)`, LCG anchored via
+    /// `acc == 0xA5A5_5A5A` into `n + 1 + extra`): throttles SM shared-memory atomic contention
+    /// without extra TGSM or intrinsics, and survives `Module::optimize()` and GPU backend
+    /// loop-deletion passes because `acc` depends on the opaque `gs_atomic` result `poll_val`.
+    fn emit_poll_backoff(&mut self, n: Value, poll_val: Value) -> Value {
+        let i32 = self.s.m.i32();
+        let shifted = self.lshrc(n, 6);
+        let raw_delay = self.addc(shifted, 4);
+        let max_delay = self.c(32);
+        let delay = self.umin(raw_delay, max_delay);
+        let seed = self.xor(poll_val, n);
+
+        let bk_pre = self.cur();
+        let bk_lp = self.block(Some(2));
+        let bk_done = self.block(Some(1));
+        self.br(bk_lp);
+
+        self.s.m.set_block(bk_lp);
+        let bi = self.s.m.phi(i32);
+        let acc = self.s.m.phi(i32);
+        let z0 = self.c(0);
+        self.s.m.add_incoming(bi, z0, bk_pre);
+        self.s.m.add_incoming(acc, seed, bk_pre);
+        let lcg_mul = self.c(1_664_525);
+        let acc_mul = self.mul(acc, lcg_mul);
+        let acc1 = self.addc(acc_mul, 1_013_904_223);
+        let bi1 = self.addc(bi, 1);
+        let keep = self.cmp(Pred::ULt, bi1, delay);
+        let bk_back = self.cur();
+        self.cond_br(keep, bk_lp, bk_done);
+        self.s.m.add_incoming(bi, bi1, bk_back);
+        self.s.m.add_incoming(acc, acc1, bk_back);
+
+        self.s.m.set_block(bk_done);
+        let hit = self.cmpc(Pred::Eq, acc1, 0xA5A5_5A5A);
+        let z1 = self.c(0);
+        let extra = self.selc(hit, 1, z1);
+        let n_inc = self.addc(n, 1);
+        self.add(n_inc, extra)
+    }
+
     /// The spin exchange with explicit slot offsets: this half stores `(offset, value)`
     /// pairs (per lane allowed), then reads the partner's slot at `loads`.
     fn spin_exchange(&mut self, stores: &[(Value, Value)], loads: &[Value]) -> Vec<Value> {
@@ -671,22 +762,23 @@ impl Lw {
             let other = lw.add(other, ho);
             let other = lw.addc(other, cbase);
             lw.guarded(first, &mut |lw| {
-                const FAIL: u32 = 0x8000_0000;
                 let old = lw.s.gs_atomic(super::module::RmwOp::Add, xc, own, lanes);
                 let after = lw.add(old, lanes);
                 let bounds = lw.or(old, after);
                 let bounds = lw.or(bounds, need);
-                let bounds_high = lw.andc(bounds, FAIL);
+                let bounds_high = lw.andc(bounds, SPIN_XC_FLAGS);
                 let bounds_fail = lw.cmpc(Pred::Ne, bounds_high, 0);
                 let pre = lw.cur();
                 let lp = lw.block(Some(3));
                 let check_done = lw.block(Some(1));
+                let check_exit = lw.block(Some(1));
                 let check_timeout = lw.block(Some(1));
                 let timeout = lw.block(Some(1));
                 let check_race = lw.block(Some(1));
+                let check_race_exit = lw.block(Some(1));
                 let retry = lw.block(Some(1));
                 let success = lw.block(Some(2));
-                let failure = lw.block(Some(3));
+                let failure = lw.block(Some(5));
                 let ex = lw.block(Some(2));
                 lw.cond_br(bounds_fail, failure, lp);
                 lw.s.m.set_block(lp);
@@ -695,33 +787,45 @@ impl Lw {
                 let z = lw.c(0);
                 lw.s.m.add_incoming(n, z, pre);
                 let c = lw.s.gs_atomic(super::module::RmwOp::Add, xc, other, z);
-                let partner_high = lw.andc(c, FAIL);
+                let partner_high = lw.andc(c, SPIN_XC_FAIL);
                 let partner_failed = lw.cmpc(Pred::Ne, partner_high, 0);
                 lw.cond_br(partner_failed, failure, check_done);
 
                 lw.s.m.set_block(check_done);
-                let done = lw.cmp(Pred::UGe, c, need);
-                lw.cond_br(done, success, check_timeout);
+                let cnt = lw.andc(c, SPIN_XC_COUNT_MASK);
+                let done = lw.cmp(Pred::UGe, cnt, need);
+                lw.cond_br(done, success, check_exit);
+
+                lw.s.m.set_block(check_exit);
+                let partner_exit_bit = lw.andc(c, SPIN_XC_EXIT);
+                let partner_exited = lw.cmpc(Pred::Ne, partner_exit_bit, 0);
+                lw.cond_br(partner_exited, failure, check_timeout);
 
                 lw.s.m.set_block(check_timeout);
-                let n1 = lw.addc(n, 1);
-                let out = lw.cmpc(Pred::UGe, n1, 1 << 20);
+                let n1 = lw.emit_poll_backoff(n, c);
+                let out = lw.cmpc(Pred::UGe, n1, POLL_TIMEOUT_BUDGET);
                 let keep_polling = lw.cur();
                 lw.cond_br(out, timeout, lp);
                 lw.s.m.add_incoming(n, n1, keep_polling);
 
                 lw.s.m.set_block(timeout);
-                let marked = lw.orc(c, FAIL);
+                let marked = lw.orc(c, SPIN_XC_FAIL);
                 let actual = lw.s.gs_cmpxchg(xc, other, c, marked);
                 let marked_partner = lw.cmp(Pred::Eq, actual, c);
-                let actual_high = lw.andc(actual, FAIL);
+                let actual_high = lw.andc(actual, SPIN_XC_FAIL);
                 let already_failed = lw.cmpc(Pred::Ne, actual_high, 0);
                 let failed = lw.lor(marked_partner, already_failed);
                 lw.cond_br(failed, failure, check_race);
 
                 lw.s.m.set_block(check_race);
-                let raced_done = lw.cmp(Pred::UGe, actual, need);
-                lw.cond_br(raced_done, success, retry);
+                let actual_cnt = lw.andc(actual, SPIN_XC_COUNT_MASK);
+                let raced_done = lw.cmp(Pred::UGe, actual_cnt, need);
+                lw.cond_br(raced_done, success, check_race_exit);
+
+                lw.s.m.set_block(check_race_exit);
+                let actual_exit = lw.andc(actual, SPIN_XC_EXIT);
+                let raced_exit = lw.cmpc(Pred::Ne, actual_exit, 0);
+                lw.cond_br(raced_exit, failure, retry);
 
                 lw.s.m.set_block(retry);
                 let retry_from = lw.cur();
@@ -812,6 +916,29 @@ impl Lw {
         });
     }
 
+    /// Publish `SPIN_XC_EXIT` (bit 30) on this half's arrival counter when leaving the shader
+    /// (`tail`), allowing a partner half polling in [`Lw::spin_exchange`] to escape in a single
+    /// poll instead of spinning to timeout while preserving any already-completed final exchange.
+    pub fn spin_exchange_exit(&mut self) {
+        if self.partner != Partner::Spin {
+            return;
+        }
+        let Some((xc, cbase)) = self.xc else { return };
+        let has_partner = self.cmpc(Pred::Ne, self.xn, 0);
+        let _ = self.guarded(has_partner, &mut |lw| {
+            lw.s.barrier(barrier::TGSM_FENCE);
+            let first = lw.s.wave_is_first_lane();
+            lw.guarded(first, &mut |lw| {
+                let own = lw.shlc(lw.cw, 1);
+                let own = lw.add(own, lw.half);
+                let own = lw.addc(own, cbase);
+                let exit_bit = lw.c(SPIN_XC_EXIT);
+                let _ = lw.s.gs_atomic(RmwOp::Or, xc, own, exit_bit);
+                Ok(())
+            })
+        });
+    }
+
     /// Bounded, early-exit-safe workgroup barrier (`ucl_s_barrier`), matching
     /// `recomp::emit::PRELUDE_SAFE_BARRIER`.
     pub fn safe_barrier_sync(&mut self) {
@@ -837,6 +964,7 @@ impl Lw {
                 let one = lw.c(1);
                 let old = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, one);
                 let gen = lw.lshrc(old, 12);
+                let gen_bits = lw.shlc(gen, 12);
                 let g1 = lw.addc(gen, 1);
                 let g1m = lw.andc(g1, 0xF_FFFF);
                 let next_state = lw.shlc(g1m, 12);
@@ -847,7 +975,9 @@ impl Lw {
                 let do_cas = lw.block(Some(1));
                 let chk_timeout = lw.block(Some(2));
                 let do_timeout = lw.block(Some(1));
-                let ex = lw.block(Some(3));
+                let to_lp = lw.block(Some(2));
+                let to_cas = lw.block(Some(1));
+                let ex = lw.block(Some(4));
                 lw.br(lp);
 
                 lw.s.m.set_block(lp);
@@ -875,8 +1005,8 @@ impl Lw {
                 lw.cond_br(won, ex, chk_timeout);
 
                 lw.s.m.set_block(chk_timeout);
-                let timed_out = lw.cmpc(Pred::UGe, n, 1 << 20);
-                let n1 = lw.addc(n, 1);
+                let n1 = lw.emit_poll_backoff(n, s_val);
+                let timed_out = lw.cmpc(Pred::UGe, n1, POLL_TIMEOUT_BUDGET);
                 let me = lw.cur();
                 lw.s.m.add_incoming(n, n1, me);
                 lw.cond_br(timed_out, do_timeout, lp);
@@ -886,8 +1016,39 @@ impl Lw {
                 lw.wr(ok_var, z3);
                 let neg1 = lw.c(0xFFFF_FFFF);
                 lw.s.gs_atomic(RmwOp::Add, bar, alive_idx, neg1);
-                lw.s.gs_cmpxchg(bar, state_idx, s_val, next_state);
-                lw.br(ex);
+                let to_pre = lw.cur();
+                lw.br(to_lp);
+
+                lw.s.m.set_block(to_lp);
+                let cur = lw.s.m.phi(i32);
+                let tries = lw.s.m.phi(i32);
+                let z4 = lw.c(0);
+                lw.s.m.add_incoming(cur, s_val, to_pre);
+                lw.s.m.add_incoming(tries, z4, to_pre);
+                let cur_gen = lw.lshrc(cur, 12);
+                let to_gen_done = lw.cmp(Pred::Ne, cur_gen, gen);
+                lw.cond_br(to_gen_done, ex, to_cas);
+
+                lw.s.m.set_block(to_cas);
+                let cur_arr = lw.andc(cur, 0xFFF);
+                let has_arr = lw.cmpc(Pred::Ne, cur_arr, 0);
+                let arr_dec = lw.sub(cur_arr, one);
+                let rem_arr = lw.sel(has_arr, arr_dec, z4);
+                let alive_now = lw.s.gs_atomic(RmwOp::Add, bar, alive_idx, z4);
+                let no_alive_now = lw.cmp(Pred::SLe, alive_now, z4);
+                let rem_ready = lw.cmp(Pred::UGe, rem_arr, alive_now);
+                let advance = lw.lor(no_alive_now, rem_ready);
+                let stay_state = lw.or(gen_bits, rem_arr);
+                let desired = lw.sel(advance, next_state, stay_state);
+                let to_orig = lw.s.gs_cmpxchg(bar, state_idx, cur, desired);
+                let cas_won = lw.cmp(Pred::Eq, to_orig, cur);
+                let tries1 = lw.addc(tries, 1);
+                let tries_done = lw.cmpc(Pred::UGe, tries1, 64);
+                let to_done = lw.lor(cas_won, tries_done);
+                let to_back = lw.cur();
+                lw.s.m.add_incoming(cur, to_orig, to_back);
+                lw.s.m.add_incoming(tries, tries1, to_back);
+                lw.cond_br(to_done, ex, to_lp);
 
                 lw.s.m.set_block(ex);
                 Ok(())
@@ -899,16 +1060,14 @@ impl Lw {
             let new_alive = lw.selc(fail, 0, cur_alive);
             lw.wr(VAR_BAR_ALIVE, new_alive);
             lw.s.barrier(mem_fence);
-            if lw.mesh.is_some() {
-                if let Some(target) = lw.xdead_target() {
-                    if lw.init.mem.is_some() {
-                        let p = lw.init.slot(&mut lw.s, VAR_BAR_ALIVE);
-                        lw.s.m.store(p, new_alive, 4);
-                    }
-                    let cont = lw.block(Some(1));
-                    lw.cond_br(fail, target, cont);
-                    lw.s.m.set_block(cont);
+            if let Some(target) = lw.xdead_target() {
+                if lw.init.mem.is_some() {
+                    let p = lw.init.slot(&mut lw.s, VAR_BAR_ALIVE);
+                    lw.s.m.store(p, new_alive, 4);
                 }
+                let cont = lw.block(Some(1));
+                lw.cond_br(fail, target, cont);
+                lw.s.m.set_block(cont);
             }
             Ok(())
         });
@@ -1403,17 +1562,7 @@ pub(super) struct SpinExchangeCtx<'a> {
     pub batch_end: &'a BTreeMap<u64, bool>,
 }
 
-/// Conservative superset predicate: `true` if `d` may invoke `spin_exchange` / `xdead_exit` when
-/// `Partner::Spin` is active (`ENC_DS`, zero-count `s_waitcnt*` / global stores/atomics with
-/// `track_global_order`, coherent `SMEM`, `V_READFIRSTLANE`/`V_READLANE`, `batch_ballot`, or
-/// non-local `write_mask`/`ballot`).
-fn inst_may_spin_exchange(d: &Decoded, spin: &SpinExchangeCtx<'_>) -> bool {
-    if d.enc.name == "ENC_DS" && d.inst.name != "DS_NOP" {
-        return true;
-    }
-    if spin.track_global_order && (is_zero_global_waitcnt(d) || is_global_store_or_atomic(d)) {
-        return true;
-    }
+fn inst_may_exchange_common(d: &Decoded, spin: &SpinExchangeCtx<'_>) -> bool {
     if d.enc.name == "ENC_SMEM" && is_coherent_mem(d) {
         return true;
     }
@@ -1447,6 +1596,20 @@ fn inst_may_spin_exchange(d: &Decoded, spin: &SpinExchangeCtx<'_>) -> bool {
         }
     }
     false
+}
+
+/// Conservative superset predicate: `true` if `d` may invoke `spin_exchange` / `xdead_exit` when
+/// `Partner::Spin` is active (`ENC_DS`, zero-count `s_waitcnt*` / global stores/atomics with
+/// `track_global_order`, coherent `SMEM`, `V_READFIRSTLANE`/`V_READLANE`, `batch_ballot`, or
+/// non-local `write_mask`/`ballot`).
+fn inst_may_spin_exchange(d: &Decoded, spin: &SpinExchangeCtx<'_>) -> bool {
+    if d.enc.name == "ENC_DS" && d.inst.name != "DS_NOP" {
+        return true;
+    }
+    if spin.track_global_order && (is_zero_global_waitcnt(d) || is_global_store_or_atomic(d)) {
+        return true;
+    }
+    inst_may_exchange_common(d, spin)
 }
 
 /// Strictly conservative, hang-proof CFG barrier-uniformity verifier for `wave64 split` compute
@@ -1906,6 +2069,8 @@ pub(super) fn cfg_compute_partner_present_safe(
         rpo_pos[b] = i;
     }
 
+    let writes_lds = crate::gpu::recomp::emit::lds_order_wanted()
+        && crate::gpu::recomp::emit::writes_lds(&cfg.insts);
     let mut has_sync = vec![false; nb];
     let mut any_sync = false;
     let mut has_dcache_inv = false;
@@ -1937,7 +2102,7 @@ pub(super) fn cfg_compute_partner_present_safe(
         };
         for &idx in &cfg.blocks[b].insts {
             let d = &cfg.insts[idx];
-            if d.inst.name == "S_BARRIER" || inst_may_direct_mesh_exchange(d, spin) {
+            if d.inst.name == "S_BARRIER" || inst_may_direct_mesh_exchange(d, spin, writes_lds) {
                 has_sync[b] = true;
                 any_sync = true;
             }
@@ -2281,13 +2446,28 @@ pub(super) fn cfg_compute_partner_present_safe(
 }
 
 /// Conservative superset predicate for cross-half `Partner::Present` (`GROUP_SYNC`) exchanges in
-/// DirectMesh `ms_6_6` (identical to [`inst_may_spin_exchange`] except intra-half `DS_SWIZZLE_B32`
-/// uses wave32 `WaveReadLaneAt` with no barrier).
-fn inst_may_direct_mesh_exchange(d: &Decoded, spin: &SpinExchangeCtx<'_>) -> bool {
-    if d.enc.name == "ENC_DS" && matches!(d.inst.name, "DS_NOP" | "DS_SWIZZLE_B32") {
-        return false;
+/// DirectMesh `ms_6_6`, two-pass Mesh, and linearized Compute:
+/// - Exempts `DS_NOP` and intra-half `DS_SWIZZLE_B32` (uses wave32 `WaveReadLaneAt` with no barrier).
+/// - Marks `DS_BPERMUTE_B32` / `DS_PERMUTE_B32` always; other `ENC_DS` (`DS_READ*`/`DS_WRITE*`/etc.)
+///   only when `writes_lds` is true (`lds_in_order` returns immediately when `!self.writes_lds`).
+/// - Under `track_global_order`, marks only `is_zero_global_waitcnt(d)` (`note_global_write` on
+///   global stores/atomics only sets a bit in `VAR_XLW` and never emits a sync).
+fn inst_may_direct_mesh_exchange(
+    d: &Decoded,
+    spin: &SpinExchangeCtx<'_>,
+    writes_lds: bool,
+) -> bool {
+    if d.enc.name == "ENC_DS" {
+        return match d.inst.name {
+            "DS_NOP" | "DS_SWIZZLE_B32" => false,
+            "DS_BPERMUTE_B32" | "DS_PERMUTE_B32" => true,
+            _ => writes_lds,
+        };
     }
-    inst_may_spin_exchange(d, spin)
+    if spin.track_global_order && is_zero_global_waitcnt(d) {
+        return true;
+    }
+    inst_may_exchange_common(d, spin)
 }
 
 /// One topological item of a DirectMesh Condensation-DAG lockstep linearization plan.
@@ -2390,6 +2570,8 @@ pub(super) fn cfg_direct_mesh_sync_uniform_with_breaks(
         rpo_pos[b] = i;
     }
 
+    let writes_lds = crate::gpu::recomp::emit::lds_order_wanted()
+        && crate::gpu::recomp::emit::writes_lds(&cfg.insts);
     let mut has_sync = vec![false; nb];
     let mut any_sync = false;
     let mut has_dcache_inv = false;
@@ -2408,7 +2590,7 @@ pub(super) fn cfg_direct_mesh_sync_uniform_with_breaks(
         for &idx in &cfg.blocks[b].insts {
             let d = &cfg.insts[idx];
             if (!elide_s_barrier && d.inst.name == "S_BARRIER")
-                || (split_wave64 && inst_may_direct_mesh_exchange(d, spin))
+                || (split_wave64 && inst_may_direct_mesh_exchange(d, spin, writes_lds))
             {
                 has_sync[b] = true;
                 any_sync = true;
@@ -2660,24 +2842,70 @@ pub(super) fn cfg_direct_mesh_sync_uniform_with_breaks(
     )
 }
 
+/// How [`plan_linearize`] handles guest `S_BARRIER` instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinearizeBarrierMode {
+    /// Fail closed (`None`) on any `S_BARRIER` (DirectMesh / two-pass Mesh with memory writes).
+    Reject,
+    /// Elide store-free `S_BARRIER` (`direct_mesh_elide_barrier == true`).
+    Elide,
+    /// Keep `S_BARRIER` as a workgroup `GROUP_SYNC` sync point (`block_has_sync[b] = true`,
+    /// Compute `UCL_X64_COMPUTE_LINEARIZE`).
+    Linearize,
+}
+
 /// Build a deadlock-free Condensation-DAG lockstep linearization plan for a DirectMesh `ms_6_6`
 /// (or two-pass `Entry::Mesh`) shader whose cross-half `Partner::Present` exchanges fall inside
 /// wave-divergent branches or single-level natural loops.
 ///
-/// Every sync block sits at top-level (or `SyncLoop`-body) unconditional control flow in
-/// topological DAG order (with per-wave `block_guard` predicating writes and guarding memory ops
-/// when `!always_run`), while non-sync blocks and sync-free reducible natural loops run inside
-/// `guarded(cur_blk == id)`. Single-level sync-bearing natural loops run either in zero-TGSM
-/// uniform lockstep (when entry & loop exit/backedge branches are workgroup-uniform) or in
-/// double-buffered 8-byte TGSM `ucl_dm_loop_any[2]` lockstep. Fails closed (`None`) on nested
-/// sync-bearing loops, non-elided memory `S_BARRIER`, irreducible loops, or indirect/trap/call/
-/// mid-block `S_ENDPGM`.
+/// Wrapper around [`plan_linearize`] preserving DirectMesh/Mesh `s3` wave-index taint (`1 << 3`)
+/// and store-present `S_BARRIER` rejection.
 pub(super) fn plan_direct_mesh_linearize(
     cfg: &Cfg,
     threads: u32,
     exec_wave64: bool,
     split_wave64: bool,
     elide_s_barrier: bool,
+    waterfall_seeds: &super::waterfall::WaterfallSeeds,
+    spin: &SpinExchangeCtx<'_>,
+) -> Option<Vec<DirectMeshDagItem>> {
+    let barrier_mode = if elide_s_barrier {
+        LinearizeBarrierMode::Elide
+    } else {
+        LinearizeBarrierMode::Reject
+    };
+    plan_linearize(
+        cfg,
+        threads,
+        exec_wave64,
+        split_wave64,
+        barrier_mode,
+        1u128 << 3,
+        waterfall_seeds,
+        spin,
+    )
+}
+
+/// Build a deadlock-free Condensation-DAG lockstep linearization plan for a DirectMesh `ms_6_6`,
+/// two-pass `Entry::Mesh`, or opt-in split-wave64 `Entry::Compute` shader whose cross-half
+/// `Partner::Present` exchanges or `S_BARRIER`s fall inside wave-divergent branches or
+/// single-level natural loops.
+///
+/// Every sync block sits at top-level (or `SyncLoop`-body) unconditional control flow in
+/// topological DAG order (with per-wave `block_guard` predicating writes and guarding memory ops
+/// when `!always_run`), while non-sync blocks and sync-free reducible natural loops run inside
+/// `guarded(cur_blk == id)`. Single-level sync-bearing natural loops run either in zero-TGSM
+/// uniform lockstep (when entry & loop exit/backedge branches are workgroup-uniform) or in
+/// double-buffered 8-byte TGSM lockstep. Fails closed (`None`) on nested sync-bearing loops,
+/// rejected `S_BARRIER`, irreducible loops, or indirect/trap/call/mid-block `S_ENDPGM`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_linearize(
+    cfg: &Cfg,
+    threads: u32,
+    exec_wave64: bool,
+    split_wave64: bool,
+    barrier_mode: LinearizeBarrierMode,
+    extra_init_taint: u128,
     waterfall_seeds: &super::waterfall::WaterfallSeeds,
     spin: &SpinExchangeCtx<'_>,
 ) -> Option<Vec<DirectMeshDagItem>> {
@@ -2688,9 +2916,6 @@ pub(super) fn plan_direct_mesh_linearize(
     if threads <= hw_lanes {
         return None;
     }
-    if spin.track_global_order {
-        return None;
-    }
 
     let nb = cfg.blocks.len();
     let mut rpo_pos = vec![usize::MAX; nb];
@@ -2698,6 +2923,8 @@ pub(super) fn plan_direct_mesh_linearize(
         rpo_pos[b] = i;
     }
 
+    let writes_lds = crate::gpu::recomp::emit::lds_order_wanted()
+        && crate::gpu::recomp::emit::writes_lds(&cfg.insts);
     let mut block_has_sync = vec![false; nb];
     let mut has_dcache_inv = false;
     let mut exits = Vec::new();
@@ -2726,8 +2953,12 @@ pub(super) fn plan_direct_mesh_linearize(
         };
         for &idx in &cfg.blocks[b].insts {
             let d = &cfg.insts[idx];
-            if !elide_s_barrier && d.inst.name == "S_BARRIER" {
-                return None;
+            if d.inst.name == "S_BARRIER" {
+                match barrier_mode {
+                    LinearizeBarrierMode::Reject => return None,
+                    LinearizeBarrierMode::Elide => {}
+                    LinearizeBarrierMode::Linearize => block_has_sync[b] = true,
+                }
             }
             if matches!(d.inst.name, "S_DCACHE_INV" | "S_GL1_INV" | "BUFFER_GL1_INV") {
                 has_dcache_inv = true;
@@ -2735,7 +2966,7 @@ pub(super) fn plan_direct_mesh_linearize(
             if d.inst.name.starts_with("S_ENDPGM") {
                 return None;
             }
-            if split_wave64 && inst_may_direct_mesh_exchange(d, spin) {
+            if split_wave64 && inst_may_direct_mesh_exchange(d, spin, writes_lds) {
                 block_has_sync[b] = true;
             }
         }
@@ -2883,7 +3114,7 @@ pub(super) fn plan_direct_mesh_linearize(
             const TTMP_MASK: u128 = ((1u128 << 16) - 1) << 108;
             const SCC_BIT: u128 = 1 << 125;
             const EXEC_MASK: u128 = 3 << 126;
-            let init_taint: u128 = VCC_MASK | TTMP_MASK | EXEC_MASK | (1u128 << 3);
+            let init_taint: u128 = VCC_MASK | TTMP_MASK | EXEC_MASK | extra_init_taint;
             let entry = cfg.rpo[0];
             let mut in_taint = vec![0u128; nb];
             let mut in_wf_taint = vec![0u128; nb];
@@ -3028,6 +3259,9 @@ pub(super) fn plan_direct_mesh_linearize(
                     has_sync: block_has_sync[b],
                     always_run: false,
                 });
+                if matches!(cfg.blocks[b].term, Term::End) {
+                    prior_possible_asymmetric_exit = true;
+                }
             }
             Some(h) if b == h && !loop_has_sync[h] => {
                 let idx = items.len();
@@ -3136,9 +3370,13 @@ pub(super) fn plan_direct_mesh_linearize(
                 let has_inner_loop = body_items
                     .iter()
                     .any(|bi| matches!(bi, DirectMeshDagItem::Loop { .. }));
+                let has_inner_end = loop_blocks
+                    .iter()
+                    .any(|&x| matches!(cfg.blocks[x].term, Term::End));
                 let uniform_lockstep = uniform_sync_headers[h]
                     && !prior_possible_asymmetric_exit
-                    && !has_inner_loop;
+                    && !has_inner_loop
+                    && !has_inner_end;
                 if !uniform_lockstep {
                     prior_possible_asymmetric_exit = true;
                 }
@@ -5013,6 +5251,575 @@ mod uniform_barrier_sync_tests {
             assert!(
                 can_reach_ret_without_sync(&neg_cfg, &neg_succs),
                 "negative fixture with budget exit rerouted to %{ret_lbl} must be rejected by checker"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_barrier_sync_timeout_decrements_arrived_without_premature_gen_advance_and_exits_compute() {
+        use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let split_opts = split_opts();
+
+        // 256-thread (4 console waves = 8 hardware wave32s) LDS compute shader where:
+        // - Wave 0 early-exits (`S_ENDPGM`) BEFORE `S_BARRIER`,
+        // - Wave 1 executes a delay loop, writes `LDS[0] = 0xCAFE_1234`, then reaches `S_BARRIER`,
+        // - Waves 2 & 3 wait at `S_BARRIER` and read `LDS[0]`.
+        let early_exit_blk = ins("S_ENDPGM", "ENC_SOPP", &[]);
+        let delay_body = [
+            ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 129)]),
+            ins("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 9), ("SSRC1", 128)]),
+        ]
+        .concat();
+        let delay_back = (-((delay_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut writer_blk = encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 9), ("SSRC0", 255)], Some(256)).unwrap();
+        writer_blk.extend_from_slice(&delay_body);
+        writer_blk.extend_from_slice(&encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", delay_back)], None).unwrap());
+        writer_blk.extend_from_slice(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]),
+            encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 255)], Some(0xCAFE_1234)).unwrap(),
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 2), ("DATA0", 3)]),
+        ].concat());
+
+        let mut code = [
+            ins("S_LSHR_B32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 0), ("SSRC1", 134)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (early_exit_blk.len() / 4) as u64)]),
+        ]
+        .concat();
+        code.extend_from_slice(&early_exit_blk);
+        code.extend_from_slice(&[
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 129)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (writer_blk.len() / 4) as u64)]),
+        ].concat());
+        code.extend_from_slice(&writer_blk);
+        code.extend_from_slice(&[
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]),
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 2)]),
+            ins("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+
+        let cs256 = CsInterface {
+            threads: [256, 1, 1],
+            user_sgprs: 0,
+            tgid: [false; 3],
+            tg_size: true,
+            tid_components: 1,
+            lds_bytes: Some(4096),
+        };
+        let k = {
+            let _cl = recomp::emit::set_x64_compute_linearize_for_test(false);
+            kernel::translate_compute(&code, split_opts, &cs256).expect("translate safe_barrier compute")
+        };
+        validate::validate(&k.dxil).expect("validate safe_barrier compute");
+
+        // Minimal straight-line `S_BARRIER` + `GLOBAL_STORE_DWORD` forced onto `safe_barrier_sync`
+        // to verify Compute timeout branches cleanly to `xdead_target()` before post-barrier stores.
+        let min_code = [
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 0), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let k_min = {
+            let _pp = recomp::emit::set_x64_partner_present_verified_for_test(false);
+            let _ubs = recomp::emit::set_x64_uniform_barrier_sync_for_test(false);
+            let _cl = recomp::emit::set_x64_compute_linearize_for_test(false);
+            kernel::translate_compute(&min_code, split_opts, &cs(false)).expect("translate min safe_barrier")
+        };
+        validate::validate(&k_min.dxil).expect("validate min safe_barrier");
+
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_min.dxil).expect("disasm min safe_barrier");
+            let main_body = dis
+                .split("define void @main(")
+                .nth(1)
+                .and_then(|s| s.split("\n}\n").next())
+                .unwrap_or(&dis);
+            assert!(
+                main_body.matches("cmpxchg ").count() >= 2,
+                "safe_barrier_sync must emit both wait-CAS and bounded same-gen timeout CAS-decrement:\n{dis}"
+            );
+            assert!(
+                main_body.contains("4194304"),
+                "safe_barrier_sync must use 1<<22 (4194304) poll timeout budget:\n{dis}"
+            );
+            assert!(
+                main_body.contains("1664525") && main_body.contains("1013904223"),
+                "safe_barrier_sync ramping ALU LCG backoff must survive Module::optimize():\n{dis}"
+            );
+            assert!(
+                main_body.lines().any(|l| l.contains("icmp uge i32 ") && l.ends_with(", 64")),
+                "safe_barrier_sync timeout CAS-decrement loop must be bounded to 64 retries:\n{dis}"
+            );
+            let after_rlf = main_body
+                .rsplit("dx.op.waveReadLaneFirst.i32")
+                .next()
+                .expect("okf waveReadLaneFirst in safe_barrier_sync");
+            assert!(
+                after_rlf.contains("dx.op.rawBufferStore"),
+                "expected post-barrier rawBufferStore after okf waveReadLaneFirst:\n{dis}"
+            );
+            let before_store = after_rlf
+                .split("dx.op.rawBufferStore")
+                .next()
+                .expect("rawBufferStore after safe_barrier_sync");
+            assert!(
+                before_store.contains("br i1 "),
+                "Compute safe_barrier_sync timeout must branch to xdead_target() before post-barrier stores:\n{dis}"
+            );
+        }
+
+        if runner::wave32_supported() == Ok(true) {
+            let init = vec![0xDEAD_BEEFu32; 256];
+            let out = runner::dispatch(&k.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+            assert!(
+                out[0..64].iter().all(|&v| v == 0xDEAD_BEEF),
+                "early-exiting wave 0 must leave output untouched"
+            );
+            assert!(
+                out[64..256].iter().all(|&v| v == 0xCAFE_1234),
+                "surviving waves must all observe post-barrier LDS write 0xCAFE_1234 (no premature gen advance)"
+            );
+        }
+    }
+
+    #[test]
+    fn spin_exchange_exit_bit_escapes_partner_exit_in_one_poll_and_preserves_completed_exchange_race() {
+        use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let split_opts = split_opts();
+
+        // (a) RDNA2 split-wave64 `Partner::Spin` compute shader performing cross-half `V_READLANE_B32`
+        //     exchanges across 256 threads (4 console waves = 8 hardware wave32s).
+        let spin_code = [
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 10), ("SRC0", 256), ("SRC1", 165)]), // lane 37
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", 256), ("SRC1", 133)]), // lane 5
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 12), ("SSRC0", 10), ("SSRC1", 11)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 12)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let cs256 = CsInterface {
+            threads: [256, 1, 1],
+            tid_components: 1,
+            ..Default::default()
+        };
+        let k_spin = {
+            let _pp = recomp::emit::set_x64_partner_present_verified_for_test(false);
+            let _cl = recomp::emit::set_x64_compute_linearize_for_test(false);
+            kernel::translate_compute(&spin_code, split_opts, &cs256).expect("translate spin compute")
+        };
+        validate::validate(&k_spin.dxil).expect("validate spin compute");
+
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_spin.dxil).expect("disasm spin compute");
+            let main_body = dis
+                .split("define void @main(")
+                .nth(1)
+                .and_then(|s| s.split("\n}\n").next())
+                .unwrap_or(&dis);
+            assert!(
+                main_body.contains("atomicrmw or i32 addrspace(3)*") && main_body.contains(", i32 1073741824"),
+                "spin_exchange_exit must publish SPIN_XC_EXIT (0x4000_0000 = 1073741824) via atomicrmw or:\n{dis}"
+            );
+            assert!(
+                main_body.contains("dx.op.barrier(i32 80, i32 8)"),
+                "spin_exchange_exit must emit TGSM_FENCE (barrier mode 8):\n{dis}"
+            );
+            let pos_mask = main_body
+                .find(", 1073741823")
+                .expect("COUNT_MASK (0x3FFF_FFFF = 1073741823) must mask poll count");
+            let pos_exit = main_body
+                .find(", 1073741824")
+                .expect("EXIT (0x4000_0000 = 1073741824) must be checked in poll loop");
+            assert!(
+                pos_mask < pos_exit,
+                "spin_exchange must check (c & COUNT_MASK) >= need BEFORE (c & EXIT) != 0:\n{dis}"
+            );
+            assert!(
+                main_body.contains("phi i32")
+                    && main_body.contains("mul i32 ")
+                    && main_body.contains("1664525")
+                    && main_body.contains("1013904223")
+                    && main_body.contains("4194304"),
+                "ramping LCG backoff loop + 1<<22 budget must survive Module::optimize():\n{dis}"
+            );
+        }
+
+        // (b) Direct `Lw` test where Half 1 (`upper`) exits immediately via `spin_exchange_exit()`
+        //     without entering `exchange()`, while Half 0 (`!upper`) calls `exchange()`: Half 0 must
+        //     escape on `SPIN_XC_EXIT` in 1 poll to `xdead_exit` with `VAR_XDEAD == 1`.
+        let cs64 = CsInterface {
+            threads: [64, 1, 1],
+            tid_components: 1,
+            ..Default::default()
+        };
+        let mut lw = super::super::lower::Lw::new(
+            &[],
+            &Default::default(),
+            split_opts,
+            &kernel::Entry::Compute(cs64),
+        );
+        assert_eq!(lw.partner, super::super::lower::Partner::Spin);
+        let (tid, _) = lw.setup_lanes_compute([64, 1, 1], false);
+        let mem = lw.mems[0];
+        let exit = lw.block(None);
+        let half0 = lw.block(Some(1));
+        lw.xdead_exit = Some(exit);
+        let up = lw.upper;
+        lw.cond_br(up, exit, half0);
+
+        lw.s.m.set_block(half0);
+        let payload = lw.c(0xDEAD_1234);
+        let got = lw.exchange(payload);
+        let one = lw.c(1);
+        let mark = lw.or(got, one);
+        let off0 = lw.shlc(tid, 2);
+        lw.s.raw_store(mem, off0, &[mark]);
+        lw.br(exit);
+
+        lw.xdead_exit = None;
+        lw.s.m.set_block(exit);
+        lw.seal(exit);
+        lw.spin_exchange_exit();
+        let dead = lw.rd(super::super::lower::VAR_XDEAD);
+        let off = lw.shlc(tid, 2);
+        let out_off = lw.addc(off, 64 * 4);
+        lw.s.raw_store(mem, out_off, &[dead]);
+        lw.s.m.ret();
+        let escape_kernel = lw
+            .finish([64, 1, 1], 32)
+            .expect("build spin_exchange_exit escape shader");
+        validate::validate(&escape_kernel.dxil).expect("validate spin_exchange_exit escape shader");
+
+        if runner::wave32_supported() == Ok(true) {
+            // Completed exchange race: all 4 console waves (256 threads) must see exact partner lanes
+            // even when the faster half reaches `tail` and sets `SPIN_XC_EXIT` immediately after its exchange.
+            let out_ok = runner::dispatch(&k_spin.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &[0u32; 256]).unwrap();
+            for tid in 0..256usize {
+                let base = (tid / 64) as u32 * 64;
+                let want = (base + 37) + (base + 5);
+                assert_eq!(out_ok[tid], want, "completed exchange race mismatch at tid={tid}");
+            }
+
+            // Partner early-exit escape: Half 0 must observe `SPIN_XC_EXIT` and exit to `xdead_exit`
+            // without executing the post-exchange store.
+            let mut init = vec![0xAAAA_BBBBu32; 128];
+            init[64..128].fill(0xFFFF_FFFF);
+            let out_esc = runner::dispatch(&escape_kernel.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+            assert!(
+                out_esc[0..32].iter().all(|&v| v == 0xAAAA_BBBB),
+                "Half 0 must jump to xdead_exit upon SPIN_XC_EXIT without storing post-exchange sentinel"
+            );
+            assert!(
+                out_esc[64..96].iter().all(|&v| v == 1),
+                "Half 0 must record VAR_XDEAD == 1 after SPIN_XC_EXIT escape"
+            );
+            assert!(
+                out_esc[96..128].iter().all(|&v| v == 0),
+                "Half 1 exited cleanly with VAR_XDEAD == 0"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_linearize_handles_s_barrier_lds_32k_tgsm_2d_tid_early_end_and_readonly_ds() {
+        use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let split_opts = split_opts();
+
+        // (a) Non-compact split-wave64 2D `[8, 16, 1]` compute shader with:
+        //     - early `S_ENDPGM` on Wave 0 (`flat 0..63`),
+        //     - divergent `SyncLoop` on Wave 1 (`flat 64..127`) containing `DS_WRITE_B32` + `S_BARRIER` + `DS_READ_B32`,
+        //     - LDS storage (`ucl_lds[8192]` = 32,768 B cap -> `dm_loop_any` carved INSIDE `ucl_lds`).
+        let w0_early = [
+            encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 255), ("VSRC1", 2)], Some(1000)).unwrap(),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 256 + 3)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let loop_body = [
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 8), ("SRC0", 10), ("VSRC1", 2)]),
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 3), ("DATA0", 8)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_XOR_B32", "ENC_VOP2", &[("VDST", 9), ("SRC0", 160), ("VSRC1", 2)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 9), ("SRC0", 130), ("VSRC1", 9)]),
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 10), ("ADDR", 9)]),
+            ins("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 256 + 5), ("VSRC1", 10)]),
+            ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 129)]),
+            ins("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+        ]
+        .concat();
+        let loop_back = (-((loop_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut code = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 131), ("VSRC1", 1)]), // v1 * 8
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 256 + 2), ("VSRC1", 0)]), // flat = v1 * 8 + v0
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 130), ("VSRC1", 2)]), // flat * 4
+            ins("S_LSHR_B32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 0), ("SSRC1", 134)]), // wave = tg_size >> 6
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (w0_early.len() / 4) as u64)]),
+        ]
+        .concat();
+        code.extend_from_slice(&w0_early);
+        code.extend_from_slice(&[
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 131)]), // 3 iterations
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 128)]),
+        ].concat());
+        code.extend_from_slice(&loop_body);
+        code.extend_from_slice(&encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", loop_back)], None).unwrap());
+        code.extend_from_slice(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 256 + 3)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 5), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+
+        let cs_2d = CsInterface {
+            threads: [8, 16, 1],
+            user_sgprs: 0,
+            tgid: [false; 3],
+            tg_size: true,
+            tid_components: 2,
+            lds_bytes: Some(4096),
+        };
+        let cfg = super::super::cfg::Cfg::build(&code).expect("2d linearize cfg");
+        let empty_wl = std::collections::BTreeMap::new();
+        let empty_be = std::collections::BTreeMap::new();
+        let spin_ctx = super::SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: false,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+        assert!(
+            super::plan_linearize(
+                &cfg,
+                128,
+                true,
+                true,
+                super::LinearizeBarrierMode::Reject,
+                1u128 << 0,
+                &empty_seeds,
+                &spin_ctx,
+            )
+            .is_none(),
+            "LinearizeBarrierMode::Reject must keep rejecting S_BARRIER for DirectMesh"
+        );
+        let items = super::plan_linearize(
+            &cfg,
+            128,
+            true,
+            true,
+            super::LinearizeBarrierMode::Linearize,
+            1u128 << 0,
+            &empty_seeds,
+            &spin_ctx,
+        )
+        .expect("Compute linearization plan for 2D LDS + S_BARRIER + early S_ENDPGM");
+        assert!(
+            super::dm_linear_needs_loop_any(&items),
+            "early Term::End + divergent SyncLoop must require double-buffered lockstep (uniform_lockstep == false)"
+        );
+
+        let k_lin = {
+            let _cl = recomp::emit::set_x64_compute_linearize_for_test(true);
+            kernel::translate_compute(&code, split_opts, &cs_2d).expect("translate linearized 2D compute")
+        };
+        validate::validate(&k_lin.dxil).expect("validate linearized 2D compute (TGSM <= 32 KiB)");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_lin.dxil).expect("disasm linearized 2D compute");
+            assert!(
+                dis.contains("dx.op.barrier(i32 80, i32 9)")
+                    && !dis.contains("@ucl_xc")
+                    && !dis.contains("@ucl_bar"),
+                "linearized Compute must use Partner::Present GROUP_SYNC with zero @ucl_xc/@ucl_bar:\n{dis}"
+            );
+            assert!(
+                !dis.contains("@ucl_dm_loop_any"),
+                "LDS Compute must carve dm_loop_any inside @ucl_lds[8192] to stay <= 32 KiB TGSM:\n{dis}"
+            );
+            assert!(
+                !dis.contains("dx.op.threadIdInGroup"),
+                "2D Compute linearization must use flat tid (never thread_id_in_group(0)):\n{dis}"
+            );
+        }
+
+        if runner::wave32_supported() == Ok(true) {
+            let out = runner::dispatch(&k_lin.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &[0u32; 128]).unwrap();
+            for flat in 0..64usize {
+                assert_eq!(out[flat], flat as u32 + 1000, "wave 0 early-exit mismatch at flat={flat}");
+            }
+            for flat in 64..128usize {
+                let want = 3 * ((flat as u32) ^ 32) + 6;
+                assert_eq!(out[flat], want, "wave 1 linearized SyncLoop LDS mismatch at flat={flat}");
+            }
+        }
+
+        // (b) Read-only `DS_READ_B32` loop (`!writes_lds`): `inst_may_direct_mesh_exchange` keeps
+        //     the read-only DS loop as a sync-free `Loop` (not `SyncLoop`) and validates cleanly.
+        let ro_loop = [
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 2)]),
+            ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 129)]),
+            ins("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 9), ("SSRC1", 128)]),
+        ]
+        .concat();
+        let ro_back = (-((ro_loop.len() as i64 + 4) / 4)) as u16 as u64;
+        let bar_arm = ins("S_BARRIER", "ENC_SOPP", &[]);
+        let mut ro_code = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("S_LSHR_B32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 0), ("SSRC1", 134)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 8), ("SSRC1", 129)]),
+        ]
+        .concat();
+        ro_code.extend_from_slice(&ro_loop);
+        ro_code.extend_from_slice(&encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", ro_back)], None).unwrap());
+        ro_code.extend_from_slice(&[
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 129)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (bar_arm.len() / 4) as u64)]),
+        ].concat());
+        ro_code.extend_from_slice(&bar_arm);
+        ro_code.extend_from_slice(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 256 + 2)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+
+        let cs128_tg = CsInterface {
+            threads: [128, 1, 1],
+            user_sgprs: 0,
+            tgid: [false; 3],
+            tg_size: true,
+            tid_components: 1,
+            lds_bytes: Some(4096),
+        };
+        let ro_cfg = super::super::cfg::Cfg::build(&ro_code).expect("ro_ds cfg");
+        let ro_items = super::plan_linearize(
+            &ro_cfg,
+            128,
+            true,
+            true,
+            super::LinearizeBarrierMode::Linearize,
+            1u128 << 0,
+            &empty_seeds,
+            &spin_ctx,
+        )
+        .expect("read-only DS plan");
+        assert!(
+            ro_items.iter().any(|it| matches!(it, super::DirectMeshDagItem::Loop { .. })),
+            "read-only DS_READ loop (!writes_lds) must stay a sync-free Loop: {ro_items:?}"
+        );
+        assert!(
+            !ro_items.iter().any(|it| matches!(it, super::DirectMeshDagItem::SyncLoop { .. })),
+            "read-only DS_READ loop (!writes_lds) must NOT be promoted to SyncLoop: {ro_items:?}"
+        );
+        let k_ro = {
+            let _cl = recomp::emit::set_x64_compute_linearize_for_test(true);
+            kernel::translate_compute(&ro_code, split_opts, &cs128_tg).expect("translate ro_ds compute")
+        };
+        validate::validate(&k_ro.dxil).expect("validate ro_ds compute");
+
+        // (c) `track_global_order` shader (`GLOBAL_STORE_DWORD` inside divergent loop + divergent
+        //     `S_WAITCNT(0)` + `GLOBAL_LOAD_DWORD`): `GLOBAL_STORE` stays non-sync (loop remains a
+        //     sync-free `Loop`), while `S_WAITCNT(0)` marks its block `has_sync == true` and lowers
+        //     cleanly with unconditional `GROUP_SYNC` under `Partner::Present`.
+        let gw_loop = [
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 0), ("SADDR", 125)]),
+            ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 129)]),
+            ins("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 9), ("SSRC1", 128)]),
+        ]
+        .concat();
+        let gw_back = (-((gw_loop.len() as i64 + 4) / 4)) as u16 as u64;
+        let wait_arm = [
+            ins("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 4), ("ADDR", 6), ("SADDR", 125)]),
+        ]
+        .concat();
+        let mut gw_code = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("S_LSHR_B32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 0), ("SSRC1", 134)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 8), ("SSRC1", 129)]),
+        ]
+        .concat();
+        gw_code.extend_from_slice(&gw_loop);
+        gw_code.extend_from_slice(&encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", gw_back)], None).unwrap());
+        gw_code.extend_from_slice(&[
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 129)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (wait_arm.len() / 4) as u64)]),
+        ].concat());
+        gw_code.extend_from_slice(&wait_arm);
+        gw_code.extend_from_slice(&ins("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let cs128_gw = CsInterface {
+            threads: [128, 1, 1],
+            user_sgprs: 0,
+            tgid: [false; 3],
+            tg_size: true,
+            tid_components: 1,
+            lds_bytes: None,
+        };
+        let gw_cfg = super::super::cfg::Cfg::build(&gw_code).expect("gw cfg");
+        let spin_gw = super::SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: true,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let gw_items = super::plan_linearize(
+            &gw_cfg,
+            128,
+            true,
+            true,
+            super::LinearizeBarrierMode::Linearize,
+            1u128 << 0,
+            &empty_seeds,
+            &spin_gw,
+        )
+        .expect("track_global_order plan must not be blanket-rejected");
+        assert!(
+            gw_items.iter().any(|it| matches!(it, super::DirectMeshDagItem::Loop { .. })),
+            "GLOBAL_STORE-only loop under track_global_order must stay a sync-free Loop: {gw_items:?}"
+        );
+        assert!(
+            !gw_items.iter().any(|it| matches!(it, super::DirectMeshDagItem::SyncLoop { .. })),
+            "GLOBAL_STORE-only loop must NOT become a SyncLoop: {gw_items:?}"
+        );
+        assert!(
+            gw_items.iter().any(|it| matches!(it, super::DirectMeshDagItem::Block { has_sync: true, .. })),
+            "S_WAITCNT(0) block must be marked has_sync == true under track_global_order: {gw_items:?}"
+        );
+        let k_gw = {
+            let _gw = recomp::emit::set_x64_global_waitcnt_order_for_test(true);
+            let _cl = recomp::emit::set_x64_compute_linearize_for_test(true);
+            kernel::translate_compute(&gw_code, split_opts, &cs128_gw).expect("translate track_global_order compute")
+        };
+        validate::validate(&k_gw.dxil).expect("validate track_global_order compute");
+        if recomp::dxc::location().is_ok() {
+            let dis_gw = validate::disassemble(&k_gw.dxil).expect("disasm track_global_order compute");
+            assert!(
+                dis_gw.contains("dx.op.barrier(i32 80, i32 9)")
+                    && !dis_gw.contains("@ucl_xc")
+                    && !dis_gw.contains("@ucl_bar"),
+                "linearized track_global_order compute must use Partner::Present GROUP_SYNC:\n{dis_gw}"
             );
         }
     }

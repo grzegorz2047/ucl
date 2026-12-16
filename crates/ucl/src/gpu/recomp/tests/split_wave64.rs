@@ -1231,6 +1231,31 @@ fn dispatch_thread_limits_seed_compute_exec_for_native_and_remapped_groups() {
     assert!(remapped.hlsl.contains("ucl_x_ballot(all(ucl_cg * uint3(128u, 1u, 1u) + gtid <= ucl_tl))"));
 }
 
+#[test]
+fn hlsl_safe_barrier_prelude_uses_same_gen_cas_decrement_and_ramping_backoff() {
+    use super::super::{dxc, CsInterface, Mode, Options};
+
+    let code = prog(&[("S_BARRIER", "ENC_SOPP", &[], None)]);
+    let cs = CsInterface { threads: [128, 1, 1], ..Default::default() };
+    let t = translate(
+        &code,
+        &Options { mode: Mode::Compute(cs), wave64: true, split_wave64: true, no_remap: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    assert!(
+        t.hlsl.contains("1u << 22")
+            && t.hlsl.contains("1664525u")
+            && t.hlsl.contains("_t < 64u")
+            && t.hlsl.contains("_gen_bits | _rem"),
+        "HLSL ucl_s_barrier must mirror bounded same-gen CAS-decrement and ramping ALU backoff:\n{}",
+        t.hlsl
+    );
+    if dxc::location().is_ok() {
+        dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("HLSL safe barrier DXC compile failed: {e}\n{}", t.hlsl));
+    }
+}
+
 /// What the split wave64 form costs (`cargo test --release -- --ignored bench_split_wave64
 /// --nocapture`): a loop of a few VALU instructions and one mask (`v_cmp`, an exchange in the
 /// split form), plus a readfirstlane (another exchange) in the second variant, as a wave32

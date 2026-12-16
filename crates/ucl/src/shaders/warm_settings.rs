@@ -21,7 +21,7 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_TWO_PASS_FINITE_POS" | "UCL_TWO_PASS_NO_VIEW_INSTANCING" |
         "UCL_TWO_PASS_MESH_PRECLEAR_NAN" | "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_UNIFORM_MEM_HANDLES" | "UCL_WAVE64_SPIN" |
         "UCL_WAVE_UNIFORM_HANDLES" | "UCL_WT" |
-        "UCL_X64_ALL_MASKS" | "UCL_X64_GLOBAL_WAITCNT_ORDER" | "UCL_X64_LDS_MASK_DEMAND" |
+        "UCL_X64_ALL_MASKS" | "UCL_X64_COMPUTE_LINEARIZE" | "UCL_X64_GLOBAL_WAITCNT_ORDER" | "UCL_X64_LDS_MASK_DEMAND" |
         "UCL_X64_PARTNER_PRESENT_VERIFIED" | "UCL_X64_PURE_LANE_W32" | "UCL_X64_UNIFORM_BARRIER_SYNC" |
         "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
         "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
@@ -36,6 +36,7 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     let mut raw_wave_uniform_handles: Option<String> = None;
     let mut raw_x64_uniform_barrier_sync: Option<String> = None;
     let mut raw_x64_partner_present_verified: Option<String> = None;
+    let mut raw_x64_compute_linearize: Option<String> = None;
     let mut raw_two_pass_mesh_preclear_nan: Option<String> = None;
     let mut raw_direct_mesh: Option<String> = None;
     for (name, value) in vars {
@@ -91,6 +92,10 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             raw_x64_partner_present_verified = Some(value);
             continue;
         }
+        if name == "UCL_X64_COMPUTE_LINEARIZE" {
+            raw_x64_compute_linearize = Some(value);
+            continue;
+        }
         if name == "UCL_TWO_PASS_MESH_PRECLEAR_NAN" {
             raw_two_pass_mesh_preclear_nan = Some(value);
             continue;
@@ -124,6 +129,9 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     }
     if !crate::gpu::recomp::emit::parse_opt_out_flag(raw_x64_partner_present_verified.as_deref()) {
         settings.push(("UCL_X64_PARTNER_PRESENT_VERIFIED".to_string(), "0".to_string()));
+    }
+    if crate::gpu::recomp::emit::parse_opt_in_flag(raw_x64_compute_linearize.as_deref()) {
+        settings.push(("UCL_X64_COMPUTE_LINEARIZE".to_string(), "1".to_string()));
     }
     if !crate::gpu::recomp::emit::parse_opt_out_flag(raw_two_pass_mesh_preclear_nan.as_deref()) {
         settings.push(("UCL_TWO_PASS_MESH_PRECLEAR_NAN".to_string(), "0".to_string()));
@@ -413,5 +421,22 @@ mod tests {
         assert_ne!(dm_on_1, base);
         assert_eq!(dm_on_true, dm_on_1);
         assert_eq!(dm_on_word, dm_on_1);
+
+        // `UCL_X64_COMPUTE_LINEARIZE` is opt-in default OFF (`1`/`true`/`on` partitions).
+        assert!(semantic_pipeline_setting("UCL_X64_COMPUTE_LINEARIZE"));
+        let cl_off_0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_COMPUTE_LINEARIZE", "0")]);
+        let cl_off_false = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_COMPUTE_LINEARIZE", "false")]);
+        let cl_off_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_COMPUTE_LINEARIZE", " OFF ")]);
+        let cl_on_1 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_COMPUTE_LINEARIZE", "1")]);
+        let cl_on_true = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_COMPUTE_LINEARIZE", "true")]);
+        let cl_on_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_X64_COMPUTE_LINEARIZE", " ON ")]);
+        assert_eq!(cl_off_0, base);
+        assert_eq!(cl_off_false, base);
+        assert_eq!(cl_off_word, base);
+        assert_ne!(cl_on_1, base);
+        assert_ne!(cl_on_1, bar_on_1);
+        assert_ne!(cl_on_1, dm_on_1);
+        assert_eq!(cl_on_true, cl_on_1);
+        assert_eq!(cl_on_word, cl_on_1);
     }
 }

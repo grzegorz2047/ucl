@@ -666,6 +666,7 @@ std::thread_local! {
     static TEST_WAVE_UNIFORM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_UNIFORM_BARRIER_SYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_PARTNER_PRESENT_VERIFIED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_X64_COMPUTE_LINEARIZE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_TWO_PASS_MESH_PRECLEAR_NAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_LDS_MASK_DEMAND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_GLOBAL_WAITCNT_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -870,6 +871,41 @@ pub(crate) fn x64_partner_present_verified_wanted() -> bool {
         return v;
     }
     parse_opt_out_flag(std::env::var("UCL_X64_PARTNER_PRESENT_VERIFIED").ok().as_deref())
+}
+
+#[cfg(test)]
+pub(crate) struct TestX64ComputeLinearizeGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestX64ComputeLinearizeGuard {
+    fn drop(&mut self) {
+        TEST_X64_COMPUTE_LINEARIZE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_x64_compute_linearize_for_test(on: bool) -> TestX64ComputeLinearizeGuard {
+    let prev = TEST_X64_COMPUTE_LINEARIZE.with(|c| c.replace(Some(on)));
+    TestX64ComputeLinearizeGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn x64_compute_linearize_test_override() -> Option<bool> {
+    TEST_X64_COMPUTE_LINEARIZE.with(|c| c.get())
+}
+
+/// Whether non-compact split-wave64 direct compute shaders that fail workgroup-uniform
+/// `Partner::Present` verification fall back to Condensation-DAG lockstep linearization
+/// (`Partner::Present` + `GROUP_SYNC`, `UCL_X64_COMPUTE_LINEARIZE=1`/`true`/`on`).
+/// Opt-in (default off).
+pub(crate) fn x64_compute_linearize_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_X64_COMPUTE_LINEARIZE.with(|c| c.get()) {
+        return v;
+    }
+    parse_opt_in_flag(std::env::var("UCL_X64_COMPUTE_LINEARIZE").ok().as_deref())
 }
 
 #[cfg(test)]
@@ -1317,8 +1353,9 @@ void ucl_s_barrier() {
         uint _old;
         InterlockedAdd(UCL_BAR_STATE, 1u, _old);
         uint _gen = _old >> 12;
+        uint _gen_bits = _gen << 12;
         uint _next = ((_gen + 1u) & 0xFFFFFu) << 12;
-        [loop] for (uint _n = 0u; ; _n++) {
+        [loop] for (uint _n = 0u; ; ) {
             uint _s, _alive;
             InterlockedAdd(UCL_BAR_STATE, 0u, _s);
             if ((_s >> 12) != _gen) break;
@@ -1328,11 +1365,28 @@ void ucl_s_barrier() {
                 InterlockedCompareExchange(UCL_BAR_STATE, _s, _next, _orig);
                 if (_orig == _s) break;
             }
-            if (_n >= (1u << 20)) {
+            uint _delay = min(4u + (_n >> 6), 32u);
+            uint _acc = _s ^ _n;
+            [loop] for (uint _bi = 0u; _bi < _delay; _bi++) {
+                _acc = _acc * 1664525u + 1013904223u;
+            }
+            _n = _n + 1u + (_acc == 0xA5A55A5Au ? 1u : 0u);
+            if (_n >= (1u << 22)) {
                 _ok = 0u;
                 uint _orig;
                 InterlockedAdd(UCL_BAR_ALIVE, 0xFFFFFFFFu, _orig);
-                InterlockedCompareExchange(UCL_BAR_STATE, _s, _next, _orig);
+                uint _cur = _s;
+                [loop] for (uint _t = 0u; _t < 64u; _t++) {
+                    if ((_cur >> 12) != _gen) break;
+                    uint _arr = _cur & 0xFFFu;
+                    uint _rem = _arr != 0u ? (_arr - 1u) : 0u;
+                    uint _alive_now;
+                    InterlockedAdd(UCL_BAR_ALIVE, 0u, _alive_now);
+                    uint _desired = ((int)_alive_now <= 0 || _rem >= _alive_now) ? _next : (_gen_bits | _rem);
+                    InterlockedCompareExchange(UCL_BAR_STATE, _cur, _desired, _orig);
+                    if (_orig == _cur) break;
+                    _cur = _orig;
+                }
                 break;
             }
         }
@@ -1823,10 +1877,11 @@ uint fclass64(double f) {
 #[cfg(test)]
 mod opt_out_flag_tests {
     use super::{
-        parse_opt_in_flag, parse_opt_out_flag, set_native_16bit_store_for_test,
+        direct_mesh_wanted, native_16bit_store_wanted, parse_opt_in_flag, parse_opt_out_flag,
+        set_direct_mesh_for_test, set_native_16bit_store_for_test,
         set_uniform_mem_handles_for_test, set_wave_uniform_handles_for_test,
-        set_x64_uniform_barrier_sync_for_test, set_direct_mesh_for_test, direct_mesh_wanted,
-        native_16bit_store_wanted, uniform_mem_handles_wanted, wave_uniform_handles_wanted,
+        set_x64_compute_linearize_for_test, set_x64_uniform_barrier_sync_for_test,
+        uniform_mem_handles_wanted, wave_uniform_handles_wanted, x64_compute_linearize_wanted,
         x64_uniform_barrier_sync_wanted,
     };
 
@@ -1877,5 +1932,12 @@ mod opt_out_flag_tests {
         assert!(direct_mesh_wanted());
         let _dm_off = set_direct_mesh_for_test(false);
         assert!(!direct_mesh_wanted());
+        if std::env::var_os("UCL_X64_COMPUTE_LINEARIZE").is_none() {
+            assert!(!x64_compute_linearize_wanted());
+        }
+        let _cl_on = set_x64_compute_linearize_for_test(true);
+        assert!(x64_compute_linearize_wanted());
+        let _cl_off = set_x64_compute_linearize_for_test(false);
+        assert!(!x64_compute_linearize_wanted());
     }
 }
